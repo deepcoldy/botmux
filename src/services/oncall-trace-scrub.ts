@@ -11,10 +11,11 @@ const sensitiveKey = /^(?:api[-_]?key|auth(?:orization)?|cookie|set[-_]?cookie|s
 // long credential is removed whole without backtracking or exposing a suffix.
 // Bearer/Basic credentials may follow on the next line (LF/CRLF), matching the
 // pre-#4805 scrubTraceText \s+ semantics.
-const direct = /\b(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
-// The trailing `\\?["']?` also consumes the escaped quote in double-serialized
-// JSON (`\"key\":\"value\"`) so the separator lookahead still lines up.
-const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})\\?["']?(?=[\s=:])|["']?([a-zA-Z_][\w.-]{0,127})\\?["']?(?=\s{0,64}[=:]))/;
+const direct = /(?:\b|(?<=\\[nrt]))(?:sk-[\w-]{6}|xox[baprs]-[\w-]{10}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[\da-zA-Z]{20}|github_pat_[\w]{20}|[ut]-[\w-]{12}|eyJ[\w-]{8}|(?:Bearer|Basic)\s+)/;
+// The trailing `(?:\\{0,15}["'])?` also consumes escaped quotes across up to
+// 4 JSON.stringify layers (`\"`, `\\\"`, `\\\\\\\"`, `\\\\\\\\\\\\\\\"`) with
+// bounded quantification so the separator lookahead still lines up.
+const assignment = /(?<![\w-])(?:--?([\w.-]{1,128})(?:\\{0,15}["'])?(?=[\s=:])|["']?([a-zA-Z_][\w.-]{0,127})(?:\\{0,15}["'])?(?=\s{0,64}(?:=|:(?!\/\/))))/;
 const tokenChar = /[\w-]/;
 const authChar = /[^\s<>"'`&,;\])}]/;
 const urlChar = /[^\s<>"'`]/;
@@ -237,7 +238,21 @@ function urlEnd(text: string, start: number): number {
 }
 
 function directEnd(text: string, head: string, start: number): number {
-  if (authPrefix.test(head)) return scan(text, scan(text, start, /\s/), authChar);
+  if (authPrefix.test(head)) {
+    let end = scan(text, start, /\s/);
+    while (end < text.length && authChar.test(text[end]!)) {
+      if (text[end] === '\\') {
+        let bsEnd = end;
+        while (bsEnd < text.length && text[bsEnd] === '\\') bsEnd++;
+        const next = text[bsEnd];
+        if (next === '"' || next === "'" || next === 'n' || next === 'r' || next === 't') break;
+        end = bsEnd;
+        continue;
+      }
+      end++;
+    }
+    return end;
+  }
   const end = scan(text, start, tokenChar);
   if (!/^eyJ/i.test(head)) return end;
   if (text[end] !== '.') return -1;
@@ -263,6 +278,15 @@ function scalarUnquotedEnd(text: string, start: number, jsonStructural: boolean)
       || c === ';' || c === '"' || c === "'" || c === '`'
       || c === '<' || c === '>') {
       return i;
+    }
+    if (c === '\\') {
+      let bsEnd = i;
+      while (bsEnd < n && text[bsEnd] === '\\') bsEnd++;
+      const next = text[bsEnd];
+      if (bsEnd - i === 1 && (next === 'n' || next === 'r' || next === 't')) return i;
+      if (next === '"' || next === "'") return i;
+      i = bsEnd;
+      continue;
     }
     if (c === ',') {
       // Same scalar rule as the list scanner: stop only at a JSON-colon sibling
@@ -324,23 +348,24 @@ function atQuotedValueEnd(text: string, quoteIndex: number): boolean {
  *  an inner content quote sits one escaping layer deeper (more backslashes),
  *  e.g. double-stringified `SECRET"X` renders the inner quote as `\\\"`.
  *
- *  A value whose CONTENT ends in a backslash adds doubled (even) backslashes
- *  directly before the closing delimiter, so the closer run is `openRun + 4k`
- *  (one content backslash doubles to four at the peeled layer for the common
- *  double-serialization case). That extended candidate is accepted only when
- *  it is also at a structural value boundary, so a deeper inner quote
- *  (`openRun + 2`) is still skipped. Returns the start of the closing backslash
- *  run (caller keeps the delimiter). Linear. */
+ *  A value whose CONTENT ends in a backslash adds `2 * (openRun + 1)`
+ *  backslashes per trailing content backslash directly before the closing
+ *  delimiter (step 2 at layer 0, 4 at layer 1, 8 at layer 2, 16 at layer 3),
+ *  whereas a deeper inner quote adds `openRun + 1` (half a step) and is
+ *  never congruent. That extended candidate is accepted only when it is also
+ *  at a structural value boundary, and returns `i - openRun` so trailing
+ *  content backslashes are scrubbed while the closing delimiter survives. Linear. */
 function escapedQuotedValueEnd(text: string, start: number, quote: string, openRun: number): number {
+  const contentStep = 2 * (openRun + 1);
   let i = start;
   while (i < text.length) {
     if (text[i] === quote) {
       let runStart = i;
       while (runStart > 0 && text[runStart - 1] === '\\') runStart--;
       const run = i - runStart;
-      if (run === openRun) return runStart; // matching-layer closing delimiter
-      if (run > openRun && (run - openRun) % 4 === 0 && atQuotedValueEnd(text, i)) {
-        return runStart; // trailing content backslash before the real closer
+      if (run === openRun) return i - openRun; // matching-layer closing delimiter
+      if (run > openRun && (run - openRun) % contentStep === 0 && atQuotedValueEnd(text, i)) {
+        return i - openRun; // trailing content backslash(es) before the real closer
       }
       i++; // deeper escaped inner quote: keep scanning the value
       continue;
@@ -508,32 +533,36 @@ const RAW_ASSIGN_SHAPE_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=/;
 const RAW_QUOTED_ASSIGN_RE = /^\s*\\?["']?[A-Za-z_][\w.\-]*\\?["']?\s*=\s*\\?["']/;
 
 /** Whether a JSON object key starts at `pos` and is followed by `:`. Quoted
- *  keys are scanned to the closing quote; the first quote whose next non-space
- *  char is `:` is the key terminator, correct across serialization layers
- *  (`"api\"key":`, `\"api\\\"key\":`) because inner/escaped quotes are followed
- *  by key content rather than `:`. Keys may contain spaces/punctuation and the
- *  other quote type. A bare identifier is also accepted. Scans the real text
- *  (not a capped window) so a long run of JSON whitespace before the key does
- *  not make the sibling undetectable (review 6289133555). */
+ *  keys scan strictly to the FIRST closing quote at the same escaping layer as
+ *  the opener (`openRun === 0` via `findUnescapedQuote`, `openRun > 0` via
+ *  `escapedQuotedValueEnd`), then check only whether the immediately following
+ *  non-whitespace char is `:`. Never scans past the current string, preventing
+ *  both O(n²) DoS on quoted lists and premature sibling splits that leak later
+ *  list items. Keys may contain spaces/punctuation and escaped inner quotes
+ *  across serialization layers (`"api\"key":`, `\"api\\\"key\":`, etc.). */
 function jsonKeyIntroducesColonAt(text: string, pos: number): boolean {
   const n = text.length;
   let i = pos;
   while (i < n && /\s/.test(text[i]!)) i++;
-  // One optional serialization backslash before the opening quote.
-  if (text[i] === '\\') i++;
+  const bsStart = i;
+  while (i < n && text[i] === '\\') i++;
+  const openRun = i - bsStart;
   const q = text[i];
   if (q === '"' || q === "'") {
-    i++;
-    while (i < n) {
-      if (text[i] === q) {
-        let j = i + 1;
-        while (j < n && /\s/.test(text[j]!)) j++;
-        if (text[j] === ':') return true;
-      }
-      i++;
+    let closeQuote: number;
+    if (openRun === 0) {
+      closeQuote = findUnescapedQuote(text, i + 1, q);
+      if (closeQuote === -1) return false;
+    } else {
+      const closeRunStart = escapedQuotedValueEnd(text, i + 1, q, openRun);
+      if (closeRunStart >= n) return false;
+      closeQuote = closeRunStart + openRun;
     }
-    return false;
+    let j = closeQuote + 1;
+    while (j < n && /\s/.test(text[j]!)) j++;
+    return text[j] === ':';
   }
+  if (openRun > 0) return false;
   const ident = /^[A-Za-z_][\w.\-]*/.exec(text.slice(i, i + 128));
   if (!ident) return false;
   i += ident[0].length;
@@ -642,13 +671,21 @@ function listValueEnd(
     while (i < n) {
       const c = text[i]!;
       if (c === ',' || c === ';' || c === ' ' || c === '\t' || c === '\n' || c === '\r') break;
+      if (c === '\\') {
+        let bsEnd = i;
+        while (bsEnd < n && text[bsEnd] === '\\') bsEnd++;
+        const next = text[bsEnd];
+        if (bsEnd - i === 1 && (next === 'n' || next === 'r' || next === 't')) break;
+        i = bsEnd;
+        continue;
+      }
       if (c === '&' && ampIntroducesSibling(text, i)) break;
       if (jsonStructural && (c === '}' || c === ']')) break;
       i++;
     }
     if (i >= n) return n;
     const c = text[i]!;
-    if (c === '&') return i; // `&user=alice` sibling boundary
+    if (c === '&' || c === '\\') return i; // `&user=alice` or serialized `\n`/`\r`/`\t` boundary
     if (c === ';') { i++; continue; }
     if (c === ',') {
       // Sibling after a scalar (`null,"after":…` / `one,after="P"`): stop only
@@ -671,7 +708,9 @@ function listValueEnd(
   return i;
 }
 
-function scrub(text: string, includeUrls: boolean): string {
+const MAX_URL_SCRUB_DEPTH = 2;
+
+function scrub(text: string, includeUrls: boolean, depth = 0): string {
   const matches = new RegExp((includeUrls ? urlPrefix.source + '|' : '') + direct.source + '|' + assignment.source, 'gi');
   const parts: string[] = [];
   let used = 0;
@@ -682,12 +721,12 @@ function scrub(text: string, includeUrls: boolean): string {
     let substitute = redacted;
     if (includeUrls && /^https?:\/\//i.test(head)) {
       end = urlEnd(text, matches.lastIndex);
-      substitute = scrubUrl(text.slice(start, end), head.length);
+      substitute = scrubUrl(text.slice(start, end), head.length, depth);
     } else if (match[1] || match[2]) {
       let keyName = match[1] ?? match[2]!;
-      // A serialized line-break escape glues its trailing letter to the key:
-      // raw `\nsessionId=` is matched as `nsessionId`. Strip that escape letter
-      // for classification only; the verbatim prefix still preserves `\n`.
+      // A serialized line-break/tab escape glues its trailing letter to the key:
+      // raw `\nsessionId=` / `\tsessionId=` is matched as `nsessionId`/`tsessionId`.
+      // Strip that escape letter for classification only; the verbatim prefix preserves it.
       if (match[2] !== undefined && keyName.length > 1 && isEscapedBreakLetter(text, match.index)) {
         keyName = keyName.slice(1);
       }
@@ -705,15 +744,21 @@ function scrub(text: string, includeUrls: boolean): string {
       // (`abc)SECRET`). Detect the key quote across both capture branches
       // (dash-prefixed JSON keys such as `"--sessionId":123` go through match[1]).
       let keyQuote = '';
-      if (match[2] !== undefined && (head[0] === '"' || head[0] === "'")) keyQuote = head[0]!;
-      else if (match[1] !== undefined && (text[match.index - 1] === '"' || text[match.index - 1] === "'")) {
+      let keyQuoteIdx = -1;
+      if (match[2] !== undefined && (head[0] === '"' || head[0] === "'")) {
+        keyQuote = head[0]!;
+        keyQuoteIdx = match.index;
+      } else if (match[1] !== undefined && (text[match.index - 1] === '"' || text[match.index - 1] === "'")) {
         keyQuote = text[match.index - 1]!;
+        keyQuoteIdx = match.index - 1;
       }
-      // The key quote is backslash-escaped in a serialized (double-stringify) JSON.
-      const keyQuoteEscaped = keyQuote !== '' && (
-        (match[2] !== undefined && text[match.index - 1] === '\\')
-        || (match[1] !== undefined && text[match.index - 2] === '\\')
-      );
+      // Count the full backslash run immediately before the key's opening quote
+      // (0 = plain JSON, 1 = 2x stringify `\"`, 3 = 3x stringify `\\\"`, ...).
+      let keyQuoteRun = 0;
+      if (keyQuoteIdx > 0) {
+        let bi = keyQuoteIdx - 1;
+        while (bi >= 0 && text[bi] === '\\') { keyQuoteRun++; bi--; }
+      }
       const jsonStructural = keyQuote !== '' && sepChar === ':';
       // Serialized JSON escapes the value quotes as one or more backslashes +
       // quote (\" for one layer, \\\" for two). Record the opener run length so
@@ -732,9 +777,10 @@ function scrub(text: string, includeUrls: boolean): string {
       const quoted = escapedQuote !== null || text[start] === '"' || text[start] === "'";
       // In JSON structural context an unquoted scalar (number/bool/null) is
       // replaced with a balanced quoted placeholder so the output still parses.
-      // For serialized JSON the placeholder quotes stay backslash-escaped.
+      // Emit the exact escaping layer's backslash count so multi-layer JSON stays parseable.
       if (jsonStructural && !quoted) {
-        substitute = keyQuoteEscaped ? '\\"' + redacted + '\\"' : '"' + redacted + '"';
+        const escapedDelim = '\\'.repeat(keyQuoteRun) + '"';
+        substitute = escapedDelim + redacted + escapedDelim;
       }
       // Cookie values carry ';'-pairs and ID lists carry commas; span the whole
       // run so a later item cannot survive. Quoted values end at their quote.
@@ -775,7 +821,27 @@ function decodeQuery(value: string): string {
   catch { return normalized.replace(/%([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))); }
 }
 
-function scrubUrl(url: string, schemeLength: number): string {
+/** Bounded multi-round URL query decoding (stops as soon as output stabilizes)
+ *  so doubly/triply percent-encoded secret keys and values cannot bypass detection. */
+function decodeQueryDeep(value: string, maxRounds = 3): string {
+  let current = value;
+  for (let round = 0; round < maxRounds; round++) {
+    const next = decodeQuery(current);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function scrubTextPipeline(value: string, depth: number): string {
+  const escapedPemScrubbed = scrubEscapedPemBlocks(value);
+  const pemScrubbed = scrubPemBlocks(escapedPemScrubbed);
+  const cookieScrubbed = scrubCookieHeaders(pemScrubbed);
+  const userInfoScrubbed = scrubUriUserInfo(cookieScrubbed);
+  return scrub(userInfoScrubbed, depth < MAX_URL_SCRUB_DEPTH, depth);
+}
+
+function scrubUrl(url: string, schemeLength: number, depth = 0): string {
   const queryAt = url.indexOf('?');
   const fragmentAt = url.indexOf('#');
   const hasQuery = queryAt !== -1 && (fragmentAt === -1 || fragmentAt > queryAt);
@@ -784,31 +850,60 @@ function scrubUrl(url: string, schemeLength: number): string {
   const authority = path.slice(schemeLength).split('/', 1)[0]!;
   const userInfoEnd = authority.lastIndexOf('@');
   if (userInfoEnd !== -1) path = path.slice(0, schemeLength) + redacted + path.slice(schemeLength + userInfoEnd);
-  const fragment = fragmentAt === -1 ? '' : scrub(url.slice(fragmentAt), false);
-  if (!hasQuery) return scrub(path, false) + fragment;
+
+  const containsSensitive = (candidate: string): boolean => {
+    if (!candidate) return false;
+    return scrubTextPipeline(candidate, depth + 1) !== candidate;
+  };
+
+  let fragment = '';
+  if (fragmentAt !== -1) {
+    const rawFragment = url.slice(fragmentAt);
+    const fragmentBody = rawFragment.slice(1);
+    if (fragmentBody === '') {
+      fragment = rawFragment;
+    } else {
+      const decodedFragment = decodeQueryDeep(fragmentBody);
+      fragment = (containsSensitive(fragmentBody)
+        || (decodedFragment !== fragmentBody && containsSensitive(decodedFragment)))
+        ? '#' + redacted
+        : rawFragment;
+    }
+  }
+  if (!hasQuery) return scrub(path, false, depth) + fragment;
 
   const query = url.slice(queryAt + 1, fragmentAt === -1 ? undefined : fragmentAt);
-  const entries = query.split(/(&(?:amp;)?)/i).map((entry, index) => {
+  const entries = query.split(/(&(?:amp;)?|\\u0026)/i).map((entry, index) => {
     if (index % 2) return entry;
     const equal = entry.indexOf('=');
-    if (equal === -1) return scrub(entry, false);
+    if (equal === -1) {
+      if (!entry) return entry;
+      const decoded = decodeQueryDeep(entry);
+      const decodedEq = decoded.indexOf('=');
+      const decodedKeySecret = decodedEq !== -1 && (
+        isTraceSecretKey(decoded.slice(0, decodedEq))
+        || (decoded.slice(0, decodedEq).toLowerCase() === 't' && decoded.slice(decodedEq + 1).length >= 8)
+      );
+      return (decodedKeySecret
+        || containsSensitive(entry)
+        || (decoded !== entry && containsSensitive(decoded)))
+        ? redacted
+        : entry;
+    }
     const value = entry.slice(equal + 1);
-    const key = decodeQuery(entry.slice(0, equal));
-    const decoded = decodeQuery(value);
-    return entry.slice(0, equal + 1) + (
-      isTraceSecretKey(key) || key.toLowerCase() === 't' && decoded.length >= 8 || scrub(decoded, false) !== decoded
-        ? redacted : value
-    );
+    const key = decodeQueryDeep(entry.slice(0, equal));
+    const decoded = decodeQueryDeep(value);
+    const isSensitive = isTraceSecretKey(key)
+      || (key.toLowerCase() === 't' && decoded.length >= 8)
+      || (value !== '' && containsSensitive(value))
+      || (decoded !== value && decoded !== '' && containsSensitive(decoded));
+    return entry.slice(0, equal + 1) + (isSensitive ? redacted : value);
   });
-  return scrub(path, false) + '?' + entries.join('') + fragment;
+  return scrub(path, false, depth) + '?' + entries.join('') + fragment;
 }
 
 export function scrubTraceArtifactText(value: string): string {
-  const escapedPemScrubbed = scrubEscapedPemBlocks(value);
-  const pemScrubbed = scrubPemBlocks(escapedPemScrubbed);
-  const cookieScrubbed = scrubCookieHeaders(pemScrubbed);
-  const userInfoScrubbed = scrubUriUserInfo(cookieScrubbed);
-  return scrub(userInfoScrubbed, true);
+  return scrubTextPipeline(value, 0);
 }
 
 /** Index of the next unescaped `quote` at/after `from`, or -1. Backslash
@@ -823,20 +918,45 @@ function findUnescapedQuote(text: string, from: number, quote: string): number {
 }
 
 /** Index of the backslash starting the first serialized line-break escape
- *  (`\n`/`\r`) at/after `from` whose backslash run has EXACTLY `expectedRun`
- *  backslashes (the layer of the Cookie-leading break). A literal backslash+n
- *  content is encoded with a doubled run and is therefore skipped. A space/tab
- *  directly after the n/r is an obs-fold continuation. Returns -1. */
-function firstSerializedLineEnd(text: string, from: number, expectedRun: number): number {
-  const n = text.length;
+ *  (`\n`/`\r`/`\r\n`) within `[from, limit)` whose backslash run has EXACTLY
+ *  `expectedRun` backslashes (the layer of the Cookie-leading break). A literal
+ *  backslash+n content is encoded with a doubled run and is therefore skipped.
+ *  When `\r` is immediately followed by a same-layer `\n`, the obs-fold
+ *  whitespace check advances past the entire `\r\n` pair (accepting raw space/
+ *  tab as well as same-layer serialized `\t`). Returns -1. */
+function firstSerializedLineEnd(
+  text: string,
+  from: number,
+  expectedRun: number,
+  limit: number = text.length,
+): number {
+  const n = Math.min(limit, text.length);
   for (let i = from; i < n; ) {
     if (text[i] !== '\\') { i++; continue; }
     let j = i;
     let run = 0;
     while (j < n && text[j] === '\\') { run++; j++; }
-    if ((text[j] === 'n' || text[j] === 'r') && run === expectedRun) {
-      const after = j + 1;
-      if (text[after] === ' ' || text[after] === '\t') { i = j + 1; continue; }
+    if (j < n && (text[j] === 'n' || text[j] === 'r') && run === expectedRun) {
+      let after = j + 1;
+      if (text[j] === 'r') {
+        let k = after;
+        while (k < n && text[k] === '\\') k++;
+        if (k - after === expectedRun && k < n && text[k] === 'n') {
+          after = k + 1;
+        }
+      }
+      if (after < n && (text[after] === ' ' || text[after] === '\t')) {
+        i = after + 1;
+        continue;
+      }
+      if (after < n && text[after] === '\\') {
+        let tk = after;
+        while (tk < n && text[tk] === '\\') tk++;
+        if (tk - after === expectedRun && tk < n && text[tk] === 't') {
+          i = tk + 1;
+          continue;
+        }
+      }
       return i; // start of the matching run
     }
     i = j + 1; // skip run + letter
@@ -886,16 +1006,20 @@ function nearestIndexBefore(sorted: number[], pos: number): number {
 }
 
 function scrubCookieHeaders(text: string): string {
+  if (!/(?:set-cookie|cookie)/i.test(text)) return text;
   // Linear scan for Cookie/Set-Cookie headers. Unlike a single regex this can
   // pair an escaped/quoted value across literal CR/LF (multi-line serialized
   // JSON), so the second cookie pair on a continuation line cannot survive.
-  // The boundary also accepts a serialized line-break escape (`\n`/`\r`) as the
-  // prefix: in JSON text `…"\nCookie: …` the trailing `n` glues to Cookie and
-  // the plain `[^\w-]` boundary would miss it (review 6288448435 P5).
-  const nameRe = /(^|[^\w-]|\\[nr])(set-cookie|cookie)/gim;
+  // The boundary also accepts a serialized line-break/tab escape (`\n`/`\r`/`\t`)
+  // as the prefix: in JSON text `…"\nCookie: …` the trailing `n`/`r`/`t` glues
+  // to Cookie and the plain `[^\w-]` boundary would miss it (review 6288448435 P5).
+  const nameRe = /(^|[^\w-]|\\[nrt])(set-cookie|cookie)/gim;
   // Linear quote-run index for O(log Q) enclosing-opener lookup (avoids the
   // per-Cookie backward rescan that was quadratic over repeated headers).
   const quotesByRun = buildQuoteRunIndex(text);
+  // Cache each enclosing string opener's closing boundary so repeated Cookie
+  // headers inside one long serialized string stay strictly linear.
+  const enclosingCloseCache = new Map<number, number>();
   let out = '';
   let last = 0;
   let m: RegExpExecArray | null;
@@ -907,11 +1031,13 @@ function scrubCookieHeaders(text: string): string {
     // A quoted JSON object key (`{"Cookie":"…","after":…}`) is handled by the
     // generic assignment scrub with balanced quote/sibling boundaries; the
     // header-oriented cookie pass must not span the JSON comma into siblings.
-    // Both plain (`"Cookie"`) and escaped (`\"Cookie\"`, incl. double
-    // stringify) key forms are skipped; the generic escaped-value scanner pairs
-    // the layer delimiter and crosses literal newlines.
+    // Both plain (`"Cookie"`) and escaped (`\"Cookie\"`, `\\\"Cookie\\\"`, …)
+    // key forms are skipped; the generic escaped-value scanner pairs the layer
+    // delimiter and crosses literal newlines.
     const plainQuotedKey = (prefix === '"' || prefix === "'") && text[nameEnd] === prefix;
-    const escapedQuotedKey = text[nameEnd] === '\\' && (text[nameEnd + 1] === '"' || text[nameEnd + 1] === "'");
+    let kqEnd = nameEnd;
+    while (kqEnd < text.length && text[kqEnd] === '\\') kqEnd++;
+    const escapedQuotedKey = kqEnd > nameEnd && (text[kqEnd] === '"' || text[kqEnd] === "'");
     if (plainQuotedKey || escapedQuotedKey) continue;
     let p = nameEnd;
     // Faithful to the old `(\\?["']?)` key-quote group: at most one backslash
@@ -930,15 +1056,15 @@ function scrubCookieHeaders(text: string): string {
     // The Cookie text occurs inside a quoted JSON/array string value
     // (`{"header":"Cookie: a=b",…}` / `["Cookie: a=b", …]`): bound the redaction
     // to the enclosing string's closing quote so the quote and siblings survive.
-    // When a serialized `\n` sits between the opening quote and Cookie, the regex
-    // prefix is the two-char escape; recover the enclosing quote by scanning
-    // back (review 6288448435 P5).
+    // When a serialized `\n`/`\r`/`\t` sits between the opening quote and Cookie,
+    // the regex prefix is the two-char escape; recover the enclosing quote by
+    // scanning back (review 6288448435 P5).
     const directQuote = (prefix === '"' || prefix === "'") ? prefix : null;
-    // A serialized line-break prefix: the char before Cookie is n/r; count its
-    // full backslash run (1 = single layer `\n`, 2 = double `\\n`).
+    // A serialized line-break/tab prefix: the char before Cookie is n/r/t; count
+    // its full backslash run (1 = single layer `\n`, 2 = double `\\n`).
     let prefixRun = 0;
     const nrIdx = nameStart - 1;
-    if (!directQuote && (text[nrIdx] === 'n' || text[nrIdx] === 'r')) {
+    if (!directQuote && (text[nrIdx] === 'n' || text[nrIdx] === 'r' || text[nrIdx] === 't')) {
       prefixRun = backslashRunBefore(text, nrIdx);
     }
     const escapePrefix = prefixRun > 0;
@@ -965,15 +1091,35 @@ function scrubCookieHeaders(text: string): string {
     let valueEnd: number;
     if (insideString) {
       if (escapePrefix) {
-        // Bound at a same-layer line break so a following header survives;
-        // literal backslash-n content has a doubled run and is not matched.
-        const lineEnd = firstSerializedLineEnd(text, valueStart, prefixRun);
-        if (lineEnd !== -1) { valueEnd = lineEnd; }
-        else {
-          // Pair the matching-layer string close.
-          const runStart = escapedQuotedValueEnd(text, enclosingOpenIdx + 1, stringQuote!, enclosingOpenRun);
-          valueEnd = runStart >= text.length ? text.length : runStart;
+        // Compute the enclosing string's closing delimiter first and pass it as
+        // an upper bound to `firstSerializedLineEnd` so a Cookie at the end of
+        // one JSON string field cannot scan into a later field's `\n` and
+        // corrupt the enclosing JSON structure.
+        let closeLimit = enclosingCloseCache.get(enclosingOpenIdx);
+        if (closeLimit === undefined) {
+          if (enclosingOpenRun === 0) {
+            const close = findUnescapedQuote(text, enclosingOpenIdx + 1, stringQuote!);
+            closeLimit = close === -1 ? text.length : close;
+          } else {
+            const runStart = escapedQuotedValueEnd(text, enclosingOpenIdx + 1, stringQuote!, enclosingOpenRun);
+            closeLimit = runStart >= text.length ? text.length : runStart;
+          }
+          enclosingCloseCache.set(enclosingOpenIdx, closeLimit);
         }
+        if (closeLimit < valueStart) {
+          if (enclosingOpenRun === 0) {
+            const close = findUnescapedQuote(text, valueStart, stringQuote!);
+            closeLimit = close === -1 ? text.length : close;
+          } else {
+            const runStart = escapedQuotedValueEnd(text, valueStart, stringQuote!, enclosingOpenRun);
+            closeLimit = runStart >= text.length ? text.length : runStart;
+          }
+        }
+        // Bound at a same-layer line break within the enclosing string so a
+        // following header survives; literal backslash-n content has a doubled
+        // run and is not matched.
+        const lineEnd = firstSerializedLineEnd(text, valueStart, prefixRun, closeLimit);
+        valueEnd = lineEnd !== -1 ? lineEnd : closeLimit;
       } else {
       // Pair the enclosing string's close at the SAME escaping layer as its
       // opening quote. For a direct-quote match m.index is the quote; for an
@@ -1865,24 +2011,25 @@ function normalizePemLabel(label: string): string {
   return label.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 }
 
-/** Whether `idx` is the `n`/`r` letter of a serialized line-break escape
- *  (`\n` / `\r`, one or more backslashes) — e.g. the trailing `n` in the raw
- *  text `\nsessionId` must act as a line boundary rather than glue to the key. */
+/** Whether `idx` is the `n`/`r`/`t` letter of a serialized line-break or tab
+ *  escape (`\n` / `\r` / `\t`, one or more backslashes) — e.g. the trailing `n`
+ *  or `t` in the raw text `\nsessionId` / `\tapi_key` must act as a boundary
+ *  rather than glue to the key. */
 function isEscapedBreakLetter(text: string, idx: number): boolean {
-  return idx > 0 && text[idx - 1] === '\\' && (text[idx] === 'n' || text[idx] === 'r');
+  return idx > 0 && text[idx - 1] === '\\' && (text[idx] === 'n' || text[idx] === 'r' || text[idx] === 't');
 }
 
 /** Whether the lead dash run of an escaped BEGIN sits at a canonical line/string
  *  start: start of text, the enclosing JSON quote, or right after a serialized
- *  line-break escape. A leading space, `.`, `/` or alnum glue (` `, `X.`, `/`,
- *  `X`) is not a canonical start and must fail closed rather than settle the
+ *  line-break escape (`\n`/`\r`). A leading space, tab, `.`, `/` or alnum glue
+ *  is not a canonical start and must fail closed rather than settle the
  *  pre-pass (review 6288829241 P3). */
 function escapedBeginPrefixCanonical(text: string, start: number): boolean {
   const p = start - 1;
   if (p < 0) return true;
   const ch = text[p]!;
   if (ch === '"' || ch === "'") return true; // enclosing string opener
-  return isEscapedBreakLetter(text, p); // after \n / \r escape
+  return ch !== 't' && isEscapedBreakLetter(text, p); // after \n / \r escape
 }
 
 /** Whether a keyword starting at `start` has a token boundary immediately before
@@ -2078,6 +2225,9 @@ function scrubEscapedPemBlocks(text: string): string {
 }
 
 function scrubPemBlocks(text: string): string {
+  pemKeywordPattern.lastIndex = 0;
+  if (!pemKeywordPattern.test(text)) return text;
+  pemKeywordPattern.lastIndex = 0;
   // output holds finalized prefixes; last is the offset just after the last
   // cleanly closed block. Any structural ambiguity inside a private-key block
   // (nested BEGIN, label mismatch, malformed header/END or trailing material,
