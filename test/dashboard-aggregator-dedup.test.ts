@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Aggregator, subscribeDaemon } from '../src/dashboard/aggregator.js';
 import { reconcileDaemonSchedules, reconcileDaemonSessions, reconcileDaemonSnapshot } from '../src/dashboard/daemon-reconcile.js';
-import { previewTeardownForDaemonEvent } from '../src/dashboard/preview-contract.js';
+import { previewTeardownForDaemonEvent, seedSessionPreviewFingerprintFromRow } from '../src/dashboard/preview-contract.js';
 import { createDurableTerminalRoutePublisher } from '../src/services/durable-terminal-route.js';
 
 const daemon = { larkAppId: 'appA', ipcPort: 19999, botName: 'A' } as any;
@@ -521,9 +521,7 @@ describe('hydration observers across deduped replay', () => {
       if (sessionId) teardowns.push(sessionId);
     };
     agg.onSessionHydrated(rows => {
-      for (const row of rows) {
-        handlePreviewEvent({ type: 'session.spawned', body: { session: row } });
-      }
+      for (const row of rows) seedSessionPreviewFingerprintFromRow(row, fingerprints);
     });
     agg.on(handlePreviewEvent);
 
@@ -531,13 +529,15 @@ describe('hydration observers across deduped replay', () => {
     // deduped, but must no longer leave the consumer without a baseline.
     agg.hydrateSessions('appA', [previewRow]);
     expect(fingerprints.has('s1')).toBe(true);
+    const initialFingerprint = fingerprints.get('s1');
     await replayRowUntilHeartbeat(agg, previewRow);
     expect(teardowns).toEqual([]);
 
-    // Reattach observes the lost/changed target during hydration and closes the
-    // old stream immediately. The pending replay must not tear down twice.
+    // Reattach hydration must not overwrite the baseline or close the stream
+    // before the ordered replay. The pending replay then closes it exactly once.
     agg.hydrateSessions('appA', [{ ...previewRow, previewTarget: nextTarget }]);
-    expect(teardowns).toEqual(['s1']);
+    expect(fingerprints.get('s1')).toBe(initialFingerprint);
+    expect(teardowns).toEqual([]);
     await replayRowUntilHeartbeat(agg, { ...previewRow, previewTarget: nextTarget });
     expect(teardowns).toEqual(['s1']);
   });

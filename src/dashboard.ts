@@ -118,6 +118,7 @@ import {
 import {
   previewDescriptorFromRow,
   previewTeardownForDaemonEvent,
+  seedSessionPreviewFingerprintFromRow,
   projectSessionDetailForBrowser,
   projectSessionPreviewEventForBrowser,
   projectSessionPreviewsForBrowser,
@@ -1215,14 +1216,12 @@ const handlePreviewLifecycleEvent = (ev: { type: string; body: unknown }): void 
   const sessionId = previewTeardownForDaemonEvent(ev, lastSeenPreviewFingerprints);
   if (sessionId) teardownSessionPreview(sessionId);
 };
-// Hydration is an observation barrier too: seed unchanged restored rows even
-// when their duplicate SSE replay is later deduped. A changed target observed
-// here tears down immediately; the replay then sees the same fingerprint and
-// does not teardown a second time.
+// Hydration only seeds a missing baseline: duplicate SSE replay can be deduped
+// without leaving the consumer blind to a later target change. Existing
+// fingerprints change only through the lifecycle path, never through a possibly
+// older snapshot arriving after a newer observation.
 aggregator.onSessionHydrated(rows => {
-  for (const row of rows) {
-    handlePreviewLifecycleEvent({ type: 'session.spawned', body: { session: row } });
-  }
+  for (const row of rows) seedSessionPreviewFingerprintFromRow(row, lastSeenPreviewFingerprints);
 });
 aggregator.on(handlePreviewLifecycleEvent);
 const previewGuardPage = createPreviewGuardPage({
