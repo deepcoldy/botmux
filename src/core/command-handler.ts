@@ -5745,6 +5745,7 @@ export async function handleCommand(
             const hasBufferedInput = pendingPrompt.trim().length > 0
               || current.pendingCodexAppText !== undefined
               || (current.pendingAttachments?.length ?? 0) > 0
+              || (current.pendingAttachmentRefusals?.length ?? 0) > 0
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
@@ -5794,6 +5795,7 @@ export async function handleCommand(
                   codexAppMessageContext: current.pendingCodexAppMessageContext,
                   codexAppFollowUps: current.pendingCodexAppFollowUps,
                   codexAppFollowUpContexts: current.pendingCodexAppFollowUpContexts,
+                  ...(current.pendingAttachmentRefusals?.length ? { attachmentRefusals: current.pendingAttachmentRefusals } : {}),
                   chatContext: current.pendingChatContext,
                   groupJoinContext: current.pendingGroupJoinContext,
                   // Pending repo selection still owns the original fresh
@@ -5919,6 +5921,7 @@ export async function handleCommand(
             current.pendingGroupJoinContext = undefined;
             current.pendingTrustedCaller = undefined;
             current.pendingAttachments = undefined;
+            current.pendingAttachmentRefusals = undefined;
             current.pendingInlineMention = undefined;
             current.pendingMentions = undefined;
             current.pendingSubstituteTrigger = undefined;

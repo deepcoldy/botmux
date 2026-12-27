@@ -86,13 +86,14 @@ type DaemonQueueFields = Pick<DaemonSession,
   | 'worker' | 'session' | 'queueHandoff'
   | 'pendingPrompt' | 'pendingPromptEnqueuedAt'
   | 'pendingRawInput' | 'pendingRawInputEnqueuedAt' | 'pendingFollowUpInput'
-  | 'pendingAttachments' | 'pendingFollowUps' | 'pendingCodexAppText'
+  | 'pendingAttachments' | 'pendingAttachmentRefusals' | 'pendingFollowUps' | 'pendingCodexAppText'
   | 'pendingCodexAppFollowUps' | 'pendingChatContext' | 'pendingGroupJoinContext'
 >;
 
 function hasDaemonPendingOpening(ds: DaemonQueueFields): boolean {
   return (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || ds.pendingCodexAppText !== undefined
     || (ds.pendingCodexAppFollowUps?.length ?? 0) > 0
