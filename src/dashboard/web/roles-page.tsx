@@ -77,6 +77,12 @@ import {
 } from './roles.js';
 import { confirm } from './confirm-modal.js';
 import { setLeaveGuard } from './leave-guard.js';
+import {
+  createScopedApplyController,
+  runProfileApplyBatch,
+  shouldRollbackOptimisticToggle,
+  type ScopedApplyController,
+} from './roles-async-guard.js';
 import { botAvatarHtml, loadNameMaps } from './ui.js';
 
 type RolesTab = 'groups' | 'profiles';
@@ -262,6 +268,11 @@ export function RolesPage(props: { tab: RolesTab }) {
   const [profileDeleting, setProfileDeleting] = useState(false);
   const [profileFlash, setProfileFlash] = useState<FlashState>(null);
   const [applyStatus, setApplyStatus] = useState<ApplyStatus>({ kind: 'idle' });
+  const [applyPending, setApplyPending] = useState<'preview' | 'apply' | null>(null);
+  const applyControllerRef = useRef<ScopedApplyController | null>(null);
+  if (!applyControllerRef.current) {
+    applyControllerRef.current = createScopedApplyController();
+  }
   const selectSerial = useRef(0);
   const loadedRole = useRef<{ key: string; serial: number } | null>(null);
   const roleSaveSerial = useRef<number | null>(null);
@@ -274,6 +285,8 @@ export function RolesPage(props: { tab: RolesTab }) {
   const roleContextRefreshSerial = useRef(0);
   const injectEditSerial = useRef(0);
   const dispatchEditSerial = useRef(0);
+  const confirmedInjectModeRef = useRef<RoleInjectMode>('every');
+  const confirmedDispatchCompletionRef = useRef(false);
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const profileSelectSerial = useRef(0);
@@ -301,7 +314,10 @@ export function RolesPage(props: { tab: RolesTab }) {
   const profileRowKey = (profileId: string, botId: string) => `${profileId}/${botId}`;
   const profileIdInputRef = useRef<HTMLInputElement | null>(null);
   const discardConfirmRef = useRef<AbortController | null>(null);
-  useEffect(() => () => { discardConfirmRef.current?.abort(); }, []);
+  useEffect(() => () => {
+    discardConfirmRef.current?.abort();
+    applyControllerRef.current?.invalidate();
+  }, []);
 
   const selectedGroup = selectedGroupId ? groups.find(group => group.chatId === selectedGroupId) : undefined;
   const selectedBot = selectedGroup && selectedBotId
@@ -314,6 +330,7 @@ export function RolesPage(props: { tab: RolesTab }) {
   const selectedApplyGroup = selectedApplyGroupId
     ? groups.find(group => group.chatId === selectedApplyGroupId)
     : undefined;
+  const effectiveApplyGroupId = selectedApplyGroupId ?? groups[0]?.chatId ?? null;
   const selectedApplyBots = selectedApplyGroup?.memberBots.filter(bot => bot.inChat) ?? [];
   const selectedApplyBotKey = selectedApplyBots.map(bot => bot.larkAppId).join('\u0000');
   const profileEntryKey = profileEntries.map(entry => entry.larkAppId).sort().join('\u0000');
@@ -379,12 +396,21 @@ export function RolesPage(props: { tab: RolesTab }) {
   }
 
   const flash = useCallback((setter: Dispatch<SetStateAction<FlashState>>, text: string, isError = false) => {
+    if (!alive.current) return;
     const id = Date.now() + Math.random();
     setter({ text, isError, id });
     scheduleTimer(() => {
+      if (!alive.current) return;
       setter(current => current?.id === id ? null : current);
     }, isError ? 3000 : 2000);
-  }, [scheduleTimer]);
+  }, [alive, scheduleTimer]);
+
+  const syncApplyScope = useCallback((profileId: string | null, groupId: string | null) => {
+    if (applyControllerRef.current?.setScope({ profileId, groupId })) {
+      setApplyPending(null);
+      setApplyStatus({ kind: 'idle' });
+    }
+  }, []);
 
   const refreshRoleContext = useCallback(async (nextGroups: GroupInfo[], nextProfiles: RoleProfileSummary[]) => {
     const serial = ++roleContextRefreshSerial.current;
@@ -504,6 +530,10 @@ export function RolesPage(props: { tab: RolesTab }) {
   }, [groups, selectedApplyGroupId]);
 
   useEffect(() => {
+    syncApplyScope(selectedProfileId, effectiveApplyGroupId);
+  }, [selectedProfileId, effectiveApplyGroupId, syncApplyScope]);
+
+  useEffect(() => {
     const defaults = new Set(
       selectedApplyBots
         .filter(bot => !!entryForBot(profileEntries, bot.larkAppId))
@@ -532,12 +562,16 @@ export function RolesPage(props: { tab: RolesTab }) {
       const role = await enqueueRoleOperation(groupId, botId, () => loadRole(botId, groupId));
       if (!alive.current || serial !== selectSerial.current) return;
       loadedRole.current = { key: roleKey(botId, groupId), serial };
+      const loadedInjectMode: RoleInjectMode = isRoleInjectMode(role.injectMode) ? role.injectMode : 'every';
+      const loadedDispatchCompletion = role.dispatchCompletionEnabled === true;
+      confirmedInjectModeRef.current = loadedInjectMode;
+      confirmedDispatchCompletionRef.current = loadedDispatchCompletion;
       setSelectedRole(role);
       setEditingContent(role.content ?? '');
       setEditingCompositionMode(role.compositionMode ?? null);
       setEditingPrivateReplyNotice(role.privateReplyNotice ?? '');
-      setEditingInjectMode(isRoleInjectMode(role.injectMode) ? role.injectMode : 'every');
-      setEditingDispatchCompletionEnabled(role.dispatchCompletionEnabled === true);
+      setEditingInjectMode(loadedInjectMode);
+      setEditingDispatchCompletionEnabled(loadedDispatchCompletion);
     } catch {
       if (alive.current && serial === selectSerial.current) setRoleReadFailed(true);
     }
@@ -593,6 +627,10 @@ export function RolesPage(props: { tab: RolesTab }) {
           return;
         }
         setSelectedRole(role);
+        if (isRoleInjectMode(role.injectMode)) confirmedInjectModeRef.current = role.injectMode;
+        if (typeof role.dispatchCompletionEnabled === 'boolean') {
+          confirmedDispatchCompletionRef.current = role.dispatchCompletionEnabled;
+        }
         const settingsMatch = !('content' in payload) || (
           role.injectMode === payload.injectMode
           && role.dispatchCompletionEnabled === payload.dispatchCompletionEnabled
@@ -633,10 +671,16 @@ export function RolesPage(props: { tab: RolesTab }) {
     setRoleDeleting(true);
     try {
       await enqueueRoleOperation(groupId, botId, async () => {
-        const ok = await deleteRole(botId, groupId);
-        if (!alive.current || !ok) return;
+        const ok = await deleteRole(botId, groupId).catch(() => false);
+        if (!alive.current) return;
+        if (!ok) {
+          if (serial === selectSerial.current) flash(setRoleFlash, tr('roles.deleteFailed'), true);
+          return;
+        }
         await refreshRoleGlobalState();
         if (!alive.current || serial !== selectSerial.current) return;
+        confirmedInjectModeRef.current = 'every';
+        confirmedDispatchCompletionRef.current = false;
         setSelectedGroupId(null);
         setSelectedBotId(null);
         setSelectedRole(null);
@@ -657,18 +701,23 @@ export function RolesPage(props: { tab: RolesTab }) {
     if (!groupId || !botId || !selectedRole || roleDeleting) return;
     const serial = selectSerial.current;
     const editSerial = ++injectEditSerial.current;
-    const prev = editingInjectMode;
     setEditingInjectMode(mode);
     setInjectSaving(true);
     try {
       await enqueueRoleOperation(groupId, botId, async () => {
-        const ok = await saveInjectMode(botId, groupId, mode);
+        const ok = await saveInjectMode(botId, groupId, mode).catch(() => false);
         if (!alive.current || serial !== selectSerial.current) return;
-        if (!ok && editSerial === injectEditSerial.current) setEditingInjectMode(prev);
+        if (ok) {
+          confirmedInjectModeRef.current = mode;
+        } else if (shouldRollbackOptimisticToggle(ok, editSerial, injectEditSerial.current)) {
+          setEditingInjectMode(confirmedInjectModeRef.current);
+        }
         flash(setInjectFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
       });
     } finally {
-      if (alive.current && serial === selectSerial.current) setInjectSaving(false);
+      if (alive.current && serial === selectSerial.current && editSerial === injectEditSerial.current) {
+        setInjectSaving(false);
+      }
     }
   }
 
@@ -709,18 +758,23 @@ export function RolesPage(props: { tab: RolesTab }) {
     if (!groupId || !botId || !selectedRole || roleDeleting) return;
     const serial = selectSerial.current;
     const editSerial = ++dispatchEditSerial.current;
-    const prev = editingDispatchCompletionEnabled;
     setEditingDispatchCompletionEnabled(enabled);
     setDispatchCompletionSaving(true);
     try {
       await enqueueRoleOperation(groupId, botId, async () => {
-        const ok = await saveDispatchCompletionEnabled(botId, groupId, enabled);
+        const ok = await saveDispatchCompletionEnabled(botId, groupId, enabled).catch(() => false);
         if (!alive.current || serial !== selectSerial.current) return;
-        if (!ok && editSerial === dispatchEditSerial.current) setEditingDispatchCompletionEnabled(prev);
+        if (ok) {
+          confirmedDispatchCompletionRef.current = enabled;
+        } else if (shouldRollbackOptimisticToggle(ok, editSerial, dispatchEditSerial.current)) {
+          setEditingDispatchCompletionEnabled(confirmedDispatchCompletionRef.current);
+        }
         flash(setDispatchCompletionFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
       });
     } finally {
-      if (alive.current && serial === selectSerial.current) setDispatchCompletionSaving(false);
+      if (alive.current && serial === selectSerial.current && editSerial === dispatchEditSerial.current) {
+        setDispatchCompletionSaving(false);
+      }
     }
   }
 
@@ -746,6 +800,8 @@ export function RolesPage(props: { tab: RolesTab }) {
     if (!isValidProfileId(clean)) return;
     if (profileDirty && !await confirmDiscardUnsaved()) return;
     const serial = ++profileSelectSerial.current;
+    const nextApplyGroupId = selectedApplyGroupId ?? groups[0]?.chatId ?? null;
+    syncApplyScope(clean, nextApplyGroupId);
     setSelectedProfileId(clean);
     setSelectedProfileBotId(null);
     profileSelectionRef.current = { profileId: clean, botId: null };
@@ -756,7 +812,11 @@ export function RolesPage(props: { tab: RolesTab }) {
     setSelectedApplyGroupId(current => current ?? groups[0]?.chatId ?? null);
     // Must share the entries generation so a save's older entries response
     // cannot overwrite this reselect's list (same-profile or cross-profile).
-    await refreshProfileEntriesGuarded(clean);
+    try {
+      await refreshProfileEntriesGuarded(clean);
+    } catch {
+      return;
+    }
     if (!alive.current || serial !== profileSelectSerial.current) return;
     setProfileFlash(null);
   }
@@ -816,7 +876,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     const epochAtStart = profileRowEpochRef.current.get(key) ?? 0;
     setProfileSaving(true);
     try {
-      const ok = await saveProfileEntry(profileId, botId, savedContent);
+      const ok = await saveProfileEntry(profileId, botId, savedContent).catch(() => false);
       if (!alive.current) return;
       // A delete (or newer row epoch) supersedes this save: never resurrect.
       if ((profileRowEpochRef.current.get(key) ?? 0) !== epochAtStart) return;
@@ -856,16 +916,20 @@ export function RolesPage(props: { tab: RolesTab }) {
       // Refresh the profile list/entries only while the same profile is open;
       // entries commit is generation-guarded against delete/refresh reordering.
       if (profileSelectionRef.current.profileId === profileId) {
-        const nextProfiles = await refreshProfiles();
-        if (!alive.current) return;
-        // The profile may have changed during the profile-list await; do not
-        // issue a stale entries request that could invalidate the new profile's
-        // in-flight generation.
-        if (profileSelectionRef.current.profileId !== profileId) return;
-        await refreshProfileEntriesGuarded(profileId);
-        if (!alive.current) return;
-        if (profileSelectionRef.current.profileId !== profileId) return;
-        void refreshRoleContext(groups, nextProfiles);
+        try {
+          const nextProfiles = await refreshProfiles();
+          if (!alive.current) return;
+          // The profile may have changed during the profile-list await; do not
+          // issue a stale entries request that could invalidate the new profile's
+          // in-flight generation.
+          if (profileSelectionRef.current.profileId !== profileId) return;
+          await refreshProfileEntriesGuarded(profileId);
+          if (!alive.current) return;
+          if (profileSelectionRef.current.profileId !== profileId) return;
+          void refreshRoleContext(groups, nextProfiles);
+        } catch {
+          if (!alive.current || profileSelectionRef.current.profileId !== profileId) return;
+        }
         flash(setProfileFlash, ok ? tr('roles.saved') : tr('roles.saveFailed'), !ok);
       }
     } finally {
@@ -876,9 +940,12 @@ export function RolesPage(props: { tab: RolesTab }) {
   async function handleDeleteProfileEntry(): Promise<void> {
     if (!selectedProfileId || !selectedProfileBotId) return;
     if (!await confirm({ title: tr('roles.deleteProfileEntryTitle'), message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
+    if (!alive.current) return;
+    const profileId = selectedProfileId;
+    const botId = selectedProfileBotId;
     setProfileDeleting(true);
     try {
-      const deletedOk = await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
+      const deletedOk = await deleteProfileEntry(profileId, botId).catch(() => false);
       if (!alive.current) return;
       if (!deletedOk) {
         // Delete failed: keep the draft/baseline and any in-flight save eligible
@@ -888,17 +955,21 @@ export function RolesPage(props: { tab: RolesTab }) {
       }
       // Invalidate any in-flight save for this row so its late success response
       // cannot reconcile the deleted entry back into the editor.
-      const deletedKey = profileRowKey(selectedProfileId, selectedProfileBotId);
+      const deletedKey = profileRowKey(profileId, botId);
       profileRowEpochRef.current.set(deletedKey, (profileRowEpochRef.current.get(deletedKey) ?? 0) + 1);
       setProfileEditingContent('');
       setProfileSavedContent('');
       profileEditorRowRef.current = null;
-      const nextProfiles = await refreshProfiles();
-      if (!alive.current) return;
-      if (profileSelectionRef.current.profileId !== selectedProfileId) return;
-      await refreshProfileEntriesGuarded(selectedProfileId);
-      if (!alive.current) return;
-      void refreshRoleContext(groups, nextProfiles);
+      try {
+        const nextProfiles = await refreshProfiles();
+        if (!alive.current) return;
+        if (profileSelectionRef.current.profileId !== profileId) return;
+        await refreshProfileEntriesGuarded(profileId);
+        if (!alive.current) return;
+        void refreshRoleContext(groups, nextProfiles);
+      } catch {
+        // Refresh failure does not undo the confirmed delete.
+      }
     } finally {
       if (alive.current) setProfileDeleting(false);
     }
@@ -914,28 +985,44 @@ export function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function runProfileApply(preview: boolean): Promise<void> {
-    if (!selectedProfileId) return;
+    const profileId = selectedProfileId;
+    if (!profileId) return;
     const groupId = selectedApplyGroupId ?? groups[0]?.chatId;
     if (!groupId) return;
     const selected = [...selectedApplyBotIds];
     if (selected.length === 0) {
-      setApplyStatus({ kind: 'text', text: tr('roles.applyPickBots') });
+      if (!applyControllerRef.current?.isInFlight()) {
+        setApplyStatus({ kind: 'text', text: tr('roles.applyPickBots') });
+      }
       return;
     }
+    const lease = applyControllerRef.current?.begin({ profileId, groupId });
+    if (!lease) return;
+    setApplyPending(preview ? 'preview' : 'apply');
     setApplyStatus({ kind: 'text', text: '...' });
-    const results = await Promise.all(selected.map(larkAppId => applyRoleProfile({
-      profileId: selectedProfileId,
-      chatId: groupId,
-      larkAppId,
-      force: applyForce,
-      preview,
-    })));
-    if (!alive.current) return;
-    setApplyStatus({ kind: 'results', preview, results });
-    if (!preview) {
-      const snapshot = await refreshGroups();
-      if (!alive.current) return;
-      void refreshRoleContext(snapshot.groups, profiles);
+    try {
+      const results = await runProfileApplyBatch(selected, larkAppId => applyRoleProfile({
+        profileId,
+        chatId: groupId,
+        larkAppId,
+        force: applyForce,
+        preview,
+      }));
+      if (!alive.current || !lease.isCurrent()) return;
+      setApplyStatus({ kind: 'results', preview, results });
+      if (!preview) {
+        try {
+          const snapshot = await refreshGroups();
+          if (!alive.current || !lease.isCurrent()) return;
+          void refreshRoleContext(snapshot.groups, profilesRef.current);
+        } catch {
+          // Refresh failure must not hide or break the already-rendered batch apply results.
+        }
+      }
+    } finally {
+      if (lease.release() && alive.current) {
+        setApplyPending(null);
+      }
     }
   }
 
@@ -1271,7 +1358,10 @@ export function RolesPage(props: { tab: RolesTab }) {
                       value: group.chatId,
                       label: formatDisambiguatedGroupLabel(groupLabelMap, group.chatId, group.name),
                     }))}
-                    onChange={groupId => setSelectedApplyGroupId(groupId)}
+                    onChange={groupId => {
+                      syncApplyScope(selectedProfileId, groupId);
+                      setSelectedApplyGroupId(groupId);
+                    }}
                   />
                   <label className="roles-profile-force">
                     <input type="checkbox" id="roles-profile-apply-force" checked={applyForce} onChange={ev => setApplyForce(ev.target.checked)} /> {tr('roles.applyForce')}
@@ -1298,8 +1388,23 @@ export function RolesPage(props: { tab: RolesTab }) {
                   })}
                 </div>
                 <div className="roles-editor-actions">
-                  <button type="button" id="roles-profile-preview-apply" onClick={() => void runProfileApply(true)}>{tr('roles.previewApply')}</button>
-                  <button type="button" id="roles-profile-apply" className="primary" onClick={() => void runProfileApply(false)}>{tr('roles.applyProfile')}</button>
+                  <button
+                    type="button"
+                    id="roles-profile-preview-apply"
+                    disabled={applyPending !== null}
+                    onClick={() => void runProfileApply(true)}
+                  >
+                    {applyPending === 'preview' ? '...' : tr('roles.previewApply')}
+                  </button>
+                  <button
+                    type="button"
+                    id="roles-profile-apply"
+                    className="primary"
+                    disabled={applyPending !== null}
+                    onClick={() => void runProfileApply(false)}
+                  >
+                    {applyPending === 'apply' ? '...' : tr('roles.applyProfile')}
+                  </button>
                 </div>
                 <div id="roles-profile-apply-status" className="roles-profile-status">
                   <ApplyStatusView status={applyStatus} bots={allBots} tr={tr} />
