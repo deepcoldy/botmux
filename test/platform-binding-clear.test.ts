@@ -9,7 +9,7 @@ vi.mock('../src/platform/secure-host-file.js', () => ({
   unlinkSecureHostFileSync: (...a: unknown[]) => unlinkSecureHostFileSync(...a),
 }));
 
-import { clearPlatformBinding, PLATFORM_BINDING_PATH } from '../src/platform/binding.js';
+import { clearPlatformBinding, PLATFORM_BINDING_MAX_BYTES, PLATFORM_BINDING_PATH } from '../src/platform/binding.js';
 
 describe('clearPlatformBinding', () => {
   beforeEach(() => {
@@ -19,13 +19,13 @@ describe('clearPlatformBinding', () => {
   it('文件存在时删除 platform.json', () => {
     unlinkSecureHostFileSync.mockReturnValue(true);
     clearPlatformBinding();
-    expect(unlinkSecureHostFileSync).toHaveBeenCalledWith(PLATFORM_BINDING_PATH);
+    expect(unlinkSecureHostFileSync).toHaveBeenCalledWith(PLATFORM_BINDING_PATH, PLATFORM_BINDING_MAX_BYTES);
   });
 
   it('文件不存在时不调用 rmSync', () => {
     unlinkSecureHostFileSync.mockReturnValue(false);
     clearPlatformBinding();
-    expect(unlinkSecureHostFileSync).toHaveBeenCalledWith(PLATFORM_BINDING_PATH);
+    expect(unlinkSecureHostFileSync).toHaveBeenCalledWith(PLATFORM_BINDING_PATH, PLATFORM_BINDING_MAX_BYTES);
   });
 
   it('删除报错被吞掉，绝不抛出', () => {

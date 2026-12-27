@@ -338,10 +338,23 @@ function serializeCommit(state: PlatformBindingState): string {
 
 function readBindingState(): PlatformBindingState {
   try {
-    return withPersistedRevision(parseBindingState(readSecureHostFileSync(PLATFORM_BINDING_PATH, PLATFORM_BINDING_MAX_BYTES)));
+    const raw = readSecureHostFileSync(PLATFORM_BINDING_PATH, PLATFORM_BINDING_MAX_BYTES);
+    let parsed: PlatformBindingState;
+    try {
+      parsed = parseBindingState(raw);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        // Malformed JSON still means "unbound", but never drops the durable
+        // revision tombstones so readPlatformBindingRevision() stays monotonic.
+        parsed = { revision: 0, metadataRevision: 0, primary: null, bindings: [] };
+      } else {
+        throw error;
+      }
+    }
+    return withPersistedRevision(parsed);
   } catch (error) {
-    // JSON parse failures still mean "unbound". Permission/symlink failures are
-    // also fail-closed for callers, but carry a clear recovery hint.
+    // Permission/symlink or revision-file failures are fail-closed for callers,
+    // with a clear recovery hint on unsafe host-authority shapes.
     if (error instanceof UnsafeHostAuthorityFileError) {
       console.error(
         `[platform-binding] 拒绝读取 ${PLATFORM_BINDING_PATH}: ${error.message}`
@@ -419,6 +432,27 @@ function hasOnlyMergeableBindingDrift(
   return true;
 }
 
+function isRevisionCompatible(
+  state: PlatformBindingState,
+  opts: {
+    expectedRevision?: number;
+    expectedSnapshot?: PlatformBindingSnapshot;
+    companionAuthorityUrls?: readonly string[];
+  },
+): boolean {
+  const expectedRevision = opts.expectedSnapshot?.revision ?? opts.expectedRevision;
+  if (expectedRevision === undefined || state.revision === expectedRevision) return true;
+  if (!opts.expectedSnapshot || state.revision < expectedRevision) return false;
+  if (state.metadataRevision - opts.expectedSnapshot.metadataRevision !== state.revision - expectedRevision) {
+    return false;
+  }
+  return hasOnlyMergeableBindingDrift(
+    opts.expectedSnapshot,
+    state,
+    new Set(opts.companionAuthorityUrls ?? []),
+  );
+}
+
 function withLockedBindingState<T>(
   mutate: (state: PlatformBindingState, parent: SecureHostParentHandle) => NonThenable<T>,
 ): T {
@@ -478,9 +512,9 @@ export function readPlatformBindingSnapshot(): PlatformBindingSnapshot {
  * must never return a Promise or re-enter binding mutations.
  */
 export function withCurrentPrimaryPlatformBinding<T>(
-  action: (primary: PlatformBinding | null) => NonThenable<T>,
+  action: (primary: PlatformBinding | null, bindings: readonly PlatformBinding[]) => NonThenable<T>,
 ): T {
-  return withLockedBindingState(state => action(primaryOf(state)));
+  return withLockedBindingState(state => action(primaryOf(state), state.bindings));
 }
 
 export function readPlatformBindingRevision(): number {
@@ -494,25 +528,29 @@ export function readPlatformBindingRevision(): number {
 export function writePlatformBinding(binding: PlatformBinding): void {
   const normalized = normalizeBinding(binding);
   if (!normalized) throw new Error('平台绑定字段无效');
-  const previousState = readBindingState();
-  const previous = primaryOf(previousState);
-  normalized.bindingGeneration = nextBindingGeneration(previousState);
-  if (!sameIdentity(previous, normalized)) {
-    // 先清旧平台默认基址，再提交新身份，消除跨平台缓存污染的中断窗口。
-    clearPlatformClientDefaultsForRebind();
-  }
-  const nextRevision = previousState.revision + 1;
-  const data = serializeCommit({
-    revision: nextRevision,
-    metadataRevision: previousState.metadataRevision,
-    primary: normalized.platformUrl,
-    bindings: [normalized],
+  withLockedBindingState((state, parent) => {
+    const previous = primaryOf(state);
+    const bindingGeneration = nextBindingGeneration(state);
+    const next: PlatformBinding = { ...normalized, bindingGeneration };
+    const nextRevision = state.revision + 1;
+    // Validate the serialized commit ceiling BEFORE touching client defaults or
+    // durable tombstones so an oversized write fails with zero side effects.
+    const data = serializeCommit({
+      revision: nextRevision,
+      metadataRevision: state.metadataRevision,
+      primary: next.platformUrl,
+      bindings: [next],
+    });
+    if (!sameIdentity(previous, next)) {
+      // 先清旧平台默认基址，再提交新身份，消除跨平台缓存污染的中断窗口。
+      clearPlatformClientDefaultsForRebind();
+    }
+    // 先推进旧平台代际墓碑，再提交新身份叶子，消除跨平台缓存污染的中断窗口。
+    writeBindingGeneration(bindingGeneration);
+    writeRevision(nextRevision);
+    parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+    if (previous) notifyAuthScopeChange(previous, next);
   });
-  // 先推进旧平台代际墓碑，再提交新身份叶子，消除跨平台缓存污染的中断窗口。
-  writeBindingGeneration(normalized.bindingGeneration);
-  writeRevision(nextRevision);
-  writeSecureHostFileSync(PLATFORM_BINDING_PATH, data, PLATFORM_BINDING_MAX_BYTES);
-  if (previous) notifyAuthScopeChange(previous, normalized);
 }
 
 /** 按规范化 platformUrl 新增或覆盖一个平台；默认不改变已有主平台。 */
@@ -535,16 +573,7 @@ export function upsertPlatformBinding(
   if (!normalized) throw new Error('平台绑定字段无效');
   const cleanupRequestIds = new Set<string>();
   const saved = withLockedBindingState((state, parent) => {
-    const expectedRevision = opts.expectedSnapshot?.revision ?? opts.expectedRevision;
-    if (expectedRevision !== undefined && state.revision !== expectedRevision
-      && (!opts.expectedSnapshot || state.revision < expectedRevision
-        || state.metadataRevision - opts.expectedSnapshot.metadataRevision
-          !== state.revision - expectedRevision
-        || !hasOnlyMergeableBindingDrift(
-          opts.expectedSnapshot,
-          state,
-          new Set(opts.companionAuthorityUrls ?? []),
-        ))) {
+    if (!isRevisionCompatible(state, opts)) {
       throw new Error('平台绑定状态已在绑定过程中变化；本次未覆盖其他操作，请重新执行 bind');
     }
     const previousPrimary = primaryOf(state);
@@ -600,9 +629,9 @@ export function upsertPlatformBinding(
     else bindings.push(next);
     const primary = opts.makePrimary || !previousPrimary ? next.platformUrl : previousPrimary.platformUrl;
     const nextPrimary = bindings.find(item => item.platformUrl === primary)!;
-    if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
     const nextRevision = state.revision + 1;
     const data = serializeCommit({ revision: nextRevision, metadataRevision: state.metadataRevision, primary, bindings });
+    if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
     writeBindingGeneration(bindingGeneration);
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
@@ -628,13 +657,13 @@ export function setPrimaryPlatformBinding(platformUrl: string): PlatformBinding 
     if (!nextPrimary) throw new Error(`平台尚未绑定: ${normalized}`);
     const previousPrimary = primaryOf(state);
     if (previousPrimary?.platformUrl !== nextPrimary.platformUrl) {
-      clearPlatformClientDefaultsForRebind();
       const data = serializeCommit({
         revision: state.revision,
         metadataRevision: state.metadataRevision,
         primary: nextPrimary.platformUrl,
         bindings: state.bindings,
       });
+      clearPlatformClientDefaultsForRebind();
       parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     }
     return nextPrimary;
@@ -760,9 +789,9 @@ export function removePlatformBinding(
       ? previousPrimary.platformUrl
       : remaining[0].platformUrl;
     const nextPrimary = remaining.find(binding => binding.platformUrl === primary)!;
-    if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
     const nextRevision = state.revision + 1;
     const data = serializeCommit({ revision: nextRevision, metadataRevision: state.metadataRevision, primary, bindings: remaining });
+    if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return {
@@ -842,12 +871,12 @@ export function clearPlatformBinding(): void {
     removePlatformBinding();
   } catch {
     // Preserve the legacy best-effort cleanup contract on unsafe/broken stores.
-    try { unlinkSecureHostFileSync(PLATFORM_BINDING_PATH); } catch { /* ignore */ }
+    try { unlinkSecureHostFileSync(PLATFORM_BINDING_PATH, PLATFORM_BINDING_MAX_BYTES); } catch { /* ignore */ }
   }
   try {
     clearPendingPlatformMachineId();
   } catch {
-    try { unlinkSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH); } catch { /* ignore */ }
+    try { unlinkSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES); } catch { /* ignore */ }
   }
   clearPlatformClientDefaults();
 }
@@ -1351,16 +1380,20 @@ export function rotatePendingPlatformMachineId(
   opts: {
     expectedMachineId?: string;
     expectedRevision?: number;
+    /** Rotation guard that permits only mergeable metadata drift from this snapshot. */
+    expectedSnapshot?: PlatformBindingSnapshot;
+    /** Alias proof inputs whose companions must not drift even when other metadata may. */
+    companionAuthorityUrls?: readonly string[];
     reuseDifferentPending?: boolean;
     /** Persist the request ID whose terminal machine_retired caused this rotation. */
     retiredMachineId?: string;
     /** Only tombstone the current pending ID; do not allocate or adopt a successor. */
     recordRetiredOnly?: boolean;
   } = {},
-): { machineId: string; revision: number } {
+): { machineId: string; revision: number; metadataRevision: number; snapshot: PlatformBindingSnapshot } {
   const normalized = normalizePlatformUrl(platformUrl);
   return withLockedBindingState(state => {
-    if (opts.expectedRevision !== undefined && state.revision !== opts.expectedRevision) {
+    if (!isRevisionCompatible(state, opts)) {
       throw new Error('平台绑定状态已在 URL 登录期间变化；本次未轮换机器 ID，请重新执行 bind');
     }
     const committed = state.bindings.find(binding => binding.platformUrl === normalized);
@@ -1419,7 +1452,17 @@ export function rotatePendingPlatformMachineId(
       // Pending identity and its retired lineage share one atomic leaf write,
       // including when an already-rotated pending generation is adopted.
       parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
-      return { machineId, revision: nextRevision };
+      return {
+        machineId,
+        revision: nextRevision,
+        metadataRevision: state.metadataRevision,
+        snapshot: {
+          revision: nextRevision,
+          metadataRevision: state.metadataRevision,
+          primary: primaryOf(state),
+          bindings: state.bindings,
+        },
+      };
     }));
   });
 }
@@ -1566,23 +1609,38 @@ export function unbindPlatformAtomic(scope: PlatformUnbindScope): PlatformUnbind
     // sole unbind, invalidate when a binding or relevant pending record exists.
     const invalidate = scope.mode === 'all' || hasBinding || pending.relevant;
 
-    // Write-ahead generation tombstone before any deletion.
     const nextRevision = state.revision + 1;
+    const previousPrimary = primaryOf(state);
+    let nextPrimary: PlatformBinding | null = null;
+    let nextData: string | undefined;
+    if (hasBinding && remaining.length > 0) {
+      const primary = previousPrimary && remaining.some(b => b.platformUrl === previousPrimary.platformUrl)
+        ? previousPrimary.platformUrl
+        : remaining[0]!.platformUrl;
+      nextPrimary = remaining.find(binding => binding.platformUrl === primary)!;
+      // Validate the serialized commit ceiling BEFORE touching client defaults
+      // or advancing the revision tombstone so an oversize failure has zero side effects.
+      nextData = serializeCommit({
+        revision: nextRevision,
+        metadataRevision: state.metadataRevision,
+        primary,
+        bindings: remaining,
+      });
+    }
+
+    if (hasBinding && remaining.length > 0 && !sameIdentity(previousPrimary, nextPrimary)) {
+      clearPlatformClientDefaultsForRebind();
+    }
+
+    // Write-ahead generation tombstone before any deletion or leaf write.
     if (invalidate) writeRevision(nextRevision);
 
     if (hasBinding) {
-      const previousPrimary = primaryOf(state);
       if (remaining.length === 0) {
         parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
         clearPlatformClientDefaults();
       } else {
-        const primary = previousPrimary && remaining.some(b => b.platformUrl === previousPrimary.platformUrl)
-          ? previousPrimary.platformUrl
-          : remaining[0]!.platformUrl;
-        const nextPrimary = remaining.find(binding => binding.platformUrl === primary)!;
-        if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
-        const data = serializeCommit({ revision: nextRevision, metadataRevision: state.metadataRevision, primary, bindings: remaining });
-        parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+        parent.writeLeaf(nextData!, PLATFORM_BINDING_MAX_BYTES);
       }
     }
 

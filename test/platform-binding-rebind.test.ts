@@ -15,6 +15,22 @@ vi.mock('../src/platform/secure-host-file.js', () => ({
   readSecureHostFileSync: (...args: unknown[]) => readSecureHostFileSync(...args),
   writeSecureHostFileSync: (...args: unknown[]) => writeSecureHostFileSync(...args),
   unlinkSecureHostFileSync: (...args: unknown[]) => unlinkSecureHostFileSync(...args),
+  withSecureHostParentSync: <T>(
+    filePath: string,
+    fn: (handle: {
+      leafName: string;
+      readLeaf: (maxBytes?: number) => string | null;
+      writeLeaf: (data: string, maxBytes?: number) => void;
+      removeLeaf: (maxBytes?: number) => boolean;
+      withLeafLock: <R>(inner: () => R) => R;
+    }) => T,
+  ) => fn({
+    leafName: String(filePath).split('/').pop() ?? '',
+    readLeaf: (maxBytes?: number) => readSecureHostFileSync(filePath, maxBytes),
+    writeLeaf: (data: string, maxBytes?: number) => writeSecureHostFileSync(filePath, data, maxBytes),
+    removeLeaf: (maxBytes?: number) => unlinkSecureHostFileSync(filePath, maxBytes),
+    withLeafLock: inner => inner(),
+  }),
   UnsafeHostAuthorityFileError: class extends Error {},
 }));
 

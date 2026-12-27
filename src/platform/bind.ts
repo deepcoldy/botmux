@@ -52,6 +52,7 @@ export interface BindCommandDependencies {
   updateGlobalConfig?: typeof updateGlobalConfig;
   repairOpenPlatformRedirects?: typeof repairOpenPlatformRedirects;
   stdin?: NodeJS.ReadableStream;
+  signal?: AbortSignal;
 }
 
 class BindFailure extends Error {
@@ -132,11 +133,91 @@ function readTokenFromFile(filePath: string, maxBytes = BIND_CREDENTIAL_MAX_BYTE
   }
 }
 
+const REMOTE_ERROR_MAX_CHARS = 200;
+
+interface CliAbortContext {
+  signal: AbortSignal;
+  isInterrupted: () => boolean;
+  interruptExitCode: () => number;
+}
+
+async function withCliAbortSignal<T>(
+  externalSignal: AbortSignal | undefined,
+  fn: (ctx: CliAbortContext) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let interrupted = false;
+  let exitCode = 130;
+  const triggerAbort = (code: number): void => {
+    if (!interrupted) {
+      interrupted = true;
+      exitCode = code;
+    }
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const onSigint = (): void => triggerAbort(130);
+  const onSigterm = (): void => triggerAbort(143);
+  const onExternalAbort = (): void => triggerAbort(130);
+  if (externalSignal?.aborted) {
+    triggerAbort(130);
+  } else {
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  try {
+    return await fn({
+      signal: controller.signal,
+      isInterrupted: () => interrupted || controller.signal.aborted,
+      interruptExitCode: () => exitCode,
+    });
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+function sanitizeRemoteError(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const withoutAnsi = raw
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ' ')
+    .replace(/\x1b[@-Z\\-_]/g, ' ');
+  if (/<[a-z!/][^>]*>/i.test(withoutAnsi)) return '';
+  const cleaned = withoutAnsi.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.length > REMOTE_ERROR_MAX_CHARS
+    ? `${cleaned.slice(0, REMOTE_ERROR_MAX_CHARS)}…`
+    : cleaned;
+}
+
+function formatUnknownFlagForError(arg: string): string {
+  const cleaned = arg.replace(/[\x00-\x1f\x7f-\x9f]+/g, '');
+  if (/^--?[a-z][a-z0-9-]{0,19}$/.test(cleaned)) return cleaned;
+  const eq = cleaned.indexOf('=');
+  if (eq > 0 && /^--?[a-z][a-z0-9-]{0,19}$/.test(cleaned.slice(0, eq))) {
+    return `${cleaned.slice(0, eq)}=<已脱敏>`;
+  }
+  const prefix = cleaned.slice(0, 4);
+  return `${prefix}…<已脱敏，长度 ${arg.length}；若为以 - 开头的凭证请使用 -- 分隔>`;
+}
+
+function formatExtraArgForError(arg: string): string {
+  const cleaned = arg.replace(/[\x00-\x1f\x7f-\x9f]+/g, '');
+  if (cleaned.length <= 24 && /^[A-Za-z0-9._:/-]+$/.test(cleaned)) return cleaned;
+  return `${cleaned.slice(0, 4)}…<已脱敏，长度 ${arg.length}>`;
+}
+
 async function readTokenFromStdin(
   stream: NodeJS.ReadableStream,
   maxBytes = BIND_CREDENTIAL_MAX_BYTES,
+  signal?: AbortSignal,
 ): Promise<string> {
-  if ((stream as { readableEnded?: boolean }).readableEnded) {
+  if (signal?.aborted) {
+    throw new BindFailure('已取消读取绑定凭证，未写入绑定。', 130);
+  }
+  const readableState = stream as { readableEnded?: boolean; destroyed?: boolean };
+  if (readableState.readableEnded || readableState.destroyed) {
     throw new BindFailure('标准输入绑定凭证为空。');
   }
   const raw = await new Promise<string>((resolve, reject) => {
@@ -146,7 +227,9 @@ async function readTokenFromStdin(
     const cleanup = (): void => {
       stream.off('data', onData);
       stream.off('end', onEnd);
+      stream.off('close', onClose);
       stream.off('error', onError);
+      signal?.removeEventListener('abort', onAbort);
     };
     const finish = (value: string): void => {
       if (settled) return;
@@ -188,17 +271,22 @@ async function readTokenFromStdin(
       }
     };
     const onEnd = (): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(Buffer.concat(chunks, total).toString('utf8'));
+      finish(Buffer.concat(chunks, total).toString('utf8'));
+    };
+    const onClose = (): void => {
+      finish(Buffer.concat(chunks, total).toString('utf8'));
     };
     const onError = (err: Error): void => {
       fail(new BindFailure(`读取标准输入绑定凭证失败: ${err.message}`));
     };
+    const onAbort = (): void => {
+      fail(new BindFailure('已取消读取绑定凭证，未写入绑定。', 130));
+    };
     stream.on('data', onData);
     stream.on('end', onEnd);
+    stream.on('close', onClose);
     stream.on('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
     if ('resume' in stream && typeof stream.resume === 'function') stream.resume();
   });
   const value = raw.trim();
@@ -252,8 +340,9 @@ async function postWithIpFamilyFallback(
   post: NonNullable<BindCommandDependencies['postJson']>,
   url: string,
   body: unknown,
-  signal?: AbortSignal,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<PostJsonResult> {
+  const { signal, timeoutMs } = opts;
   const attempts: Array<{ family?: 4 | 6; label: string }> = [
     { label: '默认' },
     { family: 6, label: 'IPv6' },
@@ -263,7 +352,11 @@ async function postWithIpFamilyFallback(
   for (const attempt of attempts) {
     if (signal?.aborted) throw new Error('aborted');
     try {
-      return await post(url, body, { family: attempt.family, signal });
+      return await post(url, body, {
+        family: attempt.family,
+        signal,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
     } catch (error) {
       if (signal?.aborted) throw error;
       const err = error as { code?: string; message?: string };
@@ -273,7 +366,7 @@ async function postWithIpFamilyFallback(
   throw new Error(failures.join('；'));
 }
 
-function parseBindSession(body: unknown): BindSession {
+function parseBindSession(body: unknown, allowedOrigins: readonly string[]): BindSession {
   const value = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   if (
     typeof value.sessionId !== 'string' || !value.sessionId
@@ -291,6 +384,13 @@ function parseBindSession(body: unknown): BindSession {
   }
   if (verify.protocol !== 'https:' && verify.protocol !== 'http:') {
     throw new BindFailure('平台返回了不安全的登录链接，未写入绑定。');
+  }
+  if (verify.username || verify.password) {
+    throw new BindFailure('平台返回了包含凭据的不安全登录链接，未写入绑定。');
+  }
+  const allowed = new Set(allowedOrigins);
+  if (!allowed.has(verify.origin)) {
+    throw new BindFailure('平台返回了非同源登录链接，已拒绝打开并中止绑定。');
   }
   const expiresInSec = Number(value.expiresInSec);
   if (!Number.isFinite(expiresInSec) || expiresInSec <= 0) {
@@ -419,6 +519,35 @@ async function repairRedirectsAfterBinding(deps: BindCommandDependencies): Promi
   }
 }
 
+type GlobalConfigPatch = Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>;
+
+/**
+ * Enforce the strict `binding -> config` lock order while staying compatible
+ * with tests that inject legacy `readGlobalConfig`/`mergeGlobalConfig` stubs.
+ */
+function runLockedBindingConfigUpdate(
+  deps: BindCommandDependencies,
+  derivePatch: (
+    current: GlobalConfig,
+    primaryBinding: PlatformBinding | null,
+    bindings: readonly PlatformBinding[],
+  ) => GlobalConfigPatch,
+): void {
+  const lockedUpdate = deps.updateGlobalConfig
+    ?? (deps.readGlobalConfig === undefined && deps.mergeGlobalConfig === undefined ? updateGlobalConfig : undefined);
+  if (lockedUpdate) {
+    withCurrentPrimaryPlatformBinding((primaryBinding, bindings) => {
+      lockedUpdate(current => derivePatch(current, primaryBinding, bindings));
+    });
+  } else {
+    const current = (deps.readGlobalConfig ?? readGlobalConfig)();
+    withCurrentPrimaryPlatformBinding((primaryBinding, bindings) => {
+      const next = derivePatch(current, primaryBinding, bindings);
+      if (Object.keys(next).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(next);
+    });
+  }
+}
+
 async function finishSuccessfulBinding(
   binding: PlatformBinding,
   makePrimary: boolean,
@@ -441,7 +570,7 @@ async function finishSuccessfulBinding(
   const patch: { remoteAccess?: boolean; oauthRedirectBase?: string; oauthRedirectBaseSource?: 'platform_auto' } = {};
   let configUpdated = true;
   try {
-    const derivePatch = (current: GlobalConfig, primaryBinding: PlatformBinding | null): typeof patch => {
+    runLockedBindingConfigUpdate(deps, (current, primaryBinding) => {
       const next: typeof patch = {};
       if (!primaryBinding) return next;
       // 只有用户从未显式设置过时，首次/后续绑定才把 remoteAccess 落为 true。
@@ -459,29 +588,9 @@ async function finishSuccessfulBinding(
           next.oauthRedirectBaseSource = 'platform_auto';
         }
       }
+      Object.assign(patch, next);
       return next;
-    };
-    const lockedUpdate = deps.updateGlobalConfig
-      ?? (deps.readGlobalConfig === undefined && deps.mergeGlobalConfig === undefined ? updateGlobalConfig : undefined);
-    if (lockedUpdate) {
-      withCurrentPrimaryPlatformBinding(primaryBinding => {
-        lockedUpdate(current => {
-          const next = derivePatch(current, primaryBinding);
-          Object.assign(patch, next);
-          return next;
-        });
-      });
-    } else {
-      const current = (deps.readGlobalConfig ?? readGlobalConfig)();
-      withCurrentPrimaryPlatformBinding(primaryBinding => {
-        // Another bind may have committed since our upsert returned. Pin and use
-        // the latest primary so this older completion cannot restore its own
-        // stale machine callback after the newer generation has already won.
-        const next = derivePatch(current, primaryBinding);
-        Object.assign(patch, next);
-        if (Object.keys(next).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(next);
-      });
-    }
+    });
   } catch (error) {
     configUpdated = false;
     warnCommittedConfigFailure('本地绑定已写入', error);
@@ -538,14 +647,17 @@ async function resolveBindOriginPlan(
   requestedOrigin: string,
   bindings: readonly PlatformBinding[],
   deps: BindCommandDependencies,
+  signal?: AbortSignal,
 ): Promise<BindOriginPlan> {
+  if (signal?.aborted) throw new Error('aborted');
   // Existing unit tests inject only POST and local HTTP integration servers are
   // intentionally single-origin. Production HTTPS binds use the real GET.
   const get = deps.getJson ?? (deps.postJson ? undefined : getJson);
   if (!get || new URL(requestedOrigin).protocol !== 'https:') return { platformUrl: requestedOrigin };
   let directFailure = false;
   try {
-    const response = await get(`${requestedOrigin}/api/config`, { timeoutMs: 3_000, freshConnection: true });
+    const response = await get(`${requestedOrigin}/api/config`, { timeoutMs: 3_000, freshConnection: true, signal });
+    if (signal?.aborted) throw new Error('aborted');
     if (response.status >= 200 && response.status < 300) {
       const pair = parsePlatformOriginPair(response.json);
       const companion = companionFromPlatformPair(requestedOrigin, pair);
@@ -560,24 +672,29 @@ async function resolveBindOriginPlan(
         ...(aliasBinding ? { aliasBinding } : {}),
       };
     }
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     directFailure = true;
   }
   const existing = bindings.find(binding => binding.platformUrl === requestedOrigin);
   if (!directFailure || !existing?.companionOrigins?.length) return { platformUrl: requestedOrigin };
   let rejected = false;
   for (const candidate of existing.companionOrigins) {
+    if (signal?.aborted) throw new Error('aborted');
     const expected: readonly [string, string] = [requestedOrigin, candidate];
     try {
-      const health = await get(`${candidate}/healthz`, { timeoutMs: 2_000, freshConnection: true });
+      const health = await get(`${candidate}/healthz`, { timeoutMs: 2_000, freshConnection: true, signal });
+      if (signal?.aborted) throw new Error('aborted');
       if (health.status < 200 || health.status >= 300) { rejected = true; continue; }
-      const config = await get(`${candidate}/api/config`, { timeoutMs: 2_000, freshConnection: true });
+      const config = await get(`${candidate}/api/config`, { timeoutMs: 2_000, freshConnection: true, signal });
+      if (signal?.aborted) throw new Error('aborted');
       if (config.status < 200 || config.status >= 300) { rejected = true; continue; }
       const pair = parsePlatformOriginPair(config.json);
       if (!platformOriginPairMatches(pair, expected)) { rejected = true; continue; }
       console.log(`  原平台入口不可达，已切换到通过健康检查与双域配置核验的同平台入口: ${candidate}`);
       return { platformUrl: candidate, companionOrigins: [requestedOrigin], aliasBinding: existing };
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
       rejected = true;
     }
   }
@@ -632,44 +749,67 @@ async function bindWithCredential(
     platformUrl = normalizePlatformUrl(platformOverride || deps.env?.BOTMUX_PLATFORM_URL || process.env.BOTMUX_PLATFORM_URL || '');
     code = credential;
   }
-  const snapshot = readPlatformBindingSnapshot();
-  const plan = await resolveBindOriginPlan(platformUrl, snapshot.bindings, deps);
-  platformUrl = plan.platformUrl;
-  const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
-  const machineId = existing?.machineId ?? plan.aliasBinding?.machineId
-    ?? resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
-  const name = nameOverride || existing?.name || plan.aliasBinding?.name || (deps.hostname ?? hostname)();
-  const response = await postWithIpFamilyFallback(
-    deps.postJson ?? postJson,
-    `${platformUrl}/api/bind`,
-    { code, machineId },
-  ).catch((error: unknown) => {
-    const companionHint = plan.companionProbeRejected
-      ? '；已知伴生入口也未通过健康检查或双域配置核验，请检查两侧网络后重试'
-      : '';
-    throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}${companionHint}`);
+  await withCliAbortSignal(deps.signal, async (abortCtx) => {
+    if (abortCtx.isInterrupted()) {
+      throw new BindFailure('已取消凭证绑定，未写入绑定。', abortCtx.interruptExitCode());
+    }
+    const snapshot = readPlatformBindingSnapshot();
+    let plan: BindOriginPlan;
+    try {
+      plan = await resolveBindOriginPlan(platformUrl, snapshot.bindings, deps, abortCtx.signal);
+    } catch (error) {
+      if (abortCtx.isInterrupted()) {
+        throw new BindFailure('已取消凭证绑定，未写入绑定。', abortCtx.interruptExitCode());
+      }
+      throw error;
+    }
+    if (abortCtx.isInterrupted()) {
+      throw new BindFailure('已取消凭证绑定，未写入绑定。', abortCtx.interruptExitCode());
+    }
+    platformUrl = plan.platformUrl;
+    const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
+    const machineId = existing?.machineId ?? plan.aliasBinding?.machineId
+      ?? resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
+    const name = nameOverride || existing?.name || plan.aliasBinding?.name || (deps.hostname ?? hostname)();
+    const response = await postWithIpFamilyFallback(
+      deps.postJson ?? postJson,
+      `${platformUrl}/api/bind`,
+      { code, machineId },
+      { signal: abortCtx.signal },
+    ).catch((error: unknown) => {
+      if (abortCtx.isInterrupted()) {
+        throw new BindFailure('已取消凭证绑定，未写入绑定。', abortCtx.interruptExitCode());
+      }
+      const companionHint = plan.companionProbeRejected
+        ? '；已知伴生入口也未通过健康检查或双域配置核验，请检查两侧网络后重试'
+        : '';
+      throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}${companionHint}`);
+    });
+    if (abortCtx.isInterrupted()) {
+      throw new BindFailure('已取消凭证绑定，未写入绑定。', abortCtx.interruptExitCode());
+    }
+    const body = (response.json && typeof response.json === 'object' ? response.json : {}) as {
+      machineId?: string;
+      machineToken?: string;
+      error?: unknown;
+      viewerBaseUrl?: unknown;
+      tunnelBaseUrl?: unknown;
+    };
+    if (response.status < 200 || response.status >= 300 || !body.machineToken) {
+      const reason = sanitizeRemoteError(body.error) || `HTTP ${response.status}`;
+      const hint = reason.includes('invalid') || reason.includes('expired') ? '；绑定凭证无效或已过期，请回平台重新生成' : '';
+      throw new BindFailure(`绑定失败: ${reason}${hint}`);
+    }
+    assertBindResponseMachineIdentity(plan, body.machineId);
+    const companionOrigins = companionOriginsFromBindResponse(plan, body);
+    await finishSuccessfulBinding({
+      platformUrl,
+      machineId: existing?.machineId || plan.aliasBinding?.machineId || body.machineId || machineId,
+      machineToken: body.machineToken,
+      name,
+      ...(companionOrigins ? { companionOrigins } : {}),
+    }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
   });
-  const body = response.json as {
-    machineId?: string;
-    machineToken?: string;
-    error?: string;
-    viewerBaseUrl?: unknown;
-    tunnelBaseUrl?: unknown;
-  };
-  if (response.status < 200 || response.status >= 300 || !body.machineToken) {
-    const reason = body.error || `HTTP ${response.status}`;
-    const hint = reason.includes('invalid') || reason.includes('expired') ? '；绑定凭证无效或已过期，请回平台重新生成' : '';
-    throw new BindFailure(`绑定失败: ${reason}${hint}`);
-  }
-  assertBindResponseMachineIdentity(plan, body.machineId);
-  const companionOrigins = companionOriginsFromBindResponse(plan, body);
-  await finishSuccessfulBinding({
-    platformUrl,
-    machineId: existing?.machineId || plan.aliasBinding?.machineId || body.machineId || machineId,
-    machineToken: body.machineToken,
-    name,
-    ...(companionOrigins ? { companionOrigins } : {}),
-  }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
 }
 
 function isMachineRetiredResponse(response: PostJsonResult): boolean {
@@ -685,61 +825,76 @@ async function bindWithUrlLogin(
   deps: BindCommandDependencies,
   fresh = false,
 ): Promise<void> {
-  const snapshot = readPlatformBindingSnapshot();
-  const plan = await resolveBindOriginPlan(platformUrl, snapshot.bindings, deps);
-  platformUrl = plan.platformUrl;
-  const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
-  let bindingRevision = snapshot.revision;
-  let machineId: string;
-  if (fresh) {
-    const rotation = rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
-      expectedRevision: bindingRevision,
-    });
-    machineId = rotation.machineId;
-    bindingRevision = rotation.revision;
-  } else {
-    machineId = existing?.machineId ?? plan.aliasBinding?.machineId
-      ?? resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
-  }
-  let rotatedIdentity = fresh;
-  let automaticRotationUsed = false;
-  const retiredRequestMachineIds = new Set(readRetiredPlatformMachineIds(platformUrl));
-  const name = nameOverride || existing?.name || plan.aliasBinding?.name || (deps.hostname ?? hostname)();
-  const post = deps.postJson ?? postJson;
-  const controller = new AbortController();
-  let interrupted = false;
-  const onSigint = (): void => {
-    interrupted = true;
-    controller.abort();
-  };
-  const rotateRetiredMachineId = (): void => {
-    if (automaticRotationUsed) {
-      retiredRequestMachineIds.add(machineId);
-      rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
-        expectedMachineId: machineId,
-        expectedRevision: bindingRevision,
-        retiredMachineId: machineId,
-        recordRetiredOnly: true,
-      });
-      throw new BindFailure(
-        `新机器 ID 仍被平台判定为已停用（machine_retired），已停止自动重试。请稍后执行 botmux bind ${platformUrl} --fresh；若仍失败，请联系平台管理员检查机器停用记录。`,
-      );
+  await withCliAbortSignal(deps.signal, async (abortCtx) => {
+    if (abortCtx.isInterrupted()) {
+      throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
     }
-    retiredRequestMachineIds.add(machineId);
-    const rotation = rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
-      expectedMachineId: machineId,
-      expectedRevision: bindingRevision,
-      reuseDifferentPending: true,
-      retiredMachineId: machineId,
-    });
-    machineId = rotation.machineId;
-    bindingRevision = rotation.revision;
-    automaticRotationUsed = true;
-    rotatedIdentity = true;
-    console.log('检测到原机器 ID 已在平台解绑停用，已自动分配新机器 ID 重新发起绑定。');
-  };
-  process.once('SIGINT', onSigint);
-  try {
+    const snapshot = readPlatformBindingSnapshot();
+    let plan: BindOriginPlan;
+    try {
+      plan = await resolveBindOriginPlan(platformUrl, snapshot.bindings, deps, abortCtx.signal);
+    } catch (error) {
+      if (abortCtx.isInterrupted()) {
+        throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+      }
+      throw error;
+    }
+    if (abortCtx.isInterrupted()) {
+      throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+    }
+    platformUrl = plan.platformUrl;
+    const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
+    const rotationCompanionAuthorityUrls = plan.aliasBinding
+      ? [plan.aliasBinding.platformUrl, platformUrl]
+      : plan.companionOrigins !== undefined ? [platformUrl] : [];
+    let currentSnapshot = snapshot;
+    let machineId: string;
+    if (fresh) {
+      const rotation = rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
+        expectedSnapshot: currentSnapshot,
+        companionAuthorityUrls: rotationCompanionAuthorityUrls,
+      });
+      machineId = rotation.machineId;
+      currentSnapshot = rotation.snapshot;
+    } else {
+      machineId = existing?.machineId ?? plan.aliasBinding?.machineId
+        ?? resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
+    }
+    let rotatedIdentity = fresh;
+    let automaticRotationUsed = false;
+    const retiredRequestMachineIds = new Set(readRetiredPlatformMachineIds(platformUrl));
+    const name = nameOverride || existing?.name || plan.aliasBinding?.name || (deps.hostname ?? hostname)();
+    const post = deps.postJson ?? postJson;
+    const allowedVerifyOrigins = [platformUrl, ...(plan.companionOrigins ?? [])];
+    const rotateRetiredMachineId = (): void => {
+      if (automaticRotationUsed) {
+        retiredRequestMachineIds.add(machineId);
+        rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
+          expectedMachineId: machineId,
+          expectedSnapshot: currentSnapshot,
+          companionAuthorityUrls: rotationCompanionAuthorityUrls,
+          retiredMachineId: machineId,
+          recordRetiredOnly: true,
+        });
+        throw new BindFailure(
+          `新机器 ID 仍被平台判定为已停用（machine_retired），已停止自动重试。请稍后执行 botmux bind ${platformUrl} --fresh；若仍失败，请联系平台管理员检查机器停用记录。`,
+        );
+      }
+      retiredRequestMachineIds.add(machineId);
+      const rotation = rotatePendingPlatformMachineId(platformUrl, deps.newMachineId, {
+        expectedMachineId: machineId,
+        expectedSnapshot: currentSnapshot,
+        companionAuthorityUrls: rotationCompanionAuthorityUrls,
+        reuseDifferentPending: true,
+        retiredMachineId: machineId,
+      });
+      machineId = rotation.machineId;
+      currentSnapshot = rotation.snapshot;
+      automaticRotationUsed = true;
+      rotatedIdentity = true;
+      console.log('检测到原机器 ID 已在平台解绑停用，已自动分配新机器 ID 重新发起绑定。');
+    };
+
     // A terminal machine_retired from either create or poll abandons the current
     // session and restarts create exactly once with a durably rotated identity.
     while (true) {
@@ -748,13 +903,17 @@ async function bindWithUrlLogin(
         created = await postWithIpFamilyFallback(post, `${platformUrl}/api/bind-sessions`, {
           machineId,
           hostname: name,
-        }, controller.signal);
+        }, { signal: abortCtx.signal });
       } catch (error) {
-        if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+        if (abortCtx.isInterrupted()) {
+          throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+        }
         throw new BindFailure(`连接平台失败（${platformUrl}）: ${error instanceof Error ? error.message : String(error)}`);
       }
-      // A late HTTP completion after SIGINT must not rotate durable state.
-      if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+      // A late HTTP completion after SIGINT/SIGTERM must not rotate durable state.
+      if (abortCtx.isInterrupted()) {
+        throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+      }
       if (isMachineRetiredResponse(created)) {
         rotateRetiredMachineId();
         continue;
@@ -763,10 +922,10 @@ async function bindWithUrlLogin(
         throw new BindFailure('该平台暂未启用 URL 登录绑定，请改用平台网页生成的 botmux bind <绑定凭证> 命令。');
       }
       if (created.status < 200 || created.status >= 300) {
-        const body = created.json as { error?: string };
-        throw new BindFailure(`创建 URL 登录会话失败: ${body.error || `HTTP ${created.status}`}`);
+        const body = (created.json && typeof created.json === 'object' ? created.json : {}) as { error?: unknown };
+        throw new BindFailure(`创建 URL 登录会话失败: ${sanitizeRemoteError(body.error) || `HTTP ${created.status}`}`);
       }
-      const session = parseBindSession(created.json);
+      const session = parseBindSession(created.json, allowedVerifyOrigins);
       console.log('请在浏览器中确认这台机器的绑定：');
       console.log(`  确认码: ${session.userCode}`);
       console.log(`  登录链接: ${session.verifyUrl}`);
@@ -793,33 +952,69 @@ async function bindWithUrlLogin(
       let restartWithRotatedId = false;
 
       while (!restartWithRotatedId) {
-        if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
-        if (now() >= deadline) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
-        try {
-          await sleep(intervalMs, controller.signal);
-        } catch {
-          throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+        if (abortCtx.isInterrupted()) {
+          throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
         }
-        if (now() >= deadline) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+        const remainingBeforeSleep = deadline - now();
+        if (remainingBeforeSleep <= 0) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+        try {
+          await sleep(Math.min(intervalMs, remainingBeforeSleep), abortCtx.signal);
+        } catch {
+          throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+        }
+        if (abortCtx.isInterrupted()) {
+          throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+        }
+        const remainingForPoll = deadline - now();
+        if (remainingForPoll <= 0) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+
+        const pollController = new AbortController();
+        let pollTimedOut = false;
+        const onParentAbort = (): void => {
+          if (!pollController.signal.aborted) pollController.abort();
+        };
+        if (abortCtx.signal.aborted) {
+          onParentAbort();
+        } else {
+          abortCtx.signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+        const pollTimer = setTimeout(() => {
+          pollTimedOut = true;
+          if (!pollController.signal.aborted) pollController.abort();
+        }, remainingForPoll);
+        pollTimer.unref?.();
 
         let polled: PostJsonResult;
         try {
           polled = await postWithIpFamilyFallback(post, pollUrl, {
             pollToken: session.pollToken,
             machineId,
-          }, controller.signal);
+          }, {
+            signal: pollController.signal,
+            timeoutMs: Math.min(10_000, Math.max(1, remainingForPoll)),
+          });
         } catch (error) {
-          if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+          if (abortCtx.isInterrupted()) {
+            throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+          }
+          if (pollTimedOut || now() >= deadline) {
+            throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
+          }
           console.error(`  轮询暂时失败，将在会话有效期内重试: ${error instanceof Error ? error.message : String(error)}`);
           continue;
+        } finally {
+          clearTimeout(pollTimer);
+          abortCtx.signal.removeEventListener('abort', onParentAbort);
         }
-        if (interrupted) throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', 130);
+        if (abortCtx.isInterrupted()) {
+          throw new BindFailure('已取消 URL 登录绑定，未写入绑定。', abortCtx.interruptExitCode());
+        }
         if (now() >= deadline) throw new BindFailure('URL 登录会话已超时，请重新执行 botmux bind。');
         const body = (polled.json && typeof polled.json === 'object' ? polled.json : {}) as {
           status?: string;
           machineId?: string;
           machineToken?: string;
-          error?: string;
+          error?: unknown;
           viewerBaseUrl?: unknown;
           tunnelBaseUrl?: unknown;
         };
@@ -837,20 +1032,26 @@ async function bindWithUrlLogin(
           continue;
         }
         if (polled.status < 200 || polled.status >= 300) {
-          throw new BindFailure(`轮询 URL 登录状态失败: ${body.error || `HTTP ${polled.status}`}`);
+          throw new BindFailure(`轮询 URL 登录状态失败: ${sanitizeRemoteError(body.error) || `HTTP ${polled.status}`}`);
         }
         if (body.status === 'pending') continue;
         if (body.status !== 'approved') throw new BindFailure('平台返回了未知的 URL 登录状态，未写入绑定。');
         if (!body.machineToken) throw new BindFailure('平台已批准登录，但响应缺少 machineToken，未写入绑定。');
-        assertBindResponseMachineIdentity(plan, body.machineId);
+        if (!rotatedIdentity) {
+          assertBindResponseMachineIdentity(plan, body.machineId);
+        }
         const companionOrigins = companionOriginsFromBindResponse(plan, body);
         if (body.machineId !== undefined && (typeof body.machineId !== 'string' || !body.machineId.trim())) {
           throw new BindFailure('平台已批准登录，但响应包含无效的 machineId，未写入绑定。');
         }
         const approvedMachineId = body.machineId === undefined ? machineId : body.machineId.trim();
         const echoedRetiredRequest = retiredRequestMachineIds.has(approvedMachineId);
-        const echoedReplacedCommitted = rotatedIdentity && existing !== null
-          && (approvedMachineId === existing.machineId || approvedMachineId === existing.requestMachineId);
+        const echoedReplacedCommitted = rotatedIdentity && (
+          (existing !== null
+            && (approvedMachineId === existing.machineId || approvedMachineId === existing.requestMachineId))
+          || (plan.aliasBinding !== undefined
+            && (approvedMachineId === plan.aliasBinding.machineId || approvedMachineId === plan.aliasBinding.requestMachineId))
+        );
         if (approvedMachineId !== machineId && (echoedRetiredRequest || echoedReplacedCommitted)) {
           throw new BindFailure(`平台在新机器 ID 获批后仍返回已停用的旧机器 ID，未写入绑定；请执行 botmux bind ${platformUrl} --fresh 重试。`);
         }
@@ -863,13 +1064,11 @@ async function bindWithUrlLogin(
           machineToken: body.machineToken,
           name,
           ...(companionOrigins ? { companionOrigins } : {}),
-        }, makePrimary, deps, { ...snapshot, revision: bindingRevision }, machineId, existing, plan.aliasBinding);
+        }, makePrimary, deps, currentSnapshot, machineId, existing, plan.aliasBinding);
         return;
       }
     }
-  } finally {
-    process.removeListener('SIGINT', onSigint);
-  }
+  });
 }
 
 function printBindings(bindings: PlatformBinding[], primary: string | null): void {
@@ -908,11 +1107,13 @@ export async function cmdBind(
     return;
   }
   try {
-    if (args.includes('--help') || args.includes('-h')) {
+    const endOfOptionsIndex = args.indexOf('--');
+    const preOptionArgs = endOfOptionsIndex >= 0 ? args.slice(0, endOfOptionsIndex) : args;
+    if (preOptionArgs.includes('--help') || preOptionArgs.includes('-h')) {
       bindUsage(console.log);
       return;
     }
-    if (args[0] === 'list' || args.includes('--list')) {
+    if (args[0] === 'list' || preOptionArgs.includes('--list')) {
       const json = args.includes('--json');
       if (args.some(arg => !['list', '--list', '--json'].includes(arg))) throw new BindFailure('bind list 仅支持 --json。');
       const snapshot = readPlatformBindingSnapshot();
@@ -931,20 +1132,25 @@ export async function cmdBind(
     if (args[0] === 'default') {
       if (args.length !== 2 || !args[1]) throw new BindFailure('用法: botmux bind default <平台地址>');
       const binding = setPrimaryPlatformBinding(args[1]);
+      let updatedOAuthBase: string | undefined;
       try {
-        const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
-        if (current.oauthRedirectBaseSource === 'platform_auto' && typeof current.oauthRedirectBase === 'string') {
-          const nextBase = machineRemoteUrl(binding);
-          if (current.oauthRedirectBase !== nextBase) {
-            (dependencies.mergeGlobalConfig ?? mergeGlobalConfig)({
-              oauthRedirectBase: nextBase,
-              oauthRedirectBaseSource: 'platform_auto',
-            });
-            console.log(`  OAuth 回调地址已随主平台更新: ${nextBase}/oauth/callback`);
+        runLockedBindingConfigUpdate(dependencies, (current, primaryBinding) => {
+          if (!primaryBinding) return {};
+          if (current.oauthRedirectBaseSource === 'platform_auto' && typeof current.oauthRedirectBase === 'string') {
+            const nextBase = machineRemoteUrl(primaryBinding);
+            if (current.oauthRedirectBase !== nextBase) {
+              updatedOAuthBase = nextBase;
+              return { oauthRedirectBase: nextBase, oauthRedirectBaseSource: 'platform_auto' };
+            }
           }
-        }
+          return {};
+        });
       } catch (error) {
+        updatedOAuthBase = undefined;
         warnCommittedConfigFailure('主平台已在本地切换', error);
+      }
+      if (updatedOAuthBase) {
+        console.log(`  OAuth 回调地址已随主平台更新: ${updatedOAuthBase}/oauth/callback`);
       }
       console.log(`✓ 主平台已切换为 ${binding.platformUrl}`);
       const notification = await notifyPlatformRebind(dependencies);
@@ -966,39 +1172,55 @@ export async function cmdBind(
     let noOpen = false;
     let fresh = false;
     let name: string | undefined;
+    let optionsEnded = false;
     for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg === '--primary' || arg === '--default') makePrimary = true;
-      else if (arg === '--no-open') noOpen = true;
-      else if (arg === '--fresh') fresh = true;
-      else if (arg === '--name') {
-        name = args[++i];
-        if (!name) throw new BindFailure('--name 需要一个非空机器名。');
-      } else if (arg.startsWith('--name=')) {
-        name = arg.slice('--name='.length);
-        if (!name) throw new BindFailure('--name 需要一个非空机器名。');
-      } else if (arg === '--platform' || arg === '-p') {
-        platformOverride = args[++i];
-        if (!platformOverride) throw new BindFailure(`${arg} 需要平台地址。`);
-      } else if (arg.startsWith('--platform=')) {
-        platformOverride = arg.slice('--platform='.length);
-        if (!platformOverride) throw new BindFailure('--platform 需要平台地址。');
-      } else if (arg === '--token-file') {
-        if (tokenFile !== undefined) throw new BindFailure('不能重复指定 --token-file。');
-        const next = args[++i];
-        if (!next) throw new BindFailure('--token-file 需要一个非空文件路径。');
-        tokenFile = next;
-      } else if (arg.startsWith('--token-file=')) {
-        if (tokenFile !== undefined) throw new BindFailure('不能重复指定 --token-file。');
-        const value = arg.slice('--token-file='.length);
-        if (!value) throw new BindFailure('--token-file 需要一个非空文件路径。');
-        tokenFile = value;
-      } else if (arg === '--token-stdin') {
-        if (tokenStdin) throw new BindFailure('不能重复指定 --token-stdin。');
-        tokenStdin = true;
-      } else if (arg.startsWith('-')) throw new BindFailure(`未知参数: ${arg}`);
-      else if (!credential) credential = arg;
-      else throw new BindFailure(`多余参数: ${arg}`);
+      const arg = args[i]!;
+      if (!optionsEnded && arg === '--') {
+        optionsEnded = true;
+        continue;
+      }
+      if (!optionsEnded) {
+        if (arg === '--primary' || arg === '--default') { makePrimary = true; continue; }
+        else if (arg === '--no-open') { noOpen = true; continue; }
+        else if (arg === '--fresh') { fresh = true; continue; }
+        else if (arg === '--name') {
+          name = args[++i];
+          if (!name) throw new BindFailure('--name 需要一个非空机器名。');
+          continue;
+        } else if (arg.startsWith('--name=')) {
+          name = arg.slice('--name='.length);
+          if (!name) throw new BindFailure('--name 需要一个非空机器名。');
+          continue;
+        } else if (arg === '--platform' || arg === '-p') {
+          platformOverride = args[++i];
+          if (!platformOverride) throw new BindFailure(`${arg} 需要平台地址。`);
+          continue;
+        } else if (arg.startsWith('--platform=')) {
+          platformOverride = arg.slice('--platform='.length);
+          if (!platformOverride) throw new BindFailure('--platform 需要平台地址。');
+          continue;
+        } else if (arg === '--token-file') {
+          if (tokenFile !== undefined) throw new BindFailure('不能重复指定 --token-file。');
+          const next = args[++i];
+          if (!next) throw new BindFailure('--token-file 需要一个非空文件路径。');
+          tokenFile = next;
+          continue;
+        } else if (arg.startsWith('--token-file=')) {
+          if (tokenFile !== undefined) throw new BindFailure('不能重复指定 --token-file。');
+          const value = arg.slice('--token-file='.length);
+          if (!value) throw new BindFailure('--token-file 需要一个非空文件路径。');
+          tokenFile = value;
+          continue;
+        } else if (arg === '--token-stdin') {
+          if (tokenStdin) throw new BindFailure('不能重复指定 --token-stdin。');
+          tokenStdin = true;
+          continue;
+        } else if (arg.startsWith('-')) {
+          throw new BindFailure(`未知参数: ${formatUnknownFlagForError(arg)}`);
+        }
+      }
+      if (!credential) credential = arg;
+      else throw new BindFailure(`多余参数: ${formatExtraArgForError(arg)}`);
     }
     if (credential && tokenFile !== undefined) {
       throw new BindFailure('位置参数凭证与 --token-file 不能同时使用。');
@@ -1019,7 +1241,20 @@ export async function cmdBind(
       return;
     }
     if (tokenStdin) {
-      const stdinCredential = await readTokenFromStdin(dependencies.stdin ?? process.stdin);
+      const stdinCredential = await withCliAbortSignal(dependencies.signal, async (abortCtx) => {
+        try {
+          return await readTokenFromStdin(
+            dependencies.stdin ?? process.stdin,
+            BIND_CREDENTIAL_MAX_BYTES,
+            abortCtx.signal,
+          );
+        } catch (error) {
+          if (abortCtx.isInterrupted()) {
+            throw new BindFailure('已取消读取绑定凭证，未写入绑定。', abortCtx.interruptExitCode());
+          }
+          throw error;
+        }
+      });
       await bindWithCredential(stdinCredential, platformOverride, makePrimary, name, dependencies);
       return;
     }
@@ -1086,26 +1321,62 @@ export async function cmdUnbind(
     // Cleanup is deliberately before the empty/pending early returns: if the
     // first attempt removed the binding but failed the config write, an explicit
     // retry must still recognize and clear the persisted dead callback.
-    const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
-    if (typeof current.oauthRedirectBase === 'string' && current.oauthRedirectBase.trim()) {
-      const configured = current.oauthRedirectBase.trim().replace(/\/+$/, '');
-      let stale = (outcome.kind === 'removed' || outcome.kind === 'all' ? outcome.removed : [])
-        .some(binding => machineRemoteUrl(binding) === configured);
-      if (!stale && args[0] && args[0] !== '--all') {
-        stale = machineRemoteUrlMatchesPlatform(configured, args[0]);
-      }
-      // An auto-provenance value on a completely empty sole binding store is
-      // always safe to retire, including a no-argument retry.
-      if (!stale && outcome.kind === 'empty' && !args[0]
-        && current.oauthRedirectBaseSource === 'platform_auto') stale = true;
-      if (stale) {
+    // Run under strict binding -> config lock order so we never erase a callback
+    // belonging to a concurrently rebound platform, and sync platform_auto to
+    // the latest promoted primary when one remains.
+    let unbindConfigMessage: string | undefined;
+    try {
+      runLockedBindingConfigUpdate(dependencies, (current, primaryBinding, activeBindings) => {
+        if (typeof current.oauthRedirectBase !== 'string' || !current.oauthRedirectBase.trim()) {
+          return {};
+        }
+        const configured = current.oauthRedirectBase.trim().replace(/\/+$/, '');
         const automatic = current.oauthRedirectBaseSource === 'platform_auto';
-        (dependencies.mergeGlobalConfig ?? mergeGlobalConfig)(automatic
-          ? { oauthRedirectBase: undefined, oauthRedirectBaseSource: null }
-          : { oauthRedirectBase: null });
-        console.log('  已清除解绑平台的 OAuth 回调基址，后续授权退回本机回环粘贴流程');
-      }
+        const stillBound = activeBindings.some(binding => machineRemoteUrl(binding) === configured);
+        if (stillBound) {
+          if (automatic && primaryBinding) {
+            const nextBase = machineRemoteUrl(primaryBinding);
+            if (configured !== nextBase) {
+              unbindConfigMessage = `  OAuth 回调地址已随主平台更新: ${nextBase}/oauth/callback`;
+              return { oauthRedirectBase: nextBase, oauthRedirectBaseSource: 'platform_auto' };
+            }
+          }
+          return {};
+        }
+        let stale = (outcome.kind === 'removed' || outcome.kind === 'all' ? outcome.removed : [])
+          .some(binding => machineRemoteUrl(binding) === configured);
+        if (!stale && args[0] && args[0] !== '--all') {
+          stale = machineRemoteUrlMatchesPlatform(configured, args[0]);
+        }
+        // An auto-provenance value on a completely empty sole binding store is
+        // always safe to retire, including a no-argument retry.
+        if (!stale && outcome.kind === 'empty' && !args[0] && primaryBinding === null && automatic) {
+          stale = true;
+        }
+        if (!stale && automatic && primaryBinding !== null) {
+          stale = true;
+        }
+        if (!stale) return {};
+        if (automatic) {
+          if (primaryBinding !== null) {
+            const nextBase = machineRemoteUrl(primaryBinding);
+            unbindConfigMessage = `  OAuth 回调地址已随主平台更新: ${nextBase}/oauth/callback`;
+            return { oauthRedirectBase: nextBase, oauthRedirectBaseSource: 'platform_auto' };
+          }
+          unbindConfigMessage = '  已清除解绑平台的 OAuth 回调基址，后续授权退回本机回环粘贴流程';
+          return { oauthRedirectBase: undefined, oauthRedirectBaseSource: null };
+        }
+        unbindConfigMessage = '  已清除解绑平台的 OAuth 回调基址，后续授权退回本机回环粘贴流程';
+        return { oauthRedirectBase: null };
+      });
+    } catch (error) {
+      unbindConfigMessage = undefined;
+      warnCommittedConfigFailure(
+        outcome.kind === 'removed' || outcome.kind === 'all' ? '本地绑定已解除' : '解绑状态已核对',
+        error,
+      );
     }
+    if (unbindConfigMessage) console.log(unbindConfigMessage);
     if (outcome.kind === 'empty') {
       // Explicit `unbind <url>` on a platform with neither binding nor pending
       // restores the baseline non-zero "not bound" failure (even when other

@@ -3,7 +3,7 @@
 // IPv4 路由黑洞的机器上会直接 "fetch failed"；node:http(s) 的 family 选项
 // 走 dns.lookup 单协议族解析，能确定性地把连接钉在 IPv4 或 IPv6 上。
 import { request as httpsRequest } from 'node:https';
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 
 export interface PostJsonResult {
   status: number;
@@ -30,75 +30,143 @@ export interface PostJsonOptions {
   maxResponseBytes?: number;
 }
 
-function bindAbort(req: { destroy(err?: Error): unknown }, signal: AbortSignal | undefined): void {
-  if (!signal) return;
-  const abort = () => req.destroy(new Error('请求已中止'));
-  if (signal.aborted) { abort(); return; }
+function bindAbort(
+  req: Pick<ClientRequest, 'destroy' | 'once'>,
+  signal: AbortSignal | undefined,
+  onAbortError: (err: Error) => void,
+): () => void {
+  if (!signal) return () => {};
+  let active = true;
+  const cleanup = (): void => {
+    if (!active) return;
+    active = false;
+    signal.removeEventListener('abort', abort);
+  };
+  const abort = (): void => {
+    cleanup();
+    const err = new Error('请求已中止');
+    onAbortError(err);
+    req.destroy(err);
+  };
   signal.addEventListener('abort', abort, { once: true });
+  req.once('close', cleanup);
+  return cleanup;
 }
 
-export function postJson(url: string, body: unknown, opts: PostJsonOptions = {}): Promise<PostJsonResult> {
+function requestJson(
+  method: 'POST' | 'GET' | 'DELETE',
+  url: string,
+  payload: Buffer | undefined,
+  opts: PostJsonOptions,
+): Promise<PostJsonResult> {
   const { family, timeoutMs = 10_000, headers, freshConnection, signal, maxResponseBytes } = opts;
   const u = new URL(url);
+  if (signal?.aborted) {
+    return Promise.reject(new Error('请求已中止'));
+  }
   const doRequest = u.protocol === 'https:' ? httpsRequest : httpRequest;
-  const payload = Buffer.from(JSON.stringify(body), 'utf8');
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let activeRes: IncomingMessage | undefined;
+    let unbindAbort = (): void => {};
+
+    const settleResolve = (result: PostJsonResult): void => {
+      if (settled) return;
+      settled = true;
+      unbindAbort();
+      resolve(result);
+    };
+    const settleReject = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      unbindAbort();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
     const req = doRequest(
       {
         host: u.hostname,
         port: u.port || (u.protocol === 'https:' ? 443 : 80),
         path: `${u.pathname}${u.search}`,
-        method: 'POST',
+        method,
         family,
         timeout: timeoutMs,
         ...(freshConnection ? { agent: false } : {}),
       },
       (res) => {
+        activeRes = res;
+        if (settled) {
+          res.destroy();
+          return;
+        }
         const chunks: Buffer[] = [];
         let total = 0;
         let overflow = false;
         res.on('data', (c: Buffer) => {
-          if (overflow) return;
+          if (overflow || settled) return;
           total += c.length;
           if (maxResponseBytes !== undefined && total > maxResponseBytes) {
             overflow = true;
             const error = new Error('response_too_large');
             // Node does not consistently emit a request error when the final
             // response chunk overflows. Settle explicitly; destroy only stops I/O.
-            reject(error);
+            settleReject(error);
+            res.destroy(error);
             req.destroy(error);
             return;
           }
           chunks.push(c);
         });
         res.on('end', () => {
-          if (overflow) return;
+          if (overflow || settled) return;
           let json: unknown = {};
           try {
             json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           } catch {
             /* 非 JSON 响应按空对象处理，调用方看 status */
           }
-          resolve({ status: res.statusCode || 0, json });
+          settleResolve({ status: res.statusCode || 0, json });
         });
-        res.on('error', reject);
+        res.on('error', settleReject);
       },
     );
-    req.on('timeout', () => req.destroy(new Error(`连接超时（${timeoutMs}ms）`)));
-    req.on('error', reject);
-    bindAbort(req, signal);
+    req.on('timeout', () => {
+      const err = new Error(`连接超时（${timeoutMs}ms）`);
+      settleReject(err);
+      req.destroy(err);
+    });
+    req.on('error', settleReject);
+    unbindAbort = bindAbort(req, signal, (err) => {
+      settleReject(err);
+      if (activeRes && !activeRes.destroyed) activeRes.destroy(err);
+    });
     // HTTP agent diagnostics can include constructor options on older Node
-    // versions. Attach the credentials to the request after construction.
+    // versions. Attach credentials and request headers after construction.
     try {
       for (const [name, value] of Object.entries(headers ?? {})) req.setHeader(name, value);
       if (freshConnection) req.setHeader('connection', 'close');
-      req.setHeader('content-type', 'application/json');
-      req.setHeader('content-length', payload.length);
-      req.end(payload);
+      if (payload !== undefined) {
+        req.setHeader('content-type', 'application/json');
+        req.setHeader('content-length', payload.length);
+        req.end(payload);
+      } else {
+        req.setHeader('accept', 'application/json');
+        req.end();
+      }
     } catch (error) {
-      req.destroy(error as Error);
+      settleReject(error);
+      req.destroy(error instanceof Error ? error : new Error(String(error)));
     }
   });
+}
+
+export function postJson(url: string, body: unknown, opts: PostJsonOptions = {}): Promise<PostJsonResult> {
+  if (opts.signal?.aborted) {
+    new URL(url);
+    return Promise.reject(new Error('请求已中止'));
+  }
+  const payload = Buffer.from(JSON.stringify(body), 'utf8');
+  return requestJson('POST', url, payload, opts);
 }
 
 /** 同 {@link postJson} 的连接口径（含 family 钉死），只是不带请求体的 GET。 */
@@ -111,55 +179,5 @@ export function deleteJson(url: string, opts: PostJsonOptions = {}): Promise<Pos
 }
 
 function requestJsonWithoutBody(method: 'GET' | 'DELETE', url: string, opts: PostJsonOptions): Promise<PostJsonResult> {
-  const { family, timeoutMs = 10_000, headers, freshConnection, signal, maxResponseBytes } = opts;
-  const u = new URL(url);
-  const doRequest = u.protocol === 'https:' ? httpsRequest : httpRequest;
-  return new Promise((resolve, reject) => {
-    const req = doRequest(
-      {
-        host: u.hostname,
-        port: u.port || (u.protocol === 'https:' ? 443 : 80),
-        path: `${u.pathname}${u.search}`,
-        method,
-        family,
-        timeout: timeoutMs,
-        ...(freshConnection ? { agent: false } : {}),
-        headers: { ...headers, ...(freshConnection ? { connection: 'close' } : {}), accept: 'application/json' },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        let overflow = false;
-        res.on('data', (c: Buffer) => {
-          if (overflow) return;
-          total += c.length;
-          if (maxResponseBytes !== undefined && total > maxResponseBytes) {
-            overflow = true;
-            const error = new Error('response_too_large');
-            // Node does not consistently emit a request error when the final
-            // response chunk overflows. Settle explicitly; destroy only stops I/O.
-            reject(error);
-            req.destroy(error);
-            return;
-          }
-          chunks.push(c);
-        });
-        res.on('end', () => {
-          if (overflow) return;
-          let json: unknown = {};
-          try {
-            json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          } catch {
-            /* 非 JSON 响应按空对象处理，调用方看 status */
-          }
-          resolve({ status: res.statusCode || 0, json });
-        });
-        res.on('error', reject);
-      },
-    );
-    req.on('timeout', () => req.destroy(new Error(`连接超时（${timeoutMs}ms）`)));
-    req.on('error', reject);
-    bindAbort(req, signal);
-    req.end();
-  });
+  return requestJson(method, url, undefined, opts);
 }

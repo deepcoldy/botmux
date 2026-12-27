@@ -381,7 +381,7 @@ describe('botmux bind companion discovery and fallback', () => {
           status: 200,
           json: {
             sessionId: 'dual-session', pollToken: 'poll-token', userCode: 'DUAL-1234',
-            verifyUrl: `${WEB}/verify?session=dual-session`, expiresInSec: 60, intervalSec: 1,
+            verifyUrl: `${TUNNEL}/verify?session=dual-session`, expiresInSec: 60, intervalSec: 1,
           },
         };
       }

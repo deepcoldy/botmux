@@ -450,12 +450,12 @@ export function withSecureHostParentSync<T>(
 }
 
 /** Strict durable unlink. Returns false only if the leaf is absent. */
-export function unlinkSecureHostFileSync(filePath: string): boolean {
+export function unlinkSecureHostFileSync(filePath: string, maxBytes = 64 * 1024): boolean {
   const parent = acquireSecureHostParent(filePath);
   const leafName = basename(filePath);
   const resolved = join(parent.path, leafName);
   try {
-    if (readSecureHostFileFromParentSync(parent, leafName, 64 * 1024) === null) return false;
+    if (readSecureHostFileFromParentSync(parent, leafName, maxBytes) === null) return false;
     unlinkSync(resolved);
     if (process.platform !== 'win32') {
       if (parent.fd !== undefined) {
