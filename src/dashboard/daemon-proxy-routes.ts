@@ -245,6 +245,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   },
   // p2p-mode：`{ p2pMode: 'chat'|'thread'|'group' }`（其余值清回扁平连续 chat 默认）。
   putBotConfig('p2p-mode'),
+  // pi-dm-reset：Pi 连续私聊受控 /new 重置开关，body `{ enabled: boolean }`。
+  putBotConfig('pi-dm-reset'),
   // envelope-injection：只读兼容代理（hook 注入已默认开启，避免旧客户端/缓存分包 404）。
   putBotConfig('envelope-injection'),
   putBotConfig('prompt-injection'),
