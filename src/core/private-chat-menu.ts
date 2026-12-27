@@ -117,7 +117,7 @@ export const PRIVATE_CHAT_MENU_GROUPS: readonly PrivateChatMenuGroup[] = [
       { command: '/adopt', label: { zh: '接管外部会话', en: 'Adopt session' } },
       { command: '/skills', label: { zh: '技能管理', en: 'Skills' } },
       { command: '/botconfig', label: { zh: 'Bot 配置', en: 'Bot config' } },
-      { command: '/list-slash-command', label: { zh: '斜杠命令清单', en: 'Slash commands' } },
+      { command: '/slash', label: { zh: '斜杠命令清单', en: 'Slash commands' } },
     ],
   },
   {

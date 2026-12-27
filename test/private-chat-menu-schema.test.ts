@@ -35,6 +35,9 @@ describe('private chat menu schema', () => {
         expect(item.label.en.trim()).not.toBe('');
         expect(commandSpec(item.command), `menu command ${item.command} is not in command-schema`).toBeDefined();
         const eventKey = privateChatMenuEventKey(item.command);
+        // Feishu application.bot.menu_v6 event_key protocol limit: 1–30 chars.
+        expect(eventKey.length).toBeGreaterThan(0);
+        expect(eventKey.length).toBeLessThanOrEqual(30);
         expect(eventKey.startsWith(PRIVATE_CHAT_MENU_EVENT_KEY_PREFIX)).toBe(true);
         expect(eventKeys.has(eventKey), `duplicate event key ${eventKey}`).toBe(false);
         eventKeys.add(eventKey);
