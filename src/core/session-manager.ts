@@ -970,8 +970,15 @@ export async function downloadResources(
       // A strict substitute root is a security boundary, not an optional
       // best-effort bucket: containment/symlink/provider failures must reach the
       // structured MCP error path instead of looking like "no attachments".
-      // Missing user authorization retains the existing needLogin DTO below.
-      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' && !(err instanceof UserTokenMissingError)) throw err;
+      // Missing user authorization and deterministic Feishu policy refusals
+      // (234009 external group / 234038 restricted mode) retain their
+      // structured DTO fields (`needLogin` / `refusals`) below so readable text
+      // and available sibling attachments stay intact.
+      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
+        && !(err instanceof UserTokenMissingError)
+        && !(err instanceof ResourceDownloadRefusedError)) {
+        throw err;
+      }
       // Only prompt /login when the token is genuinely missing or rejected
       // (UserTokenMissingError). A plain download failure — cross-tenant /
       // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token

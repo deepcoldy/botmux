@@ -15,8 +15,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdirSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Client } from '@larksuiteoapi/node-sdk';
 
@@ -79,6 +80,7 @@ import {
 } from '../src/core/session-manager.js';
 import { resolveInboundAudio } from '../src/im/lark/audio-transcribe.js';
 import { readQuotedMessages } from '../src/cli/quoted-read.js';
+import { ATTACHMENTS_ROOT_ENV, STRICT_ATTACHMENTS_ROOT_ENV } from '../src/core/attachment-path.js';
 import type { LarkMessage } from '../src/types.js';
 
 const APP = 'cli_refusal_test';
@@ -149,6 +151,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await Promise.all(servers.splice(0).map(close => close()));
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
@@ -505,5 +508,247 @@ describe('Lark inbound download refusal (real SDK stream error -> production ent
     expect(zero).toContain('[image 1:');
     expect(zero).toContain('[file 1:');
     expect(zero).not.toContain('<unavailable_attachments');
+  });
+});
+
+describe('strict attachment root mode (BOTMUX_STRICT_ATTACHMENTS_ROOT=1) in quoted read', () => {
+  async function readMixedPostQuoted(messageId: string, text: string, keys: string[]) {
+    const contentRows: unknown[][] = [
+      [{ tag: 'text', text }],
+      ...keys.map(image_key => [{ tag: 'img', image_key }]),
+    ];
+    return readQuotedMessages(APP, {
+      messageIds: [messageId], batch: false, raw: false, download: true, currentChatId: 'oc_strict_chat',
+    }, {
+      getMessageDetail: vi.fn(async () => ({
+        items: [{
+          message_id: messageId,
+          msg_type: 'post',
+          create_time: '1700000000000',
+          chat_id: 'oc_strict_chat',
+          sender: { id: 'ou_sender', sender_type: 'user' },
+          body: { content: JSON.stringify({ zh_cn: { title: '', content: contentRows } }) },
+        }],
+      })) as any,
+      expandMergeForward: vi.fn(async () => ({ extraResources: [] })),
+      resolveMergedCard: vi.fn(async () => null),
+      downloadResources: (appId, id, resources) => downloadResources(appId, id, resources, undefined, undefined, 'shared'),
+      decorate: async message => message,
+    });
+  }
+
+  it.each([
+    [234009, 'Lack of necessary permissions.', 'external_group'],
+    [234038, 'Do not allow downloading of message resources in restricted mode.', 'restricted'],
+  ] as const)(
+    'strict mode preserves readable text, valid sibling attachment, and sanitized attachmentRefusals for code %i',
+    async (code, rawMsg, expectedReason) => {
+      const base = await mkdtemp(join(tmpdir(), 'botmux-strict-quoted-'));
+      dirs.push(base);
+      const dataDir = join(base, 'data');
+      mkdirSync(dataDir, { recursive: true });
+      const strictRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+      vi.stubEnv('SESSION_DATA_DIR', dataDir);
+      vi.stubEnv(ATTACHMENTS_ROOT_ENV, strictRoot);
+      vi.stubEnv(STRICT_ATTACHMENTS_ROOT_ENV, '1');
+
+      await startLarkFixture((_req, res, { fileKey }) => {
+        if (fileKey === 'img_refused_secret') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code, msg: rawMsg }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'image/gif' });
+        res.end(PNG_BYTES);
+      });
+
+      const result = await readMixedPostQuoted(
+        `om_strict_${code}`,
+        `严格模式可读正文-${code}`,
+        ['img_refused_secret', 'img_sibling_ok'],
+      );
+
+      expect(result.errors).toEqual([]);
+      const msg = result.messages[0] as any;
+      expect(msg.content).toContain(`严格模式可读正文-${code}`);
+      expect(msg.needLogin).toBeUndefined();
+      expect(msg.attachments).toHaveLength(1);
+      expect(msg.attachments[0].resourceKey).toBe('img_sibling_ok');
+      const realRoot = realpathSync(strictRoot);
+      const realFile = realpathSync(msg.attachments[0].path);
+      expect(realFile.startsWith(`${realRoot}${sep}`)).toBe(true);
+      expect(await readFile(realFile)).toEqual(PNG_BYTES);
+      expect(msg.attachmentRefusals).toEqual([
+        { type: 'image', index: 1, reason: expectedReason, code },
+      ]);
+      expect(JSON.stringify(msg.attachmentRefusals)).not.toContain('img_refused_secret');
+      expect(JSON.stringify(msg.attachmentRefusals)).not.toContain(rawMsg);
+      expect(mocks.userToken).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [234009, 'Lack of necessary permissions.', 'external_group'],
+    [234038, 'Do not allow downloading of message resources in restricted mode.', 'restricted'],
+  ] as const)(
+    'normal (non-strict) quoted read keeps readable text, valid sibling attachment, and attachmentRefusals for code %i',
+    async (code, rawMsg, expectedReason) => {
+      const base = await mkdtemp(join(tmpdir(), 'botmux-normal-quoted-'));
+      dirs.push(base);
+      const dataDir = join(base, 'data');
+      const normalRoot = join(dataDir, 'normal-attachments');
+      mkdirSync(normalRoot, { recursive: true });
+      vi.stubEnv('SESSION_DATA_DIR', dataDir);
+      vi.stubEnv(ATTACHMENTS_ROOT_ENV, normalRoot);
+      vi.stubEnv(STRICT_ATTACHMENTS_ROOT_ENV, '');
+
+      await startLarkFixture((_req, res, { fileKey }) => {
+        if (fileKey === 'img_refused') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code, msg: rawMsg }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'image/gif' });
+        res.end(PNG_BYTES);
+      });
+
+      const result = await readMixedPostQuoted(
+        `om_normal_${code}`,
+        `普通模式可读正文-${code}`,
+        ['img_refused', 'img_sibling_ok'],
+      );
+
+      const msg = result.messages[0] as any;
+      expect(msg.content).toContain(`普通模式可读正文-${code}`);
+      expect(msg.needLogin).toBeUndefined();
+      expect(msg.attachments).toHaveLength(1);
+      expect(msg.attachments[0].resourceKey).toBe('img_sibling_ok');
+      expect(await readFile(msg.attachments[0].path)).toEqual(PNG_BYTES);
+      expect(msg.attachmentRefusals).toEqual([
+        { type: 'image', index: 1, reason: expectedReason, code },
+      ]);
+      expect(mocks.userToken).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['ancestor_symlink', 'root_symlink', 'outside_anchor'] as const)(
+    'strict mode rejects %s before any Feishu HTTP request even when the server would return 234038',
+    async kind => {
+      const base = await mkdtemp(join(tmpdir(), 'botmux-strict-escape-'));
+      dirs.push(base);
+      const dataDir = join(base, 'data');
+      const external = join(base, 'external');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(external, { recursive: true });
+
+      let strictRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+      if (kind === 'ancestor_symlink') {
+        symlinkSync(external, join(dataDir, 'substitute-read-only'), 'dir');
+      } else if (kind === 'root_symlink') {
+        mkdirSync(join(dataDir, 'substitute-read-only', 'session-hash'), { recursive: true });
+        symlinkSync(external, strictRoot, 'dir');
+      } else {
+        strictRoot = join(external, 'escaped-attachments');
+      }
+
+      vi.stubEnv('SESSION_DATA_DIR', dataDir);
+      vi.stubEnv(ATTACHMENTS_ROOT_ENV, strictRoot);
+      vi.stubEnv(STRICT_ATTACHMENTS_ROOT_ENV, '1');
+
+      const { requests } = await startLarkFixture((_req, res) => {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 234038,
+          msg: 'Do not allow downloading of message resources in restricted mode.',
+        }));
+      });
+
+      await expect(readMixedPostQuoted(
+        `om_escape_${kind}`,
+        '越界路径不应落盘也不应发出资源请求',
+        ['img_refused'],
+      )).rejects.toThrow(/symlink|outside/);
+      expect(requests).toEqual([]);
+      expect(readdirSync(external)).toEqual([]);
+    },
+  );
+
+  it.each([
+    [503, 99991500, 'service unavailable'],
+    [400, 234003, 'File not in msg.'],
+  ] as const)(
+    'strict mode fails closed on non-policy HTTP %i code %i alone and beside a 234038 refusal',
+    async (status, errCode, errMsg) => {
+      const base = await mkdtemp(join(tmpdir(), 'botmux-strict-neg-'));
+      dirs.push(base);
+      const dataDir = join(base, 'data');
+      mkdirSync(dataDir, { recursive: true });
+      const strictRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+      vi.stubEnv('SESSION_DATA_DIR', dataDir);
+      vi.stubEnv(ATTACHMENTS_ROOT_ENV, strictRoot);
+      vi.stubEnv(STRICT_ATTACHMENTS_ROOT_ENV, '1');
+
+      const { requests } = await startLarkFixture((_req, res, { fileKey }) => {
+        if (fileKey === 'img_234038') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 234038, msg: 'restricted' }));
+          return;
+        }
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: errCode, msg: errMsg }));
+      });
+
+      const soloErr = await readMixedPostQuoted(
+        `om_neg_only_${errCode}`,
+        '非策略拒绝错误必须中止',
+        ['img_non_policy'],
+      ).catch(e => e);
+      expect(soloErr).toBeInstanceOf(Error);
+      expect(soloErr).not.toBeInstanceOf(ResourceDownloadRefusedError);
+
+      const hitsBeforeMixed = requests.length;
+      const mixedErr = await readMixedPostQuoted(
+        `om_neg_mixed_${errCode}`,
+        '混合策略拒绝与非策略错误仍必须中止',
+        ['img_234038', 'img_non_policy'],
+      ).catch(e => e);
+      expect(mixedErr).toBeInstanceOf(Error);
+      expect(mixedErr).not.toBeInstanceOf(ResourceDownloadRefusedError);
+      expect(requests.slice(hitsBeforeMixed).map(r => r.fileKey)).toEqual(['img_234038', 'img_non_policy']);
+    },
+  );
+
+  it('strict mode retains UserTokenMissingError exemption (234002) while preserving text and valid sibling', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'botmux-strict-auth-'));
+    dirs.push(base);
+    const dataDir = join(base, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const strictRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv(ATTACHMENTS_ROOT_ENV, strictRoot);
+    vi.stubEnv(STRICT_ATTACHMENTS_ROOT_ENV, '1');
+
+    await startLarkFixture((_req, res, { fileKey }) => {
+      if (fileKey === 'img_auth_403') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234002, msg: 'unauthorized' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'image/gif' });
+      res.end(PNG_BYTES);
+    });
+
+    const result = await readMixedPostQuoted(
+      'om_strict_234002',
+      '缺权可读正文：保留正文并提示授权',
+      ['img_auth_403', 'img_sibling_ok'],
+    );
+    const msg = result.messages[0] as any;
+    expect(msg.content).toContain('缺权可读正文：保留正文并提示授权');
+    expect(msg.needLogin).toBe(true);
+    expect(msg.attachmentRefusals).toBeUndefined();
+    expect(msg.attachments).toHaveLength(1);
+    expect(msg.attachments[0].resourceKey).toBe('img_sibling_ok');
+    expect(mocks.userToken).toHaveBeenCalled();
   });
 });
