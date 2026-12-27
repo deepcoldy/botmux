@@ -61,6 +61,34 @@ const STALE_PAGE = Symbol('stale_session_page');
 const HISTORY_PAGES_PER_CLICK = 20;
 /** Mirrors the server's `q` bound (session-pagination.ts); longer input is cut, not rejected. */
 const SESSION_QUERY_MAX_LENGTH = 200;
+/** Upper bound on buffered SSE frames while a snapshot reconcile is in flight. */
+export const MAX_BUFFERED_SSE_EVENTS = 1_000;
+/** Upper bound on buffered session.* events tracked per in-flight page read. */
+const MAX_PAGE_READ_EVENTS = 1_000;
+/** Upper bound on retained tombstones in `rowObservations` / `scheduleObservations`. */
+export const MAX_TOMBSTONE_ROW_OBSERVATIONS = 2_000;
+export const MAX_TOMBSTONE_SCHEDULE_OBSERVATIONS = 2_000;
+/** Upper bound on concurrently retained content-search owners. */
+export const MAX_CONTENT_SEARCH_OWNERS = 32;
+
+const UNSAFE_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainRecord(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function sanitizePatchObject(patch: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(patch)) {
+    if (UNSAFE_PATCH_KEYS.has(key)) continue;
+    clean[key] = patch[key];
+  }
+  return clean;
+}
 
 export function normalizeSessionSearchQuery(query: string): string {
   return query.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\s+/g, ' ')
@@ -89,38 +117,39 @@ export function mergeSessionUpdatePatch(
   cur: Session,
   patch: Record<string, unknown> | null | undefined,
 ): Session {
-  if (!patch || typeof patch !== 'object') return cur;
-  const next: Session = { ...cur, ...patch };
-  const patchHas = (key: string) => Object.prototype.hasOwnProperty.call(patch, key);
+  if (!isPlainRecord(patch)) return cur;
+  const safePatch = sanitizePatchObject(patch);
+  const next: Session = { ...cur, ...safePatch, sessionId: cur.sessionId };
+  const patchHas = (key: string) => Object.prototype.hasOwnProperty.call(safePatch, key);
   const routeIdentityChanged = (
-    (patchHas('chatId') && patch.chatId !== cur.chatId)
-    || (patchHas('rootMessageId') && patch.rootMessageId !== cur.rootMessageId)
-    || (patchHas('scope') && patch.scope !== cur.scope)
+    (patchHas('chatId') && safePatch.chatId !== cur.chatId)
+    || (patchHas('rootMessageId') && safePatch.rootMessageId !== cur.rootMessageId)
+    || (patchHas('scope') && safePatch.scope !== cur.scope)
   );
   if (routeIdentityChanged) {
     for (const key of ['feishuThreadLink', 'threadId', 'larkThreadId'] as const) {
       if (!patchHas(key)) delete next[key];
     }
   }
-  if (patchHas('chatId') && patch.chatId !== cur.chatId) {
+  if (patchHas('chatId') && safePatch.chatId !== cur.chatId) {
     if (!patchHas('feishuChatLink')) delete next.feishuChatLink;
     // A relay patch only carries the new route identity; the cached p2p peer
     // name belongs to the previous chat and must not survive the merge.
     if (!patchHas('chatDisplayName')) delete next.chatDisplayName;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+  if (patchHas('credits') && (safePatch.credits === null || safePatch.credits === undefined)) {
     delete next.credits;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+  if (patchHas('contextUsage') && (safePatch.contextUsage === null || safePatch.contextUsage === undefined)) {
     delete next.contextUsage;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+  if (patchHas('runtimeMode') && (safePatch.runtimeMode === null || safePatch.runtimeMode === undefined)) {
     delete next.runtimeMode;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'qoderModeBypassBlocked') && (patch.qoderModeBypassBlocked === null || patch.qoderModeBypassBlocked === undefined)) {
+  if (patchHas('qoderModeBypassBlocked') && (safePatch.qoderModeBypassBlocked === null || safePatch.qoderModeBypassBlocked === undefined)) {
     delete next.qoderModeBypassBlocked;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+  if (patchHas('qoderAvailableCommands') && (safePatch.qoderAvailableCommands === null || safePatch.qoderAvailableCommands === undefined)) {
     delete next.qoderAvailableCommands;
   }
   return next;
@@ -174,7 +203,10 @@ export class Store {
   private previewObservationSeq = 0;
   private previewObservations = new Map<string, number>();
   private historyLoad: Promise<void> | null = null;
-  private sessionReadEvents = new Set<Array<{ type: string; body: Record<string, unknown> }>>();
+  private sessionReadEvents = new Set<{
+    events: Array<{ type: string; body: Record<string, unknown> }>;
+    overflowed: boolean;
+  }>();
   /** Monotonic sequence of page reads (pagination/search/deep-link) in start order. */
   private pageReadSeq = 0;
   /** Per-session sequence of the page response that last arbitrated its
@@ -182,8 +214,10 @@ export class Store {
    *  resolving late cannot overwrite a newer observation for the same row. */
   private rowFreshnessSeq = new Map<string, number>();
   /** Monotonic observation clock shared by snapshot request starts and live
-   *  writes. Row watermarks are never cleared or moved backwards by a snapshot. */
+   *  writes. Row watermarks are never cleared or moved backwards by a snapshot;
+   *  evicted tombstones raise `rowTombstoneFloor` so memory stays bounded. */
   private rowObservationSeq = 0;
+  private rowTombstoneFloor = 0;
   private rowObservations = new Map<string, number>();
   private contentRequest = 0;
   private contentRequests = new Map<string, number>();
@@ -213,21 +247,48 @@ export class Store {
   // uses this narrow signal to refresh its task-local, read-only log preview.
   private scheduleRunLogListeners = new Set<(taskId?: string) => void>();
   private scheduleObservationSeq = 0;
+  private scheduleSnapshotWatermark = 0;
   private scheduleObservations = new Map<string, number>();
 
   /** Local observation generation used to stop a delayed mutation response from
-   * overwriting any newer SSE/snapshot/delete observation for the same task. */
+   * overwriting any newer SSE/snapshot/delete observation for the same task.
+   * Never-seen task IDs stay at 0 so create mutations (`expectedVersion = 0`)
+   * still succeed after earlier snapshots. */
   scheduleVersion(id: string): number {
-    return this.scheduleObservations.get(id) ?? 0;
+    const observed = this.scheduleObservations.get(id);
+    if (observed === undefined) return 0;
+    return Math.max(observed, this.scheduleSnapshotWatermark);
+  }
+
+  private pruneScheduleObservations(activeIds?: ReadonlySet<string>): void {
+    const activeCount = activeIds ? activeIds.size : this.schedules.size;
+    let excess = this.scheduleObservations.size - activeCount - MAX_TOMBSTONE_SCHEDULE_OBSERVATIONS;
+    if (excess <= 0) return;
+    for (const id of this.scheduleObservations.keys()) {
+      if (excess <= 0) break;
+      if (activeIds ? activeIds.has(id) : this.schedules.has(id)) continue;
+      this.scheduleObservations.delete(id);
+      excess -= 1;
+    }
   }
 
   private noteScheduleObservation(id: string): void {
+    this.scheduleObservations.delete(id);
     this.scheduleObservations.set(id, ++this.scheduleObservationSeq);
+    this.pruneScheduleObservations();
   }
 
   private noteScheduleSnapshot(schedules: Schedule[] | null): void {
-    for (const id of this.scheduleObservations.keys()) this.noteScheduleObservation(id);
-    for (const schedule of schedules ?? []) this.noteScheduleObservation(schedule.id);
+    const watermark = ++this.scheduleObservationSeq;
+    this.scheduleSnapshotWatermark = watermark;
+    const activeIds = new Set<string>();
+    for (const schedule of schedules ?? []) {
+      if (!isPlainRecord(schedule) || !isNonEmptyString(schedule.id)) continue;
+      activeIds.add(schedule.id);
+      this.scheduleObservations.delete(schedule.id);
+      this.scheduleObservations.set(schedule.id, watermark);
+    }
+    this.pruneScheduleObservations(activeIds);
   }
 
   setScheduleTimeZone(tz: string) {
@@ -247,7 +308,11 @@ export class Store {
     this.replaceSessionRows(rows, history);
     this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
-    for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
+    for (const schedule of schedules ?? []) {
+      if (isPlainRecord(schedule) && isNonEmptyString(schedule.id)) {
+        this.schedules.set(schedule.id, schedule);
+      }
+    }
     this.schedulesAvailable = schedules !== null;
     this.schedulesReady = true;
     if (scheduleTimeZone) this.scheduleTimeZone = scheduleTimeZone;
@@ -263,8 +328,32 @@ export class Store {
     return ++this.rowObservationSeq;
   }
 
+  private getRowObservation(sessionId: string): number {
+    const observed = this.rowObservations.get(sessionId);
+    if (observed !== undefined) return Math.max(observed, this.rowTombstoneFloor);
+    return this.rowTombstoneFloor;
+  }
+
+  private setRowObservation(sessionId: string, seq: number): void {
+    this.rowObservations.delete(sessionId);
+    this.rowObservations.set(sessionId, seq);
+  }
+
+  private pruneRowObservations(): void {
+    let excess = this.rowObservations.size - this.sessions.size - MAX_TOMBSTONE_ROW_OBSERVATIONS;
+    if (excess <= 0) return;
+    for (const [sessionId, seq] of this.rowObservations) {
+      if (excess <= 0) break;
+      if (this.sessions.has(sessionId)) continue;
+      this.rowObservations.delete(sessionId);
+      if (seq > this.rowTombstoneFloor) this.rowTombstoneFloor = seq;
+      excess -= 1;
+    }
+  }
+
   private noteRowObservation(sessionId: string): void {
-    this.rowObservations.set(sessionId, ++this.rowObservationSeq);
+    this.setRowObservation(sessionId, ++this.rowObservationSeq);
+    this.pruneRowObservations();
   }
 
   /** Commit the critical session list without waiting for optional schedules.
@@ -290,7 +379,11 @@ export class Store {
   replaceSchedulesSnapshot(schedules: Schedule[] | null, timezone?: string) {
     this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
-    for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
+    for (const schedule of schedules ?? []) {
+      if (isPlainRecord(schedule) && isNonEmptyString(schedule.id)) {
+        this.schedules.set(schedule.id, schedule);
+      }
+    }
     this.schedulesAvailable = schedules !== null;
     this.schedulesReady = true;
     if (timezone) this.scheduleTimeZone = timezone;
@@ -333,13 +426,14 @@ export class Store {
     // Preserve every live row advanced beyond this request, including one absent
     // from the delayed snapshot. Tombstoned rows must not be rediscovered by an
     // older response either. Watermarks are collected before the map is cleared.
+    const validRows = rows.filter(row => isPlainRecord(row) && isNonEmptyString(row.sessionId));
     const superseded = new Set<string>();
     const live = new Map<string, Session>();
-    for (const row of rows) {
-      if ((this.rowObservations.get(row.sessionId) ?? 0) > snapshotSeq) superseded.add(row.sessionId);
+    for (const row of validRows) {
+      if (this.getRowObservation(row.sessionId) > snapshotSeq) superseded.add(row.sessionId);
     }
     for (const [sessionId, current] of this.sessions) {
-      if ((this.rowObservations.get(sessionId) ?? 0) <= snapshotSeq) continue;
+      if (this.getRowObservation(sessionId) <= snapshotSeq) continue;
       superseded.add(sessionId);
       live.set(sessionId, current);
     }
@@ -349,7 +443,7 @@ export class Store {
     this.rowFreshnessSeq.clear();
     this.previewHydrated.clear();
     this.previewObservations.clear();
-    for (const row of rows) {
+    for (const row of validRows) {
       if (!superseded.has(row.sessionId)) this.sessions.set(row.sessionId, row);
     }
     for (const row of live.values()) this.sessions.set(row.sessionId, row);
@@ -361,13 +455,14 @@ export class Store {
     // cleared or moved backwards, so an older skipped response cannot reopen a
     // window for another in-flight snapshot to roll back a live observation.
     for (const sessionId of this.sessions.keys()) {
-      if (!superseded.has(sessionId)) this.rowObservations.set(sessionId, snapshotSeq);
+      if (!superseded.has(sessionId)) this.setRowObservation(sessionId, snapshotSeq);
     }
     for (const sessionId of previousSessionIds) {
-      if (!this.sessions.has(sessionId) && (this.rowObservations.get(sessionId) ?? 0) <= snapshotSeq) {
-        this.rowObservations.set(sessionId, snapshotSeq);
+      if (!this.sessions.has(sessionId) && this.getRowObservation(sessionId) <= snapshotSeq) {
+        this.setRowObservation(sessionId, snapshotSeq);
       }
     }
+    this.pruneRowObservations();
   }
   /**
    * Load older closed history until at least one new row lands (or history ends).
@@ -461,10 +556,16 @@ export class Store {
   searchContent(query: string, owner = 'default'): Promise<void> {
     const q = normalizeSessionSearchQuery(query);
     const request = ++this.contentRequest;
-    this.contentRequests.set(owner,request);
+    this.trackContentOwner(owner, request);
+    if (!q) {
+      // Settle empty/cleared queries immediately (status: 'ok', not 'loading')
+      // while keeping the owner slot bounded via LRU eviction.
+      this.setContentSearch(owner, { query: '', status: 'ok', matches: NO_CONTENT_MATCHES });
+      this.emit();
+      return Promise.resolve();
+    }
     this.setContentSearch(owner, { query: q, status: 'loading', matches: NO_CONTENT_MATCHES });
     this.emit();
-    if (!q) return Promise.resolve();
     const noteUnavailable = () => {
       if (this.contentRequests.get(owner) !== request) return;
       this.setContentSearch(owner, { query: q, status: 'unavailable', matches: NO_CONTENT_MATCHES });
@@ -491,9 +592,35 @@ export class Store {
     }).catch(noteUnavailable);
   }
 
+  private trackContentOwner(owner: string, request: number): void {
+    this.contentRequests.delete(owner);
+    this.contentRequests.set(owner, request);
+    if (this.contentRequests.size <= MAX_CONTENT_SEARCH_OWNERS) return;
+    const evicted: string[] = [];
+    for (const key of this.contentRequests.keys()) {
+      if (this.contentRequests.size - evicted.length <= MAX_CONTENT_SEARCH_OWNERS) break;
+      evicted.push(key);
+    }
+    for (const key of evicted) this.contentRequests.delete(key);
+    if (evicted.some(key => this.contentSearch.has(key))) {
+      const next = new Map(this.contentSearch);
+      for (const key of evicted) next.delete(key);
+      this.contentSearch = next;
+    }
+  }
+
   private setContentSearch(owner: string, result: ContentSearchSnapshot): void {
     // Search surfaces memoize matches by this map's identity.
-    this.contentSearch = new Map(this.contentSearch).set(owner, result);
+    const next = new Map(this.contentSearch);
+    next.delete(owner);
+    next.set(owner, result);
+    while (next.size > MAX_CONTENT_SEARCH_OWNERS) {
+      const oldest = next.keys().next().value;
+      if (oldest === undefined) break;
+      next.delete(oldest);
+      this.contentRequests.delete(oldest);
+    }
+    this.contentSearch = next;
   }
 
   /** Read one page; when a snapshot replacement made it stale, retry once against
@@ -521,8 +648,11 @@ export class Store {
     const key = `${generation}:${path}:${dedupKey}`;
     const existing = this.sessionReads.get(key);
     if (existing) return existing;
-    const events: Array<{ type: string; body: Record<string, unknown> }> = [];
-    this.sessionReadEvents.add(events);
+    const tracker = {
+      events: [] as Array<{ type: string; body: Record<string, unknown> }>,
+      overflowed: false,
+    };
+    this.sessionReadEvents.add(tracker);
     // Sequence at request START (not application time): concurrent page reads
     // may resolve out of order, and the earlier-started response is the older
     // freshness observation even if it lands last.
@@ -532,7 +662,7 @@ export class Store {
       if (!response.ok) throw new Error('session_page_unavailable');
       const page = unpackSessionPageResponse<SessionPageResponse>(await response.json());
       if (!Array.isArray(page.sessions)) throw new Error('invalid_session_page');
-      if (generation !== this.sessionGeneration || (accept && !accept(page))) return STALE_PAGE;
+      if (generation !== this.sessionGeneration || tracker.overflowed || (accept && !accept(page))) return STALE_PAGE;
       // A current history page may discover a newly added source. Never let an
       // older in-flight page override a newer provider deletion snapshot.
       if (providerGeneration === this.providerAvailabilityGeneration && Array.isArray(page.wecomSessionIds)) {
@@ -546,6 +676,7 @@ export class Store {
       }
       const added = new Set<string>();
       for (const row of page.sessions) {
+        if (!isPlainRecord(row) || !isNonEmptyString(row.sessionId)) continue;
         if (isWecomSource(row) && this.providerSessionIds && !this.providerSessionIds.has(row.sessionId)) continue;
         const current = this.sessions.get(row.sessionId);
         if (!current) {
@@ -568,10 +699,10 @@ export class Store {
           }
         }
       }
-      this.sessionReadEvents.delete(events);
-      for (const event of events) {
+      this.sessionReadEvents.delete(tracker);
+      for (const event of tracker.events) {
         if (typeof event.body.sessionId === 'string' && added.has(event.body.sessionId)) {
-          this.applySse(event.type, event.body);
+          this.applySseInternal(event.type, event.body, { recordForPageReads: false, emit: false });
         }
       }
       if (history) {
@@ -581,7 +712,7 @@ export class Store {
       this.emit();
       return added.size;
     })().finally(() => {
-      this.sessionReadEvents.delete(events);
+      this.sessionReadEvents.delete(tracker);
       this.sessionReads.delete(key);
     });
     this.sessionReads.set(key, request);
@@ -589,58 +720,84 @@ export class Store {
   }
 
   applySse(type: string, body: any) {
-    if (type.startsWith('session.')) {
-      for (const events of this.sessionReadEvents) events.push({ type, body });
-    }
-    if (type === 'session.spawned') {
-      this.sessions.set(body.session.sessionId, body.session);
-      this.noteRowObservation(String(body.session.sessionId));
-      this.notePreviewObservation(String(body.session.sessionId));
-    } else if (type === 'session.update') {
-      const cur = this.sessions.get(body.sessionId);
-      if (cur) {
-        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
-        this.noteRowObservation(String(body.sessionId));
-        if (body.patch && typeof body.patch === 'object'
-          && Object.keys(body.patch).some(key => SESSION_PREVIEW_OBSERVATION_FIELDS.has(key))) {
-          this.notePreviewObservation(String(body.sessionId));
+    this.applySseInternal(type, body, { recordForPageReads: true, emit: true });
+  }
+
+  private applySseInternal(
+    type: string,
+    body: any,
+    options: { recordForPageReads: boolean; emit: boolean },
+  ): void {
+    if (typeof type !== 'string') return;
+    if (options.recordForPageReads && type.startsWith('session.') && isPlainRecord(body)) {
+      for (const tracker of this.sessionReadEvents) {
+        if (tracker.events.length >= MAX_PAGE_READ_EVENTS) {
+          tracker.overflowed = true;
+        } else {
+          tracker.events.push({ type, body });
         }
       }
-    } else if (type === 'session.exited') {
+    }
+    if (type === 'session.spawned') {
+      const session = isPlainRecord(body) ? body.session : null;
+      if (!isPlainRecord(session) || !isNonEmptyString(session.sessionId)) return;
+      this.sessions.set(session.sessionId, session as Session);
+      this.noteRowObservation(session.sessionId);
+      this.notePreviewObservation(session.sessionId);
+    } else if (type === 'session.update') {
+      if (!isPlainRecord(body) || !isNonEmptyString(body.sessionId) || !isPlainRecord(body.patch)) return;
       const cur = this.sessions.get(body.sessionId);
-      if (cur) {
-        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
-          status: 'closed',
-          queuedActivationPending: null,
-          queuedActivationTailCount: null,
-          runtimeMode: null,
-          qoderModeBypassBlocked: null,
-          qoderAvailableCommands: null,
-        }));
-        this.noteRowObservation(String(body.sessionId));
+      if (!cur) return;
+      this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
+      this.noteRowObservation(body.sessionId);
+      if (Object.keys(body.patch).some(key => SESSION_PREVIEW_OBSERVATION_FIELDS.has(key))) {
+        this.notePreviewObservation(body.sessionId);
       }
+    } else if (type === 'session.exited') {
+      if (!isPlainRecord(body) || !isNonEmptyString(body.sessionId)) return;
+      const cur = this.sessions.get(body.sessionId);
+      if (!cur) return;
+      this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
+        status: 'closed',
+        queuedActivationPending: null,
+        queuedActivationTailCount: null,
+        runtimeMode: null,
+        qoderModeBypassBlocked: null,
+        qoderAvailableCommands: null,
+      }));
+      this.noteRowObservation(body.sessionId);
     } else if (type === 'schedule.created') {
-      this.noteScheduleObservation(body.schedule.id);
-      this.schedules.set(body.schedule.id, body.schedule);
+      const schedule = isPlainRecord(body) ? body.schedule : null;
+      if (!isPlainRecord(schedule) || !isNonEmptyString(schedule.id)) return;
+      this.noteScheduleObservation(schedule.id);
+      this.schedules.set(schedule.id, schedule as Schedule);
     } else if (type === 'schedule.updated') {
+      if (!isPlainRecord(body) || !isNonEmptyString(body.id) || !isPlainRecord(body.patch)) return;
       this.noteScheduleObservation(body.id);
       const cur = this.schedules.get(body.id);
-      if (cur) this.schedules.set(body.id, { ...cur, ...body.patch });
+      if (!cur) return;
+      const safePatch = sanitizePatchObject(body.patch);
+      this.schedules.set(body.id, { ...cur, ...safePatch, id: cur.id });
     } else if (type === 'schedule.deleted') {
+      if (!isPlainRecord(body) || !isNonEmptyString(body.id)) return;
       this.noteScheduleObservation(body.id);
       this.schedules.delete(body.id);
     } else if (type === 'schedule.fired') {
-      if (typeof body?.id === 'string') {
+      if (isPlainRecord(body) && isNonEmptyString(body.id)) {
         for (const fn of this.scheduleRunLogListeners) fn(body.id);
       }
       return; // history lives behind the task-scoped log endpoint
     } else if (type === 'dashboard.sessionTitleMode') {
-      this.acceptTitleMode(body?.mode);
+      this.acceptTitleMode(isPlainRecord(body) ? body.mode : undefined);
       return;
     } else if (type === 'schedule.timezone') {
       // Effective schedule timezone changed (settings save → daemon realign) —
       // re-render all schedule times in the new zone without a page reload.
-      if (typeof body?.timezone === 'string' && body.timezone) this.scheduleTimeZone = body.timezone;
+      if (isPlainRecord(body) && isNonEmptyString(body.timezone)) {
+        this.scheduleTimeZone = body.timezone;
+      } else {
+        return;
+      }
     } else if (type === 'bots.changed') {
       // Bot roster changed (bot added / removed / renamed). Notify subscribers
       // so the Bot 配置 page re-fetches /api/bots without a manual refresh.
@@ -649,7 +806,7 @@ export class Store {
     } else {
       return; // heartbeat — no cache mutation
     }
-    this.emit();
+    if (options.emit) this.emit();
   }
   /**
    * Bot 改名后把缓存里会话/排程行的 botName 换成当前名（按 larkAppId 现查）。
@@ -689,11 +846,13 @@ export class Store {
       }
     }
     for (const row of rows) {
-      if (isWecomSource(row) && (!available || available.has(row.sessionId))) {
+      if (isPlainRecord(row) && isNonEmptyString(row.sessionId)
+        && isWecomSource(row) && (!available || available.has(row.sessionId))) {
         this.sessions.set(row.sessionId, row);
         this.noteRowObservation(row.sessionId);
       }
     }
+    this.pruneRowObservations();
     this.emit();
   }
 
@@ -830,11 +989,29 @@ export const SSE_HIDDEN_SUSPEND_MS = 60_000;
 /** `EventSource.OPEN`。不读静态常量，测试替身不必实现它。 */
 const EVENT_SOURCE_OPEN = 1;
 
+/** Active bootstrap cleanup closures keyed by store instance so re-bootstrapping
+ *  the same store always tears down its previous EventSource, watchdog, and
+ *  visibility listener instead of stacking duplicate connections. */
+const activeBootstraps = new WeakMap<Store, () => void>();
+
+/** Dispose the active SSE connection, watchdog timer, visibility listener, and
+ *  suspend timer registered for `targetStore` by a previous {@link bootstrap}. */
+export function disposeBootstrap(targetStore: Store = store): void {
+  const dispose = activeBootstraps.get(targetStore);
+  if (!dispose) return;
+  activeBootstraps.delete(targetStore);
+  dispose();
+}
+
 export async function bootstrap(options: DashboardBootstrapOptions = {}, targetStore: Store = store) {
+  disposeBootstrap(targetStore);
   const canReadSchedules = options.canReadSchedules ?? (() => true);
+  let disposed = false;
   // Establish SSE before fetching snapshots, then buffer events while each
   // authoritative snapshot is installed.
   const buffered: Array<{ type: string; body: any }> = [];
+  let bufferOverflowed = false;
+  let overflowReconcileNeeded = false;
   let snapshotReady = false;
   let sessionsReady = false;
   const types = [
@@ -844,6 +1021,16 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
     WECOM_SESSIONS_HINT,
   ];
 
+  const applySseSafely = (type: string, body: any): void => {
+    if (disposed) return;
+    try {
+      targetStore.applySse(type, body);
+    } catch {
+      // Isolate malformed frames or throwing subscribers so later buffered
+      // events still replay in causal order.
+    }
+  };
+
   let syncInFlight: Promise<void> | null = null;
   // 企业微信会话读取（见 readProviderSessions）：在途的那一次，以及在途期间又来了提示。
   let providerRead: Promise<void> | null = null;
@@ -851,11 +1038,14 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
   let requestedReconcile = 0;
   let completedReconcile = 0;
   const reconcileSnapshot = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
     requestedReconcile += 1;
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
-      while (completedReconcile < requestedReconcile) {
+      while (!disposed && completedReconcile < requestedReconcile) {
         const generation = requestedReconcile;
+        bufferOverflowed = false;
+        overflowReconcileNeeded = false;
         snapshotReady = false;
         sessionsReady = false;
         try {
@@ -870,33 +1060,66 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
           const sessions = fetch('/api/sessions?view=board', { headers: { accept: SESSIONS_PACKED_ACCEPT } });
           const schedules = canReadSchedules() ? fetchSchedulesSnapshot() : Promise.resolve(null);
           const response = await sessions;
+          if (disposed) return;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = unpackSessionPageResponse<Record<string, any>>(await response.json());
+          if (disposed) return;
           targetStore.replaceSessionsSnapshot(s.sessions ?? [], s, requestSeq);
           options.onSessionSnapshot?.(s, 'board');
           sessionsReady = true;
           // Session events must remain live even while an optional schedule
-          // response hangs. Keep schedule events buffered until its own snapshot
-          // lands, so a late snapshot cannot overwrite a newer SSE update.
-          const scheduleEvents = [];
-          for (const event of buffered.splice(0)) {
+          // response hangs. Keep schedule events at the HEAD of `buffered`
+          // BEFORE invoking synchronous listeners so any re-entrant schedule.*
+          // event appends after them and causal order is preserved even if a
+          // subscriber throws.
+          const drained = buffered.splice(0);
+          const scheduleEvents: Array<{ type: string; body: any }> = [];
+          const nonScheduleEvents: Array<{ type: string; body: any }> = [];
+          for (const event of drained) {
             if (event.type.startsWith('schedule.')) scheduleEvents.push(event);
-            else targetStore.applySse(event.type, event.body);
+            else nonScheduleEvents.push(event);
           }
-          buffered.push(...scheduleEvents);
+          if (scheduleEvents.length > 0) {
+            buffered.unshift(...scheduleEvents);
+          }
+          for (const event of nonScheduleEvents) {
+            if (disposed) break;
+            applySseSafely(event.type, event.body);
+          }
           const sch = await schedules;
+          if (disposed) return;
           targetStore.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
           completedReconcile = generation;
+          if (bufferOverflowed && !disposed) {
+            bufferOverflowed = false;
+            overflowReconcileNeeded = true;
+          }
         } finally {
-          snapshotReady = true;
-          sessionsReady = true;
-          for (const event of buffered.splice(0)) {
-            targetStore.applySse(event.type, event.body);
+          if (disposed) {
+            buffered.length = 0;
+          } else {
+            snapshotReady = true;
+            sessionsReady = true;
+            while (buffered.length > 0 && !disposed) {
+              const batch = buffered.splice(0);
+              for (const event of batch) {
+                if (disposed) break;
+                applySseSafely(event.type, event.body);
+              }
+            }
           }
         }
       }
     })().finally(() => {
       syncInFlight = null;
+      if (disposed) return;
+      if (overflowReconcileNeeded) {
+        overflowReconcileNeeded = false;
+        void reconcileSnapshot().catch(() => {
+          // The live stream remains useful; the next open retries the snapshot.
+        });
+        return;
+      }
       // 对齐期间到达的企业微信提示等快照落库之后再读（见 readProviderSessions）。
       if (providerReadWanted) readProviderSessions();
     });
@@ -908,18 +1131,19 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
   // 最后一次；全量对齐在途时等它落库之后再读，免得对齐里较早取的看板快照盖掉较新的企业微信行。
   // 断线期间漏掉的提示由每次重连的全量对齐补上。纯飞书部署收不到提示帧，这里一次都不会走到。
   const readProviderSessions = (): void => {
+    if (disposed) return;
     const canRead = options.canReadProviderSessions;
     if (!canRead?.()) return;
     providerReadWanted = true;
     if (providerRead || syncInFlight) return;
     providerRead = (async () => {
-      while (providerReadWanted && !syncInFlight) {
+      while (!disposed && providerReadWanted && !syncInFlight) {
         providerReadWanted = false;
         try {
           const response = await fetch(WECOM_SESSIONS_PATH);
-          if (!response.ok) continue;
+          if (disposed || !response.ok) continue;
           const body = await response.json();
-          if (!canRead() || !Array.isArray(body?.sessions)) continue;
+          if (disposed || !canRead() || !Array.isArray(body?.sessions)) continue;
           const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
           targetStore.replaceProviderRows(body.sessions, providerIds);
           options.onSessionSnapshot?.(body, 'wecom');
@@ -955,18 +1179,27 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
   let rosterDigest: string | null = null;
 
   const deliver = (type: string, body: any): void => {
-    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) targetStore.applySse(type, body);
-    else buffered.push({ type, body });
+    if (disposed) return;
+    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) {
+      applySseSafely(type, body);
+    } else {
+      if (buffered.length >= MAX_BUFFERED_SSE_EVENTS) {
+        buffered.shift();
+        bufferOverflowed = true;
+      }
+      buffered.push({ type, body });
+    }
   };
 
   const onFrame = (stream: LiveStream, type: string, body: any): void => {
+    if (disposed || live !== stream) return;
     if (type === WECOM_SESSIONS_HINT) {
       readProviderSessions();
       return;
     }
     if (type === 'heartbeat') {
       // 只看 dashboard 自己的心跳：daemon 的心跳也经 aggregator 转发进来，几条挤在同一刻
-      // 到达很正常，拿它们比节奏会把实时链路误判成「攒批」。
+      // 到达很正常，拿它们比节奏会把实时链路误判成「攒批」。心跳不改变缓存，绝不落入 buffered。
       const ts = body?.ts;
       if (body?.source === 'dashboard' && typeof ts === 'number') {
         const at = Date.now();
@@ -974,6 +1207,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
         if (prev && ts > prev.ts) stream.realtime = (at - prev.at) * 2 >= ts - prev.ts;
         stream.lastHeartbeat = { ts, at };
       }
+      return;
     } else if (type === 'bots.roster') {
       // 服务端每次建流先推一份对账摘要（phase: connect）。Bot 名册不在快照里，断线 /
       // 后台挂起期间漏掉的 `bots.changed` 只能靠比对它补发；没变就不发——Bot 配置页重拉
@@ -992,7 +1226,14 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
     deliver(type, body);
   };
 
+  const disconnect = (): void => {
+    const stream = live;
+    live = null;
+    stream?.source.close();
+  };
   const connect = (recovery: boolean): void => {
+    if (disposed) return;
+    disconnect();
     const source = new EventSource('/events');
     const stream: LiveStream = {
       source, recovery, opened: false, lastFrameAt: Date.now(), lastHeartbeat: null, realtime: false,
@@ -1000,19 +1241,21 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
     live = stream;
     for (const type of types) {
       source.addEventListener(type, e => {
-        if (live !== stream) return;
+        if (disposed || live !== stream) return;
         stream.lastFrameAt = Date.now();
         try {
           const data = JSON.parse((e as MessageEvent).data);
-          onFrame(stream, type, data.body ?? data);
+          if (data !== null && typeof data === 'object') {
+            onFrame(stream, type, data.body ?? data);
+          }
         } catch { /* skip malformed */ }
       });
     }
     source.onerror = () => {
-      if (live === stream) targetStore.setOnline(false);
+      if (!disposed && live === stream) targetStore.setOnline(false);
     };
     source.onopen = () => {
-      if (live !== stream) return;
+      if (disposed || live !== stream) return;
       // EventSource 原生重试复用同一个对象、再触发一次 open：这是一次新的 HTTP 响应，
       // 活性证据得从头来过，不能拿上一次响应的心跳当证明；名册补发也按恢复处理。
       if (stream.opened) stream.recovery = true;
@@ -1032,24 +1275,53 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
       });
     };
   };
-  const disconnect = (): void => {
-    const stream = live;
-    live = null;
-    stream?.source.close();
-  };
   // 重新建流（看门狗判死 / 回到前台）。快照不等新流 open：缓冲型反代可以把 open 一直
   // 压着，挂起或僵尸期间漏掉的变化得马上补拉；open 之后那一轮对齐照旧，兜住订阅建立
   // 之前的竞态。
   const reconnect = (): void => {
+    if (disposed) return;
     connect(true);
     void reconcileSnapshot().catch(() => {
       // The next open retries the snapshot.
     });
   };
 
+  let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let suspendTimer: ReturnType<typeof setTimeout> | null = null;
+  let visibilityDoc: Document | null = null;
+  let onVisibilityChange: (() => void) | null = null;
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    if (activeBootstraps.get(targetStore) === dispose) {
+      activeBootstraps.delete(targetStore);
+    }
+    providerReadWanted = false;
+    bufferOverflowed = false;
+    overflowReconcileNeeded = false;
+    buffered.length = 0;
+    disconnect();
+    if (watchdogTimer !== null) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    if (suspendTimer !== null) {
+      clearTimeout(suspendTimer);
+      suspendTimer = null;
+    }
+    if (visibilityDoc && onVisibilityChange) {
+      visibilityDoc.removeEventListener?.('visibilitychange', onVisibilityChange);
+    }
+    visibilityDoc = null;
+    onVisibilityChange = null;
+  };
+  activeBootstraps.set(targetStore, dispose);
+
   connect(false);
 
-  setInterval(() => {
+  watchdogTimer = setInterval(() => {
+    if (disposed || (typeof document !== 'undefined' && document.hidden)) return;
     const stream = live;
     if (!stream || !stream.realtime || stream.source.readyState !== EVENT_SOURCE_OPEN) return;
     if (Date.now() - stream.lastFrameAt < SSE_STALE_MS) return;
@@ -1060,15 +1332,16 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
   }, SSE_WATCHDOG_TICK_MS);
 
   if (typeof document !== 'undefined') {
-    let suspendTimer: ReturnType<typeof setTimeout> | null = null;
-    const onVisibilityChange = (): void => {
-      if (document.hidden) {
+    visibilityDoc = document;
+    onVisibilityChange = (): void => {
+      if (disposed || !visibilityDoc) return;
+      if (visibilityDoc.hidden) {
         if (live && !suspendTimer) {
           suspendTimer = setTimeout(() => {
             suspendTimer = null;
             // 挂起是主动的，不翻 online：后台页没人看，回前台立刻重连，翻了
             // 只会在切回来的那一下闪一次「离线」。重连失败自有 onerror 去翻。
-            if (document.hidden) disconnect();
+            if (!disposed && visibilityDoc?.hidden) disconnect();
           }, SSE_HIDDEN_SUSPEND_MS);
         }
         return;
@@ -1079,7 +1352,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
       }
       if (!live) reconnect();
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    visibilityDoc.addEventListener('visibilitychange', onVisibilityChange);
     // 在后台打开的标签页（中键 / 恢复会话）同样要计时。
     onVisibilityChange();
   }
