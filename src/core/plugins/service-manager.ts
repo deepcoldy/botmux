@@ -56,9 +56,13 @@ import { readStandalonePluginSupervisorSwapJournal } from './standalone-update-j
 import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
+  pluginSupervisorDesiredPath, pluginSupervisorStatePath,
   readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState,
+  MAX_PLUGIN_KILL_TIMEOUT_MS, MAX_PLUGIN_WATCH_DELAY_MS,
   PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME, type PluginServiceSpec,
 } from './supervisor-store.js';
+
+export { MAX_PLUGIN_KILL_TIMEOUT_MS, MAX_PLUGIN_WATCH_DELAY_MS };
 import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
 import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
@@ -186,8 +190,11 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
     BOTMUX_BIN: resolveBotmuxBin(),
   };
   // Never let a plugin manifest forge host-managed loopback bearer tokens
-  // into public env / urls() or survive on non-HTTP services.
+  // or endpoint / launch descriptors into public env / urls() or survive on
+  // services without the verified capability.
   delete env[PLUGIN_CARD_ACTION_TOKEN_ENV];
+  delete env[PLUGIN_CARD_ACTION_ENDPOINT_ENV];
+  delete env[PLUGIN_COMMANDS_ENDPOINT_ENV];
   delete env[PLUGIN_WEBHOOK_TOKEN_ENV];
   delete env[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV];
   delete env[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV];
@@ -302,6 +309,18 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function normalizeWatchDelayMs(value: unknown): number {
+  return Number.isFinite(value)
+    ? Math.min(MAX_PLUGIN_WATCH_DELAY_MS, Math.max(0, Math.trunc(Number(value))))
+    : DEFAULT_LINK_WATCH_DELAY_MS;
+}
+
+function normalizeKillTimeoutMs(value: unknown): number | undefined {
+  return Number.isFinite(value)
+    ? Math.min(MAX_PLUGIN_KILL_TIMEOUT_MS, Math.max(0, Math.trunc(Number(value))))
+    : undefined;
+}
+
 function serviceConfigHash(
   record: InstalledPluginRecord,
   definition: PluginServiceDefinition,
@@ -315,9 +334,9 @@ function serviceConfigHash(
     env: baseEnv,
     ...(externalEnvInheritance(definition.pm2.envInheritance) === 'system' ? { envInheritance: 'system' } : {}),
     autorestart: definition.pm2.autorestart !== false,
-    killTimeoutMs: definition.pm2.killTimeoutMs ?? null,
+    killTimeoutMs: normalizeKillTimeoutMs(definition.pm2.killTimeoutMs) ?? null,
     watch: linked ? linkedWatchPath(record) : false,
-    watchDelayMs: linked ? definition.pm2.watchDelayMs ?? DEFAULT_LINK_WATCH_DELAY_MS : null,
+    watchDelayMs: linked ? normalizeWatchDelayMs(definition.pm2.watchDelayMs) : null,
   })).digest('hex').slice(0, 16);
 }
 
@@ -355,12 +374,8 @@ export function resolvePluginServiceSpec(
       runtimeArgs.push('--preload', ensurePluginServicePreload());
     }
   }
-  const watchDelayMs = Number.isFinite(definition.pm2.watchDelayMs)
-    ? Math.max(0, Number(definition.pm2.watchDelayMs))
-    : DEFAULT_LINK_WATCH_DELAY_MS;
-  const killTimeoutMs = Number.isFinite(definition.pm2.killTimeoutMs)
-    ? Math.max(0, Number(definition.pm2.killTimeoutMs))
-    : undefined;
+  const watchDelayMs = normalizeWatchDelayMs(definition.pm2.watchDelayMs);
+  const killTimeoutMs = normalizeKillTimeoutMs(definition.pm2.killTimeoutMs);
   const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
   const jsRuntime = javascript
     ? {
@@ -566,7 +581,13 @@ function reportFromState(
 async function startService(record: InstalledPluginRecord, definition: PluginServiceDefinition): Promise<'started' | 'already-running'> {
   const spec = resolvePluginServiceSpec(record, definition);
   const existing = findService(spec.name);
-  const alreadyRunning = existing?.status === 'online' && existing.configHash === spec.external.configHash;
+  const hasSupervisorFiles = existsSync(pluginSupervisorDesiredPath()) || existsSync(pluginSupervisorStatePath());
+  const desiredRunning = !hasSupervisorFiles
+    || readPluginSupervisorDesired().services[record.id]?.running === true;
+  const alreadyRunning = existing?.status === 'online'
+    && typeof existing.pid === 'number' && existing.pid > 1
+    && typeof existing.configHash === 'string' && existing.configHash === spec.external.configHash
+    && desiredRunning;
   await changePluginService(record.id, 'start', spec);
   if (alreadyRunning) return 'already-running';
   return 'started';
@@ -619,11 +640,15 @@ function ensureBotmuxBinWrapperIfAbsent(): void {
   }
 }
 
-async function convergePluginSupervisorRuntime(): Promise<void> {
-  const journal = readStandalonePluginSupervisorSwapJournal();
+function needsPluginSupervisorRuntimeConvergence(): boolean {
+  if (readStandalonePluginSupervisorSwapJournal()) return true;
   const current = readPluginSupervisorResult();
   const alive = current !== undefined && pluginSupervisorAlive(current);
-  if (!journal && (!alive || current.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME))) return;
+  return alive && !current.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME);
+}
+
+async function convergePluginSupervisorRuntime(): Promise<void> {
+  if (!needsPluginSupervisorRuntimeConvergence()) return;
   // Reuse the durable compile-mode handoff so a crash between stop and resume
   // cannot erase operator intent. The dynamic import avoids a module cycle:
   // standalone-update-handoff uses this module's lifecycle lock.
@@ -638,25 +663,30 @@ export async function startPluginServices(
   pluginIds?: readonly string[],
   options: { autoOnly?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
-  await convergePluginSupervisorRuntime();
-  return withPluginServiceLock(async () => {
-    const records = selectedRecords(pluginIds, options.autoOnly === true);
-    if (records.length > 0) ensureBotmuxBinWrapperIfAbsent();
-    const reports: PluginServiceReport[] = [];
-    for (const record of records) {
-      try {
-        const definition = await loadPluginServiceDefinition(record);
-        if (!definition) continue;
-        const action = await startService(record, definition);
-        const app = findService(pluginServiceName(record.id));
-        const state = writeServiceState(record, definition, app);
-        reports.push(reportFromState(record, action, state));
-      } catch (err: any) {
-        reports.push(reportFromState(record, 'failed', readPluginServiceState(record.id), err?.message ?? String(err)));
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await convergePluginSupervisorRuntime();
+    const result = await withPluginServiceLock(async (): Promise<PluginServiceReport[] | null> => {
+      if (needsPluginSupervisorRuntimeConvergence()) return null;
+      const records = selectedRecords(pluginIds, options.autoOnly === true);
+      if (records.length > 0) ensureBotmuxBinWrapperIfAbsent();
+      const reports: PluginServiceReport[] = [];
+      for (const record of records) {
+        try {
+          const definition = await loadPluginServiceDefinition(record);
+          if (!definition) continue;
+          const action = await startService(record, definition);
+          const app = findService(pluginServiceName(record.id));
+          const state = writeServiceState(record, definition, app);
+          reports.push(reportFromState(record, action, state));
+        } catch (err: any) {
+          reports.push(reportFromState(record, 'failed', readPluginServiceState(record.id), err?.message ?? String(err)));
+        }
       }
-    }
-    return reports;
-  });
+      return reports;
+    });
+    if (result !== null) return result;
+  }
+  throw new Error('plugin_supervisor_convergence_incomplete');
 }
 
 export async function stopPluginServices(
@@ -712,7 +742,12 @@ export async function stopPluginServices(
           continue;
         }
         if (!options.shutdownSupervisor || (!atomicRecovery && !isStoppedService(before))) {
-          await changePluginService(record.id, 'stop', undefined, { existingSupervisorOnly: options.shutdownSupervisor });
+          const desiredRunning = readPluginSupervisorDesired().services[record.id]?.running === true;
+          const skipLaunch = !options.shutdownSupervisor && isStoppedService(before) && !desiredRunning;
+          await changePluginService(record.id, 'stop', undefined, {
+            existingSupervisorOnly: options.shutdownSupervisor,
+            ...(skipLaunch ? { allowSupervisorLaunch: false } : {}),
+          });
         }
         const app = findService(name);
         const state = writeServiceState(record, definition, app);

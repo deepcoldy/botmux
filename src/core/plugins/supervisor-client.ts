@@ -12,6 +12,7 @@ import { scrubExternalMemberEnv } from '../../utils/child-env.js';
 import { scrubSessionTempEnv } from '../session-temp.js';
 import { pidNotProvablyGone } from '../../utils/process-alive.js';
 import { signalAttestedFleetProcess } from '../fleet-process-identity.js';
+import { mutateFleetState } from '../fleet-state-store.js';
 import { pidAlive } from '../fleet-supervisor.js';
 import { isStandaloneBinary, resolveEntrySpawn } from '../self-spawn.js';
 import { liveGodAt } from '../legacy-pm2-reaper.js';
@@ -21,9 +22,10 @@ import {
 } from './standalone-update-journal.js';
 import { botmuxHome } from './paths.js';
 import {
-  pluginServiceName, pluginSupervisorDir, readPluginSupervisorState,
+  pluginServiceName, pluginSupervisorDir, pluginSupervisorStatePath, readPluginSupervisorState,
   pluginSupervisorDesiredPath, readPluginSupervisorDesired, readPluginSupervisorResult,
   PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+  DEFAULT_PLUGIN_KILL_TIMEOUT_MS, clampPluginKillTimeoutMs,
   normalizePluginServiceSpec, type PluginServiceSpec, type PluginSupervisorResult,
 } from './supervisor-store.js';
 
@@ -374,7 +376,10 @@ export async function shutdownPluginSupervisor(
     assertComplete();
     return;
   }
-  const longestStop = Math.max(8_000, ...Object.values(desired.services).map(item => item.spec.external.killTimeoutMs ?? 8_000));
+  const longestStop = Math.max(
+    DEFAULT_PLUGIN_KILL_TIMEOUT_MS,
+    ...Object.values(desired.services).map(item => clampPluginKillTimeoutMs(item.spec.external.killTimeoutMs)),
+  );
   const deadline = Date.now() + longestStop + 6_000;
   while (Date.now() < deadline) {
     if (supervisorProcessExited(result.pid)) {
@@ -398,6 +403,31 @@ export async function shutdownPluginSupervisor(
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error(`plugin_supervisor_shutdown_timeout:${result.pid}`);
+}
+
+function isLiveSupervisorProc(proc: { pid: number }): boolean {
+  return Number.isSafeInteger(proc.pid) && proc.pid > 1
+    && pidNotProvablyGone(proc.pid) && !isLinuxZombie(proc.pid);
+}
+
+function hasLiveProcessRowInState(name: string): boolean {
+  const state = readPluginSupervisorState();
+  const proc = state?.procs.find(p => p.name === name);
+  return !!proc && isLiveSupervisorProc(proc);
+}
+
+function removeStoppedProcessRowFromState(name: string): void {
+  const statePath = pluginSupervisorStatePath();
+  if (!existsSync(statePath)) return;
+  const current = readPluginSupervisorState();
+  if (!current?.procs.some(p => p.name === name)) return;
+  mutateFleetState(statePath, (state) => {
+    if (state.supervisorPid > 1 && !supervisorProcessExited(state.supervisorPid)) return state;
+    state.procs = state.procs.filter(p => !(p.name === name
+      && !isLiveSupervisorProc(p)
+      && (p.status === 'stopped' || p.status === 'errored' || p.status === 'online')));
+    return state;
+  });
 }
 
 function launchSupervisor(): void {
@@ -452,8 +482,13 @@ export async function changePluginService(
   const revision = randomUUID();
   const operatorMutation = options.source === 'operator' || options.source === undefined;
   const killTimeoutMs = operation === 'stop-all'
-    ? Math.max(8_000, ...Object.values(desired.services).map(item => item.spec.external.killTimeoutMs ?? 8_000))
-    : spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs ?? 8_000;
+    ? Math.max(
+      DEFAULT_PLUGIN_KILL_TIMEOUT_MS,
+      ...Object.values(desired.services).map(item => clampPluginKillTimeoutMs(item.spec.external.killTimeoutMs)),
+    )
+    : clampPluginKillTimeoutMs(
+      spec?.external.killTimeoutMs ?? desired.services[pluginId]?.spec.external.killTimeoutMs,
+    );
   const name = operation === 'stop-all' ? '' : pluginServiceName(pluginId);
   if (operation === 'start') {
     if (!spec || spec.name !== name) throw new Error('plugin_supervisor_spec_required');
@@ -493,18 +528,31 @@ export async function changePluginService(
       if (operatorMutation) item.intentRevision = revision;
     }
   }
+  const offlineStopOrRemove = (operation === 'stop' || operation === 'remove')
+    && !current
+    && !supervisorMayBeActive(readPluginSupervisorResult())
+    && !hasLiveProcessRowInState(name);
+  const skipSupervisorLaunch = options.allowSupervisorLaunch === false || offlineStopOrRemove;
+  const noActiveSupervisor = offlineStopOrRemove
+    || (skipSupervisorLaunch && !supervisorMayBeActive(readPluginSupervisorResult()));
   desired.revision = revision;
-  desired.target = operation === 'stop-all' ? '' : pluginId;
+  desired.target = (operation === 'stop-all' || noActiveSupervisor) ? '' : pluginId;
   mkdirSync(pluginSupervisorDir(), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(pluginSupervisorDesiredPath(), JSON.stringify(desired), { mode: 0o600, durable: true, followTargetSymlink: false });
-  if (options.allowSupervisorLaunch !== false
+  if (offlineStopOrRemove) {
+    if (operation === 'remove') {
+      removeStoppedProcessRowFromState(name);
+    }
+    return;
+  }
+  if (!skipSupervisorLaunch
     && shouldLaunchPluginSupervisor(!!current, pluginSupervisorAlive(), supervisorProvenActive())) {
     launchSupervisor();
   }
   // An explicit stop fence for an already-stopped fleet still needs a durable
   // revision/intent write, but must not spawn or wait for an absent supervisor.
   // Any live, unknown or contradictory owner evidence keeps the ACK requirement.
-  if (options.allowSupervisorLaunch === false
+  if (skipSupervisorLaunch
     && !supervisorMayBeActive(readPluginSupervisorResult())) return;
   const timeoutMs = Math.max(30_000, killTimeoutMs + 10_000);
   const deadline = Date.now() + timeoutMs;

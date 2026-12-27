@@ -17,6 +17,18 @@ export const pluginSupervisorResultPath = () => join(pluginSupervisorDir(), 'res
 export const pluginSupervisorSwapJournalPath = () => join(pluginSupervisorDir(), 'update-handoff.json');
 export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPluginId(id)}`;
 
+export const DEFAULT_PLUGIN_KILL_TIMEOUT_MS = 8_000;
+export const MAX_PLUGIN_KILL_TIMEOUT_MS = 60_000;
+export const MAX_PLUGIN_WATCH_DELAY_MS = 60_000;
+
+export function clampPluginKillTimeoutMs(
+  value: unknown,
+  fallback = DEFAULT_PLUGIN_KILL_TIMEOUT_MS,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(MAX_PLUGIN_KILL_TIMEOUT_MS, Math.max(0, Math.trunc(value)));
+}
+
 /** Present only in hosts that enforce externalParentEnv at the final spawn
  * boundary. Legacy hosts omit the whole capabilities field. */
 export const PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE = 'external-env-inheritance-v1';
@@ -77,11 +89,30 @@ export function normalizePluginServiceSpec(spec: PluginServiceSpec): PluginServi
   const historical = runtime?.resolveOnSpawn === 'javascript'
     ? { ...runtime, resolveOnSpawn: 'javascript' as const }
     : undefined;
-  if (!historical) return spec;
-  const { runtime: _legacy, ...external } = spec.external;
+  const rawKillTimeout = spec.external.killTimeoutMs;
+  const normalizedKillTimeout = rawKillTimeout === undefined
+    ? undefined
+    : (typeof rawKillTimeout === 'number' && Number.isFinite(rawKillTimeout)
+      ? Math.min(MAX_PLUGIN_KILL_TIMEOUT_MS, Math.max(0, Math.trunc(rawKillTimeout)))
+      : undefined);
+  const killTimeoutChanged = rawKillTimeout !== normalizedKillTimeout;
+  const rawWatch = spec.watch;
+  const normalizedWatchDelay = rawWatch === undefined
+    ? undefined
+    : (typeof rawWatch.delayMs === 'number' && Number.isFinite(rawWatch.delayMs)
+      ? Math.min(MAX_PLUGIN_WATCH_DELAY_MS, Math.max(0, Math.trunc(rawWatch.delayMs)))
+      : 2_000);
+  const watchChanged = rawWatch !== undefined && rawWatch.delayMs !== normalizedWatchDelay;
+  if (!historical && !killTimeoutChanged && !watchChanged) return spec;
+  const { runtime: _legacy, killTimeoutMs: _kill, ...externalBase } = spec.external;
   return {
     ...spec,
-    external: { ...external, jsRuntime: spec.external.jsRuntime ?? historical },
+    external: {
+      ...(historical ? externalBase : { ...externalBase, ...(runtime !== undefined ? { runtime } : {}) }),
+      ...(historical ? { jsRuntime: spec.external.jsRuntime ?? historical } : {}),
+      ...(normalizedKillTimeout !== undefined ? { killTimeoutMs: normalizedKillTimeout } : {}),
+    },
+    ...(rawWatch !== undefined ? { watch: { ...rawWatch, delayMs: normalizedWatchDelay! } } : {}),
   };
 }
 
@@ -113,6 +144,18 @@ export function readPluginSupervisorDesired(file = pluginSupervisorDesiredPath()
       || typeof item.running !== 'boolean' || typeof item.spec.external.command !== 'string'
       || (item.intentRevision !== undefined && typeof item.intentRevision !== 'string')) {
       throw new Error(`plugin_supervisor_invalid_spec:${id}`);
+    }
+    const killTimeoutMs = item.spec.external.killTimeoutMs;
+    if (killTimeoutMs !== undefined
+      && (typeof killTimeoutMs !== 'number' || !Number.isSafeInteger(killTimeoutMs) || killTimeoutMs < 0)) {
+      throw new Error(`plugin_supervisor_invalid_spec:${id}`);
+    }
+    if (item.spec.watch !== undefined) {
+      const watch = item.spec.watch;
+      if (!watch || typeof watch !== 'object' || typeof watch.path !== 'string'
+        || typeof watch.delayMs !== 'number' || !Number.isSafeInteger(watch.delayMs) || watch.delayMs < 0) {
+        throw new Error(`plugin_supervisor_invalid_spec:${id}`);
+      }
     }
     externalEnvInheritance(item.spec.external.envInheritance);
   }

@@ -15,8 +15,9 @@ import { moveSupervisorIntoFleetScope } from './core/fleet-scope.js';
 import { resolvePluginServiceRuntime } from './core/plugins/service-runtime.js';
 import { botmuxHome } from './core/plugins/paths.js';
 import {
-  pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
+  pluginServiceName, pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
   readPluginSupervisorDesired, readPluginSupervisorState, type PluginServiceSpec,
+  MAX_PLUGIN_WATCH_DELAY_MS,
   PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
   PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
 } from './core/plugins/supervisor-store.js';
@@ -121,11 +122,30 @@ async function main(): Promise<void> {
         const desired = readPluginSupervisorDesired();
         if (desired.revision !== revision) {
           try {
+            const desiredNames = new Set(Object.values(desired.services).map(item => item.spec.name));
+            const removals = new Set<string>();
+            const removedIdsByName = new Map<string, string>();
             for (const [id, previous] of applied) {
               if (!desired.services[id]) {
-                await supervisor.removeExternal(previous.spec.name);
-                applied.delete(id);
-                watches.delete(id);
+                removals.add(previous.spec.name);
+                removedIdsByName.set(previous.spec.name, id);
+              }
+            }
+            for (const proc of readPluginSupervisorState()?.procs ?? []) {
+              if (proc.name.startsWith('botmux-plugin-') && !desiredNames.has(proc.name)) {
+                removals.add(proc.name);
+              }
+            }
+            if (desired.target && !desired.services[desired.target]) {
+              removals.add(pluginServiceName(desired.target));
+            }
+            for (const name of removals) {
+              if (shuttingDown) break;
+              await supervisor.removeExternal(name);
+              const removedId = removedIdsByName.get(name);
+              if (removedId !== undefined) {
+                applied.delete(removedId);
+                watches.delete(removedId);
               }
             }
             for (const [id, item] of Object.entries(desired.services)) {
@@ -160,9 +180,17 @@ async function main(): Promise<void> {
               watch.fingerprint = fingerprint;
               watch.changedAt = Date.now();
             }
-            if (watch.changedAt !== undefined && Date.now() - watch.changedAt >= config.delayMs) {
+            const delayMs = Number.isFinite(config.delayMs)
+              ? Math.min(MAX_PLUGIN_WATCH_DELAY_MS, Math.max(0, Math.trunc(config.delayMs)))
+              : 0;
+            if (watch.changedAt !== undefined && Date.now() - watch.changedAt >= delayMs) {
               watch.changedAt = undefined;
               await supervisor.stopOneBot(item.spec.name);
+              if (shuttingDown) break;
+              const latestDesired = readPluginSupervisorDesired();
+              if (latestDesired.revision !== revision || latestDesired.services[id]?.running !== true) {
+                continue;
+              }
               await supervisor.upsertExternal(item.spec);
             }
           } catch (error) {
