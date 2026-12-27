@@ -87,6 +87,490 @@ function reasonKey(reason?: string) {
   }
 }
 const weekdayOrder = [1, 2, 3, 4, 5, 6, 0] as const;
+const VALID_SCHEDULE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const VALID_CSRF_TOKEN_RE = /^[A-Za-z0-9_-]{1,512}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const URL_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/;
+const STRICT_INT_RE = /^\d+$/;
+
+export const POLL_BASE_DELAY_MS = 2500;
+export const POLL_MAX_DELAY_MS = 30_000;
+export const POLL_MAX_CONSECUTIVE_FAILURES = 5;
+
+export class InvalidOverviewPayloadError extends Error {
+  constructor() {
+    super('Invalid memory overview payload');
+    this.name = 'InvalidOverviewPayloadError';
+  }
+}
+
+export function advanceOverviewSeq(seqRef: { current: number }): number {
+  seqRef.current += 1;
+  return seqRef.current;
+}
+
+export function isLatestOverviewSeq(seqRef: { current: number }, expectedSeq: number): boolean {
+  return seqRef.current === expectedSeq;
+}
+
+export function shouldResetDraftForOverview(
+  overview: Pick<BotMemoryOverview, 'enabled' | 'needsRepair'>,
+  hasDraft: boolean,
+): boolean {
+  return hasDraft && (!overview.enabled || overview.needsRepair);
+}
+
+export type PollOutcome =
+  | { action: 'retry'; delayMs: number; consecutiveFailures: number }
+  | { action: 'stop'; reason: 'fatal' | 'max_retries' };
+
+export function isFatalPollError(error: unknown): boolean {
+  if (error instanceof DashboardRequestError) {
+    return (
+      error.status === 400 ||
+      error.status === 401 ||
+      error.status === 403 ||
+      error.status === 404 ||
+      error.status === 422
+    );
+  }
+  return error instanceof InvalidOverviewPayloadError;
+}
+
+export function nextPollOutcome(error: unknown, consecutiveFailures: number): PollOutcome {
+  const nextFailures = Math.max(1, Math.floor(consecutiveFailures) + 1);
+  if (isFatalPollError(error)) {
+    return { action: 'stop', reason: 'fatal' };
+  }
+  if (nextFailures > POLL_MAX_CONSECUTIVE_FAILURES) {
+    return { action: 'stop', reason: 'max_retries' };
+  }
+  const delayMs = Math.min(POLL_MAX_DELAY_MS, POLL_BASE_DELAY_MS * 2 ** (nextFailures - 1));
+  return { action: 'retry', delayMs, consecutiveFailures: nextFailures };
+}
+
+export function resolveCsrfRetry(
+  cachedToken: string,
+  error: unknown,
+  method: string,
+  aborted: boolean,
+): { retry: boolean; nextCachedToken: string } {
+  if (
+    aborted ||
+    method === 'GET' ||
+    !(error instanceof DashboardRequestError) ||
+    error.status !== 403 ||
+    error.body?.error !== 'control_csrf_invalid'
+  ) {
+    return { retry: false, nextCachedToken: cachedToken };
+  }
+  const token = error.body?.renewedCsrf;
+  if (typeof token === 'string' && VALID_CSRF_TOKEN_RE.test(token)) {
+    return { retry: true, nextCachedToken: token };
+  }
+  return { retry: false, nextCachedToken: '' };
+}
+
+export function isValidScheduleTime(time: unknown): time is string {
+  return typeof time === 'string' && VALID_SCHEDULE_TIME_RE.test(time);
+}
+
+export function effectiveWeekdays(ac: Pick<BotMemoryAutoCompileConfig, 'weekdays'>): number[] {
+  if (!Array.isArray(ac.weekdays)) return [1, 3, 5];
+  const cleaned = [
+    ...new Set(
+      ac.weekdays.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6),
+    ),
+  ].sort((a, b) => a - b);
+  return cleaned.length > 0 ? cleaned : [1, 3, 5];
+}
+
+export function effectiveTime(ac: Pick<BotMemoryAutoCompileConfig, 'time'>): string {
+  return isValidScheduleTime(ac.time) ? ac.time : '22:00';
+}
+
+export type StorageSettingsValidationResult =
+  | {
+      ok: true;
+      value: {
+        root: string;
+        maxIndexLines?: number;
+        maxIndexBytes?: number;
+      };
+    }
+  | {
+      ok: false;
+      field: 'root' | 'maxIndexLines' | 'maxIndexBytes';
+      code: 'invalid_root' | 'invalid_max_index_lines' | 'invalid_max_index_bytes';
+    };
+
+export function validateStorageSettings(input: {
+  root: string;
+  maxIndexLines?: string | number | null;
+  maxIndexBytes?: string | number | null;
+}): StorageSettingsValidationResult {
+  if (typeof input.root !== 'string' || CONTROL_CHAR_RE.test(input.root)) {
+    return { ok: false, field: 'root', code: 'invalid_root' };
+  }
+  const trimmedRoot = input.root.trim();
+  if (!trimmedRoot || CONTROL_CHAR_RE.test(trimmedRoot)) {
+    return { ok: false, field: 'root', code: 'invalid_root' };
+  }
+
+  let maxIndexLines: number | undefined;
+  if (input.maxIndexLines !== undefined && input.maxIndexLines !== null && String(input.maxIndexLines).trim() !== '') {
+    const raw = String(input.maxIndexLines).trim();
+    if (!STRICT_INT_RE.test(raw)) {
+      return { ok: false, field: 'maxIndexLines', code: 'invalid_max_index_lines' };
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > WIKI_L1_HARD_MAX_LINES) {
+      return { ok: false, field: 'maxIndexLines', code: 'invalid_max_index_lines' };
+    }
+    maxIndexLines = parsed;
+  }
+
+  let maxIndexBytes: number | undefined;
+  if (input.maxIndexBytes !== undefined && input.maxIndexBytes !== null && String(input.maxIndexBytes).trim() !== '') {
+    const raw = String(input.maxIndexBytes).trim();
+    if (!STRICT_INT_RE.test(raw)) {
+      return { ok: false, field: 'maxIndexBytes', code: 'invalid_max_index_bytes' };
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1024 || parsed > WIKI_L1_HARD_MAX_BYTES) {
+      return { ok: false, field: 'maxIndexBytes', code: 'invalid_max_index_bytes' };
+    }
+    maxIndexBytes = parsed;
+  }
+
+  return {
+    ok: true,
+    value: {
+      root: trimmedRoot,
+      maxIndexLines,
+      maxIndexBytes,
+    },
+  };
+}
+
+export function formatRelativeTime(
+  date: string,
+  locale: string,
+  nowLabel: string,
+  nowMs = Date.now(),
+): string {
+  const parsed = Date.parse(date);
+  if (!Number.isFinite(parsed)) return nowLabel;
+  const minutes = Math.floor((nowMs - parsed) / 60000);
+  if (!Number.isFinite(minutes) || minutes < 1) return nowLabel;
+  const unit: Intl.RelativeTimeFormatUnit = minutes < 60 ? 'minute' : minutes < 1440 ? 'hour' : 'day';
+  const value = -Math.floor(minutes / (unit === 'day' ? 1440 : unit === 'hour' ? 60 : 1));
+  try {
+    return new Intl.RelativeTimeFormat(locale || 'en').format(value, unit);
+  } catch {
+    try {
+      return new Intl.RelativeTimeFormat('en').format(value, unit);
+    } catch {
+      return `${Math.abs(value)}${unit[0]}`;
+    }
+  }
+}
+
+function formatLocaleTimestamp(date: string, locale: string): string {
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) return date;
+  try {
+    return parsed.toLocaleString(locale || 'en');
+  } catch {
+    return parsed.toISOString();
+  }
+}
+
+const ALLOWED_HTML_TAGS = new Set([
+  'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 's', 'del', 'ins', 'u', 'mark', 'code', 'pre',
+  'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'span', 'div', 'sub', 'sup', 'kbd', 'a',
+]);
+const VOID_HTML_TAGS = new Set(['br', 'hr']);
+const DROP_CONTENT_HTML_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'svg', 'math', 'template', 'noscript', 'title', 'xmp',
+  'applet', 'textarea', 'frameset',
+]);
+const SAFE_CLASS_RE = /^[A-Za-z0-9 _-]+$/;
+const SAFE_ALIGN_VALUES = new Set(['left', 'center', 'right']);
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  colon: ':',
+  tab: '\t',
+  newline: '\n',
+  nbsp: '\u00a0',
+};
+
+function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));?/g, (match, hex, dec, named) => {
+    if (hex !== undefined) {
+      const code = Number.parseInt(hex, 16);
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return '\ufffd';
+      return String.fromCodePoint(code);
+    }
+    if (dec !== undefined) {
+      const code = Number.parseInt(dec, 10);
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return '\ufffd';
+      return String.fromCodePoint(code);
+    }
+    if (named !== undefined) {
+      const mapped = NAMED_HTML_ENTITIES[String(named).toLowerCase()];
+      if (mapped !== undefined) return mapped;
+    }
+    return match;
+  });
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function sanitizeSafeMemoryUrl(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const decoded = decodeHtmlEntities(raw);
+  if (URL_CONTROL_CHAR_RE.test(decoded)) return null;
+  const trimmed = decoded.trim();
+  if (!trimmed || URL_CONTROL_CHAR_RE.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    // Reject scheme-relative/malformed forms like "http:evil", "http:///evil", or "http:\\evil"
+    // that WHATWG URL silently coerces into a host.
+    if (!/^https?:\/\/[^/\\]/i.test(trimmed)) return null;
+    if (!parsed.hostname) return null;
+    return parsed.href;
+  }
+  if (parsed.protocol === 'mailto:') {
+    if (!/^mailto:/i.test(trimmed)) return null;
+    const recipient = trimmed.slice('mailto:'.length).split('?')[0]?.trim() ?? '';
+    if (!recipient || /\s/.test(recipient)) return null;
+    return parsed.href;
+  }
+  return null;
+}
+
+function parseTagAttributes(attrSource: string): Array<[string, string]> {
+  const attrs: Array<[string, string]> = [];
+  let i = 0;
+  const len = attrSource.length;
+  while (i < len) {
+    while (i < len && /[\s/]/.test(attrSource[i]!)) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(attrSource[i]!)) i++;
+    const name = attrSource.slice(nameStart, i).toLowerCase();
+    while (i < len && /\s/.test(attrSource[i]!)) i++;
+    let value = '';
+    if (i < len && attrSource[i] === '=') {
+      i++;
+      while (i < len && /\s/.test(attrSource[i]!)) i++;
+      if (i < len && (attrSource[i] === '"' || attrSource[i] === "'")) {
+        const quote = attrSource[i]!;
+        i++;
+        const valStart = i;
+        while (i < len && attrSource[i] !== quote) i++;
+        value = attrSource.slice(valStart, i);
+        if (i < len && attrSource[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < len && !/[\s>]/.test(attrSource[i]!)) i++;
+        value = attrSource.slice(valStart, i);
+      }
+    }
+    if (name) attrs.push([name, value]);
+  }
+  return attrs;
+}
+
+function sanitizeMemoryHtmlOnce(html: string): string {
+  const out: string[] = [];
+  const droppedStack: string[] = [];
+  let i = 0;
+  const len = html.length;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      if (droppedStack.length === 0) out.push(html.slice(i));
+      break;
+    }
+    if (lt > i && droppedStack.length === 0) {
+      out.push(html.slice(i, lt));
+    }
+
+    // HTML comments: <!-- ... -->
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      i = end === -1 ? len : end + 3;
+      continue;
+    }
+
+    // Declarations / processing instructions: <! ... > or <? ... >
+    const nextChar = html[lt + 1];
+    if (nextChar === '!' || nextChar === '?') {
+      const end = html.indexOf('>', lt + 2);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+
+    // Not a tag start; keep literal '<' when not inside a dropped container.
+    if (!nextChar || !/[A-Za-z/]/.test(nextChar)) {
+      if (droppedStack.length === 0) out.push('<');
+      i = lt + 1;
+      continue;
+    }
+
+    // Scan to closing '>' while respecting quoted attribute values.
+    let j = lt + 1;
+    let quote: string | null = null;
+    while (j < len) {
+      const ch = html[j]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      j++;
+    }
+    if (j >= len) {
+      // Unclosed tag at EOF: drop it.
+      break;
+    }
+
+    const rawTag = html.slice(lt + 1, j).trim();
+    i = j + 1;
+
+    const isClosing = rawTag.startsWith('/');
+    const body = isClosing ? rawTag.slice(1).trim() : rawTag;
+    const nameMatch = /^([A-Za-z][A-Za-z0-9:-]*)/.exec(body);
+    if (!nameMatch) continue;
+    const tag = nameMatch[1]!.toLowerCase();
+    const rest = body.slice(nameMatch[0].length);
+    const isSelfClosing = !isClosing && /\/\s*$/.test(rest);
+
+    if (droppedStack.length > 0) {
+      if (isClosing) {
+        const idx = droppedStack.lastIndexOf(tag);
+        if (idx !== -1) droppedStack.length = idx;
+      } else if (DROP_CONTENT_HTML_TAGS.has(tag) && !isSelfClosing) {
+        droppedStack.push(tag);
+      }
+      continue;
+    }
+
+    if (DROP_CONTENT_HTML_TAGS.has(tag)) {
+      if (!isClosing && !isSelfClosing) droppedStack.push(tag);
+      continue;
+    }
+
+    if (!ALLOWED_HTML_TAGS.has(tag)) {
+      continue;
+    }
+
+    if (isClosing) {
+      if (!VOID_HTML_TAGS.has(tag)) out.push(`</${tag}>`);
+      continue;
+    }
+
+    if (VOID_HTML_TAGS.has(tag)) {
+      out.push(`<${tag}>`);
+      continue;
+    }
+
+    const attrs = parseTagAttributes(rest);
+    const safeAttrs: string[] = [];
+
+    if (tag === 'a') {
+      let safeHref: string | null = null;
+      let safeTitle: string | null = null;
+      for (const [attrName, attrVal] of attrs) {
+        if (attrName === 'href' && safeHref === null) {
+          safeHref = sanitizeSafeMemoryUrl(attrVal);
+        } else if (attrName === 'title' && safeTitle === null) {
+          const decodedTitle = decodeHtmlEntities(attrVal);
+          if (!CONTROL_CHAR_RE.test(decodedTitle)) safeTitle = decodedTitle;
+        }
+      }
+      if (safeHref) {
+        safeAttrs.push(`href="${escapeHtmlAttr(safeHref)}"`);
+        safeAttrs.push('target="_blank"');
+        safeAttrs.push('rel="noopener noreferrer nofollow"');
+      }
+      if (safeTitle) {
+        safeAttrs.push(`title="${escapeHtmlAttr(safeTitle)}"`);
+      }
+    } else if (tag === 'span' || tag === 'code' || tag === 'pre') {
+      for (const [attrName, attrVal] of attrs) {
+        if (attrName === 'class') {
+          const cls = decodeHtmlEntities(attrVal).trim();
+          if (cls && SAFE_CLASS_RE.test(cls)) {
+            safeAttrs.push(`class="${escapeHtmlAttr(cls)}"`);
+          }
+          break;
+        }
+      }
+    } else if (tag === 'th' || tag === 'td') {
+      for (const [attrName, attrVal] of attrs) {
+        if (attrName === 'align') {
+          const align = decodeHtmlEntities(attrVal).trim().toLowerCase();
+          if (SAFE_ALIGN_VALUES.has(align)) {
+            safeAttrs.push(`align="${align}"`);
+          }
+          break;
+        }
+      }
+    } else if (tag === 'ol') {
+      for (const [attrName, attrVal] of attrs) {
+        if (attrName === 'start') {
+          const start = decodeHtmlEntities(attrVal).trim();
+          if (STRICT_INT_RE.test(start)) {
+            safeAttrs.push(`start="${start}"`);
+          }
+          break;
+        }
+      }
+    }
+
+    out.push(safeAttrs.length > 0 ? `<${tag} ${safeAttrs.join(' ')}>` : `<${tag}>`);
+  }
+
+  return out.join('');
+}
+
+export function sanitizeMemoryHtml(html: string): string {
+  let current = String(html ?? '');
+  for (let pass = 0; pass < 4; pass++) {
+    const next = sanitizeMemoryHtmlOnce(current);
+    if (next === current) return next;
+    current = next;
+  }
+  return current;
+}
+
+export function renderSafeMemoryHtml(body: string): string {
+  return sanitizeMemoryHtml(previewMarkdownHtml(body));
+}
+
 const defaultTimeZone = () => {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -96,12 +580,6 @@ const defaultTimeZone = () => {
 };
 function effectiveScheduleMode(ac: BotMemoryAutoCompileConfig): BotMemoryScheduleMode {
   return ac.scheduleMode ?? 'interval';
-}
-function effectiveWeekdays(ac: BotMemoryAutoCompileConfig): number[] {
-  return ac.weekdays?.length ? ac.weekdays : [1, 3, 5];
-}
-function effectiveTime(ac: BotMemoryAutoCompileConfig): string {
-  return ac.time && /^\d{2}:\d{2}$/.test(ac.time) ? ac.time : '22:00';
 }
 function effectiveTimeZone(ac: BotMemoryAutoCompileConfig): string {
   return ac.timezone || defaultTimeZone();
@@ -172,10 +650,15 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
   const [actionError, setActionError] = useState('');
   const overviewSeqRef = useRef(0);
   const selectSeqRef = useRef(0);
+  const lastRequestedPathRef = useRef('');
+  const lastLoadErrorRef = useRef('');
+  const draftOpenRef = useRef(false);
+  const leavingRef = useRef(false);
   const controller = useRef(new AbortController());
   const tab = useRef(new AbortController());
   const renewed = useRef('');
   const locked = useRef(false);
+  draftOpenRef.current = Boolean(edit || adding);
   const base = '/api/bots/' + encodeURIComponent(bot.larkAppId) + '/memory';
   const dirty =
     !!(adding?.title.trim() || adding?.body.trim()) ||
@@ -206,18 +689,14 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       });
     // As in useOncallWrite, only a pre-dispatch CSRF rejection can be retried.
     const result = await send().catch((e) => {
-      const token = e instanceof DashboardRequestError ? e.body?.renewedCsrf : undefined;
-      if (
-        signal.aborted ||
-        method === 'GET' ||
-        e.status !== 403 ||
-        e.body?.error !== 'control_csrf_invalid' ||
-        typeof token !== 'string' ||
-        !/^[A-Za-z0-9_-]{1,512}$/.test(token)
-      )
-        throw e;
-      renewed.current = token;
-      return send();
+      const decision = resolveCsrfRetry(renewed.current, e, method, signal.aborted);
+      renewed.current = decision.nextCachedToken;
+      if (!decision.retry) throw e;
+      return send().catch((retryErr) => {
+        const retryDecision = resolveCsrfRetry(renewed.current, retryErr, method, signal.aborted);
+        if (!retryDecision.retry) renewed.current = retryDecision.nextCachedToken;
+        throw retryErr;
+      });
     });
     signal.throwIfAborted();
     if (result?.ok !== true) throw new Error();
@@ -230,30 +709,46 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       danger: true,
       confirmLabel: t(title),
       cancelLabel: t('cancel'),
-      signal: controller.current.signal,
+      signal: tab.current.signal,
     });
   }
   async function leave() {
-    if (dirty && !(await ask('discard', 'discardHint'))) return false;
+    if (leavingRef.current) return false;
+    if (dirty) {
+      leavingRef.current = true;
+      try {
+        if (!(await ask('discard', 'discardHint'))) return false;
+      } finally {
+        leavingRef.current = false;
+      }
+    }
     setEdit(undefined);
     setAdding(undefined);
+    draftOpenRef.current = false;
     setActionError('');
     return true;
   }
   function closeDraft() {
     if (!busy) return leave();
   }
+  function closeHistory() {
+    if (!busy) {
+      setHistory(undefined);
+      setActionError('');
+    }
+  }
   async function select(next: string) {
     const seq = ++selectSeqRef.current;
+    const { signal } = tab.current;
     setPath(next);
     setPage(undefined);
     setPageError('');
     if (!next) return;
     try {
-      const data = await request<BotMemoryPageDetail>('/page?path=' + encodeURIComponent(next));
-      if (seq === selectSeqRef.current) setPage(data);
+      const data = await request<BotMemoryPageDetail>('/page?path=' + encodeURIComponent(next), 'GET', undefined, signal);
+      if (!signal.aborted && seq === selectSeqRef.current) setPage(data);
     } catch (e) {
-      if (seq === selectSeqRef.current) setPageError(message(e));
+      if (!signal.aborted && seq === selectSeqRef.current) setPageError(message(e));
     }
   }
   function announce(status: BotMemoryCompilerStatus) {
@@ -269,11 +764,24 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       : t('compiled', { n: result.processedInbox, m: result.processedTraces, pages: result.touchedPages.length });
     toast(summary, { kind: 'success' });
   }
-  function apply(data: BotMemoryOverview, preferred = '', preservePage = false, run = observedRun) {
-    if (!Array.isArray(data.entries) || !data.stats || !data.autoCompile) throw new Error();
+  function apply(
+    data: BotMemoryOverview,
+    preferred = '',
+    preservePage = false,
+    run = observedRun,
+    expectedSeq?: number,
+  ): boolean {
+    if (expectedSeq !== undefined && !isLatestOverviewSeq(overviewSeqRef, expectedSeq)) {
+      return false;
+    }
+    if (!data || !Array.isArray(data.entries) || !data.stats || !data.autoCompile) {
+      throw new InvalidOverviewPayloadError();
+    }
+    advanceOverviewSeq(overviewSeqRef);
     setOverview(data);
     onEnabledChange?.(data.enabled);
     setError('');
+    lastLoadErrorRef.current = '';
     const status = data.compiler;
     if (status && isCompilerRunning(status)) {
       run = { runSeq: run?.runSeq ?? status.runSeq, runId: run?.runId ?? status.runId };
@@ -285,40 +793,64 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
       setLint(undefined);
     }
     setObservedRun(run);
-    if (preservePage) return;
+    const leavesWorkspace = !data.enabled || data.needsRepair;
+    if (leavesWorkspace) {
+      const hadDraft = draftOpenRef.current;
+      setEdit(undefined);
+      setAdding(undefined);
+      draftOpenRef.current = false;
+      setHistory(undefined);
+      setActionError('');
+      if (shouldResetDraftForOverview(data, hadDraft)) {
+        toast(tr(memoryErrorKey('configuration_changed')), { kind: 'error' });
+      }
+      void select('');
+      setAdvanced(false);
+      setQuery('');
+      setSystem(false);
+      setPrivate(false);
+      return true;
+    }
+    if (preservePage) return true;
     const entries = data.entries;
     const next =
       entries.find((e) => e.path === preferred) ??
       groups.map((g) => entries.find((e) => group(e) === g)).find(Boolean) ??
       entries.find((e) => e.path === 'index.md');
-    void select(data.enabled ? (next?.path ?? '') : '');
-    if (!data.enabled) {
-      setAdvanced(false);
-      setQuery('');
-      setSystem(false);
-      setPrivate(false);
-    }
+    void select(next?.path ?? '');
+    return true;
   }
-  async function load(preferred = '', preservePage = false) {
+  async function load(preferred = '', preservePage = false): Promise<boolean> {
     setError('');
-    const { signal } = controller.current;
-    const seq = ++overviewSeqRef.current;
+    lastLoadErrorRef.current = '';
+    lastRequestedPathRef.current = preferred;
+    const { signal } = tab.current;
+    const seq = advanceOverviewSeq(overviewSeqRef);
     try {
-      const data = await request<BotMemoryOverview>('');
-      if (seq === overviewSeqRef.current) apply(data, preferred, preservePage);
+      const data = await request<BotMemoryOverview>('', 'GET', undefined, signal);
+      if (signal.aborted || !isLatestOverviewSeq(overviewSeqRef, seq)) return false;
+      return apply(data, preferred, preservePage, observedRun, seq);
     } catch (e) {
-      if (!signal.aborted && seq === overviewSeqRef.current) setError(message(e));
+      if (!signal.aborted && isLatestOverviewSeq(overviewSeqRef, seq)) {
+        const msg = message(e);
+        lastLoadErrorRef.current = msg;
+        setError(msg);
+      }
+      return false;
     }
   }
   useEffect(() => {
     controller.current = new AbortController();
     return () => {
       controller.current.abort();
+      tab.current.abort();
+      advanceOverviewSeq(overviewSeqRef);
       selectSeqRef.current++;
     };
   }, []);
   useEffect(() => {
     if (!active) {
+      tab.current.abort();
       setObservedRun(undefined);
       return;
     }
@@ -329,7 +861,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
     }
     return () => {
       tab.current.abort();
-      overviewSeqRef.current++;
+      advanceOverviewSeq(overviewSeqRef);
       selectSeqRef.current++;
     };
   }, [active]);
@@ -351,31 +883,50 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, overrideSignature]);
   // Read the selection and draft at response time, even if the user switched pages mid-request.
-  const receivePoll = useEffectEvent((data: BotMemoryOverview) => {
-    if (!active || !running || locked.current) return;
+  const receivePoll = useEffectEvent((data: BotMemoryOverview, pollSeq: number) => {
+    if (!active || !running || locked.current || !isLatestOverviewSeq(overviewSeqRef, pollSeq)) return false;
     const waiting = observedRun ? !hasSettled(data.compiler, observedRun) : isCompilerRunning(data.compiler) !== false;
-    apply(data, path, !!edit || !!adding || waiting);
+    return apply(data, path, !!edit || !!adding || waiting, observedRun, pollSeq);
+  });
+  const failPoll = useEffectEvent((err: unknown) => {
+    setObservedRun(undefined);
+    const msg = message(err);
+    lastLoadErrorRef.current = msg;
+    setError(msg);
   });
   useEffect(() => {
-    if (!active || !running || busy) return;
+    if (!active || !running || busy || error) return;
     const poll = new AbortController();
     const { signal } = poll;
     let timer: ReturnType<typeof setTimeout>;
+    let consecutiveFailures = 0;
     async function tick() {
+      let nextDelay = POLL_BASE_DELAY_MS;
+      const pollSeq = overviewSeqRef.current;
       try {
         const data = await request<BotMemoryOverview>('', 'GET', undefined, signal);
-        if (!signal.aborted) receivePoll(data);
-      } catch {
-        // A transient read failure says nothing about the background job. Retry on the next tick.
+        if (!signal.aborted) {
+          receivePoll(data, pollSeq);
+          consecutiveFailures = 0;
+        }
+      } catch (err) {
+        if (signal.aborted) return;
+        const outcome = nextPollOutcome(err, consecutiveFailures);
+        if (outcome.action === 'stop') {
+          failPoll(err);
+          return;
+        }
+        consecutiveFailures = outcome.consecutiveFailures;
+        nextDelay = outcome.delayMs;
       }
-      if (!signal.aborted) timer = setTimeout(tick, 2500);
+      if (!signal.aborted) timer = setTimeout(tick, nextDelay);
     }
-    timer = setTimeout(tick, 2500);
+    timer = setTimeout(tick, POLL_BASE_DELAY_MS);
     return () => {
       clearTimeout(timer);
       poll.abort();
     };
-  }, [active, running, busy, base]);
+  }, [active, running, busy, base, error]);
   useEffect(() => {
     if (!dirty) return;
     return setLeaveGuard(() => ({
@@ -453,30 +1004,33 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
             } satisfies SaveBotMemoryPageRequest);
       setAdding(undefined);
       setEdit(undefined);
+      draftOpenRef.current = false;
       setQuery('');
-      await load(result.path);
-      toast(t('saved'), { kind: 'success' });
+      const refreshed = await load(result.path);
+      if (refreshed) {
+        toast(t('saved'), { kind: 'success' });
+      } else if (!tab.current.signal.aborted) {
+        toast(lastLoadErrorRef.current || tr(memoryErrorKey(undefined)), { kind: 'error' });
+      }
     });
   }
-  useEffect(() => {
-    if (!active || !edit || !page || typeof window === 'undefined') return;
-    const shortcut = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
+  const handleSaveShortcut = useEffectEvent((e: KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (!busy && edit && page && valid(edit)) {
         save(edit, page);
       }
-    };
+    }
+  });
+  const shortcutActive = active && !!edit && !!page;
+  useEffect(() => {
+    if (!shortcutActive || typeof window === 'undefined') return;
+    const shortcut = (e: KeyboardEvent) => handleSaveShortcut(e);
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
-  });
+  }, [shortcutActive]);
   function relative(date: string) {
-    const minutes = Math.floor((Date.now() - Date.parse(date)) / 60000);
-    if (!Number.isFinite(minutes) || minutes < 1) return t('now');
-    const unit = minutes < 60 ? 'minute' : minutes < 1440 ? 'hour' : 'day';
-    return new Intl.RelativeTimeFormat(ui.locale).format(
-      -Math.floor(minutes / (unit === 'day' ? 1440 : unit === 'hour' ? 60 : 1)),
-      unit,
-    );
+    return formatRelativeTime(date, ui.locale, t('now'));
   }
   const problem = actionError && (
     <div className="bm-mem-error" role="alert">
@@ -487,7 +1041,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
     return (
       <div className="bm-mem-empty" role="alert">
         {error}
-        <button onClick={() => void load(path)}>{t('retry')}</button>
+        <button onClick={() => void load(lastRequestedPathRef.current)}>{t('retry')}</button>
       </div>
     );
   if (!overview)
@@ -832,7 +1386,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
                                 encodeURIComponent(page.etag),
                               'DELETE',
                             );
-                            await load();
+                            await load('');
                           });
                       }}
                     >
@@ -844,7 +1398,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
               <article
                 className="bm-mem-body"
                 key={page.path}
-                dangerouslySetInnerHTML={{ __html: previewMarkdownHtml(page.body) }}
+                dangerouslySetInnerHTML={{ __html: renderSafeMemoryHtml(page.body) }}
               />
             </>
           )}
@@ -911,9 +1465,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
           className="bm-mem-dialog"
           open={active}
           aria-label={t('history')}
-          onRequestClose={() => {
-            if (!busy) setHistory(undefined);
-          }}
+          onRequestClose={closeHistory}
         >
           <div className="bm-mem-stack">
             <h2>{t('history')}</h2>
@@ -922,7 +1474,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
             {history.commits.slice(0, 30).map((c) => (
               <div className="bm-mem-version" key={c.sha}>
                 <div>
-                  <small>{new Date(c.date).toLocaleString(ui.locale)}</small>
+                  <small>{formatLocaleTimestamp(c.date, ui.locale)}</small>
                   <div>{c.message}</div>
                 </div>
                 <button
@@ -937,6 +1489,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
                           newCommitSha: string;
                         }>('/rollback', 'POST', { sha: c.sha });
                         setHistory(undefined);
+                        setActionError('');
                         apply(result.overview, path);
                       });
                   }}
@@ -945,7 +1498,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
                 </button>
               </div>
             ))}
-            <button disabled={blocked} onClick={() => setHistory(undefined)}>
+            <button disabled={blocked} onClick={closeHistory}>
               {t('close')}
             </button>
           </div>
@@ -1089,6 +1642,7 @@ function Settings({
   const [root, setRoot] = useState(o.root ?? '');
   const [lines, setLines] = useState(String(o.maxIndexLines ?? ''));
   const [bytes, setBytes] = useState(String(o.maxIndexBytes ?? ''));
+  const [storageError, setStorageError] = useState('');
   const ac = o.autoCompile;
   const scheduleMode = effectiveScheduleMode(ac);
   const weekdays = effectiveWeekdays(ac);
@@ -1199,7 +1753,7 @@ function Settings({
                   onChange={(e) => {
                     const next = e.target.value;
                     setTimeDraft(next);
-                    if (/^\d{2}:\d{2}$/.test(next)) {
+                    if (isValidScheduleTime(next)) {
                       updateAutoCompile({ scheduleMode, time: next, timezone, ...(scheduleMode === 'weekly' ? { weekdays } : {}) });
                     }
                   }}
@@ -1265,19 +1819,36 @@ function Settings({
           className="bm-mem-row"
           onSubmit={(e) => {
             e.preventDefault();
-            if (canSaveStorage)
-              save({
-                compiledWiki: {
-                  root: trimmedRoot,
-                  maxIndexLines: lines ? Number(lines) : undefined,
-                  maxIndexBytes: bytes ? Number(bytes) : undefined,
-                },
-              });
+            if (!canSaveStorage) return;
+            const validated = validateStorageSettings({
+              root,
+              maxIndexLines: lines,
+              maxIndexBytes: bytes,
+            });
+            if (!validated.ok) {
+              const msg =
+                validated.field === 'root'
+                  ? t('error.invalid_path')
+                  : validated.field === 'maxIndexLines'
+                    ? `${t('lines')}: 1–${WIKI_L1_HARD_MAX_LINES}`
+                    : `${t('bytes')}: 1024–${WIKI_L1_HARD_MAX_BYTES}`;
+              setStorageError(msg);
+              return;
+            }
+            setStorageError('');
+            save({ compiledWiki: validated.value });
           }}
         >
           <label>
             {t('root')}
-            <input required value={root} onChange={(e) => setRoot(e.target.value)} />
+            <input
+              required
+              value={root}
+              onChange={(e) => {
+                setRoot(e.target.value);
+                setStorageError('');
+              }}
+            />
           </label>
           <label>
             {t('lines')}
@@ -1287,7 +1858,10 @@ function Settings({
               max={WIKI_L1_HARD_MAX_LINES}
               value={lines}
               data-input="memorySettingsMaxLines"
-              onChange={(e) => setLines(e.target.value)}
+              onChange={(e) => {
+                setLines(e.target.value);
+                setStorageError('');
+              }}
             />
           </label>
           <label>
@@ -1297,11 +1871,19 @@ function Settings({
               min={1024}
               max={WIKI_L1_HARD_MAX_BYTES}
               value={bytes}
-              onChange={(e) => setBytes(e.target.value)}
+              onChange={(e) => {
+                setBytes(e.target.value);
+                setStorageError('');
+              }}
             />
           </label>
           <button type="submit" disabled={!canSaveStorage}>{t('save')}</button>
         </form>
+        {storageError && (
+          <div className="bm-mem-error" role="alert">
+            {storageError}
+          </div>
+        )}
       </details>
       <div className="bm-mem-row">
         <button onClick={history}>{t('history')}</button>
