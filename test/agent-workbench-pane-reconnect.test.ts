@@ -180,6 +180,34 @@ describe('agent-workbench-pane-reconnect 纯行为逻辑', () => {
     expect(terminalDisconnectAlert(state.status)).toBeNull();
   });
 
+  it('常驻轮询在稳态返回同一状态引用，避免每秒触发整面板重渲染', () => {
+    const connected = terminalConnectionWatchReducer(
+      initialTerminalConnectionWatchState(),
+      { type: 'poll', status: 'connected' },
+    );
+    expect(terminalConnectionWatchReducer(connected, { type: 'poll', status: 'connected' })).toBe(connected);
+
+    const error = terminalConnectionWatchReducer(
+      connected,
+      { type: 'poll', status: 'error' },
+    );
+    expect(terminalConnectionWatchReducer(error, { type: 'poll', status: 'error' })).toBe(error);
+
+    const reconnecting = terminalConnectionWatchReducer(
+      error,
+      { type: 'poll', status: 'reconnecting' },
+    );
+    expect(terminalConnectionWatchReducer(reconnecting, { type: 'poll', status: 'reconnecting' })).toBe(reconnecting);
+
+    let disconnected = terminalConnectionWatchReducer(
+      initialTerminalConnectionWatchState(),
+      { type: 'poll', status: 'disconnected' },
+    );
+    disconnected = terminalConnectionWatchReducer(disconnected, { type: 'poll', status: 'disconnected' });
+    expect(disconnected.status).toBe('disconnected');
+    expect(terminalConnectionWatchReducer(disconnected, { type: 'poll', status: 'disconnected' })).toBe(disconnected);
+  });
+
   it('断线文案与 CSS 变量映射随状态与中英文 locale 切换', () => {
     const zhReconnecting = terminalDisconnectBanner('reconnecting', 'zh');
     expect(zhReconnecting.colorVar).toBe('var(--warning)');

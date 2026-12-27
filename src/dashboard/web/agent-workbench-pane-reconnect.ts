@@ -215,6 +215,17 @@ export function terminalConnectionWatchReducer(
     case 'poll':
       switch (event.status) {
         case 'connected':
+          // 轮询每秒一拍且在面板存活期间常驻；稳态必须返回同一引用，否则
+          // useReducer 每拍都让整个终端面板无谓重渲染。
+          if (
+            state.status === 'connected'
+            && state.hasConnected
+            && state.initialDisconnectStreak === 0
+            && state.reconnectDisconnectStreak === 0
+            && !state.manualReconnecting
+          ) {
+            return state;
+          }
           return {
             status: 'connected',
             hasConnected: true,
@@ -223,6 +234,14 @@ export function terminalConnectionWatchReducer(
             manualReconnecting: false,
           };
         case 'error':
+          if (
+            state.status === 'error'
+            && state.initialDisconnectStreak === 0
+            && state.reconnectDisconnectStreak === 0
+            && !state.manualReconnecting
+          ) {
+            return state;
+          }
           return {
             ...state,
             status: 'error',
@@ -231,6 +250,13 @@ export function terminalConnectionWatchReducer(
             manualReconnecting: false,
           };
         case 'reconnecting':
+          if (
+            state.status === 'reconnecting'
+            && state.initialDisconnectStreak === 0
+            && state.reconnectDisconnectStreak === 0
+          ) {
+            return state;
+          }
           return {
             ...state,
             status: 'reconnecting',
@@ -247,6 +273,8 @@ export function terminalConnectionWatchReducer(
             reconnectDisconnectStreak: 0,
           };
         case 'disconnected': {
+          // 已经在断线态：重复读数不产生新状态（轮询常驻，避免每秒重渲染）。
+          if (state.status === 'disconnected') return state;
           if (state.status === 'reconnecting') {
             const nextStreak = state.reconnectDisconnectStreak + 1;
             if (nextStreak >= TERMINAL_RECONNECT_ESCALATE_TICKS) {
@@ -260,7 +288,7 @@ export function terminalConnectionWatchReducer(
             }
             return { ...state, reconnectDisconnectStreak: nextStreak };
           }
-          if (state.hasConnected || state.status === 'disconnected') {
+          if (state.hasConnected) {
             return {
               ...state,
               status: 'disconnected',
