@@ -65,6 +65,7 @@ export function substituteReadOnlySupportReason(
   // App retains the native isolatedDynamicTools contract. Every other adapter
   // fails closed rather than silently ignoring the policy.
   if (bot.cliId !== 'claude-code' && bot.cliId !== 'codex' && bot.cliId !== 'codex-app') return 'cli_unsupported';
+  if (bot.codexRpcInput) return 'launcher_unsupported';
   // Profiles can re-enable execution surfaces or replace the sanitized config.
   if ((bot.cliId === 'codex-app' || bot.cliId === 'codex') && bot.codexProfile) return 'launcher_unsupported';
   if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
