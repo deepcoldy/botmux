@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { NativeStatusRelayWitness } from '../../types.js';
 
 import { HcBackend } from './hc-backend.js';
@@ -17,7 +17,7 @@ import type { RemoteRunnerConfig } from './remote-runner-config.js';
 import type { RemoteRunnerBackendState } from './remote-runner-protocol.js';
 import { TmuxBackend } from './tmux-backend.js';
 import { TmuxPipeBackend } from './tmux-pipe-backend.js';
-import { managedTmuxCandidateSockets } from './tmux-socket.js';
+import { isValidTmuxSocketName, managedTmuxCandidateSockets } from './tmux-socket.js';
 import { ZellijBackend } from './zellij-backend.js';
 import { ZmxBackend } from './zmx-backend.js';
 import { HC_MIN_VERSION } from '../../setup/ensure-hc.js';
@@ -89,6 +89,16 @@ export function isStrongManagedHerdrAgentName(agentName: string): boolean {
  * authority for automatic destruction. Every close is followed by a probe so
  * Herdr command failures cannot silently turn into a duplicate CLI.
  */
+function recordedHerdrTarget(
+  target: PersistentBackendTarget | undefined,
+): { backendType: 'herdr'; sessionName: string; agentName: string } | undefined {
+  if (target?.backendType !== 'herdr') return undefined;
+  const sessionName = typeof target.sessionName === 'string' ? target.sessionName.trim() : '';
+  const agentName = typeof target.agentName === 'string' ? target.agentName.trim() : '';
+  if (!sessionName || !agentName) return undefined;
+  return { backendType: 'herdr', sessionName, agentName };
+}
+
 export function retireSupersededRecordedHerdrTarget(opts: {
   sessionId: string;
   ownershipScope?: string;
@@ -97,8 +107,8 @@ export function retireSupersededRecordedHerdrTarget(opts: {
   herdrConfig?: HerdrBackendConfig;
 }): void {
   if (opts.reuseRecordedHerdrTarget) return;
-  const recorded = opts.persistentBackendTarget;
-  if (recorded?.backendType !== 'herdr' || !recorded.agentName) return;
+  const recorded = recordedHerdrTarget(opts.persistentBackendTarget);
+  if (!recorded) return;
 
   const configuredSession = opts.herdrConfig?.sessionName?.trim();
   const replacementSessionName = configuredSession || HerdrBackend.managedSessionName();
@@ -215,7 +225,13 @@ export function resolveTmuxBackendGate(deps: {
 }): TmuxGateResolution {
   let probe = deps.probeSession();
   if (probe === 'unknown' && !deps.binaryOnPath()) {
-    if (deps.coldWithoutClient?.() !== true) {
+    let coldConfirmed = false;
+    try {
+      coldConfirmed = deps.coldWithoutClient?.() === true;
+    } catch {
+      coldConfirmed = false;
+    }
+    if (!coldConfirmed) {
       return {
         probe,
         available: false,
@@ -295,8 +311,16 @@ export interface HcGateResolution extends TmuxGateResolution {
 
 function recordedHcTarget(target: PersistentBackendTarget | undefined): HcTarget | undefined {
   if (target?.backendType !== 'hc') return undefined;
-  if (!target.sessionName.trim() || !target.hcSession.trim() || !target.socket) return undefined;
-  return target;
+  const sessionName = typeof target.sessionName === 'string' ? target.sessionName.trim() : '';
+  const hcSession = typeof target.hcSession === 'string' ? target.hcSession.trim() : '';
+  const socket = typeof target.socket === 'string' ? target.socket.trim() : '';
+  if (!sessionName || !hcSession || !socket || !isAbsolute(socket) || socket.includes('\0')) {
+    return undefined;
+  }
+  if (sessionName === target.sessionName && hcSession === target.hcSession && socket === target.socket) {
+    return target;
+  }
+  return { backendType: 'hc', sessionName, hcSession, socket };
 }
 
 /**
@@ -368,6 +392,12 @@ export type TmuxHcGateResolution =
  * tmux failure. A live or indeterminate tmux pane never triggers hc creation.
  * Both failures are retained so the final card diagnoses the real joint outage.
  */
+function errorReason(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name || '未知错误';
+  const text = String(err);
+  return text || '未知错误';
+}
+
 export async function resolveTmuxWithHcFallback(deps: {
   tmux: () => TmuxGateResolution;
   prepareHc: () => Promise<{ ok: true } | { ok: false; reason: string }>;
@@ -379,33 +409,58 @@ export async function resolveTmuxWithHcFallback(deps: {
   if (tmux.available || tmux.hasExistingSession || tmux.existingSessionUnknown) {
     return { action: 'tmux', resolution: tmux };
   }
-  if (tmux.hcFallbackAllowed === false) {
+  const tmuxReason = tmux.reason || '不可用';
+  if (tmux.hcFallbackAllowed === false || tmux.probe !== 'missing') {
     return {
       action: 'unavailable',
-      reason: `tmux：${tmux.reason}；hc：为避免在旧会话仍可能存活时创建重复 CLI，本次未执行回退`,
+      reason: `tmux：${tmuxReason}；hc：为避免在旧会话仍可能存活时创建重复 CLI，本次未执行回退`,
     };
   }
-  const incompatible = deps.hcCompatibility?.();
+  let incompatible: string | undefined;
+  try {
+    incompatible = deps.hcCompatibility?.();
+  } catch (err) {
+    return {
+      action: 'unavailable',
+      reason: `tmux：${tmuxReason}；hc：${errorReason(err)}`,
+    };
+  }
   if (incompatible) {
     return {
       action: 'unavailable',
-      reason: `tmux：${tmux.reason || '不可用'}；hc：${incompatible}`,
+      reason: `tmux：${tmuxReason}；hc：${incompatible}`,
     };
   }
-  const prepared = await deps.prepareHc();
+  let prepared: { ok: true } | { ok: false; reason: string };
+  try {
+    prepared = await deps.prepareHc();
+  } catch (err) {
+    return {
+      action: 'unavailable',
+      reason: `tmux：${tmuxReason}；hc 自动准备：${errorReason(err)}`,
+    };
+  }
   if (!prepared.ok) {
     return {
       action: 'unavailable',
-      reason: `tmux：${tmux.reason || '不可用'}；hc 自动准备：${prepared.reason}`,
+      reason: `tmux：${tmuxReason}；hc 自动准备：${prepared.reason}`,
     };
   }
-  const hc = deps.hc();
+  let hc: HcGateResolution;
+  try {
+    hc = deps.hc();
+  } catch (err) {
+    return {
+      action: 'unavailable',
+      reason: `tmux：${tmuxReason}；hc：${errorReason(err)}`,
+    };
+  }
   if (hc.target && (hc.available || hc.hasExistingSession || hc.existingSessionUnknown)) {
     return { action: 'hc', resolution: hc };
   }
   return {
     action: 'unavailable',
-    reason: `tmux：${tmux.reason || '不可用'}；hc：${hc.reason || '不可用'}`,
+    reason: `tmux：${tmuxReason}；hc：${hc.reason || '不可用'}`,
   };
 }
 
@@ -573,6 +628,64 @@ export interface SelectedSessionBackend {
   createdHerdrSessionName?: string;
 }
 
+function isSafeTmuxSocketSegment(socketName: string): boolean {
+  return socketName.trim() === socketName
+    && isValidTmuxSocketName(socketName)
+    && !socketName.includes('..');
+}
+
+function isScopedTmuxRelayReattach(opts: {
+  sessionId: string;
+  sessionName: string;
+  hasExistingSession?: boolean;
+  tmuxSocketName?: string;
+  tmuxSocketRoot?: string;
+  target?: PersistentBackendTarget;
+  witness: NativeStatusRelayWitness;
+}): boolean {
+  const { target, witness } = opts;
+  if (opts.hasExistingSession !== true || target?.backendType !== 'tmux') return false;
+  if (target.sessionName !== opts.sessionName) return false;
+  if (witness.sessionId !== opts.sessionId) return false;
+  if (!witness.route || witness.route.sessionName !== opts.sessionName) return false;
+
+  const rawSocketRoot = target.socketRoot;
+  if (typeof rawSocketRoot !== 'string' || rawSocketRoot.length === 0
+    || rawSocketRoot.trim() !== rawSocketRoot || !isAbsolute(rawSocketRoot)
+    || rawSocketRoot.includes('\0')) {
+    return false;
+  }
+  const resolvedRoot = resolve(rawSocketRoot);
+  if (opts.tmuxSocketRoot !== undefined) {
+    if (typeof opts.tmuxSocketRoot !== 'string' || opts.tmuxSocketRoot.length === 0
+      || opts.tmuxSocketRoot.trim() !== opts.tmuxSocketRoot || !isAbsolute(opts.tmuxSocketRoot)
+      || opts.tmuxSocketRoot.includes('\0')) {
+      return false;
+    }
+    if (resolve(opts.tmuxSocketRoot) !== resolvedRoot) return false;
+  }
+
+  const targetSocketName = target.socketName ?? undefined;
+  const callerSocketName = opts.tmuxSocketName ?? undefined;
+  if (targetSocketName !== callerSocketName) return false;
+  if (targetSocketName !== undefined && !isSafeTmuxSocketSegment(targetSocketName)) return false;
+
+  const rawSocketPath = witness.route.socketPath;
+  if (typeof rawSocketPath !== 'string' || rawSocketPath.length === 0
+    || rawSocketPath.trim() !== rawSocketPath || !isAbsolute(rawSocketPath)
+    || rawSocketPath.includes('\0')) {
+    return false;
+  }
+  const resolvedSocketPath = resolve(rawSocketPath);
+  const rel = relative(resolvedRoot, resolvedSocketPath);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+    return false;
+  }
+
+  const expectedSocketBasename = targetSocketName ?? 'default';
+  return basename(resolvedSocketPath) === expectedSocketBasename;
+}
+
 export function selectSessionBackend(opts: {
   sessionId: string;
   backendType: BackendType;
@@ -626,11 +739,12 @@ export function selectSessionBackend(opts: {
   }
 
   if (opts.backendType === 'riff') {
-    if (!opts.backendConfig) {
-      throw new Error('riff backend requires backendConfig (baseUrl, etc.)');
+    const riffConfig = opts.backendConfig as RiffBackendConfig | undefined;
+    if (!riffConfig || typeof riffConfig.baseUrl !== 'string' || riffConfig.baseUrl.trim().length === 0) {
+      throw new Error('riff backend requires backendConfig (non-empty baseUrl)');
     }
     return {
-      backend: new RiffBackend(opts.backendConfig as RiffBackendConfig, opts.sessionId),
+      backend: new RiffBackend(riffConfig, opts.sessionId),
       isTmuxMode: false,
       isPipeMode: false,
       isZellijMode: false,
@@ -640,8 +754,10 @@ export function selectSessionBackend(opts: {
   if (opts.backendType === 'zmx') {
     const recorded = opts.persistentBackendTarget?.backendType === 'zmx'
       ? opts.persistentBackendTarget : undefined;
-    const sessionName = recorded?.sessionName ?? ZmxBackend.sessionName(opts.sessionId);
-    const socketDir = recorded?.socketDir ?? resolveZmxSocketDir();
+    const recordedSessionName = typeof recorded?.sessionName === 'string' ? recorded.sessionName.trim() : '';
+    const recordedSocketDir = typeof recorded?.socketDir === 'string' ? recorded.socketDir.trim() : '';
+    const sessionName = recordedSessionName || ZmxBackend.sessionName(opts.sessionId);
+    const socketDir = recordedSocketDir || resolveZmxSocketDir();
     const reattach = opts.hasExistingSession ?? ZmxBackend.hasSession(sessionName, zmxEnv(process.env, socketDir));
     return {
       backend: new ZmxBackend(sessionName, {
@@ -709,17 +825,14 @@ export function selectSessionBackend(opts: {
     // and converge back to the machine-wide Botmux-managed session.
     const recorded = opts.reuseRecordedHerdrTarget === false
       ? undefined
-      : opts.persistentBackendTarget?.backendType === 'herdr'
-        && opts.persistentBackendTarget.agentName
-        ? opts.persistentBackendTarget
-        : undefined;
+      : recordedHerdrTarget(opts.persistentBackendTarget);
     if (recorded) {
       const hostProbe = HerdrBackend.probeSession(recorded.sessionName);
       if (hostProbe === 'unknown') {
         throw new Error(`recorded herdr session ${recorded.sessionName} probe inconclusive`);
       }
       if (hostProbe === 'exists') {
-        const agentProbe = HerdrBackend.probeAgent(recorded.sessionName, recorded.agentName!);
+        const agentProbe = HerdrBackend.probeAgent(recorded.sessionName, recorded.agentName);
         if (agentProbe === 'unknown') {
           throw new Error(`recorded herdr agent ${recorded.sessionName}/${recorded.agentName} probe inconclusive`);
         }
@@ -861,7 +974,19 @@ export function selectSessionBackend(opts: {
       sessionName: hcTerminalName(opts.sessionId),
       ...hcCoreAddress(hcCorePaths(process.env)),
     };
-    const reattach = opts.hasExistingSession ?? probeHcTerminal(target) === 'exists';
+    let reattach: boolean;
+    if (opts.hasExistingSession !== undefined) {
+      reattach = opts.hasExistingSession;
+    } else {
+      const probe = probeHcTerminal(target);
+      if (probe === 'unknown') {
+        throw new Error(
+          `hc terminal ${target.sessionName} probe inconclusive; `
+          + 'refusing to cold-start over a possibly live terminal',
+        );
+      }
+      reattach = probe === 'exists';
+    }
     return {
       backend: new HcBackend(target, {
         sessionId: opts.sessionId,
@@ -888,8 +1013,15 @@ export function selectSessionBackend(opts: {
   const witness = opts.nativeStatusRelayWitness;
   if (witness) {
     const target = opts.persistentBackendTarget;
-    if (opts.hasExistingSession !== true || target?.backendType !== 'tmux' || target.sessionName !== sessionName
-      || !target.socketRoot || witness.sessionId !== opts.sessionId || witness.route.sessionName !== sessionName) {
+    if (!target || !isScopedTmuxRelayReattach({
+      sessionId: opts.sessionId,
+      sessionName,
+      hasExistingSession: opts.hasExistingSession,
+      tmuxSocketName: socketName,
+      tmuxSocketRoot: opts.tmuxSocketRoot,
+      target,
+      witness,
+    })) {
       throw new Error('Refusing unscoped native tmux relay reattachment');
     }
     return {
