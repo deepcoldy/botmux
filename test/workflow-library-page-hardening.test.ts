@@ -815,6 +815,132 @@ describe('TemplateRunPanel 启动锁、卸载守卫、畸形 issues 收窄与拉
     act(() => { renderer.unmount(); });
   });
 
+  it('launch 失败后修改参数再重试：作废旧草稿并按新参数重新 /run，不静默复用旧草稿', async () => {
+    const detail = makeDetail({
+      workflowId: 'wf_reedit',
+      displayName: '改参重试模板',
+      inputs: { shared: { type: 'string', required: true } },
+    });
+    let runCalls = 0;
+    const runParams: Array<Record<string, string> | undefined> = [];
+    const launchedRunIds: string[] = [];
+
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      if (url.endsWith('/library/wf_reedit')) return jsonResponse({ ok: true, template: detail });
+      if (url === '/api/v3/orchestration/bots') return jsonResponse({ ok: true, bots: [] });
+      if (url === '/api/v3/orchestration/initiator') return jsonResponse({ ok: true, initiator: { openId: 'ou_owner', source: 'dashboard-local' } });
+      if (url.startsWith('/api/v3/orchestration/projects?')) return jsonResponse({ ok: true, project: { kind: 'default', dir: '/repo/p1' } });
+      if (url.endsWith('/library/wf_reedit/run')) {
+        runCalls += 1;
+        runParams.push((body?.params as Record<string, string> | undefined) ?? undefined);
+        const runId = runCalls === 1 ? 'draft-old' : 'draft-new';
+        return jsonResponse({ ok: true, draft: { runId, version: 2, phase: 'flow_confirmed', title: '改参重试模板' } });
+      }
+      const launchMatch = url.match(/\/drafts\/([^/]+)\/launch$/);
+      if (launchMatch) {
+        const runId = launchMatch[1]!;
+        launchedRunIds.push(runId);
+        if (runId === 'draft-old') return jsonResponse({ ok: false, error: 'daemon_offline' }, 502);
+        return jsonResponse({ ok: true, draft: { runId, version: 3, phase: 'launching' } });
+      }
+      return jsonResponse({ ok: false, error: 'not_found' }, 404);
+    });
+
+    locationStub.hash = '#/workflows/library/wf_reedit';
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(WorkflowTemplatePage, { workflowId: 'wf_reedit' }));
+    });
+    await flush();
+
+    const paramInput = renderer.root.find((n) => n.type === 'input' && n.props.id === 'wfl-param-shared');
+    await act(async () => { paramInput.props.onChange({ target: { value: 'first-value' } }); });
+    await act(async () => {
+      renderer.root.find((n) => n.type === 'button' && n.props.className === 'primary').props.onClick();
+    });
+    await flush();
+    expect(runCalls).toBe(1);
+    expect(launchedRunIds).toEqual(['draft-old']);
+
+    // launch 失败后改了参数：表单已显示新值，重试必须用新参数新建草稿
+    await act(async () => { paramInput.props.onChange({ target: { value: 'second-value' } }); });
+    await act(async () => {
+      renderer.root.find((n) => n.type === 'button' && n.props.className === 'primary').props.onClick();
+    });
+    await flush();
+
+    expect(runCalls).toBe(2);
+    expect(runParams[1]).toEqual({ shared: 'second-value' });
+    // 旧草稿不再被第二次 launch，新草稿 launch 成功后跳转
+    expect(launchedRunIds).toEqual(['draft-old', 'draft-new']);
+    expect(locationStub.hash).toBe('#/workflows/drafts/draft-new');
+
+    act(() => { renderer.unmount(); });
+  });
+
+  it('launch 失败后切换项目再重试：按新项目重新 /run，不复用绑定旧项目的草稿', async () => {
+    const detail = makeDetail({ workflowId: 'wf_reproj', displayName: '换项目重试模板' });
+    const runProjects: Array<string | undefined> = [];
+    const launchedRunIds: string[] = [];
+    let runCalls = 0;
+
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      if (url.endsWith('/library/wf_reproj')) return jsonResponse({ ok: true, template: detail });
+      if (url === '/api/v3/orchestration/bots') return jsonResponse({ ok: true, bots: [] });
+      if (url === '/api/v3/orchestration/initiator') return jsonResponse({ ok: true, initiator: { openId: 'ou_owner', source: 'dashboard-local' } });
+      if (url.startsWith('/api/v3/orchestration/projects?')) {
+        return jsonResponse({
+          ok: true,
+          project: { kind: 'pick', candidates: [{ path: '/repo/a', name: 'A' }, { path: '/repo/b', name: 'B' }] },
+        });
+      }
+      if (url.endsWith('/library/wf_reproj/run')) {
+        runCalls += 1;
+        runProjects.push(typeof body?.project === 'string' ? body.project : undefined);
+        const runId = runCalls === 1 ? 'draft-a' : 'draft-b';
+        return jsonResponse({ ok: true, draft: { runId, version: 2, phase: 'flow_confirmed', title: '换项目重试模板' } });
+      }
+      const launchMatch = url.match(/\/drafts\/([^/]+)\/launch$/);
+      if (launchMatch) {
+        const runId = launchMatch[1]!;
+        launchedRunIds.push(runId);
+        if (runId === 'draft-a') return jsonResponse({ ok: false, error: 'daemon_offline' }, 502);
+        return jsonResponse({ ok: true, draft: { runId, version: 3, phase: 'launching' } });
+      }
+      return jsonResponse({ ok: false, error: 'not_found' }, 404);
+    });
+
+    locationStub.hash = '#/workflows/library/wf_reproj';
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(WorkflowTemplatePage, { workflowId: 'wf_reproj' }));
+    });
+    await flush();
+
+    const projectSelect = renderer.root.find((n) => n.type === 'select' && n.props.id === 'wfl-project');
+    await act(async () => { projectSelect.props.onChange({ target: { value: '/repo/a' } }); });
+    await act(async () => {
+      renderer.root.find((n) => n.type === 'button' && n.props.className === 'primary').props.onClick();
+    });
+    await flush();
+    expect(runCalls).toBe(1);
+    expect(runProjects).toEqual(['/repo/a']);
+
+    await act(async () => { projectSelect.props.onChange({ target: { value: '/repo/b' } }); });
+    await act(async () => {
+      renderer.root.find((n) => n.type === 'button' && n.props.className === 'primary').props.onClick();
+    });
+    await flush();
+
+    expect(runCalls).toBe(2);
+    expect(runProjects).toEqual(['/repo/a', '/repo/b']);
+    expect(launchedRunIds).toEqual(['draft-a', 'draft-b']);
+
+    act(() => { renderer.unmount(); });
+  });
+
   it('同一 tick 双击只发 1 次 /run，卸载后延迟返回的响应绝不劫持 location.hash', async () => {
     const detail = makeDetail({ workflowId: 'wf_double', displayName: '双击测试' });
     const runDeferred = deferred<Response>();

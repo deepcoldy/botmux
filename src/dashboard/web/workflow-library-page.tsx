@@ -496,6 +496,9 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
   // Editing a field clears its own error (and the form-level notice).
   const setValue = (name: string, value: string) => {
     if (FORBIDDEN_PARAM_KEYS.has(name)) return;
+    // The draft is already created with the previous params; an edit means the
+    // next start must create a fresh draft instead of reusing the stale one.
+    setPendingDraft(null);
     setValues((currentValues) => {
       const next = Object.assign(createParamValueStore(), currentValues);
       next[name] = value;
@@ -530,7 +533,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
     if (hasRequiredUnsupported) {
       setFieldErrors(new Set(requiredUnsupported.map((field) => field.name)));
       setNotice({
-        text: trRef.current('workflow.library.unsupportedParams', { names: requiredUnsupported.map((field) => field.name).join('、') }),
+        text: trRef.current('workflow.library.unsupportedRequiredParams', { names: requiredUnsupported.map((field) => field.name).join('、') }),
         error: true,
       });
       return;
@@ -606,7 +609,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
         <span className="sect-head-hint">{tr('workflow.library.runHint', { version: current.humanVersion })}</span>
       </div>
       <p className="muted">{entry.savedFromDraft ? tr('workflow.library.runFromDraftVersion') : tr('workflow.library.runNoConfirm')}</p>
-      <ProjectField id="wfl-project" check={projectCheck} picked={pickedProject} onPick={setPickedProject} onRetry={retryProjects} />
+      <ProjectField id="wfl-project" check={projectCheck} picked={pickedProject} onPick={(projectId) => { setPendingDraft(null); setPickedProject(projectId); }} onRetry={retryProjects} />
       <div className="wfd-form wfl-param-form">
         {fields.map((field) => {
           const id = `wfl-param-${field.name}`;

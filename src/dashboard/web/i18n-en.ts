@@ -7698,6 +7698,7 @@ export const en: Record<keyof typeof zh, string> = {
   "workflow.library.yes": "Yes",
   "workflow.library.no": "No",
   "workflow.library.unsupportedParams": "These parameters are objects or lists and use their defaults here: {names}",
+  "workflow.library.unsupportedRequiredParams": "These required parameters are objects or lists and cannot be filled in on this page, so it cannot be started here: {names}. Run it in a Feishu conversation and provide the parameters as JSON.",
   "workflow.library.runInitiatorNote": "You are the initiator of this run: you join the group as its owner.",
   "workflow.library.saveFromRun": "Save as template",
   "workflow.copy.action": "Copy as new workflow",
