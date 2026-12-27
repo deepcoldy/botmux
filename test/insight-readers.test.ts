@@ -308,6 +308,127 @@ describe('insight span readers', () => {
     });
   });
 
+  it('resolves same message.id placeholder → settlement as one whole usage point', () => {
+    const path = fp('claude-proxy.jsonl');
+    const usageLine = (stopReason: string | null, usage: Record<string, number>) => JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-27T01:00:01.000Z',
+      message: {
+        id: 'msg_proxy',
+        role: 'assistant',
+        model: 'proxy-model',
+        stop_reason: stopReason,
+        usage,
+        content: [{ type: 'text', text: 'hi' }],
+      },
+    });
+    writeFileSync(path, [
+      JSON.stringify({ type: 'user', timestamp: '2026-12-27T01:00:00.000Z', message: { role: 'user', content: 'go' } }),
+      // message_start placeholder: full context as input, no cache reads.
+      usageLine(null, { input_tokens: 498_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }),
+      // Terminal settlement for the same id: incremental input + cache reads.
+      usageLine('end_turn', { input_tokens: 2_355, output_tokens: 12_000, cache_read_input_tokens: 659_332, cache_creation_input_tokens: 0 }),
+    ].join('\n') + '\n', 'utf-8');
+
+    const parsed = parseClaudeInsight(path);
+    expect(parsed.turnContext).toHaveLength(1);
+    expect(parsed.turnContext?.[0]).toEqual({
+      turnIndex: 0,
+      inputTokens: 2_355,
+      outputTokens: 12_000,
+      cacheReadTokens: 659_332,
+      cacheCreateTokens: 0,
+      contextTokens: 661_687,
+      totalTokens: 673_687,
+      model: 'proxy-model',
+    });
+  });
+
+  it('does not field-merge a later null placeholder over a terminal insight point', () => {
+    const path = fp('claude-proxy-late.jsonl');
+    const line = (stopReason: string | null, input: number, cacheRead: number) => JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-27T01:00:01.000Z',
+      message: {
+        id: 'msg_proxy',
+        role: 'assistant',
+        stop_reason: stopReason,
+        usage: { input_tokens: input, output_tokens: 1, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 0 },
+        content: [{ type: 'text', text: 'hi' }],
+      },
+    });
+    writeFileSync(path, [
+      JSON.stringify({ type: 'user', timestamp: '2026-12-27T01:00:00.000Z', message: { role: 'user', content: 'go' } }),
+      line('end_turn', 2_355, 659_332),
+      line(null, 498_000, 0),
+    ].join('\n') + '\n', 'utf-8');
+
+    const parsed = parseClaudeInsight(path);
+    expect(parsed.turnContext?.[0]).toMatchObject({
+      inputTokens: 2_355,
+      cacheReadTokens: 659_332,
+      contextTokens: 661_687,
+    });
+  });
+
+  it('keeps identical native multi-block lines for one message.id as one point', () => {
+    const path = fp('claude-blocks.jsonl');
+    const line = JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-27T01:00:01.000Z',
+      message: {
+        id: 'msg_native',
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 4 },
+        content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }],
+      },
+    });
+    writeFileSync(path, [
+      JSON.stringify({ type: 'user', timestamp: '2026-12-27T01:00:00.000Z', message: { role: 'user', content: 'run' } }),
+      line,
+      line,
+    ].join('\n') + '\n', 'utf-8');
+
+    const parsed = parseClaudeInsight(path);
+    expect(parsed.turnContext?.[0]).toEqual({
+      turnIndex: 0,
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 30,
+      cacheCreateTokens: 4,
+      contextTokens: 134,
+      totalTokens: 154,
+    });
+  });
+
+  it('still merges distinct message.id points within one turn in fold order', () => {
+    const path = fp('claude-two-messages.jsonl');
+    const line = (id: string, input: number, output: number) => JSON.stringify({
+      type: 'assistant',
+      timestamp: '2026-12-27T01:00:01.000Z',
+      message: {
+        id,
+        role: 'assistant',
+        stop_reason: 'tool_use',
+        usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        content: [{ type: 'tool_use', id: `${id}_tool`, name: 'Bash', input: {} }],
+      },
+    });
+    writeFileSync(path, [
+      JSON.stringify({ type: 'user', timestamp: '2026-12-27T01:00:00.000Z', message: { role: 'user', content: 'run' } }),
+      line('m1', 100, 20),
+      line('m2', 200, 40),
+    ].join('\n') + '\n', 'utf-8');
+
+    const parsed = parseClaudeInsight(path);
+    // Distinct assistant messages in one turn: later point wins fields.
+    expect(parsed.turnContext?.[0]).toMatchObject({
+      inputTokens: 200,
+      outputTokens: 40,
+    });
+  });
+
   it('pairs Codex calls by call_id and extracts wrapper duration/exit status safely', () => {
     const path = fp('codex.jsonl');
     writeFileSync(path, [
