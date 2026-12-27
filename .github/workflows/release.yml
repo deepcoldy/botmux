@@ -1423,6 +1423,9 @@ jobs:
         run: |
           set -euo pipefail
           jobs_json="$RUNNER_TEMP/desktop-retry-jobs.json"
+          # 20700s = 345m, kept below the job-level 360m timeout so the loop's
+          # own fail-closed deadline fires first. 15s polling stays well under
+          # the GITHUB_TOKEN REST rate limit for this single jobs endpoint.
           wait_seconds="${DESKTOP_WAIT_SECONDS:-20700}"
           poll_interval="${DESKTOP_POLL_INTERVAL:-15}"
           deadline=$((SECONDS + wait_seconds))
