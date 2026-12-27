@@ -109,6 +109,49 @@ function provenSessionMap(key: string, create: boolean) {
   return turns;
 }
 
+/** Local/person revocation fence captured once at publication and shared across
+ *  a primary identity and all of its companions. */
+export interface ProvenRevocationFence {
+  readonly openId?: string;
+  readonly authEpoch?: number;
+  readonly personKey?: string;
+  readonly personEpoch?: number;
+}
+
+function atomicWritePrivateSync(filePath: string, data: string | Buffer, mode: number): void {
+  atomicWriteFileSync(filePath, data, { mode, followTargetSymlink: false });
+}
+
+export function captureProvenRevocationFence(
+  openId: string | undefined,
+  deps: {
+    readEpoch?: (key: string) => number;
+    lookupPerson?: (id: string) => { unionId: string } | undefined;
+  } = {},
+): ProvenRevocationFence {
+  if (!openId) return Object.freeze({});
+  const readEpoch = deps.readEpoch ?? readCliAuthEpoch;
+  const lookupPerson = deps.lookupPerson ?? personOf;
+  const personBefore = lookupPerson(openId);
+  const authBefore = readEpoch(openId);
+  const personEpochBefore = personBefore ? readEpoch(personBefore.unionId) : undefined;
+  const authAfter = readEpoch(openId);
+  const personAfter = lookupPerson(openId);
+  const personEpochAfter = personAfter ? readEpoch(personAfter.unionId) : undefined;
+  if (
+    authAfter !== authBefore
+    || personAfter?.unionId !== personBefore?.unionId
+    || personEpochAfter !== personEpochBefore
+  ) {
+    throw new Error('cli_authorization_changed');
+  }
+  return Object.freeze({
+    openId,
+    authEpoch: authAfter,
+    ...(personAfter ? { personKey: personAfter.unionId, personEpoch: personEpochAfter } : {}),
+  });
+}
+
 /** Store one proven identity env body. Called at the same publication points
  *  that used to write a per-turn snapshot file. */
 export function rememberProvenIdentityContent(
@@ -117,20 +160,27 @@ export function rememberProvenIdentityContent(
   turnId: string,
   tool: IdentityTool,
   body: string,
+  revocationFence?: ProvenRevocationFence,
 ): void {
   if (tool !== 'lark-cli' && bytecloudExportBlocked(sessionDataDir, sessionId)) return;
+  const openId = stampedOpenId(body);
+  const denied = body.split('\n').includes(`${MODE_VAR}='denied'`);
+  // Denials carry no credential and must remain readable after a revocation;
+  // only granted snapshots are fenced by the shared auth epoch.
+  const fence: ProvenRevocationFence = !denied
+    ? (revocationFence ?? captureProvenRevocationFence(openId))
+    : {};
   const key = provenSessionKey(sessionDataDir, sessionId);
   const turns = provenSessionMap(key, true)!;
   const tools = turns.get(turnId) ?? {};
-  const openId = stampedOpenId(body);
-  const denied = body.split('\n').includes(`${MODE_VAR}='denied'`);
-  const person = openId && !denied ? personOf(openId) : undefined;
   tools[tool] = {
     body,
-    // Denials carry no credential and must remain readable after a revocation;
-    // only granted snapshots are fenced by the shared auth epoch.
-    ...(openId && !denied ? { openId, authEpoch: readCliAuthEpoch(openId) } : {}),
-    ...(person ? { personKey: person.unionId, personEpoch: readCliAuthEpoch(person.unionId) } : {}),
+    ...(fence.openId !== undefined && fence.authEpoch !== undefined
+      ? { openId: fence.openId, authEpoch: fence.authEpoch }
+      : {}),
+    ...(fence.personKey !== undefined && fence.personEpoch !== undefined
+      ? { personKey: fence.personKey, personEpoch: fence.personEpoch }
+      : {}),
   };
   turns.set(turnId, tools);
 }
@@ -234,6 +284,14 @@ function dropMatchingEnvFiles(dir: string, openId: string): number {
     for (const name of COMPANION_TOOLS) {
       const companion = join(parent, `${name}.env`);
       try {
+        const stat = lstatSync(companion);
+        // Never dereference a symlink when inspecting companion snapshots.
+        if (stat.isSymbolicLink()) {
+          rmSync(companion, { force: true });
+          dropped += 1;
+          continue;
+        }
+        if (!stat.isFile()) continue;
         const text = readFileSync(companion, 'utf8');
         const stamped = stampedOpenId(text);
         if (stamped !== undefined && stamped !== openId) continue;
@@ -341,7 +399,7 @@ export function requireMeegoConsentForPublishedIdentities(sessionDataDir: string
       const after = bodyWithRequiredMeegoConsent(before, openId);
       if (!after) continue;
       try {
-        atomicWriteFileSync(path, after, { mode: 0o600 });
+        atomicWritePrivateSync(path, after, 0o600);
         changed += 1;
       } catch {
         // If the old snapshot cannot be fenced, it must not remain executable.
@@ -552,17 +610,17 @@ export function publishActiveTurn(
     // atomically together, and a reader landing between writes would see a
     // turn from one generation with a caller from another (a cross-principal
     // misattribution).
-    atomicWriteFileSync(
+    atomicWritePrivateSync(
       sessionActiveTurnPath(sessionDataDir, sessionId),
       `${turnId ?? ''}\n${callerOpenId ?? ''}\n${identityTurnId ? identityTurnKey(identityTurnId) : ''}\n${identityTurnId ?? ''}\n`,
-      { mode: 0o600 },
+      0o600,
     );
   } catch (error) {
     if (runAsTurn) throw error;
     // Ordinary turns keep the legacy best-effort marker behavior.
   }
   try {
-    atomicWriteFileSync(
+    atomicWritePrivateSync(
       sessionActiveTurnIdentityPath(sessionDataDir, sessionId),
       `${JSON.stringify({
         turnId: turnId ?? null,
@@ -570,7 +628,7 @@ export function publishActiveTurn(
         ...(callerOpenId ? { callerOpenId } : {}),
         identityTurnId: identityTurnId ?? null,
       })}\n`,
-      { mode: 0o600 },
+      0o600,
     );
   } catch { /* best-effort: the reader stays silent without a frozen identity */ }
 }
@@ -1351,36 +1409,52 @@ export function writeSessionIdentity(
   const path = sessionIdentityPath(sessionDataDir, sessionId, identity.tool, identity.turnId);
   if (model === 'proven') {
     if (!identity.turnId) throw new Error('[cli-identity] proven identity requires a turn id');
-    rememberProvenIdentityContent(sessionDataDir, sessionId, identity.turnId, identity.tool, body);
+    const revocationFence = isDeniedIdentity(identity)
+      ? undefined
+      : captureProvenRevocationFence('openId' in identity ? identity.openId : undefined);
+    rememberProvenIdentityContent(sessionDataDir, sessionId, identity.turnId, identity.tool, body, revocationFence);
     // Companion mirror for the Codebase and Bits CLIs: keep memory and disk
     // branches in agreement whenever bytedcli publishes, so they never disagree.
+    // All companions share the primary's immutable revocation fence so a
+    // concurrent /logout all retires every tool of this publication together.
     if (identity.tool === 'bytedcli') {
       for (const companion of companionsOf(identity)) {
-        rememberProvenIdentityContent(sessionDataDir, sessionId, identity.turnId, companion.tool,
-          renderIdentityEnv(companion));
+        rememberProvenIdentityContent(
+          sessionDataDir,
+          sessionId,
+          identity.turnId,
+          companion.tool,
+          renderIdentityEnv(companion),
+          revocationFence,
+        );
       }
     }
     return path;
   }
   const singlePath = join(sessionIdentityDataDir(sessionDataDir, sessionId), `${identity.tool}.env`);
   mkdirSync(dirname(singlePath), { recursive: true, mode: 0o700 });
-  atomicWriteFileSync(singlePath, body, { mode: 0o600 });
+  atomicWritePrivateSync(singlePath, body, 0o600);
   // Companions: every bytedcli publication (grant OR refusal) is mirrored for
   // the Codebase and Bits CLIs, so they can never disagree about whose turn it
   // is. Files cannot be committed atomically; if a mirror fails, take the
-  // bytedcli file down with it rather than leave a granted bytedcli next to a
-  // stale companion identity (an absent file is a refusal for every wrapper).
+  // bytedcli file and all companion files down with it rather than leave a
+  // granted primary or partial companion next to a stale identity (an absent
+  // file is a refusal for every wrapper).
   if (identity.tool === 'bytedcli') {
     try {
       for (const companion of companionsOf(identity)) {
-        atomicWriteFileSync(
+        atomicWritePrivateSync(
           sessionIdentityPath(sessionDataDir, sessionId, companion.tool),
           renderIdentityEnv(companion) + epochStamp,
-          { mode: 0o600 },
+          0o600,
         );
       }
     } catch (e) {
       try { rmSync(singlePath, { force: true }); } catch { /* best-effort */ }
+      for (const companionTool of COMPANION_TOOLS) {
+        try { rmSync(sessionIdentityPath(sessionDataDir, sessionId, companionTool), { force: true }); }
+        catch { /* best-effort */ }
+      }
       throw e;
     }
   }
@@ -1418,12 +1492,14 @@ export function codebaseCompanionOf(identity: BytedCliIdentity | DeniedIdentity)
       tool: CODEBASE_COMPANION_TOOL,
       mode: 'denied',
       ...turn,
+      ...(identity.openId ? { openId: identity.openId } : {}),
       message: 'botmux: ByteCloud 已授权，但本轮未能换取 Codebase 身份（Codebase JWT），codebase 命令未执行；请稍后重试，不会改用机器自己的 Codebase 登录。',
     };
   }
   return {
     tool: CODEBASE_COMPANION_TOOL,
     codeJwt: identity.codeJwt,
+    ...(identity.home ? { home: identity.home } : {}),
     ...turn,
     ...(identity.openId ? { openId: identity.openId } : {}),
   };
@@ -1801,6 +1877,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // as a file, this exec must read and refresh that file too.
     `    if [ "$__botmux_sc_w1" = meego ]; then __botmux_meego_file_store "$${MEEGO_HOME_VAR}" || exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
     `    __botmux_mg_store="$${MEEGO_HOME_VAR}/${MEEGO_STORE_DIR}"`,
+    '    __botmux_mg_link="$__botmux_home/.meegle"',
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
     '    __botmux_mg_access=$(__botmux_meego_access) || __botmux_mg_access=',
     // The login is the person's, shared by their bots; this bot may use it only
@@ -1810,6 +1887,10 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // that actually need authentication; `meego login` asks botmux below.
     '    __botmux_mg_shared=',
     '    __botmux_mg_detached=',
+    '    __botmux_mg_consented=',
+    `    if [ -z "$${MEEGO_CONSENT_VAR}" ]; then`,
+    '      __botmux_mg_consented=1',
+    '    fi',
     `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ]; then`,
     '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
     '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_shared=1; fi',
@@ -1825,14 +1906,31 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tenant=',
     `      if [ -n "$${UNATTENDED_VAR}" ]; then`,
     '        __botmux_auth_request --provider meego --unattended ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
-    `        if [ $? -ne 0 ]; then printf '%s\\n' ${shellSingleQuote(UNATTENDED_MEEGO_CONSENT_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '        if [ $? -ne 0 ]; then',
+    '          [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" = "$__botmux_mg_store" ] && rm -f "$__botmux_mg_link"',
+    `          printf '%s\\n' ${shellSingleQuote(UNATTENDED_MEEGO_CONSENT_MSG)} >&2`,
+    `          exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    '        fi',
+    '        __botmux_mg_consented=1',
     '      else',
     '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
     '        case $? in',
-    '          0) ;;',
-    `          3|4) printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
-    `          *) printf '%s\\n' ${shellSingleQuote(MEEGO_CONSENT_UNREACHABLE_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    '          0) __botmux_mg_consented=1 ;;',
+    '          3|4)',
+    '            [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" = "$__botmux_mg_store" ] && rm -f "$__botmux_mg_link"',
+    `            printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    '          *)',
+    '            [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" = "$__botmux_mg_store" ] && rm -f "$__botmux_mg_link"',
+    `            printf '%s\\n' ${shellSingleQuote(MEEGO_CONSENT_UNREACHABLE_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
     '        esac',
+    '      fi',
+    '    fi',
+    // Without verified consent (non-meego commands, `meego help`/`meego`, or
+    // `meego login` before daemon approval), never expose the shared store:
+    // detach any stale symlink left by an earlier consented turn immediately.
+    '    if [ -z "$__botmux_mg_consented" ] && [ -z "$__botmux_mg_detached" ]; then',
+    '      if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" = "$__botmux_mg_store" ]; then',
+    '        rm -f "$__botmux_mg_link"',
     '      fi',
     '    fi',
     // A sandbox masks the store, so `-d` is also the "can this session use
@@ -1841,7 +1939,6 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // two calls race here: without it, `ln` onto the other's fresh link to a
     // directory would create a link inside the person's store instead.
     '    if [ -n "$__botmux_mg_detached" ]; then',
-    '      __botmux_mg_link="$__botmux_home/.meegle"',
     '      rm -rf "$__botmux_mg_link"',
     '      mkdir -p "$__botmux_mg_link"',
     '      __botmux_mg_tok=1',
@@ -1856,17 +1953,14 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `        if [ $? -eq 3 ]; then printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
     '      fi',
     '    elif [ -d "$__botmux_mg_store" ]; then',
-    '      __botmux_mg_link="$__botmux_home/.meegle"',
-    '      if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" != "$__botmux_mg_store" ]; then',
-    '        [ -L "$__botmux_mg_link" ] || rm -rf "$__botmux_mg_link"',
-    '        ln -sfn "$__botmux_mg_store" "$__botmux_mg_link" 2>/dev/null || true',
-    '      fi',
-    '      __botmux_mg_tok=1',
-    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tok=',
     // Never exec the real login, not even when authorized: the store already
     // holds the login every session uses, and the real one would print a
     // device link to the agent. A `--tenant` it would have saved is saved.
+    // Authenticate with botmux BEFORE linking the shared store so an
+    // unconsented `meego login` never plants a symlink to `$__botmux_mg_store`.
     '      if [ "$__botmux_mg_sub" = login ]; then',
+    '        __botmux_mg_tok=1',
+    '        __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tok=',
     '        if [ -z "$__botmux_mg_tok" ]; then',
     `          printf '%s\\n' ${shellSingleQuote(MEEGO_TENANT_INVALID_MSG)} >&2`,
     '          exit 2',
@@ -1877,24 +1971,36 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     '        fi',
     '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
     '        case $? in',
-    `          0) printf '%s\\n' "$__botmux_ar_out" >&2; exit 0 ;;`,
+    '          0)',
+    '            if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" != "$__botmux_mg_store" ]; then',
+    '              [ -L "$__botmux_mg_link" ] || rm -rf "$__botmux_mg_link"',
+    '              ln -sfn "$__botmux_mg_store" "$__botmux_mg_link" 2>/dev/null || true',
+    '            fi',
+    `            printf '%s\\n' "$__botmux_ar_out" >&2; exit 0 ;;`,
     `          3|4) printf '%s\\n' "$__botmux_ar_out" >&2 ;;`,
     `          *) printf '%s\\n' ${shellSingleQuote(MEEGO_LOGIN_UNREACHABLE_MSG)} >&2 ;;`,
     '        esac',
     `        exit ${IDENTITY_DENIED_EXIT_CODE}`,
-    '      fi',
+    '      elif [ -n "$__botmux_mg_consented" ]; then',
+    '        if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" != "$__botmux_mg_store" ]; then',
+    '          [ -L "$__botmux_mg_link" ] || rm -rf "$__botmux_mg_link"',
+    '          ln -sfn "$__botmux_mg_store" "$__botmux_mg_link" 2>/dev/null || true',
+    '        fi',
+    '        __botmux_mg_tok=1',
+    '        __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tok=',
     // Any login file (meegle keeps one per profile, i.e. per tenant) lets the
     // call run; with only the other tenant's, meegle fails as before and
     // `meego login` above then asks for this one. botmux unreachable or the
     // provider down (4): the command runs and fails as it would have.
-    '      __botmux_mg_has=',
-    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
-    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
-    '      done',
-    '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
-    `        if [ -n "$${UNATTENDED_VAR}" ]; then __botmux_unattended_refuse meego ${shellSingleQuote(UNATTENDED_MEEGO_MSG)} "$__botmux_mg_tenant"; fi`,
-    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
-    `        if [ $? -eq 3 ]; then printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '        __botmux_mg_has=',
+    '        for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
+    '          if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
+    '        done',
+    '        if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
+    `          if [ -n "$${UNATTENDED_VAR}" ]; then __botmux_unattended_refuse meego ${shellSingleQuote(UNATTENDED_MEEGO_MSG)} "$__botmux_mg_tenant"; fi`,
+    '          __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `          if [ $? -eq 3 ]; then printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '        fi',
     '      fi',
     // Store not visible here (sandbox). In the person's own DM the session-
     // local login prints its link where only they can see it, as before.
@@ -1902,7 +2008,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `      printf '%s\\n' ${shellSingleQuote(MEEGO_SANDBOX_LOGIN_MSG)} >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_f __botmux_mg_k __botmux_ar_out',
+    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_consented __botmux_mg_f __botmux_mg_k __botmux_ar_out',
     '  fi',
   ];
 }
@@ -2151,7 +2257,7 @@ export function renderIdentityWrapper(
     // identity that does not carry one.
     `  ${HOME_VAR}=`,
     ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`, `  ${MEEGO_CONSENT_VAR}=`] : []),
-    ...(isBytecloudFamily ? [`  unset ${exportKeys}`] : []),
+    `  unset ${exportKeys}`,
     '  __botmux_live=',
     '  __botmux_live_caller=',
     '  __botmux_live_identity=',
@@ -2329,8 +2435,9 @@ export function renderIdentityWrapper(
     `      printf '%s\\n' 'botmux: ${tool} 的按人身份目录缺失，命令未执行。请重新发送 /login 完成授权后重试。' >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR}`,
-    `    HOME="$${HOME_VAR}" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
+    `    __botmux_home=$${HOME_VAR}`,
+    `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}`,
+    `    HOME="$__botmux_home" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '    ;;',
     '  turn-mismatch)',
     `    printf '%s\\n' 'botmux: 当前执行的身份材料缺失或与执行主体不匹配，命令未执行。请检查任务执行状态后重试。' >&2`,
@@ -2474,7 +2581,7 @@ export function ensureSessionIdentityStorage(
       resetIdentityArtifacts(sessionDataDir, sessionId);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
-    atomicWriteFileSync(identityLayoutMarkerPath(sessionDataDir, sessionId), `${model}-v1\n`, { mode: 0o600 });
+    atomicWritePrivateSync(identityLayoutMarkerPath(sessionDataDir, sessionId), `${model}-v1\n`, 0o600);
   } else if (model === 'proven') {
     // Already proven, yet plaintext root snapshots can exist: a daemon that
     // never received this worker's identity decision kept publishing every
@@ -2491,8 +2598,13 @@ export function ensureSessionIdentityStorage(
       : []),
   ];
   for (const path of paths) {
-    if (existsSync(path)) continue;
-    atomicWriteFileSync(path, '', { mode: 0o600 });
+    try {
+      // Skip only an existing regular file. A symlink at the target path is
+      // atomically replaced with a private empty regular file without
+      // dereferencing its target.
+      if (lstatSync(path).isFile()) continue;
+    } catch { /* absent — create below */ }
+    atomicWritePrivateSync(path, '', 0o600);
   }
 }
 
@@ -2516,14 +2628,28 @@ export function clearStrictBytecloudArtifacts(sessionDataDir: string, sessionId:
 function stripByteCloudCredentials(sessionDataDir: string, sessionId: string): void {
   const dir = sessionIdentityDataDir(sessionDataDir, sessionId);
   const files = [join(dir, 'bytedcli.env')];
+  const turnsDir = join(dir, 'turns');
   try {
-    for (const turn of readdirSync(join(dir, 'turns'))) files.push(join(dir, 'turns', turn, 'bytedcli.env'));
+    const turnsStat = lstatSync(turnsDir);
+    if (!turnsStat.isSymbolicLink() && turnsStat.isDirectory()) {
+      for (const turn of readdirSync(turnsDir, { withFileTypes: true })) {
+        if (turn.isSymbolicLink() || !turn.isDirectory()) continue;
+        files.push(join(turnsDir, turn.name, 'bytedcli.env'));
+      }
+    }
   } catch { /* no per-turn snapshots */ }
   for (const file of files) {
     try {
+      const stat = lstatSync(file);
+      if (stat.isSymbolicLink()) {
+        // Never follow a symlinked credential snapshot; unlink the link itself.
+        rmSync(file, { force: true });
+        continue;
+      }
+      if (!stat.isFile()) continue;
       const lines = readFileSync(file, 'utf8').split('\n');
       const kept = lines.filter(line => !/^(BYTEDCLI_USER_CLOUD_JWT|BYTEDCLI_USER_CODE_JWT|BOTMUX_IDENTITY_CLOUD_JWT_[A-Z0-9]+)=/.test(line));
-      if (kept.length !== lines.length) atomicWriteFileSync(file, kept.join('\n'), { mode: 0o600 });
+      if (kept.length !== lines.length) atomicWritePrivateSync(file, kept.join('\n'), 0o600);
     } catch { /* absent or unreadable: nothing of ours to strip */ }
   }
 }
@@ -2864,11 +2990,11 @@ export function installLoginShellPathShim(
     `[ -r "$HOME/${userFile}" ] && . "$HOME/${userFile}"`,
     reprepend,
   ].join('\n');
-  atomicWriteFileSync(join(zdotdir, '.zprofile'), zshShim('.zprofile'), { mode: 0o600 });
-  atomicWriteFileSync(join(zdotdir, '.zshrc'), zshShim('.zshrc'), { mode: 0o600 });
-  atomicWriteFileSync(join(zdotdir, '.zshenv'), zshShim('.zshenv'), { mode: 0o600 });
+  atomicWritePrivateSync(join(zdotdir, '.zprofile'), zshShim('.zprofile'), 0o600);
+  atomicWritePrivateSync(join(zdotdir, '.zshrc'), zshShim('.zshrc'), 0o600);
+  atomicWritePrivateSync(join(zdotdir, '.zshenv'), zshShim('.zshenv'), 0o600);
   const bashEnv = join(zdotdir, 'bash_env.sh');
-  atomicWriteFileSync(bashEnv, reprepend, { mode: 0o600 });
+  atomicWritePrivateSync(bashEnv, reprepend, 0o600);
 
   let bashShim: string | undefined;
   if (process.platform !== 'win32' && options?.realBash !== null) {
@@ -2877,7 +3003,7 @@ export function installLoginShellPathShim(
       || (isExecutableFile('/bin/bash') ? '/bin/bash' : null);
     if (resolvedRealBash) {
       const interactiveRc = join(zdotdir, 'bash_interactive_rc.sh');
-      atomicWriteFileSync(interactiveRc, [
+      atomicWritePrivateSync(interactiveRc, [
         '# botmux trigger-user identity — generated, do not edit.',
         '# Restore session tools AFTER interactive ~/.bashrc has rebuilt PATH.',
         '[ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"',
@@ -2887,9 +3013,9 @@ export function installLoginShellPathShim(
         '  . "$BASH_ENV"',
         'fi',
         '',
-      ].join('\n'), { mode: 0o600 });
+      ].join('\n'), 0o600);
       bashShim = join(zdotdir, 'bash');
-      atomicWriteFileSync(bashShim, renderInteractiveBashShim(resolvedRealBash, interactiveRc), { mode: 0o755 });
+      atomicWritePrivateSync(bashShim, renderInteractiveBashShim(resolvedRealBash, interactiveRc), 0o755);
     }
   }
   return { zdotdir, bashEnv, ...(bashShim ? { bashShim } : {}) };
@@ -2966,9 +3092,9 @@ export function installMissingToolIdentityWrapper(
   binDir: string,
   commandName: string,
 ): string {
-  mkdirSync(binDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const path = join(binDir, commandName);
-  atomicWriteFileSync(path, renderMissingToolIdentityWrapper(commandName), { mode: 0o755 });
+  atomicWritePrivateSync(path, renderMissingToolIdentityWrapper(commandName), 0o755);
   return path;
 }
 
@@ -3020,7 +3146,7 @@ export function installIdentityWrapper(
   commandName: string = tool,
 ): string | null {
   if (!realBinaryPath) return null;
-  mkdirSync(binDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const materializeMeegoStandIn = tool === 'bytedcli' && !nativeCapabilities?.meego && !nativeCapabilities?.brokerClient
     && process.platform === 'darwin' && process.getuid?.() !== 0;
   if (materializeMeegoStandIn) {
@@ -3031,10 +3157,10 @@ export function installIdentityWrapper(
   }
   if (model !== 'proven') mkdirSync(CLI_AUTH_EPOCH_ROOT, { recursive: true, mode: 0o700 });
   const path = join(binDir, commandName);
-  atomicWriteFileSync(path, renderIdentityWrapper(
+  atomicWritePrivateSync(path, renderIdentityWrapper(
     tool, realBinaryPath, model, identityResolver, nativeCapabilities,
     materializeMeegoStandIn ? binDir : undefined,
-  ), { mode: 0o755 });
+  ), 0o755);
   return path;
 }
 
@@ -3072,12 +3198,12 @@ function installBytedcliAuditWrapper(binDir: string, dataDir: string, sessionId:
   let executable = real;
   if (governed) {
     executable = join(binDir, '.bytedcli-identity');
-    atomicWriteFileSync(executable, readFileSync(join(binDir, 'bytedcli'), 'utf8'), { mode: 0o755 });
+    atomicWritePrivateSync(executable, readFileSync(join(binDir, 'bytedcli'), 'utf8'), 0o755);
   }
   const command = [runtime.spawn.command, ...runtime.spawn.args, root, sessionId, appId, governed ? 'user' : 'native', executable]
     .map(value => sessionVisiblePath(value, canonicalPaths)).map(shellSingleQuote).join(' ');
-  atomicWriteFileSync(join(binDir, 'bytedcli'), ['#!/bin/sh', governed ? IDENTITY_WRAPPER_MARKER : '# botmux bytedcli invocation audit wrapper',
-    `exec ${command} "$@"`, ''].join('\n'), { mode: 0o755 });
+  atomicWritePrivateSync(join(binDir, 'bytedcli'), ['#!/bin/sh', governed ? IDENTITY_WRAPPER_MARKER : '# botmux bytedcli invocation audit wrapper',
+    `exec ${command} "$@"`, ''].join('\n'), 0o755);
 }
 
 /**
@@ -3111,12 +3237,18 @@ export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: strin
         // Second source: exchange the ByteCloud JWT the wrapper already exported
         // for a Codebase JWT over HTTP. Without it a bytedcli that is missing or
         // mid-upgrade turns every push into an unexplained auth failure.
+        // Pass headers and payload over stdin via `curl --config -` so the JWT
+        // never appears in process arguments (`ps` / `/proc/<pid>/cmdline`), and
+        // reject control, whitespace, quote, or backslash characters first.
         '  if [ -z "$__botmux_token" ] && [ -n "$BYTEDCLI_USER_CLOUD_JWT" ]; then',
-        `    __botmux_token="$(curl -fsS --max-time 10 -X POST ${shellSingleQuote(exchangeUrl)} \\`,
-        '      -H "Content-Type: application/json" -H "domain: tenant;v1" \\',
-        '      -H "x-jwt-token: $BYTEDCLI_USER_CLOUD_JWT" \\',
-        '      --data-binary "$(printf \'{"jwt_token":"%s"}\' "$BYTEDCLI_USER_CLOUD_JWT")" 2>/dev/null \\',
-        '      | sed -n \'s/.*"code_base_token"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\')"',
+        '    case "$BYTEDCLI_USER_CLOUD_JWT" in',
+        '      *\\"*|*\\\\*|*[[:cntrl:][:space:]]*) ;;',
+        '      *)',
+        '        __botmux_token="$(printf \'header = "Content-Type: application/json"\\nheader = "domain: tenant;v1"\\nheader = "x-jwt-token: %s"\\ndata-binary = "{\\\\"jwt_token\\\\":\\\\"%s\\\\"}"\\n\' \\',
+        '          "$BYTEDCLI_USER_CLOUD_JWT" "$BYTEDCLI_USER_CLOUD_JWT" \\',
+        `          | curl -fsS --max-time 10 -X POST ${shellSingleQuote(exchangeUrl)} --config - 2>/dev/null \\`,
+        '          | sed -n \'s/.*"code_base_token"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\')" ;;',
+        '    esac',
         '  fi',
       ]
     : [];
@@ -3336,12 +3468,12 @@ export function installGitAskpass(
   exchangeUrl?: string,
 ): string | null {
   if (!wrappedBytedcliInstalled) return null;
-  mkdirSync(binDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const path = join(binDir, GIT_ASKPASS_BASENAME);
-  atomicWriteFileSync(
+  atomicWritePrivateSync(
     path,
     renderGitAskpassScript(join(binDir, 'bytedcli'), exchangeUrl),
-    { mode: 0o755 },
+    0o755,
   );
   return path;
 }
@@ -3665,10 +3797,10 @@ export function prepareTriggerUserCliEnv(
     }
     const realGit = findRealToolBinary('git', toolSearchPath, [wrapperDir]);
     if (!realGit && gitResolver) throw new Error('gitCommitIdentity requires git on PATH');
-    mkdirSync(wrapperDir, { recursive: true });
+    mkdirSync(wrapperDir, { recursive: true, mode: 0o700 });
     const helperPath = join(wrapperDir, 'botmux-webhook-git-credential');
     if (webhookGitHost) {
-      atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
+      atomicWritePrivateSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), 0o755);
     }
     // Install the git wrapper when a real git is visible on the effective
     // daemon PATH (aligned with the login-shell probe via effectivePath), or
@@ -3682,12 +3814,12 @@ export function prepareTriggerUserCliEnv(
       const pushClient = strictBroker && brokerRunner && realGit ? [brokerRunner.command, ...brokerRunner.args,
         '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--git-push',
         realGit, '--git-host', policy?.gitHost ?? '', '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
-      atomicWriteFileSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
+      atomicWritePrivateSync(join(wrapperDir, 'git'), renderGitCommitWrapper(
         realGit ? sessionVisiblePath(realGit, canonicalPaths) : '', gitResolver,
         webhookGitHost ? { turnPath: sessionActiveTurnPath(sessionDataDir, sessionId), host: webhookGitHost,
           helperPath, resolver: gitWebhookResolver } : undefined,
         strictBroker, pushClient,
-      ), { mode: 0o755 });
+      ), 0o755);
     }
   }
   for (const [tool, commandName] of identityTools.flatMap(tool =>
@@ -3763,9 +3895,9 @@ export function prepareTriggerUserCliEnv(
   // per-turn identity with no second credential path to keep in sync.
   if (strictBroker) {
     const denied = join(wrapperDir, GIT_ASKPASS_BASENAME);
-    atomicWriteFileSync(denied, '#!/bin/sh\n'
+    atomicWritePrivateSync(denied, '#!/bin/sh\n'
       + `printf '%s\\n' ${shellSingleQuote(GIT_MIXED_MODE_REMOTE_MSG)} >&2\n`
-      + 'exit 77\n', { mode: 0o755 });
+      + 'exit 77\n', 0o755);
     childEnv.GIT_ASKPASS = denied;
     childEnv.GIT_TERMINAL_PROMPT = '0';
     gitConfigPairs = [['credential.helper', ''], ['core.askPass', denied]];
