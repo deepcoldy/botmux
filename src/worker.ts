@@ -3056,6 +3056,23 @@ function bindSessionBackendExit<T extends (...args: any[]) => any>(callback: T):
 function bindSessionObservation<T extends (...args: any[]) => any>(callback: T): T {
   return workerSessionEventScope ? workerSessionEventScope.bindObservation(callback) : callback;
 }
+function handleBackendTaskDone(observedBackend: unknown): void {
+  if (fatalWorkerErrorPending) return;
+  // The marker belongs to the retired turn whose final/failure just arrived.
+  // Consume it even when this is the stale generation: otherwise a late
+  // taskDone after replacement leaves it set and suppresses the next current
+  // backend's ready boundary.
+  if (mojoRetiredBoundaryPending) {
+    mojoRetiredBoundaryPending = false;
+    if (backend === observedBackend) {
+      log(`${cliName()} retired turn finished — prompt-ready stays with the current turn`);
+      return;
+    }
+  }
+  if (backend !== observedBackend) return;
+  log(`${cliName()} task finished — re-arming prompt-ready for queued follow-ups`);
+  markPromptReady();
+}
 function observeContractNativeSession(nativeSessionId: string): void {
   const scope = workerSessionEventScope;
   const active = scope?.currentBinding();
@@ -61290,25 +61307,14 @@ async function spawnCliBody(
       dispatchAttempt: currentBotmuxDispatchAttempt,
     });
   }));
-  // Remote-task turn boundary (riff): flushPending() marks the session busy on
-  // every write and riff has no PTY output, so the idle detector never re-arms
-  // prompt-ready — without this hook a follow-up arriving mid-task would sit
-  // in pendingMessages forever once the task finishes.
-  // Generation fence (matches onAgentStatus above and bindSessionBackendExit
-  // below): a stale RiffBackend's `fetchAndEmitOutput(...).finally(taskDoneCb)`
-  // can resolve AFTER destroySession()/kill() during a restart; only the
-  // current backend generation may touch retired-boundary state or re-arm
-  // prompt-ready (#588).
-  backend.onTaskDone?.(bindSessionExecutionEvent(backendFence.guard(() => {
-    if (fatalWorkerErrorPending) return;
-    if (mojoRetiredBoundaryPending) {
-      mojoRetiredBoundaryPending = false;
-      log(`${cliName()} retired turn finished — prompt-ready stays with the current turn`);
-      return;
-    }
-    log(`${cliName()} task finished — re-arming prompt-ready for queued follow-ups`);
-    markPromptReady();
-  })));
+  // Remote-task turn boundary (riff/mojo): flushPending() marks the session busy on
+  // every write and these backends have no PTY output, so the idle detector never
+  // re-arms prompt-ready — without this hook a follow-up arriving mid-task would
+  // sit in pendingMessages forever once the task finishes. handleBackendTaskDone
+  // keeps the generation check after retired-boundary cleanup so a stale late
+  // callback cannot re-arm the replacement generation while still consuming its
+  // old marker (#588).
+  backend.onTaskDone?.(bindSessionExecutionEvent(() => handleBackendTaskDone(observedBackend)));
   // Headless final-answer bridge: deliver the turn's answer to the
   // thread when the agent produced one but never called `botmux send`. Same
   // generation fence as onTaskDone above — a late callback from a backend the

@@ -343,7 +343,7 @@ describe('decideResumeFallbackToFresh', () => {
   it('never demotes and skips disk probe when resume=false', () => {
     const probe = vi.fn(() => false);
     const res = decideResumeFallbackToFresh({ ...base, resume: false, cliSessionId: undefined, resumeRequiresCliSessionId: true, probeResumeTarget: probe });
-    expect(res).toMatchObject({ demote: false, notify: false, lost: false, missingExactResumeId: false, tier2ForceFresh: false, tier1ProbeFalse: false });
+    expect(res).toMatchObject({ demote: false, lost: false, missingExactResumeId: false, tier2ForceFresh: false, tier1ProbeFalse: false });
     expect(probe).not.toHaveBeenCalled();
   });
 
@@ -358,7 +358,6 @@ describe('decideResumeFallbackToFresh', () => {
       probeResumeTarget: probe,
     });
     expect(res.demote).toBe(false);
-    expect(res.notify).toBe(false);
     expect(res.missingExactResumeId).toBe(false);
     expect(probe).not.toHaveBeenCalled();
   });
@@ -375,7 +374,6 @@ describe('decideResumeFallbackToFresh', () => {
     });
     expect(res).toMatchObject({
       demote: true,
-      notify: true,
       lost: true,
       tier: 'no-exact-id',
       missingExactResumeId: true,
@@ -406,7 +404,6 @@ describe('decideResumeFallbackToFresh', () => {
     const missing = decideResumeFallbackToFresh({ ...base, probeResumeTarget: () => false });
     expect(missing).toMatchObject({
       demote: true,
-      notify: true,
       lost: true,
       tier: 'probe-missing',
       tier1ProbeFalse: true,
@@ -420,7 +417,7 @@ describe('decideResumeFallbackToFresh', () => {
       cliTranscriptEverExisted: false,
       probeResumeTarget: () => false,
     });
-    expect(tier1).toMatchObject({ demote: true, notify: true, lost: false, tier: 'probe-missing' });
+    expect(tier1).toMatchObject({ demote: true, lost: false, tier: 'probe-missing' });
 
     const tier2 = decideResumeFallbackToFresh({
       ...base,
@@ -428,7 +425,7 @@ describe('decideResumeFallbackToFresh', () => {
       cliTranscriptEverExisted: false,
       consecutiveInWorkerRestarts: 2,
     });
-    expect(tier2).toMatchObject({ demote: true, notify: true, lost: false, tier: 'restart-loop' });
+    expect(tier2).toMatchObject({ demote: true, lost: false, tier: 'restart-loop' });
 
     // Once a transcript existed, history really is lost.
     const existed = decideResumeFallbackToFresh({
@@ -437,13 +434,35 @@ describe('decideResumeFallbackToFresh', () => {
       cliTranscriptEverExisted: true,
       probeResumeTarget: () => false,
     });
-    expect(existed).toMatchObject({ demote: true, notify: true, lost: true, tier: 'probe-missing' });
+    expect(existed).toMatchObject({ demote: true, lost: true, tier: 'probe-missing' });
   });
 
   it('Tier-1 probe is skipped for scratch overlay sessions and shared server clients', () => {
     const probe = vi.fn(() => false);
     expect(decideResumeFallbackToFresh({ ...base, skipTier1ScratchProbe: true, probeResumeTarget: probe }).demote).toBe(false);
     expect(decideResumeFallbackToFresh({ ...base, sharedClient: true, consecutiveInWorkerRestarts: 5, probeResumeTarget: probe }).demote).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('Tier-2 threshold is inclusive of 2 restarts but not 1', () => {
+    const probe = vi.fn(() => true);
+    const once = decideResumeFallbackToFresh({
+      ...base,
+      consecutiveInWorkerRestarts: 1,
+      probeResumeTarget: probe,
+    });
+    expect(once.demote).toBe(false);
+    expect(once.tier2ForceFresh).toBe(false);
+    expect(probe).toHaveBeenCalledOnce();
+    probe.mockClear();
+
+    const twice = decideResumeFallbackToFresh({
+      ...base,
+      consecutiveInWorkerRestarts: 2,
+      probeResumeTarget: probe,
+    });
+    expect(twice.demote).toBe(true);
+    expect(twice.tier2ForceFresh).toBe(true);
     expect(probe).not.toHaveBeenCalled();
   });
 
@@ -458,7 +477,6 @@ describe('decideResumeFallbackToFresh', () => {
     });
     expect(loop).toMatchObject({
       demote: true,
-      notify: true,
       lost: true,
       tier: 'restart-loop',
       tier2ForceFresh: true,
@@ -600,6 +618,54 @@ describe('createBackendGenerationFence / fenceToGeneration', () => {
     scope.backend = gen1;
     wrapped(1, 9);
     expect(onExit).toHaveBeenCalledWith(1, 9);
+  });
+
+  it('worker handleBackendTaskDone consumes a retired boundary from a stale generation without re-arming', () => {
+    const gen1 = { id: 'gen-1' };
+    const gen2 = { id: 'gen-2' };
+    const log = vi.fn();
+    const markPromptReady = vi.fn();
+    const scope: Record<string, unknown> = {
+      backend: gen1,
+      fatalWorkerErrorPending: false,
+      mojoRetiredBoundaryPending: true,
+      cliName: () => 'mojo',
+      log,
+      markPromptReady,
+    };
+    const handleTaskDone = loadWorkerFunction<(observedBackend: unknown) => void>(
+      'handleBackendTaskDone',
+      scope,
+    );
+
+    // Current generation consumes the marker and deliberately leaves readiness held.
+    handleTaskDone(gen1);
+    expect(scope.mojoRetiredBoundaryPending).toBe(false);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('retired turn finished'));
+    expect(markPromptReady).not.toHaveBeenCalled();
+
+    // A late taskDone from the replaced generation must still clear the old marker,
+    // but must not log the current-turn boundary or re-arm readiness.
+    scope.mojoRetiredBoundaryPending = true;
+    scope.backend = gen2;
+    handleTaskDone(gen1);
+    expect(scope.mojoRetiredBoundaryPending).toBe(false);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(markPromptReady).not.toHaveBeenCalled();
+
+    // The replacement generation's normal taskDone re-arms queued follow-ups.
+    scope.backend = gen2;
+    handleTaskDone(gen2);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(markPromptReady).toHaveBeenCalledOnce();
+
+    // A fatal error returns before consuming or re-arming.
+    scope.mojoRetiredBoundaryPending = true;
+    scope.fatalWorkerErrorPending = true;
+    handleTaskDone(gen2);
+    expect(scope.mojoRetiredBoundaryPending).toBe(true);
+    expect(markPromptReady).toHaveBeenCalledOnce();
   });
 });
 

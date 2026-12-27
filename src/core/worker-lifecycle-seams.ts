@@ -201,8 +201,6 @@ export interface ResumeFallbackDecisionInput {
 export interface ResumeFallbackDecision {
   /** Whether to drop `--resume` and start a fresh CLI session. */
   demote: boolean;
-  /** Whether to report a `resume_fallback` fact to the daemon (equals `demote`). */
-  notify: boolean;
   /**
    * Whether the daemon should warn the user that prior conversation context was
    * lost. False for Claude-family first-turn launch recovery where no JSONL
@@ -263,7 +261,6 @@ export function decideResumeFallbackToFresh(
   if (!demote) {
     return {
       demote: false,
-      notify: false,
       lost: false,
       missingExactResumeId,
       tier2ForceFresh,
@@ -289,7 +286,6 @@ export function decideResumeFallbackToFresh(
 
   return {
     demote: true,
-    notify: true,
     lost,
     tier,
     reason,
