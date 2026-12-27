@@ -262,12 +262,17 @@ describe('Bot configuration viewport', () => {
       await setTheme(page, 'light');
       await steer.evaluate(el => el.scrollIntoView({block: 'center'}));
       expect(await steer.isChecked()).toBe(false);
+      const mixed = page.locator('[data-action="toggle-codex-app-mixed-substitute-steer"]');
+      expect(await mixed.isChecked()).toBe(false);
+      expect(await mixed.isDisabled()).toBe(true);
+      await page.locator('[data-action="toggle-codex-app-substitute-steer"] + .switch').click();
+      await page.locator('[data-action="toggle-codex-app-mixed-substitute-steer"] + .switch').click();
+      expect(await mixed.isChecked()).toBe(true);
       const output = process.env.BOTMUX_SUBSTITUTE_STEER_SCREENSHOT_DIR;
       if (output) {
         mkdirSync(output, {recursive: true});
         await page.screenshot({path: join(output, `substitute-steer-${width}.png`), animations: 'disabled'});
       }
-      await page.locator('[data-action="toggle-codex-app-substitute-steer"] + .switch').click();
       expect(await steer.isChecked()).toBe(true);
       expect(await topics.isChecked()).toBe(false);
       expect(errors).toEqual([]);
