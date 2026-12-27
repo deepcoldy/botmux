@@ -1,4 +1,4 @@
-import { execSync, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
@@ -9,7 +9,7 @@ import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/se
 import { logger } from '../../utils/logger.js';
 import { isExecutable } from '../../utils/executable.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../../utils/exec-limits.js';
-import { tmuxCommand, tmuxSocketArgs } from './tmux-socket.js';
+import { tmuxSocketArgs } from './tmux-socket.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from './tmux-socket-root.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 
@@ -51,6 +51,29 @@ __BOTMUX_GIT_CONFIG__
 // one per line from sed and only ever match [A-Z0-9_], so referencing the
 // loop variable is sufficient.
 const FISH_PANE_ENV_UNSET_CLAUSE = `set -e ${PANE_ENV_UNSET_KEYS.join(' ')}; set -l __botmux_git_ifs $IFS; set IFS \\n; for __botmux_git_cfg_name in (${GIT_CONFIG_PAIR_ENV_NAMES_SED}); set -e "$__botmux_git_cfg_name"; end; set IFS $__botmux_git_ifs`;
+
+/**
+ * Prefix a tmux target session name with `=` for exact matching, preventing
+ * tmux's default prefix/fnmatch matching from accidentally hitting sibling
+ * sessions. Idempotent and preserves explicit tmux IDs (`$session`, `%pane`,
+ * `@window`) or targets that already carry `=`.
+ */
+export function exactTmuxTarget(target: string): string {
+  return /^[=$%@]/.test(target) ? target : `=${target}`;
+}
+
+/**
+ * Exact session target for tmux commands whose `-t` takes a target-window or
+ * target-pane (`set-option`, `display-message`). In tmux's target grammar,
+ * `=<name>` without a trailing `:` is parsed as a window name rather than a
+ * session name; appending `:` addresses the exact session's active window/pane
+ * while still rejecting prefix/fnmatch matches against sibling sessions.
+ */
+export function exactTmuxPaneTarget(target: string): string {
+  if (/^[$%@]/.test(target)) return target;
+  const exact = exactTmuxTarget(target);
+  return exact.includes(':') ? exact : `${exact}:`;
+}
 
 /** Guard so the fallback self-heal runs at most once in this worker process. */
 let serverGlobalEnvScrubbed = false;
@@ -359,7 +382,7 @@ export class TmuxBackend {
       if (probe === 'missing') return;
       let actual = '';
       try {
-        actual = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'show-environment', '-t', name, 'BOTMUX_CODEX_INSTANCE_BINDING'],
+        actual = execFileSync('tmux', [...tmuxSocketArgs(socketName), 'show-environment', '-t', exactTmuxTarget(name), 'BOTMUX_CODEX_INSTANCE_BINDING'],
           { encoding: 'utf8', timeout: 5000, env: tmuxEnv() }).trim();
       } catch (error) {
         if (attempt === 0 && probe === 'unknown') {
@@ -407,7 +430,7 @@ export class TmuxBackend {
 
   /** Confirm presence or absence on a previously recorded absolute socket. */
   static probeSessionAtSocket(name: string, socketPath: string): SessionProbe {
-    return TmuxBackend.classifyHasSession(`=${name}`, false, undefined, true, undefined, undefined, socketPath);
+    return TmuxBackend.classifyHasSession(name, false, undefined, true, undefined, undefined, socketPath);
   }
 
   /** A strict retry before the read-isolation gate makes any migration decision. */
@@ -516,7 +539,7 @@ export class TmuxBackend {
         ? ['-u', '-S', socketPath]
         : readIsolation ? ['-S', readIsolation.path]
         : tmuxSocketArgs(socketName, socketRoot);
-      execFileSync('tmux', [...socketArgs, 'has-session', '-t', name], {
+      execFileSync('tmux', [...socketArgs, 'has-session', '-t', exactTmuxTarget(name)], {
         stdio: ['ignore', 'ignore', 'pipe'],
         env: readIsolation?.env ?? tmuxEnv(),
         timeout: 3000,
@@ -572,7 +595,7 @@ export class TmuxBackend {
     try {
       const out = String(
         execFileSync(
-          'tmux', [...tmuxSocketArgs(socketName), 'display-message', '-p', '-t', name, '#{pane_dead}'],
+          'tmux', [...tmuxSocketArgs(socketName), 'display-message', '-p', '-t', exactTmuxPaneTarget(name), '#{pane_dead}'],
           { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], env: tmuxEnv(), timeout: 2000 },
         ) ?? '',
       ).trim();
@@ -660,7 +683,7 @@ export class TmuxBackend {
       // Runtime recovery calls this from many workers. Bound the command so a
       // wedged shared server cannot pin every worker forever; restart jitter
       // keeps the bounded attempts from landing simultaneously.
-      execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'kill-session', '-t', name], {
+      execFileSync('tmux', [...tmuxSocketArgs(socketName, socketRoot), 'kill-session', '-t', exactTmuxTarget(name)], {
         stdio: 'ignore',
         timeout: 3000,
         env: tmuxEnv(),
@@ -749,7 +772,7 @@ export class TmuxBackend {
         env: tmuxEnv(),
         timeout: 5000,
       });
-      configureTmuxSessionOptions(name, opts.socketName, opts.cwd);
+      configureTmuxSessionOptions(name, opts.socketName, opts.cwd, socketRoot);
       return true;
     } catch (err) {
       logger.warn(`[tmux:${name}] failed to park diagnostic session: ${err instanceof Error ? err.message : err}`);
@@ -1059,6 +1082,7 @@ function fishShellWrapperScript(binDir: string): string {
 export const DIAGNOSTIC_SHELL_SCRIPT = [
   'cd -- "$1" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /',
   PANE_ENV_UNSET_CLAUSE,
+  NON_INTERACTIVE_SHELL_ENV_UNSET_CLAUSE,
   'clear',
   `printf '\\033[1;31m[botmux] Agent CLI exited. Auto-restart is paused and the last terminal output is preserved below.\\033[0m\\n\\n'`,
   'cat -- "$2" 2>/dev/null || true',
@@ -1099,7 +1123,8 @@ export function buildDebugKeepShellScript(shellPath: string, binDir: string, kin
   const safeShell = shellPath.replace(/'/g, `'\\''`);
   const qBin = `'${binDir.replace(/'/g, `'\\''`)}'`;
   return [
-    'cd -- "$1" && shift',
+    'cd -- "$1" || exit',
+    'shift',
     // Same managed-env cleanup as shellWrapperScript — so neither the CLI nor
     // the interactive debug shell sees stale server/rcfile-owned values.
     PANE_ENV_UNSET_CLAUSE,
@@ -1165,31 +1190,45 @@ function specForKind(shell: string, kind: ShellKind): ShellSpec {
   }
 }
 
-function configureTmuxSessionOptions(sessionName: string, socketName: string | undefined, cwd: string): void {
+export function configureTmuxSessionOptions(
+  sessionName: string,
+  socketName: string | undefined,
+  cwd: string,
+  socketRoot?: string,
+): void {
+  const target = exactTmuxPaneTarget(sessionName);
+  const socketArgs = tmuxSocketArgs(socketName, socketRoot);
+  const options = { stdio: 'ignore' as const, env: tmuxEnv(), cwd, timeout: 3000 };
   try {
-    const t = shellescape(sessionName);
-    const tmux = tmuxCommand(socketName);
-    const options = { stdio: 'ignore' as const, env: tmuxEnv(), cwd };
     // status bar ON — see TmuxPipeBackend.applySessionOptions for the rationale:
     // shows the window list to a user who manually `tmux attach`es, and is a
     // client-level overlay that never enters the pane stream the card / web
     // terminal capture, so it has zero effect on them.
-    execSync(`${tmux} set-option -t ${t} status on`, options);
-    execSync(`${tmux} set-option -t ${t} mouse on`, options);
-    // set-clipboard is a server option — enable OSC 52 passthrough for web copy
-    execSync(`${tmux} set-option -s set-clipboard on`, options);
-    execSync(`${tmux} set-option -t ${t} history-limit 50000`, options);
-    // Prevent web terminal clients (smaller viewport) from shrinking the
-    // tmux window. If a web client at 80x24 causes tmux to resize the window
-    // down, reflowed content shifts buffer positions and historical output
-    // leaks into the streaming card.
-    // window-size largest exists since tmux 3.1; skip on known-older builds.
-    // Unknown version: keep trying (best-effort inside the try/catch).
-    const version = getTmuxVersionCached();
-    if (version === null || tmuxVersionAtLeast(version, 3, 1)) {
-      execSync(`${tmux} set-option -t ${t} window-size largest`, options);
-    }
+    // set-clipboard is a server option — enable OSC 52 passthrough for web copy.
+    execFileSync('tmux', [
+      ...socketArgs,
+      'set-option', '-t', target, 'status', 'on',
+      ';', 'set-option', '-t', target, 'mouse', 'on',
+      ';', 'set-option', '-s', 'set-clipboard', 'on',
+      ';', 'set-option', '-t', target, 'history-limit', '50000',
+    ], options);
   } catch { /* session may not be ready yet — benign */ }
+  // Prevent web terminal clients (smaller viewport) from shrinking the
+  // tmux window. If a web client at 80x24 causes tmux to resize the window
+  // down, reflowed content shifts buffer positions and historical output
+  // leaks into the streaming card.
+  // window-size largest exists since tmux 3.1; skip on known-older builds.
+  // Unknown version: keep trying (best-effort inside its own try/catch so an
+  // unsupported option on older tmux never aborts the base options above).
+  const version = getTmuxVersionCached();
+  if (version === null || tmuxVersionAtLeast(version, 3, 1)) {
+    try {
+      execFileSync('tmux', [
+        ...socketArgs,
+        'set-option', '-t', target, 'window-size', 'largest',
+      ], options);
+    } catch { /* unsupported on older tmux or session gone — benign */ }
+  }
 }
 
 /** Classify a shell binary path by basename. Returns null for shells whose
@@ -1279,9 +1318,4 @@ export function resolveUserShell(env: NodeJS.ProcessEnv = process.env, override?
   }
   // /bin/sh missing too — return it anyway and let tmux surface the error.
   return specForKind('/bin/sh', 'sh');
-}
-
-/** Minimal shell-escape for tmux session names (alphanumeric + dash). */
-function shellescape(s: string): string {
-  return `'${s.replace(/'/g, "'\\''")}'`;
 }

@@ -1067,7 +1067,7 @@ describe('buildDebugKeepShellScript()', () => {
 
   it('preserves the cd-back-to-cwd guard from the normal script', () => {
     const s = buildDebugKeepShellScript('/bin/bash', '/home/u/.botmux/bin');
-    expect(s).toMatch(/^cd -- "\$1" && shift/);
+    expect(s).toMatch(/^cd -- "\$1" \|\| exit; shift/);
     expect(s).toContain('unset DISABLE_AUTO_UPDATE');
   });
 

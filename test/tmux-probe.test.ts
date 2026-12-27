@@ -152,7 +152,7 @@ describe('TmuxBackend.probeSessionForReadIsolation', () => {
   const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
   const socketRoot = realpathSync(tmpdir());
   const socketPath = tmuxSocketPathIn(socketRoot, uid, socketName);
-  const hasSession = ['-S', socketPath, 'has-session', '-t', NAME];
+  const hasSession = ['-S', socketPath, 'has-session', '-t', `=${NAME}`];
 
   it.each(['exists', 'missing'] as const)('does not retry an authoritative %s', answer => {
     if (answer === 'exists') mockedExecFileSync.mockReturnValue(Buffer.alloc(0));
@@ -177,7 +177,7 @@ describe('TmuxBackend.probeSessionForReadIsolation', () => {
       expect(result.probe).toBe('missing');
       expect(onUnknown).not.toHaveBeenCalled();
       expect(mockedExecFileSync.mock.calls.map(([command, argv]) => [command, argv])).toEqual([
-        ['tmux', ['-S', path, 'has-session', '-t', NAME]],
+        ['tmux', ['-S', path, 'has-session', '-t', `=${NAME}`]],
       ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -393,7 +393,7 @@ describe('TmuxBackend.killSession', () => {
     TmuxBackend.killSession(NAME);
     expect(mockedExecFileSync).toHaveBeenCalledWith(
       'tmux',
-      ['kill-session', '-t', NAME],
+      ['kill-session', '-t', `=${NAME}`],
       expect.objectContaining({ timeout: 3000 }),
     );
   });
