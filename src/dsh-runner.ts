@@ -28,9 +28,11 @@
  */
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
@@ -70,7 +72,10 @@ const INITIALIZE_TIMEOUT_MS = 60_000;
 const INITIALIZE_RETRY_INTERVAL_MS = 1_000;
 const PROMPT_ACK_TIMEOUT_MS = 30_000;
 const SHUTDOWN_GRACE_MS = 2_000;
+const FORCE_KILL_GRACE_MS = 1_500;
 const DEFAULT_MAX_TOKENS = 49152;
+export const MAX_INPUT_BUFFER_CHARS = 8 * 1024 * 1024;
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,151}$/;
 
 /** Default dsh profile name used when none is specified. The profile lives
  *  under ~/.dsh/profiles/<name>/ and follows the standard dsh profile layout:
@@ -135,6 +140,176 @@ function readJsonRecord(filePath: string): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Validate a single path-segment identifier (session ID or DSH profile name).
+ * Rejects path traversal (`..`, `.`, `/`, `\`), control/newline characters
+ * (YAML/log injection), NUL bytes, whitespace, and leading `-` (CLI option
+ * injection), while remaining compatible with UUIDs and existing test IDs.
+ */
+export function validateSafeIdentifier(value: string, label = 'identifier'): string {
+  if (typeof value !== 'string' || !SAFE_IDENTIFIER_RE.test(value)) {
+    throw new Error(`Invalid ${label}: must be a single safe identifier`);
+  }
+  return value;
+}
+
+/**
+ * Resolve `segment` strictly inside `baseDir` after validating it as a safe
+ * single-segment identifier and verifying the resolved relative path cannot
+ * escape `baseDir`.
+ */
+export function resolveContainedPath(baseDir: string, segment: string, label = 'identifier'): string {
+  const safeSegment = validateSafeIdentifier(segment, label);
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(resolvedBase, safeSegment);
+  const rel = relative(resolvedBase, resolvedTarget);
+  if (!rel || rel !== safeSegment || rel.startsWith('..') || isAbsolute(rel) || rel.includes('/') || rel.includes('\\')) {
+    throw new Error(`Resolved ${label} escapes base directory`);
+  }
+  return resolvedTarget;
+}
+
+function assertNotSymlink(targetPath: string, label: string): void {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) {
+    throw new Error(`Refusing to access symlink for ${label}`);
+  }
+}
+
+function assertContainedRealDir(baseDir: string, targetDir: string, label: string): void {
+  assertNotSymlink(targetDir, label);
+  const st = lstatSync(targetDir, { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) {
+    throw new Error(`Expected directory for ${label}`);
+  }
+  if (!st || !existsSync(baseDir)) return;
+  const realBase = realpathSync(baseDir);
+  const realTarget = realpathSync(targetDir);
+  const rel = relative(realBase, realTarget);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Real path for ${label} escapes base directory`);
+  }
+}
+
+function writeSafeTextFileSync(filePath: string, content: string, label: string): void {
+  assertNotSymlink(filePath, label);
+  atomicWriteFileSync(filePath, content, {
+    encoding: 'utf8',
+    followTargetSymlink: false,
+    preRename: target => assertNotSymlink(target, label),
+  });
+}
+
+/**
+ * Race promises like `Promise.race`, but attach rejection handlers to every
+ * participant so a losing promise that rejects later (or in the same tick)
+ * never surfaces as an `UnhandledPromiseRejection`.
+ */
+export function raceSettledSafely<T>(promises: readonly Promise<T>[]): Promise<T> {
+  if (promises.length === 0) return new Promise<T>(() => {});
+  return new Promise<T>((resolveRace, rejectRace) => {
+    let settled = false;
+    for (const promise of promises) {
+      promise.then(
+        value => {
+          if (settled) return;
+          settled = true;
+          resolveRace(value);
+        },
+        err => {
+          if (settled) return;
+          settled = true;
+          rejectRace(err);
+        },
+      );
+    }
+  });
+}
+
+export interface InputStreamParserOptions {
+  maxBufferLength?: number;
+  onLine: (line: string) => void;
+  onInterrupt: () => void;
+  onOverflow?: (limit: number) => void;
+}
+
+export interface InputStreamParser {
+  push(chunk: Buffer | string): void;
+  flush(): void;
+  reset(): void;
+  readonly bufferedLength: number;
+}
+
+export function createInputStreamParser(options: InputStreamParserOptions): InputStreamParser {
+  const maxBufferLength = options.maxBufferLength ?? MAX_INPUT_BUFFER_CHARS;
+  let decoder = new StringDecoder('utf8');
+  let buffer = '';
+  let discardingUntilNewline = false;
+
+  const resetDecoder = () => {
+    decoder = new StringDecoder('utf8');
+  };
+
+  const processText = (text: string): void => {
+    for (const ch of text) {
+      if (ch === '\u0003') {
+        buffer = '';
+        discardingUntilNewline = false;
+        resetDecoder();
+        options.onInterrupt();
+        return;
+      }
+      if (ch === '\r' || ch === '\n') {
+        if (discardingUntilNewline) {
+          discardingUntilNewline = false;
+          buffer = '';
+        } else {
+          const line = buffer;
+          buffer = '';
+          options.onLine(line);
+        }
+      } else if (ch === '\u007f' || ch === '\b') {
+        if (!discardingUntilNewline) buffer = buffer.slice(0, -1);
+      } else if (!discardingUntilNewline) {
+        if (buffer.length >= maxBufferLength) {
+          buffer = '';
+          discardingUntilNewline = true;
+          options.onOverflow?.(maxBufferLength);
+        } else {
+          buffer += ch;
+        }
+      }
+    }
+  };
+
+  return {
+    push(chunk: Buffer | string): void {
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      if (text.length > 0) processText(text);
+    },
+    flush(): void {
+      const trailing = decoder.end();
+      if (trailing.length > 0) processText(trailing);
+      if (!discardingUntilNewline && buffer.length > 0) {
+        const line = buffer;
+        buffer = '';
+        options.onLine(line);
+      } else {
+        buffer = '';
+        discardingUntilNewline = false;
+      }
+    },
+    reset(): void {
+      buffer = '';
+      discardingUntilNewline = false;
+      resetDecoder();
+    },
+    get bufferedLength(): number {
+      return buffer.length;
+    },
+  };
+}
+
 function isGeneratedBotmuxProfile(name: string, pkgJson: string, cordisPatchYml: string): boolean {
   if (name !== DEFAULT_DSH_PROFILE) return false;
   const pkg = readJsonRecord(pkgJson);
@@ -160,10 +335,11 @@ function migrateGeneratedBotmuxProfile(name: string, pkgJson: string, cordisPatc
     if (deps[DSH_TOOL_ASK_USER_PACKAGE] === undefined) {
       deps[DSH_TOOL_ASK_USER_PACKAGE] = DSH_TOOL_ASK_USER_DEP;
       pkg.dependencies = deps;
-      writeFileSync(pkgJson, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+      writeSafeTextFileSync(pkgJson, JSON.stringify(pkg, null, 2) + '\n', 'profile package.json');
       changed = true;
     }
   }
+  assertNotSymlink(cordisPatchYml, 'profile cordis.patch.yml');
   const patch = readFileSync(cordisPatchYml, 'utf8');
   if (!patch.includes('id: tool-ask-user')) {
     const oldSnippet = [
@@ -179,7 +355,7 @@ function migrateGeneratedBotmuxProfile(name: string, pkgJson: string, cordisPatc
       `      name: '${DSH_SDK_JSONRPC_SERVER_PACKAGE}'`,
     ].join('\n');
     if (patch.includes(oldSnippet)) {
-      writeFileSync(cordisPatchYml, patch.replace(oldSnippet, newSnippet), 'utf8');
+      writeSafeTextFileSync(cordisPatchYml, patch.replace(oldSnippet, newSnippet), 'profile cordis.patch.yml');
       changed = true;
     }
   }
@@ -233,11 +409,21 @@ function dshHomeDir(): string {
  *  If the profile already exists, this is a no-op except for a narrow migration
  *  of the default botmux-generated profile that predated the ask_user_question
  *  tool row. */
-function ensureProfileDir(name: string, dshBin: string): string {
-  const dir = join(dshHomeDir(), 'profiles', name);
+export function ensureProfileDir(
+  name: string,
+  dshBin: string,
+  options: { dshHome?: string } = {},
+): string {
+  const safeName = validateSafeIdentifier(name, 'DSH profile name');
+  const profilesBase = join(options.dshHome ? resolve(options.dshHome) : dshHomeDir(), 'profiles');
+  const dir = resolveContainedPath(profilesBase, safeName, 'DSH profile name');
+  assertNotSymlink(profilesBase, 'DSH profiles root');
+  assertContainedRealDir(profilesBase, dir, 'DSH profile directory');
   mkdirSync(dir, { recursive: true });
+  assertContainedRealDir(profilesBase, dir, 'DSH profile directory');
 
   const pkgJson = join(dir, 'package.json');
+  assertNotSymlink(pkgJson, 'profile package.json');
   // DSH >= 0.2 ships an SDK bundle. Its modules are provided by the installed
   // runtime, not profile/node_modules. Do not install legacy @next plugins or
   // rewrite a user-owned SDK composition just because that directory is absent.
@@ -246,7 +432,7 @@ function ensureProfileDir(name: string, dshBin: string): string {
   const profileConfig = dshConfig && isRecord(dshConfig.profile) ? dshConfig.profile : undefined;
   if (Array.isArray(profileConfig?.bundles) && profileConfig.bundles.includes('@deepseek-ai/dsh-sdk-app')) return dir;
   const isNewSkeleton = !existsSync(pkgJson);
-  const managesAskTool = name === DEFAULT_DSH_PROFILE;
+  const managesAskTool = safeName === DEFAULT_DSH_PROFILE;
   if (isNewSkeleton) {
     const dependencies: Record<string, string> = {
       [DSH_SDK_JSONRPC_SERVER_PACKAGE]: DSH_SDK_JSONRPC_SERVER_DEP,
@@ -256,20 +442,22 @@ function ensureProfileDir(name: string, dshBin: string): string {
     };
     if (managesAskTool) dependencies[DSH_TOOL_ASK_USER_PACKAGE] = DSH_TOOL_ASK_USER_DEP;
     const pkg = {
-      name: `dsh-profile-${name}`,
+      name: `dsh-profile-${safeName}`,
       private: true,
       dependencies,
       dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
     };
-    writeFileSync(pkgJson, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+    writeSafeTextFileSync(pkgJson, JSON.stringify(pkg, null, 2) + '\n', 'profile package.json');
   }
 
   const cordisYml = join(dir, 'cordis.yml');
+  assertNotSymlink(cordisYml, 'profile cordis.yml');
   if (!existsSync(cordisYml)) {
-    writeFileSync(cordisYml, '# dsh profile root — edit cordis.patch.yml, not this file.\n[]\n', 'utf8');
+    writeSafeTextFileSync(cordisYml, '# dsh profile root — edit cordis.patch.yml, not this file.\n[]\n', 'profile cordis.yml');
   }
 
   const cordisPatchYml = join(dir, 'cordis.patch.yml');
+  assertNotSymlink(cordisPatchYml, 'profile cordis.patch.yml');
   if (!existsSync(cordisPatchYml)) {
     // Minimal headless SDK profile. dsh-base provides the full plugin tree
     // (agent, llm-deepseek, llm-pi-ai, tool-bash, tool-fs, sessions, sandbox,
@@ -287,10 +475,10 @@ function ensureProfileDir(name: string, dshBin: string): string {
       `      name: '${DSH_SDK_JSONRPC_SERVER_PACKAGE}'`,
     ];
     const patch = [
-      `# DSH profile: ${name} (headless JSON-RPC server)`,
+      `# DSH profile: ${safeName} (headless JSON-RPC server)`,
       `# Auto-generated by botmux. dsh-base provides the full plugin tree;`,
       `# this layer only disables the Web GUI and inserts the SDK server.`,
-      `# Add community plugins with: dsh plugin --profile ${name} add <pkg>`,
+      `# Add community plugins with: dsh plugin --profile ${safeName} add <pkg>`,
       ``,
       `- id: hmr`,
       `  disabled: true`,
@@ -305,11 +493,11 @@ function ensureProfileDir(name: string, dshBin: string): string {
       ...insertRows,
       ``,
     ].join('\n');
-    writeFileSync(cordisPatchYml, patch, 'utf8');
+    writeSafeTextFileSync(cordisPatchYml, patch, 'profile cordis.patch.yml');
   }
 
-  migrateGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml);
-  const managesGeneratedAskTool = isGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml);
+  migrateGeneratedBotmuxProfile(safeName, pkgJson, cordisPatchYml);
+  const managesGeneratedAskTool = isGeneratedBotmuxProfile(safeName, pkgJson, cordisPatchYml);
 
   // Install profile dependencies. Keyed on installed package presence, not just
   // node_modules existence — old generated profiles may already have node_modules
@@ -326,7 +514,7 @@ function ensureProfileDir(name: string, dshBin: string): string {
   ];
   if (packagesToInstall.length > 0) {
     const result = spawnSync(dshBin, [
-      'plugin', '--profile', name, 'add',
+      'plugin', '--profile', safeName, 'add',
       ...packagesToInstall,
     ], {
       stdio: 'pipe',
@@ -334,7 +522,7 @@ function ensureProfileDir(name: string, dshBin: string): string {
     });
     if (result.status !== 0 || result.error) {
       const stderr = result.stderr?.toString().trim() || '';
-      process.stderr.write(`[botmux:dsh] install deps failed for profile "${name}" (exit ${result.status ?? 'error'}): ${stderr || result.error?.message || 'unknown error'}\n`);
+      process.stderr.write(`[botmux:dsh] install deps failed for profile "${safeName}" (exit ${result.status ?? 'error'}): ${stderr || result.error?.message || 'unknown error'}\n`);
       // Don't throw — the runner is a subprocess. The dsh binary will fail
       // to start with a clear "Cannot find package" error, and the worker
       // will surface that to the user.
@@ -401,20 +589,28 @@ class DshRpcError extends Error {
   }
 }
 
+export interface DshJsonRpcClientOptions {
+  shutdownGraceMs?: number;
+  forceKillGraceMs?: number;
+  createAttestationFd?: () => number | undefined;
+  closeFd?: (fd: number) => void;
+  onErrorOutput?: (text: string) => void;
+}
+
 /** Minimal JSON-RPC client for the DSH SDK's stdio transport. */
-class DshJsonRpcClient {
+export class DshJsonRpcClient {
   private child?: ChildProcessWithoutNullStreams;
   private attestationFd?: number;
-  private readonly rpc = new JsonRpcStdioCore({
-    mapRpcError: (_method, error) => new DshRpcError(
-      error.code, typeof error.message === 'string' ? error.message : JSON.stringify(error),
-    ),
-    onMessage: msg => {
-      if (msg.method) this.onNotification?.(msg.method, msg.params);
-    },
-    onInvalidLine: line => output.error(`[dsh] non-JSON stdout line: ${truncate(line, 200)}`),
-  });
+  private readonly rpc: JsonRpcStdioCore;
   private exited = false;
+  private exitPromise?: Promise<void>;
+  private resolveExit?: () => void;
+  private forceKillTimer?: NodeJS.Timeout;
+  private readonly shutdownGraceMs: number;
+  private readonly forceKillGraceMs: number;
+  private readonly createAttestationFd: () => number | undefined;
+  private readonly closeFd: (fd: number) => void;
+  private readonly onErrorOutput: (text: string) => void;
   onNotification?: (method: string, params: unknown) => void;
   onExit?: (code: number | null, signal: string | null) => void;
 
@@ -423,12 +619,28 @@ class DshJsonRpcClient {
     private readonly launchArgs: string[],
     private readonly env: NodeJS.ProcessEnv,
     private readonly cwd: string,
-  ) {}
+    options: DshJsonRpcClientOptions = {},
+  ) {
+    this.shutdownGraceMs = options.shutdownGraceMs ?? SHUTDOWN_GRACE_MS;
+    this.forceKillGraceMs = options.forceKillGraceMs ?? FORCE_KILL_GRACE_MS;
+    this.createAttestationFd = options.createAttestationFd ?? createDshProcessAttestationFd;
+    this.closeFd = options.closeFd ?? closeSync;
+    this.onErrorOutput = options.onErrorOutput ?? (text => output.error(text));
+    this.rpc = new JsonRpcStdioCore({
+      mapRpcError: (_method, error) => new DshRpcError(
+        error.code, typeof error.message === 'string' ? error.message : JSON.stringify(error),
+      ),
+      onMessage: msg => {
+        if (msg.method) this.onNotification?.(msg.method, msg.params);
+      },
+      onInvalidLine: line => this.onErrorOutput(`[dsh] non-JSON stdout line: ${truncate(line, 200)}`),
+    });
+  }
 
   start(): void {
-    this.attestationFd = createDshProcessAttestationFd();
+    this.attestationFd = this.createAttestationFd();
     if (process.platform === 'linux' && this.attestationFd === undefined) {
-      output.error('[dsh] engine attestation unavailable; continuing without an engine root\n');
+      this.onErrorOutput('[dsh] engine attestation unavailable; continuing without an engine root\n');
     }
     try {
       this.child = spawn(this.dshBin, this.launchArgs, {
@@ -440,31 +652,54 @@ class DshJsonRpcClient {
       this.closeAttestationFd();
       throw error;
     }
+    this.exitPromise = new Promise<void>(resolveExit => {
+      this.resolveExit = resolveExit;
+    });
+    this.child.stdin.on('error', err => {
+      this.rpc.failAll(err);
+    });
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', chunk => this.rpc.push(String(chunk)));
     this.child.stderr.setEncoding('utf8');
-    this.child.stderr.on('data', chunk => output.error(`[dsh] ${String(chunk)}`));
+    this.child.stderr.on('data', chunk => this.onErrorOutput(`[dsh] ${String(chunk)}`));
     this.child.on('error', err => {
+      this.exited = true;
+      this.clearForceKillTimer();
       this.closeAttestationFd();
       this.rpc.failAll(err);
+      this.resolveExit?.();
     });
     this.child.on('exit', (code, signal) => {
       this.exited = true;
+      this.clearForceKillTimer();
       this.closeAttestationFd();
       this.rpc.failAll(new Error(`dsh process exited (code=${code}, signal=${signal})`));
+      this.resolveExit?.();
       this.onExit?.(code, signal);
     });
   }
 
+  private clearForceKillTimer(): void {
+    if (!this.forceKillTimer) return;
+    clearTimeout(this.forceKillTimer);
+    this.forceKillTimer = undefined;
+  }
+
   private closeAttestationFd(): void {
     if (this.attestationFd === undefined) return;
-    closeSync(this.attestationFd);
+    const fd = this.attestationFd;
     this.attestationFd = undefined;
+    try {
+      this.closeFd(fd);
+    } catch {
+      // Best-effort: an already-closed/invalid fd (EBADF) must never interrupt
+      // child error/exit cleanup or rpc.failAll().
+    }
   }
 
   request<T>(method: string, params: unknown, timeoutMs: number): Promise<T> {
     const writer = this.child?.stdin;
-    if (!writer || this.exited) {
+    if (!writer || this.exited || writer.destroyed || writer.writableEnded) {
       return Promise.reject(new Error('dsh child is not running'));
     }
     const id = this.rpc.nextId();
@@ -474,50 +709,285 @@ class DshJsonRpcClient {
       onTimeout: (m, ms) => new Error(`dsh request '${m}' timed out after ${ms}ms`),
     });
     try {
-      writer.write(payload);
+      writer.write(payload, err => {
+        if (err) this.rpc.abort(id, err);
+      });
     } catch (err) {
       this.rpc.abort(id, err as Error);
     }
     return response;
   }
 
-  kill(): void {
-    try { this.child?.kill('SIGTERM'); } catch { /* already gone */ }
+  kill(forceKillGraceMs = this.forceKillGraceMs): void {
+    const child = this.child;
+    if (!child || this.exited) return;
+    try { child.kill('SIGTERM'); } catch { /* already gone */ }
+    if (!this.forceKillTimer) {
+      const graceMs = Math.max(0, forceKillGraceMs);
+      const timer = setTimeout(() => {
+        this.forceKillTimer = undefined;
+        if (!this.exited) {
+          try { child.kill('SIGKILL'); } catch { /* already gone */ }
+        }
+      }, graceMs);
+      timer.unref?.();
+      this.forceKillTimer = timer;
+    }
   }
 
-  /** Best-effort shutdown: ask nicely, then kill after the grace period. */
-  async shutdown(): Promise<void> {
+  /** Best-effort shutdown: ask nicely, SIGTERM, and SIGKILL if the child refuses to exit. */
+  async shutdown(
+    shutdownGraceMs = this.shutdownGraceMs,
+    forceKillGraceMs = this.forceKillGraceMs,
+  ): Promise<void> {
     if (!this.child || this.exited) return;
     try {
-      await this.request('shutdown', {}, SHUTDOWN_GRACE_MS);
-    } catch { /* runtime may exit on its own; SIGTERM below is the backstop */ }
-    this.kill();
+      await this.request('shutdown', {}, shutdownGraceMs);
+    } catch { /* runtime may exit on its own; SIGTERM/SIGKILL below is the backstop */ }
+    if (this.exited) return;
+    this.kill(forceKillGraceMs);
+    if (!this.exitPromise) return;
+    let waitTimer: NodeJS.Timeout | undefined;
+    const waitBudget = Math.max(50, forceKillGraceMs + 250);
+    const waitFallback = new Promise<void>(resolveWait => {
+      waitTimer = setTimeout(resolveWait, waitBudget);
+      waitTimer.unref?.();
+    });
+    await raceSettledSafely<void>([this.exitPromise, waitFallback]);
+    if (waitTimer) clearTimeout(waitTimer);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Runner state
+// Runner lifecycle state machine (exported for deterministic unit testing)
 // ---------------------------------------------------------------------------
 
-let args: Args;
-try {
-  args = parseArgs(process.argv.slice(2));
-} catch (err) {
-  output.error(`${errorMessage(err)}\n`);
-  process.exit(2);
+export function isFatalRunnerError(err: unknown): boolean {
+  const msg = errorMessage(err);
+  return msg.includes('timed out')
+    || msg.includes('exited')
+    || msg.includes('not running')
+    || msg.includes('EPIPE')
+    || msg.includes('ERR_STREAM_DESTROYED');
 }
 
-const cwd = args.cwd ? resolve(args.cwd) : process.cwd();
-// Derive the first native identity from the existing Botmux session UUID. This
-// also closes the crash window between native creation and daemon persistence
-// of the `thread` marker. Never guess the most recent session in a shared cwd.
-const dshSessionId = args.resume && args.resumeSessionId
-  ? args.resumeSessionId : `session-${args.sessionId}`;
+export type DshTestRpcOperation = () => Promise<unknown>;
+export type DshQueuedInput = {
+  content: string;
+  requestId?: string;
+  startPromptAck?: (operation: DshTestRpcOperation) => Promise<unknown>;
+};
+
+export interface RunnerLifecycleDeps {
+  runTurn: (item: DshQueuedInput) => Promise<void>;
+  isWebGateway: () => boolean;
+  writeLine: (text?: string) => void;
+  emitFinal: (payload: Record<string, unknown>) => void;
+  prompt: () => void;
+  pauseInput: () => void;
+  resetInput?: () => void;
+  cancelQueuedWeb?: (requestId: string) => Promise<boolean>;
+  closeWebSession?: () => void;
+  killClient?: () => void;
+  shutdownClient?: () => Promise<void>;
+  exit: (code: number) => void;
+  fatalExitDelayMs?: number;
+}
+
+export class RunnerLifecycleController {
+  activeTurn: PendingTurn | undefined;
+  readonly queue: DshQueuedInput[] = [];
+  processing = false;
+  shuttingDown = false;
+  acceptingInput = true;
+  firstTurn = true;
+  private exitScheduled = false;
+  private exitTimer: NodeJS.Timeout | undefined;
+  private stopPromise: Promise<void> | undefined;
+  private readonly fatalExitDelayMs: number;
+
+  constructor(private readonly deps: RunnerLifecycleDeps) {
+    this.fatalExitDelayMs = deps.fatalExitDelayMs ?? 100;
+  }
+
+  cancelActiveTurn(reason?: Error): PendingTurn | undefined {
+    const turn = this.activeTurn;
+    if (!turn) return undefined;
+    this.activeTurn = undefined;
+    clearTimeout(turn.timer);
+    clearTimeout(turn.hardTimer);
+    turn.timer = undefined;
+    turn.hardTimer = undefined;
+    if (reason) {
+      turn.webLifetime?.abort(reason);
+      turn.reject(reason);
+    } else {
+      turn.webLifetime?.abort();
+    }
+    return turn;
+  }
+
+  private closeInputFence(): void {
+    this.acceptingInput = false;
+    this.queue.length = 0;
+    this.deps.resetInput?.();
+    this.deps.pauseInput();
+  }
+
+  private scheduleExitOnce(code: number, delayMs: number): void {
+    if (this.exitScheduled) return;
+    this.exitScheduled = true;
+    if (delayMs <= 0) {
+      this.deps.exit(code);
+      return;
+    }
+    this.exitTimer = setTimeout(() => {
+      this.exitTimer = undefined;
+      this.deps.exit(code);
+    }, delayMs);
+  }
+
+  async beginFatalShutdown(code: number, options?: { cancelWebRequestId?: string }): Promise<void> {
+    this.shuttingDown = true;
+    this.closeInputFence();
+    this.cancelActiveTurn(new Error('dsh runner fatal shutdown'));
+    try {
+      if (this.deps.isWebGateway()) {
+        if (options?.cancelWebRequestId && this.deps.cancelQueuedWeb) {
+          try {
+            await this.deps.cancelQueuedWeb(options.cancelWebRequestId);
+          } catch { /* best-effort cancel before exit */ }
+        }
+        this.deps.closeWebSession?.();
+      } else {
+        this.deps.killClient?.();
+      }
+    } finally {
+      this.scheduleExitOnce(code, this.fatalExitDelayMs);
+    }
+  }
+
+  handleChildExit(code: number | null, signal: string | null): void {
+    if (this.shuttingDown) return;
+    const message = `dsh process exited unexpectedly (code=${code}, signal=${signal})`;
+    this.deps.writeLine(message);
+    // Seal input & queued frames immediately so nothing can start on the dead
+    // child during the drain/exit window, while still allowing an active turn's
+    // catch handler to emit its diagnostic `final` marker.
+    this.closeInputFence();
+    const hadActiveTurn = Boolean(this.activeTurn);
+    this.cancelActiveTurn(new Error(message));
+    if (!hadActiveTurn) {
+      this.shuttingDown = true;
+    }
+    this.scheduleExitOnce(1, this.fatalExitDelayMs);
+  }
+
+  enqueue(item: DshQueuedInput): boolean {
+    if (!this.acceptingInput || this.shuttingDown) return false;
+    this.queue.push(item);
+    void this.drainQueue();
+    return true;
+  }
+
+  async drainQueue(): Promise<void> {
+    if (this.processing || this.shuttingDown || !this.acceptingInput) return;
+    this.processing = true;
+    try {
+      while (this.queue.length > 0 && !this.shuttingDown && this.acceptingInput) {
+        const next = this.queue.shift()!;
+        try {
+          await this.deps.runTurn(next);
+        } catch (err) {
+          if (this.shuttingDown) return;
+          const now = Date.now();
+          const message = `dsh runner error: ${errorMessage(err)}`;
+          this.deps.writeLine(message);
+          this.deps.emitFinal({
+            content: message,
+            startedAtMs: now,
+            completedAtMs: now,
+            ...(this.deps.isWebGateway() ? { errorCode: 'execution_failed' } : {}),
+          });
+          if (isFatalRunnerError(err)) {
+            // The child is wedged or gone: seal the queue immediately before any
+            // async cancel/close so no queued or newly arriving turn can start on
+            // the dead session during the exit window.
+            await this.beginFatalShutdown(1, {
+              cancelWebRequestId:
+                this.deps.isWebGateway() && next.requestId && errorMessage(err).includes('timed out')
+                  ? next.requestId
+                  : undefined,
+            });
+            return;
+          }
+        }
+        if (!this.shuttingDown && this.acceptingInput) this.deps.prompt();
+      }
+    } finally {
+      this.processing = false;
+    }
+  }
+
+  stopRunner(code: number): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.shuttingDown = true;
+    this.closeInputFence();
+    if (this.exitTimer) {
+      clearTimeout(this.exitTimer);
+      this.exitTimer = undefined;
+      this.exitScheduled = false;
+    }
+    const cancelled = this.cancelActiveTurn(new Error('dsh runner shutting down'));
+    this.stopPromise = (async () => {
+      try {
+        if (this.deps.isWebGateway() && code === 130 && cancelled?.webRequestId && this.deps.cancelQueuedWeb) {
+          try {
+            if (!await this.deps.cancelQueuedWeb(cancelled.webRequestId)) {
+              this.deps.writeLine('Use DSH Web to stop a running turn. The Gateway only supports session-wide cancellation.');
+            }
+          } catch { /* best-effort cancel on interrupt */ }
+        }
+        this.deps.closeWebSession?.();
+        await this.deps.shutdownClient?.();
+      } finally {
+        this.scheduleExitOnce(code, 0);
+      }
+    })();
+    return this.stopPromise;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Runner state (initialized when invoked as CLI entry)
+// ---------------------------------------------------------------------------
+
+let args!: Args;
+let cwd = process.cwd();
+let dshSessionId = '';
 let client: DshJsonRpcClient;
 let webSession: DshWebSession | undefined;
-let activeTurn: PendingTurn | undefined;
-let shuttingDown = false;
-let firstTurn = true;
+let inputParser: InputStreamParser;
+
+const lifecycle = new RunnerLifecycleController({
+  runTurn: item => runTurn(item),
+  isWebGateway: () => Boolean(args?.webGateway),
+  writeLine,
+  emitFinal: payload => emitMarker('final', payload),
+  prompt,
+  pauseInput: () => {
+    try { process.stdin.pause(); } catch { /* stdin may already be closed */ }
+  },
+  resetInput: () => {
+    inputParser?.reset();
+  },
+  cancelQueuedWeb: requestId => webSession ? webSession.cancelQueued(requestId) : Promise.resolve(false),
+  closeWebSession: () => { webSession?.close(); },
+  killClient: () => { client?.kill(); },
+  shutdownClient: () => client ? client.shutdown() : Promise.resolve(),
+  exit: code => { process.exit(code); },
+});
+
 // The native session id is published once per runner process, independent of
 // whether the first preamble-bearing turn actually reached the model. The latch
 // is committed only AFTER both side effects succeed, so a failed marker write
@@ -572,16 +1042,6 @@ function recordNativeSessionMayExist(): void {
   unstartedMarker = undefined;
 }
 
-type DshTestRpcOperation = () => Promise<unknown>;
-type DshQueuedInput = {
-  content: string;
-  requestId?: string;
-  startPromptAck?: (operation: DshTestRpcOperation) => Promise<unknown>;
-};
-
-const queue: DshQueuedInput[] = [];
-let inputBuffer = '';
-let processing = false;
 let dshTestRpcChain: Promise<void> = Promise.resolve();
 
 /** Reserve the prompt's JSON-RPC position when its input frame arrives, before
@@ -590,7 +1050,7 @@ let dshTestRpcChain: Promise<void> = Promise.resolve();
 function reserveDshTestPromptAck(): DshQueuedInput['startPromptAck'] {
   if (process.env[DSH_TEST_READY_FLUSH_BARRIER_ENV] !== '1') return undefined;
   let provide!: (operation: DshTestRpcOperation) => void;
-  const pendingOperation = new Promise<DshTestRpcOperation>(resolve => { provide = resolve; });
+  const pendingOperation = new Promise<DshTestRpcOperation>(resolveOp => { provide = resolveOp; });
   const result = dshTestRpcChain.then(() => pendingOperation).then(operation => operation());
   dshTestRpcChain = result.then(() => undefined, () => undefined);
   return operation => {
@@ -621,8 +1081,8 @@ function buildPreamble(): string {
     // the prompt rule; address safety is enforced by deterministic sanitization.
     `- 工作目录：${cwd}。语言：${locale}。`,
     ...(() => {
-      const prompt = args.webGateway ? undefined : larkToolPromptFromEnv(locale);
-      return prompt ? [`- ${prompt}`] : [];
+      const larkPrompt = args.webGateway ? undefined : larkToolPromptFromEnv(locale);
+      return larkPrompt ? [`- ${larkPrompt}`] : [];
     })(),
     '</botmux_identity>',
     '',
@@ -743,7 +1203,7 @@ function processTurnNotification(turn: PendingTurn, method: string, p: Record<st
     handleSessionEvent(turn, p.event);
     return;
   }
-  if (method === 'session.status' && p.status === 'idle' && activeTurn === turn) {
+  if (method === 'session.status' && p.status === 'idle' && lifecycle.activeTurn === turn) {
     if (turn.webRequestId) {
       if (p.reason === 'canceled' || p.reason === 'aborted') {
         turn.failureCode = 'cancelled';
@@ -753,9 +1213,11 @@ function processTurnNotification(turn: PendingTurn, method: string, p: Record<st
         turn.turnError ??= `DSH Web 未完成本轮（${p.reason}）。`;
       }
     }
-    activeTurn = undefined;
+    lifecycle.activeTurn = undefined;
     clearTimeout(turn.timer);
     clearTimeout(turn.hardTimer);
+    turn.timer = undefined;
+    turn.hardTimer = undefined;
     turn.resolve();
   }
 }
@@ -765,7 +1227,7 @@ function handleNotification(method: string, params: unknown): void {
   const p = params as Record<string, unknown>;
   if (method === 'session.event' || method === 'session.status') {
     if (p.sessionId !== dshSessionId) return;
-    const turn = activeTurn;
+    const turn = lifecycle.activeTurn;
     if (!turn) return;
     // Buffer until the spliced receipt for our messageId: stale notifications
     // from a previous turn (notably a late idle) must not settle this one.
@@ -792,17 +1254,19 @@ function handleNotification(method: string, params: unknown): void {
 }
 
 function timeoutTurn(turn: PendingTurn, timeoutMs: number, hardLimit: boolean): void {
-  if (activeTurn !== turn) return;
-  activeTurn = undefined;
+  if (lifecycle.activeTurn !== turn) return;
+  lifecycle.activeTurn = undefined;
   clearTimeout(turn.timer);
   clearTimeout(turn.hardTimer);
+  turn.timer = undefined;
+  turn.hardTimer = undefined;
   const error = new Error(`dsh turn timed out after ${timeoutMs}ms${hardLimit ? ' (hard limit)' : ''}`);
   turn.webLifetime?.abort(error);
   turn.reject(error);
 }
 
 function refreshTurnIdleWatchdog(turn: PendingTurn): void {
-  if (activeTurn !== turn || args.turnTimeoutMs === undefined) return;
+  if (lifecycle.activeTurn !== turn || args.turnTimeoutMs === undefined) return;
   clearTimeout(turn.timer);
   const timeoutMs = args.turnTimeoutMs;
   const timer = setTimeout(() => {
@@ -819,18 +1283,18 @@ async function deliverWebPrompt(turn: PendingTurn, content: string): Promise<voi
   // for any attributable terminal, including a no-output canceled/error turn.
   const acceptFirstTurn = () => {
     publishNativeThread();
-    if (firstTurn) {
-      firstTurn = false;
+    if (lifecycle.firstTurn) {
+      lifecycle.firstTurn = false;
       markFirstTurnAccepted();
     }
   };
   const reason = await webSession!.prompt({
     requestId: turn.webRequestId!, content, signal: turn.webLifetime!.signal,
     onAccept() {
-      if (activeTurn === turn) acceptFirstTurn();
+      if (lifecycle.activeTurn === turn && !lifecycle.shuttingDown) acceptFirstTurn();
     },
     event(event) {
-      if (activeTurn === turn) {
+      if (lifecycle.activeTurn === turn && !lifecycle.shuttingDown) {
         // A blank DSH session and an HTTP prompt receipt may still be in
         // memory before DSH checkpoints its first step to disk.
         if (event.type !== 'turn/end') acceptFirstTurn();
@@ -838,9 +1302,9 @@ async function deliverWebPrompt(turn: PendingTurn, content: string): Promise<voi
       }
     },
   });
-  // Terminal fallback: the DSH session exists for every attributable terminal.
-  // Publish identity only — do NOT consume firstTurn here, since a queued
-  // removal/error may never have run the preamble-bearing prompt.
+  // Terminal fallback: only commit identity & idle completion if this turn is
+  // still active and the runner is not shutting down.
+  if (lifecycle.activeTurn !== turn || lifecycle.shuttingDown) return;
   publishNativeThread();
   processTurnNotification(turn, 'session.status', { status: 'idle', reason });
 }
@@ -852,31 +1316,29 @@ async function deliverSdkPrompt(
   startPromptAck?: DshQueuedInput['startPromptAck'],
 ): Promise<void> {
   // The watchdog may fire (or the runtime exit) before the prompt is ACKed,
-  // e.g. on a loaded host. Awaiting only the request would leave that
-  // rejection unhandled — the runner dies with exit 1 and no final reply —
-  // and would keep a timed-out turn waiting for an ACK that may never come.
-  // Racing the turn is safe: it cannot resolve before the ACK, because its
-  // notifications stay buffered until the ACK's messageId claims the receipt.
-  const requestPrompt = () => Promise.race([
-    client.request<unknown>('session/prompt', {
+  // e.g. on a loaded host. Using raceSettledSafely ensures whichever branch
+  // loses and rejects later (or in the same tick, e.g. rpc.failAll + onExit)
+  // never triggers an UnhandledPromiseRejection.
+  const requestPrompt = () => {
+    const req = client.request<unknown>('session/prompt', {
       sessionId: dshSessionId,
       contentBlocks: [{ type: 'text', text: content }],
-    }, PROMPT_ACK_TIMEOUT_MS),
-    completion,
-  ]);
+    }, PROMPT_ACK_TIMEOUT_MS);
+    return raceSettledSafely<unknown>([req, completion]);
+  };
   const ack = startPromptAck ? await startPromptAck(requestPrompt) : await requestPrompt();
+  if (lifecycle.activeTurn !== turn || lifecycle.shuttingDown) return;
   const messageId = parsePromptMessageId(ack);
+  if (lifecycle.activeTurn !== turn || lifecycle.shuttingDown) return;
   emitMarker('thread', { threadId: dshSessionId });
   // The ACK's messageId correlates this turn's events: notifications may
   // already be buffered (they can precede the response), and a late idle
   // from the previous turn must not settle this one.
-  if (activeTurn === turn) {
-    turn.messageId = messageId;
-    tryClaimReceipt(turn);
-  }
-  // Commit firstTurn only after the prompt was accepted: a rejected first
-  // prompt must keep the identity preamble for the retry (double-send guard).
-  firstTurn = false;
+  turn.messageId = messageId;
+  tryClaimReceipt(turn);
+  // Commit firstTurn only after the prompt was accepted while still active: a
+  // rejected or cancelled first prompt must keep the identity preamble for retry.
+  lifecycle.firstTurn = false;
 }
 
 async function runTurn({ content, requestId, startPromptAck }: DshQueuedInput): Promise<void> {
@@ -890,13 +1352,13 @@ async function runTurn({ content, requestId, startPromptAck }: DshQueuedInput): 
   writeLine();
   writeLine('[dsh] thinking...');
 
-  const promptContent = firstTurn ? `${buildPreamble()}${content}` : content;
+  const promptContent = lifecycle.firstTurn ? `${buildPreamble()}${content}` : content;
 
   let turn!: PendingTurn;
-  const turnPromise = new Promise<void>((resolve, reject) => {
+  const turnPromise = new Promise<void>((resolveTurn, rejectTurn) => {
     turn = {
-      resolve,
-      reject,
+      resolve: resolveTurn,
+      reject: rejectTurn,
       startedAtMs,
       textBuffer: '',
       toolNames: new Map(),
@@ -904,7 +1366,7 @@ async function runTurn({ content, requestId, startPromptAck }: DshQueuedInput): 
       receiptReceived: false,
       ...(args.webGateway ? { webRequestId: requestId, webLifetime: new AbortController() } : {}),
     };
-    activeTurn = turn;
+    lifecycle.activeTurn = turn;
     if (args.turnTimeoutMs !== undefined) {
       const timeoutMs = args.turnTimeoutMs;
       const hardTimeoutMs = Math.min(MAX_TURN_TIMEOUT_MS, timeoutMs * MAX_TURN_DURATION_MULTIPLIER);
@@ -912,24 +1374,31 @@ async function runTurn({ content, requestId, startPromptAck }: DshQueuedInput): 
       turn.hardTimer = setTimeout(() => timeoutTurn(turn, hardTimeoutMs, true), hardTimeoutMs);
     }
   });
+  // Attach a no-op observer so a rejection that occurs on a non-awaited branch
+  // (e.g. concurrent exit/cancel while deliver* throws first) never crashes the
+  // process with UnhandledPromiseRejection; awaiting turnPromise still rethrows.
+  void turnPromise.catch(() => undefined);
 
   try {
     if (turn.webRequestId) {
-      await Promise.race([deliverWebPrompt(turn, promptContent), turnPromise]);
+      await raceSettledSafely<void>([deliverWebPrompt(turn, promptContent), turnPromise]);
     } else {
       await deliverSdkPrompt(turn, promptContent, turnPromise, startPromptAck);
     }
   } catch (err) {
-    if (activeTurn === turn) {
+    if (lifecycle.activeTurn === turn) {
       clearTimeout(turn.timer);
       clearTimeout(turn.hardTimer);
-      activeTurn = undefined;
+      turn.timer = undefined;
+      turn.hardTimer = undefined;
+      lifecycle.activeTurn = undefined;
     }
+    turn.webLifetime?.abort(err);
     throw err;
   }
 
   await turnPromise;
-  if (shuttingDown) return;
+  if (lifecycle.shuttingDown) return;
 
   const completedAtMs = Date.now();
   const finalText = turn.failureCode && turn.turnError
@@ -946,50 +1415,8 @@ async function runTurn({ content, requestId, startPromptAck }: DshQueuedInput): 
   if (finalText === EMPTY_TURN_REPLY) writeLine('[dsh] completed without text output; sent a diagnostic reply.');
 }
 
-function isFatalRunnerError(err: unknown): boolean {
-  const msg = errorMessage(err);
-  return msg.includes('timed out')
-    || msg.includes('exited')
-    || msg.includes('not running');
-}
-
-async function drainQueue(): Promise<void> {
-  if (processing || shuttingDown) return;
-  processing = true;
-  try {
-    while (queue.length > 0 && !shuttingDown) {
-      const next = queue.shift()!;
-      try {
-        await runTurn(next);
-      } catch (err) {
-        if (shuttingDown) return;
-        const now = Date.now();
-        const message = `dsh runner error: ${errorMessage(err)}`;
-        writeLine(message);
-        emitMarker('final', { content: message, startedAtMs: now, completedAtMs: now,
-          ...(args.webGateway ? { errorCode: 'execution_failed' } : {}) });
-        if (isFatalRunnerError(err)) {
-          // The child is wedged or gone: recycle the runner so botmux starts a
-          // new runner that resumes the same native session for the next turn.
-          if (webSession) {
-            if (next.requestId && errorMessage(err).includes('timed out')) await webSession.cancelQueued(next.requestId);
-            webSession.close();
-          } else {
-            client.kill();
-          }
-          setTimeout(() => process.exit(1), 100);
-          return;
-        }
-      }
-      if (!shuttingDown) prompt();
-    }
-  } finally {
-    processing = false;
-  }
-}
-
 function enqueueLine(line: string): void {
-  if (shuttingDown) return;
+  if (!lifecycle.acceptingInput || lifecycle.shuttingDown) return;
   const trimmed = line.trim();
   if (!trimmed) return;
   if (!trimmed.startsWith(DSH_MARKER)) {
@@ -1016,42 +1443,52 @@ function enqueueLine(line: string): void {
         ).catch(err => writeLine(`[dsh] test barrier error: ${errorMessage(err)}`));
         return;
       }
-      queue.push({ content: decoded.content, startPromptAck: reserveDshTestPromptAck(),
-        requestId: args.webGateway ? (typeof decoded.replyTurnId === 'string' && decoded.replyTurnId ? decoded.replyTurnId : randomUUID()) : undefined });
-      void drainQueue();
+      lifecycle.enqueue({
+        content: decoded.content,
+        startPromptAck: reserveDshTestPromptAck(),
+        requestId: args.webGateway
+          ? (typeof decoded.replyTurnId === 'string' && decoded.replyTurnId ? decoded.replyTurnId : randomUUID())
+          : undefined,
+      });
     }
   } catch (err) {
     writeLine(`[dsh] bad botmux input: ${errorMessage(err)}`);
   }
 }
 
+inputParser = createInputStreamParser({
+  maxBufferLength: MAX_INPUT_BUFFER_CHARS,
+  onLine: enqueueLine,
+  onInterrupt: () => {
+    void stopRunner(130);
+  },
+  onOverflow: limit => {
+    writeLine(`[dsh] input frame exceeded ${limit} characters; discarding line`);
+  },
+});
+
 function handleInput(data: Buffer): void {
-  const text = data.toString('utf8');
-  for (const ch of text) {
-    if (ch === '\u0003') {
-      void stopRunner(130);
-      return;
-    } else if (ch === '\r' || ch === '\n') {
-      const line = inputBuffer;
-      inputBuffer = '';
-      enqueueLine(line);
-    } else if (ch === '\u007f' || ch === '\b') {
-      inputBuffer = inputBuffer.slice(0, -1);
-    } else {
-      inputBuffer += ch;
-    }
-  }
+  if (!lifecycle.acceptingInput || lifecycle.shuttingDown) return;
+  inputParser.push(data);
 }
 
 async function main(): Promise<void> {
   registerPromptOverrideResolver();
-  const profileName = args.dshProfile?.trim() || DEFAULT_DSH_PROFILE;
+  const safeSessionId = validateSafeIdentifier(args.sessionId, 'BotMux session ID');
+  const rawProfile = args.dshProfile;
+  const profileName = rawProfile === undefined || /^[ \t]*$/.test(rawProfile)
+    ? DEFAULT_DSH_PROFILE
+    : validateSafeIdentifier(rawProfile, 'DSH profile name');
   // Sessions live under the native dsh home (~/.dsh/sessions/botmux/<id>),
   // not ~/.botmux — the adapter binds ~/.dsh into the sandbox.
-  const sessionRoot = args.webGateway
-    ? join(resolveBotmuxDataDir(), 'dsh-web', args.sessionId)
-    : join(dshHomeDir(), 'sessions', 'botmux', args.sessionId);
+  const sessionBaseDir = args.webGateway
+    ? join(resolveBotmuxDataDir(), 'dsh-web')
+    : join(dshHomeDir(), 'sessions', 'botmux');
+  const sessionRoot = resolveContainedPath(sessionBaseDir, safeSessionId, 'BotMux session ID');
+  assertNotSymlink(sessionBaseDir, 'DSH sessions root');
+  assertContainedRealDir(sessionBaseDir, sessionRoot, 'DSH session directory');
   const newRoot = mkdirSync(sessionRoot, { recursive: true });
+  assertContainedRealDir(sessionBaseDir, sessionRoot, 'DSH session directory');
   const markerPath = join(sessionRoot, UNSTARTED_MARKER);
   // Missing history for a legacy or previously attempted session is not
   // evidence of a first launch. Only a newly created root starts this state.
@@ -1073,11 +1510,11 @@ async function main(): Promise<void> {
       if (args.resumeSessionId) {
         // Re-send the identity preamble after a restart only if the original
         // first turn was never durably accepted (e.g. queued-then-canceled).
-        firstTurn = !readFirstTurnAccepted();
+        lifecycle.firstTurn = !readFirstTurnAccepted();
         publishNativeThread();
       }
     }
-    if (!shuttingDown) {
+    if (!lifecycle.shuttingDown) {
       writeLine('dsh connected (official Web API Gateway).');
       listenForInput();
     }
@@ -1106,17 +1543,7 @@ async function main(): Promise<void> {
   client = new DshJsonRpcClient(args.dshBin, launchArgs, env, cwd);
   client.onNotification = handleNotification;
   client.onExit = (code, signal) => {
-    if (shuttingDown) return;
-    const message = `dsh process exited unexpectedly (code=${code}, signal=${signal})`;
-    writeLine(message);
-    if (activeTurn) {
-      const turn = activeTurn;
-      activeTurn = undefined;
-      clearTimeout(turn.timer);
-      clearTimeout(turn.hardTimer);
-      turn.reject(new Error(message));
-    }
-    setTimeout(() => process.exit(1), 100);
+    lifecycle.handleChildExit(code, signal);
   };
   client.start();
 
@@ -1147,17 +1574,17 @@ async function main(): Promise<void> {
     } catch (err) {
       if (!errorMessage(err).includes('has no configured model')
         || Date.now() + INITIALIZE_RETRY_INTERVAL_MS >= handshakeDeadline) throw err;
-      await new Promise(resolve => setTimeout(resolve, INITIALIZE_RETRY_INTERVAL_MS));
+      await new Promise(resolveDelay => setTimeout(resolveDelay, INITIALIZE_RETRY_INTERVAL_MS));
     }
   }
-  if (shuttingDown) return;
+  if (lifecycle.shuttingDown) return;
   const { serverInfo } = parseInitializeResult(initializeResult);
   writeLine(`dsh connected (${serverInfo.name} ${serverInfo.version}).`);
   if (args.resume) {
     let restored = false;
     try {
       const result = await client.request<unknown>('session/resume', { sessionId: dshSessionId }, HANDSHAKE_TIMEOUT_MS);
-      if (shuttingDown) return;
+      if (lifecycle.shuttingDown) return;
       restored = true;
       recordNativeSessionMayExist();
       if (!isRecord(result)) throw new Error('invalid session/resume result');
@@ -1182,17 +1609,17 @@ async function main(): Promise<void> {
         return nativeReal !== undefined && currentReal !== undefined && nativeReal === currentReal;
       };
       const directory = await client.request<unknown>('session/working-directory/get', { sessionId: dshSessionId }, HANDSHAKE_TIMEOUT_MS);
-      if (shuttingDown) return;
+      if (lifecycle.shuttingDown) return;
       if (!isRecord(directory) || typeof directory.cwd !== 'string' || !isAbsolute(directory.cwd)) {
         throw new Error('invalid session/working-directory/get result');
       }
       if (!matchesCwd(directory)) {
         const changed = await client.request<unknown>('session/working-directory/set', { sessionId: dshSessionId, path: cwd }, HANDSHAKE_TIMEOUT_MS);
-        if (shuttingDown) return;
+        if (lifecycle.shuttingDown) return;
         if (!matchesCwd(changed)) throw new Error('DSH did not apply the selected working directory');
       }
     } catch (err) {
-      if (shuttingDown) return;
+      if (lifecycle.shuttingDown) return;
       // DSH reports missing sessions as an internal error. Match the exact
       // ID and message as the code alone also covers locks/corruption.
       const definitelyUnstarted = !restored && !args.resumeSessionId && unstartedMarker
@@ -1206,7 +1633,7 @@ async function main(): Promise<void> {
       writeLine('dsh: no previous conversation was created; ready to accept the first prompt.');
     }
     if (restored) {
-      firstTurn = false;
+      lifecycle.firstTurn = false;
       emitMarker('thread', { threadId: dshSessionId });
     }
   }
@@ -1225,22 +1652,54 @@ function listenForInput(): void {
 }
 
 async function stopRunner(code: number): Promise<void> {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  queue.length = 0;
-  process.stdin.pause();
-  activeTurn?.webLifetime?.abort();
-  if (webSession && code === 130 && activeTurn?.webRequestId && !await webSession.cancelQueued(activeTurn.webRequestId)) {
-    writeLine('Use DSH Web to stop a running turn. The Gateway only supports session-wide cancellation.');
-  }
-  webSession?.close();
-  await client?.shutdown();
-  process.exit(code);
+  return lifecycle.stopRunner(code);
 }
 
-process.on('SIGTERM', () => { void stopRunner(0); });
+function isDirectRunnerInvocation(): boolean {
+  // Single-file compiled binary dispatches via `cli.ts` (`__dsh-runner`).
+  if (process.argv[2] === '__dsh-runner') return true;
+  // Wrapper scripts (e.g. test barrier shims) may set env and dynamically
+  // import this module with runner CLI flags on process.argv.
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs.includes('--session-id') && (cliArgs.includes('--dsh-bin') || cliArgs.includes('--web-gateway'))) {
+    return true;
+  }
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    try {
+      return resolve(entry) === resolve(fileURLToPath(import.meta.url));
+    } catch {
+      return false;
+    }
+  }
+}
 
-main().catch(async err => {
-  output.error(`dsh runner failed: ${errorMessage(err)}\n`);
-  await stopRunner(1);
-});
+function bootstrapRunnerCli(): void {
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    output.error(`${errorMessage(err)}\n`);
+    process.exit(2);
+  }
+  cwd = args.cwd ? resolve(args.cwd) : process.cwd();
+  // Derive the first native identity from the existing Botmux session UUID. This
+  // also closes the crash window between native creation and daemon persistence
+  // of the `thread` marker. Never guess the most recent session in a shared cwd.
+  dshSessionId = args.resume && args.resumeSessionId
+    ? args.resumeSessionId : `session-${args.sessionId}`;
+
+  process.on('SIGTERM', () => { void stopRunner(0); });
+  process.on('SIGINT', () => { void stopRunner(130); });
+
+  main().catch(async err => {
+    output.error(`dsh runner failed: ${errorMessage(err)}\n`);
+    await stopRunner(1);
+  });
+}
+
+if (isDirectRunnerInvocation()) {
+  bootstrapRunnerCli();
+}
