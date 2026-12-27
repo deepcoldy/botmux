@@ -273,7 +273,7 @@ export function getLarkErrorCode(err: any): number | undefined {
 }
 
 // 具名业务码的单一来源是 lark-errors.ts；此处再导出保持 client.ts 的老出口。
-export { LARK_CODE_EPHEMERAL_NOT_GROUP, ResourceDownloadRefusedError };
+export { LARK_CODE_EPHEMERAL_NOT_GROUP };
 // Capability cache for the undocumented `/members/bots` endpoint. It prevents
 // repeated hits while the tenant/gateway cannot serve the API, but per-request
 // business errors (bad chat id, permission denial) must not poison other chats.

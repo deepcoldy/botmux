@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   deleteMessage: vi.fn(async () => true),
   resolveAsrConfig: vi.fn(),
   transcribeAudioFile: vi.fn(),
+  botConfigOverride: {} as Record<string, unknown>,
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
@@ -39,6 +40,7 @@ vi.mock('../src/bot-registry.js', () => ({
       larkAppSecret: 'test-only-secret',
       brand: 'feishu',
       lang: 'zh',
+      ...mocks.botConfigOverride,
     },
   }),
   formatLarkError: String,
@@ -64,20 +66,25 @@ vi.mock('../src/services/voice/asr.js', () => ({
   transcribeAudioFile: (...args: unknown[]) => mocks.transcribeAudioFile(...args),
 }));
 
-import { downloadMessageResource, ResourceDownloadRefusedError, UserTokenMissingError } from '../src/im/lark/client.js';
+import { downloadMessageResource, UserTokenMissingError } from '../src/im/lark/client.js';
 import {
   LARK_CODE_RESOURCE_DOWNLOAD_RESTRICTED,
   LARK_CODE_RESOURCE_EXTERNAL_GROUP,
+  ResourceDownloadRefusedError,
   classifyLarkResourceRefusalCode,
 } from '../src/im/lark/lark-errors.js';
 import { getResourceErrorCode } from '../src/im/lark/resource-range-download.js';
 import { expandMergeForward } from '../src/im/lark/merge-forward.js';
 import {
+  buildFollowUpCliInput,
+  buildNewTopicCliInput,
   downloadResources,
   formatAttachmentRefusalsHint,
   formatAttachmentRefusalsNotice,
+  formatAttachmentsHint,
   formatZeroPromptAttachmentRefusals,
 } from '../src/core/session-manager.js';
+import { buildCodexAppTurnStartParams, parseCodexVersion } from '../src/adapters/cli/codex-app-turn.js';
 import { resolveInboundAudio } from '../src/im/lark/audio-transcribe.js';
 import { readQuotedMessages } from '../src/cli/quoted-read.js';
 import { ATTACHMENTS_ROOT_ENV, STRICT_ATTACHMENTS_ROOT_ENV } from '../src/core/attachment-path.js';
@@ -145,6 +152,7 @@ async function startLarkFixture(onResource: ResourceResponder) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.botConfigOverride = {};
   mocks.userToken.mockResolvedValue(null);
   mocks.storedScopes.mockReturnValue(undefined);
   mocks.deleteMessage.mockResolvedValue(true);
@@ -509,6 +517,152 @@ describe('Lark inbound download refusal (real SDK stream error -> production ent
     expect(zero).toContain('[file 1:');
     expect(zero).not.toContain('<unavailable_attachments');
   });
+
+  it.each([
+    ['image', 234009, 'Lack of necessary permissions.', 'external_group'],
+    ['image', 234038, 'Do not allow downloading of message resources in restricted mode.', 'restricted'],
+    ['file', 234009, 'Lack of necessary permissions.', 'external_group'],
+    ['file', 234038, 'Do not allow downloading of message resources in restricted mode.', 'restricted'],
+  ] as const)(
+    'preserves original per-type ordinal when first %s is refused (%i) and second succeeds (no n="1" collision)',
+    async (resType, code, msg, reason) => {
+      await startLarkFixture((_req, res, { fileKey }) => {
+        if (fileKey === 'res_first_refused') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code, msg }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': resType === 'image' ? 'image/gif' : 'text/plain' });
+        res.end(resType === 'image' ? PNG_BYTES : TEXT_BYTES);
+      });
+
+      const result = await downloadResources(APP, `om_ordinal_${resType}_${code}`, [
+        { type: resType, key: 'res_first_refused', name: resType === 'image' ? 'first.png' : 'SECRET-FIRST.pdf' },
+        { type: resType, key: 'res_second_ok', name: resType === 'image' ? 'second.png' : 'second.log' },
+      ], 'ou_sender');
+
+      expect(result.needLogin).toBe(false);
+      expect(result.refusals).toEqual([{ type: resType, index: 1, reason, code }]);
+      expect(result.attachments).toHaveLength(1);
+      expect(result.attachments[0].index).toBe(2);
+
+      const attachHint = formatAttachmentsHint(result.attachments, 'zh');
+      const refusalHint = formatAttachmentRefusalsHint(result.refusals, 'zh');
+      const combined = `${attachHint}\n\n${refusalHint}`;
+      expect(refusalHint).toContain(`<${resType} n="1" reason="${reason}" code="${code}">`);
+      expect(attachHint).toContain(`<${resType} n="2" path="`);
+      expect(attachHint).not.toContain(`<${resType} n="1" path="`);
+      expect(combined).not.toContain('SECRET-FIRST');
+
+      // Backward compatibility: manually constructed unindexed attachments still number sequentially,
+      // and trailing unindexed attachments advance past an explicit index without colliding.
+      const mixedHint = formatAttachmentsHint([
+        { type: 'image', path: '/tmp/ok2.png', name: 'ok2.png', index: 2 },
+        { type: 'image', path: '/tmp/extra.png', name: 'extra.png' },
+      ], 'en');
+      expect(mixedHint).toContain('<image n="2" path="/tmp/ok2.png" />');
+      expect(mixedHint).toContain('<image n="3" path="/tmp/extra.png" />');
+    },
+  );
+
+  it.each([
+    [234009, 'external_group'],
+    [234038, 'restricted'],
+  ] as const)(
+    'zero-injection Codex RPC structured input retains sanitized code %i refusal facts without extra instructions (opening and follow-up)',
+    (code, reason) => {
+      mocks.botConfigOverride = {
+        cliId: 'codex',
+        codexRpcInput: true,
+        promptInjection: 'none',
+        backendType: 'tmux',
+      };
+      const refusals = [{ type: 'image' as const, index: 1, reason, code }];
+      const sibling = [{ type: 'image' as const, path: '/tmp/ok-second.png', name: 'ok-second.png', index: 2 }];
+      const version = parseCodexVersion('codex-cli 0.135.0');
+
+      const opening = buildNewTopicCliInput(
+        '请先基于正文分析问题\n[图片 1]\n[图片 2]',
+        'sess-codex-rpc-zero-open',
+        'codex',
+        undefined,
+        sibling,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'zh',
+        { openId: 'ou_sender', type: 'user', name: 'Sender' },
+        {
+          larkAppId: APP,
+          chatId: 'oc_zero_rpc',
+          promptInjection: 'none',
+          sessionBackendType: 'tmux',
+          codexAppText: '请先基于正文分析问题\n[图片 1]\n[图片 2]',
+          attachmentRefusals: refusals,
+        } as any,
+      );
+      const openingTurn = buildCodexAppTurnStartParams({
+        threadId: 'thr-open',
+        cwd: '/tmp',
+        legacyContent: opening.content,
+        codexAppInput: opening.codexAppInput,
+        codexVersion: version,
+        pathExists: () => true,
+      });
+      expect(openingTurn.structured).toBe(true);
+      expect(openingTurn.params.input[0]).toMatchObject({ type: 'text', text: '请先基于正文分析问题\n[图片 1]\n[图片 2]' });
+      const openRefusalCtx = openingTurn.params.additionalContext?.botmux_unavailable_attachments;
+      expect(openRefusalCtx?.kind).toBe('untrusted');
+      expect(openRefusalCtx?.value).toContain('[image 1:');
+      expect(openRefusalCtx?.value).not.toContain('<unavailable_attachments');
+      expect(openRefusalCtx?.value).not.toContain('hint=');
+      expect(openRefusalCtx?.value).not.toMatch(/\/login|粘贴|复制|截屏|重发/);
+      const openAttachCtx = openingTurn.params.additionalContext?.botmux_attachments;
+      expect(openAttachCtx?.kind).toBe('untrusted');
+      expect(openAttachCtx?.value).toContain('<image n="2" path="/tmp/ok-second.png" />');
+      expect(openAttachCtx?.value).not.toContain('<image n="1" path=');
+      const openAppValues = Object.values(openingTurn.params.additionalContext ?? {})
+        .filter(entry => entry.kind === 'application')
+        .map(entry => entry.value)
+        .join('\n');
+      expect(openAppValues).not.toContain('[image 1:');
+
+      // Follow-up with ONLY a refused attachment (no valid sibling).
+      const followUp = buildFollowUpCliInput(
+        '续聊正文请继续\n[图片 1]',
+        'sess-codex-rpc-zero-follow',
+        {
+          cliId: 'codex',
+          larkAppId: APP,
+          chatId: 'oc_zero_rpc',
+          locale: 'zh',
+          sessionBackendType: 'tmux',
+          promptInjection: 'none',
+          codexAppText: '续聊正文请继续\n[图片 1]',
+          attachmentRefusals: refusals,
+        } as any,
+      );
+      const followTurn = buildCodexAppTurnStartParams({
+        threadId: 'thr-follow',
+        cwd: '/tmp',
+        legacyContent: followUp.content,
+        codexAppInput: followUp.codexAppInput,
+        codexVersion: version,
+        pathExists: () => true,
+      });
+      expect(followTurn.structured).toBe(true);
+      expect(followTurn.params.input[0]).toMatchObject({ type: 'text', text: '续聊正文请继续\n[图片 1]' });
+      const followRefusalCtx = followTurn.params.additionalContext?.botmux_unavailable_attachments;
+      expect(followRefusalCtx?.kind).toBe('untrusted');
+      expect(followRefusalCtx?.value).toContain('[image 1:');
+      expect(followRefusalCtx?.value).not.toContain('<unavailable_attachments');
+      expect(followRefusalCtx?.value).not.toContain('hint=');
+      expect(followRefusalCtx?.value).not.toMatch(/\/login|粘贴|复制|截屏|重发/);
+      expect(followTurn.params.additionalContext?.botmux_attachments).toBeUndefined();
+      expect(Object.keys(followTurn.params.additionalContext ?? {})).toEqual(['botmux_unavailable_attachments']);
+    },
+  );
 });
 
 describe('strict attachment root mode (BOTMUX_STRICT_ATTACHMENTS_ROOT=1) in quoted read', () => {

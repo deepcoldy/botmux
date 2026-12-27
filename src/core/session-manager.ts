@@ -477,6 +477,7 @@ async function resumeRestoredPendingRepoSetup(
         acceptedInput: ds.pendingAcceptedInput,
         codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
         codexAppMessageContext: ds.pendingCodexAppMessageContext,
+        ...(ds.pendingAttachmentRefusals?.length ? { attachmentRefusals: ds.pendingAttachmentRefusals } : {}),
         // This recovery completes the original fresh pending-repo launch.
         // `hasHistory` may be true after daemon restore, but the paired
         // forkWorker call below is authoritatively resume:false.
@@ -956,7 +957,7 @@ export async function downloadResources(
         { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
           ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
           ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
-      const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key };
+      const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key, index };
       // Sniffing is best-effort: a successfully downloaded attachment must remain available.
       try {
         attachments.push(await normalizeImageAttachment(attachment));
@@ -1265,7 +1266,18 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
   let imgN = 0, fileN = 0, videoN = 0;
   const items = attachments.map(a => {
     const tag = a.type;
-    const n = a.type === 'image' ? ++imgN : a.type === 'video' ? ++videoN : ++fileN;
+    const explicitN = typeof a.index === 'number' && Number.isInteger(a.index) && a.index > 0 ? a.index : undefined;
+    let n: number;
+    if (a.type === 'image') {
+      n = explicitN ?? (imgN + 1);
+      imgN = Math.max(imgN, n);
+    } else if (a.type === 'video') {
+      n = explicitN ?? (videoN + 1);
+      videoN = Math.max(videoN, n);
+    } else {
+      n = explicitN ?? (fileN + 1);
+      fileN = Math.max(fileN, n);
+    }
     const mime = a.mimeType ? ` mime_type="${xmlEscape(a.mimeType)}"` : '';
     const sequenceHint = imageSequenceHint(a);
     const hint = sequenceHint ? ` hint="${xmlEscape(sequenceHint)}"` : '';
@@ -1701,6 +1713,7 @@ export function buildCodexAppTurnInput(opts: {
   substitutePolicyBlock?: string;
   substituteTargetBlock?: string;
   attachmentBlock?: string;
+  unavailableAttachmentsBlock?: string;
   mentionBlock?: string;
   availableBotsBlock?: string;
   chatContextPolicyBlock?: string;
@@ -1722,6 +1735,7 @@ export function buildCodexAppTurnInput(opts: {
   addCodexAppContext(additionalContext, 'botmux_substitute_policy', opts.substitutePolicyBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_substitute_target', opts.substituteTargetBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_attachments', opts.attachmentBlock ?? '', 'untrusted');
+  addCodexAppContext(additionalContext, 'botmux_unavailable_attachments', opts.unavailableAttachmentsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_mentions', opts.mentionBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_available_bots', opts.availableBotsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_chat_context_policy', opts.chatContextPolicyBlock ?? '', 'application');
@@ -1791,6 +1805,7 @@ function buildCodexRpcStructuredInput<K extends string>(
     cliId?: CliId;
     zeroInjection?: boolean;
     substituteTrigger?: SubstituteTrigger;
+    unavailableAttachmentsBlock?: string;
     applicationContextBlock?: string;
     messageContextBlock?: string;
     bufferedFollowUpsBlock?: string;
@@ -1837,6 +1852,7 @@ function buildCodexRpcStructuredInput<K extends string>(
     addCodexAppContext(additionalContext, 'botmux_substitute_target',
       renderSubstituteTarget(opts.substituteTrigger), 'untrusted');
   }
+  addCodexAppContext(additionalContext, 'botmux_unavailable_attachments', opts.unavailableAttachmentsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_application_context', opts.applicationContextBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_message_context', opts.messageContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_buffered_followups', opts.bufferedFollowUpsBlock ?? '', 'untrusted');
@@ -2194,6 +2210,8 @@ export type NewTopicOpts = {
   solo?: boolean;
   /** solo 裸文本时用于剥掉开头的自 @（同 buildBridgeInputContent）。 */
   selfMention?: { name?: string | null; openId?: string | null };
+  /** Deterministic Feishu policy refusals (`234009` / `234038`) for this turn. */
+  attachmentRefusals?: readonly ResourceDownloadRefusal[];
   /** Force the compact first-turn envelope for a TraeX RPC session. */
   traexRpcContextEnabled?: boolean;
   preview?: PromptPreviewTurnOverrides;
@@ -2329,7 +2347,11 @@ export function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
-    const zeroInput = buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments);
+    const baseZero = buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments);
+    const refusalLines = formatZeroPromptAttachmentRefusals(opts?.attachmentRefusals, locale);
+    const zeroInput = refusalLines && !baseZero.includes(refusalLines)
+      ? `${baseZero}\n\n${refusalLines}`
+      : baseZero;
     const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
     if (hookMode && stewardBlock) {
       return [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }];
@@ -2702,6 +2724,7 @@ export function buildNewTopicCliInput(
     codexAppMessageContext?: string;
     codexAppFollowUps?: string[];
     codexAppFollowUpContexts?: string[];
+    attachmentRefusals?: readonly ResourceDownloadRefusal[];
     chatContext?: ChatContext;
     groupJoinContext?: GroupJoinContext;
     sharedGroupContext?: string;
@@ -2850,6 +2873,11 @@ export function buildNewTopicCliInput(
   const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts?.substituteTrigger);
   const substitutePolicyBlock = zeroInjection ? '' : renderSubstitutePolicy(opts?.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(attachments, locale, cliId);
+  const unavailableAttachmentsBlock = opts?.attachmentRefusals?.length
+    ? (zeroInjection
+        ? formatZeroPromptAttachmentRefusals(opts.attachmentRefusals, locale)
+        : formatAttachmentRefusalsHint(opts.attachmentRefusals, locale))
+    : '';
   const mentionBlock = zeroInjection ? '' : renderMentionBlock(mentions);
   const availableBotsBlock = zeroInjection ? '' : renderAvailableBotsBlock(availableBots, mentions, locale);
   const chatContextPolicyBlock = zeroInjection ? '' : renderChatContextPolicyBlock(opts?.chatContext, locale);
@@ -2869,6 +2897,7 @@ export function buildNewTopicCliInput(
         cliId,
         zeroInjection,
         substituteTrigger: opts?.substituteTrigger,
+        unavailableAttachmentsBlock,
         applicationContextBlock: zeroInjection ? undefined : opts?.codexAppApplicationContext,
         messageContextBlock: zeroInjection ? undefined : opts?.codexAppMessageContext,
         bufferedFollowUpsBlock: zeroInjection ? undefined : opts?.codexAppFollowUpContexts?.filter(Boolean).join('\n\n'),
@@ -2883,6 +2912,7 @@ export function buildNewTopicCliInput(
       substitutePolicyBlock,
       substituteTargetBlock,
       attachmentBlock,
+      unavailableAttachmentsBlock,
       mentionBlock,
       availableBotsBlock,
       chatContextPolicyBlock,
@@ -2924,6 +2954,7 @@ export type FollowUpOpts = {
   messageLocation?: InboundMessageLocation;
   promptInjection?: PromptInjection;
   attachments?: LarkAttachment[];
+  attachmentRefusals?: readonly ResourceDownloadRefusal[];
   mentions?: LarkMention[];
   isAdoptMode?: boolean;
   cliId?: CliId;
@@ -3061,7 +3092,11 @@ function buildFollowUpBlocksResult(
   hookMode = false,
 ): FollowUpBlocksResult {
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
-    const zeroInput = buildZeroPromptInput(content, opts?.attachments);
+    const baseZero = buildZeroPromptInput(content, opts?.attachments);
+    const refusalLines = formatZeroPromptAttachmentRefusals(opts?.attachmentRefusals, opts?.locale);
+    const zeroInput = refusalLines && !baseZero.includes(refusalLines)
+      ? `${baseZero}\n\n${refusalLines}`
+      : baseZero;
     const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
     if (hookMode && stewardBlock) {
       return { blocks: [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }] };
@@ -4019,6 +4054,11 @@ function buildFollowUpCliInputUnmarked(
   const substitutePolicyBlock = zeroInjection ? '' : renderSubstitutePolicy(opts.substituteTrigger);
   const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
+  const unavailableAttachmentsBlock = opts.attachmentRefusals?.length
+    ? (zeroInjection
+        ? formatZeroPromptAttachmentRefusals(opts.attachmentRefusals, opts.locale)
+        : formatAttachmentRefusalsHint(opts.attachmentRefusals, opts.locale))
+    : '';
   const mentionBlock = zeroInjection ? '' : renderMentionBlock(opts.mentions);
   const sessionHistoryHint = zeroInjection ? '' : followUpSessionHistoryHint(sessionStore.getSession(sessionId), opts, noTransport);
   const structuredInput = codexRpcStructured
@@ -4031,6 +4071,7 @@ function buildFollowUpCliInputUnmarked(
       cliId: opts.cliId,
       zeroInjection,
       substituteTrigger: opts.substituteTrigger,
+      unavailableAttachmentsBlock,
       applicationContextBlock: zeroInjection ? undefined : opts.codexAppApplicationContext,
       messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,
     })
@@ -4044,6 +4085,7 @@ function buildFollowUpCliInputUnmarked(
       substitutePolicyBlock,
       substituteTargetBlock,
       attachmentBlock,
+      unavailableAttachmentsBlock,
       mentionBlock,
       applicationContextBlock: zeroInjection ? undefined : [opts.codexAppApplicationContext, sessionHistoryHint].filter(Boolean).join('\n\n'),
       attentionPolicyBlock: !zeroInjection && !noTransport && opts.attentionSendSupported === false
@@ -4213,6 +4255,7 @@ export function buildReforkCliInput(
     codexAppText?: string;
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
+    attachmentRefusals?: readonly ResourceDownloadRefusal[];
     turnId?: string;
     /** Forwarded to buildFollowUpCliInput for special-turn suppression that
      *  must precede persistence of the turn's delivery target. */
@@ -4256,6 +4299,7 @@ export function buildReforkCliInput(
     acceptedInput: opts?.acceptedInput,
     codexAppApplicationContext: opts?.codexAppApplicationContext,
     codexAppMessageContext: opts?.codexAppMessageContext,
+    ...(opts?.attachmentRefusals?.length ? { attachmentRefusals: opts.attachmentRefusals } : {}),
     solo: ds.soloSession,
     selfMention: opts?.selfMention,
     traexRpcContext: traexRpcContextForSession(ds, ds.session.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? ds.session.cliId),
@@ -9111,6 +9155,7 @@ async function forkOrShowRepoCard(
       codexAppMessageContext: ds.pendingCodexAppMessageContext,
       codexAppFollowUps: ds.pendingCodexAppFollowUps,
       codexAppFollowUpContexts: ds.pendingCodexAppFollowUpContexts,
+      ...(ds.pendingAttachmentRefusals?.length ? { attachmentRefusals: ds.pendingAttachmentRefusals } : {}),
       // createSession's direct/pending-repo launch is fresh. Any continuation
       // was handled before this builder is reached.
       larkToolResume: false,
@@ -9207,6 +9252,7 @@ async function forkOrShowRepoCard(
     ds.pendingGroupJoinContext = undefined;
     ds.pendingTrustedCaller = undefined;
     ds.pendingAttachments = undefined;
+    ds.pendingAttachmentRefusals = undefined;
     ds.pendingInlineMention = undefined;
     ds.pendingMentions = undefined;
     ds.pendingSender = undefined;

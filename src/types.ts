@@ -2175,6 +2175,9 @@ export interface SessionCliLaunchSnapshotV1 {
 export interface LarkAttachment {
   resourceKey?: string; // Stable provider key, independent of a normalized filename.
   mimeType?: string;    // Detected from downloaded image bytes.
+  /** Original 1-based ordinal within its type across the message's resources
+   *  (matching `[图片 N]` / `[文件 N]` / `[视频 N]` and `ResourceDownloadRefusal.index`). */
+  index?: number;
   type: 'image' | 'file' | 'video';
   path: string;       // 本地文件绝对路径
   name: string;       // 文件名
