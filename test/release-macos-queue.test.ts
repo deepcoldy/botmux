@@ -35,10 +35,8 @@ const workflow = parseYaml(readFileSync(resolve(ROOT, '.github/workflows/release
 
 const jobs = workflow.jobs;
 const unwrap = (value: string) => value.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
-const functions = {
-  cancelled: () => false,
-  contains: (value: unknown, needle: unknown) => String(value ?? '').toLowerCase().includes(String(needle).toLowerCase()),
-};
+const contains = (value: unknown, needle: unknown) => String(value ?? '').toLowerCase().includes(String(needle).toLowerCase());
+const statusFunction = /\b(?:always|cancelled|failure|success)\s*\(/;
 
 function jobRuns(
   name: string,
@@ -49,6 +47,7 @@ function jobRuns(
     triggeringActor = actor,
     results = {},
     outputs = {},
+    runCancelled = false,
   }: {
     tag?: string;
     event?: string;
@@ -56,20 +55,29 @@ function jobRuns(
     triggeringActor?: string;
     results?: Record<string, string>;
     outputs?: Record<string, Record<string, string>>;
+    runCancelled?: boolean;
   } = {},
 ): boolean {
   const job = jobs[name];
   expect(job, `missing job ${name}`).toBeDefined();
   if (!job.if) return true;
+  const gateOutput = outputs['desktop-retry-gate']?.zero_step_cancelled
+    ?? (results.desktop === 'cancelled' ? 'true' : 'false');
   const needs = Object.fromEntries((job.needs ?? []).map((need) => [need, {
     result: results[need] ?? 'skipped',
     outputs: {
       ...(need === 'preflight' ? { tag: tag.includes('-') ? 'canary' : 'latest' } : {}),
-      ...(need === 'desktop-retry-gate' ? { zero_step_cancelled: 'true' } : {}),
+      ...(need === 'desktop-retry-gate' ? { zero_step_cancelled: gateOutput } : {}),
       ...(outputs[need] ?? {}),
     },
   }]));
-  return isTruthy(evaluateExpression(unwrap(job.if), {
+  const expression = unwrap(job.if);
+  // GitHub inserts success() when no status function is present. For job-level
+  // conditions that also means all direct needs must have succeeded.
+  if (!statusFunction.test(expression) && Object.values(needs).some((need) => need.result !== 'success')) {
+    return false;
+  }
+  return isTruthy(evaluateExpression(expression, {
     github: {
       event_name: event,
       actor,
@@ -78,7 +86,10 @@ function jobRuns(
     },
     inputs: event === 'workflow_dispatch' ? { release_tag: tag, macos_runner: 'macos-15' } : {},
     needs,
-  }, functions));
+  }, {
+    cancelled: () => runCancelled,
+    contains,
+  }));
 }
 
 function step(name: string, stepName: string) {
@@ -229,14 +240,18 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
 
   it('runs exactly one fallback only for desktop cancelled after a successful npm/CLI release', () => {
     expect(jobRuns('desktop-retry', { results: cancelled })).toBe(true);
-    // GitHub applies the implicit success() check unless a status function is
-    // present; the expression evaluator in jobRuns does not model that platform
-    // behavior, so pin the opt-out structurally (same guard as
-    // refresh-desktop-assets). Removing !cancelled() would make the scheduler
-    // skip this job after the cancelled desktop need.
+    // `!cancelled()` opts out of the implicit success() check and blocks a
+    // run-level cancellation. The cancelled desktop job must not be a direct
+    // need: GitHub's dependency gate suppresses a downstream job after a
+    // cancelled need before that condition can distinguish the capacity shape.
+    expect(jobs['desktop-retry-gate'].needs).not.toContain('desktop');
+    expect(jobs['desktop-retry'].needs).not.toContain('desktop');
+    expect(jobs['desktop-retry-gate'].if).toContain('!cancelled()');
     expect(jobs['desktop-retry'].if).toContain('!cancelled()');
     expect(jobs['desktop-retry'].if).toContain("needs.desktop-retry-gate.outputs.zero_step_cancelled == 'true'");
     expect(jobRuns('desktop-retry-gate', { results: cancelled })).toBe(true);
+    expect(jobRuns('desktop-retry-gate', { results: cancelled, runCancelled: true })).toBe(false);
+    expect(jobRuns('desktop-retry', { results: cancelled, runCancelled: true })).toBe(false);
     expect(jobs['desktop-retry-gate'].environment).toBeUndefined();
     expect(jobs['desktop-retry-gate'].permissions).toEqual({ actions: 'read', contents: 'read' });
     expect(JSON.stringify(jobs['desktop-retry-gate'])).not.toMatch(/secrets\.|MAC_CSC|APPLE_API/);
@@ -246,11 +261,17 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     const signedCli = (jobs['desktop-retry'].steps ?? []).find((s) => s.name === 'Download signed darwin CLI binaries');
     expect(signedCli?.with?.name).toBe('bun-binaries-darwin');
     for (const desktopResult of ['success', 'failure', 'skipped']) {
+      // The gate still waits for and inspects a terminal desktop job, but its
+      // output is false; the retry condition therefore stays closed.
+      expect(jobRuns('desktop-retry-gate', { results: { ...cancelled, desktop: desktopResult } })).toBe(true);
       expect(jobRuns('desktop-retry', { results: { ...cancelled, desktop: desktopResult } })).toBe(false);
     }
     expect(jobRuns('desktop-retry', { results: { ...cancelled, release: 'failure' } })).toBe(false);
+    expect(jobRuns('desktop-retry-gate', { results: { ...cancelled, release: 'failure' } })).toBe(false);
     expect(jobRuns('desktop-retry', { results: { ...cancelled, 'publish-github-release': 'failure' } })).toBe(false);
+    expect(jobRuns('desktop-retry-gate', { results: { ...cancelled, 'publish-github-release': 'failure' } })).toBe(false);
     expect(jobRuns('desktop-retry', { results: { ...cancelled, 'publish-github-release': 'skipped' } })).toBe(false);
+    expect(jobRuns('desktop-retry-gate', { results: { ...cancelled, 'sign-darwin-binaries': 'failure' } })).toBe(false);
     expect(jobRuns('desktop-retry', {
       results: cancelled,
       outputs: { 'desktop-retry-gate': { zero_step_cancelled: 'false' } },
@@ -270,7 +291,7 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     expect(jobRuns('desktop', { event: 'workflow_dispatch', triggeringActor: 'someone-else', results: cancelled })).toBe(false);
   });
 
-  it('inspects the current attempt and admits only zero started desktop steps', () => {
+  it('inspects the current attempt and admits only zero executed desktop steps', () => {
     const inspect = (jobs['desktop-retry-gate'].steps ?? []).find((candidate) => candidate.id === 'inspect');
     expect(inspect?.run).toBeDefined();
     const dir = mkdtempSync(join(tmpdir(), 'release-desktop-retry-gate-'));
@@ -278,11 +299,20 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
       const runnerTemp = join(dir, 'runner-temp');
       const output = join(dir, 'github-output.txt');
       const log = join(dir, 'gh.log');
+      const callCount = join(dir, 'gh-calls');
+      const sequenceFile = join(dir, 'jobs-sequence.jsonl');
       mkdirSync(runnerTemp, { recursive: true });
       writeFileSync(join(dir, 'gh'), `#!/bin/sh
 printf '%s\\n' "$*" >> "$GH_LOG"
 if [ "$FAIL_GH" = 1 ]; then exit 1; fi
-printf '%s' "$FAKE_JOBS_JSON"
+if [ -n "$FAKE_JOBS_SEQUENCE" ]; then
+  n=$(cat "$GH_CALL_COUNT" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" > "$GH_CALL_COUNT"
+  sed -n "\${n}p" "$FAKE_JOBS_SEQUENCE"
+else
+  printf '%s' "$FAKE_JOBS_JSON"
+fi
 `, { mode: 0o755 });
       const baseEnv = {
         ...process.env,
@@ -293,23 +323,47 @@ printf '%s' "$FAKE_JOBS_JSON"
         RUNNER_TEMP: runnerTemp,
         GITHUB_OUTPUT: output,
         GH_LOG: log,
+        GH_CALL_COUNT: callCount,
+        DESKTOP_POLL_INTERVAL: '0',
       };
-      const runGate = (jobsPayload: unknown, failGh = false) => {
+      const runGate = (
+        jobsPayload: unknown | unknown[],
+        { failGh = false, waitSeconds = '30', sequence = false, rawPayload }: {
+          failGh?: boolean;
+          waitSeconds?: string;
+          sequence?: boolean;
+          rawPayload?: unknown;
+        } = {},
+      ) => {
+        const payloads = sequence ? jobsPayload as unknown[] : [jobsPayload];
         writeFileSync(output, '');
+        writeFileSync(callCount, '0');
+        writeFileSync(sequenceFile, payloads.map((payload) => JSON.stringify({ jobs: payload })).join('\n'));
         const result = spawnSync('bash', ['-euc', inspect!.run!], {
           cwd: dir,
           env: {
             ...baseEnv,
-            FAKE_JOBS_JSON: JSON.stringify({ jobs: jobsPayload }),
+            FAKE_JOBS_JSON: JSON.stringify(rawPayload ?? { jobs: payloads[0] }),
+            FAKE_JOBS_SEQUENCE: sequence ? sequenceFile : '',
             FAIL_GH: failGh ? '1' : '0',
+            DESKTOP_WAIT_SECONDS: waitSeconds,
           },
           encoding: 'utf8',
         });
         return { result, output: readFileSync(output, 'utf8') };
       };
-      const cancelledDesktop = { name: 'desktop', conclusion: 'cancelled', started_at: null };
+      // GitHub populates job-level started_at when the job is queued/created,
+      // before the first step exists. This is the exact zero-step cancellation
+      // shape: non-null started_at, empty steps, no runner name.
+      const cancelledDesktop = {
+        name: 'desktop',
+        status: 'completed',
+        conclusion: 'cancelled',
+        created_at: '2026-12-27T12:38:21Z',
+        started_at: '2026-12-27T12:38:21Z',
+        completed_at: '2026-12-27T13:13:26Z',
+      };
       for (const steps of [
-        undefined,
         [],
         [{ name: 'Set up job', status: 'queued', conclusion: null, started_at: null, completed_at: null }],
       ]) {
@@ -325,8 +379,6 @@ printf '%s' "$FAKE_JOBS_JSON"
       expect(started.output).toContain('zero_step_cancelled=false');
 
       for (const [label, job] of [
-        ['empty steps with a started job', { ...cancelledDesktop, started_at: '2026-12-27T00:00:00Z', steps: [] }],
-        ['empty steps without job start metadata', { name: 'desktop', conclusion: 'cancelled', steps: [] }],
         ['completed step without started_at', {
           ...cancelledDesktop,
           steps: [{ name: 'Build', status: 'completed', conclusion: 'success', completed_at: '2026-12-27T00:01:00Z' }],
@@ -352,16 +404,29 @@ printf '%s' "$FAKE_JOBS_JSON"
         expect(result.status, `${label}: ${result.stderr}`).toBe(0);
         expect(output, label).toContain('zero_step_cancelled=false');
       }
-      for (const steps of [{}, 'not-an-array', [null], ['not-an-object']]) {
+      for (const steps of [undefined, null, {}, 'not-an-array', [null], ['not-an-object']]) {
         expect(runGate([{ ...cancelledDesktop, steps }]).result.status).not.toBe(0);
       }
+      const malformedJobsPayload = runGate([], { rawPayload: { jobs: 'not-an-array' } });
+      expect(malformedJobsPayload.result.status).not.toBe(0);
 
-      const missing = runGate([{ name: 'desktop', conclusion: 'success', steps: [] }]);
-      expect(missing.result.status).not.toBe(0);
+      const nonCancelled = runGate([{ name: 'desktop', status: 'completed', conclusion: 'success', steps: [] }]);
+      expect(nonCancelled.result.status, nonCancelled.result.stderr).toBe(0);
+      expect(nonCancelled.output).toContain('zero_step_cancelled=false');
       const duplicate = runGate([cancelledDesktop, cancelledDesktop]);
       expect(duplicate.result.status).not.toBe(0);
-      const apiFailure = runGate([{ ...cancelledDesktop, steps: [] }], true);
+      const apiFailure = runGate([{ ...cancelledDesktop, steps: [] }], { failGh: true });
       expect(apiFailure.result.status).not.toBe(0);
+
+      const waited = runGate([
+        [],
+        [{ ...cancelledDesktop, status: 'queued' }],
+        [{ ...cancelledDesktop, steps: [] }],
+      ], { sequence: true });
+      expect(waited.result.status, waited.result.stderr).toBe(0);
+      expect(waited.output).toContain('zero_step_cancelled=true');
+      const timedOut = runGate([{ ...cancelledDesktop, status: 'queued' }], { waitSeconds: '0' });
+      expect(timedOut.result.status).not.toBe(0);
 
       const calls = readFileSync(log, 'utf8').trim().split('\n');
       expect(calls.length).toBeGreaterThan(0);
@@ -578,6 +643,8 @@ exit 1
     expect(ancestors('desktop-retry')).toContain('desktop-retry-gate');
     expect(ancestors('desktop-retry')).toContain('release');
     expect(ancestors('desktop-retry')).toContain('publish-github-release');
+    expect(ancestors('desktop-retry')).not.toContain('desktop');
+    expect(ancestors('desktop-retry-gate')).not.toContain('desktop');
   });
 });
 

@@ -5032,7 +5032,8 @@ export const en: Record<keyof typeof zh, string> = {
 
   'botDefaults.replyFooterRecipients': 'Recipients and their @ notifications',
   'botDefaults.replyFooterSession': 'Session name (short session ID, first 8 characters, when unnamed)',
-  'botDefaults.replyFooterContextSharing': 'Context sharing status in this group (also on the live status card)',
+  'botDefaults.replyFooterContextSharing': 'Missed-message hint & history lookup status in this group',
+  'botDefaults.replyFooterContextSharingHelp': 'Show this bot\'s missed-message hint and history-lookup status in the reply footer and live status card when /context-sharing is on or strict. When the group feature is off, the status is hidden automatically; turning this toggle off hides it regardless of the group setting. Display only — it does not change /context-sharing.',
   'botDefaults.replyFooterVoice': 'Voice summary button',
   'botDefaults.footerGroup': 'Reply card footer',
   'botDefaults.footerHelp': 'Turning off the master switch hides the entire footer and divider, preserving all block settings. Re-enable it to restore the saved choices. Blocks remain editable; existing brand and usage settings still apply. Hiding footer recipients also removes their @ notifications; explicit body mentions are unchanged.',

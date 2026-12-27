@@ -170,11 +170,14 @@ CLI:
 
 ```bash
 botmux schedule list
+botmux schedule list --json             # machine-readable state, timestamps and counters
 botmux schedule pause <id>
 botmux schedule resume <id>
 botmux schedule run <id>
 botmux schedule remove <id>
 ```
+
+`botmux schedule list --json` (also `ls`) returns `schemaVersion: 1`, `status`, `timezone` and `tasks`, and supports `--chat-id` filtering. Entries include task IDs, bot application IDs for cross-bot joins, enabled/silent flags, schedule kinds, UTC timestamps, last status (`ok`, `error`, `running`, `skipped`, `deferred`, or `null` when absent or unknown), repeat counts, the run ledger and until-done state. Missing timestamps or counters are `null`. `runStats.dispatched` proves dispatch, not completed execution or final delivery. The output excludes task names, prompts, execution identities, model configuration, target routing, directories and error bodies. Empty stores return `tasks: []`; when the default `~/.botmux/bots.json` is proven absent by the loader's missing-file check, the host aggregate also returns an empty fleet. If the current bot store cannot be read, or an explicit `BOTS_CONFIG` is missing, the default path is a dangling symlink, the registry is invalid or contains an entry that cannot identify a bot, or a listed store cannot be read, it returns `status: "error"`, a restricted error code and exit code 1 instead of an empty list. This host CLI option uses the same read scope and permissions as the ordinary listing.
 
 In a chat, `/schedule list` shows each task's run-as identity (`runAs`). A task with no usable identity is flagged, because tools that need a user identity will fail closed. See [Run-as identity](#run-as-identity-and-permissions).
 

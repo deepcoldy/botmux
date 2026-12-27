@@ -69,6 +69,7 @@ The bot updates its card as it works and posts the result when finished. You can
 - **Review code together** — Have different AI bots review the same change independently and add their perspectives. See [Multi-bot collaboration](https://deepcoldy.github.io/botmux/en/multi-bot).
 - **Schedule updates** — “Every weekday morning, summarize yesterday's progress and today's risks.” See [Scheduled tasks](https://deepcoldy.github.io/botmux/en/schedule).
 - **Keep up while away** — Reply or interrupt from your phone, or take over in a browser with the [Web Terminal](https://deepcoldy.github.io/botmux/en/web-terminal).
+- **Search past topics** — Use `botmux topic search` to search message content. Put phrases in double quotes, for example `botmux topic search '"claude code"'`.
 - **Continue work already in progress** — Bring a running session into Lark or move it to another group. See [Adopt and relay sessions](https://deepcoldy.github.io/botmux/en/adopt).
 
 ## More capabilities and docs

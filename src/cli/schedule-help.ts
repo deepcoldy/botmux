@@ -1,6 +1,6 @@
 /** The `schedule` section of `botmux --help`, also printed by `botmux schedule --help`. */
 export const SCHEDULE_HELP_BODY = [
-  '  schedule list                        列出所有任务',
+  '  schedule list [--json] [--chat-id ID] 列出任务；JSON 仅含状态、时间与计数，不含任务正文或路由',
   '  schedule add <schedule> <prompt>     添加任务（ex: "30m" / "every 2h" / "每日9:00" / "0 9 * * *"）',
   '       --calendar <name>               绑定内置或自定义工作日历；手动执行绕过',
   '       --calendar-day-type <type>      workday 仅工作日（默认）；restday 仅休息日',
