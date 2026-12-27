@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
-import { decidePiSessionRotation, readPiSessionStateFile, resetPiPendingTurnState } from '../src/services/pi-transcript.js';
+import { decidePiSessionRotation, PiSessionPersistenceOwnerTracker, readPiSessionStateFile, resetPiPendingTurnState } from '../src/services/pi-transcript.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID_A = '11111111-1111-4111-8111-111111111111';
@@ -181,6 +181,96 @@ describe('Pi same-millisecond rotation ownership', () => {
     queue.ingest([{ kind: 'assistant_final', text: 'FRESH NEW ANSWER', uuid: 'incoming-final', timestampMs: 800 }]);
     expect(queue.drainEmittable().map(turn => ({ turnId: turn.turnId, finalText: turn.finalText, userUuid: turn.userUuid })))
       .toEqual([{ turnId: 'incoming', finalText: 'FRESH NEW ANSWER', userUuid: 'incoming-user' }]);
+  });
+});
+
+describe('Pi raw /new persistence ownership', () => {
+  it('keeps late native IDs on their original attempts in FIFO order', () => {
+    const tracker = new PiSessionPersistenceOwnerTracker();
+    tracker.arm({ turnId: 'om_attempt_1', dispatchAttempt: 1 });
+    tracker.arm({ turnId: 'om_attempt_2', dispatchAttempt: 2 });
+    expect(tracker.next('new')).toEqual({ inheritCurrentTurn: false, turnId: 'om_attempt_1', dispatchAttempt: 1 });
+    expect(tracker.next('new')).toEqual({ inheritCurrentTurn: false, turnId: 'om_attempt_2', dispatchAttempt: 2 });
+    expect(tracker.next('new')).toEqual({ inheritCurrentTurn: true });
+  });
+
+  it('consumes a competing /resume without lending it the pending /new owner', () => {
+    const tracker = new PiSessionPersistenceOwnerTracker();
+    tracker.arm({ turnId: 'om_attempt_1' });
+    tracker.arm({ turnId: 'om_attempt_2' });
+    expect(tracker.next('resume')).toEqual({ inheritCurrentTurn: false });
+    expect(tracker.next('new')).toEqual({ inheritCurrentTurn: false, turnId: 'om_attempt_2' });
+  });
+
+  it('cancels a failed raw write without reordering older attempts', () => {
+    const tracker = new PiSessionPersistenceOwnerTracker();
+    tracker.arm({ turnId: 'om_attempt_1' });
+    tracker.arm({ turnId: 'om_attempt_2' });
+    tracker.cancel('om_attempt_2');
+    expect(tracker.next('new')).toEqual({ inheritCurrentTurn: false, turnId: 'om_attempt_1' });
+    expect(tracker.next('new')).toEqual({ inheritCurrentTurn: true });
+  });
+
+  it.each([
+    ['new', { turnId: 'om_attempt_1', dispatchAttempt: 4 }],
+    ['resume', {}],
+  ] as const)('selects the explicit owner for a %s observation in the real rotation function', (reason, expectedOwner) => {
+    const piSessionPersistenceOwners = new PiSessionPersistenceOwnerTracker();
+    piSessionPersistenceOwners.arm({ turnId: 'om_attempt_1', dispatchAttempt: 4 });
+    const flushPiSessionPersistencePending = vi.fn();
+    const scope: Record<string, unknown> = {
+      structuredBridgeIs: (id: string) => id === 'pi',
+      piSessionStateHostFile: '/unused-pi-state',
+      readPiSessionStateFile: () => ({ sessionId: SID_B, reason }),
+      statSync: () => { throw new Error('no state stat'); },
+      decidePiSessionRotation: () => ({ kind: 'none', persistSessionId: SID_B }),
+      lastInitConfig: { cliId: 'pi', cliSessionId: SID_A },
+      codexBridgeQueue: { peek: () => [] },
+      codexBridgeRolloutPath: undefined,
+      codexBridgePendingSessionId: undefined,
+      piPendingSessionFile: undefined,
+      piPendingSessionAttachMode: undefined,
+      piPendingSessionOffset: undefined,
+      piSessionStateScratchMappings: undefined,
+      piSessionPersistenceOwners,
+      piSessionPersistenceOwner: undefined,
+      piSessionPersistencePending: undefined,
+      flushPiSessionPersistencePending,
+      log: vi.fn(),
+    };
+    const follow = loadWorkerFunction<() => void>('maybeFollowPiSessionRotation', scope);
+    follow();
+    expect(scope.piSessionPersistenceOwner).toEqual(expectedOwner);
+    expect(scope.piSessionPersistencePending).toBe(SID_B);
+    expect(flushPiSessionPersistencePending).toHaveBeenCalledOnce();
+  });
+
+  it('publishes the exact explicit owner and clears it only after publication', () => {
+    const persistCliSessionId = vi.fn();
+    const scope: Record<string, unknown> = {
+      piSessionPersistencePending: SID_B,
+      piSessionPersistenceOwner: { turnId: 'om_attempt_1', dispatchAttempt: 3 },
+      persistCliSessionId,
+      log: vi.fn(),
+    };
+    const flush = loadWorkerFunction<() => void>('flushPiSessionPersistencePending', scope);
+    flush();
+    expect(persistCliSessionId).toHaveBeenCalledWith(SID_B, { turnId: 'om_attempt_1', dispatchAttempt: 3 });
+    expect(scope.piSessionPersistencePending).toBeUndefined();
+    expect(scope.piSessionPersistenceOwner).toBeUndefined();
+  });
+
+  it('passes an explicit empty owner for a competing native rotation instead of inheriting the current turn', () => {
+    const persistCliSessionId = vi.fn();
+    const scope: Record<string, unknown> = {
+      piSessionPersistencePending: SID_B,
+      piSessionPersistenceOwner: {},
+      persistCliSessionId,
+      log: vi.fn(),
+    };
+    const flush = loadWorkerFunction<() => void>('flushPiSessionPersistencePending', scope);
+    flush();
+    expect(persistCliSessionId).toHaveBeenCalledWith(SID_B, {});
   });
 });
 
