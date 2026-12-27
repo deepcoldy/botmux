@@ -25,9 +25,9 @@
  * bytedcli call would have used — and is passed to bytedcli by environment. It
  * is never saved here.
  */
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -40,6 +40,19 @@ import { MEEGO_CHALLENGE_TTL_MS as CHALLENGE_TTL_MS, meegoChallengePath, meegoGe
 import { meegoFileStoreEnv } from './meego-file-store.js';
 
 const MAX_CONSECUTIVE_POLL_ERRORS = 10;
+const DEFAULT_MAX_PENDING_LINK_DELIVERIES = 1024;
+const DEFAULT_MAX_CLEARED_INTERRUPTED_POLLS = 1024;
+let maxPendingLinkDeliveries = DEFAULT_MAX_PENDING_LINK_DELIVERIES;
+let maxClearedInterruptedPolls = DEFAULT_MAX_CLEARED_INTERRUPTED_POLLS;
+const MAX_ERROR_LOG_LENGTH = 200;
+
+/** @internal test-only */
+export function __testOnly_setMeegoCacheLimits(
+  limits: { maxPendingDeliveries?: number; maxClearedInterrupted?: number } | null,
+): void {
+  maxPendingLinkDeliveries = limits?.maxPendingDeliveries ?? DEFAULT_MAX_PENDING_LINK_DELIVERIES;
+  maxClearedInterruptedPolls = limits?.maxClearedInterrupted ?? DEFAULT_MAX_CLEARED_INTERRUPTED_POLLS;
+}
 
 /** A link that turns out used up this soon after bytedcli reported an approved
  *  login it could not save was used up BY that poll. The next poll comes at most
@@ -104,9 +117,116 @@ interface DeliveryProof {
   ownerEpoch: number;
   requester: ChallengeRequester;
   expiresAt: number;
+  confirmed?: boolean;
 }
 
 const pendingLinkDeliveries = new Map<string, DeliveryProof>();
+
+function personScopeKey(openId: string): string {
+  return personOf(openId)?.unionId ?? openId;
+}
+
+function isSafeMeegoAuthUrl(url: unknown): url is string {
+  if (typeof url !== 'string' || !url) return false;
+  // Reject whitespace and ASCII control characters before URL parsing because
+  // WHATWG URL silently trims surrounding whitespace and strips tabs/newlines.
+  if (/[\s\u0000-\u001F\u007F]/.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:'
+      && parsed.hostname.length > 0
+      && !parsed.username
+      && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const cleaned = raw
+    .replace(/[\r\n\t\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\b(https?:\/\/)([^/\s"'<>@]+@)?([^/\s"'<>?#]+[^\s"'<>?#]*)(\?[^#\s"'<>]*)?(#[^\s"'<>]*)?/gi,
+      (_match, scheme: string, userinfo: string | undefined, rest: string, query: string | undefined, hash: string | undefined) =>
+        `${scheme}${userinfo ? '[REDACTED]@' : ''}${rest}${query ? '?[REDACTED]' : ''}${hash ? '#[REDACTED]' : ''}`)
+    .replace(/\b(Bearer|Basic)\s+[^\s,;'"`]+/gi, '$1 [REDACTED]')
+    .replace(/(["']?(?:(?:access[_-]?|refresh[_-]?|complete[_-]?|session[_-]?|auth[_-]?|user[_-]?|id[_-]?)?token|cookie|set-cookie|authorization|secret|password|passwd|api[_-]?key|credential(?:s)?)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;'"`&}]+)/gi,
+      '$1[REDACTED]')
+    .trim();
+  if (cleaned.length <= MAX_ERROR_LOG_LENGTH) return cleaned;
+  return `${cleaned.slice(0, MAX_ERROR_LOG_LENGTH - 1)}…`;
+}
+
+function isStrictlyInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel.length > 0 && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/** Remove only the QR artifact created inside `<home>/.tmp`. Rejects `..`
+ *  traversal, sibling-prefix paths (`.tmp-evil`), symlinks escaping `.tmp`,
+ *  and never removes `.tmp` itself or `home`. */
+function removeScopedQrArtifact(home: string, qrImagePath: unknown): void {
+  if (typeof qrImagePath !== 'string' || !qrImagePath || qrImagePath.includes('\0') || !isAbsolute(qrImagePath)) return;
+  try {
+    const realHome = realpathSync(home);
+    const tmpRoot = resolve(home, '.tmp');
+    const tmpStat = lstatSync(tmpRoot);
+    if (tmpStat.isSymbolicLink() || !tmpStat.isDirectory()) return;
+    const realTmpRoot = realpathSync(tmpRoot);
+    if (!isStrictlyInside(realHome, realTmpRoot)) return;
+
+    const resolvedQr = resolve(qrImagePath);
+    let relFromTmp: string;
+    if (isStrictlyInside(tmpRoot, resolvedQr)) {
+      relFromTmp = relative(tmpRoot, resolvedQr);
+    } else if (isStrictlyInside(realTmpRoot, resolvedQr)) {
+      relFromTmp = relative(realTmpRoot, resolvedQr);
+    } else {
+      return;
+    }
+
+    const segments = relFromTmp.split(sep).filter(Boolean);
+    if (segments.length === 0 || segments.some(segment => segment === '.' || segment === '..')) return;
+
+    if (segments.length === 1) {
+      // Direct child under `.tmp`: delete only that single non-directory entry,
+      // never the shared `.tmp` directory itself.
+      const leafPath = join(realTmpRoot, segments[0]!);
+      const leafStat = lstatSync(leafPath);
+      if (!leafStat.isDirectory()) rmSync(leafPath, { force: true });
+      return;
+    }
+
+    // Strict subdirectory under `.tmp`: verify every directory segment along
+    // the path is a real directory (not a symlink) before removing the leaf directory.
+    let cursor = realTmpRoot;
+    for (let i = 0; i < segments.length - 1; i++) {
+      cursor = join(cursor, segments[i]!);
+      const segStat = lstatSync(cursor);
+      if (segStat.isSymbolicLink() || !segStat.isDirectory()) return;
+    }
+    const realTargetDir = realpathSync(cursor);
+    if (!isStrictlyInside(realTmpRoot, realTargetDir)) return;
+    rmSync(realTargetDir, { recursive: true, force: true });
+  } catch { /* best effort */ }
+}
+
+function prunePendingLinkDeliveries(now: number, reserveOne = false): void {
+  for (const [id, proof] of pendingLinkDeliveries) {
+    if (proof.expiresAt <= now) pendingLinkDeliveries.delete(id);
+  }
+  if (!reserveOne || pendingLinkDeliveries.size < maxPendingLinkDeliveries) return;
+  for (const [id, proof] of pendingLinkDeliveries) {
+    if (proof.confirmed) {
+      pendingLinkDeliveries.delete(id);
+      if (pendingLinkDeliveries.size < maxPendingLinkDeliveries) return;
+    }
+  }
+  for (const id of pendingLinkDeliveries.keys()) {
+    pendingLinkDeliveries.delete(id);
+    if (pendingLinkDeliveries.size < maxPendingLinkDeliveries) return;
+  }
+}
 
 interface Ctx {
   home: string;
@@ -123,7 +243,7 @@ function challengePath({ home, tenant }: Ctx): string {
 function readChallenge(ctx: Ctx, now: number): SavedChallenge | null {
   try {
     const raw = JSON.parse(readFileSync(challengePath(ctx), 'utf8')) as Partial<SavedChallenge>;
-    if (typeof raw.token !== 'string' || !raw.token || typeof raw.authUrl !== 'string' || !raw.authUrl
+    if (typeof raw.token !== 'string' || !raw.token || !isSafeMeegoAuthUrl(raw.authUrl)
       || typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt) || raw.createdAt > now
       || now - raw.createdAt > CHALLENGE_TTL_MS) return null;
     const requestedBy = Array.isArray(raw.requestedBy) ? raw.requestedBy.flatMap((entry): ChallengeRequester[] => {
@@ -177,62 +297,148 @@ function removeChallengeUnlocked(ctx: Ctx): boolean {
   try { rmSync(challengePath(ctx), { force: true }); return true; } catch { return false; }
 }
 
+function isCompatibleExistingChallenge(existing: SavedChallenge, ctx: Ctx, currentGeneration: number): boolean {
+  if ((existing.generation ?? 0) !== currentGeneration) return false;
+  if (ctx.ownerKey !== undefined && existing.ownerKey !== ctx.ownerKey) return false;
+  if (ctx.ownerEpoch !== undefined && existing.ownerEpoch !== ctx.ownerEpoch) return false;
+  return true;
+}
+
+type WriteChallengeResult =
+  | { status: 'stored'; challenge: SavedChallenge }
+  | { status: 'stale_generation' };
+
 /** Publish a newly minted challenge only if no other daemon has already
- * installed a live one while our provider call was in flight. */
-function writeChallengeIfAbsent(ctx: Ctx, challenge: SavedChallenge, now: number): SavedChallenge {
+ * installed a compatible live one while our provider call was in flight,
+ * and only while the retry generation captured before `--begin` is still current. */
+function writeChallengeIfAbsent(ctx: Ctx, challenge: SavedChallenge, now: number): WriteChallengeResult {
   return withChallengeLock(ctx, () => {
+    const currentGeneration = readRetryGeneration(ctx);
     const existing = readChallenge(ctx, now);
-    if (existing) return existing;
-    atomicWriteFileSync(challengePath(ctx), JSON.stringify(challenge), { mode: 0o600 });
-    return challenge;
+    if (existing && isCompatibleExistingChallenge(existing, ctx, currentGeneration)) {
+      return { status: 'stored', challenge: existing };
+    }
+    if ((challenge.generation ?? 0) !== currentGeneration) {
+      return { status: 'stale_generation' };
+    }
+    atomicWriteFileSync(challengePath(ctx), JSON.stringify(challenge), { mode: 0o600, followTargetSymlink: false });
+    return { status: 'stored', challenge };
   });
 }
 
-/** Confirm a link only after the caller's private provider write succeeded. */
+/** Confirm a link only after the caller's private provider write succeeded.
+ *  Confirmation is strictly one-shot; the proof stays bounded in memory (marked
+ *  confirmed) so post-delivery callers that recheck `meegoLoginLinkStillCurrent`
+ *  continue validating against real-time revocation, generation, and disk state
+ *  without misreporting a normal delivery as `not_saved`. */
 export function confirmMeegoLoginLinkDelivery(deliveryId: string): void {
+  if (typeof deliveryId !== 'string' || !deliveryId) return;
   const proof = pendingLinkDeliveries.get(deliveryId);
-  if (!proof) return;
-  pendingLinkDeliveries.delete(deliveryId);
-  if (proof.expiresAt <= Date.now()) return;
+  if (!proof || proof.confirmed) return;
+  const now = Date.now();
+  if (proof.expiresAt <= now) {
+    pendingLinkDeliveries.delete(deliveryId);
+    return;
+  }
   const ctx: Ctx = { home: proof.home, ...(proof.tenant ? { tenant: proof.tenant } : {}) };
-  if (notSavedInvalidates(ctx, proof)) return;
   try {
+    if (notSavedInvalidates(ctx, proof, now)) {
+      pendingLinkDeliveries.delete(deliveryId);
+      return;
+    }
     withChallengeLock(ctx, () => {
-      if (notSavedInvalidates(ctx, proof)) return;
-      const current = readChallenge(ctx, Date.now());
+      const lockedNow = Date.now();
+      if (proof.expiresAt <= lockedNow
+        || proof.generation !== readRetryGeneration(ctx)
+        || notSavedInvalidates(ctx, proof, lockedNow)) {
+        pendingLinkDeliveries.delete(deliveryId);
+        return;
+      }
+      const current = readChallenge(ctx, lockedNow);
       if (!current || current.token !== proof.token || current.authUrl !== proof.authUrl
-        || current.ownerKey !== proof.ownerKey || current.ownerEpoch !== proof.ownerEpoch) return;
-      const existing = current.requestedBy?.find(entry => entry.appId === proof.requester.appId && entry.openId === proof.requester.openId);
-      // A late confirmation from an older request must not overwrite a newer
-      // post-revoke fence for the same app/open_id.
-      if (existing && existing.openIdEpoch >= proof.requester.openIdEpoch) return;
-      const requestedBy = [...current.requestedBy?.filter(entry => !(entry.appId === proof.requester.appId && entry.openId === proof.requester.openId)) ?? [], proof.requester];
-      atomicWriteFileSync(challengePath(ctx), JSON.stringify({ ...current, requestedBy }), { mode: 0o600 });
+        || current.ownerKey !== proof.ownerKey || current.ownerEpoch !== proof.ownerEpoch
+        || (current.generation ?? 0) !== proof.generation) {
+        pendingLinkDeliveries.delete(deliveryId);
+        return;
+      }
+      const verifyAndCommit = (ownerEpoch: number, openIdEpoch: number): void => {
+        const person = personOf(proof.requester.openId);
+        if (ownerEpoch !== proof.ownerEpoch
+          || openIdEpoch !== proof.requester.openIdEpoch
+          || !person || person.unionId !== proof.ownerKey || person.appId !== proof.requester.appId) {
+          pendingLinkDeliveries.delete(deliveryId);
+          return;
+        }
+        proof.confirmed = true;
+        const existing = current.requestedBy?.find(entry => entry.appId === proof.requester.appId && entry.openId === proof.requester.openId);
+        // A late confirmation from an older request must not overwrite a newer
+        // post-revoke fence for the same app/open_id.
+        if (existing && existing.openIdEpoch >= proof.requester.openIdEpoch) return;
+        const requestedBy = [...current.requestedBy?.filter(entry => !(entry.appId === proof.requester.appId && entry.openId === proof.requester.openId)) ?? [], proof.requester];
+        atomicWriteFileSync(challengePath(ctx), JSON.stringify({ ...current, requestedBy }), { mode: 0o600, followTargetSymlink: false });
+      };
+      if (proof.ownerKey === proof.requester.openId) {
+        withCliAuthEpochLock(proof.ownerKey, epoch => verifyAndCommit(epoch, epoch));
+      } else {
+        withCliAuthEpochLock(proof.ownerKey, ownerEpoch => {
+          withCliAuthEpochLock(proof.requester.openId, openIdEpoch => verifyAndCommit(ownerEpoch, openIdEpoch));
+        });
+      }
     });
   } catch { /* the link still works; only that bot's consent waits for its card */ }
 }
 
 /** Revalidate a returned link immediately before every private provider write.
- * Missing proofs retain the pre-existing behavior (for example after a daemon
- * restart); a known proof must not belong to a newly failed generation. */
+ *  Strictly fail-closed: missing, expired, revoked, wrong-generation, failed,
+ *  replaced, or unreadable challenge/generation state all return `false`. */
 export function meegoLoginLinkStillCurrent(deliveryId: string): boolean {
+  if (typeof deliveryId !== 'string' || !deliveryId) return false;
   const proof = pendingLinkDeliveries.get(deliveryId);
-  if (!proof) return true;
-  if (proof.expiresAt <= Date.now()) return false;
+  if (!proof) return false;
+  const now = Date.now();
+  if (proof.expiresAt <= now) {
+    pendingLinkDeliveries.delete(deliveryId);
+    return false;
+  }
   const ctx: Ctx = { home: proof.home, ...(proof.tenant ? { tenant: proof.tenant } : {}) };
-  return !notSavedInvalidates(ctx, proof);
+  try {
+    if (meegoAuthEpoch(proof.requester.openId) !== proof.ownerEpoch) return false;
+    const currentOpenIdEpoch = withCliAuthEpochLock(proof.requester.openId, current => current);
+    if (currentOpenIdEpoch !== proof.requester.openIdEpoch) return false;
+    const person = personOf(proof.requester.openId);
+    if (!person || person.unionId !== proof.ownerKey || person.appId !== proof.requester.appId) return false;
+    if (proof.generation !== readRetryGeneration(ctx)) return false;
+    if (notSavedInvalidates(ctx, proof, now)) return false;
+    const current = readChallenge(ctx, now);
+    if (!current || current.token !== proof.token || current.authUrl !== proof.authUrl
+      || current.ownerKey !== proof.ownerKey || current.ownerEpoch !== proof.ownerEpoch
+      || (current.generation ?? 0) !== proof.generation) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Fallback for callers without a delivery proof (for example a person whose
  * union_id is not known yet). Re-read the durable challenge instead of skipping
- * the generation fence entirely. */
+ * the generation fence entirely; fails closed on any unreadable state. */
 export function meegoLoginUrlStillCurrent(openId: string, tenant: MeegoTenant | undefined, authUrl: string): boolean {
-  const ctx: Ctx = { home: meegoHomeFor(openId), ...(tenant ? { tenant } : {}) };
-  const current = readChallenge(ctx, Date.now());
-  // During a retry's begin window there is no current challenge yet. Never
-  // mistake that gap for permission to deliver the previous generation's URL.
-  if (!current || current.authUrl !== authUrl || (current.generation ?? 0) !== readRetryGeneration(ctx)) return false;
-  return !notSavedInvalidates(ctx, current);
+  if (tenant !== undefined && !MEEGO_TENANTS.includes(tenant)) return false;
+  if (!isSafeMeegoAuthUrl(authUrl)) return false;
+  try {
+    const now = Date.now();
+    const epoch = meegoAuthEpoch(openId);
+    const ctx: Ctx = { home: meegoHomeFor(openId, epoch), ...(tenant ? { tenant } : {}) };
+    const current = readChallenge(ctx, now);
+    // During a retry's begin window there is no current challenge yet. Never
+    // mistake that gap for permission to deliver the previous generation's URL.
+    if (!current || current.authUrl !== authUrl || (current.generation ?? 0) !== readRetryGeneration(ctx)) return false;
+    if (current.ownerEpoch !== undefined && current.ownerEpoch !== epoch) return false;
+    if (current.ownerKey !== undefined && current.ownerKey !== personScopeKey(openId)) return false;
+    return !notSavedInvalidates(ctx, current, now);
+  } catch {
+    return false;
+  }
 }
 
 /** Clear a completed challenge and grant only requesters whose revocation
@@ -320,8 +526,30 @@ function interruptedKey(ctx: Ctx, token: string): string {
   return `${interruptedPath(ctx)}\0${token}`;
 }
 
+function recordClearedInterrupted(key: string, at: number, now = Date.now()): void {
+  for (const [existingKey, observedAt] of clearedInterruptedPolls) {
+    if (!Number.isFinite(observedAt) || now - observedAt > INTERRUPTED_POLL_MS) {
+      clearedInterruptedPolls.delete(existingKey);
+    }
+  }
+  clearedInterruptedPolls.delete(key);
+  while (clearedInterruptedPolls.size >= maxClearedInterruptedPolls) {
+    const oldest = clearedInterruptedPolls.keys().next().value;
+    if (oldest === undefined) break;
+    clearedInterruptedPolls.delete(oldest);
+  }
+  clearedInterruptedPolls.set(key, at);
+}
+
 function interruptedCleared(ctx: Ctx, token: string, at: number): boolean {
-  return clearedInterruptedPolls.get(interruptedKey(ctx, token)) === at;
+  const key = interruptedKey(ctx, token);
+  const recorded = clearedInterruptedPolls.get(key);
+  if (recorded === undefined) return false;
+  if (!Number.isFinite(recorded) || Date.now() - recorded > INTERRUPTED_POLL_MS) {
+    clearedInterruptedPolls.delete(key);
+    return false;
+  }
+  return recorded === at;
 }
 
 function readInterrupted(ctx: Ctx): InterruptedPoll | null {
@@ -344,7 +572,7 @@ function interruptedEvidence(ctx: Ctx, token: string): InterruptedPoll | null {
 function clearInterrupted(ctx: Ctx, token: string): void {
   const current = readInterrupted(ctx);
   if (current?.token !== token) return;
-  clearedInterruptedPolls.set(interruptedKey(ctx, token), current.at);
+  recordClearedInterrupted(interruptedKey(ctx, token), current.at);
   try { rmSync(interruptedPath(ctx), { force: true }); } catch { /* the in-memory clear still fences this daemon */ }
 }
 
@@ -362,9 +590,9 @@ function noteInterrupted(ctx: Ctx, token: string, generation: number, interrupte
         forgetNotSavedUnlocked(ctx, token);
         // Upgrade compatibility: remove the old inline field too.
         if (current.interruptedAt === undefined) return;
-        clearedInterruptedPolls.set(interruptedKey(ctx, token), current.interruptedAt);
+        recordClearedInterrupted(interruptedKey(ctx, token), current.interruptedAt);
         const { interruptedAt: _previous, ...rest } = current;
-        atomicWriteFileSync(challengePath(ctx), JSON.stringify(rest), { mode: 0o600 });
+        atomicWriteFileSync(challengePath(ctx), JSON.stringify(rest), { mode: 0o600, followTargetSymlink: false });
       });
     } catch { /* an ordinary error keeps the previous evidence */ }
     return;
@@ -477,7 +705,7 @@ function meegoEnv({ home, tenant }: Ctx): Record<string, string> {
 
 function fileStoreEnv(home: string): Record<string, string> {
   try { return meegoFileStoreEnv(home); } catch (error) {
-    logger.warn(`[meego-auth] could not prepare the file login store: ${error instanceof Error ? error.message : String(error)}`);
+    logger.warn(`[meego-auth] could not prepare the file login store: ${sanitizeErrorMessage(error)}`);
     return {};
   }
 }
@@ -534,26 +762,28 @@ interface AttemptOutcome {
 }
 
 async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
+  const startGeneration = readRetryGeneration(ctx);
   const result = await runMeego(ctx, ['login', '--begin']);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
   const authUrl = typeof data?.verification_uri_complete === 'string' ? data.verification_uri_complete : '';
   const token = typeof data?.complete_token === 'string' ? data.complete_token : '';
   // The image encodes the same link; nothing reads it.
-  if (typeof data?.qr_image_path === 'string' && data.qr_image_path.startsWith(join(ctx.home, '.tmp'))) {
-    try { rmSync(dirname(data.qr_image_path), { recursive: true, force: true }); } catch { /* best effort */ }
-  }
-  if (envelope?.status !== 'success' || !authUrl || !token) {
+  removeScopedQrArtifact(ctx.home, data?.qr_image_path);
+  if (envelope?.status !== 'success' || !isSafeMeegoAuthUrl(authUrl) || !token) {
     logger.warn('[meego-auth] could not start a login; provider failed or returned an invalid challenge');
     return { result: { state: 'unavailable', detail: 'Meego login could not be started.' } };
   }
   const challenge: SavedChallenge = {
-    token, authUrl, createdAt: now, generation: readRetryGeneration(ctx),
+    token, authUrl, createdAt: now, generation: startGeneration,
     ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
     ...(ctx.ownerEpoch !== undefined ? { ownerEpoch: ctx.ownerEpoch } : {}),
   };
-  const stored = writeChallengeIfAbsent(ctx, challenge, Date.now());
-  return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
+  const written = writeChallengeIfAbsent(ctx, challenge, Date.now());
+  if (written.status === 'stale_generation') {
+    return { result: { state: 'unavailable', detail: 'Meego login generation changed while starting; retry shortly.' } };
+  }
+  return { result: { state: 'link', authUrl: written.challenge.authUrl }, challenge: written.challenge };
 }
 
 async function heldNotSavedOutcome(openId: string, ctx: Ctx): Promise<AttemptOutcome> {
@@ -654,6 +884,8 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
 }
 
 interface PollerHandle {
+  openId: string;
+  ownerKey: string;
   token: string;
   epoch: number;
   stopped: boolean;
@@ -748,6 +980,8 @@ function ensureChallengePoller(
 
   let consecutiveErrors = 0;
   const handle: PollerHandle = {
+    openId,
+    ownerKey: challenge.ownerKey ?? personScopeKey(openId),
     token: challenge.token,
     epoch: startEpoch,
     stopped: false,
@@ -906,14 +1140,31 @@ function ensureChallengePoller(
   scheduleNext();
 }
 
-/** Stop any active background Meego completion pollers for `openId` across all tenants,
- *  and fence any in-flight `requestMeegoLogin` for `openId` from arming a new one. */
+/** Stop any active background Meego completion pollers for `openId` (and any
+ *  sibling openIds sharing the same person key) across all tenants, and fence
+ *  any in-flight `requestMeegoLogin` for that person from arming a new one. */
 export function stopMeegoPollersForUser(openId: string): void {
+  const scopeKey = personScopeKey(openId);
   userPollerGeneration.set(openId, (userPollerGeneration.get(openId) ?? 0) + 1);
-  for (const [id, proof] of pendingLinkDeliveries) if (proof.requester.openId === openId) pendingLinkDeliveries.delete(id);
-  const prefix = `${openId}\0`;
-  for (const [key, handle] of [...activePollers]) {
-    if (key.startsWith(prefix)) handle.stop();
+  if (scopeKey !== openId) {
+    userPollerGeneration.set(scopeKey, (userPollerGeneration.get(scopeKey) ?? 0) + 1);
+  }
+  let personRoot: string | undefined;
+  try { personRoot = meegoPersonRoot(openId); } catch { /* unusable openId */ }
+  for (const [id, proof] of pendingLinkDeliveries) {
+    if (proof.requester.openId === openId
+      || proof.ownerKey === scopeKey
+      || personScopeKey(proof.requester.openId) === scopeKey
+      || (personRoot !== undefined && (proof.home === personRoot || proof.home.startsWith(`${personRoot}/`)))) {
+      pendingLinkDeliveries.delete(id);
+    }
+  }
+  for (const handle of [...activePollers.values()]) {
+    if (handle.openId === openId
+      || handle.ownerKey === scopeKey
+      || personScopeKey(handle.openId) === scopeKey) {
+      handle.stop();
+    }
   }
 }
 
@@ -933,17 +1184,24 @@ export function stopAllMeegoPollers(): void {
 interface RequestFence {
   epoch: number;
   startGlobalGen: number;
-  startUserGen: number;
+  openId: string;
+  scopeKey: string;
+  startOpenIdGen: number;
+  startScopeGen: number;
+}
+
+function pollerFenceCurrent(fence: RequestFence): boolean {
+  return globalPollerGeneration === fence.startGlobalGen
+    && (userPollerGeneration.get(fence.openId) ?? 0) === fence.startOpenIdGen
+    && (userPollerGeneration.get(fence.scopeKey) ?? 0) === fence.startScopeGen;
 }
 
 async function request(openId: string, tenant: MeegoTenant | undefined, requester: ChallengeRequester | undefined, now: number, fence: RequestFence, retryNotSaved: boolean): Promise<MeegoLoginRequest> {
-  const { epoch, startGlobalGen, startUserGen } = fence;
+  const { epoch } = fence;
   // The fence is captured when requestMeegoLogin is called, not when a queued
   // request finally runs. A pre-revoke operation must not recreate a HOME after
   // the revocation has already completed.
-  if (meegoAuthEpoch(openId) !== epoch
-    || globalPollerGeneration !== startGlobalGen
-    || (userPollerGeneration.get(openId) ?? 0) !== startUserGen) {
+  if (meegoAuthEpoch(openId) !== epoch || !pollerFenceCurrent(fence)) {
     return { state: 'unavailable', detail: 'Meego authorization was revoked meanwhile.' };
   }
   const person = personOf(openId);
@@ -961,7 +1219,7 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
       challenge = undefined;
     }
   } catch (error) {
-    logger.warn(`[meego-auth] could not read or advance login state safely: ${error instanceof Error ? error.message : String(error)}`);
+    logger.warn(`[meego-auth] could not read or advance login state safely: ${sanitizeErrorMessage(error)}`);
     return { state: 'unavailable', detail: 'Meego login state could not be read or advanced safely; retry shortly.' };
   }
   if (meegoAuthEpoch(openId) !== epoch) {
@@ -975,7 +1233,7 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
   if (challenge) {
     // `unavailable` can still carry a live pending challenge after a transient
     // foreground error; it needs the same background completion opportunity.
-    if (globalPollerGeneration === startGlobalGen && (userPollerGeneration.get(openId) ?? 0) === startUserGen) {
+    if (pollerFenceCurrent(fence)) {
       ensureChallengePoller(openId, tenant, challenge, epoch);
     }
   }
@@ -984,8 +1242,8 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
     notifyListeners(completionListeners, openId, tenant);
   }
   if (result.state === 'link' && challenge && requester && challenge.ownerKey && challenge.ownerEpoch !== undefined
-    && globalPollerGeneration === startGlobalGen && (userPollerGeneration.get(openId) ?? 0) === startUserGen) {
-    for (const [id, proof] of pendingLinkDeliveries) if (proof.expiresAt <= now) pendingLinkDeliveries.delete(id);
+    && pollerFenceCurrent(fence)) {
+    prunePendingLinkDeliveries(now, true);
     const deliveryId = randomBytes(16).toString('hex');
     pendingLinkDeliveries.set(deliveryId, {
       home: ctx.home, ...(tenant ? { tenant } : {}), token: challenge.token, authUrl: challenge.authUrl,
@@ -1001,14 +1259,15 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
 const inFlight = new Map<string, Promise<unknown>>();
 
 async function runSerialized<T>(openId: string, fn: () => Promise<T>): Promise<T> {
-  const previous = inFlight.get(openId);
+  const key = personScopeKey(openId);
+  const previous = inFlight.get(key);
   const work = (async () => {
     await previous?.catch(() => null);
     return await fn();
   })();
-  inFlight.set(openId, work);
+  inFlight.set(key, work);
   try { return await work; } finally {
-    if (inFlight.get(openId) === work) inFlight.delete(openId);
+    if (inFlight.get(key) === work) inFlight.delete(key);
   }
 }
 
@@ -1031,6 +1290,7 @@ export async function requestMeegoLogin(
   meegoPersonRoot(openId);
   if (tenant !== undefined && !MEEGO_TENANTS.includes(tenant)) throw new Error(`[meego-auth] unknown tenant: ${JSON.stringify(tenant)}`);
   const person = personOf(openId);
+  const scopeKey = person?.unionId ?? openId;
   // Capture the app-scoped epoch at invocation, not after an async queue or the
   // provider write. A delivery that began before logout can never borrow a
   // newer request's fence when it finally returns.
@@ -1040,7 +1300,10 @@ export async function requestMeegoLogin(
   const fence: RequestFence = {
     epoch: meegoAuthEpoch(openId),
     startGlobalGen: globalPollerGeneration,
-    startUserGen: userPollerGeneration.get(openId) ?? 0,
+    openId,
+    scopeKey,
+    startOpenIdGen: userPollerGeneration.get(openId) ?? 0,
+    startScopeGen: userPollerGeneration.get(scopeKey) ?? 0,
   };
   return await runSerialized(openId, () => request(openId, tenant, requester, Date.now(), fence, opts.retryNotSaved === true));
 }
