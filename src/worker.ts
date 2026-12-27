@@ -65095,7 +65095,6 @@ if(typeof ResizeObserver!=='undefined'){
     if(typeof e.data==='string'&&_wbQuickReply(e.data))return;
     _wbRecordOutput(e.data);
     var data=typeof e.data==='string'?e.data:new TextDecoder().decode(e.data);
-    _trackBracketedPasteMode(data);
     // Snapshot-aware Herdr history replaces the buffer instead of appending a
     // mostly-overlapping full screen. Preserve the reader's anchor when older
     // rows were prepended; otherwise preserve their current position/follow.
@@ -65110,14 +65109,14 @@ if(typeof ResizeObserver!=='undefined'){
         _following=true;
       }
       data=data.slice(_hh[0].length);
+      _trackBracketedPasteMode(data);
       // A tmux external resize can also rebase a live alternate screen.
       // Its capture already clears that screen. Reset would erase normal history.
       if(data.startsWith('\\x1b[?1049h')){
         term.write(data,_settleBottom);
         return;
       }
-      // Queue the anchor read behind all earlier writes. The clear sequence
-      // intentionally avoids RIS so input modes such as bracketed paste survive.
+      // Queue the anchor read behind all earlier writes.
       term.write('',function(){
         _hy=_historyRow(term.buffer.normal.viewportY);
         _restoringHistory=true;
@@ -65180,8 +65179,10 @@ if(typeof ResizeObserver!=='undefined'){
     // Intercept OSC 52 clipboard sequence from tmux (set-clipboard on)
     var m=data.match(/\\x1b\\]52;[^;]*;([A-Za-z0-9+/=]+)(?:\\x07|\\x1b\\\\)/);
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));if(_clipBuf)_wbCopyFromTerminal(_clipBuf)}catch(ex){}}
-    if(data)term.write(data,_settleBottom);
-    else if(_hf||_ho||_sf||_fs)_settleBottom();
+    if(data){
+      _trackBracketedPasteMode(data);
+      term.write(data,_settleBottom);
+    }else if(_hf||_ho||_sf||_fs)_settleBottom();
   };
   ws.onclose=function(ev){
     ws_=null;el.textContent='disconnected';el.className='err';_wbHideBytes();

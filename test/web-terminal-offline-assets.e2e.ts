@@ -585,6 +585,7 @@ setInterval(() => {}, 1_000);
       await flush();
       const applicationRis = await paste();
       send('\x1b[');
+      send('\x1b]1989;follower;80;24\x07');
       send('?2004h');
       await flush();
       send(history);
