@@ -27,6 +27,7 @@ import {
   doubaoSystemDirForSession,
   doubaoWorkspaceForSession,
   drainDoubaoTranscript,
+  withDoubaoExportOnlyState,
   type DoubaoBridgeDrainState,
 } from '../src/services/doubao-transcript.js';
 
@@ -393,6 +394,26 @@ describe('doubao-transcript bounded I/O and OOM protection', () => {
     expect(state?.trajectoryOffset).toBe(totalTrajectorySize);
   });
 
+  it('advances past an assignment line larger than the 64 MiB skip budget and reads the next section', () => {
+    const root = makeTempDir('doubao-oversized-assignment-64m-');
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(trajectory, '');
+
+    const giantChunk = 'z'.repeat(1024 * 1024);
+    writeFileSync(assignment, `## [${TS1}] 需求\n`);
+    for (let i = 0; i < 65; i++) appendFileSync(assignment, giantChunk);
+    appendFileSync(assignment, `\n${heading(TS2, 'after huge line')}`);
+
+    const assignmentSize = statSync(assignment).size;
+    const first = drainDoubaoTranscript(trajectory, 0);
+    expect(first.state.assignmentOffset).toBeGreaterThan(0);
+    expect(first.state.assignmentOffset).toBeLessThan(assignmentSize);
+
+    const second = drainDoubaoTranscript(trajectory, first.newOffset, { state: first.state });
+    expect(second.events.filter(e => e.kind === 'user').map(e => e.text)).toEqual(['after huge line']);
+    expect(second.state.assignmentOffset).toBe(assignmentSize);
+  });
+
   it('enforces file/preamble bounds in doubaoExportFrontier and offset/scan bounds in doubaoAssignmentHasInputSince', () => {
     const root = makeTempDir('doubao-export-bounds-');
     const { assignment, trajectory } = makeSession(root);
@@ -565,6 +586,37 @@ describe('doubao-transcript reset integrity, inode replacement & corrupted state
     expect(r2.state.trajectoryFileIdentity).not.toBe(r1.state.trajectoryFileIdentity);
   });
 
+  it('preserves file identities when switching to export-only state and detects replacement', () => {
+    const root = makeTempDir('doubao-export-only-identity-');
+    const { assignment, trajectory } = makeSession(root);
+
+    writeFileSync(assignment, heading(TS1, 'gen-1 prompt'));
+    writeFileSync(trajectory, `${JSON.stringify({ role: 'assistant', content: 'GEN1_ANS' })}\n`);
+    const r1 = drainDoubaoTranscript(trajectory, 0);
+
+    // The worker enters export-only mode by spreading its driver state. The
+    // identity fields are non-enumerable and must survive that transition.
+    const exportOnlyState = withDoubaoExportOnlyState(r1.state);
+    expect(exportOnlyState.exportOnly).toBe(true);
+    expect(Object.keys(exportOnlyState)).not.toContain('assignmentFileIdentity');
+    expect(exportOnlyState.assignmentFileIdentity).toBe(r1.state.assignmentFileIdentity);
+    expect(exportOnlyState.trajectoryFileIdentity).toBe(r1.state.trajectoryFileIdentity);
+
+    const tmpAssign = join(root, 'new-assignment.md');
+    const tmpTraj = join(root, 'new-trajectory.jsonl');
+    writeFileSync(tmpAssign, heading(TS2, 'gen-2 replacement prompt'));
+    writeFileSync(tmpTraj, `${JSON.stringify({ role: 'assistant', content: 'GEN2_ANS' })}\n`);
+    renameSync(tmpAssign, assignment);
+    renameSync(tmpTraj, trajectory);
+
+    const r2 = drainDoubaoTranscript(trajectory, r1.newOffset, { state: exportOnlyState });
+    // Export-only mode suppresses terminal rows; the new assignment generation
+    // must still be reset and parsed rather than skipped from the old offset.
+    expect(r2.events.map(e => [e.kind, e.text])).toEqual([
+      ['user', 'gen-2 replacement prompt'],
+    ]);
+  });
+
   it('clears cross-generation parkedUserRow, startedRequests & userRowsMatch on reset so same-text requests are never misattributed or swallowed', () => {
     const root = makeTempDir('doubao-cross-gen-reset-');
     const { assignment, trajectory } = makeSession(root);
@@ -643,6 +695,90 @@ describe('doubao-transcript reset integrity, inode replacement & corrupted state
     });
     expect(r3.state.parkedUserRow).toEqual({ offset: 0, sinceMs: tNew });
     expect(r3.state.parkedUserRow?.turnId).toBeUndefined();
+  });
+
+  it('clears startedRequests after trajectory reset so fingerprint-only ownership still parks a row', () => {
+    const root = makeTempDir('doubao-started-reset-fingerprint-');
+    const { assignment, trajectory } = makeSession(root);
+    const now = Date.parse(TS1);
+
+    writeFileSync(assignment, heading(TS1, '继续'));
+    writeFileSync(trajectory,
+      `${JSON.stringify({ role: 'user', content: '继续' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'OLD_OK' })}\n`);
+    const r1 = drainDoubaoTranscript(trajectory, 0, { nowMs: now });
+    expect(r1.state.startedRequests?.length).toBeGreaterThan(0);
+
+    // The trajectory generation is truncated before the new assignment section
+    // is written. Complete ownership is unavailable; fingerprint ownership must
+    // not be suppressed by the previous generation's request digest.
+    writeFileSync(trajectory, `${JSON.stringify({ role: 'user', content: '继续' })}\n`);
+    const r2 = drainDoubaoTranscript(trajectory, r1.newOffset, {
+      nowMs: now + 1_000,
+      state: r1.state,
+      openTurns: 0,
+      nativeInputOwner: (_text, requireCompleteInput) => requireCompleteInput
+        ? undefined
+        : { turnId: 'om_gen2', dispatchAttempt: 1 },
+      ownsNativeInput: () => false,
+      ownsNativeInputByFingerprint: () => true,
+    });
+
+    expect(r2.events).toEqual([]);
+    expect(r2.state.trajectoryOffset).toBe(0);
+    expect(r2.state.parkedUserRow).toEqual({
+      offset: 0,
+      sinceMs: now + 1_000,
+      turnId: 'om_gen2',
+      dispatchAttempt: 1,
+    });
+  });
+
+  it('clears skipTrajectoryTail when trajectory generation is replaced', () => {
+    const root = makeTempDir('doubao-skip-tail-reset-');
+    const { trajectory } = makeSession(root);
+    const finalRow = `${JSON.stringify({ role: 'assistant', content: 'NEW_GENERATION_FINAL' })}\n`;
+    writeFileSync(trajectory, finalRow);
+
+    const drained = drainDoubaoTranscript(trajectory, 10_000, {
+      openTurns: 1,
+      state: { trajectoryOffset: 10_000, skipTrajectoryTail: true },
+    });
+
+    expect(drained.events.map(e => [e.kind, e.text])).toEqual([
+      ['assistant_final', 'NEW_GENERATION_FINAL'],
+    ]);
+    expect(drained.state.skipTrajectoryTail).toBeUndefined();
+    expect(drained.state.trajectoryOffset).toBe(Buffer.byteLength(finalRow));
+  });
+
+  it('does not inherit sectionRowWait from a replaced assignment generation', () => {
+    const root = makeTempDir('doubao-section-wait-reset-');
+    const { assignment, trajectory } = makeSession(root);
+    const now = Date.parse(TS1);
+    const section1 = heading(TS1, 'first section');
+    const section2 = heading(TS2, 'second section');
+    writeFileSync(assignment, section1 + section2);
+    writeFileSync(trajectory, `${JSON.stringify({ role: 'user', content: 'first section' })}\n`);
+    const secondStart = Buffer.byteLength(section1);
+
+    const drained = drainDoubaoTranscript(trajectory, 0, {
+      nowMs: now,
+      openTurns: 0,
+      state: {
+        assignmentOffset: 10_000,
+        trajectoryOffset: 0,
+        sectionRowWait: { assignmentOffset: secondStart, sinceMs: now - 1_000 },
+      },
+    });
+
+    expect(drained.events.map(e => [e.kind, e.text])).toEqual([
+      ['user', 'first section'],
+    ]);
+    expect(drained.state.sectionRowWait).toEqual({
+      assignmentOffset: secondStart,
+      sinceMs: now,
+    });
   });
 
   it('self-heals corrupted state fields and clamps future/NaN sinceMs to prevent permanent deadlock', () => {

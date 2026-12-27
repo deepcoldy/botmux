@@ -632,6 +632,20 @@ export interface DoubaoBridgeDrainContext {
   nowMs?: number;
 }
 
+const DRAIN_FILE_IDENTITY_KEYS = ['assignmentFileIdentity', 'trajectoryFileIdentity'] as const;
+
+/** Switch the durable state into export-only terminal ownership without
+ *  dropping file identities attached as non-enumerable descriptors. */
+export function withDoubaoExportOnlyState(state: unknown): DoubaoBridgeDrainState {
+  const source = state && typeof state === 'object' ? state as Record<string, unknown> : {};
+  const next = { ...source, exportOnly: true } as DoubaoBridgeDrainState;
+  for (const key of DRAIN_FILE_IDENTITY_KEYS) {
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor) Object.defineProperty(next, key, descriptor);
+  }
+  return next;
+}
+
 export interface DoubaoDrainResult {
   events: CodexBridgeEvent[];
   newOffset: number;
@@ -873,8 +887,8 @@ function parseAssignmentFromFd(
     },
   });
 
-  if (scan.truncatedByWindow) {
-    if (current && !current.oversized) {
+  if (scan.truncatedByWindow || scan.oversizedTruncatedMidLine) {
+    if (current && !current.oversized && !scan.oversizedTruncatedMidLine) {
       return {
         sections,
         windowEnd: current.start,

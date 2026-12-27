@@ -745,7 +745,7 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser, DoubaoTurnTools, stripDoubaoExportToolStatus, type DoubaoBridgeDrainState } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, DoubaoTurnTools, stripDoubaoExportToolStatus, withDoubaoExportOnlyState, type DoubaoBridgeDrainState } from './services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -27172,7 +27172,7 @@ function structuredBridgeIngestPath(
   }
   if (spec) {
     if (structuredBridgeIs('doubao') && doubaoExportOwnsTerminals(config.session.dataDir, path)) {
-      structuredBridgeDriverState = { ...(structuredBridgeDriverState as object ?? {}), exportOnly: true };
+      structuredBridgeDriverState = withDoubaoExportOnlyState(structuredBridgeDriverState);
     }
     const result = spec.drain(path, offset, {
       // adoptMode gates the drainer's bare-sentinel synthesis: adopt posts
