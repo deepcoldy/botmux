@@ -4,6 +4,7 @@ import {
   parseDocRef,
   chunkCommentText,
   DOC_COMMENT_MAX_CHARS,
+  BOT_AUTHORED_MAX,
   markBotAuthoredReply,
   isBotAuthoredReply,
   hasBotSentinel,
@@ -53,6 +54,40 @@ describe('chunkCommentText', () => {
     const chunks = chunkCommentText(`${head}\n${tail}`);
     expect(chunks[0]).toBe(head);
   });
+  it.each([0, -1, -100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0.5, 2.5])(
+    'rejects invalid max=%s with RangeError',
+    (badMax) => {
+      expect(() => chunkCommentText('hello world', badMax)).toThrow(RangeError);
+      expect(() => chunkCommentText('', badMax)).toThrow(RangeError);
+    },
+  );
+  it('never splits a UTF-16 emoji surrogate pair across hard-cut chunk boundaries', () => {
+    // 4 ASCII chars + '😀' (2 code units at index 4..5) + 'ef' => cut=5 falls inside the surrogate pair
+    const text = 'abcd😀ef';
+    const chunks = chunkCommentText(text, 5);
+    expect(chunks).toEqual(['abcd', '😀ef']);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(5);
+      // No lone high or low surrogates
+      expect(chunk).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    }
+  });
+  it('never splits CJK Extension B surrogate pairs or dense emoji streams', () => {
+    const text = '甲乙丙𠀀丁戊🚀🎉🔥✨🌟';
+    const chunks = chunkCommentText(text, 5);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(5);
+      expect(chunk).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    }
+  });
+  it('handles max=1 with surrogate pairs without infinite loop or splitting', () => {
+    const text = 'a😀b';
+    const chunks = chunkCommentText(text, 1);
+    expect(chunks).toEqual(['a', '😀', 'b']);
+    expect(chunks.join('')).toBe(text);
+  });
 });
 
 describe('bot-authored reply tracking (self-loop guard)', () => {
@@ -65,6 +100,27 @@ describe('bot-authored reply tracking (self-loop guard)', () => {
     markBotAuthoredReply('');
     expect(isBotAuthoredReply('')).toBe(false);
     expect(isBotAuthoredReply(undefined)).toBe(false);
+  });
+  it('deduplicates repeated ids without crowding out window and evicts oldest in FIFO order', () => {
+    const prefix = 'fifo_dedup_reply_';
+    for (let i = 0; i < BOT_AUTHORED_MAX; i += 1) {
+      markBotAuthoredReply(`${prefix}${i}`);
+    }
+    expect(isBotAuthoredReply(`${prefix}0`)).toBe(true);
+    expect(isBotAuthoredReply(`${prefix}${BOT_AUTHORED_MAX - 1}`)).toBe(true);
+
+    // Repeating an already-tracked id more than BOT_AUTHORED_MAX times must not evict older ids
+    for (let i = 0; i < BOT_AUTHORED_MAX + 50; i += 1) {
+      markBotAuthoredReply(`${prefix}${BOT_AUTHORED_MAX - 1}`);
+    }
+    expect(isBotAuthoredReply(`${prefix}0`)).toBe(true);
+    expect(isBotAuthoredReply(`${prefix}1`)).toBe(true);
+
+    // One new unique id pushes the window over BOT_AUTHORED_MAX and evicts the oldest (fifo_dedup_reply_0)
+    markBotAuthoredReply(`${prefix}${BOT_AUTHORED_MAX}`);
+    expect(isBotAuthoredReply(`${prefix}0`)).toBe(false);
+    expect(isBotAuthoredReply(`${prefix}1`)).toBe(true);
+    expect(isBotAuthoredReply(`${prefix}${BOT_AUTHORED_MAX}`)).toBe(true);
   });
   it('detects the invisible sentinel in bot-authored text', () => {
     expect(hasBotSentinel(`some reply${BOT_REPLY_SENTINEL}`)).toBe(true);
