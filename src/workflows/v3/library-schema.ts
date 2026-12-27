@@ -56,7 +56,59 @@ const FORBIDDEN_SAVED_WORKFLOW_PARAM_NAMES = new Set([
 
 const MAX_DISPLAY_NAME_LENGTH = 128;
 const MAX_ALIAS_LENGTH = 128;
+const MAX_ALIASES = 64;
 const MAX_PARAMS = 128;
+const MAX_PARAM_DESCRIPTION_LENGTH = 1024;
+const MAX_SIDE_EFFECTS = 256;
+const MAX_BOT_CHANGES = 256;
+const MAX_JSON_DEPTH = 32;
+const MAX_JSON_NODES = 2048;
+const MAX_DEFAULT_JSON_BYTES = 65536;
+const MAX_PAYLOAD_JSON_DEPTH = 48;
+const MAX_PAYLOAD_JSON_NODES = 16384;
+const MAX_PAYLOAD_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_COLLECT_STRINGS_DEPTH = 32;
+const MAX_COLLECT_STRINGS_NODES = 4096;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const SAFE_RUN_ID_SEGMENT_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const SAFE_ENTITY_ID_RE = /^[^\s/\\\u0000-\u001f\u007f]{1,128}$/;
+
+const SAVED_WORKFLOW_METADATA_KEYS = [
+  'schemaVersion',
+  'workflowId',
+  'displayName',
+  'aliases',
+  'owner',
+  'scope',
+  'status',
+  'latestRevision',
+  'publishedRevision',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+const SAVED_WORKFLOW_REVISION_PAYLOAD_KEYS = [
+  'workflowId',
+  'humanVersion',
+  'createdAt',
+  'createdBy',
+  'sourceRunId',
+  'inputs',
+  'contextRefs',
+  'specTemplate',
+  'specStatus',
+  'dagTemplate',
+  'safety',
+  'provenance',
+] as const;
+
+const SAVED_WORKFLOW_REVISION_ENVELOPE_KEYS = [
+  'schemaVersion',
+  'revisionId',
+  'contentHash',
+  'payload',
+] as const;
 
 export type SavedWorkflowScope =
   | { kind: 'chat'; chatId: string }
@@ -218,7 +270,9 @@ export class SavedWorkflowSchemaError extends Error {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function nonEmptyString(value: unknown, where: string, problems: string[]): string {
@@ -227,6 +281,32 @@ function nonEmptyString(value: unknown, where: string, problems: string[]): stri
     return '';
   }
   return value.trim();
+}
+
+function safeRunIdSegment(value: unknown, where: string, problems: string[]): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    problems.push(`${where} must be a non-empty string`);
+    return '';
+  }
+  if (!SAFE_RUN_ID_SEGMENT_RE.test(value) || value === '.' || value.includes('..')) {
+    problems.push(`${where} must be a path-safe run id segment (1-128 chars of [A-Za-z0-9._-], no '..')`);
+    return '';
+  }
+  return value;
+}
+
+function safeEntityId(value: unknown, where: string, problems: string[]): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    problems.push(`${where} must be a non-empty string`);
+    return '';
+  }
+  if (!SAFE_ENTITY_ID_RE.test(value) || value === '.' || value.includes('..')) {
+    problems.push(
+      `${where} must be a safe identifier (1-128 chars, no whitespace, path separators, '..', or control characters)`,
+    );
+    return '';
+  }
+  return value;
 }
 
 function validIso(value: unknown, where: string, problems: string[]): string {
@@ -240,9 +320,10 @@ function normalizeOwner(value: unknown, where: string, problems: string[]): Save
     problems.push(`${where} must be an object`);
     return { openId: '', larkAppId: '' };
   }
+  exactKeys(value, ['openId', 'larkAppId'], where, problems);
   return {
-    openId: nonEmptyString(value.openId, `${where}.openId`, problems),
-    larkAppId: nonEmptyString(value.larkAppId, `${where}.larkAppId`, problems),
+    openId: safeEntityId(value.openId, `${where}.openId`, problems),
+    larkAppId: safeEntityId(value.larkAppId, `${where}.larkAppId`, problems),
   };
 }
 
@@ -251,16 +332,32 @@ function normalizeScope(value: unknown, problems: string[]): SavedWorkflowScope 
     problems.push('scope must be an object');
     return { kind: 'global' };
   }
-  if (value.kind === 'global') return { kind: 'global' };
+  if (value.kind === 'global') {
+    exactKeys(value, ['kind'], 'scope', problems);
+    return { kind: 'global' };
+  }
   if (value.kind === 'chat') {
-    return { chatId: nonEmptyString(value.chatId, 'scope.chatId', problems), kind: 'chat' };
+    exactKeys(value, ['kind', 'chatId'], 'scope', problems);
+    return { chatId: safeEntityId(value.chatId, 'scope.chatId', problems), kind: 'chat' };
   }
   problems.push('scope.kind must be chat or global');
   return { kind: 'global' };
 }
 
 function normalizeName(value: unknown, where: string, max: number, problems: string[]): string {
-  const out = nonEmptyString(value, where, problems).normalize('NFC');
+  if (typeof value !== 'string') {
+    problems.push(`${where} must be a non-empty string`);
+    return '';
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    problems.push(`${where} must not contain control characters`);
+    return '';
+  }
+  const out = value.trim().normalize('NFC');
+  if (!out) {
+    problems.push(`${where} must be a non-empty string`);
+    return '';
+  }
   if (out.length > max) problems.push(`${where} must be at most ${max} characters`);
   return out;
 }
@@ -268,6 +365,7 @@ function normalizeName(value: unknown, where: string, max: number, problems: str
 export function validateSavedWorkflowMetadata(raw: unknown): SavedWorkflowMetadata {
   const problems: string[] = [];
   if (!isRecord(raw)) throw new SavedWorkflowSchemaError(['metadata root must be an object']);
+  exactKeys(raw, SAVED_WORKFLOW_METADATA_KEYS, 'metadata', problems);
 
   if (raw.schemaVersion !== SAVED_WORKFLOW_METADATA_SCHEMA_VERSION) {
     problems.push(`metadata.schemaVersion must be ${SAVED_WORKFLOW_METADATA_SCHEMA_VERSION}`);
@@ -279,6 +377,8 @@ export function validateSavedWorkflowMetadata(raw: unknown): SavedWorkflowMetada
   const aliases: string[] = [];
   if (!Array.isArray(raw.aliases)) {
     problems.push('aliases must be an array');
+  } else if (raw.aliases.length > MAX_ALIASES) {
+    problems.push(`aliases may contain at most ${MAX_ALIASES} entries`);
   } else {
     const seen = new Set<string>();
     for (let i = 0; i < raw.aliases.length; i++) {
@@ -352,42 +452,105 @@ export function normalizeSavedWorkflowLookupKey(value: string): string {
   return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');
 }
 
-function isJsonValue(value: unknown, seen: Set<object> = new Set()): boolean {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
-  if (typeof value === 'number') return Number.isFinite(value);
-  if (typeof value !== 'object') return false;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  if (Array.isArray(value)) return value.every((item) => isJsonValue(item, seen));
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return false;
-  return Object.values(value as Record<string, unknown>).every((item) => isJsonValue(item, seen));
+interface JsonSafetyLimits {
+  maxDepth: number;
+  maxNodes: number;
+  maxBytes: number;
+  allowUndefinedObjectValues?: boolean;
+}
+
+const DEFAULT_JSON_LIMITS: JsonSafetyLimits = {
+  maxDepth: MAX_JSON_DEPTH,
+  maxNodes: MAX_JSON_NODES,
+  maxBytes: MAX_DEFAULT_JSON_BYTES,
+};
+
+const PAYLOAD_JSON_LIMITS: JsonSafetyLimits = {
+  maxDepth: MAX_PAYLOAD_JSON_DEPTH,
+  maxNodes: MAX_PAYLOAD_JSON_NODES,
+  maxBytes: MAX_PAYLOAD_JSON_BYTES,
+  allowUndefinedObjectValues: true,
+};
+
+function isSafeJsonValue(value: unknown, limits: JsonSafetyLimits): boolean {
+  const state = { nodes: 0, bytes: 0 };
+  const seen = new Set<object>();
+  const walk = (current: unknown, depth: number): boolean => {
+    state.nodes++;
+    if (state.nodes > limits.maxNodes) return false;
+    if (current === null || typeof current === 'boolean') return true;
+    if (typeof current === 'number') return Number.isFinite(current);
+    if (typeof current === 'string') {
+      state.bytes += Buffer.byteLength(current, 'utf8');
+      return state.bytes <= limits.maxBytes;
+    }
+    if (typeof current !== 'object') return false;
+    if (depth >= limits.maxDepth) return false;
+    if (seen.has(current)) return false;
+    seen.add(current);
+    try {
+      if (Array.isArray(current)) {
+        for (let i = 0; i < current.length; i++) {
+          if (!walk(current[i], depth + 1)) return false;
+        }
+        return true;
+      }
+      const proto = Object.getPrototypeOf(current);
+      if (proto !== Object.prototype && proto !== null) return false;
+      for (const key of Object.keys(current)) {
+        if (FORBIDDEN_SAVED_WORKFLOW_PARAM_NAMES.has(key)) return false;
+        state.bytes += Buffer.byteLength(key, 'utf8');
+        if (state.bytes > limits.maxBytes) return false;
+        const child = (current as Record<string, unknown>)[key];
+        if (child === undefined && limits.allowUndefinedObjectValues) continue;
+        if (!walk(child, depth + 1)) return false;
+      }
+      return true;
+    } finally {
+      seen.delete(current);
+    }
+  };
+  return walk(value, 0);
 }
 
 function defaultMatchesType(type: SavedWorkflowParamType, value: unknown): boolean {
   switch (type) {
-    case 'string': return typeof value === 'string';
-    case 'number': return typeof value === 'number' && Number.isFinite(value);
-    case 'boolean': return typeof value === 'boolean';
-    case 'array': return Array.isArray(value) && isJsonValue(value);
-    case 'object': return isRecord(value) && isJsonValue(value);
+    case 'string':
+      return typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= MAX_DEFAULT_JSON_BYTES;
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'array':
+      return Array.isArray(value) && isSafeJsonValue(value, DEFAULT_JSON_LIMITS);
+    case 'object':
+      return isRecord(value) && isSafeJsonValue(value, DEFAULT_JSON_LIMITS);
   }
 }
 
-function normalizeInputs(value: unknown, problems: string[]): Record<string, SavedWorkflowParamDef> {
+function normalizeInputs(
+  value: unknown,
+  problems: string[],
+): { inputs: Record<string, SavedWorkflowParamDef>; hasFatalError: boolean } {
   if (!isRecord(value)) {
     problems.push('inputs must be an object');
-    return {};
+    return { inputs: {}, hasFatalError: true };
   }
   const entries = Object.entries(value);
-  if (entries.length > MAX_PARAMS) problems.push(`inputs may contain at most ${MAX_PARAMS} parameters`);
-  const out: Record<string, SavedWorkflowParamDef> = {};
+  if (entries.length > MAX_PARAMS) {
+    problems.push(`inputs may contain at most ${MAX_PARAMS} parameters`);
+    return { inputs: {}, hasFatalError: true };
+  }
+  let hasFatalError = false;
+  const out = Object.create(null) as Record<string, SavedWorkflowParamDef>;
   for (const [name, rawDef] of entries) {
     if (!isValidSavedWorkflowParamName(name)) {
       problems.push(
         `input name ${JSON.stringify(name)} must match ${SAVED_WORKFLOW_PARAM_NAME_RE} ` +
         'and must not be __proto__/prototype/constructor',
       );
+      hasFatalError = true;
+      continue;
     }
     if (!isRecord(rawDef)) {
       problems.push(`inputs.${name} must be an object`);
@@ -410,12 +573,16 @@ function normalizeInputs(value: unknown, problems: string[]): Record<string, Sav
     if (rawDef.sensitive !== undefined && typeof rawDef.sensitive !== 'boolean') {
       problems.push(`inputs.${name}.sensitive must be boolean`);
     }
-    if (rawDef.description !== undefined && typeof rawDef.description !== 'string') {
-      problems.push(`inputs.${name}.description must be string`);
+    if (rawDef.description !== undefined) {
+      if (typeof rawDef.description !== 'string') {
+        problems.push(`inputs.${name}.description must be string`);
+      } else if (rawDef.description.length > MAX_PARAM_DESCRIPTION_LENGTH) {
+        problems.push(`inputs.${name}.description must be at most ${MAX_PARAM_DESCRIPTION_LENGTH} characters`);
+      }
     }
     const hasDefault = Object.prototype.hasOwnProperty.call(rawDef, 'default');
     if (hasDefault && !defaultMatchesType(type, rawDef.default)) {
-      problems.push(`inputs.${name}.default must match declared type ${type} and be finite JSON`);
+      problems.push(`inputs.${name}.default must match declared type ${type} and be finite safe JSON`);
     }
     if (rawDef.sensitive === true && hasDefault) {
       problems.push(`inputs.${name} is sensitive and cannot have a default`);
@@ -428,7 +595,7 @@ function normalizeInputs(value: unknown, problems: string[]): Record<string, Sav
       ...(rawDef.sensitive === true ? { sensitive: true } : {}),
     };
   }
-  return out;
+  return { inputs: { ...out }, hasFatalError };
 }
 
 /** Shared by host-owned compilers before they construct an input definition. */
@@ -444,6 +611,10 @@ const BUILTIN_CONTEXT_REFS: readonly SavedWorkflowBuiltinContextRef[] = [
 function normalizeContextRefs(value: unknown, problems: string[]): SavedWorkflowBuiltinContextRef[] {
   if (!Array.isArray(value)) {
     problems.push('contextRefs must be an array');
+    return [];
+  }
+  if (value.length > BUILTIN_CONTEXT_REFS.length) {
+    problems.push(`contextRefs may contain at most ${BUILTIN_CONTEXT_REFS.length} entries`);
     return [];
   }
   const out: SavedWorkflowBuiltinContextRef[] = [];
@@ -466,6 +637,9 @@ export function validateDagTemplate(raw: unknown): V3DagTemplate {
   if (Object.prototype.hasOwnProperty.call(raw, 'runId')) {
     throw new SavedWorkflowSchemaError(['dagTemplate must not contain runId']);
   }
+  const extraProblems: string[] = [];
+  exactKeys(raw, ['schemaVersion', 'nodes'], 'dagTemplate', extraProblems);
+  if (extraProblems.length > 0) throw new SavedWorkflowSchemaError(extraProblems);
   let nodes: V3Node[];
   try {
     nodes = validateDag({
@@ -633,38 +807,194 @@ export interface SavedWorkflowGateComparisonAgainst {
   gates: SavedWorkflowGateComparison;
 }
 
-const CHAT_SIDE_EFFECT_PATTERNS: Array<{ kind: string; re: RegExp }> = [
-  { kind: 'botmux-send', re: /\bbotmux\s+(?:send|reply)\b/i },
-  { kind: 'bytedcli-feishu', re: /\bbytedcli\s+feishu\b.*?\b(?:send|reply|message|im|chat)\b(?:[ \t]+(?:send|reply|message|im|chat)\b)*/i },
-  { kind: 'lark-cli-im', re: /\blark-cli\b.*?\b(?:send|reply|message|im|chat)\b(?:[ \t]+(?:send|reply|message|im|chat)\b)*/i },
-  { kind: 'feishu-openapi-message', re: /\/open-apis\/im\/v1\/(?:messages|chats)\b/i },
-  { kind: 'feishu-openapi-message', re: /\b(?:feishu|lark)\b.*?\bopenapi\b.*?\b(?:send|reply|message)\b/i },
-  { kind: 'feishu-openapi-message', re: /\bim\.v1\.message\.(?:create|reply|patch)\b/i },
-];
+interface TokenMatch {
+  start: number;
+  end: number;
+  startLine: number;
+  endLine: number;
+}
 
-function collectStrings(value: unknown, path: string, out: Array<{ path: string; value: string }>): void {
-  if (typeof value === 'string') {
-    out.push({ path, value });
-    return;
+const LINE_TERMINATOR_RE = /[\r\n\u2028\u2029]/g;
+const BOTMUX_SEND_RE = /\bbotmux\s+(?:send|reply)\b/gi;
+const BYTEDCLI_FEISHU_ANCHOR_RE = /\bbytedcli\s+feishu\b/gi;
+const LARK_CLI_ANCHOR_RE = /\blark-cli\b/gi;
+const CLI_ACTION_RE = /\b(?:send|reply|message|im|chat)\b(?:[ \t]+(?:send|reply|message|im|chat)\b)*/gi;
+const OPENAPI_PATH_RE = /\/open-apis\/im\/v1\/(?:messages|chats)\b/gi;
+const FEISHU_LARK_ANCHOR_RE = /\b(?:feishu|lark)\b/gi;
+const OPENAPI_TOKEN_RE = /\bopenapi\b/gi;
+const OPENAPI_ACTION_RE = /\b(?:send|reply|message)\b/gi;
+const IM_V1_MESSAGE_RE = /\bim\.v1\.message\.(?:create|reply|patch)\b/gi;
+
+const LIST_CONTINUATION_RE =
+  /^[ \t`"'“”‘’]*(?:(?:\/|、|和|或(?:者)?|以及|与|\b(?:and|or)\b)[ \t`"'“”‘’]*)+$/i;
+const CLAUSE_BOUNDARY_RE =
+  /(?<!\d)\.|\.(?!\d)|[。；;，,\r\n!?！？]|(?<![A-Za-z0-9])\/|\/(?![A-Za-z0-9])|但是|但|然而|\b(?:but|however)\b/i;
+const PROHIBITION_RE =
+  /(?:不要|禁止|不得|严禁|勿|\b(?:never|do\s+not|don['’]t|no)\b)/i;
+
+function collectLineTerminators(text: string): number[] {
+  const positions: number[] = [];
+  LINE_TERMINATOR_RE.lastIndex = 0;
+  for (let match = LINE_TERMINATOR_RE.exec(text); match; match = LINE_TERMINATOR_RE.exec(text)) {
+    positions.push(match.index);
   }
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => collectStrings(item, `${path}[${index}]`, out));
-    return;
+  return positions;
+}
+
+function collectTokenMatches(text: string, re: RegExp, lineTerminators: readonly number[]): TokenMatch[] {
+  const matches: TokenMatch[] = [];
+  let lineIdx = 0;
+  re.lastIndex = 0;
+  for (let match = re.exec(text); match; match = re.exec(text)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    while (lineIdx < lineTerminators.length && lineTerminators[lineIdx]! < start) {
+      lineIdx++;
+    }
+    const startLine = lineIdx;
+    let endLine = startLine;
+    while (endLine < lineTerminators.length && lineTerminators[endLine]! < end) {
+      endLine++;
+    }
+    lineIdx = endLine;
+    matches.push({ start, end, startLine, endLine });
   }
-  if (value && typeof value === 'object') {
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      collectStrings(child, `${path}.${key}`, out);
+  return matches;
+}
+
+function pairTwoTokensSameLine(
+  anchors: readonly TokenMatch[],
+  actions: readonly TokenMatch[],
+  kind: string,
+  out: Array<{ start: number; end: number; kind: string }>,
+): void {
+  let j = 0;
+  for (let i = 0; i < anchors.length; i++) {
+    const anchor = anchors[i]!;
+    while (
+      j < actions.length &&
+      (actions[j]!.startLine < anchor.endLine ||
+        (actions[j]!.startLine === anchor.endLine && actions[j]!.start < anchor.end))
+    ) {
+      j++;
+    }
+    if (j < actions.length && actions[j]!.startLine === anchor.endLine) {
+      out.push({ start: anchor.start, end: actions[j]!.end, kind });
     }
   }
 }
 
+function pairThreeTokensSameLine(
+  firsts: readonly TokenMatch[],
+  middles: readonly TokenMatch[],
+  lasts: readonly TokenMatch[],
+  kind: string,
+  out: Array<{ start: number; end: number; kind: string }>,
+): void {
+  let m = 0;
+  let b = 0;
+  for (let i = 0; i < firsts.length; i++) {
+    const first = firsts[i]!;
+    while (
+      m < middles.length &&
+      (middles[m]!.startLine < first.endLine ||
+        (middles[m]!.startLine === first.endLine && middles[m]!.start < first.end))
+    ) {
+      m++;
+    }
+    if (m >= middles.length || middles[m]!.startLine !== first.endLine) continue;
+    const middle = middles[m]!;
+    while (
+      b < lasts.length &&
+      (lasts[b]!.startLine < middle.endLine ||
+        (lasts[b]!.startLine === middle.endLine && lasts[b]!.start < middle.end))
+    ) {
+      b++;
+    }
+    if (b < lasts.length && lasts[b]!.startLine === middle.endLine) {
+      out.push({ start: first.start, end: lasts[b]!.end, kind });
+    }
+  }
+}
+
+function collectStrings(
+  value: unknown,
+  path: string,
+  out: Array<{ path: string; value: string }>,
+  depth = 0,
+  seen: Set<object> = new Set(),
+  budget: { remaining: number } = { remaining: MAX_COLLECT_STRINGS_NODES },
+): void {
+  if (budget.remaining <= 0) return;
+  budget.remaining--;
+  if (typeof value === 'string') {
+    out.push({ path, value });
+    return;
+  }
+  if (depth >= MAX_COLLECT_STRINGS_DEPTH || !value || typeof value !== 'object') {
+    return;
+  }
+  if (seen.has(value)) return;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) {
+        if (budget.remaining <= 0) break;
+        collectStrings(value[index], `${path}[${index}]`, out, depth + 1, seen, budget);
+      }
+      return;
+    }
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      if (budget.remaining <= 0) break;
+      collectStrings(child, `${path}.${key}`, out, depth + 1, seen, budget);
+    }
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function findAffirmativeChatSideEffect(text: string): string | undefined {
-  const commands = CHAT_SIDE_EFFECT_PATTERNS.flatMap(({ kind, re }) =>
-    [...text.matchAll(new RegExp(`(?=(${re.source}))`, `${re.flags}g`))].map((match) => ({
-      start: match.index,
-      end: match.index + match[1]!.length,
-      kind,
-    })))
+  const lineTerminators = collectLineTerminators(text);
+  const rawCommands: Array<{ start: number; end: number; kind: string }> = [];
+
+  for (const match of collectTokenMatches(text, BOTMUX_SEND_RE, lineTerminators)) {
+    rawCommands.push({ start: match.start, end: match.end, kind: 'botmux-send' });
+  }
+  for (const match of collectTokenMatches(text, OPENAPI_PATH_RE, lineTerminators)) {
+    rawCommands.push({ start: match.start, end: match.end, kind: 'feishu-openapi-message' });
+  }
+  for (const match of collectTokenMatches(text, IM_V1_MESSAGE_RE, lineTerminators)) {
+    rawCommands.push({ start: match.start, end: match.end, kind: 'feishu-openapi-message' });
+  }
+
+  const bytedcliAnchors = collectTokenMatches(text, BYTEDCLI_FEISHU_ANCHOR_RE, lineTerminators);
+  const larkCliAnchors = collectTokenMatches(text, LARK_CLI_ANCHOR_RE, lineTerminators);
+  if (bytedcliAnchors.length > 0 || larkCliAnchors.length > 0) {
+    const cliActions = collectTokenMatches(text, CLI_ACTION_RE, lineTerminators);
+    if (cliActions.length > 0) {
+      pairTwoTokensSameLine(bytedcliAnchors, cliActions, 'bytedcli-feishu', rawCommands);
+      pairTwoTokensSameLine(larkCliAnchors, cliActions, 'lark-cli-im', rawCommands);
+    }
+  }
+
+  const feishuLarkAnchors = collectTokenMatches(text, FEISHU_LARK_ANCHOR_RE, lineTerminators);
+  if (feishuLarkAnchors.length > 0) {
+    const openapiTokens = collectTokenMatches(text, OPENAPI_TOKEN_RE, lineTerminators);
+    if (openapiTokens.length > 0) {
+      const openapiActions = collectTokenMatches(text, OPENAPI_ACTION_RE, lineTerminators);
+      if (openapiActions.length > 0) {
+        pairThreeTokensSameLine(
+          feishuLarkAnchors,
+          openapiTokens,
+          openapiActions,
+          'feishu-openapi-message',
+          rawCommands,
+        );
+      }
+    }
+  }
+
+  const commands = rawCommands
     .sort((a, b) => a.start - b.start || b.end - a.end)
     // A broad CLI pattern must not swallow a separately named command.
     .filter((command, index, matches) => command.end <= (matches[index + 1]?.start ?? Infinity));
@@ -672,12 +1002,10 @@ function findAffirmativeChatSideEffect(text: string): string | undefined {
   for (const command of commands) {
     const prefix = text.slice(previousEnd ?? 0, command.start);
     // Only bare list connectors inherit a preceding command's prohibition.
-    const continuesList = previousEnd !== undefined &&
-      /^[ \t`"'“”‘’]*(?:(?:\/|、|和|或(?:者)?|以及|与|\b(?:and|or)\b)[ \t`"'“”‘’]*)+$/i.test(prefix);
+    const continuesList = previousEnd !== undefined && LIST_CONTINUATION_RE.test(prefix);
     // Command spans are excluded; keep word-internal slashes and decimal points intact.
-    const clausePrefix = prefix
-      .split(/(?<!\d)\.|\.(?!\d)|[。；;，,\r\n!?！？]|(?<![A-Za-z0-9])\/|\/(?![A-Za-z0-9])|但是|但|然而|\b(?:but|however)\b/i).at(-1)!;
-    if (!continuesList && !/(?:不要|禁止|不得|严禁|勿|\b(?:never|do\s+not|don['’]t|no)\b)/i.test(clausePrefix)) {
+    const clausePrefix = prefix.split(CLAUSE_BOUNDARY_RE).at(-1)!;
+    if (!continuesList && !PROHIBITION_RE.test(clausePrefix)) {
       return command.kind;
     }
     previousEnd = command.end;
@@ -720,22 +1048,35 @@ export function collectSavedWorkflowChatSideEffectProblems(
   dagTemplate: V3DagTemplate,
 ): SavedWorkflowChatSideEffectProblem[] {
   const problems: SavedWorkflowChatSideEffectProblem[] = [];
-  const visit = (nodes: V3Node[], prefix: string): void => {
-    for (const node of nodes) {
-      const nodeId = prefix ? `${prefix}.${node.id}` : node.id;
-      if (isGoalNode(node)) {
-        pushChatSideEffectProblems(
-          node,
-          nodeId,
-          prefix ? `dagTemplate.nodes.${prefix}.${node.id}` : `dagTemplate.nodes.${node.id}`,
-          problems,
-        );
-      } else if (isLoopNode(node)) {
-        visit(node.body.nodes, nodeId);
+  const seenNodes = new Set<object>();
+  const visit = (nodes: V3Node[], prefix: string, depth: number): void => {
+    if (depth >= MAX_COLLECT_STRINGS_DEPTH || !Array.isArray(nodes) || seenNodes.has(nodes)) return;
+    seenNodes.add(nodes);
+    try {
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object' || seenNodes.has(node)) continue;
+        seenNodes.add(node);
+        try {
+          const nodeId = prefix ? `${prefix}.${node.id}` : node.id;
+          if (isGoalNode(node)) {
+            pushChatSideEffectProblems(
+              node,
+              nodeId,
+              prefix ? `dagTemplate.nodes.${prefix}.${node.id}` : `dagTemplate.nodes.${node.id}`,
+              problems,
+            );
+          } else if (isLoopNode(node) && node.body && Array.isArray(node.body.nodes)) {
+            visit(node.body.nodes, nodeId, depth + 1);
+          }
+        } finally {
+          seenNodes.delete(node);
+        }
       }
+    } finally {
+      seenNodes.delete(nodes);
     }
   };
-  visit(dagTemplate.nodes, '');
+  visit(dagTemplate.nodes, '', 0);
   return problems;
 }
 
@@ -789,6 +1130,7 @@ function normalizeSafety(value: unknown, dagTemplate: V3DagTemplate, problems: s
     problems.push('safety must be an object');
     return { gateDigest: computeSavedWorkflowGateDigest(dagTemplate), sideEffects: [] };
   }
+  exactKeys(value, ['gateDigest', 'sideEffects'], 'safety', problems);
   const gateDigest = typeof value.gateDigest === 'string' ? value.gateDigest : '';
   if (!SAVED_WORKFLOW_CONTENT_HASH_RE.test(gateDigest)) {
     problems.push('safety.gateDigest must match sha256:<64 lowercase hex>');
@@ -798,8 +1140,13 @@ function normalizeSafety(value: unknown, dagTemplate: V3DagTemplate, problems: s
     problems.push(`safety.gateDigest does not match dagTemplate gates (expected ${expectedGateDigest})`);
   }
   const sideEffects: Array<{ nodeId: string; kind: string }> = [];
+  let sideEffectsBounded = true;
   if (!Array.isArray(value.sideEffects)) {
     problems.push('safety.sideEffects must be an array');
+    sideEffectsBounded = false;
+  } else if (value.sideEffects.length > MAX_SIDE_EFFECTS) {
+    problems.push(`safety.sideEffects may contain at most ${MAX_SIDE_EFFECTS} entries`);
+    sideEffectsBounded = false;
   } else {
     for (let i = 0; i < value.sideEffects.length; i++) {
       const item = value.sideEffects[i];
@@ -807,6 +1154,7 @@ function normalizeSafety(value: unknown, dagTemplate: V3DagTemplate, problems: s
         problems.push(`safety.sideEffects[${i}] must be an object`);
         continue;
       }
+      exactKeys(item, ['nodeId', 'kind'], `safety.sideEffects[${i}]`, problems);
       sideEffects.push({
         nodeId: nonEmptyString(item.nodeId, `safety.sideEffects[${i}].nodeId`, problems),
         kind: nonEmptyString(item.kind, `safety.sideEffects[${i}].kind`, problems),
@@ -816,7 +1164,7 @@ function normalizeSafety(value: unknown, dagTemplate: V3DagTemplate, problems: s
   const expectedSideEffects = computeSavedWorkflowSideEffects(dagTemplate);
   const normalizedSideEffects = [...sideEffects]
     .sort((left, right) => left.nodeId.localeCompare(right.nodeId) || left.kind.localeCompare(right.kind));
-  if (canonicalJsonStringify(normalizedSideEffects) !== canonicalJsonStringify(expectedSideEffects)) {
+  if (sideEffectsBounded && canonicalJsonStringify(normalizedSideEffects) !== canonicalJsonStringify(expectedSideEffects)) {
     problems.push(
       `safety.sideEffects does not match host nodes (expected ${canonicalJsonStringify(expectedSideEffects)})`,
     );
@@ -868,7 +1216,7 @@ function normalizeProvenance(
   if (value.kind === 'dashboard_run') {
     exactKeys(value, ['kind', 'requestId', 'runId', 'runtimeRevisions', 'botChanges'], 'provenance', problems);
     const requestId = provenanceRequestId(value, problems);
-    const runId = nonEmptyString(value.runId, 'provenance.runId', problems);
+    const runId = safeRunIdSegment(value.runId, 'provenance.runId', problems);
     if (runId && ctx.sourceRunId !== runId) problems.push('provenance.runId must equal sourceRunId');
     const runtimeRevisions = value.runtimeRevisions;
     if (!Number.isInteger(runtimeRevisions) || (runtimeRevisions as number) < 0) {
@@ -877,6 +1225,8 @@ function normalizeProvenance(
     const botChanges: SavedWorkflowBotChange[] = [];
     if (!Array.isArray(value.botChanges)) {
       problems.push('provenance.botChanges must be an array');
+    } else if (value.botChanges.length > MAX_BOT_CHANGES) {
+      problems.push(`provenance.botChanges may contain at most ${MAX_BOT_CHANGES} entries`);
     } else {
       const seen = new Set<string>();
       value.botChanges.forEach((item, index) => {
@@ -892,8 +1242,8 @@ function normalizeProvenance(
         if (!BOT_CHANGE_CAUSES.includes(item.cause as SavedWorkflowBotChange['cause'])) {
           problems.push(`${where}.cause must be ${BOT_CHANGE_CAUSES.join(', ')}`);
         }
-        const approved = item.approvedLarkAppId === undefined ? undefined : nonEmptyString(item.approvedLarkAppId, `${where}.approvedLarkAppId`, problems);
-        const saved = item.savedLarkAppId === undefined ? undefined : nonEmptyString(item.savedLarkAppId, `${where}.savedLarkAppId`, problems);
+        const approved = item.approvedLarkAppId === undefined ? undefined : safeEntityId(item.approvedLarkAppId, `${where}.approvedLarkAppId`, problems);
+        const saved = item.savedLarkAppId === undefined ? undefined : safeEntityId(item.savedLarkAppId, `${where}.savedLarkAppId`, problems);
         if (!approved && !saved) problems.push(`${where} must name the approved or the saved bot`);
         if (approved && saved && approved === saved) problems.push(`${where} names the same bot on both sides`);
         botChanges.push({
@@ -923,7 +1273,7 @@ function normalizeProvenance(
   if (value.kind === 'dashboard_draft') {
     exactKeys(value, ['kind', 'requestId', 'draftRunId', 'confirmation'], 'provenance', problems);
     const requestId = provenanceRequestId(value, problems);
-    const draftRunId = nonEmptyString(value.draftRunId, 'provenance.draftRunId', problems);
+    const draftRunId = safeRunIdSegment(value.draftRunId, 'provenance.draftRunId', problems);
     if (ctx.sourceRunId !== undefined) problems.push('a draft-born revision has no sourceRunId');
     const confirmation = value.confirmation;
     if (!isRecord(confirmation)) {
@@ -931,7 +1281,7 @@ function normalizeProvenance(
       return undefined;
     }
     exactKeys(confirmation, ['confirmedByOpenId', 'confirmedAt', 'flowConfirmedAt', 'flowSummary', 'flowSummarySha256'], 'provenance.confirmation', problems);
-    const confirmedByOpenId = nonEmptyString(confirmation.confirmedByOpenId, 'provenance.confirmation.confirmedByOpenId', problems);
+    const confirmedByOpenId = safeEntityId(confirmation.confirmedByOpenId, 'provenance.confirmation.confirmedByOpenId', problems);
     // Only the owner saves (I9): the person who re-confirmed is the creator.
     if (confirmedByOpenId && confirmedByOpenId !== ctx.createdBy.openId) {
       problems.push('provenance.confirmation.confirmedByOpenId must be the revision creator');
@@ -986,6 +1336,7 @@ export function isWrittenSavedWorkflowRevisionSchema(schemaVersion: number): boo
 export function validateSavedWorkflowRevisionPayload(raw: unknown): SavedWorkflowRevisionPayloadV1 {
   const problems: string[] = [];
   if (!isRecord(raw)) throw new SavedWorkflowSchemaError(['revision payload must be an object']);
+  exactKeys(raw, SAVED_WORKFLOW_REVISION_PAYLOAD_KEYS, 'payload', problems);
   const workflowId = typeof raw.workflowId === 'string' ? raw.workflowId : '';
   if (!SAVED_WORKFLOW_ID_RE.test(workflowId)) problems.push('payload.workflowId must match wf_<32 lowercase hex>');
   const humanVersion = raw.humanVersion;
@@ -996,9 +1347,9 @@ export function validateSavedWorkflowRevisionPayload(raw: unknown): SavedWorkflo
   const createdBy = normalizeOwner(raw.createdBy, 'payload.createdBy', problems);
   let sourceRunId: string | undefined;
   if (raw.sourceRunId !== undefined) {
-    sourceRunId = nonEmptyString(raw.sourceRunId, 'payload.sourceRunId', problems);
+    sourceRunId = safeRunIdSegment(raw.sourceRunId, 'payload.sourceRunId', problems);
   }
-  const inputs = normalizeInputs(raw.inputs, problems);
+  const { inputs, hasFatalError: inputsFatal } = normalizeInputs(raw.inputs, problems);
   const contextRefs = normalizeContextRefs(raw.contextRefs, problems);
 
   let specTemplate: V3SpecTemplate | undefined;
@@ -1020,7 +1371,7 @@ export function validateSavedWorkflowRevisionPayload(raw: unknown): SavedWorkflo
     else throw err;
   }
   const safeDag = dagTemplate ?? { nodes: [] };
-  if (dagTemplate) {
+  if (dagTemplate && !inputsFatal) {
     try {
       assertSavedWorkflowTemplateBindings(dagTemplate, inputs, contextRefs);
     } catch (err) {
@@ -1157,18 +1508,31 @@ export function loadSavedWorkflowRevision(
 ): LoadedSavedWorkflowRevision {
   const problems: string[] = [];
   if (!isRecord(raw)) throw new SavedWorkflowSchemaError(['revision root must be an object']);
+  exactKeys(raw, SAVED_WORKFLOW_REVISION_ENVELOPE_KEYS, 'revision', problems);
   const storedSchemaVersion = raw.schemaVersion;
-  if (!Number.isInteger(storedSchemaVersion) || (storedSchemaVersion as number) < 1) {
+  const schemaVersionInt = Number.isInteger(storedSchemaVersion) && (storedSchemaVersion as number) >= 1;
+  let schemaVersionSupported = false;
+  if (!schemaVersionInt) {
     problems.push('revision.schemaVersion must be a positive integer');
+  } else if ((storedSchemaVersion as number) > SAVED_WORKFLOW_REVISION_SCHEMA_VERSION) {
+    problems.push(
+      `revision schema ${storedSchemaVersion as number} is newer than supported ${SAVED_WORKFLOW_REVISION_SCHEMA_VERSION}`,
+    );
+  } else {
+    schemaVersionSupported = true;
   }
   const revisionId = typeof raw.revisionId === 'string' ? raw.revisionId : '';
   const contentHash = typeof raw.contentHash === 'string' ? raw.contentHash : '';
   if (!SAVED_WORKFLOW_REVISION_ID_RE.test(revisionId)) problems.push('revisionId must match rev_<64 lowercase hex>');
   if (!SAVED_WORKFLOW_CONTENT_HASH_RE.test(contentHash)) problems.push('contentHash must match sha256:<64 lowercase hex>');
-  if (expected.revisionId && revisionId !== expected.revisionId) {
+  if (expected.revisionId !== undefined && revisionId !== expected.revisionId) {
     problems.push(`revisionId ${revisionId} does not match expected ${expected.revisionId}`);
   }
-  if (Number.isInteger(storedSchemaVersion) && storedSchemaVersion as number >= 1) {
+  const payloadSafe = isRecord(raw.payload) && isSafeJsonValue(raw.payload, PAYLOAD_JSON_LIMITS);
+  if (!payloadSafe) {
+    problems.push('revision.payload must be a safe finite JSON object within depth and size limits');
+  }
+  if (schemaVersionSupported && payloadSafe) {
     const computed = computeSavedWorkflowRevisionContentHash(storedSchemaVersion as number, raw.payload);
     if (contentHash && computed !== contentHash) problems.push('revision contentHash does not match payload');
     if (revisionId && revisionId !== `rev_${computed.slice('sha256:'.length)}`) {
@@ -1186,7 +1550,7 @@ export function loadSavedWorkflowRevision(
     throw new SavedWorkflowSchemaError([`revision schema ${storedSchemaVersion as number} cannot carry provenance`]);
   }
   const payload = validateSavedWorkflowRevisionPayload(migrated.payload);
-  if (expected.workflowId && payload.workflowId !== expected.workflowId) {
+  if (expected.workflowId !== undefined && payload.workflowId !== expected.workflowId) {
     throw new SavedWorkflowSchemaError([
       `payload.workflowId ${payload.workflowId} does not match expected ${expected.workflowId}`,
     ]);
