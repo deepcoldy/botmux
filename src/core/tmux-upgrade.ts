@@ -202,6 +202,19 @@ const STORE_FILE = 'tmux-upgrade.json';
 const PHASES: ReadonlySet<string> = new Set([
   'needs_upgrade', 'upgrading', 'upgrade_failed', 'pending_switch', 'awaiting_idle', 'switching', 'switch_failed', 'done',
 ]);
+const SWITCH_CONFIRMATION_PHASES: ReadonlySet<TmuxUpgradePhase> = new Set([
+  'pending_switch', 'awaiting_idle', 'switch_failed',
+]);
+
+/** Any delivery path that changes the destructive confirmation snapshot must
+ *  also change its credential: tick, dirty retry, and job settlement included. */
+function hasSwitchConfirmationDrift(before: TmuxUpgradeCardModel, after: TmuxUpgradeCardModel): boolean {
+  return SWITCH_CONFIRMATION_PHASES.has(after.phase)
+    && (before.socketName !== after.socketName
+      || before.client !== after.client
+      || before.server !== after.server
+      || before.serverSessions !== after.serverSessions);
+}
 
 export function tmuxUpgradeStorePathIn(dataDir: string): string {
   return join(dataDir, STORE_FILE);
@@ -616,7 +629,9 @@ export class TmuxUpgradeAdvisor {
   ): Promise<TmuxUpgradeCardRef> {
     const existing = this.ownCard(store);
     if (existing) {
-      const nonce = replacementNonce ?? existing.nonce;
+      const nonce = replacementNonce ?? (hasSwitchConfirmationDrift(existing.model, model)
+        ? this.deps.newNonce?.() ?? randomBytes(9).toString('base64url')
+        : existing.nonce);
       const attempt = async (m: TmuxUpgradeCardModel) => {
         await this.deps.updateCard(existing.messageId, this.render(m, nonce));
       };

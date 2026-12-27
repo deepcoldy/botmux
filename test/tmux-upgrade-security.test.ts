@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -368,6 +368,59 @@ describe('SWITCH_NOW click revalidation fail-closed', () => {
     expect(h.deps.killServer).toHaveBeenCalledWith('botmux');
   });
 
+  it('rotates confirmation identity when a periodic tick changes the switch facts', async () => {
+    const h = makeHarness({}, { client: NEW, server: OLD, sessions: 1 });
+    await h.advisor.tick();
+    const originalNonce = h.store().card!.nonce;
+
+    h.state.facts = { ...h.state.facts, sessions: 5 };
+    const refreshed: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+    expect(refreshed).toHaveProperty('card');
+    const fiveSessionNonce = h.store().card!.nonce;
+    expect(fiveSessionNonce).not.toBe(originalNonce);
+
+    h.state.facts = { ...h.state.facts, sessions: 9 };
+    await h.advisor.tick();
+    const nineSessionNonce = h.store().card!.nonce;
+    expect(h.store().card?.model.serverSessions).toBe(9);
+    expect(nineSessionNonce).not.toBe(fiveSessionNonce);
+    expect(h.noncesOf(h.state.patches.at(-1)!.card)).toContain(nineSessionNonce);
+
+    const replayed = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, {
+      nonce: fiveSessionNonce, messageId: h.store().card!.messageId,
+    });
+    expect(replayed).toHaveProperty('toast.type', 'warning');
+    expect(h.store().job).toBeUndefined();
+    expect(h.deps.killServer).not.toHaveBeenCalled();
+  });
+
+  it('does not revive the pre-refresh nonce when a remote patch succeeds but its store write fails', async () => {
+    const h = makeHarness({}, { client: NEW, server: OLD, sessions: 1 });
+    await h.advisor.tick();
+    const originalNonce = h.store().card!.nonce;
+    const originalMessageId = h.store().card!.messageId;
+    h.state.facts = { ...h.state.facts, sessions: 5 };
+
+    const blockedTmp = `${tmuxUpgradeStorePathIn(h.dataDir)}.${process.pid}.tmp`;
+    mkdirSync(blockedTmp);
+    const failed: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+    expect(failed).toHaveProperty('toast.type', 'warning');
+    expect(h.state.patches).toHaveLength(1);
+    expect(h.store().card?.nonce).toBe(originalNonce);
+    expect(h.store().card?.model.serverSessions).toBe(1);
+    rmSync(blockedTmp, { recursive: true, force: true });
+
+    await h.advisor.tick();
+    expect(h.store().card?.model.serverSessions).toBe(5);
+    expect(h.store().card?.nonce).not.toBe(originalNonce);
+    const replayed = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, {
+      nonce: originalNonce, messageId: originalMessageId,
+    });
+    expect(replayed).toHaveProperty('toast.type', 'warning');
+    expect(h.store().job).toBeUndefined();
+    expect(h.deps.killServer).not.toHaveBeenCalled();
+  });
+
   it('does not let a tick that started during the click probe overwrite a newer done commit', async () => {
     const pending: TmuxFacts = { client: NEW, serverRunning: true, server: OLD, serverUnknown: false, sessions: 2 };
     const done: TmuxFacts = { client: NEW, serverRunning: false, server: null, serverUnknown: false, sessions: 0 };
@@ -536,6 +589,33 @@ describe('installer PID identity safety and POSIX kill(-1) prevention', () => {
     expect(typeof run.afterAck).toBe('function');
     await run.afterAck();
     expect(h.deps.executeUpgrade).toHaveBeenCalledTimes(1);
+    expect(signalInstaller).not.toHaveBeenCalled();
+  });
+
+  it('never signals an expired identity-less installer even while the old daemon PID is still alive', async () => {
+    const signalInstaller = vi.fn();
+    const h = makeHarness({
+      processStart: pid => pid === process.pid ? 'self-start'
+        : pid === 4242 ? 'old-daemon-start'
+          : pid === 777 ? 'recycled-unrelated-process' : undefined,
+      processZombie: () => false,
+      signalInstaller,
+    }, { client: OLD, server: OLD });
+    await h.advisor.tick();
+    const card = h.store().card!;
+    writeRawStore(h.dataDir, {
+      card: { ...card, model: { ...card.model, phase: 'upgrading' } },
+      job: {
+        kind: 'upgrade', pid: 4242, pidStart: 'old-daemon-start',
+        startedAt: h.state.now - TMUX_REMOTE_INSTALLER_TIMEOUT_MS - 1_000,
+        installerPid: 777,
+      },
+    });
+
+    const restarted = new TmuxUpgradeAdvisor(h.deps);
+    await restarted.tick();
+    expect(h.store().job?.pid).toBe(4242);
+    expect(h.store().job?.timeoutRequestedAt).toBeUndefined();
     expect(signalInstaller).not.toHaveBeenCalled();
   });
 
