@@ -30,6 +30,36 @@ const UNION_ID_RE = /^on_[A-Za-z0-9_-]{6,128}$/;
 const RAW_TOKEN_RE = /^[A-Za-z0-9_-]{1,512}$/;
 const MAX_SESSION_LIFETIME_MS = 24 * 60 * 60_000;
 const MAX_CACHE_ENTRIES = 10_000;
+function parseNonNegativeTimestamp(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function mergeRevocationReason(
+  existing: DashboardSessionEndReason | undefined,
+  incoming: DashboardSessionEndReason,
+): DashboardSessionEndReason {
+  if (existing === 'logout' || incoming === 'logout') return 'logout';
+  return incoming;
+}
+
+function sameSessionBinding(
+  existing: Pick<
+    DurableDashboardSessionRecord,
+    'authSessionId' | 'userId' | 'unionId' | 'resultOnly' | 'workflowViewOnly' | 'issuedAt' | 'expiresAt'
+  >,
+  candidate: Pick<
+    DurableDashboardSessionRecord,
+    'authSessionId' | 'userId' | 'unionId' | 'resultOnly' | 'workflowViewOnly' | 'issuedAt' | 'expiresAt'
+  >,
+): boolean {
+  return existing.authSessionId === candidate.authSessionId
+    && existing.userId === candidate.userId
+    && existing.unionId === candidate.unionId
+    && existing.resultOnly === candidate.resultOnly
+    && existing.workflowViewOnly === candidate.workflowViewOnly
+    && existing.issuedAt === candidate.issuedAt
+    && existing.expiresAt === candidate.expiresAt;
+}
 
 export type DurableDashboardSessionStatus = 'active' | 'revoked';
 
@@ -148,12 +178,12 @@ export function parseDurableDashboardSessionRecord(
   if (raw.resultOnly === true && raw.workflowViewOnly === true) {
     throw new Error('durable dashboard session cannot be both resultOnly and workflowViewOnly');
   }
-  const issuedAt = Number(raw.issuedAt);
-  const expiresAt = Number(raw.expiresAt);
-  if (!Number.isSafeInteger(issuedAt) || issuedAt < 0) {
+  const issuedAt = parseNonNegativeTimestamp(raw.issuedAt);
+  const expiresAt = parseNonNegativeTimestamp(raw.expiresAt);
+  if (issuedAt === undefined) {
     throw new Error('durable dashboard session issuedAt is invalid');
   }
-  if (!Number.isSafeInteger(expiresAt) || expiresAt <= issuedAt || expiresAt - issuedAt > MAX_SESSION_LIFETIME_MS) {
+  if (expiresAt === undefined || expiresAt <= issuedAt || expiresAt - issuedAt > MAX_SESSION_LIFETIME_MS) {
     throw new Error('durable dashboard session expiresAt is invalid');
   }
   if (raw.status !== 'active' && raw.status !== 'revoked') {
@@ -161,8 +191,8 @@ export function parseDurableDashboardSessionRecord(
   }
   let revokedAt: number | undefined;
   if (raw.revokedAt !== undefined) {
-    const parsedRevokedAt = Number(raw.revokedAt);
-    if (!Number.isSafeInteger(parsedRevokedAt) || parsedRevokedAt < 0) {
+    const parsedRevokedAt = parseNonNegativeTimestamp(raw.revokedAt);
+    if (parsedRevokedAt === undefined) {
       throw new Error('durable dashboard session revokedAt is invalid');
     }
     revokedAt = parsedRevokedAt;
@@ -207,14 +237,14 @@ export function parseDurableDashboardSessionIndex(
   if (raw.status !== 'active' && raw.status !== 'revoked') {
     throw new Error('durable dashboard session index status must be active or revoked');
   }
-  const expiresAt = Number(raw.expiresAt);
-  if (!Number.isSafeInteger(expiresAt) || expiresAt < 0) {
+  const expiresAt = parseNonNegativeTimestamp(raw.expiresAt);
+  if (expiresAt === undefined) {
     throw new Error('durable dashboard session index expiresAt is invalid');
   }
   let revokedAt: number | undefined;
   if (raw.revokedAt !== undefined) {
-    const parsedRevokedAt = Number(raw.revokedAt);
-    if (!Number.isSafeInteger(parsedRevokedAt) || parsedRevokedAt < 0) {
+    const parsedRevokedAt = parseNonNegativeTimestamp(raw.revokedAt);
+    if (parsedRevokedAt === undefined) {
       throw new Error('durable dashboard session index revokedAt is invalid');
     }
     revokedAt = parsedRevokedAt;
@@ -269,6 +299,10 @@ export function parseDurableDashboardSessionRevocationIntent(
   if (raw.status !== 'pending' && raw.status !== 'done') {
     throw new Error('dashboard session revocation outbox status is invalid');
   }
+  // Preserve legacy Number() normalization on the shared outbox read/recovery
+  // parser so older/external producers remain recognizable on auth paths;
+  // strict real-number checks live in the GC raw-payload gate, while any
+  // unparseable outbox row still fails closed via readRevocationIntentState.
   const createdAt = Number(raw.createdAt);
   const updatedAt = Number(raw.updatedAt);
   if (!Number.isSafeInteger(createdAt) || createdAt < 0
@@ -294,12 +328,16 @@ export type DurableSessionWriteResult =
   | { kind: 'revoked' }
   | { kind: 'occupied' | 'conflict' | 'stale_lease' | 'fenced' };
 
+type RevocationIntentReadState =
+  | { state: 'missing' }
+  | { state: 'intent'; intent: DurableDashboardSessionRevocationIntent }
+  | { state: 'corrupt' };
+
 /**
  * Low-level lease-fenced CAS store for durable Dashboard sessions and
- * cluster-wide revocation tombstones. Each key refuses a sequential active
- * overwrite after revocation. The two keys are not a transaction: callers must
- * use the paired-record authorization check below so a half-write or delayed
- * cross-key write cannot turn one-sided active residue into a live session.
+ * cluster-wide revocation tombstones. Active writes (`tok -> sid`) and
+ * revocations (`outbox -> sid -> tok`) use strictly opposing key orders so no
+ * concurrent interleaving can leave an undetected active token after revocation.
  */
 export function createDurableDashboardSessionStore(input: {
   store: DurableCoordinationStore;
@@ -327,6 +365,78 @@ export function createDurableDashboardSessionStore(input: {
     } finally {
       await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
     }
+  }
+
+  async function readRevocationIntentState(authSessionIdInput: string): Promise<RevocationIntentReadState> {
+    let key: string;
+    let authSessionId: string;
+    try {
+      authSessionId = normalizeAuthSessionId(authSessionIdInput);
+      key = durableDashboardSessionOutboxKey(authSessionId);
+    } catch {
+      return { state: 'missing' };
+    }
+    const record = await input.store.readAuxiliaryState(key);
+    if (!record) return { state: 'missing' };
+    try {
+      if (record.stateKey !== key) throw new Error('outbox key mismatch');
+      return {
+        state: 'intent',
+        intent: parseDurableDashboardSessionRevocationIntent(record.value, authSessionId),
+      };
+    } catch (error) {
+      input.onQuarantine?.(record.stateKey, error);
+      return { state: 'corrupt' };
+    }
+  }
+
+  async function revokeTokenRecordIfOwned(args: {
+    tokenHash: string;
+    authSessionId: string;
+    reason: DashboardSessionEndReason;
+    sourceReplicaId?: string;
+    ts: number;
+  }): Promise<DurableSessionWriteResult> {
+    const tokKey = durableDashboardSessionTokenKey(args.tokenHash);
+    return withKeyLease<DurableSessionWriteResult>(tokKey, async lease => {
+      const current = await input.store.readAuxiliaryState(tokKey);
+      if (!current) return { kind: 'written' };
+      if (current.stateKey !== tokKey) {
+        input.onQuarantine?.(current.stateKey, new Error('token key mismatch'));
+        return { kind: 'conflict' };
+      }
+      let existing: DurableDashboardSessionRecord;
+      try {
+        existing = parseDurableDashboardSessionRecord(current.value, { tokenHash: args.tokenHash });
+      } catch (error) {
+        input.onQuarantine?.(current.stateKey, error);
+        return { kind: 'written' };
+      }
+      if (existing.authSessionId !== args.authSessionId) {
+        input.onQuarantine?.(
+          tokKey,
+          new Error(`refused cross-session token revocation: token belongs to ${existing.authSessionId}, not ${args.authSessionId}`),
+        );
+        return { kind: 'written' };
+      }
+      const nextReason = mergeRevocationReason(existing.revokedReason, args.reason);
+      if (existing.status === 'revoked' && existing.revokedReason === nextReason) {
+        return { kind: 'written' };
+      }
+      const revokedRecord = parseDurableDashboardSessionRecord({
+        ...existing,
+        status: 'revoked',
+        revokedAt: existing.revokedAt ?? args.ts,
+        revokedReason: nextReason,
+        ...(args.sourceReplicaId ? { sourceReplicaId: args.sourceReplicaId } : {}),
+      });
+      const written = await input.store.writeAuxiliaryState({
+        lease,
+        expectedRevision: current.revision,
+        value: revokedRecord as unknown as DurableJson,
+      });
+      return written.kind === 'written' ? { kind: 'written' } : { kind: written.kind };
+    });
   }
 
   return {
@@ -370,24 +480,11 @@ export function createDurableDashboardSessionStore(input: {
       }
     },
 
+    readRevocationIntentState,
+
     async readRevocationIntent(authSessionIdInput: string): Promise<DurableDashboardSessionRevocationIntent | undefined> {
-      let key: string;
-      let authSessionId: string;
-      try {
-        authSessionId = normalizeAuthSessionId(authSessionIdInput);
-        key = durableDashboardSessionOutboxKey(authSessionId);
-      } catch {
-        return undefined;
-      }
-      const record = await input.store.readAuxiliaryState(key);
-      if (!record) return undefined;
-      try {
-        if (record.stateKey !== key) throw new Error('outbox key mismatch');
-        return parseDurableDashboardSessionRevocationIntent(record.value, authSessionId);
-      } catch (error) {
-        input.onQuarantine?.(record.stateKey, error);
-        return undefined;
-      }
+      const result = await readRevocationIntentState(authSessionIdInput);
+      return result.state === 'intent' ? result.intent : undefined;
     },
 
     async writeRevocationIntent(intentInput: {
@@ -409,17 +506,20 @@ export function createDurableDashboardSessionStore(input: {
           try {
             if (current.stateKey !== key) throw new Error('outbox key mismatch');
             existing = parseDurableDashboardSessionRevocationIntent(current.value, authSessionId);
-          } catch {
+          } catch (error) {
+            input.onQuarantine?.(current.stateKey, error);
             // A fresh intent replaces a corrupt row; its paired sid/tok writes
             // still have to succeed before the replacement can become done.
           }
         }
+        const mergedTokenHash = tokenHash ?? existing?.tokenHash;
+        const mergedReason = mergeRevocationReason(existing?.reason, reason);
         const payload = parseDurableDashboardSessionRevocationIntent({
           version: DURABLE_DASHBOARD_SESSION_VERSION,
           type: 'botmux.dashboard-session.revocation-outbox',
           authSessionId,
-          ...(tokenHash ? { tokenHash } : {}),
-          reason,
+          ...(mergedTokenHash ? { tokenHash: mergedTokenHash } : {}),
+          reason: mergedReason,
           status: 'pending',
           createdAt: existing?.status === 'pending' ? existing.createdAt : ts,
           updatedAt: Math.max(ts, existing?.updatedAt ?? ts),
@@ -434,8 +534,14 @@ export function createDurableDashboardSessionStore(input: {
       });
     },
 
-    async markRevocationIntentDone(authSessionIdInput: string): Promise<DurableSessionWriteResult> {
+    async markRevocationIntentDone(
+      authSessionIdInput: string,
+      options?: { expectedTokenHash?: string },
+    ): Promise<DurableSessionWriteResult> {
       const authSessionId = normalizeAuthSessionId(authSessionIdInput);
+      const expectedTokenHash = options?.expectedTokenHash !== undefined
+        ? normalizeTokenHash(options.expectedTokenHash)
+        : undefined;
       const key = durableDashboardSessionOutboxKey(authSessionId);
       return withKeyLease<DurableSessionWriteResult>(key, async lease => {
         const current = await input.store.readAuxiliaryState(key);
@@ -448,6 +554,13 @@ export function createDurableDashboardSessionStore(input: {
           return { kind: 'conflict' };
         }
         if (existing.status === 'done') return { kind: 'written' };
+        if (
+          options !== undefined
+          && existing.tokenHash !== undefined
+          && existing.tokenHash !== expectedTokenHash
+        ) {
+          return { kind: 'conflict' };
+        }
         const payload = parseDurableDashboardSessionRevocationIntent({
           ...existing,
           status: 'done',
@@ -503,37 +616,6 @@ export function createDurableDashboardSessionStore(input: {
       const authSessionId = normalizeAuthSessionId(sessionInput.identity.authSessionId);
       const sourceReplicaId = optionalReplicaId(sessionInput.sourceReplicaId);
 
-      const sidKey = durableDashboardSessionIdKey(authSessionId);
-      const sidPayload = parseDurableDashboardSessionIndex({
-        version: DURABLE_DASHBOARD_SESSION_VERSION,
-        type: 'botmux.dashboard-session.sid',
-        authSessionId,
-        tokenHash,
-        status: 'active',
-        expiresAt: sessionInput.identity.expiresAt,
-        ...(sourceReplicaId ? { sourceReplicaId } : {}),
-      });
-
-      const sidOutcome = await withKeyLease<DurableSessionWriteResult>(sidKey, async lease => {
-        const current = await input.store.readAuxiliaryState(sidKey);
-        if (current) {
-          try {
-            const parsed = parseDurableDashboardSessionIndex(current.value, { authSessionId });
-            if (parsed.status === 'revoked') return { kind: 'revoked' };
-          } catch {
-            // Overwrite corrupt record with fresh valid active envelope.
-          }
-        }
-        const written = await input.store.writeAuxiliaryState({
-          lease,
-          expectedRevision: current?.revision ?? null,
-          value: sidPayload as unknown as DurableJson,
-        });
-        return written.kind === 'written' ? { kind: 'written' } : { kind: written.kind };
-      });
-      if (sidOutcome.kind !== 'written') return sidOutcome;
-
-      const tokKey = durableDashboardSessionTokenKey(tokenHash);
       const tokPayload = parseDurableDashboardSessionRecord({
         version: DURABLE_DASHBOARD_SESSION_VERSION,
         type: 'botmux.dashboard-session',
@@ -548,24 +630,133 @@ export function createDurableDashboardSessionStore(input: {
         status: 'active',
         ...(sourceReplicaId ? { sourceReplicaId } : {}),
       });
+      const sidPayload = parseDurableDashboardSessionIndex({
+        version: DURABLE_DASHBOARD_SESSION_VERSION,
+        type: 'botmux.dashboard-session.sid',
+        authSessionId,
+        tokenHash,
+        status: 'active',
+        expiresAt: sessionInput.identity.expiresAt,
+        ...(sourceReplicaId ? { sourceReplicaId } : {}),
+      });
 
-      return withKeyLease<DurableSessionWriteResult>(tokKey, async lease => {
+      if (tokPayload.expiresAt <= now()) {
+        return { kind: 'revoked' };
+      }
+
+      // Outbox barrier: any existing outbox row (pending, done, or corrupt)
+      // proves this authSessionId has been targeted for revocation.
+      const preIntent = await readRevocationIntentState(authSessionId);
+      if (preIntent.state !== 'missing') {
+        return { kind: 'revoked' };
+      }
+
+      // Write tok BEFORE sid (the dual of writeRevocation's sid -> tok order).
+      const tokKey = durableDashboardSessionTokenKey(tokenHash);
+      let wroteNewTok = false;
+      const tokOutcome = await withKeyLease<DurableSessionWriteResult>(tokKey, async lease => {
         const current = await input.store.readAuxiliaryState(tokKey);
         if (current) {
+          if (current.stateKey !== tokKey) {
+            input.onQuarantine?.(current.stateKey, new Error('token key mismatch'));
+            return { kind: 'conflict' };
+          }
+          let parsed: DurableDashboardSessionRecord;
           try {
-            const parsed = parseDurableDashboardSessionRecord(current.value, { tokenHash });
-            if (parsed.status === 'revoked') return { kind: 'revoked' };
-          } catch {
-            // Overwrite corrupt record.
+            parsed = parseDurableDashboardSessionRecord(current.value, { tokenHash });
+          } catch (error) {
+            input.onQuarantine?.(current.stateKey, error);
+            return { kind: 'conflict' };
+          }
+          if (parsed.status === 'revoked') return { kind: 'revoked' };
+          if (parsed.expiresAt <= now()) return { kind: 'revoked' };
+          if (!sameSessionBinding(parsed, tokPayload)) return { kind: 'conflict' };
+          return { kind: 'written' };
+        }
+        const written = await input.store.writeAuxiliaryState({
+          lease,
+          expectedRevision: null,
+          value: tokPayload as unknown as DurableJson,
+        });
+        if (written.kind === 'written') wroteNewTok = true;
+        return written.kind === 'written' ? { kind: 'written' } : { kind: written.kind };
+      });
+      if (tokOutcome.kind !== 'written') return tokOutcome;
+
+      const sidKey = durableDashboardSessionIdKey(authSessionId);
+      let supersededTokenHash: string | undefined;
+      const sidOutcome = await withKeyLease<DurableSessionWriteResult>(sidKey, async lease => {
+        const midIntent = await readRevocationIntentState(authSessionId);
+        if (midIntent.state !== 'missing') return { kind: 'revoked' };
+
+        const current = await input.store.readAuxiliaryState(sidKey);
+        if (current) {
+          if (current.stateKey !== sidKey) {
+            input.onQuarantine?.(current.stateKey, new Error('authSessionId key mismatch'));
+            return { kind: 'conflict' };
+          }
+          let parsed: DurableDashboardSessionIndex;
+          try {
+            parsed = parseDurableDashboardSessionIndex(current.value, { authSessionId });
+          } catch (error) {
+            input.onQuarantine?.(current.stateKey, error);
+            return { kind: 'conflict' };
+          }
+          if (parsed.status === 'revoked') return { kind: 'revoked' };
+          if (parsed.expiresAt <= now()) return { kind: 'revoked' };
+          if (parsed.tokenHash !== tokenHash) {
+            if (!parsed.tokenHash) return { kind: 'conflict' };
+            const prevTokKey = durableDashboardSessionTokenKey(parsed.tokenHash);
+            const prevTokRaw = await input.store.readAuxiliaryState(prevTokKey);
+            if (!prevTokRaw) return { kind: 'conflict' };
+            if (prevTokRaw.stateKey !== prevTokKey) {
+              input.onQuarantine?.(prevTokRaw.stateKey, new Error('token key mismatch'));
+              return { kind: 'conflict' };
+            }
+            let prevTok: DurableDashboardSessionRecord;
+            try {
+              prevTok = parseDurableDashboardSessionRecord(prevTokRaw.value, { tokenHash: parsed.tokenHash });
+            } catch (error) {
+              input.onQuarantine?.(prevTokRaw.stateKey, error);
+              return { kind: 'conflict' };
+            }
+            if (prevTok.status === 'revoked') return { kind: 'revoked' };
+            if (prevTok.expiresAt <= now()) return { kind: 'revoked' };
+            if (!sameSessionBinding(prevTok, tokPayload)) return { kind: 'conflict' };
+            supersededTokenHash = parsed.tokenHash;
           }
         }
         const written = await input.store.writeAuxiliaryState({
           lease,
           expectedRevision: current?.revision ?? null,
-          value: tokPayload as unknown as DurableJson,
+          value: sidPayload as unknown as DurableJson,
         });
         return written.kind === 'written' ? { kind: 'written' } : { kind: written.kind };
       });
+
+      if (sidOutcome.kind !== 'written') {
+        if (wroteNewTok && (sidOutcome.kind === 'revoked' || sidOutcome.kind === 'conflict')) {
+          await revokeTokenRecordIfOwned({
+            tokenHash,
+            authSessionId,
+            reason: 'logout',
+            ...(sourceReplicaId ? { sourceReplicaId } : {}),
+            ts: now(),
+          }).catch(() => undefined);
+        }
+        return sidOutcome;
+      }
+
+      if (supersededTokenHash) {
+        await revokeTokenRecordIfOwned({
+          tokenHash: supersededTokenHash,
+          authSessionId,
+          reason: 'logout',
+          ...(sourceReplicaId ? { sourceReplicaId } : {}),
+          ts: now(),
+        }).catch(() => undefined);
+      }
+      return { kind: 'written' };
     },
 
     async writeRevocation(revokeInput: {
@@ -576,7 +767,9 @@ export function createDurableDashboardSessionStore(input: {
       sourceReplicaId?: string;
     }): Promise<DurableSessionWriteResult> {
       const authSessionId = normalizeAuthSessionId(revokeInput.authSessionId);
-      let resolvedTokenHash = revokeInput.tokenHash ? normalizeTokenHash(revokeInput.tokenHash) : undefined;
+      const inputTokenHash = revokeInput.tokenHash ? normalizeTokenHash(revokeInput.tokenHash) : undefined;
+      const tokenHashesToRevoke = new Set<string>();
+      if (inputTokenHash) tokenHashesToRevoke.add(inputTokenHash);
       const reason: DashboardSessionEndReason = revokeInput.reason ?? 'logout';
       const sourceReplicaId = optionalReplicaId(revokeInput.sourceReplicaId);
       const ts = now();
@@ -587,14 +780,17 @@ export function createDurableDashboardSessionStore(input: {
         let existing: DurableDashboardSessionIndex | undefined;
         if (current) {
           try {
+            if (current.stateKey !== sidKey) throw new Error('authSessionId key mismatch');
             existing = parseDurableDashboardSessionIndex(current.value, { authSessionId });
-          } catch {
+          } catch (error) {
+            input.onQuarantine?.(current.stateKey, error);
             existing = undefined;
           }
         }
-        if (!resolvedTokenHash && existing?.tokenHash) {
-          resolvedTokenHash = existing.tokenHash;
+        if (existing?.tokenHash) {
+          tokenHashesToRevoke.add(existing.tokenHash);
         }
+        const indexTokenHash = existing?.tokenHash ?? inputTokenHash;
         const tombstoneExpiresAt = Math.max(
           ts + 60_000,
           revokeInput.expiresAt ?? existing?.expiresAt ?? (ts + DEFAULT_REVOCATION_TOMBSTONE_TTL_MS),
@@ -603,11 +799,11 @@ export function createDurableDashboardSessionStore(input: {
           version: DURABLE_DASHBOARD_SESSION_VERSION,
           type: 'botmux.dashboard-session.sid',
           authSessionId,
-          ...(resolvedTokenHash ? { tokenHash: resolvedTokenHash } : {}),
+          ...(indexTokenHash ? { tokenHash: indexTokenHash } : {}),
           status: 'revoked',
           expiresAt: tombstoneExpiresAt,
           revokedAt: existing?.revokedAt ?? ts,
-          revokedReason: existing?.revokedReason ?? reason,
+          revokedReason: mergeRevocationReason(existing?.revokedReason, reason),
           ...(sourceReplicaId ? { sourceReplicaId } : {}),
         });
         const written = await input.store.writeAuxiliaryState({
@@ -618,37 +814,21 @@ export function createDurableDashboardSessionStore(input: {
         return written.kind === 'written' ? { kind: 'written' } : { kind: written.kind };
       });
 
-      if (resolvedTokenHash) {
-        const tokKey = durableDashboardSessionTokenKey(resolvedTokenHash);
-        const tokOutcome = await withKeyLease<DurableSessionWriteResult>(tokKey, async lease => {
-          const current = await input.store.readAuxiliaryState(tokKey);
-          if (!current) return { kind: 'written' };
-          let existing: DurableDashboardSessionRecord | undefined;
-          try {
-            existing = parseDurableDashboardSessionRecord(current.value, { tokenHash: resolvedTokenHash });
-          } catch {
-            existing = undefined;
-          }
-          if (!existing) return { kind: 'written' };
-          if (existing.status === 'revoked') return { kind: 'written' };
-          const revokedRecord = parseDurableDashboardSessionRecord({
-            ...existing,
-            status: 'revoked',
-            revokedAt: ts,
-            revokedReason: reason,
-            ...(sourceReplicaId ? { sourceReplicaId } : {}),
-          });
-          const written = await input.store.writeAuxiliaryState({
-            lease,
-            expectedRevision: current.revision,
-            value: revokedRecord as unknown as DurableJson,
-          });
-          return written.kind === 'written' ? { kind: 'written' } : { kind: written.kind };
+      let firstTokFailure: DurableSessionWriteResult | undefined;
+      for (const candidateHash of tokenHashesToRevoke) {
+        const tokOutcome = await revokeTokenRecordIfOwned({
+          tokenHash: candidateHash,
+          authSessionId,
+          reason,
+          ...(sourceReplicaId ? { sourceReplicaId } : {}),
+          ts,
         });
-        if (tokOutcome.kind !== 'written') return tokOutcome;
+        if (tokOutcome.kind !== 'written' && !firstTokFailure) {
+          firstTokFailure = tokOutcome;
+        }
       }
 
-      return sidOutcome;
+      return firstTokFailure ?? sidOutcome;
     },
   };
 }
@@ -753,6 +933,8 @@ export function createDurableDashboardSessionSync(input: {
   freshnessTtlMs?: number;
   negativeCacheTtlMs?: number;
   pollMs?: number;
+  outboxScanIntervalMs?: number;
+  maxPendingRevocations?: number;
   listActiveAuthSessionIds?: () => Iterable<string>;
   onSessionRevoked?: (authSessionId: string) => void;
   now?: () => number;
@@ -762,6 +944,13 @@ export function createDurableDashboardSessionSync(input: {
   const freshnessTtlMs = Math.max(0, input.freshnessTtlMs ?? DEFAULT_DASHBOARD_SESSION_FRESHNESS_MS);
   const negativeCacheTtlMs = Math.max(0, input.negativeCacheTtlMs ?? DEFAULT_DASHBOARD_SESSION_NEGATIVE_CACHE_MS);
   const pollMs = Math.max(250, input.pollMs ?? DEFAULT_DASHBOARD_SESSION_POLL_MS);
+  const outboxScanIntervalMs = Math.max(0, input.outboxScanIntervalMs ?? pollMs);
+  const maxPendingRevocations = Math.max(
+    1,
+    Number.isSafeInteger(input.maxPendingRevocations) && (input.maxPendingRevocations as number) > 0
+      ? (input.maxPendingRevocations as number)
+      : MAX_CACHE_ENTRIES,
+  );
 
   const durableStore = createDurableDashboardSessionStore({
     store: input.store,
@@ -776,9 +965,14 @@ export function createDurableDashboardSessionSync(input: {
   const negativeTokens = new Map<string, number>();
   const verifiedAuthSessions = new Map<string, number>();
   const inFlightTokens = new Map<string, Promise<void>>();
-  const inFlightAuthSessions = new Map<string, Promise<DurableAuthSessionStatus>>();
+  const inFlightAuthSessions = new Map<string, { seq: number; promise: Promise<DurableAuthSessionStatus> }>();
+  const inFlightFlushes = new Map<string, Promise<boolean>>();
   const pendingRevocations = new Map<string, PendingDashboardRevocation>();
 
+  let syncAttemptSeq = 0;
+  let lastOutboxScanAt = -Infinity;
+  let unsupportedOutboxScanWarned = false;
+  let pendingCapWarned = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let pollInFlight: Promise<number> | undefined;
   let stopped = false;
@@ -793,6 +987,33 @@ export function createDurableDashboardSessionSync(input: {
     verifiedAuthSessions.delete(authSessionId);
     input.sessions.markRevoked(authSessionId, expiresAt, reason);
     input.onSessionRevoked?.(authSessionId);
+  };
+
+  const recordPendingRevocation = (
+    authSessionId: string,
+    incoming: PendingDashboardRevocation,
+  ): { entry: PendingDashboardRevocation; stored: boolean } => {
+    const existing = pendingRevocations.get(authSessionId);
+    const mergedTokenHash = incoming.tokenHash ?? existing?.tokenHash;
+    const merged: PendingDashboardRevocation = {
+      ...(mergedTokenHash ? { tokenHash: mergedTokenHash } : {}),
+      reason: mergeRevocationReason(existing?.reason, incoming.reason),
+    };
+    if (existing) {
+      pendingRevocations.set(authSessionId, merged);
+      return { entry: merged, stored: true };
+    }
+    if (pendingRevocations.size >= maxPendingRevocations) {
+      if (!pendingCapWarned) {
+        pendingCapWarned = true;
+        input.onWarn?.(
+          `pending dashboard session revocation cache reached cap (${maxPendingRevocations}); deferring overflow to durable outbox scans`,
+        );
+      }
+      return { entry: merged, stored: false };
+    }
+    pendingRevocations.set(authSessionId, merged);
+    return { entry: merged, stored: true };
   };
 
   const hydrateToken = async (token: string | undefined): Promise<void> => {
@@ -816,17 +1037,35 @@ export function createDurableDashboardSessionSync(input: {
       try {
         const tokenRecord = await durableStore.readByTokenHash(hash);
         if (tokenRecord) negativeTokens.delete(hash);
-        const authSessionId = tokenRecord?.authSessionId ?? localIdentity?.authSessionId;
+        const currentLocal = input.sessions.resolveToken(token) ?? localIdentity;
+        if (currentLocal && tokenRecord && currentLocal.authSessionId !== tokenRecord.authSessionId) {
+          input.onWarn?.(
+            `dashboard session token drift detected: local ${currentLocal.authSessionId} vs durable ${tokenRecord.authSessionId}; revoking both`,
+          );
+          applyRevocationLocally(currentLocal.authSessionId, currentLocal.expiresAt, 'logout', hash);
+          applyRevocationLocally(tokenRecord.authSessionId, tokenRecord.expiresAt, 'logout', hash);
+          return;
+        }
+        const authSessionId = tokenRecord?.authSessionId ?? currentLocal?.authSessionId;
         if (!authSessionId) {
           if (negativeCacheTtlMs > 0) setBounded(negativeTokens, hash, now() + negativeCacheTtlMs);
           return;
         }
-        const intent = await durableStore.readRevocationIntent(authSessionId);
-        if (intent?.status === 'pending') {
+        const intentState = await durableStore.readRevocationIntentState(authSessionId);
+        if (intentState.state === 'corrupt') {
           applyRevocationLocally(
             authSessionId,
-            tokenRecord?.expiresAt ?? localIdentity?.expiresAt,
-            intent.reason,
+            tokenRecord?.expiresAt ?? currentLocal?.expiresAt,
+            'logout',
+            hash,
+          );
+          return;
+        }
+        if (intentState.state === 'intent') {
+          applyRevocationLocally(
+            authSessionId,
+            tokenRecord?.expiresAt ?? currentLocal?.expiresAt,
+            intentState.intent.reason,
             hash,
           );
           return;
@@ -848,7 +1087,7 @@ export function createDurableDashboardSessionSync(input: {
           return;
         }
         if (verdict.status === 'unknown') {
-          if (!localIdentity && negativeCacheTtlMs > 0) {
+          if (!currentLocal && negativeCacheTtlMs > 0) {
             setBounded(negativeTokens, hash, checkedAt + negativeCacheTtlMs);
           }
           return;
@@ -858,7 +1097,7 @@ export function createDurableDashboardSessionSync(input: {
           tokenHash: hash,
           identity: toPublicIdentity(verdict.tokenRecord),
         });
-        if (!hydrated) {
+        if (!hydrated || input.sessions.isRevoked(authSessionId)) {
           applyRevocationLocally(
             authSessionId,
             verdict.tokenRecord.expiresAt,
@@ -868,8 +1107,11 @@ export function createDurableDashboardSessionSync(input: {
           return;
         }
         if (freshnessTtlMs > 0) {
-          setBounded(verifiedTokens, hash, checkedAt + freshnessTtlMs);
-          setBounded(verifiedAuthSessions, authSessionId, checkedAt + freshnessTtlMs);
+          const freshUntil = Math.min(checkedAt + freshnessTtlMs, verdict.tokenRecord.expiresAt);
+          if (freshUntil > checkedAt) {
+            setBounded(verifiedTokens, hash, freshUntil);
+            setBounded(verifiedAuthSessions, authSessionId, freshUntil);
+          }
         }
       } catch (error) {
         input.onWarn?.(`failed to hydrate dashboard session token: ${error instanceof Error ? error.message : String(error)}`);
@@ -891,131 +1133,206 @@ export function createDurableDashboardSessionSync(input: {
     }
     if (input.sessions.isRevoked(authSessionId)) return 'revoked';
 
+    const force = options?.force === true;
     const ts = now();
-    if (!options?.force && freshnessTtlMs > 0) {
+    if (!force && freshnessTtlMs > 0) {
       const freshUntil = verifiedAuthSessions.get(authSessionId);
       if (freshUntil !== undefined && freshUntil > ts) {
         return input.sessions.liveAuthSession(authSessionId) ? 'active' : 'unknown';
       }
     }
 
-    const existingFlight = inFlightAuthSessions.get(authSessionId);
-    if (existingFlight) return existingFlight;
+    const minSeq = force ? ++syncAttemptSeq : 0;
+    for (;;) {
+      const existingFlight = inFlightAuthSessions.get(authSessionId);
+      if (existingFlight) {
+        if (!force || existingFlight.seq >= minSeq) {
+          return existingFlight.promise;
+        }
+        const priorStatus = await existingFlight.promise;
+        if (priorStatus === 'revoked' || input.sessions.isRevoked(authSessionId)) {
+          return 'revoked';
+        }
+        continue;
+      }
 
-    const flight = (async (): Promise<DurableAuthSessionStatus> => {
-      try {
-        const intent = await durableStore.readRevocationIntent(authSessionId);
-        if (intent?.status === 'pending') {
-          applyRevocationLocally(authSessionId, undefined, intent.reason, intent.tokenHash);
-          return 'revoked';
-        }
-        const index = await durableStore.readByAuthSessionId(authSessionId);
-        const tokenRecord = index?.status === 'active' && index.tokenHash
-          ? await durableStore.readByTokenHash(index.tokenHash)
-          : undefined;
-        const checkedAt = now();
-        const verdict = evaluateDurableSessionPair({
-          tokenHash: index?.tokenHash ?? '',
-          authSessionId,
-          ...(tokenRecord ? { tokenRecord } : {}),
-          ...(index ? { index } : {}),
-          checkedAt,
-          localLive: input.sessions.liveAuthSession(authSessionId),
-        });
-        if (verdict.status === 'revoked') {
-          applyRevocationLocally(verdict.authSessionId, verdict.expiresAt, verdict.reason, verdict.tokenHash);
-          return 'revoked';
-        }
-        if (verdict.status === 'unknown') {
-          if (freshnessTtlMs > 0) {
-            setBounded(verifiedAuthSessions, authSessionId, checkedAt + Math.min(freshnessTtlMs, negativeCacheTtlMs || freshnessTtlMs));
+      const seq = ++syncAttemptSeq;
+      const entry = {
+        seq,
+        promise: Promise.resolve<DurableAuthSessionStatus>('unknown'),
+      };
+      entry.promise = (async (): Promise<DurableAuthSessionStatus> => {
+        try {
+          const intentState = await durableStore.readRevocationIntentState(authSessionId);
+          if (intentState.state === 'corrupt') {
+            applyRevocationLocally(authSessionId, undefined, 'logout');
+            return 'revoked';
           }
+          if (intentState.state === 'intent') {
+            applyRevocationLocally(
+              authSessionId,
+              undefined,
+              intentState.intent.reason,
+              intentState.intent.tokenHash,
+            );
+            return 'revoked';
+          }
+          const index = await durableStore.readByAuthSessionId(authSessionId);
+          const tokenRecord = index?.status === 'active' && index.tokenHash
+            ? await durableStore.readByTokenHash(index.tokenHash)
+            : undefined;
+          const checkedAt = now();
+          const verdict = evaluateDurableSessionPair({
+            tokenHash: index?.tokenHash ?? '',
+            authSessionId,
+            ...(tokenRecord ? { tokenRecord } : {}),
+            ...(index ? { index } : {}),
+            checkedAt,
+            localLive: input.sessions.liveAuthSession(authSessionId),
+          });
+          if (verdict.status === 'revoked') {
+            applyRevocationLocally(verdict.authSessionId, verdict.expiresAt, verdict.reason, verdict.tokenHash);
+            return 'revoked';
+          }
+          if (verdict.status === 'unknown') {
+            if (freshnessTtlMs > 0) {
+              setBounded(
+                verifiedAuthSessions,
+                authSessionId,
+                checkedAt + Math.min(freshnessTtlMs, negativeCacheTtlMs || freshnessTtlMs),
+              );
+            }
+            return 'unknown';
+          }
+
+          // Rehydrate even when the ID is locally live: this re-checks the current
+          // process policy and binds that live ID to the paired token hash.
+          const hydrated = input.sessions.hydrate({
+            tokenHash: verdict.tokenRecord.tokenHash,
+            identity: toPublicIdentity(verdict.tokenRecord),
+          });
+          if (!hydrated || input.sessions.isRevoked(authSessionId)) {
+            applyRevocationLocally(
+              authSessionId,
+              verdict.tokenRecord.expiresAt,
+              verdict.tokenRecord.expiresAt <= now() ? 'expired' : 'logout',
+              verdict.tokenRecord.tokenHash,
+            );
+            return 'revoked';
+          }
+          if (!input.sessions.liveAuthSession(authSessionId)) {
+            return input.sessions.isRevoked(authSessionId) ? 'revoked' : 'unknown';
+          }
+          if (freshnessTtlMs > 0) {
+            const freshUntil = Math.min(checkedAt + freshnessTtlMs, verdict.tokenRecord.expiresAt);
+            if (freshUntil > checkedAt) {
+              setBounded(verifiedTokens, verdict.tokenRecord.tokenHash, freshUntil);
+              setBounded(verifiedAuthSessions, authSessionId, freshUntil);
+            }
+          }
+          return 'active';
+        } catch (error) {
+          input.onWarn?.(`failed to sync authSessionId ${authSessionId}: ${error instanceof Error ? error.message : String(error)}`);
           return 'unknown';
         }
+      })().finally(() => {
+        if (inFlightAuthSessions.get(authSessionId) === entry) {
+          inFlightAuthSessions.delete(authSessionId);
+        }
+      });
 
-        // Rehydrate even when the ID is locally live: this re-checks the current
-        // process policy and binds that live ID to the paired token hash.
-        const hydrated = input.sessions.hydrate({
-          tokenHash: verdict.tokenRecord.tokenHash,
-          identity: toPublicIdentity(verdict.tokenRecord),
-        });
-        if (!hydrated) {
-          applyRevocationLocally(
-            authSessionId,
-            verdict.tokenRecord.expiresAt,
-            verdict.tokenRecord.expiresAt <= now() ? 'expired' : 'logout',
-            verdict.tokenRecord.tokenHash,
-          );
-          return 'revoked';
-        }
-        if (!input.sessions.liveAuthSession(authSessionId)) {
-          return input.sessions.isRevoked(authSessionId) ? 'revoked' : 'unknown';
-        }
-        if (freshnessTtlMs > 0) {
-          setBounded(verifiedTokens, verdict.tokenRecord.tokenHash, checkedAt + freshnessTtlMs);
-          setBounded(verifiedAuthSessions, authSessionId, checkedAt + freshnessTtlMs);
-        }
-        return 'active';
-      } catch (error) {
-        input.onWarn?.(`failed to sync authSessionId ${authSessionId}: ${error instanceof Error ? error.message : String(error)}`);
-        return 'unknown';
-      }
-    })().finally(() => {
-      if (inFlightAuthSessions.get(authSessionId) === flight) inFlightAuthSessions.delete(authSessionId);
-    });
-
-    inFlightAuthSessions.set(authSessionId, flight);
-    return flight;
+      inFlightAuthSessions.set(authSessionId, entry);
+      return entry.promise;
+    }
   };
-
-  let outboxRecovered = false;
 
   const flushPendingRevocation = async (
     authSessionId: string,
-    pending: PendingDashboardRevocation,
+    fallbackPending?: PendingDashboardRevocation,
   ): Promise<boolean> => {
-    try {
-      const outcome = await durableStore.writeRevocation({
-        authSessionId,
-        ...pending,
-        ...(input.localReplicaId ? { sourceReplicaId: input.localReplicaId } : {}),
-      });
-      if (outcome.kind !== 'written') {
-        input.onWarn?.(`durable session revocation for ${authSessionId} returned ${outcome.kind}; will retry`);
-        return false;
-      }
-    } catch (error) {
-      input.onWarn?.(`durable session revocation for ${authSessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
+    const existingFlight = inFlightFlushes.get(authSessionId);
+    if (existingFlight) return existingFlight;
 
-    // Only a successfully published sid/tok tombstone may complete the intent.
-    // If this final write fails, recovery safely repeats the idempotent revoke.
-    try {
-      const done = await durableStore.markRevocationIntentDone(authSessionId);
-      if (done.kind !== 'written') {
-        input.onWarn?.(`durable session revocation completion for ${authSessionId} returned ${done.kind}; will retry`);
+    const flight = (async (): Promise<boolean> => {
+      const target = pendingRevocations.get(authSessionId) ?? fallbackPending;
+      if (!target) return true;
+
+      try {
+        const outcome = await durableStore.writeRevocation({
+          authSessionId,
+          ...target,
+          ...(input.localReplicaId ? { sourceReplicaId: input.localReplicaId } : {}),
+        });
+        if (outcome.kind !== 'written') {
+          input.onWarn?.(`durable session revocation for ${authSessionId} returned ${outcome.kind}; will retry`);
+          return false;
+        }
+      } catch (error) {
+        input.onWarn?.(`durable session revocation for ${authSessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
         return false;
       }
-    } catch (error) {
-      input.onWarn?.(`durable session revocation completion for ${authSessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
-    if (pendingRevocations.get(authSessionId) === pending) pendingRevocations.delete(authSessionId);
-    return true;
+
+      // Only a successfully published sid/tok tombstone may complete the intent,
+      // and only if no concurrent revocation added a newer tokenHash meanwhile.
+      try {
+        const done = await durableStore.markRevocationIntentDone(authSessionId, {
+          expectedTokenHash: target.tokenHash,
+        });
+        if (done.kind !== 'written') {
+          input.onWarn?.(`durable session revocation completion for ${authSessionId} returned ${done.kind}; will retry`);
+          return false;
+        }
+      } catch (error) {
+        input.onWarn?.(`durable session revocation completion for ${authSessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      }
+
+      const currentInMap = pendingRevocations.get(authSessionId);
+      if (currentInMap === target) {
+        pendingRevocations.delete(authSessionId);
+        return true;
+      }
+      // If a concurrent revokeSession updated the map entry while this flight
+      // was running, keep the newer entry queued so it gets flushed as well.
+      return currentInMap === undefined;
+    })().finally(() => {
+      if (inFlightFlushes.get(authSessionId) === flight) {
+        inFlightFlushes.delete(authSessionId);
+      }
+    });
+
+    inFlightFlushes.set(authSessionId, flight);
+    return flight;
   };
 
-  const recoverPendingRevocations = async (): Promise<void> => {
-    if (outboxRecovered) return;
+  const recoverPendingRevocations = async (
+    forceScan: boolean,
+  ): Promise<Array<[string, PendingDashboardRevocation]>> => {
+    const ts = now();
+    if (!forceScan && ts - lastOutboxScanAt < outboxScanIntervalMs) {
+      return [];
+    }
+    if (!input.store.listAuxiliaryStates) {
+      if (!unsupportedOutboxScanWarned) {
+        unsupportedOutboxScanWarned = true;
+        input.onWarn?.('dashboard session revocation recovery skipped: store does not implement listAuxiliaryStates');
+      }
+      lastOutboxScanAt = ts;
+      return [];
+    }
     const recovered = await durableStore.listPendingRevocationIntents();
+    lastOutboxScanAt = now();
+    const overflow: Array<[string, PendingDashboardRevocation]> = [];
     for (const intent of recovered) {
-      if (pendingRevocations.has(intent.authSessionId)) continue;
-      pendingRevocations.set(intent.authSessionId, {
+      const recorded = recordPendingRevocation(intent.authSessionId, {
         ...(intent.tokenHash ? { tokenHash: intent.tokenHash } : {}),
         reason: intent.reason,
       });
+      if (!recorded.stored) {
+        overflow.push([intent.authSessionId, recorded.entry]);
+      }
     }
-    outboxRecovered = true;
+    return overflow;
   };
 
   const revokeSession = async (
@@ -1023,29 +1340,40 @@ export function createDurableDashboardSessionSync(input: {
     authSessionId: string,
     reason: DashboardSessionEndReason = 'logout',
   ): Promise<void> => {
-    const pending: PendingDashboardRevocation = { ...(tokenHash ? { tokenHash } : {}), reason };
+    const incoming: PendingDashboardRevocation = { ...(tokenHash ? { tokenHash } : {}), reason };
     // Persist intent BEFORE changing local liveness. An outbox enqueue failure
     // leaves the session intact so the caller can retry the security action.
     const queued = await durableStore.writeRevocationIntent({
       authSessionId,
-      ...pending,
+      ...incoming,
       ...(input.localReplicaId ? { sourceReplicaId: input.localReplicaId } : {}),
     });
     if (queued.kind !== 'written') {
       throw new Error(`durable session revocation outbox write failed: ${queued.kind}`);
     }
-    pendingRevocations.set(authSessionId, pending);
+    const recorded = recordPendingRevocation(authSessionId, incoming);
 
     if (tokenHash) {
       verifiedTokens.delete(tokenHash);
       negativeTokens.delete(tokenHash);
     }
+    if (recorded.entry.tokenHash && recorded.entry.tokenHash !== tokenHash) {
+      verifiedTokens.delete(recorded.entry.tokenHash);
+      negativeTokens.delete(recorded.entry.tokenHash);
+    }
     verifiedAuthSessions.delete(authSessionId);
-    input.sessions.markRevoked(authSessionId, undefined, reason);
+    input.sessions.markRevoked(authSessionId, undefined, recorded.entry.reason);
 
     // The durable intent is already sufficient for peer fail-closed checks.
     // A target write/lease failure is retried by the background poll.
-    await flushPendingRevocation(authSessionId, pending);
+    const firstAttempt = await flushPendingRevocation(authSessionId, recorded.entry);
+    if (!firstAttempt && pendingRevocations.get(authSessionId) === recorded.entry) {
+      // If we joined an older in-flight flush that completed without covering
+      // this newer merged entry, give this entry one immediate flush pass.
+      if (!inFlightFlushes.has(authSessionId)) {
+        await flushPendingRevocation(authSessionId, recorded.entry);
+      }
+    }
   };
 
   const pollRevocationsNow = async (options?: { force?: boolean }): Promise<number> => {
@@ -1053,14 +1381,19 @@ export function createDurableDashboardSessionSync(input: {
     if (pollInFlight) return pollInFlight;
     const force = options?.force ?? true;
     const run = (async (): Promise<number> => {
+      let overflowPending: Array<[string, PendingDashboardRevocation]> = [];
       try {
-        await recoverPendingRevocations();
+        overflowPending = await recoverPendingRevocations(force);
       } catch (error) {
         input.onWarn?.(`dashboard session revocation recovery failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       // Retry durable publication independently of the read-side poll. Pending
       // intents survive publisher restart and are also visible to peers by key.
       for (const [authSessionId, pending] of [...pendingRevocations]) {
+        if (stopped) break;
+        await flushPendingRevocation(authSessionId, pending);
+      }
+      for (const [authSessionId, pending] of overflowPending) {
         if (stopped) break;
         await flushPendingRevocation(authSessionId, pending);
       }
@@ -1087,19 +1420,53 @@ export function createDurableDashboardSessionSync(input: {
 
   return {
     async persistSession(tokenHash: string, identity: DashboardAuthIdentity): Promise<void> {
+      if (input.sessions.isRevoked(identity.authSessionId)) {
+        verifiedTokens.delete(tokenHash);
+        verifiedAuthSessions.delete(identity.authSessionId);
+        throw new Error('durable dashboard session write failed: revoked');
+      }
+      if (identity.expiresAt <= now()) {
+        verifiedTokens.delete(tokenHash);
+        verifiedAuthSessions.delete(identity.authSessionId);
+        throw new Error('durable dashboard session write failed: expired');
+      }
       const outcome = await durableStore.writeActiveSession({
         tokenHash,
         identity,
         ...(input.localReplicaId ? { sourceReplicaId: input.localReplicaId } : {}),
       });
       if (outcome.kind !== 'written') {
+        verifiedTokens.delete(tokenHash);
+        verifiedAuthSessions.delete(identity.authSessionId);
         throw new Error(`durable dashboard session write failed: ${outcome.kind}`);
       }
       const ts = now();
+      if (input.sessions.isRevoked(identity.authSessionId) || identity.expiresAt <= ts) {
+        const locallyRevoked = input.sessions.isRevoked(identity.authSessionId);
+        verifiedTokens.delete(tokenHash);
+        verifiedAuthSessions.delete(identity.authSessionId);
+        if (locallyRevoked) {
+          await durableStore.writeRevocation({
+            authSessionId: identity.authSessionId,
+            tokenHash,
+            reason: 'logout',
+            expiresAt: identity.expiresAt,
+            ...(input.localReplicaId ? { sourceReplicaId: input.localReplicaId } : {}),
+          }).catch(() => undefined);
+        }
+        throw new Error(
+          locallyRevoked
+            ? 'durable dashboard session write failed: revoked'
+            : 'durable dashboard session write failed: expired',
+        );
+      }
       negativeTokens.delete(tokenHash);
       if (freshnessTtlMs > 0) {
-        setBounded(verifiedTokens, tokenHash, ts + freshnessTtlMs);
-        setBounded(verifiedAuthSessions, identity.authSessionId, ts + freshnessTtlMs);
+        const freshUntil = Math.min(ts + freshnessTtlMs, identity.expiresAt);
+        if (freshUntil > ts) {
+          setBounded(verifiedTokens, tokenHash, freshUntil);
+          setBounded(verifiedAuthSessions, identity.authSessionId, freshUntil);
+        }
       }
     },
 
