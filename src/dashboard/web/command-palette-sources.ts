@@ -10,8 +10,9 @@ import {
   botProfileSectionSupported,
   botProfileTabs,
 } from './providers/profile.js';
-import { providerDescriptor, providerLabelKey } from './providers/registry.js';
+import { isWecomSource, providerBotKey, providerDescriptor, providerLabelKey } from './providers/registry.js';
 import type { ProviderId } from './providers/types.js';
+import { knownWecomBots, type KnownWecomBot } from './overview.js';
 import {
   attentionReason,
   attentionWaitSince,
@@ -154,6 +155,28 @@ function sessionBadge(s: Record<string, any>): { text: string; tone: PaletteTone
   return { text: sessionStatusLabel(status), tone: 'idle' };
 }
 
+const WECOM_BOT_KEYWORDS = ['企微', 'wecom', 'wxwork'] as const;
+
+function wecomPlatformKeywords(): string[] {
+  const nameKey = providerDescriptor('wecom').nameKey;
+  return [...new Set([...(nameKey ? bilingual(nameKey) : []), ...WECOM_BOT_KEYWORDS])];
+}
+
+function sessionBotDisplayName(
+  s: Record<string, any>,
+  wecomNameById: ReadonlyMap<string, string>,
+): string {
+  if (isWecomSource(s)) {
+    const id = typeof s.providerBotId === 'string' ? s.providerBotId.trim() : '';
+    const mapped = id ? wecomNameById.get(id) : undefined;
+    if (mapped && mapped !== id) return mapped;
+    const rowName = typeof s.botName === 'string' ? s.botName.trim() : '';
+    if (rowName && rowName !== id) return rowName;
+    return mapped || rowName || id || '-';
+  }
+  return botDisplayName(s);
+}
+
 /**
  * `cache` 以会话行对象为键：store 更新只替换变化的那一行，面板开着时每条 SSE 就只重建
  * 一个条目（数千会话下整表重建 + 重新小写化要几十毫秒）。缓存由面板实例持有、每次唤起
@@ -165,34 +188,52 @@ export function buildSessionItems(
   cache?: WeakMap<object, PaletteItem>,
   contentMatches?: ReadonlyMap<string, ContentSearchMatch>,
 ): PaletteItem[] {
+  const wecomNameById = new Map(knownWecomBots().map(bot => [bot.id, bot.name]));
   return orderSessionsForPalette(rows).map(s => {
     const cached = cache?.get(s);
     const excerpt = contentMatches?.get(String(s.sessionId))?.snippet;
     if (cached && cached.excerpt === excerpt) return cached;
-    const item = buildSessionItem(s, now);
+    const item = buildSessionItem(s, now, wecomNameById);
     if (excerpt !== undefined) item.excerpt = excerpt;
     cache?.set(s, item);
     return item;
   });
 }
 
-function buildSessionItem(s: Record<string, any>, now: number): PaletteItem {
+function buildSessionItem(
+  s: Record<string, any>,
+  now: number,
+  wecomNameById: ReadonlyMap<string, string>,
+): PaletteItem {
   const id = String(s.sessionId);
   const closed = s.status === 'closed';
+  const wecom = isWecomSource(s);
+  const botName = sessionBotDisplayName(s, wecomNameById);
   const location = chatDisplayTitle(s) ?? (s.chatType === 'p2p' ? t('sessions.directChat') : '');
-  const repo = compact(s.workspace?.displayName, 40) || basename(s.workingDir);
+  const workspaceName = compact(s.workspace?.displayName, 40);
+  const repo = workspaceName || basename(s.workingDir);
   const title = compact(sessionDisplayTitle(s), 120) || location || id;
   const lastActive = sessionLastActive(s);
   const ageDays = lastActive ? Math.max(0, (now - lastActive) / 86_400_000) : 30;
   const recency = Math.max(0, 1 - ageDays / 30);
   const feishuLink = String(s.feishuThreadLink || s.feishuChatLink || '');
+  // 不放原始 larkAppId / providerBotId：按 id 搜要直达那个 bot，不该被一串会话抢在前面；
+  // 友好 bot 名与工作区短名进关键词，确保按 Bot 名或仓库短名都能快速过滤到对应会话。
+  const botKeyword = botName !== '-'
+    && botName !== s.larkAppId
+    && (!wecom || botName !== s.providerBotId)
+    ? botName
+    : undefined;
   const item: PaletteItem = {
     key: `session:${id}`,
     kind: 'session',
     title,
-    subtitle: [botDisplayName(s), location, repo, s.cliId].filter(Boolean).join(' · '),
-    keywords: [
+    subtitle: [botName, location, repo, s.cliId].filter(Boolean).join(' · '),
+    keywords: [...new Set([
       id,
+      botKeyword,
+      repo,
+      s.workspace?.displayName,
       s.chatId,
       s.title,
       s.previewCliTitle,
@@ -202,11 +243,10 @@ function buildSessionItem(s: Record<string, any>, now: number): PaletteItem {
       s.workingDir,
       s.workspace?.rootPath,
       s.workspace?.branch,
-      // 不放 larkAppId：按 app id 搜要直达那个 bot，不该被一串会话抢在前面；会话仍可按 bot 名（副标题）搜到。
-    ].filter(Boolean).map(String),
+    ].filter(Boolean).map(String))],
     meta: lastActive ? relTime(lastActive) : undefined,
     badge: sessionBadge(s),
-    avatar: { name: botDisplayName(s), larkAppId: s.larkAppId },
+    avatar: wecom ? { name: botName } : { name: botName, larkAppId: s.larkAppId },
     boost: (closed ? 0.1 : 0.6) + recency * 0.3 + (attentionReason(s) ? 0.1 : 0),
     primary: { label: t('palette.actionOpenSession'), href: sessionDetailHref(id) },
   };
@@ -264,24 +304,63 @@ export function buildAgentItems(agents: readonly PaletteAgentRow[], links: Recor
     });
 }
 
-export function buildBotItems(bots: ReadonlyArray<{ larkAppId: string; name: string }> = knownBots()): PaletteItem[] {
+export function buildBotItems(
+  bots: ReadonlyArray<{ larkAppId: string; name: string }> = knownBots(),
+  wecomBots: ReadonlyArray<KnownWecomBot> = knownWecomBots(),
+): PaletteItem[] {
   if (!ui.authed) return [];
   const botConfig = t('nav.botDefaults');
-  return [...bots]
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(bot => {
-      const named = bot.name !== bot.larkAppId;
-      return {
-        key: `bot:${bot.larkAppId}`,
-        kind: 'bot' as const,
-        title: bot.name,
-        subtitle: named ? `${botConfig} · ${bot.larkAppId}` : botConfig,
-        // app id 进关键词：按 cli_xxx 搜时直达，排在带同一 app id 的会话之前。
-        keywords: [bot.larkAppId, ...bilingual('nav.botDefaults')],
-        avatar: { name: bot.name, larkAppId: bot.larkAppId },
-        primary: { label: t('palette.actionOpenBot'), href: botDefaultsHref({ bot: bot.larkAppId }) },
-      };
+  const botConfigKeywords = bilingual('nav.botDefaults');
+  const items: PaletteItem[] = [];
+
+  const seenLarkIds = new Set<string>();
+  for (const bot of bots) {
+    const larkAppId = typeof bot?.larkAppId === 'string' ? bot.larkAppId.trim() : '';
+    if (!larkAppId || seenLarkIds.has(larkAppId)) continue;
+    seenLarkIds.add(larkAppId);
+    const name = (typeof bot.name === 'string' ? bot.name.trim() : '') || larkAppId;
+    const named = name !== larkAppId;
+    items.push({
+      key: `bot:${larkAppId}`,
+      kind: 'bot' as const,
+      title: name,
+      subtitle: named ? `${botConfig} · ${larkAppId}` : botConfig,
+      // app id 进关键词：按 cli_xxx 搜时直达，排在带同一 app id 的会话之前。
+      keywords: [larkAppId, ...botConfigKeywords],
+      avatar: { name, larkAppId },
+      primary: { label: t('palette.actionOpenBot'), href: botDefaultsHref({ bot: larkAppId }) },
     });
+  }
+
+  const wecomNameKey = providerDescriptor('wecom').nameKey;
+  const wecomLabel = wecomNameKey ? t(wecomNameKey) : 'WeCom';
+  const wecomKeywords = wecomPlatformKeywords();
+  const seenWecomIds = new Set<string>();
+  for (const bot of wecomBots) {
+    const id = typeof bot?.id === 'string' ? bot.id.trim() : '';
+    if (!id || seenWecomIds.has(id)) continue;
+    seenWecomIds.add(id);
+    const name = (typeof bot.name === 'string' ? bot.name.trim() : '') || id;
+    const named = name !== id;
+    const botKey = providerBotKey({ provider: 'wecom', providerBotId: id });
+    items.push({
+      key: `bot:${botKey}`,
+      kind: 'bot' as const,
+      title: name,
+      subtitle: named ? `${wecomLabel} · ${botConfig} · ${id}` : `${wecomLabel} · ${botConfig}`,
+      keywords: [...new Set([
+        id,
+        botKey,
+        ...(bot.botIdHint ? [bot.botIdHint] : []),
+        ...wecomKeywords,
+        ...botConfigKeywords,
+      ].filter(Boolean))],
+      avatar: { name },
+      primary: { label: t('palette.actionOpenBot'), href: botDefaultsHref({ provider: 'wecom', bot: id }) },
+    });
+  }
+
+  return items.sort((a, b) => a.title.localeCompare(b.title) || a.key.localeCompare(b.key));
 }
 
 /**

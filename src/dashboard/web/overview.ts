@@ -11,9 +11,40 @@ let wecomSnapshot: WecomConnectionDto[] = [];
 let groupsSnapshot: { chats: any[]; bots: any[] } = { chats: [], bots: [] };
 let groupsSnapshotLoaded = false;
 
+export interface KnownWecomBot {
+  id: string;
+  name: string;
+  botIdHint?: string;
+}
+
 export function __setGroupsSnapshotForTest(snapshot: { chats: any[]; bots: any[] }): void {
   groupsSnapshot = snapshot;
   groupsSnapshotLoaded = true;
+}
+
+export function __setWecomSnapshotForTest(connections: readonly WecomConnectionDto[]): void {
+  wecomSnapshot = [...connections];
+}
+
+/**
+ * 已知的全部企业微信 Bot 摘要（供 ⌘K 全局搜索索引复用，零额外网络请求）：
+ * 直接读取已同步的 `wecomSnapshot`，按连接 id 去重（缺省名称回退为 id），
+ * 并按名称与 id 稳定排序。快照为空或尚未同步时安全返回空数组。
+ */
+export function knownWecomBots(): KnownWecomBot[] {
+  if (!Array.isArray(wecomSnapshot) || wecomSnapshot.length === 0) return [];
+  const byId = new Map<string, KnownWecomBot>();
+  for (const connection of wecomSnapshot) {
+    const id = typeof connection?.id === 'string' ? connection.id.trim() : '';
+    if (!id) continue;
+    const rawName = typeof connection.label === 'string' ? connection.label.trim() : '';
+    const botIdHint = typeof connection.botIdHint === 'string' ? connection.botIdHint.trim() : '';
+    const prev = byId.get(id);
+    const name = rawName || (prev && prev.name !== id ? prev.name : id);
+    const hint = botIdHint || prev?.botIdHint;
+    byId.set(id, { id, name, ...(hint ? { botIdHint: hint } : {}) });
+  }
+  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
 export function hasLoadedGroupsSnapshot(): boolean {
