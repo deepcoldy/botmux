@@ -316,26 +316,66 @@ describe('monitoring diagnostic summary & redaction', () => {
       'secretAccessKey=abcdefghijklmnop',
       'access_key=AKIA1234567890',
       '{"secretAccessKey":"abcdefghijklmnop"}',
+      'credential=abcdefghijklmnop',
+      'privateKey=abcdefghijklmnop',
+      'obj["token"] = "abcdefghijklmnop"',
+      "obj['token'] = 'abcdefghijklmnop'",
+      String.raw`{"token":"abc\"defsecret"}`,
     ]) {
       expect(sanitizeDiagnosticText(raw), raw).not.toContain('abcdefghijklmnop');
     }
     expect(sanitizeDiagnosticText('access_key=AKIA1234567890')).not.toContain('AKIA1234567890');
+    // The escaped-quote suffix itself must not survive even without the common prefix.
+    expect(sanitizeDiagnosticText(String.raw`{"token":"abc\"defsecret"}`)).not.toContain('defsecret');
   });
 
   it('redacts compound secret keys inside session titles in the full summary', () => {
     const { current, history } = makeRichSnapshot();
-    current.sessions = [{
-      sessionId: 'sess_secret_keys',
+    const cases: Array<[string, string]> = [
+      ['secretKey=abcdefghijklmnop', 'abcdefghijklmnop'],
+      ['secretAccessKey=AKIASECRET1234567890', 'AKIASECRET1234567890'],
+      ['credential=abcdefghijklmnop', 'abcdefghijklmnop'],
+      ['privateKey=abcdefghijklmnop', 'abcdefghijklmnop'],
+      [String.raw`{"token":"abc\"defsecret"}`, 'defsecret'],
+      ['obj["token"] = "abcdefghijklmnop"', 'abcdefghijklmnop'],
+      ["obj['token'] = 'abcdefghijklmnop'", 'abcdefghijklmnop'],
+    ];
+    current.sessions = cases.map(([title], i) => ({
+      sessionId: `sess_secret_${i}`,
       larkAppId: 'cli_a1b2c3d4e5f6',
       botName: 'OpsAlpha',
-      title: 'config secretAccessKey=AKIASECRET1234567890 secret_key=topsecretvalue',
+      title,
       status: 'working',
       current: { cpu1mPct: 1, rssBytes: 1024, rssGrowth5mBytes: 0 },
-    }];
-    const summary = buildMonitoringDiagnosticSummary(current, history, { locale: 'en', generatedAt: 1_760_000_005_000 });
-    expect(summary).not.toContain('AKIASECRET1234567890');
-    expect(summary).not.toContain('topsecretvalue');
-    expect(summary).toContain('[REDACTED]');
+    }));
+    // Short fixtures stay under the 48-char title truncation after redaction,
+    // so a leaked value cannot be hidden by truncation.
+    const summary = buildMonitoringDiagnosticSummary(current, history, {
+      locale: 'en',
+      generatedAt: 1_760_000_005_000,
+      topSessionLimit: 20,
+    });
+    for (const [, secret] of cases) {
+      expect(summary, `leaked ${secret}`).not.toContain(secret);
+    }
+    expect(summary).toContain('secretKey=[REDACTED]');
+    expect(summary).toContain('credential=[REDACTED]');
+    expect(summary).toContain('["token"]=[REDACTED]');
+  });
+
+  it('never downgrades a daemon stale verdict when the client clock is behind', () => {
+    const { current, history } = makeRichSnapshot();
+    current.sampledAt = 1_760_000_000_000;
+    current.runtime = {
+      ...current.runtime,
+      sampleHealth: { status: 'stale', sampledAt: 1_760_000_000_000, ageMs: 60_000, intervalMs: 10_000 },
+    };
+    const summary = buildMonitoringDiagnosticSummary(current, history, {
+      locale: 'en',
+      generatedAt: 1_759_999_000_000,
+    });
+    expect(summary).toContain('Sample: stale');
+    expect(summary).not.toContain('Sample: fresh');
   });
 
   it('recomputes sample age at export time so a paused snapshot is reported stale', () => {

@@ -284,11 +284,12 @@ const REDACTED = '[REDACTED]';
 // and underscore glue both work (secretKey, secret_key, secretAccessKey,
 // DB_PASSWORD, access_key, ...).
 const SECRET_STEMS =
-  'access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|access[_-]?key|app[_-]?secret|client[_-]?secret|secret|password|passwd|cookie|set-cookie|authorization|token';
+  'access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|access[_-]?key|app[_-]?secret|client[_-]?secret|private[_-]?key|credential|secret|password|passwd|cookie|set-cookie|authorization|token';
 const SECRET_IDENTIFIER = `[A-Za-z0-9_.-]*(?:${SECRET_STEMS})[A-Za-z0-9_.-]*`;
 
-// A quoted value may contain spaces; an unquoted run stops at common delimiters.
-const SECRET_VALUE = '(?:"[^"]*"|\'[^\']*\'|[^\\s,;\'"`]+)';
+// Quoted values tolerate backslash escapes ("a\"b", 'a\'b'); unquoted runs stop
+// at common delimiters. Source is embedded into the composed key regex below.
+const SECRET_VALUE = /(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"`]+)/.source;
 
 export function sanitizeDiagnosticText(raw: string | undefined, maxLength = 80): string {
   if (!raw) return '-';
@@ -305,6 +306,15 @@ export function sanitizeDiagnosticText(raw: string | undefined, maxLength = 80):
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, `-----BEGIN PRIVATE KEY-----${REDACTED}-----END PRIVATE KEY-----`)
     // URLs carrying userinfo credentials (postgres://user:pass@host, ...)
     .replace(/\b([a-z][a-z0-9+.-]{1,32}:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1***:***@')
+    // Bracket member access: obj["token"] = "..." / obj['token'] = '...'
+    .replace(
+      new RegExp(
+        `\\[\\s*(["'])(${SECRET_IDENTIFIER})\\1\\s*\\]\\s*([:=])\\s*${SECRET_VALUE}`,
+        'gi',
+      ),
+      (_match, quote: string, key: string, sep: string) =>
+        `[${quote}${key}${quote}]${sep}${sep === ':' ? ' ' : ''}${REDACTED}`,
+    )
     // Key-value secrets. No leading \b: keys may be glued to another word with
     // underscores (DB_PASSWORD=..., MY_SECRET=...) or quoted JSON keys
     // ({"token": "..."}). An optional quote may sit before/after the key.
@@ -420,16 +430,27 @@ export function buildMonitoringDiagnosticSummary(
   // the server-provided ageMs/status would otherwise stay frozen as "fresh".
   const staleMs = Math.max(Number(intervalMs) > 0 ? Number(intervalMs) * 3 : 0, 30_000);
   const hasSampleTime = Number.isFinite(Number(sampledAt)) && Number(sampledAt) > 0;
-  const computedAgeMs = hasSampleTime
-    ? Math.max(0, generatedAt - Number(sampledAt))
-    : (Number.isFinite(Number(sampleHealth?.ageMs)) ? Number(sampleHealth!.ageMs) : undefined);
+  // Keep the raw (possibly negative under clock skew) age for display; only the
+  // threshold comparison clamps at zero.
+  const rawAgeMs = hasSampleTime ? generatedAt - Number(sampledAt) : undefined;
+  const displayAgeMs = rawAgeMs ?? (Number.isFinite(Number(sampleHealth?.ageMs)) ? Number(sampleHealth!.ageMs) : undefined);
+  const ageForThreshold = rawAgeMs == null ? undefined : Math.max(0, rawAgeMs);
+  const serverStatus = sampleHealth?.status;
   let sampleStatus: string;
-  if (!supported) sampleStatus = 'unsupported';
-  else if (computedAgeMs != null) sampleStatus = computedAgeMs > staleMs ? 'stale' : 'fresh';
-  else sampleStatus = sampleHealth?.status ?? 'unknown';
+  if (!supported || serverStatus === 'unsupported') {
+    sampleStatus = 'unsupported';
+  } else if (serverStatus === 'stale') {
+    // A stale verdict from the daemon is never downgraded by a client clock
+    // skew (negative computed age). Export-time age can only upgrade fresh.
+    sampleStatus = 'stale';
+  } else if (ageForThreshold != null) {
+    sampleStatus = ageForThreshold > staleMs ? 'stale' : (serverStatus ?? 'fresh');
+  } else {
+    sampleStatus = serverStatus ?? 'unknown';
+  }
 
   lines.push(
-    `- ${isZh ? '采样状态' : 'Sample'}: ${sampleStatus} (${isZh ? '数据年龄' : 'age'} ${fmtDuration(computedAgeMs)}, ${isZh ? '采样于' : 'sampled'} ${fmtIso(sampledAt)})`,
+    `- ${isZh ? '采样状态' : 'Sample'}: ${sampleStatus} (${isZh ? '数据年龄' : 'age'} ${fmtDuration(displayAgeMs)}, ${isZh ? '采样于' : 'sampled'} ${fmtIso(sampledAt)})`,
   );
 
   // 1. Host & Botmux resources
