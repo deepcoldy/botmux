@@ -531,6 +531,109 @@ export function strongHandleFromPreparedBoundary(
     };
 }
 
+export interface KillCgroupHandleOpts {
+    procRoot?: string;
+    excludePids?: readonly number[];
+    /**
+     * When true, enumerate `cgroupSubtreePids` and send verified `SIGKILL`
+     * without relying on `cgroup.kill` (used when members remain executing
+     * after a `cgroup.kill` write — e.g. on a synthetic filesystem where
+     * `cgroup.kill` is a plain file rather than a kernel knob).
+     */
+    forceFallback?: boolean;
+    /** Test seam for signal delivery; defaults to `process.kill`. */
+    kill?: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+export interface KillCgroupHandleResult {
+    method: 'boot-id-changed' | 'gone' | 'cgroup.kill' | 'fallback-sigkill' | 'unreadable';
+    signalledPids: number[];
+    reason?: string;
+}
+
+/**
+ * Actively terminate executing processes inside a registered strong (`cgroup`)
+ * containment handle.
+ *
+ * Primary path: write `"1\n"` to `<cgroupPath>/cgroup.kill`, which atomically
+ * SIGKILLs every process in the cgroup and all descendant cgroups on Linux 5.14+.
+ *
+ * Fallback path: when `cgroup.kill` is not writable (older kernels without the
+ * knob, restricted permissions, or synthetic test directories where the knob is
+ * unwritable — or when `forceFallback` is requested after members remain
+ * executing), recursively enumerate `cgroupSubtreePids(handle.cgroupPath)` and
+ * send `SIGKILL` only to pids that pass verification:
+ *   - same boot (if `handle.bootId` is stamped and current boot id differs, skip
+ *     all signalling because a reboot already killed the original tree),
+ *   - not in `excludePids` (always excludes current process pid & ppid),
+ *   - currently executing (`readProcLiveness === 'running'`; skips gone, zombie,
+ *     and unreadable states),
+ *   - stable starttime when readable (re-checked right before signalling).
+ *
+ * Unlike `killPreparedBoundary`, this does NOT remove the cgroup directory:
+ * a registered cgroup handle stays in the ledger until a reboot (`boot-id-changed`)
+ * or explicit operator revocation, and `proveContainmentQuiescent` remains the
+ * authority that observes quiescence afterwards.
+ */
+export function killCgroupHandle(
+    handle: StrongContainmentHandle,
+    opts: KillCgroupHandleOpts = {},
+): KillCgroupHandleResult {
+    if (handle.bootId) {
+        const currentBootId = readBootId({ procRoot: opts.procRoot });
+        if (currentBootId !== null && currentBootId !== handle.bootId) {
+            return { method: 'boot-id-changed', signalledPids: [] };
+        }
+    }
+    if (!existsSync(handle.cgroupPath)) {
+        return { method: 'gone', signalledPids: [] };
+    }
+
+    if (!opts.forceFallback) {
+        try {
+            writeFileSync(`${handle.cgroupPath}/cgroup.kill`, '1\n');
+            return { method: 'cgroup.kill', signalledPids: [] };
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(handle.cgroupPath)) {
+                return { method: 'gone', signalledPids: [] };
+            }
+            // Knob unwritable (e.g. kernel < 5.14, EACCES/EPERM/EROFS/EISDIR):
+            // fall through to subtree enumeration + verified SIGKILL.
+        }
+    }
+
+    const subtree = cgroupSubtreePids(handle.cgroupPath);
+    if (!subtree.ok) {
+        return { method: 'unreadable', signalledPids: [], reason: subtree.reason };
+    }
+    const excluded = new Set<number>(
+        [process.pid, process.ppid, ...(opts.excludePids ?? [])]
+            .filter(pid => Number.isInteger(pid) && pid > 0),
+    );
+    const killFn = opts.kill ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
+    const signalledPids: number[] = [];
+    const seen = new Set<number>();
+
+    for (const pid of subtree.pids) {
+        if (seen.has(pid) || excluded.has(pid)) continue;
+        seen.add(pid);
+        const liveness = readProcLiveness(pid, { procRoot: opts.procRoot });
+        if (liveness !== 'running') continue;
+        const startBefore = readProcStartTime(pid, { procRoot: opts.procRoot });
+        if (startBefore !== null) {
+            const startAfter = readProcStartTime(pid, { procRoot: opts.procRoot });
+            if (startAfter !== startBefore) continue;
+        }
+        try {
+            killFn(pid, 'SIGKILL');
+            signalledPids.push(pid);
+        } catch {
+            // ESRCH etc.: member exited between verification and signal.
+        }
+    }
+    return { method: 'fallback-sigkill', signalledPids };
+}
+
 /**
  * Kill every process currently enrolled in a prepared boundary (cgroup.kill),
  * then remove the directory if that emptied it.

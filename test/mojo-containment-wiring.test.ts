@@ -330,48 +330,67 @@ describe('A4: shutdown must not release the tree', () => {
 });
 
 describe('A5: a workerless close must prove the local subtree', () => {
-  it.runIf(isLinux)('refuses when a local credentialed subtree is still alive', () => {
+  it.runIf(isLinux)('kills an active local subtree and closes with residual instead of wedging workerless close', async () => {
     // "No worker" must never imply "no local process": the worker dying is exactly
-    // what orphans a credentialed descendant.
+    // what orphans a credentialed descendant. Proving without signalling left the
+    // session permanently unclosable, so workerless teardown actively terminates
+    // verified members before proving quiescence.
     const child = spawnSleeper();
     try {
       const sessionId = 'sess-workerless-alive';
       recordContainmentHandle(liveWeakHandle(sessionId, child.pid, `nonce-${child.pid}`));
-      const proof = proveWorkerlessLocalSubtree(sessionId);
-      expect(proof.unproven?.kind).toBe('failed');
-      if (proof.unproven?.kind === 'failed') expect(proof.unproven.retryable).toBe(true);
-      expect(proof.residual).toBeNull();
+      const proof = await proveWorkerlessLocalSubtree(sessionId);
+      expect(proof.unproven).toBeNull();
+      expect(proof.residual).toBe('local_subtree_boundary_unproven');
+      expect(executing(child.pid)).toBe(false);
+      // Weak handle stays in the store because /proc scan is diagnostic only.
       expect(containmentHandles(sessionId)).toHaveLength(1);
     } finally {
       try { process.kill(child.pid, 'SIGKILL'); } catch { /* already gone */ }
     }
   });
 
+  it('refuses when an active local credentialed subtree cannot be killed', async () => {
+    const sessionId = 'sess-workerless-unkillable';
+    const proc = isolatedSyntheticProc('proc-workerless-unkillable');
+    proc.addProcess({ pid: 7000, state: 'S', pgid: 7000, startTime: 555 });
+    recordContainmentHandle({
+      kind: 'tree-identity', sessionId, generation: 0,
+      rootPid: 7000, bootId: proc.bootId, startTime: 555, nonce: 'nonce-workerless-unkillable',
+    });
+    const proof = await proveWorkerlessLocalSubtree(sessionId, { procRoot: proc.path, settleBudgetMs: 60 });
+    expect(process.kill).toHaveBeenCalledWith(-7000, 'SIGKILL');
+    expect(proof.unproven?.kind).toBe('failed');
+    if (proof.unproven?.kind === 'failed') expect(proof.unproven.retryable).toBe(true);
+    expect(proof.residual).toBeNull();
+    expect(containmentHandles(sessionId)).toHaveLength(1);
+  });
+
   // Linux-only in substance: discharging on a boot-id MISMATCH requires reading
   // a boot id at all. Off Linux there is none, so the correct production answer
   // is to refuse (fail-closed) rather than age the handle out -- a different
   // behaviour, not a broken test, so this pins the Linux rule only.
-  it.runIf(isLinux)('passes and discharges the handle when the local subtree is provably gone', () => {
+  it.runIf(isLinux)('passes and discharges the handle when the local subtree is provably gone', async () => {
     const sessionId = 'sess-workerless-gone';
     recordContainmentHandle(staleWeakHandle(sessionId, 999_004));
-    expect(proveWorkerlessLocalSubtree(sessionId)).toEqual({ unproven: null, residual: null });
+    expect(await proveWorkerlessLocalSubtree(sessionId)).toEqual({ unproven: null, residual: null });
     expect(containmentHandles(sessionId)).toEqual([]);
   });
 
-  it('passes when the session never owned a local subtree', () => {
-    expect(proveWorkerlessLocalSubtree('sess-workerless-empty'))
+  it('passes when the session never owned a local subtree', async () => {
+    expect(await proveWorkerlessLocalSubtree('sess-workerless-empty'))
       .toEqual({ unproven: null, residual: null });
   });
 
-  it('refuses when the containment store is unreadable', () => {
+  it('refuses when the containment store is unreadable', async () => {
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(join(dataDir, STORE), 'corrupt');
-    const proof = proveWorkerlessLocalSubtree('sess-workerless-corrupt');
+    const proof = await proveWorkerlessLocalSubtree('sess-workerless-corrupt');
     expect(proof.unproven?.kind).toBe('failed');
     if (proof.unproven?.kind === 'failed') expect(proof.unproven.retryable).toBe(true);
   });
 
-  it('lets a workerless close through when the only member left is a zombie', () => {
+  it('lets a workerless close through when the only member left is a zombie', async () => {
     // The workerless path must use the SAME definition of "running" as teardown,
     // or a dead worker's reaped subtree would block the close forever.
     const sessionId = 'sess-workerless-zombie';
@@ -387,12 +406,12 @@ describe('A5: a workerless close must prove the local subtree', () => {
     // contract returned a bare null here, which the caller read as "clean" and
     // published a PLAIN closed row while the handle silently stayed — the close
     // must instead carry the residual so it publishes closed_with_residual.
-    expect(proveWorkerlessLocalSubtree(sessionId, { procRoot: proc.path }))
+    expect(await proveWorkerlessLocalSubtree(sessionId, { procRoot: proc.path }))
       .toEqual({ unproven: null, residual: 'local_subtree_boundary_unproven' });
     expect(containmentHandles(sessionId)).toHaveLength(1);
   });
 
-  it('still refuses a workerless close when a live member remains beside a zombie', () => {
+  it('still refuses a workerless close when a live member remains beside a zombie', async () => {
     const sessionId = 'sess-workerless-zombie-live';
     const proc = isolatedSyntheticProc('proc-workerless-mixed');
     proc.addProcess({ pid: 5150, state: 'Z', pgid: 5150, startTime: 999 });
@@ -402,18 +421,18 @@ describe('A5: a workerless close must prove the local subtree', () => {
       kind: 'tree-identity', sessionId, generation: 0,
       rootPid: 5150, bootId: proc.bootId, startTime: 999, nonce: 'nonce-workerless-mixed',
     });
-    const proof = proveWorkerlessLocalSubtree(sessionId, { procRoot: proc.path });
+    const proof = await proveWorkerlessLocalSubtree(sessionId, { procRoot: proc.path, settleBudgetMs: 60 });
     expect(proof.unproven?.kind).toBe('failed');
     expect(containmentHandles(sessionId)).toHaveLength(1);
   });
 
-  it.runIf(isLinux)('does not read a failed scan as an empty subtree', () => {
+  it.runIf(isLinux)('does not read a failed scan as an empty subtree', async () => {
     // scanned:false collapsing into pids:[] would read as "nothing alive" and mint
     // a proof we do not have. Point the scan at a /proc that does not exist.
     useRealProcessIdentity();
     const sessionId = 'sess-workerless-unscannable';
     recordContainmentHandle(liveWeakHandle(sessionId, process.pid, 'nonce-unscannable'));
-    const proof = proveWorkerlessLocalSubtree(sessionId, { procRoot: join(dataDir, 'no-proc') });
+    const proof = await proveWorkerlessLocalSubtree(sessionId, { procRoot: join(dataDir, 'no-proc') });
     expect(proof.unproven?.kind).toBe('failed');
     expect(containmentHandles(sessionId)).toHaveLength(1);
   });
@@ -533,25 +552,26 @@ describe('A3: a failed scan is not an empty subtree (backend teardown path)', ()
   });
 });
 
-// Linux-only: needs a real live survivor process to refuse the close.
-describeLinux('A5: the workerless close entry point enforces the local check', () => {
-  it('returns failed from cancelMojoSessionById without cancelling anything remote', async () => {
-    // The local gate must run BEFORE the remote cancel, so a live local subtree
-    // refuses the close even though no CLI is reachable in this test.
-    const child = spawnSleeper();
-    try {
-      const sessionId = 'sess-entrypoint-alive';
-      recordContainmentHandle(liveWeakHandle(sessionId, child.pid, `nonce-${child.pid}`));
-      const outcome = await cancelMojoSessionById({ model: 'default' } as never, sessionId);
-      expect(outcome.kind).toBe('failed');
-      if (outcome.kind === 'failed') {
-        expect(outcome.message).toMatch(/local subtree unproven/);
-        expect(outcome.retryable).toBe(true);
-      }
-      expect(containmentHandles(sessionId)).toHaveLength(1);
-    } finally {
-      try { process.kill(child.pid, 'SIGKILL'); } catch { /* already gone */ }
+describe('A5: the workerless close entry point enforces the local check', () => {
+  it('returns failed from cancelMojoSessionById without cancelling anything remote when local subtree is unproven', async () => {
+    // The local gate must run BEFORE the remote cancel, so an unproven local
+    // handle refuses the close even though no CLI is reachable in this test.
+    const sessionId = 'sess-entrypoint-unproven';
+    recordContainmentHandle({
+      kind: 'unprovable',
+      sessionId,
+      generation: 0,
+      nonce: 'nonce-entrypoint-unproven',
+      platform: 'darwin',
+      reason: 'no cgroup v2 and no readable boot id',
+    });
+    const outcome = await cancelMojoSessionById({ model: 'default' } as never, sessionId);
+    expect(outcome.kind).toBe('failed');
+    if (outcome.kind === 'failed') {
+      expect(outcome.message).toMatch(/local subtree unproven/);
+      expect(outcome.retryable).toBe(true);
     }
+    expect(containmentHandles(sessionId)).toHaveLength(1);
   });
 });
 

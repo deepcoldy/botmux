@@ -52,6 +52,7 @@ import {
     acquireContainmentHandle,
     containmentHandleKey,
     containmentHandles,
+    killCgroupHandle,
     killPreparedBoundary,
     prepareContainmentBoundary,
     proveContainmentQuiescent,
@@ -64,7 +65,7 @@ import {
     type PreparedContainmentBoundary,
     weakHandleRootStillOriginal,
 } from '../../core/mojo-containment.js';
-import type { ContainmentHandle, QuiescenceVerdict, WeakContainmentHandle } from '../../core/mojo-containment.js';
+import type { ContainmentHandle, QuiescenceVerdict, StrongContainmentHandle, WeakContainmentHandle } from '../../core/mojo-containment.js';
 import {
     MOJO_TREE_NONCE_ENV,
     terminationOutcomeFromQuiescence,
@@ -159,6 +160,10 @@ const BUSY_PROBE_MIN_TIMEOUT_MS = 2_000;
 const MAX_REFUSED_BUSY_RESUBMITS = 4;
 /** How often a waiting turn re-checks an in-progress close / detach. */
 const BUSY_ADMISSION_POLL_MS = 250;
+/** Upper bound on per-turn buffered stderr so a runaway child cannot grow memory unboundedly. */
+const MAX_TURN_STDERR_CHARS = 64 * 1024;
+/** Polling cadence while waiting for a signalled containment subtree to go quiescent. */
+const CONTAINMENT_SETTLE_POLL_MS = 25;
 const MOJO_FENCED_FAILURE: MojoTurnFailure = {
     code: 'mojo_admission_fenced',
     message: '会话关闭没能证明本地 mojo 进程已经结束，本会话已停止接收消息，这条消息没有送达。请重新 /close 本会话。',
@@ -286,6 +291,17 @@ export class MojoBackend implements SessionBackend {
     /** mojo-side session id — the resume lineage. */
     private cliSessionId: string | null = null;
     private child: MojoChild | null = null;
+    /**
+     * Every turn child spawned by this backend that has not yet exited.
+     *
+     * `this.child` only tracks the CURRENT turn; in host execution an earlier
+     * turn's client can stay alive babysitting the per-workspace daemon after
+     * its turn settled. Keeping every live turn child here ensures `kill()` and
+     * teardown signal all of them instead of leaking turns 1..N-1.
+     */
+    private readonly activeChildren = new Set<MojoChild>();
+    /** Per-child cleanup hooks (stdio listeners + exit grace timer). */
+    private readonly childCleanups = new Map<MojoChild, () => void>();
     private killed = false;
     private closing = false;
     /** A close attempt observed evidence that something credentialed may still be
@@ -999,7 +1015,7 @@ export class MojoBackend implements SessionBackend {
         // scan in that case, so the in-memory ladder is skipped and the inherited
         // handles below become the ONLY thing that can retire the close.
         if (rootPid === null) {
-            return record(this.dischargeContainment(
+            return record(await this.dischargeContainment(
                 outstanding,
                 { kind: 'diagnostic-clean', boundaryProof: false },
             ));
@@ -1083,9 +1099,21 @@ export class MojoBackend implements SessionBackend {
                     killVerifiedPid(pid, scan.starttimes?.[pid], signal, { procRoot: this.procRoot });
                 }
             } else if (scan.kind === 'unscannable' || scan.kind === 'unsupported-platform') {
-                // Cannot enumerate: fall back to the direct child handle, which is the
-                // only target we can name without /proc.
-                try { child?.kill(signal); } catch { /* gone */ }
+                // Cannot enumerate: fall back to direct child handles, which are the
+                // only targets we can name without /proc.
+                const targets = new Set<MojoChild>(this.activeChildren);
+                if (child) targets.add(child);
+                for (const target of targets) {
+                    try { target.kill(signal); } catch { /* gone */ }
+                }
+            }
+            // Any earlier turn's direct child still tracked as active is our own
+            // un-reaped child process (no pid-reuse risk while exitCode/signalCode
+            // remain null); signal it too so multi-turn babysitters are not missed.
+            for (const target of this.activeChildren) {
+                if (target === child) continue;
+                if (target.exitCode !== null || target.signalCode !== null) continue;
+                try { target.kill(signal); } catch { /* gone */ }
             }
         };
 
@@ -1094,7 +1122,7 @@ export class MojoBackend implements SessionBackend {
         if (verdict.kind === 'diagnostic-clean') {
             this.child = null;
             await exited.catch?.(() => undefined);
-            return record(this.dischargeContainment(outstanding, verdict));
+            return record(await this.dischargeContainment(outstanding, verdict));
         }
 
         if (verdict.kind === 'alive') {
@@ -1104,7 +1132,7 @@ export class MojoBackend implements SessionBackend {
             verdict = await settle(budget - grace);
             if (verdict.kind === 'diagnostic-clean') {
                 this.child = null;
-                return record(this.dischargeContainment(outstanding, verdict));
+                return record(await this.dischargeContainment(outstanding, verdict));
             }
         }
 
@@ -1239,63 +1267,35 @@ export class MojoBackend implements SessionBackend {
      * takes the verdict itself and throws on anything else, so "clear the blocker
      * without proof" is not representable here.
      */
-    private dischargeContainment(
+    private async dischargeContainment(
         outstanding: readonly ContainmentHandle[],
         cleanVerdict: TurnQuiescence,
-    ): TurnQuiescence {
+    ): Promise<TurnQuiescence> {
         const decisions: ContainmentReleaseDecision[] = [];
+        const excludePids = this.selfPids();
+        const budgetMs = this.terminationProofBudgetMs;
         for (const handle of outstanding) {
-            // An inherited handle means this generation TOOK OVER responsibility for
-            // cleaning that tree. Only proving it (never signalling it) left an
-            // escaped survivor that nothing would ever kill: every /close retry
-            // re-proved it alive and refused, so the session could never be closed
-            // while the credentialed process kept running. Proof alone turns the
-            // handle into a permanent tombstone, so signal first, then prove.
+            // An inherited (or earlier-turn) handle means this teardown OWNS
+            // cleaning that tree. Proving without signalling turned live
+            // survivors — previously including EVERY strong `cgroup` handle —
+            // into permanent tombstones that failed every `/close` retry forever.
             //
-            // Signalling is strictly GATED, because a pid is not an identity:
-            //   * weak handle   only when weakHandleRootStillOriginal confirms the
-            //                   recorded pid is still the same process (same boot id
-            //                   AND same starttime). Without that, the number may
-            //                   have been recycled onto a stranger and negating it
-            //                   would take down an unrelated process group.
-            //   * unprovable    never: it has no pid to signal at all.
-            // Failing the gate means "do not signal", NOT "the tree is gone" — the
-            // proof below still has to speak for the subtree.
-            if (handle.kind === 'tree-identity') {
-                const rootStillOriginal = weakHandleRootStillOriginal(handle, { procRoot: this.procRoot });
-                if (!rootStillOriginal) {
-                    logger.warn(
-                        `[mojo] inherited handle ${containmentHandleKey(handle)}: recorded root pid is no `
-                        + 'longer the original process (recycled or gone), so its GROUP will not be '
-                        + 'signalled; enumerated members are still signalled individually',
-                    );
-                }
-                this.signalInheritedTree(handle, rootStillOriginal);
-            }
-            const verdict = proveContainmentQuiescent(handle, {
+            // Signalling is strictly GATED per handle kind:
+            //   * cgroup        write `cgroup.kill` (with verified subtree-pid
+            //                   SIGKILL fallback when unwritable / synthetic) +
+            //                   bounded settle wait before concluding.
+            //   * tree-identity group kill only when weakHandleRootStillOriginal
+            //                   confirms bootId + starttime still match; enumerated
+            //                   members are signalled individually via verified pid,
+            //                   followed by a bounded settle wait.
+            //   * unprovable    never: it has no killable target at all.
+            const verdict = await terminateAndProveContainmentHandle(handle, {
                 procRoot: this.procRoot,
-                // `scanned: false` must NEVER collapse into `pids: []`: an empty pid
-                // list reads as "nothing alive", which is precisely the fail-open the
-                // scanner's failure modes exist to prevent.
-                scan: weak => {
-                    const scan = scanMojoTree(weak.rootPid, weak.nonce, {
-                        procRoot: this.procRoot,
-                        excludePids: this.selfPids(),
-                        // The handle's RECORDED identity, so PGID claiming stays
-                        // disabled once the pid stops being the original process.
-                        rootIdentity: { pid: weak.rootPid, bootId: weak.bootId, starttime: weak.startTime },
-                    });
-                    return scan.ok
-                        // Zombies are discounted here for the SAME reason the
-                        // in-memory verdict discounts them: a reaped process
-                        // executes nothing and cannot use the credential. Passing
-                        // them through made the two paths disagree — the ladder
-                        // called the tree clean while the handle proof called the
-                        // very same tree alive, so a correct close was refused and
-                        // the handle could never be discharged.
-                        ? { scanned: true, pids: scan.members.filter(m => !m.zombie).map(m => m.pid) }
-                        : { scanned: false, pids: [], reason: scan.reason };
-                },
+                excludePids,
+                budgetMs,
+                logContext: `inherited handle ${containmentHandleKey(handle)}`,
+                signalWeakTree: (weak, rootStillOriginal) =>
+                    this.signalInheritedTree(weak, rootStillOriginal),
             });
             if (!verdict.proven) {
                 logger.error(
@@ -1367,51 +1367,11 @@ export class MojoBackend implements SessionBackend {
      * Best effort by design: this only creates the CHANCE for the proof below to
      * succeed. If anything survives, the proof still refuses the close.
      */
-    private signalInheritedTree(handle: WeakContainmentHandle, rootStillOriginal: boolean): void {
-        logger.warn(
-            `[mojo] signalling inherited turn subtree rooted at ${handle.rootPid}: this generation owns `
-            + 'its cleanup, and proving it without signalling would leave the session permanently unclosable',
-        );
-        // The RECORDED identity, never a fresh read: re-reading the pid here and
-        // passing that as "expected" made signalTurnTreeGroup compare a value to
-        // itself, so the whole verification collapsed to a race — a pid recycled
-        // between the caller's gate and this signal would still have its (new)
-        // group taken down. signalTurnTreeGroup re-reads internally and refuses
-        // on mismatch against the identity recorded when the tree was spawned.
-        if (rootStillOriginal) {
-            signalTurnTreeGroup(
-                { pid: handle.rootPid, bootId: handle.bootId, starttime: handle.startTime },
-                'SIGKILL',
-                { procRoot: this.procRoot },
-            );
-        }
-        // Per-member signals stay safe even when the recorded root is long gone, and
-        // this is the case that actually matters: a descendant that called setsid
-        // OUTLIVES its parent, so the root-identity gate can never pass for it.
-        //
-        // Two properties make each kill attributable:
-        //   * HANDLE nonce, not this.treeNonce: the constructor only adopts the
-        //     FIRST inherited handle's nonce, so scanning a later handle with the
-        //     adopted nonce found nothing by env at all — its tree was only ever
-        //     reachable through fragile pgid number collisions.
-        //   * the recorded root identity gates PGID claiming inside the scan, so
-        //     every member here was claimed via the env nonce (or as a descendant
-        //     of one), which is positive evidence of THIS tree's membership — and
-        //     the target is a single positive pid rather than a negated group, so
-        //     even a raced pid cannot drag an unrelated group down with it.
-        //
-        // Without this, an escaped survivor was re-proven alive on every retry and
-        // never signalled, so the session could never be closed at all.
-        const scan = scanMojoTree(handle.rootPid, handle.nonce, {
+    private signalInheritedTree(handle: WeakContainmentHandle, rootStillOriginal: boolean): boolean {
+        return signalWeakContainmentTree(handle, rootStillOriginal, {
             procRoot: this.procRoot,
             excludePids: this.selfPids(),
-            rootIdentity: { pid: handle.rootPid, bootId: handle.bootId, starttime: handle.startTime },
         });
-        if (!scan.ok) return;
-        for (const member of scan.members) {
-            if (member.zombie) continue;   // already reaped; signalling it is pointless
-            killVerifiedPid(member.pid, member.starttime, 'SIGKILL', { procRoot: this.procRoot });
-        }
     }
 
     kill(): void {
@@ -1437,8 +1397,16 @@ export class MojoBackend implements SessionBackend {
         }
         this.shutdownDetachWake?.();
         for (const wake of this.lineageWaiters) wake();
-        this.child?.kill('SIGTERM');
+        const currentChild = this.child;
         this.child = null;
+        for (const cleanup of this.childCleanups.values()) cleanup();
+        this.childCleanups.clear();
+        const toKill = new Set<MojoChild>(this.activeChildren);
+        if (currentChild) toKill.add(currentChild);
+        this.activeChildren.clear();
+        for (const active of toKill) {
+            try { active.kill('SIGTERM'); } catch { /* gone */ }
+        }
         // Mirror RiffBackend: the server-side mojo session KEEPS RUNNING here.
         // kill() fires on worker teardown / daemon restart, where the persisted
         // cliSessionId resumes the lineage afterwards. Cancelling the remote
@@ -2169,11 +2137,13 @@ export class MojoBackend implements SessionBackend {
             // turn is accounted for the moment settleTurn() runs; resolve
             // there, and treat any later process end as bookkeeping only.
             let resolved = false;
+            let detachChildStreams: (() => void) | null = null;
             const resolveOnce = (attempt: MojoTurnAttempt): void => {
                 if (resolved) return;
                 resolved = true;
                 if (this.turnResolve === settleHook) this.turnResolve = null;
                 if (this.turnQueuedBusy === queuedBusyHook) this.turnQueuedBusy = null;
+                detachChildStreams?.();
                 resolve(attempt);
             };
             const settleHook = (): void => resolveOnce({ kind: 'settled' });
@@ -2231,6 +2201,7 @@ export class MojoBackend implements SessionBackend {
                 detached: true,
             });
             this.child = child;
+            this.activeChildren.add(child);
             if (typeof child.pid === 'number' && child.pid > 0) {
                 this.lastTurnPid = child.pid;
                 // Bind the identity NOW, while the pid is guaranteed to still be
@@ -2282,7 +2253,11 @@ export class MojoBackend implements SessionBackend {
                 }
             }
             let stderr = '';
-            child.stdout.on('data', (chunk: Buffer) => {
+            let streamsDetached = false;
+            let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
+            let finalized = false;
+
+            const onStdout = (chunk: Buffer): void => {
                 // Fence on child identity for the SAME reason finalize() does:
                 // this client is not awaited (settleTurn resolves the turn), so
                 // its pipe can still deliver bytes hours later — after a LATER
@@ -2290,13 +2265,52 @@ export class MojoBackend implements SessionBackend {
                 // this, a late line from the OLD client was consumed as the
                 // CURRENT turn's output (reproduced: stale text delivered as
                 // the next turn's answer, real answer dropped).
-                if (this.child !== child) return;
+                if (this.child !== child || streamsDetached) return;
                 this.consume(chunk.toString());
+            };
+            const onStderr = (d: Buffer): void => {
+                if (streamsDetached || resolved || finalized) return;
+                const text = d.toString();
+                if (stderr.length < MAX_TURN_STDERR_CHARS) {
+                    stderr += text.slice(0, MAX_TURN_STDERR_CHARS - stderr.length);
+                }
+            };
+            const clearExitGrace = (): void => {
+                if (exitGraceTimer !== null) {
+                    clearTimeout(exitGraceTimer);
+                    exitGraceTimer = null;
+                }
+            };
+            const detachStreams = (): void => {
+                if (streamsDetached) return;
+                streamsDetached = true;
+                stderr = '';
+                child.stdout.off('data', onStdout);
+                child.stderr.off('data', onStderr);
+                // Drain silently so a lingering child (e.g. daemon babysitter)
+                // cannot stall on a full pipe buffer while retaining zero
+                // closure references or unbounded stderr strings.
+                child.stdout.resume();
+                child.stderr.resume();
+            };
+            detachChildStreams = detachStreams;
+            const cleanupChildTracking = (): void => {
+                clearExitGrace();
+                detachStreams();
+                this.activeChildren.delete(child);
+                this.childCleanups.delete(child);
+            };
+            this.childCleanups.set(child, () => {
+                clearExitGrace();
+                detachStreams();
             });
-            child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+
+            child.stdout.on('data', onStdout);
+            child.stderr.on('data', onStderr);
 
             child.on('error', (err: Error) => {
                 if (this.child === child) this.child = null;
+                cleanupChildTracking();
                 // Spawn failed: nothing ever ran, so nobody enrolled. Reap the
                 // prepared boundary (a recorded handle, if the record already
                 // happened, owns the directory instead and preparedBoundary is null).
@@ -2316,14 +2330,17 @@ export class MojoBackend implements SessionBackend {
             // session hung 8+ minutes with the daemon healthy). 'exit' + settled
             // turn is already conclusive; when the turn is NOT settled yet, give
             // trailing pipe output a bounded grace and then finalize anyway.
-            let finalized = false;
             const finalize = (code: number | null): void => {
                 if (finalized) return;
                 finalized = true;
+                clearExitGrace();
                 // Guarded: a LATER turn may already own this.child by the time
                 // this long-lived client finally ends.
                 const wasCurrent = this.child === child;
                 if (wasCurrent) this.child = null;
+                // Snapshot stderr BEFORE cleanup clears the buffer.
+                const capturedStderr = stderr;
+                cleanupChildTracking();
                 // Turn already accounted for via its result event — this late
                 // process end is bookkeeping only. Touching stream/turn state
                 // here would corrupt whichever turn is CURRENTLY in flight.
@@ -2356,8 +2373,8 @@ export class MojoBackend implements SessionBackend {
                     return resolveOnce({ kind: 'settled' });
                 }
                 // exit 2 == unknown model; stderr carries the authoritative list.
-                if (code === 2 && /未知模型|unknown model/i.test(stderr)) {
-                    this.failTurn({ code: 'mojo_invalid_model', message: `模型名无效。${stderr.trim()}`, retryable: false });
+                if (code === 2 && /未知模型|unknown model/i.test(capturedStderr)) {
+                    this.failTurn({ code: 'mojo_invalid_model', message: `模型名无效。${capturedStderr.trim()}`, retryable: false });
                     return resolveOnce({ kind: 'settled' });
                 }
                 // Pre-check refusal: nothing was submitted, a remote turn is live.
@@ -2366,9 +2383,9 @@ export class MojoBackend implements SessionBackend {
                 // submit), a busy-looking stderr no longer proves the prompt
                 // was NOT submitted, so it must not be resubmitted. Plain-text
                 // notices (update hints) on stdout do not count.
-                if (!this.turnSettled && !this.turnSawEvent && SESSION_BUSY_RE.test(stderr)) return resolveOnce({ kind: 'busy' });
+                if (!this.turnSettled && !this.turnSawEvent && SESSION_BUSY_RE.test(capturedStderr)) return resolveOnce({ kind: 'busy' });
                 // Dead resume lineage → drop it and let the user retry fresh.
-                if (!this.turnSettled && this.maybeDropLineage(stderr)) {
+                if (!this.turnSettled && this.maybeDropLineage(capturedStderr)) {
                     this.failTurn({
                         code: 'mojo_resume_lineage_dead',
                         message: '之前的 mojo 会话已失效，这条消息没有被处理。发 /retry 会在新会话里重投（上下文不会延续）。',
@@ -2379,7 +2396,7 @@ export class MojoBackend implements SessionBackend {
                 // A `result` event already settled the turn in the normal path
                 // (including the ask-user cancellation, which also exits 1).
                 if (!this.turnSettled) {
-                    const detail = stderr.trim();
+                    const detail = capturedStderr.trim();
                     if (this.killed || this.closing) {
                         // Teardown ended the client: what this turn amounts to
                         // depends on how that teardown concludes.
@@ -2408,7 +2425,7 @@ export class MojoBackend implements SessionBackend {
             };
             child.on('close', (code: number | null) => finalize(code));
             child.on('exit', (code: number | null) => {
-                if (this.turnSettled) {
+                if (this.turnSettled || resolved) {
                     // The result event already accounted for this turn; nothing
                     // the withheld pipes could still deliver changes the verdict.
                     finalize(code);
@@ -2417,8 +2434,9 @@ export class MojoBackend implements SessionBackend {
                 // Not settled: stderr/stdout may still be in flight through the
                 // pipes (they outlive the process). Bounded grace, then the same
                 // single finalize path — 'close' beats the timer when it does fire.
-                const t = setTimeout(() => finalize(code), 2_000);
-                t.unref?.();
+                clearExitGrace();
+                exitGraceTimer = setTimeout(() => finalize(code), 2_000);
+                exitGraceTimer.unref?.();
             });
         });
     }
@@ -2876,20 +2894,36 @@ export class MojoBackend implements SessionBackend {
             });
             let stdout = '';
             let stderr = '';
-            const timer = setTimeout(() => {
-                child.kill('SIGKILL');
-                reject(new Error(`mojo ${args.join(' ')} timed out after ${timeoutMs}ms`));
-            }, timeoutMs);
-            child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
-            child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
-            child.on('error', (err: Error) => { clearTimeout(timer); reject(err); });
-            child.on('close', (code: number | null) => {
+            let settled = false;
+            const onStdout = (d: Buffer): void => { stdout += d.toString(); };
+            const onStderr = (d: Buffer): void => {
+                const text = d.toString();
+                if (stderr.length < MAX_TURN_STDERR_CHARS) {
+                    stderr += text.slice(0, MAX_TURN_STDERR_CHARS - stderr.length);
+                }
+            };
+            const finish = (cb: () => void): void => {
+                if (settled) return;
+                settled = true;
                 clearTimeout(timer);
+                child.stdout.off('data', onStdout);
+                child.stderr.off('data', onStderr);
+                cb();
+            };
+            const timer = setTimeout(() => {
+                try { child.kill('SIGKILL'); } catch { /* gone */ }
+                finish(() => reject(new Error(`mojo ${args.join(' ')} timed out after ${timeoutMs}ms`)));
+            }, timeoutMs);
+            timer.unref?.();
+            child.stdout.on('data', onStdout);
+            child.stderr.on('data', onStderr);
+            child.on('error', (err: Error) => finish(() => reject(err)));
+            child.on('close', (code: number | null) => finish(() => {
                 if (code !== 0 && !stdout.trim()) {
                     return reject(new Error(`mojo exited ${code}: ${stderr.trim() || '(no stderr)'}`));
                 }
                 resolve(stdout);
-            });
+            }));
         });
     }
 
@@ -3013,7 +3047,7 @@ export async function cancelMojoSessionById(
     // without this check the daemon publishes the row `closed`, the row drops out of
     // the device-isolation inventory, and the blocker disappears while a credentialed
     // process is still executing.
-    const local = proveWorkerlessLocalSubtree(sessionId);
+    const local = await proveWorkerlessLocalSubtree(sessionId);
     if (local.unproven) return local.unproven;
     // A weak-only local proof must survive every remote-gone outcome, or the
     // caller publishes a plain `closed` row while the handle (and the blocker)
@@ -3055,18 +3089,189 @@ export interface WorkerlessLocalSubtreeProof {
 }
 
 /**
+ * SIGKILL a persisted weak (`tree-identity`) handle's subtree using only
+ * identity-verified targets:
+ *   - group kill (`-rootPid`) ONLY when `rootStillOriginal` confirms the
+ *     recorded pid still carries the recorded bootId + starttime,
+ *   - per-member `SIGKILL` via `killVerifiedPid` for non-zombie members found
+ *     under the handle's own nonce (and recorded rootIdentity-gated PGID).
+ *
+ * Returns true if at least one signal target was attempted (so the caller knows
+ * whether a bounded settle wait is worthwhile).
+ */
+function signalWeakContainmentTree(
+    handle: WeakContainmentHandle,
+    rootStillOriginal: boolean,
+    opts: { procRoot: string; excludePids: readonly number[] },
+): boolean {
+    logger.warn(
+        `[mojo] signalling inherited turn subtree rooted at ${handle.rootPid}: teardown owns `
+        + 'its cleanup, and proving it without signalling would leave the session permanently unclosable',
+    );
+    let attempted = false;
+    if (rootStillOriginal) {
+        const groupOutcome = signalTurnTreeGroup(
+            { pid: handle.rootPid, bootId: handle.bootId, starttime: handle.startTime },
+            'SIGKILL',
+            { procRoot: opts.procRoot },
+        );
+        if (groupOutcome.kind === 'signalled') attempted = true;
+    }
+    const scan = scanMojoTree(handle.rootPid, handle.nonce, {
+        procRoot: opts.procRoot,
+        excludePids: opts.excludePids,
+        rootIdentity: { pid: handle.rootPid, bootId: handle.bootId, starttime: handle.startTime },
+    });
+    if (!scan.ok) return attempted;
+    for (const member of scan.members) {
+        if (member.zombie) continue;
+        if (killVerifiedPid(member.pid, member.starttime, 'SIGKILL', { procRoot: opts.procRoot })) {
+            attempted = true;
+        }
+    }
+    return attempted;
+}
+
+/**
+ * Actively terminate any executing members of a persisted containment handle
+ * and wait (within `budgetMs`) for `proveContainmentQuiescent` to observe
+ * quiescence. Shared between live-worker `dischargeContainment()` and
+ * `proveWorkerlessLocalSubtree()` so both teardown paths enforce identical
+ * termination + verification rules.
+ */
+async function terminateAndProveContainmentHandle(
+    handle: ContainmentHandle,
+    opts: {
+        procRoot: string;
+        excludePids: readonly number[];
+        budgetMs: number;
+        logContext: string;
+        signalWeakTree?: (handle: WeakContainmentHandle, rootStillOriginal: boolean) => boolean | void;
+    },
+): Promise<QuiescenceVerdict> {
+    const prove = (): QuiescenceVerdict => proveContainmentQuiescent(handle, {
+        procRoot: opts.procRoot,
+        // `scanned: false` must NEVER collapse into `pids: []`: an empty pid
+        // list reads as "nothing alive", which is precisely the fail-open the
+        // scanner's failure modes exist to prevent.
+        scan: weak => {
+            const scan = scanMojoTree(weak.rootPid, weak.nonce, {
+                procRoot: opts.procRoot,
+                excludePids: opts.excludePids,
+                // The handle's RECORDED identity, so PGID claiming stays
+                // disabled once the pid stops being the original process.
+                rootIdentity: { pid: weak.rootPid, bootId: weak.bootId, starttime: weak.startTime },
+            });
+            return scan.ok
+                // Zombies are discounted here for the SAME reason the
+                // in-memory verdict discounts them: a reaped process
+                // executes nothing and cannot use the credential.
+                ? { scanned: true, pids: scan.members.filter(m => !m.zombie).map(m => m.pid) }
+                : { scanned: false, pids: [], reason: scan.reason };
+        },
+    });
+
+    if (handle.kind === 'unprovable') {
+        return prove();
+    }
+
+    let verdict = prove();
+    if (verdict.proven) {
+        return verdict;
+    }
+
+    const waitBounded = async (
+        onRetry?: (attempt: number) => void,
+    ): Promise<QuiescenceVerdict> => {
+        const deadline = Date.now() + Math.max(0, opts.budgetMs);
+        let attempt = 0;
+        for (;;) {
+            verdict = prove();
+            if (verdict.proven) return verdict;
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) return verdict;
+            await new Promise<void>(r => {
+                const t = setTimeout(r, Math.min(CONTAINMENT_SETTLE_POLL_MS, remaining));
+                t.unref?.();
+            });
+            attempt += 1;
+            onRetry?.(attempt);
+        }
+    };
+
+    if (handle.kind === 'cgroup') {
+        const cgHandle: StrongContainmentHandle = handle;
+        logger.warn(
+            `[mojo] ${opts.logContext}: active cgroup containment handle has live members; `
+            + 'signalling via killCgroupHandle before proving quiescence',
+        );
+        const firstKill = killCgroupHandle(cgHandle, {
+            procRoot: opts.procRoot,
+            excludePids: opts.excludePids,
+        });
+        if (firstKill.method === 'boot-id-changed' || firstKill.method === 'gone' || firstKill.method === 'unreadable') {
+            return prove();
+        }
+        if (firstKill.method === 'fallback-sigkill' && firstKill.signalledPids.length === 0) {
+            return prove();
+        }
+        let fallbackTriggered = firstKill.method === 'fallback-sigkill';
+        return waitBounded(attempt => {
+            // If `cgroup.kill` was written to a plain/synthetic directory (or a
+            // racing member remained executing), fall back to verified subtree
+            // PID SIGKILL on the first retry.
+            if (!fallbackTriggered && attempt === 1) {
+                fallbackTriggered = true;
+                killCgroupHandle(cgHandle, {
+                    procRoot: opts.procRoot,
+                    excludePids: opts.excludePids,
+                    forceFallback: true,
+                });
+            }
+        });
+    }
+
+    // Weak handle (`tree-identity`): gate group signalling on bootId + starttime
+    // verification, then signal enumerated members individually via verified pid.
+    const rootStillOriginal = weakHandleRootStillOriginal(handle, { procRoot: opts.procRoot });
+    if (!rootStillOriginal) {
+        logger.warn(
+            `[mojo] ${opts.logContext}: recorded root pid is no `
+            + 'longer the original process (recycled or gone), so its GROUP will not be '
+            + 'signalled; enumerated members are still signalled individually',
+        );
+    }
+    const signalFn = opts.signalWeakTree ?? ((weak: WeakContainmentHandle, orig: boolean) =>
+        signalWeakContainmentTree(weak, orig, { procRoot: opts.procRoot, excludePids: opts.excludePids }));
+    const signalled = signalFn(handle, rootStillOriginal);
+    // If nothing could be signalled (e.g. /proc is unreadable or scan failed),
+    // skip the wait and return the fail-closed verdict immediately.
+    if (signalled === false) {
+        return prove();
+    }
+    return waitBounded();
+}
+
+/**
  * Prove (and discharge) the LOCAL subtree a dead worker may have left behind.
+ *
+ * Active `cgroup` and `tree-identity` handles are signalled first (with
+ * bootId+starttime verification for weak handles and `killCgroupHandle` +
+ * bounded settle wait for strong handles) before proving quiescence, so a
+ * crashed worker's surviving child cannot wedge workerless `/close` into a
+ * permanent tombstone.
  *
  * `unproven: null` means every outstanding handle was proven quiescent (or none
  * existed). `residual` then reports whether any of those proofs was weak-only,
  * in which case the handle stays in the store and the caller must surface a
  * residual close instead of a plain one.
  */
-export function proveWorkerlessLocalSubtree(
+export async function proveWorkerlessLocalSubtree(
     sessionId: string,
-    opts: { procRoot?: string } = {},
-): WorkerlessLocalSubtreeProof {
+    opts: { procRoot?: string; settleBudgetMs?: number } = {},
+): Promise<WorkerlessLocalSubtreeProof> {
     const procRoot = opts.procRoot ?? '/proc';
+    const budgetMs = opts.settleBudgetMs ?? MOJO_CHILD_TERMINATION_PROOF_MS;
     const excludePids = [process.pid, process.ppid].filter(pid => typeof pid === 'number' && pid > 0);
     let outstanding: ContainmentHandle[];
     try {
@@ -3086,23 +3291,11 @@ export function proveWorkerlessLocalSubtree(
     let residual: MojoLocalCloseResidual | null = null;
 
     for (const handle of outstanding) {
-        const verdict: QuiescenceVerdict = proveContainmentQuiescent(handle, {
+        const verdict = await terminateAndProveContainmentHandle(handle, {
             procRoot,
-            scan: weak => {
-                const scan = scanMojoTree(weak.rootPid, weak.nonce, {
-                    procRoot,
-                    excludePids,
-                    // Recorded identity gates PGID claiming, as on the teardown path.
-                    rootIdentity: { pid: weak.rootPid, bootId: weak.bootId, starttime: weak.startTime },
-                });
-                // `scanned: false` must not collapse into `pids: []`: that reads as
-                // "nothing alive" and would hand back a proof we do not have.
-                return scan.ok
-                    // Same zombie discount as the teardown path, so the workerless
-                    // close cannot disagree with it about the same tree.
-                    ? { scanned: true, pids: scan.members.filter(m => !m.zombie).map(m => m.pid) }
-                    : { scanned: false, pids: [], reason: scan.reason };
-            },
+            excludePids,
+            budgetMs,
+            logContext: `workerless close for ${sessionId} (${containmentHandleKey(handle)})`,
         });
         if (!verdict.proven) {
             logger.error(
