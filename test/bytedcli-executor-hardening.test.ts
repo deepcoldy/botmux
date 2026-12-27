@@ -207,6 +207,17 @@ describe('write & manual operation concurrent dispatch fencing', () => {
 
     let machineCalls = 0;
     const s = setup({
+      // Custom-declared commands execute isolated-native; the default fake
+      // /trusted/bytedcli path cannot be validated by the bwrap layout gate.
+      dependencies: {
+        trustedCli: async () => ({
+          executable: '/usr/bin/true',
+          path: '/usr/bin',
+          protectedPaths: ['/usr/bin/true'],
+          version: '0.199.0',
+          stillCurrent: () => true,
+        }),
+      },
       onMachineLease: async (_req: any, lease: any) => {
         machineCalls++;
         if (machineCalls === 1) {
