@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { listProcessOpenFiles, probeProcessOpenFiles, processOpenFilesDenial } from '../src/utils/process-open-files.js';
+import { collectProcfsOpenFiles, listProcessOpenFiles, probeProcessOpenFiles, processOpenFilesDenial } from '../src/utils/process-open-files.js';
 
 let dir: string;
 
@@ -78,6 +78,30 @@ describe('listProcessOpenFiles', () => {
       process.env.PATH = originalPath;
     }
     expect(Date.now() - startedAt).toBeLessThan(5_000);
+  });
+});
+
+describe('collectProcfsOpenFiles', () => {
+  it('retains readable targets but exposes a partial permission refusal', () => {
+    const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    const probe = collectProcfsOpenFiles('/proc/123/fd', ['0', '1', '2'], {}, path => {
+      if (path.endsWith('/0')) return '/tmp/readable';
+      throw denied;
+    });
+    expect(probe).toEqual({
+      status: 'ok',
+      targets: ['/tmp/readable'],
+      refused: { code: 'EACCES', stage: 'readlink' },
+    });
+  });
+
+  it('does not treat a descriptor closing during the scan as a refusal', () => {
+    const gone = Object.assign(new Error('gone'), { code: 'ENOENT' });
+    const probe = collectProcfsOpenFiles('/proc/123/fd', ['0', '1'], {}, path => {
+      if (path.endsWith('/0')) return '/tmp/readable';
+      throw gone;
+    });
+    expect(probe).toEqual({ status: 'ok', targets: ['/tmp/readable'] });
   });
 });
 

@@ -92,6 +92,44 @@ jobs:
       # compute the exact PR diff in milliseconds without cloning full history.
       # In workflow_call dispatch mode, check out trusted `inputs.base_sha` first
       # and locally synthesize a verified 2-parent merge commit with `inputs.head_sha`.
+      - name: Clear stale sparse-checkout state before full checkout
+        id: heal-sparse-checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e .git ]; then
+            exit 0
+          fi
+          sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
+          common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
+          worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
+          if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
+            exit 0
+          fi
+          echo "::warning::Clearing stale sparse-checkout state from a previous job"
+          # restore skip-worktree bits when git can update the worktree normally
+          git sparse-checkout disable || true
+          # checkout@v6 can leave core.sparseCheckout=true in .git/config while
+          # moving the effective value to config.worktree; unsetting
+          # extensions.worktreeConfig then reactivates the common override.
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --worktree --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          git config --worktree --unset-all extensions.worktreeConfig 2>/dev/null || true
+          if [ -n "$sparse_file" ] && [ -f "$sparse_file" ]; then
+            rm -f "$sparse_file"
+          fi
+          # Restore the index/worktree to HEAD. An interrupted cleanup can leave
+          # skip-worktree bits even after the config and pattern file are gone.
+          git read-tree --reset -u HEAD 2>/dev/null || true
+          git ls-files -v -z 2>/dev/null | while IFS= read -r -d '' entry; do
+            if [ "${entry:0:1}" = S ]; then
+              git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
+            fi
+          done || true
+          git checkout-index --force --all 2>/dev/null || true
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.base_sha || '' }}
@@ -307,6 +345,44 @@ jobs:
         shard: [1, 2]
 
     steps:
+      - name: Clear stale sparse-checkout state before full checkout
+        id: heal-sparse-checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e .git ]; then
+            exit 0
+          fi
+          sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
+          common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
+          worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
+          if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
+            exit 0
+          fi
+          echo "::warning::Clearing stale sparse-checkout state from a previous job"
+          # restore skip-worktree bits when git can update the worktree normally
+          git sparse-checkout disable || true
+          # checkout@v6 can leave core.sparseCheckout=true in .git/config while
+          # moving the effective value to config.worktree; unsetting
+          # extensions.worktreeConfig then reactivates the common override.
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --worktree --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          git config --worktree --unset-all extensions.worktreeConfig 2>/dev/null || true
+          if [ -n "$sparse_file" ] && [ -f "$sparse_file" ]; then
+            rm -f "$sparse_file"
+          fi
+          # Restore the index/worktree to HEAD. An interrupted cleanup can leave
+          # skip-worktree bits even after the config and pattern file are gone.
+          git read-tree --reset -u HEAD 2>/dev/null || true
+          git ls-files -v -z 2>/dev/null | while IFS= read -r -d '' entry; do
+            if [ "${entry:0:1}" = S ]; then
+              git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
+            fi
+          done || true
+          git checkout-index --force --all 2>/dev/null || true
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.base_sha || '' }}
@@ -591,6 +667,44 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     steps:
+      - name: Clear stale sparse-checkout state before full checkout
+        id: heal-sparse-checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e .git ]; then
+            exit 0
+          fi
+          sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
+          common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
+          worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
+          if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
+            exit 0
+          fi
+          echo "::warning::Clearing stale sparse-checkout state from a previous job"
+          # restore skip-worktree bits when git can update the worktree normally
+          git sparse-checkout disable || true
+          # checkout@v6 can leave core.sparseCheckout=true in .git/config while
+          # moving the effective value to config.worktree; unsetting
+          # extensions.worktreeConfig then reactivates the common override.
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --worktree --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          git config --worktree --unset-all extensions.worktreeConfig 2>/dev/null || true
+          if [ -n "$sparse_file" ] && [ -f "$sparse_file" ]; then
+            rm -f "$sparse_file"
+          fi
+          # Restore the index/worktree to HEAD. An interrupted cleanup can leave
+          # skip-worktree bits even after the config and pattern file are gone.
+          git read-tree --reset -u HEAD 2>/dev/null || true
+          git ls-files -v -z 2>/dev/null | while IFS= read -r -d '' entry; do
+            if [ "${entry:0:1}" = S ]; then
+              git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
+            fi
+          done || true
+          git checkout-index --force --all 2>/dev/null || true
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.base_sha || '' }}
@@ -809,11 +923,15 @@ jobs:
         run: echo "[bun-gate] Bun ran in mode=${{ needs.build.outputs.bun_mode }} (docs_only=${{ needs.build.outputs.docs_only }}); skipping full-shard timing artifact merge."
       # Only the trusted base supplies executable merge code. Missing outputs
       # intentionally select the full path rather than weakening coverage.
+      # Check out into an isolated subdirectory: a root sparse checkout would
+      # persist core.sparseCheckout in this persistent runner's shared worktree
+      # and pollute later full checkouts (#6324).
       - uses: actions/checkout@v6
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
         with:
           ref: ${{ inputs.base_sha || github.event.pull_request.base.sha || github.sha }}
           fetch-depth: 1
+          path: .ci-trusted-scripts
           sparse-checkout: |
             scripts/merge-bun-test-timings.mjs
             scripts/bun-test-shards.mjs
@@ -823,6 +941,12 @@ jobs:
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
         with:
           node-version: 22
+      # The isolated checkout no longer cleans the root workspace. Remove
+      # reports left by an earlier run so stale shard files cannot inflate the
+      # next merge count on a persistent runner (#6324).
+      - name: Clean previous Bun shard artifacts
+        if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
+        run: rm -rf -- artifacts/bun-shards
       - uses: actions/download-artifact@v4
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
         with:
@@ -831,7 +955,7 @@ jobs:
           merge-multiple: true
       - name: Verify complete coverage and merge Bun timings
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
-        run: node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=12 --output=artifacts/bun-shard-timings.json
+        run: node .ci-trusted-scripts/scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=12 --output=artifacts/bun-shard-timings.json
       - uses: actions/upload-artifact@v4
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
         with:
@@ -872,6 +996,44 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: Clear stale sparse-checkout state before full checkout
+        id: heal-sparse-checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e .git ]; then
+            exit 0
+          fi
+          sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
+          common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
+          worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
+          if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
+            exit 0
+          fi
+          echo "::warning::Clearing stale sparse-checkout state from a previous job"
+          # restore skip-worktree bits when git can update the worktree normally
+          git sparse-checkout disable || true
+          # checkout@v6 can leave core.sparseCheckout=true in .git/config while
+          # moving the effective value to config.worktree; unsetting
+          # extensions.worktreeConfig then reactivates the common override.
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --worktree --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          git config --worktree --unset-all extensions.worktreeConfig 2>/dev/null || true
+          if [ -n "$sparse_file" ] && [ -f "$sparse_file" ]; then
+            rm -f "$sparse_file"
+          fi
+          # Restore the index/worktree to HEAD. An interrupted cleanup can leave
+          # skip-worktree bits even after the config and pattern file are gone.
+          git read-tree --reset -u HEAD 2>/dev/null || true
+          git ls-files -v -z 2>/dev/null | while IFS= read -r -d '' entry; do
+            if [ "${entry:0:1}" = S ]; then
+              git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
+            fi
+          done || true
+          git checkout-index --force --all 2>/dev/null || true
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.base_sha || '' }}
@@ -934,6 +1096,44 @@ jobs:
 
     steps:
       # Runs on the HOST (glibc), which is what keeps this arch-portable.
+      - name: Clear stale sparse-checkout state before full checkout
+        id: heal-sparse-checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e .git ]; then
+            exit 0
+          fi
+          sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
+          common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
+          worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
+          if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
+            exit 0
+          fi
+          echo "::warning::Clearing stale sparse-checkout state from a previous job"
+          # restore skip-worktree bits when git can update the worktree normally
+          git sparse-checkout disable || true
+          # checkout@v6 can leave core.sparseCheckout=true in .git/config while
+          # moving the effective value to config.worktree; unsetting
+          # extensions.worktreeConfig then reactivates the common override.
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --worktree --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          git config --worktree --unset-all extensions.worktreeConfig 2>/dev/null || true
+          if [ -n "$sparse_file" ] && [ -f "$sparse_file" ]; then
+            rm -f "$sparse_file"
+          fi
+          # Restore the index/worktree to HEAD. An interrupted cleanup can leave
+          # skip-worktree bits even after the config and pattern file are gone.
+          git read-tree --reset -u HEAD 2>/dev/null || true
+          git ls-files -v -z 2>/dev/null | while IFS= read -r -d '' entry; do
+            if [ "${entry:0:1}" = S ]; then
+              git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
+            fi
+          done || true
+          git checkout-index --force --all 2>/dev/null || true
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.base_sha || '' }}
@@ -1084,6 +1284,44 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: Clear stale sparse-checkout state before full checkout
+        id: heal-sparse-checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e .git ]; then
+            exit 0
+          fi
+          sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
+          common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
+          worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
+          if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
+            exit 0
+          fi
+          echo "::warning::Clearing stale sparse-checkout state from a previous job"
+          # restore skip-worktree bits when git can update the worktree normally
+          git sparse-checkout disable || true
+          # checkout@v6 can leave core.sparseCheckout=true in .git/config while
+          # moving the effective value to config.worktree; unsetting
+          # extensions.worktreeConfig then reactivates the common override.
+          git config --local --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --worktree --unset-all core.sparseCheckout 2>/dev/null || true
+          git config --local --unset-all extensions.worktreeConfig 2>/dev/null || true
+          git config --worktree --unset-all extensions.worktreeConfig 2>/dev/null || true
+          if [ -n "$sparse_file" ] && [ -f "$sparse_file" ]; then
+            rm -f "$sparse_file"
+          fi
+          # Restore the index/worktree to HEAD. An interrupted cleanup can leave
+          # skip-worktree bits even after the config and pattern file are gone.
+          git read-tree --reset -u HEAD 2>/dev/null || true
+          git ls-files -v -z 2>/dev/null | while IFS= read -r -d '' entry; do
+            if [ "${entry:0:1}" = S ]; then
+              git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
+            fi
+          done || true
+          git checkout-index --force --all 2>/dev/null || true
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.base_sha || '' }}

@@ -1266,11 +1266,13 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     const aggCheckout = aggSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
     expect(aggCheckout?.with?.['fetch-depth']).toBe(1);
     expect(aggCheckout?.with?.ref).toBe('${{ inputs.base_sha || github.event.pull_request.base.sha || github.sha }}');
+    expect(aggCheckout?.with?.path).toBe('.ci-trusted-scripts');
     for (const script of ['merge-bun-test-timings.mjs', 'bun-test-shards.mjs', 'duration-shards.mjs']) {
       expect(String(aggCheckout?.with?.['sparse-checkout'] ?? '')).toContain(`scripts/${script}`);
     }
     const aggDownload = aggSteps.find((s) => s.uses?.startsWith('actions/download-artifact@'));
     const aggMerge = aggSteps.find((s) => s.run?.includes('merge-bun-test-timings.mjs'));
+    expect(aggMerge?.run).toContain('.ci-trusted-scripts/scripts/merge-bun-test-timings.mjs');
     const aggUpload = aggSteps.find((s) => s.uses?.startsWith('actions/upload-artifact@'));
     const aggCtx = (docsOnly: string, bunMode: string) => ({
       needs: { build: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
