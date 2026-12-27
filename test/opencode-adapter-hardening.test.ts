@@ -409,6 +409,63 @@ describe('SQLite malformed JSON isolation, path/null tolerance, V2 completion, a
     db.close();
   });
 
+  it('fails closed when a newer message row is malformed, then completes after a valid assistant (V1 and V2)', () => {
+    // V1: a completed assistant followed by a newer unparseable row must not
+    // be skipped in favor of the stale completion (that would emit completed
+    // while a newer turn state is unknown).
+    const db = openV1Db();
+    const sid = 'ses_poison_newest';
+    seedV1Session(db, { id: sid });
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('msg_ok', sid, 1100, JSON.stringify({ role: 'assistant', time: { completed: 1100 } }));
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('msg_bad', sid, 1200, '{malformed');
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(false);
+
+    // A later valid completed assistant closes the turn and releases the wait.
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('msg_ok2', sid, 1300, JSON.stringify({ role: 'assistant', time: { completed: 1300 } }));
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(true);
+    db.close();
+
+    // V2: a newer malformed row whose `type` column is NOT assistant would be
+    // skipped by the assistant query (which would then reuse the older
+    // completion); the newest-row parseability gate must still fail closed.
+    const v2Path = join(tmpRoot, 'v2-poison.db');
+    const v2 = openV2Db(v2Path);
+    const sid2 = 'ses_v2_poison';
+    seedV2Session(v2, { id: sid2 });
+    seedV2Message(v2, sid2, 'assistant', 1100, JSON.stringify({ time: { completed: 1100 } }), 1100);
+    seedV2Message(v2, sid2, 'user', 1200, '{malformed', 1200);
+    expect(isOpenCodeInitialPromptComplete(1000, sid2, 'v2', v2Path)).toBe(false);
+    seedV2Message(v2, sid2, 'assistant', 1300, JSON.stringify({ time: { completed: 1300 } }), 1300);
+    expect(isOpenCodeInitialPromptComplete(1000, sid2, 'v2', v2Path)).toBe(true);
+    v2.close();
+  });
+
+  it('does not treat JSON text inside a V2 string content element as a running object part', () => {
+    const v2Path = join(tmpRoot, 'v2-string.db');
+    const db = openV2Db(v2Path);
+    const sid = 'ses_v2_string';
+    seedV2Session(db, { id: sid });
+    // The element is a JSON string whose *contents* look like a running tool;
+    // it is model output text, not an object part, so completion is allowed.
+    seedV2Message(db, sid, 'assistant', 1100, JSON.stringify({
+      time: { completed: 1100 },
+      content: ['plain scalar', JSON.stringify({ state: { status: 'running' } })],
+    }), 1100);
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v2', v2Path)).toBe(true);
+
+    // A real object part is still detected as running.
+    db.prepare('DELETE FROM session_message WHERE session_id = ? AND type = ?').run(sid, 'assistant');
+    seedV2Message(db, sid, 'assistant', 1200, JSON.stringify({
+      time: { completed: 1200 },
+      content: [{ type: 'tool', state: { status: 'running' } }],
+    }), 1200);
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v2', v2Path)).toBe(false);
+    db.close();
+  });
+
   it('handles missing workingDir, null text parts, and malformed JSON in findOpenCodeOpeningSession', () => {
     const db = openV1Db();
     const missingDir = join(tmpRoot, 'deleted-workspace');
@@ -464,6 +521,35 @@ describe('SQLite malformed JSON isolation, path/null tolerance, V2 completion, a
     const sessions = listOpenCodeResumableSessions({ limit: 2 }, 'v1');
     expect(sessions.map((s) => s.cliSessionId)).toEqual(['ses_validA', 'ses_validB']);
     expect(sessions[0]).toMatchObject({ cwd: validDir, title: 'first valid', lastActivityAt: 500 });
+  });
+
+  it('scans past a large exclude set so /adopt still lists external sessions beyond the scan cap', () => {
+    // exclude holds every botmux-managed identity (can be thousands); exclusion
+    // must happen before limit truncation and the scan budget must cover them.
+    const db = openV1Db();
+    const validDir = join(tmpRoot, 'adopt-cwd');
+    mkdirSync(validDir, { recursive: true });
+    const exclude = new Set<string>();
+    let ts = 5000;
+    db.exec('BEGIN');
+    for (let i = 0; i < 2000; i++) {
+      const id = `ses_managed_${i}`;
+      exclude.add(id);
+      seedV1Session(db, { id, directory: validDir, timeCreated: ts, timeUpdated: ts });
+      ts -= 1;
+    }
+    const external: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const id = `ses_external_${i}`;
+      external.push(id);
+      seedV1Session(db, { id, directory: validDir, timeCreated: 1000 - i, timeUpdated: 1000 - i });
+    }
+    db.exec('COMMIT');
+    db.close();
+
+    const sessions = listOpenCodeResumableSessions({ limit: 20, exclude }, 'v1');
+    expect(sessions).toHaveLength(20);
+    expect(sessions.map((s) => s.cliSessionId).sort()).toEqual([...external].sort());
   });
 });
 

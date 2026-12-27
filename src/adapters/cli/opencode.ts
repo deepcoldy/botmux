@@ -374,10 +374,18 @@ export function isOpenCodeInitialPromptComplete(
 ): boolean {
   return withDb((db) => {
     if (kind === 'v2') {
+      // 最新一行若损坏（或不是可识别的 message），无法确认当前回合状态：
+      // 不能跳过它去采用更旧的 completed assistant——坏行可能属于更新的回合。
+      const latest = db.prepare(
+        "SELECT CASE WHEN json_valid(data) THEN type END AS type " +
+        'FROM session_message WHERE session_id = ? AND time_created > ? ' +
+        'ORDER BY time_created DESC, rowid DESC LIMIT 1',
+      ).get(cliSessionId, baseline) as { type?: string | null } | undefined;
+      if (latest && latest.type == null) return false;
       const assistant = db.prepare(
         "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
         "FROM session_message WHERE session_id = ? AND type = 'assistant' AND time_created > ? " +
-        'ORDER BY time_created DESC LIMIT 1',
+        'ORDER BY time_created DESC, rowid DESC LIMIT 1',
       ).get(cliSessionId, baseline) as { completed?: number | null } | undefined;
       if (assistant?.completed === undefined || assistant.completed === null) return false;
       const topLevelRunning = db.prepare(
@@ -392,18 +400,29 @@ export function isOpenCodeInitialPromptComplete(
         "json_each(CASE WHEN json_valid(m.data) THEN CASE WHEN json_type(m.data, '$.content') = 'array' " +
         "THEN json_extract(m.data, '$.content') ELSE json_array() END ELSE json_array() END) AS p " +
         'WHERE m.session_id = ? AND (m.time_created > ? OR m.time_updated > ?) ' +
+        // 只认 content 里真实的 object part；字符串元素（即使其文本恰好是一段
+        // JSON）是模型输出，不能二次解析成工具状态误判忙。
+        "  AND p.type = 'object' " +
         "  AND CASE WHEN json_valid(p.value) THEN json_extract(p.value, '$.state.status') END = 'running' " +
         'LIMIT 1',
       ).get(cliSessionId, baseline, baseline) as { busy?: number } | undefined;
       return !nestedRunning?.busy;
     }
 
+    // 最新一行损坏或缺 role 时无法确认当前回合已结束：不能跳过它去采用更旧的
+    // completed assistant——坏行可能属于更新的回合。继续等待有效行。
+    const latest = db.prepare(
+      "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END AS role " +
+      'FROM message WHERE session_id = ? AND time_created > ? ' +
+      'ORDER BY time_created DESC, rowid DESC LIMIT 1',
+    ).get(cliSessionId, baseline) as { role?: string | null } | undefined;
+    if (latest && latest.role == null) return false;
     const assistant = db.prepare(
       "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
       'FROM message ' +
       'WHERE session_id = ? AND time_created > ? ' +
       "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' " +
-      'ORDER BY time_created DESC LIMIT 1',
+      'ORDER BY time_created DESC, rowid DESC LIMIT 1',
     ).get(cliSessionId, baseline) as { completed?: number | null } | undefined;
     if (assistant?.completed === undefined || assistant.completed === null) return false;
     const runningTool = db.prepare(
@@ -603,8 +622,13 @@ export function listOpenCodeResumableSessions(opts: { limit: number; exclude?: R
   const targetLimit = Math.floor(limit);
   if (targetLimit <= 0) return [];
   const table = kind === 'v2' ? 'session_v2' : 'session';
-  const batchSize = Math.min(Math.max(targetLimit + (exclude?.size ?? 0), 32), 200);
-  const maxScanRows = Math.max(targetLimit * 20, batchSize * 5, 1000);
+  const excludeCount = exclude?.size ?? 0;
+  // 单页拉取上限（控制内存）；总扫描预算必须完整覆盖 exclude 集合——这些行只做
+  // Set 查找、不触发 stat。若预算小于 exclude 数量，大量较新的已接管会话会耗尽
+  // 游标，让 /adopt 漏掉排在后面的外部会话（旧实现一次取 limit + exclude.size）。
+  // 另留非法 id / 已删除目录行的余量，避免顶部坏行再次饿死 limit。
+  const pageSize = Math.min(Math.max(targetLimit + excludeCount, 32), 200);
+  const maxScanRows = targetLimit + excludeCount + Math.max(targetLimit * 20, 1000);
   return withDb((db) => {
     const stmt = db.prepare(
       `SELECT id, directory, title, time_updated AS timeUpdated FROM ${table} ` +
@@ -614,7 +638,7 @@ export function listOpenCodeResumableSessions(opts: { limit: number; exclude?: R
     const out: ResumableSession[] = [];
     let offset = 0;
     while (out.length < targetLimit && offset < maxScanRows) {
-      const fetchCount = Math.min(batchSize, maxScanRows - offset);
+      const fetchCount = Math.min(pageSize, maxScanRows - offset);
       const rows = stmt.all(fetchCount, offset) as {
         id?: string;
         directory?: string;
