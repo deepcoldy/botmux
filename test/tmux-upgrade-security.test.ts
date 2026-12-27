@@ -421,6 +421,101 @@ describe('SWITCH_NOW click revalidation fail-closed', () => {
     expect(h.deps.killServer).not.toHaveBeenCalled();
   });
 
+  it('rejects the original confirmation after an idle switch returns to waiting with new facts', async () => {
+    const h = makeHarness({
+      fanOutSuspend: vi.fn(async req => ({ candidates: 5, affected: req.dryRun ? 0 : 5, failed: 0 })),
+    }, { client: NEW, server: OLD, sessions: 1 });
+    await h.advisor.tick();
+    const originalNonce = h.store().card!.nonce;
+    const originalMessageId = h.store().card!.messageId;
+    await h.click(TMUX_UPGRADE_ACTION_SWITCH_IDLE);
+
+    h.state.facts = { ...h.state.facts, sessions: 5 };
+    await h.advisor.tick();
+    await vi.waitFor(() => expect(h.store().job).toBeUndefined());
+    expect(h.store().card?.model).toMatchObject({ phase: 'awaiting_idle', serverSessions: 5 });
+    expect(h.store().card?.nonce).not.toBe(originalNonce);
+
+    const replayed = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, {
+      nonce: originalNonce, messageId: originalMessageId,
+    });
+    expect(replayed).toHaveProperty('toast.type', 'warning');
+    expect(h.store().job).toBeUndefined();
+    expect(h.deps.killServer).not.toHaveBeenCalled();
+  });
+
+  it('rejects the original confirmation after an idle switch fails with new facts', async () => {
+    const h = makeHarness({
+      fanOutSuspend: vi.fn(async req => {
+        if (req.dryRun) return { candidates: 5, affected: 0, failed: 0 };
+        throw new Error('fanout failed');
+      }),
+    }, { client: NEW, server: OLD, sessions: 1 });
+    await h.advisor.tick();
+    const originalNonce = h.store().card!.nonce;
+    const originalMessageId = h.store().card!.messageId;
+    await h.click(TMUX_UPGRADE_ACTION_SWITCH_IDLE);
+
+    h.state.facts = { ...h.state.facts, sessions: 5 };
+    await h.advisor.tick();
+    await vi.waitFor(() => expect(h.store().job).toBeUndefined());
+    expect(h.store().card?.model).toMatchObject({ phase: 'switch_failed', serverSessions: 5 });
+    expect(h.store().card?.nonce).not.toBe(originalNonce);
+
+    const replayed = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, {
+      nonce: originalNonce, messageId: originalMessageId,
+    });
+    expect(replayed).toHaveProperty('toast.type', 'warning');
+    expect(h.store().job).toBeUndefined();
+  });
+
+  it('does not pair a failed final delivery model with the confirmed old nonce during dirty retry', async () => {
+    const expired = new Error('update expired');
+    const sent: any[] = [];
+    const delivered: any[] = [];
+    let updateAttempts = 0;
+    const h = makeHarness({
+      sendCard: vi.fn(async (_openId, raw) => {
+        if (sent.length > 0) throw new Error('replacement send failed');
+        const card = JSON.parse(raw);
+        sent.push(card);
+        return 'om_1';
+      }),
+      updateCard: vi.fn(async (_messageId, raw) => {
+        updateAttempts++;
+        if (updateAttempts === 1) throw expired;
+        delivered.push(JSON.parse(raw));
+      }),
+      isUpdateExpired: err => err === expired,
+      killServer: vi.fn(async () => {}),
+      progressPatchMs: 10_000_000,
+    }, { client: NEW, server: OLD, sessions: 1 });
+    (h.deps.fanOutSuspend as any).mockImplementation(async () => {
+      h.state.facts = { ...h.state.facts, sessions: 5 };
+      return { candidates: 1, affected: 0, failed: 0 };
+    });
+    await h.advisor.tick();
+    const confirmedNonce = h.store().card!.nonce;
+    const confirmedMessageId = h.store().card!.messageId;
+
+    const res: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+    expect(h.store().job?.kind).toBe('switch');
+    await res.afterAck();
+    expect(h.store().card?.model).toMatchObject({ phase: 'switch_failed', serverSessions: 5 });
+    expect(h.store().card?.dirty).toBe(true);
+    expect(h.store().card?.nonce).not.toBe(confirmedNonce);
+
+    await h.advisor.tick();
+    expect(delivered).toHaveLength(1);
+    expect(h.store().card?.dirty).toBeUndefined();
+    const replayed = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, {
+      nonce: confirmedNonce, messageId: confirmedMessageId,
+    });
+    expect(replayed).toHaveProperty('toast.type', 'warning');
+    expect(h.store().job).toBeUndefined();
+    expect(h.deps.killServer).toHaveBeenCalledTimes(1);
+  });
+
   it('does not let a tick that started during the click probe overwrite a newer done commit', async () => {
     const pending: TmuxFacts = { client: NEW, serverRunning: true, server: OLD, serverUnknown: false, sessions: 2 };
     const done: TmuxFacts = { client: NEW, serverRunning: false, server: null, serverUnknown: false, sessions: 0 };

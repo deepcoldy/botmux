@@ -206,14 +206,15 @@ const SWITCH_CONFIRMATION_PHASES: ReadonlySet<TmuxUpgradePhase> = new Set([
   'pending_switch', 'awaiting_idle', 'switch_failed',
 ]);
 
-/** Any delivery path that changes the destructive confirmation snapshot must
- *  also change its credential: tick, dirty retry, and job settlement included. */
+/** Any delivery path into or out of a switch-confirming card must rotate its
+ *  credential when the destructive snapshot changes, including intermediate
+ *  switching models. Unrelated upgrade-only cards keep their click credential. */
 function hasSwitchConfirmationDrift(before: TmuxUpgradeCardModel, after: TmuxUpgradeCardModel): boolean {
-  return SWITCH_CONFIRMATION_PHASES.has(after.phase)
-    && (before.socketName !== after.socketName
-      || before.client !== after.client
-      || before.server !== after.server
-      || before.serverSessions !== after.serverSessions);
+  if (!SWITCH_CONFIRMATION_PHASES.has(before.phase) && !SWITCH_CONFIRMATION_PHASES.has(after.phase)) return false;
+  return before.socketName !== after.socketName
+    || before.client !== after.client
+    || before.server !== after.server
+    || before.serverSessions !== after.serverSessions;
 }
 
 export function tmuxUpgradeStorePathIn(dataDir: string): string {
@@ -505,6 +506,16 @@ export class TmuxUpgradeAdvisor {
     return buildTmuxUpgradeCard(model, nonce, this.deps.locale());
   }
 
+  private nonceForModel(
+    existing: TmuxUpgradeCardRef,
+    model: TmuxUpgradeCardModel,
+    replacementNonce?: string,
+  ): string {
+    return replacementNonce ?? (hasSwitchConfirmationDrift(existing.model, model)
+      ? this.deps.newNonce?.() ?? randomBytes(9).toString('base64url')
+      : existing.nonce);
+  }
+
   private alive(pid: number | undefined, start: string | undefined): boolean {
     if (pid === undefined || (this.deps.processZombie ?? isLinuxZombie)(pid)) return false;
     const now = this.deps.processStart(pid);
@@ -629,9 +640,7 @@ export class TmuxUpgradeAdvisor {
   ): Promise<TmuxUpgradeCardRef> {
     const existing = this.ownCard(store);
     if (existing) {
-      const nonce = replacementNonce ?? (hasSwitchConfirmationDrift(existing.model, model)
-        ? this.deps.newNonce?.() ?? randomBytes(9).toString('base64url')
-        : existing.nonce);
+      const nonce = this.nonceForModel(existing, model, replacementNonce);
       const attempt = async (m: TmuxUpgradeCardModel) => {
         await this.deps.updateCard(existing.messageId, this.render(m, nonce));
       };
@@ -931,7 +940,11 @@ export class TmuxUpgradeAdvisor {
           this.deps.log(`final card not delivered: ${err instanceof Error ? err.message : String(err)}`);
           const latest = this.read();
           const card = this.ownCard(latest);
-          this.write({ ...latest, ...extra, ...(card ? { card: { ...card, model, dirty: true } } : {}) });
+          this.write({
+            ...latest,
+            ...extra,
+            ...(card ? { card: { ...card, nonce: this.nonceForModel(card, model), model, dirty: true } } : {}),
+          });
         }
       });
     } finally {
