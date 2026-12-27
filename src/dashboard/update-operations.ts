@@ -3,6 +3,8 @@ export interface DashboardUpdateResponse {
   body: Record<string, unknown>;
 }
 
+const MAX_OPERATIONS = 32;
+
 interface UpdateOperation {
   requestKey: string;
   operationId: string;
@@ -47,8 +49,23 @@ export class DashboardUpdateOperations {
     if (this.isRunning || this.options.isBusy?.()) {
       return { status: 409, body: { ok: false, error: 'update_in_flight' } };
     }
-    if (this.operations.size >= 32) {
-      return { status: 503, body: { ok: false, error: 'update_operation_capacity' } };
+    if (this.operations.size >= MAX_OPERATIONS) {
+      // The cap bounds retained results, not concurrent installs (those are
+      // rejected above). Evict the oldest completed record so history cannot
+      // block a fresh update; only running records would be ineligible, and
+      // that case already returned 409.
+      let oldestId: string | undefined;
+      let oldestCompletedAt = Number.POSITIVE_INFINITY;
+      for (const [id, operation] of this.operations) {
+        if (operation.completedAt !== undefined && operation.completedAt < oldestCompletedAt) {
+          oldestCompletedAt = operation.completedAt;
+          oldestId = id;
+        }
+      }
+      if (oldestId === undefined) {
+        return { status: 503, body: { ok: false, error: 'update_operation_capacity' } };
+      }
+      this.operations.delete(oldestId);
     }
     const operation: UpdateOperation = {
       operationId: id, requestKey, startedAt: (this.options.now ?? Date.now)(),

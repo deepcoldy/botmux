@@ -403,6 +403,17 @@ describe('background update result recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('stops polling immediately when the operation result endpoint rejects auth', async () => {
+    const fetchImpl = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/update/run')) {
+        return json(202, { ok: true, operationId: 'update-test' });
+      }
+      return json(401, { ok: false, error: 'unauthorized' });
+    });
+    await expect(fetchBotmuxUpdate(fetchImpl)).rejects.toMatchObject({ code: 'update_result_unknown' });
+    expect(fetchImpl.mock.calls.filter(([path]) => path.startsWith('/api/update/operations/'))).toHaveLength(1);
+  });
+
   it('keeps a completed installer failure as a failure and does not restart', async () => {
     let id = '';
     const paths: string[] = [];

@@ -168,6 +168,9 @@ export async function fetchBotmuxUpdate(fetchImpl: FetchLike, init: RequestInit 
         if (status.status === 401 || status.status === 403) throw unknownUpdateResult();
       } catch (error) {
         if (error instanceof Error && error.message === 'Invalid update response') throw error;
+        // Auth loss is terminal for this session; do not burn the full deadline
+        // polling a result the caller cannot read.
+        if (error instanceof Error && (error as { code?: unknown }).code === 'update_result_unknown') throw error;
         // A missing result after a Dashboard restart and transient failures are
         // unknown outcomes, not evidence that the installer failed.
       }

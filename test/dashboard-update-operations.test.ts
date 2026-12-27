@@ -52,4 +52,22 @@ describe('Dashboard update operation ownership', () => {
     expect(operations.start('b', '', async () => ({ status: 200, body: {} }))).toMatchObject({ status: 202 });
     await vi.advanceTimersByTimeAsync(0);
   });
+
+  it('evicts the oldest completed record at capacity instead of blocking a new update', async () => {
+    vi.useFakeTimers();
+    const operations = new DashboardUpdateOperations();
+    const execute = async () => ({ status: 200, body: { ok: true } });
+    const idAt = (i: number) => `${String(i).padStart(8, '0')}-0000-4000-8000-000000000000`;
+    for (let i = 0; i < 32; i++) {
+      expect(operations.start(idAt(i), '', execute).status).toBe(202);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(operations.get(idAt(0)).body.state).toBe('completed');
+    const next = operations.start('99999999-9999-4999-8999-999999999999', '', execute);
+    expect(next.status).toBe(202);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(operations.get(idAt(0))).toMatchObject({ status: 404 });
+    expect(operations.get(idAt(31)).body.state).toBe('completed');
+    expect(operations.get('99999999-9999-4999-8999-999999999999').body.state).toBe('completed');
+  });
 });
