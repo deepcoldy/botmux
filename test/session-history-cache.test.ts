@@ -1040,4 +1040,438 @@ describe('daemon session-history memory and persistent cache', () => {
     const row = (snap?.messages as StructuredHistoryMessage[] | undefined)?.find(m => m.messageId === 'om_bytes');
     expect(row?.content).toContain('new-');
   });
+
+  it('skips a queued stale unredacted persist after quarantineStaleDiskSnapshot and preserves the .quarantined marker', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const current = session('s-quarantine-stale-persist');
+    const blocker = session('s-quarantine-blocker');
+    const targetFile = cacheFile(directory, current.sessionId);
+    const markerFile = `${targetFile}.quarantined`;
+    const targetLeaf = `${createHash('sha256').update(current.sessionId).digest('hex')}.json`;
+    const blockerLeaf = `${createHash('sha256').update(blocker.sessionId).digest('hex')}.json`;
+
+    // 1) Seed an initial on-disk snapshot so quarantine produces a real .quarantined marker.
+    cache.store(current, 'cli_history', { messages: [text('om_seed', 'INITIAL_DISK_SECRET')] });
+    expect(await cache.flushSessionNow(current.sessionId)).toBe(true);
+    expect(existsSync(targetFile)).toBe(true);
+
+    // 2) Park writeChain behind another session's real rename I/O.
+    const originalRename = fs.rename;
+    let staleTargetWrites = 0;
+    let markBlockerStarted!: () => void;
+    let releaseBlocker!: () => void;
+    const blockerStarted = new Promise<void>(resolve => { markBlockerStarted = resolve; });
+    const blockerGate = new Promise<void>(resolve => { releaseBlocker = resolve; });
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (src: any, dest: any) => {
+      const destStr = String(dest);
+      if (destStr.endsWith(blockerLeaf)) {
+        markBlockerStarted();
+        await blockerGate;
+      }
+      if (destStr.endsWith(targetLeaf)) {
+        staleTargetWrites += 1;
+      }
+      return originalRename(src, dest);
+    }) as any);
+
+    try {
+      cache.store(blocker, 'cli_history', { messages: [text('om_blk', 'blocker')] });
+      const blockerFlush = cache.flushSessionNow(blocker.sessionId);
+      await blockerStarted;
+
+      // 3) Store a stale unredacted snapshot while writeChain is parked and wait
+      //    for its debounce callback to enqueue onto writeChain.
+      cache.store(current, 'cli_history', { messages: [text('om_raw', 'STALE_UNREDACTED_SECRET')] });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      // 4) Quarantine while the stale persist is still queued on writeChain.
+      const quarantinePromise = cache.quarantineStaleDiskSnapshot(current.sessionId);
+
+      // 5) Release the blocker and let writeChain drain completely.
+      releaseBlocker();
+      await Promise.all([blockerFlush, quarantinePromise]);
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      expect(staleTargetWrites).toBe(0);
+      expect(existsSync(targetFile)).toBe(false);
+      expect(existsSync(markerFile)).toBe(true);
+      expect(await cache.read(current, 'cli_history')).toBeUndefined();
+
+      const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+      expect(await restarted.read(current, 'cli_history')).toBeUndefined();
+      const remainingJson = readdirSync(directory)
+        .filter(name => name.endsWith('.json'))
+        .map(name => readFileSync(join(directory, name), 'utf8'))
+        .join('\n');
+      expect(remainingJson).not.toContain('STALE_UNREDACTED_SECRET');
+    } finally {
+      releaseBlocker?.();
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('serializes quarantineStaleDiskSnapshot behind an in-flight persist and never clears quarantine marks', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const current = session('s-quarantine-inflight-order');
+    const targetFile = cacheFile(directory, current.sessionId);
+    const markerFile = `${targetFile}.quarantined`;
+    const targetLeaf = `${createHash('sha256').update(current.sessionId).digest('hex')}.json`;
+
+    const originalRename = fs.rename;
+    const events: string[] = [];
+    let markPersistInFlight!: () => void;
+    let releasePersist!: () => void;
+    const persistInFlight = new Promise<void>(resolve => { markPersistInFlight = resolve; });
+    const persistGate = new Promise<void>(resolve => { releasePersist = resolve; });
+    let intercepted = false;
+
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (src: any, dest: any) => {
+      const destStr = String(dest);
+      if (!intercepted && destStr.endsWith(targetLeaf)) {
+        intercepted = true;
+        events.push('persist-rename-start');
+        markPersistInFlight();
+        await persistGate;
+        const result = await originalRename(src, dest);
+        events.push('persist-rename-end');
+        return result;
+      }
+      if (destStr.endsWith(`${targetLeaf}.quarantined`)) {
+        events.push('quarantine-rename-start');
+        const result = await originalRename(src, dest);
+        events.push('quarantine-rename-end');
+        return result;
+      }
+      return originalRename(src, dest);
+    }) as any);
+
+    try {
+      cache.store(current, 'cli_history', { messages: [text('om_inflight', 'INFLIGHT_RAW_SECRET')] });
+      await persistInFlight;
+
+      // Quarantine starts while the unredacted atomicWriteFile rename is in flight.
+      const quarantinePromise = cache.quarantineStaleDiskSnapshot(current.sessionId);
+      // Same-process read must fail closed immediately even before I/O completes.
+      expect(await cache.read(current, 'cli_history')).toBeUndefined();
+
+      releasePersist();
+      expect(await quarantinePromise).toBe(true);
+
+      // Total order on writeChain: in-flight persist completes strictly before
+      // quarantine renames the file away, and persist does not strip quarantine state.
+      expect(events).toEqual([
+        'persist-rename-start',
+        'persist-rename-end',
+        'quarantine-rename-start',
+        'quarantine-rename-end',
+      ]);
+      expect(existsSync(targetFile)).toBe(false);
+      expect(existsSync(markerFile)).toBe(true);
+      expect(await cache.read(current, 'cli_history')).toBeUndefined();
+
+      const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+      expect(await restarted.read(current, 'cli_history')).toBeUndefined();
+    } finally {
+      releasePersist?.();
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('does not let a queued flushUnflushed write resurrect sensitive data after quarantine', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-evict-quarantine');
+    const blocker = session('s-evict-blocker');
+    const targetFile = cacheFile(directory, current.sessionId);
+    const markerFile = `${targetFile}.quarantined`;
+    const blockerLeaf = `${createHash('sha256').update(blocker.sessionId).digest('hex')}.json`;
+
+    cache.store(current, 'cli_history', { messages: [text('om_seed', 'OLD_EVICT_DISK_SECRET')] });
+    expect(await cache.flushSessionNow(current.sessionId)).toBe(true);
+
+    const originalRename = fs.rename;
+    let markBlockerStarted!: () => void;
+    let releaseBlocker!: () => void;
+    const blockerStarted = new Promise<void>(resolve => { markBlockerStarted = resolve; });
+    const blockerGate = new Promise<void>(resolve => { releaseBlocker = resolve; });
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (src: any, dest: any) => {
+      if (String(dest).endsWith(blockerLeaf)) {
+        markBlockerStarted();
+        await blockerGate;
+      }
+      return originalRename(src, dest);
+    }) as any);
+
+    try {
+      cache.store(blocker, 'cli_history', { messages: [text('om_b', 'blk')] });
+      const blockerFlush = cache.flushSessionNow(blocker.sessionId);
+      await blockerStarted;
+
+      // Put an unredacted pending snapshot on `current`, then overflow the 64-timer cap
+      // so `store()` evicts `current`'s timer and queues `flushUnflushed(current)`.
+      cache.store(current, 'cli_history', { messages: [text('om_raw', 'EVICTED_UNFLUSHED_SECRET')] });
+      for (let i = 0; i < 64; i += 1) {
+        cache.store(session(`s-evict-fill-${i}`), 'cli_history', { messages: [text(`om_f_${i}`, 'fill')] });
+      }
+
+      const quarantinePromise = cache.quarantineStaleDiskSnapshot(current.sessionId);
+      releaseBlocker();
+      await Promise.all([blockerFlush, quarantinePromise]);
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      expect(existsSync(targetFile)).toBe(false);
+      expect(existsSync(markerFile)).toBe(true);
+      expect(await cache.read(current, 'cli_history')).toBeUndefined();
+      const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+      expect(await restarted.read(current, 'cli_history')).toBeUndefined();
+    } finally {
+      releaseBlocker?.();
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('prevents a lagging debounced write from overwriting a newer snapshot on disk', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+    const current = session('s-stale-debounce-v1-v2');
+    const blocker = session('s-stale-debounce-blocker');
+    const targetFile = cacheFile(directory, current.sessionId);
+    const targetLeaf = `${createHash('sha256').update(current.sessionId).digest('hex')}.json`;
+    const blockerLeaf = `${createHash('sha256').update(blocker.sessionId).digest('hex')}.json`;
+
+    const originalRename = fs.rename;
+    const writtenBodies: string[] = [];
+    let markBlockerStarted!: () => void;
+    let releaseBlocker!: () => void;
+    const blockerStarted = new Promise<void>(resolve => { markBlockerStarted = resolve; });
+    const blockerGate = new Promise<void>(resolve => { releaseBlocker = resolve; });
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation((async (src: any, dest: any) => {
+      const destStr = String(dest);
+      if (destStr.endsWith(blockerLeaf)) {
+        markBlockerStarted();
+        await blockerGate;
+      }
+      const result = await originalRename(src, dest);
+      if (destStr.endsWith(targetLeaf)) {
+        writtenBodies.push(readFileSync(targetFile, 'utf8'));
+      }
+      return result;
+    }) as any);
+
+    try {
+      cache.store(blocker, 'cli_history', { messages: [text('om_blk', 'blk')] });
+      const blockerFlush = cache.flushSessionNow(blocker.sessionId);
+      await blockerStarted;
+
+      // v1 debounce fires and queues onto writeChain while writeChain is blocked.
+      cache.store(current, 'cli_history', { messages: [text('om_v', 'STALE_V1_BODY')] });
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      // v2 supersedes v1 before writeChain drains.
+      cache.store(current, 'cli_history', { messages: [text('om_v', 'FRESH_V2_BODY')] });
+      const v2Flush = cache.flushSessionNow(current.sessionId);
+
+      releaseBlocker();
+      await Promise.all([blockerFlush, v2Flush]);
+      await new Promise(resolve => setTimeout(resolve, 25));
+
+      // v1 must have been short-circuited without ever hitting disk; only v2 persisted.
+      expect(writtenBodies).toHaveLength(1);
+      expect(writtenBodies[0]).toContain('FRESH_V2_BODY');
+      expect(writtenBodies[0]).not.toContain('STALE_V1_BODY');
+
+      const restarted = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 0 });
+      const snap = await restarted.read(current, 'cli_history');
+      const row = (snap?.messages as StructuredHistoryMessage[])[0];
+      expect(row?.content).toBe('FRESH_V2_BODY');
+    } finally {
+      releaseBlocker?.();
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('enforces sticky protectedRedacted invariant in patchCachedMessage while allowing safe state merges', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-sticky-patch-cached');
+    const approvedTitle = `${PROTECTED_TITLE_PREFIX} Confidential Summary`;
+
+    cache.store(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_pc',
+        senderId: 'ou_bot',
+        senderType: 'app',
+        senderName: 'Bot',
+        msgType: 'text',
+        content: approvedTitle,
+        createTime: 100,
+        updateTime: 1000,
+        protectedRedacted: true,
+        parts: [{ type: 'text', text: approvedTitle }],
+      }],
+    });
+
+    // Malicious/buggy callback attempts to replace content/card/parts and drop protectedRedacted,
+    // while legitimately setting deleted: true and advancing updateTime.
+    const patched = cache.patchCachedMessage(current, 'cli_history', 'om_pc', message => ({
+      ...message,
+      msgType: 'interactive',
+      content: 'LEAKED_PATCH_CACHED_SECRET',
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'LEAKED_CARD_SECRET' }] },
+      parts: [{ type: 'text', text: 'LEAKED_PARTS_SECRET' }],
+      protectedRedacted: undefined,
+      protectionFence: true,
+      deleted: true,
+      updateTime: 5000,
+    }));
+    expect(patched).toBe(true);
+
+    let row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_pc')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.protectionFence).toBeUndefined();
+    expect(row.msgType).toBe('text');
+    expect(row.content).toBe(approvedTitle);
+    expect(row.card).toBeUndefined();
+    expect(row.cardFence).toBeUndefined();
+    expect(row.parts).toEqual([{ type: 'text', text: approvedTitle }]);
+    expect(row.deleted).toBe(true);
+    expect(row.updateTime).toBe(5000);
+    expect(JSON.stringify(row)).not.toContain('LEAKED_');
+
+    // Recall must stay sticky even if a later patch tries to clear deleted or rewrite title
+    // with a higher updateTime and protectedRedacted: true.
+    cache.patchCachedMessage(current, 'cli_history', 'om_pc', message => ({
+      ...message,
+      content: `${PROTECTED_TITLE_PREFIX} FORGED_TITLE`,
+      deleted: false,
+      updateTime: 9000,
+      protectedRedacted: true,
+    }));
+    row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_pc')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.deleted).toBe(true);
+    expect(row.updateTime).toBe(9000);
+    expect(row.content).toBe(approvedTitle);
+  });
+
+  it('enforces sticky protectedRedacted invariant in patchMessage across memory and disk recovery', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, memoryMaxBytes: 1, writeDebounceMs: 0 });
+    const current = session('s-sticky-patch-msg');
+
+    cache.store(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_pm',
+        senderId: 'ou_bot',
+        senderType: 'app',
+        msgType: 'text',
+        content: PROTECTED_RESULT_PLACEHOLDER,
+        createTime: 100,
+        updateTime: 1000,
+        protectedRedacted: true,
+        parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+      }],
+    });
+    expect(await cache.flushSessionNow(current.sessionId)).toBe(true);
+
+    // Recover from disk and attempt to overwrite content/card/parts and drop protectedRedacted.
+    const ok = await cache.patchMessage(current, 'cli_history', 'om_pm', message => ({
+      ...message,
+      msgType: 'interactive',
+      content: 'LEAKED_PATCH_MSG_SECRET',
+      card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'LEAKED_PATCH_MSG_CARD' }] },
+      parts: [{ type: 'system', text: '此消息已撤回' }],
+      protectedRedacted: false as any,
+      deleted: true,
+      updateTime: 6000,
+    }));
+    expect(ok).toBe(true);
+
+    const row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_pm')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.msgType).toBe('text');
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.card).toBeUndefined();
+    expect(row.parts).toEqual([{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }]);
+    expect(row.deleted).toBe(true);
+    expect(row.updateTime).toBe(6000);
+    expect(JSON.stringify(row)).not.toContain('LEAKED_PATCH_MSG');
+  });
+
+  it('enforces sticky protectedRedacted invariant in direct store() calls against unflagged overwrites', async () => {
+    const directory = tempDirectory();
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const current = session('s-sticky-store');
+
+    cache.store(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_st',
+        senderId: 'ou_bot',
+        senderType: 'app',
+        msgType: 'text',
+        content: PROTECTED_RESULT_PLACEHOLDER,
+        createTime: 100,
+        updateTime: 1000,
+        protectedRedacted: true,
+        parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+      }],
+    });
+
+    // Direct store() with an unflagged raw payload (and even a forged title prefix)
+    // must never overwrite the already-protected row or drop protectedRedacted.
+    cache.store(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_st',
+        senderId: 'ou_bot',
+        senderType: 'app',
+        msgType: 'interactive',
+        content: `${PROTECTED_TITLE_PREFIX} FORGED_UNFLAGGED_TITLE`,
+        createTime: 100,
+        updateTime: 9000,
+        deleted: true,
+        card: { schema: '2.0', elements: [{ tag: 'markdown', content: 'STORE_LEAK_SECRET' }] },
+        parts: [{ type: 'image', imageKey: 'img_store_leak' }],
+      }],
+    });
+
+    let row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_st')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.msgType).toBe('text');
+    expect(row.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+    expect(row.card).toBeUndefined();
+    expect(row.parts).toEqual([{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }]);
+    expect(row.deleted).toBe(true);
+    expect(JSON.stringify(row)).not.toContain('STORE_LEAK_SECRET');
+    expect(JSON.stringify(row)).not.toContain('FORGED_UNFLAGGED_TITLE');
+    expect(JSON.stringify(row)).not.toContain('img_store_leak');
+
+    // Positive control: an explicitly protected newer approved title projection is allowed
+    // while keeping deleted sticky.
+    const approvedTitle = `${PROTECTED_TITLE_PREFIX} Approved Newer Title`;
+    cache.store(current, 'cli_history', {
+      messages: [{
+        messageId: 'om_st',
+        senderId: 'ou_bot',
+        senderType: 'app',
+        msgType: 'text',
+        content: approvedTitle,
+        createTime: 100,
+        updateTime: 10000,
+        protectedRedacted: true,
+        parts: [{ type: 'text', text: approvedTitle }],
+      }],
+    });
+    row = ((await cache.read(current, 'cli_history'))?.messages as StructuredHistoryMessage[])
+      .find(m => m.messageId === 'om_st')!;
+    expect(row.protectedRedacted).toBe(true);
+    expect(row.deleted).toBe(true);
+    expect(row.content).toBe(approvedTitle);
+    expect(row.parts).toEqual([{ type: 'text', text: approvedTitle }]);
+  });
 });

@@ -31,6 +31,8 @@ const CACHE_FILE_RE = /^[a-f0-9]{64}\.json$/;
 interface UnflushedEntry {
   json: string;
   at: number;
+  version: number;
+  versionRecord: { value: number };
 }
 
 interface CacheBinding {
@@ -271,6 +273,85 @@ export function toProtectedProjection(message: StructuredHistoryMessage, transie
 /** Sticky protection: any merge involving a protected message stays collapsed. */
 function isProtected(message: StructuredHistoryMessage | undefined): boolean {
   return message?.protectedRedacted === true;
+}
+
+function mergeProtectedUpdateTime(
+  previous: StructuredHistoryMessage,
+  incoming: StructuredHistoryMessage,
+): number | undefined {
+  const prevV = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+  const inV = typeof incoming.updateTime === 'number' ? incoming.updateTime : undefined;
+  if (prevV === undefined) return inV;
+  if (inV === undefined) return prevV;
+  return Math.max(prevV, inV);
+}
+
+/**
+ * Sticky-protection guard for local patch callbacks (patchCachedMessage / patchMessage):
+ * once `previous.protectedRedacted === true`, never allow any callback to overwrite
+ * content/card/parts or drop the protection flag. Only safe state/presentation
+ * metadata (sticky `deleted`, monotonic `updateTime`, sender display info, `liveTail`)
+ * may be merged onto `previous`'s canonical protected projection.
+ */
+function enforceStickyProtectedPatch(
+  previous: StructuredHistoryMessage,
+  updated: StructuredHistoryMessage,
+): StructuredHistoryMessage {
+  if (previous.protectedRedacted === true) {
+    const updateTime = mergeProtectedUpdateTime(previous, updated);
+    return toProtectedProjection({
+      ...previous,
+      senderName: previous.senderName ?? updated.senderName,
+      senderAvatar: previous.senderAvatar ?? updated.senderAvatar,
+      avatarUrl: previous.avatarUrl ?? updated.avatarUrl,
+      ...(updateTime !== undefined ? { updateTime } : {}),
+      deleted: Boolean(previous.deleted || updated.deleted),
+      liveTail: Boolean(previous.liveTail || updated.liveTail),
+    });
+  }
+  if (updated.protectedRedacted === true) {
+    return toProtectedProjection({
+      ...updated,
+      deleted: Boolean(previous.deleted || updated.deleted),
+    });
+  }
+  return updated;
+}
+
+/**
+ * Sticky-protection guard for whole-snapshot `store()` writes: an already-protected
+ * cached row cannot lose its protection flag or have content/card/parts overwritten
+ * by an unflagged incoming row. When incoming is itself explicitly marked protected
+ * (e.g. a newer redactor-approved title-only projection), prefer the non-stale
+ * canonical protected projection while keeping recall (`deleted`) sticky.
+ */
+function enforceStickyProtectedStore(
+  previous: StructuredHistoryMessage | undefined,
+  incoming: StructuredHistoryMessage,
+): StructuredHistoryMessage {
+  if (previous?.protectedRedacted === true) {
+    let base = previous;
+    if (incoming.protectedRedacted === true) {
+      const prevV = typeof previous.updateTime === 'number' ? previous.updateTime : undefined;
+      const inV = typeof incoming.updateTime === 'number' ? incoming.updateTime : undefined;
+      const previousIsNewer = prevV !== undefined && (inV === undefined || prevV > inV);
+      if (!previousIsNewer) base = incoming;
+    }
+    const updateTime = mergeProtectedUpdateTime(previous, incoming);
+    return toProtectedProjection({
+      ...base,
+      senderName: previous.senderName ?? incoming.senderName,
+      senderAvatar: previous.senderAvatar ?? incoming.senderAvatar,
+      avatarUrl: previous.avatarUrl ?? incoming.avatarUrl,
+      ...(updateTime !== undefined ? { updateTime } : {}),
+      deleted: Boolean(previous.deleted || incoming.deleted),
+      liveTail: Boolean(incoming.liveTail),
+    });
+  }
+  if (incoming.protectedRedacted === true) {
+    return toProtectedProjection(incoming);
+  }
+  return incoming;
 }
 
 /**
@@ -522,6 +603,8 @@ export class DaemonSessionHistoryCache {
   private readonly writeDebounceMs: number;
   private readonly memory = new Map<string, MemoryEntry>();
   private readonly writeVersions = new Map<string, { value: number }>();
+  private readonly quarantinedVersions = new Map<string, number>();
+  private nextWriteVersion = 0;
   private readonly disk = new Map<string, DiskEntry>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   /**
@@ -656,6 +739,7 @@ export class DaemonSessionHistoryCache {
       // mutation (write/unlink/marker) failed and the raw file survived, a restart
       // must not serve a snapshot containing a currently-protected message.
       if (await this.diskSnapshotIsProtected(snapshot)) return undefined;
+      if (await this.isQuarantinedDisk(session.sessionId)) return undefined;
       this.promoteDisk(session.sessionId);
       const currentVersion = this.writeVersions.get(session.sessionId);
       if (currentVersion !== versionRecord || currentVersion.value !== versionAtStart) {
@@ -680,11 +764,16 @@ export class DaemonSessionHistoryCache {
   }): boolean {
     if (!Array.isArray(body.messages)) return false;
     const binding = bindingFor(session, larkAppId);
+    const existingProtected = this.existingProtectedMessages(binding);
     const sourceMessages = body.messages as StructuredHistoryMessage[];
     let messages = sourceMessages.slice(-this.maxMessages)
-      // Collapse protected messages BEFORE size projection so a large pre-redaction
+      // Enforce sticky protection against already-protected cached rows AND
+      // collapse protected messages BEFORE size projection so a large pre-redaction
       // payload cannot survive truncation/summary with secret content.
-      .map(message => (message.protectedRedacted === true ? toProtectedProjection(message) : message))
+      .map(message => enforceStickyProtectedStore(
+        message?.messageId ? existingProtected.get(message.messageId) : undefined,
+        message,
+      ))
       .map(message => persistableMessage(message as StructuredHistoryMessage))
       .filter((message): message is StructuredHistoryMessage => Boolean(message))
       .map(message => this.applyRecallTombstone(message));
@@ -721,22 +810,24 @@ export class DaemonSessionHistoryCache {
     }
     if (!snapshot || Buffer.byteLength(json, 'utf8') > this.sessionMaxBytes) return false;
 
-    this.writeVersionFor(session.sessionId).value += 1;
+    const { version, record: versionRecord } = this.bumpWriteVersion(session.sessionId);
     this.remember(snapshot, json);
-    this.rememberUnflushed(session.sessionId, json);
+    this.rememberUnflushed(session.sessionId, json, version, versionRecord);
     const previousTimer = this.timers.get(session.sessionId);
     if (previousTimer) {
       clearTimeout(previousTimer);
       this.timers.delete(session.sessionId);
     }
     const timer = setTimeout(() => {
-      this.timers.delete(session.sessionId);
-      const persist = () => this.persist(snapshot!, json).then(() => {
-        // Only clear when no newer store has replaced this snapshot.
-        if (this.unflushed.get(session.sessionId)?.json === json) {
+      if (this.timers.get(session.sessionId) === timer) this.timers.delete(session.sessionId);
+      const persist = async () => {
+        if (!this.canPersistVersion(session.sessionId, version, versionRecord)) return;
+        const persisted = (await this.persist(snapshot!, json, version, versionRecord)) !== false;
+        // Only clear when this exact version persisted and no newer store replaced it.
+        if (persisted && this.unflushed.get(session.sessionId)?.version === version) {
           this.unflushed.delete(session.sessionId);
         }
-      });
+      };
       this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
     }, this.writeDebounceMs);
     (timer as { unref?: () => void }).unref?.();
@@ -892,12 +983,13 @@ export class DaemonSessionHistoryCache {
     const previous = current.messages[index]!;
     const updated = update(previous);
     if (!updated || updated.messageId !== messageId) return false;
+    const guarded = enforceStickyProtectedPatch(previous, updated);
     // Stamp a per-message fence that lives with the snapshot (bounded by
     // message/session eviction) so an async invalidation can detect a newer
     // synchronous card frame without an unbounded external version map.
-    const fenced: StructuredHistoryMessage = updated.card
-      ? { ...updated, cardFence: (previous.cardFence ?? 0) + 1 }
-      : updated;
+    const fenced: StructuredHistoryMessage = guarded.card
+      ? { ...guarded, cardFence: (previous.cardFence ?? 0) + 1 }
+      : guarded;
     const messages = [...current.messages];
     messages[index] = fenced;
     return this.store(session, larkAppId, { ...current, messages });
@@ -921,10 +1013,11 @@ export class DaemonSessionHistoryCache {
         const messages = current.messages as StructuredHistoryMessage[];
         const index = messages.findIndex(message => message.messageId === messageId);
         if (index < 0) return false;
-        const updated = update(messages[index]!);
+        const previous = messages[index]!;
+        const updated = update(previous);
         if (!updated || updated.messageId !== messageId) return false;
         const nextMessages = [...messages];
-        nextMessages[index] = updated;
+        nextMessages[index] = enforceStickyProtectedPatch(previous, updated);
         return this.store(session, larkAppId, { ...current, messages: nextMessages });
       }
       return false;
@@ -1038,6 +1131,7 @@ export class DaemonSessionHistoryCache {
         const index = messages.findIndex(message => message.messageId === messageId);
         if (index < 0) return false;
         const target = messages[index]!;
+        if (target.protectedRedacted === true) return false;
         const nextMessage: StructuredHistoryMessage = {
           ...target,
           card: undefined,
@@ -1089,6 +1183,13 @@ export class DaemonSessionHistoryCache {
     // NOT yet marked deleted is a resurrection: force deletion and drop the
     // recalled content/card/resources so it cannot become visible again.
     if (message.deleted === true) return message;
+    if (message.protectedRedacted === true) {
+      return toProtectedProjection({
+        ...message,
+        deleted: true,
+        ...(tomb.recallTime !== undefined ? { updateTime: tomb.recallTime } : {}),
+      });
+    }
     return {
       ...message,
       deleted: true,
@@ -1129,6 +1230,66 @@ export class DaemonSessionHistoryCache {
       this.writeVersions.delete(oldest);
     }
     return created;
+  }
+
+  private bumpWriteVersion(sessionId: string): { version: number; record: { value: number } } {
+    const record = this.writeVersionFor(sessionId);
+    const version = ++this.nextWriteVersion;
+    record.value = version;
+    return { version, record };
+  }
+
+  private recordQuarantinedVersion(sessionId: string, version: number): void {
+    const existing = this.quarantinedVersions.get(sessionId);
+    const next = existing !== undefined ? Math.max(existing, version) : version;
+    this.quarantinedVersions.delete(sessionId);
+    this.quarantinedVersions.set(sessionId, next);
+    while (this.quarantinedVersions.size > DAEMON_HISTORY_MAX_SESSIONS * 4) {
+      const oldest = this.quarantinedVersions.keys().next().value;
+      if (oldest === undefined) break;
+      this.quarantinedVersions.delete(oldest);
+    }
+  }
+
+  private isQuarantinedVersion(sessionId: string, version: number): boolean {
+    const quarantinedVersion = this.quarantinedVersions.get(sessionId);
+    return quarantinedVersion !== undefined && version <= quarantinedVersion;
+  }
+
+  private canPersistVersion(
+    sessionId: string,
+    version: number,
+    versionRecord?: { value: number },
+  ): boolean {
+    if (this.isQuarantinedVersion(sessionId, version)) return false;
+    if (versionRecord && versionRecord.value !== version) return false;
+    const current = this.writeVersions.get(sessionId);
+    if (current && current.value !== version) return false;
+    return true;
+  }
+
+  private existingProtectedMessages(binding: CacheBinding): Map<string, StructuredHistoryMessage> {
+    const protectedById = new Map<string, StructuredHistoryMessage>();
+    const collect = (snapshot: DaemonHistorySnapshot | undefined) => {
+      if (!snapshot) return;
+      for (const message of snapshot.messages) {
+        if (message?.messageId && message.protectedRedacted === true && !protectedById.has(message.messageId)) {
+          protectedById.set(message.messageId, message);
+        }
+      }
+    };
+    collect(this.readMemory(binding));
+    const pending = this.unflushed.get(binding.sessionId);
+    if (pending) {
+      try {
+        const parsed: unknown = JSON.parse(pending.json);
+        if (validSnapshot(parsed) && bindingMatches(parsed.binding, binding)
+          && !this.isExpired(parsed.savedAt)) {
+          collect(parsed);
+        }
+      } catch { /* ignore */ }
+    }
+    return protectedById;
   }
 
   private readMemory(binding: CacheBinding): DaemonHistorySnapshot | undefined {
@@ -1247,7 +1408,12 @@ export class DaemonSessionHistoryCache {
     }
   }
 
-  private rememberUnflushed(sessionId: string, json: string): void {
+  private rememberUnflushed(
+    sessionId: string,
+    json: string,
+    version: number,
+    versionRecord: { value: number },
+  ): void {
     const now = this.now();
     // Expire stale mirrors first (disk has been failing / timer never drained).
     for (const [id, entry] of this.unflushed) {
@@ -1257,7 +1423,7 @@ export class DaemonSessionHistoryCache {
     // existing key in place would leave a recently merged session as the oldest
     // eviction candidate.
     this.unflushed.delete(sessionId);
-    this.unflushed.set(sessionId, { json, at: now });
+    this.unflushed.set(sessionId, { json, at: now, version, versionRecord });
     let bytes = 0;
     for (const entry of this.unflushed.values()) bytes += Buffer.byteLength(entry.json, 'utf8');
     // Evict oldest insertion order until both budgets hold. These mirrors are
@@ -1282,10 +1448,12 @@ export class DaemonSessionHistoryCache {
     } catch {
       return;
     }
-    const json = entry.json;
-    const persist = () => this.persist(snapshot, json).then(() => {
-      if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
-    });
+    const { json, version, versionRecord } = entry;
+    const persist = async () => {
+      if (!this.canPersistVersion(sessionId, version, versionRecord)) return;
+      const persisted = (await this.persist(snapshot, json, version, versionRecord)) !== false;
+      if (persisted && this.unflushed.get(sessionId)?.version === version) this.unflushed.delete(sessionId);
+    };
     this.writeChain = this.writeChain.then(persist, persist).catch(() => { /* best-effort disk */ });
   }
 
@@ -1319,12 +1487,15 @@ export class DaemonSessionHistoryCache {
     } catch {
       return false;
     }
-    const json = entry.json;
+    const { json, version, versionRecord } = entry;
+    let persisted = false;
     const write = this.writeChain.then(async () => {
+      if (!this.canPersistVersion(sessionId, version, versionRecord)) return;
       let lastError: unknown;
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!this.canPersistVersion(sessionId, version, versionRecord)) return;
         try {
-          await this.persist(snapshot, json);
+          persisted = (await this.persist(snapshot, json, version, versionRecord)) !== false;
           lastError = undefined;
           break;
         } catch (error) {
@@ -1340,7 +1511,8 @@ export class DaemonSessionHistoryCache {
     } catch {
       return false;
     }
-    if (this.unflushed.get(sessionId)?.json === json) this.unflushed.delete(sessionId);
+    if (!persisted) return false;
+    if (this.unflushed.get(sessionId)?.version === version) this.unflushed.delete(sessionId);
     return true;
   }
 
@@ -1382,46 +1554,67 @@ export class DaemonSessionHistoryCache {
       clearTimeout(timer);
       this.timers.delete(sessionId);
     }
+    const { version: quarantinedVersion } = this.bumpWriteVersion(sessionId);
+    this.recordQuarantinedVersion(sessionId, quarantinedVersion);
     quarantinedDiskKeys.add(quarantineRegistryKey(this.directory, sessionId));
-    const markerPath = this.quarantineMarkerPath(sessionId);
-    const meta = this.disk.get(sessionId);
-    const rawPath = meta ? join(this.directory, meta.file) : join(this.directory, this.fileFor(sessionId));
+    const pending = this.unflushed.get(sessionId);
+    if (pending && pending.version <= quarantinedVersion) {
+      this.unflushed.delete(sessionId);
+    }
 
-    let isolated = false;
-    // 1) Atomically RENAME the stale snapshot onto the sidecar name. This is a
-    //    metadata operation that needs no content write and the result is ignored
-    //    by ensureIndex's CACHE_FILE_RE, so it survives injected persist/writeFile
-    //    failures that reject content writes. The bytes leave the cache index.
-    try {
-      await fs.rename(rawPath, markerPath);
-      isolated = true;
-      if (meta) this.diskBytes = Math.max(0, this.diskBytes - meta.bytes);
-      this.disk.delete(sessionId);
-    } catch {
-      // 2) Unlink the stale entry (removeDisk handles byte/map accounting).
+    const run = async (): Promise<boolean> => {
+      const markerPath = this.quarantineMarkerPath(sessionId);
+      const meta = this.disk.get(sessionId);
+      const rawPath = meta ? join(this.directory, meta.file) : join(this.directory, this.fileFor(sessionId));
+
+      let isolated = false;
+      // 1) Atomically RENAME the stale snapshot onto the sidecar name. This is a
+      //    metadata operation that needs no content write and the result is ignored
+      //    by ensureIndex's CACHE_FILE_RE, so it survives injected persist/writeFile
+      //    failures that reject content writes. The bytes leave the cache index.
       try {
-        await this.removeDisk(sessionId);
+        await fs.rename(rawPath, markerPath);
         isolated = true;
+        if (meta) this.diskBytes = Math.max(0, this.diskBytes - meta.bytes);
+        this.disk.delete(sessionId);
       } catch {
-        // 3) Rename/unlink both failed: plant a marker. The raw file and its
-        //    index bytes remain on disk (still real usage); the read path fails
-        //    closed via the marker / authoritative ledger.
+        // 2) Unlink the stale entry (removeDisk handles byte/map accounting).
         try {
-          await fs.access(markerPath);
+          if (meta) {
+            await this.removeDisk(sessionId);
+          } else {
+            try {
+              await fs.unlink(rawPath);
+            } catch (unlinkError) {
+              if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError;
+            }
+          }
           isolated = true;
         } catch {
+          // 3) Rename/unlink both failed: plant a marker. The raw file and its
+          //    index bytes remain on disk (still real usage); the read path fails
+          //    closed via the marker / authoritative ledger.
           try {
-            await fs.writeFile(
-              markerPath,
-              JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
-              { mode: 0o600 },
-            );
+            await fs.access(markerPath);
             isolated = true;
-          } catch { /* every cache-dir mutation failed */ }
+          } catch {
+            try {
+              await fs.writeFile(
+                markerPath,
+                JSON.stringify({ at: this.now(), reason: 'protection_flush_failed' }),
+                { mode: 0o600 },
+              );
+              isolated = true;
+            } catch { /* every cache-dir mutation failed */ }
+          }
         }
       }
-    }
-    return isolated;
+      return isolated;
+    };
+
+    const result = this.writeChain.then(run, run);
+    this.writeChain = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   /**
@@ -1435,28 +1628,45 @@ export class DaemonSessionHistoryCache {
     return false;
   }
 
-  private async persist(snapshot: DaemonHistorySnapshot, json: string): Promise<void> {
+  private async persist(
+    snapshot: DaemonHistorySnapshot,
+    json: string,
+    version?: number,
+    versionRecord?: { value: number },
+  ): Promise<boolean> {
+    const sessionId = snapshot.binding.sessionId;
+    if (version !== undefined && !this.canPersistVersion(sessionId, version, versionRecord)) return false;
     const bytes = Buffer.byteLength(json, 'utf8');
-    if (bytes > this.sessionMaxBytes || bytes > this.diskMaxBytes) return;
+    if (bytes > this.sessionMaxBytes || bytes > this.diskMaxBytes) return false;
     await this.ensureIndex();
+    if (version !== undefined && !this.canPersistVersion(sessionId, version, versionRecord)) return false;
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    await this.evictDisk({ sessionId: snapshot.binding.sessionId, bytes });
-    await atomicWriteFile(join(this.directory, this.fileFor(snapshot.binding.sessionId)), json, {
+    await this.evictDisk({ sessionId, bytes });
+    if (version !== undefined && !this.canPersistVersion(sessionId, version, versionRecord)) return false;
+    await atomicWriteFile(join(this.directory, this.fileFor(sessionId)), json, {
       mode: 0o600,
       followTargetSymlink: false,
     });
-    const previous = this.disk.get(snapshot.binding.sessionId);
+    const previous = this.disk.get(sessionId);
     if (previous) this.diskBytes -= previous.bytes;
-    this.disk.delete(snapshot.binding.sessionId);
-    this.disk.set(snapshot.binding.sessionId, {
-      file: this.fileFor(snapshot.binding.sessionId),
+    this.disk.delete(sessionId);
+    this.disk.set(sessionId, {
+      file: this.fileFor(sessionId),
       bytes,
       savedAt: snapshot.savedAt,
     });
     this.diskBytes += bytes;
+    // If a quarantine raced while atomicWriteFile was in flight, never clear
+    // the quarantine registry or sidecar marker; the serialized quarantine step
+    // queued next on writeChain will isolate this file.
+    if (version !== undefined && this.isQuarantinedVersion(sessionId, version)) {
+      return false;
+    }
     // A successful durable write supersedes any prior quarantine of this session.
-    quarantinedDiskKeys.delete(quarantineRegistryKey(this.directory, snapshot.binding.sessionId));
-    await fs.unlink(this.quarantineMarkerPath(snapshot.binding.sessionId)).catch(() => { /* absent */ });
+    this.quarantinedVersions.delete(sessionId);
+    quarantinedDiskKeys.delete(quarantineRegistryKey(this.directory, sessionId));
+    await fs.unlink(this.quarantineMarkerPath(sessionId)).catch(() => { /* absent */ });
+    return true;
   }
 
   private async evictDisk(incoming?: { sessionId: string; bytes: number }): Promise<void> {
