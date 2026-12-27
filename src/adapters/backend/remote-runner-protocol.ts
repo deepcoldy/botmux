@@ -516,6 +516,14 @@ export function projectRemoteRunnerTrustedCaller(
     // arbitrary persisted fields; recovered provider events cannot mint it.
     taskContinuation = { appId, openId, ...(unionId ? { unionId } : {}), sourceSessionId, sourceTurnId };
   }
+  let botOwner: RemoteRunnerTrustedCaller['botOwner'];
+  if (caller.botOwner !== undefined) {
+    const normalizedOwner = normalizeBotOwner(caller.botOwner);
+    if (!normalizedOwner || caller.senderType !== 'bot') {
+      throw new Error('Invalid host bot owner for remote runner');
+    }
+    botOwner = normalizedOwner;
+  }
   return {
     ...(caller.requestUserOpenId ? { requestUserOpenId: caller.requestUserOpenId } : {}),
     ...(caller.requestUserUnionId ? { requestUserUnionId: caller.requestUserUnionId } : {}),
@@ -523,7 +531,7 @@ export function projectRemoteRunnerTrustedCaller(
     ...(caller.source ? { source: caller.source } : {}),
     ...(caller.taskId ? { taskId: caller.taskId } : {}),
     ...(caller.senderType ? { senderType: caller.senderType } : {}),
-    ...(caller.botOwner ? { botOwner: { ...caller.botOwner } } : {}),
+    ...(botOwner ? { botOwner } : {}),
     ...(taskContinuation ? { taskContinuation } : {}),
   };
 }
@@ -962,9 +970,13 @@ export type RemoteRunnerEvent =
 const CAPABILITY_RE = /^[a-z][a-z0-9._-]{0,63}$/;
 const PROVIDER_RE = /^[a-z][a-z0-9._-]{0,63}$/;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
+const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ERROR_CODE_RE = /^[a-z][a-z0-9._-]{0,127}$/;
-const CLI_FLAG_SHAPED_VALUE_RE = /^--?\w/;
+const CLI_FLAG_SHAPED_VALUE_RE = /^-/;
+// eslint-disable-next-line no-control-regex
+const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 
 export function isCliFlagShapedRemoteRunnerValue(value: string): boolean {
   return CLI_FLAG_SHAPED_VALUE_RE.test(value.trim());
@@ -997,22 +1009,48 @@ const SENSITIVE_STATE_KEY_PARTS = [
   'accesskey',
 ] as const;
 
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_REMOTE_RUNNER_STATE_JSON_NODES = 4096;
+
+function exactEnum<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+    ? value as T
+    : undefined;
+}
+
+function isValidSkillName(value: string): boolean {
+  return SKILL_NAME_RE.test(value)
+    && value !== '.'
+    && value !== '..'
+    && !value.includes('..');
+}
+
 function record(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
 }
 
-function validJson(value: unknown, depth = 0): value is JsonValue {
-  if (depth > 16) return false;
+function validJson(
+  value: unknown,
+  depth = 0,
+  budget: { remaining: number } = { remaining: MAX_REMOTE_RUNNER_STATE_JSON_NODES },
+): value is JsonValue {
+  if (depth > 16 || budget.remaining <= 0) return false;
+  budget.remaining -= 1;
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
   if (typeof value === 'number') return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(item => validJson(item, depth + 1));
+  if (Array.isArray(value)) return value.every(item => validJson(item, depth + 1, budget));
   const object = record(value);
-  return !!object && Object.entries(object).every(([key, item]) => {
+  if (!object) return false;
+  if (Object.getOwnPropertyNames(object).some(key => FORBIDDEN_JSON_KEYS.has(key))) {
+    return false;
+  }
+  return Object.entries(object).every(([key, item]) => {
     const normalizedKey = key.replace(/[^a-z0-9]/gi, '').toLowerCase();
     return key.length <= 256
+      && !FORBIDDEN_JSON_KEYS.has(key)
       && !SENSITIVE_STATE_KEY_PARTS.some(part => normalizedKey.includes(part))
-      && validJson(item, depth + 1);
+      && validJson(item, depth + 1, budget);
   });
 }
 
@@ -1070,8 +1108,18 @@ export function normalizeRemoteRunnerBackendState(
   let providerState: JsonObject | undefined;
   if (raw.providerState !== undefined) {
     const candidate = record(raw.providerState);
-    if (!candidate || !validJson(candidate)) return undefined;
-    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > MAX_REMOTE_RUNNER_STATE_BYTES) {
+    if (!candidate) return undefined;
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(candidate);
+    } catch {
+      return undefined;
+    }
+    if (typeof serialized !== 'string'
+        || Buffer.byteLength(serialized, 'utf8') > MAX_REMOTE_RUNNER_STATE_BYTES) {
+      return undefined;
+    }
+    if (!validJson(candidate, 0, { remaining: MAX_REMOTE_RUNNER_STATE_JSON_NODES })) {
       return undefined;
     }
     providerState = candidate as JsonObject;
@@ -1127,8 +1175,10 @@ function normalizeBotOwner(value: unknown): RemoteRunnerTrustedCaller['botOwner'
   const openId = nonEmptyString(raw?.openId, 256);
   const unionId = nonEmptyString(raw?.unionId, 256);
   const email = nonEmptyString(raw?.email, 320)?.toLowerCase();
-  if (!raw || !openId?.startsWith('ou_') || !unionId?.startsWith('on_')
-      || !email || !email.includes('@') || raw.source !== 'bot_config') return null;
+  if (!raw || !openId?.startsWith('ou_') || !ID_RE.test(openId)
+      || !unionId?.startsWith('on_') || !ID_RE.test(unionId)
+      || !email || !email.includes('@') || ASCII_CONTROL_RE.test(email)
+      || raw.source !== 'bot_config') return null;
   return { openId, unionId, email, source: 'bot_config' };
 }
 
@@ -1152,9 +1202,12 @@ function normalizeRecoveredTurn(value: unknown): RemoteRunnerRecoveredTurn | und
     const caller = record(raw.trustedCaller);
     const openId = nonEmptyString(caller?.requestUserOpenId, 256);
     const appId = nonEmptyString(caller?.requestLarkAppId, 256);
+    const senderType = exactEnum(caller?.senderType, ['user', 'bot'] as const);
     const botOwner = normalizeBotOwner(caller?.botOwner);
-    if (!caller || !openId || !appId || !['user', 'bot'].includes(String(caller.senderType))
-      || botOwner === null || (botOwner !== undefined && caller.senderType !== 'bot')) {
+    if (!caller || !openId || !ID_RE.test(openId)
+      || !appId || !ID_RE.test(appId)
+      || !senderType
+      || botOwner === null || (botOwner !== undefined && senderType !== 'bot')) {
       return undefined;
     }
     // botOwner is host-attested: the daemon mints it only for an outbound turn
@@ -1166,7 +1219,7 @@ function normalizeRecoveredTurn(value: unknown): RemoteRunnerRecoveredTurn | und
     trustedCaller = {
       requestUserOpenId: openId,
       requestLarkAppId: appId,
-      senderType: caller.senderType as 'user' | 'bot',
+      senderType,
     };
   }
   return {
@@ -1360,9 +1413,9 @@ export function normalizeRemoteRunnerSteerSenderOpenId(value: unknown): string |
   return typeof value === 'string' && LARK_OPEN_ID_RE.test(value) ? value : undefined;
 }
 
-const SCHEDULE_REASONING_EFFORTS = new Set([
+const SCHEDULE_REASONING_EFFORTS = [
   'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
-]);
+] as const;
 
 const OUTBOUND_IMAGE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.(?:png|jpe?g|gif|webp)$/i;
 const OUTBOUND_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
@@ -1451,7 +1504,9 @@ export function isValidRemoteRunnerOutboundFileName(name: string): boolean {
 /** `path` is relative to `<SESSION_DATA_DIR>/remote-outbound`; absolute
  * paths, `.`, `..` and empty segments are refused here and again on open. */
 export function remoteRunnerOutboundHostFilePathParts(path: string): string[] | undefined {
-  if (!path || path.startsWith('/') || path.includes('\0')
+  if (!path || path.startsWith('/') || path.includes('\\')
+      || ASCII_CONTROL_RE.test(path)
+      || WINDOWS_DRIVE_PREFIX_RE.test(path)
       || Buffer.byteLength(path, 'utf8') > MAX_REMOTE_RUNNER_OUTBOUND_HOST_FILE_PATH_BYTES) {
     return undefined;
   }
@@ -1565,8 +1620,10 @@ export function normalizeRemoteRunnerSessionToolRequest(
     if (raw.limit !== undefined && (limit === undefined || limit < 1 || limit > 100)) {
       return undefined;
     }
-    const scope = raw.scope === undefined ? undefined : String(raw.scope);
-    if (scope !== undefined && !['session', 'thread', 'chat', 'ambient'].includes(scope)) {
+    const scope = raw.scope === undefined
+      ? undefined
+      : exactEnum(raw.scope, ['session', 'thread', 'chat', 'ambient'] as const);
+    if (raw.scope !== undefined && !scope) {
       return undefined;
     }
     const chatId = raw.chatId === undefined ? undefined : boundedUtf8String(raw.chatId, 160, true);
@@ -1578,7 +1635,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
     return {
       tool: 'history',
       ...(limit !== undefined ? { limit } : {}),
-      ...(scope !== undefined ? { scope: scope as 'session' | 'thread' | 'chat' | 'ambient' } : {}),
+      ...(scope !== undefined ? { scope } : {}),
       ...(chatId !== undefined ? { chatId } : {}),
       ...filters,
     };
@@ -1604,20 +1661,32 @@ export function normalizeRemoteRunnerSessionToolRequest(
   }
 
   if (raw.tool === 'skill.show' || raw.tool === 'skill.resources') {
-    const name = nonEmptyString(raw.name, 256);
-    if (!hasExactKeys(raw, ['tool', 'name']) || !name || !ID_RE.test(name)) return undefined;
+    if (!hasExactKeys(raw, ['tool', 'name'])
+        || typeof raw.name !== 'string' || ASCII_CONTROL_RE.test(raw.name)) {
+      return undefined;
+    }
+    const name = nonEmptyString(raw.name, 128);
+    if (!name || !isValidSkillName(name)) return undefined;
     return { tool: raw.tool, name };
   }
 
   if (raw.tool === 'skill.read') {
-    const name = nonEmptyString(raw.name, 256);
+    if (!hasExactKeys(raw, ['tool', 'name', 'path'])
+        || typeof raw.name !== 'string' || ASCII_CONTROL_RE.test(raw.name)
+        || typeof raw.path !== 'string' || ASCII_CONTROL_RE.test(raw.path)) {
+      return undefined;
+    }
+    const name = nonEmptyString(raw.name, 128);
     const path = nonEmptyString(raw.path, 1024);
-    if (!hasExactKeys(raw, ['tool', 'name', 'path']) || !name || !ID_RE.test(name) || !path) {
+    if (!name || !isValidSkillName(name) || !path) {
       return undefined;
     }
     const normalizedPath = path.replace(/\\/g, '/');
     const parts = normalizedPath.split('/');
-    if (normalizedPath.startsWith('/') || parts.some(part => !part || part === '.' || part === '..')) {
+    if (normalizedPath.startsWith('/')
+        || WINDOWS_DRIVE_PREFIX_RE.test(normalizedPath)
+        || isCliFlagShapedRemoteRunnerValue(normalizedPath)
+        || parts.some(part => !part || part === '.' || part === '..')) {
       return undefined;
     }
     return { tool: 'skill.read', name, path: normalizedPath };
@@ -1638,7 +1707,9 @@ export function normalizeRemoteRunnerSessionToolRequest(
     const prompt = boundedUtf8String(raw.prompt, 32 * 1024);
     const name = raw.name === undefined ? undefined : boundedUtf8String(raw.name, 512, true);
     const chatId = raw.chatId === undefined ? undefined : boundedUtf8String(raw.chatId, 160, true);
-    const position = raw.position === undefined ? undefined : String(raw.position);
+    const position = raw.position === undefined
+      ? undefined
+      : exactEnum(raw.position, ['top-level', 'topic', 'new-topic'] as const);
     const topicTitle = raw.topicTitle === undefined
       ? undefined
       : boundedUtf8String(raw.topicTitle, 1024, true);
@@ -1648,22 +1719,22 @@ export function normalizeRemoteRunnerSessionToolRequest(
       : boundedUtf8String(raw.calendar, 256, true);
     const reasoningEffort = raw.reasoningEffort === undefined
       ? undefined
-      : String(raw.reasoningEffort);
+      : exactEnum(raw.reasoningEffort, SCHEDULE_REASONING_EFFORTS);
     const calendarDayType = raw.calendarDayType === undefined
       ? undefined
-      : String(raw.calendarDayType);
+      : exactEnum(raw.calendarDayType, ['workday', 'restday'] as const);
     if (!schedule || !prompt
       || (raw.name !== undefined && !name)
       || (raw.chatId !== undefined && (!chatId || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(chatId)))
-      || (position !== undefined && !['top-level', 'topic', 'new-topic'].includes(position))
+      || (raw.position !== undefined && !position)
       || (raw.bindSession !== undefined && typeof raw.bindSession !== 'boolean')
       || (raw.followActive !== undefined && typeof raw.followActive !== 'boolean')
       || (raw.topicTitle !== undefined && !topicTitle)
       || (raw.silent !== undefined && typeof raw.silent !== 'boolean')
       || (raw.model !== undefined && (!model || !ID_RE.test(model)))
-      || (reasoningEffort !== undefined && !SCHEDULE_REASONING_EFFORTS.has(reasoningEffort))
+      || (raw.reasoningEffort !== undefined && !reasoningEffort)
       || (raw.calendar !== undefined && !calendar)
-      || (calendarDayType !== undefined && !['workday', 'restday'].includes(calendarDayType))) {
+      || (raw.calendarDayType !== undefined && !calendarDayType)) {
       return undefined;
     }
     const resolvedPosition = position ?? 'top-level';
@@ -1680,15 +1751,15 @@ export function normalizeRemoteRunnerSessionToolRequest(
       prompt,
       ...(name ? { name } : {}),
       ...(chatId ? { chatId } : {}),
-      ...(position ? { position: position as 'top-level' | 'topic' | 'new-topic' } : {}),
+      ...(position ? { position } : {}),
       ...(raw.bindSession !== undefined ? { bindSession: raw.bindSession } : {}),
       ...(raw.followActive !== undefined ? { followActive: raw.followActive } : {}),
       ...(topicTitle ? { topicTitle } : {}),
       ...(raw.silent !== undefined ? { silent: raw.silent } : {}),
       ...(model ? { model } : {}),
-      ...(reasoningEffort ? { reasoningEffort: reasoningEffort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(calendar ? { calendar } : {}),
-      ...(calendarDayType ? { calendarDayType: calendarDayType as 'workday' | 'restday' } : {}),
+      ...(calendarDayType ? { calendarDayType } : {}),
     };
   }
 
@@ -1711,7 +1782,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
       : boundedUtf8String(raw.calendar, 256, true);
     const calendarDayType = raw.calendarDayType === undefined
       ? undefined
-      : String(raw.calendarDayType);
+      : exactEnum(raw.calendarDayType, ['workday', 'restday'] as const);
     if (!taskId || !SCHEDULE_TASK_ID_RE.test(taskId)
       || (raw.schedule !== undefined && !schedule)
       || (raw.prompt !== undefined && !prompt)
@@ -1720,7 +1791,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
       || (raw.model !== undefined && raw.model !== null && (!model || !ID_RE.test(model)))
       || (raw.silent !== undefined && typeof raw.silent !== 'boolean')
       || (raw.calendar !== undefined && raw.calendar !== null && !calendar)
-      || (calendarDayType !== undefined && !['workday', 'restday'].includes(calendarDayType))
+      || (raw.calendarDayType !== undefined && !calendarDayType)
       || (schedule === undefined && prompt === undefined && name === undefined
         && chatId === undefined && raw.model === undefined && raw.silent === undefined
         && raw.calendar === undefined && calendarDayType === undefined)) {
@@ -1736,7 +1807,7 @@ export function normalizeRemoteRunnerSessionToolRequest(
       ...(raw.model !== undefined ? { model: model as string | null } : {}),
       ...(raw.silent !== undefined ? { silent: raw.silent } : {}),
       ...(raw.calendar !== undefined ? { calendar: calendar as string | null } : {}),
-      ...(calendarDayType ? { calendarDayType: calendarDayType as 'workday' | 'restday' } : {}),
+      ...(calendarDayType ? { calendarDayType } : {}),
     };
   }
 
@@ -1846,7 +1917,7 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
 
   if (raw.type === 'progress' || raw.type === 'final') {
     const turnId = nonEmptyString(raw.turnId, 256);
-    if (!turnId || typeof raw.content !== 'string') return undefined;
+    if (!turnId || !ID_RE.test(turnId) || typeof raw.content !== 'string') return undefined;
     if (raw.type === 'progress') {
       return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
         type: 'progress', turnId, content: raw.content };
@@ -1883,18 +1954,18 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
         && raw.mentions.every(value => (
           typeof value === 'string'
           && value.trim() !== ''
-          && !value.includes('\0')
+          && !ASCII_CONTROL_RE.test(value)
           && !isCliFlagShapedRemoteRunnerValue(value)
         ))
         && Buffer.byteLength(raw.mentions.join('\0'), 'utf8')
           <= MAX_REMOTE_RUNNER_OUTBOUND_MESSAGE_BYTES
         ? raw.mentions as string[]
         : undefined);
-    const mention = String(raw.mention);
+    const responseKind = exactEnum(raw.responseKind, ['progress', 'auxiliary', 'final'] as const);
+    const mention = exactEnum(raw.mention, ['none', 'requester', 'explicit'] as const);
     const mentionShapeValid = mention === 'explicit'
       ? mentions !== undefined && mentions.length > 0
-      : ['none', 'requester'].includes(mention)
-        && raw.mentions === undefined;
+      : mention !== undefined && raw.mentions === undefined;
     const scheduleRemoveSelf = raw.scheduleRemoveSelf === true
       ? true
       : raw.scheduleRemoveSelf === undefined
@@ -1906,10 +1977,11 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
         || typeof raw.content !== 'string'
         || !raw.content.trim()
         || Buffer.byteLength(raw.content, 'utf8') > MAX_REMOTE_RUNNER_OUTBOUND_MESSAGE_BYTES
-        || !['progress', 'auxiliary', 'final'].includes(String(raw.responseKind))
+        || !responseKind
+        || !mention
         || !mentionShapeValid
         || scheduleRemoveSelf === null
-        || (scheduleRemoveSelf === true && raw.responseKind !== 'final')
+        || (scheduleRemoveSelf === true && responseKind !== 'final')
         || images === undefined
         || files === undefined
         // Files only travel as Host files, so they never mix with inline images.
@@ -1925,8 +1997,8 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       turnId,
       generation: Number(raw.generation),
       content: raw.content,
-      responseKind: raw.responseKind as RemoteRunnerOutboundResponseKind,
-      mention: mention as RemoteRunnerOutboundMention,
+      responseKind,
+      mention,
       ...(mention === 'explicit' ? { mentions } : {}),
       ...(images.length ? { images } : {}),
       ...(files.length ? { files } : {}),
@@ -1966,9 +2038,11 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
     const turnId = raw.turnId === undefined ? undefined : nonEmptyString(raw.turnId, 256);
     const code = nonEmptyString(raw.code, 128);
     const message = nonEmptyString(raw.message, 4096);
-    if ((raw.requestId !== undefined && !id) || (raw.turnId !== undefined && !turnId)
+    const status = exactEnum(raw.status, ['failed', 'ambiguous', 'cancelled'] as const);
+    if ((raw.requestId !== undefined && !id)
+        || (raw.turnId !== undefined && (!turnId || !ID_RE.test(turnId)))
         || !code || !ERROR_CODE_RE.test(code) || !message
-        || !['failed', 'ambiguous', 'cancelled'].includes(String(raw.status))
+        || !status
         || typeof raw.retryable !== 'boolean') return undefined;
     return {
       protocol: REMOTE_RUNNER_PROTOCOL,
@@ -1978,7 +2052,7 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       ...(turnId ? { turnId } : {}),
       code,
       message,
-      status: raw.status as 'failed' | 'ambiguous' | 'cancelled',
+      status,
       retryable: raw.retryable,
     };
   }
@@ -1986,7 +2060,7 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
   if (raw.type === 'startup_progress') {
     const stage = typeof raw.stage === 'string' && STARTUP_STAGE_RE.test(raw.stage) ? raw.stage : undefined;
     const turnId = raw.turnId === undefined ? undefined : nonEmptyString(raw.turnId, 256);
-    if (!stage || (raw.turnId !== undefined && !turnId)) return undefined;
+    if (!stage || (raw.turnId !== undefined && (!turnId || !ID_RE.test(turnId)))) return undefined;
     return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
       type: 'startup_progress', stage, ...(turnId ? { turnId } : {}) };
   }
@@ -2039,16 +2113,25 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
   }
 
   if (raw.type === 'access_url') {
+    if (typeof raw.url !== 'string' || ASCII_CONTROL_RE.test(raw.url)) return undefined;
     const url = nonEmptyString(raw.url, 4096);
     if (!url) return undefined;
+    let parsed: URL;
     try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+      parsed = new URL(url);
     } catch {
       return undefined;
     }
-    return { protocol: REMOTE_RUNNER_PROTOCOL, version: REMOTE_RUNNER_PROTOCOL_VERSION,
-      type: 'access_url', url };
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+        || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return {
+      protocol: REMOTE_RUNNER_PROTOCOL,
+      version: REMOTE_RUNNER_PROTOCOL_VERSION,
+      type: 'access_url',
+      url: parsed.toString(),
+    };
   }
 
   if (raw.type === 'terminal_screen') {
@@ -2092,7 +2175,8 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
 
   if (raw.type === 'status') {
     const id = requestId(raw);
-    if (!id || !['starting', 'ready', 'busy', 'closed', 'detached', 'error'].includes(String(raw.status))) {
+    const status = exactEnum(raw.status, ['starting', 'ready', 'busy', 'closed', 'detached', 'error'] as const);
+    if (!id || !status) {
       return undefined;
     }
     const state = stateField(raw);
@@ -2102,7 +2186,7 @@ export function parseRemoteRunnerEvent(value: unknown): RemoteRunnerEvent | unde
       version: REMOTE_RUNNER_PROTOCOL_VERSION,
       type: 'status',
       requestId: id,
-      status: raw.status as RemoteRunnerStatus,
+      status,
       ...(state ? { state } : {}),
     };
   }
