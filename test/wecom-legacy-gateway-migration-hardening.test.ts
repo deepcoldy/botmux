@@ -1,0 +1,1006 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { wecomConfigId } from '../src/im/wecom/config/discovery.js';
+import {
+  readWecomFleetDesiredState,
+  setWecomFleetDesiredState,
+  setWecomFleetDesiredStopped,
+  wecomFleetDesiredStatePath,
+} from '../src/im/wecom/config/fleet-desired-state.js';
+import { listWecomFleetConnections } from '../src/im/wecom/config/fleet-members.js';
+import { wecomBotRoot } from '../src/im/wecom/config/runtime.js';
+import type { FleetProcessAttestation, FleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
+import {
+  LEGACY_GATEWAY_MIGRATION_MAX_WAIT_MS,
+  LEGACY_GATEWAY_STOP_GRACE_MS,
+  migrateLegacyDashboardGateways,
+  productionLegacyMigrationDeps,
+  readParentPid,
+  type LegacyGatewayMigrationDeps,
+} from '../src/cli/wecom/legacy-gateway-migration.js';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+interface MockProcess {
+  start: string;
+  /** Optional alternate format returned when readIdentity omits recordedProcessStart. */
+  defaultIdentity?: string;
+  ppid: number;
+  pidNamespace?: string;
+  alive: boolean;
+  onTerm: 'exit-with-core' | 'exit' | 'ignore';
+  exitDelayMs: number;
+  core?: number;
+  unkillable?: boolean;
+}
+
+class MockWorld {
+  clock = 0;
+  totalSleptMs = 0;
+  readonly procs = new Map<number, MockProcess>();
+  readonly signals: Array<{ pid: number; pidNamespace?: string; signal: NodeJS.Signals; at: number }> = [];
+  private readonly pending: Array<{ at: number; run: () => void }> = [];
+  readIdentityOverride?: (pid: number, recorded?: string) => string | undefined;
+  readNamespaceOverride?: (pid: number) => string | undefined;
+
+  spawn(pid: number, proc: Partial<MockProcess> & { start: string }): void {
+    this.procs.set(pid, {
+      ppid: 1,
+      alive: true,
+      onTerm: 'exit',
+      exitDelayMs: 100,
+      ...proc,
+    });
+  }
+
+  private exit(pid: number): void {
+    const proc = this.procs.get(pid);
+    if (!proc || !proc.alive) return;
+    proc.alive = false;
+    for (const child of this.procs.values()) if (child.ppid === pid) child.ppid = 1;
+  }
+
+  readonly runtime: FleetProcessIdentityRuntime = {
+    readIdentity: (pid, recorded) => {
+      if (this.readIdentityOverride) return this.readIdentityOverride(pid, recorded);
+      const proc = this.procs.get(pid);
+      if (!proc?.alive) return undefined;
+      if (recorded === undefined) return proc.defaultIdentity ?? proc.start;
+      if (recorded === proc.start) return proc.start;
+      if (proc.defaultIdentity !== undefined && recorded === proc.defaultIdentity) return proc.defaultIdentity;
+      return proc.defaultIdentity ?? proc.start;
+    },
+    readCommandLine: () => 'wecom-gateway',
+    readPidNamespace: pid => {
+      if (this.readNamespaceOverride) return this.readNamespaceOverride(pid);
+      const proc = this.procs.get(pid);
+      return proc?.alive ? proc.pidNamespace : undefined;
+    },
+    pidExists: pid => !!this.procs.get(pid)?.alive,
+  };
+
+  signal = (target: FleetProcessAttestation, signal: NodeJS.Signals): boolean => {
+    const proc = this.procs.get(target.pid);
+    const identityMatches = proc?.alive && (
+      proc.start === target.processStart
+      || (proc.defaultIdentity !== undefined && proc.defaultIdentity === target.processStart)
+    );
+    if (!identityMatches) return false;
+    if (target.pidNamespace && proc.pidNamespace !== target.pidNamespace) return false;
+    this.signals.push({ pid: target.pid, pidNamespace: target.pidNamespace, signal, at: this.clock });
+    if (signal === 'SIGKILL') {
+      if (!proc.unkillable) this.exit(target.pid);
+    } else if (proc.onTerm !== 'ignore') {
+      this.pending.push({
+        at: this.clock + proc.exitDelayMs,
+        run: () => {
+          if (proc.onTerm === 'exit-with-core' && proc.core) this.exit(proc.core);
+          this.exit(target.pid);
+        },
+      });
+    }
+    return true;
+  };
+
+  async sleep(ms: number): Promise<void> {
+    this.totalSleptMs += ms;
+    this.clock += ms;
+    for (const event of this.pending.filter(e => e.at <= this.clock)) {
+      this.pending.splice(this.pending.indexOf(event), 1);
+      event.run();
+    }
+  }
+}
+
+function makeFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'wecom-mig-harden-'));
+  tempDirs.push(root);
+  return {
+    root,
+    world: new MockWorld(),
+    warnings: [] as string[],
+    infos: [] as string[],
+  };
+}
+
+type Fixture = ReturnType<typeof makeFixture>;
+
+const JOB_CREATED = Date.parse('2026-11-10T08:00:00.000Z');
+const AFTER_JOB = () => new Date(JOB_CREATED + 60_000);
+
+function addConnection(
+  f: Fixture,
+  name: string,
+  extra: Record<string, unknown> = {},
+  managedCoreOverrides: Record<string, unknown> = {},
+) {
+  const file = join(f.root, name, 'config.json');
+  const stateDir = join(f.root, name, 'core-state');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({
+    botId: `bot-${name}`,
+    coreUrl: 'http://127.0.0.1:18080',
+    allowedUsers: ['u'],
+    managedCore: {
+      botId: `local_${name}`,
+      cli: 'codex',
+      backend: 'pty',
+      workingDirectory: f.root,
+      port: 18080,
+      stateDir,
+      ...managedCoreOverrides,
+    },
+    ...extra,
+  }));
+  const registry = join(f.root, 'config-registry.json');
+  const paths: string[] = existsSync(registry) ? JSON.parse(readFileSync(registry, 'utf8')).paths : [];
+  writeFileSync(registry, JSON.stringify({ version: 1, paths: [...paths, file] }));
+  return { configId: wecomConfigId(file), file, stateDir };
+}
+
+function writeJob(
+  f: Fixture,
+  configId: string,
+  fields: Record<string, unknown>,
+): string {
+  const path = join(f.root, 'dashboard-jobs', `${configId}.json`);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    version: 1,
+    configId,
+    botKey: 'k',
+    launchId: 'l',
+    createdAt: JOB_CREATED,
+    ...fields,
+  }));
+  return path;
+}
+
+function writeCoreDescriptor(stateDir: string, botId: string, payload: Record<string, unknown>): string {
+  const dir = join(stateDir, 'dashboard-daemons');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${botId}.json`);
+  writeFileSync(file, JSON.stringify(payload));
+  return file;
+}
+
+function makeDeps(f: Fixture, overrides: Partial<LegacyGatewayMigrationDeps> = {}): LegacyGatewayMigrationDeps {
+  return {
+    root: f.root,
+    listConnections: () => listWecomFleetConnections(f.root),
+    readDesired: () => {
+      const snapshot = readWecomFleetDesiredState(f.root);
+      if (snapshot.status !== 'ok') throw new Error(snapshot.reason);
+      return snapshot.connections;
+    },
+    markRunning: ids => {
+      // Fall back to production-style update when tests exercise the legacy path.
+      const prod = productionLegacyMigrationDeps({ warn: () => {}, info: () => {} }, { root: f.root });
+      prod.markRunning(ids);
+    },
+    runtime: f.world.runtime,
+    readStartIdentity: pid => (f.world.procs.get(pid)?.alive ? f.world.procs.get(pid)!.start : undefined),
+    readParentPid: pid => f.world.procs.get(pid)?.ppid,
+    readBootId: () => undefined,
+    isZombie: () => false,
+    signal: f.world.signal,
+    now: () => f.world.clock,
+    sleep: ms => f.world.sleep(ms),
+    warn: line => f.warnings.push(line),
+    info: line => f.infos.push(line),
+    ...overrides,
+  };
+}
+
+function setupOrphan(f: Fixture, name: string, gatewayPid: number, corePid: number, port = 18080) {
+  const conn = addConnection(f, name, {}, { port });
+  f.world.spawn(corePid, { start: `c${corePid}`, ppid: 1, onTerm: 'exit', exitDelayMs: 400 });
+  const descriptor = writeCoreDescriptor(conn.stateDir, `local_${name}`, {
+    pid: corePid,
+    processStartIdentity: `c${corePid}`,
+    ipcPort: port,
+  });
+  const job = writeJob(f, conn.configId, { pid: gatewayPid, processStart: `g${gatewayPid}` });
+  const lock = join(wecomBotRoot(`bot-${name}`, f.root), 'instance.lock');
+  return { ...conn, descriptor, job, lock };
+}
+
+describe('isGone: macOS legacy lstart compatibility, fail-closed probes, and pidNamespace verification', () => {
+  it('waits full grace period and escalates to SIGKILL for a macOS legacy lstart gateway ignoring SIGTERM', async () => {
+    const f = fixtureWithLegacyMacOsGateway();
+    const { conn, job } = f;
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f.fixture));
+
+    expect(f.fixture.world.signals.map(s => [s.pid, s.signal])).toEqual([
+      [100, 'SIGTERM'],
+      [100, 'SIGKILL'],
+      [101, 'SIGTERM'],
+    ]);
+    // SIGKILL must occur after the full grace period, never at 0ms.
+    const killEvent = f.fixture.world.signals.find(s => s.pid === 100 && s.signal === 'SIGKILL');
+    expect(killEvent?.at).toBeGreaterThanOrEqual(LEGACY_GATEWAY_STOP_GRACE_MS);
+    expect(f.fixture.world.procs.get(100)!.alive).toBe(false);
+    expect(f.fixture.world.procs.get(101)!.alive).toBe(false);
+    expect(existsSync(job)).toBe(false);
+    expect(summary.migrated).toEqual([conn.configId]);
+  });
+
+  it('fails closed when readIdentity transiently returns undefined for a live process and never drops its job', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'a');
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore', unkillable: true });
+    const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+    let signalledTerm = false;
+    const baseSignal = f.world.signal;
+    f.world.readIdentityOverride = (pid, recorded) => {
+      const proc = f.world.procs.get(pid);
+      if (!proc?.alive) return undefined;
+      // After SIGTERM, simulate transient probe timeouts/failures while the PID stays alive.
+      if (signalledTerm && pid === 100) return undefined;
+      return recorded === undefined && proc.defaultIdentity ? proc.defaultIdentity : proc.start;
+    };
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+      signal: (target, sig) => {
+        if (target.pid === 100 && sig === 'SIGTERM') signalledTerm = true;
+        return baseSignal(target, sig);
+      },
+    }));
+
+    expect(f.world.signals.map(s => [s.pid, s.signal])).toEqual([
+      [100, 'SIGTERM'],
+      [100, 'SIGKILL'],
+    ]);
+    expect(f.world.totalSleptMs).toBeGreaterThanOrEqual(LEGACY_GATEWAY_STOP_GRACE_MS);
+    expect(f.world.procs.get(100)!.alive).toBe(true);
+    expect(existsSync(job)).toBe(true);
+    expect(summary.remaining).toEqual([conn.configId]);
+    expect(summary.migrated).toEqual([]);
+  });
+
+  it('checks pidNamespace in isGone: fails closed when unreadable, treats namespace change as exited', async () => {
+    // Part A: unreadable namespace while alive -> fail closed (wait + SIGKILL + keep job if unkillable)
+    {
+      const f = makeFixture();
+      const conn = addConnection(f, 'ns-unreadable');
+      f.world.spawn(100, { start: 'g100', pidNamespace: 'pid:[4026532000]', onTerm: 'ignore', unkillable: true });
+      const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100', pidNamespace: 'pid:[4026532000]' });
+
+      let afterTerm = false;
+      const baseSignal = f.world.signal;
+      f.world.readNamespaceOverride = pid => {
+        if (afterTerm && pid === 100) return undefined;
+        return f.world.procs.get(pid)?.alive ? f.world.procs.get(pid)!.pidNamespace : undefined;
+      };
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+        signal: (target, sig) => {
+          if (target.pid === 100 && sig === 'SIGTERM') afterTerm = true;
+          return baseSignal(target, sig);
+        },
+      }));
+
+      expect(f.world.signals.map(s => s.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(existsSync(job)).toBe(true);
+      expect(summary.remaining).toEqual([conn.configId]);
+    }
+
+    // Part B: PID reused in a different pidNamespace -> recognized as gone without sending SIGKILL
+    {
+      const f = makeFixture();
+      const conn = addConnection(f, 'ns-changed');
+      f.world.spawn(100, { start: 'g100', pidNamespace: 'pid:[4026532000]', onTerm: 'ignore' });
+      const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100', pidNamespace: 'pid:[4026532000]' });
+
+      const baseSignal = f.world.signal;
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+        signal: (target, sig) => {
+          const ok = baseSignal(target, sig);
+          if (sig === 'SIGTERM') {
+            // Original exited and another namespace reused the exact same PID + start string.
+            f.world.procs.set(100, {
+              start: 'g100',
+              pidNamespace: 'pid:[4026539999]',
+              ppid: 1,
+              alive: true,
+              onTerm: 'ignore',
+              exitDelayMs: 100,
+            });
+          }
+          return ok;
+        },
+      }));
+
+      expect(f.world.signals.map(s => s.signal)).toEqual(['SIGTERM']);
+      expect(f.world.procs.get(100)!.alive).toBe(true);
+      expect(existsSync(job)).toBe(false);
+      expect(summary.migrated).toEqual([conn.configId]);
+    }
+  });
+});
+
+function fixtureWithLegacyMacOsGateway() {
+  const f = makeFixture();
+  const conn = addConnection(f, 'mac');
+  const legacyLstart = 'Tue Nov 10 08:00:00 2026';
+  const normalizedV1 = 'lstart-utc-v1:1794297600';
+  f.world.spawn(100, {
+    start: legacyLstart,
+    defaultIdentity: normalizedV1,
+    onTerm: 'ignore',
+    core: 101,
+    exitDelayMs: 100,
+  });
+  f.world.spawn(101, {
+    start: 'Tue Nov 10 08:00:01 2026',
+    defaultIdentity: 'lstart-utc-v1:1794297601',
+    ppid: 100,
+    onTerm: 'exit',
+    exitDelayMs: 200,
+  });
+  writeCoreDescriptor(conn.stateDir, 'local_mac', {
+    pid: 101,
+    processStartIdentity: 'Tue Nov 10 08:00:01 2026',
+    ipcPort: 18080,
+  });
+  const job = writeJob(f, conn.configId, { pid: 100, processStart: legacyLstart });
+  return { fixture: f, conn, job };
+}
+
+describe('symlink, dangling lock, size limit, and non-regular file guards', () => {
+  it('refuses to follow a symlinked dashboard-jobs directory and leaves external files untouched', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'a');
+    f.world.spawn(100, { start: 'g100' });
+
+    const externalDir = join(f.root, 'external-jobs');
+    mkdirSync(externalDir, { recursive: true });
+    const externalJob = join(externalDir, `${conn.configId}.json`);
+    const payload = JSON.stringify({
+      version: 1,
+      configId: conn.configId,
+      botKey: 'k',
+      launchId: 'l',
+      pid: 100,
+      processStart: 'g100',
+      createdAt: JOB_CREATED,
+    });
+    writeFileSync(externalJob, payload);
+    symlinkSync(externalDir, join(f.root, 'dashboard-jobs'));
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    expect(f.world.signals).toEqual([]);
+    expect(f.world.procs.get(100)!.alive).toBe(true);
+    expect(readFileSync(externalJob, 'utf8')).toBe(payload);
+    expect(summary).toEqual({ migrated: [], keptStopped: [], forgotten: [], orphansStopped: [], remaining: [] });
+    expect(f.warnings).toHaveLength(1);
+  });
+
+  it('refuses symlinked (valid and dangling) and oversized job files without reading, journalling, or unlinking', async () => {
+    const f = makeFixture();
+    const connA = addConnection(f, 'a');
+    const connB = addConnection(f, 'b');
+    const connC = addConnection(f, 'c');
+    f.world.spawn(100, { start: 'g100' });
+    f.world.spawn(200, { start: 'g200' });
+
+    const jobsDir = join(f.root, 'dashboard-jobs');
+    mkdirSync(jobsDir, { recursive: true });
+
+    const externalTarget = join(f.root, 'outside.json');
+    const externalPayload = JSON.stringify({
+      version: 1,
+      configId: connA.configId,
+      botKey: 'k',
+      launchId: 'l',
+      pid: 100,
+      processStart: 'g100',
+      createdAt: JOB_CREATED,
+    });
+    writeFileSync(externalTarget, externalPayload);
+    const symlinkJob = join(jobsDir, `${connA.configId}.json`);
+    symlinkSync(externalTarget, symlinkJob);
+
+    const danglingJob = join(jobsDir, `${connB.configId}.json`);
+    symlinkSync(join(f.root, 'does-not-exist.json'), danglingJob);
+
+    const hugeJob = join(jobsDir, `${connC.configId}.json`);
+    writeFileSync(hugeJob, JSON.stringify({
+      version: 1,
+      configId: connC.configId,
+      botKey: 'k',
+      launchId: 'l',
+      pid: 200,
+      processStart: 'g200',
+      pad: 'x'.repeat(70 * 1024),
+    }));
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    expect(f.world.signals).toEqual([]);
+    expect(f.world.procs.get(100)!.alive).toBe(true);
+    expect(f.world.procs.get(200)!.alive).toBe(true);
+    expect(readFileSync(externalTarget, 'utf8')).toBe(externalPayload);
+    expect(lstatSync(symlinkJob).isSymbolicLink()).toBe(true);
+    expect(lstatSync(danglingJob).isSymbolicLink()).toBe(true);
+    expect(existsSync(hugeJob)).toBe(true);
+    expect(summary).toEqual({ migrated: [], keptStopped: [], forgotten: [], orphansStopped: [], remaining: [] });
+    expect(f.warnings).toHaveLength(3);
+  });
+
+  it('fails closed on a dangling or regular symlink instance.lock and never kills the core', async () => {
+    for (const kind of ['dangling', 'target-stale'] as const) {
+      const f = makeFixture();
+      const a = setupOrphan(f, 'a', 100, 101);
+      mkdirSync(dirname(a.lock), { recursive: true });
+      if (kind === 'dangling') {
+        symlinkSync(join(f.root, 'missing-lock-target'), a.lock);
+      } else {
+        const fakeLock = join(f.root, 'fake-lock');
+        writeFileSync(fakeLock, JSON.stringify({ pid: 9999, procStart: 'dead' }));
+        symlinkSync(fakeLock, a.lock);
+      }
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+      expect(f.world.signals, kind).toEqual([]);
+      expect(f.world.procs.get(101)!.alive, kind).toBe(true);
+      expect(existsSync(a.job), kind).toBe(true);
+      expect(summary.remaining, kind).toEqual([a.configId]);
+      expect(summary.orphansStopped, kind).toEqual([]);
+      expect(f.warnings, kind).toHaveLength(1);
+    }
+  });
+
+  it('returns unconfirmed and keeps the job when dashboard-daemons or core descriptor is a symlink, dangling symlink, oversized, or has NUL stateDir', async () => {
+    const cases: Array<[string, (f: Fixture) => { configId: string; job: string }]> = [
+      ['dangling descriptor symlink', f => {
+        const a = setupOrphan(f, 'a', 100, 101);
+        rmSync(a.descriptor);
+        symlinkSync(join(f.root, 'missing-desc.json'), a.descriptor);
+        return a;
+      }],
+      ['valid descriptor symlink', f => {
+        const a = setupOrphan(f, 'a', 100, 101);
+        const external = join(f.root, 'external-desc.json');
+        writeFileSync(external, readFileSync(a.descriptor, 'utf8'));
+        rmSync(a.descriptor);
+        symlinkSync(external, a.descriptor);
+        return a;
+      }],
+      ['symlinked dashboard-daemons directory', f => {
+        const a = setupOrphan(f, 'a', 100, 101);
+        const externalDir = join(f.root, 'ext-daemons');
+        mkdirSync(externalDir, { recursive: true });
+        writeFileSync(join(externalDir, 'local_a.json'), readFileSync(a.descriptor, 'utf8'));
+        rmSync(join(a.stateDir, 'dashboard-daemons'), { recursive: true });
+        symlinkSync(externalDir, join(a.stateDir, 'dashboard-daemons'));
+        return a;
+      }],
+      ['oversized descriptor', f => {
+        const a = setupOrphan(f, 'a', 100, 101);
+        writeFileSync(a.descriptor, JSON.stringify({
+          pid: 101,
+          processStartIdentity: 'c101',
+          ipcPort: 18080,
+          pad: 'z'.repeat(70 * 1024),
+        }));
+        return a;
+      }],
+      ['stateDir with NUL byte', f => {
+        const conn = addConnection(f, 'nul', {}, { stateDir: `${f.root}/nul\0evil` });
+        f.world.spawn(101, { start: 'c101', ppid: 1 });
+        const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+        return { configId: conn.configId, job };
+      }],
+    ];
+
+    for (const [label, prepare] of cases) {
+      const f = makeFixture();
+      const target = prepare(f);
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+      expect(f.world.signals, label).toEqual([]);
+      expect(f.world.procs.get(101)!.alive, label).toBe(true);
+      expect(existsSync(target.job), label).toBe(true);
+      expect(summary.remaining, label).toEqual([target.configId]);
+      expect(summary.forgotten, label).toEqual([]);
+      expect(f.warnings, label).toHaveLength(1);
+    }
+  });
+
+  it('production fileWrittenAt uses lstatSync: returns mtimeMs for regular files and undefined for symlinks/directories', async () => {
+    const f = makeFixture();
+    const prod = productionLegacyMigrationDeps({ warn: () => {}, info: () => {} }, { root: f.root });
+
+    const regular = join(f.root, 'regular.json');
+    writeFileSync(regular, '{}');
+    const linkToRegular = join(f.root, 'link.json');
+    symlinkSync(regular, linkToRegular);
+    const danglingLink = join(f.root, 'dangling.json');
+    symlinkSync(join(f.root, 'nope.json'), danglingLink);
+    const dirPath = join(f.root, 'subdir');
+    mkdirSync(dirPath);
+
+    expect(typeof prod.fileWrittenAt!(regular)).toBe('number');
+    expect(Number.isFinite(prod.fileWrittenAt!(regular))).toBe(true);
+    expect(prod.fileWrittenAt!(linkToRegular)).toBeUndefined();
+    expect(prod.fileWrittenAt!(danglingLink)).toBeUndefined();
+    expect(prod.fileWrittenAt!(dirPath)).toBeUndefined();
+    expect(prod.fileWrittenAt!(`${regular}\0bad`)).toBeUndefined();
+
+    // End-to-end: symlinked descriptor never passes boot-time checks as stale and never drops the job.
+    const a = setupOrphan(f, 'boot', 100, 101);
+    const external = join(f.root, 'old-boot-desc.json');
+    writeFileSync(external, readFileSync(a.descriptor, 'utf8'));
+    rmSync(a.descriptor);
+    symlinkSync(external, a.descriptor);
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+      readBootTime: () => ({ kind: 'known', ms: Date.now() + 60_000 }),
+      fileWrittenAt: prod.fileWrittenAt,
+    }));
+    expect(existsSync(a.job)).toBe(true);
+    expect(summary.remaining).toEqual([a.configId]);
+    expect(summary.forgotten).toEqual([]);
+  });
+
+  it('refuses to unlink a job file if it was swapped to a symlink mid-migration', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'swap');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit', exitDelayMs: 50 });
+    const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+    const victim = join(f.root, 'victim.txt');
+    writeFileSync(victim, 'keep-me');
+
+    await migrateLegacyDashboardGateways(makeDeps(f, {
+      afterStep: step => {
+        if (step === 'cores-stopped') {
+          rmSync(job);
+          symlinkSync(victim, job);
+        }
+      },
+    }));
+
+    expect(readFileSync(victim, 'utf8')).toBe('keep-me');
+    expect(lstatSync(job).isSymbolicLink()).toBe(true);
+    expect(f.warnings.some(w => w.includes('拒绝删除'))).toBe(true);
+  });
+});
+
+describe('atomic desired-state reconciliation under file lock (markRunningIfAllowed)', () => {
+  it('preserves a concurrent human wecom stop written before the lock commit and reports keptStopped', async () => {
+    const f = makeFixture();
+    const a = addConnection(f, 'a');
+    const b = addConnection(f, 'b');
+    const c = addConnection(f, 'c');
+
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit', exitDelayMs: 50 });
+    f.world.spawn(200, { start: 'g200', onTerm: 'exit', exitDelayMs: 50 });
+    f.world.spawn(300, { start: 'g300', onTerm: 'exit', exitDelayMs: 50 });
+    writeJob(f, a.configId, { pid: 100, processStart: 'g100' });
+    writeJob(f, b.configId, { pid: 200, processStart: 'g200' });
+    writeJob(f, c.configId, { pid: 300, processStart: 'g300' });
+
+    // b already has a newer human running record; c has a gateway self-stop with reason (must be overwritten).
+    setWecomFleetDesiredState(b.configId, 'running', { root: f.root, now: AFTER_JOB });
+    setWecomFleetDesiredStopped(c.configId, 'instance_busy', { root: f.root, now: AFTER_JOB });
+    const bOriginalUpdatedAt = AFTER_JOB().toISOString();
+
+    const prod = productionLegacyMigrationDeps({ warn: () => {}, info: () => {} }, { root: f.root });
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+      markRunningIfAllowed: entries => {
+        // Simulate a concurrent `botmux wecom stop <a>` landing right before the locked commit.
+        setWecomFleetDesiredState(a.configId, 'stopped', { root: f.root, now: AFTER_JOB });
+        return prod.markRunningIfAllowed!(entries);
+      },
+    }));
+
+    const finalState = readWecomFleetDesiredState(f.root);
+    expect(finalState.status).toBe('ok');
+    if (finalState.status !== 'ok') return;
+
+    expect(finalState.connections.get(a.configId)).toEqual({
+      desired: 'stopped',
+      updatedAt: AFTER_JOB().toISOString(),
+    });
+    expect(finalState.connections.get(b.configId)).toEqual({
+      desired: 'running',
+      updatedAt: bOriginalUpdatedAt,
+    });
+    expect(finalState.connections.get(c.configId)?.desired).toBe('running');
+    expect(finalState.connections.get(c.configId)?.reason).toBeUndefined();
+
+    expect(summary.keptStopped).toEqual([a.configId]);
+    expect(summary.migrated.sort()).toEqual([b.configId, c.configId].sort());
+  });
+
+  it('performs no file write when every live connection already has a newer human intent', async () => {
+    const f = makeFixture();
+    const a = addConnection(f, 'a');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit', exitDelayMs: 50 });
+    writeJob(f, a.configId, { pid: 100, processStart: 'g100' });
+
+    setWecomFleetDesiredState(a.configId, 'stopped', { root: f.root, now: AFTER_JOB });
+    const desiredFile = wecomFleetDesiredStatePath(f.root);
+    const before = readFileSync(desiredFile, 'utf8');
+
+    const prod = productionLegacyMigrationDeps({ warn: () => {}, info: () => {} }, { root: f.root });
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+      markRunningIfAllowed: prod.markRunningIfAllowed,
+    }));
+
+    expect(readFileSync(desiredFile, 'utf8')).toBe(before);
+    expect(summary.keptStopped).toEqual([a.configId]);
+  });
+});
+
+describe('prototype property lookup, empty lock/descriptor fields, and port range validation', () => {
+  it('treats Object.prototype property names like toString/constructor as missing secretEnv', async () => {
+    for (const secretEnv of ['toString', 'constructor', 'valueOf'] as const) {
+      const f = makeFixture();
+      const conn = addConnection(f, 'proto', { secretEnv });
+      f.world.spawn(100, { start: 'g100' });
+      const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f, { env: {} }));
+
+      expect(f.world.signals, secretEnv).toEqual([]);
+      expect(f.world.procs.get(100)!.alive, secretEnv).toBe(true);
+      expect(existsSync(job), secretEnv).toBe(true);
+      expect(summary.remaining, secretEnv).toEqual([conn.configId]);
+      expect(summary.migrated, secretEnv).toEqual([]);
+    }
+  });
+
+  it('fails closed on instance.lock with empty procStart or empty bootId for a live process', async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['empty procStart', { pid: 500, procStart: '' }],
+      ['empty bootId with empty procStart', { pid: 500, procStart: '', bootId: '' }],
+      ['empty bootId with live matching procStart', { pid: 500, procStart: 's500', bootId: '' }],
+    ];
+
+    for (const [label, lockPayload] of cases) {
+      const f = makeFixture();
+      const a = setupOrphan(f, 'a', 100, 101);
+      f.world.spawn(500, { start: 's500' });
+      mkdirSync(dirname(a.lock), { recursive: true });
+      writeFileSync(a.lock, JSON.stringify(lockPayload));
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+        readBootId: () => 'boot-now',
+      }));
+
+      expect(f.world.signals, label).toEqual([]);
+      expect(f.world.procs.get(101)!.alive, label).toBe(true);
+      expect(existsSync(a.job), label).toBe(true);
+      expect(summary.remaining, label).toEqual([a.configId]);
+      expect(summary.orphansStopped, label).toEqual([]);
+    }
+  });
+
+  it('rejects empty processStartIdentity and out-of-range ports (0, negative, >65535) in orphan core verification', async () => {
+    // Empty processStartIdentity must yield unconfirmed (never treated as "gone" / forgotten).
+    {
+      const f = makeFixture();
+      const a = setupOrphan(f, 'empty-start', 100, 101);
+      writeFileSync(a.descriptor, JSON.stringify({
+        pid: 101,
+        processStartIdentity: '',
+        ipcPort: 18080,
+      }));
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+      expect(f.world.signals).toEqual([]);
+      expect(existsSync(a.job)).toBe(true);
+      expect(summary.remaining).toEqual([a.configId]);
+      expect(summary.forgotten).toEqual([]);
+    }
+
+    // Out-of-range ports must never confirm an orphan even if config and descriptor agree.
+    for (const badPort of [0, -1, 65536] as const) {
+      const f = makeFixture();
+      const a = setupOrphan(f, 'bad-port', 100, 101, badPort);
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+      expect(f.world.signals, String(badPort)).toEqual([]);
+      expect(f.world.procs.get(101)!.alive, String(badPort)).toBe(true);
+      expect(existsSync(a.job), String(badPort)).toBe(true);
+      expect(summary.remaining, String(badPort)).toEqual([a.configId]);
+      expect(summary.orphansStopped, String(badPort)).toEqual([]);
+    }
+  });
+});
+
+describe('monotonic wait bounds and composite birthKey deduplication/isolation', () => {
+  it('stays strictly within LEGACY_GATEWAY_MIGRATION_MAX_WAIT_MS when wall clock jumps backward by 1 hour or returns NaN', async () => {
+    for (const mode of ['backward-1h', 'nan'] as const) {
+      const f = makeFixture();
+      const conn = addConnection(f, 'clock');
+      f.world.spawn(100, { start: 'g100', onTerm: 'ignore', unkillable: true });
+      writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+      let wallNow = 10_000_000;
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+        now: () => (mode === 'nan' ? Number.NaN : wallNow),
+        sleep: async ms => {
+          f.world.totalSleptMs += ms;
+          // Jump backward 1 hour on every tick.
+          wallNow -= 3_600_000;
+        },
+      }));
+
+      expect(f.world.totalSleptMs, mode).toBeLessThanOrEqual(LEGACY_GATEWAY_MIGRATION_MAX_WAIT_MS);
+      expect(f.world.signals.map(s => s.signal), mode).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(summary.remaining, mode).toEqual([conn.configId]);
+    }
+  });
+
+  it('deduplicates signals when two jobs reference the same core and isolates identical PIDs across pidNamespaces', async () => {
+    // Part A: two jobs pointing to the exact same core -> only 1 SIGTERM sent.
+    {
+      const f = makeFixture();
+      const a = addConnection(f, 'dup-a');
+      const b = addConnection(f, 'dup-b');
+      f.world.spawn(101, { start: 'c101', ppid: 1, onTerm: 'exit', exitDelayMs: 200 });
+      writeJob(f, a.configId, {
+        pid: 100,
+        processStart: 'g100',
+        migration: { startedAt: '2026-11-10T08:01:00.000Z', core: { pid: 101, processStart: 'c101' }, orphan: true },
+      });
+      writeJob(f, b.configId, {
+        pid: 200,
+        processStart: 'g200',
+        migration: { startedAt: '2026-11-10T08:01:00.000Z', core: { pid: 101, processStart: 'c101' }, orphan: true },
+      });
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+      expect(f.world.signals.filter(s => s.pid === 101 && s.signal === 'SIGTERM')).toHaveLength(1);
+      expect(summary.orphansStopped.sort()).toEqual([a.configId, b.configId].sort());
+    }
+
+    // Part B: same numeric PID in two different pidNamespaces -> survivor status does not bleed across namespaces.
+    {
+      const f = makeFixture();
+      const nsA = addConnection(f, 'ns-a');
+      const nsB = addConnection(f, 'ns-b');
+      const jobA = writeJob(f, nsA.configId, {
+        pid: 100,
+        processStart: 'g100',
+        migration: {
+          startedAt: '2026-11-10T08:01:00.000Z',
+          core: { pid: 300, processStart: 'c300-ns1', pidNamespace: 'pid:[1001]' },
+          orphan: true,
+        },
+      });
+      const jobB = writeJob(f, nsB.configId, {
+        pid: 200,
+        processStart: 'g200',
+        migration: {
+          startedAt: '2026-11-10T08:01:00.000Z',
+          core: { pid: 300, processStart: 'c300-ns2', pidNamespace: 'pid:[1002]' },
+          orphan: true,
+        },
+      });
+
+      const byStart = new Map<string, { ns: string; alive: boolean; unkillable: boolean }>([
+        ['c300-ns1', { ns: 'pid:[1001]', alive: true, unkillable: true }],
+        ['c300-ns2', { ns: 'pid:[1002]', alive: true, unkillable: false }],
+      ]);
+      let activeNs = 'pid:[1001]';
+      const signals: Array<{ start: string; ns?: string; signal: NodeJS.Signals }> = [];
+
+      const customRuntime: FleetProcessIdentityRuntime = {
+        readIdentity: (pid, recorded) => {
+          if (pid !== 300 || !recorded) return undefined;
+          const entry = byStart.get(recorded);
+          if (entry?.alive) {
+            activeNs = entry.ns;
+            return recorded;
+          }
+          // When this target exited while another namespace still owns PID 300,
+          // probing PID 300 observes the surviving process's identity.
+          for (const [start, other] of byStart) {
+            if (other.alive) {
+              activeNs = other.ns;
+              return start;
+            }
+          }
+          return undefined;
+        },
+        readCommandLine: () => 'core',
+        readPidNamespace: pid => (pid === 300 ? activeNs : undefined),
+        pidExists: pid => pid === 300 && [...byStart.values()].some(e => e.alive),
+      };
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f, {
+        runtime: customRuntime,
+        signal: (target, signal) => {
+          const entry = byStart.get(target.processStart);
+          if (!entry?.alive || entry.ns !== target.pidNamespace) return false;
+          signals.push({ start: target.processStart, ns: target.pidNamespace, signal });
+          if ((signal === 'SIGTERM' || signal === 'SIGKILL') && !entry.unkillable) entry.alive = false;
+          return true;
+        },
+      }));
+
+      expect(signals.filter(s => s.start === 'c300-ns2').map(s => s.signal)).toEqual(['SIGTERM']);
+      expect(signals.filter(s => s.start === 'c300-ns1').map(s => s.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(summary.remaining).toEqual([nsA.configId]);
+      expect(summary.orphansStopped).toEqual([nsB.configId]);
+      expect(existsSync(jobA)).toBe(true);
+      expect(existsSync(jobB)).toBe(false);
+    }
+  });
+});
+
+describe('journal parsing, dirty-field sanitization, state monotonicity, and strict readParentPid', () => {
+  it('ignores malformed migration fields (array, missing or empty startedAt) and classifies gone jobs as forgotten', async () => {
+    for (const badMigration of [[], {}, { startedAt: '' }, { startedAt: 123, keptStopped: true }] as const) {
+      const f = makeFixture();
+      const conn = addConnection(f, 'malformed');
+      const job = writeJob(f, conn.configId, {
+        pid: 100,
+        processStart: 'g100',
+        migration: badMigration,
+      });
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+      expect(existsSync(job)).toBe(false);
+      expect(summary.forgotten).toEqual([conn.configId]);
+      expect(summary.migrated).toEqual([]);
+      expect(summary.keptStopped).toEqual([]);
+    }
+  });
+
+  it('sanitizes dirty fields on journaledCore and rejects empty pidNamespace', async () => {
+    // Part A: dirty extra fields on journaledCore are stripped on re-journal.
+    {
+      const f = makeFixture();
+      const conn = addConnection(f, 'dirty');
+      f.world.spawn(100, { start: 'g100', onTerm: 'ignore', unkillable: true });
+      f.world.spawn(101, { start: 'c101', ppid: 999 });
+      const job = writeJob(f, conn.configId, {
+        pid: 100,
+        processStart: 'g100',
+        migration: {
+          startedAt: '2026-11-10T08:01:00.000Z',
+          core: { pid: 101, processStart: 'c101', extraEvil: 'drop-me', commandLine: 'spoofed' },
+        },
+      });
+
+      await migrateLegacyDashboardGateways(makeDeps(f));
+
+      const rewritten = JSON.parse(readFileSync(job, 'utf8'));
+      expect(rewritten.migration.core).toEqual({ pid: 101, processStart: 'c101' });
+      expect('extraEvil' in rewritten.migration.core).toBe(false);
+      expect('commandLine' in rewritten.migration.core).toBe(false);
+    }
+
+    // Part B: empty pidNamespace on journaledCore is rejected and not signalled.
+    {
+      const f = makeFixture();
+      const conn = addConnection(f, 'empty-ns');
+      f.world.spawn(101, { start: 'c101', ppid: 1 });
+      writeJob(f, conn.configId, {
+        pid: 100,
+        processStart: 'g100',
+        migration: {
+          startedAt: '2026-11-10T08:01:00.000Z',
+          core: { pid: 101, processStart: 'c101', pidNamespace: '' },
+          orphan: true,
+        },
+      });
+
+      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+      expect(f.world.signals).toEqual([]);
+      expect(f.world.procs.get(101)!.alive).toBe(true);
+      expect(summary.orphansStopped).toEqual([]);
+    }
+  });
+
+  it('preserves journaledLive and keptStopped across a second interruption when core is discovered on resume', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'mono');
+    // First run: live gateway with a newer human stop, but core descriptor is not readable yet.
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore' });
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'exit', exitDelayMs: 200 });
+    const job = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+    setWecomFleetDesiredState(conn.configId, 'stopped', { root: f.root, now: AFTER_JOB });
+
+    // Run 1 stops the gateway (which leaves core 101 behind) and crashes right after gateways-stopped.
+    await expect(migrateLegacyDashboardGateways(makeDeps(f, {
+      afterStep: step => {
+        if (step === 'gateways-stopped') throw new Error('crash-1');
+      },
+    }))).rejects.toThrow('crash-1');
+
+    const afterRun1 = JSON.parse(readFileSync(job, 'utf8'));
+    expect(afterRun1.migration.keptStopped).toBe(true);
+    expect(afterRun1.migration.orphan).toBeUndefined();
+    expect(afterRun1.migration.core).toBeUndefined();
+
+    // Now the core descriptor is readable, and gateway 100 is already gone.
+    writeCoreDescriptor(conn.stateDir, 'local_mono', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+
+    // Run 2 discovers the core on the gone branch, re-journals, and crashes before stopping the core.
+    await expect(migrateLegacyDashboardGateways(makeDeps(f, {
+      afterStep: step => {
+        if (step === 'gateways-stopped') throw new Error('crash-2');
+      },
+    }))).rejects.toThrow('crash-2');
+
+    const afterRun2 = JSON.parse(readFileSync(job, 'utf8'));
+    expect(afterRun2.migration.core).toEqual({ pid: 101, processStart: 'c101' });
+    expect(afterRun2.migration.keptStopped).toBe(true);
+    expect(afterRun2.migration.orphan).toBeUndefined();
+
+    // Run 3 finishes stopping the core and must still report keptStopped (never orphansStopped or migrated).
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(existsSync(job)).toBe(false);
+    expect(summary.keptStopped).toEqual([conn.configId]);
+    expect(summary.orphansStopped).toEqual([]);
+    expect(summary.migrated).toEqual([]);
+    const desired = readWecomFleetDesiredState(f.root);
+    expect(desired.status).toBe('ok');
+    if (desired.status === 'ok') {
+      expect(desired.connections.get(conn.configId)?.desired).toBe('stopped');
+    }
+  });
+
+  it('readParentPid rejects non-decimal outputs for both Linux /proc and POSIX ps', () => {
+    expect(readParentPid(42, { platform: 'darwin', readPsPpid: () => '  1234 \n' })).toBe(1234);
+    expect(readParentPid(42, { platform: 'linux', readProcStat: () => '42 (node) S 567 42 42 0 -1' })).toBe(567);
+
+    for (const bad of ['0x10', '1e2', '+12', '0012', '12abc', '-1', '0', 'NaN', 'Infinity']) {
+      expect(readParentPid(42, { platform: 'darwin', readPsPpid: () => bad }), `ps:${bad}`).toBeUndefined();
+      expect(readParentPid(42, { platform: 'linux', readProcStat: () => `42 (node) S ${bad} 42 42` }), `proc:${bad}`).toBeUndefined();
+    }
+    for (const badPs of ['', '   ', '12 34', '12\n34']) {
+      expect(readParentPid(42, { platform: 'darwin', readPsPpid: () => badPs }), `ps:${badPs}`).toBeUndefined();
+    }
+    expect(readParentPid(42, { platform: 'linux', readProcStat: () => '42 (node) S' })).toBeUndefined();
+  });
+});
