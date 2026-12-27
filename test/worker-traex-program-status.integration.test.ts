@@ -466,7 +466,15 @@ process.stdin.on('data', chunk => {
 );
 }
 
-interface FakePaths { inputFile: string; history: string; doneFile: string; nativeId: string; rolloutFd: string }
+interface FakePaths {
+  inputFile: string;
+  history: string;
+  doneFile: string;
+  nativeId: string;
+  rolloutFd: string;
+  gateFile: string;
+  reportFile: string;
+}
 
 interface Harness {
   messages: WorkerToDaemon[];
@@ -475,8 +483,38 @@ interface Harness {
   submittedTexts: () => string[];
   directInput: (text: string) => void;
   doneFile: string;
+  reportFile: string;
   send: (message: DaemonToWorker) => void;
   waitFor: (predicate: () => boolean, description: string, timeoutMs?: number) => Promise<void>;
+}
+
+/** Wait until the worker's private tmux pane has a pipe-pane subscription.
+ *  tmux pipe-pane only streams bytes emitted after attachment; the fake CLI
+ *  therefore starts behind a release file, making subscribe-before-output
+ *  deterministic instead of relying on the 800ms report delay. */
+async function waitForTmuxPipeAttached(env: NodeJS.ProcessEnv, timeoutMs = 30_000): Promise<void> {
+  const socketArgs = tmuxSocketArgs(preferredManagedTmuxSocket(env));
+  const deadline = Date.now() + timeoutMs;
+  let output = '';
+  while (Date.now() < deadline) {
+    try {
+      const callTimeoutMs = Math.max(1, Math.min(5_000, deadline - Date.now()));
+      output = execFileSync('tmux', [
+        ...socketArgs, 'list-panes', '-a', '-F', '#{pane_pipe}',
+      ], {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: callTimeoutMs,
+        killSignal: 'SIGKILL',
+      });
+      if (output.split(/\r?\n/).some(line => line.trim() === '1')) return;
+    } catch (error) {
+      output = error instanceof Error ? error.message : String(error);
+    }
+    await new Promise(resolveWait => setTimeout(resolveWait, 25));
+  }
+  throw new Error(`timed out waiting for tmux pipe-pane attachment\n${output}`);
 }
 
 /** A real worker on a fake traecli. `body` is the fake's script after a
@@ -488,7 +526,7 @@ async function withTraexWorker(
   cliVersion: string,
   body: (paths: FakePaths) => string,
   run: (h: Harness) => Promise<void>,
-  opts: { resume?: boolean; env?: NodeJS.ProcessEnv } = {},
+  opts: { resume?: boolean; env?: NodeJS.ProcessEnv; gateOutput?: boolean } = {},
 ): Promise<void> {
   const root = mkdtempSync('/tmp/bmx-traex-osc7501-');
   const sessionId = randomUUID();
@@ -504,6 +542,8 @@ async function withTraexWorker(
   const pidFile = join(root, 'pid');
   const fakeCli = join(root, 'traex');
   const doneFile = join(root, 'done');
+  const gateFile = join(root, 'startup-gate');
+  const reportFile = join(root, 'startup-report');
   writeFileSync(history, '');
   writeFileSync(fakeCli, [
     '#!/usr/bin/env node',
@@ -513,7 +553,10 @@ async function withTraexWorker(
     `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
     'process.stdin.setRawMode(true);',
     `process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(inputFile)}, chunk));`,
-    body({ inputFile, history, doneFile, nativeId, rolloutFd: 'fd' }),
+    ...(opts.gateOutput ? [`while (!fs.existsSync(${JSON.stringify(gateFile)})) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}`] : []),
+    body({ inputFile, history, doneFile, nativeId, rolloutFd: 'fd', gateFile, reportFile }),
     'setInterval(() => {}, 1000);',
     '',
   ].join('\n'));
@@ -570,7 +613,11 @@ async function withTraexWorker(
       prompt: 'first-traex-input', turnId: 'om_first',
       larkAppId: 'app_test', larkAppSecret: 'test',
     });
-    await run({ messages, logs, pasted, submittedTexts, directInput, doneFile, send, waitFor });
+    if (opts.gateOutput) {
+      await waitForTmuxPipeAttached(env);
+      writeFileSync(gateFile, 'go');
+    }
+    await run({ messages, logs, pasted, submittedTexts, directInput, doneFile, reportFile, send, waitFor });
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       const exited = new Promise<void>(r => child!.once('exit', () => r()));
@@ -590,17 +637,27 @@ async function withTraexWorker(
 }
 
 async function runScenario(backendType: 'tmux', c: typeof cases[number]): Promise<void> {
+  const fastStartupEnv = {
+    BOTMUX_TEST_IDLE_QUIESCENCE_MS: '300',
+    BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '400',
+    BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '100',
+    BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '100',
+  };
   // The predicate really does not know this footer (else the test proves nothing).
   expect(traexRestoredComposerReady(FRAME.join('\n'))).toBe(false);
-  const fake = ({ inputFile, history, doneFile, nativeId, rolloutFd }: FakePaths) => `
+  const fake = ({ inputFile, history, doneFile, nativeId, rolloutFd, reportFile }: FakePaths) => `
 const reports = ${JSON.stringify(c.reports)};
 const report = s => reports ? ${JSON.stringify(report('STATE'))}.replace('STATE', s) : '';
 const frame = ${JSON.stringify(redraw(FRAME))};
 process.stdout.write('\\x1b[?2004h' + frame);
-// Repaint while tmux pipe-pane may still be attaching, then report idle and
-// go silent, as the recorded 0.214.1 does once its composer takes input.
+// Redraw as the recorded 0.214.1 does, then report idle and go silent, as
+// the recorded 0.214.1 does once its composer takes input. The harness gate
+// below has already guaranteed that pipe-pane was attached before this starts.
 for (const d of [200, 500]) setTimeout(() => process.stdout.write(frame), d);
-setTimeout(() => process.stdout.write(report('idle')), 800);
+setTimeout(() => {
+  process.stdout.write(report('idle'));
+  fs.appendFileSync(${JSON.stringify(reportFile)}, 'idle\\n');
+}, 800);
 let turns = 0;
 process.stdin.on('data', () => {
   const input = fs.readFileSync(${JSON.stringify(inputFile)}, 'utf8');
@@ -622,16 +679,20 @@ process.stdin.on('data', () => {
   }
 });
 `;
-  await withTraexWorker(backendType, c.cliVersion, fake, async ({ messages, logs, pasted, doneFile, send, waitFor }) => {
+  await withTraexWorker(backendType, c.cliVersion, fake, async ({ messages, logs, pasted, doneFile, reportFile, send, waitFor }) => {
     if (!c.released) {
-      // Past screen quiescence (2s) and the 3s spinner guard, well short of
-      // the 90s hard cap: the old behaviour keeps the input queued.
+      // Past screen quiescence and the spinner guard, well short of the 90s
+      // hard cap: the old behaviour keeps the input queued.
       await new Promise(r => setTimeout(r, 9_000));
       expect(pasted(), logs.join('')).not.toContain('first-traex-input');
       expect(messages.some(m => m.type === 'prompt_ready')).toBe(false);
       if (c.reports) expect(logs.join('')).toContain('reports not parsed');
       return;
     }
+    // The fake is released only after pipe-pane is attached. Wait for its
+    // report marker, then measure admission latency from the report itself;
+    // worker spawn and CLI cold start are not part of that functional budget.
+    await waitFor(() => existsSync(reportFile), 'fake emitted the startup idle report', 30_000);
     // Well before the 15s soft timeout, let alone the 90s hard cap.
     await waitFor(() => /first-traex-input\x1b\[201~[^\x1b]*\r/.test(pasted()), 'first input written on the startup idle report', 10_000);
     expect(logs.join('')).not.toContain('First prompt hard timeout');
@@ -642,7 +703,7 @@ process.stdin.on('data', () => {
     await waitFor(() => existsSync(doneFile) && readFileSync(doneFile, 'utf8').length === 2, 'second turn done');
     expect(pasted().match(/first-traex-input/g)).toHaveLength(1);
     expect(pasted().match(/second-traex-input/g), JSON.stringify(pasted())).toHaveLength(1);
-  });
+  }, { gateOutput: c.released, env: c.released ? fastStartupEnv : undefined });
 }
 
 async function runLockPage(backendType: 'tmux'): Promise<void> {

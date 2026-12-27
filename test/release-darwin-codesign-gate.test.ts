@@ -40,6 +40,7 @@ const stripJsComments = (src: string) => src
   .join('\n');
 
 const RELEASE = stripHashComments(read('.github/workflows/release.yml'));
+const DARWIN_BUILD = stripHashComments(read('.github/actions/build-darwin-binaries/action.yml'));
 const CI = stripHashComments(read('.github/workflows/ci.yml'));
 const GLIBC_SH = stripHashComments(read('scripts/build-linux-glibc-baseline.sh'));
 const SMOKE = stripJsComments(read('scripts/smoke-bun-binary.mjs'));
@@ -79,8 +80,8 @@ const gte = (a: string, b: string) => {
  *  through 1.5.0 re-measured identically, so this pin is necessary but NOT sufficient. */
 const FIRST_GOOD_BUN = '1.4.1';
 
-describe('release.yml — every darwin binary is codesign-verified before it ships', () => {
-  const verify = step(RELEASE, 'Verify Mach-O signatures on every darwin binary');
+describe('release darwin build action — every binary is codesign-verified before it ships', () => {
+  const verify = step(DARWIN_BUILD, 'Verify Mach-O signatures on every darwin binary');
 
   it('has the verification step', () => {
     expect(verify).not.toBe('');
@@ -110,13 +111,14 @@ describe('release.yml — every darwin binary is codesign-verified before it shi
     expect(verify).toMatch(/\*\.map/);
   });
 
-  it('is scoped to the macOS leg (codesign does not exist on Linux runners)', () => {
-    expect(verify).toMatch(/runner\.os == 'macOS'/);
+  it('is shared by both macOS release paths (stable signed and prerelease ad-hoc)', () => {
+    const uses = RELEASE.match(/uses: \.\/\.github\/actions\/build-darwin-binaries/g) ?? [];
+    expect(uses).toHaveLength(2);
   });
 
-  it('runs BEFORE the smoke step in the same job', () => {
-    const smokeIdx = RELEASE.indexOf('- name: Smoke-test the host-arch binary');
-    const verifyIdx = RELEASE.indexOf('- name: Verify Mach-O signatures on every darwin binary');
+  it('runs BEFORE the smoke step in the same action', () => {
+    const smokeIdx = DARWIN_BUILD.indexOf('- name: Smoke-test the host-arch binary');
+    const verifyIdx = DARWIN_BUILD.indexOf('- name: Verify Mach-O signatures on every darwin binary');
     expect(verifyIdx).toBeGreaterThan(-1);
     expect(smokeIdx).toBeGreaterThan(verifyIdx);
   });
@@ -412,7 +414,7 @@ describe('ci.yml — darwin is gated on PRs, not only at release', () => {
   it('PARITY: the PR gate uses the same builder and smoke script as the release', () => {
     // Parity is the actual invariant — it is what stops the PR gate from being
     // left behind on a weaker path when the release moves on, or vice versa.
-    for (const src of [CI, RELEASE]) {
+    for (const src of [CI, DARWIN_BUILD]) {
       expect(src).toContain('scripts/build-bun-binary.mjs');
       expect(src).toContain('scripts/smoke-bun-binary.mjs');
     }
@@ -424,10 +426,11 @@ describe('ci.yml — darwin is gated on PRs, not only at release', () => {
     // x64 the native output and arm64 the cross-built one. The verify loop covers
     // both, so the gate stays correct either way, but drifting away from the
     // release's runner means CI stops exercising the cell that actually ships.
-    const releaseDarwin = RELEASE.split(/-\s+os:/).filter((e) => e.includes('bun-darwin'));
-    expect(releaseDarwin).toHaveLength(1);
-    const releaseRunner = releaseDarwin[0].match(/^\s*(macos-[\w.]+)/)?.[1];
-    expect(releaseRunner, 'could not read the release darwin runner — re-anchor this test').toBeDefined();
+    const signStart = RELEASE.indexOf('\n  sign-darwin-binaries:');
+    const signEnd = RELEASE.indexOf('\n  binary-subpackages:');
+    const releaseSignJob = signStart < 0 || signEnd < 0 ? '' : RELEASE.slice(signStart, signEnd);
+    const releaseRunner = releaseSignJob.match(/runs-on:\s*(macos-[\w.]+)/)?.[1];
+    expect(releaseRunner, 'could not read the release darwin signing runner — re-anchor this test').toBeDefined();
     expect(job).toMatch(new RegExp(`runs-on:\\s*${releaseRunner!.replace(/\./g, '\\.')}`));
   });
 });
@@ -458,18 +461,22 @@ describe('skia native gate — release AND the PR darwin job enforce the same se
    * shell line, so prose ABOUT the gate can neither satisfy nor hide it.
    */
   const SENTINEL = 'SkBitmap';
-  const REL_SKIA = step(RELEASE, 'Verify the canvas skia native is embedded in every darwin binary');
+  const REL_SKIA = step(DARWIN_BUILD, 'Verify the canvas skia native is embedded in every darwin binary');
   const CI_SKIA = step(CI, 'Verify the canvas skia native is embedded in every darwin binary');
 
-  /** The `run: |` body, so parity compares what actually executes, not prose. */
+  /** The executed run body, dedented because composite/job YAML indentation differs. */
   const runBody = (s: string) => {
     const i = s.indexOf('run: |');
-    return i < 0 ? '' : s.slice(i + 'run: |'.length);
+    if (i < 0) return '';
+    const lines = s.slice(i + 'run: |'.length).split('\n');
+    const indents = lines.filter((line) => line.trim()).map((line) => line.match(/^\s*/)?.[0].length ?? 0);
+    const cut = Math.min(...indents);
+    return lines.map((line) => line.slice(cut)).join('\n');
   };
   /** The exact string handed to `grep -aq "…"` (the executed sentinel). */
   const sentinelOf = (s: string) => s.match(/grep -aq "([^"]+)"/)?.[1];
 
-  it('exists in BOTH release.yml and the ci.yml darwin job (parity, not release-only)', () => {
+  it('exists in BOTH the release build action and the ci.yml darwin job (parity, not release-only)', () => {
     expect(REL_SKIA).not.toBe('');
     expect(CI_SKIA).not.toBe('');
   });
@@ -509,16 +516,17 @@ describe('skia native gate — release AND the PR darwin job enforce the same se
     expect(runBody(CI_SKIA)).toBe(runBody(REL_SKIA));
   });
 
-  it('runs AFTER the signature check and BEFORE the smoke step in both jobs', () => {
-    for (const src of [RELEASE, CI]) {
+  it('runs AFTER the signature check and BEFORE the smoke step in both build definitions', () => {
+    for (const src of [DARWIN_BUILD, CI]) {
       const skiaIdx = src.indexOf('- name: Verify the canvas skia native is embedded in every darwin binary');
       expect(skiaIdx).toBeGreaterThan(src.indexOf('- name: Verify Mach-O signatures on every darwin binary'));
       expect(src.indexOf('- name: Smoke-test the host-arch binary')).toBeGreaterThan(skiaIdx);
     }
   });
 
-  it('is scoped to the macOS leg in release.yml (grep over darwin bytes needs the macos leg)', () => {
-    expect(REL_SKIA).toMatch(/runner\.os == 'macOS'/);
+  it('ships through the shared release action rather than an unguarded Linux-matrix branch', () => {
+    expect(RELEASE).not.toMatch(/if:\s*matrix\.glibc_baseline == ''/);
+    expect(RELEASE).toContain('uses: ./.github/actions/build-darwin-binaries');
   });
 });
 
@@ -543,10 +551,12 @@ describe('Bun pin — carries the darwin codesign fix and is consistent everywhe
     expect([...versions]).toEqual([pinned]);
   });
 
-  it('the release compile matrix actually installs the pinned bun', () => {
+  it('the release stable darwin build/sign job actually installs the pinned bun', () => {
     // Belt and braces for the line that matters most: the job that emits the
-    // darwin binaries. A pin drifting only here is exactly the 3.18.14 shape.
-    const compileJob = RELEASE.slice(RELEASE.indexOf('bun-binaries:'));
+    // signed darwin binaries. A pin drifting only here is the 3.18.14 shape.
+    const start = RELEASE.indexOf('\n  sign-darwin-binaries:');
+    const end = RELEASE.indexOf('\n  binary-subpackages:');
+    const compileJob = start < 0 || end < 0 ? '' : RELEASE.slice(start, end);
     expect(compileJob).toMatch(new RegExp(`bun-version:\\s*${pinned!.replace(/\./g, '\\.')}`));
   });
 });

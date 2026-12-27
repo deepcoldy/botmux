@@ -53,6 +53,9 @@ const SHA40_ANY_CASE_PATTERN = /^[0-9a-f]{40}$/i;
 const GITHUB_LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/i;
 const DISPATCH_GENERATION_PATTERN = /^([1-9][0-9]*)\.([1-9][0-9]*)$/;
 const DISPATCH_GENERATION_QUERY_PARAM = 'botmux_ci_generation';
+// Commit statuses are shared by every PR that references the same commit.
+// Bind status-derived cancellation candidates to the PR as well as the SHA.
+const DISPATCH_PR_QUERY_PARAM = 'botmux_ci_pr';
 // Four-space/tab indentation is a Markdown code block, not a live command.
 const COMMAND_TRIGGER_LINE_PATTERN = /^ {0,3}\/ci(?:$|[ \t])/;
 const COMMAND_STRICT_PATTERN = /^ {0,3}\/ci[ \t]+([0-9a-f]{40})(?:[ \t]+--runner=(hosted|self-hosted))?[ \t]*$/;
@@ -135,13 +138,20 @@ function compareDispatchGenerations(left, right) {
   return a.attempt < b.attempt ? -1 : 1;
 }
 
-function withDispatchGeneration(targetUrl, dispatchGeneration) {
+function withDispatchGeneration(targetUrl, dispatchGeneration, prNumber = null) {
   if (!dispatchGeneration) return targetUrl;
   if (!parseDispatchGeneration(dispatchGeneration)) {
     throw new Error(`Invalid dispatch generation: ${dispatchGeneration}`);
   }
   const url = new URL(targetUrl);
   url.searchParams.set(DISPATCH_GENERATION_QUERY_PARAM, dispatchGeneration);
+  // Keep the optional shape for compatibility with already-running reporters
+  // whose workflow predates the PR query parameter.
+  if (prNumber !== null && prNumber !== undefined && prNumber !== '') {
+    const normalized = String(prNumber);
+    if (!/^[1-9][0-9]*$/.test(normalized)) throw new Error(`Invalid dispatch PR number: ${normalized}`);
+    url.searchParams.set(DISPATCH_PR_QUERY_PARAM, normalized);
+  }
   return url.toString();
 }
 
@@ -854,6 +864,45 @@ export function extractDispatchRunIdsFromReceipts(comments) {
   return [...ids].sort((a, b) => a - b);
 }
 
+/**
+ * Recover dispatch run ids from same-head Commit Statuses when the receipt
+ * comment failed or had not become visible yet. A candidate must be a core CI
+ * status for the SAME PR, carry our generation marker, and use the canonical
+ * `<server>/<repo>/actions/runs/<id>[/job/<id>]` URL. The cancellation loop
+ * still re-fetches every run and verifies ci-dispatch.yml before cancelling.
+ */
+export function extractDispatchRunIdsFromStatuses(statuses, { serverUrl = 'https://github.com', repository = '', prNumber = null } = {}) {
+  const expectedPrNumber = Number(prNumber);
+  if (!Number.isSafeInteger(expectedPrNumber) || expectedPrNumber <= 0) return [];
+  if (!Array.isArray(statuses) || typeof repository !== 'string' || !/^[^/]+\/[^/]+$/.test(repository)) return [];
+  let base;
+  try {
+    base = new URL(`${String(serverUrl ?? '').replace(/\/$/, '')}/${repository}/actions/runs/`);
+  } catch {
+    return [];
+  }
+  if (base.username || base.password || base.search || base.hash) return [];
+
+  const ids = new Set();
+  for (const status of statuses) {
+    if (!CORE_STATUS_CONTEXTS.includes(status?.context) || !generationFromStatus(status)) continue;
+    let url;
+    try {
+      url = new URL(status.target_url);
+    } catch {
+      continue;
+    }
+    if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) continue;
+    if (url.searchParams.get(DISPATCH_PR_QUERY_PARAM) !== String(expectedPrNumber)) continue;
+    const suffix = url.pathname.slice(base.pathname.length);
+    const match = /^([1-9][0-9]*)(?:\/job\/[1-9][0-9]*)?\/?$/.exec(suffix);
+    if (!match) continue;
+    const runId = Number(match[1]);
+    if (Number.isSafeInteger(runId) && runId > 0) ids.add(runId);
+  }
+  return [...ids].sort((a, b) => a - b);
+}
+
 export function formatGateRejectionComment({
   reason,
   requestedSha = null,
@@ -887,13 +936,13 @@ export function formatGateRejectionComment({
   return `CI dispatch aborted (\`${reason}\`): ${detail ?? 'failed safety gate'}.${suffix}`;
 }
 
-export function computePendingStatusPayloads({ headSha, runUrl, useSelfHosted, dispatchGeneration = '' }) {
+export function computePendingStatusPayloads({ headSha, runUrl, useSelfHosted, dispatchGeneration = '', prNumber = null }) {
   const poolShort = useSelfHosted ? 'self-hosted' : HOSTED_RUNNER;
   return CORE_STATUS_CONTEXTS.map((context) => ({
     sha: headSha,
     context,
     state: 'pending',
-    target_url: withDispatchGeneration(runUrl, dispatchGeneration),
+    target_url: withDispatchGeneration(runUrl, dispatchGeneration, prNumber),
     description: `Dispatched CI (${poolShort}) for ${headSha.slice(0, 12)}`,
   }));
 }
@@ -937,6 +986,7 @@ export function computeFinalStatusPayloadsFromJobs({
   jobs = null,
   fallbackOutputs = {},
   dispatchGeneration = '',
+  prNumber = null,
 }) {
   const mergeConflict = detectMergeConflictFailure(jobs);
   const payloads = [];
@@ -982,7 +1032,7 @@ export function computeFinalStatusPayloadsFromJobs({
       sha: headSha,
       context,
       state,
-      target_url: withDispatchGeneration(targetUrl, dispatchGeneration),
+      target_url: withDispatchGeneration(targetUrl, dispatchGeneration, prNumber),
       description: description.slice(0, 140),
     });
   }
@@ -998,7 +1048,7 @@ export function computeFinalStatusPayloadsFromJobs({
         sha: headSha,
         context,
         state,
-        target_url: withDispatchGeneration(targetUrl, dispatchGeneration),
+        target_url: withDispatchGeneration(targetUrl, dispatchGeneration, prNumber),
         description: (state === 'success'
           ? `${context} succeeded (${headSha.slice(0, 12)})`
           : `${context} ${job.conclusion ?? job.status ?? 'failed'} (${headSha.slice(0, 12)})`).slice(0, 140),
@@ -1102,10 +1152,14 @@ const DISPATCH_RECEIPT_PAGE_LIMIT = 10;
  * generations do not pile up on the runner pool.
  *
  * Safety invariants:
- *   • only run ids found in approved-dispatch receipt comments are targeted;
+ *   • candidates come only from approved-dispatch receipts or same-PR/head core
+ *     statuses carrying our generation marker, PR binding, and canonical URL;
  *   • only ids strictly smaller than the current run id are cancelled. Run ids
  *     are globally monotonic, so a newer dispatch can never be cancelled by an
  *     older gate, and the current run is excluded;
+ *   • every candidate is re-fetched and its workflow path verified. Every
+ *     non-completed state (including queued/pending/waiting/requested) is
+ *     eligible; GitHub, not a local status allowlist, decides cancellation;
  *   • every failure is best-effort and reported, never thrown — the new
  *     dispatch must proceed even if cancellation is unavailable (e.g. token
  *     lacks actions:write or the run already finished).
@@ -1114,10 +1168,12 @@ export async function cancelSupersededDispatchRuns({
   fetchImpl = globalThis.fetch,
   sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
   apiBase = 'https://api.github.com',
+  serverUrl = 'https://github.com',
   token,
   repository,
   prNumber,
   currentRunId,
+  statuses = [],
   pageLimit = DISPATCH_RECEIPT_PAGE_LIMIT,
   log = () => {},
 } = {}) {
@@ -1127,7 +1183,9 @@ export async function cancelSupersededDispatchRuns({
     return result;
   }
 
-  const receiptRunIds = new Set();
+  const dispatchRunIds = new Set(
+    extractDispatchRunIdsFromStatuses(statuses, { serverUrl, repository, prNumber }),
+  );
   for (let page = 1; page <= pageLimit; page += 1) {
     const commentsRes = await githubRequest({
       fetchImpl,
@@ -1142,12 +1200,12 @@ export async function cancelSupersededDispatchRuns({
       log(`[ci-dispatch] Warning: failed to scan PR #${prNumber} receipt comments on page ${page}: ${commentsRes.error ?? 'unexpected response'}`);
       break;
     }
-    for (const runId of extractDispatchRunIdsFromReceipts(commentsRes.data)) receiptRunIds.add(runId);
+    for (const runId of extractDispatchRunIdsFromReceipts(commentsRes.data)) dispatchRunIds.add(runId);
     if (commentsRes.data.length < 100) break;
   }
 
   // Strictly older generations only. Equality is the current run itself.
-  result.candidates = [...receiptRunIds]
+  result.candidates = [...dispatchRunIds]
     .filter((runId) => runId < currentId)
     .sort((a, b) => a - b);
 
@@ -1721,6 +1779,7 @@ async function runDispatchGateUnlocked({
     runUrl,
     useSelfHosted: decision.useSelfHosted,
     dispatchGeneration,
+    prNumber,
   });
   const pendingStatusErrors = [];
   for (const payload of pendingPayloads) {
@@ -1780,6 +1839,8 @@ async function runDispatchGateUnlocked({
     repository,
     prNumber,
     currentRunId: runId,
+    statuses: currentStatuses.statuses ?? [],
+    serverUrl,
     log,
   });
   if (cancellation.canceled.length > 0) {
@@ -1917,6 +1978,7 @@ async function runReportStatusesUnlocked({
       bunTestResult: env.BUN_TEST_RESULT ?? '',
     },
     dispatchGeneration,
+    prNumber: String(env.DISPATCH_PR_NUMBER ?? '').trim() || null,
   });
 
   // Check immediately before the first write while holding the per-SHA ref

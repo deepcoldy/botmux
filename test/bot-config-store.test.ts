@@ -451,6 +451,25 @@ describe('bot-config store', () => {
     expect(readConfig().sessionHistoryLinkInCard).toBeUndefined();
   });
 
+  it('piDmReset survives save → reload and clears back to the default', async () => {
+    const { registry, store } = await loaded({ cliId: 'pi' });
+    const spec = store.findConfigField('piDmReset')!;
+    expect(spec).toMatchObject({ kind: 'boolean', effect: 'immediate', clearable: false });
+
+    expect((await store.applyConfigField('app_default', spec, true)).ok).toBe(true);
+    expect(readConfig().piDmReset).toBe(true);
+    expect(registry.getBot('app_default').config.piDmReset).toBe(true);
+    const reloaded = registry.loadBotConfigs()[0]!;
+    expect(reloaded.piDmReset).toBe(true);
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(config => registry.registerBot(config));
+    expect(registry.getBot('app_default').config.piDmReset).toBe(true);
+
+    expect((await store.applyConfigField('app_default', spec, false)).ok).toBe(true);
+    expect(readConfig().piDmReset).toBeUndefined();
+    expect(registry.loadBotConfigs()[0]!.piDmReset).toBeUndefined();
+  });
+
   it('publishes recap revocation to live config before a queued card settlement', async () => {
     const { registry, store, awaySummaryFocusRevocation } = await loaded({ replyCardRecap: true });
     const { noteRecapCard, noteRecapTurnStarted } = await import('../src/core/turn-recap-state.js');
