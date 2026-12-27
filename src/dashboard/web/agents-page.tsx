@@ -960,6 +960,10 @@ export function AgentEditor(props: {
     setError(null);
     try {
       const result = await updateAgent(agent.id, input);
+      // 保存成功后以服务端归一化结果为准（如 configDir 去尾斜杠、启动命令去重），
+      // 否则本地草稿与新快照的序列化键仍不同，会被误判成后台更新而保留脏状态。
+      setDraft(draftFromAgent(result.agent));
+      setRemoteUpdated(false);
       await onSavedRef.current(result.snapshot, result.agent, linkedBotsRef.current);
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));

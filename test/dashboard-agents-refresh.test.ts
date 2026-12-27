@@ -7,7 +7,7 @@ import { ToastStack } from '../src/dashboard/web/toast.js';
 import { store } from '../src/dashboard/web/store.js';
 import { fallbackCliOptionsState, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { t, ui } from '../src/dashboard/web/ui.js';
-import type { AgentProfile } from '../src/dashboard/agent-profiles-model.js';
+import { normalizeAgentInput, type AgentProfile } from '../src/dashboard/agent-profiles-model.js';
 
 const saved = 'Saved description';
 const draft = 'Unsaved description';
@@ -349,6 +349,61 @@ describe('AgentEditor save and sync resilience', () => {
     await act(async () => confirmBtn.props.onClick());
 
     expect(syncedBots).toEqual(['bot_b']);
+  });
+
+  it('resets the draft to server-normalized values after save without a false background-update notice', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('location', { hash: '#/agents?agent=example' });
+    vi.stubGlobal('window', stubWindowWithTimers());
+
+    // configDir is normalized server-side (trailing slash stripped), so the PUT
+    // response differs from the raw draft key even after a successful save.
+    let agentPayload: AgentProfile = {
+      id: 'example',
+      name: 'Example',
+      description: '',
+      exec: { cliId: 'claude-code', model: '', reasoningEffort: '', configDir: '/old-dir' },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path === '/api/agents' && method === 'GET') {
+        return Response.json({ agents: [agentPayload], links: {} });
+      }
+      if (path === '/api/bots' && method === 'GET') return Response.json({ bots: [] });
+      if (path === '/api/cli-options?probe=none') return Response.json({ options: [] });
+      if (path.startsWith('/api/cli-models')) return Response.json({ models: [], source: 'static' });
+      if (path === '/api/agents/example' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const normalized = normalizeAgentInput(body.agent);
+        if (!normalized.ok) throw new Error(normalized.error);
+        agentPayload = {
+          ...agentPayload,
+          ...normalized.value,
+          updatedAt: '2026-02-02T00:00:00.000Z',
+        } as AgentProfile;
+        return Response.json({ ok: true, agent: agentPayload, agents: [agentPayload], links: {} });
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      renderer = TestRenderer.create(renderPage(true));
+    });
+    const root = renderer!.root;
+
+    const configDir = () => root.findAllByType('input')
+      .find(input => input.props.placeholder === t('botDefaults.cliConfigDirPlaceholder'))!;
+    await act(async () => configDir().props.onChange({ currentTarget: { value: '/new-dir/' } }));
+
+    const saveButton = root.findByProps({ className: 'ag-savebar' }).findByProps({ className: 'primary' });
+    await act(async () => saveButton.props.onClick());
+
+    expect(configDir().props.value).toBe('/new-dir');
+    expect(root.findAllByProps({ className: 'ag-warn' })).toHaveLength(0);
+    expect(root.findAllByProps({ className: 'ag-savebar' })).toHaveLength(0);
   });
 
   it('catches syncOne failures and displays an error toast without unhandled rejection', async () => {
