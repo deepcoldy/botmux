@@ -46,8 +46,31 @@ import { logger } from '../utils/logger.js';
 import { dispatchTriggerRequest, newTriggerId, queryTriggerResult, type TriggerApiDeps } from './trigger-api.js';
 import { ensureDashboardLarkClient } from './lark-client.js';
 
-const replayNonces = new Map<string, number>();
-const rateBuckets = new Map<string, { windowStart: number; count: number }>();
+type ReplayNonceEntry = { exp: number; mask: number };
+type RateBucketEntry = { windowStart: number; windowMs: number; count: number };
+
+const NONCE_MASK_EMPTY = 1;
+const NONCE_MASK_POST = 2;
+
+const DEFAULT_MAX_REPLAY_NONCES = 100_000;
+const REPLAY_PRUNE_INTERVAL_MS = 30_000;
+const MAX_NONCE_LENGTH = 256;
+
+const RATE_BUCKET_PRUNE_INTERVAL_MS = 60_000;
+const RATE_BUCKET_PRUNE_THRESHOLD = 1_024;
+const MAX_RATE_BUCKETS = 100_000;
+
+const DEFAULT_MAX_BODY_BYTES = 512 * 1024;
+const HARD_MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MIN_TRIGGER_TIMEOUT_MS = 1_000;
+const MAX_TRIGGER_TIMEOUT_MS = 600_000;
+
+const replayNonces = new Map<string, ReplayNonceEntry>();
+const rateBuckets = new Map<string, RateBucketEntry>();
+let maxReplayNonces = DEFAULT_MAX_REPLAY_NONCES;
+let lastReplayPruneAt = 0;
+let lastRatePruneAt = 0;
+let lastAdmissionPruneAt = 0;
 let lastRetentionPruneAt = 0;
 
 
@@ -78,6 +101,12 @@ export type WebhookRouteDeps = TriggerApiDeps & {
   ) => Promise<{ chatId: string; creatorLarkAppId?: string }>;
   resolveMentionIdentities?: ResolveConnectorMentionIdentities;
   durableIdempotency?: DurableWebhookIdempotencyCoordinator;
+  appendTriggerLog?: typeof appendTriggerLog;
+  lifecycleStore?: {
+    begin?: typeof beginWebhookLifecycleFiring;
+    activate?: typeof activateWebhookLifecycleGroup;
+    fail?: typeof failWebhookLifecycleGroup;
+  };
 };
 
 function headerValue(req: IncomingMessage, name: string): string | undefined {
@@ -85,14 +114,67 @@ function headerValue(req: IncomingMessage, name: string): string | undefined {
   return Array.isArray(v) ? v[0] : v;
 }
 
+class WebhookBodyReadError extends Error {
+  constructor(
+    public readonly code: 'body_too_large' | 'body_read_failed',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'WebhookBodyReadError';
+  }
+}
+
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function effectiveMaxBodyBytes(maxBytes: number): number {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return DEFAULT_MAX_BODY_BYTES;
+  return Math.min(Math.floor(maxBytes), HARD_MAX_BODY_BYTES);
+}
+
 async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const limit = effectiveMaxBodyBytes(maxBytes);
+  const contentLengthHeader = headerValue(req, 'content-length');
+  if (contentLengthHeader !== undefined) {
+    const trimmed = contentLengthHeader.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declared = Number(trimmed);
+      if (Number.isFinite(declared) && declared > limit) {
+        throw new WebhookBodyReadError('body_too_large', 'request body too large');
+      }
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const c of req) {
-    const b = c as Buffer;
-    total += b.length;
-    if (total > maxBytes) throw new Error('body_too_large');
-    chunks.push(b);
+  try {
+    for await (const c of req) {
+      let b: Buffer;
+      if (Buffer.isBuffer(c)) {
+        b = c;
+      } else if (typeof c === 'string') {
+        b = Buffer.from(c, 'utf-8');
+      } else if (c instanceof Uint8Array) {
+        b = Buffer.from(c.buffer, c.byteOffset, c.byteLength);
+      } else {
+        throw new WebhookBodyReadError('body_read_failed', 'unsupported request body chunk');
+      }
+      total += b.length;
+      if (total > limit) {
+        throw new WebhookBodyReadError('body_too_large', 'request body too large');
+      }
+      chunks.push(b);
+    }
+  } catch (err) {
+    if (err instanceof WebhookBodyReadError) throw err;
+    throw new WebhookBodyReadError(
+      'body_read_failed',
+      err instanceof Error ? err.message : 'request stream failed',
+    );
   }
   return Buffer.concat(chunks);
 }
@@ -120,14 +202,14 @@ export function verifyWebhookSignature(secret: string, ts: string, rawBody: Buff
   return !!got && got.length === expected.length && timingSafeEqual(got, expected);
 }
 
-// Bearer-token mode: the presented token IS the secret. Constant-time compare,
-// no body integrity / replay protection (that's the usability/security trade —
-// see `token` verify mode). Empty presented token never matches.
+// Bearer-token mode: the presented token IS the secret. Constant-time compare
+// over fixed-length SHA-256 digests avoids leaking secret length via timing.
+// Empty presented token never matches.
 export function verifyWebhookToken(secret: string, presented: string): boolean {
   if (!secret || !presented) return false;
-  const a = Buffer.from(secret, 'utf-8');
-  const b = Buffer.from(presented, 'utf-8');
-  return a.length === b.length && timingSafeEqual(a, b);
+  const a = createHash('sha256').update(secret, 'utf-8').digest();
+  const b = createHash('sha256').update(presented, 'utf-8').digest();
+  return timingSafeEqual(a, b);
 }
 
 // Token carriers, in priority order: path segment > ?token= query > Authorization
@@ -146,22 +228,59 @@ function extractWebhookToken(req: IncomingMessage, url: URL, pathToken: string |
   return undefined;
 }
 
+function isValidNonce(nonce: string): boolean {
+  if (nonce.length === 0 || nonce.length > MAX_NONCE_LENGTH) return false;
+  return !/[\s\x00-\x1f\x7f]/.test(nonce);
+}
+
 function timestampOk(ts: string, toleranceSeconds: number): boolean {
+  if (!Number.isFinite(toleranceSeconds) || toleranceSeconds <= 0) return false;
   const n = Number(ts);
   if (!Number.isFinite(n)) return false;
   const tsMs = n > 10_000_000_000 ? n : n * 1000;
   return Math.abs(Date.now() - tsMs) <= toleranceSeconds * 1000;
 }
 
-function claimNonce(connectorId: string, nonce: string, ttlSeconds: number): boolean {
+type NonceClaimMode = 'get' | 'post' | 'post-empty';
+type NonceClaimResult = 'claimed' | 'replay' | 'overloaded';
+
+function claimNonce(
+  scope: string,
+  nonce: string,
+  ttlMs: number,
+  mode: NonceClaimMode = 'post',
+): NonceClaimResult {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) return 'replay';
   const now = Date.now();
-  for (const [key, exp] of replayNonces) {
-    if (exp <= now) replayNonces.delete(key);
+  const checkMask = mode === 'get'
+    ? NONCE_MASK_EMPTY
+    : mode === 'post-empty'
+      ? (NONCE_MASK_EMPTY | NONCE_MASK_POST)
+      : NONCE_MASK_POST;
+  const writeMask = checkMask;
+  const key = `${scope}\0${nonce}`;
+  const existing = replayNonces.get(key);
+  if (existing) {
+    if (existing.exp <= now) {
+      replayNonces.delete(key);
+    } else {
+      if ((existing.mask & checkMask) !== 0) return 'replay';
+      existing.mask |= writeMask;
+      const nextExp = now + ttlMs;
+      if (nextExp > existing.exp) existing.exp = nextExp;
+      return 'claimed';
+    }
   }
-  const key = `${connectorId}:${nonce}`;
-  if (replayNonces.has(key)) return false;
-  replayNonces.set(key, now + ttlSeconds * 1000);
-  return true;
+  if (replayNonces.size >= maxReplayNonces || now - lastReplayPruneAt >= REPLAY_PRUNE_INTERVAL_MS) {
+    lastReplayPruneAt = now;
+    for (const [entryKey, entry] of replayNonces) {
+      if (entry.exp <= now) replayNonces.delete(entryKey);
+    }
+  }
+  // Fail-closed: never evict unexpired anti-replay records when full.
+  if (replayNonces.size >= maxReplayNonces) return 'overloaded';
+  replayNonces.set(key, { exp: now + ttlMs, mask: writeMask });
+  return 'claimed';
 }
 
 /** Two-stage limiting, because one bucket cannot serve both purposes.
@@ -181,25 +300,65 @@ function claimNonce(connectorId: string, nonce: string, ttlSeconds: number): boo
  *  Both stages share the connector's configured limit; the admission bucket is
  *  deliberately more permissive (x4) so an honest sender that trips a retry never
  *  gets rejected at the edge before its duplicate can be recognised and folded. */
-const rateBucketsAdmission = new Map<string, { windowStart: number; count: number }>();
+const rateBucketsAdmission = new Map<string, RateBucketEntry>();
 
 export function __testOnly_resetWebhookRouteState(): void {
   replayNonces.clear();
   rateBuckets.clear();
   rateBucketsAdmission.clear();
+  maxReplayNonces = DEFAULT_MAX_REPLAY_NONCES;
+  lastReplayPruneAt = 0;
+  lastRatePruneAt = 0;
+  lastAdmissionPruneAt = 0;
   lastRetentionPruneAt = 0;
 }
 
+export function __testOnly_setMaxReplayNonces(limit: number): void {
+  maxReplayNonces = Number.isFinite(limit) && limit >= 0
+    ? Math.floor(limit)
+    : DEFAULT_MAX_REPLAY_NONCES;
+}
+
+function pruneExpiredBuckets(
+  buckets: Map<string, RateBucketEntry>,
+  now: number,
+  isAdmission: boolean,
+): void {
+  const lastPruneAt = isAdmission ? lastAdmissionPruneAt : lastRatePruneAt;
+  if (buckets.size < RATE_BUCKET_PRUNE_THRESHOLD && now - lastPruneAt < RATE_BUCKET_PRUNE_INTERVAL_MS) {
+    return;
+  }
+  if (isAdmission) lastAdmissionPruneAt = now;
+  else lastRatePruneAt = now;
+  for (const [bucketKey, entry] of buckets) {
+    if (now - entry.windowStart >= entry.windowMs) {
+      buckets.delete(bucketKey);
+    }
+  }
+}
+
 function consumeBucket(
-  buckets: Map<string, { windowStart: number; count: number }>,
+  buckets: Map<string, RateBucketEntry>,
   key: string,
   windowSeconds: number,
   maxRequests: number,
+  isAdmission: boolean,
 ): boolean {
+  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0 || !Number.isFinite(maxRequests) || maxRequests <= 0) {
+    return true;
+  }
   const now = Date.now();
+  const windowMs = windowSeconds * 1000;
+  pruneExpiredBuckets(buckets, now, isAdmission);
   const cur = buckets.get(key);
-  if (!cur || now - cur.windowStart >= windowSeconds * 1000) {
-    buckets.set(key, { windowStart: now, count: 1 });
+  if (!cur || now - cur.windowStart >= cur.windowMs) {
+    if (!cur && buckets.size >= MAX_RATE_BUCKETS) {
+      for (const [bucketKey, entry] of buckets) {
+        if (now - entry.windowStart >= entry.windowMs) buckets.delete(bucketKey);
+      }
+      if (buckets.size >= MAX_RATE_BUCKETS) return false;
+    }
+    buckets.set(key, { windowStart: now, windowMs, count: 1 });
     return true;
   }
   if (cur.count >= maxRequests) return false;
@@ -211,14 +370,14 @@ function consumeBucket(
 function admissionAllowed(connector: ConnectorDefinition): boolean {
   const rl = connector.rateLimit;
   if (!rl || rl.windowSeconds <= 0 || rl.maxRequests <= 0) return true;
-  return consumeBucket(rateBucketsAdmission, connector.id, rl.windowSeconds, rl.maxRequests * 4);
+  return consumeBucket(rateBucketsAdmission, connector.id, rl.windowSeconds, rl.maxRequests * 4, true);
 }
 
 /** Dispatch quota: consumed only by a delivery that will really be dispatched. */
 function rateAllowed(connector: ConnectorDefinition): boolean {
   const rl = connector.rateLimit;
   if (!rl || rl.windowSeconds <= 0 || rl.maxRequests <= 0) return true;
-  return consumeBucket(rateBuckets, connector.id, rl.windowSeconds, rl.maxRequests);
+  return consumeBucket(rateBuckets, connector.id, rl.windowSeconds, rl.maxRequests, false);
 }
 
 function parsePayload(rawBody: Buffer): { payload: unknown; rawText: string } {
@@ -430,10 +589,20 @@ function payloadWorkingDir(payload: unknown): unknown {
   return undefined;
 }
 
+type ParsedTriggerResponseOptions =
+  | {
+    ok: true;
+    options: { dryRun?: true; waitForFinalOutput?: true; asyncReturnSessionId?: true; timeoutMs?: number };
+  }
+  | {
+    ok: false;
+    error: string;
+  };
+
 function parseTriggerResponseOptions(
   req: IncomingMessage,
   url: URL,
-): { dryRun?: true; waitForFinalOutput?: true; asyncReturnSessionId?: true; timeoutMs?: number } {
+): ParsedTriggerResponseOptions {
   const rawDryRun = url.searchParams.get('dryRun') ?? headerValue(req, 'x-botmux-dry-run');
   const dryRun = rawDryRun === '1' || rawDryRun === 'true' || rawDryRun === 'yes';
   const rawWait = url.searchParams.get('wait') ?? headerValue(req, 'x-botmux-wait');
@@ -441,12 +610,23 @@ function parseTriggerResponseOptions(
   const rawAsync = url.searchParams.get('async') ?? headerValue(req, 'x-botmux-async');
   const asyncReturnSessionId = rawAsync === '1' || rawAsync === 'true' || rawAsync === 'yes';
   const rawTimeout = url.searchParams.get('timeoutMs') ?? headerValue(req, 'x-botmux-timeout-ms');
-  const timeoutMs = rawTimeout ? Number(rawTimeout) : undefined;
+  let timeoutMs: number | undefined;
+  if (rawTimeout !== undefined && rawTimeout !== '') {
+    const trimmed = rawTimeout.trim();
+    const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { ok: false, error: 'timeoutMs must be a positive finite number' };
+    }
+    timeoutMs = Math.min(MAX_TRIGGER_TIMEOUT_MS, Math.max(MIN_TRIGGER_TIMEOUT_MS, Math.floor(parsed)));
+  }
   return {
-    ...(dryRun ? { dryRun: true } : {}),
-    ...(wait ? { waitForFinalOutput: true } : {}),
-    ...(asyncReturnSessionId ? { asyncReturnSessionId: true } : {}),
-    ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+    ok: true,
+    options: {
+      ...(dryRun ? { dryRun: true } : {}),
+      ...(wait ? { waitForFinalOutput: true } : {}),
+      ...(asyncReturnSessionId ? { asyncReturnSessionId: true } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    },
   };
 }
 
@@ -463,22 +643,27 @@ function webhookError(
     request: TriggerLogRequest;
     target?: TriggerLogTarget;
   },
+  writeLog: typeof appendTriggerLog = appendTriggerLog,
 ): void {
-  appendTriggerLog({
-    triggerId: newTriggerId(),
-    connectorId,
-    ...(meta?.requestId ? { requestId: meta.requestId } : {}),
-    action: 'failed',
-    status: 'error',
-    error,
-    errorCode,
-    ...(meta ? {
-      request: meta.request,
-      ...(meta.target ? { target: meta.target } : {}),
-      response: webhookAuditResponse(status, meta.startedAtMs),
-      createdAt: meta.createdAt,
-    } : {}),
-  });
+  try {
+    writeLog({
+      triggerId: newTriggerId(),
+      connectorId,
+      ...(meta?.requestId ? { requestId: meta.requestId } : {}),
+      action: 'failed',
+      status: 'error',
+      error,
+      errorCode,
+      ...(meta ? {
+        request: meta.request,
+        ...(meta.target ? { target: meta.target } : {}),
+        response: webhookAuditResponse(status, meta.startedAtMs),
+        createdAt: meta.createdAt,
+      } : {}),
+    });
+  } catch (err) {
+    logger.warn(`[webhook] audit log write failed (error response unaffected): ${(err as Error).message}`);
+  }
   jsonRes(res, status, { ok: false, errorCode, error });
 }
 
@@ -494,13 +679,14 @@ function webhookOkLog(
     request: TriggerLogRequest;
     target?: TriggerLogTarget;
   },
+  writeLog: typeof appendTriggerLog = appendTriggerLog,
 ): TriggerResponse {
   const triggerId = newTriggerId();
   // Best-effort audit: a log-write failure must not turn a successful
   // suppression into a 5xx, which an at-least-once sender would read as "not
   // delivered" and retry forever (the exact storm this path exists to stop).
   try {
-    appendTriggerLog({
+    writeLog({
       triggerId,
       connectorId,
       ...(meta.requestId ? { requestId: meta.requestId } : {}),
@@ -568,7 +754,12 @@ async function handleWebhookRouteImpl(
       jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'user webhook requires the authenticated platform tunnel' });
       return true;
     }
-    url = new URL(target, 'http://localhost');
+    try {
+      url = new URL(target, 'http://localhost');
+    } catch {
+      jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: 'malformed request url' });
+      return true;
+    }
   }
   const m = url.pathname.match(/^\/webhook\/([^/]+)(?:\/([^/]+))?$/);
   if (!m) return false;
@@ -586,25 +777,46 @@ async function handleWebhookRouteImpl(
   }
   if (userRoute) delete req.headers['x-botmux-webhook-user-auth'];
   pruneExpiredWebhookLogs();
+  const writeLog = deps.appendTriggerLog ?? appendTriggerLog;
+  const beginLifecycle = deps.lifecycleStore?.begin ?? beginWebhookLifecycleFiring;
+  const activateLifecycle = deps.lifecycleStore?.activate ?? activateWebhookLifecycleGroup;
+  const failLifecycle = deps.lifecycleStore?.fail ?? failWebhookLifecycleGroup;
   const createdAt = new Date().toISOString();
   const startedAtMs = Date.now();
-  const connectorId = decodeURIComponent(m[1]);
   let requestId: string | undefined;
   let auditRequest = webhookAuditRequest(req, url);
   let auditTarget: TriggerLogTarget | undefined;
+  const decodedConnectorId = safeDecodeURIComponent(m[1]);
+  if (decodedConnectorId === null) {
+    webhookError(res, 400, undefined, 'bad_request', 'malformed connector id encoding', {
+      createdAt,
+      startedAtMs,
+      request: auditRequest,
+    }, writeLog);
+    return true;
+  }
+  const connectorId = decodedConnectorId;
   const auditMeta = () => ({ createdAt, startedAtMs, requestId, request: auditRequest, target: auditTarget });
   const fail = (
     status: number,
     errorCode: TriggerResponse['errorCode'],
     error: string,
-  ): void => webhookError(res, status, connectorId, errorCode, error, auditMeta());
+  ): void => webhookError(res, status, connectorId, errorCode, error, auditMeta(), writeLog);
 
   if (req.method !== 'POST' && req.method !== 'GET') {
     fail(405, 'bad_request', 'method not allowed');
     return true;
   }
 
-  const pathToken = m[2] ? decodeURIComponent(m[2]) : undefined;
+  let pathToken: string | undefined;
+  if (m[2] !== undefined) {
+    const decodedPathToken = safeDecodeURIComponent(m[2]);
+    if (decodedPathToken === null) {
+      fail(400, 'bad_request', 'malformed path token encoding');
+      return true;
+    }
+    pathToken = decodedPathToken;
+  }
   const connector = getConnector(connectorId);
   if (!connector || !connector.enabled) {
     fail(404, 'bad_request', 'unknown or disabled connector');
@@ -612,6 +824,13 @@ async function handleWebhookRouteImpl(
   }
   auditRequest = webhookAuditRequest(req, url, connector);
   auditTarget = webhookAuditTarget(connector);
+
+  // Edge admission: meters EVERY GET and POST before body reads, signature
+  // checks, or downstream polling, so unauthenticated floods stay bounded.
+  if (!admissionAllowed(connector)) {
+    fail(429, 'rate_limited', 'connector rate limit exceeded');
+    return true;
+  }
 
   if (req.method === 'GET') {
     // Async polling has no body, so HMAC mode signs over an empty payload.
@@ -631,6 +850,10 @@ async function handleWebhookRouteImpl(
         fail(401, 'invalid_signature', 'missing signature, timestamp, or nonce header');
         return true;
       }
+      if (!isValidNonce(nonce)) {
+        fail(401, 'invalid_signature', 'invalid nonce header');
+        return true;
+      }
       if (!timestampOk(ts, verify.toleranceSeconds)) {
         fail(401, 'replay', 'timestamp outside tolerance window');
         return true;
@@ -638,6 +861,15 @@ async function handleWebhookRouteImpl(
       const secret = getWebhookSecret(verify.secretRef);
       if (!secret || !verifyWebhookSignature(secret, ts, Buffer.alloc(0), sig)) {
         fail(401, 'invalid_signature', 'signature verification failed');
+        return true;
+      }
+      const claimed = claimNonce(connector.id, nonce, verify.toleranceSeconds * 1000, 'get');
+      if (claimed === 'replay') {
+        fail(409, 'replay', 'nonce replay detected');
+        return true;
+      }
+      if (claimed === 'overloaded') {
+        fail(503, 'trigger_failed', 'replay protection cache is temporarily full; retry shortly');
         return true;
       }
     }
@@ -654,6 +886,10 @@ async function handleWebhookRouteImpl(
       jsonRes(res, 200, { ok: true, capabilities: { async: true, durableAsync: connector.verify.type === 'token' && connector.target.mode === 'dynamic' && !connector.idempotency?.disabled } });
       return true;
     }
+    if (!rateAllowed(connector)) {
+      fail(429, 'rate_limited', 'connector rate limit exceeded');
+      return true;
+    }
     const sessionId = url.searchParams.get('sessionId') ?? undefined;
     const triggerId = url.searchParams.get('triggerId') ?? undefined;
     if (!sessionId) {
@@ -663,36 +899,36 @@ async function handleWebhookRouteImpl(
     requestId = triggerId;
     auditTarget = { ...auditTarget, sessionId };
     const result = await queryTriggerResult(botId, sessionId, deps, triggerId);
-    appendTriggerLog({
-      triggerId: result.body.triggerId ?? triggerId ?? newTriggerId(),
-      connectorId,
-      ...(requestId ? { requestId } : {}),
-      action: result.body.ok ? (result.body.action ?? 'completed') : 'failed',
-      status: result.body.ok ? 'ok' : 'error',
-      error: result.body.error,
-      errorCode: result.body.errorCode,
-      request: auditRequest,
-      target: auditTarget,
-      response: webhookAuditResponse(result.status, startedAtMs, result.body),
-      createdAt,
-    });
+    try {
+      writeLog({
+        triggerId: result.body.triggerId ?? triggerId ?? newTriggerId(),
+        connectorId,
+        ...(requestId ? { requestId } : {}),
+        action: result.body.ok ? (result.body.action ?? 'completed') : 'failed',
+        status: result.body.ok ? 'ok' : 'error',
+        error: result.body.error,
+        errorCode: result.body.errorCode,
+        request: auditRequest,
+        target: auditTarget,
+        response: webhookAuditResponse(result.status, startedAtMs, result.body),
+        createdAt,
+      });
+    } catch (err) {
+      logger.warn(`[webhook] audit log write failed (poll response unaffected): ${(err as Error).message}`);
+    }
     jsonRes(res, result.status, result.body);
-    return true;
-  }
-
-  // Edge admission: meters EVERY POST before the body is read or the signature
-  // checked, so an unauthenticated flood stays bounded. The narrower dispatch
-  // quota is charged later, only for deliveries that really reach a daemon.
-  if (!admissionAllowed(connector)) {
-    fail(429, 'rate_limited', 'connector rate limit exceeded');
     return true;
   }
 
   let rawBody: Buffer;
   try {
     rawBody = await readRawBody(req, connector.promptEnvelope.maxBodyBytes);
-  } catch {
-    fail(413, 'bad_request', 'request body too large');
+  } catch (err) {
+    if (err instanceof WebhookBodyReadError && err.code === 'body_too_large') {
+      fail(413, 'bad_request', 'request body too large');
+    } else {
+      fail(400, 'bad_request', 'failed to read request body');
+    }
     return true;
   }
   const parsed = parsePayload(rawBody);
@@ -717,13 +953,17 @@ async function handleWebhookRouteImpl(
       fail(401, 'invalid_signature', 'missing signature, timestamp, or nonce header');
       return true;
     }
+    if (!isValidNonce(nonce)) {
+      fail(401, 'invalid_signature', 'invalid nonce header');
+      return true;
+    }
     if (!timestampOk(ts, verify.toleranceSeconds)) {
       fail(401, 'replay', 'timestamp outside tolerance window');
       return true;
     }
     // Signature BEFORE the nonce claim: an unauthenticated caller must not be able
-    // to write into `replayNonces` (uncapped, TTL-only) with a bogus signature, nor
-    // poison a nonce the real sender is about to use.
+    // to write into `replayNonces` with a bogus signature, nor poison a nonce the
+    // real sender is about to use.
     const secret = getWebhookSecret(verify.secretRef);
     if (!secret || !verifyWebhookSignature(secret, ts, rawBody, sig)) {
       fail(401, 'invalid_signature', 'signature verification failed');
@@ -745,8 +985,18 @@ async function handleWebhookRouteImpl(
     // releasable nonce would otherwise let a captured signature be replayed with
     // altered routing. That is a bigger, security-sensitive change than the problem
     // this PR set out to fix (token-mode fixed group), so it stays out.
-    if (!claimNonce(connector.id, nonce, verify.toleranceSeconds)) {
+    const claimed = claimNonce(
+      connector.id,
+      nonce,
+      verify.toleranceSeconds * 1000,
+      rawBody.length === 0 ? 'post-empty' : 'post',
+    );
+    if (claimed === 'replay') {
       fail(409, 'replay', 'nonce replay detected');
+      return true;
+    }
+    if (claimed === 'overloaded') {
+      fail(503, 'trigger_failed', 'replay protection cache is temporarily full; retry shortly');
       return true;
     }
     requestId = nonce;
@@ -757,7 +1007,12 @@ async function handleWebhookRouteImpl(
     return true;
   }
 
-  const responseOptions = parseTriggerResponseOptions(req, url);
+  const parsedResponseOptions = parseTriggerResponseOptions(req, url);
+  if (!parsedResponseOptions.ok) {
+    fail(400, 'bad_request', parsedResponseOptions.error);
+    return true;
+  }
+  const responseOptions = parsedResponseOptions.options;
   let webhookUser: VerifiedWebhookUser | undefined;
   if (userRoute && target) {
     const person = verifyWebhookUserProof(assertion, target, req.headers, rawBody);
@@ -765,8 +1020,23 @@ async function handleWebhookRouteImpl(
       fail(401, 'invalid_signature', 'invalid webhook user assertion');
       return true;
     }
-    if (!claimNonce('platform-webhook-user/v1', person.nonce, person.expiresAt - Math.floor(Date.now() / 1000))) {
+    const remainingMs = person.expiresAt * 1000 - Date.now();
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+      fail(401, 'invalid_signature', 'invalid webhook user assertion');
+      return true;
+    }
+    const userClaimed = claimNonce(
+      'platform-webhook-user/v1',
+      person.nonce,
+      Math.max(remainingMs, 1_000),
+      'post',
+    );
+    if (userClaimed === 'replay') {
       fail(409, 'replay', 'webhook user assertion already consumed');
+      return true;
+    }
+    if (userClaimed === 'overloaded') {
+      fail(503, 'trigger_failed', 'replay protection cache is temporarily full; retry shortly');
       return true;
     }
     if (connector.target.kind !== 'turn' || connector.target.mode === 'new-group' || url.searchParams.get('durable') === '1') {
@@ -823,7 +1093,7 @@ async function handleWebhookRouteImpl(
     // exists to stop. `firstTriggerId` lets the sender reconcile the suppressed
     // retry against the turn that actually ran.
     jsonRes(res, 200, {
-      ...webhookOkLog(connector.id, 'ignored', 'duplicate delivery suppressed by idempotency key', 200, auditMeta()),
+      ...webhookOkLog(connector.id, 'ignored', 'duplicate delivery suppressed by idempotency key', 200, auditMeta(), writeLog),
       idempotency: { key, action: 'duplicate', ...(firstTriggerId ? { firstTriggerId } : {}) },
     });
     return true;
@@ -1057,6 +1327,8 @@ async function handleWebhookRouteImpl(
       connectorId,
       'legacy_workflow_retired',
       'v2 workflow connector targets are retired; migrate the definition and replace this connector with a turn target',
+      undefined,
+      writeLog,
     );
     return true;
   }
@@ -1069,15 +1341,216 @@ async function handleWebhookRouteImpl(
     fail(400, 'bad_request', 'wait mode is only supported for turn connectors');
     return true;
   }
+  if (connector.target.mode === 'new-group') {
+    // A turn-targeted dry-run cannot be truthfully preflighted before a chat
+    // exists. Never satisfy a read-only request by creating lifecycle state or
+    // a Feishu group; reject it explicitly instead.
+    if (responseOptions.dryRun && connector.target.kind === 'turn') {
+      webhookError(
+        res,
+        400,
+        connectorId,
+        'bad_request',
+        'dryRun is not supported for new-group turn connectors because no target chat exists yet',
+        undefined,
+        writeLog,
+      );
+      return true;
+    }
+    // Dedup is optional. Configured → events with the same extracted value share
+    // one group (create once, reuse after). Not configured → every event spins
+    // up a fresh group. (No firing/resolved status; groups are never auto-closed.)
+    const dedupPath = connector.lifecycleExtractors?.dedupKey;
+    let chatId: string | undefined;
+    let dedupKey: string | undefined;
+    let action: 'create' | 'reuse' = 'create';
+
+    if (dedupPath) {
+      const value = extractDedupKey(parsed.payload, dedupPath);
+      if (!value) {
+        fail(400, 'lifecycle_extract_failed', 'dedup_key_not_found');
+        return true;
+      }
+      dedupKey = value;
+    }
+
+    const validNewGroupTemplate = () => {
+      if (connectorAgent?.kind !== 'explicit-template') return true;
+      try {
+        validateEntryAgent({ kind: 'template', agentId: connectorAgent.agentId });
+        return true;
+      } catch (error) {
+        fail(400, 'bad_request', String(error));
+        return false;
+      }
+    };
+    const releaseCreatingLock = async (lifecycleDedupKey: string, lifecycleId: string): Promise<void> => {
+      try {
+        await failLifecycle(connector.id, lifecycleDedupKey, lifecycleId);
+      } catch (cleanupErr) {
+        logger.warn(
+          `[webhook] failed to release lifecycle creating lock for ${connector.id}/${lifecycleDedupKey}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+        );
+      }
+    };
+    if (dedupPath) {
+      // Extraction above either returned or assigned this value. Keep the
+      // narrowed alias local to the lifecycle branch so every side-effecting
+      // store/group call receives the exact preflighted key.
+      const lifecycleDedupKey = dedupKey!;
+      const begun = await beginLifecycle(connector.id, lifecycleDedupKey);
+      if (begun.action === 'creating') {
+        jsonRes(res, 202, {
+          ...webhookOkLog(connector.id, 'ignored', 'lifecycle group creation already in progress', 202, auditMeta(), writeLog),
+          lifecycle: { dedupKey, action: 'creating' },
+        });
+        return true;
+      }
+      if (begun.action === 'reuse') {
+        action = 'reuse';
+        chatId = begun.record.chatId;
+      } else {
+        if (!validNewGroupTemplate()) {
+          await releaseCreatingLock(lifecycleDedupKey, begun.record.lifecycleId);
+          return true;
+        }
+        if (!deps.createLifecycleGroup) {
+          await releaseCreatingLock(lifecycleDedupKey, begun.record.lifecycleId);
+          fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
+          return true;
+        }
+        let created: { chatId: string; creatorLarkAppId?: string };
+        try {
+          created = await deps.createLifecycleGroup(connector, {
+            dedupKey: lifecycleDedupKey,
+            groupName: renderConnectorLifecycleGroupName(connector, parsed.payload, {
+              dedupKey: lifecycleDedupKey,
+              requestId,
+            }),
+          });
+        } catch (e: any) {
+          await releaseCreatingLock(lifecycleDedupKey, begun.record.lifecycleId);
+          fail(502, 'group_create_failed', e?.message ?? String(e));
+          return true;
+        }
+        const createdChatId = typeof created?.chatId === 'string' ? created.chatId.trim() : '';
+        if (!createdChatId) {
+          await releaseCreatingLock(lifecycleDedupKey, begun.record.lifecycleId);
+          fail(502, 'group_create_failed', 'lifecycle group creation returned an empty chatId');
+          return true;
+        }
+        let activated: Awaited<ReturnType<typeof activateWebhookLifecycleGroup>>;
+        try {
+          activated = await activateLifecycle(
+            connector.id,
+            lifecycleDedupKey,
+            begun.record.lifecycleId,
+            createdChatId,
+            { creatorLarkAppId: created.creatorLarkAppId },
+          );
+        } catch (e: any) {
+          await releaseCreatingLock(lifecycleDedupKey, begun.record.lifecycleId);
+          fail(500, 'trigger_failed', e?.message ?? 'failed to activate lifecycle group');
+          return true;
+        }
+        if (activated.status !== 'active' || !activated.record?.chatId) {
+          await releaseCreatingLock(lifecycleDedupKey, begun.record.lifecycleId);
+          fail(409, 'replay', 'lifecycle record was replaced before activation');
+          return true;
+        }
+        chatId = activated.record.chatId;
+      }
+    } else {
+      // No dedup: a brand-new group per event (the group name uses the requestId
+      // for uniqueness). No lifecycle store record is kept — nothing to reuse.
+      if (!validNewGroupTemplate()) return true;
+      if (!deps.createLifecycleGroup) {
+        fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
+        return true;
+      }
+      try {
+        const lifecycleDedupKey = requestId.slice(0, 16);
+        const created = await deps.createLifecycleGroup(connector, {
+          dedupKey: lifecycleDedupKey,
+          groupName: renderConnectorLifecycleGroupName(connector, parsed.payload, {
+            dedupKey: lifecycleDedupKey,
+            requestId,
+          }),
+        });
+        const createdChatId = typeof created?.chatId === 'string' ? created.chatId.trim() : '';
+        if (!createdChatId) {
+          fail(502, 'group_create_failed', 'lifecycle group creation returned an empty chatId');
+          return true;
+        }
+        chatId = createdChatId;
+      } catch (e: any) {
+        fail(502, 'group_create_failed', e?.message ?? String(e));
+        return true;
+      }
+    }
+
+    if (!chatId) {
+      fail(500, 'trigger_failed', 'lifecycle group has no chatId');
+      return true;
+    }
+    auditTarget = { ...auditTarget, chatId };
+
+    const isWaitOrAsync = Boolean(responseOptions.waitForFinalOutput || responseOptions.asyncReturnSessionId);
+    const trigger: TriggerRequest = {
+      source: {
+        type: 'webhook',
+        connectorId: connector.id,
+        requestId,
+        receivedAt: new Date().toISOString(),
+      },
+      target: {
+        kind: connector.target.kind,
+        botId: connector.target.botId,
+        chatId,
+        workflowId: connector.target.workflowId,
+      },
+      envelope: {
+        format: 'botmux.webhook.v1',
+        sourceName: connector.promptEnvelope.sourceName || connector.name,
+        trusted: false,
+        headers: pickAllowedHeaders(req, connector.promptEnvelope.headerAllowlist),
+        payload: parsed.payload,
+        ...(connector.promptEnvelope.includeRawText ? { rawText: parsed.rawText } : {}),
+      },
+      ...(connector.promptEnvelope.instruction ? { instruction: connector.promptEnvelope.instruction } : {}),
+      ...payloadTrustFields(connector),
+      ...(presentation ? { presentation } : {}),
+      options: {
+        ...(dedupKey ? { dedupKey } : {}),
+        ...responseOptions,
+        ...(connector.suppressFinalOutput && !isWaitOrAsync ? { suppressFinalOutput: true } : {}),
+        ...(workingDir ? { workingDir } : {}),
+      },
+    };
+
+    const result = await dispatchWithIdempotency(trigger);
+    jsonRes(res, result.status, { ...withIdempotencyEcho(result.body), lifecycle: { ...(dedupKey ? { dedupKey } : {}), action, chatId } });
+    return true;
+  }
   if (responseOptions.waitForFinalOutput || responseOptions.asyncReturnSessionId) {
+    const requestedSessionId = dynamicSessionId(req, url, parsed.payload);
+    if (connector.target.mode === 'fixed' && requestedSessionId) {
+      fail(400, 'bad_request', 'sessionId override is not allowed for fixed-target connectors');
+      return true;
+    }
     const chatId = connector.target.mode === 'fixed'
       ? connector.target.chatId
       : dynamicChatId(req, url, parsed.payload);
-    const sessionId = dynamicSessionId(req, url, parsed.payload);
+    const sessionId = connector.target.mode === 'fixed' ? undefined : requestedSessionId;
     const rootMessageId = dynamicRootMessageId(req, url, parsed.payload);
     auditTarget = { ...auditTarget, ...(chatId ? { chatId } : {}), ...(sessionId ? { sessionId } : {}), ...(rootMessageId ? { rootMessageId } : {}) };
     const allowChats = connector.target.allowChats ?? [];
-    if (chatId && allowChats.length > 0 && !allowChats.includes(chatId)) {
+    if (connector.target.mode === 'dynamic' && allowChats.length > 0) {
+      if (!chatId || !allowChats.includes(chatId)) {
+        fail(403, 'chat_not_allowed', 'chatId is not allowed for this connector');
+        return true;
+      }
+    } else if (chatId && allowChats.length > 0 && !allowChats.includes(chatId)) {
       fail(403, 'chat_not_allowed', 'chatId is not allowed for this connector');
       return true;
     }
@@ -1117,166 +1590,6 @@ async function handleWebhookRouteImpl(
 
     const result = await dispatchWithIdempotency(trigger);
     jsonRes(res, result.status, { ...withIdempotencyEcho(result.body), ...(durableAsync ? { durableAsync: true } : {}) });
-    return true;
-  }
-  if (connector.target.mode === 'new-group') {
-    // A turn-targeted dry-run cannot be truthfully preflighted before a chat
-    // exists. Never satisfy a read-only request by creating lifecycle state or
-    // a Feishu group; reject it explicitly instead.
-    if (responseOptions.dryRun && connector.target.kind === 'turn') {
-      webhookError(
-        res,
-        400,
-        connectorId,
-        'bad_request',
-        'dryRun is not supported for new-group turn connectors because no target chat exists yet',
-      );
-      return true;
-    }
-    // Dedup is optional. Configured → events with the same extracted value share
-    // one group (create once, reuse after). Not configured → every event spins
-    // up a fresh group. (No firing/resolved status; groups are never auto-closed.)
-    const dedupPath = connector.lifecycleExtractors?.dedupKey;
-    let chatId: string | undefined;
-    let dedupKey: string | undefined;
-    let action: 'create' | 'reuse' = 'create';
-
-    if (dedupPath) {
-      const value = extractDedupKey(parsed.payload, dedupPath);
-      if (!value) {
-        fail(400, 'lifecycle_extract_failed', 'dedup_key_not_found');
-        return true;
-      }
-      dedupKey = value;
-    }
-
-    const validNewGroupTemplate = () => {
-      if (connectorAgent?.kind !== 'explicit-template') return true;
-      try {
-        validateEntryAgent({ kind: 'template', agentId: connectorAgent.agentId });
-        return true;
-      } catch (error) {
-        fail(400, 'bad_request', String(error));
-        return false;
-      }
-    };
-    if (dedupPath) {
-      // Extraction above either returned or assigned this value. Keep the
-      // narrowed alias local to the lifecycle branch so every side-effecting
-      // store/group call receives the exact preflighted key.
-      const lifecycleDedupKey = dedupKey!;
-      const begun = await beginWebhookLifecycleFiring(connector.id, lifecycleDedupKey);
-      if (begun.action === 'creating') {
-        jsonRes(res, 202, {
-          ...webhookOkLog(connector.id, 'ignored', 'lifecycle group creation already in progress', 202, auditMeta()),
-          lifecycle: { dedupKey, action: 'creating' },
-        });
-        return true;
-      }
-      if (begun.action === 'reuse') {
-        action = 'reuse';
-        chatId = begun.record.chatId;
-      } else {
-        if (!validNewGroupTemplate()) {
-          await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
-          return true;
-        }
-        if (!deps.createLifecycleGroup) {
-          await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
-          fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
-          return true;
-        }
-        let created: { chatId: string; creatorLarkAppId?: string };
-        try {
-          created = await deps.createLifecycleGroup(connector, {
-            dedupKey: lifecycleDedupKey,
-            groupName: renderConnectorLifecycleGroupName(connector, parsed.payload, {
-              dedupKey: lifecycleDedupKey,
-              requestId,
-            }),
-          });
-        } catch (e: any) {
-          await failWebhookLifecycleGroup(connector.id, lifecycleDedupKey, begun.record.lifecycleId);
-          fail(502, 'group_create_failed', e?.message ?? String(e));
-          return true;
-        }
-        const activated = await activateWebhookLifecycleGroup(
-          connector.id,
-          lifecycleDedupKey,
-          begun.record.lifecycleId,
-          created.chatId,
-          { creatorLarkAppId: created.creatorLarkAppId },
-        );
-        if (activated.status !== 'active' || !activated.record?.chatId) {
-          fail(409, 'replay', 'lifecycle record was replaced before activation');
-          return true;
-        }
-        chatId = activated.record.chatId;
-      }
-    } else {
-      // No dedup: a brand-new group per event (the group name uses the requestId
-      // for uniqueness). No lifecycle store record is kept — nothing to reuse.
-      if (!validNewGroupTemplate()) return true;
-      if (!deps.createLifecycleGroup) {
-        fail(501, 'group_create_failed', 'createLifecycleGroup hook not configured');
-        return true;
-      }
-      try {
-        const lifecycleDedupKey = requestId.slice(0, 16);
-        const created = await deps.createLifecycleGroup(connector, {
-          dedupKey: lifecycleDedupKey,
-          groupName: renderConnectorLifecycleGroupName(connector, parsed.payload, {
-            dedupKey: lifecycleDedupKey,
-            requestId,
-          }),
-        });
-        chatId = created.chatId;
-      } catch (e: any) {
-        fail(502, 'group_create_failed', e?.message ?? String(e));
-        return true;
-      }
-    }
-
-    if (!chatId) {
-      fail(500, 'trigger_failed', 'lifecycle group has no chatId');
-      return true;
-    }
-    auditTarget = { ...auditTarget, chatId };
-
-    const trigger: TriggerRequest = {
-      source: {
-        type: 'webhook',
-        connectorId: connector.id,
-        requestId,
-        receivedAt: new Date().toISOString(),
-      },
-      target: {
-        kind: connector.target.kind,
-        botId: connector.target.botId,
-        chatId,
-        workflowId: connector.target.workflowId,
-      },
-      envelope: {
-        format: 'botmux.webhook.v1',
-        sourceName: connector.promptEnvelope.sourceName || connector.name,
-        trusted: false,
-        headers: pickAllowedHeaders(req, connector.promptEnvelope.headerAllowlist),
-        payload: parsed.payload,
-        ...(connector.promptEnvelope.includeRawText ? { rawText: parsed.rawText } : {}),
-      },
-      ...(connector.promptEnvelope.instruction ? { instruction: connector.promptEnvelope.instruction } : {}),
-      ...payloadTrustFields(connector),
-      ...(presentation ? { presentation } : {}),
-      options: {
-        ...(dedupKey ? { dedupKey } : {}),
-        ...responseOptions,
-        ...(connector.suppressFinalOutput ? { suppressFinalOutput: true } : {}),
-        ...(workingDir ? { workingDir } : {}),
-      },
-    };
-
-    const result = await dispatchWithIdempotency(trigger);
-    jsonRes(res, result.status, { ...withIdempotencyEcho(result.body), lifecycle: { ...(dedupKey ? { dedupKey } : {}), action, chatId } });
     return true;
   }
 
