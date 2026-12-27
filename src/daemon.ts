@@ -897,6 +897,26 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   }
 }
 
+/** Notify the user why Feishu deterministically refused inbound attachments
+ *  (external group 234009 / confidential restricted mode 234038) without
+ *  prompting `/login` or suggesting resending. Respects silent listener
+ *  suppression and turn currency just like authorization prompts. */
+async function notifyDaemonResourceDownloadRefusal(input: {
+  appId: string;
+  anchor: string;
+  refusals: readonly ResourceDownloadRefusal[];
+  silentMessageListener: boolean;
+  isCurrent?: () => boolean;
+}): Promise<boolean> {
+  if (input.refusals.length === 0) return false;
+  if (input.isCurrent?.() === false) return false;
+  if (resourceAuthReplySuppressed(input.appId, input.anchor, input.silentMessageListener)) return false;
+  const notice = formatAttachmentRefusalsNotice(input.refusals, localeForBot(input.appId));
+  if (!notice) return false;
+  await sessionReply(input.anchor, notice, 'text', input.appId).catch(() => undefined);
+  return true;
+}
+
 /** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚，含延迟附件下载透传）。 */
 async function tryDispatchSuperAgentInbound(
   ctx: Parameters<typeof markIngressAdmitted>[0],
@@ -913,25 +933,45 @@ async function tryDispatchSuperAgentInbound(
     senderOpenId?: string;
     resources?: MessageResource[];
     preDownloadedAttachments?: LarkAttachment[];
+    preDownloadedRefusals?: ResourceDownloadRefusal[];
   },
 ): Promise<boolean> {
   // 断线补收必须回到普通 CLI 的延迟提示路径；Super-Agent 一旦接管就会提前 return，
   // 原 createdAt 与「先核对情况变化」的上下文都会丢失。实时消息仍照常分流。
   if (ctx.ingressGapDelivery) return false;
   if (!activeSuperAgentService) return false;
-  const formatResolved = (attachments: LarkAttachment[]) => {
-    if (attachments.length === 0) return undefined;
-    const block = formatAttachmentsHint(attachments, localeForBot(input.larkAppId));
+  const formatResolved = (
+    attachments: LarkAttachment[],
+    refusals?: readonly ResourceDownloadRefusal[],
+    onClaimed?: () => Promise<void>,
+  ) => {
+    const attachBlock = attachments.length > 0
+      ? formatAttachmentsHint(attachments, localeForBot(input.larkAppId))
+      : '';
+    const refusalBlock = refusals?.length
+      ? formatAttachmentRefusalsHint(refusals, localeForBot(input.larkAppId))
+      : '';
+    const block = [attachBlock, refusalBlock].filter(Boolean).join('\n\n');
     if (!block) return undefined;
-    const summary = attachments
-      .map(a => (a.type === 'image' ? '图片' : a.type === 'video' ? '视频' : (a.name || '文件')))
-      .join('、');
-    return { count: attachments.length, block, summary };
+    const summary = attachments.length > 0
+      ? attachments
+          .map(a => (a.type === 'image' ? '图片' : a.type === 'video' ? '视频' : (a.name || '文件')))
+          .join('、')
+      : undefined;
+    return {
+      count: attachments.length,
+      block,
+      ...(summary ? { summary } : {}),
+      ...(onClaimed ? { onClaimed } : {}),
+    };
   };
-  const hasPreDownloaded = Boolean(input.preDownloadedAttachments && input.preDownloadedAttachments.length > 0);
+  const hasPreDownloaded = Boolean(
+    (input.preDownloadedAttachments && input.preDownloadedAttachments.length > 0)
+    || (input.preDownloadedRefusals && input.preDownloadedRefusals.length > 0),
+  );
   const hasResources = Boolean(input.resources && input.resources.length > 0);
   const resolveAttachments = hasPreDownloaded
-    ? async () => formatResolved(input.preDownloadedAttachments!)
+    ? async () => formatResolved(input.preDownloadedAttachments ?? [], input.preDownloadedRefusals)
     : hasResources
       ? async () => {
           const assistantSpawn = resolveAssistantSpawn(input.larkAppId, input.chatId, input.chatType, input.senderOpenId);
@@ -958,7 +998,21 @@ async function tryDispatchSuperAgentInbound(
                 .catch(() => undefined);
             }
           }
-          return formatResolved(downloaded.attachments);
+          // Defer refusal notice until Super-Agent's atomic claimRoutingEvent wins
+          // on first claim so concurrent duplicate webhook deliveries cannot
+          // post two identical warnings to the chat before dedup settles.
+          const onClaimed = downloaded.refusals?.length
+            ? async () => {
+                await notifyDaemonResourceDownloadRefusal({
+                  appId: input.larkAppId,
+                  anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
+                  refusals: downloaded.refusals!,
+                  silentMessageListener: ctx.messageListener?.replyMode === 'none',
+                  isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+                });
+              }
+            : undefined;
+          return formatResolved(downloaded.attachments, downloaded.refusals, onClaimed);
         }
       : undefined;
 
@@ -1092,6 +1146,7 @@ import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnc
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
 import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon, resolveMentionlessAnswerWithTopicLease } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
+import { cloneSanitizedAttachmentRefusals } from './im/lark/lark-errors.js';
 import {
   recoverCodexAppBtwQuotaReservations,
   reserveCodexAppBtwQuota,
@@ -1103,6 +1158,10 @@ import {
   expandHome,
   downloadResources,
   formatAttachmentsHint,
+  formatAttachmentRefusalsHint,
+  formatAttachmentRefusalsNotice,
+  formatZeroPromptAttachmentRefusals,
+  type ResourceDownloadRefusal,
   buildNewTopicCliInput,
   buildFollowUpCliInput,
   traexRpcContextForSession,
@@ -10452,6 +10511,7 @@ function notifierAdoptWouldDropInput(ds: DaemonSession): boolean {
     (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingCodexAppText?.trim().length ?? 0) > 0
   );
   // Undelivered regardless of pendingRepo (awaiting prompt_ready on a forked worker).
@@ -10492,6 +10552,7 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRawTurnId = undefined;
   ds.pendingFollowUpInput = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingAttachmentRefusals = undefined;
   ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
@@ -27488,6 +27549,7 @@ function buildReservedInitialInput(
       codexAppMessageContext: ds.pendingCodexAppMessageContext,
       codexAppFollowUps: ds.pendingCodexAppFollowUps,
       codexAppFollowUpContexts: ds.pendingCodexAppFollowUpContexts,
+      ...(ds.pendingAttachmentRefusals?.length ? { attachmentRefusals: ds.pendingAttachmentRefusals } : {}),
       // master: thread the joined-chat context into the opening prompt (group-join
       // auto-start passes this via pendingChatContext).
       chatContext: ds.pendingChatContext,
@@ -27533,6 +27595,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingCodexAppApplicationContext = undefined;
   ds.pendingCodexAppMessageContext = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingAttachmentRefusals = undefined;
   ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
@@ -30471,7 +30534,25 @@ async function prepareIndependentCrossPrincipalSession(
 
   const publicContext = await buildIndependentPublicContext(sourceDs);
   const taskText = record.messages.map(item => item.text).join('\n\n');
-  const taskPrompt = [publicContext, taskText].filter(Boolean).join('\n\n');
+  // Strictly isolated to the interrupting principal's own staged messages:
+  // never read sourceDs buffers, the active owner's refusals, or other queued records.
+  const proposerRefusals = cloneSanitizedAttachmentRefusals(
+    record.messages.flatMap(item => item.attachmentRefusals ?? []),
+  );
+  const childCliId = childDs.session.cliLaunchSnapshot?.cliId
+    ?? childDs.session.cliId
+    ?? getBot(childDs.larkAppId).config.cliId;
+  const childZeroInjection = zeroPromptInjectionForBot(
+    childDs.larkAppId,
+    childCliId,
+    sessionPromptInjection(childDs),
+  );
+  const childRefusalHint = proposerRefusals?.length
+    ? (childZeroInjection
+        ? formatZeroPromptAttachmentRefusals(proposerRefusals, localeForBot(childDs.larkAppId))
+        : formatAttachmentRefusalsHint(proposerRefusals, localeForBot(childDs.larkAppId)))
+    : '';
+  const taskPrompt = [publicContext, taskText, childRefusalHint].filter(Boolean).join('\n\n');
   const sender = {
     openId: proposerId,
     type: record.proposer.senderType === 'bot' ? 'bot' as const : 'user' as const,
@@ -30486,6 +30567,7 @@ async function prepareIndependentCrossPrincipalSession(
   childDs.pendingPromptEnqueuedAt = Date.now();
   childDs.pendingCodexAppText = taskText;
   childDs.pendingAttachments = record.messages.flatMap(item => item.attachments ?? []);
+  childDs.pendingAttachmentRefusals = proposerRefusals;
   childDs.pendingMentions = record.messages.flatMap(item => item.mentions ?? []);
   childDs.pendingInlineMention = record.messages.some(item => item.inlineMention === true) ? true : undefined;
   childDs.pendingSender = sender;
@@ -30994,6 +31076,7 @@ function hasBufferedOpeningInput(ds: DaemonSession): boolean {
   return (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingCodexAppFollowUps?.length ?? 0) > 0
     || ds.pendingChatContext !== undefined
     || ds.pendingGroupJoinContext !== undefined;
@@ -31023,6 +31106,7 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
   const hasBufferedInput =
     (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0;
   if (hasBufferedInput) {
     ensureSessionWhiteboard(ds);
@@ -33698,7 +33782,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // Download attachments
   // 个人助理模式：附件落主人的桶（只在助理模式下多传这一参）
-  const { attachments, needLogin } = assistantSpawn.kind === 'owner'
+  const { attachments, needLogin, refusals } = assistantSpawn.kind === 'owner'
     ? await downloadResources(larkAppId, messageId, resources, senderOpenId, assistantSpawn.openId)
     : await downloadResources(larkAppId, messageId, resources, senderOpenId);
   if (attachments.length > 0) {
@@ -33722,6 +33806,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       await sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(larkAppId)), 'text', larkAppId)
         .catch(() => undefined);
     }
+  }
+  if (refusals?.length) {
+    await notifyDaemonResourceDownloadRefusal({
+      appId: larkAppId,
+      anchor,
+      refusals,
+      silentMessageListener: messageListener?.replyMode === 'none',
+      isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+    });
   }
 
   // First-turn quote-reply: when the user @s the bot via Lark's "quote" UI as
@@ -33775,12 +33868,20 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   });
   const topicThreadContext = topicContextResult.topicHint;
   const bareMentionContext = topicContextResult.bareMentionHint;
+  const newTopicZeroInjection = zeroPromptInjectionForBot(larkAppId);
+  const newTopicRefusalHint = refusals?.length
+    ? (newTopicZeroInjection
+        ? formatZeroPromptAttachmentRefusals(refusals, localeForBot(larkAppId))
+        : formatAttachmentRefusalsHint(refusals, localeForBot(larkAppId)))
+    : '';
   // 话题 hint 与空 @ 引导同样前置到 codex-app 结构化 sidecar lane（与 quote hint
   // 一致双 lane 下发），否则 codex-app（clean input）bot 走 sidecar 时会静默丢失。
-  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + bareMentionContext + (workflowGrillPrompt ?? '');
-  const promptContent = zeroPromptInjectionForBot(larkAppId)
+  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + bareMentionContext
+    + (workflowGrillPrompt ?? '');
+  const basePromptContent = newTopicZeroInjection
     ? zeroPromptTaskContent(content, larkAppId, parsed.rootId ?? parsed.messageId)
     : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + content;
+  const promptContent = newTopicRefusalHint ? `${basePromptContent}\n\n${newTopicRefusalHint}` : basePromptContent;
 
   // Resolve sender identity for <sender> tag injection. The first call to
   // resolveSender for an unseen open_id may await contact.v3.user.get with a
@@ -34075,6 +34176,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     pendingCodexAppApplicationContext: codexAppApplicationContext || undefined,
     pendingCodexAppMessageContext: codexAppMessageContext,
     pendingAttachments: attachments.length > 0 ? attachments : undefined,
+    pendingAttachmentRefusals: refusals?.length ? refusals : undefined,
     pendingInlineMention: openingPostMention(parsed, larkAppId),
     pendingMentions: parsed.mentions,
     pendingSubstituteTrigger: substituteTrigger,
@@ -34125,6 +34227,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
         parsed: forwardSeedContent ? { ...parsed, content } : parsed,
         resources,
         attachments,
+        ...(refusals?.length ? { downloadRefusals: refusals } : {}),
         quotaChecked: true,
         queueAlreadyAppended: false,
         senderResolved: true,
@@ -35646,6 +35749,7 @@ interface PreparedThreadReply {
   parsed: LarkMessage;
   resources: MessageResource[];
   attachments: LarkAttachment[];
+  downloadRefusals?: ResourceDownloadRefusal[];
   quotaChecked: true;
   /** Whether the inbound was already appended to the canonical anchor's queue.
    *  A registration-race loser reroutes to the canonical existing-owner, which
@@ -37235,6 +37339,7 @@ async function handleThreadReplyAdmittedInner(
       senderOpenId: quotaSenderOpenId,
       resources,
       ...(prepared?.attachments ? { preDownloadedAttachments: prepared.attachments } : {}),
+      ...(prepared?.downloadRefusals ? { preDownloadedRefusals: prepared.downloadRefusals } : {}),
     })
   ) {
     return;
@@ -37390,7 +37495,7 @@ async function handleThreadReplyAdmittedInner(
   const baseQuoteAndBotContext = threadTopicContextResult.topicHint + quoteHint + threadTopicContextResult.bareMentionHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
-  const promptContent = workflowPrompt !== undefined
+  let promptContent = workflowPrompt !== undefined
     ? initialCodexAppMessageContext + initialCodexAppApplicationContext + workflowPrompt
     : zeroInjection
       ? zeroPromptTaskContent(taskText, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
@@ -37451,7 +37556,7 @@ async function handleThreadReplyAdmittedInner(
   // keep the Lark-authored bytes visible and move the rewritten instruction
   // into hidden untrusted context. Simple quote/bot prefixes use only the
   // prefix as context, avoiding a duplicate copy of the user text.
-  const codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
+  let codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
   const codexAppApplicationContext = initialCodexAppApplicationContext;
 
   // 附件落盘也是一次跨 owner 写入，必须早于 download / prepared attachments 交接。
@@ -37470,8 +37575,10 @@ async function handleThreadReplyAdmittedInner(
   // user-token fallback for a download should use the SENDER's own credentials.
   const inboundSenderOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
   let attachments: LarkAttachment[];
+  let downloadRefusals: ResourceDownloadRefusal[] | undefined;
   if (prepared) {
     attachments = prepared.attachments;
+    downloadRefusals = prepared.downloadRefusals;
   } else {
     // 没有活会话（下面会自动建）时按当前归属解析 owner，附件才落进新会话读得到的 owner 桶。
     const attachmentOwner = ds?.session.assistantOwnerOpenId
@@ -37480,6 +37587,7 @@ async function handleThreadReplyAdmittedInner(
       ? await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId, attachmentOwner)
       : await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId);
     attachments = downloaded.attachments;
+    downloadRefusals = downloaded.refusals;
     if (workflowHandoff) attachments = [...attachments, ...workflowNodeDaemon.stageInbound(workflowHandoff, parsed.messageId)];
     if (attachments.length > 0) {
       parsed.attachments = attachments;
@@ -37502,6 +37610,24 @@ async function handleThreadReplyAdmittedInner(
         await sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(effectiveAppId)), 'text', effectiveAppId)
           .catch(() => undefined);
       }
+    }
+    if (downloadRefusals?.length) {
+      await notifyDaemonResourceDownloadRefusal({
+        appId: effectiveAppId,
+        anchor,
+        refusals: downloadRefusals,
+        silentMessageListener: ctx.messageListener?.replyMode === 'none',
+        isCurrent: threadInboundAuthorizationCurrent,
+      });
+    }
+  }
+  let threadRefusalHint = '';
+  if (downloadRefusals?.length) {
+    threadRefusalHint = zeroInjection
+      ? formatZeroPromptAttachmentRefusals(downloadRefusals, localeForBot(effectiveAppId))
+      : formatAttachmentRefusalsHint(downloadRefusals, localeForBot(effectiveAppId));
+    if (threadRefusalHint) {
+      promptContent = `${promptContent}\n\n${threadRefusalHint}`;
     }
   }
 
@@ -37672,6 +37798,7 @@ async function handleThreadReplyAdmittedInner(
         const followUp = buildFollowUpCliInput(promptContent, ds.session.sessionId, {
           messageLocation: buildTurnMessageLocation(ds),
           attachments,
+          ...(downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
           mentions: parsed.mentions,
           isAdoptMode: false,
           cliId: tailCliId,
@@ -37738,6 +37865,7 @@ async function handleThreadReplyAdmittedInner(
     // Enrich content with attachment hints and mention metadata (same as normal send)
     const codexAppFollowUpContextParts: string[] = [];
     if (codexAppMessageContext) codexAppFollowUpContextParts.push(codexAppMessageContext);
+    if (!zeroInjection && threadRefusalHint) codexAppFollowUpContextParts.push(threadRefusalHint);
     const attachmentHint = !zeroInjection && attachments.length > 0
       ? formatAttachmentsHint(attachments, localeForBot(larkAppId), ds.session.cliId) : '';
     let enriched = zeroInjection ? buildZeroPromptInput(promptContent, attachments)
@@ -37788,6 +37916,7 @@ async function handleThreadReplyAdmittedInner(
     if (ds.pendingRepo) {
       const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
         || (ds.pendingAttachments?.length ?? 0) > 0
+        || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
         || !!ds.pendingRawInput
         || ds.session.queuedActivationPending === true
         || hasPendingQueuedActivationTail(ds.session);
@@ -37811,6 +37940,7 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
         ds.pendingCodexAppMessageContext = codexAppMessageContext;
         ds.pendingAttachments = attachments.length > 0 ? attachments : undefined;
+        ds.pendingAttachmentRefusals = downloadRefusals?.length ? downloadRefusals : undefined;
         ds.pendingInlineMention = openingPostMention(parsed, larkAppId);
         ds.pendingMentions = parsed.mentions;
         ds.pendingSender = followUpSender;
@@ -37841,6 +37971,7 @@ async function handleThreadReplyAdmittedInner(
         const exactFollowUp = buildFollowUpCliInput(promptContent, ds.session.sessionId, {
           messageLocation: buildTurnMessageLocation(ds),
           attachments,
+          ...(downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
           mentions: parsed.mentions,
           isAdoptMode: false,
           cliId: pendingCliId,
@@ -37867,6 +37998,7 @@ async function handleThreadReplyAdmittedInner(
           ds.session.queuedPrompt ??= ds.pendingPrompt;
           ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
           ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+          ds.session.queuedAttachmentRefusals ??= cloneSanitizedAttachmentRefusals(ds.pendingAttachmentRefusals);
         }
         // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
         Object.assign(exactFollowUp, steerPolicy);
@@ -37880,6 +38012,7 @@ async function handleThreadReplyAdmittedInner(
           explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
           openingSource: {
             ...(attachments.length > 0 ? { attachments } : {}),
+            ...(downloadRefusals?.length ? { attachmentRefusals: cloneSanitizedAttachmentRefusals(downloadRefusals) } : {}),
             ...(parsed.mentions?.length ? { mentions: parsed.mentions } : {}),
             ...(followUpSender ? { sender: followUpSender } : {}),
             ...(substituteTrigger ? { substituteTrigger } : {}),
@@ -37955,6 +38088,7 @@ async function handleThreadReplyAdmittedInner(
     if (!ds.pendingFollowUps) ds.pendingFollowUps = [];
     if ((ds.pendingPrompt?.trim().length ?? 0) === 0
       && (ds.pendingAttachments?.length ?? 0) === 0
+      && (ds.pendingAttachmentRefusals?.length ?? 0) === 0
       && ds.pendingCodexAppText === undefined
       && ds.pendingChatContext === undefined
       && ds.pendingGroupJoinContext === undefined
@@ -37966,7 +38100,11 @@ async function handleThreadReplyAdmittedInner(
     if (!ds.pendingFollowUpTurnIds) ds.pendingFollowUpTurnIds = [];
     ds.pendingFollowUpTurnIds.push(parsed.messageId);
     if (!ds.pendingCodexAppFollowUps) ds.pendingCodexAppFollowUps = [];
-    ds.pendingCodexAppFollowUps.push(parsed.content);
+    ds.pendingCodexAppFollowUps.push(
+      zeroInjection && threadRefusalHint
+        ? (parsed.content ? `${parsed.content}\n\n${threadRefusalHint}` : threadRefusalHint)
+        : parsed.content,
+    );
     if (!ds.pendingCodexAppFollowUpContexts) ds.pendingCodexAppFollowUpContexts = [];
     ds.pendingCodexAppFollowUpContexts.push(codexAppFollowUpContextParts.join('\n\n'));
     if (!ds.pendingCodexAppFollowUpGateAccepted) {
@@ -38181,6 +38319,7 @@ async function handleThreadReplyAdmittedInner(
       pendingCodexAppApplicationContext: codexAppApplicationContext,
       pendingCodexAppMessageContext: codexAppMessageContext,
       pendingAttachments: attachments.length > 0 ? attachments : undefined,
+      pendingAttachmentRefusals: downloadRefusals?.length ? downloadRefusals : undefined,
       pendingInlineMention: openingPostMention(parsed, larkAppId),
       pendingMentions: parsed.mentions,
       pendingSubstituteTrigger: substituteTrigger,
@@ -38236,6 +38375,7 @@ async function handleThreadReplyAdmittedInner(
           parsed,
           resources,
           attachments,
+          ...(downloadRefusals?.length ? { downloadRefusals } : {}),
           quotaChecked: true,
           queueAlreadyAppended: false,
           senderResolved: true,
@@ -38417,6 +38557,7 @@ async function handleThreadReplyAdmittedInner(
         replyRootId,
         inThread: !!parsed.threadId,
         attachments: attachments.length > 0 ? attachments : undefined,
+        ...(downloadRefusals?.length ? { attachmentRefusals: cloneSanitizedAttachmentRefusals(downloadRefusals) } : {}),
         mentions: parsed.mentions,
         inlineMention: openingPostMention(parsed, larkAppId),
       },
@@ -38538,6 +38679,7 @@ async function handleThreadReplyAdmittedInner(
             acceptedInput: ctx.acceptedInput,
             codexAppApplicationContext,
             codexAppMessageContext,
+            ...(downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
             // #794 后续：empty-start 首轮 opening 也走 hook 注入。turnId 与下方
             // sendWorkerInput 的权威 turnId（parsed.messageId）一致，sidecar 可被 claim。
             turnId: parsed.messageId,
@@ -38557,6 +38699,7 @@ async function handleThreadReplyAdmittedInner(
       : buildFollowUpCliInput(promptContent, ds.session.sessionId, {
           messageLocation: buildTurnMessageLocation(ds),
           attachments,
+          ...(downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
           mentions: parsed.mentions,
           isAdoptMode: false,
           cliId: effectiveCliId,
@@ -38592,6 +38735,7 @@ async function handleThreadReplyAdmittedInner(
         replyRootId,
         inThread: !!parsed.threadId,
         attachments: attachments.length > 0 ? attachments : undefined,
+        ...(downloadRefusals?.length ? { attachmentRefusals: cloneSanitizedAttachmentRefusals(downloadRefusals) } : {}),
         mentions: parsed.mentions,
         inlineMention: openingPostMention(parsed, larkAppId),
       };
@@ -38923,6 +39067,7 @@ async function handleThreadReplyAdmittedInner(
           const currentFollowUp = buildFollowUpCliInput(promptContent, ds.session.sessionId, {
             messageLocation: buildTurnMessageLocation(ds),
             attachments,
+            ...(downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
             mentions: parsed.mentions,
             isAdoptMode: false,
             cliId: currentCliId,
@@ -39072,6 +39217,17 @@ async function handleThreadReplyAdmittedInner(
         ? ds.session.queuedPrompt!
         : promptContent;
     const queuedCodexAppText = ds.session.queuedCodexAppText ?? ds.pendingCodexAppText;
+    const queuedAttachmentRefusals = cloneSanitizedAttachmentRefusals(
+      ds.session.queuedAttachmentRefusals ?? ds.pendingAttachmentRefusals,
+    );
+    const reforkAttachmentRefusals = queuedHasDurableTail
+      ? queuedAttachmentRefusals
+      : queuedDashboardTurn
+        ? cloneSanitizedAttachmentRefusals([
+            ...(queuedAttachmentRefusals ?? []),
+            ...(downloadRefusals ?? []),
+          ])
+        : downloadRefusals;
     const reforkCodexApp = mergeQueuedCodexAppTurn({
       queued: queuedDashboardTurn,
       queuedText: queuedCodexAppText,
@@ -39136,6 +39292,7 @@ async function handleThreadReplyAdmittedInner(
           solo: ds.soloSession,
           selfMention: { name: selfBot.botName, openId: selfBot.botOpenId },
           codexAppMessageContext: reforkCodexApp.messageContext,
+          ...(reforkAttachmentRefusals?.length ? { attachmentRefusals: reforkAttachmentRefusals } : {}),
           // #794 后续：worker-null refork 的 empty-start 首轮 opening 也走 hook 注入。
           // turnId 与下方 forkWorker 的权威 turnId 一致（非 queued 时 = parsed.messageId）；
           // queued dashboard 场景的 turnId 是合成的，权威流不同，保持 inline。
@@ -39165,6 +39322,7 @@ async function handleThreadReplyAdmittedInner(
         acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
         codexAppApplicationContext: queuedHasDurableTail ? undefined : codexAppApplicationContext,
         codexAppMessageContext: reforkCodexApp.messageContext,
+        ...(reforkAttachmentRefusals?.length ? { attachmentRefusals: reforkAttachmentRefusals } : {}),
         turnId: reforkTurnId,
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(!queuedHasDurableTail ? { messageLocation: buildTurnMessageLocation(ds) } : {}),

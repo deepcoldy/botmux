@@ -50,6 +50,8 @@ import {
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
   LARK_CODE_MESSAGE_WITHDRAWN,
   LARK_CODE_USER_SCOPE_MISSING,
+  ResourceDownloadRefusedError,
+  classifyLarkResourceRefusalCode,
   larkApiError,
   structuredLarkCode,
   classifyContactErrorCode,
@@ -3111,6 +3113,13 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // Decode the SDK's one-shot error stream once for all classifications.
       const errorCode = await getResourceErrorCode(appErr);
       options?.signal?.throwIfAborted();
+      // External-group (234009) and restricted/confidential-mode (234038)
+      // refusals are deterministic platform policies: never retry merge-forward
+      // child IDs and never borrow the sender's OAuth credentials.
+      const refusalReason = classifyLarkResourceRefusalCode(errorCode);
+      if (refusalReason) {
+        throw new ResourceDownloadRefusedError(refusalReason, errorCode!, { cause: appErr });
+      }
       // Proxy refusals are not upstream Lark responses. Rate limits and gone
       // messages cannot be resolved by asking the sender to authorize access.
       if (getHostedProxyError(appErr)
@@ -3128,15 +3137,25 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // A failed Range transfer must propagate, never turn into a /login prompt.
       if (errorCode === LARK_RESOURCE_SIZE_LIMIT_CODE) {
         const c = getBotClient(larkAppId);
-        await downloadResourceWithRange((start, end) => (c as any).request({
-          method: 'GET',
-          url: `/open-apis/im/v1/messages/${encodeURIComponent(resourceMessageId)}/resources/${encodeURIComponent(fileKey)}`,
-          params: { type: apiType },
-          headers: { Range: `bytes=${start}-${end}` },
-          responseType: 'stream',
-          timeout: 30_000,
-          signal: options?.signal,
-        }), savePath, guard, { maxBytes: options?.maxBytes });
+        try {
+          await downloadResourceWithRange((start, end) => (c as any).request({
+            method: 'GET',
+            url: `/open-apis/im/v1/messages/${encodeURIComponent(resourceMessageId)}/resources/${encodeURIComponent(fileKey)}`,
+            params: { type: apiType },
+            headers: { Range: `bytes=${start}-${end}` },
+            responseType: 'stream',
+            timeout: 30_000,
+            signal: options?.signal,
+          }), savePath, guard, { maxBytes: options?.maxBytes });
+        } catch (rangeErr) {
+          options?.signal?.throwIfAborted();
+          const rangeErrorCode = await getResourceErrorCode(rangeErr);
+          const rangeRefusalReason = classifyLarkResourceRefusalCode(rangeErrorCode);
+          if (rangeRefusalReason) {
+            throw new ResourceDownloadRefusedError(rangeRefusalReason, rangeErrorCode!, { cause: rangeErr });
+          }
+          throw rangeErr;
+        }
         if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
@@ -3179,6 +3198,11 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   try {
     await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes, bot.config.openApiBaseUrl);
   } catch (err) {
+    const userRefusalCode = structuredLarkCode(err);
+    const userRefusalReason = classifyLarkResourceRefusalCode(userRefusalCode);
+    if (userRefusalReason) {
+      throw new ResourceDownloadRefusedError(userRefusalReason, userRefusalCode!, { cause: err });
+    }
     // 只认飞书明确返回的「用户身份缺 scope」（99991679）：HTTP 400/403 还可能是资源
     // 撤回、跨租户或 file-not-in-msg，不能因为 token 没记 im:resource 就推人去授权。
     // 响应带 missing_scopes 时以它为准；没有该数组时才用同一份凭证的 scope 快照兜底。
