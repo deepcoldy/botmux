@@ -79,7 +79,14 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     /** Log prefix for the startup-diagnostic line. Shared callers that are not
      * isolated CLI reviews (e.g. skill publication) pass their own label. */
     diagnosticLabel?: string }): Promise<string> {
-  signal.throwIfAborted();
+  if (signal.aborted) {
+    try {
+      signal.throwIfAborted();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return Promise.reject(signal.reason);
+  }
   const detached = options?.detached ?? !!options;
   return new Promise((resolve, reject) => {
     // Credential material travels only in the isolated process environment or
@@ -91,22 +98,72 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     const stdio: Array<'pipe' | 'ignore'> = ['pipe', 'pipe', 'pipe'];
     stdio.push(options?.seccompFilter ? 'pipe' : 'ignore');
     if (credentials?.inputFile) stdio.push('ignore', 'pipe');
+    // Bridge the caller's AbortSignal through a per-call AbortController so Node's
+    // internal spawn abort listener binds only to the short-lived child signal
+    // (Node leaves its own listener attached on spawn ENOENT/EACCES when 'exit' never fires).
+    const spawnAbort = new AbortController();
     const child = spawn(bin, args, {
       env: options?.env ?? env, cwd: options?.cwd, detached,
-      stdio, signal, killSignal: 'SIGKILL',
+      stdio, signal: spawnAbort.signal, killSignal: 'SIGKILL',
     });
+    let settled = false;
+    let killed = false;
+    let stderrDestroyImmediate: NodeJS.Immediate | undefined;
     const kill = () => {
+      if (killed) return;
+      killed = true;
       if (detached && child.pid) {
         try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* the group already exited */ }
       }
       child.kill('SIGKILL');
     };
-    if (options) {
-      signal.addEventListener('abort', kill, { once: true });
-      child.once('close', () => signal.removeEventListener('abort', kill));
-    }
+    const destroyStreams = () => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      const filter = child.stdio?.at(3) as import('node:stream').Writable | null | undefined;
+      filter?.destroy?.();
+      const file = child.stdio?.at(5) as import('node:stream').Writable | null | undefined;
+      file?.destroy?.();
+    };
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+      if (stderrDestroyImmediate !== undefined) {
+        clearImmediate(stderrDestroyImmediate);
+        stderrDestroyImmediate = undefined;
+      }
+    };
+    const settleResolve = (value: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const settleReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const failOutputTooLarge = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      kill();
+      destroyStreams();
+      reject(new Error('analyzer_output_too_large'));
+    };
+    const onAbort = () => {
+      kill();
+      if (!spawnAbort.signal.aborted) {
+        spawnAbort.abort(signal.reason);
+      }
+      destroyStreams();
+      settleReject(signal.reason);
+    };
     const maxOutputBytes = options?.maxOutputBytes ?? (options ? 8_000_000 : 300_000);
     let stdout = '';
+    let stdoutBytes = 0;
     let stderr = '';
     let sensitiveErrorBytes = 0;
     let trustedDiagnostic: string | undefined;
@@ -119,13 +176,34 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
       const detail = trustedDiagnostic ?? isolatedStartupDiagnostic(stderr);
       console.error(`${label} ${cleanReason}${detail ? `: ${detail}` : ''}`);
     };
+    // Register child/stream error listeners before wiring abort so an immediate
+    // abort cannot emit an unhandled AbortError or EPIPE.
+    child.on('error', error => {
+      if (settled) return;
+      if (signal.aborted) {
+        destroyStreams();
+        settleReject(signal.reason);
+        return;
+      }
+      reportFailure(`launch failed: ${(error as NodeJS.ErrnoException).code ?? 'unknown spawn error'}`);
+      destroyStreams();
+      settleReject(new Error('isolated_cli_unavailable'));
+    });
+    child.stderr?.on('error', () => {});
+    child.stdout?.on('error', () => {});
+    child.stdin?.on('error', () => {});
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', chunk => {
+      if (settled) return;
       if (options?.sensitive) {
         sensitiveErrorBytes += Buffer.byteLength(chunk);
-        if (sensitiveErrorBytes + Buffer.byteLength(stdout) > maxOutputBytes) {
-          kill();
-          reject(new Error('analyzer_output_too_large'));
+        if (sensitiveErrorBytes + stdoutBytes > maxOutputBytes) {
+          failOutputTooLarge();
         }
         return;
       }
@@ -141,53 +219,56 @@ export function runNative(bin: string, args: string[], data: string, signal: Abo
     const { stdin, stdout: output } = child;
     if (!stdin || !output) {
       kill();
-      reject(new Error('isolated_cli_unavailable'));
+      destroyStreams();
+      settleReject(new Error('isolated_cli_unavailable'));
       return;
     }
     output.setEncoding('utf8');
     output.on('data', chunk => {
-      stdout += chunk;
-      if (Buffer.byteLength(stdout) + sensitiveErrorBytes > maxOutputBytes) {
-        kill();
-        reject(new Error('analyzer_output_too_large'));
+      if (settled) return;
+      stdoutBytes += Buffer.byteLength(chunk);
+      if (stdoutBytes + sensitiveErrorBytes > maxOutputBytes) {
+        failOutputTooLarge();
+        return;
       }
-    });
-    child.once('error', error => {
-      reportFailure(`launch failed: ${(error as NodeJS.ErrnoException).code ?? 'unknown spawn error'}`);
-      if (!options || !signal.aborted) reject(new Error('isolated_cli_unavailable'));
+      stdout += chunk;
     });
     child.once('exit', () => {
+      if (settled) return;
       // A detached grandchild can inherit the stderr pipe and keep its write end
       // open after the direct child exits. Node's 'close' waits for stdio EOF,
       // which would delay successful settlement by the helper's lifetime (and
       // could push a confirmed publish past its timeout). The direct child's
       // diagnostics are already buffered/cached; detach the stderr read side on
       // the next I/O tick so already-queued diagnostic chunks are delivered first.
-      setImmediate(() => child.stderr?.destroy());
+      stderrDestroyImmediate = setImmediate(() => {
+        stderrDestroyImmediate = undefined;
+        child.stderr?.destroy();
+      });
     });
     child.once('close', code => {
-      if (signal.aborted) { reject(signal.reason); return; }
+      if (settled) return;
+      if (signal.aborted) { settleReject(signal.reason); return; }
       if (code !== 0) reportFailure(`exited with code ${code ?? 'unknown'}`);
       // A CLI can exit nonzero after reporting a denied tool call. Preserve
       // that diagnosis even if there is no final successful result.
       try {
         const answer = options?.answer ? options.answer(stdout) : options?.helpOnStderr ? stderr : stdout;
-        if (code === 0) resolve(answer);
-        else reject(new Error('isolated_cli_failed'));
+        if (code === 0) settleResolve(answer);
+        else settleReject(new Error('isolated_cli_failed'));
       } catch (error) {
-        if (error instanceof Error && error.message === 'analyzer_tool_call') reject(error);
-        else reject(new Error(code === 0 ? 'invalid_model_response' : 'isolated_cli_failed'));
+        if (error instanceof Error && error.message === 'analyzer_tool_call') settleReject(error);
+        else settleReject(new Error(code === 0 ? 'invalid_model_response' : 'isolated_cli_failed'));
       }
     });
-    stdin.on('error', () => {});
     stdin.end(data);
-    if (options?.seccompFilter) {
+    if (!settled && options?.seccompFilter) {
       const filter = child.stdio.at(3) as import('node:stream').Writable | undefined;
       // The unit-test spawn stub leaves fd 3 null; real spawn provides the pipe.
       filter?.on('error', () => {});
       filter?.end(options.seccompFilter);
     }
-    if (credentials?.inputFile) {
+    if (!settled && credentials?.inputFile) {
       const file = child.stdio.at(5) as import('node:stream').Writable;
       file.on('error', () => {});
       file.end(credentials.inputFile);
