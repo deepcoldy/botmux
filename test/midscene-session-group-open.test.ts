@@ -11,6 +11,8 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => ({
 
 import { openSessionGroup } from './e2e-browser/feishu-chat-modes.e2e.js';
 
+const GROUP_NAME = 'e2e-sg-1798360766493';
+
 function rig(click: ReturnType<typeof vi.fn>) {
   const locator = {
     click,
@@ -34,8 +36,9 @@ describe('session-group card opening', () => {
     const click = vi.fn(async () => {});
     const { page, agent } = rig(click);
 
-    await openSessionGroup({ page, agent } as any, 'e2e-sg-1798360766493');
+    await openSessionGroup({ page, agent } as any, GROUP_NAME);
 
+    expect(page.getByRole).toHaveBeenCalledWith('link', { name: GROUP_NAME, exact: false });
     expect(click).toHaveBeenCalledOnce();
     expect(agent.aiAct).not.toHaveBeenCalled();
     expect(agent.aiWaitFor).toHaveBeenCalledOnce();
@@ -46,7 +49,7 @@ describe('session-group card opening', () => {
     const click = vi.fn(async () => { throw new Error('not clickable'); });
     const { page, agent } = rig(click);
 
-    await openSessionGroup({ page, agent } as any, 'e2e-sg-1798360766493');
+    await openSessionGroup({ page, agent } as any, GROUP_NAME);
 
     expect(click).toHaveBeenCalledOnce();
     expect(agent.aiAct).toHaveBeenCalledOnce();
@@ -69,10 +72,30 @@ describe('session-group card opening', () => {
     };
     const agent = { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) };
 
-    await openSessionGroup({ page, agent } as any, 'e2e-sg-1798360766493');
+    await openSessionGroup({ page, agent } as any, GROUP_NAME);
 
     expect(cardClick).toHaveBeenCalledOnce();
     expect(hiddenClick).not.toHaveBeenCalled();
     expect(promptClick).not.toHaveBeenCalled();
+  });
+
+  it('tries visible matches from the last one first (the newest card)', async () => {
+    const firstClick = vi.fn(async () => {});
+    const lastClick = vi.fn(async () => {});
+    const first = { click: firstClick, isVisible: async () => true };
+    const last = { click: lastClick, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      getByRole: vi.fn(() => ({
+        count: async () => 2,
+        nth: (index: number) => index === 0 ? first : last,
+      })),
+    };
+    const agent = { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) };
+
+    await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+    expect(lastClick).toHaveBeenCalledOnce();
+    expect(firstClick).not.toHaveBeenCalled();
   });
 });
