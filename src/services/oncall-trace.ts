@@ -920,7 +920,7 @@ function prepareSessionOncallTraceDir({
         return path;
       }
       let meta = initialMeta;
-      if (meta.pendingAppend) {
+      if (meta.pendingAppend !== undefined) {
         const pending = meta;
         withEventFile(join(files.dir, 'events.jsonl'), fd => { meta = reconcileAppend(files, fd, pending); });
       }
@@ -1032,17 +1032,36 @@ export function setRecoveredTraceCloseHook(hook: ((info: RecoveredTraceCloseInfo
   recoveredTraceCloseHook = hook;
 }
 
+function isValidPendingAppend(pending: DiskMeta['pendingAppend']): pending is NonNullable<DiskMeta['pendingAppend']> {
+  return !!pending
+    && typeof pending === 'object'
+    && !Array.isArray(pending)
+    && Number.isSafeInteger(pending.offset)
+    && pending.offset >= 0
+    && Number.isSafeInteger(pending.bytes)
+    && pending.bytes >= 1
+    && pending.bytes <= maxEventBytes
+    && Number.isSafeInteger(pending.offset + pending.bytes)
+    && typeof pending.sha256 === 'string'
+    && /^[0-9a-f]{64}$/.test(pending.sha256)
+    && !!pending.progress
+    && typeof pending.progress === 'object'
+    && !Array.isArray(pending.progress)
+    && (pending.cleared === undefined || Array.isArray(pending.cleared));
+}
+
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
   const { pendingAppend: pending, ...previous } = meta;
-  if (!pending) return meta;
+  if (pending === undefined) return meta;
+  if (!isValidPendingAppend(pending)) throw new Error('session_trace_events_changed');
   let size = fstatSync(fd).size;
-  if (size < pending.offset || size > pending.offset + pending.bytes
-    || pending.bytes < 1 || pending.bytes > maxEventBytes) throw new Error('session_trace_events_changed');
+  if (size < pending.offset || size > pending.offset + pending.bytes) throw new Error('session_trace_events_changed');
   // The daemon has no live session to re-emit an interrupted close. Recover
   // only its exact deterministic event, never synthesize opt-in from today's
   // settings. The usual digest check below still verifies the completed line.
   if (size < pending.offset + pending.bytes && previous.status === 'active'
-    && pending.progress.status === 'closed' && (pending.progress.threadFollowup ?? pending.progress.chatFollowup)?.phase === 'initial') {
+    && pending.progress.status === 'closed' && typeof pending.progress.closedAt === 'string'
+    && (pending.progress.threadFollowup ?? pending.progress.chatFollowup)?.phase === 'initial') {
     const close = Buffer.from(encodeSafeEvent({ type: 'session_closed', at: pending.progress.closedAt, reason: 'closed' }) + '\n');
     if (close.length === pending.bytes && sha256(close) === pending.sha256) {
       ftruncateSync(fd, pending.offset);
@@ -1064,10 +1083,22 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
     // Only an incomplete record is removed. All completed history stays intact.
     if (size > pending.offset) ftruncateSync(fd, pending.offset);
     // A turn or close may reconcile the torn line before the card callback
-    // is retried. Keep only its receipt hash, never the comment or operator.
-    const key = pending.progress.recordedFeedbackKeys?.at(-1);
-    if (key && !previous.interruptedFeedbackKeys?.includes(key)) {
-      recovered.interruptedFeedbackKeys = [...(previous.interruptedFeedbackKeys ?? []), key].slice(-32);
+    // is retried. Keep only newly attempted receipt hashes, never historical
+    // committed keys, comments, or operators.
+    const pendingKeys = Array.isArray(pending.progress.recordedFeedbackKeys)
+      ? pending.progress.recordedFeedbackKeys
+      : [];
+    const committedKeys = new Set(Array.isArray(previous.recordedFeedbackKeys) ? previous.recordedFeedbackKeys : []);
+    const interruptedKeys = new Set(Array.isArray(previous.interruptedFeedbackKeys) ? previous.interruptedFeedbackKeys : []);
+    const newlyInterrupted: string[] = [];
+    for (const key of pendingKeys) {
+      if (typeof key === 'string' && key.length > 0 && !committedKeys.has(key) && !interruptedKeys.has(key)) {
+        interruptedKeys.add(key);
+        newlyInterrupted.push(key);
+      }
+    }
+    if (newlyInterrupted.length > 0) {
+      recovered.interruptedFeedbackKeys = [...(previous.interruptedFeedbackKeys ?? []), ...newlyInterrupted].slice(-32);
     }
   }
   fsyncSync(fd);
@@ -1078,7 +1109,7 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
   return recovered;
 }
 
-function appendEvent(files: TraceFiles, fd: number, meta: DiskMeta, event: string, progress: TraceProgress): void {
+function appendEvent(files: TraceFiles, fd: number, meta: DiskMeta, event: string, progress: TraceProgress): DiskMeta {
   const data = Buffer.from(event + '\n');
   if (data.length > maxEventBytes) throw new Error('session_trace_event_too_large');
   const cleared = clearedProgressFields.filter(field => meta[field] !== undefined && progress[field] === undefined);
@@ -1086,7 +1117,10 @@ function appendEvent(files: TraceFiles, fd: number, meta: DiskMeta, event: strin
   writeMeta(files, { ...meta, pendingAppend });
   writeFileSync(fd, data);
   fsyncSync(fd);
-  writeMeta(files, { ...meta, ...progress });
+  const next: DiskMeta = { ...meta, ...progress };
+  for (const field of cleared) delete next[field];
+  writeMeta(files, next);
+  return next;
 }
 
 function withEventFile(path: string, operation: (fd: number) => void): void {
@@ -1117,28 +1151,127 @@ function stablePrefixSha256(messages: readonly InsightConversationMessage[], see
   return hash;
 }
 
+function safeTraceLabel(text: string, maxBytes: number): string {
+  return traceLabel(scrubTraceText(text), maxBytes);
+}
+
+function turnPrefix(header: object, delta: { fromOffset: number }): string {
+  return encodeSafeEvent({ ...header, conversationDelta: delta }).slice(0, -2) + ',"messages":[';
+}
+
+function turnSuffix(throughOffset: number, truncated: boolean): string {
+  return `],"throughOffset":${throughOffset}${truncated ? ',"truncated":true' : ''}}}`;
+}
+
+function fitScrubbedText(
+  rawText: string,
+  build: (text: string) => string,
+  maxBytes: number,
+): string | undefined {
+  const clean = scrubTraceText(rawText);
+  const bounded = boundedTraceText(clean, Math.max(0, maxBytes)).text;
+  const full = build(bounded);
+  if (Buffer.byteLength(full) <= maxBytes) return full;
+  let low = 0;
+  let high = bounded.length;
+  let best = build('');
+  if (Buffer.byteLength(best) > maxBytes) return undefined;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const cut = mid > 0 && /[\uD800-\uDBFF]/.test(bounded[mid - 1]!) ? mid - 1 : mid;
+    const candidate = build(bounded.slice(0, cut));
+    if (Buffer.byteLength(candidate) <= maxBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
+function encodeBoundedFallbackMessage(message: InsightConversationMessage, maxBytes: number): string | undefined {
+  if (maxBytes <= 0) return undefined;
+  if (typeof message.text === 'string') {
+    const base: Record<string, unknown> = {
+      ...(message.turnAtMs !== undefined ? { turnAtMs: message.turnAtMs } : {}),
+      id: message.id,
+      turnIndex: message.turnIndex,
+      role: message.role,
+      ...(message.severity !== undefined ? { severity: message.severity } : {}),
+      ...(message.tags !== undefined ? { tags: message.tags } : {}),
+      ...(message.author !== undefined ? { author: message.author } : {}),
+      ...(message.source !== undefined ? { source: message.source } : {}),
+      ...(message.event !== undefined ? { event: message.event } : {}),
+      truncated: true,
+    };
+    const fitted = fitScrubbedText(message.text, text => encodeSafeEvent({ ...base, text }), maxBytes);
+    if (fitted) return fitted;
+  }
+  const compactBase: Record<string, unknown> = {
+    ...(typeof message.turnAtMs === 'number' && Number.isFinite(message.turnAtMs) ? { turnAtMs: message.turnAtMs } : {}),
+    id: safeTraceLabel(String(message.id ?? ''), 256),
+    turnIndex: typeof message.turnIndex === 'number' && Number.isFinite(message.turnIndex) ? message.turnIndex : 0,
+    role: typeof message.role === 'string' ? safeTraceLabel(message.role, 32) : 'system',
+    ...(message.severity !== undefined ? { severity: message.severity } : {}),
+    ...(typeof message.author === 'string' ? { author: safeTraceLabel(message.author, 256) } : {}),
+    ...(message.event ? {
+      event: {
+        kind: message.event.kind,
+        spanIndex: message.event.spanIndex,
+        phase: message.event.phase,
+        status: message.event.status,
+      },
+    } : {}),
+    truncated: true,
+  };
+  if (typeof message.text === 'string') {
+    const fitted = fitScrubbedText(message.text, text => encodeSafeEvent({ ...compactBase, text }), maxBytes);
+    if (fitted) return fitted;
+  }
+  const compactOnly = encodeSafeEvent({ ...compactBase, text: '[truncated]' });
+  if (Buffer.byteLength(compactOnly) <= maxBytes) return compactOnly;
+  const minimal = encodeSafeEvent({
+    id: safeTraceLabel(String(message.id ?? ''), 128),
+    role: typeof message.role === 'string' ? safeTraceLabel(message.role, 32) : 'system',
+    truncated: true,
+    text: '[truncated]',
+  });
+  return Buffer.byteLength(minimal) <= maxBytes ? minimal : undefined;
+}
+
 function encodeTurn(
-  header: object, delta: { fromOffset: number }, messages: InsightConversationMessage[], hasMore: boolean,
+  header: object,
+  delta: { fromOffset: number },
+  messages: InsightConversationMessage[],
+  hasMore: boolean,
+  opts?: { allowDegradeOversized?: boolean },
 ): { event: string; encodedCount: number } {
-  const prefix = JSON.stringify({ ...header, conversationDelta: delta }).slice(0, -2) + ',"messages":[';
+  const prefix = turnPrefix(header, delta);
   const { fromOffset } = delta;
-  const suffix = (throughOffset: number, truncated: boolean) =>
-    `],"throughOffset":${throughOffset}${truncated ? ',"truncated":true' : ''}}}`;
   // Reserve the longest possible suffix up front. throughOffset lives after the
   // message array so its final value can reflect exactly what was encoded.
-  const limit = maxEventBytes - Buffer.byteLength(suffix(fromOffset + messages.length, true)) - 1;
+  const limit = maxEventBytes - Buffer.byteLength(turnSuffix(fromOffset + messages.length, true)) - 1;
   const entries: string[] = [];
-  let bytes = Buffer.byteLength(prefix);
+  const prefixBytes = Buffer.byteLength(prefix);
+  let bytes = prefixBytes;
   for (const message of messages) {
     if (entries.length >= 200) break;
     const encoded = encodeSafeEvent(message);
-    bytes += Buffer.byteLength(encoded) + Number(entries.length > 0);
-    if (bytes > limit) break;
+    const nextBytes = bytes + Buffer.byteLength(encoded) + Number(entries.length > 0);
+    if (nextBytes > limit) {
+      if (entries.length === 0 && opts?.allowDegradeOversized !== false) {
+        const degraded = encodeBoundedFallbackMessage(message, limit - prefixBytes);
+        if (degraded) entries.push(degraded);
+      }
+      break;
+    }
+    bytes = nextBytes;
     entries.push(encoded);
   }
   const truncated = hasMore || entries.length < messages.length;
   return {
-    event: prefix + entries.join(',') + suffix(fromOffset + entries.length, truncated),
+    event: prefix + entries.join(',') + turnSuffix(fromOffset + entries.length, truncated),
     encodedCount: entries.length,
   };
 }
@@ -1223,7 +1356,7 @@ function publishTurnArtifacts(
         if (!matched) toolFilesTruncated = true;
       }
       if (toolFiles.length > inlineToolLimit) {
-        const index = JSON.stringify({ schemaVersion: 1, turnId, toolFiles });
+        const index = encodeSafeEvent({ schemaVersion: 1, turnId, toolFiles });
         const leaf = `${safeId}-index-${sha256(Buffer.from(index)).slice(0, 32)}.json`;
         const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => index + '\n');
         if (JSON.stringify(saved) !== index) throw new Error('invalid_trace_tools_index');
@@ -1285,7 +1418,7 @@ function publishRepoChanges(files: TraceFiles, repos: TraceRepoVersion[]) {
   return repos.map(({ changes, ...repo }) => {
     if (!changes) return repo;
     const changesFile = traceAttempt('write repository changes', () => {
-      const encoded = JSON.stringify({ schemaVersion: 1, head: repo.head, ...changes }) + '\n';
+      const encoded = encodeSafeEvent({ schemaVersion: 1, head: repo.head, ...changes }) + '\n';
       const leaf = sha256(Buffer.from(encoded)) + '.json';
       return withArtifactDir(files, 'changes', dir => {
         const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => encoded);
@@ -1317,31 +1450,112 @@ function publishVersions(
     return saved ? { ...hash, snapshot: saved } : { ...hash, snapshotSkipped: true };
   });
   const publishedRepos = publishRepoChanges(files, repos);
-  const manifest = JSON.stringify({ schemaVersion: 1, repos: publishedRepos, skills, userSkills: snapshot?.userHashes ?? [] }) + '\n';
+  const manifest = encodeSafeEvent({ schemaVersion: 1, repos: publishedRepos, skills, userSkills: snapshot?.userHashes ?? [] }) + '\n';
   const leaf = `${sha256(Buffer.from(manifest)).slice(0, 32)}.json`;
   const versionsFile = withArtifactDir(files, 'versions', dir => {
     persistTraceArtifact(dir.dir, dir.fd, leaf, () => manifest);
     return 'versions/' + leaf;
   });
-  return { versionsFile, ...(repos.length ? {
-    repos: publishedRepos.slice(0, 8).map(({ root, head, branch, dirty, incomplete }) => ({ root, head, branch, dirty, incomplete })) } : {}) };
+  return {
+    versionsFile,
+    ...(repos.length ? {
+      repos: publishedRepos.slice(0, 8).map(({ root, head, branch, dirty, incomplete }) => ({
+        root: safeTraceLabel(root, 512),
+        head,
+        ...(branch !== undefined ? { branch: safeTraceLabel(branch, 256) } : {}),
+        dirty,
+        ...(incomplete ? { incomplete } : {}),
+      })),
+    } : {}),
+  };
 }
 
+type TurnHeader = Record<string, unknown> & {
+  repos?: Array<Pick<TraceRepoVersion, 'root' | 'head' | 'branch' | 'dirty' | 'incomplete'>>;
+  toolFiles?: ToolFile[];
+  toolFilesOmitted?: number;
+  toolFilesTruncated?: true;
+};
+
 function turnWithSkills(
-  header: object, hashes: SkillHash[], delta: { fromOffset: number }, messages: InsightConversationMessage[], hasMore: boolean,
+  header: TurnHeader, hashes: SkillHash[], delta: { fromOffset: number }, messages: InsightConversationMessage[], hasMore: boolean,
 ) {
+  const maxSuffixBytes = Buffer.byteLength(turnSuffix(delta.fromOffset + messages.length, true));
+  const limit = maxEventBytes - maxSuffixBytes - 1;
+  const prefixBytesFor = (candidate: object) => Buffer.byteLength(turnPrefix(candidate, delta));
+  const headerFits = (candidate: TurnHeader, skillsHash: SkillHash[]) =>
+    prefixBytesFor({
+      ...candidate,
+      skillsHash,
+      skillsHashTruncated: skillsHash.length < hashes.length || undefined,
+    }) <= limit;
+
+  let boundedHeader: TurnHeader = { ...header };
+  if (Array.isArray(boundedHeader.repos)) {
+    boundedHeader.repos = boundedHeader.repos.map(repo => ({
+      ...repo,
+      root: safeTraceLabel(repo.root, 512),
+      ...(repo.branch !== undefined ? { branch: safeTraceLabel(repo.branch, 256) } : {}),
+    }));
+  }
+
+  if (!headerFits(boundedHeader, []) && Array.isArray(boundedHeader.toolFiles) && boundedHeader.toolFiles.length > 0) {
+    const originalTools = boundedHeader.toolFiles;
+    const baseOmitted = boundedHeader.toolFilesOmitted ?? 0;
+    const withTools = (kept: number): TurnHeader => ({
+      ...boundedHeader,
+      toolFiles: kept > 0 ? originalTools.slice(0, kept) : undefined,
+      toolFilesOmitted: baseOmitted + (originalTools.length - kept),
+      toolFilesTruncated: true,
+    });
+    let low = 0;
+    let high = originalTools.length - 1;
+    let best = 0;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      if (headerFits(withTools(mid), [])) {
+        best = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    boundedHeader = withTools(best);
+  }
+
+  if (!headerFits(boundedHeader, []) && Array.isArray(boundedHeader.repos) && boundedHeader.repos.length > 0) {
+    const originalRepos = boundedHeader.repos;
+    let kept = originalRepos.length;
+    while (kept > 0 && !headerFits({ ...boundedHeader, repos: originalRepos.slice(0, kept) }, [])) {
+      kept--;
+    }
+    boundedHeader = { ...boundedHeader, repos: kept > 0 ? originalRepos.slice(0, kept) : undefined };
+  }
+
   const skillsHash: SkillHash[] = [];
   // Keep artifact references first. Fill the remaining header budget before
   // giving any space to conversation messages.
-  let bytes = Buffer.byteLength(JSON.stringify({ ...header, skillsHash, skillsHashTruncated: true, conversationDelta: delta })) + 64;
-  for (const skill of hashes) {
+  const baseNoTrunc = prefixBytesFor({ ...boundedHeader, skillsHash: [] });
+  const baseWithTrunc = hashes.length > 0
+    ? prefixBytesFor({ ...boundedHeader, skillsHash: [], skillsHashTruncated: true })
+    : baseNoTrunc;
+  let skillsBytes = 0;
+  for (let i = 0; i < hashes.length; i++) {
+    const skill = hashes[i]!;
     const clean = { ...skill, name: traceLabel(skill.name, 256), path: traceLabel(skill.path, 4096) };
-    bytes += Buffer.byteLength(JSON.stringify(clean)) + 1;
-    if (bytes > maxEventBytes) break;
+    const entryBytes = Buffer.byteLength(encodeSafeEvent(clean)) + Number(skillsHash.length > 0);
+    const candidateBase = i === hashes.length - 1 ? baseNoTrunc : baseWithTrunc;
+    if (candidateBase + skillsBytes + entryBytes > limit) break;
+    skillsBytes += entryBytes;
     skillsHash.push(clean);
   }
-  return encodeTurn({ ...header, skillsHash, skillsHashTruncated: skillsHash.length < hashes.length || undefined },
-    delta, messages, hasMore);
+  return encodeTurn(
+    { ...boundedHeader, skillsHash, skillsHashTruncated: skillsHash.length < hashes.length || undefined },
+    delta,
+    messages,
+    hasMore,
+    { allowDegradeOversized: false },
+  );
 }
 
 function traceConversationRange(
@@ -1522,7 +1736,7 @@ export async function recordOncallTraceTurn({
               type: 'turn', ...header, dispatchAttempt,
               senderOpenId: senderOpenId && traceLabel(senderOpenId, 128),
             };
-            let firstHeader: object | undefined;
+            let firstHeader: TurnHeader | undefined;
             if (!alreadyRecorded) {
               const artifacts = publishTurnArtifacts(files, turn, at, capturedInputs.get(captureKey), native?.artifacts);
               const bytedcli = bot.defaultOncall?.traceBytedcli === true ? publishBytedcliArtifacts(files, captureKey) : undefined;
@@ -1567,9 +1781,8 @@ export async function recordOncallTraceTurn({
               // contains. The first event also commits the artifact cursor and
               // receipt. Retried continuations never reassign native tools.
               const progress = { ...progressBase, messageCursor: cursor };
-              appendEvent(files, fd, currentMeta, batch.event, progress);
+              currentMeta = appendEvent(files, fd, currentMeta, batch.event, progress);
               if (firstHeader && repoLeaf) repoReferenced = true;
-              currentMeta = { ...currentMeta, ...progress };
               firstHeader = undefined;
             }
           };
@@ -1605,7 +1818,7 @@ export async function recordOncallTraceTurn({
         withTraceFiles(sessionTraceRoot(bot, session), path, files => {
           const publishedRepos = publishRepoChanges(files, repos);
           withArtifactDir(files, 'versions', dir => {
-            persistTraceArtifact(dir.dir, dir.fd, leaf, () => JSON.stringify({ schemaVersion: 1, repos: publishedRepos }) + '\n');
+            persistTraceArtifact(dir.dir, dir.fd, leaf, () => encodeSafeEvent({ schemaVersion: 1, repos: publishedRepos }) + '\n');
           });
         });
       };
@@ -1616,10 +1829,16 @@ export async function recordOncallTraceTurn({
 }
 
 function unchangedProgress(meta: DiskMeta): TraceProgress {
-  const { cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
-    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty } = meta;
-  return { cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
-    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty };
+  const {
+    recordedFeedbackKeys, interruptedFeedbackKeys, threadFollowup, chatFollowup, followupAfter,
+    cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
+    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty,
+  } = meta;
+  return {
+    recordedFeedbackKeys, interruptedFeedbackKeys, threadFollowup, chatFollowup, followupAfter,
+    cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
+    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty,
+  };
 }
 
 /** Only the daemon's current owned session can authorize supplementary reads
@@ -1649,18 +1868,35 @@ export async function withOncallTraceSupplement<T>(
           if (stored.expired) return;
           let result: T | undefined;
           withEventFile(join(files.dir, 'events.jsonl'), fd => {
-            const meta = reconcileAppend(files, fd, stored);
-            if (meta.expired || meta.protectedGap || meta.rootMessageId !== row.rootMessageId) return;
-            result = use(meta, {
-              append: (event, progress) => appendEvent(files, fd, meta, encodeSafeEvent(event),
-                { ...unchangedProgress(meta), ...progress }),
-              save: cursor => writeMeta(files, { ...meta, [row.scope === 'chat' ? 'chatFollowup' : 'threadFollowup']: cursor }),
-              publish: data => withArtifactDir(files, 'followups', dir => {
-                const leaf = sha256(Buffer.from(data)) + '.json';
-                const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => data);
-                if (JSON.stringify(saved) + '\n' !== data) throw new Error('trace_followup_changed');
-                return 'followups/' + leaf;
-              }),
+            let currentMeta = reconcileAppend(files, fd, stored);
+            if (currentMeta.expired || currentMeta.protectedGap || currentMeta.rootMessageId !== row.rootMessageId) return;
+            result = use(currentMeta, {
+              append: (event, progress) => {
+                currentMeta = appendEvent(
+                  files,
+                  fd,
+                  currentMeta,
+                  encodeSafeEvent(event),
+                  { ...unchangedProgress(currentMeta), ...progress },
+                );
+              },
+              save: cursor => {
+                const next: DiskMeta = {
+                  ...currentMeta,
+                  [row.scope === 'chat' ? 'chatFollowup' : 'threadFollowup']: cursor,
+                };
+                writeMeta(files, next);
+                currentMeta = next;
+              },
+              publish: data => {
+                if (Buffer.byteLength(data) > maxArtifactBytes) throw new Error('trace_artifact_too_large');
+                return withArtifactDir(files, 'followups', dir => {
+                  const leaf = sha256(Buffer.from(data)) + '.json';
+                  const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => data);
+                  if (JSON.stringify(saved) + '\n' !== data) throw new Error('trace_followup_changed');
+                  return 'followups/' + leaf;
+                });
+              },
               hasFeedback: (id, revision) => {
                 for (const event of reverseTraceEvents(fd)) {
                   if (event.type === 'feedback' && event.feedbackId === id && event.revision === revision) return true;
@@ -1762,7 +1998,7 @@ export function withStoredOncallTrace<T>(
   if (!path || sessionTraceRoot(bot, session) !== root || !/^\d{4}-\d\d-\d\d$/.test(basename(dirname(path)))) return;
   const read = () => withTraceFiles(root, path, files => {
     let meta = readMeta(files, bot, session);
-    if (meta.pendingAppend) {
+    if (meta.pendingAppend !== undefined) {
       if (!expire) throw new Error('trace_write_pending');
       withEventFile(join(files.dir, 'events.jsonl'), fd => { meta = reconcileAppend(files, fd, meta); });
       if (meta.sessionId !== session.sessionId || meta.larkAppId !== bot.larkAppId || meta.chatId !== session.chatId) return;
