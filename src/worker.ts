@@ -64599,19 +64599,19 @@ function _trackBracketedPasteMode(data){
   // Track incoming mode changes immediately: a snapshot can be queued behind
   // a large backlog, while xterm applies those modes only when it parses them.
   var combined=_modeScanTail+data;
-  var re=/\\x1bc|\\x1b\\[\\?([0-9;]*)[hl]/g,m,lastEnd=0;
+  var re=/\\x1bc|\\x1b\\[!p|\\x1b\\[\\?([0-9;]*)[hl]/g,m,lastEnd=0;
   while((m=re.exec(combined))){
     lastEnd=m.index+m[0].length;
-    if(m[0]==='\x1bc'){
+    if(m[0]==='\x1bc'||m[0]==='\x1b[!p'){
       _bracketedPasteMode=false;
     }else if(m[1].split(';').some(function(p){return Number(p)===2004;})){
       _bracketedPasteMode=m[0].charAt(m[0].length-1)==='h';
     }
   }
-  // Keep only an unfinished private CSI sequence (or a split ESC/RIS).
+  // Keep an unfinished CSI prefix, including a split ESC[ before the private '?'.
   var lastEsc=combined.lastIndexOf('\x1b');
   var suffix=lastEsc>=lastEnd?combined.slice(lastEsc):'';
-  _modeScanTail=(suffix.length===1&&suffix.charCodeAt(0)===27||/^\\x1b\\[\\?[0-9;]*$/.test(suffix))&&suffix.length<=256?suffix:'';
+  _modeScanTail=/^\\x1b(?:\\[(?:!|\\?[0-9;]*)?)?$/.test(suffix)&&suffix.length<=256?suffix:'';
 }
 function _historyRow(value){
   return Number.isSafeInteger(value)&&value>=0?value:0;
