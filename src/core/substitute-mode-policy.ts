@@ -60,12 +60,13 @@ export function substituteReadOnlySupportReason(
     sandbox?: unknown;
   },
 ): string | undefined {
-  // Codex 0.177's effective feature list keeps unified_exec and other execution
-  // surfaces enabled even after their documented disable flags. Until a separate
-  // audited CODEX_HOME and real tool-call proof exist, fail closed everywhere.
-  if (bot.cliId !== 'claude-code' && bot.cliId !== 'codex-app') return 'cli_unsupported';
-  // App uses the native isolatedDynamicTools contract, never CLI feature flags alone.
-  if (bot.cliId === 'codex-app' && bot.codexProfile) return 'launcher_unsupported';
+  // Claude Code uses a default-deny PreToolUse plugin. Codex TUI uses its native
+  // read-only sandbox + approval=never with only the managed MCP Gateway; Codex
+  // App retains the native isolatedDynamicTools contract. Every other adapter
+  // fails closed rather than silently ignoring the policy.
+  if (bot.cliId !== 'claude-code' && bot.cliId !== 'codex' && bot.cliId !== 'codex-app') return 'cli_unsupported';
+  // Profiles can re-enable execution surfaces or replace the sanitized config.
+  if ((bot.cliId === 'codex-app' || bot.cliId === 'codex') && bot.codexProfile) return 'launcher_unsupported';
   if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
   if (bot.wrapperCli || bot.cliLaunchMode) return 'launcher_unsupported';
   if (bot.backendType && bot.backendType !== 'hc' && bot.backendType !== 'tmux') return 'backend_unsupported';

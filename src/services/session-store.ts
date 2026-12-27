@@ -62,6 +62,8 @@ import type {
   SubstituteTrigger,
 } from '../types.js';
 import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
+import { freezeBotReadOnlySessionPolicy } from '../core/bot-read-only-admission.js';
+import { effectiveReadOnlyToolOptions } from '../core/read-only-tool-options.js';
 import {
   decideLegacySourceMigration,
   lanePrincipalKey,
@@ -2783,6 +2785,9 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   /** Substitute launch/delivery authority frozen in the same transaction as the
    * initial row; a later updateSession is not part of the safety boundary. */
   substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
+  /** Generic Bot read-only launch authority. Missing while sandbox=readonly
+   * deliberately means restricted, so an unannotated cold start cannot run unrestricted. */
+  botReadOnly?: import('../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -3051,6 +3056,26 @@ function buildNewSession(
   if (chatType !== 'p2p' && scope !== 'chat') {
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
+  }
+  const inheritedReadOnlyLane = intent.inherit?.readOnlySessionLane;
+  if (inheritedReadOnlyLane !== undefined) {
+    session.readOnlySessionLane = inheritedReadOnlyLane;
+    session.substituteReadOnly = intent.inherit!.substituteReadOnly
+      ? structuredClone(intent.inherit!.substituteReadOnly) : undefined;
+    session.readOnlyTools = intent.inherit!.readOnlyTools
+      ? structuredClone(intent.inherit!.readOnlyTools) : undefined;
+    session.readOnlyExtensions = intent.inherit!.readOnlyExtensions
+      ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
+    session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
+  } else {
+    const botReadOnly = intent.botReadOnly ?? (bot?.sandbox === 'readonly'
+      ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+      : undefined);
+    freezeBotReadOnlySessionPolicy(session, botReadOnly);
+    if (botReadOnly && bot?.sandbox === 'readonly') {
+      session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
+      if (bot.readOnlyExtensions) session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions);
+    }
   }
   freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;

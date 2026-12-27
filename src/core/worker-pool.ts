@@ -1,4 +1,5 @@
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -209,8 +210,8 @@ import { modelPinMatchesCli, modelPinView, retainPinEffort, samePinModel, valida
 import { sessionPromptInjection, type PromptInjection } from './prompt-injection.js';
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
-import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
-import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { inheritSessionLaunchConfiguration, sessionRuntimeAnchorForVisibleTarget } from './session-launch-inheritance.js';
+import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode, fileSandboxOnlyMode } from '../adapters/cli/sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
  * Extracted from daemon.ts for modularity.
@@ -24773,7 +24774,7 @@ export async function transferSession(
   const targetAnchor = targetScope === 'chat' ? targetChatId : targetRootMessageId;
   if (targetAnchor === sourceAnchor) return { ok: false, error: 'same_anchor' };
   const sourceRuntimeKey = activeSessionKey(ds);
-  const targetKey = sessionKey(targetAnchor, ds.larkAppId);
+  const targetKey = sessionKey(sessionRuntimeAnchorForVisibleTarget(ds.session, targetAnchor), ds.larkAppId);
   const validateSourceIdentity = (): { ok: false; error: string } | undefined => {
     if (
       ds.session.status !== 'active'
@@ -25052,7 +25053,7 @@ export async function transferSession(
   // Relay changed that route, so retaining the old explicit anchor would leave
   // the live worker registered at the source while destination turns spawn a
   // second process. Principal-lane virtual anchors keep their existing rules.
-  if (ds.session.personalSubstituteSessionLane) {
+  if (ds.session.personalSubstituteSessionLane || ds.session.readOnlySessionLane) {
     ds.runtimeRoutingAnchor = storedRuntimeSessionAnchorId(ds.session);
   }
 
@@ -25440,7 +25441,7 @@ async function forkFromSource(
   const sourceAnchor = sessionAnchorId(ds);
   const targetAnchor = targetScope === 'chat' ? targetChatId : targetRootMessageId;
   if (targetAnchor === sourceAnchor) return { ok: false, error: 'same_anchor' };
-  const targetKey = sessionKey(targetAnchor, ds.larkAppId);
+  const targetKey = sessionKey(sessionRuntimeAnchorForVisibleTarget(ds.session, targetAnchor), ds.larkAppId);
   if (activeSessionsRegistry) {
     const scratchesToClose: string[] = [];
     for (const existing of activeSessionsRegistry.values()) {
@@ -29463,13 +29464,19 @@ export function resolveQuarantinedForkPlan(
  */
 export function freezeSessionSandboxDecision(
   ds: DaemonSession,
-  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
+  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
   opts: { resume?: boolean } = {},
 ): void {
   if (ds.session.sandbox !== undefined) return;
   if (!opts.resume) {
     const resolved = botConfigSandboxMode(botCfg);
-    ds.session.sandbox = resolved === 'scratch' ? 'scratch' : resolved === 'oncall' ? true : false;
+    ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
+    if (resolved === 'readonly') {
+      ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
+      if (botCfg.readOnlyExtensions && ds.session.readOnlyExtensions === undefined) {
+        ds.session.readOnlyExtensions = structuredClone(botCfg.readOnlyExtensions);
+      }
+    }
     ds.session.sandboxPaths = botCfg.sandboxPaths;
     ds.session.sandboxHidePaths = botCfg.sandboxHidePaths ?? [];
     ds.session.sandboxReadonlyPaths = botCfg.sandboxReadonlyPaths ?? [];
@@ -32110,7 +32117,7 @@ function forkWorkerPrepared(
     protectedMcpContainmentConfigured({
       platform: process.platform,
       backendType: resolvedBackendType,
-      sandboxMode: frozenSessionSandboxMode(ds.session.sandbox),
+      sandboxMode: fileSandboxOnlyMode(frozenSessionSandboxMode(ds.session.sandbox)),
       networkPolicy: ds.session.sandboxNetworkPolicy,
       protectedHttpEgressPolicy,
       adopt: false,
@@ -32579,7 +32586,12 @@ function forkWorkerPrepared(
     // wrap at spawn. Absent → the worker installs nothing and PATH is untouched.
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
-    ...(ds.session.substituteReadOnly ? { substituteReadOnly: structuredClone(ds.session.substituteReadOnly) } : {}),
+    ...(ds.session.substituteReadOnly ? {
+      substituteReadOnly: structuredClone(ds.session.substituteReadOnly),
+      readOnlyTools: effectiveReadOnlyToolOptions(ds.session.readOnlyTools ?? botCfg.readOnlyTools),
+      ...(ds.session.readOnlyExtensions ?? botCfg.readOnlyExtensions
+        ? { readOnlyExtensions: structuredClone(ds.session.readOnlyExtensions ?? botCfg.readOnlyExtensions!) } : {}),
+    } : {}),
     larkToolBinding: botCfg.larkToolBinding !== false,
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
@@ -51065,10 +51077,17 @@ export function reserveWorkerGeneration(ds: DaemonSession): number {
  * a fresh CLI, which the sandbox wraps normally.
  */
 export function adoptSandboxBlocked(
-  botCfg: { sandbox?: boolean | 'off' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean },
-  session?: { sandbox?: boolean | 'off' | 'oncall' | 'scratch'; chatId?: string },
+  botCfg: { sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean },
+  session?: {
+    sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
+    chatId?: string;
+    readOnlySessionLane?: import('./bot-read-only-admission.js').ReadOnlySessionLane;
+    substituteReadOnly?: unknown;
+  },
 ): boolean {
-  return sandboxBoolValue(botCfg.sandbox)
+  return session?.readOnlySessionLane === 'read-only'
+    || session?.substituteReadOnly != null
+    || sandboxBoolValue(botCfg.sandbox)
     || botCfg.readIsolation === true
     // A core-only (apiOnly) bot — or a session on a synthetic HTTP virtual chat —
     // must NOT adopt-observe a pre-existing external CLI: that CLI runs fully
@@ -51166,7 +51185,7 @@ function forkAdoptWorkerUnmetered(
   if (adoptSandboxBlocked(botCfg, ds.session) || protectedHttpEgressPolicies.length > 0) {
     logger.warn(protectedHttpEgressPolicies.length > 0
       ? `[${t}] protected HTTP egress policy: refusing to adopt existing CLI (cannot install frozen network boundary)`
-      : `[${t}] sandbox-enabled session: refusing to adopt existing CLI (would run unsandboxed)`);
+      : `[${t}] sandbox/read-only session: refusing to adopt existing CLI (cannot retrofit its launch-time restrictions)`);
     // Strip stale adopt state so the session doesn't linger as a worker=null
     // pseudo-adopt whose NEXT message
     // would still be routed as a bridge/adopt session. It cold-starts sandboxed
