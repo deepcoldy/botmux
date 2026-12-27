@@ -286,6 +286,47 @@ describe('wecomAskText authorization, topic post isolation and candidate routing
       selections: [['approve']],
     }));
   });
+
+  it('prefers the latest unsettled receipt when a newer receipt was already answered', async () => {
+    const oldSnap = makeSnapshot('shared-ask-2', singleChoiceQuestions, { nonce: 'nonce-old' });
+    const newSnap = makeSnapshot('shared-ask-2', singleChoiceQuestions, { nonce: 'nonce-new' });
+    const settledSnap = makeSnapshot('shared-ask-2', singleChoiceQuestions, { nonce: 'nonce-settled' });
+
+    const makeRow = (snapshot: typeof oldSnap, extra: Record<string, unknown> = {}) => ({
+      snapshot,
+      conversationId: 'topic-1',
+      recipient: 'topic-1',
+      requester: 'alice',
+      chatType: 'topic' as const,
+      topicPostId: 'post-A',
+      status: 'sent' as const,
+      eventIds: {},
+      ...extra,
+    });
+    const state: NativeAskState = {
+      nativeAsks: {
+        ask_old: makeRow(oldSnap),
+        ask_new: makeRow(newSnap),
+        ask_settled: makeRow(settledSnap, { answer: [['deny']] }),
+      },
+    };
+    const answerAsk = vi.fn(async () => ({ outcome: 'accepted' }));
+
+    await wecomAskText({
+      state,
+      core: { asks: async () => [], answerAsk },
+      message: makeTopicMessage('/ask shared-ask-2 A', { topicPostId: 'post-A' }),
+      allowed: () => true,
+      reply: async () => {},
+    });
+
+    expect(answerAsk).toHaveBeenCalledTimes(1);
+    expect(answerAsk).toHaveBeenCalledWith(BASE_ORIGIN.sessionId, expect.objectContaining({
+      askId: 'shared-ask-2',
+      nonce: 'nonce-new',
+      selections: [['approve']],
+    }));
+  });
 });
 
 describe('wecomAskCardEvent timestamp bounds, prototype-safe deduplication and bounded eventIds', () => {
