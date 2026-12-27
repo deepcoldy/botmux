@@ -78,6 +78,16 @@ const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000];
 /** TmuxPipeBackend.captureViewportAsync's own deadline. */
 const VIEWPORT_WAIT_MS = 1_000;
 const PAINT_REPORT_TAIL_BYTES = 64 * 1024;
+/** Upper bound on a buffered replacement paint before degrading to a mirror resync. */
+const MAX_REPAINT_BYTES = 2 * 1024 * 1024;
+/** Upper bound on waiting for a stream's opening paint before reconnecting. */
+const FIRST_PAINT_TIMEOUT_MS = 45_000;
+/** Upper bound on queued input before the opening paint or behind an input barrier. */
+const MAX_PENDING_INPUT = 1_024;
+const MAX_INPUT_BARRIER_QUEUE = 1_024;
+/** Safe upper bounds on pane dimensions accepted from callers or core events. */
+const MAX_PANE_COLS = 1_000;
+const MAX_PANE_ROWS = 1_000;
 /** A paint ends with the win32-input mode, then the program's latest status reports. */
 const PAINT_INPUT_MODE_ON = '\x1b[?9001h';
 const PAINT_INPUT_MODE_OFF = '\x1b[?9001l';
@@ -138,6 +148,56 @@ class TerminalGone extends Error {
   }
 }
 
+/** Non-retryable core incompatibility: retrying would only burn the outage window. */
+class PermanentHcError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+function isValidPaneDimension(value: unknown, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max;
+}
+
+function isValidPaneSize(cols: unknown, rows: unknown): boolean {
+  return isValidPaneDimension(cols, MAX_PANE_COLS) && isValidPaneDimension(rows, MAX_PANE_ROWS);
+}
+
+function appendTailBuffer(tail: Buffer, chunk: Buffer, maxBytes: number): Buffer {
+  if (chunk.length === 0) return tail;
+  if (chunk.length >= maxBytes) return Buffer.from(chunk.subarray(chunk.length - maxBytes));
+  const total = tail.length + chunk.length;
+  if (total <= maxBytes) return Buffer.concat([tail, chunk], total);
+  const keepFromTail = maxBytes - chunk.length;
+  return Buffer.concat([tail.subarray(tail.length - keepFromTail), chunk], maxBytes);
+}
+
+function collectTailBuffers(chunks: readonly Buffer[], maxBytes: number): Buffer {
+  const picked: Buffer[] = [];
+  let remaining = maxBytes;
+  for (let i = chunks.length - 1; i >= 0 && remaining > 0; i--) {
+    const chunk = chunks[i]!;
+    if (chunk.length === 0) continue;
+    if (chunk.length >= remaining) {
+      picked.push(chunk.subarray(chunk.length - remaining));
+      remaining = 0;
+    } else {
+      picked.push(chunk);
+      remaining -= chunk.length;
+    }
+  }
+  picked.reverse();
+  return picked.length === 0 ? Buffer.alloc(0) : Buffer.concat(picked);
+}
+
+/** Decodes a bounded tail buffer as UTF-8, skipping any leading split continuation bytes. */
+function decodeUtf8Tail(buf: Buffer): string {
+  if (buf.length === 0) return '';
+  let start = 0;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString('utf8');
+}
+
 function endOf(record: HcTerminalRecord): HcEnd {
   return {
     reason: record.reason ?? 'exited',
@@ -163,6 +223,9 @@ function describeError(err: unknown): string {
  */
 export function hcXdgRestoreArgv(workerEnv: NodeJS.ProcessEnv): string[] {
   const { set, unset } = hcPaneXdgRestore(workerEnv);
+  for (const [key, value] of Object.entries(set)) {
+    if (value.includes('\0')) throw new Error(`环境变量 ${key} 含有 NUL 字节，无法启动 hc 终端`);
+  }
   return [
     '/usr/bin/env',
     ...unset.flatMap(key => ['-u', key]),
@@ -270,6 +333,8 @@ export class HcBackend implements SessionBackend {
   private readonly _isReattach: boolean;
   private readonly herdrTabTitle?: string;
   private herdrTabRegistered = false;
+  /** Codex instance binding recorded at spawn(), enforced on every later verification. */
+  private instanceIdentity: string | null = null;
   private cols = 0;
   private rows = 0;
   private address: string | null = null;
@@ -281,7 +346,7 @@ export class HcBackend implements SessionBackend {
   private mirror: ScreenMirror | null = null;
   /** Receives the current stream's first paint: the mirror itself on the first attach, a fresh one on a reattach. */
   private paintTarget: ScreenMirror | null = null;
-  private paintTail = '';
+  private paintTail: Buffer = Buffer.alloc(0);
   /** The mirror holds a complete paint and the stream behind it is attached. */
   private seeded = false;
   /** A capture answered empty before the first paint: deliver the screen through onScreenResync. */
@@ -315,6 +380,9 @@ export class HcBackend implements SessionBackend {
   private statusCarry = '';
   /** A later paint of the current stream, held until its status reports are in. */
   private repaint: Buffer[] = [];
+  private repaintBytes = 0;
+  private repaintOverflow = false;
+  private firstPaintTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private unreachableSince: number | null = null;
@@ -353,7 +421,14 @@ export class HcBackend implements SessionBackend {
   // ─── SessionBackend ──────────────────────────────────────────────────────────────
 
   spawn(bin: string, args: string[], opts: SpawnOpts): void {
+    if (this.exited || this.address !== null || this.createdAddress !== null) {
+      throw new Error('HcBackend 不可重复调用 spawn()');
+    }
+    if (!isValidPaneSize(opts.cols, opts.rows)) {
+      throw new Error(`非法 hc 终端尺寸：${opts.cols}x${opts.rows}`);
+    }
     if (opts.strictEnv && this._isReattach && !opts.strictEnvReattach) throw new Error('Refusing unverified strict hc reattach');
+    this.instanceIdentity = opts.env?.BOTMUX_CODEX_INSTANCE_BINDING || null;
     this.cols = opts.cols;
     this.rows = opts.rows;
     const core = prepareHcSyncCore(this.target, this.env);
@@ -408,11 +483,15 @@ export class HcBackend implements SessionBackend {
    * and a detach meanwhile writes them at once (flushInputBarrier).
    */
   submitBracketedPaste(text: string): boolean {
+    if (this.exited) return false;
+    if (this.pendingInput && this.pendingInput.length + 2 > MAX_PENDING_INPUT) return false;
+    if (!this.pendingInput && this.inputBarrier && this.inputBarrier.queued.length + 2 > MAX_INPUT_BARRIER_QUEUE) return false;
     if (!this.input(() => bracketedPasteFrame(text))) return false;
     return this.input(() => '\r', true);
   }
 
   resize(cols: number, rows: number): void {
+    if (!isValidPaneSize(cols, rows)) return;
     this.cols = cols;
     this.rows = rows;
     if (this.exited) return;
@@ -493,7 +572,7 @@ export class HcBackend implements SessionBackend {
     }
     const got = hcCallSync<HcTerminalRecord>(core, 'terminal.get', { terminal: address }, GET_TIMEOUT_MS);
     const record = got.ok ? asHcTerminalRecord(got.value) : null;
-    if (!record || record.name !== this.target.sessionName || !isHcTerminalOwnedBy(record.labels, this.sessionId)) return false;
+    if (!record || !this.isOwnedTargetRecord(record)) return false;
     if (record.state === 'live') {
       const killed = hcCallSync<HcTerminalRecord>(core, 'terminal.kill', { terminal: address }, KILL_TIMEOUT_MS);
       if (!killed.ok) return false;
@@ -584,9 +663,24 @@ export class HcBackend implements SessionBackend {
 
   private createTerminal(core: HcSyncCore, bin: string, args: string[], opts: SpawnOpts): HcTerminalRecord {
     const { launchFile, paneArgv } = writeManagedPaneLaunch(bin, args, opts);
-    const instanceIdentity = opts.env?.BOTMUX_CODEX_INSTANCE_BINDING;
+    let argv: string[];
+    try {
+      if (paneArgv.length === 0 || paneArgv.some(arg => arg.includes('\0'))) {
+        throw new Error('hc 启动命令参数为空或含有 NUL 字节');
+      }
+      if (opts.strictEnv) {
+        argv = paneArgv;
+      } else {
+        const xdgPrefix = hcXdgRestoreArgv(opts.env ?? process.env);
+        argv = paneArgv[0]!.startsWith('-') ? [...xdgPrefix, '--', ...paneArgv] : [...xdgPrefix, ...paneArgv];
+      }
+    } catch (err) {
+      launchFile.discard();
+      throw err;
+    }
+    const instanceIdentity = this.instanceIdentity;
     const params: HcRunParams & { name: string } = {
-      argv: opts.strictEnv ? paneArgv : [...hcXdgRestoreArgv(opts.env ?? process.env), ...paneArgv],
+      argv,
       name: this.target.sessionName,
       cwd: resolve(opts.cwd),
       size: { cols: opts.cols, rows: opts.rows },
@@ -640,9 +734,12 @@ export class HcBackend implements SessionBackend {
         `hc 终端 ${name}（${record.address}）${owner ? `属于会话 ${owner}` : '不是 botmux 创建的'}，拒绝重新连接；没有改动它`,
       );
     }
-    const instanceIdentity = opts.env?.BOTMUX_CODEX_INSTANCE_BINDING;
-    if (instanceIdentity && record.labels[HC_INSTANCE_LABEL] !== instanceIdentity) {
+    const instanceIdentity = this.instanceIdentity;
+    if (instanceIdentity && record.labels?.[HC_INSTANCE_LABEL] !== instanceIdentity) {
       throw new Error('Codex instance identity mismatch: existing hc terminal preserved; attachment refused');
+    }
+    if (!this.isOwnedTargetRecord(record)) {
+      throw new Error(`hc 终端 ${name}（${record.address}）归属校验未通过，拒绝重新连接；没有改动它`);
     }
     if (record.state === 'live') return record;
     this.exited = true;
@@ -676,6 +773,16 @@ export class HcBackend implements SessionBackend {
     const address = this.address!;
     const stale = (): boolean => this.generation !== generation || this.exited;
     let client: HcClient | null = null;
+    let sub: HcSubscription | null = null;
+    let stream: HcStream | null = null;
+    let adopted = false;
+    const closeUnadopted = (): void => {
+      if (adopted) return;
+      stream?.close();
+      stream = null;
+      sub?.close();
+      sub = null;
+    };
     try {
       client = await this.openClient();
       if (stale()) {
@@ -683,20 +790,30 @@ export class HcBackend implements SessionBackend {
         return;
       }
       if (!client.hasFeature('automatic_input')) {
-        throw new Error(`hc core ${client.version} 不支持 automatic_input`);
+        throw new PermanentHcError(`hc core ${client.version} 不支持 automatic_input`);
       }
       const core = await this.coreInstance(client);
-      await this.verifyLive(client, address, core);
-      const sub = await client.subscribe({ terminal: address }, { timeoutMs: CALL_TIMEOUT_MS, heartbeatTimeoutMs: HEARTBEAT_TIMEOUT_MS });
       if (stale()) {
         client.close();
         return;
       }
+      await this.verifyLive(client, address, core);
+      if (stale()) {
+        client.close();
+        return;
+      }
+      sub = await client.subscribe({ terminal: address }, { timeoutMs: CALL_TIMEOUT_MS, heartbeatTimeoutMs: HEARTBEAT_TIMEOUT_MS });
+      if (stale()) {
+        closeUnadopted();
+        client.close();
+        return;
+      }
       const listed = sub.snapshot.terminals.find(t => t.address === address);
-      // This core showed it live a moment ago: it was removed since.
-      if (!listed) throw new TerminalGone(null, undefined, `hc 终端 ${address} 在订阅时已被移除`);
+      // This core showed it live a moment ago: it was removed since or replaced by another session.
+      if (!listed || !this.isOwnedTargetRecord(listed)) {
+        throw new TerminalGone(null, undefined, `hc 终端 ${address} 在订阅时已被移除或归属已变更`);
+      }
       if (listed.state === 'finished') throw new TerminalGone(endOf(listed), serverLossFor(listed.reason), 'finished');
-      let stream: HcStream;
       const size = { cols: this.cols, rows: this.rows };
       try {
         stream = await client.attach(
@@ -708,10 +825,21 @@ export class HcBackend implements SessionBackend {
         throw err;
       }
       if (stale()) {
+        closeUnadopted();
         client.close();
         return;
       }
+      if (stream.terminal !== undefined) {
+        const attachedRecord = asHcTerminalRecord(stream.terminal);
+        if (!attachedRecord || attachedRecord.address !== address || !this.isOwnedTargetRecord(attachedRecord)) {
+          throw new TerminalGone(null, this.lossUnlessVouched(core), `hc 终端 ${address} 在附着时归属已变更`);
+        }
+        if (attachedRecord.state === 'finished') {
+          throw new TerminalGone(endOf(attachedRecord), serverLossFor(attachedRecord.reason), 'finished');
+        }
+      }
       this.adopt(client, sub, stream, size);
+      adopted = true;
       if (this.herdrTabTitle !== undefined && !this.herdrTabRegistered && listed.cwd) {
         const current = (): boolean => !stale() && this.client === client;
         void publishHcHerdrTab(client, this.sessionId, listed, this.herdrTabTitle, current)
@@ -723,8 +851,15 @@ export class HcBackend implements SessionBackend {
           .catch(error => process.stderr.write(`[hc-backend] ${this.target.sessionName}: Herdr 布局更新失败：${describeError(error)}\n`));
       }
     } catch (err) {
+      closeUnadopted();
       if (stale()) {
         client?.close();
+        return;
+      }
+      if (err instanceof PermanentHcError) {
+        client?.close();
+        process.stderr.write(`[hc-backend] ${this.target.sessionName}: ${err.message}\n`);
+        this.finish(null, undefined);
         return;
       }
       if (err instanceof TerminalGone) {
@@ -794,7 +929,7 @@ export class HcBackend implements SessionBackend {
       throw err;
     }
     if (!record) throw new Error(`hc terminal.get ${address} 返回了无法识别的记录`);
-    if (record.name !== this.target.sessionName || !isHcTerminalOwnedBy(record.labels, this.sessionId)) {
+    if (!this.isOwnedTargetRecord(record)) {
       throw new TerminalGone(
         null,
         this.lossUnlessVouched(core),
@@ -805,6 +940,13 @@ export class HcBackend implements SessionBackend {
       throw new TerminalGone(endOf(record), serverLossFor(record.reason), 'finished');
     }
     this.vouchingCore = core;
+  }
+
+  /** Unified ownership and instance-binding gate for every terminal record read from hc. */
+  private isOwnedTargetRecord(record: HcTerminalRecord): boolean {
+    return record.name === this.target.sessionName
+      && isHcTerminalOwnedBy(record.labels, this.sessionId)
+      && (!this.instanceIdentity || record.labels?.[HC_INSTANCE_LABEL] === this.instanceIdentity);
   }
 
   /**
@@ -828,8 +970,11 @@ export class HcBackend implements SessionBackend {
     this.decoder = new StringDecoder('utf8');
     if (this.everAttached) this.paintTarget = new ScreenMirror({ cols: this.cols, rows: this.rows });
     this.everAttached = true;
-    this.paintTail = '';
+    this.pendingInput ??= [];
+    this.paintTail = Buffer.alloc(0);
     this.repaint = [];
+    this.repaintBytes = 0;
+    this.repaintOverflow = false;
     stream.onData((chunk, info) => this.onStreamData(stream, chunk, info));
     stream.onClose(info => this.onStreamClose(stream, info));
     sub.onEvent(event => this.onEvent(sub, event));
@@ -841,36 +986,89 @@ export class HcBackend implements SessionBackend {
     if ((attachedAt.cols !== this.cols || attachedAt.rows !== this.rows) && stream.resize(this.cols, this.rows)) {
       this.requestSize(this.cols, this.rows);
     }
+    if (!this.seeded && !this.exited) this.startFirstPaintTimer(client);
+  }
+
+  private startFirstPaintTimer(client: HcClient): void {
+    this.clearFirstPaintTimer();
+    const timer = setTimeout(() => {
+      if (this.firstPaintTimer !== timer) return;
+      this.firstPaintTimer = null;
+      if (this.exited || this.seeded || this.client !== client) return;
+      this.dropConnection('first paint timed out');
+    }, FIRST_PAINT_TIMEOUT_MS);
+    timer.unref?.();
+    this.firstPaintTimer = timer;
+  }
+
+  private clearFirstPaintTimer(): void {
+    if (this.firstPaintTimer) {
+      clearTimeout(this.firstPaintTimer);
+      this.firstPaintTimer = null;
+    }
   }
 
   private onStreamData(stream: HcStream, chunk: Buffer, info: HcChunkInfo): void {
     if (stream !== this.stream) return;
-    if (info.firstPaint) {
-      this.paintTarget!.writePaint(chunk);
-      this.paintTail = (this.paintTail + chunk.toString('latin1')).slice(-PAINT_REPORT_TAIL_BYTES);
+    if (info.firstPaint && this.paintTarget) {
+      this.paintTarget.writePaint(chunk);
+      this.paintTail = appendTailBuffer(this.paintTail, chunk, PAINT_REPORT_TAIL_BYTES);
       if (info.paintDone) this.finishFirstPaint();
       return;
     }
     if (info.paint) {
-      this.mirror!.writePaint(chunk);
-      this.repaint.push(chunk);
+      this.mirror?.writePaint(chunk);
+      if (!this.repaintOverflow) {
+        if (this.repaintBytes + chunk.length <= MAX_REPAINT_BYTES) {
+          this.repaint.push(chunk);
+          this.repaintBytes += chunk.length;
+        } else {
+          this.repaintOverflow = true;
+          this.paintTail = collectTailBuffers([...this.repaint, chunk], PAINT_REPORT_TAIL_BYTES);
+          this.repaint = [];
+          this.repaintBytes = 0;
+        }
+      } else {
+        this.paintTail = appendTailBuffer(this.paintTail, chunk, PAINT_REPORT_TAIL_BYTES);
+      }
       if (info.paintDone) this.finishRepaint();
       return;
     }
-    this.mirror!.write(chunk);
+    this.mirror?.write(chunk);
     this.emitData(chunk);
   }
 
   /** A later paint stands in for output the core dropped: its screen repairs the worker's, its reports only say what changed. */
   private finishRepaint(): void {
-    const { screen, reports } = splitPaint(this.decoder.write(Buffer.concat(this.repaint)));
-    this.repaint = [];
-    this.emitText(screen);
-    if (reports) this.emitText(this.statusNews(reports));
+    this.decoder = new StringDecoder('utf8');
+    this.statusCarry = '';
+    if (this.repaintOverflow) {
+      this.repaintOverflow = false;
+      const tail = this.paintTail;
+      this.paintTail = Buffer.alloc(0);
+      const snapshot = this.mirror!.captureCurrentScreen();
+      if (this.resyncCbs.length > 0) {
+        for (const cb of this.resyncCbs) {
+          try { cb(snapshot); } catch { /* listener crash is benign */ }
+        }
+      } else {
+        this.emitText(snapshot);
+      }
+      const { reports } = splitPaint(decodeUtf8Tail(tail));
+      if (reports) this.emitText(this.statusNews(reports));
+    } else {
+      const buf = Buffer.concat(this.repaint, this.repaintBytes);
+      this.repaint = [];
+      this.repaintBytes = 0;
+      const { screen, reports } = splitPaint(buf.toString('utf8'));
+      this.emitText(screen);
+      if (reports) this.emitText(this.statusNews(reports));
+    }
     process.stderr.write(`[hc-backend] ${this.target.sessionName}: the core dropped output this viewer had not read and repainted the screen\n`);
   }
 
   private finishFirstPaint(): void {
+    this.clearFirstPaintTimer();
     const reattached = this.paintTarget !== this.mirror;
     if (reattached) {
       this.mirror!.dispose();
@@ -892,9 +1090,9 @@ export class HcBackend implements SessionBackend {
       this.emitText(mirror.captureCurrentScreen());
     }
     // The program's latest status reports, made while nobody was attached, exist only in the paint.
-    const { reports } = splitPaint(this.paintTail);
+    const { reports } = splitPaint(decodeUtf8Tail(this.paintTail));
     if (reports) this.emitText(this.statusNews(reports));
-    this.paintTail = '';
+    this.paintTail = Buffer.alloc(0);
     const queued = this.pendingInput;
     this.pendingInput = null;
     this.drainInput(queued ?? []);
@@ -984,7 +1182,9 @@ export class HcBackend implements SessionBackend {
       case 'size': {
         const cols = event.data?.cols;
         const rows = event.data?.rows;
-        if (typeof cols === 'number' && typeof rows === 'number') this.onCoreSize(cols, rows);
+        if (isValidPaneDimension(cols, MAX_PANE_COLS) && isValidPaneDimension(rows, MAX_PANE_ROWS)) {
+          this.onCoreSize(cols, rows);
+        }
         return;
       }
     }
@@ -993,9 +1193,17 @@ export class HcBackend implements SessionBackend {
   private onSnapshot(sub: HcSubscription, snapshot: HcSnapshot): void {
     if (sub !== this.sub) return;
     const record = snapshot.terminals.find(t => t.address === this.address);
-    if (!record) this.finish(null, undefined);
-    else if (record.state === 'finished') this.finish(endOf(record), serverLossFor(record.reason));
-    else this.onCoreSize(record.cols, record.rows);
+    if (!record || !this.isOwnedTargetRecord(record)) {
+      this.finish(null, undefined);
+      return;
+    }
+    if (record.state === 'finished') {
+      this.finish(endOf(record), serverLossFor(record.reason));
+      return;
+    }
+    if (isValidPaneDimension(record.cols, MAX_PANE_COLS) && isValidPaneDimension(record.rows, MAX_PANE_ROWS)) {
+      this.onCoreSize(record.cols, record.rows);
+    }
   }
 
   private requestSize(cols: number, rows: number): void {
@@ -1045,11 +1253,19 @@ export class HcBackend implements SessionBackend {
 
   private detachStreams(): void {
     this.generation++;
+    this.clearFirstPaintTimer();
     this.client = null;
     this.stream = null;
     this.sub = null;
     this.seeded = false;
     this.inputBarrier = null;
+    if (this.everAttached) this.pendingInput = null;
+    this.repaint = [];
+    this.repaintBytes = 0;
+    this.repaintOverflow = false;
+    this.paintTail = Buffer.alloc(0);
+    this.statusCarry = '';
+    this.requestedSizes = [];
     if (this.paintTarget && this.paintTarget !== this.mirror) this.paintTarget.dispose();
     this.paintTarget = null;
   }
@@ -1085,10 +1301,12 @@ export class HcBackend implements SessionBackend {
     this.exited = true;
     this.terminalEnded = true;
     this.serverLossAtExit = serverLoss;
+    this.discardLaunchFile();
     const client = this.client;
     const address = this.address;
-    this.teardown(end !== null);
-    if (end && client && address && !client.closed) {
+    const shouldReap = Boolean(end && client && address && !client.closed);
+    this.teardown(shouldReap);
+    if (shouldReap && client && address) {
       client.call('terminal.rm', { terminal: address }, { timeoutMs: CALL_TIMEOUT_MS })
         .catch(() => { /* already removed, or the core went away */ })
         .finally(() => client.close());
@@ -1128,19 +1346,25 @@ export class HcBackend implements SessionBackend {
   /** False only when the input provably cannot arrive: detached, ended, or the connection is down. */
   private input(encode: () => string, ownWrite = false): boolean {
     if (this.exited) return false;
-    const queue = this.pendingInput ?? this.inputBarrier?.queued;
-    if (queue) {
-      queue.push({ encode, ownWrite });
+    if (this.pendingInput) {
+      if (this.pendingInput.length >= MAX_PENDING_INPUT) return false;
+      this.pendingInput.push({ encode, ownWrite });
       return true;
     }
-    if (!this.stream) return false;
+    if (this.inputBarrier) {
+      if (this.inputBarrier.queued.length >= MAX_INPUT_BARRIER_QUEUE) return false;
+      this.inputBarrier.queued.push({ encode, ownWrite });
+      return true;
+    }
+    if (!this.stream || this.stream.closed) return false;
     return this.writeInput({ encode, ownWrite });
   }
 
   /** Writes one input on the current stream; one that needs a write of its own goes after a round trip. */
   private writeInput(item: QueuedInput): boolean {
-    const stream = this.stream!;
+    const stream = this.stream;
     const client = this.client;
+    if (!stream || stream.closed) return false;
     if (!item.ownWrite || !client) return stream.writeAutomatic(item.encode());
     const barrier: InputBarrier = { held: item, queued: [] };
     this.inputBarrier = barrier;
@@ -1148,7 +1372,8 @@ export class HcBackend implements SessionBackend {
       // A detach meanwhile wrote this barrier, or a lost connection dropped it.
       if (this.inputBarrier !== barrier) return;
       this.inputBarrier = null;
-      stream.writeAutomatic(item.encode());
+      if (this.exited || this.stream !== stream || stream.closed) return;
+      if (!stream.writeAutomatic(item.encode())) return;
       this.drainInput(barrier.queued);
     };
     client.call('terminal.get', { terminal: this.address }, { timeoutMs: OWN_WRITE_ROUND_TRIP_MS }).then(release, release);
@@ -1159,11 +1384,13 @@ export class HcBackend implements SessionBackend {
   private drainInput(items: QueuedInput[]): void {
     for (let i = 0; i < items.length; i++) {
       if (this.inputBarrier) {
-        this.inputBarrier.queued.push(...items.slice(i));
+        const remaining = items.slice(i);
+        const space = MAX_INPUT_BARRIER_QUEUE - this.inputBarrier.queued.length;
+        if (space > 0) this.inputBarrier.queued.push(...remaining.slice(0, space));
         return;
       }
-      if (this.exited || !this.stream) return;
-      this.writeInput(items[i]!);
+      if (this.exited || !this.stream || this.stream.closed) return;
+      if (!this.writeInput(items[i]!)) return;
     }
   }
 
