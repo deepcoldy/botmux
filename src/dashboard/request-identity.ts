@@ -493,7 +493,7 @@ export function resolveDashboardRequestGate(input: {
   const decision = turnsRead && !managementCredential
     ? { kind: 'deny401' as const }
     : isDashboardCoManager(input.identity) && input.method === 'GET'
-      && /^\/api\/sessions\/[^/]+\/(?:history(?:\/reactions|\/[^/]+\/merge-forward)?|media\/[^/]+\/[^/]+)$/.test(input.pathname)
+      && /^\/api\/sessions\/[^/]+\/(?:history(?:\/(?:reactions|cards)|\/[^/]+\/merge-forward)?|members|media\/[^/]+\/[^/]+)$/.test(input.pathname)
     ? { kind: 'allow' as const }
     : workbenchOnlyIdentity
     ? decideWorkbenchH5Auth({ method: input.method, pathname: input.pathname })
