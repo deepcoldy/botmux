@@ -1,6 +1,11 @@
+import { execFileSync } from 'node:child_process';
+import {
+  mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { parse as parseYaml } from 'yaml';
 
 /**
  * macOS's system /bin/bash is 3.2: under `set -u`, expanding an empty array
@@ -30,6 +35,12 @@ const CI = stripComments(read('.github/workflows/ci.yml'));
 const ACTION = stripComments(read('.github/actions/build-darwin-binaries/action.yml'));
 const SCRIPT = stripComments(read('scripts/prepare-macos-desktop-binaries.sh'));
 
+const workflow = parseYaml(read('.github/workflows/ci.yml')) as {
+  jobs: Record<string, { steps?: Array<{ name?: string; run?: string }> }>;
+};
+const CI_COMPILE_RUN = workflow.jobs['bun-binary-darwin'].steps
+  ?.find((step) => step.name === 'Compile both darwin binaries')?.run ?? '';
+
 /** The step body from its `- name:` line up to the next step. */
 function step(yaml: string, name: string): string {
   const start = yaml.indexOf(`- name: ${name}`);
@@ -41,6 +52,8 @@ function step(yaml: string, name: string): string {
 
 const COMPILE_STEP = step(CI, 'Compile both darwin binaries');
 
+// 源码结构护栏(K2/K4)：Linux 的 Bash 5 不会复现 macOS Bash 3.2 的空数组展开错误；
+// 文本检查用于防止三处编译入口回退，CI 步骤的参数映射由下面的真实 shell 执行验证。
 describe('darwin compile sites — safe under macOS Bash 3.2 + nounset', () => {
   it('ci.yml has the "Compile both darwin binaries" step', () => {
     expect(COMPILE_STEP).not.toBe('');
@@ -58,22 +71,54 @@ describe('darwin compile sites — safe under macOS Bash 3.2 + nounset', () => {
     }
   });
 
-  it('uses explicit native/cross branches so only the cross target gets --no-aot', () => {
-    expect(COMPILE_STEP).toMatch(/if\s*\[\s*"\$t"\s*=\s*"bun-darwin-\$\{host_arch\}"\s*\];\s*then/);
-    expect(COMPILE_STEP).toMatch(/\belse\b/);
+  it.each([
+    { hostArch: 'arm64', crossArch: 'x64' },
+    { hostArch: 'x64', crossArch: 'arm64' },
+  ])('passes --no-aot only to the cross target on a $hostArch host', ({ hostArch, crossArch }) => {
+    expect(CI_COMPILE_RUN).not.toBe('');
 
-    // Both targets share the same script and --out naming, matching the release leg.
-    const cmds = COMPILE_STEP
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith('bun scripts/build-bun-binary.mjs'));
-    expect(cmds).toHaveLength(2);
-    // Exactly one command carries --no-aot; the other (native) does not.
-    expect(cmds.filter((c) => c.includes('--no-aot'))).toHaveLength(1);
-    expect(cmds.filter((c) => !c.includes('--no-aot'))).toHaveLength(1);
-    for (const cmd of cmds) {
-      expect(cmd).toContain('--target "$t"');
-      expect(cmd).toContain('--out "dist-bin/botmux-${t#bun-}"');
+    const dir = mkdtempSync(join(tmpdir(), 'ci-darwin-compile-'));
+    try {
+      const bin = join(dir, 'bin');
+      mkdirSync(bin, { recursive: true });
+      const log = join(dir, 'compile.log');
+      writeFileSync(
+        join(bin, 'node'),
+        `#!/bin/sh\nprintf '%s\\n' '${hostArch}'\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(bin, 'bun'),
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$BUN_COMPILE_LOG"\n',
+        { mode: 0o755 },
+      );
+
+      execFileSync('bash', ['-euc', CI_COMPILE_RUN], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH ?? ''}`,
+          BUN_COMPILE_LOG: log,
+        },
+        encoding: 'utf8',
+      });
+
+      const commands = readFileSync(log, 'utf8').trim().split('\n');
+      expect(commands).toHaveLength(2);
+      const nativeCommand = commands.find((command) =>
+        command.includes(`--target bun-darwin-${hostArch} `));
+      const crossCommand = commands.find((command) =>
+        command.includes(`--target bun-darwin-${crossArch} `));
+      if (!nativeCommand || !crossCommand) {
+        throw new Error(`missing compile command for ${hostArch}/${crossArch}: ${commands.join('\n')}`);
+      }
+
+      expect(nativeCommand).toContain(`--out dist-bin/botmux-darwin-${hostArch}`);
+      expect(crossCommand).toContain(`--out dist-bin/botmux-darwin-${crossArch}`);
+      expect(nativeCommand).not.toMatch(/(?:^|\s)--no-aot(?:\s|$)/);
+      expect(crossCommand).toMatch(/(?:^|\s)--no-aot(?:\s|$)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
