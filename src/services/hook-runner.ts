@@ -50,6 +50,7 @@ export type HookFilter = {
   larkAppId?: string | string[];
   lark_app_id?: string | string[];
   chatId?: string | string[];
+  chat_id?: string | string[];
   senderOpenId?: string | string[];
   sender_open_id?: string | string[];
 };
@@ -108,6 +109,10 @@ export type HookRunResult = {
    *  Async hooks keep stdio[1]='ignore' so a chatty hook cannot fill a pipe
    *  nobody drains and wedge itself. */
   stdout?: string;
+  /** True when captured stdout exceeded the configured limit and trailing
+   *  characters were dropped. Sync gates treat a truncated unparseable verdict
+   *  as a broken hook (`onError`) rather than falling back to exit code 0. */
+  stdoutTruncated?: boolean;
   /** `settleAfterExit` only: the process group was still alive after the SIGKILL
    *  grace and the safety cap, so the timed-out command may still be writing.
    *  Callers that rely on strict serialization must not automatically retry. */
@@ -144,9 +149,21 @@ const HOOK_KILL_GRACE_MS = 250;
  *  go away (e.g. a process stuck in uninterruptible sleep after SIGKILL). */
 const SETTLE_AFTER_EXIT_CAP_MS = 5_000;
 const GROUP_GONE_POLL_MS = 25;
+/** Node.js / libuv 32-bit signed timer cap (~24.85 days). Values above this
+ *  overflow into a 1ms timeout and silently disable sync gates under fail-open. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+/** Upper bound on hooks.json / BOTMUX_HOOKS_JSON size (1 MiB). */
+const MAX_HOOKS_CONFIG_BYTES = 1024 * 1024;
+
+/** Guard against unsafe negative-kill targets: pgid <= 1 would target the
+ *  caller's own process group (0) or every process owned by the user (-1). */
+function isValidProcessGroupId(pgid: unknown): pgid is number {
+  return typeof pgid === 'number' && Number.isSafeInteger(pgid) && pgid > 1;
+}
 
 /** True once no process is left in process group `pgid` (kill(-pgid, 0) → ESRCH). */
 function processGroupGone(pgid: number): boolean {
+  if (!isValidProcessGroupId(pgid)) return true;
   try {
     process.kill(-pgid, 0);
     return false;
@@ -161,10 +178,17 @@ export async function waitForProcessGroupGone(
   timeoutMs = 20_000,
   intervalMs = 25,
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  if (!isValidProcessGroupId(pgid)) return true;
+  const budgetMs = Number.isFinite(timeoutMs) && timeoutMs >= 0
+    ? Math.min(Math.floor(timeoutMs), MAX_TIMEOUT_MS)
+    : 0;
+  const stepMs = Number.isFinite(intervalMs) && intervalMs > 0
+    ? Math.min(Math.floor(intervalMs), MAX_TIMEOUT_MS)
+    : GROUP_GONE_POLL_MS;
+  const deadline = performance.now() + budgetMs;
+  while (performance.now() < deadline) {
     if (processGroupGone(pgid)) return true;
-    await new Promise(resolve => setTimeout(resolve, intervalMs));
+    await new Promise(resolve => setTimeout(resolve, stepMs));
   }
   return processGroupGone(pgid);
 }
@@ -177,19 +201,26 @@ const CONTENT_PREVIEW_LIMIT = 600;
 const CONTENT_FIELDS = ['content', 'message', 'description', 'finalOutput', 'lastScreenContent'] as const;
 
 let envHookCache: { raw: string; hooks: HookConfig[] } | null = null;
-let fileHookCache: { path: string; mtimeMs: number; size: number; hooks: HookConfig[] } | null = null;
+let fileHookCache: { path: string; mtimeMs: number; size: number; ino?: number; hooks: HookConfig[] } | null = null;
 
 function isHookEvent(value: unknown): value is HookEvent {
   return typeof value === 'string' && (HOOK_EVENTS as readonly string[]).includes(value);
 }
 
-function normalizeStringList(value: unknown): string[] | undefined {
-  if (typeof value === 'string' && value) return [value];
-  if (Array.isArray(value)) {
-    const out = value.filter((v): v is string => typeof v === 'string' && v.length > 0);
-    return out.length > 0 ? out : undefined;
+function normalizeExplicitFilterList(
+  filterRec: Record<string, unknown>,
+  camelKey: string,
+  snakeKey: string,
+): string[] | undefined {
+  const hasCamel = Object.hasOwn(filterRec, camelKey) && filterRec[camelKey] !== undefined;
+  const hasSnake = Object.hasOwn(filterRec, snakeKey) && filterRec[snakeKey] !== undefined;
+  if (!hasCamel && !hasSnake) return undefined;
+  const raw = hasCamel ? filterRec[camelKey] : filterRec[snakeKey];
+  if (typeof raw === 'string') return raw.length > 0 ? [raw] : [];
+  if (Array.isArray(raw)) {
+    return raw.filter((v): v is string => typeof v === 'string' && v.length > 0);
   }
-  return undefined;
+  return [];
 }
 
 function normalizeHookConfig(raw: unknown): HookConfig | null {
@@ -237,16 +268,18 @@ function normalizeHookConfig(raw: unknown): HookConfig | null {
   if (rec.onError === 'allow' || rec.onError === 'deny') {
     hook.onError = rec.onError;
   }
-  if (rec.filter && typeof rec.filter === 'object') {
+  if (rec.filter && typeof rec.filter === 'object' && !Array.isArray(rec.filter)) {
     const filterRec = rec.filter as Record<string, unknown>;
     const filter: HookFilter = {};
-    const larkAppId = normalizeStringList(filterRec.larkAppId ?? filterRec.lark_app_id);
-    const chatId = normalizeStringList(filterRec.chatId);
-    const senderOpenId = normalizeStringList(filterRec.senderOpenId ?? filterRec.sender_open_id);
-    if (larkAppId) filter.larkAppId = larkAppId;
-    if (chatId) filter.chatId = chatId;
-    if (senderOpenId) filter.senderOpenId = senderOpenId;
-    if (filter.larkAppId || filter.chatId || filter.senderOpenId) hook.filter = filter;
+    const larkAppId = normalizeExplicitFilterList(filterRec, 'larkAppId', 'lark_app_id');
+    const chatId = normalizeExplicitFilterList(filterRec, 'chatId', 'chat_id');
+    const senderOpenId = normalizeExplicitFilterList(filterRec, 'senderOpenId', 'sender_open_id');
+    if (larkAppId !== undefined) filter.larkAppId = larkAppId;
+    if (chatId !== undefined) filter.chatId = chatId;
+    if (senderOpenId !== undefined) filter.senderOpenId = senderOpenId;
+    if (filter.larkAppId !== undefined || filter.chatId !== undefined || filter.senderOpenId !== undefined) {
+      hook.filter = filter;
+    }
   }
   if (rec.redact && typeof rec.redact === 'object') {
     const redactRec = rec.redact as Record<string, unknown>;
@@ -274,6 +307,11 @@ export function loadHookConfigs(opts: {
   const env = opts.env ?? process.env;
   try {
     if (env.BOTMUX_HOOKS_JSON) {
+      if (Buffer.byteLength(env.BOTMUX_HOOKS_JSON, 'utf8') > MAX_HOOKS_CONFIG_BYTES) {
+        logger.warn(`[hooks] BOTMUX_HOOKS_JSON exceeds ${MAX_HOOKS_CONFIG_BYTES} bytes limit; ignoring`);
+        envHookCache = null;
+        return [];
+      }
       if (envHookCache?.raw === env.BOTMUX_HOOKS_JSON) return envHookCache.hooks;
       const hooks = readJsonHookArray(env.BOTMUX_HOOKS_JSON);
       envHookCache = { raw: env.BOTMUX_HOOKS_JSON, hooks };
@@ -281,18 +319,33 @@ export function loadHookConfigs(opts: {
     }
 
     const hooksPath = env.BOTMUX_HOOKS_FILE || join(opts.dataDir ?? config.session.dataDir, 'hooks.json');
-    if (!existsSync(hooksPath)) return [];
+    if (!existsSync(hooksPath)) {
+      fileHookCache = null;
+      return [];
+    }
     const stats = statSync(hooksPath);
+    if (typeof stats.isFile === 'function' && !stats.isFile()) {
+      logger.warn(`[hooks] Hook config path is not a regular file: ${hooksPath}`);
+      fileHookCache = null;
+      return [];
+    }
+    if (typeof stats.size === 'number' && stats.size > MAX_HOOKS_CONFIG_BYTES) {
+      logger.warn(`[hooks] Hook config file exceeds ${MAX_HOOKS_CONFIG_BYTES} bytes limit: ${hooksPath}`);
+      fileHookCache = null;
+      return [];
+    }
+    const ino = typeof stats.ino === 'number' ? stats.ino : undefined;
     if (
       fileHookCache
       && fileHookCache.path === hooksPath
       && fileHookCache.mtimeMs === stats.mtimeMs
       && fileHookCache.size === stats.size
+      && fileHookCache.ino === ino
     ) {
       return fileHookCache.hooks;
     }
     const hooks = readJsonHookArray(readFileSync(hooksPath, 'utf-8'));
-    fileHookCache = { path: hooksPath, mtimeMs: stats.mtimeMs, size: stats.size, hooks };
+    fileHookCache = { path: hooksPath, mtimeMs: stats.mtimeMs, size: stats.size, ino, hooks };
     return hooks;
   } catch (err: any) {
     logger.warn(`[hooks] Failed to load hook config: ${err?.message ?? String(err)}`);
@@ -350,19 +403,23 @@ export function prepareHookPayload(hook: HookConfig, rawPayload: HookPayload): H
 }
 
 export function parseHookCommand(command: string): ParsedHookCommand {
+  if (command.includes('\0')) throw new Error('NUL byte in hook command');
   const tokens: string[] = [];
   let current = '';
+  let hasToken = false;
   let quote: '"' | "'" | null = null;
   let escaping = false;
 
   for (const ch of command.trim()) {
     if (escaping) {
       current += ch;
+      hasToken = true;
       escaping = false;
       continue;
     }
     if (ch === '\\') {
       escaping = true;
+      hasToken = true;
       continue;
     }
     if (quote) {
@@ -372,45 +429,113 @@ export function parseHookCommand(command: string): ParsedHookCommand {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      hasToken = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current) {
+      if (hasToken) {
         tokens.push(current);
         current = '';
+        hasToken = false;
       }
       continue;
     }
     current += ch;
+    hasToken = true;
   }
 
   if (escaping) current += '\\';
   if (quote) throw new Error('Unterminated quote in hook command');
-  if (current) tokens.push(current);
+  if (hasToken) tokens.push(current);
   if (tokens.length === 0) throw new Error('Empty hook command');
   const [file, ...args] = tokens;
+  if (file.length === 0) throw new Error('Empty hook command executable');
   return { file, args };
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 function valueMatchesFilter(allowed: string | string[] | undefined, actual: string | undefined): boolean {
-  if (!allowed) return true;
-  if (!actual) return false;
+  if (allowed === undefined) return true;
+  if (typeof actual !== 'string' || actual.length === 0) return false;
   const list = Array.isArray(allowed) ? allowed : [allowed];
-  return list.includes(actual);
+  return list.some(entry => typeof entry === 'string' && entry.length > 0 && entry === actual);
 }
 
 export function filterMatches(filter: HookFilter | undefined, payload: HookPayload): boolean {
   if (!filter) return true;
-  const larkAppId = typeof payload.larkAppId === 'string' ? payload.larkAppId : undefined;
-  const senderOpenId = payload.senderOpenId ?? payload.sender_open_id;
-  return valueMatchesFilter(filter.larkAppId ?? filter.lark_app_id, larkAppId)
-    && valueMatchesFilter(filter.chatId, payload.chatId)
-    && valueMatchesFilter(filter.senderOpenId ?? filter.sender_open_id, senderOpenId);
+  const larkAppId = nonEmptyString(payload.larkAppId) ?? nonEmptyString(payload.lark_app_id);
+  const chatId = nonEmptyString(payload.chatId) ?? nonEmptyString(payload.chat_id);
+  const senderOpenId = nonEmptyString(payload.senderOpenId) ?? nonEmptyString(payload.sender_open_id);
+  const allowedApp = filter.larkAppId !== undefined ? filter.larkAppId : filter.lark_app_id;
+  const allowedChat = filter.chatId !== undefined ? filter.chatId : filter.chat_id;
+  const allowedSender = filter.senderOpenId !== undefined ? filter.senderOpenId : filter.sender_open_id;
+  return valueMatchesFilter(allowedApp, larkAppId)
+    && valueMatchesFilter(allowedChat, chatId)
+    && valueMatchesFilter(allowedSender, senderOpenId);
 }
 
 function timeoutFor(hook: HookConfig): number {
-  if (typeof hook.timeoutMs === 'number' && hook.timeoutMs >= 0) return hook.timeoutMs;
+  if (typeof hook.timeoutMs === 'number' && Number.isFinite(hook.timeoutMs) && hook.timeoutMs >= 0) {
+    return Math.min(Math.floor(hook.timeoutMs), MAX_TIMEOUT_MS);
+  }
   return DEFAULT_TIMEOUT_MS;
+}
+
+const BLOCKED_EXTRA_ENV_KEYS = new Set([
+  // Baseline allowlist keys that extraEnv must not override
+  'PATH',
+  'HOME',
+  'SHELL',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'BOTMUX_HOOK_EVENT',
+  // Dynamic loader / interpreter / shell / hook-config control variables
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'BASH_ENV',
+  'ENV',
+  'PROMPT_COMMAND',
+  'IFS',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+  'BOTMUX_SESSION_ID',
+  'BOTMUX_LARK_APP_ID',
+  'BOTMUX_HOOKS_JSON',
+  'BOTMUX_HOOKS_FILE',
+]);
+
+function isBlockedExtraEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return BLOCKED_EXTRA_ENV_KEYS.has(upper)
+    || upper.startsWith('LD_')
+    || upper.startsWith('DYLD_');
+}
+
+function sanitizeExtraEnv(
+  extraEnv: Record<string, string> | undefined,
+): { ok: true; env: Record<string, string> } | { ok: false; error: string } {
+  if (!extraEnv) return { ok: true, env: {} };
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (key.length === 0 || key.includes('=') || key.includes('\0')) {
+      return { ok: false, error: 'Invalid hook environment variable name' };
+    }
+    if (typeof value !== 'string' || value.includes('\0')) {
+      return { ok: false, error: `Invalid hook environment variable value for ${key}` };
+    }
+    if (isBlockedExtraEnvKey(key)) continue;
+    sanitized[key] = value;
+  }
+  return { ok: true, env: sanitized };
 }
 
 async function runHookCommand(
@@ -421,6 +546,57 @@ async function runHookCommand(
   let parsed: ParsedHookCommand;
   try {
     parsed = parseHookCommand(hook.command);
+  } catch (err: any) {
+    return { ok: false, error: err?.message ?? String(err) };
+  }
+
+  const sanitizedEnvResult = sanitizeExtraEnv(options.extraEnv);
+  if (!sanitizedEnvResult.ok) {
+    return { ok: false, error: sanitizedEnvResult.error };
+  }
+
+  let serializedPayload: string;
+  try {
+    const json = JSON.stringify(payload);
+    if (typeof json !== 'string') {
+      return { ok: false, error: 'Failed to serialize hook payload' };
+    }
+    serializedPayload = json;
+  } catch (err: any) {
+    return { ok: false, error: `Failed to serialize hook payload: ${err?.message ?? String(err)}` };
+  }
+
+  const rawStdoutLimit = options.stdoutLimit ?? STDOUT_CAPTURE_LIMIT;
+  const stdoutLimit = typeof rawStdoutLimit === 'number' && Number.isFinite(rawStdoutLimit) && rawStdoutLimit >= 0
+    ? Math.floor(rawStdoutLimit)
+    : STDOUT_CAPTURE_LIMIT;
+
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(parsed.file, parsed.args, {
+      shell: false,
+      // stdout stays 'ignore' for async hooks: nothing drains it there, and a
+      // chatty hook would block on a full pipe. Sync gate hooks need the
+      // verdict, so they get a pipe (drained below, capped like stderr).
+      stdio: ['pipe', options.captureStdout ? 'pipe' : 'ignore', 'pipe'],
+      // detached so we can kill the whole process group (grandchildren included)
+      detached: true,
+      env: {
+        ...sanitizedEnvResult.env,
+        // Minimal allowlist — avoids leaking secrets (LARK_APP_SECRET, API keys, etc.)
+        PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+        HOME: process.env.HOME ?? '',
+        TMPDIR: process.env.TMPDIR ?? '/tmp',
+        TEMP: process.env.TEMP,
+        TMP: process.env.TMP,
+        SHELL: process.env.SHELL ?? '/bin/sh',
+        USER: process.env.USER,
+        LOGNAME: process.env.LOGNAME,
+        LANG: process.env.LANG,
+        LC_ALL: process.env.LC_ALL,
+        BOTMUX_HOOK_EVENT: payload.event,
+      },
+    });
   } catch (err: any) {
     return { ok: false, error: err?.message ?? String(err) };
   }
@@ -437,30 +613,9 @@ async function runHookCommand(
     let groupGone = false;
     let stderr = '';
     let stdout = '';
-    const child = spawn(parsed.file, parsed.args, {
-      shell: false,
-      // stdout stays 'ignore' for async hooks: nothing drains it there, and a
-      // chatty hook would block on a full pipe. Sync gate hooks need the
-      // verdict, so they get a pipe (drained below, capped like stderr).
-      stdio: ['pipe', options.captureStdout ? 'pipe' : 'ignore', 'pipe'],
-      // detached so we can kill the whole process group (grandchildren included)
-      detached: true,
-      env: {
-        // Minimal allowlist — avoids leaking secrets (LARK_APP_SECRET, API keys, etc.)
-        PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-        HOME: process.env.HOME ?? '',
-        TMPDIR: process.env.TMPDIR ?? '/tmp',
-        TEMP: process.env.TEMP,
-        TMP: process.env.TMP,
-        SHELL: process.env.SHELL ?? '/bin/sh',
-        USER: process.env.USER,
-        LOGNAME: process.env.LOGNAME,
-        LANG: process.env.LANG,
-        LC_ALL: process.env.LC_ALL,
-        ...options.extraEnv,
-        BOTMUX_HOOK_EVENT: payload.event,
-      },
-    });
+    let stdoutTruncated = false;
+    let poll: ReturnType<typeof setInterval> | undefined;
+
     if (options.fireAndForget) {
       // Unref both the process handle and the stderr pipe. child.unref() alone
       // still leaves piped stdio referenced, making short-lived CLI commands
@@ -469,23 +624,32 @@ async function runHookCommand(
       (child.stderr as any)?.unref?.();
     }
 
-    const settle = (result: HookRunResult): void => {
+    const settle = (result: HookRunResult, destroyStreams = false): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      if (poll) {
+        clearInterval(poll);
+        poll = undefined;
+      }
+      if (destroyStreams) {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
+      resolve(stdoutTruncated ? { ...result, stdoutTruncated: true } : result);
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
+      const pgid = child.pid;
       try {
-        if (child.pid !== undefined) {
-          try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+        if (isValidProcessGroupId(pgid)) {
+          try { process.kill(-pgid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
           // Unconditional, and aimed at the group: neither `settled` (flips at the
           // timeout) nor the direct child's exit says anything about what it
           // spawned — a wrapper shell dies on SIGTERM while a child that traps
           // it keeps running. ESRCH (group already gone) is the normal case.
-          const pgid = child.pid;
           setTimeout(() => {
             if (groupGone || processGroupGone(pgid)) { groupGone = true; return; }
             try { process.kill(-pgid, 'SIGKILL'); } catch { /* ESRCH: nothing left */ }
@@ -498,27 +662,24 @@ async function runHookCommand(
       // grandchild process holds the stderr pipe open. With settleAfterExit,
       // wait until the whole process group is gone instead.
       const timeoutResult: HookRunResult = { ok: false, timedOut: true, code: null, signal: null, error: 'hook timed out' };
-      const pgid = child.pid;
-      if (!options.settleAfterExit || pgid === undefined) {
-        settle({ ...timeoutResult, stdout });
+      if (!options.settleAfterExit || !isValidProcessGroupId(pgid)) {
+        settle({ ...timeoutResult, stdout }, true);
         return;
       }
       // Wait for the whole group, not the 'exit' of the direct child.
-      const deadline = Date.now() + SETTLE_AFTER_EXIT_CAP_MS;
-      const poll = setInterval(() => {
+      const deadline = performance.now() + SETTLE_AFTER_EXIT_CAP_MS;
+      poll = setInterval(() => {
         if (groupGone || processGroupGone(pgid)) {
           groupGone = true;
-          clearInterval(poll);
-          settle({ ...timeoutResult, stdout });
-        } else if (Date.now() >= deadline) {
-          clearInterval(poll);
+          settle({ ...timeoutResult, stdout }, true);
+        } else if (performance.now() >= deadline) {
           settle({
             ...timeoutResult,
             stdout,
             error: 'hook timed out; process group still alive after SIGKILL',
             processGroupStillAlive: true,
             processGroupId: pgid,
-          });
+          }, true);
         }
       }, GROUP_GONE_POLL_MS);
       if (options.fireAndForget) poll.unref();
@@ -539,18 +700,30 @@ async function runHookCommand(
     // there the last error is what matters.)
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', chunk => {
-      if (stdout.length < (options.stdoutLimit ?? STDOUT_CAPTURE_LIMIT)) stdout += String(chunk);
+      const text = String(chunk);
+      if (text.length === 0) return;
+      const remaining = stdoutLimit - stdout.length;
+      if (remaining <= 0) {
+        stdoutTruncated = true;
+        return;
+      }
+      if (text.length > remaining) {
+        stdout += text.slice(0, remaining);
+        stdoutTruncated = true;
+      } else {
+        stdout += text;
+      }
     });
 
     child.on('error', (err) => {
-      settle({ ok: false, timedOut, error: err.message, stdout });
+      settle({ ok: false, timedOut, error: err.message, stdout }, true);
     });
 
 
     // Probe right away when the direct child exits: if that emptied the group,
     // latch it so the pending SIGKILL / poll never signal a recycled pgid.
     child.on('exit', () => {
-      if (child.pid !== undefined && processGroupGone(child.pid)) groupGone = true;
+      if (isValidProcessGroupId(child.pid) && processGroupGone(child.pid)) groupGone = true;
     });
 
     child.on('close', (code, signal) => {
@@ -573,9 +746,11 @@ async function runHookCommand(
     // in the long-lived daemon (no global uncaughtException handler) it would
     // crash the whole process. The hook already spawned, so swallow it.
     child.stdin?.on('error', () => { /* EPIPE: fast-exiting hook closed stdin */ });
-    child.stdin?.end(JSON.stringify(payload), () => {
-      if (options.fireAndForget) (child.stdin as any)?.unref?.();
-    });
+    try {
+      child.stdin?.end(serializedPayload, () => {
+        if (options.fireAndForget) (child.stdin as any)?.unref?.();
+      });
+    } catch { /* stdin already destroyed */ }
   });
 }
 
@@ -838,14 +1013,20 @@ async function evaluateOneGateHook(hook: HookConfig, payload: HookPayload): Prom
       : { allowed: false, reason: verdict.reason, source };
   }
 
-  // 没有 verdict 且 hook 没能正常跑完 → 这是「校验器坏了」，不是「用户没权限」。
-  // 关键区分：超时 / spawn 失败（ENOENT）走 onError；命令正常跑完只是 exit 非 0
-  // 的，那是它在用退出码表态 deny。
-  const brokeDown = result.timedOut || result.code === undefined || result.code === null;
+  // 没有 verdict 且 hook 没能正常跑完（或 stdout 因超限截断导致无法解析）→
+  // 这是「校验器坏了」，不是「用户没权限」，必须走 onError 分支。
+  // 关键区分：超时 / spawn 失败（ENOENT）/ stdout 截断走 onError；命令正常跑完
+  // 且输出完整、只是 exit 非 0 的，那是它在用退出码表态 deny。
+  const brokeDown = result.timedOut
+    || result.code === undefined
+    || result.code === null
+    || result.stdoutTruncated === true;
   if (brokeDown) {
     const failOpen = (hook.onError ?? 'allow') === 'allow';
+    const failureDetail = result.error
+      ?? (result.stdoutTruncated ? 'stdout truncated before verdict could be parsed' : 'unknown failure');
     logger.warn(
-      `[hooks] gate ${source} did not return a verdict (${result.error ?? 'unknown failure'}) `
+      `[hooks] gate ${source} did not return a verdict (${failureDetail}) `
       + `→ onError=${failOpen ? 'allow' : 'deny'}`,
     );
     return failOpen
@@ -927,6 +1108,10 @@ export async function evaluatePromptGate(
 
 const HOOK_FORWARD_FETCH_TIMEOUT_MS = 2_000;
 
+function isValidLoopbackPort(port: unknown): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 /**
  * CLI-side: hand off hook emission to the daemon so timeout enforcement and
  * process-group cleanup work. Best-effort — daemon unreachable / 4xx / 5xx
@@ -940,26 +1125,42 @@ export async function forwardEmitToDaemon(
 ): Promise<void> {
   try {
     const daemon = managedOrigin ? undefined : findOnlineDaemon(larkAppId);
-    const ipcPort = managedOrigin?.ipcPort ?? daemon?.ipcPort;
-    if (!ipcPort) {
+    const ipcPort = managedOrigin ? managedOrigin.ipcPort : daemon?.ipcPort;
+    if (ipcPort === undefined || ipcPort === null) {
       logger.debug(`[hooks] CLI forward: no daemon for ${larkAppId}, dropping ${event}`);
+      return;
+    }
+    if (!isValidLoopbackPort(ipcPort)) {
+      logger.warn(`[hooks] CLI forward: invalid ipcPort (${String(ipcPort)}), dropping ${event}`);
       return;
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), HOOK_FORWARD_FETCH_TIMEOUT_MS);
     timer.unref();
     try {
-      const sessionId = managedOrigin?.sessionId ?? process.env.BOTMUX_SESSION_ID;
-      const origin = managedOrigin
-        ? undefined
-        : resolveSessionContext(config.session.dataDir, sessionId);
-      const originCapability = managedOrigin?.capability ?? readManagedOriginCapability(
+      let sessionId: string | undefined;
+      let originCapability: string | undefined;
+      let originTurnId: string | undefined;
+      let originDispatchAttempt: number | undefined;
+      if (managedOrigin) {
+        sessionId = managedOrigin.sessionId;
+        originCapability = managedOrigin.capability;
+        originTurnId = managedOrigin.turnId;
+        originDispatchAttempt = managedOrigin.dispatchAttempt;
+      } else {
+        sessionId = process.env.BOTMUX_SESSION_ID;
+        const origin = resolveSessionContext(config.session.dataDir, sessionId);
+        originCapability = readManagedOriginCapability(
           config.session.dataDir,
           sessionId,
           process.env.BOTMUX_SEND_RELAY,
           process.env.BOTMUX_ORIGIN_CHANNEL_ID,
         )?.capability;
-      const envAttempt = Number(process.env.BOTMUX_DISPATCH_ATTEMPT);
+        const envAttempt = Number(process.env.BOTMUX_DISPATCH_ATTEMPT);
+        originTurnId = origin?.turnId ?? process.env.BOTMUX_TURN_ID;
+        originDispatchAttempt = origin?.dispatchAttempt
+          ?? (Number.isSafeInteger(envAttempt) && envAttempt > 0 ? envAttempt : undefined);
+      }
       const request = {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -968,9 +1169,8 @@ export async function forwardEmitToDaemon(
           payload,
           sessionId,
           originCapability,
-          originTurnId: managedOrigin?.turnId ?? origin?.turnId ?? process.env.BOTMUX_TURN_ID,
-          originDispatchAttempt: managedOrigin?.dispatchAttempt ?? origin?.dispatchAttempt
-            ?? (Number.isSafeInteger(envAttempt) && envAttempt > 0 ? envAttempt : undefined),
+          originTurnId,
+          originDispatchAttempt,
         }),
         signal: ctrl.signal,
       } satisfies RequestInit;
