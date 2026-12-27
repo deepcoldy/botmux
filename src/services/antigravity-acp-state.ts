@@ -21,6 +21,7 @@ import {
   type ParsedAntigravityTokenFile,
 } from './antigravity-accounts.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
+import { ensureAntigravityMcpConfigSafe } from './antigravity-mcp-config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
 import { readProcessStartIdentity } from '../utils/process-identity.js';
@@ -791,6 +792,7 @@ export function prepareAntigravityAcpState(input: {
   home?: string;
 }): string {
   const home = input.home ?? homedir();
+  ensureAntigravityMcpConfigSafe(home);
   const root = antigravityAcpStateDir(input.sessionId, home);
   const shared = join(home, '.gemini', 'antigravity-cli');
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -840,6 +842,7 @@ export function prepareAntigravityTerminalState(input: {
   home?: string;
 }): string {
   const home = input.home ?? homedir();
+  ensureAntigravityMcpConfigSafe(home);
   const root = antigravityTerminalStateDir(input.sessionId, home);
   const shared = join(home, '.gemini', 'antigravity-cli');
   mkdirSync(root, { recursive: true, mode: 0o700 });

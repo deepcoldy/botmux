@@ -793,6 +793,7 @@ import {
   prepareAntigravityTerminalState,
   syncAntigravityTerminalSharedLinks,
 } from './services/antigravity-acp-state.js';
+import { ensureAntigravityMcpConfigSafe } from './services/antigravity-mcp-config.js';
 import {
   inspectAntigravityAccounts,
   reconcileActiveAntigravityToken,
@@ -55472,6 +55473,7 @@ async function spawnCliBody(
     && cfg.sharedServer?.transport === 'agy-connect'
   ) {
     const agyHome = resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
+    ensureAntigravityMcpConfigSafe(agyHome);
     antigravityStateHome = agyHome;
     antigravityStateDir = resolveAntigravitySharedStateDir(cfg.sharedServer.serverFile, agyHome);
     if (!supportsAntigravitySharedServer(cfg.cliVersion)) {
