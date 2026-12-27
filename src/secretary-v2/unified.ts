@@ -344,16 +344,29 @@ export class SecretaryRequests {
     return `${header}\n仅发送以下正文：\n\`\`\`text\n${ticket.draft.text}\n\`\`\`\n\n私聊回复「确认发送 ${requestId} ${token(ticket)}」或「取消发送 ${requestId} ${token(ticket)}」。`;
   }
 
+  private peek(requestId: string): Ticket {
+    if (!/^[0-9a-f]{24}$/.test(requestId)) throw new Error('secretary_request_invalid');
+    return withDirLock(this.dir, () => {
+      const ticket = readJsonStrict<Ticket>(join(this.dir, `${requestId}.json`));
+      if (!ticket || ticket.origin.requestId !== requestId) throw new Error('secretary_request_missing');
+      this.current(ticket.origin.revision);
+      return ticket;
+    });
+  }
+
   async inspect(requestId: string, revoke: boolean, deps: SecretaryDelivery): Promise<string> {
+    const initial = this.peek(requestId);
+    await this.verify(initial.origin, deps);
+    let revoked = false;
     const ticket = this.change(requestId, current => {
       if (revoke && !current.writeStarted && ['waiting', 'working', 'draft', 'sending'].includes(current.state)) {
         current.state = 'cancelled';
         delete current.draft;
+        revoked = true;
       }
     });
-    await this.verify(ticket.origin, deps);
-    if (revoke) void this.refresh(ticket, deps).catch(() => undefined);
-    return this.describe(this.change(requestId, () => undefined));
+    if (revoked) void this.refresh(ticket, deps).catch(() => undefined);
+    return this.describe(ticket);
   }
 
   private card(ticket: Ticket): string {

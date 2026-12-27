@@ -20,12 +20,16 @@ import {
 } from '../src/secretary-v2/cli.js';
 import {
   collectAuthorizedInboxGroups,
+  MAX_INBOX_INJECTION_CHARS,
   readGroupContextPolicyFromStore,
+  renderRootInboxHint,
+  truncateByWholeLine,
   type AuthorizedCandidateChat,
   type GroupContextPolicySnapshot,
+  type InboxGroupSummary,
   type InboxScanDeps,
 } from '../src/secretary-v2/inbox.js';
-import { loadInboxCursors } from '../src/secretary-v2/inbox-store.js';
+import { countUnreadMessages, loadInboxCursors } from '../src/secretary-v2/inbox-store.js';
 import { bindingsFilePath, boardDirFor, disableBinding, enableBinding } from '../src/secretary-v2/bindings.js';
 import { unifiedBinding } from '../src/secretary-v2/unified.js';
 import { GROUP_CONTEXT_SETTINGS_STORE_FILE } from '../src/services/group-context-settings-store.js';
@@ -572,10 +576,11 @@ describe('secretary v2 on-demand topic listing, paginated read, and cursor monot
     });
 
     // 1. Inspect topics in untracked group (counts + topicId only, zero raw message bodies)
+    // Both the topic root and its nested reply are unread before reading main timeline.
     const topicsRes = await run(world, ownerFacts(DM), { action: 'inbox', chat: GROUP_UNTRACKED });
     expect(topicsRes.text).toContain(TOPIC_1);
     expect(topicsRes.text).toContain('主时间线：新增 2 条');
-    expect(topicsRes.text).toContain('新增 1 条');
+    expect(topicsRes.text).toContain(`话题 ${TOPIC_1}：新增 2 条`);
     expect(topicsRes.text).not.toContain('main msg 2');
     expect(topicsRes.text).not.toContain('topic reply 1');
 
@@ -644,6 +649,145 @@ describe('secretary v2 on-demand topic listing, paginated read, and cursor monot
     // Root was seen inside the topic; only the unrelated newer main message is unread.
     expect(inspection.data?.mainUnread).toBe(1);
     expect(inspection.text).toContain('主时间线：新增 1 条');
+  });
+
+  it('counts a newly opened single-root topic as unreadCount=1 in topic view without double-counting group totalUnread', async () => {
+    const newTopicRoot = {
+      message_id: TOPIC_1,
+      thread_id: `omt_${TOPIC_1}`,
+      text: 'brand new topic root only',
+      sender: { sender_type: 'user', id: 'ou_peer' },
+      create_time: '4000',
+    };
+    const readTopicRoot = {
+      message_id: TOPIC_2,
+      thread_id: `omt_${TOPIC_2}`,
+      root_id: TOPIC_2,
+      text: 'already read topic root',
+      sender: { sender_type: 'user', id: 'ou_peer' },
+      create_time: '5000',
+    };
+
+    // Pure unread-counter semantics: topicScopeUnreadByRoot tracks the unread root,
+    // while group-level totalUnread and mainUnread do NOT double-count it.
+    const rawCount = countUnreadMessages([newTopicRoot, readTopicRoot], {
+      chatId: GROUP_UNTRACKED,
+      cursors: {
+        [GROUP_UNTRACKED]: {
+          lastReadTimeMs: 5000,
+          readIds: { [TOPIC_2]: 5000 },
+          bindingRevision: 1,
+          updatedAt: '2026-01-01T00:00:00.000+08:00',
+        },
+      },
+      selfIds: new Set([APP, SELF_OPEN]),
+      scanCap: 50,
+    });
+    expect(rawCount.totalUnread).toBe(1);
+    expect(rawCount.mainUnread).toBe(1);
+    expect(rawCount.topicUnreadByRoot.get(TOPIC_1)).toBeUndefined();
+    expect(rawCount.topicScopeUnreadByRoot.get(TOPIC_1)).toBe(1);
+    expect(rawCount.topicScopeUnreadByRoot.get(TOPIC_2)).toBeUndefined();
+
+    // Once marked read via either main cursor or topic cursor, topicScopeUnreadByRoot drops to 0.
+    const afterTopicReadCount = countUnreadMessages([newTopicRoot], {
+      chatId: GROUP_UNTRACKED,
+      cursors: {
+        [`${GROUP_UNTRACKED}#${TOPIC_1}`]: {
+          lastReadTimeMs: 4000,
+          readIds: { [TOPIC_1]: 4000 },
+          bindingRevision: 1,
+          updatedAt: '2026-01-01T00:00:00.000+08:00',
+        },
+      },
+      selfIds: new Set([APP, SELF_OPEN]),
+      scanCap: 50,
+    });
+    expect(afterTopicReadCount.totalUnread).toBe(0);
+    expect(afterTopicReadCount.mainUnread).toBe(0);
+    expect(afterTopicReadCount.topicScopeUnreadByRoot.get(TOPIC_1)).toBeUndefined();
+
+    // End-to-end inbox + inbox --chat + inbox --chat --only-unread:
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.topics.set(TOPIC_2, GROUP_UNTRACKED);
+    world.chatMessages.set(GROUP_UNTRACKED, [readTopicRoot]);
+    world.pages.set(`${GROUP_UNTRACKED}|${TOPIC_2}|`, { messages: [readTopicRoot], hasMore: false, verifiedThread: true });
+    await run(world, ownerFacts(DM), { action: 'read', chat: GROUP_UNTRACKED, topic: TOPIC_2 });
+
+    // A brand-new topic opens with only its root message (older timestamp than TOPIC_2).
+    world.chatMessages.set(GROUP_UNTRACKED, [newTopicRoot, readTopicRoot]);
+    world.pages.set(`${GROUP_UNTRACKED}|${TOPIC_1}|`, { messages: [newTopicRoot], hasMore: false, verifiedThread: true });
+
+    // Group-level inbox counts it once (no double-counting).
+    const groupInbox = await run(world, ownerFacts(DM), { action: 'inbox' });
+    const untrackedGroup = (groupInbox.data?.groups as InboxGroupSummary[]).find(g => g.chatId === GROUP_UNTRACKED);
+    expect(untrackedGroup).toMatchObject({ unreadCount: 1, mainUnread: 1, topicUnreadCount: 0 });
+    expect(groupInbox.text).toContain(`临时讨论群 (${GROUP_UNTRACKED})：新增 1 条`);
+
+    // Topic-level inbox shows unreadCount=1 and sorts TOPIC_1 ahead of newer-but-read TOPIC_2.
+    const topicInbox = await run(world, ownerFacts(DM), { action: 'inbox', chat: GROUP_UNTRACKED });
+    const topics = topicInbox.data?.topics as Array<{ topicId: string; unreadCount: number; seenCount: number }>;
+    expect(topics.map(t => [t.topicId, t.unreadCount])).toEqual([
+      [TOPIC_1, 1],
+      [TOPIC_2, 0],
+    ]);
+    expect(topicInbox.text).toContain(`话题 ${TOPIC_1}：新增 1 条`);
+
+    // `--only-unread` includes the newly opened single-root topic and excludes the read topic.
+    const onlyUnreadTopics = await run(world, ownerFacts(DM), { action: 'inbox', chat: GROUP_UNTRACKED, onlyUnread: true });
+    expect((onlyUnreadTopics.data?.topics as Array<{ topicId: string }>).map(t => t.topicId)).toEqual([TOPIC_1]);
+
+    // Reading the topic clears both topic unread and main unread.
+    await run(world, ownerFacts(DM), { action: 'read', chat: GROUP_UNTRACKED, topic: TOPIC_1 });
+    const afterRead = await run(world, ownerFacts(DM), { action: 'inbox', chat: GROUP_UNTRACKED });
+    expect(afterRead.data?.mainUnread).toBe(0);
+    expect((afterRead.data?.topics as Array<{ topicId: string; unreadCount: number }>).every(t => t.unreadCount === 0)).toBe(true);
+  });
+
+  it('preserves valid opening and closing XML envelope tags when truncating overlong inbox hints', () => {
+    const manyGroups: InboxGroupSummary[] = Array.from({ length: 40 }, (_, i) => ({
+      chatId: `oc_group_${String(i).padStart(2, '0')}`,
+      name: `业务协作群_${i}_${'长'.repeat(40)}`,
+      hasLedgerNode: i % 2 === 0,
+      activeTaskCount: i % 3,
+      policy: 'normal',
+      unreadCount: i + 1,
+      mainUnread: i + 1,
+      topicUnreadCount: 0,
+      truncated: false,
+      verified: true,
+    }));
+
+    // Standard 2000-char prompt injection cap: keeps whole lines, notice, and intact XML envelope.
+    const standard = renderRootInboxHint(manyGroups);
+    expect(standard.length).toBeLessThanOrEqual(MAX_INBOX_INJECTION_CHARS);
+    expect(standard.startsWith('<secretary_inbox>\n')).toBe(true);
+    expect(standard.endsWith('\n</secretary_inbox>')).toBe(true);
+    expect(standard.match(/<secretary_inbox>/g)).toHaveLength(1);
+    expect(standard.match(/<\/secretary_inbox>/g)).toHaveLength(1);
+    expect(standard).toContain('[...其余已授权群请用 botmux secretary inbox 查看]');
+
+    // Tight budget where opening + full notice + closing would exceed maxChars:
+    // MUST still preserve BOTH <secretary_inbox> and </secretary_inbox> within maxChars.
+    const tight = renderRootInboxHint(manyGroups, 60);
+    expect(tight.length).toBeLessThanOrEqual(60);
+    expect(tight.startsWith('<secretary_inbox>\n')).toBe(true);
+    expect(tight.endsWith('\n</secretary_inbox>')).toBe(true);
+    expect(tight.match(/<secretary_inbox>/g)).toHaveLength(1);
+    expect(tight.match(/<\/secretary_inbox>/g)).toHaveLength(1);
+
+    // Minimal budget with room only for opening + closing tags: never drops or tears XML tags.
+    const minimal = renderRootInboxHint(manyGroups, 36);
+    expect(minimal).toBe('<secretary_inbox>\n</secretary_inbox>');
+
+    // Direct helper check with empty notice preserves intact XML envelope without blank lines.
+    const noNotice = truncateByWholeLine(
+      ['<secretary_inbox>', 'line one', 'line two that overflows the limit', '</secretary_inbox>'],
+      50,
+      '',
+    );
+    expect(noNotice).toBe('<secretary_inbox>\nline one\n</secretary_inbox>');
   });
 
   it('preserves legacy read <ref|nodeId>, skips thread-only main pages, and redacts TRAE secrets in --chat read', async () => {

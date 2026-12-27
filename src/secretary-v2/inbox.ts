@@ -82,16 +82,37 @@ function safeField(text: string, maxChars = 80): string {
   return escapeUntrustedText(text, maxChars);
 }
 
-function truncateByWholeLine(lines: string[], maxChars: number, notice: string): string {
+export function truncateByWholeLine(lines: string[], maxChars: number, notice: string): string {
   const joined = lines.join('\n');
   if (joined.length <= maxChars) return joined;
-  const closing = lines[lines.length - 1] ?? '';
-  const budget = maxChars - notice.length - closing.length - 2;
-  let out = '';
-  for (const line of lines.slice(0, -1)) {
-    const next = out ? `${out}\n${line}` : line;
+  if (lines.length === 0) return '';
+  if (lines.length === 1) return lines[0]!.slice(0, Math.max(0, maxChars));
+
+  const opening = lines[0]!;
+  const closing = lines[lines.length - 1]!;
+  const bodyLines = lines.slice(1, -1);
+  const budget = maxChars - closing.length - (notice ? notice.length + 2 : 1);
+
+  if (opening.length > budget) {
+    if (notice) {
+      const remainingForNotice = maxChars - opening.length - closing.length - 2;
+      if (remainingForNotice > 0) {
+        const trimmedNotice = remainingForNotice >= notice.length
+          ? notice
+          : remainingForNotice > 1
+            ? `${notice.slice(0, remainingForNotice - 1)}…`
+            : notice.slice(0, remainingForNotice);
+        return `${opening}\n${trimmedNotice}\n${closing}`;
+      }
+    }
+    return `${opening}\n${closing}`;
+  }
+
+  let out = opening;
+  for (const line of bodyLines) {
+    const next = `${out}\n${line}`;
     if (next.length > budget) {
-      return `${out}\n${notice}\n${closing}`;
+      return notice ? `${out}\n${notice}\n${closing}` : `${out}\n${closing}`;
     }
     out = next;
   }
@@ -346,7 +367,7 @@ export async function inspectAuthorizedGroupTopics(input: {
   const topics: InboxTopicSummary[] = [...allTopicIds].map(topicId => {
     const ledger = ledgerTopics.get(topicId);
     const seen = topicSeen.get(topicId);
-    const unread = counted.topicUnreadByRoot.get(topicId) ?? 0;
+    const unread = counted.topicScopeUnreadByRoot.get(topicId) ?? 0;
     return {
       topicId,
       ...(ledger?.name ? { name: ledger.name } : {}),
@@ -387,7 +408,10 @@ function countLabel(unread: number, truncated: boolean, verified: boolean): stri
  * Strictly count-only (never includes message bodies). Returns '' when all
  * authorized groups are verified and have zero unread messages.
  */
-export function renderRootInboxHint(groups: readonly InboxGroupSummary[]): string {
+export function renderRootInboxHint(
+  groups: readonly InboxGroupSummary[],
+  maxChars = MAX_INBOX_INJECTION_CHARS,
+): string {
   const noteworthy = groups.filter(group => group.policy !== 'strict' && (!group.verified || group.unreadCount > 0));
   if (noteworthy.length === 0) return '';
 
@@ -404,7 +428,7 @@ export function renderRootInboxHint(groups: readonly InboxGroupSummary[]): strin
   lines.push('</secretary_inbox>');
   return truncateByWholeLine(
     lines,
-    MAX_INBOX_INJECTION_CHARS,
+    maxChars,
     '[...其余已授权群请用 botmux secretary inbox 查看]',
   );
 }

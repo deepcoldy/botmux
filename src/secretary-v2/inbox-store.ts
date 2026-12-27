@@ -144,6 +144,8 @@ export interface UnreadCountResult {
   totalUnread: number;
   mainUnread: number;
   topicUnreadByRoot: Map<string, number>;
+  /** Per-topic unread count from a topic perspective (includes unread native thread roots). */
+  topicScopeUnreadByRoot: Map<string, number>;
   /** True when the scan hit its message cap and every scanned message was still unread. */
   truncated: boolean;
   scannedCount: number;
@@ -154,6 +156,8 @@ export interface UnreadCountResult {
  * Count unread messages in one chat scan using per-scope cursors:
  * - Main timeline (top-level, topic roots, ordinary quotes) compares against `cursors[chatId]`.
  * - Nested native thread replies compare against `cursors[chatId#rootId]`.
+ * - `topicScopeUnreadByRoot` additionally includes unread native thread roots for topic-level views
+ *   without double-counting them in group-level `totalUnread`.
  */
 export function countUnreadMessages(
   messages: readonly any[],
@@ -171,6 +175,7 @@ export function countUnreadMessages(
   let countedEligible = 0;
   let latestTimeMs: number | undefined;
   const topicUnreadByRoot = new Map<string, number>();
+  const topicScopeUnreadByRoot = new Map<string, number>();
 
   for (const message of messages) {
     if (isMessageDeleted(message)) continue;
@@ -189,6 +194,7 @@ export function countUnreadMessages(
       if (isMessageAfterCursor(message, topicCursor)) {
         totalUnread += 1;
         topicUnreadByRoot.set(rootId, (topicUnreadByRoot.get(rootId) ?? 0) + 1);
+        topicScopeUnreadByRoot.set(rootId, (topicScopeUnreadByRoot.get(rootId) ?? 0) + 1);
       }
       continue;
     }
@@ -198,14 +204,18 @@ export function countUnreadMessages(
     // main-timeline count must treat that topic marker as read too; otherwise a
     // topic-only read leaves the root permanently counted as main unread.
     let readInTopic = false;
+    let topicRootId: string | undefined;
     if (message.thread_id) {
-      const rootId = String(message.root_id || id);
-      const topicCursor = opts.cursors[inboxScopeKey(opts.chatId, rootId)];
+      topicRootId = String(message.root_id || id);
+      const topicCursor = opts.cursors[inboxScopeKey(opts.chatId, topicRootId)];
       readInTopic = !isMessageAfterCursor(message, topicCursor);
     }
     if (isMessageAfterCursor(message, mainCursor) && !readInTopic) {
       mainUnread += 1;
       totalUnread += 1;
+      if (topicRootId) {
+        topicScopeUnreadByRoot.set(topicRootId, (topicScopeUnreadByRoot.get(topicRootId) ?? 0) + 1);
+      }
     }
   }
 
@@ -214,6 +224,7 @@ export function countUnreadMessages(
     totalUnread,
     mainUnread,
     topicUnreadByRoot,
+    topicScopeUnreadByRoot,
     truncated,
     scannedCount: messages.length,
     ...(latestTimeMs !== undefined ? { latestTimeMs } : {}),

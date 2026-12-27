@@ -258,11 +258,85 @@ describe('request-bound delivery', () => {
     await waiting;
     const { data, ctx } = event(owner.dmChatId, 'om_stop');
     data.message.content = JSON.stringify({ text: `撤销秘书回信 ${origin.requestId}` });
-    const revoked = dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, deps);
     try {
+      await dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, deps);
       await expect(requests.publish(origin.requestId, '进度 30%', deps, () => true)).rejects.toThrow();
       expect(deps.reply).not.toHaveBeenCalled();
-    } finally { release(); await Promise.all([pending, revoked]); }
+    } finally { release(); await pending; }
+  });
+
+  it.each([
+    'owner-left',
+    'bot-left',
+    'cannot-operate',
+    'topic-unavailable',
+    'binding-disabled-during-verify',
+  ])('verifies destination and permissions before committing revocation (fail-closed): %s', async reason => {
+    const { origin } = input();
+    const goodDeps = delivery();
+    requests.open(origin);
+    const proof = approveCode(origin.requestId, '待确认草稿正文');
+    await requests.showCard(origin, goodDeps);
+
+    const failingDeps = delivery();
+    if (reason === 'owner-left') failingDeps.isUserInChat = async () => false;
+    if (reason === 'bot-left') failingDeps.isBotInChat = async () => false;
+    if (reason === 'cannot-operate') failingDeps.canOperate = () => false;
+    if (reason === 'topic-unavailable') failingDeps.topicRoot = async () => null;
+    if (reason === 'binding-disabled-during-verify') {
+      failingDeps.isUserInChat = async () => {
+        disableBinding(dataDir, owner);
+        return true;
+      };
+    }
+
+    const expectedErr = reason === 'binding-disabled-during-verify'
+      ? 'secretary_binding_changed'
+      : 'secretary_destination_unavailable';
+    await expect(requests.inspect(origin.requestId, true, failingDeps)).rejects.toThrow(expectedErr);
+    expect(failingDeps.update).not.toHaveBeenCalled();
+
+    // Persisted ticket MUST remain in `draft` with its draft body untouched on disk.
+    const path = join(boardDirFor(dataDir, binding.secretaryAppId, binding.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const persisted = JSON.parse(readFileSync(path, 'utf8'));
+    expect(persisted.state).toBe('draft');
+    expect(persisted.draft?.text).toBe('待确认草稿正文');
+
+    // Also verify via DM command `撤销秘书回信`: reports failure and preserves the draft.
+    if (reason !== 'binding-disabled-during-verify') {
+      const dmDeps = { ...failingDeps, sessions: new Map(), deliver: vi.fn(), notify: vi.fn(), onCardError: vi.fn() };
+      const { data, ctx } = event(owner.dmChatId, 'om_revoke_fail');
+      data.message.content = JSON.stringify({ text: `撤销秘书回信 ${origin.requestId}` });
+      if (reason === 'cannot-operate') {
+        await expect(dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, dmDeps))
+          .rejects.toThrow('secretary_binding_changed');
+      } else {
+        await dispatchSecretaryInput(dataDir, binding, secretaryInput(binding, data, ctx, false)!, dmDeps);
+        expect(dmDeps.notify).toHaveBeenCalledWith(owner.dmChatId, '无法查看该请求，请检查编号、绑定和群权限。');
+      }
+      const afterDm = JSON.parse(readFileSync(path, 'utf8'));
+      expect(afterDm.state).toBe('draft');
+      expect(afterDm.draft?.text).toBe('待确认草稿正文');
+
+      // Once access is restored, the untouched draft can still be inspected and confirmed.
+      expect(await requests.inspect(origin.requestId, false, goodDeps)).toContain(`确认发送 ${origin.requestId} ${proof}`);
+      await expect(requests.decide(origin.requestId, proof, true, goodDeps)).resolves.toBe(`om_text_${origin.messageId}`);
+    }
+  });
+
+  it('does not downgrade an already-sent request or refresh its card when revocation arrives late', async () => {
+    const { origin } = input();
+    const deps = delivery();
+    requests.open(origin);
+    await requests.showCard(origin, deps);
+    const proof = approveCode(origin.requestId, '已发送内容');
+    await requests.decide(origin.requestId, proof, true, deps);
+    vi.mocked(deps.update).mockClear();
+
+    const result = await requests.inspect(origin.requestId, true, deps);
+    expect(result).toContain('已回复');
+    expect(result).toContain(`om_text_${origin.messageId}`);
+    expect(deps.update).not.toHaveBeenCalled();
   });
 
   it('rejects changed input on readmission and keeps repeated draft tokens stable', async () => {
