@@ -7,6 +7,7 @@ import {
   macOSBundledCodexCandidates,
   resolveCommand,
   resolveCommandAsync,
+  resolveCommandReal,
 } from '../src/adapters/cli/registry.js';
 import { shellPathProbes } from '../src/desktop/host/shell-path-probes.js';
 
@@ -119,6 +120,21 @@ describe('resolveCommand shell output parsing', () => {
     const command = `botmux-test-missing$(touch ${marker})`;
     expect(resolveCommand(command)).toBe(command);
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('resolveCommandReal does not realpath an unresolved bare command against process.cwd()', () => {
+    useFakeShell('#!/bin/sh\nexit 127\n');
+    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-real-cwd-'));
+    const cmd = 'botmux-test-missing-bin';
+    const prevCwd = process.cwd();
+    try {
+      writeFileSync(join(cwdDir, cmd), 'local decoy');
+      process.chdir(cwdDir);
+      expect(resolveCommandReal(cmd)).toBe(cmd);
+    } finally {
+      process.chdir(prevCwd);
+      rmSync(cwdDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -181,6 +181,19 @@ printf '%s\\n' 'traecli 0.200.7'
     expect(probeTraexHookTrustSupport(oldInstall.bin)).toEqual({ status: 'unsupported', version: '0.200.7' });
     expect(probeTraexHookTrustSupport(newInstall.bin)).toEqual({ status: 'supported', version: '0.212.1' });
   });
+
+  it('ignores an unresolved bare command name even when process.cwd() has a file named "traex"', () => {
+    const decoy = fakeTraecli('cwd-decoy', 'traecli 0.200.7', 0, 'traex');
+    const decoyDir = join(dir, 'cwd-decoy');
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(decoyDir);
+      expect(probeTraexHookTrustSupport('traex')).toEqual({ status: 'unknown' });
+      expect(decoy.calls()).toBe(0);
+    } finally {
+      process.chdir(prevCwd);
+    }
+  });
 });
 
 describe('rejected startup argument', () => {

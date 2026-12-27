@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveCommand } from './registry.js';
+import { isExecutablePathReference, resolveCommand } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { PI_INITIAL_PROMPT_EXTENSION_BASENAME, preparePiInitialPromptArg } from './pi-initial-prompt.js';
@@ -991,6 +991,7 @@ export function parsePiInstallUpdatedNotice(text: string): { installedVersion: s
  *  package.json — the file Pi itself re-reads for the warning above. Undefined
  *  when `bin` does not lead into a Pi package (a wrapper script, say). */
 export function readPiInstallVersion(bin: string): string | undefined {
+  if (!isExecutablePathReference(bin)) return undefined;
   let dir: string;
   try {
     dir = dirname(realpathSync(bin));

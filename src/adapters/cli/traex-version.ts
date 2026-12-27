@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 
 /**
  * `--dangerously-bypass-hook-trust` exists from traecli 0.200.16 on (the
@@ -59,6 +59,7 @@ export interface TraexVersionProbeDeps {
 const TRAECLI_BINARY_NAMES = new Set(['traex', 'traecli']);
 
 const defaultIdentify = (bin: string): string | undefined => {
+  if (!isAbsolute(bin) && !bin.includes('/') && !bin.includes('\\')) return undefined;
   try {
     const real = realpathSync(bin);
     if (!TRAECLI_BINARY_NAMES.has(basename(real))) return undefined;

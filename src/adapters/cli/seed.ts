@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { resolveCommand } from './registry.js';
+import { isExecutablePathReference, resolveCommand } from './registry.js';
 import { createClaudeFamilyAdapter } from './claude-code.js';
 import { logger } from '../../utils/logger.js';
 import type { CliAdapter } from './types.js';
@@ -28,16 +28,28 @@ import type { CliAdapter } from './types.js';
  *  `seed` uses by default, so botmux-spawned and hand-started Seed sessions
  *  share one config (settings, history, cross-resume).
  *
- *  Falls back to `~/.claude-runtime` only if realpath fails (unusual install
- *  layout) — Seed still runs, but the JSONL bridge may target the wrong dir;
- *  we log so it's diagnosable rather than silently degraded. */
+ *  When `bin` is an unresolved bare command name (e.g. `'seed'` when Seed is
+ *  not installed on the host), skip `realpathSync` entirely: calling
+ *  `realpathSync('seed')` resolves against `process.cwd()`, which spams
+ *  ENOENT warnings on hosts without Seed and — worse — hijacks the data root
+ *  if the working directory happens to contain a file or directory named
+ *  `seed`.
+ *
+ *  Falls back to `~/.claude-runtime` with a warning when an explicit binary
+ *  path fails `realpathSync` (broken symlink, missing override, unusual
+ *  install layout) — Seed still runs, but the JSONL bridge may target the
+ *  wrong dir; we log so it's diagnosable rather than silently degraded. */
 export function deriveSeedDataDir(bin: string): string {
+  const fallback = join(homedir(), '.claude-runtime');
+  if (!isExecutablePathReference(bin)) {
+    logger.debug(`[seed] binary "${bin}" is not a resolved path; using default data dir ${fallback}`);
+    return fallback;
+  }
   try {
     const real = realpathSync(bin);          // <pkg>/dist/cli.js
     const pkgRoot = dirname(dirname(real));   // <pkg>
     return join(pkgRoot, '.claude-runtime');
   } catch (err) {
-    const fallback = join(homedir(), '.claude-runtime');
     logger.warn(`[seed] could not resolve .claude-runtime from binary "${bin}" (${err instanceof Error ? err.message : String(err)}); falling back to ${fallback}`);
     return fallback;
   }

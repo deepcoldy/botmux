@@ -384,6 +384,7 @@ export async function resolveCommandAsync(
  * directory. Launch via resolveCommandEntry; sandboxes must expose its links. */
 export function resolveCommandReal(cmd: string): string {
   const resolved = resolveCommand(cmd);
+  if (!isExecutablePathReference(resolved)) return resolved;
   try { return realpathSync(resolved); } catch { return resolved; }
 }
 

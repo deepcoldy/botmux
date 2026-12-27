@@ -67,4 +67,19 @@ describe('readPiInstallVersion', () => {
     expect(readPiInstallVersion(wrapper)).toBeUndefined();
     expect(readPiInstallVersion(join(root, 'missing'))).toBeUndefined();
   });
+
+  it('ignores an unresolved bare command name even if process.cwd() contains a matching symlink', () => {
+    const { bin } = makeInstall('1.4.0');
+    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-pi-cwd-'));
+    tempDirs.push(cwdDir);
+    symlinkSync(bin, join(cwdDir, 'pi'));
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(cwdDir);
+      expect(readPiInstallVersion('pi')).toBeUndefined();
+    } finally {
+      process.chdir(prevCwd);
+    }
+  });
 });
