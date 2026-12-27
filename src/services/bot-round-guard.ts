@@ -69,6 +69,8 @@ export interface BotRoundBucketSnapshot {
   chatId: string;
   topicKey: string;
   peerKey: string;
+  /** Resolved co-hosted sibling Lark app_id for `peerKey`, when known (null for external/unresolved bots). */
+  peerAppId: string | null;
   completedRounds: number;
   budgetRounds: number | null;
   exemptUntilHuman: boolean;
@@ -165,6 +167,7 @@ interface BucketRow {
   chat_id: unknown;
   topic_key: unknown;
   peer_key: unknown;
+  peer_app_id?: unknown;
   completed_rounds: unknown;
   budget_rounds: unknown;
   exempt_until_human: unknown;
@@ -186,6 +189,7 @@ function rowToBucket(row: BucketRow): BotRoundBucketSnapshot {
     chatId: String(row.chat_id),
     topicKey: String(row.topic_key),
     peerKey: String(row.peer_key),
+    peerAppId: row.peer_app_id == null ? null : String(row.peer_app_id),
     completedRounds: Number(row.completed_rounds) || 0,
     budgetRounds: row.budget_rounds == null ? null : Number(row.budget_rounds),
     exemptUntilHuman: Number(row.exempt_until_human) === 1,
@@ -234,6 +238,7 @@ export class BotRoundGuardStore {
           chat_id TEXT NOT NULL,
           topic_key TEXT NOT NULL,
           peer_key TEXT NOT NULL,
+          peer_app_id TEXT,
           completed_rounds INTEGER NOT NULL DEFAULT 0,
           budget_rounds INTEGER,
           exempt_until_human INTEGER NOT NULL DEFAULT 0,
@@ -297,7 +302,12 @@ export class BotRoundGuardStore {
       `);
       // Idempotent additive migrations for pre-existing local SQLite stores.
       try { db.exec('ALTER TABLE bot_round_buckets ADD COLUMN pending_coalesced INTEGER NOT NULL DEFAULT 0;'); } catch { /* already present */ }
+      try { db.exec('ALTER TABLE bot_round_buckets ADD COLUMN peer_app_id TEXT;'); } catch { /* already present */ }
       try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;'); } catch { /* already present */ }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_round_buckets_pair_pending
+          ON bot_round_buckets (app_id, chat_id, topic_key, peer_app_id, pending_created_at);
+      `);
       db.exec('COMMIT;');
       return new BotRoundGuardStore(db);
     } catch (error) {
@@ -354,14 +364,15 @@ export class BotRoundGuardStore {
   private upsertBucket(bucket: BotRoundBucketSnapshot): void {
     this.stmt(`
       INSERT INTO bot_round_buckets (
-        app_id, chat_id, topic_key, peer_key,
+        app_id, chat_id, topic_key, peer_key, peer_app_id,
         completed_rounds, budget_rounds,
         exempt_until_human, stopped_until_human, pause_notice_sent,
         pending_nonce, pending_card_message_id, pending_created_at,
         pending_max_rounds, pending_peer_name, pending_coalesced,
         human_reset_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (app_id, chat_id, topic_key, peer_key) DO UPDATE SET
+        peer_app_id = excluded.peer_app_id,
         completed_rounds = excluded.completed_rounds,
         budget_rounds = excluded.budget_rounds,
         exempt_until_human = excluded.exempt_until_human,
@@ -380,6 +391,7 @@ export class BotRoundGuardStore {
       bucket.chatId,
       bucket.topicKey,
       bucket.peerKey,
+      bucket.peerAppId,
       bucket.completedRounds,
       bucket.budgetRounds,
       bucket.exemptUntilHuman ? 1 : 0,
@@ -402,6 +414,7 @@ export class BotRoundGuardStore {
       chatId,
       topicKey,
       peerKey,
+      peerAppId: null,
       completedRounds: 0,
       budgetRounds: null,
       exemptUntilHuman: false,
@@ -482,6 +495,8 @@ export class BotRoundGuardStore {
     chatId: string;
     rootId: string | undefined;
     peerKey: string;
+    /** Optional resolved local sibling Lark app_id for `peerKey` (scopes co-hosted coalescing & sync to this exact pair). */
+    peerAppId?: string;
     peerName?: string;
     messageId: string;
     policy: ResolvedBotRoundPolicy;
@@ -518,6 +533,12 @@ export class BotRoundGuardStore {
       ).get(appId, messageId);
       const bucket = this.readBucket(appId, chatId, topicKey, peerKey)
         ?? this.emptyBucket(appId, chatId, topicKey, peerKey, now);
+      const explicitPeerAppId = input.peerAppId ? safeToken(input.peerAppId, '') : '';
+      const inferredPeerAppId = !explicitPeerAppId && peerKey.startsWith('cli_') ? peerKey : '';
+      const resolvedPeerAppId = explicitPeerAppId || inferredPeerAppId || bucket.peerAppId || null;
+      if (resolvedPeerAppId && resolvedPeerAppId !== appId) {
+        bucket.peerAppId = resolvedPeerAppId;
+      }
 
       if (alreadyAdmitted || alreadyCompleted) {
         return {
@@ -618,18 +639,24 @@ export class BotRoundGuardStore {
       }
 
       // mode === 'confirm'
-      // Only coalesce against another local bot that has ALREADY confirmed-sent
-      // a non-coalesced Feishu card on the exact same (chat, topic) within the window.
-      const peerPending = this.stmt(`
-        SELECT app_id, pending_created_at FROM bot_round_buckets
-        WHERE chat_id = ? AND topic_key = ? AND app_id != ?
-          AND pending_nonce IS NOT NULL
-          AND pending_card_message_id IS NOT NULL
-          AND pending_coalesced = 0
-          AND pending_created_at IS NOT NULL
-          AND pending_created_at > ?
-        LIMIT 1
-      `).get(chatId, topicKey, appId, now - BOT_ROUND_DUAL_CARD_COALESCE_MS) as { app_id?: unknown } | undefined;
+      // Only coalesce against the EXACT participating counterpart local bot
+      // (`resolvedPeerAppId`) when that bot has ALREADY confirmed-sent a
+      // non-coalesced Feishu card facing `appId` on the exact same (chat, topic)
+      // within the coalesce window. External bots and unrelated 3rd bots in the
+      // same topic never coalesce.
+      const peerPending = resolvedPeerAppId && resolvedPeerAppId !== appId
+        ? (this.stmt(`
+            SELECT app_id, pending_created_at FROM bot_round_buckets
+            WHERE app_id = ? AND chat_id = ? AND topic_key = ?
+              AND peer_app_id = ?
+              AND pending_nonce IS NOT NULL
+              AND pending_card_message_id IS NOT NULL
+              AND pending_coalesced = 0
+              AND pending_created_at IS NOT NULL
+              AND pending_created_at > ?
+            LIMIT 1
+          `).get(resolvedPeerAppId, chatId, topicKey, appId, now - BOT_ROUND_DUAL_CARD_COALESCE_MS) as { app_id?: unknown } | undefined)
+        : undefined;
 
       if (bucket.pendingNonce !== null) {
         const held = this.holdMessageForNonce(
@@ -967,81 +994,88 @@ export class BotRoundGuardStore {
       const syncCoHostedPeers = (): Array<{ appId: string; nonce: string }> => {
         const peerReplayTargets: Array<{ appId: string; nonce: string }> = [];
         if (!input.coHostedPeers || input.coHostedPeers.length === 0) return peerReplayTargets;
-        for (const peer of input.coHostedPeers) {
-          const peerAppId = safeToken(peer.appId);
-          if (!peerAppId || peerAppId === appId) continue;
-          const peerRows = this.stmt(`
-            SELECT * FROM bot_round_buckets
-            WHERE app_id = ? AND chat_id = ? AND topic_key = ?
-          `).all(peerAppId, chatId, input.topicKey) as BucketRow[];
-          for (const rawRow of peerRows) {
-            const peerBucket = rowToBucket(rawRow);
-            const peerBudget = peerBucket.budgetRounds ?? peer.maxRounds;
-            const hasPending = peerBucket.pendingNonce !== null;
-            const nearOrAtLimit = peerBucket.completedRounds >= Math.max(1, peerBudget - 1);
-            const participated = peerBucket.completedRounds > 0 || hasPending;
-            if (!participated) continue;
+        // Strictly scope cross-bot sync to the exact participating counterpart
+        // bot of THIS confirmation card (`bucket.peerAppId`), and only to that
+        // counterpart's reverse bucket facing `appId` in this (chatId, topicKey).
+        // Unrelated 3rd bots in the same topic and external bots are never touched.
+        const targetPeerAppId = bucket.peerAppId ? safeToken(bucket.peerAppId, '') : '';
+        if (!targetPeerAppId || targetPeerAppId === appId) return peerReplayTargets;
+        const peer = input.coHostedPeers.find(p => safeToken(p.appId, '') === targetPeerAppId);
+        if (!peer || peer.mode === 'unlimited') return peerReplayTargets;
 
-            let peerStep = Math.min(step, peer.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS);
-            if (input.action === 'continue') {
-              if (peer.mode !== 'confirm') continue;
-              if (!nearOrAtLimit && !hasPending) continue;
-              peerBucket.budgetRounds = Math.max(peerBudget, peerBucket.completedRounds + peerStep);
-              peerBucket.stoppedUntilHuman = false;
-              peerBucket.pauseNoticeSent = false;
-            } else if (input.action === 'exempt') {
-              if (peer.mode !== 'confirm') continue;
-              peerBucket.exemptUntilHuman = true;
-              peerBucket.stoppedUntilHuman = false;
-              peerBucket.pauseNoticeSent = false;
-              peerStep = BOT_ROUND_MAX_HELD_MESSAGES;
-            } else {
-              // stop: halt active local peer side of the same topic exchange too.
-              peerBucket.stoppedUntilHuman = true;
-              peerBucket.pauseNoticeSent = true;
-            }
+        const peerAppId = targetPeerAppId;
+        const peerRows = this.stmt(`
+          SELECT * FROM bot_round_buckets
+          WHERE app_id = ? AND chat_id = ? AND topic_key = ?
+            AND peer_app_id = ?
+        `).all(peerAppId, chatId, input.topicKey, appId) as BucketRow[];
+        for (const rawRow of peerRows) {
+          const peerBucket = rowToBucket(rawRow);
+          const peerBudget = peerBucket.budgetRounds ?? peer.maxRounds;
+          const hasPending = peerBucket.pendingNonce !== null;
+          const nearOrAtLimit = peerBucket.completedRounds >= Math.max(1, peerBudget - 1);
+          const participated = peerBucket.completedRounds > 0 || hasPending;
+          if (!participated) continue;
 
-            if (hasPending && peerBucket.pendingNonce) {
-              const peerNonce = peerBucket.pendingNonce;
-              if (input.action === 'stop') {
-                this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ?')
-                  .run(peerAppId, peerNonce);
-              } else {
-                // Keep held messages durable (`approved = 1`) so the owning peer
-                // daemon can claim & replay them via IPC without losing messages
-                // across multi-process boundaries!
-                const pIds = this.stmt(`
-                  SELECT message_id FROM bot_round_held_messages
-                  WHERE app_id = ? AND nonce = ? AND approved = 0
-                  ORDER BY seq ASC
-                `).all(peerAppId, peerNonce) as Array<{ message_id?: unknown }>;
-                const keepIds = pIds
-                  .map(r => String(r.message_id ?? ''))
-                  .filter(Boolean)
-                  .slice(0, Math.max(1, peerStep));
-                const dropIds = pIds
-                  .map(r => String(r.message_id ?? ''))
-                  .filter(id => id && !keepIds.includes(id));
-                for (const id of dropIds) {
-                  this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
-                    .run(peerAppId, peerNonce, id);
-                }
-                if (keepIds.length > 0) {
-                  this.stmt('UPDATE bot_round_held_messages SET approved = 1 WHERE app_id = ? AND nonce = ? AND approved = 0')
-                    .run(peerAppId, peerNonce);
-                  peerReplayTargets.push({ appId: peerAppId, nonce: peerNonce });
-                }
-              }
-              peerBucket.pendingNonce = null;
-              peerBucket.pendingCardMessageId = null;
-              peerBucket.pendingCreatedAt = null;
-              peerBucket.pendingMaxRounds = null;
-              peerBucket.pendingPeerName = null;
-              peerBucket.pendingCoalesced = false;
-            }
-            peerBucket.updatedAt = now;
-            this.upsertBucket(peerBucket);
+          let peerStep = Math.min(step, peer.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS);
+          if (input.action === 'continue') {
+            if (peer.mode !== 'confirm') continue;
+            if (!nearOrAtLimit && !hasPending) continue;
+            peerBucket.budgetRounds = Math.max(peerBudget, peerBucket.completedRounds + peerStep);
+            peerBucket.stoppedUntilHuman = false;
+            peerBucket.pauseNoticeSent = false;
+          } else if (input.action === 'exempt') {
+            if (peer.mode !== 'confirm') continue;
+            peerBucket.exemptUntilHuman = true;
+            peerBucket.stoppedUntilHuman = false;
+            peerBucket.pauseNoticeSent = false;
+            peerStep = BOT_ROUND_MAX_HELD_MESSAGES;
+          } else {
+            // stop: halt active local peer side of the same topic exchange too.
+            peerBucket.stoppedUntilHuman = true;
+            peerBucket.pauseNoticeSent = true;
           }
+
+          if (hasPending && peerBucket.pendingNonce) {
+            const peerNonce = peerBucket.pendingNonce;
+            if (input.action === 'stop') {
+              this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ?')
+                .run(peerAppId, peerNonce);
+            } else {
+              // Keep held messages durable (`approved = 1`) so the owning peer
+              // daemon can claim & replay them via IPC without losing messages
+              // across multi-process boundaries!
+              const pIds = this.stmt(`
+                SELECT message_id FROM bot_round_held_messages
+                WHERE app_id = ? AND nonce = ? AND approved = 0
+                ORDER BY seq ASC
+              `).all(peerAppId, peerNonce) as Array<{ message_id?: unknown }>;
+              const keepIds = pIds
+                .map(r => String(r.message_id ?? ''))
+                .filter(Boolean)
+                .slice(0, Math.max(1, peerStep));
+              const dropIds = pIds
+                .map(r => String(r.message_id ?? ''))
+                .filter(id => id && !keepIds.includes(id));
+              for (const id of dropIds) {
+                this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
+                  .run(peerAppId, peerNonce, id);
+              }
+              if (keepIds.length > 0) {
+                this.stmt('UPDATE bot_round_held_messages SET approved = 1 WHERE app_id = ? AND nonce = ? AND approved = 0')
+                  .run(peerAppId, peerNonce);
+                peerReplayTargets.push({ appId: peerAppId, nonce: peerNonce });
+              }
+            }
+            peerBucket.pendingNonce = null;
+            peerBucket.pendingCardMessageId = null;
+            peerBucket.pendingCreatedAt = null;
+            peerBucket.pendingMaxRounds = null;
+            peerBucket.pendingPeerName = null;
+            peerBucket.pendingCoalesced = false;
+          }
+          peerBucket.updatedAt = now;
+          this.upsertBucket(peerBucket);
         }
         return peerReplayTargets;
       };

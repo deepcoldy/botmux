@@ -419,12 +419,12 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     // Simulate 10 full back-and-forth rounds: A asks B -> B replies -> A replies
     for (let r = 1; r <= 10; r++) {
       const mAB = `om_ab_${r}`;
-      const evalB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', messageId: mAB, policy: polB, now: (now += 100) });
+      const evalB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: mAB, policy: polB, now: (now += 100) });
       expect(evalB.decision).toBe('allow');
       store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: mAB, replyMessageId: `om_ba_${r}`, now: (now += 100) });
 
       const mBA = `om_ba_${r}`;
-      const evalA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', messageId: mBA, policy: polA, now: (now += 100) });
+      const evalA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: mBA, policy: polA, now: (now += 100) });
       expect(evalA.decision).toBe('allow');
       store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: mBA, replyMessageId: `om_ab_reply_${r}`, now: (now += 100) });
     }
@@ -432,7 +432,7 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     // Round 11 trigger from A hits B -> ONLY B emits ONE confirm card
     const mAB11 = 'om_ab_11';
     const hitB = store.evaluateInboundBotTrigger({
-      appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', messageId: mAB11,
+      appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: mAB11,
       policy: polB, payload: { msg: mAB11 }, now: (now += 100),
     });
     expect(hitB.decision).toBe('confirm_new');
@@ -466,18 +466,18 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     // Replayed round 11..20 run smoothly on BOTH B and A with ZERO back-to-back card from A!
     for (let r = 11; r <= 20; r++) {
       const mAB = r === 11 ? mAB11 : `om_ab_${r}`;
-      const eB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', messageId: mAB, policy: polB, now: (now += 100) });
+      const eB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: mAB, policy: polB, now: (now += 100) });
       expect(eB.decision).toBe('allow');
       store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: mAB, replyMessageId: `om_ba_${r}`, now: (now += 100) });
 
-      const eA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', messageId: `om_ba_${r}`, policy: polA, now: (now += 100) });
+      const eA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: `om_ba_${r}`, policy: polA, now: (now += 100) });
       expect(eA.decision).toBe('allow');
       store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: `om_ba_${r}`, replyMessageId: `om_ab_reply_${r}`, now: (now += 100) });
     }
 
     // Round 21 triggers the next single card cleanly!
     const hit21 = store.evaluateInboundBotTrigger({
-      appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', messageId: 'om_ab_21',
+      appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_ab_21',
       policy: polB, payload: { msg: 'om_ab_21' }, now: (now += 100),
     });
     expect(hit21).toMatchObject({ decision: 'confirm_new', completedRounds: 20, budgetRounds: 20 });
@@ -486,19 +486,19 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
   it('coalesces simultaneous duplex burst without deadlock and replays both sides when approved', () => {
     let now = 9_000_000;
     const p1 = { mode: 'confirm' as const, maxRounds: 1 };
-    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_b', messageId: 'om_a1', policy: p1, now });
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a1', policy: p1, now });
     store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_a1', replyMessageId: 'om_ar1', now: now + 10 });
-    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_a', messageId: 'om_b1', policy: p1, now: now + 10 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b1', policy: p1, now: now + 10 });
     store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_b1', replyMessageId: 'om_br1', now: now + 20 });
 
     // A hits limit at t+100 -> emits real card
-    const cA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_b', messageId: 'om_a2', policy: p1, payload: { side: 'A' }, now: now + 100 });
+    const cA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a2', policy: p1, payload: { side: 'A' }, now: now + 100 });
     expect(cA).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: false });
     if (cA.decision !== 'confirm_new') return;
     store.attachPendingCardMessageId('cli_a', 'oc_d', cA.topicKey, 'ou_b', cA.nonce, 'om_card_a');
 
     // B hits limit 50ms later -> coalesces (does NOT emit a second Feishu card)
-    const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_a', messageId: 'om_b2', policy: p1, payload: { side: 'B' }, now: now + 150 });
+    const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_d', rootId: 'om_t', peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b2', policy: p1, payload: { side: 'B' }, now: now + 150 });
     expect(cB).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: true });
 
     // Human clicks Exempt on A's card -> settles BOTH A and B and replays BOTH held payloads!
@@ -530,18 +530,18 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
   it('promotes a coalesced peer bucket to emit its own card if the peer was NOT synced (cross-owner) after coalesce window', () => {
     const now = 10_000_000;
     const p1 = { mode: 'confirm' as const, maxRounds: 1 };
-    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_b', messageId: 'om_a1', policy: p1, now });
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a1', policy: p1, now });
     store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_a1', replyMessageId: 'om_ar1', now: now + 10 });
-    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_a', messageId: 'om_b1', policy: p1, now: now + 10 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b1', policy: p1, now: now + 10 });
     store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_b1', replyMessageId: 'om_br1', now: now + 20 });
 
-    const cA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_b', messageId: 'om_a2', policy: p1, payload: { a: 2 }, now: now + 100 });
+    const cA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a2', policy: p1, payload: { a: 2 }, now: now + 100 });
     expect(cA.decision).toBe('confirm_new');
     if (cA.decision !== 'confirm_new') return;
     // Peer card MUST be confirmed-sent before another bot coalesces against it!
     store.attachPendingCardMessageId('cli_a', 'oc_x', cA.topicKey, 'ou_b', cA.nonce, 'om_card_ax');
     // B coalesces initially
-    const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_a', messageId: 'om_b2', policy: p1, payload: { b: 2 }, now: now + 150 });
+    const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b2', policy: p1, payload: { b: 2 }, now: now + 150 });
     expect(cB).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: true });
 
     // A's owner clicks Stop on A ONLY (not authorized on B -> coHostedPeers=[])
@@ -551,10 +551,78 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
 
     // Later trigger hits B after A no longer has a pending card -> B promotes and emits its own real card (zero deadlock!)
     const cB2 = store.evaluateInboundBotTrigger({
-      appId: 'cli_b', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_a', messageId: 'om_b3',
+      appId: 'cli_b', chatId: 'oc_x', rootId: 'om_t', peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b3',
       policy: p1, payload: { b: 3 }, now: now + BOT_ROUND_DUAL_CARD_COALESCE_MS + 500,
     });
     expect(cB2).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: false, heldCount: 2 });
+  });
+
+  it('strictly scopes co-hosted coalescing & confirmation sync to the exact participating pair in the same topic', () => {
+    const now = 10_500_000;
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const chat = 'oc_3bot';
+    const topic = 'om_shared_topic';
+
+    // Pair 1: Bot A <-> Bot B
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b_in_a', peerAppId: 'cli_b', messageId: 'om_ab_1', policy: p1, now });
+    store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_ab_1', replyMessageId: 'om_ab_r1', now: now + 10 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a_in_b', peerAppId: 'cli_a', messageId: 'om_ba_1', policy: p1, now: now + 10 });
+    store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_ba_1', replyMessageId: 'om_ba_r1', now: now + 20 });
+
+    // Unrelated Pair 2 in the EXACT SAME (chat, topic): Bot C <-> Bot A AND Bot C <-> External Bot
+    store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: chat, rootId: topic, peerKey: 'ou_a_in_c', peerAppId: 'cli_a', messageId: 'om_ca_1', policy: p1, now: now + 20 });
+    store.recordEffectiveReply({ appId: 'cli_c', triggerMessageId: 'om_ca_1', replyMessageId: 'om_ca_r1', now: now + 30 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_c_in_a', peerAppId: 'cli_c', messageId: 'om_ac_1', policy: p1, now: now + 30 });
+    store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_ac_1', replyMessageId: 'om_ac_r1', now: now + 40 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: chat, rootId: topic, peerKey: 'ou_external_bot', messageId: 'om_ce_1', policy: p1, now: now + 40 });
+    store.recordEffectiveReply({ appId: 'cli_c', triggerMessageId: 'om_ce_1', replyMessageId: 'om_ce_r1', now: now + 50 });
+
+    // Bot B hits limit with Bot A -> emits Card B
+    const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a_in_b', peerAppId: 'cli_a', messageId: 'om_ba_2', policy: p1, payload: { pair: 'A->B' }, now: now + 100 });
+    expect(cB).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: false });
+    if (cB.decision !== 'confirm_new') return;
+    store.attachPendingCardMessageId('cli_b', chat, cB.topicKey, 'ou_a_in_b', cB.nonce, 'om_card_b');
+
+    // Within 50ms: Bot C hits limit with Bot A -> MUST NOT coalesce with Bot B's card!
+    const cCA = store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: chat, rootId: topic, peerKey: 'ou_a_in_c', peerAppId: 'cli_a', messageId: 'om_ca_2', policy: p1, payload: { pair: 'A->C' }, now: now + 150 });
+    expect(cCA).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: false });
+
+    // Within 50ms: Bot C hits limit with external bot (peerAppId=undefined) -> MUST NOT coalesce!
+    const cCE = store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: chat, rootId: topic, peerKey: 'ou_external_bot', messageId: 'om_ce_2', policy: p1, payload: { pair: 'Ext->C' }, now: now + 160 });
+    expect(cCE).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: false });
+
+    // Bot A hits limit with Bot B -> DOES coalesce with Bot B's card!
+    const cAB = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b_in_a', peerAppId: 'cli_b', messageId: 'om_ab_2', policy: p1, payload: { pair: 'B->A' }, now: now + 170 });
+    expect(cAB).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: true });
+
+    // Click Continue on Bot B's card with ALL local bots authorized -> ONLY updates B<->A pair!
+    const res = store.resolveConfirmAction({
+      appId: 'cli_b',
+      chatId: chat,
+      topicKey: cB.topicKey,
+      peerKey: 'ou_a_in_b',
+      nonce: cB.nonce,
+      action: 'continue',
+      cardMessageId: 'om_card_b',
+      coHostedPeers: [
+        { appId: 'cli_a', mode: 'confirm', maxRounds: 1 },
+        { appId: 'cli_c', mode: 'confirm', maxRounds: 1 },
+      ],
+      now: now + 200,
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    // Bot A's reverse bucket facing Bot B advanced & approved for replay
+    expect(store.inspectBucket('cli_a', chat, topic, 'ou_b_in_a')?.budgetRounds).toBe(2);
+    expect(res.peerReplayTargets).toHaveLength(1);
+    expect(res.peerReplayTargets?.[0].appId).toBe('cli_a');
+
+    // Bot A's bucket facing Bot C, Bot C's bucket facing Bot A, and Bot C's external bucket are 100% UNTOUCHED!
+    expect(store.inspectBucket('cli_a', chat, topic, 'ou_c_in_a')?.budgetRounds).toBeNull();
+    expect(store.inspectBucket('cli_c', chat, topic, 'ou_a_in_c')?.budgetRounds).toBeNull();
+    expect(store.inspectBucket('cli_c', chat, topic, 'ou_a_in_c')?.pendingNonce).toBe((cCA as any).nonce);
+    expect(store.inspectBucket('cli_c', chat, topic, 'ou_external_bot')?.budgetRounds).toBeNull();
+    expect(store.inspectBucket('cli_c', chat, topic, 'ou_external_bot')?.pendingNonce).toBe((cCE as any).nonce);
   });
 
   it('Adversarial #4 (mid-flight policy change confirm -> pause/unlimited, pause notice rollback, cross-process durable peer claim)', () => {

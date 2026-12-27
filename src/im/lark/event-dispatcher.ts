@@ -4440,6 +4440,73 @@ function botRoundPeerKeyForSender(senderOpenId?: string, senderAppId?: string): 
 }
 
 /**
+ * Resolve the exact co-hosted sibling Lark app_id for an inbound bot sender
+ * so dual-card coalescing and cross-bot confirmation sync stay strictly scoped
+ * to the participating pair (never mutating external bots or an unrelated 3rd
+ * bot in the same topic).
+ */
+export function resolveBotRoundPeerAppId(
+  larkAppId: string,
+  senderOpenId?: string,
+  senderAppId?: string,
+  senderUnionId?: string,
+): string | undefined {
+  const cleanAppId = (senderAppId ?? '').trim();
+  if (cleanAppId && cleanAppId !== larkAppId) return cleanAppId;
+
+  const siblings = new Map<string, BotConfig>();
+  try {
+    for (const cfg of loadBotConfigsCached()) {
+      const id = (cfg.larkAppId ?? '').trim();
+      if (id && id !== larkAppId && cfg.apiOnly !== true && !isBotEntryDisabled(cfg)) {
+        siblings.set(id, cfg);
+      }
+    }
+  } catch { /* config file optional in isolated unit tests */ }
+  for (const bot of getAllBots()) {
+    const id = (bot.config.larkAppId ?? '').trim();
+    if (id && id !== larkAppId && bot.config.apiOnly !== true && !isBotEntryDisabled(bot.config)) {
+      siblings.set(id, bot.config);
+    }
+  }
+
+  // Primary (auth-grade): unique tenant-stable union_id match against bot-union-ids.json.
+  const cleanUnion = (senderUnionId ?? '').trim();
+  if (cleanUnion) {
+    let unionMatch: string | undefined;
+    for (const id of siblings.keys()) {
+      if (getBotUnionId(config.session.dataDir, id) !== cleanUnion) continue;
+      if (unionMatch) return undefined; // ambiguous
+      unionMatch = id;
+    }
+    if (unionMatch) return unionMatch;
+  }
+
+  // Fallback: unique cross-ref match (bot-openids-<larkAppId>.json) when the
+  // candidate sibling has no contradicting learned union_id.
+  if (senderOpenId) {
+    const crossRef = readBotOpenIdCrossRef(config.session.dataDir, larkAppId);
+    const matchedNames = new Set<string>();
+    for (const [nameLower, openId] of crossRef.entries()) {
+      if (openId === senderOpenId) matchedNames.add(nameLower);
+    }
+    if (matchedNames.size > 0) {
+      let nameMatch: string | undefined;
+      for (const [id, cfg] of siblings) {
+        const candidateName = (cfg.name ?? '').trim().toLowerCase();
+        if (!candidateName || !matchedNames.has(candidateName)) continue;
+        const knownUnion = getBotUnionId(config.session.dataDir, id);
+        if (cleanUnion && knownUnion && knownUnion !== cleanUnion) continue;
+        if (nameMatch) return undefined; // ambiguous
+        nameMatch = id;
+      }
+      if (nameMatch) return nameMatch;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Evaluate and enforce the soft per-(receiver × chat × topic × sender bot)
  * unattended round guard (`botRounds.mode === 'confirm' | 'pause'`).
  *
@@ -4453,6 +4520,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
   chatType: ChatKind;
   rootId: string | undefined;
   peerKey: string;
+  peerAppId?: string;
   peerName?: string;
   messageId: string;
   data: any;
@@ -4472,6 +4540,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
       chatId: input.chatId,
       rootId: input.rootId,
       peerKey: input.peerKey,
+      peerAppId: input.peerAppId,
       peerName: input.peerName,
       messageId: input.messageId,
       policy,
@@ -9879,6 +9948,7 @@ export function createLarkEventDispatcherRuntime(
                   chatType,
                   rootId: seedAnchor,
                   peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+                  peerAppId: resolveBotRoundPeerAppId(larkAppId, senderOpenId, sender.sender_id?.app_id, senderUnionId),
                   peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
                   messageId,
                   data,
@@ -9993,6 +10063,7 @@ export function createLarkEventDispatcherRuntime(
               chatType,
               rootId: botTopicReply?.rootMessageId ?? botCrossChatFollowUp.followedRootMessageId,
               peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+              peerAppId: resolveBotRoundPeerAppId(larkAppId, senderOpenId, sender.sender_id?.app_id, senderUnionId),
               peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
               messageId,
               data,
@@ -10138,6 +10209,7 @@ export function createLarkEventDispatcherRuntime(
             chatType,
             rootId: roundRootId,
             peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+            peerAppId: resolveBotRoundPeerAppId(larkAppId, senderOpenId, sender.sender_id?.app_id, senderUnionId),
             peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
             messageId,
             data,

@@ -44,6 +44,7 @@ import { config } from '../../config.js';
 import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getConfiguredOwnerOpenId, getStrictOwnerOpenId, loadBotConfigsCached, type BotConfig } from '../../bot-registry.js';
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, submittedNextStepElement } from './next-step-card.js';
 import { serializeCardWrite } from '../../core/card-element-writes.js';
@@ -3171,15 +3172,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const peerConfigs = new Map<string, BotConfig>();
         try {
           for (const cfg of loadBotConfigsCached()) {
-            if (cfg.larkAppId && cfg.larkAppId !== excludeAppId) {
+            if (cfg.larkAppId && cfg.larkAppId !== excludeAppId && cfg.apiOnly !== true && !isBotEntryDisabled(cfg)) {
               peerConfigs.set(cfg.larkAppId, cfg);
             }
           }
         } catch { /* config file optional in isolated unit tests */ }
+        const localBotsByAppId = new Map<string, ReturnType<typeof getAllBots>[number]>();
         for (const candidate of getAllBots()) {
           const peerAppId = candidate.config.larkAppId;
-          if (peerAppId && peerAppId !== excludeAppId) {
+          if (peerAppId && peerAppId !== excludeAppId && candidate.config.apiOnly !== true && !isBotEntryDisabled(candidate.config)) {
             peerConfigs.set(peerAppId, candidate.config);
+            localBotsByAppId.set(peerAppId, candidate);
           }
         }
         const peers: CoHostedPeerPolicy[] = [];
@@ -3187,13 +3190,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           const peerPolicy = resolveGroupChatPolicy(peerCfg, chatId);
           // Cross-app authorization NEVER reuses app-scoped `ou_` from `excludeAppId`.
           // Require either tenant-scoped `union_id` match against the peer bot's
-          // published admin unions, OR open human talk in this chat with no blockedUsers.
+          // published admin unions, OR open human talk in this chat with no
+          // blockedUsers configured on the peer bot (fail-closed whenever the peer
+          // has any blocklist, because this process cannot verify whether a non-admin
+          // human clicking on `excludeAppId` is explicitly blocked on `peerAppId`).
+          const peerHasBlockedUsers = Boolean(
+            peerCfg.blockedUsers?.length || localBotsByAppId.get(peerAppId)?.resolvedBlockedUsers?.length,
+          );
           let peerAuthorized = false;
           if (operatorUnionId) {
             const adminUnions = readBotAdminUnions(config.session.dataDir, peerAppId, peerCfg.allowedUsers);
             if (adminUnions?.admins.has(operatorUnionId)) peerAuthorized = true;
           }
-          if (!peerAuthorized && peerPolicy.humans.effective === 'open' && !(peerCfg.blockedUsers?.length)) {
+          if (!peerAuthorized && peerPolicy.humans.effective === 'open' && !peerHasBlockedUsers) {
             peerAuthorized = true;
           }
           if (!peerAuthorized) continue;
@@ -3216,7 +3225,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         // Separate daemon process: trigger the owning peer daemon via authenticated
         // loopback IPC so it claims and replays its own approved held rows safely.
-        const peerDaemon = listOnlineDaemons().find(d => d.larkAppId === peerAppId);
+        const peerDaemon = listOnlineDaemons(config.session.dataDir).find(d => d.larkAppId === peerAppId);
         if (!peerDaemon) return;
         void fetchDaemonIpc(peerDaemon.ipcPort, '/api/bot-round-replay', {
           method: 'POST',
