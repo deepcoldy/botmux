@@ -267,6 +267,42 @@ describe('resolveCommand shell output parsing', () => {
     }
   });
 
+  it.each([['/bin/bash'], ['/bin/zsh'], ['/bin/sh']])('probe script ignores CDPATH and dash-prefixed PATH dirs in %s', shell => {
+    if (!existsSync(shell)) return;
+    const root = mkdtempSync(join(tmpdir(), 'botmux-probe-shell-opts-'));
+    const work = join(root, 'work');
+    const bin = join(work, 'bin');
+    const altBin = join(root, 'alt', 'bin');
+    const dashBin = join(work, '-dash-bin');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(altBin, { recursive: true });
+    mkdirSync(dashBin, { recursive: true });
+    const cdCmd = 'botmux-test-cdpath';
+    const dashCmd = 'botmux-test-dash-dir';
+    writeFileSync(join(bin, cdCmd), '#!/bin/sh\necho local\n', { mode: 0o755 });
+    writeFileSync(join(altBin, cdCmd), '#!/bin/sh\necho alt\n', { mode: 0o755 });
+    writeFileSync(join(dashBin, dashCmd), '#!/bin/sh\necho dash\n', { mode: 0o755 });
+    const flags = shell.endsWith('/bash') ? ['--noprofile', '--norc']
+      : shell.endsWith('/zsh') ? ['-f'] : [];
+    try {
+      const cdOut = execFileSync(shell, [...flags, '-c', RESOLVE_COMMAND_SCRIPT, 'botmux', cdCmd], {
+        cwd: work,
+        env: { PATH: 'bin', CDPATH: join(root, 'alt') },
+        encoding: 'utf8',
+      }).trim();
+      expect(cdOut).toBe(join(realpathSync(bin), cdCmd));
+
+      const dashOut = execFileSync(shell, [...flags, '-c', RESOLVE_COMMAND_SCRIPT, 'botmux', dashCmd], {
+        cwd: work,
+        env: { PATH: '-dash-bin' },
+        encoding: 'utf8',
+      }).trim();
+      expect(dashOut).toBe(join(realpathSync(dashBin), dashCmd));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('ignores alias description text containing a path separator', () => {
     const cmd = 'botmux-test-alias-prose';
     useFakeShell(`#!/bin/sh\necho "alias ${cmd}='/opt/fake/bin/${cmd} --flag'"\nexit 0\n`);

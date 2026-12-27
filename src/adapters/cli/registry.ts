@@ -264,7 +264,9 @@ while [ -n "$remaining" ]; do
     # dot-dot in the parent Node process can disagree with kernel resolution
     # when a preceding PATH component is a symlink. Keep the final entry name
     # (and its symlink chain) untouched; only the directory is made physical.
-    abs_dir=$(cd -P "$dir" 2>/dev/null && pwd -P)
+    # CDPATH can redirect cd and print the selected directory; the double-dash
+    # keeps a PATH entry beginning with - from being parsed as an option.
+    abs_dir=$(CDPATH= cd -P -- "$dir" 2>/dev/null && pwd -P)
     if [ -n "$abs_dir" ]; then
       printf '%s/%s\\n' "$abs_dir" "$cmd"
       exit 0
