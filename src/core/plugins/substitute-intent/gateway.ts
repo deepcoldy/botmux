@@ -34,6 +34,7 @@ export type SubstituteIntentReason =
 function resolveSelectedClassifier(
   larkAppId: string,
   pluginId: string,
+  forbiddenPorts?: () => ReadonlySet<number>,
 ): { endpoint: string; target: PluginLoopbackTarget } | undefined {
   // Resolve live bindings and service identity both before sending text and
   // before accepting an ignore decision that could suppress delivery.
@@ -46,7 +47,10 @@ function resolveSelectedClassifier(
       return undefined;
     }
     const { endpoint } = parsePluginSubstituteIntentContribution(record.contributions.substituteIntent);
-    const target = resolveRunningPluginServiceTarget(pluginId, { readToken: readPluginSubstituteIntentToken });
+    const target = resolveRunningPluginServiceTarget(pluginId, {
+      readToken: readPluginSubstituteIntentToken,
+      forbiddenPorts,
+    });
     return target.ok ? { endpoint, target } : undefined;
   } catch {
     return undefined;
@@ -58,11 +62,12 @@ export async function classifySubstituteIntent(
   pluginId: string,
   text: string,
   signal?: AbortSignal,
+  options?: { forbiddenPorts?: () => ReadonlySet<number> },
 ): Promise<SubstituteIntentReason> {
   if (!text.trim() || text.length > MAX_TEXT_LENGTH) return 'empty_or_long';
   if (signal?.aborted) return 'classifier_timeout';
   if (activeRequests >= MAX_CONCURRENT_REQUESTS) return 'classifier_unavailable';
-  const classifier = resolveSelectedClassifier(larkAppId, pluginId);
+  const classifier = resolveSelectedClassifier(larkAppId, pluginId, options?.forbiddenPorts);
   if (!classifier) return 'classifier_unavailable';
   const { endpoint, target } = classifier;
 
@@ -97,7 +102,7 @@ export async function classifySubstituteIntent(
       }
       switch ((value as { action: unknown }).action) {
         case 'ignore': {
-          const current = resolveSelectedClassifier(larkAppId, pluginId);
+          const current = resolveSelectedClassifier(larkAppId, pluginId, options?.forbiddenPorts);
           // The 2.5s deadline can expire during the response read or this
           // identity re-resolution. Never accept a stale ignore past the
           // deadline: report timeout so the caller keeps the original routing.

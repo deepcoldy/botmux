@@ -1,17 +1,17 @@
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { loadBotConfigsCached, type BotConfig } from '../../../bot-registry.js';
-import { config } from '../../../config.js';
 import { readGlobalConfig, type GlobalConfig } from '../../../global-config.js';
 import { readPluginRegistrySnapshot } from '../../../services/plugin-registry-store.js';
 import { loopbackFetch, type LoopbackFetchInit } from '../../loopback-fetch.js';
 import type { PluginObservationEvent, PluginObservationSource } from '../../cognition/types.js';
 import { readPluginObservationsToken } from '../card-actions/auth.js';
 import { resolveEffectivePluginIds } from '../effective.js';
-import { parseValidTcpPort } from '../service-manager.js';
 import type { PluginObservationsContribution, PluginRegistryFile } from '../types.js';
 import {
+  collectDefaultPluginForbiddenPorts,
   resolveRunningPluginServiceTarget,
+  setDefaultPluginForbiddenPortsProvider,
   type PluginLoopbackTarget,
   type PluginLoopbackTargetResult,
 } from '../webhooks/service-target.js';
@@ -81,40 +81,22 @@ export interface PluginObservationLaneStats {
   droppedByApp: Record<string, number>;
 }
 
-let defaultForbiddenPortsProvider: (() => ReadonlySet<number>) | undefined;
-
 /**
  * Register the host's live forbidden loopback ports provider (daemon IPC,
  * sibling daemons, dashboard, active worker web terminals, and previews) so
- * observation deliveries can never SSRF host endpoints or leak bearer tokens.
+ * observation deliveries and all other plugin loopback gateways can never SSRF
+ * host endpoints or leak bearer tokens.
  */
 export function setDefaultPluginObservationForbiddenPorts(
   provider: (() => ReadonlySet<number>) | undefined,
 ): void {
-  defaultForbiddenPortsProvider = provider;
+  setDefaultPluginForbiddenPortsProvider(provider);
 }
 
-function collectDefaultObservationForbiddenPorts(
+export function collectDefaultObservationForbiddenPorts(
   extra?: () => ReadonlySet<number>,
 ): Set<number> {
-  const ports = new Set<number>();
-  const dashboardPort = parseValidTcpPort(config?.dashboard?.port);
-  if (dashboardPort !== undefined) ports.add(dashboardPort);
-  const envIpcPort = parseValidTcpPort(process.env.BOTMUX_DAEMON_IPC_PORT);
-  if (envIpcPort !== undefined) ports.add(envIpcPort);
-  if (defaultForbiddenPortsProvider) {
-    try {
-      for (const port of defaultForbiddenPortsProvider()) {
-        if (Number.isInteger(port) && port > 0) ports.add(port);
-      }
-    } catch { /* best-effort; caller ports still applied */ }
-  }
-  if (extra) {
-    for (const port of extra()) {
-      if (Number.isInteger(port) && port > 0) ports.add(port);
-    }
-  }
-  return ports;
+  return collectDefaultPluginForbiddenPorts(extra);
 }
 
 function targetIdentity(target: PluginLoopbackTarget): string {
@@ -219,7 +201,7 @@ export class PluginObservationDispatcher {
     this.resolveTarget = deps.resolveTarget
       ?? (pluginId => resolveRunningPluginServiceTarget(pluginId, {
         readToken: readPluginObservationsToken,
-        forbiddenPorts: () => collectDefaultObservationForbiddenPorts(deps.forbiddenPorts),
+        forbiddenPorts: deps.forbiddenPorts,
       }));
     this.request = deps.request ?? loopbackFetch;
     this.now = deps.now ?? (() => Date.now());

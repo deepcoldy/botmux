@@ -15,6 +15,7 @@ import type { InstalledPluginRecord } from './types.js';
 export interface PluginDashboardSummaryLoaderDeps {
   records?: InstalledPluginRecord[];
   resolveTarget?: (pluginId: string) => PluginLoopbackTargetResult;
+  forbiddenPorts?: () => ReadonlySet<number>;
   request?: typeof loopbackFetch;
   timeoutMs?: number;
 }
@@ -26,7 +27,9 @@ export async function listPluginDashboardSummaries(
   deps: PluginDashboardSummaryLoaderDeps = {},
 ): Promise<PluginDashboardPluginSummary[]> {
   const records = deps.records ?? Object.values(readPluginRegistry().plugins);
-  const resolveTarget = deps.resolveTarget ?? (pluginId => resolveRunningPluginServiceTarget(pluginId));
+  const resolveTarget = deps.resolveTarget ?? (pluginId => resolveRunningPluginServiceTarget(pluginId, {
+    forbiddenPorts: deps.forbiddenPorts,
+  }));
   const request = deps.request ?? loopbackFetch;
   const timeoutMs = deps.timeoutMs ?? 2_000;
   const pending: Promise<PluginDashboardPluginSummary>[] = [];

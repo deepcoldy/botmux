@@ -12,7 +12,11 @@ import {
   type InteractiveCardCallbackPolicy,
 } from '../../card-callback-policy.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
-import { readPluginServiceState } from '../service-manager.js';
+import {
+  collectDefaultPluginForbiddenPorts,
+  resolveRunningPluginServiceTarget,
+  type PluginLoopbackTargetResult,
+} from '../webhooks/service-target.js';
 import type {
   InstalledPluginRecord,
   PluginCardActionsContribution,
@@ -49,8 +53,10 @@ export interface PluginCardActionGatewayOptions {
   /** Host-computed operator authority forwarded to the plugin. Omitted = field not sent. */
   resolvePrivileges?: (larkAppId: string, data: CardActionData) => PluginHostPrivileges | Promise<PluginHostPrivileges>;
   readRegistry?: () => PluginRegistryFile;
+  resolveTarget?: (pluginId: string) => PluginLoopbackTargetResult;
   readServiceState?: (pluginId: string) => PluginServiceState | undefined;
   readToken?: (pluginId: string) => string;
+  forbiddenPorts?: () => ReadonlySet<number>;
   request?: (url: string, init: LoopbackFetchInit) => Promise<Response>;
   log?: PluginCardActionGatewayLogger;
   timeoutMs?: number;
@@ -226,14 +232,84 @@ export const readResponseBodyLimited = async (response: Response, maxBytes: numb
   return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
 };
 
-export const assertServicePort = (state: PluginServiceState | undefined, pluginId: string): number => {
+export const assertServicePort = (
+  state: PluginServiceState | undefined,
+  pluginId: string,
+  forbiddenPorts?: () => ReadonlySet<number>,
+): number => {
   if (state?.pluginId !== pluginId || state.status !== 'online') {
     throw new Error('plugin_card_action_service_offline');
   }
   if (!Number.isInteger(state.port) || state.port! < 1 || state.port! > 65_535) {
     throw new Error('plugin_card_action_service_port_invalid');
   }
+  let forbidden: Set<number>;
+  try {
+    forbidden = collectDefaultPluginForbiddenPorts(forbiddenPorts);
+  } catch {
+    throw new Error('plugin_card_action_service_port_forbidden');
+  }
+  if (forbidden.has(state.port!)) {
+    throw new Error('plugin_card_action_service_port_forbidden');
+  }
   return state.port!;
+};
+
+export interface ResolvePluginGatewayTargetDeps {
+  resolveTarget?: (pluginId: string) => PluginLoopbackTargetResult;
+  readServiceState?: (pluginId: string) => PluginServiceState | undefined;
+  readToken: (pluginId: string) => string;
+  forbiddenPorts?: () => ReadonlySet<number>;
+}
+
+/**
+ * Resolve a verified loopback target for plugin card-action and slash-command
+ * gateways. Production callers never inject `readServiceState` and always go
+ * through `resolveRunningPluginServiceTarget()` (live supervisor / OS PID
+ * birth identity + `collectDefaultPluginForbiddenPorts()`). Legacy test
+ * callers injecting `readServiceState` still enforce forbidden ports, and any
+ * state carrying `pid`/`processStart` is also verified against the live OS
+ * process identity.
+ */
+export const resolvePluginGatewayTarget = (
+  pluginId: string,
+  deps: ResolvePluginGatewayTargetDeps,
+): { host: '127.0.0.1'; port: number; token: string } => {
+  const unwrapTarget = (target: PluginLoopbackTargetResult): { host: '127.0.0.1'; port: number; token: string } => {
+    if (!target.ok) {
+      throw new Error(
+        target.error === 'plugin_service_token_unavailable'
+          ? 'plugin_card_action_token_unavailable'
+          : 'plugin_card_action_service_offline',
+      );
+    }
+    return { host: target.host, port: target.port, token: target.token };
+  };
+
+  if (deps.resolveTarget) {
+    return unwrapTarget(deps.resolveTarget(pluginId));
+  }
+
+  if (deps.readServiceState) {
+    const state = deps.readServiceState(pluginId);
+    if (state && (state.pid !== undefined || state.processStart !== undefined)) {
+      return unwrapTarget(resolveRunningPluginServiceTarget(pluginId, {
+        readServiceState: () => state,
+        hasSupervisorFiles: () => false,
+        readToken: deps.readToken,
+        forbiddenPorts: deps.forbiddenPorts,
+      }));
+    }
+    const port = assertServicePort(state, pluginId, deps.forbiddenPorts);
+    const token = deps.readToken(pluginId);
+    if (!token) throw new Error('plugin_card_action_token_unavailable');
+    return { host: '127.0.0.1', port, token };
+  }
+
+  return unwrapTarget(resolveRunningPluginServiceTarget(pluginId, {
+    readToken: deps.readToken,
+    forbiddenPorts: deps.forbiddenPorts,
+  }));
 };
 
 interface ResolvedPluginCardActionGatewayOptions {
@@ -241,8 +317,10 @@ interface ResolvedPluginCardActionGatewayOptions {
   fallback: PluginCardActionGatewayOptions['fallback'];
   resolvePrivileges: PluginCardActionGatewayOptions['resolvePrivileges'];
   readRegistry: NonNullable<PluginCardActionGatewayOptions['readRegistry']>;
-  readServiceState: NonNullable<PluginCardActionGatewayOptions['readServiceState']>;
+  resolveTarget?: PluginCardActionGatewayOptions['resolveTarget'];
+  readServiceState?: PluginCardActionGatewayOptions['readServiceState'];
   readToken: NonNullable<PluginCardActionGatewayOptions['readToken']>;
+  forbiddenPorts?: PluginCardActionGatewayOptions['forbiddenPorts'];
   request: NonNullable<PluginCardActionGatewayOptions['request']>;
   log: PluginCardActionGatewayLogger;
   timeoutMs: number;
@@ -261,8 +339,10 @@ const resolveGatewayOptions = (
   fallback: options.fallback,
   resolvePrivileges: options.resolvePrivileges,
   readRegistry: options.readRegistry ?? readPluginRegistry,
-  readServiceState: options.readServiceState ?? readPluginServiceState,
+  resolveTarget: options.resolveTarget,
+  readServiceState: options.readServiceState,
   readToken: options.readToken ?? readPluginCardActionToken,
+  forbiddenPorts: options.forbiddenPorts,
   request: options.request ?? loopbackFetch,
   log: options.log ?? logger,
   timeoutMs: boundedLimit(options.timeoutMs, PLUGIN_CARD_ACTION_TIMEOUT_MS),
@@ -301,8 +381,12 @@ const forwardPluginCardAction = async (
   actionName: string,
   microFeedback?: PluginMicroFeedbackPayload,
 ): Promise<PluginCardActionAck | undefined> => {
-  const port = assertServicePort(options.readServiceState(record.id), record.id);
-  const token = options.readToken(record.id);
+  const target = resolvePluginGatewayTarget(record.id, {
+    resolveTarget: options.resolveTarget,
+    readServiceState: options.readServiceState,
+    readToken: options.readToken,
+    forbiddenPorts: options.forbiddenPorts,
+  });
   const privileges = await resolveCardActionPrivileges(options, larkAppId, data);
   const payload = JSON.stringify(
     buildPluginCardActionRequest(data, larkAppId, actionName, privileges, microFeedback),
@@ -314,11 +398,11 @@ const forwardPluginCardAction = async (
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
   try {
     const response = await options.request(
-      `http://127.0.0.1:${port}${contribution.endpoint}`,
+      `http://${target.host}:${target.port}${contribution.endpoint}`,
       {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${token}`,
+          authorization: `Bearer ${target.token}`,
           'content-type': 'application/json',
           'content-length': String(bodyBytes),
         },

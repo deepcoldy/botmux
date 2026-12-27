@@ -2,13 +2,13 @@ import { Buffer } from 'node:buffer';
 import { loopbackFetch, type LoopbackFetchInit } from '../../loopback-fetch.js';
 import { logger } from '../../../utils/logger.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
-import { readPluginServiceState } from '../service-manager.js';
 import { readPluginCardActionToken } from '../card-actions/auth.js';
 import {
-  assertServicePort,
   createPluginCardCallbackPolicy,
   readResponseBodyLimited,
+  resolvePluginGatewayTarget,
 } from '../card-actions/gateway.js';
+import type { PluginLoopbackTargetResult } from '../webhooks/service-target.js';
 import type {
   InstalledPluginRecord,
   PluginCommandsContribution,
@@ -34,8 +34,10 @@ export interface PluginCommandGatewayLogger {
 export interface PluginCommandGatewayOptions {
   resolvePluginIds(larkAppId: string): readonly string[];
   readRegistry?: () => PluginRegistryFile;
+  resolveTarget?: (pluginId: string) => PluginLoopbackTargetResult;
   readServiceState?: (pluginId: string) => PluginServiceState | undefined;
   readToken?: (pluginId: string) => string;
+  forbiddenPorts?: () => ReadonlySet<number>;
   request?: (url: string, init: LoopbackFetchInit) => Promise<Response>;
   log?: PluginCommandGatewayLogger;
   timeoutMs?: number;
@@ -130,8 +132,10 @@ const boundedTimeout = (candidate: number | undefined): number => {
 
 export const createPluginCommandGateway = (options: PluginCommandGatewayOptions) => {
   const readRegistry = options.readRegistry ?? readPluginRegistry;
-  const readServiceState = options.readServiceState ?? readPluginServiceState;
+  const resolveTarget = options.resolveTarget;
+  const readServiceState = options.readServiceState;
   const readToken = options.readToken ?? readPluginCardActionToken;
+  const forbiddenPorts = options.forbiddenPorts;
   const request = options.request ?? loopbackFetch;
   const log = options.log ?? logger;
   const timeoutMs = boundedTimeout(options.timeoutMs);
@@ -160,8 +164,12 @@ export const createPluginCommandGateway = (options: PluginCommandGatewayOptions)
     records: readonly InstalledPluginRecord[],
     invocation: PluginCommandInvocation,
   ): Promise<PluginCommandReply | undefined> => {
-    const port = assertServicePort(readServiceState(record.id), record.id);
-    const token = readToken(record.id);
+    const target = resolvePluginGatewayTarget(record.id, {
+      resolveTarget,
+      readServiceState,
+      readToken,
+      forbiddenPorts,
+    });
     const payload = JSON.stringify({ schemaVersion: PLUGIN_COMMAND_SCHEMA_VERSION, ...invocation });
     const bodyBytes = Buffer.byteLength(payload);
     if (bodyBytes > PLUGIN_COMMAND_REQUEST_MAX_BYTES) throw new Error('plugin_command_request_too_large');
@@ -169,10 +177,10 @@ export const createPluginCommandGateway = (options: PluginCommandGatewayOptions)
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await request(`http://127.0.0.1:${port}${contribution.endpoint}`, {
+      const response = await request(`http://${target.host}:${target.port}${contribution.endpoint}`, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${token}`,
+          authorization: `Bearer ${target.token}`,
           'content-type': 'application/json',
           'content-length': String(bodyBytes),
         },

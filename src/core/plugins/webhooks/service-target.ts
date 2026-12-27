@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { config } from '../../../config.js';
 import { isValidPluginId } from '../ids.js';
 import { readPluginCardActionToken } from '../card-actions/auth.js';
 import { parseValidTcpPort, readPluginServiceState } from '../service-manager.js';
@@ -51,6 +52,52 @@ export interface ResolvePluginLoopbackTargetDeps {
   forbiddenPorts?: () => ReadonlySet<number>;
 }
 
+let defaultPluginForbiddenPortsProvider: (() => ReadonlySet<number>) | undefined;
+
+/**
+ * Register the host's live forbidden loopback ports provider (daemon IPC,
+ * sibling daemons, dashboard, active worker web terminals, and previews) so
+ * every plugin loopback gateway refuses to SSRF host endpoints or leak bearer
+ * tokens.
+ */
+export function setDefaultPluginForbiddenPortsProvider(
+  provider: (() => ReadonlySet<number>) | undefined,
+): void {
+  defaultPluginForbiddenPortsProvider = provider;
+}
+
+/**
+ * Collect the full set of forbidden loopback TCP ports for plugin gateways:
+ * configured Dashboard port, `BOTMUX_DASHBOARD_PORT`, `BOTMUX_DAEMON_IPC_PORT`,
+ * host-registered live ports, plus any caller-supplied extra ports.
+ */
+export function collectDefaultPluginForbiddenPorts(
+  extra?: () => ReadonlySet<number>,
+): Set<number> {
+  const ports = new Set<number>();
+  const dashboardPort = parseValidTcpPort(config?.dashboard?.port);
+  if (dashboardPort !== undefined) ports.add(dashboardPort);
+  const envDashboardPort = parseValidTcpPort(process.env.BOTMUX_DASHBOARD_PORT);
+  if (envDashboardPort !== undefined) ports.add(envDashboardPort);
+  const envIpcPort = parseValidTcpPort(process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (envIpcPort !== undefined) ports.add(envIpcPort);
+  if (defaultPluginForbiddenPortsProvider) {
+    try {
+      for (const port of defaultPluginForbiddenPortsProvider()) {
+        const valid = parseValidTcpPort(port);
+        if (valid !== undefined) ports.add(valid);
+      }
+    } catch { /* best-effort; caller ports still applied */ }
+  }
+  if (extra) {
+    for (const port of extra()) {
+      const valid = parseValidTcpPort(port);
+      if (valid !== undefined) ports.add(valid);
+    }
+  }
+  return ports;
+}
+
 /**
  * Resolve a live, authenticated loopback target (`127.0.0.1:<port>` + bearer
  * token + verified OS process birth identity) for an installed plugin service
@@ -68,7 +115,8 @@ export interface ResolvePluginLoopbackTargetDeps {
  *
  * Fail-closed invariants:
  * - Rejects invalid/missing ports (`1..65535`) in either mode.
- * - Rejects self-proxy / daemon IPC / session preview ports in `forbiddenPorts`.
+ * - Rejects self-proxy / dashboard / daemon IPC / session preview ports from
+ *   `collectDefaultPluginForbiddenPorts(deps.forbiddenPorts)`.
  * - Supervisor mode additionally requires `desired.services[pluginId].running`,
  *   rejects cross-plugin port collisions, and requires a live `online` proc
  *   whose non-empty `configHash` explicitly matches the desired spec hash (no
@@ -89,7 +137,12 @@ export function resolveRunningPluginServiceTarget(
     ? deps.hasSupervisorFiles()
     : (existsSync(pluginSupervisorStatePath()) || existsSync(pluginSupervisorDesiredPath()));
 
-  const forbidden = deps.forbiddenPorts?.();
+  let forbidden: Set<number>;
+  try {
+    forbidden = collectDefaultPluginForbiddenPorts(deps.forbiddenPorts);
+  } catch {
+    return { ok: false, status: 503, error: 'plugin_service_unavailable' };
+  }
   let pid: number;
   let processStart: string;
   let port: number;
@@ -119,7 +172,7 @@ export function resolveRunningPluginServiceTarget(
       if (typeof desiredHash !== 'string' || !desiredHash) {
         return { ok: false, status: 503, error: 'plugin_service_unavailable' };
       }
-      if (forbidden?.has(desiredPort)) {
+      if (forbidden.has(desiredPort)) {
         return { ok: false, status: 503, error: 'plugin_service_unavailable' };
       }
       for (const [otherId, otherEntry] of Object.entries(desired.services)) {
@@ -163,7 +216,7 @@ export function resolveRunningPluginServiceTarget(
     ) {
       return { ok: false, status: 503, error: 'plugin_service_unavailable' };
     }
-    if (forbidden?.has(legacyPort)) {
+    if (forbidden.has(legacyPort)) {
       return { ok: false, status: 503, error: 'plugin_service_unavailable' };
     }
     const aliveFn = deps.isPidAlive ?? pidAlive;
