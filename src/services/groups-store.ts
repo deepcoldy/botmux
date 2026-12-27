@@ -31,6 +31,60 @@ export interface ChatBrief {
   avatar?: string;
 }
 
+const VALID_CHAT_ID_RE = /^[^\s/\\?#%\x00-\x1f\x7f]+$/;
+const MAX_LIST_CHATS_PAGES = 100;
+const MAX_CHAT_MANAGER_RETRIES = 10;
+const MAX_CHAT_MANAGER_RETRY_DELAY_MS = 30_000;
+
+function isValidChatId(chatId: unknown): chatId is string {
+  return typeof chatId === 'string'
+    && chatId !== '.'
+    && chatId !== '..'
+    && VALID_CHAT_ID_RE.test(chatId);
+}
+
+function isValidIpcPort(port: unknown): port is number {
+  return typeof port === 'number' && Number.isSafeInteger(port) && port >= 1 && port <= 65_535;
+}
+
+function isExplicitLarkSuccess(res: unknown): res is Record<string, any> {
+  return res !== null && typeof res === 'object' && (res as { code?: unknown }).code === 0;
+}
+
+function parseFiniteLarkCode(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function formatLarkFailure(res: unknown): string {
+  if (!res || typeof res !== 'object') {
+    return 'missing API success acknowledgement (code: undefined)';
+  }
+  const record = res as { code?: unknown; msg?: unknown };
+  const msg = typeof record.msg === 'string' && record.msg.length > 0
+    ? record.msg
+    : (record.code === undefined ? 'missing API success acknowledgement' : 'unknown');
+  return `${msg} (code: ${record.code})`;
+}
+
+function formatThrownLarkError(e: unknown): string {
+  const code = extractLarkBusinessCode(e);
+  const message = (e as { message?: unknown } | null | undefined)?.message;
+  const text = typeof message === 'string' && message.length > 0 ? message : String(e);
+  if (code !== undefined && !new RegExp(`\\(code:\\s*${code}\\)`).test(text)) {
+    return `${text} (code: ${code})`;
+  }
+  return text;
+}
+
 /**
  * List chats the given bot is a member of, draining pagination internally.
  * Uses /open-apis/im/v1/chats.
@@ -38,8 +92,10 @@ export interface ChatBrief {
 export async function listChats(larkAppId: string, signal?: AbortSignal): Promise<ChatBrief[]> {
   const client = getBotClient(larkAppId);
   const out: ChatBrief[] = [];
+  const seenCursors = new Set<string>();
+  const seenChatIds = new Set<string>();
   let pageToken: string | undefined;
-  do {
+  for (let page = 0; page < MAX_LIST_CHATS_PAGES; page++) {
     // 调用方（如秘书 inbox 的 1.5s 提示预算）超时后必须能停止翻页，不能把
     // 后续所有群页继续拉完。signal 同时透传给在途请求以取消当前 HTTP。
     signal?.throwIfAborted();
@@ -48,10 +104,12 @@ export async function listChats(larkAppId: string, signal?: AbortSignal): Promis
       user_id_type: 'open_id',
       ...(pageToken ? { page_token: pageToken } : {}),
     }, signal ? { signal } : undefined);
-    if (res.code !== 0 && res.code !== undefined) {
-      throw new Error(`Failed to list chats: ${res.msg} (code: ${res.code})`);
+    if (!isExplicitLarkSuccess(res)) {
+      throw new Error(`Failed to list chats: ${formatLarkFailure(res)}`);
     }
-    for (const c of res.data?.items ?? []) {
+    const items = Array.isArray(res.data?.items) ? res.data.items : [];
+    for (const c of items) {
+      if (!c || typeof c !== 'object' || !isValidChatId(c.chat_id)) continue;
       const chatStatus = typeof c.chat_status === 'string' ? c.chat_status : undefined;
       // Feishu keeps dissolved_save chats in /im/v1/chats so users can retain
       // their history. They are no longer manageable groups, though: member
@@ -59,6 +117,8 @@ export async function listChats(larkAppId: string, signal?: AbortSignal): Promis
       // Fail closed for missing/future states as well: the groups board offers
       // mutating controls, so only an explicit normal status is manageable.
       if (chatStatus !== 'normal') continue;
+      if (seenChatIds.has(c.chat_id)) continue;
+      seenChatIds.add(c.chat_id);
       out.push({
         chatId: c.chat_id,
         name: c.name,
@@ -69,8 +129,17 @@ export async function listChats(larkAppId: string, signal?: AbortSignal): Promis
         avatar: c.avatar,
       });
     }
-    pageToken = res.data?.has_more ? res.data?.page_token : undefined;
-  } while (pageToken);
+    if (!res.data?.has_more) break;
+    const next = res.data?.page_token;
+    if (typeof next !== 'string' || !next.trim() || seenCursors.has(next)) {
+      throw new Error('Invalid chats pagination cursor');
+    }
+    seenCursors.add(next);
+    pageToken = next;
+    if (page + 1 >= MAX_LIST_CHATS_PAGES) {
+      logger.warn(`[groups-store] listChats reached page limit (${MAX_LIST_CHATS_PAGES}) for bot=${larkAppId}; stopping pagination`);
+    }
+  }
   return out;
 }
 
@@ -83,11 +152,12 @@ export async function listChats(larkAppId: string, signal?: AbortSignal): Promis
  * "not in chat" so callers can use this as a simple boolean predicate.
  */
 export async function isInChat(larkAppId: string, chatId: string): Promise<boolean> {
+  if (!isValidChatId(chatId)) return false;
   const client = getBotClient(larkAppId);
   try {
     const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
-    if (res.code !== 0 && res.code !== undefined) return false;
-    return !!res.data?.is_in_chat;
+    if (!isExplicitLarkSuccess(res)) return false;
+    return res.data?.is_in_chat === true;
   } catch {
     return false;
   }
@@ -101,16 +171,18 @@ const BOT_OUT_OF_CHAT_CODES: ReadonlySet<number> = new Set([230002, 232009]);
  * 让调用方别把「查不到」当成「不在群」。
  */
 export async function botInChat(larkAppId: string, chatId: string): Promise<boolean | undefined> {
+  if (!isValidChatId(chatId)) return undefined;
   try {
     const res: any = await larkGet(
       getBotClient(larkAppId),
       `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`,
     );
-    if (res?.code === 0) {
+    if (isExplicitLarkSuccess(res)) {
       const membership = res.data?.is_in_chat;
       return typeof membership === 'boolean' ? membership : undefined;
     }
-    return BOT_OUT_OF_CHAT_CODES.has(res?.code) ? false : undefined;
+    const code = parseFiniteLarkCode(res?.code);
+    return code !== undefined && BOT_OUT_OF_CHAT_CODES.has(code) ? false : undefined;
   } catch (error) {
     const code = getLarkErrorCode(error);
     return code !== undefined && BOT_OUT_OF_CHAT_CODES.has(code) ? false : undefined;
@@ -124,16 +196,17 @@ export async function botInChat(larkAppId: string, chatId: string): Promise<bool
  * Any error or other state is undefined (unknown), never gone.
  */
 export async function probeChatGone(larkAppId: string, chatId: string): Promise<'disbanded' | 'bot_removed' | undefined> {
+  if (!isValidChatId(chatId)) return undefined;
   const client = getBotClient(larkAppId);
   const path = `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`;
   try {
     const info: any = await larkGet(client, path);
-    if (info.code !== 0) return undefined;
+    if (!isExplicitLarkSuccess(info)) return undefined;
     const status = info.data?.chat_status;
     if (status === 'dissolved' || status === 'dissolved_save') return 'disbanded';
     if (status !== 'normal') return undefined;
     const member: any = await larkGet(client, `${path}/members/is_in_chat`);
-    return member.code === 0 && member.data?.is_in_chat === false ? 'bot_removed' : undefined;
+    return isExplicitLarkSuccess(member) && member.data?.is_in_chat === false ? 'bot_removed' : undefined;
   } catch {
     return undefined;
   }
@@ -172,9 +245,21 @@ export async function renameChat(
     expectedOldName?: string;
   } = {},
 ): Promise<RenameChatResult> {
+  if (!isValidChatId(chatId)) {
+    return { ok: false, error: 'lark_api_error', detail: 'Invalid chatId', newName };
+  }
   const client = getBotClient(larkAppId);
-  if (!await isInChat(larkAppId, chatId)) {
+  const membership = await botInChat(larkAppId, chatId);
+  if (membership === false) {
     return { ok: false, error: 'bot_not_in_chat' };
+  }
+  if (membership === undefined) {
+    return {
+      ok: false,
+      error: 'lark_api_error',
+      detail: 'Failed to verify bot chat membership',
+      newName,
+    };
   }
   let oldName: string | undefined;
   try {
@@ -183,11 +268,14 @@ export async function renameChat(
       `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`,
       { user_id_type: 'open_id' },
     );
-    if (current.code !== 0 && current.code !== undefined) {
+    if (!isExplicitLarkSuccess(current)) {
+      const larkCode = parseFiniteLarkCode(current?.code);
       return {
         ok: false,
-        error: classifyRenameChatError(current.code),
-        detail: `${current.msg ?? 'unknown'} (code: ${current.code})`,
+        error: classifyRenameChatError(larkCode),
+        detail: formatLarkFailure(current),
+        newName,
+        larkCode,
       };
     }
     const fetchedOldName = typeof current.data?.name === 'string' ? current.data.name.trim() : '';
@@ -195,7 +283,7 @@ export async function renameChat(
     if (opts.expectedOldName !== undefined && fetchedOldName !== opts.expectedOldName.trim()) {
       return { ok: false, error: 'name_changed', oldName: fetchedOldName, newName };
     }
-    if (fetchedOldName === newName) return { ok: true, oldName: fetchedOldName, newName, changed: false };
+    if (fetchedOldName === newName.trim()) return { ok: true, oldName: fetchedOldName, newName, changed: false };
     const gate = opts.beforeUpdate?.();
     if (gate && !gate.ok) return { ...gate, oldName: fetchedOldName, newName };
 
@@ -203,37 +291,49 @@ export async function renameChat(
       path: { chat_id: chatId },
       data: { name: newName },
     });
-    if (updated.code !== 0 && updated.code !== undefined) {
+    if (!isExplicitLarkSuccess(updated)) {
+      const larkCode = parseFiniteLarkCode(updated?.code);
       return {
         ok: false,
-        error: classifyRenameChatError(updated.code),
-        detail: `${updated.msg ?? 'unknown'} (code: ${updated.code})`,
+        error: classifyRenameChatError(larkCode),
+        detail: formatLarkFailure(updated),
         oldName: fetchedOldName,
         newName,
-        larkCode: Number.isFinite(Number(updated.code)) ? Number(updated.code) : undefined,
+        larkCode,
       };
     }
     return { ok: true, oldName: fetchedOldName, newName, changed: true };
   } catch (e: any) {
+    const larkCode = extractLarkBusinessCode(e)
+      ?? parseFiniteLarkCode(e?.response?.data?.code)
+      ?? parseFiniteLarkCode(e?.code);
     const detail = e?.message ?? String(e);
+    const error = larkCode !== undefined
+      ? classifyRenameChatError(larkCode)
+      : (/permission|forbidden|99991672|99991663|2300\d|232001|232025/i.test(detail)
+          ? 'permission_denied'
+          : 'lark_api_error');
     return {
       ok: false,
-      error: /permission|forbidden|99991672|2300\d/i.test(detail)
-        ? 'permission_denied'
-        : 'lark_api_error',
+      error,
       detail,
       oldName,
       newName,
-      larkCode: Number.isFinite(Number(e?.code)) ? Number(e.code) : undefined,
+      larkCode,
     };
   }
 }
 
 function classifyRenameChatError(code: unknown): 'permission_denied' | 'lark_api_error' {
-  const numeric = Number(code);
-  // Lark uses 99991672 for missing app scope; 230xxx errors cover common
-  // chat-role / operation-permission failures.
-  return numeric === 99991672 || (numeric >= 230000 && numeric < 231000)
+  const numeric = parseFiniteLarkCode(code);
+  if (numeric === undefined) return 'lark_api_error';
+  // Lark uses 99991672 / 99991663 for missing/disabled app scope; 230xxx
+  // and 232001 / 232025 cover chat-role / operation-permission failures.
+  return numeric === 99991672
+    || numeric === 99991663
+    || numeric === 232001
+    || numeric === 232025
+    || (numeric >= 230000 && numeric < 231000)
     ? 'permission_denied'
     : 'lark_api_error';
 }
@@ -309,13 +409,17 @@ async function createChatInternal(
   // uuid is a params-level idempotency key (not data), per the SDK payload type.
   if (uuid !== undefined) params.uuid = uuid;
   const res: any = await (client as any).im.v1.chat.create({ data, params });
-  if (res.code !== 0 && res.code !== undefined) {
-    throw new Error(`Failed to create chat: ${res.msg ?? 'unknown'} (code: ${res.code})`);
+  if (!isExplicitLarkSuccess(res)) {
+    throw new Error(`Failed to create chat: ${formatLarkFailure(res)}`);
+  }
+  const chatId = res.data?.chat_id;
+  if (!isValidChatId(chatId)) {
+    throw new Error('Failed to create chat: missing or invalid chat_id in response');
   }
   return {
-    chatId: res.data?.chat_id,
-    invalidBotIds: res.data?.invalid_bot_id_list ?? [],
-    invalidUserIds: res.data?.invalid_user_id_list ?? [],
+    chatId,
+    invalidBotIds: Array.isArray(res.data?.invalid_bot_id_list) ? res.data.invalid_bot_id_list : [],
+    invalidUserIds: Array.isArray(res.data?.invalid_user_id_list) ? res.data.invalid_user_id_list : [],
   };
 }
 
@@ -340,6 +444,7 @@ export async function transferChatOwner(
   newOwnerId: string,
   userIdType: 'open_id' | 'union_id' = 'open_id',
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isValidChatId(chatId)) return { ok: false, error: 'invalid chatId' };
   const client = getBotClient(ownerLarkAppId);
   try {
     const res: any = await (client as any).im.v1.chat.update({
@@ -347,28 +452,30 @@ export async function transferChatOwner(
       params: { user_id_type: userIdType },
       data: { owner_id: newOwnerId },
     });
-    if (res.code !== 0 && res.code !== undefined) {
-      return { ok: false, error: `${res.msg ?? 'unknown'} (code: ${res.code})` };
+    if (!isExplicitLarkSuccess(res)) {
+      return { ok: false, error: formatLarkFailure(res) };
     }
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    return { ok: false, error: formatThrownLarkError(e) };
   }
 }
 
 /**
  * 飞书群管 API 常见永久错误（权限未开通/缺失、非群主、群状态异常等），遇到后直接 fail-fast，不浪费重试预算。
  */
-export function isPermanentChatManagerErrorCode(code: number | undefined): boolean {
+export function isPermanentChatManagerErrorCode(code: number | string | undefined): boolean {
+  const numeric = parseFiniteLarkCode(code);
   return (
-    code === 99991672 || // 权限未配置 (缺失 im:chat.managers:write_only)
-    code === 99991663 || // 租户未开启此权限
-    code === 232001 ||   // 当前用户无操作权限
-    code === 232009 ||   // 群不存在或已解散或状态异常
-    code === 232014 ||   // 群管理员人数已达上限
-    code === 232018 ||   // 群类型不支持
-    code === 232025 ||   // 仅群主可以添加管理员
-    code === 40001       // token invalid
+    numeric === 99991672 || // 权限未配置 (缺失 im:chat.managers:write_only)
+    numeric === 99991663 || // 租户未开启此权限
+    numeric === 230002 ||   // 机器人不在群内
+    numeric === 232001 ||   // 当前用户无操作权限
+    numeric === 232009 ||   // 群不存在或已解散或状态异常
+    numeric === 232014 ||   // 群管理员人数已达上限
+    numeric === 232018 ||   // 群类型不支持
+    numeric === 232025 ||   // 仅群主可以添加管理员
+    numeric === 40001       // token invalid
   );
 }
 
@@ -386,11 +493,21 @@ export async function addChatManagers(
   memberIdType: 'open_id' | 'union_id' | 'user_id' = 'open_id',
   opts?: { maxRetries?: number; retryDelayMs?: number },
 ): Promise<{ ok: true; addedManagers: string[] } | { ok: false; error: string }> {
+  if (!isValidChatId(chatId)) return { ok: false, error: 'invalid chatId' };
   const filtered = managerIds.filter(Boolean);
   if (filtered.length === 0) return { ok: true, addedManagers: [] };
   const client = getBotClient(ownerLarkAppId);
-  const maxRetries = opts?.maxRetries ?? 2;
-  const retryDelayMs = opts?.retryDelayMs ?? (process.env.NODE_ENV === 'test' ? 1 : 200);
+  const rawMaxRetries = opts?.maxRetries;
+  const maxRetries = typeof rawMaxRetries === 'number' && Number.isFinite(rawMaxRetries)
+    ? Math.min(MAX_CHAT_MANAGER_RETRIES, Math.max(0, Math.trunc(rawMaxRetries)))
+    : (rawMaxRetries === Infinity ? MAX_CHAT_MANAGER_RETRIES : (rawMaxRetries === -Infinity ? 0 : 2));
+  const defaultRetryDelayMs = process.env.NODE_ENV === 'test' ? 1 : 200;
+  const rawRetryDelayMs = opts?.retryDelayMs;
+  const retryDelayMs = typeof rawRetryDelayMs === 'number' && Number.isFinite(rawRetryDelayMs)
+    ? Math.min(MAX_CHAT_MANAGER_RETRY_DELAY_MS, Math.max(0, rawRetryDelayMs))
+    : (rawRetryDelayMs === Infinity
+        ? MAX_CHAT_MANAGER_RETRY_DELAY_MS
+        : (rawRetryDelayMs === -Infinity ? 0 : defaultRetryDelayMs));
   let lastError = 'unknown';
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
@@ -411,20 +528,23 @@ export async function addChatManagers(
           data: { manager_ids: filtered },
         });
       }
-      if (res.code === 0 || res.code === undefined) {
+      if (isExplicitLarkSuccess(res)) {
         const added = Array.isArray(res.data?.chat_managers) ? res.data.chat_managers : filtered;
         return { ok: true, addedManagers: added };
       }
-      lastError = `${res.msg ?? 'unknown'} (code: ${res.code})`;
-      if (isPermanentChatManagerErrorCode(res.code)) {
+      lastError = formatLarkFailure(res);
+      if (isPermanentChatManagerErrorCode(res?.code)) {
         logger.warn(
-          `[groups-store] addChatManagers permanent error code=${res.code} (${res.msg}) for chat=${chatId.substring(0, 12)}, skipping retry`,
+          `[groups-store] addChatManagers permanent error code=${res?.code} (${res?.msg}) for chat=${chatId.substring(0, 12)}, skipping retry`,
         );
         return { ok: false, error: lastError };
       }
     } catch (e: any) {
-      lastError = e?.message ?? String(e);
-      const errCode = getLarkErrorCode(e);
+      lastError = formatThrownLarkError(e);
+      const errCode = getLarkErrorCode(e)
+        ?? extractLarkBusinessCode(e)
+        ?? parseFiniteLarkCode(e?.response?.data?.code)
+        ?? parseFiniteLarkCode(e?.code);
       if (isPermanentChatManagerErrorCode(errCode)) {
         logger.warn(
           `[groups-store] addChatManagers permanent thrown error code=${errCode} for chat=${chatId.substring(0, 12)}, skipping retry`,
@@ -455,17 +575,18 @@ export async function deleteChat(
   larkAppId: string,
   chatId: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isValidChatId(chatId)) return { ok: false, error: 'invalid chatId' };
   const client = getBotClient(larkAppId);
   try {
     const res: any = await (client as any).im.v1.chat.delete({
       path: { chat_id: chatId },
     });
-    if (res.code !== 0 && res.code !== undefined) {
-      return { ok: false, error: `${res.msg ?? 'unknown'} (code: ${res.code})` };
+    if (!isExplicitLarkSuccess(res)) {
+      return { ok: false, error: formatLarkFailure(res) };
     }
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    return { ok: false, error: formatThrownLarkError(e) };
   }
 }
 
@@ -475,12 +596,13 @@ export async function deleteChat(
  * member-add with code 0 and no invalid ids while nobody actually joined.
  */
 export async function getChatBotCount(larkAppId: string, chatId: string): Promise<number | undefined> {
+  if (!isValidChatId(chatId)) return undefined;
   const client = getBotClient(larkAppId);
   try {
     const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
-    if (res.code !== 0 && res.code !== undefined) return undefined;
-    const n = Number(res.data?.bot_count);
-    return Number.isInteger(n) && n >= 0 ? n : undefined;
+    if (!isExplicitLarkSuccess(res)) return undefined;
+    const n = parseFiniteLarkCode(res.data?.bot_count);
+    return n !== undefined && Number.isInteger(n) && n >= 0 ? n : undefined;
   } catch {
     return undefined;
   }
@@ -488,10 +610,11 @@ export async function getChatBotCount(larkAppId: string, chatId: string): Promis
 
 /** Fresh (uncached) chat name; undefined when the lookup fails. */
 export async function getChatName(larkAppId: string, chatId: string): Promise<string | undefined> {
+  if (!isValidChatId(chatId)) return undefined;
   const client = getBotClient(larkAppId);
   try {
     const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
-    if (res.code !== 0 && res.code !== undefined) return undefined;
+    if (!isExplicitLarkSuccess(res)) return undefined;
     return typeof res.data?.name === 'string' ? res.data.name.trim() : undefined;
   } catch {
     return undefined;
@@ -514,12 +637,13 @@ export async function getChatOwner(
   chatId: string,
   userIdType: 'open_id' | 'union_id' = 'open_id',
 ): Promise<string | undefined> {
+  if (!isValidChatId(chatId)) return undefined;
   const client = getBotClient(larkAppId);
   try {
     const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, {
       user_id_type: userIdType,
     });
-    if (res.code !== 0 && res.code !== undefined) return undefined;
+    if (!isExplicitLarkSuccess(res)) return undefined;
     const owner = res.data?.owner_id;
     return typeof owner === 'string' && owner.length > 0 ? owner : undefined;
   } catch {
@@ -533,10 +657,11 @@ export async function getChatOwner(
  * only be this bot. Any other answer, or an error, is false.
  */
 export async function botProvablyOwnsChat(larkAppId: string, chatId: string): Promise<boolean> {
+  if (!isValidChatId(chatId)) return false;
   try {
     // Callers hold the bot's turn gate while waiting.
     const res: any = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, {}, { timeoutMs: 10_000 });
-    const chat = res.code === 0 ? res.data : undefined;
+    const chat = isExplicitLarkSuccess(res) ? res.data : undefined;
     return !!chat && chat.chat_status === 'normal' && (chat.chat_mode === 'group' || chat.chat_mode === 'topic')
       && !chat.owner_id && !chat.owner_id_type
       && String(chat.bot_count) === '1' && String(chat.agent_count) === '0';
@@ -557,6 +682,9 @@ export type LocalBotOnlyChatProof =
  * member Bot cannot be accounted for, the exact-count check fails closed.
  */
 export async function proveLocalBotOnlyChat(larkAppId: string, chatId: string): Promise<LocalBotOnlyChatProof> {
+  if (!isValidChatId(chatId)) {
+    return { ok: false, reason: 'not_bot_owned' };
+  }
   if (await botProvablyOwnsChat(larkAppId, chatId)) {
     return { ok: true, multiBot: false, onlinePeers: [] };
   }
@@ -567,11 +695,11 @@ export async function proveLocalBotOnlyChat(larkAppId: string, chatId: string): 
       {},
       { timeoutMs: 10_000 },
     );
-    const chat = res.code === 0 ? res.data : undefined;
-    const botCount = Number(chat?.bot_count);
+    const chat = isExplicitLarkSuccess(res) ? res.data : undefined;
+    const botCount = parseFiniteLarkCode(chat?.bot_count);
     if (!chat || chat.chat_status !== 'normal' || (chat.chat_mode !== 'group' && chat.chat_mode !== 'topic')
       || chat.owner_id || chat.owner_id_type || String(chat.agent_count) !== '0'
-      || !Number.isSafeInteger(botCount) || botCount <= 1) {
+      || botCount === undefined || !Number.isSafeInteger(botCount) || botCount <= 1) {
       return { ok: false, reason: 'not_bot_owned' };
     }
 
@@ -580,15 +708,27 @@ export async function proveLocalBotOnlyChat(larkAppId: string, chatId: string): 
     const online = listOnlineDaemons(config.session.dataDir, { strict: true });
     const relevant = online.filter(daemon => daemon.larkAppId === larkAppId || known.has(daemon.larkAppId));
     const descriptorsByApp = new Map<string, OnlineDaemonInfo[]>();
+    const seenPorts = new Set<number>();
     for (const daemon of relevant) {
+      // Every candidate daemon must advertise a valid, unique loopback IPC port.
+      // Otherwise two apps pointing at the same port would query one live daemon
+      // twice and inflate the verified peer count.
+      if (!isValidIpcPort(daemon.ipcPort) || seenPorts.has(daemon.ipcPort)) {
+        return { ok: false, reason: 'multi_bot_unverified' };
+      }
+      seenPorts.add(daemon.ipcPort);
       const rows = descriptorsByApp.get(daemon.larkAppId) ?? [];
       rows.push(daemon);
       descriptorsByApp.set(daemon.larkAppId, rows);
     }
     // A stale alias or a second live daemon is not another Bot. More
-    // importantly, two different endpoints for one app make ownership and the
-    // later disband executor ambiguous, so never cherry-pick one descriptor.
+    // importantly, two different endpoints for one app (or an unknown daemon
+    // claiming a relevant peer's port) make ownership and the later disband
+    // executor ambiguous, so never cherry-pick one descriptor.
     if ([...descriptorsByApp.values()].some(rows => rows.length !== 1)) {
+      return { ok: false, reason: 'multi_bot_unverified' };
+    }
+    if (online.some(daemon => daemon.larkAppId !== larkAppId && !known.has(daemon.larkAppId) && seenPorts.has(daemon.ipcPort))) {
       return { ok: false, reason: 'multi_bot_unverified' };
     }
     const localPeers = relevant.filter(daemon => daemon.larkAppId !== larkAppId);
@@ -637,6 +777,7 @@ export async function getChatShareLink(
   chatId: string,
   validityPeriod: 'week' | 'year' | 'permanently' = 'permanently',
 ): Promise<{ ok: true; shareLink: string } | { ok: false; error: string }> {
+  if (!isValidChatId(chatId)) return { ok: false, error: 'invalid chatId' };
   try {
     // getBotClient stays inside the try: this fetch is best-effort and must
     // never turn a successful group creation into a hard failure, so even a
@@ -646,8 +787,8 @@ export async function getChatShareLink(
       path: { chat_id: chatId },
       data: { validity_period: validityPeriod },
     });
-    if (res.code !== 0 && res.code !== undefined) {
-      return { ok: false, error: `${res.msg ?? 'unknown'} (code: ${res.code})` };
+    if (!isExplicitLarkSuccess(res)) {
+      return { ok: false, error: formatLarkFailure(res) };
     }
     const shareLink = res.data?.share_link;
     if (typeof shareLink !== 'string' || shareLink.length === 0) {
@@ -655,7 +796,7 @@ export async function getChatShareLink(
     }
     return { ok: true, shareLink };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    return { ok: false, error: formatThrownLarkError(e) };
   }
 }
 
@@ -665,13 +806,14 @@ export async function getChatShareLink(
  * evidence that deletion failed or that session creation may safely resume.
  */
 export async function probeChatRetained(larkAppId: string, chatId: string): Promise<true | undefined> {
+  if (!isValidChatId(chatId)) return undefined;
   const client = getBotClient(larkAppId);
   const path = `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`;
   try {
     const info: any = await larkGet(client, path);
-    if (info.code !== 0 || info.data?.chat_status !== 'normal') return undefined;
+    if (!isExplicitLarkSuccess(info) || info.data?.chat_status !== 'normal') return undefined;
     const member: any = await larkGet(client, `${path}/members/is_in_chat`);
-    return member.code === 0 && member.data?.is_in_chat === true ? true : undefined;
+    return isExplicitLarkSuccess(member) && member.data?.is_in_chat === true ? true : undefined;
   } catch {
     return undefined;
   }
@@ -686,11 +828,12 @@ export async function probeChatRetained(larkAppId: string, chatId: string): Prom
 export async function disbandChat(
   larkAppId: string, chatId: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isValidChatId(chatId)) return { ok: false, error: 'invalid chatId' };
   const client = getBotClient(larkAppId);
   try {
     const res: any = await (client as any).im.v1.chat.delete({ path: { chat_id: chatId } });
-    if (res?.code !== 0) {
-      return { ok: false, error: `${res?.msg ?? 'missing API success acknowledgement'} (code: ${res?.code})` };
+    if (!isExplicitLarkSuccess(res)) {
+      return { ok: false, error: formatLarkFailure(res) };
     }
     return { ok: true };
   } catch (e: any) {
@@ -698,9 +841,7 @@ export async function disbandChat(
     // code lives on response.data.code (232009/230002 can arrive as HTTP 400)
     // while e.message is generic. Preserve it so callers can tell "already
     // gone" from a real failure.
-    const code = extractLarkBusinessCode(e);
-    const message = e?.message ?? String(e);
-    return { ok: false, error: code !== undefined ? `${message} (code: ${code})` : message };
+    return { ok: false, error: formatThrownLarkError(e) };
   }
 }
 
@@ -712,6 +853,7 @@ export async function disbandChat(
 export async function leaveChat(
   larkAppId: string, chatId: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isValidChatId(chatId)) return { ok: false, error: 'invalid chatId' };
   const client = getBotClient(larkAppId);
   try {
     const res: any = await (client as any).im.v1.chatMembers.delete({
@@ -719,14 +861,12 @@ export async function leaveChat(
       params: { member_id_type: 'app_id' },
       data: { id_list: [larkAppId] },
     });
-    if (res.code !== 0 && res.code !== undefined) {
-      return { ok: false, error: `${res.msg ?? 'unknown'} (code: ${res.code})` };
+    if (!isExplicitLarkSuccess(res)) {
+      return { ok: false, error: formatLarkFailure(res) };
     }
     return { ok: true };
   } catch (e: any) {
-    const code = extractLarkBusinessCode(e);
-    const message = e?.message ?? String(e);
-    return { ok: false, error: code !== undefined ? `${message} (code: ${code})` : message };
+    return { ok: false, error: formatThrownLarkError(e) };
   }
 }
 
@@ -747,6 +887,9 @@ export async function addBotToChat(
   targetLarkAppIds: string[],
 ): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }>> {
   if (targetLarkAppIds.length === 0) return [];
+  if (!isValidChatId(chatId)) {
+    return targetLarkAppIds.map(id => ({ id, ok: false, error: 'invalid chatId', outcome: 'rejected' }));
+  }
   const client = getBotClient(proxyLarkAppId);
   const out: { id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }[] = [];
   try {
@@ -755,12 +898,13 @@ export async function addBotToChat(
       params: { member_id_type: 'app_id' },
       data: { id_list: targetLarkAppIds },
     });
-    if (res.code !== 0 && res.code !== undefined) {
-      const errMsg = `${res.msg ?? 'unknown'} (code: ${res.code})`;
-      for (const id of targetLarkAppIds) out.push({ id, ok: false, error: errMsg, outcome: 'rejected' });
+    if (!isExplicitLarkSuccess(res)) {
+      const errMsg = formatLarkFailure(res);
+      const outcome: InviteAddOutcome = parseFiniteLarkCode(res?.code) !== undefined ? 'rejected' : 'unknown';
+      for (const id of targetLarkAppIds) out.push({ id, ok: false, error: errMsg, outcome });
       return out;
     }
-    const invalid = new Set<string>(res.data?.invalid_id_list ?? []);
+    const invalid = new Set<string>(Array.isArray(res.data?.invalid_id_list) ? res.data.invalid_id_list : []);
     for (const id of targetLarkAppIds) {
       out.push(invalid.has(id)
         ? { id, ok: false, error: 'invalid_id', outcome: 'rejected' }
@@ -801,6 +945,7 @@ export async function addUsersToChatByOpenId(proxyLarkAppId: string, chatId: str
 async function addUsersToChatById(proxyLarkAppId: string, chatId: string, userIds: string[], memberIdType: 'open_id' | 'union_id'): Promise<{ invalidUserIds: string[] }> {
   const ids = Array.from(new Set(userIds.filter(Boolean)));
   if (ids.length === 0) return { invalidUserIds: [] };
+  if (!isValidChatId(chatId)) return { invalidUserIds: ids };
   const client = getBotClient(proxyLarkAppId);
   // Add ONE id per call: Lark fails the WHOLE batch (HTTP 400, code 232024) if any
   // single union_id is outside the bot's app visibility scope — that would drop
@@ -813,10 +958,10 @@ async function addUsersToChatById(proxyLarkAppId: string, chatId: string, userId
         params: { member_id_type: memberIdType },
         data: { id_list: [id] },
       });
-      if (res.code !== 0 && res.code !== undefined) {
-        logger.warn(`[groups] addUsersByUnionId rejected: code=${res.code} msg=${res.msg} (proxy=${proxyLarkAppId})`);
+      if (!isExplicitLarkSuccess(res)) {
+        logger.warn(`[groups] addUsersByUnionId rejected: ${formatLarkFailure(res)} (proxy=${proxyLarkAppId})`);
         invalidUserIds.push(id);
-      } else if ((res.data?.invalid_id_list ?? []).length) {
+      } else if (Array.isArray(res.data?.invalid_id_list) && res.data.invalid_id_list.length > 0) {
         invalidUserIds.push(id);
       }
     } catch (e: any) {
@@ -849,6 +994,7 @@ export async function autoInviteOwnerOnGroupJoin(
   chatId: string,
   operatorOpenId?: string,
 ): Promise<OwnerGroupJoinResult> {
+  if (!isValidChatId(chatId)) return 'failed';
   let bot: ReturnType<typeof getBot>;
   let ownerOpenId: string | undefined;
   try {
@@ -870,7 +1016,7 @@ export async function autoInviteOwnerOnGroupJoin(
     // 无权限拉人场景的提前失败；查不到就照样 try-add，API 自身容错）。
     const params: Record<string, string> = { member_id_type: 'open_id', page_size: '100' };
     const res = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`, params);
-    if ((res.code === 0 || res.code === undefined) && Array.isArray(res.data?.items)) {
+    if (isExplicitLarkSuccess(res) && Array.isArray(res.data?.items)) {
       if (res.data.items.some((it: any) => it?.member_id === ownerOpenId)) return 'already';
     }
   } catch {
@@ -883,8 +1029,8 @@ export async function autoInviteOwnerOnGroupJoin(
       params: { member_id_type: 'open_id' },
       data: { id_list: [ownerOpenId] },
     });
-    if (res.code !== 0 && res.code !== undefined) {
-      logger.warn(`[groups] autoInviteOwner rejected: code=${res.code} msg=${res.msg} (bot=${larkAppId} chat=${chatId})`);
+    if (!isExplicitLarkSuccess(res)) {
+      logger.warn(`[groups] autoInviteOwner rejected: ${formatLarkFailure(res)} (bot=${larkAppId} chat=${chatId})`);
       return 'failed';
     }
     if (Array.isArray(res.data?.invalid_id_list) && res.data.invalid_id_list.includes(ownerOpenId)) {
@@ -919,6 +1065,7 @@ function pickNonEmptyDisplayName(candidates: readonly unknown[], fallback: strin
 }
 
 export async function listChatMemberDisplays(larkAppId: string, chatId: string, pageTimeoutMs?: number): Promise<ChatMemberDisplay[]> {
+  if (!isValidChatId(chatId)) throw new Error('Invalid chatId');
   const client = getBotClient(larkAppId);
   const out: ChatMemberDisplay[] = [];
   const seen = new Map<string, number>();
@@ -941,11 +1088,12 @@ export async function listChatMemberDisplays(larkAppId: string, chatId: string, 
     // Bound that wait too, and cancel any late/in-flight HTTP request.
     const res: any = pageTimeoutMs === undefined ? await read
       : await withLarkCallTimeout(read, pageTimeoutMs, 'list chat members').finally(() => controller?.abort());
-    if (res.code !== 0 && res.code !== undefined) {
-      throw new Error(`Failed to list chat members: ${res.msg} (code: ${res.code})`);
+    if (!isExplicitLarkSuccess(res)) {
+      throw new Error(`Failed to list chat members: ${formatLarkFailure(res)}`);
     }
     if (pageTimeoutMs !== undefined && !Array.isArray(res.data?.items)) throw new Error('Invalid chat members page');
-    for (const item of res.data?.items ?? []) {
+    const items = Array.isArray(res.data?.items) ? res.data.items : [];
+    for (const item of items) {
       const openId = String(item?.member_id ?? '').trim();
       if (!openId) continue;
       const name = pickNonEmptyDisplayName([item?.name, item?.member_name, item?.display_name], openId);
@@ -970,12 +1118,13 @@ export async function listChatMemberDisplays(larkAppId: string, chatId: string, 
       }
     }
     if (!res.data?.has_more) break;
-    const next = res.data.page_token;
-    if (pageTimeoutMs !== undefined) {
-      if (typeof next !== 'string' || !next.trim() || seenCursors.has(next)) throw new Error('Invalid chat members cursor');
-      seenCursors.add(next);
+    const next = res.data?.page_token;
+    const invalidCursor = typeof next !== 'string' || !next.trim() || seenCursors.has(next);
+    if (invalidCursor) {
+      if (pageTimeoutMs !== undefined) throw new Error('Invalid chat members cursor');
+      break;
     }
-    if (!next) break;
+    seenCursors.add(next);
     pageToken = next;
   }
   try {
