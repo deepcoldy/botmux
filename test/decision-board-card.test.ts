@@ -11,10 +11,15 @@ import {
   DECISION_CARD_ACTION_CLOSE,
   DECISION_CARD_ACTION_NOTE,
   DECISION_CARD_ACTION_PICK,
+  DECISION_CARD_MAX_BYTES,
   DECISION_CARD_NOTE_FIELD,
+  TASK_BOARD_ACTION_DONE,
   buildDecisionCard,
   decisionCardHash,
 } from '../src/core/decision-board/card.js';
+import { countCardElements } from '../src/im/lark/ask-card-look.js';
+import { ThreadPositionCache } from '../src/im/lark/thread-position-cache.js';
+import { turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { handleDecisionCardAction, setDecisionCardService } from '../src/core/decision-board/card-action.js';
 import { DECISION_CARD_MAX_OPTIONS, normalizeStewardConfig, type StewardConfig } from '../src/core/decision-board/model.js';
 import { isBotmuxCardAction } from '../src/core/card-action-namespace.js';
@@ -2131,5 +2136,497 @@ describe('存储迁移', () => {
     reopened.putCard(APP, { seq: 1, chatId: 'oc_x', messageId: 'om_1', hash: 'h', round: 'e:1', pendingChatId: 'oc_y', sendUuid: 'uuid-1', renderToken: 'render-1' });
     expect(reopened.getCard(APP, 1)).toMatchObject({ messageId: 'om_1', round: 'e:1', pendingChatId: 'oc_y', sendUuid: 'uuid-1', renderToken: 'render-1' });
     reopened.close();
+  });
+});
+
+describe('真实飞书 wire 请求体预算与降级兜底', () => {
+  it('大量反斜杠与 Markdown 转义符号导致双重 JSON 序列化超限时，按真实 wire 字节降级而非漏放', () => {
+    const slashBlock = '\\*_~`[]'.repeat(40); // clip 后仍含大量需二次转义的反斜杠与 Markdown 符号
+    const options = Array.from({ length: DECISION_CARD_MAX_OPTIONS }, (_, i) => ({
+      key: String.fromCharCode(65 + i),
+      label: slashBlock,
+      effect: slashBlock,
+    }));
+    const chatId = 'oc_steward';
+    const card = buildDecisionCard({
+      appId: APP,
+      locale: 'zh',
+      chatId,
+      links: { url: `https://dash.example/board/${APP}/42` },
+      item: {
+        seq: 42,
+        title: '包含大量反斜杠的拍板项',
+        state: 'decide',
+        summary: slashBlock,
+        question: '\\'.repeat(600),
+        options,
+        recommend: 'A',
+        recommendReason: slashBlock,
+        rev: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        stateAt: 1,
+      },
+    });
+    expect(pickButtons(card)).toHaveLength(0);
+    expect(cardText(card)).toContain('内容太长，卡片放不下');
+    expect(linkButtons(card)).toHaveLength(1);
+    expect(countCardElements(card)).toBeLessThanOrEqual(180);
+    expect(turnReplyCardRequestBytes(JSON.stringify(card), chatId, '0'.repeat(40))).toBeLessThanOrEqual(DECISION_CARD_MAX_BYTES);
+  });
+
+  it('仅因双重序列化与 __bm_cb 标记把真实 wire 请求体推过预算（原始 JSON 仍在 24KB 内）时同样降级', () => {
+    // 5 个选项 + 600 个反斜杠的问题：原始 JSON 约 17-19KB (< 24KB)，
+    // 但经 stampBotmuxCallbackMarkers + 外层 JSON.stringify 后 wire 字节超过 24KB（甚至逼近/超过飞书 30KB 限制）。
+    const slashes = '\\'.repeat(200);
+    const options = Array.from({ length: 5 }, (_, i) => ({
+      key: String.fromCharCode(65 + i),
+      label: slashes,
+      effect: slashes,
+    }));
+    const card = buildDecisionCard({
+      appId: APP,
+      locale: 'en',
+      links: { url: `https://dash.example/board/${APP}/43` },
+      item: {
+        seq: 43,
+        title: 'Wire budget boundary',
+        state: 'decide',
+        summary: slashes,
+        question: '\\'.repeat(600),
+        options,
+        recommend: 'A',
+        recommendReason: slashes,
+        rev: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        stateAt: 1,
+      },
+    });
+    expect(pickButtons(card)).toHaveLength(0);
+    expect(cardText(card)).toContain('Too long for a card');
+    expect(countCardElements(card)).toBeLessThanOrEqual(180);
+    expect(turnReplyCardRequestBytes(JSON.stringify(card), `oc_${'0'.repeat(128)}`, '0'.repeat(40))).toBeLessThanOrEqual(DECISION_CARD_MAX_BYTES);
+  });
+
+  it('超长 appLink / url 与超长 status 历史在 openCard 和 linkOnlyCard 降级路径下均受控兜底', () => {
+    const baseItem = {
+      seq: 44,
+      title: '超长链接测试',
+      state: 'decide' as const,
+      summary: '摘要',
+      question: '要定吗？',
+      options: [{ key: 'A', label: '合' }, { key: 'B', label: '不合' }],
+      rev: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      stateAt: 1,
+    };
+
+    // 1) appLink 超长而 url 正常：超 24KB 预算时降级并裁掉超长 appLink，保留可点击的 url 按钮
+    const hugeAppLinkCard = buildDecisionCard({
+      appId: APP,
+      locale: 'zh',
+      chatId: 'oc_steward',
+      links: {
+        url: `https://dash.example/board/${APP}/44`,
+        appLink: `https://applink.feishu.cn/client/web_app/open?x=${'a'.repeat(25_000)}`,
+      },
+      item: baseItem,
+    });
+    expect(linkButtons(hugeAppLinkCard)).toHaveLength(1);
+    expect(linkButtons(hugeAppLinkCard)[0].behaviors[0].pc_url).toBeUndefined();
+    expect(linkButtons(hugeAppLinkCard)[0].behaviors[0].default_url).toBe(`https://dash.example/board/${APP}/44`);
+    expect(turnReplyCardRequestBytes(JSON.stringify(hugeAppLinkCard), 'oc_steward', '0'.repeat(40))).toBeLessThanOrEqual(DECISION_CARD_MAX_BYTES);
+
+    // 2) url 本身超长（即使已是 closed 走 linkOnlyCard）：超 24KB 时退回无链接按钮的文本指引，不超 24KB
+    const hugeUrlClosedCard = buildDecisionCard({
+      appId: APP,
+      locale: 'zh',
+      chatId: 'oc_steward',
+      links: { url: `https://dash.example/board/${APP}/44?pad=${'b'.repeat(25_000)}` },
+      item: { ...baseItem, state: 'closed' },
+    });
+    expect(linkButtons(hugeUrlClosedCard)).toHaveLength(0);
+    expect(cardText(hugeUrlClosedCard)).toContain('#44');
+    expect(turnReplyCardRequestBytes(JSON.stringify(hugeUrlClosedCard), 'oc_steward', '0'.repeat(40))).toBeLessThanOrEqual(DECISION_CARD_MAX_BYTES);
+
+    // 3) status.supersedes 极长导致 linkOnlyCard 正文膨胀：去掉超长明细但仍守住真实 wire 预算
+    const hugeStatusCard = buildDecisionCard({
+      appId: APP,
+      locale: 'zh',
+      chatId: 'oc_steward',
+      links: { url: `https://dash.example/board/${APP}/44` },
+      item: { ...baseItem, state: 'active' },
+      status: {
+        decision: { batchId: 999, seq: 44, choice: 'A', text: '', createdAt: 1 },
+        batch: { id: 999, author: 'owner', nonce: 'n', delivery: 'delivered', createdAt: 1, source: 'card' },
+        choiceLabel: '合',
+        supersedes: Array.from({ length: 1_500 }, (_, i) => ({ id: i + 1, source: 'web' as const })),
+      },
+    });
+    expect(countCardElements(hugeStatusCard)).toBeLessThanOrEqual(180);
+    expect(turnReplyCardRequestBytes(JSON.stringify(hugeStatusCard), 'oc_steward', '0'.repeat(40))).toBeLessThanOrEqual(DECISION_CARD_MAX_BYTES);
+  });
+});
+
+describe('并发 patch 与 cardClick noteRendered 竞态保护', () => {
+  it('DecisionCards.patch 在途时并发 cardClick noteRendered：旧 patch 不覆盖新 hash/renderToken，且按需收敛刷新', async () => {
+    const seq = await addDecide();
+    const messageId = sent[0]!.messageId;
+    const initialCard = sent[0]!.card;
+
+    let enteredFirstPatch!: () => void;
+    const firstPatchEntered = new Promise<void>(r => { enteredFirstPatch = r; });
+    let releaseFirstPatch!: () => void;
+    const firstPatchGate = new Promise<void>(r => { releaseFirstPatch = r; });
+
+    let enteredSecondPatch!: () => void;
+    const secondPatchEntered = new Promise<void>(r => { enteredSecondPatch = r; });
+    let releaseSecondPatch!: () => void;
+    const secondPatchGate = new Promise<void>(r => { releaseSecondPatch = r; });
+
+    let patchCall = 0;
+    updateImpl = async () => {
+      patchCall += 1;
+      if (patchCall === 1) {
+        enteredFirstPatch();
+        await firstPatchGate;
+      } else if (patchCall === 2) {
+        enteredSecondPatch();
+        await secondPatchGate;
+      }
+    };
+
+    // 触发一次普通同轮 PATCH（改 summary，不改选项，让旧卡按钮仍可正常提交）并卡在 updateCard 在途
+    const setSync = service.cli({ action: 'set', ref: String(seq), fields: { summary: '后台更新的摘要' } }, { sessionId: 's' });
+    await firstPatchEntered;
+
+    // 在途期间 owner 点击卡片选项 A → 同步调用 noteRendered 写入新 hash 与 renderToken
+    const clicked = click(initialCard, { key: 'A', messageId });
+    expect(clicked.toast?.type).toBe('success');
+    expect(clicked.renderToken).toBeTruthy();
+    const clickedHash = decisionCardHash(clicked.card);
+    const clickedToken = clicked.renderToken!;
+
+    // 放行第一次旧 PATCH，并在第二次收敛 PATCH 落地前断言：旧 PATCH 绝未擦除新 renderToken 和 hash
+    releaseFirstPatch();
+    await setSync;
+    await secondPatchEntered;
+    expect(service.store().getCard(APP, seq)).toMatchObject({
+      messageId,
+      hash: clickedHash,
+      renderToken: clickedToken,
+    });
+
+    // 放行第二次收敛 PATCH：飞书实体卡最终收敛到包含「已选 A」的最新状态，随后才清除 renderToken
+    releaseSecondPatch();
+    await service.cardsIdle();
+    expect(updated).toHaveLength(2);
+    expect(cardText(updated[1]!.card)).toContain('已选 **A 合**');
+    const converged = service.store().getCard(APP, seq);
+    expect(converged).toMatchObject({ messageId, hash: clickedHash });
+    expect(converged?.renderToken).toBeUndefined();
+  });
+
+  it('DecisionCards.patch 在途时并发 noteRendered 写入同 hash 新 token：旧 patch 保留新 renderToken 不误清', async () => {
+    const seq = await addDecide();
+    const messageId = sent[0]!.messageId;
+    const oldCard = sent[0]!.card;
+
+    let enteredPatch!: () => void;
+    const patchEntered = new Promise<void>(r => { enteredPatch = r; });
+    let releasePatch!: () => void;
+    const patchGate = new Promise<void>(r => { releasePatch = r; });
+    updateImpl = async () => { enteredPatch(); await patchGate; };
+
+    // 改选项触发 PATCH 并在途暂停
+    const setSync = service.cli({ action: 'set', ref: String(seq), options: ['A=合', 'B=不合', 'C=拆'] }, { sessionId: 's' });
+    await patchEntered;
+
+    // 在途期间点击旧卡（askKey 过期）：cardClick 以最新内容同 hash 调用 noteRendered 产生新 renderToken
+    const staleClick = click(oldCard, { key: 'A', messageId });
+    expect(staleClick.toast?.type).toBe('warning');
+    expect(staleClick.renderToken).toBeTruthy();
+
+    releasePatch();
+    await setSync;
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, seq)?.renderToken).toBe(staleClick.renderToken);
+    expect(updated).toHaveLength(1);
+  });
+
+  it('DecisionCards.patch 在途时并发 cardClick 已完成 confirmRendered：迟到旧 PATCH 触发收敛刷新避免飞书卡回退', async () => {
+    const seq = await addDecide();
+    const messageId = sent[0]!.messageId;
+    const initialCard = sent[0]!.card;
+
+    let enteredFirstPatch!: () => void;
+    const firstPatchEntered = new Promise<void>(r => { enteredFirstPatch = r; });
+    let releaseFirstPatch!: () => void;
+    const firstPatchGate = new Promise<void>(r => { releaseFirstPatch = r; });
+    let calls = 0;
+    updateImpl = async () => {
+      calls += 1;
+      if (calls === 1) {
+        enteredFirstPatch();
+        await firstPatchGate;
+      }
+    };
+
+    const setSync = service.cli({ action: 'set', ref: String(seq), fields: { summary: '在途摘要' } }, { sessionId: 's' });
+    await firstPatchEntered;
+
+    // 回调先写入 noteRendered 且其延迟 PATCH 先行确认清掉了 renderToken
+    const clicked = click(initialCard, { key: 'A', messageId });
+    service.cards!.confirmRendered(seq, messageId, clicked.renderToken!);
+    expect(service.store().getCard(APP, seq)?.renderToken).toBeUndefined();
+
+    // 旧 PATCH 后发落地：必须识别 live.hash 漂移并补一次收敛 PATCH，确保最新卡片包含「已选 A」
+    releaseFirstPatch();
+    await setSync;
+    await service.cardsIdle();
+    expect(updated).toHaveLength(2);
+    expect(cardText(updated[1]!.card)).toContain('已选 **A 合**');
+  });
+
+  it('TaskBoardCard.patch 在途时并发 cardClick noteRendered：旧 patch 不覆盖新 renderToken 并按需收敛', async () => {
+    steward = { enabled: true, chatId: 'oc_steward', taskBoardCard: true, decisionCards: false };
+    const item = service.store().addItem(APP, { title: '并发任务' }, 's').item;
+    await service.taskBoardCard!.refresh();
+    const messageId = sent[0]!.messageId;
+
+    let enteredFirstPatch!: () => void;
+    const firstPatchEntered = new Promise<void>(r => { enteredFirstPatch = r; });
+    let releaseFirstPatch!: () => void;
+    const firstPatchGate = new Promise<void>(r => { releaseFirstPatch = r; });
+    let enteredSecondPatch!: () => void;
+    const secondPatchEntered = new Promise<void>(r => { enteredSecondPatch = r; });
+    let releaseSecondPatch!: () => void;
+    const secondPatchGate = new Promise<void>(r => { releaseSecondPatch = r; });
+
+    let patchCalls = 0;
+    updateImpl = async () => {
+      patchCalls += 1;
+      if (patchCalls === 1) {
+        enteredFirstPatch();
+        await firstPatchGate;
+      } else if (patchCalls === 2) {
+        enteredSecondPatch();
+        await secondPatchGate;
+      }
+    };
+
+    service.store().updateItem(APP, item.seq, { title: '改了标题的并发任务' });
+    const refreshP = service.taskBoardCard!.refresh();
+    await firstPatchEntered;
+
+    // 在途期间 owner 在任务看板卡片上点完成 → noteRendered 写入新 hash 与 renderToken
+    const doneClick = service.cardClick({
+      operatorOpenId: OWNER,
+      messageId,
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', card: 'task_board', seq: item.seq },
+    });
+    expect(doneClick.renderToken).toBeTruthy();
+    const doneHash = decisionCardHash(doneClick.card);
+    const doneToken = doneClick.renderToken!;
+
+    releaseFirstPatch();
+    await refreshP;
+    await secondPatchEntered;
+    expect(service.store().getCard(APP, 0)).toMatchObject({
+      messageId,
+      hash: doneHash,
+      renderToken: doneToken,
+    });
+
+    releaseSecondPatch();
+    await service.cardsIdle();
+    expect(updated).toHaveLength(2);
+    expect(JSON.stringify(updated[1]!.card)).toContain('暂无事项');
+    const converged = service.store().getCard(APP, 0);
+    expect(converged).toMatchObject({ messageId, hash: doneHash });
+    expect(converged?.renderToken).toBeUndefined();
+  });
+
+  it('TaskBoardCard.patchAfterPositions 在途时并发 cardClick noteRendered：不覆盖新 renderToken 并按需收敛', async () => {
+    service.close();
+    const positions = new ThreadPositionCache();
+    let releasePos!: (pos: number | undefined) => void;
+    const loadPos = (_app: string, thread: string) => thread === 'omt_race_4'
+      ? new Promise<number | undefined>(resolve => { releasePos = resolve; })
+      : new Promise<number | undefined>(() => {});
+
+    let enteredFirstPatch!: () => void;
+    const firstPatchEntered = new Promise<void>(r => { enteredFirstPatch = r; });
+    let releaseFirstPatch!: () => void;
+    const firstPatchGate = new Promise<void>(r => { releaseFirstPatch = r; });
+    let enteredSecondPatch!: () => void;
+    const secondPatchEntered = new Promise<void>(r => { enteredSecondPatch = r; });
+    let releaseSecondPatch!: () => void;
+    const secondPatchGate = new Promise<void>(r => { releaseSecondPatch = r; });
+    let patchCalls = 0;
+
+    steward = { enabled: true, chatId: 'oc_steward', taskBoardCard: true, decisionCards: false, boardCard: { layout: 'table', columns: ['task', 'threads'] } };
+    const base = makeService();
+    const deps = (base as any).deps as DecisionBoardServiceDeps;
+    base.close();
+    service = new DecisionBoardService({
+      ...deps,
+      threadPositions: { cache: positions, load: loadPos },
+      cards: {
+        ...deps.cards,
+        updateCard: async (messageId, cardJson) => {
+          patchCalls += 1;
+          if (patchCalls === 1) {
+            enteredFirstPatch();
+            await firstPatchGate;
+          } else if (patchCalls === 2) {
+            enteredSecondPatch();
+            await secondPatchGate;
+          }
+          updated.push({ messageId, card: JSON.parse(cardJson) });
+        },
+      },
+    });
+
+    const item = service.store().addItem(APP, { title: '延迟定位竞态任务' }, 's').item;
+    service.store().updateItem(APP, item.seq, {
+      links: Array.from({ length: 5 }, (_, i) => ({ kind: 'thread', ref: `oc_dispatch/omt_race_${i}` })),
+    });
+
+    // 等首屏发出（前 4 个位置超时后返回，第 5 个进入迟到回补队列）
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    const messageId = sent[0]!.messageId;
+
+    // 放行第 5 个话题的迟到位置，进入 patchAfterPositions 的 updateCard 并在途暂停
+    releasePos(99);
+    await firstPatchEntered;
+
+    // 在途期间 owner 点完成 → noteRendered 写入新 hash 与 renderToken
+    const doneClick = service.cardClick({
+      operatorOpenId: OWNER,
+      messageId,
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', card: 'task_board', seq: item.seq },
+    });
+    expect(doneClick.renderToken).toBeTruthy();
+    const doneHash = decisionCardHash(doneClick.card);
+    const doneToken = doneClick.renderToken!;
+
+    releaseFirstPatch();
+    await secondPatchEntered;
+    expect(service.store().getCard(APP, 0)).toMatchObject({
+      messageId,
+      hash: doneHash,
+      renderToken: doneToken,
+    });
+
+    releaseSecondPatch();
+    await service.cardsIdle();
+    expect(updated).toHaveLength(2);
+    expect(JSON.stringify(updated[1]!.card)).toContain('没有未完成的任务');
+    const converged = service.store().getCard(APP, 0);
+    expect(converged).toMatchObject({ messageId, hash: doneHash });
+    expect(converged?.renderToken).toBeUndefined();
+  }, 15_000);
+});
+
+describe('TaskBoardCard.post 跨群 UUID 隔离与去重复放保护', () => {
+  it('相同 slot.messageId 换到不同群时生成不同 uuid，避免跨群 UUID 碰撞', async () => {
+    steward = { enabled: true, chatId: 'oc_chat_a', taskBoardCard: true, decisionCards: false };
+    service.store().addItem(APP, { title: '跨群测试任务' }, 's');
+
+    // 从同一个旧消息 id om_shared 分别迁往 oc_chat_b 与 oc_chat_c，验证生成的发送 uuid 互不相同
+    service.store().putCard(APP, { seq: 0, chatId: 'oc_chat_a', messageId: 'om_shared', hash: 'h_old' });
+    steward = { enabled: true, chatId: 'oc_chat_b', taskBoardCard: true, decisionCards: false };
+    await service.taskBoardCard!.refresh();
+    const uuidToB = sent.at(-1)!.uuid;
+
+    service.store().putCard(APP, { seq: 0, chatId: 'oc_chat_a', messageId: 'om_shared', hash: 'h_old' });
+    steward = { enabled: true, chatId: 'oc_chat_c', taskBoardCard: true, decisionCards: false };
+    await service.taskBoardCard!.refresh();
+    const uuidToC = sent.at(-1)!.uuid;
+
+    expect(uuidToB).not.toBe(uuidToC);
+  });
+
+  it('TaskBoardCard.post 换群响应丢失后目标再变更：先按原 sendUuid 找回并收起中间群卡片，再以新 uuid 落到最终群', async () => {
+    steward = { enabled: true, chatId: 'oc_chat_a', taskBoardCard: true, decisionCards: false };
+    const transport = useReplayingCardTransport();
+    const item = service.store().addItem(APP, { title: '首版标题' }, 's').item;
+    await service.taskBoardCard!.refresh();
+    expect(sent.map(s => [s.chatId, s.messageId])).toEqual([['oc_chat_a', 'om_card_1']]);
+
+    // 迁往 oc_chat_b：飞书已受理 om_card_2，但响应丢失
+    steward = { enabled: true, chatId: 'oc_chat_b', taskBoardCard: true, decisionCards: false };
+    const releaseDrop = transport.dropNextResponse();
+    const moveToB = service.taskBoardCard!.refresh();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    service.store().updateItem(APP, item.seq, { title: '第二版标题' });
+    releaseDrop();
+    await moveToB;
+    await service.cardsIdle();
+
+    expect(service.store().getCard(APP, 0)).toMatchObject({
+      chatId: 'oc_chat_a',
+      messageId: 'om_card_1',
+      pendingChatId: 'oc_chat_b',
+    });
+    expect(service.store().getCard(APP, 0)?.sendUuid).toBeTruthy();
+    const uuidB = service.store().getCard(APP, 0)!.sendUuid!;
+
+    // 恢复前目标又改到 oc_chat_c：必须先沿用 uuidB 找回并收起 oc_chat_b 的 om_card_2，再用新 uuid 落到 oc_chat_c
+    steward = { enabled: true, chatId: 'oc_chat_c', taskBoardCard: true, decisionCards: false };
+    await service.reconcileCards();
+
+    expect(sent.map(s => [s.chatId, s.messageId])).toEqual([
+      ['oc_chat_a', 'om_card_1'],
+      ['oc_chat_b', 'om_card_2'],
+      ['oc_chat_c', 'om_card_3'],
+    ]);
+    // 回放 oc_chat_b 复用了 uuidB，迁往 oc_chat_c 使用了不同的 uuid
+    const bAttempts = transport.attempts.filter(a => a.chatId === 'oc_chat_b');
+    const cAttempts = transport.attempts.filter(a => a.chatId === 'oc_chat_c');
+    expect(bAttempts).toHaveLength(2);
+    expect(bAttempts[0]!.uuid).toBe(uuidB);
+    expect(bAttempts[1]!.uuid).toBe(uuidB);
+    expect(cAttempts).toHaveLength(1);
+    expect(cAttempts[0]!.uuid).not.toBe(uuidB);
+
+    // 旧群与中间群的实体卡都已收起，最终群卡片显示最新内容且 sendUuid/pendingChatId 已清空
+    expect(JSON.stringify(transport.byMessageId.get('om_card_1')!.card)).toContain('见下方');
+    expect(JSON.stringify(transport.byMessageId.get('om_card_2')!.card)).toContain('见下方');
+    expect(JSON.stringify(transport.byMessageId.get('om_card_3')!.card)).toContain('第二版标题');
+    const finalRec = service.store().getCard(APP, 0);
+    expect(finalRec).toMatchObject({ chatId: 'oc_chat_c', messageId: 'om_card_3' });
+    expect(finalRec?.sendUuid).toBeUndefined();
+    expect(finalRec?.pendingChatId).toBeUndefined();
+  });
+
+  it('TaskBoardCard.post 首发响应丢失且期间数据变化：沿用原 uuid 回放后强制 PATCH 对齐最新物理卡内容', async () => {
+    steward = { enabled: true, chatId: 'oc_steward', taskBoardCard: true, decisionCards: false };
+    const transport = useReplayingCardTransport();
+    const item = service.store().addItem(APP, { title: '首发旧标题' }, 's').item;
+
+    const releaseDrop = transport.dropNextResponse();
+    const first = service.taskBoardCard!.refresh();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    releaseDrop();
+    await first;
+    await service.cardsIdle();
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('');
+    const firstUuid = service.store().getCard(APP, 0)!.sendUuid!;
+
+    // 重试前标题已变，飞书按 firstUuid 回放旧物理卡 om_card_1，TaskBoardCard.post 必须强制 PATCH 对齐新标题
+    service.store().updateItem(APP, item.seq, { title: '回放后新标题' });
+    await service.reconcileCards();
+
+    expect(sent).toHaveLength(1);
+    expect(transport.attempts.map(a => a.uuid)).toEqual([firstUuid, firstUuid]);
+    expect(JSON.stringify(transport.byMessageId.get('om_card_1')!.card)).toContain('回放后新标题');
+    const finalRec = service.store().getCard(APP, 0);
+    expect(finalRec).toMatchObject({ messageId: 'om_card_1' });
+    expect(finalRec?.sendUuid).toBeUndefined();
   });
 });

@@ -80,6 +80,8 @@ const BUTTON_LABEL_CHARS = 36;
 const NOTE_MAX_CHARS = 1_000;
 /** 飞书卡片请求体上限 30KB；超过这个预算就降级成只给链接的卡片。 */
 export const DECISION_CARD_MAX_BYTES = 24_000;
+const TASK_BOARD_MAX_COMPONENTS = 180;
+const WORST_CASE_CHAT_ID = `oc_${'0'.repeat(128)}`;
 
 /** 卡片上展示的「这一项最近一次决定」。 */
 export interface CardDecisionStatus {
@@ -280,29 +282,78 @@ function shell(title: string, template: string, elements: unknown[]): Record<str
   };
 }
 
+function decisionCardFits(card: Record<string, unknown>, input: DecisionCardInput): boolean {
+  if (countCardElements(card) > TASK_BOARD_MAX_COMPONENTS) return false;
+  return turnReplyCardRequestBytes(
+    JSON.stringify(card),
+    input.chatId ?? WORST_CASE_CHAT_ID,
+    '0'.repeat(40),
+  ) <= DECISION_CARD_MAX_BYTES;
+}
+
 /** 已被顶替的旧卡（跨轮重发或失效替换）：紧凑无按钮折叠提示，不把新一轮的现状或状态写回旧卡。 */
 function retiredCard(input: DecisionCardInput, notice: string): Record<string, unknown> {
   const { item } = input;
-  return shell(`#${item.seq} ${clip(oneLine(item.title), 80)}`, 'grey', [{ tag: 'markdown', content: notice }]);
+  const full = shell(`#${item.seq} ${clip(oneLine(item.title), 80)}`, 'grey', [{ tag: 'markdown', content: notice }]);
+  if (decisionCardFits(full, input)) return full;
+  return shell(`#${item.seq}`, 'grey', [{ tag: 'markdown', content: notice }]);
 }
 
-/** 只有现状和链接的卡片：降级与「不再待拍板」都用它。 */
-function linkOnlyCard(input: DecisionCardInput, template: string, notice: string): Record<string, unknown> {
+function buildLinkOnlyCard(
+  input: DecisionCardInput,
+  template: string,
+  notice: string,
+  opts: { links: DecisionCardInput['links']; includeDetail: boolean; includeClose: boolean; shortTitle?: boolean },
+): Record<string, unknown> {
   const L = TEXT[input.locale === 'en' ? 'en' : 'zh'];
   const { item } = input;
   const label = BOARD_STATE_LABELS[input.locale === 'en' ? 'en' : 'zh'][item.state];
   const body: string[] = [];
-  if (item.summary) body.push(`**${L.summary}**：${md(clip(oneLine(item.summary), SUMMARY_CHARS))}`);
-  if (input.explainers) body.push(L.explainers(input.explainers));
-  if (input.status) body.push(statusLine(input.status, input.locale));
+  if (opts.includeDetail) {
+    if (item.summary) body.push(`**${L.summary}**：${md(clip(oneLine(item.summary), SUMMARY_CHARS))}`);
+    if (input.explainers) body.push(L.explainers(input.explainers));
+    if (input.status) body.push(statusLine(input.status, input.locale));
+  }
   body.push(notice);
-  if (!input.links.url) body.push(L.noLink(item.seq));
+  if (!opts.links.url) body.push(L.noLink(item.seq));
   const elements: unknown[] = [{ tag: 'markdown', content: body.join('\n') }];
-  if (!input.retired && item.state === 'decide') elements.push(closeButton(input));
-  const btn = linkButton(input.links, input.locale);
+  if (opts.includeClose && !input.retired && item.state === 'decide') elements.push(closeButton(input));
+  const btn = linkButton(opts.links, input.locale);
   if (btn) elements.push(btn);
   const suffix = input.locale === 'en' ? ` (${label})` : `（${label}）`;
-  return shell(`#${item.seq} ${clip(oneLine(item.title), 80)}${suffix}`, template, elements);
+  const title = opts.shortTitle
+    ? `#${item.seq}${suffix}`
+    : `#${item.seq} ${clip(oneLine(item.title), 80)}${suffix}`;
+  return shell(title, template, elements);
+}
+
+/** 只有现状和链接的卡片：降级与「不再待拍板」都用它。 */
+function linkOnlyCard(input: DecisionCardInput, template: string, notice: string): Record<string, unknown> {
+  const boundedUrl = taskUrl(input.links.url);
+  const boundedAppLink = boundedUrl ? taskUrl(input.links.appLink) : undefined;
+  const linkCandidates: Array<DecisionCardInput['links']> = [input.links];
+  if (boundedUrl && (boundedUrl !== input.links.url || boundedAppLink !== input.links.appLink)) {
+    linkCandidates.push(boundedAppLink ? { url: boundedUrl, appLink: boundedAppLink } : { url: boundedUrl });
+  }
+  if (boundedUrl && (input.links.appLink || boundedAppLink) && !linkCandidates.some(c => c.url === boundedUrl && !c.appLink)) {
+    linkCandidates.push({ url: boundedUrl });
+  }
+  if (input.links.url) linkCandidates.push({});
+
+  const tries: Array<{ links: DecisionCardInput['links']; includeDetail: boolean; includeClose: boolean; shortTitle?: boolean }> = [
+    ...linkCandidates.map(links => ({ links, includeDetail: true, includeClose: true })),
+    ...(boundedUrl ? [{ links: { url: boundedUrl }, includeDetail: false, includeClose: true }] : []),
+    { links: {}, includeDetail: false, includeClose: true },
+    ...(boundedUrl ? [{ links: { url: boundedUrl }, includeDetail: false, includeClose: false }] : []),
+    { links: {}, includeDetail: false, includeClose: false },
+    { links: {}, includeDetail: false, includeClose: false, shortTitle: true },
+  ];
+  let last!: Record<string, unknown>;
+  for (const opts of tries) {
+    last = buildLinkOnlyCard(input, template, notice, opts);
+    if (decisionCardFits(last, input)) return last;
+  }
+  return last;
 }
 
 function openCard(input: DecisionCardInput): Record<string, unknown> {
@@ -377,7 +428,7 @@ export function buildDecisionCard(input: DecisionCardInput): Record<string, unkn
   if (mode === 'not_deciding') return linkOnlyCard(input, 'blue', L.notDeciding(stateLabel));
   if (mode === 'too_many') return linkOnlyCard(input, 'orange', L.tooMany(input.item.options.length));
   const card = openCard(input);
-  if (Buffer.byteLength(JSON.stringify(card)) > DECISION_CARD_MAX_BYTES) return linkOnlyCard(input, 'orange', L.tooBig);
+  if (!decisionCardFits(card, input)) return linkOnlyCard(input, 'orange', L.tooBig);
   return card;
 }
 
@@ -554,7 +605,6 @@ function compactTaskBoardCard(input: TaskBoardCardInput): Record<string, unknown
   return shell([line(en ? `Unfinished ${active.length}; open the Dashboard board.` : `未完成 ${active.length} 项；到 Dashboard 看板查看。`)]);
 }
 
-const TASK_BOARD_MAX_COMPONENTS = 180;
 const TASK_BOARD_MAX_BYTES = 28_000;
 export const TASK_BOARD_INLINE_DISPATCH_LIMIT = 3;
 type TaskEntry = TaskBoardCardInput['items'][number];
@@ -584,7 +634,7 @@ function taskCardFits(card: Record<string, unknown>, input: TaskBoardCardInput):
     json = json.replace(/thread_position=(?:-1|\d+)/g, `thread_position=${Number.MAX_SAFE_INTEGER}`);
   }
   // Count text/icon tags too, and measure callback-stamped, double-serialized HTTP content.
-  return turnReplyCardRequestBytes(json, input.stewardChatId ?? `oc_${'0'.repeat(128)}`, '0'.repeat(40)) <= TASK_BOARD_MAX_BYTES;
+  return turnReplyCardRequestBytes(json, input.stewardChatId ?? WORST_CASE_CHAT_ID, '0'.repeat(40)) <= TASK_BOARD_MAX_BYTES;
 }
 
 function taskUrl(url?: string): string | undefined {
@@ -2193,7 +2243,9 @@ export class DecisionCards {
       const retired = rec.chatId !== steward.chatId ? 'moved' : needsRoundRepost ? 'superseded' : undefined;
       try {
         await this.patch(rec, this.render(seq, retired));
-        rec = store.getCard(app, seq)!;
+        const nextRec = store.getCard(app, seq);
+        if (!nextRec) return;
+        rec = nextRec;
       } catch (error) {
         if (!this.deps.isCardGone(error)) throw error;
         await this.replaceGoneCard(seq, steward.chatId, item);
@@ -2257,10 +2309,27 @@ export class DecisionCards {
     backfillRound?: string,
   ): Promise<void> {
     if (!rendered || (rendered.hash === rec.hash && !rec.renderToken)) return;
+    const app = this.deps.appId();
+    const store = this.deps.store();
     await this.deps.updateCard(rec.messageId, JSON.stringify(rendered.card));
-    this.deps.store().putCard(this.deps.appId(), {
-      ...rec, hash: rendered.hash, renderToken: undefined, ...(backfillRound ? { round: backfillRound } : {}),
-    });
+    if (this.deps.appId() !== app) return;
+    const live = store.getCard(app, rec.seq);
+    if (!live || live.messageId !== rec.messageId) return;
+    if (live.renderToken === rec.renderToken && live.hash === rec.hash) {
+      store.putCard(app, {
+        ...live,
+        hash: rendered.hash,
+        renderToken: undefined,
+        ...(backfillRound && live.round === undefined ? { round: backfillRound } : {}),
+      });
+      return;
+    }
+    if (!live.renderToken && live.hash !== rendered.hash) {
+      store.putCard(app, { ...live, hash: rendered.hash });
+    }
+    if (live.hash !== rendered.hash) {
+      void this.sync(rec.seq, { create: false });
+    }
   }
 
   /**
@@ -2802,8 +2871,18 @@ export class TaskBoardCard {
         if (rendered.hash === rec.hash) return;
         // Late lookup completion may only patch this card; failures never repost or retry.
         await this.deps.updateCard(expected.messageId, JSON.stringify(rendered.card));
-        if (!this.stopped && this.deps.appId() === app && matches(current())) {
-          this.deps.store().putCard(app, { ...rec, hash: rendered.hash });
+        const live = current();
+        if (!this.stopped && this.deps.appId() === app && matches(live)) {
+          if (live!.renderToken === rec.renderToken && live!.hash === rec.hash) {
+            this.deps.store().putCard(app, { ...live!, hash: rendered.hash, renderToken: undefined });
+          } else {
+            if (!live!.renderToken && live!.hash !== rendered.hash) {
+              this.deps.store().putCard(app, { ...live!, hash: rendered.hash });
+            }
+            if (live!.hash !== rendered.hash) {
+              void this.refresh();
+            }
+          }
         }
       }).catch(error => {
         this.deps.log('warn', `[decision-board] late task board position patch failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -2817,14 +2896,26 @@ export class TaskBoardCard {
     const app = this.deps.appId();
     const rec = store.getCard(app, 0);
     const steward = this.deps.steward();
-    if (!stewardTaskBoardCardOn(steward)) {
+    const on = stewardTaskBoardCardOn(steward);
+    const canPost = this.deps.hasOwner();
+    // 上次发送结果未知：停用或 owner 可用时先按原 uuid 找回实体卡并对齐，避免遗留孤儿卡或跨群碰撞。
+    if (rec?.sendUuid && (!on || canPost)) {
+      const target = rec.pendingChatId ?? rec.chatId;
+      await this.post(target, rec, planned);
+      if (this.retry) {
+        clearTimeout(this.retry.timer);
+        this.retry = undefined;
+      }
+      await this.syncCardOnce('refresh');
+      return;
+    }
+    if (!on) {
       if (rec?.messageId) await this.patch(rec, this.render('disabled'));
       return;
     }
     // 没有可认出的 owner 时不发新卡 / 不换卡：卡片上的完成按钮点了也只会被拒
     // （与 DecisionCards 的 hasOwner 口径一致）。已有卡片的原地刷新照常；
     // owner 解析出来后的下一次同步会补发或把卡移到新会话。
-    const canPost = this.deps.hasOwner();
     if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec, planned); return; }
     if (canPost && (rec.chatId !== steward.chatId || (mode === 'bottom' && Math.max(activity?.lastMessageAt ?? 0, activity?.lastTurnAt ?? 0) > rec.createdAt))) {
       await this.post(steward.chatId, rec, planned);
@@ -2842,16 +2933,55 @@ export class TaskBoardCard {
 
   private async patch(rec: BoardCardRecord, rendered: { card: Record<string, unknown>; hash: string }, force = false): Promise<void> {
     if (!force && rec.hash === rendered.hash && !rec.renderToken) return;
+    const app = this.deps.appId();
+    const store = this.deps.store();
     await this.deps.updateCard(rec.messageId, JSON.stringify(rendered.card));
-    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash, renderToken: undefined });
+    if (this.deps.appId() !== app) return;
+    const live = store.getCard(app, 0);
+    if (!live || live.messageId !== rec.messageId) return;
+    if (live.renderToken === rec.renderToken && live.hash === rec.hash) {
+      store.putCard(app, { ...live, hash: rendered.hash, renderToken: undefined });
+      return;
+    }
+    if (!live.renderToken && live.hash !== rendered.hash) {
+      store.putCard(app, { ...live, hash: rendered.hash });
+    }
+    if (!this.stopped && live.hash !== rendered.hash) {
+      void this.refresh();
+    }
   }
 
-  private async post(chatId: string, previous?: BoardCardRecord, planned?: ReturnType<TaskBoardCard['render']>): Promise<void> {
+  private async collapseOldCard(slot: BoardCardRecord | undefined, newMessageId: string | undefined): Promise<void> {
+    if (!slot?.messageId || slot.messageId === newMessageId) return;
+    this.views.delete(slot.messageId);
+    try {
+      await this.deps.updateCard(slot.messageId, JSON.stringify(this.render('collapsed').card));
+    } catch (error) {
+      this.deps.log('warn', `[decision-board] cannot collapse old task board card: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async replaceGoneCard(): Promise<void> {
+    const latestSteward = this.deps.steward();
+    if (stewardTaskBoardCardOn(latestSteward) && this.deps.hasOwner()) {
+      await this.post(latestSteward.chatId, undefined, undefined, { fresh: true });
+      return;
+    }
+    this.deps.store().deleteCard(this.deps.appId(), 0);
+  }
+
+  private async post(
+    chatId: string,
+    previous?: BoardCardRecord,
+    planned?: ReturnType<TaskBoardCard['render']>,
+    opts?: { fresh?: boolean },
+  ): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
-    // A reposted bottom card starts from the default list; refresh/PATCH never comes through here.
-    const fresh = previous?.messageId ? this.newView() : undefined;
-    if (fresh) { this.postingFresh = true; this.freshView = fresh; planned = undefined; }
+    const attemptedUuid = opts?.fresh ? undefined : previous?.sendUuid;
+    // A reposted bottom/moved card starts from the default list; refresh/PATCH never comes through here.
+    const freshView = previous?.messageId ? this.newView() : undefined;
+    if (freshView) { this.postingFresh = true; this.freshView = freshView; planned = undefined; }
     let rendered: ReturnType<TaskBoardCard['render']>;
     try {
       rendered = planned ?? this.render();
@@ -2860,25 +2990,85 @@ export class TaskBoardCard {
       this.freshView = undefined;
     }
     let slot = previous;
-    if (!slot || (!slot.messageId && slot.chatId !== chatId)) {
+    let uuid: string;
+    if (opts?.fresh) {
       store.putCard(app, { seq: 0, chatId, messageId: '', hash: '' });
       slot = store.getCard(app, 0)!;
+      uuid = randomUUID();
+    } else if (attemptedUuid) {
+      uuid = attemptedUuid;
+    } else if (slot?.messageId) {
+      uuid = createHash('sha256').update(`${app}:task-board:${chatId}:${slot.messageId}`).digest('hex').slice(0, 40);
+    } else {
+      if (!slot || slot.chatId !== chatId) {
+        store.putCard(app, { seq: 0, chatId, messageId: '', hash: '' });
+        slot = store.getCard(app, 0)!;
+      }
+      uuid = createHash('sha256').update(`${app}:task-board:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
     }
-    const uuid = createHash('sha256').update(slot.messageId
-      ? `${app}:task-board:${slot.messageId}`
-      : `${app}:task-board:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
-    const messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
-    store.putCard(app, { seq: 0, chatId, messageId, hash: rendered.hash });
-    if (slot.messageId) this.views.delete(slot.messageId);
-    if (fresh) this.views.set(messageId, { at: Date.now(), state: fresh });
+    if (!attemptedUuid) {
+      store.putCard(app, {
+        ...slot!,
+        sendUuid: uuid,
+        ...(slot!.messageId && slot!.chatId !== chatId ? { pendingChatId: chatId } : {}),
+      });
+    }
+
+    const renderLatest = (): ReturnType<TaskBoardCard['render']> => {
+      const latestSteward = this.deps.steward();
+      if (!stewardTaskBoardCardOn(latestSteward)) return this.render('disabled');
+      if (latestSteward.chatId !== chatId) return this.render('collapsed');
+      if (freshView) {
+        this.postingFresh = true;
+        this.freshView = freshView;
+        try { return this.render(); }
+        finally { this.postingFresh = false; this.freshView = undefined; }
+      }
+      return this.render(undefined, '');
+    };
+
+    let messageId: string | undefined;
+    let aligned = rendered;
+    let alignmentGone = false;
+    try {
+      messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
+      const latestRendered = renderLatest();
+      if (attemptedUuid) {
+        aligned = latestRendered;
+        await this.deps.updateCard(messageId, JSON.stringify(aligned.card));
+      } else if (latestRendered.hash !== rendered.hash) {
+        try {
+          await this.deps.updateCard(messageId, JSON.stringify(latestRendered.card));
+          aligned = latestRendered;
+        } catch (patchError) {
+          if (this.deps.isCardGone(patchError)) {
+            alignmentGone = true;
+          } else {
+            this.deps.log('warn', `[decision-board] cannot align newly posted task board card (${messageId}): ${patchError instanceof Error ? patchError.message : String(patchError)}`);
+          }
+        }
+      }
+    } catch (error) {
+      if (!attemptedUuid || !this.deps.isCardGone(error)) throw error;
+      await this.collapseOldCard(slot, messageId);
+      await this.replaceGoneCard();
+      return;
+    }
+
+    if (alignmentGone) {
+      await this.collapseOldCard(slot, messageId);
+      await this.replaceGoneCard();
+      return;
+    }
+
+    store.putCard(app, { seq: 0, chatId, messageId, hash: aligned.hash });
+    if (slot?.messageId && slot.messageId !== messageId) this.views.delete(slot.messageId);
+    if (freshView) this.views.set(messageId, { at: Date.now(), state: freshView });
     else {
       const pending = this.views.get('');
       if (pending) { this.views.delete(''); this.views.set(messageId, pending); }
     }
-    if (slot.messageId && slot.messageId !== messageId) {
-      try { await this.deps.updateCard(slot.messageId, JSON.stringify(this.render('collapsed').card)); }
-      catch (error) { this.deps.log('warn', `[decision-board] cannot collapse old task board card: ${error instanceof Error ? error.message : String(error)}`); }
-    }
+    await this.collapseOldCard(slot, messageId);
   }
 }
 
