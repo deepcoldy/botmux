@@ -97,8 +97,10 @@ describe('deriveSeedDataDir', () => {
     mkdirSync(join(dirCwd, 'seed'), { recursive: true });
 
     const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
     try {
       process.chdir(fileCwd);
+      process.env.PATH = '';
       expect(deriveSeedDataDir('seed')).toBe(defaultDataDir);
       expect(createSeedAdapter().claudeDataDir).toBe(defaultDataDir);
 
@@ -107,6 +109,7 @@ describe('deriveSeedDataDir', () => {
       expect(createSeedAdapter().claudeDataDir).toBe(defaultDataDir);
     } finally {
       process.chdir(prevCwd);
+      process.env.PATH = prevPath;
     }
     expect(warnSpy).not.toHaveBeenCalled();
   });
@@ -115,7 +118,7 @@ describe('deriveSeedDataDir', () => {
     const root = makeTempDir('seed-path-dot-');
     const pkg = join(root, 'node_modules', '@bytedance-seed', 'claude-code');
     mkdirSync(join(pkg, 'dist'), { recursive: true });
-    writeFileSync(join(pkg, 'dist', 'cli.js'), '// seed');
+    writeFileSync(join(pkg, 'dist', 'cli.js'), '// seed', { mode: 0o755 });
     symlinkSync(join(pkg, 'dist', 'cli.js'), join(root, 'seed'));
     vi.mocked(spawnSync).mockReturnValueOnce({ stdout: './seed\n', status: 0 } as ReturnType<typeof spawnSync>);
 

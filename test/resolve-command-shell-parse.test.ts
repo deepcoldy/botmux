@@ -123,7 +123,9 @@ describe('resolveCommand shell output parsing', () => {
   });
 
   it('canonicalizes a relative command path returned by PATH lookup', () => {
-    useFakeShell('#!/bin/sh\necho "./botmux-test-relative-path"\nexit 0\n');
+    const cmd = 'botmux-test-relative-path';
+    writeFileSync(join(dir, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    useFakeShell(`#!/bin/sh\necho "./${cmd}"\nexit 0\n`);
     const prevCwd = process.cwd();
     try {
       process.chdir(dir);
@@ -151,6 +153,12 @@ describe('resolveCommand shell output parsing', () => {
       process.env.PATH = prevPath;
       rmSync(cwdDir, { recursive: true, force: true });
     }
+  });
+
+  it('ignores alias description text containing a path separator', () => {
+    const cmd = 'botmux-test-alias-prose';
+    useFakeShell(`#!/bin/sh\necho "alias ${cmd}='/opt/fake/bin/${cmd} --flag'"\nexit 0\n`);
+    expect(resolveCommand(cmd)).toBe(cmd);
   });
 
   it('does not realpath an unresolved bare command against process.cwd()', () => {
@@ -235,6 +243,17 @@ describe('asynchronous shell discovery', () => {
       env: { HOME: dir, SHELL: shell, PATH: '/usr/bin:/bin' },
     })).toEqual({ resolved: './vendorCodex', inconclusive: false });
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('ignores alias description text containing a path separator', async () => {
+    const { dir } = fixture();
+    const cmd = 'botmux-test-async-alias-prose';
+    const shell = join(dir, 'alias-shell');
+    writeFileSync(shell, `#!/bin/sh\necho "alias ${cmd}='/opt/fake/bin/${cmd} --flag'"\nexit 0\n`);
+    chmodSync(shell, 0o755);
+    await expect(resolveCommandAsync(cmd, {
+      env: { HOME: dir, SHELL: shell, PATH: '/usr/bin:/bin' },
+    })).resolves.toEqual({ resolved: cmd, inconclusive: false });
   });
 
   it('keeps a timed-out shell inconclusive and releases the event loop', async () => {

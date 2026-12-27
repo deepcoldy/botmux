@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { locateExecutable } from '../../utils/executable.js';
+import { isExecutable, locateExecutable } from '../../utils/executable.js';
 import type { CliAdapter, CliId, StructuredBridgeSpec } from './types.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 export { cliSupportsConfigDir };
@@ -252,12 +252,19 @@ function commandProbeArgv(sh: string, flags: string, cmd: string, useSetsid = tr
 }
 
 function commandProbePath(stdout: string): string | undefined {
-  // `command -v` can print a relative path when PATH contains `.` or another
-  // relative directory. Canonicalize it against the probe process cwd so the
-  // result is a direct path reference instead of looking unresolved later.
-  const found = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-    .reverse().find(line => isExecutablePathReference(line));
-  return found ? resolve(found) : undefined;
+  const lines = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!isExecutablePathReference(line)) continue;
+    // Absolute output is the historical trusted form. Relative output can be
+    // a real PATH lookup (PATH=. or a relative PATH entry), but `command -v`
+    // can also print alias prose containing a path. Validate relative candidates
+    // against the filesystem so prose is not resolved into a bogus filename.
+    if (isAbsolute(line)) return line;
+    const resolved = resolve(line);
+    if (isExecutable(resolved)) return resolved;
+  }
+  return undefined;
 }
 
 /** macOS desktop apps bundle a standalone Codex binary even when `codex` is
