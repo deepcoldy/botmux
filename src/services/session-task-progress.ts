@@ -6,7 +6,7 @@
 //   2. 默认关闭（false），支持「全局设置 → 飞书卡片」开关 +「单 Bot 配置」显式覆盖。
 //   3. 仅当「本会话步骤数 >= N（默认 3）」或「存在 >= 1 个关联子话题 / 原生子会话」时才在
 //      流式卡与统一回复卡内渲染，简单短问答零打扰。
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
+import { closeSync, fstatSync, readdirSync, readSync, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import { buildDispatchTaskTree, type TaskTreeNodeState, type TaskTreeSessionRow } from '../core/dispatch-task-tree.js';
@@ -15,8 +15,16 @@ import type { DispatchRegistry } from '../core/dispatch-registry.js';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import { parseAntigravitySystemMessage } from './antigravity-transcript.js';
 import { parseCodexSubagentActivity } from './codex-transcript.js';
+import { CursorFooterRunTracker } from './cursor-footer-run.js';
 import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
-import { scanJsonlFromOffset } from './jsonl-cursor.js';
+import { scanJsonlFromFd } from './jsonl-cursor.js';
+import {
+  lstatNoFollowUnderRoot,
+  openSafeRegularFileFd,
+  pathComponentsUnderRoot,
+  readSafeBoundedFileSync,
+  statSafeRegularFile,
+} from './safe-transcript-open.js';
 import { readSessionsByRoots } from './session-store.js';
 import {
   readOpenTodosFromPath,
@@ -116,9 +124,17 @@ export function taskProgressDigest(snapshot: SessionTaskProgressSnapshot | null 
 // ── 原生 CLI 子会话（Subagent）增量折叠器 ────────────────────────────────────
 
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+const MAX_SUBAGENT_META_BYTES = 256 * 1024;
+const MAX_SUBAGENT_META_SCAN = 256;
+const MAX_DISPATCH_JSON_BYTES = 16 * 1024 * 1024;
 const SUBAGENT_CACHE_MAX = 4096;
 const MAX_DISPLAY_SUBAGENTS = 12;
+const MAX_FOLD_ITEMS = 512;
+const MAX_CODEX_AUX_ENTRIES = 1024;
+const MAX_NOTIFICATIONS_PER_ITEM = 64;
+const MAX_PENDING_AGY_LAUNCHES = 64;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function cleanLabel(raw: unknown, maxLen = 72): string {
   const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
@@ -290,9 +306,65 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
   };
 }
 
+function addBoundedSet(set: Set<string>, value: string, max: number): void {
+  if (set.has(value)) return;
+  set.add(value);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+function pruneSettledIndexMap(
+  index: Map<string, SubagentRecord>,
+  liveItems: Map<string, SubagentRecord>,
+  max: number,
+): void {
+  if (index.size <= max) return;
+  for (const [key, item] of index) {
+    if (index.size <= max) break;
+    if (liveItems.get(item.id) !== item || item.state !== 'running') {
+      index.delete(key);
+    }
+  }
+}
+
+function pruneSubagentFoldState(state: NativeSubagentFoldState): void {
+  if (state.items.size > MAX_FOLD_ITEMS) {
+    const evicted = new Set<SubagentRecord>();
+    for (const [id, item] of state.items) {
+      if (state.items.size <= MAX_FOLD_ITEMS) break;
+      if (item.state === 'running') continue;
+      state.items.delete(id);
+      evicted.add(item);
+      if (item.agentId && state.byAgentId.get(item.agentId) === item) {
+        state.byAgentId.delete(item.agentId);
+      }
+      if (state.byAgentId.get(id) === item) {
+        state.byAgentId.delete(id);
+      }
+    }
+    if (evicted.size > 0 && state.kind === 'codex') {
+      for (const [k, v] of state.byAgentId) {
+        if (evicted.has(v)) state.byAgentId.delete(k);
+      }
+      for (const [k, v] of state.codexSpawnCalls) {
+        if (evicted.has(v)) state.codexSpawnCalls.delete(k);
+      }
+    }
+  }
+  pruneSettledIndexMap(state.byAgentId, state.items, MAX_CODEX_AUX_ENTRIES);
+  pruneSettledIndexMap(state.codexSpawnCalls, state.items, MAX_CODEX_AUX_ENTRIES);
+}
+
 function bindCodexSubagent(state: NativeSubagentFoldState, item: SubagentRecord, id: string): void {
-  if (item.id !== id) {
-    state.items.delete(item.id);
+  const prevId = item.id;
+  if (prevId !== id) {
+    state.items.delete(prevId);
+    if (state.byAgentId.get(prevId) === item) {
+      state.byAgentId.delete(prevId);
+    }
     item.id = id;
     state.items.set(id, item);
   }
@@ -308,6 +380,7 @@ function settleCodexSubagent(
   if (item.state === status) return;
   item.state = status;
   item.codexSettlement = { turnId: fold.codexTurnId, atMs: eventTimeMs(entry) };
+  pruneSubagentFoldState(fold);
 }
 
 function rememberClaudeAgentId(
@@ -363,11 +436,18 @@ function settleClaudeTaskNotification(state: NativeSubagentFoldState, entry: any
   if (notifiedAtMs !== undefined && item.generationStartedAtMs !== undefined
     && notifiedAtMs < item.generationStartedAtMs) return;
   item.state = outcome;
+  if (observations.has(notice.fingerprint)) observations.delete(notice.fingerprint);
   observations.set(notice.fingerprint, generation);
+  while (observations.size > MAX_NOTIFICATIONS_PER_ITEM) {
+    const oldest = observations.keys().next().value;
+    if (oldest === undefined) break;
+    observations.delete(oldest);
+  }
   // 只认真实结算时间戳；没有时间戳时保持未知（undefined），由边界过滤 fail-open 保留，
   // 不能把 resume 下界当成完成时刻，否则会把本轮内才到达的无时间戳完成误过滤。
   const settledAtMs = eventTimeMs(entry);
   if (settledAtMs !== undefined) item.lastSettledAtMs = settledAtMs;
+  pruneSubagentFoldState(state);
 }
 
 /** SendMessage can revive a stopped Agent under its durable agentId. Reopen the
@@ -430,12 +510,19 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         const input = block.input && typeof block.input === 'object' ? block.input : {};
         const title = cleanLabel(input.description ?? input.prompt ?? '子会话任务');
         const assignee = cleanLabel(input.subagent_type ?? input.name ?? '', 32) || undefined;
+        const existing = state.items.get(id);
+        if (existing) {
+          if ((!existing.title || existing.title === '子会话任务') && title) existing.title = title;
+          if (!existing.assignee && assignee) existing.assignee = assignee;
+          continue;
+        }
         const startedAtMs = eventTimeMs(entry);
         state.items.set(id, {
           id, title: title || '子会话任务', ...(assignee ? { assignee } : {}), state: 'running',
           generation: 1,
           ...(startedAtMs !== undefined ? { generationStartedAtMs: startedAtMs } : {}),
         });
+        pruneSubagentFoldState(state);
       } else if (block?.type === 'tool_result') {
         const id = typeof block.tool_use_id === 'string' ? block.tool_use_id.trim() : '';
         const existing = id ? state.items.get(id) : undefined;
@@ -443,6 +530,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         if (block.is_error === true) {
           existing.state = 'failed';
           existing.lastSettledAtMs = eventTimeMs(entry);
+          pruneSubagentFoldState(state);
           continue;
         }
         const agentId = ackAgentIds.get(id) ?? structuredAgentId;
@@ -455,6 +543,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         }
         existing.state = 'done';
         existing.lastSettledAtMs = eventTimeMs(entry);
+        pruneSubagentFoldState(state);
       }
     }
     return;
@@ -496,7 +585,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       if (!item) return;
       if (activity.itemId !== undefined) {
         if (state.codexSeenInteracted.has(activity.itemId)) return;
-        state.codexSeenInteracted.add(activity.itemId);
+        addBoundedSet(state.codexSeenInteracted, activity.itemId, MAX_CODEX_AUX_ENTRIES);
       }
       // The call id is a one-shot reopen permission: consume it on the first
       // Interacted so the same id cannot reopen a settled row on replay.
@@ -547,6 +636,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         const item: SubagentRecord = { id: `call:${callId}`, title, assignee, state: 'running' };
         state.codexSpawnCalls.set(callId, item);
         state.items.set(item.id, item);
+        pruneSubagentFoldState(state);
       } else if (name === 'close_agent') {
         // Current Codex serializes the target as `target`; older records used
         // `id`/`agent_id`, and named collaboration agents may carry task_name.
@@ -559,7 +649,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
       } else if ((name === 'send_message' || name === 'followup_task') && callId) {
         // The matching Interacted activity carries this same call id; record it so
         // a completed row can reopen only for a real parent-triggered new turn.
-        state.codexMessageCalls.add(callId);
+        addBoundedSet(state.codexMessageCalls, callId, MAX_CODEX_AUX_ENTRIES);
       }
     } else if (payload.type === 'function_call_output') {
       const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
@@ -625,6 +715,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
     for (const [id, item] of state.items) {
       if (item.state !== 'running') state.items.delete(id);
     }
+    state.agyPendingLaunches.length = 0;
     return;
   }
   if (type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
@@ -642,6 +733,9 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           ...(typeName ? { assignee: typeName } : {}),
           ...(stepIndex !== undefined ? { stepIndex } : {}),
         });
+        if (state.agyPendingLaunches.length > MAX_PENDING_AGY_LAUNCHES) {
+          state.agyPendingLaunches.splice(0, state.agyPendingLaunches.length - MAX_PENDING_AGY_LAUNCHES);
+        }
       } else if (name === 'manage_subagents') {
         const action = decodeMaybeJson(args?.Action);
         const ids = decodeMaybeJson(args?.ConversationIds);
@@ -649,6 +743,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           for (const item of state.items.values()) {
             settleAntigravityChild(item, 'closed', entry);
           }
+          pruneSubagentFoldState(state);
         } else if (action === 'kill' && Array.isArray(ids)) {
           for (const id of ids) {
             if (typeof id === 'string' && state.items.has(id.toLowerCase())) {
@@ -656,6 +751,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
               settleAntigravityChild(item, 'closed', entry);
             }
           }
+          pruneSubagentFoldState(state);
         }
       }
     }
@@ -680,6 +776,7 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
           ...(picked.assignee ? { assignee: picked.assignee } : {}),
           state: 'running',
         });
+        pruneSubagentFoldState(state);
       }
     }
     return;
@@ -689,7 +786,10 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   if (systemRecord && typeof entry.content === 'string') {
     const { sender } = parseAntigravitySystemMessage(entry.content);
     const item = sender ? state.items.get(sender.toLowerCase()) : undefined;
-    if (item) settleAntigravityChild(item, 'reported', entry);
+    if (item) {
+      settleAntigravityChild(item, 'reported', entry);
+      pruneSubagentFoldState(state);
+    }
   }
 }
 
@@ -730,19 +830,90 @@ export function parseNativeSubagents(entries: any[], kind: TodoDialect): TaskPro
 interface SubagentCacheEntry {
   dev: number;
   ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
   offset: number;
+  writableTreeRoot?: string;
+  cursorFooter: boolean;
   fold: NativeSubagentFoldState;
 }
 const subagentFileCache = new Map<string, SubagentCacheEntry>();
+let subagentCacheMax = SUBAGENT_CACHE_MAX;
+let scanJsonlFromFdOverride: typeof scanJsonlFromFd | null = null;
+
+function touchSubagentCache(path: string, entry: SubagentCacheEntry): void {
+  if (subagentFileCache.has(path)) {
+    subagentFileCache.delete(path);
+  } else if (subagentFileCache.size >= subagentCacheMax) {
+    const oldest = subagentFileCache.keys().next().value;
+    if (oldest !== undefined) subagentFileCache.delete(oldest);
+  }
+  subagentFileCache.set(path, entry);
+}
 
 export function __resetTaskProgressCacheForTest(): void {
   subagentFileCache.clear();
+  subagentCacheMax = SUBAGENT_CACHE_MAX;
+  scanJsonlFromFdOverride = null;
+}
+
+export function __setSubagentCacheMaxForTest(max?: number): void {
+  subagentCacheMax = typeof max === 'number' && Number.isInteger(max) && max > 0
+    ? max
+    : SUBAGENT_CACHE_MAX;
+}
+
+export function __setScanJsonlFromFdForTest(fn: typeof scanJsonlFromFd | null): void {
+  scanJsonlFromFdOverride = fn;
+}
+
+export function __getTaskProgressCacheStatsForTest(path?: string): {
+  cacheSize: number;
+  keys: string[];
+  entry?: {
+    offset: number;
+    cursorFooter: boolean;
+    writableTreeRoot?: string;
+    itemsSize: number;
+    byAgentIdSize: number;
+    codexSpawnCallsSize: number;
+    codexMessageCallsSize: number;
+    codexSeenInteractedSize: number;
+    agyPendingLaunchesLength: number;
+    maxNotificationGenerationsSize: number;
+  };
+} {
+  const keys = [...subagentFileCache.keys()];
+  const hit = path ? subagentFileCache.get(path) : undefined;
+  if (!hit) return { cacheSize: subagentFileCache.size, keys };
+  let maxNotif = 0;
+  for (const item of hit.fold.items.values()) {
+    const size = item.notificationGenerations?.size ?? 0;
+    if (size > maxNotif) maxNotif = size;
+  }
+  return {
+    cacheSize: subagentFileCache.size,
+    keys,
+    entry: {
+      offset: hit.offset,
+      cursorFooter: hit.cursorFooter,
+      ...(hit.writableTreeRoot !== undefined ? { writableTreeRoot: hit.writableTreeRoot } : {}),
+      itemsSize: hit.fold.items.size,
+      byAgentIdSize: hit.fold.byAgentId.size,
+      codexSpawnCallsSize: hit.fold.codexSpawnCalls.size,
+      codexMessageCallsSize: hit.fold.codexMessageCalls.size,
+      codexSeenInteractedSize: hit.fold.codexSeenInteracted.size,
+      agyPendingLaunchesLength: hit.fold.agyPendingLaunches.length,
+      maxNotificationGenerationsSize: maxNotif,
+    },
+  };
 }
 
 function enrichNativeSubagentTodos(
   mainTranscriptPath: string,
   kind: TodoDialect,
   children: TaskProgressChildItem[],
+  writableTreeRoot?: string,
 ): TaskProgressChildItem[] {
   if (children.length === 0) return children;
   if (kind === 'antigravity') {
@@ -750,33 +921,56 @@ function enrichNativeSubagentTodos(
     const sysDir = dirname(logsDir);
     const convDir = dirname(sysDir);
     const brainRoot = dirname(convDir);
+    const childRoot = writableTreeRoot && pathComponentsUnderRoot(writableTreeRoot, brainRoot)
+      ? writableTreeRoot
+      : brainRoot;
     return children.map(child => {
-      if (!UUID_RE.test(child.id)) return child;
+      if (!UUID_EXACT_RE.test(child.id)) return child;
       const childLogs = join(brainRoot, child.id, '.system_generated', 'logs');
       const fullPath = join(childLogs, 'transcript_full.jsonl');
       const compactPath = join(childLogs, 'transcript.jsonl');
-      const target = isRegularFileNoFollow(fullPath) ? fullPath : isRegularFileNoFollow(compactPath) ? compactPath : null;
+      const target = statSafeRegularFile(fullPath, childRoot)
+        ? fullPath
+        : statSafeRegularFile(compactPath, childRoot)
+          ? compactPath
+          : null;
       if (!target) return child;
-      const todos = readOpenTodosFromPath(target, 'antigravity');
+      const todos = readOpenTodosFromPath(target, 'antigravity', { writableTreeRoot: childRoot });
       return todos ? { ...child, todos: { done: todos.done, total: todos.total } } : child;
     });
   }
   if (kind === 'claude') {
-    const subDir = join(dirname(mainTranscriptPath), basename(mainTranscriptPath, '.jsonl'), 'subagents');
-    if (!isDirectoryNoFollow(subDir)) return children;
+    const projectDir = dirname(mainTranscriptPath);
+    const subDir = join(projectDir, basename(mainTranscriptPath, '.jsonl'), 'subagents');
+    const subDirRoot = writableTreeRoot && pathComponentsUnderRoot(writableTreeRoot, projectDir)
+      ? writableTreeRoot
+      : projectDir;
+    if (!lstatNoFollowUnderRoot(subDirRoot, subDir, 'directory')) return children;
     let files: string[] = [];
     try {
-      files = readdirSync(subDir).filter(f => f.endsWith('.meta.json')).slice(0, 16);
+      files = readdirSync(subDir).filter(f => f.endsWith('.meta.json'));
     } catch {
       return children;
     }
+    if (files.length === 0) return children;
+    const neededIds = new Set(children.map(c => c.id));
+    files.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
     const byToolUseId = new Map<string, string>();
+    let scanned = 0;
     for (const metaFile of files) {
+      if (scanned >= MAX_SUBAGENT_META_SCAN || byToolUseId.size >= neededIds.size) break;
+      scanned++;
       const metaPath = join(subDir, metaFile);
-      if (!isRegularFileNoFollow(metaPath)) continue;
+      let raw: { content: Buffer; stat: Stats } | undefined;
       try {
-        const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { toolUseId?: string };
-        if (typeof meta?.toolUseId === 'string') {
+        raw = readSafeBoundedFileSync(metaPath, MAX_SUBAGENT_META_BYTES, subDirRoot);
+      } catch {
+        continue;
+      }
+      if (!raw) continue;
+      try {
+        const meta = JSON.parse(raw.content.toString('utf8')) as { toolUseId?: unknown };
+        if (typeof meta?.toolUseId === 'string' && neededIds.has(meta.toolUseId) && !byToolUseId.has(meta.toolUseId)) {
           byToolUseId.set(meta.toolUseId, join(subDir, metaFile.replace(/\.meta\.json$/, '.jsonl')));
         }
       } catch {
@@ -786,25 +980,20 @@ function enrichNativeSubagentTodos(
     if (byToolUseId.size === 0) return children;
     return children.map(child => {
       const jsonl = byToolUseId.get(child.id);
-      if (!jsonl || !isRegularFileNoFollow(jsonl)) return child;
-      const todos = readOpenTodosFromPath(jsonl, 'claude');
+      if (!jsonl) return child;
+      const todos = readOpenTodosFromPath(jsonl, 'claude', { writableTreeRoot: subDirRoot });
       return todos ? { ...child, todos: { done: todos.done, total: todos.total } } : child;
     });
   }
   return children;
 }
 
-function isRegularFileNoFollow(path: string): boolean {
+function isOffsetOnLineBoundary(fd: number, offset: number): boolean {
+  if (offset === 0) return true;
+  if (offset < 0) return false;
+  const probe = Buffer.allocUnsafe(1);
   try {
-    return lstatSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isDirectoryNoFollow(path: string): boolean {
-  try {
-    return lstatSync(path).isDirectory();
+    return readSync(fd, probe, 0, 1, offset - 1) === 1 && probe[0] === 0x0a;
   } catch {
     return false;
   }
@@ -824,56 +1013,123 @@ export function readSessionNativeSubagents(q: {
   const resolved = resolveTodoSessionTranscript(q);
   if (!resolved) return [];
 
-  const { path, dialect: kind } = resolved;
-  let st: Stats | null = null;
+  const { path, dialect: kind, writableTreeRoot } = resolved;
+  const cursorFooter = resolved.kind === 'cursor';
+  const scanFd = scanJsonlFromFdOverride ?? scanJsonlFromFd;
+
+  let fd: number | undefined;
+  let children: TaskProgressChildItem[];
   try {
-    st = statSync(path);
+    const opened = openSafeRegularFileFd(path, writableTreeRoot);
+    fd = opened.fd;
+    const st = opened.stat;
+    if (!st.isFile() || st.size > MAX_TRANSCRIPT_BYTES) {
+      subagentFileCache.delete(path);
+      return [];
+    }
+
+    const cached = subagentFileCache.get(path);
+    const sameIdentity = !!cached
+      && cached.dev === st.dev
+      && cached.ino === st.ino
+      && cached.fold.kind === kind
+      && cached.writableTreeRoot === writableTreeRoot
+      && cached.cursorFooter === cursorFooter;
+
+    if (sameIdentity && st.size >= cached.offset) {
+      if (st.size === cached.offset) {
+        if (st.mtimeMs === cached.mtimeMs && st.ctimeMs === cached.ctimeMs) {
+          touchSubagentCache(path, cached);
+          children = finalizeSubagentFold(cached.fold, q);
+        } else {
+          subagentFileCache.delete(path);
+          children = readColdSubagentsFromFd(fd, path, st, kind, q, { cursorFooter, writableTreeRoot });
+        }
+      } else if (isOffsetOnLineBoundary(fd, cached.offset)) {
+        let scanError = false;
+        const footerRun = new CursorFooterRunTracker();
+        const cursor = scanFd(fd, cached.offset, {
+          endOffset: st.size,
+          onLine: (line, lineStart) => {
+            foldSubagentJsonLine(cached.fold, line);
+            if (cursorFooter) footerRun.observeLine(line, lineStart);
+          },
+          onError: () => { scanError = true; },
+        });
+        const nextOffset = cursor
+          ? (cursorFooter ? (footerRun.start ?? cursor.newOffset) : cursor.newOffset)
+          : -1;
+        if (!cursor || scanError || nextOffset < cached.offset || nextOffset > st.size) {
+          subagentFileCache.delete(path);
+          const freshSt = fstatSync(fd);
+          if (!freshSt.isFile() || freshSt.size > MAX_TRANSCRIPT_BYTES) {
+            return [];
+          }
+          children = readColdSubagentsFromFd(fd, path, freshSt, kind, q, { cursorFooter, writableTreeRoot });
+        } else {
+          cached.offset = nextOffset;
+          cached.mtimeMs = st.mtimeMs;
+          cached.ctimeMs = st.ctimeMs;
+          touchSubagentCache(path, cached);
+          children = finalizeSubagentFold(cached.fold, q);
+        }
+      } else {
+        subagentFileCache.delete(path);
+        children = readColdSubagentsFromFd(fd, path, st, kind, q, { cursorFooter, writableTreeRoot });
+      }
+    } else {
+      subagentFileCache.delete(path);
+      children = readColdSubagentsFromFd(fd, path, st, kind, q, { cursorFooter, writableTreeRoot });
+    }
   } catch {
-    st = null;
-  }
-  if (!st || !st.isFile() || st.size > MAX_TRANSCRIPT_BYTES) {
     subagentFileCache.delete(path);
     return [];
-  }
-
-  const cached = subagentFileCache.get(path);
-  if (cached && cached.dev === st.dev && cached.ino === st.ino && cached.fold.kind === kind && st.size >= cached.offset) {
-    if (st.size > cached.offset) {
-      let scanError = false;
-      const cursor = scanJsonlFromOffset(path, cached.offset, {
-        endOffset: st.size,
-        onLine: line => foldSubagentJsonLine(cached.fold, line),
-        onError: () => { scanError = true; },
-      });
-      if (!cursor || scanError) {
-        subagentFileCache.delete(path);
-        return readColdSubagents(path, st, kind, q);
-      }
-      cached.offset = cursor.newOffset;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
     }
-    return enrichNativeSubagentTodos(path, kind, finalizeSubagentFold(cached.fold, q));
   }
 
-  return enrichNativeSubagentTodos(path, kind, readColdSubagents(path, st, kind, q));
+  return enrichNativeSubagentTodos(path, kind, children, writableTreeRoot);
 }
 
-function readColdSubagents(path: string, st: Stats, kind: TodoDialect, boundary: SubagentTurnBoundary): TaskProgressChildItem[] {
+function readColdSubagentsFromFd(
+  fd: number,
+  path: string,
+  st: Stats,
+  kind: TodoDialect,
+  boundary: SubagentTurnBoundary,
+  opts: { cursorFooter: boolean; writableTreeRoot?: string },
+): TaskProgressChildItem[] {
   const fold = newSubagentFoldState(kind);
   let scanError = false;
-  const cursor = scanJsonlFromOffset(path, 0, {
+  const footerRun = new CursorFooterRunTracker();
+  const scanFd = scanJsonlFromFdOverride ?? scanJsonlFromFd;
+  const cursor = scanFd(fd, 0, {
     endOffset: st.size,
-    onLine: line => foldSubagentJsonLine(fold, line),
+    onLine: (line, lineStart) => {
+      foldSubagentJsonLine(fold, line);
+      if (opts.cursorFooter) footerRun.observeLine(line, lineStart);
+    },
     onError: () => { scanError = true; },
   });
-  if (!cursor || scanError) {
+  const nextOffset = cursor
+    ? (opts.cursorFooter ? (footerRun.start ?? cursor.newOffset) : cursor.newOffset)
+    : -1;
+  if (!cursor || scanError || nextOffset < 0 || nextOffset > st.size) {
     subagentFileCache.delete(path);
     return [];
   }
-  if (subagentFileCache.size >= SUBAGENT_CACHE_MAX && !subagentFileCache.has(path)) {
-    const oldest = subagentFileCache.keys().next().value;
-    if (oldest !== undefined) subagentFileCache.delete(oldest);
-  }
-  subagentFileCache.set(path, { dev: st.dev, ino: st.ino, offset: cursor.newOffset, fold });
+  touchSubagentCache(path, {
+    dev: st.dev,
+    ino: st.ino,
+    mtimeMs: st.mtimeMs,
+    ctimeMs: st.ctimeMs,
+    offset: nextOffset,
+    writableTreeRoot: opts.writableTreeRoot,
+    cursorFooter: opts.cursorFooter,
+    fold,
+  });
   return finalizeSubagentFold(fold, boundary);
 }
 
@@ -889,10 +1145,16 @@ function foldSubagentJsonLine(fold: NativeSubagentFoldState, line: string): void
 
 // ── 跨话题派发子话题（botmux dispatch）进度读取 ──────────────────────────────
 
-function readJsonRecordSafe(path: string): Record<string, unknown> {
-  if (!existsSync(path)) return {};
+function readJsonRecordSafe(path: string, baseDir: string): Record<string, unknown> {
+  let raw: { content: Buffer; stat: Stats } | undefined;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+    raw = readSafeBoundedFileSync(path, MAX_DISPATCH_JSON_BYTES, baseDir);
+  } catch {
+    return {};
+  }
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw.content.toString('utf8'));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? parsed as Record<string, unknown>
       : {};
@@ -909,7 +1171,7 @@ export function collectDispatchedSubtopicProgress(opts: {
   brand?: Brand;
   fresh?: boolean;
 }): TaskProgressChildItem[] {
-  const registry = readJsonRecordSafe(join(opts.dataDir, 'orchestrate-dispatch.json')) as DispatchRegistry;
+  const registry = readJsonRecordSafe(join(opts.dataDir, 'orchestrate-dispatch.json'), opts.dataDir) as DispatchRegistry;
   const orchRoots = new Set<string>();
   for (const [root, raw] of Object.entries(registry)) {
     if (raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -919,18 +1181,29 @@ export function collectDispatchedSubtopicProgress(opts: {
   }
   if (orchRoots.size === 0) return [];
 
-  const cardsStore = readJsonRecordSafe(join(opts.dataDir, DISPATCH_TASK_TREE_CARDS_FILE));
+  const cardsStore = readJsonRecordSafe(join(opts.dataDir, DISPATCH_TASK_TREE_CARDS_FILE), opts.dataDir);
   const cardRec = cardsStore[opts.orchSessionId];
-  const threadIds = cardRec && typeof cardRec === 'object' && !Array.isArray(cardRec)
-    && (cardRec as Record<string, unknown>).threadIds
-    && typeof (cardRec as Record<string, unknown>).threadIds === 'object'
-    ? (cardRec as { threadIds: Record<string, string> }).threadIds
+  const rawThreadIds = cardRec && typeof cardRec === 'object' && !Array.isArray(cardRec)
+    ? (cardRec as Record<string, unknown>).threadIds
     : undefined;
 
   const childSessions = readSessionsByRoots(orchRoots, { dataDir: opts.dataDir });
-  const mergedThreadIds: Record<string, string> = { ...(threadIds ?? {}) };
+  const mergedThreadIds: Record<string, string> = {};
+  if (rawThreadIds && typeof rawThreadIds === 'object' && !Array.isArray(rawThreadIds)) {
+    for (const [key, value] of Object.entries(rawThreadIds as Record<string, unknown>)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (typeof value === 'string' && value.trim()) {
+        mergedThreadIds[key] = value;
+      }
+    }
+  }
   for (const s of childSessions) {
-    if (s.rootMessageId && !mergedThreadIds[s.rootMessageId] && isNativeTopicId(s.larkThreadId)) {
+    if (s.rootMessageId
+      && s.rootMessageId !== '__proto__'
+      && s.rootMessageId !== 'constructor'
+      && s.rootMessageId !== 'prototype'
+      && !Object.hasOwn(mergedThreadIds, s.rootMessageId)
+      && isNativeTopicId(s.larkThreadId)) {
       mergedThreadIds[s.rootMessageId] = s.larkThreadId;
     }
   }
