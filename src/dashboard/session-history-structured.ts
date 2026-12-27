@@ -56,19 +56,30 @@ import { InvalidLocalHistoryCursorError } from './session-history-local.js';
 import type { Session } from '../types.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
 
-// Lazily shared default protection boundary for direct reaction/card probes
-// that do not inject a checker. Reads the same durable index the daemon writer
-// uses (config.session.dataDir). A read/construction failure is fail-closed by
-// the caller (the batch throws and every id is treated as protected).
+// Lazily shared default protection boundary for direct reaction/card/media/
+// merge-forward probes that do not inject a checker. Tracks config.session.dataDir
+// so runtime or test dataDir changes never read a stale store. A read/construction
+// failure is fail-closed by every caller.
 let defaultProtectionStore: ProtectedResultStore | undefined;
-function defaultProtectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
-  defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
-  return defaultProtectionStore.protectedMessageIds(messageIds, chatId);
+let defaultProtectionStoreDir: string | undefined;
+function getDefaultProtectionStore(): ProtectedResultStore {
+  const dataDir = config.session.dataDir;
+  if (!defaultProtectionStore || defaultProtectionStoreDir !== dataDir) {
+    defaultProtectionStore = new ProtectedResultStore(dataDir);
+    defaultProtectionStoreDir = dataDir;
+  }
+  return defaultProtectionStore;
 }
-/** Synchronous authoritative re-redaction for the send-time finalize. */
+function defaultProtectedMessageIds(messageIds: readonly string[], chatId?: string): Set<string> {
+  return getDefaultProtectionStore().protectedMessageIds(messageIds, chatId);
+}
+/** Synchronous authoritative re-redaction for send-time finalize and merge-forward. */
 function defaultRedactMessage(raw: unknown, chatId?: string): unknown {
-  defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
-  return defaultProtectionStore.redactMessage(raw as never, chatId);
+  return getDefaultProtectionStore().redactMessage(raw as never, chatId);
+}
+/** Authoritative protected-result resource readability guard for media proxy. */
+function defaultAssertResourceReadable(messageId: string, resourceKey: string, chatId?: string): void {
+  getDefaultProtectionStore().assertResourceReadable(messageId, resourceKey, chatId);
 }
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
@@ -1820,11 +1831,130 @@ export interface SessionHistoryRouteDeps {
    * fail-closed (treat the fence as active).
    */
   chatFenceActive?: (chatId?: string) => boolean | Promise<boolean>;
+  /**
+   * Authoritative protected-result check for media resource proxy downloads.
+   * Throws or rejects when the message or resource is protected/fenced. When
+   * absent, delegates to the durable ProtectedResultStore on config.session.dataDir;
+   * any construction or check error fails closed (403).
+   */
+  assertResourceReadable?: (messageId: string, resourceKey: string, chatId?: string) => void | Promise<void>;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(body));
+}
+
+function classifyProtectedRawMessage(
+  redactNow: (raw: any, chatId?: string) => unknown,
+  rawMsg: any,
+  chatId?: string,
+): { masked: boolean; redacted: any; fence: boolean } {
+  try {
+    const redacted = redactNow(rawMsg, chatId);
+    const masked = redacted !== rawMsg;
+    return {
+      masked,
+      redacted: masked ? redacted : rawMsg,
+      fence: masked && (redacted as { __protectionFence?: boolean })?.__protectionFence === true,
+    };
+  } catch {
+    // Redactor unavailable: fail closed with a generic canonical mask.
+    return { masked: true, redacted: undefined, fence: false };
+  }
+}
+
+function buildProtectedPlaceholderMessage(
+  rawMsg: any,
+  decision: { redacted: any; fence: boolean },
+): StructuredHistoryMessage {
+  const mid = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
+  if (decision.redacted && typeof decision.redacted === 'object') {
+    const built = buildStructuredHistoryMessage(decision.redacted, {
+      cardSnapshot: undefined,
+      resolvedCard: null,
+    });
+    return toProtectedProjection(built, decision.fence);
+  }
+  return toProtectedProjection({
+    messageId: mid,
+    senderId: '',
+    senderType: 'unknown',
+    msgType: 'text',
+    content: PROTECTED_RESULT_PLACEHOLDER,
+    createTime: typeof rawMsg?.create_time === 'string' ? Number(rawMsg.create_time) || undefined : undefined,
+    parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
+  }, decision.fence);
+}
+
+/**
+ * Probe BOTH representations of a resolved card (B-side structuredContent and
+ * A-side visible text) against the protected-result redactor. Any mask or
+ * redactor exception fails closed so neither the card nor its A-side text can
+ * leak into the response or snapshot cache.
+ */
+function isResolvedCardProtected(
+  redactCard: (raw: {
+    message_id: string;
+    chat_id?: string;
+    msg_type: string;
+    body: { content: string };
+  }, chatId?: string) => unknown,
+  messageId: string,
+  resolved: { text?: string; structuredContent?: string },
+  chatId?: string,
+): boolean {
+  if (resolved.structuredContent) {
+    const cardRaw = {
+      message_id: messageId,
+      ...(chatId ? { chat_id: chatId } : {}),
+      msg_type: 'interactive',
+      body: { content: resolved.structuredContent },
+    };
+    try {
+      const cardProbe = redactCard(cardRaw, chatId);
+      if (cardProbe !== cardRaw
+        || (cardProbe && typeof cardProbe === 'object'
+          && (cardProbe as { msg_type?: string }).msg_type === 'text')) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  if (typeof resolved.text === 'string' && resolved.text.length > 0) {
+    const textRaw = {
+      message_id: messageId,
+      ...(chatId ? { chat_id: chatId } : {}),
+      msg_type: 'text',
+      body: { content: JSON.stringify({ text: resolved.text }) },
+    };
+    try {
+      const textProbe = redactCard(textRaw, chatId);
+      if (textProbe !== textRaw) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function isMediaResourceReadable(
+  assertReadable: (messageId: string, resourceKey: string, chatId?: string) => void | Promise<void>,
+  candidateMessageIds: readonly string[],
+  resourceKey: string,
+  chatId?: string,
+): Promise<boolean> {
+  const uniqueIds = [...new Set(candidateMessageIds.filter(id => Boolean(id)))];
+  if (uniqueIds.length === 0) return false;
+  for (const mid of uniqueIds) {
+    try {
+      await assertReadable(mid, resourceKey, chatId);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function collectPartResourceKeys(parts: readonly HistoryMessagePart[] | undefined): string[] {
@@ -1880,8 +2010,11 @@ function registerHistoryAccess(
   messages: readonly StructuredHistoryMessage[],
   threadId?: string,
 ): void {
+  const allowedIds: string[] = [];
   for (const message of messages) {
     if (!message.messageId) continue;
+    if (message.protectedRedacted === true || message.protectionFence === true) continue;
+    allowedIds.push(message.messageId);
     const resourceKeys = [
       ...collectPartResourceKeys(message.parts),
       ...collectCardResourceKeys(message.card),
@@ -1890,7 +2023,7 @@ function registerHistoryAccess(
       registry.recordResource(session.sessionId, session.chatId, message.messageId, key, []);
     }
   }
-  registry.recordMessages(session.sessionId, session.chatId, messages.map(message => message.messageId), threadId);
+  registry.recordMessages(session.sessionId, session.chatId, allowedIds, threadId);
 }
 
 /** `GET /api/sessions/:sessionId/history` */
@@ -2037,41 +2170,10 @@ export async function handleSessionHistoryGet(
           // placeholder, so probe BOTH sides before adopting any resolver output.
           // A masked/redactor-throw result withholds the whole descriptor (never
           // take the "preserve A-side text" fallback).
-          let cardWithheld = false;
-          if (resolved && deps.redactCardMessage) {
-            if (resolved.structuredContent) {
-              try {
-                const cardProbe = deps.redactCardMessage({
-                  message_id: mid,
-                  ...(session.chatId ? { chat_id: session.chatId } : {}),
-                  msg_type: 'interactive',
-                  body: { content: resolved.structuredContent },
-                }, session.chatId);
-                if (cardProbe && typeof cardProbe === 'object'
-                  && (cardProbe as { msg_type?: string }).msg_type === 'text') {
-                  cardWithheld = true;
-                }
-              } catch {
-                cardWithheld = true;
-              }
-            }
-            // A-side plain-text summary: the general redactor returns the SAME
-            // raw reference when allowed and a fresh masked object when redacted.
-            if (!cardWithheld && typeof resolved.text === 'string' && resolved.text.length > 0) {
-              const textRaw = {
-                message_id: mid,
-                ...(session.chatId ? { chat_id: session.chatId } : {}),
-                msg_type: 'text',
-                body: { content: JSON.stringify({ text: resolved.text }) },
-              };
-              try {
-                const textProbe = deps.redactCardMessage(textRaw as never, session.chatId);
-                if (textProbe !== textRaw) cardWithheld = true;
-              } catch {
-                cardWithheld = true;
-              }
-            }
-          }
+          const redactCard = deps.redactCardMessage ?? deps.redactMessage ?? defaultRedactMessage;
+          const cardWithheld = resolved
+            ? isResolvedCardProtected(redactCard, mid, resolved, session.chatId)
+            : false;
           // Do not positively cache the upgrade placeholder (including its JSON
           // B-face): pinning it would suppress later real resolution. Only a
           // write that wins revision + version CAS may be used as a resolved card.
@@ -2114,7 +2216,6 @@ export async function handleSessionHistoryGet(
         resolvedCard: msgId ? (resolvedCards.get(msgId) ?? null) : null,
       });
     });
-    registerHistoryAccess(registry, session, structured, page.threadId);
 
     // The slow first-paint card resolution / enrichment can span protection
     // state transitions (pending fence -> delivered durable, or a fence begun in
@@ -2125,20 +2226,7 @@ export async function handleSessionHistoryGet(
     // open a check-then-act window, and it reuses the canonical projection (no
     // mentions / parent / root / thread references survive).
     const redactNow: (raw: any, chatId?: string) => unknown = deps.redactMessage ?? defaultRedactMessage;
-    const classifyLive = (rawMsg: any): { masked: boolean; redacted: any; fence: boolean } => {
-      try {
-        const redacted = redactNow(rawMsg, session.chatId);
-        const masked = redacted !== rawMsg;
-        return {
-          masked,
-          redacted: masked ? redacted : rawMsg,
-          fence: masked && (redacted as { __protectionFence?: boolean })?.__protectionFence === true,
-        };
-      } catch {
-        // Redactor unavailable: fail closed with a generic canonical mask.
-        return { masked: true, redacted: undefined, fence: false };
-      }
-    };
+    const classifyLive = (rawMsg: any) => classifyProtectedRawMessage(redactNow, rawMsg, session.chatId);
 
     const preProtection = new Map<string, ReturnType<typeof classifyLive>>();
     for (const rawMsg of page.messages) {
@@ -2181,25 +2269,7 @@ export async function handleSessionHistoryGet(
       const mid = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
       const decision = classifyLive(rawMsg);
       if (decision.masked) {
-        let canonical: StructuredHistoryMessage;
-        if (decision.redacted && typeof decision.redacted === 'object') {
-          const built = buildStructuredHistoryMessage(decision.redacted, {
-            cardSnapshot: undefined,
-            resolvedCard: null,
-          });
-          canonical = toProtectedProjection(built, decision.fence);
-        } else {
-          canonical = toProtectedProjection({
-            messageId: mid,
-            senderId: '',
-            senderType: 'unknown',
-            msgType: 'text',
-            content: PROTECTED_RESULT_PLACEHOLDER,
-            createTime: typeof rawMsg?.create_time === 'string' ? Number(rawMsg.create_time) || undefined : undefined,
-            parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
-          }, decision.fence);
-        }
-        return { ...canonical, reactions: [] };
+        return { ...buildProtectedPlaceholderMessage(rawMsg, decision), reactions: [] };
       }
       const row = enrichedById.get(mid) ?? structured.find(m => m.messageId === mid)!;
       if (reactionWithheldIds.has(mid)) return { ...row, reactions: [] };
@@ -2211,6 +2281,11 @@ export async function handleSessionHistoryGet(
       // browser's on-demand hydration still fires (do not fabricate an empty array).
       return row;
     });
+
+    // Only register access-whitelist entries AFTER send-time redaction so a
+    // message/resource that is protected (or becomes protected mid-flight) never
+    // enters the verified session registry.
+    registerHistoryAccess(registry, session, messages, page.threadId);
 
     const responseBody = {
       ok: true,
@@ -2300,7 +2375,9 @@ export async function handleSessionHistoryReactionsGet(
       ? snapshot.messages as StructuredHistoryMessage[]
       : [];
     protectedIds = new Set(
-      cachedMessages.filter(m => m?.protectedRedacted === true).map(m => m.messageId),
+      cachedMessages
+        .filter(m => m?.protectedRedacted === true || m?.protectionFence === true)
+        .map(m => m.messageId),
     );
   } catch {
     return sendJson(res, 200, { ok: true, reactionsByMessageId: {} });
@@ -2403,6 +2480,7 @@ export async function handleSessionHistoryCardsGet(
   }
 
   const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;
+  const redactCard = deps.redactCardMessage ?? deps.redactMessage ?? defaultRedactMessage;
   const cardsByMessageId: Record<string, { card: HistoryCardData; content: string }> = {};
   const workers = Math.min(CARD_RESOLVE_CONCURRENCY, authorizedIds.length);
   let cursor = 0;
@@ -2418,23 +2496,11 @@ export async function handleSessionHistoryCardsGet(
         signal,
       }).catch(() => null);
       if (!resolved?.structuredContent) continue;
-      // Protected-result boundary: a masked card must never be returned by the
-      // hydration endpoint (which otherwise bypasses the list-path redaction).
-      // Fail closed when the redactor throws.
-      if (deps.redactCardMessage) {
-        try {
-          const probe = deps.redactCardMessage({
-            message_id: mid,
-            ...(session.chatId ? { chat_id: session.chatId } : {}),
-            msg_type: 'interactive',
-            body: { content: resolved.structuredContent },
-          }, session.chatId);
-          if (probe && typeof probe === 'object' && (probe as { msg_type?: string }).msg_type === 'text') {
-            continue;
-          }
-        } catch {
-          continue;
-        }
+      // Protected-result boundary: probe BOTH structuredContent (B-side) and
+      // resolved.text (A-side) using the configured redactor or durable default
+      // store. Any match or redactor exception fails closed (skip & never cache).
+      if (isResolvedCardProtected(redactCard, mid, resolved, session.chatId)) {
+        continue;
       }
       // Skip the upgrade placeholder (JSON B-face included) but keep real cards
       // that only mention the notice in passing (structural distinction).
@@ -2483,11 +2549,44 @@ export async function handleSessionHistoryMergeForwardGet(
     return sendJson(res, ownership.status, { ok: false, error: ownership.error });
   }
 
+  const redactNow: (raw: any, chatId?: string) => unknown = deps.redactMessage ?? defaultRedactMessage;
+  const redactCard = deps.redactCardMessage ?? redactNow;
+  const outerRaw = ownership.detail?.items?.[0] ?? {
+    message_id: messageId,
+    chat_id: session.chatId,
+    msg_type: 'merge_forward',
+    body: { content: '{}' },
+  };
+
+  // Protected-result boundary for the outer merge_forward container: refuse to
+  // expand or register any descendant resource when the outer message itself
+  // (or an active chat fence) is protected. Fail closed on any checker error.
+  const isOuterProtectedSync = (): boolean => {
+    if (outerRaw?.__protectedRedacted === true || outerRaw?.__protectionFence === true) return true;
+    return classifyProtectedRawMessage(redactNow, outerRaw, session.chatId).masked;
+  };
+  let outerProtected = isOuterProtectedSync();
+  if (!outerProtected && deps.protectedMessageIds) {
+    try {
+      const flagged = new Set(await deps.protectedMessageIds([messageId], session.chatId));
+      if (flagged.has(messageId)) outerProtected = true;
+    } catch {
+      outerProtected = true;
+    }
+  }
+  if (outerProtected) {
+    return sendJson(res, 403, { ok: false, error: 'protected_result_read_denied' });
+  }
+
   const fetchItems = deps.fetchMergeForwardItems ?? fetchMergeForwardItems;
   try {
     const allItems = await fetchItems(appId, messageId);
     const childrenByParent = new Map<string, any[]>();
+    const rawById = new Map<string, any>();
     for (const item of allItems) {
+      if (typeof item?.message_id === 'string' && item.message_id) {
+        rawById.set(item.message_id, item);
+      }
       const parent = typeof item?.upper_message_id === 'string' ? item.upper_message_id : '';
       if (!parent) continue;
       const list = childrenByParent.get(parent) ?? [];
@@ -2495,13 +2594,52 @@ export async function handleSessionHistoryMergeForwardGet(
       childrenByParent.set(parent, list);
     }
 
+    const pendingResources: Array<{ subId: string; resourceKeys: string[]; fallbackIds: string[] }> = [];
+    const snapshotJsonById = new Map<string, string>();
     const MAX_DEPTH = 5;
     const walk = (parentId: string, depth: number, ancestors: string[]): StructuredHistoryMessage[] => {
       const children = childrenByParent.get(parentId) ?? [];
       const out: StructuredHistoryMessage[] = [];
       for (const item of children) {
         const subId = typeof item?.message_id === 'string' ? item.message_id : '';
-        const snapshot = item?.msg_type === 'interactive' && subId ? getCardSnapshotEntry(subId) : undefined;
+        const preMasked = item?.__protectedRedacted === true || item?.__protectionFence === true;
+        const decision = classifyProtectedRawMessage(redactNow, item, session.chatId);
+
+        let snapshot: CardSnapshotEntry | undefined;
+        let snapshotMasked = false;
+        if (!preMasked && !decision.masked && item?.msg_type === 'interactive' && subId) {
+          const candidate = getCardSnapshotEntry(subId);
+          if (candidate) {
+            let serializedCard: string | undefined;
+            try {
+              serializedCard = JSON.stringify(candidate.card);
+            } catch {
+              snapshotMasked = true;
+            }
+            if (!snapshotMasked && serializedCard !== undefined) {
+              if (isResolvedCardProtected(redactCard, subId, { structuredContent: serializedCard }, session.chatId)) {
+                snapshotMasked = true;
+              } else {
+                snapshot = candidate;
+                snapshotJsonById.set(subId, serializedCard);
+              }
+            }
+          }
+        }
+
+        if (preMasked || decision.masked || snapshotMasked) {
+          const maskedMsg = decision.masked
+            ? buildProtectedPlaceholderMessage(item, decision)
+            : snapshotMasked
+              ? buildProtectedPlaceholderMessage(item, { redacted: undefined, fence: false })
+              : toProtectedProjection(
+                buildStructuredHistoryMessage(item, { cardSnapshot: undefined, resolvedCard: null }),
+                item?.__protectionFence === true,
+              );
+          out.push(maskedMsg);
+          continue;
+        }
+
         const msg = buildStructuredHistoryMessage(item, { cardSnapshot: snapshot });
 
         // Keep the outer forward `messageId` (verified in this session's chat) as
@@ -2513,17 +2651,8 @@ export async function handleSessionHistoryMergeForwardGet(
           ...collectPartResourceKeys(msg.parts),
           ...collectCardResourceKeys(msg.card),
         ];
-        if (subId) {
-          for (const rk of resKeys) {
-            registry.recordResource(
-              session.sessionId,
-              session.chatId,
-              subId,
-              rk,
-              fallbackIds,
-              messageId,
-            );
-          }
+        if (subId && resKeys.length > 0) {
+          pendingResources.push({ subId, resourceKeys: resKeys, fallbackIds });
         }
 
         if (item?.msg_type === 'merge_forward' && subId && depth < MAX_DEPTH) {
@@ -2544,10 +2673,58 @@ export async function handleSessionHistoryMergeForwardGet(
       listChatBotMembers: deps.listChatBotMembers,
     });
 
+    // Send-time critical section: synchronously re-verify outer + every child
+    // before registering resource whitelist entries or writing the response so a
+    // protection transition during async fetch/enrichment cannot leak data.
+    if (isOuterProtectedSync()) {
+      return sendJson(res, 403, { ok: false, error: 'protected_result_read_denied' });
+    }
+    const allowedSubIds = new Set<string>();
+    const finalizeTree = (nodes: StructuredHistoryMessage[]): StructuredHistoryMessage[] => nodes.map(node => {
+      if (node.protectedRedacted === true || node.protectionFence === true) {
+        return toProtectedProjection(node, node.protectionFence === true);
+      }
+      const rawItem = rawById.get(node.messageId) ?? {
+        message_id: node.messageId,
+        chat_id: session.chatId,
+        msg_type: node.msgType,
+        body: { content: node.content },
+      };
+      const decision = classifyProtectedRawMessage(redactNow, rawItem, session.chatId);
+      if (decision.masked) {
+        return buildProtectedPlaceholderMessage(rawItem, decision);
+      }
+      const snapshotJson = snapshotJsonById.get(node.messageId);
+      if (snapshotJson !== undefined
+        && isResolvedCardProtected(redactCard, node.messageId, { structuredContent: snapshotJson }, session.chatId)) {
+        return buildProtectedPlaceholderMessage(rawItem, { redacted: undefined, fence: false });
+      }
+      if (node.messageId) allowedSubIds.add(node.messageId);
+      if (node.children?.length) {
+        return { ...node, children: finalizeTree(node.children) };
+      }
+      return node;
+    });
+
+    const finalMessages = finalizeTree(enriched);
+    for (const entry of pendingResources) {
+      if (!allowedSubIds.has(entry.subId)) continue;
+      for (const rk of entry.resourceKeys) {
+        registry.recordResource(
+          session.sessionId,
+          session.chatId,
+          entry.subId,
+          rk,
+          entry.fallbackIds,
+          messageId,
+        );
+      }
+    }
+
     sendJson(res, 200, {
       ok: true,
       messageId,
-      messages: enriched,
+      messages: finalMessages,
     });
   } catch (err: unknown) {
     sendJson(res, 502, { ok: false, error: deps.errorText(err) });
@@ -2594,6 +2771,16 @@ export async function handleSessionHistoryMediaGet(
     return sendJson(res, ownership.status, { ok: false, error: ownership.error });
   }
 
+  const assertReadable = deps.assertResourceReadable ?? defaultAssertResourceReadable;
+  const candidateMessageIds = [
+    messageId,
+    ...(ownership.primaryMessageId ? [ownership.primaryMessageId] : []),
+    ...ownership.fallbackMessageIds,
+  ];
+  if (!(await isMediaResourceReadable(assertReadable, candidateMessageIds, resourceKey, session.chatId))) {
+    return sendJson(res, 403, { ok: false, error: 'protected_result_resource_read_denied' });
+  }
+
   const cacheKey = `${appId}:${session.sessionId}:${messageId}:${resourceType}:${resourceKey}`;
   const cached = mediaProxyCache.get(cacheKey);
   if (cached) {
@@ -2627,6 +2814,9 @@ export async function handleSessionHistoryMediaGet(
       return sendJson(res, 413, { ok: false, error: 'media_too_large', maxBytes: MAX_MEDIA_PROXY_BYTES });
     }
     const body = readFileSync(savePath);
+    if (!(await isMediaResourceReadable(assertReadable, candidateMessageIds, resourceKey, session.chatId))) {
+      return sendJson(res, 403, { ok: false, error: 'protected_result_resource_read_denied' });
+    }
     const mime = detectMediaMime(body, fileName);
     mediaProxyCache.set(cacheKey, body, mime);
     const headers = buildMediaResponseHeaders(body, { fileName, forceDownload });
