@@ -434,7 +434,9 @@ export function buildMonitoringDiagnosticSummary(
   // threshold comparison clamps at zero.
   const rawAgeMs = hasSampleTime ? generatedAt - Number(sampledAt) : undefined;
   const displayAgeMs = rawAgeMs ?? (Number.isFinite(Number(sampleHealth?.ageMs)) ? Number(sampleHealth!.ageMs) : undefined);
-  const ageForThreshold = rawAgeMs == null ? undefined : Math.max(0, rawAgeMs);
+  // Threshold must also apply to the server-provided ageMs fallback when
+  // sampledAt is absent; clamp negative clock-skew ages to zero for compare.
+  const ageForThreshold = displayAgeMs == null ? undefined : Math.max(0, displayAgeMs);
   const serverStatus = sampleHealth?.status;
   let sampleStatus: string;
   if (!supported || serverStatus === 'unsupported') {

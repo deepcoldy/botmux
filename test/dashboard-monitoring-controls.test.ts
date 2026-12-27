@@ -363,8 +363,7 @@ describe('monitoring diagnostic summary & redaction', () => {
     expect(summary).toContain('["token"]=[REDACTED]');
   });
 
-  it('never downgrades a daemon stale verdict when the client clock is behind', () => {
-    const { current, history } = makeRichSnapshot();
+  it('never downgrades a daemon stale verdict when the client clock is behind', () => {    const { current, history } = makeRichSnapshot();
     current.sampledAt = 1_760_000_000_000;
     current.runtime = {
       ...current.runtime,
@@ -392,6 +391,22 @@ describe('monitoring diagnostic summary & redaction', () => {
     expect(summary).toContain('Sample: stale');
     expect(summary).toContain('age 43m');
     expect(summary).not.toContain('fresh (age 4s)');
+  });
+
+  it('applies the stale threshold to server ageMs when sampledAt is absent', () => {
+    const { current, history } = makeRichSnapshot();
+    delete current.sampledAt;
+    current.runtime = {
+      ...current.runtime,
+      sampleHealth: { status: 'fresh', ageMs: 60_000, intervalMs: 10_000 },
+    };
+    const summary = buildMonitoringDiagnosticSummary(current, history, {
+      locale: 'en',
+      generatedAt: 1_760_000_000_000,
+    });
+    expect(summary).toContain('Sample: stale');
+    expect(summary).toContain('age 1m');
+    expect(summary).not.toContain('Sample: fresh');
   });
 
   it('builds a redacted structured Markdown diagnostic report in Chinese and English', () => {
