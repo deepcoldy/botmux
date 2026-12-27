@@ -2,7 +2,13 @@ import { type SpawnSyncReturns } from 'node:child_process';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
+import {
+  dispatchRelayTimeoutMs,
+  isNewTopicRepoDispatch,
+  parseDispatchArgs,
+  topicDispatchDirectory,
+  validateNewTopicRepoDispatchArgs,
+} from '../src/cli/dispatch-args.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 describe('parseDispatchArgs', () => {
@@ -222,5 +228,52 @@ describe('parseDispatchArgs task-tree options', () => {
   it('accepts --kind, --task-id and --task-url', () => {
     const parsed = parseDispatchArgs(['--title', 't', '--bot-app', 'cli_a', '--kind=review', '--task-id', 'REQ-1', '--task-url', 'https://x/1']);
     expect(parsed).toMatchObject({ ok: true, value: { kind: 'review', taskId: 'REQ-1', taskUrl: 'https://x/1' } });
+  });
+});
+
+describe('new-topic --repo IPC dispatch option guards', () => {
+  const parse = (argv: string[]) => {
+    const res = parseDispatchArgs(argv);
+    if (!res.ok) throw new Error(res.error);
+    return res.value;
+  };
+
+  it('allows single --bot-app + absolute --repo alone and combined with --model/--reasoning-effort', () => {
+    const repoOnly = parse(['--bot-app', 'cli_a', '--repo', '/workspace/proj', '--brief', 'do work']);
+    expect(isNewTopicRepoDispatch(repoOnly)).toBe(true);
+    expect(validateNewTopicRepoDispatchArgs(repoOnly)).toBeNull();
+
+    const combo = parse([
+      '--bot-app', 'cli_a', '--repo', '/workspace/proj',
+      '--model', 'gemini-4-neon-high', '--brief', 'do work',
+    ]);
+    expect(isNewTopicRepoDispatch(combo)).toBe(true);
+    expect(validateNewTopicRepoDispatchArgs(combo)).toBeNull();
+
+    // Multiple --bot-app or legacy --bot does not enter the single-target IPC new-topic repo path.
+    expect(isNewTopicRepoDispatch(parse(['--bot-app', 'cli_a', '--bot-app', 'cli_b', '--repo', '/workspace/proj']))).toBe(false);
+    expect(isNewTopicRepoDispatch(parse(['--bot', 'ou_1', '--repo', '/workspace/proj']))).toBe(false);
+  });
+
+  it('rejects relative --repo and options not carried by the direct IPC launch request before side effects', () => {
+    expect(validateNewTopicRepoDispatchArgs(parse([
+      '--bot-app', 'cli_a', '--repo', 'relative/proj', '--brief', 'do work',
+    ]))).toContain('绝对路径');
+
+    for (const extra of [
+      ['--result-delivery', 'publish'],
+      ['--result-delivery', 'relay'],
+      ['--delegate', 'schedule:create'],
+      ['--no-delegate', 'schedule:create'],
+      ['--steer'],
+      ['--task-id', 'REQ-1'],
+      ['--task-url', 'https://example.com/1'],
+      ['--kind', 'review'],
+    ]) {
+      const err = validateNewTopicRepoDispatchArgs(parse([
+        '--bot-app', 'cli_a', '--repo', '/workspace/proj', '--brief', 'do work', ...extra,
+      ]));
+      expect(err, `expected rejection for ${extra.join(' ')}`).toContain('暂不支持');
+    }
   });
 });

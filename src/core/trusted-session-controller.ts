@@ -45,7 +45,7 @@ export function resolveThreadReplyCodexAppSteerPolicy(
   const policy = codexAppAdmissionPolicy(facts, caller?.requestUserOpenId, trigger);
   if (!ds || codexAppFollowUpModeState(ds)?.mode !== 'queue') return policy;
   if (facts.isForeignBot && facts.explicitBotSteer) return policy;
-  return policy.codexAppSteerable ? { codexAppReceiveSteer: true } : {};
+  return computeCodexAppSteerable(facts) ? { codexAppReceiveSteer: true } : {};
 }
 
 /** Bot→bot input goes to the Queue: an inbound IM message from a foreign bot

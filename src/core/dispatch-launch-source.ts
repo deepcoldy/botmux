@@ -1,6 +1,7 @@
 import {
   DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION,
   DISPATCH_LAUNCH_SCHEMA_VERSION,
+  dispatchLaunchHasDirectoryOverride,
   dispatchLaunchIdentityDigest,
   parseDispatchLaunchOperation,
   type DispatchLaunchFailure,
@@ -48,12 +49,17 @@ export interface DispatchLaunchSourceCoordinator {
 
 export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSourceDependencies): DispatchLaunchSourceCoordinator {
   const invoke = deps.request ?? requestDispatchLaunchIpc;
-  const validateTargetAuthority = (targetLarkAppId: string, topicStart: boolean, targetDefaults: boolean): void => {
+  const validateTargetAuthority = (
+    targetLarkAppId: string,
+    topicStart: boolean,
+    targetDefaults: boolean,
+    hasDirectoryOverride: boolean,
+  ): void => {
     if (targetLarkAppId !== deps.targetDaemon.larkAppId) {
       throw new Error('dispatch launch target descriptor mismatch');
     }
     if (targetDefaults) {
-      if (!topicStart || !deps.targetDaemon.bootInstanceId || deps.targetDaemon.dispatchTopicDefaultsProtocol !== 'v1') {
+      if (!hasDirectoryOverride || !deps.targetDaemon.bootInstanceId || deps.targetDaemon.dispatchTopicDefaultsProtocol !== 'v1') {
         throw new Error('target daemon needs an upgrade for topic dispatch with its own defaults');
       }
       return;
@@ -65,25 +71,28 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
       throw new Error('dispatch launch target does not advertise topic-start IPC v1');
     }
   };
-  const validateSourceCredential = (sourceLarkAppId: string, topicStart: boolean): void => {
+  const validateSourceCredential = (sourceLarkAppId: string, requiresSourceProof: boolean): void => {
     if (deps.sourceCredential && deps.sourceCredential.larkAppId !== sourceLarkAppId) {
       throw new Error('dispatch launch source credential identity mismatch');
     }
-    if (topicStart && (!deps.sourceCredential || deps.sourceCredential.larkAppId !== sourceLarkAppId || !deps.sourceCredential.secret)) {
+    if (requiresSourceProof && (!deps.sourceCredential || deps.sourceCredential.larkAppId !== sourceLarkAppId || !deps.sourceCredential.secret)) {
       throw new Error('topic-start launch requires the source app credential');
     }
   };
   const validateStoredAuthority = (operation: DispatchLaunchOperationV1): void => {
     const topicStart = !!operation.kickoff.payload.topicStart;
-    validateTargetAuthority(operation.targetLarkAppId, topicStart, operation.requestedOverride === null);
-    validateSourceCredential(operation.sourceLarkAppId, topicStart);
+    const hasDir = dispatchLaunchHasDirectoryOverride(operation.kickoff.payload);
+    validateTargetAuthority(operation.targetLarkAppId, topicStart, operation.requestedOverride === null, hasDir);
+    validateSourceCredential(operation.sourceLarkAppId, hasDir);
   };
   const validateRequestAuthority = (request: DispatchLaunchPrepareRequestV1): void => {
     if (request.source.larkAppId !== deps.sourceLarkAppId) {
       throw new Error('dispatch launch source app id mismatch');
     }
-    validateTargetAuthority(request.targetLarkAppId, !!request.kickoff.payload.topicStart, request.requestedOverride === null);
-    validateSourceCredential(request.source.larkAppId, !!request.kickoff.payload.topicStart);
+    const topicStart = !!request.kickoff.payload.topicStart;
+    const hasDir = dispatchLaunchHasDirectoryOverride(request.kickoff.payload);
+    validateTargetAuthority(request.targetLarkAppId, topicStart, request.requestedOverride === null, hasDir);
+    validateSourceCredential(request.source.larkAppId, hasDir);
   };
   const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => {
     // Proof is target-owned authorization evidence. The source needs its own
