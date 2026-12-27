@@ -21,7 +21,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, writeFileSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, unlinkSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, join, dirname } from 'node:path';
 import { isStandaloneBinary } from './core/self-spawn.js';
@@ -143,8 +143,92 @@ function platform(): 'macos' | 'linux' | 'windows' | 'unsupported' {
   return 'unsupported';
 }
 
+// XML 1.0 forbids ASCII control characters outside TAB (0x09), LF (0x0A), and CR (0x0D).
+const XML_ILLEGAL_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F]/g;
+
+/**
+ * Validate a path or single-line config value before embedding it into a boot
+ * hook template (plist, systemd unit, Windows .cmd / .vbs / schtasks).
+ * Fails closed on NUL bytes and line breaks (and double quotes on Windows) so
+ * untrusted/corrupted paths cannot inject directives or commands.
+ */
+export function assertSafeSingleLinePath(
+  value: string,
+  label: string,
+  options: { forbidDoubleQuote?: boolean } = {},
+): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new Error(`Invalid ${label}: must not contain NUL or newline characters`);
+  }
+  if (options.forbidDoubleQuote && value.includes('"')) {
+    throw new Error(`Invalid ${label}: must not contain double-quote characters on Windows`);
+  }
+  return value;
+}
+
+/**
+ * Atomically write an autostart file with restrictive 0o600 permissions,
+ * crash-durable fsync, and symlink protection (never follows or silently
+ * overwrites a symlink at the target path).
+ */
+function writeAutostartFileSync(
+  filePath: string,
+  content: string,
+  options?: { mode?: number; durable?: boolean },
+): void {
+  atomicWriteFileSync(filePath, content, {
+    mode: options?.mode ?? 0o600,
+    followTargetSymlink: false,
+    durable: options?.durable ?? true,
+    preRename: (targetPath) => {
+      try {
+        if (lstatSync(targetPath).isSymbolicLink()) {
+          const err = new Error(
+            `refusing to overwrite symlink at autostart path: ${targetPath}`,
+          ) as NodeJS.ErrnoException;
+          err.code = 'ELOOP';
+          throw err;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return;
+        throw err;
+      }
+    },
+  });
+}
+
 function escapeXml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s
+    .replace(XML_ILLEGAL_CTRL_RE, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Format one argv token for systemd `ExecStart=` / `ExecStop=`.
+ * Escapes `%` specifiers as `%%`. Keeps plain tokens unquoted for historical
+ * compatibility, and double-quotes tokens containing whitespace, quotes, or
+ * backslashes with `\` and `"` escaped per systemd.syntax(7).
+ */
+export function escapeSystemdArg(arg: string): string {
+  const safe = assertSafeSingleLinePath(arg, 'systemd arg');
+  const escapedPercent = safe.replace(/%/g, '%%');
+  if (!/[\s"'\\]/.test(escapedPercent)) return escapedPercent;
+  return `"${escapedPercent.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Render the `Environment=PATH=...` directive for a systemd unit.
+ * Escapes `%` specifiers as `%%`. Keeps plain PATH values in the historical
+ * unquoted `Environment=PATH=...` form, and wraps values containing whitespace,
+ * quotes, or backslashes as `Environment="PATH=..."` per systemd.exec(5).
+ */
+export function formatSystemdEnvPath(pathValue: string): string {
+  const safe = assertSafeSingleLinePath(pathValue, 'environmentPath');
+  const escapedPercent = safe.replace(/%/g, '%%');
+  if (!/[\s"'\\]/.test(escapedPercent)) return `Environment=PATH=${escapedPercent}`;
+  return `Environment="PATH=${escapedPercent.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
 /**
@@ -209,8 +293,8 @@ export function watchdogStopRequested(configDir: string): boolean {
  *   timeout, supervisor stop timeout) so a half-stopped fleet keeps healing.
  */
 export function markWatchdogStopped(configDir: string): void {
-  mkdirSync(configDir, { recursive: true });
-  writeFileSync(watchdogStopIntentPath(configDir), `${new Date().toISOString()}\n`, { mode: 0o600 });
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  writeAutostartFileSync(watchdogStopIntentPath(configDir), `${new Date().toISOString()}\n`);
 }
 
 export function clearWatchdogStopped(configDir: string): void {
@@ -274,18 +358,23 @@ function macWatchdogExistingPath(watchdogPlistFile: string, daemonPlistFile: str
  * (verified: argv[1] is `/$bunfs/root/<name>` while execPath is the true path).
  */
 export function launchProgram(opts: AutostartOpts): string[] {
-  const exec = opts.execPath ?? process.execPath;
+  const exec = assertSafeSingleLinePath(opts.execPath ?? process.execPath, 'execPath');
   const standalone = opts.standalone ?? isStandaloneBinary();
   if (standalone) return [exec];
-  return [exec, join(opts.pkgRoot, 'dist', 'cli.js')];
+  const pkgRoot = assertSafeSingleLinePath(opts.pkgRoot, 'pkgRoot');
+  return [exec, join(pkgRoot, 'dist', 'cli.js')];
 }
 
 /** {@link launchProgram} plus `sub`, rendered as one command line. `quote`
  *  wraps each element in double quotes (Windows .bat; systemd/launchd keep the
  *  historical unquoted/array forms). */
 export function launchCommand(opts: AutostartOpts, sub: string, quote = false): string {
-  const parts = [...launchProgram(opts), sub];
-  return (quote ? parts.map((p) => `"${p}"`) : parts).join(' ');
+  const safeSub = assertSafeSingleLinePath(sub, 'subcommand', { forbidDoubleQuote: quote });
+  const parts = [...launchProgram(opts), safeSub];
+  if (!quote) return parts.join(' ');
+  return parts
+    .map((p) => `"${escapeCmdPathLiteral(assertSafeSingleLinePath(p, 'program', { forbidDoubleQuote: true }))}"`)
+    .join(' ');
 }
 
 /**
@@ -419,7 +508,8 @@ export function bootHookPath(input: {
     caller,
     separator,
   );
-  const managed = input.managedDirs ?? managedToolDirs(homedir(), input.targetPlatform);
+  const managed = (input.managedDirs ?? managedToolDirs(homedir(), input.targetPlatform))
+    .filter(entry => !isUnsafePathEntry(entry, input.targetPlatform));
   const current = new Set(managed);
   const root = installerRoot(homedir());
   const owned = (entry: string) =>
@@ -493,9 +583,15 @@ function isDirectory(path: string): boolean {
 
 /** The PATH already persisted in a systemd unit, if the unit has one. */
 export function unitPathFromContent(content: string): string | undefined {
+  const quoted = content.match(/^\s*Environment="PATH=((?:\\.|[^"\\])*)"\s*$/m);
+  if (quoted) {
+    const raw = quoted[1] ?? '';
+    const unescaped = raw.replace(/\\(["\\])/g, '$1').replace(/%%/g, '%');
+    return unescaped || undefined;
+  }
   const match = content.match(/^\s*Environment=PATH=(.*)$/m);
   const value = match?.[1]?.trim();
-  return value || undefined;
+  return value ? value.replace(/%%/g, '%') : undefined;
 }
 
 /** The PATH already persisted in a launchd plist, if the plist has one. */
@@ -635,11 +731,18 @@ function durableFnmPath(entry: string): string | undefined {
   return undefined;
 }
 
+function isUnsafePathEntry(entry: string, targetPlatform: NodeJS.Platform): boolean {
+  if (/[\0\r\n]/.test(entry)) return true;
+  if (targetPlatform === 'win32' && entry.includes('"')) return true;
+  return false;
+}
+
 /**
  * Strip transient / session-scoped entries (`cli-identity/*.bin`, `/tmp/arg0/`,
  * `.botmux-server-bin/<pid>`, dead `fnm_multishells` shims) and rewrite live
  * `fnm_multishells` shims to their durable installation dir, without injecting
- * a fallback when empty.
+ * a fallback when empty. Also drops malformed entries containing NUL/newlines
+ * (and double quotes on Windows) that could inject boot-hook directives.
  */
 export function sanitizeDurablePathEntries(
   pathValue: string,
@@ -648,6 +751,7 @@ export function sanitizeDurablePathEntries(
   const separator = targetPlatform === 'win32' ? ';' : ':';
   const entries = pathValue
     .split(separator)
+    .filter(raw => !isUnsafePathEntry(raw, targetPlatform))
     .map(entry => entry.trim())
     .filter(Boolean)
     .filter(entry => !isCliIdentityPath(entry))
@@ -657,7 +761,7 @@ export function sanitizeDurablePathEntries(
       return !norm.includes('/.botmux-server-bin/') && !norm.endsWith('/.botmux-server-bin');
     })
     .map(durableFnmPath)
-    .filter((entry): entry is string => !!entry);
+    .filter((entry): entry is string => !!entry && !isUnsafePathEntry(entry, targetPlatform));
   return [...new Set(entries)].join(separator);
 }
 
@@ -703,16 +807,18 @@ export function autostartPath(
 // ─── macOS (launchd) ─────────────────────────────────────────────────────────
 
 export function plistContent(opts: AutostartOpts): string {
+  assertSafeSingleLinePath(opts.pkgRoot, 'pkgRoot');
   // ProgramArguments is an array, so render one <string> per element: the
   // compiled binary contributes ONE element (itself), a Node install two
   // (node + dist/cli.js). See launchProgram.
   const program = launchProgram(opts)
     .map((p) => `        <string>${escapeXml(p)}</string>`)
     .join('\n');
-  const cwd = escapeXml(opts.configDir);
+  const cwd = escapeXml(assertSafeSingleLinePath(opts.configDir, 'configDir'));
   const path = escapeXml(autostartPath(opts.environmentPath, 'darwin'));
-  const outLog = escapeXml(join(opts.logDir, 'autostart-out.log'));
-  const errLog = escapeXml(join(opts.logDir, 'autostart-err.log'));
+  const logDir = assertSafeSingleLinePath(opts.logDir, 'logDir');
+  const outLog = escapeXml(join(logDir, 'autostart-out.log'));
+  const errLog = escapeXml(join(logDir, 'autostart-err.log'));
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -765,13 +871,15 @@ ${program}
  * StandardOutPath would interleave short tick output in the same file.
  */
 export function watchdogPlistContent(opts: AutostartOpts): string {
+  assertSafeSingleLinePath(opts.pkgRoot, 'pkgRoot');
   const program = launchProgram(opts)
     .map((p) => `        <string>${escapeXml(p)}</string>`)
     .join('\n');
-  const cwd = escapeXml(opts.configDir);
+  const cwd = escapeXml(assertSafeSingleLinePath(opts.configDir, 'configDir'));
   const path = escapeXml(autostartPath(opts.environmentPath, 'darwin'));
-  const outLog = escapeXml(join(opts.logDir, 'watchdog-out.log'));
-  const errLog = escapeXml(join(opts.logDir, 'watchdog-err.log'));
+  const logDir = assertSafeSingleLinePath(opts.logDir, 'logDir');
+  const outLog = escapeXml(join(logDir, 'watchdog-out.log'));
+  const errLog = escapeXml(join(logDir, 'watchdog-err.log'));
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -883,8 +991,8 @@ function readWatchdogAppliedHash(configDir: string): string | undefined {
 
 function writeWatchdogAppliedHash(configDir: string, hash: string): void {
   try {
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(watchdogAppliedHashPath(configDir), hash, { mode: 0o600 });
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    writeAutostartFileSync(watchdogAppliedHashPath(configDir), hash);
   } catch {
     /* best effort: the next refresh conservatively reconciles */
   }
@@ -926,21 +1034,20 @@ function bootstrapMacAgentVerified(label: string, plist: string): boolean {
   return launchctlPrintState(launchctlCall(['print', domain])) === 'loaded';
 }
 
-// Serializes the macOS enable/disable/refresh read-modify-write sequences
-// across processes (`botmux autostart disable` vs the refresh that `start` /
-// `restart` runs in another CLI invocation). Without it a refresh that snapshotted
-// "watchdog present" can write/bootstrap the plist back AFTER a concurrent
-// disable finished, silently undoing the user's disable. The critical sections
-// are a few file writes plus fast launchctl calls, so a bounded wait is plenty.
+// Serializes autostart enable/disable/refresh read-modify-write sequences
+// across processes on macOS, Linux, and Windows (`botmux autostart disable` vs
+// the refresh that `start` / `restart` runs in another CLI invocation). Without
+// it a refresh that snapshotted an installed hook can write/re-arm it back
+// AFTER a concurrent disable finished, silently undoing the user's disable.
 // Keep this below the Dashboard child-process timeout (30s) so a contended CLI
 // gives up waiting BEFORE the Dashboard timer can SIGTERM it mid-critical-section.
-const MAC_AUTOSTART_LOCK_WAIT_MS = 10_000;
+const AUTOSTART_LOCK_WAIT_MS = 10_000;
 // Refresh runs on the restart/start hot path (and, for restart, INSIDE the
 // fleet mutation lock). It must not extend that hold on a contended autostart
 // lock; skip the pass instead and retry on the next start/restart.
-const MAC_REFRESH_LOCK_WAIT_MS = 2_000;
-function withMacAutostartLock<T>(configDir: string, fn: () => T, maxWaitMs: number = MAC_AUTOSTART_LOCK_WAIT_MS): T {
-  mkdirSync(configDir, { recursive: true });
+const AUTOSTART_REFRESH_LOCK_WAIT_MS = 2_000;
+function withAutostartLock<T>(configDir: string, fn: () => T, maxWaitMs: number = AUTOSTART_LOCK_WAIT_MS): T {
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
   // withFileLockSync appends '.lock' itself, so target 'autostart' yields the
   // real lock file `<configDir>/autostart.lock`.
   return withFileLockSync(join(configDir, 'autostart'), fn, { maxWaitMs });
@@ -1210,7 +1317,7 @@ function makeLaunchTargetRecord(
 
 function writeAutostartLaunchTargetBestEffort(configDir: string, record: AutostartLaunchTargetRecord): boolean {
   try {
-    mkdirSync(configDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
     atomicWriteFileSync(
       autostartLaunchTargetPath(configDir),
       `${JSON.stringify(record, null, 2)}\n`,
@@ -1328,7 +1435,7 @@ export function evaluateMacLaunchTargetGuard(
 function enableMac(opts: AutostartOpts): void {
   const path = plistPath();
   mkdirSync(dirname(path), { recursive: true });
-  mkdirSync(opts.logDir, { recursive: true });
+  mkdirSync(opts.logDir, { recursive: true, mode: 0o700 });
   // Write-ahead authority: an explicit enable is a forced takeover, so persist
   // the new generation BEFORE touching the plist. If the authority record
   // cannot be written, fail loudly and do not write an unprotected plist that a
@@ -1341,7 +1448,7 @@ function enableMac(opts: AutostartOpts): void {
   }
   // Re-enabling must not shrink the PATH an existing plist already carries.
   const existing = existsSync(path) ? plistPathFromContent(readFileSync(path, 'utf-8')) : undefined;
-  writeFileSync(path, plistContent({
+  writeAutostartFileSync(path, plistContent({
     ...opts,
     environmentPath: bootHookPath({
       callerPath: opts.environmentPath,
@@ -1386,7 +1493,7 @@ function enableMacWatchdog(opts: AutostartOpts): void {
         targetPlatform: 'darwin',
       }),
     });
-    writeFileSync(path, content);
+    writeAutostartFileSync(path, content);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code && code !== 'ENOENT') {
@@ -1458,7 +1565,7 @@ function enableMacWatchdog(opts: AutostartOpts): void {
  * No persistent suppression marker is used: the loud failure + retained plist
  * + printed manual command is the contract for the degraded-launchd case.
  */
-function removeMacWatchdog(): Error | undefined {
+function removeMacWatchdog(configDir: string): Error | undefined {
   const path = watchdogPlistPath();
   const uid = userInfo().uid;
   const domain = `gui/${uid}/${WATCHDOG_LABEL}`;
@@ -1494,6 +1601,9 @@ function removeMacWatchdog(): Error | undefined {
   }
 
   // afterState === 'absent' is the necessary positive evidence the agent is gone.
+  // Clear the applied-hash cache right away so a later plist unlink or daemon
+  // bootout error cannot leave a stale applied hash behind.
+  clearWatchdogAppliedHash(configDir);
   if (beforeLoaded || unloaded) console.log(`✅ 已从 launchd 卸载 ${WATCHDOG_LABEL}`);
   if (existsSync(path)) {
     try {
@@ -1512,28 +1622,62 @@ function removeMacWatchdog(): Error | undefined {
   return undefined;
 }
 
-function disableMac(): void {
+function disableMac(configDir: string): void {
   // Surface a watchdog unload failure AFTER the primary daemon removal is
   // attempted, so `autostart disable` exits non-zero instead of claiming success.
-  const watchdogError = removeMacWatchdog();
+  const watchdogError = removeMacWatchdog(configDir);
   const path = plistPath();
+  const uid = userInfo().uid;
+  const domain = `gui/${uid}/${LABEL}`;
+  let daemonError: Error | undefined;
   // bootout removes the agent from launchd's registry. Because the LaunchAgent's
   // ExecStart (`botmux start`) is fire-and-forget — pm2 forks away and the
   // launched process exits immediately — there is no live process for bootout
   // to kill. The pm2 daemon keeps running. To stop the daemon, the user runs
   // `botmux stop` explicitly.
-  if (launchctlIsLoadedLabel(LABEL)) {
-    if (launchctlBootoutLabel(LABEL, path)) console.log(`✅ 已从 launchd 卸载 ${LABEL}`);
-    else console.warn(`⚠️  launchctl 卸载失败，继续删除 plist`);
+  const beforeState = launchctlPrintState(launchctlCall(['print', domain]));
+  if (beforeState === 'loaded') {
+    const unloaded = launchctlBootoutLabel(LABEL, path);
+    const afterState = launchctlPrintState(launchctlCall(['print', domain]));
+    if (afterState === 'absent') {
+      if (unloaded) console.log(`✅ 已从 launchd 卸载 ${LABEL}`);
+    } else if (afterState === 'loaded') {
+      console.warn(`⚠️  launchctl 卸载 ${LABEL} 失败（复核仍为已加载）；保留 plist 以便重试。可手动执行:`);
+      console.warn(`     launchctl bootout ${domain}`);
+      console.warn(`     rm -f ${path}`);
+      daemonError = new Error(
+        `launchctl 无法卸载 ${LABEL}（复核仍为已加载）；已保留 ${path}，请按上面的命令处理后重试`,
+      );
+    } else {
+      console.warn(`⚠️  无法确认 ${LABEL} 已卸载（launchctl 复核状态不确定）；保留 plist 以免假成功。可手动执行:`);
+      console.warn(`     launchctl bootout ${domain}`);
+      console.warn(`     rm -f ${path}`);
+      daemonError = new Error(
+        `launchctl 未能确认 ${LABEL} 已卸载；已保留 ${path}，请按上面的命令处理后重试`,
+      );
+    }
+  } else if (beforeState === 'unknown' && existsSync(path)) {
+    console.warn(`⚠️  无法确认 ${LABEL} 的 launchd 状态；保留 plist 以免假成功。可手动执行:`);
+    console.warn(`     launchctl bootout ${domain}`);
+    console.warn(`     rm -f ${path}`);
+    daemonError = new Error(
+      `launchctl 未能确认 ${LABEL} 状态；已保留 ${path}，请按上面的命令处理后重试`,
+    );
   }
-  if (existsSync(path)) {
-    unlinkSync(path);
-    console.log(`✅ 已删除 ${path}`);
-    console.log(`   pm2 daemon 仍在运行；要停止请跑 botmux stop`);
-  } else {
-    console.log(`ℹ️  ${path} 不存在，无需删除`);
+  if (!daemonError) {
+    if (existsSync(path)) {
+      unlinkSync(path);
+      console.log(`✅ 已删除 ${path}`);
+      console.log(`   pm2 daemon 仍在运行；要停止请跑 botmux stop`);
+    } else {
+      console.log(`ℹ️  ${path} 不存在，无需删除`);
+    }
+  }
+  if (watchdogError && daemonError) {
+    throw new Error(`${watchdogError.message}; ${daemonError.message}`);
   }
   if (watchdogError) throw watchdogError;
+  if (daemonError) throw daemonError;
 }
 
 function statusMac(): void {
@@ -1560,6 +1704,11 @@ function statusMac(): void {
 // ─── Linux (user systemd) ────────────────────────────────────────────────────
 
 export function unitContent(opts: AutostartOpts): string {
+  assertSafeSingleLinePath(opts.pkgRoot, 'pkgRoot');
+  const cwd = assertSafeSingleLinePath(opts.configDir, 'configDir').replace(/%/g, '%%');
+  const envPathLine = formatSystemdEnvPath(autostartPath(opts.environmentPath, 'linux'));
+  const execStart = [...launchProgram(opts), 'start'].map(escapeSystemdArg).join(' ');
+  const execStop = [...launchProgram(opts), 'stop'].map(escapeSystemdArg).join(' ');
   // Type=oneshot + RemainAfterExit=yes because `botmux start` hands the fleet to
   // the built-in supervisor, which is spawned detached and outlives the starting
   // process — `botmux start` then returns. Without RemainAfterExit systemd would
@@ -1572,11 +1721,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=${opts.configDir}
-Environment=PATH=${autostartPath(opts.environmentPath, 'linux')}
+WorkingDirectory=${cwd}
+${envPathLine}
 Environment=${AUTOSTART_UNIT_ENV}=1
-ExecStart=${launchCommand(opts, 'start')}
-ExecStop=${launchCommand(opts, 'stop')}
+ExecStart=${execStart}
+ExecStop=${execStop}
 
 [Install]
 WantedBy=default.target
@@ -1592,16 +1741,20 @@ WantedBy=default.target
  * recovered supervisor as soon as this oneshot becomes inactive.
  */
 function watchdogServiceContent(opts: AutostartOpts): string {
+  assertSafeSingleLinePath(opts.pkgRoot, 'pkgRoot');
+  const cwd = assertSafeSingleLinePath(opts.configDir, 'configDir').replace(/%/g, '%%');
+  const envPathLine = formatSystemdEnvPath(autostartPath(opts.environmentPath, 'linux'));
+  const execStart = [...launchProgram(opts), '__watchdog'].map(escapeSystemdArg).join(' ');
   return `[Unit]
 Description=Ensure the botmux fleet is running (crash watchdog)
 
 [Service]
 Type=oneshot
-WorkingDirectory=${opts.configDir}
-Environment=PATH=${autostartPath(opts.environmentPath, 'linux')}
+WorkingDirectory=${cwd}
+${envPathLine}
 Environment=${AUTOSTART_UNIT_ENV}=1
 KillMode=process
-ExecStart=${launchCommand(opts, '__watchdog')}
+ExecStart=${execStart}
 `;
 }
 
@@ -1632,7 +1785,48 @@ function lingerEnabled(): boolean {
   return r.stdout.toString().trim().endsWith('=yes');
 }
 
-function enableLinux(opts: AutostartOpts): void {
+type SystemdCheckState = 'on' | 'off' | 'unknown';
+
+function systemdCall(args: string[]): { status: number | null; stdout: string; stderr: string } {
+  const r = spawnSync('systemctl', ['--user', ...args], { stdio: 'pipe', encoding: 'utf8' });
+  return {
+    status: r.status,
+    stdout: String(r.stdout ?? '').trim(),
+    stderr: String(r.stderr ?? '').trim(),
+  };
+}
+
+function systemdLooksNotFound(text: string): boolean {
+  return /not[- ]found|could not be found|no such file|does not exist|not loaded/i.test(text);
+}
+
+function systemdUnitActiveState(unit: string): SystemdCheckState {
+  const r = systemdCall(['is-active', unit]);
+  const out = r.stdout.toLowerCase();
+  const combined = `${r.stdout}\n${r.stderr}`;
+  if (r.status === 0 || out === 'active' || out === 'activating' || out === 'reloading' || out === 'deactivating') {
+    return 'on';
+  }
+  if (out === 'inactive' || out === 'dead' || out === 'failed' || systemdLooksNotFound(combined)) {
+    return 'off';
+  }
+  return 'unknown';
+}
+
+function systemdUnitEnabledState(unit: string): SystemdCheckState {
+  const r = systemdCall(['is-enabled', unit]);
+  const out = r.stdout.toLowerCase();
+  const combined = `${r.stdout}\n${r.stderr}`;
+  if (r.status === 0 || out === 'enabled' || out === 'enabled-runtime' || out === 'linked' || out === 'linked-runtime') {
+    return 'on';
+  }
+  if (out === 'disabled' || out === 'masked' || out === 'masked-runtime' || out === 'not-found' || systemdLooksNotFound(combined)) {
+    return 'off';
+  }
+  return 'unknown';
+}
+
+function enableLinux(opts: AutostartOpts): number {
   if (!userSystemdAvailable()) {
     console.error(`❌ 当前会话连不上 user systemd（缺少 DBus / 容器环境）。`);
     console.error(``);
@@ -1640,14 +1834,14 @@ function enableLinux(opts: AutostartOpts): void {
     console.error(`     ${launchCommand(opts, 'start')}`);
     console.error(``);
     console.error(`   或在有 systemd --user 的桌面环境里再次运行 botmux autostart enable。`);
-    process.exit(1);
+    return 1;
   }
 
   const path = unitPath();
   mkdirSync(dirname(path), { recursive: true });
   // Re-enabling must not shrink the PATH an existing unit already carries.
   const existing = existsSync(path) ? unitPathFromContent(readFileSync(path, 'utf-8')) : undefined;
-  writeFileSync(path, unitContent({
+  writeAutostartFileSync(path, unitContent({
     ...opts,
     environmentPath: bootHookPath({
       callerPath: opts.environmentPath,
@@ -1663,7 +1857,7 @@ function enableLinux(opts: AutostartOpts): void {
   if (reload.status !== 0) {
     console.error(`❌ systemctl --user daemon-reload 失败:`);
     console.error(reload.stderr.toString());
-    process.exit(1);
+    return 1;
   }
 
   // No `--now` here on purpose: enable should only register the autostart hook,
@@ -1674,7 +1868,7 @@ function enableLinux(opts: AutostartOpts): void {
   if (en.status !== 0) {
     console.error(`❌ systemctl --user enable 失败:`);
     console.error(en.stderr.toString());
-    process.exit(1);
+    return 1;
   }
   console.log(`✅ 已启用 ${SERVICE_NAME}`);
   console.log(`   下次开机自动启动。立即启动: botmux start`);
@@ -1690,9 +1884,10 @@ function enableLinux(opts: AutostartOpts): void {
     console.log(`   要让服务跨登出/重启常驻，运行（需要 sudo）:`);
     console.log(`     sudo loginctl enable-linger ${username}`);
   }
+  return 0;
 }
 
-function disableLinux(): void {
+function disableLinux(): number {
   const path = unitPath();
   const timerPath = watchdogTimerPath();
   const servicePath = watchdogServicePath();
@@ -1708,7 +1903,7 @@ function disableLinux(): void {
     // (the Dashboard may invoke Disable while file-based inspect reports off).
     if (!hadAnyUnit) {
       console.log(`   当前会话无 user systemd，且本就没有开机自启 unit。`);
-      return;
+      return 0;
     }
     // Unit/timer files existed but we could not ask the manager to disable the
     // in-memory units. Deleting the files is NOT proof a resident timer is gone;
@@ -1723,13 +1918,14 @@ function disableLinux(): void {
     console.error(`     ${path}`);
     console.error(`     ${timerPath}`);
     console.error(`     ${servicePath}`);
-    process.exit(1);
-    return; // unreachable in production; keeps the mock-based test from falling through
+    return 1;
   }
 
   // Bus is reachable: remove the crash watchdog first so it does not resurrect
-  // the fleet while (or right after) we disable the boot hook.
-  removeWatchdogUnits();
+  // the fleet while (or right after) we disable the boot hook. If stopping or
+  // verifying the watchdog fails, retain its unit files and still attempt main
+  // unit cleanup before returning non-zero.
+  const watchdogError = removeWatchdogUnits();
 
   // No `--now`: only undo the boot hook. Without --now systemd skips ExecStop,
   // so the running pm2 daemon is left untouched. To stop it, the user runs
@@ -1748,7 +1944,12 @@ function disableLinux(): void {
   // Always reload: watchdog files may have existed even if the main unit did
   // not (for example after an interrupted older install).
   spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
+  if (watchdogError) {
+    console.error(`❌ ${watchdogError.message}`);
+    return 1;
+  }
   console.log(`   supervisor 仍在运行；要停止请跑 botmux stop`);
+  return 0;
 }
 
 function statusLinux(): void {
@@ -1781,7 +1982,7 @@ function writeWatchdogUnits(opts: AutostartOpts): void {
   const existing = existsSync(servicePath)
     ? unitPathFromContent(readFileSync(servicePath, 'utf-8'))
     : undefined;
-  writeFileSync(servicePath, watchdogServiceContent({
+  writeAutostartFileSync(servicePath, watchdogServiceContent({
     ...opts,
     environmentPath: bootHookPath({
       callerPath: opts.environmentPath,
@@ -1790,7 +1991,7 @@ function writeWatchdogUnits(opts: AutostartOpts): void {
       targetPlatform: 'linux',
     }),
   }));
-  writeFileSync(watchdogTimerPath(), watchdogTimerContent());
+  writeAutostartFileSync(watchdogTimerPath(), watchdogTimerContent());
 }
 
 function enableWatchdogTimer(): boolean {
@@ -1806,11 +2007,29 @@ function enableWatchdogTimer(): boolean {
   return true;
 }
 
-function removeWatchdogUnits(): void {
-  const stop = spawnSync('systemctl', ['--user', 'disable', '--now', WATCHDOG_TIMER_NAME], { stdio: 'pipe' });
-  void stop; // Non-zero (already disabled) is expected on older installs.
-  if (existsSync(watchdogTimerPath())) unlinkSync(watchdogTimerPath());
-  if (existsSync(watchdogServicePath())) unlinkSync(watchdogServicePath());
+function removeWatchdogUnits(): Error | undefined {
+  const timerPath = watchdogTimerPath();
+  const servicePath = watchdogServicePath();
+  const stop = systemdCall(['disable', '--now', WATCHDOG_TIMER_NAME]);
+  if (stop.status !== 0) {
+    // Non-zero can mean "already disabled / never installed" OR a real disable
+    // failure. Re-verify both active and enabled states and fail closed unless
+    // both are positively confirmed off/absent.
+    const activeState = systemdUnitActiveState(WATCHDOG_TIMER_NAME);
+    const enabledState = systemdUnitEnabledState(WATCHDOG_TIMER_NAME);
+    if (activeState !== 'off' || enabledState !== 'off') {
+      const detail = `active=${activeState}, enabled=${enabledState}`;
+      console.warn(`⚠️  systemctl 停用崩溃守护 ${WATCHDOG_TIMER_NAME} 失败（${detail}）；保留 unit 文件以便重试。可手动执行:`);
+      console.warn(`     systemctl --user disable --now ${WATCHDOG_TIMER_NAME}`);
+      console.warn(`     rm -f ${timerPath} ${servicePath}`);
+      return new Error(
+        `systemctl 无法确认崩溃守护 ${WATCHDOG_TIMER_NAME} 已停用（${detail}）；已保留 ${timerPath} 与 ${servicePath}`,
+      );
+    }
+  }
+  if (existsSync(timerPath)) unlinkSync(timerPath);
+  if (existsSync(servicePath)) unlinkSync(servicePath);
+  return undefined;
 }
 
 // ─── Windows (Task Scheduler / Startup folder) ─────────────────────────────
@@ -1818,6 +2037,12 @@ function removeWatchdogUnits(): void {
 function escapeCmdValue(s: string): string {
   // Batch files expand %VAR% while parsing. Keep the captured PATH literal.
   return s.replace(/\^/g, '^^').replace(/%/g, '%%');
+}
+
+function escapeCmdPathLiteral(s: string): string {
+  // Inside double quotes in cmd.exe batch files, %VAR% is still expanded while
+  // ^ is treated literally. Escape % -> %% so literal paths remain intact.
+  return s.replace(/%/g, '%%');
 }
 
 function windowsPathValue(pathValue: string | undefined): string {
@@ -1851,26 +2076,26 @@ function windowsStartupLauncherPath(): string {
   return join(windowsStartupDir(), 'botmux-autostart.vbs');
 }
 
-function windowsLogPath(opts: AutostartOpts, name: string): string {
-  return join(opts.logDir, name);
-}
-
 export function windowsScriptContent(opts: AutostartOpts): string {
+  assertSafeSingleLinePath(opts.pkgRoot, 'pkgRoot', { forbidDoubleQuote: true });
   const path = windowsPathValue(opts.environmentPath);
-  const cwd = opts.configDir;
-  const outLog = windowsLogPath(opts, 'autostart-out.log');
-  const errLog = windowsLogPath(opts, 'autostart-err.log');
+  const cwd = escapeCmdPathLiteral(assertSafeSingleLinePath(opts.configDir, 'configDir', { forbidDoubleQuote: true }));
+  const logDir = assertSafeSingleLinePath(opts.logDir, 'logDir', { forbidDoubleQuote: true });
+  const outLog = escapeCmdPathLiteral(join(logDir, 'autostart-out.log'));
+  const errLog = escapeCmdPathLiteral(join(logDir, 'autostart-err.log'));
+  const cmd = launchCommand(opts, 'start', true);
   return `@echo off
 setlocal
 set "PATH=${path}"
 set "${AUTOSTART_UNIT_ENV}=1"
 cd /d "${cwd}"
-${launchCommand(opts, 'start', true)} >> "${outLog}" 2>> "${errLog}"
+${cmd} >> "${outLog}" 2>> "${errLog}"
 `;
 }
 
-function windowsLauncherContent(scriptPath: string): string {
-  const script = escapeVbsString(scriptPath);
+export function windowsLauncherContent(scriptPath: string): string {
+  const safePath = assertSafeSingleLinePath(scriptPath, 'scriptPath', { forbidDoubleQuote: true });
+  const script = escapeVbsString(safePath);
   return `Set shell = CreateObject("WScript.Shell")
 shell.Run Chr(34) & "${script}" & Chr(34), 0, False
 `;
@@ -1882,9 +2107,10 @@ function windowsTaskExists(): boolean {
 }
 
 function createWindowsTask(scriptPath: string): ReturnType<typeof spawnSync> {
+  const safePath = assertSafeSingleLinePath(scriptPath, 'scriptPath', { forbidDoubleQuote: true });
   return spawnSync(
     'schtasks',
-    ['/Create', '/TN', WINDOWS_TASK_NAME, '/SC', 'ONLOGON', '/TR', `"${scriptPath}"`, '/F'],
+    ['/Create', '/TN', WINDOWS_TASK_NAME, '/SC', 'ONLOGON', '/TR', `"${safePath}"`, '/F'],
     { stdio: 'pipe' },
   );
 }
@@ -1892,15 +2118,16 @@ function createWindowsTask(scriptPath: string): ReturnType<typeof spawnSync> {
 function writeWindowsStartupLauncher(scriptPath: string): string {
   const launcher = windowsStartupLauncherPath();
   mkdirSync(dirname(launcher), { recursive: true });
-  writeFileSync(launcher, windowsLauncherContent(scriptPath));
+  writeAutostartFileSync(launcher, windowsLauncherContent(scriptPath));
   return launcher;
 }
 
 function enableWindows(opts: AutostartOpts): void {
   const script = windowsScriptPath();
-  mkdirSync(dirname(script), { recursive: true });
-  mkdirSync(opts.logDir, { recursive: true });
-  writeFileSync(script, windowsScriptContent(opts));
+  assertSafeSingleLinePath(script, 'scriptPath', { forbidDoubleQuote: true });
+  mkdirSync(dirname(script), { recursive: true, mode: 0o700 });
+  mkdirSync(opts.logDir, { recursive: true, mode: 0o700 });
+  writeAutostartFileSync(script, windowsScriptContent(opts));
   console.log(`✅ 已写入 Windows 启动脚本: ${script}`);
 
   const r = createWindowsTask(script);
@@ -1912,7 +2139,7 @@ function enableWindows(opts: AutostartOpts): void {
       console.log(`✅ 已清理 Startup 回退启动器: ${launcher}`);
     }
   } else {
-    const msg = (r.stderr.toString() || r.stdout.toString()).trim();
+    const msg = (r.stderr?.toString() || r.stdout?.toString() || '').trim();
     console.warn(`⚠️  任务计划创建失败，改用当前用户 Startup 文件夹自启。`);
     if (msg) console.warn(msg);
     const launcher = writeWindowsStartupLauncher(script);
@@ -1922,14 +2149,22 @@ function enableWindows(opts: AutostartOpts): void {
   console.log(`   下次登录 Windows 时自动启动。立即启动: botmux start`);
 }
 
-function disableWindows(): void {
+function disableWindows(): number {
   const r = spawnSync('schtasks', ['/Delete', '/TN', WINDOWS_TASK_NAME, '/F'], { stdio: 'pipe' });
+  let taskStillPresent = false;
   if (r.status === 0) {
     console.log(`✅ 已删除 Windows 任务计划: ${WINDOWS_TASK_NAME}`);
   } else {
-    console.warn(`⚠️  删除任务计划返回非零（可能本来就未启用）`);
-    const msg = (r.stderr.toString() || r.stdout.toString()).trim();
-    if (msg) console.warn(msg);
+    const msg = (r.stderr?.toString() || r.stdout?.toString() || '').trim();
+    if (windowsTaskExists()) {
+      taskStillPresent = true;
+      console.error(`❌ 删除 Windows 任务计划 ${WINDOWS_TASK_NAME} 失败，任务仍然存在；保留 ${windowsScriptPath()} 以便重试。可手动执行:`);
+      console.error(`     schtasks /Delete /TN ${WINDOWS_TASK_NAME} /F`);
+      if (msg) console.error(msg);
+    } else {
+      console.warn(`⚠️  删除任务计划返回非零，复核确认任务已不存在（可能本来就未启用）`);
+      if (msg) console.warn(msg);
+    }
   }
 
   const launcher = windowsStartupLauncherPath();
@@ -1941,6 +2176,9 @@ function disableWindows(): void {
   }
 
   const script = windowsScriptPath();
+  if (taskStillPresent) {
+    return 1;
+  }
   if (existsSync(script)) {
     unlinkSync(script);
     console.log(`✅ 已删除 ${script}`);
@@ -1948,6 +2186,7 @@ function disableWindows(): void {
     console.log(`ℹ️  ${script} 不存在`);
   }
   console.log(`   pm2 daemon 仍在运行；要停止请跑 botmux stop`);
+  return 0;
 }
 
 function statusWindows(): void {
@@ -1980,15 +2219,18 @@ export function inspectAutostart(): AutostartState {
       // Dashboard toggle must reflect that autostart is registered.
       return { supported: true, enabled: existsSync(plistPath()) || existsSync(watchdogPlistPath()) };
     case 'linux': {
+      const hasWatchdogFiles = existsSync(watchdogTimerPath()) || existsSync(watchdogServicePath());
       if (!userSystemdAvailable()) {
-        return { supported: true, enabled: existsSync(unitPath()) };
+        return { supported: true, enabled: existsSync(unitPath()) || hasWatchdogFiles };
       }
-      const result = spawnSync(
-        'systemctl',
-        ['--user', 'is-enabled', SERVICE_NAME],
-        { stdio: 'pipe' },
-      );
-      return { supported: true, enabled: result.status === 0 };
+      const mainEnabled = spawnSync('systemctl', ['--user', 'is-enabled', SERVICE_NAME], { stdio: 'pipe' }).status === 0;
+      const mainActive = spawnSync('systemctl', ['--user', 'is-active', SERVICE_NAME], { stdio: 'pipe' }).status === 0;
+      const wdEnabled = spawnSync('systemctl', ['--user', 'is-enabled', WATCHDOG_TIMER_NAME], { stdio: 'pipe' }).status === 0;
+      const wdActive = spawnSync('systemctl', ['--user', 'is-active', WATCHDOG_TIMER_NAME], { stdio: 'pipe' }).status === 0;
+      return {
+        supported: true,
+        enabled: mainEnabled || mainActive || wdEnabled || wdActive || hasWatchdogFiles,
+      };
     }
     case 'windows':
       return {
@@ -2002,9 +2244,13 @@ export function inspectAutostart(): AutostartState {
 
 export function enableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return withMacAutostartLock(opts.configDir, () => enableMac(opts));
-    case 'linux': return enableLinux(opts);
-    case 'windows': return enableWindows(opts);
+    case 'macos': return withAutostartLock(opts.configDir, () => enableMac(opts));
+    case 'linux': {
+      const exitCode = withAutostartLock(opts.configDir, () => enableLinux(opts));
+      if (exitCode !== 0) process.exit(exitCode);
+      return;
+    }
+    case 'windows': return withAutostartLock(opts.configDir, () => enableWindows(opts));
     default:
       console.error(`❌ 当前平台 ${process.platform} 暂不支持 botmux autostart。`);
       process.exit(1);
@@ -2013,12 +2259,17 @@ export function enableAutostart(opts: AutostartOpts): void {
 
 export function disableAutostart(opts: AutostartOpts): void {
   switch (platform()) {
-    case 'macos': return withMacAutostartLock(opts.configDir, () => {
-      disableMac();
-      clearWatchdogAppliedHash(opts.configDir);
-    });
-    case 'linux': return disableLinux();
-    case 'windows': return disableWindows();
+    case 'macos': return withAutostartLock(opts.configDir, () => disableMac(opts.configDir));
+    case 'linux': {
+      const exitCode = withAutostartLock(opts.configDir, () => disableLinux());
+      if (exitCode !== 0) process.exit(exitCode);
+      return;
+    }
+    case 'windows': {
+      const exitCode = withAutostartLock(opts.configDir, () => disableWindows());
+      if (exitCode !== 0) process.exit(exitCode);
+      return;
+    }
     default:
       console.error(`❌ 当前平台 ${process.platform} 暂不支持 botmux autostart。`);
       process.exit(1);
@@ -2051,7 +2302,7 @@ export function autostartHookFileExists(): boolean {
     case 'macos':
       return existsSync(plistPath()) || existsSync(watchdogPlistPath());
     case 'linux':
-      return existsSync(unitPath());
+      return existsSync(unitPath()) || existsSync(watchdogTimerPath()) || existsSync(watchdogServicePath());
     case 'windows':
       // The login-shell PATH never feeds the Windows hook (Windows shells are
       // not probed); checking the script is only for the cheap "nothing to do"
@@ -2126,7 +2377,7 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     }),
   });
   if (prev !== next) {
-    writeFileSync(path, next);
+    writeAutostartFileSync(path, next);
     changed = true;
     // The daemon plist is RunAtLoad=true, so actively bootout/bootstrap-
     // reloading it from a maintenance refresh would immediately run
@@ -2160,7 +2411,7 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
     });
     const contentChanged = prevWatchdog !== nextWatchdog;
     if (contentChanged) {
-      writeFileSync(watchdogPath, nextWatchdog);
+      writeAutostartFileSync(watchdogPath, nextWatchdog);
       changed = true;
     }
     // Reconcile a loaded watchdog only when the on-disk content is not known
@@ -2203,108 +2454,114 @@ function refreshMacAutostart(opts: AutostartOpts): boolean {
   return changed && !watchdogGap;
 }
 
+function refreshLinuxAutostart(opts: AutostartOpts): boolean {
+  let changed = false;
+  const path = unitPath();
+  if (existsSync(path)) {
+    const prev = readFileSync(path, 'utf-8');
+    // NEVER SHRINK: the unit keeps the PATH it already has, and gains the
+    // login-shell PATH plus whatever the current process sees. Re-rendering
+    // from a narrow environment (a CLI session) used to delete the user's
+    // tool dirs from the boot unit — see {@link bootHookPath}.
+    const next = unitContent({
+      ...opts,
+      environmentPath: bootHookPath({
+        callerPath: opts.environmentPath,
+        existingPath: unitPathFromContent(prev),
+        loginPath: opts.loginShellPath,
+        targetPlatform: 'linux',
+      }),
+    });
+    if (prev !== next) {
+      writeAutostartFileSync(path, next);
+      changed = true;
+    }
+    // Existing users already opted into autostart. Install the watchdog
+    // during their next manual start instead of requiring another explicit
+    // `autostart enable` after upgrade.
+    const prevService = existsSync(watchdogServicePath()) ? readFileSync(watchdogServicePath(), 'utf-8') : '';
+    const wdService = watchdogServiceContent({
+      ...opts,
+      environmentPath: bootHookPath({
+        callerPath: opts.environmentPath,
+        existingPath: unitPathFromContent(prevService),
+        loginPath: opts.loginShellPath,
+        targetPlatform: 'linux',
+      }),
+    });
+    const wdTimer = watchdogTimerContent();
+    const prevTimer = existsSync(watchdogTimerPath()) ? readFileSync(watchdogTimerPath(), 'utf-8') : '';
+    if (prevService !== wdService) {
+      writeAutostartFileSync(watchdogServicePath(), wdService);
+      changed = true;
+    }
+    if (prevTimer !== wdTimer) {
+      writeAutostartFileSync(watchdogTimerPath(), wdTimer);
+      changed = true;
+    }
+  }
+  const systemdAvailable = userSystemdAvailable();
+  if (changed && systemdAvailable) {
+    spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
+  }
+  if (existsSync(path) && systemdAvailable && !watchdogEnabled()) {
+    changed = enableWatchdogTimer() || changed;
+  }
+  return changed;
+}
+
+function refreshWindowsAutostart(opts: AutostartOpts): boolean {
+  const script = windowsScriptPath();
+  const launcher = windowsStartupLauncherPath();
+  if (!existsSync(script) && !existsSync(launcher) && !windowsTaskExists()) return false;
+
+  assertSafeSingleLinePath(script, 'scriptPath', { forbidDoubleQuote: true });
+  mkdirSync(dirname(script), { recursive: true, mode: 0o700 });
+  mkdirSync(opts.logDir, { recursive: true, mode: 0o700 });
+  const next = windowsScriptContent(opts);
+  const prev = existsSync(script) ? readFileSync(script, 'utf-8') : '';
+  let changed = prev !== next;
+  if (changed) writeAutostartFileSync(script, next);
+
+  const task = createWindowsTask(script);
+  if (task.status === 0) {
+    if (existsSync(launcher)) {
+      unlinkSync(launcher);
+      changed = true;
+    }
+    return changed;
+  }
+
+  const nextLauncher = windowsLauncherContent(script);
+  const prevLauncher = existsSync(launcher) ? readFileSync(launcher, 'utf-8') : '';
+  if (prevLauncher !== nextLauncher) {
+    writeWindowsStartupLauncher(script);
+    changed = true;
+  }
+  return changed;
+}
+
 /** Re-render the unit/plist file from the current paths without touching enable/disable state. */
 export function refreshAutostart(opts: AutostartOpts): boolean {
-  switch (platform()) {
-    case 'macos':
-      // Same cross-process lock as enable/disable so a concurrent disable cannot
-      // be undone by this refresh's stale snapshot/write (see P2 overlap).
-      // A lock timeout means another autostart operation is still in progress;
-      // skip this maintenance pass rather than racing unlocked or breaking
-      // start/restart. The next start/restart refreshes again.
-      try {
-        return withMacAutostartLock(opts.configDir, () => refreshMacAutostart(opts), MAC_REFRESH_LOCK_WAIT_MS);
-      } catch (err) {
-        if (err instanceof FileLockTimeoutError) {
-          console.warn('⚠️  autostart 状态正被另一个操作占用，本次跳过启动项刷新，下次 start/restart 重试');
-          return false;
-        }
-        throw err;
+  const p = platform();
+  if (p === 'unsupported') return false;
+  // Cross-process lock shared with enable/disable so a concurrent disable
+  // cannot be undone by this refresh's stale snapshot/write. A lock timeout
+  // means another autostart operation is still in progress; skip this
+  // maintenance pass rather than racing unlocked or breaking start/restart.
+  try {
+    return withAutostartLock(opts.configDir, () => {
+      switch (p) {
+        case 'macos': return refreshMacAutostart(opts);
+        case 'linux': return refreshLinuxAutostart(opts);
+        case 'windows': return refreshWindowsAutostart(opts);
       }
-    case 'linux': {
-      let changed = false;
-      const path = unitPath();
-      if (existsSync(path)) {
-        const prev = readFileSync(path, 'utf-8');
-        // NEVER SHRINK: the unit keeps the PATH it already has, and gains the
-        // login-shell PATH plus whatever the current process sees. Re-rendering
-        // from a narrow environment (a CLI session) used to delete the user's
-        // tool dirs from the boot unit — see {@link bootHookPath}.
-        const next = unitContent({
-          ...opts,
-          environmentPath: bootHookPath({
-            callerPath: opts.environmentPath,
-            existingPath: unitPathFromContent(prev),
-            loginPath: opts.loginShellPath,
-            targetPlatform: 'linux',
-          }),
-        });
-        if (prev !== next) {
-          writeFileSync(path, next);
-          changed = true;
-        }
-        // Existing users already opted into autostart. Install the watchdog
-        // during their next manual start instead of requiring another explicit
-        // `autostart enable` after upgrade.
-        const prevService = existsSync(watchdogServicePath()) ? readFileSync(watchdogServicePath(), 'utf-8') : '';
-        const wdService = watchdogServiceContent({
-          ...opts,
-          environmentPath: bootHookPath({
-            callerPath: opts.environmentPath,
-            existingPath: unitPathFromContent(prevService),
-            loginPath: opts.loginShellPath,
-            targetPlatform: 'linux',
-          }),
-        });
-        const wdTimer = watchdogTimerContent();
-        const prevTimer = existsSync(watchdogTimerPath()) ? readFileSync(watchdogTimerPath(), 'utf-8') : '';
-        if (prevService !== wdService) {
-          writeFileSync(watchdogServicePath(), wdService);
-          changed = true;
-        }
-        if (prevTimer !== wdTimer) {
-          writeFileSync(watchdogTimerPath(), wdTimer);
-          changed = true;
-        }
-      }
-      const systemdAvailable = userSystemdAvailable();
-      if (changed && systemdAvailable) {
-        spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
-      }
-      if (existsSync(path) && systemdAvailable && !watchdogEnabled()) {
-        changed = enableWatchdogTimer() || changed;
-      }
-      return changed;
+    }, AUTOSTART_REFRESH_LOCK_WAIT_MS);
+  } catch (err) {
+    if (err instanceof FileLockTimeoutError) {
+      console.warn('⚠️  autostart 状态正被另一个操作占用，本次跳过启动项刷新，下次 start/restart 重试');
+      return false;
     }
-    case 'windows': {
-      const script = windowsScriptPath();
-      const launcher = windowsStartupLauncherPath();
-      if (!existsSync(script) && !existsSync(launcher) && !windowsTaskExists()) return false;
-
-      mkdirSync(dirname(script), { recursive: true });
-      mkdirSync(opts.logDir, { recursive: true });
-      const next = windowsScriptContent(opts);
-      const prev = existsSync(script) ? readFileSync(script, 'utf-8') : '';
-      let changed = prev !== next;
-      if (changed) writeFileSync(script, next);
-
-      const task = createWindowsTask(script);
-      if (task.status === 0) {
-        if (existsSync(launcher)) {
-          unlinkSync(launcher);
-          changed = true;
-        }
-        return changed;
-      }
-
-      const nextLauncher = windowsLauncherContent(script);
-      const prevLauncher = existsSync(launcher) ? readFileSync(launcher, 'utf-8') : '';
-      if (prevLauncher !== nextLauncher) {
-        writeWindowsStartupLauncher(script);
-        changed = true;
-      }
-      return changed;
-    }
-    default: return false;
+    throw err;
   }
 }
