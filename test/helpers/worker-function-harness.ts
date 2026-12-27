@@ -111,7 +111,7 @@ import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.
 import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
-import { locateOnPath } from '../../src/adapters/cli/registry.js';
+import { cliKeepsExactResumeAcrossRestarts, locateOnPath } from '../../src/adapters/cli/registry.js';
 import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
@@ -134,6 +134,7 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import { diagnoseBackendSubmitFailure } from '../../src/services/submit-failure-diagnosis.js';
 import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-setting.js';
 import {
   clearRuntimePluginRetirementTombstone,
@@ -1061,6 +1062,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // function's free variable must resolve to the real pure implementation
     // (returns false for non-atomcode cli ids such as the TraeX gate tests).
     if (key === 'shouldSkipScratchResumeProbe') return shouldSkipScratchResumeProbe;
+    // The resume fallback seam receives this predicate as an eagerly evaluated
+    // argument; bind the real pure implementation for AST-extracted spawnCliBody.
+    if (key === 'cliKeepsExactResumeAcrossRestarts') return cliKeepsExactResumeAcrossRestarts;
+    // spawnCliBody's submit-failure diagnosis is a static worker import; bind
+    // the real pure implementation for Bun/AST-extracted harness paths.
+    if (key === 'diagnoseBackendSubmitFailure') return diagnoseBackendSubmitFailure;
     // #5973 moved the install-root derivation into this layout resolver; the
     // AST-extracted spawnCliBody cannot see worker.ts's static import, so bind
     // the real pure implementation (source/npm layout under the test runtime).
