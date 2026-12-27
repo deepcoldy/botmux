@@ -1,21 +1,23 @@
 import { createHash } from 'node:crypto';
 import { hasAskForm } from '../../core/ask-form.js';
+import { isPermissionApprovalAsk } from '../../core/ask-hook/types.js';
 import { buildAskFormElements } from './ask-form-elements.js';
 import type { ReplyCardAsk } from '../../services/turn-reply-card.js';
-import { stripCardMarkdownImages } from './md-card.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { permissionAskSettleStatus } from './ask-permission-status.js';
 import {
-  ASK_CARD_ELEMENT_LIMIT, askFooter, askReplyHint, buildAskChoiceBody, countCardElements, deadlineLine, escapeQuestion,
+  ASK_CARD_ELEMENT_LIMIT, askFooter, askReplyHint, buildAskChoiceBody, countCardElements, deadlineLine,
+  escapeAnswerText, escapeQuestion,
   type AskDensity, type AskElementRole,
 } from './ask-card-look.js';
 
-const safe = (text: string) => stripCardMarkdownImages(text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
-  .replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-/** An embedded prompt arrives by PATCH and never notifies: no mention survives, and no tag markup. */
-const embeddedPrompt = (text: string) => escapeQuestion(text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
-  .replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** Embedded prompts share the standalone card's literal display contract:
+ *  permission approvals render every character literally (including Markdown links),
+ *  while ordinary questions keep labelled web links clickable with all tags inert —
+ *  never replacing `<at>...</at>` spans with a placeholder that swallows inner text. */
+function embeddedAskPrompt(ask: ReplyCardAsk['ask']): (text: string) => string {
+  return isPermissionApprovalAsk(ask) || ask.literalPrompt ? escapeAnswerText : escapeQuestion;
+}
 
 /** Element IDs by role: the shared-context projection keeps questions, lists option labels and drops controls.
  * The footer id also binds the exact Ask, so a later question cannot inherit it. */
@@ -33,8 +35,9 @@ function roleStamper(askId: string, nonce: string): (role: AskElementRole, eleme
 export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 'zh',
   maxElements = ASK_CARD_ELEMENT_LIMIT): Array<Record<string, any>> {
   const { ask } = entry;
+  const prompt = embeddedAskPrompt(ask);
   if (hasAskForm(ask.questions)) {
-    const elements = buildAskFormElements(ask, locale, entry.result, undefined, { prompt: embeddedPrompt });
+    const elements = buildAskFormElements(ask, locale, entry.result, undefined, { prompt });
     const stamp = roleStamper(ask.askId, ask.nonce);
     // Forms also end with the shared footer. Bind it to this Ask so a short
     // publisher can retain the host hint without reusing another Ask's footer.
@@ -44,7 +47,7 @@ export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 
   let elements: Array<Record<string, any>> = [];
   for (const density of densities) {
     const stamp = roleStamper(ask.askId, ask.nonce);
-    const body = buildAskChoiceBody(ask, { locale, density, prompt: embeddedPrompt, descriptionCap: Infinity,
+    const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap: Infinity,
       confirmEmptyArmed: entry.confirmEmptyArmed, stamp });
     elements = [...body.elements, stamp('control', askFooter(deadlineLine(ask, locale), [askReplyHint(ask, locale) ?? '']))];
     if (countCardElements(elements) <= maxElements) break;
@@ -54,15 +57,16 @@ export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 
 
 export function turnReplyAskSummary(entry: ReplyCardAsk, locale: Locale = 'zh'): string {
   const { ask, result } = entry;
+  const formatPrompt = embeddedAskPrompt(ask);
   const lines = ask.questions.map((q, i) => {
     const labels = result?.kind === 'answered'
       ? result.customAnswers?.[i] ?? result.inputs?.[i] ?? result.answers[i]?.map(key => q.options.find(o => o.key === key)?.label ?? key).join(', ') : '';
     const note = result?.kind === 'answered' && !result.customAnswers?.[i] ? result.notes?.[i] : undefined;
-    return `🙋 ${safe(q.prompt)}${labels ? `\n✓ ${safe(labels)}` : ''}${note ? `\n${safe(t('card.ask.note_line', { note }, locale))}` : ''}`;
+    return `🙋 ${formatPrompt(q.prompt)}${labels ? `\n✓ ${escapeAnswerText(labels)}` : ''}${note ? `\n${t('card.ask.note_line', { note: escapeAnswerText(note) }, locale)}` : ''}`;
   });
   const permission = result ? permissionAskSettleStatus(ask, result, locale) : undefined;
   if (result?.kind === 'answered') {
-    if (result.comment) lines.push(`💬 ${safe(result.comment)}`);
+    if (result.comment) lines.push(`💬 ${escapeAnswerText(result.comment)}`);
     else if (!result.inputs?.some(Boolean) && !result.customAnswers?.some(Boolean) && result.answers.every(keys => keys.length === 0)) lines.push(locale === 'en' ? '✓ No options selected' : '✓ 未选择任何选项');
     if (permission?.autoApproveEnabled) lines.push(permission.detail);
   } else if (permission) {
