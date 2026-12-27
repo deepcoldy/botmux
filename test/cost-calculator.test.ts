@@ -1,5 +1,5 @@
 /**
- * Unit tests for cost-calculator: getSessionJsonlPath, getSessionCost.
+ * Unit tests for cost-calculator: getSessionJsonlPath, Claude token aggregation.
  *
  * Run:  pnpm vitest run test/cost-calculator.test.ts
  */
@@ -141,7 +141,6 @@ import { findPiTranscriptBySessionId } from '../src/services/pi-transcript.js';
 import { DEFAULT_USD_CNY, type ResolvedModelPricing } from '../src/services/model-pricing.js';
 import {
   getSessionJsonlPath,
-  getSessionCost,
   getSessionUsageSnapshot,
   getSessionTokenUsage,
   getSessionUsageRecovery,
@@ -177,6 +176,21 @@ function assistantLine(opts: {
 /** Build a non-assistant JSONL entry (should be skipped). */
 function userLine(text = 'hello'): string {
   return JSON.stringify({ type: 'human', message: { content: text } });
+}
+
+/** Read Claude usage through the production entry and select the aggregate
+ *  fields covered by this suite, without snapshotting unrelated metadata. */
+function readClaudeCostFields(sessionId: string, cwd: string): SessionCost | null {
+  const usage = getSessionTokenUsage({ cliId: 'claude-code', sessionId, cwd, fresh: true });
+  if (!usage) return null;
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheCreateTokens: usage.cacheCreateTokens,
+    model: usage.model,
+    turns: usage.turns,
+  };
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────
@@ -258,9 +272,9 @@ describe('getSessionJsonlPath', () => {
   });
 });
 
-// ── getSessionCost ──────────────────────────────────────────────────────
+// ── Claude token aggregation ──────────────────────────────────────────────────────
 
-describe('getSessionCost', () => {
+describe('Claude token aggregation', () => {
   /** Arrange: make the path exist and return the given file content. */
   function setupJsonl(content: string) {
     vi.mocked(existsSync).mockReturnValue(true);
@@ -269,13 +283,13 @@ describe('getSessionCost', () => {
 
   it('returns null when the jsonl file does not exist', () => {
     vi.mocked(existsSync).mockReturnValue(false);
-    expect(getSessionCost('id', '/tmp')).toBeNull();
+    expect(readClaudeCostFields('id', '/tmp')).toBeNull();
   });
 
   it('parses a single assistant turn', () => {
     setupJsonl(assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5, model: 'claude-sonnet-4-20250514' }));
 
-    const cost = getSessionCost('s1', '/tmp')!;
+    const cost = readClaudeCostFields('s1', '/tmp')!;
     expect(cost).toEqual<SessionCost>({
       inputTokens: 100,
       outputTokens: 50,
@@ -294,7 +308,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s2', '/tmp')!;
+    const cost = readClaudeCostFields('s2', '/tmp')!;
     expect(cost.inputTokens).toBe(600);
     expect(cost.outputTokens).toBe(250);
     expect(cost.cacheReadTokens).toBe(60);
@@ -312,32 +326,22 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s3', '/tmp')!;
+    const cost = readClaudeCostFields('s3', '/tmp')!;
     expect(cost.inputTokens).toBe(50);
     expect(cost.outputTokens).toBe(25);
     expect(cost.turns).toBe(1);
   });
 
-  it('handles empty file', () => {
+  it('returns null for an empty file', () => {
     setupJsonl('');
 
-    const cost = getSessionCost('s4', '/tmp')!;
-    expect(cost).toEqual<SessionCost>({
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreateTokens: 0,
-      model: '',
-      turns: 0,
-    });
+    expect(readClaudeCostFields('s4', '/tmp')).toBeNull();
   });
 
-  it('handles file with only blank lines', () => {
+  it('returns null for a file with only blank lines', () => {
     setupJsonl('\n\n  \n');
 
-    const cost = getSessionCost('s5', '/tmp')!;
-    expect(cost.turns).toBe(0);
-    expect(cost.inputTokens).toBe(0);
+    expect(readClaudeCostFields('s5', '/tmp')).toBeNull();
   });
 
   it('skips malformed JSON lines gracefully', () => {
@@ -349,7 +353,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s6', '/tmp')!;
+    const cost = readClaudeCostFields('s6', '/tmp')!;
     expect(cost.inputTokens).toBe(300);
     expect(cost.outputTokens).toBe(150);
     expect(cost.turns).toBe(2);
@@ -362,7 +366,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s7', '/tmp')!;
+    const cost = readClaudeCostFields('s7', '/tmp')!;
     // First line is type=assistant but has no usage, so skipped
     expect(cost.turns).toBe(1);
     expect(cost.inputTokens).toBe(50);
@@ -375,7 +379,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s8', '/tmp')!;
+    const cost = readClaudeCostFields('s8', '/tmp')!;
     expect(cost.turns).toBe(1);
     expect(cost.model).toBe('my-model');
   });
@@ -391,7 +395,7 @@ describe('getSessionCost', () => {
     });
     setupJsonl(partial);
 
-    const cost = getSessionCost('s9', '/tmp')!;
+    const cost = readClaudeCostFields('s9', '/tmp')!;
     expect(cost.inputTokens).toBe(42);
     expect(cost.outputTokens).toBe(0);
     expect(cost.cacheReadTokens).toBe(0);
@@ -406,7 +410,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s10', '/tmp')!;
+    const cost = readClaudeCostFields('s10', '/tmp')!;
     expect(cost.model).toBe('first-model');
   });
 
@@ -421,7 +425,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s11', '/tmp')!;
+    const cost = readClaudeCostFields('s11', '/tmp')!;
     // First entry has no model field, so model comes from the second entry
     expect(cost.model).toBe('late-model');
     expect(cost.turns).toBe(2);
@@ -433,7 +437,7 @@ describe('getSessionCost', () => {
       throw new Error('EACCES: permission denied');
     });
 
-    const cost = getSessionCost('s12', '/tmp');
+    const cost = readClaudeCostFields('s12', '/tmp');
     expect(cost).toBeNull();
   });
 
@@ -441,7 +445,7 @@ describe('getSessionCost', () => {
     const content = assistantLine({ input: 10, output: 5 }) + '\n';
     setupJsonl(content);
 
-    const cost = getSessionCost('s13', '/tmp')!;
+    const cost = readClaudeCostFields('s13', '/tmp')!;
     expect(cost.turns).toBe(1);
     expect(cost.inputTokens).toBe(10);
   });
@@ -1441,7 +1445,7 @@ describe('getSessionTokenUsage', () => {
     });
   });
 
-  it('getSessionCost shares the message.id dedup with getSessionTokenUsage', () => {
+  it('Claude token aggregation shares the message.id dedup with getSessionTokenUsage', () => {
     const block = (id: string, input: number, output: number) =>
       JSON.stringify({
         type: 'assistant',
@@ -1453,7 +1457,7 @@ describe('getSessionTokenUsage', () => {
       });
     setupJsonl([block('msg_a', 100, 50), block('msg_a', 100, 50), block('msg_b', 200, 80)].join('\n'));
 
-    expect(getSessionCost('s1', '/tmp')).toEqual({
+    expect(readClaudeCostFields('s1', '/tmp')).toEqual({
       inputTokens: 300,
       outputTokens: 130,
       cacheReadTokens: 0,
@@ -1629,7 +1633,7 @@ describe('getSessionTokenUsage', () => {
       lineWithId('msg_real_1', 'claude-sonnet-4-20250514', 100, 50, 10, 5),
     ].join('\n'));
 
-    expect(getSessionCost('s-syn-single', '/tmp')).toEqual({
+    expect(readClaudeCostFields('s-syn-single', '/tmp')).toEqual({
       inputTokens: 100,
       outputTokens: 50,
       cacheReadTokens: 10,
