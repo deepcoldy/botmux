@@ -46,10 +46,23 @@ export interface SkillPolicy {
   include?: string[];
 }
 
+export interface SkillJobErrorDetail {
+  code?: string;
+  source?: string;
+  path?: string;
+  errno?: string;
+  reason?: string;
+  message?: string;
+  hint?: string;
+  retryable?: boolean;
+}
+
 export interface SkillJob {
   id: string;
   status: 'running' | 'succeeded' | 'failed';
   error?: string;
+  errorDetail?: SkillJobErrorDetail;
+  detail?: SkillJobErrorDetail | string;
   skill?: SkillRow;
   skills?: SkillRow[];
 }

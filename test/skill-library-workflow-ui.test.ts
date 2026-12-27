@@ -92,6 +92,37 @@ describe('Skill install to Pack workflow', () => {
       skillNames: ['deploy', 'oncall'],
     });
   });
+
+  it('retries failed multi-Skill installs from the inline selection-dialog alert and continues to Pack creation', async () => {
+    let calls = 0;
+    const onConfirmInstallSelection = vi.fn(async () => {
+      calls += 1;
+      return calls === 1 ? null : ['deploy', 'oncall'];
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(SkillLibraryTab, libraryProps({
+        installStatus: { ok: false, text: '失败: 复制 Skill 到 Botmux 管理库失败：部署机磁盘空间不足（ENOSPC）' },
+        onConfirmInstallSelection,
+      })));
+    });
+
+    const root = renderer.root;
+    const errorBox = root.findByProps({ 'data-install-selection-error': true });
+    expect(errorBox.findByType('span').children.join('')).toContain('ENOSPC');
+
+    await act(async () => {
+      await root.findByProps({ 'data-action': 'retry-install-selection' }).props.onClick();
+    });
+    expect(onConfirmInstallSelection).toHaveBeenCalledTimes(1);
+    expect(root.findAllByType('dialog').find((d: any) => String(d.props.className).includes('post-install-pack'))).toBeUndefined();
+
+    await act(async () => {
+      await root.findByProps({ 'data-action': 'retry-install-selection' }).props.onClick();
+    });
+    expect(onConfirmInstallSelection).toHaveBeenCalledTimes(2);
+    expect(root.findAllByType('dialog').find((d: any) => String(d.props.className).includes('post-install-pack'))).toBeDefined();
+  });
 });
 
 describe('Skill delivery defaults', () => {

@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FieldTitle, LoadingState, RefreshIconButton, SectionHeader } from './dashboard-components.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -25,12 +25,14 @@ import {
 import { useSkillsData } from './skills/use-skills-data.js';
 import { toast } from './toast.js';
 import { requestJson } from './dashboard-api.js';
+import { extractSkillErrorDetail, formatSkillJobError, SkillJobFailedError } from './skills/install-error.js';
 import type {
   BotRow,
   DeliveryMode,
   InstallSkillCandidate,
   ProjectTrustMode,
   SkillJob,
+  SkillJobErrorDetail,
   SkillRemovalReference,
   SkillRow,
   SkillsNavIntent,
@@ -125,6 +127,7 @@ export async function runSkillUpdate(name: string, deps: {
 
 export function SkillsInstallPanel(props: SkillsInstallPanelProps) {
   const tr = useT();
+  const locale = useDashboardLocale();
   const selectionDialogRef = useRef<HTMLDialogElement | null>(null);
   const sourceHelpRef = useRef<HTMLDivElement | null>(null);
   const sourceHelpId = useId();
@@ -362,7 +365,35 @@ export function SkillsInstallPanel(props: SkillsInstallPanelProps) {
             <h3>{tr('skills.installSelectionTitle')}</h3>
             <p>{tr('skills.installSelectionHelp', { count: candidates.length })}</p>
           </header>
-          <div className="skills-discovery-body skills-install-selection-body">
+          <div
+            className="skills-discovery-body skills-install-selection-body"
+            style={props.installSelectionOpen && props.installStatus && !props.installStatus.ok
+              ? { gridTemplateRows: 'auto minmax(0, 1fr)', gap: '10px' }
+              : undefined}
+          >
+            {props.installSelectionOpen && props.installStatus && !props.installStatus.ok ? (
+              <div
+                className="skills-install-diagnostic"
+                data-install-selection-error
+                role="alert"
+                style={{ marginTop: 0, gap: '6px' }}
+              >
+                <strong>{tr('skills.installDiagnosticTitle')}</strong>
+                <span>{props.installStatus.text}</span>
+                {props.onConfirmInstallSelection ? (
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '2px' }}>
+                    <button
+                      type="button"
+                      data-action="retry-install-selection"
+                      disabled={props.installBusy || selectedInstallSkills.size === 0}
+                      onClick={() => props.onConfirmInstallSelection?.()}
+                    >
+                      {locale === 'en' ? 'Retry' : '重试'}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             <div className="skills-candidate-list" data-install-candidates>
               <div className="skills-candidate-list-head">
                 <span>{tr('skills.scanFound', { count: candidates.length })}</span>
@@ -935,6 +966,7 @@ export function RemoveSkillsDialog(props: {
  * via renderSkillsPage below. */
 export function SkillsPage() {
   const tr = useT();
+  const locale = useDashboardLocale();
   const mountedRef = useRef(true);
   const timersRef = useRef<Set<number>>(new Set());
 
@@ -979,6 +1011,7 @@ export function SkillsPage() {
   const [selectedInstallSkills, setSelectedInstallSkills] = useState<Set<string>>(() => new Set());
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discoveryError, setDiscoveryError] = useState<{ text: string; retryable: boolean } | null>(null);
   const [activeDiscoveryKey, setActiveDiscoveryKey] = useState<string | null>(null);
   const [selectedDiscovered, setSelectedDiscovered] = useState<Set<string>>(() => new Set());
   const [discoveryCopyMode, setDiscoveryCopyMode] = useState<'auto' | 'copy' | 'link'>('auto');
@@ -1096,7 +1129,7 @@ export function SkillsPage() {
         return current;
       }
       if (current.status === 'failed') {
-        throw new Error(current.error ?? 'job_failed');
+        throw new SkillJobFailedError(current.error ?? 'job_failed', current.errorDetail ?? current.detail);
       }
       const body = await requestJson(`/api/skills/jobs/${encodeURIComponent(current.id)}`, { method: 'GET' });
       if (!mountedRef.current) return null;
@@ -1175,26 +1208,10 @@ export function SkillsPage() {
     }
   }
 
-  // Translate the backend's terse install error codes into actionable messages.
-  // agentbuddy runs on the deploy host, so its failures (missing CLI, not logged
-  // in) need host-side guidance the operator can act on. Git authentication
-  // failures get equivalent host-side guidance; other codes fall through.
-  function mapInstallError(raw: string): string {
-    const msg = raw || '';
-    if (msg.startsWith('skill_git_command_failed') && /authentication failed|could not read username|repository not found|unauthor|\b401\b|\b403\b/i.test(msg)) {
-      return tr('skills.gitNeedsAuth');
-    }
-    if (msg.startsWith('agentbuddy_not_found')) return tr('skills.agentbuddyNotFound');
-    if (msg.startsWith('agentbuddy_login_required')) return tr('skills.agentbuddyNeedsLogin');
-    if (msg.startsWith('agentbuddy_command_failed')) {
-      return /login|credential|unauthor|not logged|401|403/i.test(msg)
-        ? tr('skills.agentbuddyNeedsLogin')
-        : tr('skills.agentbuddyCommandFailed');
-    }
-    if (msg.startsWith('agentbuddy_clear_telemetry_failed') || msg.startsWith('agentbuddy_telemetry_not_stripped')) return tr('skills.agentbuddyTelemetryFailed');
-    if (msg.startsWith('agentbuddy_no_skill_produced')) return tr('skills.agentbuddyNoSkill');
-    if (msg.startsWith('invalid_agentbuddy')) return tr('skills.agentbuddyInvalid');
-    return msg;
+  // Translate backend install/job error codes (and optional structured detail)
+  // into actionable diagnostics for the active dashboard locale.
+  function mapInstallError(raw: string, detail?: SkillJobErrorDetail | string): string {
+    return formatSkillJobError(raw, detail, locale);
   }
 
   async function submitSkillInstall(
@@ -1217,7 +1234,12 @@ export function SkillsPage() {
       setInstallTargetSkill(null);
       return [...new Set(installed.length > 0 ? installed : (skillNames ?? []))];
     } catch (err: any) {
-      if (mountedRef.current) setInstallStatus({ text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, ok: false });
+      if (mountedRef.current) {
+        setInstallStatus({
+          text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err))}`,
+          ok: false,
+        });
+      }
       return null;
     } finally {
       if (mountedRef.current) setInstallBusy(false);
@@ -1270,7 +1292,12 @@ export function SkillsPage() {
       setInstallSelectionOpen(true);
       return null;
     } catch (err: any) {
-      if (mountedRef.current) setInstallStatus({ text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, ok: false });
+      if (mountedRef.current) {
+        setInstallStatus({
+          text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err))}`,
+          ok: false,
+        });
+      }
       return null;
     }
   }
@@ -1300,22 +1327,29 @@ export function SkillsPage() {
 
   function openNativeDiscovery(): void {
     discoveryGenerationRef.current += 1;
+    setDiscoveryError(null);
+    setDiscoveryBusy(false);
     setDiscoveryOpen(true);
   }
 
   function closeNativeDiscovery(): void {
     discoveryGenerationRef.current += 1;
     setDiscoveryOpen(false);
+    setDiscoveryBusy(false);
+    setDiscoveryError(null);
     setDiscoveryCopyMode('auto');
   }
 
   async function registerDiscoveredSkills(): Promise<void> {
     const selected = [...selectedDiscovered].filter(Boolean);
     if (selected.length === 0) {
-      setInstallStatus({ text: tr('skills.discoverNothingSelected'), ok: false });
+      const message = tr('skills.discoverNothingSelected');
+      setDiscoveryError({ text: message, retryable: false });
+      setInstallStatus({ text: message, ok: false });
       return;
     }
     const submissionGeneration = discoveryGenerationRef.current;
+    setDiscoveryError(null);
     setDiscoveryBusy(true);
     try {
       setInstallStatus({ text: tr('skills.discoverRegisteringBatch', { total: selected.length }), ok: true });
@@ -1338,9 +1372,16 @@ export function SkillsPage() {
       await refresh();
       if (mountedRef.current) setInstallStatus({ text: tr('skills.saved'), ok: true });
     } catch (err: any) {
-      if (mountedRef.current) setInstallStatus({ text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, ok: false });
+      if (!mountedRef.current) return;
+      const formatted = mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err));
+      setInstallStatus({ text: `${tr('skills.failed')}: ${formatted}`, ok: false });
+      if (discoveryGenerationRef.current === submissionGeneration) {
+        setDiscoveryError({ text: formatted, retryable: true });
+      }
     } finally {
-      if (mountedRef.current) setDiscoveryBusy(false);
+      if (mountedRef.current && discoveryGenerationRef.current === submissionGeneration) {
+        setDiscoveryBusy(false);
+      }
     }
   }
 
@@ -1355,7 +1396,7 @@ export function SkillsPage() {
       if (!mountedRef.current) return;
       setTrustProjectSkills(body.trustProjectSkills === 'all' ? 'all' : next);
     } catch (err: any) {
-      if (mountedRef.current) toast(`${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, { kind: 'error' });
+      if (mountedRef.current) toast(`${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err))}`, { kind: 'error' });
     } finally {
       if (mountedRef.current) setGlobalBusy(null);
     }
@@ -1372,7 +1413,7 @@ export function SkillsPage() {
       if (!mountedRef.current) return;
       setDelivery(body.delivery === 'prompt' || body.delivery === 'native' ? body.delivery : next);
     } catch (err: any) {
-      if (mountedRef.current) toast(`${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, { kind: 'error' });
+      if (mountedRef.current) toast(`${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err))}`, { kind: 'error' });
     } finally {
       if (mountedRef.current) setGlobalBusy(null);
     }
@@ -1389,7 +1430,7 @@ export function SkillsPage() {
         tr,
       });
     } catch (err: any) {
-      if (mountedRef.current) toast(`${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, { kind: 'error' });
+      if (mountedRef.current) toast(`${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err))}`, { kind: 'error' });
     } finally {
       if (mountedRef.current) setSkillBusy(null);
     }
@@ -1458,7 +1499,7 @@ export function SkillsPage() {
         setInstalledStatus(null);
         return;
       }
-      const message = tr('skills.removeFailed', { detail: mapInstallError(err?.message ?? String(err)) });
+      const message = tr('skills.removeFailed', { detail: mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err)) });
       setRemovalError(message);
       setRemovalDialogOpen(true);
       setInstalledStatus({ text: message, ok: false });
@@ -1513,7 +1554,7 @@ export function SkillsPage() {
       if (mountedRef.current) {
         setBotStatuses(statuses => ({
           ...statuses,
-          [appId]: { text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err))}`, ok: false },
+          [appId]: { text: `${tr('skills.failed')}: ${mapInstallError(err?.message ?? String(err), extractSkillErrorDetail(err))}`, ok: false },
         }));
       }
       throw err;
@@ -1803,7 +1844,33 @@ export function SkillsPage() {
                   onClick={closeNativeDiscovery}
                 />
               </header>
-              <div className="skills-discovery-body">
+              <div
+                className="skills-discovery-body"
+                style={discoveryError ? { gridTemplateRows: 'auto minmax(0, 1fr)', gap: '10px' } : undefined}
+              >
+                {discoveryError ? (
+                  <div
+                    className="skills-install-diagnostic"
+                    data-discovery-error
+                    role="alert"
+                    style={{ marginTop: 0, gap: '6px' }}
+                  >
+                    <strong>{tr('skills.installDiagnosticTitle')}</strong>
+                    <span>{discoveryError.text}</span>
+                    {discoveryError.retryable ? (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '2px' }}>
+                        <button
+                          type="button"
+                          data-action="retry-discovered-skills"
+                          disabled={discoveryBusy}
+                          onClick={() => void registerDiscoveredSkills()}
+                        >
+                          {locale === 'en' ? 'Retry' : '重试'}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
                 {!activeDiscoveryGroup ? <p className="empty">{tr('skills.discoverEmpty')}</p> : (
                   <>
                     <div className="skills-discovery-layout">
@@ -1864,6 +1931,7 @@ export function SkillsPage() {
                                         checked={!already && selectedDiscovered.has(path)}
                                         onChange={e => {
                                           const checked = e.currentTarget.checked;
+                                          setDiscoveryError(prev => (prev && !prev.retryable ? null : prev));
                                           setSelectedDiscovered(prev => {
                                             const next = new Set(prev);
                                             if (checked) next.add(path);
@@ -1896,6 +1964,7 @@ export function SkillsPage() {
                   data-action="toggle-discovered-skills"
                   disabled={activeGroupSelectable.length === 0}
                   onClick={() => {
+                    setDiscoveryError(prev => (prev && !prev.retryable ? null : prev));
                     setSelectedDiscovered(prev => {
                       const next = new Set(prev);
                       if (activeAllSelected) activeGroupSelectable.forEach(path => next.delete(path));

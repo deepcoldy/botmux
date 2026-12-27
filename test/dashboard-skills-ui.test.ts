@@ -138,6 +138,27 @@ describe('dashboard skills install panel', () => {
     expect(diagnostic.findByType('strong').props.children).toBe('安装失败排查');
     expect(diagnostic.findByType('span').props.children).toContain('私有仓库');
   });
+
+  it('surfaces inline error diagnostics and a retry action inside the multi-skill install selection dialog', () => {
+    const onConfirmInstallSelection = vi.fn();
+    const renderer = renderInstallPanel({
+      installSource: '/tmp/local-skills',
+      installSelectionOpen: true,
+      installCandidates: [{ name: 'deploy', path: 'skills/deploy' }],
+      selectedInstallSkills: new Set(['deploy']),
+      installStatus: { ok: false, text: '失败: Skill 注册表当前正被其他安装或更新任务占用，请稍候片刻后重试。' },
+      onConfirmInstallSelection,
+    });
+
+    const dialog = renderer.root.findByProps({ 'data-install-selection-dialog': true });
+    const errorBox = dialog.findByProps({ 'data-install-selection-error': true });
+    expect(errorBox.props.role).toBe('alert');
+    expect(errorBox.findByType('span').children.join('')).toContain('Skill 注册表当前正被其他安装或更新任务占用');
+
+    const retry = dialog.findByProps({ 'data-action': 'retry-install-selection' });
+    act(() => { retry.props.onClick(); });
+    expect(onConfirmInstallSelection).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('installed Skills library', () => {
@@ -478,6 +499,274 @@ describe('dashboard native discovery dialog plugin-cache warning', () => {
 
     expect(root.findByProps({ id: 'skills-discovery-dialog' }).props.open).toBe(true);
     expect(stableCheckbox.props.checked).toBe(true);
+  });
+
+  it('shows inline translated diagnostics and a one-click retry button inside the discovery dialog when copy fails', async () => {
+    const cacheSkillPath = '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills/writing-skills';
+    let submitCount = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/skills/install-local-links' && init?.method === 'POST') {
+        submitCount += 1;
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            ok: true,
+            job: { id: `copy-job-${submitCount}`, type: 'install', status: 'running', createdAt: 'now', updatedAt: 'now' },
+          }),
+        };
+      }
+      if (u === '/api/skills/jobs/copy-job-1') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            job: {
+              id: 'copy-job-1',
+              type: 'install',
+              status: 'failed',
+              error: `local_copy_failed:${cacheSkillPath}:local_skill_symlink_outside_source:refs/secret`,
+              errorDetail: { source: cacheSkillPath, path: 'refs/secret' },
+              createdAt: 'now',
+              updatedAt: 'now',
+            },
+          }),
+        };
+      }
+      if (u === '/api/skills/jobs/copy-job-2') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            job: { id: 'copy-job-2', type: 'install', status: 'succeeded', createdAt: 'now', updatedAt: 'now', skills: [] },
+          }),
+        };
+      }
+      if (u.startsWith('/api/skills')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            skills: [],
+            nativeSkillGroups: [
+              {
+                cliId: 'claude-code',
+                rootDir: '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills',
+                label: 'superpowers (plugin)',
+                skills: [{ name: 'writing-skills', rootDir: cacheSkillPath }],
+              },
+            ],
+            trustProjectSkills: 'off',
+            delivery: 'auto',
+          }),
+        };
+      }
+      if (u.startsWith('/api/bots')) return { ok: true, status: 200, json: async () => ({ bots: [] }) };
+      if (u.startsWith('/api/skill-packs')) return { ok: true, status: 200, json: async () => ({ packs: [] }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+
+    const root = renderer.root;
+    await act(async () => { root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick(); });
+    const cacheCheckbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === cacheSkillPath)!;
+    await act(async () => { cacheCheckbox.props.onChange({ currentTarget: { checked: true } }); });
+
+    await act(async () => {
+      await root.findByProps({ 'data-action': 'register-discovered-skills' }).props.onClick();
+    });
+    await flush();
+
+    // Dialog stays open and surfaces the translated diagnostic inline instead of hiding it behind the modal.
+    const dialog = root.findByProps({ id: 'skills-discovery-dialog' });
+    expect(dialog.props.open).toBe(true);
+    const errorBox = dialog.findByProps({ 'data-discovery-error': true });
+    expect(errorBox.props.role).toBe('alert');
+    const errorText = errorBox.findByType('span').children.join('');
+    expect(errorText).toContain('复制 Skill 到 Botmux 管理库失败');
+    expect(errorText).toContain('refs/secret');
+    expect(errorText).toContain('源目录之外');
+
+    const retryButton = dialog.findByProps({ 'data-action': 'retry-discovered-skills' });
+    expect(retryButton.props.disabled).toBe(false);
+    await act(async () => {
+      await retryButton.props.onClick();
+    });
+    await flush();
+
+    expect(submitCount).toBe(2);
+    expect(root.findByProps({ id: 'skills-discovery-dialog' }).props.open).toBe(false);
+    expect(root.findAllByProps({ 'data-discovery-error': true })).toHaveLength(0);
+  });
+
+  it('shows inline diagnostics and retries synchronous local-link registration failures', async () => {
+    const stableSkillPath = '/Users/me/.claude/skills/deploy';
+    let attempts = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/skills/install-local-links' && init?.method === 'POST') {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({
+              ok: false,
+              error: `local_link_failed:${stableSkillPath}:ENOENT: no such file or directory`,
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, installed: [] }) };
+      }
+      if (u.startsWith('/api/skills')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            skills: [],
+            nativeSkillGroups: [
+              {
+                cliId: 'claude-code',
+                rootDir: '/Users/me/.claude/skills',
+                skills: [{ name: 'deploy', rootDir: stableSkillPath }],
+              },
+            ],
+            trustProjectSkills: 'off',
+            delivery: 'auto',
+          }),
+        };
+      }
+      if (u.startsWith('/api/bots')) return { ok: true, status: 200, json: async () => ({ bots: [] }) };
+      if (u.startsWith('/api/skill-packs')) return { ok: true, status: 200, json: async () => ({ packs: [] }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+
+    const root = renderer.root;
+    await act(async () => { root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick(); });
+    const checkbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === stableSkillPath)!;
+    await act(async () => { checkbox.props.onChange({ currentTarget: { checked: true } }); });
+    await act(async () => { await root.findByProps({ 'data-action': 'register-discovered-skills' }).props.onClick(); });
+    await flush();
+
+    const dialog = root.findByProps({ id: 'skills-discovery-dialog' });
+    expect(dialog.props.open).toBe(true);
+    const errorBox = dialog.findByProps({ 'data-discovery-error': true });
+    expect(errorBox.findByType('span').children.join('')).toContain('ENOENT');
+
+    await act(async () => {
+      await dialog.findByProps({ 'data-action': 'retry-discovered-skills' }).props.onClick();
+    });
+    await flush();
+
+    expect(attempts).toBe(2);
+    expect(root.findByProps({ id: 'skills-discovery-dialog' }).props.open).toBe(false);
+  });
+
+  it('does not pollute a reopened discovery dialog when a stale copy job fails', async () => {
+    const cacheSkillPath = '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills/writing-skills';
+    let failJob = false;
+    let failedPolls = 0;
+    vi.stubGlobal('window', {
+      innerWidth: 1200,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout: (callback: TimerHandler, timeout?: number, ...args: any[]) => (
+        globalThis.setTimeout(callback, Math.min(timeout ?? 0, 10), ...args)
+      ),
+      clearTimeout: (id: any) => globalThis.clearTimeout(id),
+    });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/skills/install-local-links' && init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({ ok: true, job: { id: 'stale-fail-job', type: 'install', status: 'running', createdAt: 'now', updatedAt: 'now' } }),
+        };
+      }
+      if (u === '/api/skills/jobs/stale-fail-job') {
+        if (failJob) failedPolls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            job: {
+              id: 'stale-fail-job',
+              type: 'install',
+              status: failJob ? 'failed' : 'running',
+              ...(failJob ? { error: `local_copy_failed:${cacheSkillPath}:EACCES: permission denied` } : {}),
+              createdAt: 'now',
+              updatedAt: 'now',
+            },
+          }),
+        };
+      }
+      if (u.startsWith('/api/skills')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            skills: [],
+            nativeSkillGroups: [
+              {
+                cliId: 'claude-code',
+                rootDir: '/Users/me/.claude/plugins/cache/claude-plugins-official/superpowers/7.0.0/skills',
+                label: 'superpowers (plugin)',
+                skills: [{ name: 'writing-skills', rootDir: cacheSkillPath }],
+              },
+            ],
+            trustProjectSkills: 'off',
+            delivery: 'auto',
+          }),
+        };
+      }
+      if (u.startsWith('/api/bots')) return { ok: true, status: 200, json: async () => ({ bots: [] }) };
+      if (u.startsWith('/api/skill-packs')) return { ok: true, status: 200, json: async () => ({ packs: [] }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'not_found' }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SkillsPage)); });
+    await flush();
+
+    const root = renderer.root;
+    await act(async () => { root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick(); });
+    const cacheCheckbox = root.findAllByProps({ 'data-discovered-skill': true })
+      .find(node => node.props.value === cacheSkillPath)!;
+    await act(async () => { cacheCheckbox.props.onChange({ currentTarget: { checked: true } }); });
+    await act(async () => { root.findByProps({ 'data-action': 'register-discovered-skills' }).props.onClick(); });
+    await flush();
+
+    // Close and reopen a fresh session before the stale job fails.
+    await act(async () => { root.findByProps({ 'data-action': 'close-discovery' }).props.onClick(); });
+    await act(async () => { root.findByProps({ 'data-action': 'open-native-skill-discovery' }).props.onClick(); });
+
+    failJob = true;
+    await act(async () => {
+      await vi.waitFor(() => expect(failedPolls).toBe(1), { timeout: 2000, interval: 10 });
+    });
+    await flush();
+
+    const dialog = root.findByProps({ id: 'skills-discovery-dialog' });
+    expect(dialog.props.open).toBe(true);
+    expect(dialog.findAllByProps({ 'data-discovery-error': true })).toHaveLength(0);
+    expect(dialog.findByProps({ 'data-action': 'register-discovered-skills' }).props.disabled).toBe(false);
   });
 });
 
