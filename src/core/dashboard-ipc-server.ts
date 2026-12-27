@@ -17679,6 +17679,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     substituteIntentPlugin: (() => { try { return getBot(cachedLarkAppId).config.substituteIntentPlugin ?? null; } catch { return null; } })(),
     substituteTopicSessions: (() => { try { return getBot(cachedLarkAppId).config.substituteTopicSessions === true; } catch { return false; } })(),
     codexAppSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppSubstituteSteer === true; } catch { return false; } })(),
+    codexAppMixedSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppMixedSubstituteSteer === true; } catch { return false; } })(),
     feedback: (() => { try { return getBot(cachedLarkAppId).config.feedback ?? null; } catch { return null; } })(),
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
@@ -18242,6 +18243,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,
     codexAppSubstituteSteer: rec.codexAppSubstituteSteer,
+    codexAppMixedSubstituteSteer: rec.codexAppMixedSubstituteSteer,
   });
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason, resolution });
   jsonRes(res, 200, { ok: true, substituteMode: r.substituteMode, resolution });
@@ -19788,6 +19790,17 @@ botConfigPutRoute<{ p2pMode?: unknown }>('/api/bot-p2p-mode', 'p2pMode', {
   // 只有 'thread' / 'group' 有意义；其它（含 'chat'，新默认)一律清回默认，bots.json 保持干净。
   normalize: body => fieldOk(body.p2pMode === 'thread' ? 'thread' : body.p2pMode === 'group' ? 'group' : null),
   respond: value => ({ ok: true, p2pMode: value ?? 'chat' }),
+});
+
+// Per-bot Pi 连续私聊受控 /new 重置开关。Body `{ enabled: boolean }`（也接受
+// `{ piDmReset: boolean }`）。默认关；关闭即清回缺省，bots.json 不写 false。
+botConfigPutRoute<{ enabled?: unknown; piDmReset?: unknown }>('/api/bot-pi-dm-reset', 'piDmReset', {
+  normalize: body => {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return fieldInvalid('invalid_bool');
+    const raw = body.enabled ?? body.piDmReset;
+    return typeof raw === 'boolean' ? fieldOk(raw) : fieldInvalid('invalid_bool');
+  },
+  respond: value => ({ ok: true, piDmReset: value === true }),
 });
 
 // 只读兼容路由：Claude Code hook 注入已默认开启并移除实验开关，保留此路由避免
@@ -21732,6 +21745,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     botCfg.substituteIntentPlugin = latest.substituteIntentPlugin;
     botCfg.substituteTopicSessions = latest.substituteTopicSessions;
     botCfg.codexAppSubstituteSteer = latest.codexAppSubstituteSteer;
+    botCfg.codexAppMixedSubstituteSteer = latest.codexAppMixedSubstituteSteer;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
     const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;

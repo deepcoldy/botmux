@@ -35,13 +35,27 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
     expect(DISPATCH_LAUNCH_BACKEND_TYPES).toContain(identity.backendType);
   });
 
-  it('supports default Codex under target defaults but keeps the managed path Codex-only', () => {
+  it('supports codex, antigravity, and claude-code for managed overrides while rejecting unsupported harnesses and existingAppServer', () => {
     expect(resolveDispatchLaunchIdentity(botConfig({ cliId: 'codex' }), true).cliId).toBe('codex');
     expect(() => resolveDispatchLaunchIdentity(botConfig({ cliId: 'codex' }), false))
       .toThrow('dispatch launch policy is unavailable');
-    // Managed (override) mode reaches the CLI gate only after a policy exists.
-    expect(() => resolveDispatchLaunchIdentity(botConfig({ cliId: 'claude-code', dispatchLaunchPolicy: policy }), false))
-      .toThrow('supports only the official Codex TUI');
+    expect(resolveDispatchLaunchIdentity(botConfig({ cliId: 'codex', dispatchLaunchPolicy: policy }), false).cliId).toBe('codex');
+    expect(resolveDispatchLaunchIdentity(botConfig({ cliId: 'antigravity', dispatchLaunchPolicy: policy }), false).cliId).toBe('antigravity');
+    expect(resolveDispatchLaunchIdentity(botConfig({ cliId: 'claude-code', dispatchLaunchPolicy: policy }), false).cliId).toBe('claude-code');
+    // Unverified/excluded harnesses stay rejected with a clear message.
+    expect(() => resolveDispatchLaunchIdentity(botConfig({ cliId: 'codex-app', dispatchLaunchPolicy: policy }), false))
+      .toThrow(/unsupported cliId "codex-app"/);
+    expect(() => resolveDispatchLaunchIdentity(botConfig({ cliId: 'traex', dispatchLaunchPolicy: policy }), false))
+      .toThrow(/unsupported cliId "traex"/);
+    // Existing app server (Codex and Antigravity shared server) is explicitly rejected in managed mode.
+    expect(() => resolveDispatchLaunchIdentity(
+      botConfig({ cliId: 'codex', existingAppServer: { endpoint: 'ws://127.0.0.1:9912' }, dispatchLaunchPolicy: policy }),
+      false,
+    )).toThrow('existing app server');
+    expect(() => resolveDispatchLaunchIdentity(
+      botConfig({ cliId: 'antigravity', existingAppServer: { newTopics: 'create' }, dispatchLaunchPolicy: policy }),
+      false,
+    )).toThrow('existing app server');
   });
 
   it.each(ALL_CLI_IDS)('resolves the workspace and executable of registered adapter %s', cliId => {

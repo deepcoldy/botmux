@@ -268,4 +268,22 @@ describe('dispatch launch authenticated IPC actions', () => {
     });
     expect(worker).toHaveBeenCalledTimes(1);
   });
+
+  it('requires verified source proof for new-topic workingDir overrides even when managed policy is disabled', async () => {
+    const { target, worker } = setup();
+    const repoReq: DispatchLaunchPrepareRequestV1 = {
+      ...request(),
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Repo Task', brief: 'Do work', sourceDisplay: 'Source',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/custom',
+      }),
+      requestedOverride: null,
+    };
+    const withoutProof = await handleDispatchLaunchIpcAction({
+      ...actionInput({ target, managedEnabled: false, action: 'prepare', body: repoReq }),
+      verifiedSourceLarkAppId: undefined,
+    });
+    expect(withoutProof).toMatchObject({ status: 403, payload: { ok: false, errorCode: 'UNAUTHORIZED_SOURCE' } });
+    expect(worker).not.toHaveBeenCalled();
+  });
 });

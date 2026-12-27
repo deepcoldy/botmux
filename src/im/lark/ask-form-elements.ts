@@ -8,8 +8,6 @@ import {
 // Shared by standalone and inline cards. Choice changes stay client-side inside
 // ONE Card 2.0 form: no toggle callback/repaint may discard an unfinished input.
 const safe = (s: string) => s.replace(/[\\`*_[\]<>!~&]/g, c => `\\${c}`);
-// Standalone forms can be sent as new cards: preserve web links without activating Lark/HTML tags.
-const escapeFormPrompt = (text: string) => escapeQuestion(text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const plain = (content: string) => ({ tag: 'plain_text', content });
 
 export const ASK_FORM_CANCEL_ACTION = 'ask_form_cancel';
@@ -57,7 +55,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   extras: AskFormOptions = {}): { elements: Array<Record<string, any>>; descriptionsTruncated: boolean } {
   const en = locale === 'en';
   const descriptionCap = extras.descriptionCap ?? Infinity;
-  const formatPrompt = extras.prompt ?? escapeFormPrompt;
+  const formatPrompt = extras.prompt ?? escapeQuestion;
   const total = ask.questions.length;
   const approvalDisclaimer = ask.answererOpenId ? ''
     : en ? 'Answering does not grant business approval.' : '作答不代表具备业务批准权。';

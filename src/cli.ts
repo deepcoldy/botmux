@@ -256,13 +256,13 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
 } from './core/dispatch-task-tree-json.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
-import { createDispatchModelDetector } from './cli/dispatch-model-probe.js';
+import { createDispatchModelProbe } from './cli/dispatch-model-probe.js';
 import { isCodexReasoningEffort, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 import { resolveDispatchLaunchSpec } from './core/dispatch-launch-spec.js';
 import {
@@ -17920,7 +17920,11 @@ async function cmdSend(
       }
     } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
-    const { replyToDocComment, chunkCommentText, removeCommentReaction } = await import('./im/lark/doc-comment.js');
+    const { replyToDocComment, chunkCommentText, addCommentReactionChecked, removeCommentReaction } = await import('./im/lark/doc-comment.js');
+    const {
+      planDocCommentCompletionReaction,
+      resolveDocCommentReactionConfigForApp,
+    } = await import('./core/doc-comment-reaction.js');
     const appId = exactDocSession.larkAppId!;
     try {
       // @ 落点：--mention-back → 回 @ 原评论人；--mention <open_id[:name]> → @ 指定人；
@@ -17985,21 +17989,31 @@ async function cmdSend(
             }
             return { messageId: docMessageId, replayed: false, sentAtMs };
           })();
-      // 清理 "Typing" reaction（bot 已回复完毕）。未知分块会在上方 fail closed，
-      // 不会误删指示器并把一份可能不完整的回复伪装成完成。
-      // Pre-upgrade targets may have only replyId: the old add API projected a
-      // successful empty response to reactionId=undefined. Any pending target
-      // with a replyId predates typed tracking and therefore owns Typing.
-      const reactionType = exactDocTarget.reactionType
-        ?? (exactDocTarget.replyId ? 'Typing' : undefined);
-      if (reactionType && exactDocTarget.replyId) {
-        await removeCommentReaction(appId,
-          { fileToken: exactDocTarget.fileToken, fileType: exactDocTarget.fileType },
-          exactDocTarget.commentId, exactDocTarget.replyId, reactionType,
-          {
-            beforeProviderEffect: fenceIsolatedOriginBeforeEffect,
-            identity: exactDocTarget.reactionIdentity,
-          });
+      // 清理「已收到」reaction 并按 IM 表情配置贴回「已完成」reaction（默认 DONE）。
+      // 未知分块会在上方 fail closed，不会误切换指示器并把一份可能不完整的回复伪装成完成。
+      // 终态完成表情使用 tenantOnly，避免回退 user 身份以用户自己的名义永久挂表情。
+      if (exactDocTarget.replyId) {
+        const reactionConfig = resolveDocCommentReactionConfigForApp(appId);
+        const reactionPlan = planDocCommentCompletionReaction(exactDocTarget, reactionConfig);
+        const docFile = { fileToken: exactDocTarget.fileToken, fileType: exactDocTarget.fileType };
+        if (reactionPlan.removeType) {
+          await removeCommentReaction(appId,
+            docFile,
+            exactDocTarget.commentId, exactDocTarget.replyId, reactionPlan.removeType,
+            {
+              beforeProviderEffect: fenceIsolatedOriginBeforeEffect,
+              identity: exactDocTarget.reactionIdentity,
+            });
+        }
+        if (reactionPlan.addDoneType) {
+          await addCommentReactionChecked(appId,
+            docFile,
+            exactDocTarget.commentId, exactDocTarget.replyId, reactionPlan.addDoneType,
+            {
+              tenantOnly: true,
+              beforeProviderEffect: fenceIsolatedOriginBeforeEffect,
+            });
+        }
       }
       // 写 bridge send marker → 抑制 worker 的 final_output 兜底（否则会再补一条评论）。
       const recordDocBridgeMarker = (final?: LedgerFinalRecord) => {
@@ -21684,7 +21698,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
 说明:
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
-  --repo:   先用 /repo 给每个子 bot 定好工作目录——spawn 时不弹「选仓库」卡、不用手点。
+  --repo:   单 --bot-app 新话题走同机认证 IPC，由目标 daemon 校验 /repo 权限和目录范围并锁定会话目录；
+            其它形态仍发送 /repo 预设，spawn 时不弹「选仓库」卡、不用手点。
   --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不指定覆盖时由每个目标自行启动。
   --standby: 配合 --repo——只把 bot 拉起来定好目录待命（不派简报），之后用 --into 派具体任务。
   --into:   不建种子，直接回到已有话题线程 @ bot 追加一条。
@@ -21719,12 +21734,12 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         请求把当前真人回合的 schedule 创建权限委托给目标 Bot 当前派发 turn（需宿主策略开启）
   --no-delegate schedule:create
                         本次派发不附带来源 Bot 配置的默认 schedule 创建权限
-  --repo <path>         预设子 bot 工作目录（绝对路径，需在子 bot 所在机器上存在）；
+  --repo <path>         新话题单 --bot-app 时经认证 IPC 校验并锁定目录（绝对路径，需真实存在且在目标目录范围内）；
                         已有话题用 --bot-app 启动首轮，多个目标各用自己的配置；旧 --bot 仅 --standby 选仓
   --start-in <绝对目录>  已有话题 --repo 的兼容拼写：在该已有话题里为目标
                         Bot 启动首轮任务；目录必须是绝对路径、真实存在且在目标 Bot 配置的目录
                         范围内，目标须授权来源 Bot 的 /repo 权限；覆盖模型仍需受管启动策略
-  --model <catalog-id>  目标 Codex 实时目录中的模型；单 Worker（新话题，或 --into --start-in 首轮启动）
+  --model <catalog-id>  目标 CLI 实时目录中的模型（主动跳过探测时以目标策略为准）；单 Worker（新话题，或 --into --start-in 首轮启动）
   --reasoning-effort <level>  low|medium|high|xhigh|max|ultra（按模型校验）
   --shared-thread <key>  同群共享工作话题，每个目标单列；用同一个 key 和相同参数恢复。--repo 仅支持稳定 App 目标。
   --standby             仅 --repo 待命，不派简报
@@ -21854,6 +21869,17 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   const topicDir = topicDispatchDirectory(dispatchArgs);
   const topicStart = topicDir === undefined ? undefined : { workingDir: topicDir, rootMessageId: intoRoot ?? '' };
+  // New-topic `--repo <abs-dir>` targeting a single local `--bot-app` (with or
+  // without `--model`/`--reasoning-effort`) routes through authenticated
+  // dispatch-launch IPC so the target daemon validates `/repo` permission +
+  // working-dir range and pins `session.workingDir` atomically (also works for
+  // zero-injection targets without posting `@bot /repo` in Feishu).
+  const newTopicRepoLaunch = isNewTopicRepoDispatch(dispatchArgs);
+  const newTopicRepoError = validateNewTopicRepoDispatchArgs(dispatchArgs);
+  if (newTopicRepoError) {
+    console.error(newTopicRepoError);
+    process.exit(2);
+  }
   if (topicStart && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(topicStart.rootMessageId)
       || !isAbsolute(topicStart.workingDir) || !botAppSpecs.length || botSpecs.length
       || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
@@ -21891,7 +21917,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--model/--reasoning-effort 只允许一个 Worker 目标。');
     process.exit(1);
   }
-  if (hasLaunchOverride && repo && !topicStart && botSpecs.length !== 1) {
+  if (hasLaunchOverride && repo && !topicStart && !newTopicRepoLaunch && botSpecs.length !== 1) {
     console.error('--repo 与 launch spec 同用时仍需一个 --bot open_id 走既有 operate 授权入口。');
     process.exit(1);
   }
@@ -21919,7 +21945,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--delegate schedule:create 仅支持带 --bot-app 的非 standby 受管派发。');
     process.exit(1);
   }
-  if (botAppSpecs.length > 0 && repo && !topicStart && !hasLaunchOverride && !dispatchArgs.sharedThread) {
+  if (botAppSpecs.length > 0 && repo && !topicStart && !newTopicRepoLaunch && !hasLaunchOverride && !dispatchArgs.sharedThread) {
     console.error('--bot-app 仅自动建立 talk-only chatGrant，不能授权 /repo 管理命令；请使用驻守 Bot 的默认工作目录，或另走显式 operate 信任链路。');
     process.exit(1);
   }
@@ -22216,7 +22242,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // The caller's session is not the target worker's identity baseline. The
     // shared detector strips that identity and fail-closes when no trusted
     // target profile/endpoint is available; Claude wrappers never probe native.
-    const detectModels = createDispatchModelDetector({
+    const detectModels = createDispatchModelProbe({
       target,
       callerEnv: process.env,
       adapter,
@@ -22270,16 +22296,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
+    const requestedWorkingDir = !startTopic && newTopicRepoLaunch ? repo : undefined;
+    const requiresDirectoryProof = Boolean(startTopic || requestedWorkingDir);
     const targetDaemon = findDaemon(target.appId);
     if (!targetDaemon) {
       throw new Error(`目标 Bot daemon 不在线: ${target.appId}`);
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (startTopic && origin?.sessionId !== sid)) {
+    if (!sourceTurnId || (requiresDirectoryProof && origin?.sessionId !== sid)) {
       throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
     }
-    if (startTopic) await assertDispatchOriginLive();
+    if (requiresDirectoryProof) await assertDispatchOriginLive();
     const dispatchId = shared ? sharedLaunchId(shared.runId, target.appId) : createDispatchLaunchId();
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
@@ -22290,6 +22318,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       chatId: targetChatId,
       kickoff: canonicalizeDispatchLaunchKickoff({
         ...(startTopic ? { topicStart: startTopic } : {}),
+        ...(requestedWorkingDir ? { workingDir: requestedWorkingDir } : {}),
         title: title.trim() || '话题任务', brief: shared?.brief ?? brief,
         ...(target.role ? { role: target.role } : {}),
         sourceDisplay: appId, targetLarkAppId: target.appId,
@@ -22302,8 +22331,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const sourceAppCredential = resolveCliDispatchSourceCredential(
       resolveDataDir(),
       sourceConfig,
-      // startTopic 是话题头对象（或 undefined）；helper 只区分是否为 topic-start。
-      Boolean(startTopic),
+      requiresDirectoryProof,
     );
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
@@ -22314,7 +22342,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     });
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
-    if (startTopic) await assertDispatchOriginLive();
+    if (requiresDirectoryProof) await assertDispatchOriginLive();
     const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
@@ -22535,7 +22563,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if (requestedLaunch && effectiveRuntime && !repo) {
+  if ((requestedLaunch && effectiveRuntime && (!repo || newTopicRepoLaunch)) || newTopicRepoLaunch) {
     const receipt = await launchTarget(parsedBotApps[0]!);
     console.log(JSON.stringify(receipt));
     if (!receipt.success) process.exitCode = 1;

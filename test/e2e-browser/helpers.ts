@@ -289,7 +289,7 @@ export function createAgent(page: Page): PlaywrightAgent {
 // but bound both the queue wait and each load so one stalled page cannot hold
 // every lane until its 30-minute case timeout. The execution bound must exceed
 // loadMessenger's own worst case (generous cold wait + in-context reload +
-// classification, ~110s) so a real classified result wins over the queue
+// classification, ~120s) so a real classified result wins over the queue
 // backstop; the wait bound stays above one full execution.
 const messengerLoadQueue = new BoundedSerialQueue(200_000, 160_000);
 
@@ -483,7 +483,7 @@ export async function navigateToMessenger(page: Page, url = getMessengerUrl()): 
 // accumulates thousands of unread topics and the first sync is the expensive
 // one. The second attempt reloads inside the SAME context so its IndexedDB
 // cache is retained. Worst case (two bounded navigations + classification) is
-// ~110s, under the queue's 160s execution bound above.
+// ~120s, under the queue's 160s execution bound above.
 const MESSENGER_FIRST_LOAD_WAIT_MS = 45_000;
 const MESSENGER_RELOAD_WAIT_MS = 30_000;
 const MESSENGER_GOTO_TIMEOUT_MS = 15_000;
@@ -530,23 +530,79 @@ async function waitForMessengerShell(
   }
 }
 
-async function classifyStuckMessenger(page: Page): Promise<{ closed: boolean; whiteScreen: boolean }> {
-  if (page.isClosed?.()) return { closed: true, whiteScreen: false };
+/** Settle one classification stage without letting its timeout start the next. */
+async function settleWithin<T>(run: () => Promise<T>, timeoutMs: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const whiteScreen = await Promise.race([
-      page.evaluate(messengerWhiteScreen),
-      new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), MESSENGER_CLASSIFY_TIMEOUT_MS);
+    // Invoke the stage before creating the timer so a success already due at the
+    // exact deadline wins deterministically over the timeout fallback.
+    const task = (async () => run())();
+    return await Promise.race([
+      task,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
       }),
     ]);
-    return { closed: false, whiteScreen: Boolean(whiteScreen) };
   } catch {
-    // A classification failure is not proof the context is dead. Retain it and
-    // let the next attempt / the queue hang backstop escalate if needed.
-    return { closed: false, whiteScreen: false };
+    return undefined;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Whether the compositor produced any visible contrast at all. A live-looking
+ * DOM can still yield a solid frame when the renderer is wedged; the recorded
+ * CI failure videos stay completely white for the entire navigation budget.
+ * PNG is lossless, so exact RGBA comparison distinguishes a solid frame without
+ * rejecting large low-contrast skeleton blocks. Downscaling bounds decode cost.
+ */
+async function capturedFrameHasContrast(png: Buffer): Promise<boolean> {
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+  const image = await loadImage(png);
+  const scale = Math.min(1, 480 / image.width, 270 / image.height);
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const canvas = createCanvas(width, height);
+  const context = canvas.getContext('2d');
+  context.drawImage(image, 0, 0, width, height);
+  const pixels = context.getImageData(0, 0, width, height).data;
+  let seen = false;
+  let minR = 255, minG = 255, minB = 255, minA = 255;
+  let maxR = 0, maxG = 0, maxB = 0, maxA = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const a = pixels[i + 3];
+    if (a === 0) continue;
+    seen = true;
+    const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+    minR = Math.min(minR, r); maxR = Math.max(maxR, r);
+    minG = Math.min(minG, g); maxG = Math.max(maxG, g);
+    minB = Math.min(minB, b); maxB = Math.max(maxB, b);
+    minA = Math.min(minA, a); maxA = Math.max(maxA, a);
+  }
+  return seen && (maxR !== minR || maxG !== minG || maxB !== minB || maxA !== minA);
+}
+
+async function classifyStuckMessenger(page: Page): Promise<{ closed: boolean; whiteScreen: boolean }> {
+  if (page.isClosed?.()) return { closed: true, whiteScreen: false };
+  try {
+    const domWhite = await settleWithin(() => page.evaluate(messengerWhiteScreen), MESSENGER_CLASSIFY_TIMEOUT_MS);
+    // A classification failure is not proof the context is dead. Each stage is
+    // independent, so a late DOM result cannot start an unrequested screenshot.
+    if (domWhite === undefined) return { closed: false, whiteScreen: false };
+    if (domWhite) return { closed: false, whiteScreen: true };
+    const png = await settleWithin(
+      () => page.screenshot({ type: 'png', timeout: MESSENGER_CLASSIFY_TIMEOUT_MS }),
+      MESSENGER_CLASSIFY_TIMEOUT_MS,
+    );
+    if (png === undefined) return { closed: false, whiteScreen: false };
+    // Decoding has its own budget: a solid frame returned at the capture
+    // deadline must not lose to the capture stage's earlier timeout.
+    const contrast = await settleWithin(() => capturedFrameHasContrast(png), MESSENGER_CLASSIFY_TIMEOUT_MS);
+    return { closed: false, whiteScreen: contrast === undefined ? false : !contrast };
+  } catch {
+    // Retain an unknown context and let the next attempt / queue backstop decide.
+    return { closed: false, whiteScreen: false };
   }
 }
 
@@ -2850,11 +2906,13 @@ export interface CommandReplyDeps {
 
 /**
  * Wait for the answer to an already sent `command` (replyAfterCommand). With
- * `reopen`, a view that shows nothing by half time is opened again once, and
- * read once more if that reload outlasted the budget: CI saw a mode restore
- * fail three times while the bot had answered each within a second, because
- * the view had stopped rendering new messages — the answers were all there
- * after a reload.
+ * `reopen`, a view that shows nothing by half time is opened again once. If
+ * that successful reload leaves less than the hydration window of the original
+ * budget, the reopened view gets a bounded window from reload completion; a
+ * quick reload already has enough time in the main loop, and a failed reload
+ * keeps the original deadline and one final nudge/read. CI saw a mode restore
+ * fail while the bot had answered within a second because the view had stopped
+ * rendering new messages — the answers were all there after a reload.
  */
 export async function awaitCommandReply(
   deps: CommandReplyDeps,
@@ -2864,7 +2922,9 @@ export async function awaitCommandReply(
 ): Promise<RegExpMatchArray | null> {
   const started = deps.now();
   const deadline = started + timeoutMs;
+  const hydrationGraceMs = Math.min(15_000, timeoutMs);
   let reopened = false;
+  let reopenCompletedAt: number | null = null;
   while (deps.now() < deadline) {
     const match = replyAfterCommand(await deps.read(), command, pattern);
     if (match) return match;
@@ -2873,6 +2933,7 @@ export async function awaitCommandReply(
       deps.log(`No reply to "${command}" yet; re-opening the view`);
       try {
         await deps.reopen();
+        reopenCompletedAt = deps.now();
       } catch (error) {
         deps.log(`Re-opening the view failed: ${(error as Error).message.split('\n')[0]}`);
         // reopen() -> navigateToMessenger() may have destroyed the whole lane
@@ -2897,11 +2958,39 @@ export async function awaitCommandReply(
   if (!reopened) return null;
   // The reopen may have consumed the whole budget; check the closed state
   // before the final read so a destroyed context reports the real condition.
-  if (deps.isPageClosed?.()) {
-    throw new Error(`Feishu page or context was closed while waiting for "${command}"`);
+  const assertPageOpen = () => {
+    if (deps.isPageClosed?.()) {
+      throw new Error(`Feishu page or context was closed while waiting for "${command}"`);
+    }
+  };
+  assertPageOpen();
+  if (
+    reopenCompletedAt === null
+    || deadline - reopenCompletedAt > hydrationGraceMs
+  ) {
+    await deps.nudge();
+    const text = await deps.read();
+    assertPageOpen();
+    return replyAfterCommand(text, command, pattern);
   }
-  await deps.nudge();
-  return replyAfterCommand(await deps.read(), command, pattern);
+  // Reopening only mounts the chat shell; the conversation may hydrate a few
+  // seconds later. Keep polling for a short, separate grace period instead of
+  // assuming one final read is enough after a late reopen (CI: 90s mode reply
+  // missed while the chat-list preview already showed the daemon's answer).
+  const graceDeadline = reopenCompletedAt + hydrationGraceMs;
+  for (;;) {
+    assertPageOpen();
+    await deps.nudge();
+    assertPageOpen();
+    const text = await deps.read();
+    // Check before parsing and before either return path: a matching reply read
+    // from a page that just closed is stale evidence, not a successful answer.
+    assertPageOpen();
+    const match = replyAfterCommand(text, command, pattern);
+    if (match) return match;
+    if (deps.now() >= graceDeadline) return null;
+    await deps.sleep(2_000);
+  }
 }
 
 /** Send a command and wait for the bot's answer to it (awaitCommandReply). Returns the match. */

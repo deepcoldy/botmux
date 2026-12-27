@@ -9961,6 +9961,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   ];
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
+  const allowTalkPrincipal = policy?.allowTalkPrincipal === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
   const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
@@ -10129,7 +10130,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; allowTalkPrincipal?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -10139,6 +10140,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       credentialSource: next.credentialSource ?? credentialSource,
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
+      allowTalkPrincipal: next.allowTalkPrincipal ?? allowTalkPrincipal,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
       allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
@@ -10490,6 +10492,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             <p className="bd-section-note" data-action="trigger-user-auth-speaker-switch-xpi-note">{tr('botDefaults.triggerUserAuthAllowSpeakerSwitchXpi')}</p>
           ) : null}
           <ToggleRow
+            checked={allowTalkPrincipal}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-talk-principal"
+            title={tr('botDefaults.triggerUserAuthAllowTalkPrincipal')}
+            help={tr('botDefaults.triggerUserAuthAllowTalkPrincipalHelp')}
+            onChange={checked => saveWith({ allowTalkPrincipal: checked })}
+          />
+          <ToggleRow
             checked={gitCommitIdentity}
             disabled={busy}
             dataAction="toggle-trigger-user-auth-git-commit-identity"
@@ -10686,6 +10696,43 @@ function AutoAvoidApprovalSection(props: { bot: BotDefaultsRow; patchBot: PatchB
         <StatusSpan status={status} attr={{ 'data-auto-avoid-approval-status': '' }} />
       </div>
     </section>
+  );
+}
+
+/** Pi 连续私聊受控 /new 重置：仅 pi + 连续单聊（p2pMode=chat）下有意义。 */
+function PiDmResetSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const { bot, patchBot } = props;
+  const enabled = bot.piDmReset === true;
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+
+  async function save(next: boolean): Promise<void> {
+    const previous = enabled;
+    patchBot(bot.larkAppId, { piDmReset: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/pi-dm-reset`, {
+        enabled: next,
+      }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.piDmResetSaved'),
+      rollback: () => patchBot(bot.larkAppId, { piDmReset: previous }),
+    });
+  }
+
+  return (
+    <div className="bd-mode-group" data-pi-dm-reset>
+      <ToggleRow
+        checked={enabled}
+        disabled={busy}
+        dataAction="toggle-pi-dm-reset"
+        title={tr('botDefaults.piDmResetToggle')}
+        help={tr('botDefaults.piDmResetHelp')}
+        onChange={checked => void save(checked)}
+      />
+      <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-pi-dm-reset-status': '' }} /></div>
+    </div>
   );
 }
 
@@ -14266,6 +14313,10 @@ function SessionModeSection(props: {
         ) : null}
       </ModeOptionGroup>
 
+      {props.bot.cliId === 'pi' && p2p === 'chat' ? (
+        <PiDmResetSection bot={props.bot} patchBot={props.patchBot} />
+      ) : null}
+
       <ModeOptionGroup
         dataInput="regularGroupMode"
         groupName={tr('botDefaults.groupRegular')}
@@ -15694,6 +15745,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
   const [substituteSteer, setSubstituteSteer] = useState(props.bot.codexAppSubstituteSteer === true);
+  const [mixedSteer, setMixedSteer] = useState(props.bot.codexAppMixedSubstituteSteer === true);
   const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
   const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -15856,12 +15908,13 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
     setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
+    setMixedSteer(props.bot.codexAppMixedSubstituteSteer === true);
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; codexAppMixedSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -15934,6 +15987,11 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
             // that so the row never carries a defined false key.
             ? { codexAppSubstituteSteer: body.codexAppSubstituteSteer === true ? true : undefined }
             : {}),
+          ...(body.codexAppMixedSubstituteSteer !== undefined
+            // Default-off is persisted as absent (store deletes false); mirror
+            // that so the row never carries a defined false key.
+            ? { codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true ? true : undefined }
+            : {}),
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
             : {}),
@@ -15975,7 +16033,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -16109,6 +16167,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         title={tr('botDefaults.codexAppSubstituteSteer')}
         help={tr('botDefaults.codexAppSubstituteSteerHelp')}
         onChange={setSubstituteSteer}
+      />
+      <ToggleRow
+        checked={mixedSteer}
+        disabled={busy || !substituteSteer}
+        dataAction="toggle-codex-app-mixed-substitute-steer"
+        title={tr('botDefaults.codexAppMixedSubstituteSteer')}
+        help={tr('botDefaults.codexAppMixedSubstituteSteerHelp')}
+        onChange={setMixedSteer}
       />
       <ToggleRow
         checked={topicSessions}
