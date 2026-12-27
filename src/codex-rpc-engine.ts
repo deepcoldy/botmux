@@ -28,7 +28,7 @@ import { existsSync, readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { readLinuxBootIdentity, readProcessStartIdentity } from './utils/process-identity.js';
-import { WebSocket } from 'ws';
+import { WebSocket, type RawData } from 'ws';
 import { MIN_POLL_REQUEST_BUDGET_MS } from './core/codex-poll-budget.js';
 import {
   CODEX_OUTPUT_LIMIT_ERROR_CODE,
@@ -57,6 +57,17 @@ import type { CodexAppTurnInput } from './types.js';
 
 type Json = Record<string, any>;
 type LogFn = (msg: string) => void;
+
+function rawWsDataToUtf8(data: RawData | ArrayBufferView | string): string {
+  if (typeof data === 'string') return data;
+  if (Buffer.isBuffer(data)) return data.toString('utf8');
+  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  }
+  return String(data);
+}
 
 function rpcTurnErrorCode(error: unknown, fallback = 'rpc_turn_failed'): string {
   const modelUnavailable = codexModelUnavailableErrorCode(error);
@@ -254,6 +265,9 @@ export interface CodexRpcEngineDependencies {
    *  capture, to prove a bookkeeping failure cannot change a determined turn
    *  delivery result. */
   groupIdentityScanError?: Error;
+  /** Test seam: override process-group liveness probing (e.g. to simulate a
+   *  proc-table failure during child-exit marker cleanup). */
+  isProcessGroupAlive?(pid: number): boolean;
 }
 
 const DEFAULT_DEPENDENCIES: CodexRpcEngineDependencies = {
@@ -379,6 +393,8 @@ export class CodexRpcEngine {
   private threadId?: string;
   private closed = false;
   private deadNotified = false;
+  private startupCancel?: (err: Error) => void;
+  private stopKillTimer?: ReturnType<typeof setTimeout>;
   private lastStderr = '';
   private readonly log: LogFn;
 
@@ -565,6 +581,7 @@ export class CodexRpcEngine {
       .flatMap(value => ['-c', value]);
     const globalArgs = this.opts.bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : [];
     this.opts.beforeSpawn?.();
+    if (this.closed) throw new Error('codex app-server start cancelled');
     this.child = this.dependencies.spawnProcess(this.opts.cliBin, [...globalArgs, 'app-server', ...featureArgs, ...configArgs, '--listen', `ws://127.0.0.1:${this.port}`], {
       cwd: this.opts.cwd,
       env: this.opts.env,
@@ -573,24 +590,37 @@ export class CodexRpcEngine {
       // native app-server child in one shot (killGroup → kill(-pid)).
       detached: true,
     });
-    this.child.unref(); // don't let the app-server keep the worker's loop alive
-    this.child.stderr?.on('data', (c: Buffer) => {
-      this.lastStderr = (this.lastStderr + c.toString('utf8')).slice(-4000);
-    });
-    this.child.once('error', err => this.failAll(new Error(`codex app-server spawn failed: ${err.message}`)));
-    this.child.once('exit', (code, signal) => {
-      this.removeMarkerIfOwned(); // child confirmed dead → drop OUR marker only (ABA-safe)
-      if (!this.closed) this.failAll(new Error(`codex app-server exited (code=${code}, signal=${signal})${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
-    });
-    this.writeMarker();
-    await this.waitReady(15_000);
-    await this.connect(8_000);
-    await this.request('initialize', {
-      clientInfo: { name: 'botmux', version: '0.0.0', title: 'botmux' },
-      capabilities: { experimentalApi: true },
-    });
-    this.notify('initialized');
-    this.captureGroupIdentity();
+    try {
+      this.child.unref(); // don't let the app-server keep the worker's loop alive
+      this.child.stderr?.on('data', (c: Buffer) => {
+        this.lastStderr = (this.lastStderr + c.toString('utf8')).slice(-4000);
+      });
+      this.child.once('error', err => this.failAll(new Error(`codex app-server spawn failed: ${err.message}`)));
+      this.child.once('exit', (code, signal) => {
+        try {
+          if (!this.child?.pid || !this.checkProcessGroupAlive(this.child.pid)) {
+            this.clearStopKillTimer();
+          }
+        } catch { /* keep bounded SIGKILL timer if group liveness cannot be verified */ }
+        this.removeMarkerIfOwned(); // child confirmed dead → drop OUR marker only (ABA-safe)
+        if (!this.closed) this.failAll(new Error(`codex app-server exited (code=${code}, signal=${signal})${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+      });
+      this.writeMarker();
+      await this.waitReady(15_000);
+      if (this.closed) throw new Error('engine closed during startup');
+      await this.connect(8_000);
+      if (this.closed) throw new Error('engine closed during startup');
+      await this.request('initialize', {
+        clientInfo: { name: 'botmux', version: '0.0.0', title: 'botmux' },
+        capabilities: { experimentalApi: true },
+      });
+      if (this.closed) throw new Error('engine closed during startup');
+      this.notify('initialized');
+      this.captureGroupIdentity();
+    } catch (err) {
+      this.stop();
+      throw err;
+    }
   }
 
   /** Create a fresh session thread. Its id (== codex rollout session id) is what
@@ -1003,7 +1033,8 @@ export class CodexRpcEngine {
     this.closed = true;
     this.emitAllTurnTerminals('stopped', 'rpc_engine_stopped');
     this.deferredUnownedTerminals.clear();
-    try { this.ws?.close(); } catch { /* already gone */ }
+    this.cancelStartup(new Error('engine stopped'));
+    this.teardownSocket();
     const pid = this.child?.pid;
     let signalError: unknown;
     if (pid) {
@@ -1017,11 +1048,14 @@ export class CodexRpcEngine {
       } catch (error) { signalError = error; }
       if (!signalError && options.scheduleKill !== false) {
         const identity = this.groupIdentity;
+        this.clearStopKillTimer();
         const t = setTimeout(() => {
+          this.stopKillTimer = undefined;
           try { this.signalProcessGroup(pid, 'SIGKILL', this.wsUrl, identity); }
           catch (error) { this.log(`[codex-rpc] refusing group cleanup: ${String(error)}`); }
         }, APP_SERVER_STOP_GRACE_MS);
         t.unref?.();
+        this.stopKillTimer = t;
       }
     } else {
       this.removeMarkerIfOwned();
@@ -1036,26 +1070,60 @@ export class CodexRpcEngine {
   /** Keep the worker alive until all verified members of its detached group exit. */
   async stopAndWait(timeoutMs = APP_SERVER_STOP_GRACE_MS + APP_SERVER_STOP_KILL_SETTLE_MS): Promise<boolean> {
     this.stop({ scheduleKill: false });
+    this.clearStopKillTimer();
     const pid = this.child?.pid;
     if (!pid) return false;
-    const grace = Math.min(timeoutMs, APP_SERVER_STOP_GRACE_MS);
-    if (!await this.waitForGroupExit(pid, grace)) {
-      try {
-        this.signalProcessGroup(pid, 'SIGKILL', this.wsUrl, this.groupIdentity);
-      } catch (error) {
-        this.log(`[codex-rpc] refusing group cleanup: ${String(error)}`);
-        return false;
+    try {
+      const grace = Math.min(timeoutMs, APP_SERVER_STOP_GRACE_MS);
+      if (!await this.waitForGroupExit(pid, grace)) {
+        try {
+          this.signalProcessGroup(pid, 'SIGKILL', this.wsUrl, this.groupIdentity);
+        } catch (error) {
+          this.log(`[codex-rpc] refusing group cleanup: ${String(error)}`);
+          return false;
+        }
+        if (!await this.waitForGroupExit(pid, Math.max(1, timeoutMs - grace))) {
+          throw new Error(`codex app-server process group ${pid} still alive after bounded cleanup`);
+        }
       }
-      if (!await this.waitForGroupExit(pid, Math.max(1, timeoutMs - grace))) {
-        throw new Error(`codex app-server process group ${pid} still alive after bounded cleanup`);
-      }
+      this.removeMarkerIfOwned();
+      return true;
+    } finally {
+      this.clearStopKillTimer();
     }
-    this.removeMarkerIfOwned();
-    return true;
+  }
+
+  private checkProcessGroupAlive(pid: number): boolean {
+    return (this.dependencies.isProcessGroupAlive ?? isProcessGroupAlive)(pid);
+  }
+
+  private clearStopKillTimer(): void {
+    if (this.stopKillTimer) {
+      clearTimeout(this.stopKillTimer);
+      this.stopKillTimer = undefined;
+    }
+  }
+
+  private cancelStartup(err: Error): void {
+    const cancel = this.startupCancel;
+    this.startupCancel = undefined;
+    cancel?.(err);
+  }
+
+  private teardownSocket(): void {
+    const ws = this.ws;
+    this.ws = undefined;
+    if (!ws) return;
+    try { ws.removeAllListeners?.(); } catch { /* */ }
+    try { ws.on?.('error', () => {}); } catch { /* */ }
+    try {
+      if (typeof ws.terminate === 'function') ws.terminate();
+      else ws.close?.();
+    } catch { /* already gone */ }
   }
 
   private waitForGroupExit(pid: number, timeoutMs: number): Promise<boolean> {
-    if (!isProcessGroupAlive(pid)) return Promise.resolve(true);
+    if (!this.checkProcessGroupAlive(pid)) return Promise.resolve(true);
     return new Promise(resolve => {
       const finish = (exited: boolean): void => {
         clearInterval(poll);
@@ -1063,7 +1131,7 @@ export class CodexRpcEngine {
         resolve(exited);
       };
       const poll = setInterval(() => {
-        try { if (!isProcessGroupAlive(pid)) finish(true); }
+        try { if (!this.checkProcessGroupAlive(pid)) finish(true); }
         catch { finish(false); } // missing evidence must go through the signal identity gate
       }, 25);
       const timer = setTimeout(() => finish(false), timeoutMs);
@@ -1100,7 +1168,7 @@ export class CodexRpcEngine {
   }
 
   private signalProcessGroup(pid: number, signal: NodeJS.Signals, url?: string, identity?: GroupIdentity): void {
-    if (!isProcessGroupAlive(pid)) return;
+    if (!this.checkProcessGroupAlive(pid)) return;
     // A still-live original member proves PGID continuity even after the leader
     // exits. PID + start time + boot ID must all match; PGID alone proves nothing.
     if (!groupIdentityMatches(pid, identity) && !this.processIsOurAppServer(pid, url)) {
@@ -1153,7 +1221,7 @@ export class CodexRpcEngine {
     try {
       const [pidStr, markedUrl, rawIdentity] = readFileSync(mp, 'utf8').trim().split('\n');
       const pid = /^\d+$/.test(pidStr) ? Number(pidStr) : NaN;
-      if (!Number.isSafeInteger(pid) || pid <= 1 || !isProcessGroupAlive(pid)) {
+      if (!Number.isSafeInteger(pid) || pid <= 1 || !this.checkProcessGroupAlive(pid)) {
         rmSync(mp, { force: true });
         return;
       }
@@ -1199,11 +1267,11 @@ export class CodexRpcEngine {
   private removeMarkerIfOwned(): void {
     const mp = this.markerPath();
     if (!mp) return;
-    if (this.child?.pid && isProcessGroupAlive(this.child.pid)) return;
     try {
+      if (this.child?.pid && this.checkProcessGroupAlive(this.child.pid)) return;
       const [pidStr, url] = readFileSync(mp, 'utf8').trim().split('\n');
       if (parseInt(pidStr, 10) === this.child?.pid && url === this.wsUrl) rmSync(mp, { force: true });
-    } catch { /* no marker / unreadable → leave it (next reap handles it) */ }
+    } catch { /* unreadable proc table or marker → fail-closed, leave marker for next reap */ }
   }
 
   // ---- internals -----------------------------------------------------------
@@ -1211,6 +1279,10 @@ export class CodexRpcEngine {
   private waitReady(timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let currentReq: ReturnType<typeof httpGet> | undefined;
+
       const startupStoppedError = (): Error | undefined => {
         if (this.closed) return new Error('engine closed during startup');
         if (this.deadNotified) {
@@ -1218,45 +1290,170 @@ export class CodexRpcEngine {
         }
         return undefined;
       };
-      const attempt = (): void => {
+
+      const done = (err?: Error, options: { destroyInFlight?: boolean } = {}): void => {
+        if (settled) return;
+        settled = true;
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; }
+        const req = currentReq;
+        currentReq = undefined;
+        if (req) {
+          if (options.destroyInFlight !== false) {
+            req.removeAllListeners();
+            req.on('error', () => {});
+            try { req.destroy(); } catch { /* */ }
+          } else {
+            req.removeAllListeners('error');
+            req.removeAllListeners('timeout');
+            req.on('error', () => {});
+            req.once('timeout', () => { try { req.destroy(); } catch { /* */ } });
+            req.socket?.unref?.();
+            req.once('socket', sock => { sock?.unref?.(); });
+          }
+        }
+        if (this.startupCancel === cancel) this.startupCancel = undefined;
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const cancel = (err: Error): void => {
+        done(startupStoppedError() ?? err, { destroyInFlight: !this.closed });
+      };
+      this.startupCancel = cancel;
+
+      const scheduleRetry = (): void => {
+        if (settled) return;
         const stopped = startupStoppedError();
-        if (stopped) return reject(stopped);
-        const req = httpGet({ host: '127.0.0.1', port: this.port, path: '/readyz', timeout: 1500 }, res => {
+        if (stopped) return done(stopped, { destroyInFlight: !this.closed });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          return done(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+        }
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          attempt();
+        }, Math.min(250, remaining));
+        retryTimer.unref?.();
+      };
+
+      const attempt = (): void => {
+        if (settled) return;
+        const stopped = startupStoppedError();
+        if (stopped) return done(stopped, { destroyInFlight: !this.closed });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          return done(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+        }
+        let attemptSettled = false;
+        const reqTimeoutMs = Math.min(1500, Math.max(1, remaining));
+        const req = httpGet({ host: '127.0.0.1', port: this.port, path: '/readyz', timeout: reqTimeoutMs }, res => {
+          if (attemptSettled || settled) {
+            res.resume();
+            res.destroy();
+            return;
+          }
           res.resume();
+          attemptSettled = true;
+          if (currentReq === req) currentReq = undefined;
           // Only an explicit 200 proves readiness; a 404 here can be an
           // unrelated server that reused the port after findFreePort() closed,
           // and accepting it would surface as a WS upgrade 404 race.
           if (res.statusCode === 200) {
-            const stopped = startupStoppedError();
-            if (stopped) return reject(stopped);
+            const stoppedNow = startupStoppedError();
+            if (stoppedNow) return done(stoppedNow, { destroyInFlight: !this.closed });
             if (Date.now() > deadline) {
-              return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+              return done(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
             }
-            return resolve();
+            return done();
           }
-          retry();
+          scheduleRetry();
         });
-        req.once('error', retry);
-        req.once('timeout', () => { req.destroy(); retry(); });
+        currentReq = req;
+        req.once('error', () => {
+          if (attemptSettled || settled) return;
+          attemptSettled = true;
+          if (currentReq === req) currentReq = undefined;
+          scheduleRetry();
+        });
+        req.once('timeout', () => {
+          if (attemptSettled || settled) return;
+          attemptSettled = true;
+          if (currentReq === req) currentReq = undefined;
+          req.removeAllListeners('error');
+          req.on('error', () => {});
+          try { req.destroy(); } catch { /* */ }
+          scheduleRetry();
+        });
       };
-      const retry = (): void => {
-        const stopped = startupStoppedError();
-        if (stopped) return reject(stopped);
-        if (Date.now() > deadline) return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
-        setTimeout(attempt, 250);
-      };
+
       attempt();
     });
   }
 
   private connect(timeoutMs: number): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      if (this.closed || this.deadNotified) {
+        return reject(new Error(this.closed ? 'engine closed during startup' : 'app-server exited during startup'));
+      }
+      let settled = false;
       const ws = new WebSocket(this.wsUrl);
-      const timer = setTimeout(() => { try { ws.terminate(); } catch { /* */ } reject(new Error('ws connect timeout')); }, timeoutMs);
-      ws.on('open', () => { clearTimeout(timer); this.ws = ws; resolve(); });
-      ws.on('message', (data: Buffer) => this.onMessage(data.toString('utf8')));
-      ws.on('error', (err: Error) => { clearTimeout(timer); if (!this.ws) reject(err); else this.failAll(err); });
-      ws.on('close', () => { if (!this.closed) this.failAll(new Error('ws closed')); });
+      const terminateConnecting = (): void => {
+        try { ws.removeAllListeners(); } catch { /* */ }
+        try { ws.on('error', () => {}); } catch { /* */ }
+        try { ws.terminate(); } catch { /* */ }
+      };
+      const finish = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.startupCancel === cancel) this.startupCancel = undefined;
+        if (err) {
+          terminateConnecting();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const cancel = (err: Error): void => {
+        finish(this.closed ? new Error('engine closed during startup') : err);
+      };
+      this.startupCancel = cancel;
+
+      const timer = setTimeout(() => {
+        finish(new Error('ws connect timeout'));
+      }, timeoutMs);
+      timer.unref?.();
+
+      ws.on('open', () => {
+        if (settled) {
+          terminateConnecting();
+          return;
+        }
+        if (this.closed || this.deadNotified) {
+          finish(new Error(this.closed ? 'engine closed during startup' : 'app-server exited during startup'));
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (this.startupCancel === cancel) this.startupCancel = undefined;
+        this.ws = ws;
+        ws.removeAllListeners('error');
+        ws.removeAllListeners('close');
+        ws.on('message', (data: RawData) => this.onMessage(rawWsDataToUtf8(data)));
+        ws.on('error', (err: Error) => {
+          if (this.ws === ws) this.failAll(err);
+        });
+        ws.on('close', () => {
+          if (this.ws === ws && !this.closed) this.failAll(new Error('ws closed'));
+        });
+        resolve();
+      });
+      ws.once('error', (err: Error) => {
+        if (!settled) finish(err);
+      });
+      ws.once('close', () => {
+        if (!settled) finish(new Error('ws closed during connect'));
+      });
     });
   }
 
@@ -1268,6 +1465,8 @@ export class CodexRpcEngine {
     turnIdentity?: CodexRpcTurnIdentity,
     expectedSteerTurnId?: string,
   ): Promise<any> {
+    if (this.closed) return Promise.reject(new Error('codex app-server engine is closed'));
+    if (this.deadNotified) return Promise.reject(new Error('codex app-server engine is dead'));
     if ((turnIdentity || method === 'turn/steer')
       && (this.terminalCallbacksPending > 0
         || [...this.pending.values()].some(p => p.method === 'turn/start' || p.method === 'turn/steer'))) {
@@ -1375,12 +1574,22 @@ export class CodexRpcEngine {
 
   private userInputRequests = new Map<number | string, { turnId?: string; controller: AbortController }>();
 
+  private resumeTurnStartTimeoutsIfIdle(): void {
+    if (this.closed || this.deadNotified || this.userInputRequests.size > 0) return;
+    for (const pending of this.pending.values()) {
+      if (pending.method === 'turn/start') pending.resumeTimeout();
+    }
+  }
+
   private cancelUserInputRequests(turnId?: string): void {
+    let removed = false;
     for (const [id, pending] of this.userInputRequests) {
       if (turnId !== undefined && pending.turnId !== turnId) continue;
       this.userInputRequests.delete(id);
-      pending.controller.abort();
+      removed = true;
+      try { pending.controller.abort(); } catch { /* best effort */ }
     }
+    if (removed) this.resumeTurnStartTimeoutsIfIdle();
   }
 
   private handleOrdinaryServerRequest(msg: Json): void {
@@ -1412,11 +1621,9 @@ export class CodexRpcEngine {
           this.interruptTurnFor(msg.id, requestParams, message);
         },
       ).finally(() => {
-        if (this.userInputRequests.get(msg.id)?.controller === controller) this.userInputRequests.delete(msg.id);
-        if (!this.closed && !this.deadNotified && this.userInputRequests.size === 0) {
-          for (const pending of this.pending.values()) {
-            if (pending.method === 'turn/start') pending.resumeTimeout();
-          }
+        if (this.userInputRequests.get(msg.id)?.controller === controller) {
+          this.userInputRequests.delete(msg.id);
+          this.resumeTurnStartTimeoutsIfIdle();
         }
       }).catch(err => { if (!controller.signal.aborted) this.failAll(err instanceof Error ? err : new Error(String(err))); });
       return;
@@ -1430,19 +1637,22 @@ export class CodexRpcEngine {
   }
 
   private onMessage(line: string): void {
-    let msg: Json;
-    try { msg = JSON.parse(line); } catch { return; }
+    if (this.closed || this.deadNotified) return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); } catch { return; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const msg = parsed as Json;
     // Response to one of our requests.
     if (typeof msg.id === 'number' && (msg.result !== undefined || msg.error !== undefined)) {
       const p = this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
-      if (msg.error) {
+      if (msg.error !== undefined && msg.error !== null) {
         p.reject(new CodexRpcResponseError(
-          typeof msg.error?.code === 'number' ? msg.error.code : undefined,
+          typeof msg.error === 'object' && typeof msg.error.code === 'number' ? msg.error.code : undefined,
           typeof msg.error === 'object' ? JSON.stringify(msg.error) : String(msg.error),
-          msg.error?.data,
+          typeof msg.error === 'object' ? msg.error.data : undefined,
         ));
       } else {
         try {
@@ -1516,12 +1726,17 @@ export class CodexRpcEngine {
   }
 
   private failAll(err: Error): void {
+    const shouldNotifyDead = !this.closed && !this.deadNotified;
+    if (shouldNotifyDead) {
+      this.deadNotified = true;
+    }
+    this.cancelStartup(err);
+    this.teardownSocket();
     this.cancelUserInputRequests();
     if (this.pending.size) this.log(`[codex-rpc] ${err.message}`);
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(err); }
     this.pending.clear();
-    if (!this.closed && !this.deadNotified) {
-      this.deadNotified = true;
+    if (shouldNotifyDead) {
       this.emitAllTurnTerminals('engine-dead', 'rpc_engine_dead');
       try { this.opts.onDead?.(); } catch { /* best effort */ }
     }
