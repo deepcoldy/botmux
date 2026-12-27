@@ -32,6 +32,22 @@ export function isAsciiShortTerm(term: string): boolean {
   return /^[a-z0-9]{1,2}$/i.test(term);
 }
 
+/** Collapse whitespace the same way snippets and phrase verification do. */
+export function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
+/** Fold one code point; whole-string toLowerCase applies context-sensitive
+ * final sigma, so fold per point and normalize ς to σ on both sides. */
+function foldPoint(point: string): string {
+  return point.toLowerCase().replace('ς', 'σ');
+}
+
+/** Whitespace-insensitive, case-folded text for phrase containment checks. */
+export function foldForMatch(text: string): string {
+  return Array.from(normalizeWhitespace(text), foldPoint).join('');
+}
+
 interface Occurrence { start: number; end: number; term: number; independent: boolean }
 
 /** Best visible cluster, in Unicode code points. */
@@ -39,13 +55,13 @@ export function bestQuerySpan(text: string, terms: readonly string[], maxLength 
   const points = Array.from(text);
   const offsets: number[] = [];
   const lower = points.map((point, index) => {
-    const folded = point.toLowerCase();
+    const folded = foldPoint(point);
     for (let i = 0; i < folded.length; i++) offsets.push(index);
     return folded;
   }).join('');
   const occurrences: Occurrence[] = [];
   terms.forEach((term, termIndex) => {
-    const needle = term.toLowerCase();
+    const needle = Array.from(term, foldPoint).join('');
     if (!needle) return;
     for (let i = lower.indexOf(needle); i >= 0; i = lower.indexOf(needle, i + 1)) {
       const start = offsets[i], end = offsets[i + needle.length - 1] + 1;

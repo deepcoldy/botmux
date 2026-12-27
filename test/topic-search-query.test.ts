@@ -225,6 +225,28 @@ describe('topic search quality', () => {
     await syncTopicIndex(dataDir);
     expect(search('"claude code"').results.map(row => row.anchor)).toEqual(['om_phrase']);
   });
+
+  it('matches a phrase across repeated spaces and newlines after whitespace normalization', async () => {
+    queue('om_ws', [
+      { id: 'om_ws1', text: 'run claude code today', time: 1 },
+      { id: 'om_ws2', text: 'run claude  code today', time: 2 },
+      { id: 'om_ws3', text: 'run claude\ncode today', time: 3 },
+    ]);
+    queue('om_gap', [{ id: 'om_gap1', text: 'claude other code', time: 4 }]);
+    await syncTopicIndex(dataDir);
+    for (const query of ['"claude code"', '"claude  code"']) {
+      const result = search(query, { hits: 10 });
+      expect(result.results.map(row => row.anchor)).toEqual(['om_ws']);
+      const anchor = result.results[0];
+      expect(anchor.hits.items.map(item => item.messageId)).toEqual(['om_ws3', 'om_ws2', 'om_ws1']);
+    }
+  });
+
+  it('locates a Greek final-sigma phrase in a long snippet', () => {
+    const snippet = topicSnippet('前'.repeat(200) + ' ΟΣ ' + '后'.repeat(200), ['ΟΣ']);
+    expect(snippet).toContain('ΟΣ');
+    expect(Array.from(snippet).length).toBeLessThanOrEqual(160);
+  });
 });
 
 describe('FTS and LIKE topic search', () => {

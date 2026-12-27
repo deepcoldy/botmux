@@ -1,4 +1,5 @@
 import type { searchTopics, TopicSearchOptions } from '../services/topic-search/query.js';
+import { parseQueryTerms } from '../services/topic-search/query-terms.js';
 import type { SessionBoardAudience } from './public-redact.js';
 
 const WARN_INTERVAL_MS = 10 * 60_000;
@@ -44,7 +45,10 @@ export function createSessionContentSearch(deps: ContentSearchDependencies) {
       sessions: [], contentMatches: [], contentSearch,
     });
     if (audience === 'anonymous') return empty('not_allowed');
-    if (Array.from(query.replace(/\s/g, '')).length < 2) return empty('too_short');
+    // Quote punctuation is syntax, not searchable content; count parsed terms.
+    const searchableLength = parseQueryTerms(query)
+      .reduce((length, term) => length + Array.from(term.replace(/\s+/gu, '')).length, 0);
+    if (searchableLength < 2) return empty('too_short');
     try {
       const byId = new Map(rows.map(row => [row.sessionId, row]));
       const result = await deps.search({ query, limit: 20, hits: 1 }, {

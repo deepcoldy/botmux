@@ -7,7 +7,7 @@ import { docSchema, timeMs, type TopicDocument } from './documents.js';
 import { collectDocumentRelatedSessionIds, hydrateDocumentRelations, openTopicIndex, TopicIndexError, normalizeTopicTagPath, topicTagPrefixes, isIndexedCjkTerm, cjkToken } from './index-store.js';
 import { readTopicSessions, sessionQueueAnchor } from './sources.js';
 import type { DatabaseSyncLike } from '../sqlite-compat.js';
-import { bestQuerySpan, isAsciiShortTerm, normalizeTopicQuery, parseQueryTerms } from './query-terms.js';
+import { bestQuerySpan, foldForMatch, isAsciiShortTerm, normalizeTopicQuery, parseQueryTerms } from './query-terms.js';
 
 export class TopicQueryError extends Error {
   readonly exitCode = 2;
@@ -249,26 +249,50 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       // Each term populates it once and all later ranking reuses these rowids.
       db.exec('CREATE TEMP TABLE topic_matches(id INTEGER NOT NULL,term INTEGER NOT NULL,whole INTEGER NOT NULL,PRIMARY KEY(id,term)) WITHOUT ROWID');
       request.terms.forEach((term, index) => {
+        // Quoted phrases keep whitespace inside the term; FTS/LIKE compare raw
+        // whitespace, so retrieve candidates by a distinctive word and verify
+        // the normalized phrase in JS (multiple spaces/newlines are equivalent).
+        const phrase = /\s/u.test(term);
         const isLong = Array.from(term).length >= 3;
-        const cjk = !isLong && isIndexedCjkTerm(term);
-        const shortAscii = isAsciiShortTerm(term);
+        const cjk = !phrase && !isLong && isIndexedCjkTerm(term);
+        const shortAscii = !phrase && isAsciiShortTerm(term);
         const params: unknown[] = [];
         let whole = '0';
         if (shortAscii) {
           whole = '(d.id IN (SELECT rowid FROM docs_short WHERE docs_short MATCH ?))';
           params.push('w' + term.toLowerCase());
         }
-        let sql = isLong ? 'FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?'
-          : cjk ? 'FROM docs d JOIN docs_short ON docs_short.rowid=d.id WHERE docs_short MATCH ?'
-          : `FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
-        params.push(isLong ? `"${term.replace(/"/g,'""')}"`
-          : cjk ? `${cjkToken(term)}${Array.from(term).length === 1 ? '*' : ''}`
-          : `%${term.replace(/[\\%_]/g,'\\$&')}%`);
+        let sql: string;
+        if (phrase) {
+          const words = term.split(/\s+/u).filter(Boolean);
+          const word = words.sort((a, b) => Array.from(b).length - Array.from(a).length)[0];
+          sql = `FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
+          params.push(`%${word.replace(/[\\%_]/g, '\\$&')}%`);
+        } else if (isLong) {
+          sql = 'FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?';
+          params.push(`"${term.replace(/"/g, '""')}"`);
+        } else if (cjk) {
+          sql = 'FROM docs d JOIN docs_short ON docs_short.rowid=d.id WHERE docs_short MATCH ?';
+          params.push(`${cjkToken(term)}${Array.from(term).length === 1 ? '*' : ''}`);
+        } else {
+          sql = `FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
+          params.push(`%${term.replace(/[\\%_]/g, '\\$&')}%`);
+        }
         if (allowedAnchors) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(allowedAnchors); }
         if (request.excludeAnchor) { sql += ' AND d.anchor <> ?'; params.push(request.excludeAnchor); }
         if (request.since !== undefined) { sql += ' AND d.time_ms>=?'; params.push(request.since); }
         if (request.until !== undefined) { sql += ' AND d.time_ms<=?'; params.push(request.until); }
         db.prepare(`INSERT INTO topic_matches(id,term,whole) SELECT d.id,${index},${whole} ${sql}`).run(...params);
+        if (phrase) {
+          const needle = foldForMatch(term);
+          const candidates = db.prepare(
+            'SELECT m.id AS id,d.text AS text FROM topic_matches m JOIN docs d ON d.id=m.id WHERE m.term=?',
+          ).all(index) as { id: number; text: string }[];
+          const remove = db.prepare('DELETE FROM topic_matches WHERE term=? AND id=?');
+          for (const candidate of candidates) {
+            if (!foldForMatch(candidate.text).includes(needle)) remove.run(index, candidate.id);
+          }
+        }
       });
       const eligible = request.terms.filter(isAsciiShortTerm).length;
       const groups = db.prepare(`WITH scored AS (
