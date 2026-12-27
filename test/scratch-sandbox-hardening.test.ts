@@ -7,17 +7,20 @@ import {
   attachScratchSession,
   buildOverlayMountOptions,
   escapeOverlayOptionPath,
+  inspectScratchMeta,
   MergedSymlinkEscapeError,
   MOUNT_CMD_TIMEOUT_MS,
   mountOverlay,
   mountSlot,
   prepareScratchSandboxDetailed,
   readScratchMeta,
+  reconcileScratchMetaReads,
   rollbackFailedPrepare,
   safeEnsureDirInMerged,
   safeWriteFileInMerged,
   scratchHostView,
   scratchLayout,
+  shouldPreserveFreshSessionRoot,
   teardownScratchSession,
   unmountAny,
   validateScratchMeta,
@@ -30,6 +33,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -38,6 +42,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SpawnSyncReturns } from 'node:child_process';
+import { lastJsonLine, privateMountNsAvailable, runInPrivateMountNs } from './helpers/private-mount-ns.js';
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -58,6 +63,8 @@ function fakeSpawnResult(status: number, stderr = ''): SpawnSyncReturns<Buffer> 
     signal: null,
   };
 }
+
+const privateNs = privateMountNsAvailable();
 
 describe('merged tree symlink-escape defense', () => {
   it('allows clean existing paths and non-existent tails by default', () => {
@@ -263,12 +270,18 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
       const sessionRoot = join(dataDir, 'sandboxes', sessionId);
       const validMerged = join(sessionRoot, 'root');
       const validSlot = join(slotRoot, sessionId);
+      expect(inspectScratchMeta(sessionRoot, sessionId, slotRoot).status).toBe('absent');
 
       const okDisk = validateScratchMeta(
         { v: 1, sid: sessionId, storage: 'disk', merged: validMerged },
         { sessionRoot, sessionId, slotRoot },
       );
       expect(okDisk?.merged).toBe(validMerged);
+      const recorded = { status: 'valid', meta: okDisk! } as const;
+      const absent = { status: 'absent' } as const;
+      expect(reconcileScratchMetaReads(recorded, absent)).toMatchObject({ status: 'invalid' });
+      expect(reconcileScratchMetaReads(recorded, recorded)).toBe(recorded);
+      expect(reconcileScratchMetaReads(absent, recorded)).toBe(recorded);
 
       const okTmpfs = validateScratchMeta(
         { v: 1, sid: sessionId, storage: 'tmpfs', merged: validMerged, slot: validSlot },
@@ -321,6 +334,7 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
         v: 1, sid: sessionId, storage: 'tmpfs', merged: validMerged, slot: validSlot,
       }));
       expect(readScratchMeta(sessionRoot, sessionId, slotRoot)?.slot).toBe(validSlot);
+      expect(inspectScratchMeta(sessionRoot, sessionId, slotRoot)).toMatchObject({ status: 'valid' });
 
       // Tampered slot on disk
       const victimSlot = join(root, 'victim-slot');
@@ -330,6 +344,7 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
         v: 1, sid: sessionId, storage: 'tmpfs', merged: validMerged, slot: victimSlot,
       }));
       expect(readScratchMeta(sessionRoot, sessionId, slotRoot)).toBeNull();
+      expect(inspectScratchMeta(sessionRoot, sessionId, slotRoot).status).toBe('invalid');
       teardownScratchSession(sessionId, dataDir, { slotRoot });
       expect(readFileSync(join(victimSlot, 'keep'), 'utf8')).toBe('safe');
 
@@ -342,11 +357,13 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
       rmSync(realMeta, { force: true });
       symlinkSync(outsideMeta, realMeta);
       expect(readScratchMeta(sessionRoot, sessionId, slotRoot)).toBeNull();
+      expect(inspectScratchMeta(sessionRoot, sessionId, slotRoot).status).toBe('invalid');
 
       // Symlinked sessionRoot
       const symSessionRoot = join(dataDir, 'sandboxes', 'sid-symroot');
       symlinkSync(sessionRoot, symSessionRoot);
       expect(readScratchMeta(symSessionRoot, 'sid-symroot', slotRoot)).toBeNull();
+      expect(inspectScratchMeta(symSessionRoot, 'sid-symroot', slotRoot).status).toBe('invalid');
     });
   });
 
@@ -357,6 +374,7 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
 
       // Creates slotRoot and slot with 0700 and passes bounded timeout to mount
       const spawnCalls: { cmd: string; args: readonly string[]; timeout: number | undefined }[] = [];
+      const unsafeSlotReason = process.getuid?.() === 0 ? 'tmpfs-mount-failed' : 'tmpfs-needs-root';
       const res = mountSlot(slot, 64, slotRoot, {
         uid: process.getuid?.() ?? 0,
         isMount: () => false,
@@ -395,7 +413,7 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
         isMount: () => false,
         spawn: (() => { mountCalled = true; return fakeSpawnResult(0); }) as typeof import('node:child_process').spawnSync,
       });
-      expect(symRootFail?.reason).toBe('tmpfs-mount-failed');
+      expect(symRootFail?.reason).toBe(unsafeSlotReason);
       expect(mountCalled).toBe(false);
 
       // Symlinked slot inside clean slotRoot rejected
@@ -406,11 +424,48 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
         isMount: () => false,
         spawn: (() => { mountCalled = true; return fakeSpawnResult(0); }) as typeof import('node:child_process').spawnSync,
       });
-      expect(symSlotFail?.reason).toBe('tmpfs-mount-failed');
+      expect(symSlotFail?.reason).toBe(unsafeSlotReason);
       expect(mountCalled).toBe(false);
 
       // Traversal slot outside slotRoot rejected
       expect(assertSafeSlotDir(slotRoot, join(root, 'outside-slot'), { create: false }).ok).toBe(false);
+    });
+  });
+
+  it('mountSlot reports actual directory creation and mount adoption', () => {
+    withTempDir('sbx-slot-ownership-', root => {
+      const slotRoot = join(root, 'slots');
+      mkdirSync(slotRoot, { recursive: true, mode: 0o700 });
+      const ownership = () => ({ createdByPrepare: false, mountedByPrepare: false });
+      const spawned: string[] = [];
+      const spawn = ((cmd: string) => {
+        spawned.push(cmd);
+        return fakeSpawnResult(0);
+      }) as typeof import('node:child_process').spawnSync;
+
+      const fresh = ownership();
+      expect(mountSlot(join(slotRoot, 'fresh'), undefined, slotRoot, {
+        isMount: () => false, spawn, ownership: fresh,
+      })).toBeNull();
+      expect(fresh).toEqual({ createdByPrepare: true, mountedByPrepare: true });
+
+      const preexistingSlot = join(slotRoot, 'preexisting');
+      mkdirSync(preexistingSlot, { mode: 0o700 });
+      const preexisting = ownership();
+      expect(mountSlot(preexistingSlot, undefined, slotRoot, {
+        isMount: () => false, spawn, ownership: preexisting,
+      })).toBeNull();
+      expect(preexisting).toEqual({ createdByPrepare: false, mountedByPrepare: true });
+
+      const adoptedSlot = join(slotRoot, 'adopted');
+      mkdirSync(adoptedSlot, { mode: 0o700 });
+      const adopted = ownership();
+      const callsBeforeAdopt = spawned.length;
+      expect(mountSlot(adoptedSlot, undefined, slotRoot, {
+        isMount: () => true, spawn, ownership: adopted,
+      })).toBeNull();
+      expect(adopted).toEqual({ createdByPrepare: false, mountedByPrepare: false });
+      expect(spawned).toHaveLength(callsBeforeAdopt);
     });
   });
 });
@@ -506,6 +561,9 @@ describe('rollbackFailedPrepare lifecycle protection & unmountAny FUSE3 fallback
         preparingRecord,
         rolledBack: ['/m/main', '/m/sub1', '/m/sub1-bind'],
         slot,
+        slotRoot: root,
+        slotCreatedByPrepare: true,
+        slotMountedByPrepare: true,
         ops: {
           unmount: p => events.push(`unmount:${p}`),
           isMount: p => p === slot,
@@ -544,6 +602,9 @@ describe('rollbackFailedPrepare lifecycle protection & unmountAny FUSE3 fallback
         preparingRecord: join(sessionRoot, 'preparing'),
         rolledBack: [],
         slot,
+        slotRoot: root,
+        slotCreatedByPrepare: true,
+        slotMountedByPrepare: true,
         ops: {
           unmount: p => events1.push(`unmount:${p}`),
           isMount: () => false,
@@ -560,6 +621,9 @@ describe('rollbackFailedPrepare lifecycle protection & unmountAny FUSE3 fallback
         preparingRecord: join(sessionRoot, 'preparing'),
         rolledBack: [],
         slot: symSlot,
+        slotRoot: root,
+        slotCreatedByPrepare: true,
+        slotMountedByPrepare: true,
         ops: {
           unmount: p => events2.push(`unmount:${p}`),
           isMount: () => true,
@@ -567,6 +631,101 @@ describe('rollbackFailedPrepare lifecycle protection & unmountAny FUSE3 fallback
         },
       });
       expect(events2).toEqual([`rmTree:${sessionRoot}`]);
+    });
+  });
+
+  it('fresh marker identity distinguishes this prepare\'s write from external changes', () => {
+    withTempDir('sbx-fresh-marker-identity-', root => {
+      const sessionRoot = join(root, 'session');
+      const marker = join(sessionRoot, 'scratch.json');
+      mkdirSync(sessionRoot, { recursive: true });
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, {})).toBe(false);
+
+      writeFileSync(marker, 'external');
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, {})).toBe(true);
+      rmSync(marker);
+
+      const contents = '{"v":1,"owned-by-this-prepare":true}';
+      writeFileSync(marker, contents);
+      const st = lstatSync(marker);
+      const ownership = { written: { dev: st.dev, ino: st.ino, contents } };
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, ownership)).toBe(false);
+
+      writeFileSync(marker, contents + ' ');
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, ownership)).toBe(true);
+      writeFileSync(marker, contents);
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, ownership)).toBe(false);
+
+      const replacement = join(sessionRoot, 'replacement');
+      writeFileSync(replacement, contents);
+      renameSync(replacement, marker);
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, ownership)).toBe(true);
+      rmSync(marker);
+      expect(shouldPreserveFreshSessionRoot(sessionRoot, ownership)).toBe(true);
+    });
+  });
+
+  it('full slot-root revalidation blocks outside deletion even with an owned-slot token', () => {
+    withTempDir('sbx-rollback-symlink-root-', root => {
+      const sessionRoot = join(root, 'session');
+      const outside = join(root, 'outside');
+      const slotRoot = join(root, 'slot-root-link');
+      const sessionId = 'victim-slot';
+      const slot = join(slotRoot, sessionId);
+      const sentinel = join(outside, sessionId, 'precious');
+      mkdirSync(sessionRoot, { recursive: true });
+      mkdirSync(join(outside, sessionId), { recursive: true });
+      writeFileSync(sentinel, 'DO-NOT-DELETE');
+      symlinkSync(outside, slotRoot);
+
+      rollbackFailedPrepare({
+        existing: false,
+        storage: 'tmpfs',
+        sessionRoot,
+        preparingRecord: join(sessionRoot, 'preparing'),
+        rolledBack: [],
+        slot,
+        slotRoot,
+        // Deliberately claim ownership: the final filesystem boundary must
+        // still refuse the symlinked ancestor rather than trusting the token.
+        slotCreatedByPrepare: true,
+        slotMountedByPrepare: true,
+        ops: { unmount: () => {}, isMount: () => true },
+      });
+
+      expect(readFileSync(sentinel, 'utf8')).toBe('DO-NOT-DELETE');
+    });
+  });
+
+  it('pre-existing slot is preserved even when rollback unmounts this prepare\'s tmpfs', () => {
+    withTempDir('sbx-rollback-preexisting-slot-', root => {
+      const sessionRoot = join(root, 'session');
+      const slot = join(root, 'slot');
+      const sentinel = join(slot, 'precious');
+      mkdirSync(sessionRoot, { recursive: true });
+      mkdirSync(slot, { recursive: true });
+      writeFileSync(sentinel, 'DO-NOT-DELETE');
+      const events: string[] = [];
+
+      rollbackFailedPrepare({
+        existing: false,
+        storage: 'tmpfs',
+        sessionRoot,
+        preparingRecord: join(sessionRoot, 'preparing'),
+        rolledBack: [],
+        slot,
+        slotRoot: root,
+        slotCreatedByPrepare: false,
+        slotMountedByPrepare: true,
+        ops: {
+          unmount: p => events.push(`unmount:${p}`),
+          isMount: () => true,
+          removeTree: p => events.push(`rmTree:${p}`),
+        },
+      });
+
+      expect(events).toEqual([`unmount:${slot}`, `rmTree:${sessionRoot}`]);
+      expect(readFileSync(sentinel, 'utf8')).toBe('DO-NOT-DELETE');
     });
   });
 
@@ -650,5 +809,324 @@ describe('rollbackFailedPrepare lifecycle protection & unmountAny FUSE3 fallback
       { cmd: 'umount', args: ['-l', '/mnt/busy-fuse3'], timeout: MOUNT_CMD_TIMEOUT_MS },
       { cmd: 'fusermount3', args: ['-uz', '/mnt/busy-fuse3'], timeout: MOUNT_CMD_TIMEOUT_MS },
     ]);
+  });
+});
+
+describe('scratch persistent-state regressions (real mounts, private namespace)', () => {
+  it.skipIf(!privateNs)('prepare preserves an outside slot reached through a symlinked slotRoot', () => {
+    withTempDir('sbx-prepare-slot-root-link-', root => {
+      const run = runInPrivateMountNs(`
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { prepareScratchSandboxDetailed } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const work = join(root, 'work');
+const dataDir = join(root, 'data');
+const outside = join(root, 'outside');
+const sessionId = 'outside-slot';
+const victim = join(outside, sessionId);
+const sentinel = join(victim, 'precious');
+mkdirSync(work, { recursive: true });
+mkdirSync(dataDir, { recursive: true });
+mkdirSync(victim, { recursive: true });
+writeFileSync(sentinel, 'DO-NOT-DELETE');
+symlinkSync(outside, '/var/tmp/botmux-scratch');
+const prep = prepareScratchSandboxDetailed({
+  sessionId, dataDir, storage: 'tmpfs', chdir: work, home: work,
+  cliBin: '/bin/true', cliArgs: [],
+});
+if (prep.ok) prep.spawn.cleanup();
+console.log(JSON.stringify({
+  ok: prep.ok,
+  reason: prep.ok ? null : prep.failure.reason,
+  victimExists: existsSync(victim),
+  sentinelExists: existsSync(sentinel),
+}));
+`);
+      expect(run.status, run.stderr).toBe(0);
+      expect(lastJsonLine(run)).toEqual({
+        ok: false,
+        reason: 'tmpfs-mount-failed',
+        victimExists: true,
+        sentinelExists: true,
+      });
+    });
+  });
+
+  it.skipIf(!privateNs)('rollback preserves pre-existing unsafe/safe slots and reclaims only a fresh slot', () => {
+    withTempDir('sbx-prepare-slot-ownership-', root => {
+      const run = runInPrivateMountNs(`
+import { chmodSync, chownSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { prepareScratchSandboxDetailed } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const work = join(root, 'work');
+const dataDir = join(root, 'data');
+const slotRoot = '/var/tmp/botmux-scratch';
+mkdirSync(work, { recursive: true });
+mkdirSync(dataDir, { recursive: true });
+mkdirSync(slotRoot, { recursive: true, mode: 0o700 });
+chmodSync(slotRoot, 0o700);
+const results = [];
+for (const kind of ['mode', 'uid', 'safe', 'fresh']) {
+  const sessionId = 'slot-' + kind;
+  const slot = join(slotRoot, sessionId);
+  const sentinel = join(slot, 'precious');
+  if (kind !== 'fresh') {
+    mkdirSync(slot, { mode: 0o700 });
+    writeFileSync(sentinel, 'DO-NOT-DELETE');
+    if (kind === 'mode') chmodSync(slot, 0o777);
+    if (kind === 'uid') chownSync(slot, 12345, 12345);
+  }
+  const prep = prepareScratchSandboxDetailed({
+    sessionId, dataDir, storage: 'tmpfs', chdir: work, home: work,
+    cliBin: '/bin/true', cliArgs: [], mcpGatewaySocketPath: join(root, 'missing-socket'),
+  });
+  if (prep.ok) prep.spawn.cleanup();
+  results.push({
+    kind,
+    reason: prep.ok ? 'ok' : prep.failure.reason,
+    sessionRootExists: existsSync(join(dataDir, 'sandboxes', sessionId)),
+    slotExists: existsSync(slot),
+    sentinelExists: existsSync(sentinel),
+  });
+}
+console.log(JSON.stringify(results));
+`);
+      expect(run.status, run.stderr).toBe(0);
+      expect(lastJsonLine(run)).toEqual([
+        { kind: 'mode', reason: 'tmpfs-mount-failed', sessionRootExists: false, slotExists: true, sentinelExists: true },
+        { kind: 'uid', reason: 'tmpfs-mount-failed', sessionRootExists: false, slotExists: true, sentinelExists: true },
+        { kind: 'safe', reason: 'mcp-socket', sessionRootExists: false, slotExists: true, sentinelExists: true },
+        { kind: 'fresh', reason: 'mcp-socket', sessionRootExists: false, slotExists: false, sentinelExists: false },
+      ]);
+    });
+  });
+
+  it.skipIf(!privateNs)('late external metadata and upper/outbox survive fresh-session rollback', () => {
+    withTempDir('sbx-prepare-late-meta-', root => {
+      const run = runInPrivateMountNs(`
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { prepareScratchSandboxDetailed } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const work = join(root, 'work');
+const dataDir = join(root, 'data');
+const sessionId = 'late-metadata';
+const sessionRoot = join(dataDir, 'sandboxes', sessionId);
+const upperSentinel = join(sessionRoot, 'upper', 'external-upper');
+const outboxSentinel = join(sessionRoot, 'outbox', 'external-outbox');
+mkdirSync(work, { recursive: true });
+mkdirSync(dataDir, { recursive: true });
+// This intervention shim deliberately wraps the kernel mount entrypoint.
+process.env.BOTMUX_SANDBOX_FUSE = '0';
+const realMount = spawnSync('sh', ['-c', 'command -v mount'], { encoding: 'utf8' }).stdout.trim();
+if (!realMount) throw new Error('mount not found');
+const shimDir = join(root, 'shim');
+mkdirSync(shimDir);
+const shim = join(shimDir, 'mount');
+writeFileSync(shim, '#!/bin/sh\\n'
+  + 'if [ "$1" = "-t" ] && [ "$2" = "overlay" ] && [ ! -e "$PROBE_SESSION_ROOT/scratch.json" ]; then\\n'
+  + '  mkdir -p "$PROBE_SESSION_ROOT/scratch.json" "$PROBE_SESSION_ROOT/upper" "$PROBE_SESSION_ROOT/outbox"\\n'
+  + '  printf %s EXTERNAL-UPPER > "$PROBE_SESSION_ROOT/upper/external-upper"\\n'
+  + '  printf %s EXTERNAL-OUTBOX > "$PROBE_SESSION_ROOT/outbox/external-outbox"\\n'
+  + 'fi\\n'
+  + 'exec "$PROBE_REAL_MOUNT" "$@"\\n');
+chmodSync(shim, 0o755);
+process.env.PROBE_SESSION_ROOT = sessionRoot;
+process.env.PROBE_REAL_MOUNT = realMount;
+process.env.PATH = shimDir + delimiter + (process.env.PATH ?? '');
+const prep = prepareScratchSandboxDetailed({
+  sessionId, dataDir, storage: 'disk', chdir: work, home: work,
+  cliBin: '/bin/true', cliArgs: [],
+});
+if (prep.ok) prep.spawn.cleanup();
+console.log(JSON.stringify({
+  ok: prep.ok,
+  reason: prep.ok ? null : prep.failure.reason,
+  sessionRootExists: existsSync(sessionRoot),
+  upperSentinelExists: existsSync(upperSentinel),
+  outboxSentinelExists: existsSync(outboxSentinel),
+}));
+`);
+      expect(run.status, run.stderr).toBe(0);
+      expect(lastJsonLine(run)).toEqual({
+        ok: false,
+        reason: 'state-write-failed',
+        sessionRootExists: true,
+        upperSentinelExists: true,
+        outboxSentinelExists: true,
+      });
+    });
+  }, 30_000);
+
+  it.skipIf(!privateNs)('invalid recorded metadata refuses cold resume before mounts and preserves upper/outbox', () => {
+    withTempDir('sbx-prepare-invalid-meta-', root => {
+      const run = runInPrivateMountNs(`
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isMountpoint, prepareScratchSandboxDetailed } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const workDir = join(root, 'workdir');
+const dataDir = join(root, 'data');
+const sessionId = 'recorded-session';
+const sessionRoot = join(dataDir, 'sandboxes', sessionId);
+const merged = join(sessionRoot, 'root');
+const upper = join(sessionRoot, 'upper');
+const work = join(sessionRoot, 'work');
+const outbox = join(sessionRoot, 'outbox');
+const upperSentinel = join(upper, 'precious-cow');
+const outboxSentinel = join(outbox, 'queued');
+mkdirSync(workDir, { recursive: true });
+mkdirSync(upper, { recursive: true });
+mkdirSync(work, { recursive: true });
+mkdirSync(outbox, { recursive: true });
+writeFileSync(upperSentinel, 'DO-NOT-DELETE');
+writeFileSync(outboxSentinel, 'DO-NOT-DELETE');
+writeFileSync(join(sessionRoot, 'scratch.json'), JSON.stringify({
+  v: 1, sid: 'other-session', storage: 'disk', lower: '/',
+  merged, upper, work, createdAt: 1,
+}));
+const prep = prepareScratchSandboxDetailed({
+  sessionId, dataDir, storage: 'disk', chdir: workDir, home: workDir,
+  cliBin: '/bin/true', cliArgs: [], mcpGatewaySocketPath: join(root, 'missing-socket'),
+});
+if (prep.ok) prep.spawn.cleanup();
+console.log(JSON.stringify({
+  ok: prep.ok,
+  reason: prep.ok ? null : prep.failure.reason,
+  sessionRootExists: existsSync(sessionRoot),
+  upperSentinelExists: existsSync(upperSentinel),
+  outboxSentinelExists: existsSync(outboxSentinel),
+  mergedMounted: isMountpoint(merged),
+}));
+`);
+      expect(run.status, run.stderr).toBe(0);
+      expect(lastJsonLine(run)).toEqual({
+        ok: false,
+        reason: 'state-write-failed',
+        sessionRootExists: true,
+        upperSentinelExists: true,
+        outboxSentinelExists: true,
+        mergedMounted: false,
+      });
+    });
+  });
+
+  it.skipIf(!privateNs)('teardown cleans the deterministic mounted slot even when metadata is invalid', () => {
+    withTempDir('sbx-teardown-invalid-meta-', root => {
+      const run = runInPrivateMountNs(`
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isMountpoint, mountSlot, teardownScratchSession, unmountAny } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const dataDir = join(root, 'data');
+const sessionId = 'recorded-tmpfs';
+const sessionRoot = join(dataDir, 'sandboxes', sessionId);
+const merged = join(sessionRoot, 'root');
+const slotRoot = '/var/tmp/botmux-scratch';
+const slot = join(slotRoot, sessionId);
+const upper = join(slot, 'upper');
+const work = join(slot, 'work');
+const sentinel = join(slot, 'precious-upper');
+mkdirSync(merged, { recursive: true });
+writeFileSync(join(sessionRoot, 'scratch.json'), JSON.stringify({
+  v: 1, sid: 'other-session', storage: 'tmpfs', lower: '/',
+  merged, upper, work, slot, createdAt: 1,
+}));
+const mounted = mountSlot(slot);
+if (mounted) throw new Error('slot setup failed: ' + JSON.stringify(mounted));
+mkdirSync(upper, { recursive: true });
+writeFileSync(sentinel, 'DO-NOT-LEAK');
+let result;
+try {
+  teardownScratchSession(sessionId, dataDir);
+  result = {
+    sessionRootExists: existsSync(sessionRoot),
+    slotExists: existsSync(slot),
+    slotMounted: isMountpoint(slot),
+    sentinelExists: existsSync(sentinel),
+  };
+} finally {
+  unmountAny(slot);
+}
+console.log(JSON.stringify(result));
+`);
+      expect(run.status, run.stderr).toBe(0);
+      expect(lastJsonLine(run)).toEqual({
+        sessionRootExists: false,
+        slotExists: false,
+        slotMounted: false,
+        sentinelExists: false,
+      });
+    });
+  });
+
+  it.skipIf(!privateNs)('valid disk teardown preserves a pre-existing mounted tmpfs slot', () => {
+    withTempDir('sbx-teardown-disk-preserves-slot-', root => {
+      const run = runInPrivateMountNs(`
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isMountpoint, mountSlot, teardownScratchSession, unmountAny } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const dataDir = join(root, 'data');
+const sessionId = 'disk-session';
+const sessionRoot = join(dataDir, 'sandboxes', sessionId);
+const merged = join(sessionRoot, 'root');
+const upper = join(sessionRoot, 'upper');
+const work = join(sessionRoot, 'work');
+const slot = join('/var/tmp/botmux-scratch', sessionId);
+const underlyingSentinel = join(slot, 'underlying-precious');
+const mountedSentinel = join(slot, 'mounted-precious');
+mkdirSync(merged, { recursive: true });
+mkdirSync(upper, { recursive: true });
+mkdirSync(work, { recursive: true });
+writeFileSync(join(sessionRoot, 'scratch.json'), JSON.stringify({
+  v: 1, sid: sessionId, storage: 'disk', lower: '/', merged, upper, work, createdAt: 1,
+}));
+mkdirSync(slot, { recursive: true, mode: 0o700 });
+writeFileSync(underlyingSentinel, 'UNDERLYING-DO-NOT-DELETE');
+const mounted = mountSlot(slot);
+if (mounted) throw new Error('slot setup failed: ' + JSON.stringify(mounted));
+writeFileSync(mountedSentinel, 'MOUNTED-DO-NOT-UNMOUNT');
+let after;
+try {
+  teardownScratchSession(sessionId, dataDir);
+  after = {
+    sessionRootExists: existsSync(sessionRoot),
+    slotExists: existsSync(slot),
+    slotMounted: isMountpoint(slot),
+    mountedSentinelExists: existsSync(mountedSentinel),
+    underlyingSentinelExists: existsSync(underlyingSentinel),
+  };
+} finally {
+  unmountAny(slot);
+}
+console.log(JSON.stringify({
+  after,
+  afterFinalUnmount: {
+    slotExists: existsSync(slot),
+    underlyingSentinelExists: existsSync(underlyingSentinel),
+    underlyingContents: existsSync(underlyingSentinel) ? readFileSync(underlyingSentinel, 'utf8') : null,
+  },
+}));
+`);
+      expect(run.status, run.stderr).toBe(0);
+      expect(lastJsonLine(run)).toEqual({
+        after: {
+          sessionRootExists: false,
+          slotExists: true,
+          slotMounted: true,
+          mountedSentinelExists: true,
+          underlyingSentinelExists: false,
+        },
+        afterFinalUnmount: {
+          slotExists: true,
+          underlyingSentinelExists: true,
+          underlyingContents: 'UNDERLYING-DO-NOT-DELETE',
+        },
+      });
+    });
   });
 });

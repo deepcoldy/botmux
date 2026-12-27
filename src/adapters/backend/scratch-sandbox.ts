@@ -792,15 +792,64 @@ export function validateScratchMeta(
   return m as ScratchMeta;
 }
 
-export function readScratchMeta(sessionRoot: string, sessionId: string, slotRoot: string = VARTMP_ROOT): ScratchMeta | null {
+export type ScratchMetaReadResult =
+  | { status: 'absent' }
+  | { status: 'valid'; meta: ScratchMeta }
+  | { status: 'invalid'; detail: string };
+
+/** Distinguish a genuinely absent marker from one that exists but must not be
+ *  trusted. Prepare uses this tri-state to keep invalid recorded state out of
+ *  the fresh-session rollback path; the legacy nullable reader below remains
+ *  for read-only/attach callers. */
+export function inspectScratchMeta(
+  sessionRoot: string,
+  sessionId: string,
+  slotRoot: string = VARTMP_ROOT,
+): ScratchMetaReadResult {
+  const invalid = (detail: string): ScratchMetaReadResult => ({ status: 'invalid', detail });
   try {
-    if (lstatSync(sessionRoot).isSymbolicLink()) return null;
-    const mp = metaPath(sessionRoot);
-    if (lstatSync(mp).isSymbolicLink()) return null;
-    const raw = JSON.parse(readFileSync(mp, 'utf8')) as unknown;
-    return validateScratchMeta(raw, { sessionRoot, sessionId, slotRoot });
-  } catch { /* not a scratch session */ }
-  return null;
+    const rootSt = lstatSync(sessionRoot);
+    if (rootSt.isSymbolicLink()) return invalid('sessionRoot is a symlink');
+    if (!rootSt.isDirectory()) return invalid('sessionRoot is not a directory');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'absent' };
+    return invalid(`cannot inspect sessionRoot: ${(err as Error)?.message ?? err}`);
+  }
+  const mp = metaPath(sessionRoot);
+  try {
+    const markerSt = lstatSync(mp);
+    if (markerSt.isSymbolicLink()) return invalid('scratch.json is a symlink');
+    if (!markerSt.isFile()) return invalid('scratch.json is not a regular file');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'absent' };
+    return invalid(`cannot inspect scratch.json: ${(err as Error)?.message ?? err}`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(mp, 'utf8')) as unknown;
+  } catch (err) {
+    return invalid(`cannot read scratch.json: ${(err as Error)?.message ?? err}`);
+  }
+  const meta = validateScratchMeta(raw, { sessionRoot, sessionId, slotRoot });
+  return meta ? { status: 'valid', meta } : invalid('scratch.json failed session-layout validation');
+}
+
+/** A recorded marker may be revalidated, but it may never disappear into the
+ *  fresh-session state between two reads. That transition would otherwise give
+ *  a later rollback permission to delete the recorded upper and outbox. */
+export function reconcileScratchMetaReads(
+  initial: ScratchMetaReadResult,
+  current: ScratchMetaReadResult,
+): ScratchMetaReadResult {
+  if (initial.status === 'valid' && current.status === 'absent') {
+    return { status: 'invalid', detail: 'recorded scratch.json disappeared during prepare' };
+  }
+  return current;
+}
+
+export function readScratchMeta(sessionRoot: string, sessionId: string, slotRoot: string = VARTMP_ROOT): ScratchMeta | null {
+  const result = inspectScratchMeta(sessionRoot, sessionId, slotRoot);
+  return result.status === 'valid' ? result.meta : null;
 }
 const readMeta = readScratchMeta;
 
@@ -850,7 +899,7 @@ export function assertSafeSlotDir(
   slotRoot: string,
   slot: string,
   opts: { create?: boolean; uid?: number } = {},
-): { ok: true } | { ok: false; detail: string } {
+): { ok: true; created: boolean } | { ok: false; detail: string } {
   const rootCheck = assertSafeSlotRoot(slotRoot, opts);
   if (!rootCheck.ok) return rootCheck;
   const resolvedRoot = resolve(slotRoot);
@@ -859,6 +908,7 @@ export function assertSafeSlotDir(
     return { ok: false, detail: `slot ${slot} is outside slot root ${slotRoot}` };
   }
   const expectedUid = opts.uid ?? process.getuid?.();
+  let created = false;
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(slot);
@@ -866,6 +916,7 @@ export function assertSafeSlotDir(
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && opts.create) {
       try {
         mkdirSync(slot, { mode: 0o700 });
+        created = true;
         try { chmodSync(slot, 0o700); } catch { /* */ }
         st = lstatSync(slot);
       } catch (mkErr) {
@@ -887,7 +938,7 @@ export function assertSafeSlotDir(
   if ((st.mode & 0o022) !== 0) {
     return { ok: false, detail: `slot ${slot} has group/other write permissions (mode 0${(st.mode & 0o777).toString(8)})` };
   }
-  return { ok: true };
+  return { ok: true, created };
 }
 
 /** Layout resolution for a session — single source of truth shared by
@@ -934,6 +985,7 @@ export function mountSlot(
     spawn?: typeof spawnSync;
     isMount?: (p: string) => boolean;
     uid?: number;
+    ownership?: { createdByPrepare: boolean; mountedByPrepare: boolean };
   } = {},
 ): ScratchFailure | null {
   const uid = deps.uid ?? process.getuid?.();
@@ -948,8 +1000,11 @@ export function mountSlot(
     if (uid !== 0) return { reason: 'tmpfs-needs-root', detail: safe.detail };
     return { reason: 'tmpfs-mount-failed', detail: safe.detail };
   }
+  if (deps.ownership) deps.ownership.createdByPrepare = safe.created;
   const checkMount = deps.isMount ?? isMountpoint;
-  if (checkMount(slot)) return null; // already there (daemon restart)
+  const alreadyMounted = checkMount(slot);
+  if (deps.ownership) deps.ownership.mountedByPrepare = !alreadyMounted;
+  if (alreadyMounted) return null; // already there (daemon restart)
   const sizeKb = sizeMb && sizeMb > 0 ? `,size=${Math.trunc(sizeMb * 1024)}k` : '';
   const args = sizeKb
     ? ['-t', 'tmpfs', '-o', `mode=700${sizeKb}`, 'tmpfs', slot]
@@ -964,6 +1019,39 @@ export function mountSlot(
   return uid === 0 ? { reason: 'tmpfs-mount-failed', detail } : { reason: 'tmpfs-needs-root', detail };
 }
 
+/** Marker identity captured after a fresh prepare's own atomic write. Any
+ *  other state at rollback time means the tree has changed outside this attempt
+ *  and must be preserved rather than deleted with fresh-session authority. */
+export interface FreshScratchMarkerOwnership {
+  written?: { dev: number; ino: number; contents: string };
+}
+
+export function shouldPreserveFreshSessionRoot(
+  sessionRoot: string,
+  ownership: FreshScratchMarkerOwnership | undefined,
+): boolean {
+  const mp = metaPath(sessionRoot);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(mp);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      // A marker we wrote disappearing is also external intervention. If this
+      // attempt never reached its own write, absence is the expected fresh state.
+      return ownership?.written !== undefined;
+    }
+    return true;
+  }
+  const written = ownership?.written;
+  if (!written) return true; // appeared after the last absent observation
+  if (st.isSymbolicLink() || !st.isFile() || st.dev !== written.dev || st.ino !== written.ino) return true;
+  try {
+    return readFileSync(mp, 'utf8') !== written.contents;
+  } catch {
+    return true;
+  }
+}
+
 /** Roll back mounts and temporary state created during a failed prepare.
  *  Preserves an already-recorded (`existing === true`) session's `upper`,
  *  `scratch.json`, `outbox`, and tmpfs `slot`, clearing only the new mounts
@@ -975,32 +1063,60 @@ export function rollbackFailedPrepare(params: {
   preparingRecord: string;
   rolledBack: readonly string[];
   slot?: string;
+  slotRoot?: string;
+  /** Ownership recorded before mountSlot: only a slot mounted by this prepare
+   *  may be unmounted, and only a directory created by this prepare may be
+   *  removed. Both default to false so rollback is fail-safe for pre-existing
+   *  or uncertain state. */
+  slotCreatedByPrepare?: boolean;
+  slotMountedByPrepare?: boolean;
+  freshMarkerOwnership?: FreshScratchMarkerOwnership;
   ops?: {
     unmount?: (p: string) => void;
     isMount?: (p: string) => boolean;
     removeTree?: (p: string) => void;
     removeFile?: (p: string) => void;
-    isSymlink?: (p: string) => boolean;
   };
 }): void {
   const unmount = params.ops?.unmount ?? unmountAny;
   const isMount = params.ops?.isMount ?? isMountpoint;
   const removeTree = params.ops?.removeTree ?? removeTreeUnlessMounted;
   const removeFile = params.ops?.removeFile ?? ((p: string) => { rmSync(p, { force: true }); });
-  const isSymlink = params.ops?.isSymlink ?? ((p: string) => {
-    try { return lstatSync(p).isSymbolicLink(); } catch { return false; }
-  });
 
   for (const p of [...params.rolledBack].reverse()) unmount(p);
-  if (!params.existing && params.storage === 'tmpfs' && params.slot && !isSymlink(params.slot)) {
-    if (isMount(params.slot)) unmount(params.slot);
-    removeTree(params.slot);
+  if (
+    !params.existing
+    && params.storage === 'tmpfs'
+    && params.slot
+    && (params.slotCreatedByPrepare || params.slotMountedByPrepare)
+  ) {
+    const slotRoot = params.slotRoot ?? VARTMP_ROOT;
+    const safeBefore = assertSafeSlotDir(slotRoot, params.slot, { create: false });
+    if (!safeBefore.ok) {
+      // A refused slot was never ours to destroy. In particular this rejects a
+      // symlinked slotRoot before unmount/rm can follow it to an outside tree.
+      console.error(`[scratch-sandbox] rollback preserving unsafe tmpfs slot: ${safeBefore.detail}`);
+    } else {
+      if (params.slotMountedByPrepare && isMount(params.slot)) unmount(params.slot);
+      if (params.slotCreatedByPrepare) {
+        // The mounted tmpfs root can have different ownership/mode from the
+        // underlying directory. Revalidate after unmount, then remove only the
+        // directory this prepare created; a pre-existing directory and its
+        // contents stay untouched even when this prepare mounted over it.
+        const safeAfter = assertSafeSlotDir(slotRoot, params.slot, { create: false });
+        if (safeAfter.ok) removeTree(params.slot);
+        else console.error(`[scratch-sandbox] rollback preserving tmpfs slot after unmount: ${safeAfter.detail}`);
+      }
+    }
   }
   // A recorded session's tree IS its state (a disk upper, the outbox its pane
   // binds): keep it for the next attempt. Only a fresh tree is ours to drop —
   // and never by rm through anything still mounted.
   if (params.existing) removeFile(params.preparingRecord);
-  else removeTree(params.sessionRoot);
+  else if (shouldPreserveFreshSessionRoot(params.sessionRoot, params.freshMarkerOwnership)) {
+    console.error(`[scratch-sandbox] rollback preserving session ${params.sessionRoot}: scratch marker appeared, vanished, or changed outside this prepare`);
+    removeFile(params.preparingRecord);
+  } else removeTree(params.sessionRoot);
 }
 
 export interface PrepareScratchOpts {
@@ -1117,17 +1233,21 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       return refuse({ reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
     }
   }
+  // A marker that exists but is damaged, symlinked, or fails its layout
+  // boundary is recorded state, not a fresh session. Refuse it before any
+  // mkdir/mount/rollback so it can never acquire fresh-session deletion rights.
+  const initialMetaRead = inspectScratchMeta(sessionRoot, opts.sessionId);
+  if (initialMetaRead.status === 'invalid') {
+    console.error(`[scratch-sandbox] session ${opts.sessionId}: refusing invalid scratch metadata: ${initialMetaRead.detail}`);
+    return refuse({ reason: 'state-write-failed', detail: `invalid scratch metadata: ${initialMetaRead.detail}` });
+  }
   // A prepare killed between its first mount and its marker left mounts and no
   // marker. The marker is written before any CLI starts, so nothing ever ran on
   // that view: take it down and build afresh (otherwise the session could never
   // start again — "already mounted but meta missing").
-  if (!readMeta(sessionRoot, opts.sessionId) && isMountpoint(merged) && preparingAbandoned(sessionRoot)) {
+  if (initialMetaRead.status === 'absent' && isMountpoint(merged) && preparingAbandoned(sessionRoot)) {
     console.error(`[scratch-sandbox] session ${opts.sessionId}: reclaiming a half-prepared tree left by a prepare that never finished`);
     teardownScratchSession(opts.sessionId, opts.dataDir);
-    if (slot && assertSafeSlotDir(VARTMP_ROOT, slot, { create: false }).ok) {
-      unmountAny(slot);
-      removeTreeUnlessMounted(slot);
-    }
   }
   const outbox = join(sessionRoot, 'outbox');
   const shimBin = join(sessionRoot, 'shimbin');
@@ -1138,7 +1258,15 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   }
   try { chmodSync(emptyDir, 0o000); } catch { /* */ }
 
-  const existing = readMeta(sessionRoot, opts.sessionId);
+  const existingMetaRead = reconcileScratchMetaReads(
+    initialMetaRead,
+    inspectScratchMeta(sessionRoot, opts.sessionId),
+  );
+  if (existingMetaRead.status === 'invalid') {
+    console.error(`[scratch-sandbox] session ${opts.sessionId}: refusing invalid scratch metadata: ${existingMetaRead.detail}`);
+    return refuse({ reason: 'state-write-failed', detail: `invalid scratch metadata: ${existingMetaRead.detail}` });
+  }
+  const existing = existingMetaRead.status === 'valid' ? existingMetaRead.meta : null;
   if (existing && (existing.storage !== storage || existing.upper !== upper)) {
     console.error(`[scratch-sandbox] session ${opts.sessionId}: on-disk scratch meta (${existing.storage}) conflicts with requested ${storage} — refusing to spawn`);
     return refuse({ reason: 'storage-conflict', recordedStorage: existing.storage === 'disk' ? 'disk' : 'tmpfs' });
@@ -1153,6 +1281,8 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
 
   const preparingRecord = join(sessionRoot, PREPARING_RECORD);
   const rolledBack: string[] = [];
+  const slotOwnership = { createdByPrepare: false, mountedByPrepare: false };
+  const freshMarkerOwnership: FreshScratchMarkerOwnership = {};
   const fail = (where: string, failure: ScratchFailure): ScratchPrepareResult => {
     console.error(`[scratch-sandbox] setup failed at ${where} — aborting spawn (fail closed, never bare-run)`);
     rollbackFailedPrepare({
@@ -1162,6 +1292,9 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       preparingRecord,
       rolledBack,
       slot,
+      slotCreatedByPrepare: slotOwnership.createdByPrepare,
+      slotMountedByPrepare: slotOwnership.mountedByPrepare,
+      freshMarkerOwnership,
     });
     return refuse(failure);
   };
@@ -1213,7 +1346,11 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       return refuse({ reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
     }
     if (storage === 'tmpfs') {
-      const slotFailure = mountSlot(slot!, opts.tmpfsSizeMb);
+      // mountSlot reports the actual mkdir/mount transitions, rather than a
+      // prior existence sample that an external creator could invalidate.
+      const slotFailure = mountSlot(slot!, opts.tmpfsSizeMb, VARTMP_ROOT, {
+        ownership: slotOwnership,
+      });
       if (slotFailure) return fail('tmpfs-slot', slotFailure);
     }
     // disk: a cold resume normally arrives here (overlay unmounted at the last
@@ -1357,7 +1494,19 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   // sweeps and the next prepare cannot recognise: fail closed. A re-mount keeps
   // its previous (still valid) marker.
   try {
-    atomicWriteFileSync(metaPath(sessionRoot), JSON.stringify(meta), { mode: 0o600, followTargetSymlink: false, durable: true });
+    const serializedMeta = JSON.stringify(meta);
+    atomicWriteFileSync(metaPath(sessionRoot), serializedMeta, { mode: 0o600, followTargetSymlink: false, durable: true });
+    if (!existing) {
+      const markerSt = lstatSync(metaPath(sessionRoot));
+      if (markerSt.isSymbolicLink() || !markerSt.isFile()) {
+        throw new Error('fresh scratch marker is not a regular file after its atomic write');
+      }
+      freshMarkerOwnership.written = {
+        dev: markerSt.dev,
+        ino: markerSt.ino,
+        contents: serializedMeta,
+      };
+    }
   } catch (err) {
     if (!existing) return fail(`meta-write: ${(err as Error)?.message ?? err}`, { reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
     console.error(`[scratch-sandbox] session ${opts.sessionId}: could not refresh its marker (keeping the previous one): ${(err as Error)?.message ?? err}`);
@@ -1656,6 +1805,9 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       preparingRecord,
       rolledBack,
       slot,
+      slotCreatedByPrepare: slotOwnership.createdByPrepare,
+      slotMountedByPrepare: slotOwnership.mountedByPrepare,
+      freshMarkerOwnership,
     });
     throw error;
   }
@@ -1774,18 +1926,24 @@ export function teardownScratchSession(
     : expectedMerged;
   unmountScratchStack(sessionRoot, merged);
   const expectedSlot = join(slotRoot, sessionId);
-  const validSlot = meta?.slot === expectedSlot && isWithin(slotRoot, meta.slot)
-    ? meta.slot
-    : undefined;
-  if (validSlot && assertSafeSlotDir(slotRoot, validSlot, { create: false }).ok) {
-    unmountAny(validSlot);
+  // A valid disk session positively declares that it has no tmpfs slot: never
+  // unmount or delete a same-sid directory it does not own. For a tmpfs session
+  // or damaged marker, the expected slot remains deterministic from sessionId;
+  // skipping it then would strand a mounted upper after removing its tree.
+  const shouldCleanExpectedSlot = meta?.storage !== 'disk';
+  // Full slot safety checks still reject symlinked roots, foreign ownership,
+  // and unsafe permissions; path safety alone never overrides the disk guard.
+  if (shouldCleanExpectedSlot && assertSafeSlotDir(slotRoot, expectedSlot, { create: false }).ok) {
+    unmountAny(expectedSlot);
   }
   // 4. remove — but never THROUGH a mount that refused to go away (a recursive
   //    rm crosses filesystem boundaries; through the merged root that walks the
   //    whole host). Anything still mounted is left for the next teardown/sweep.
   removeTreeUnlessMounted(sessionRoot);
-  if (validSlot && assertSafeSlotDir(slotRoot, validSlot, { create: false }).ok) {
-    removeTreeUnlessMounted(validSlot);
+  // Re-check after unmount: the underlying directory can differ from the tmpfs
+  // root that was mounted over it, and unsafe/pre-existing foreign state stays.
+  if (shouldCleanExpectedSlot && assertSafeSlotDir(slotRoot, expectedSlot, { create: false }).ok) {
+    removeTreeUnlessMounted(expectedSlot);
   }
 }
 
