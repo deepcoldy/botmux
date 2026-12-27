@@ -21,9 +21,21 @@
  * tmux command would fail. Functional probe + soft fallback fixes both.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+} from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectPlatform, type PackageManager, type PlatformInfo } from './detect-platform.js';
 import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
@@ -571,6 +583,57 @@ function defaultShellForTmuxRepair(): string {
   return shell && isExecutable(shell) ? shell : '/bin/sh';
 }
 
+const SAFE_TMUX_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const UNSAFE_TMUX_OUTPUT_PATH_RE = /[\x00-\x1f\x7f']/;
+const SAFE_TMUX_PROBE_SOCKET_NAME_RE = /^bmx-probe-[A-Za-z0-9_-]+$/;
+
+/**
+ * Build the `tmux run-shell` command that reads a server-global environment
+ * variable byte-exact into a private file.
+ *
+ * Security invariants:
+ * - Only strict shell-safe variable names are interpolated.
+ * - Control characters and single quotes in `outputPath` are rejected so the
+ *   single-quoted redirection target cannot break out of shell quoting.
+ * - Every `#` in `outputPath` is escaped to `##` because `tmux run-shell`
+ *   expands tmux format sequences (`#{...}`, `#(...)`, `#X`) before invoking
+ *   `/bin/sh -c`.
+ * - `umask 077; set -C;` forces `0600` creation mode and refuses to clobber
+ *   any pre-existing file or symlink.
+ */
+export function buildTmuxExactEnvReadCommand(name: string, outputPath: string): string | undefined {
+  if (!SAFE_TMUX_ENV_NAME_RE.test(name)) return undefined;
+  if (!outputPath || UNSAFE_TMUX_OUTPUT_PATH_RE.test(outputPath)) return undefined;
+  const escapedPath = outputPath.replace(/#/g, '##');
+  return `umask 077; set -C; printf %s "$${name}" | base64 | tr -d '\\n' > '${escapedPath}'`;
+}
+
+/**
+ * Read a regular file without following symlinks on the final path component.
+ * Uses `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstatSync(fd).isFile()` + owner
+ * uid check so a swapped symlink, directory, FIFO, or foreign file is refused.
+ */
+export function readRegularFileNoFollow(filePath: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    const flags = fsConstants.O_RDONLY
+      | (fsConstants.O_NOFOLLOW ?? 0)
+      | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(filePath, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    const expectedUid = process.geteuid?.() ?? process.getuid?.();
+    if (expectedUid !== undefined && stat.uid !== expectedUid) return undefined;
+    return readFileSync(fd, 'utf-8');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+}
+
 /**
  * Remove botmux-managed values from an already-running tmux server's global
  * environment. This repairs servers started by pre-isolation botmux builds,
@@ -642,28 +705,13 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
   // byte-exact out of the server's own environment.
   //
   // `tmux run-shell` executes in the server (synchronously) so the value never
-  // passes through the renderer. Variable names come from an arbitrary —
-  // possibly hostile — server table, so only strictly shell-safe names are
-  // interpolated, and the temp path is single-quoted after rejecting quotes.
-  const exactValue = (name: string): string | undefined => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined;
-    const tmp = join(tmpdir(), `bmx-tmux-env-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    if (tmp.includes("'")) return undefined;
-    try {
-      execFileSync('tmux', [...socketArgs, 'run-shell',
-        `printf %s "$${name}" | base64 | tr -d '\\n' > '${tmp}'`,
-      ], { stdio: 'ignore', timeout: 2000, env: tmuxEnv() });
-      const encoded = readFileSync(tmp, 'utf-8').trim();
-      // An empty read cannot be told apart from an absent variable; report "no
-      // exact read" so the caller keeps the rendered value instead of blanking
-      // a real one.
-      return encoded ? Buffer.from(encoded, 'base64').toString('utf-8') : undefined;
-    } catch {
-      return undefined;
-    } finally {
-      try { unlinkSync(tmp); } catch { /* best effort */ }
-    }
-  };
+  // passes through the renderer. Each scrub allocates a private `0o700` temp
+  // directory with random filenames, enforces `umask 077; set -C;` inside
+  // `run-shell`, escapes `#` to block tmux format-expansion injection, reads
+  // with `O_NOFOLLOW` + `fstatSync(fd).isFile()`, and destroys the whole
+  // directory in `finally` so even a timed-out `run-shell` cannot leave behind
+  // a world-readable credential file.
+  //
   // Only pay for the byte-exact reads when the rendered table actually names a
   // Trae hook. Without one this function must stay a no-op: a plain `git
   // config` in the user's own tmux server costs zero extra tmux round-trips.
@@ -682,12 +730,45 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
   // their own copies in that case.
   let gitValuesUnreadable = false;
   if (maybeTrae) {
-    for (const key of Object.keys(serverEnv)) {
-      // TRAE_GIT_ATTRIBUTION_* keys are only ever deleted, so they need no value.
-      if (!/^GIT_CONFIG_/.test(key)) continue;
-      const exact = exactValue(key);
-      if (exact === undefined) gitValuesUnreadable = true;
-      else serverEnv[key] = exact;
+    let exactReadDir: string | undefined;
+    try {
+      exactReadDir = mkdtempSync(join(tmpdir(), 'bmx-tmux-env-'));
+      chmodSync(exactReadDir, 0o700);
+      const exactValue = (name: string): string | undefined => {
+        const tmpFile = join(exactReadDir!, randomBytes(12).toString('hex'));
+        const cmd = buildTmuxExactEnvReadCommand(name, tmpFile);
+        if (!cmd) return undefined;
+        try {
+          execFileSync('tmux', [...socketArgs, 'run-shell', cmd], {
+            stdio: 'ignore', timeout: 2000, env: tmuxEnv(),
+          });
+          const raw = readRegularFileNoFollow(tmpFile);
+          if (raw === undefined) return undefined;
+          const encoded = raw.trim();
+          // An empty read cannot be told apart from an absent variable; report
+          // "no exact read" so the caller keeps the rendered value instead of
+          // blanking a real one.
+          return encoded ? Buffer.from(encoded, 'base64').toString('utf-8') : undefined;
+        } catch {
+          return undefined;
+        } finally {
+          try { rmSync(tmpFile, { force: true }); } catch { /* best effort */ }
+        }
+      };
+
+      for (const key of Object.keys(serverEnv)) {
+        // TRAE_GIT_ATTRIBUTION_* keys are only ever deleted, so they need no value.
+        if (!/^GIT_CONFIG_/.test(key)) continue;
+        const exact = exactValue(key);
+        if (exact === undefined) gitValuesUnreadable = true;
+        else serverEnv[key] = exact;
+      }
+    } catch {
+      gitValuesUnreadable = true;
+    } finally {
+      if (exactReadDir) {
+        try { rmSync(exactReadDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
     }
   }
   const unsafeGitKeys = gitValuesUnreadable
@@ -757,16 +838,45 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
   return { serverFound: true, removed, updated, failed };
 }
 
-function cleanupTmuxProbeSocket(sockName: string, env: NodeJS.ProcessEnv = process.env): void {
-  if (typeof process.getuid !== 'function') return;
+/**
+ * Safely remove a disposable probe socket created by `probeTmuxFunctional`.
+ *
+ * Refuses path traversal or non-probe names, refuses a symlinked, foreign-owned,
+ * or world-writable `tmux-<uid>` directory, and only unlinks an entry whose own
+ * `lstat` proves it is a Unix domain socket owned by the current user (never a
+ * symlink, regular file, or directory).
+ */
+export function cleanupTmuxProbeSocket(sockName: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!SAFE_TMUX_PROBE_SOCKET_NAME_RE.test(sockName)) return false;
+  if (typeof process.getuid !== 'function') return false;
 
+  const uid = process.getuid();
   // The probe socket lives where tmux put it: the root tmux itself resolved
   // (a $TMUX_TMPDIR that is not an existing directory falls back to /tmp).
-  const socketPath = tmuxSocketPathIn(resolveTmuxSocketRoot(env), process.getuid(), sockName);
+  const root = resolveTmuxSocketRoot(env);
+  const socketDir = join(root, `tmux-${uid}`);
+  const socketPath = tmuxSocketPathIn(root, uid, sockName);
+  if (dirname(socketPath) !== socketDir || basename(socketPath) !== sockName) return false;
+
   try {
+    const dirStat = lstatSync(socketDir);
+    if (
+      !dirStat.isDirectory()
+      || dirStat.isSymbolicLink()
+      || dirStat.uid !== uid
+      || (dirStat.mode & 0o002) !== 0
+    ) {
+      return false;
+    }
+    const sockStat = lstatSync(socketPath);
+    if (!sockStat.isSocket() || sockStat.isSymbolicLink() || sockStat.uid !== uid) {
+      return false;
+    }
     unlinkSync(socketPath);
+    return true;
   } catch {
     // Best-effort: some tmux builds unlink the socket themselves.
+    return false;
   }
 }
 
@@ -789,33 +899,39 @@ export function probeTmuxFunctional(): TmuxFunctionalProbe {
   const versionProbe = probeTmuxVersion();
   if (!versionProbe.ok) return versionProbe;
   const version = versionProbe.version;
-  const sockName = `bmx-probe-${process.pid}-${Date.now()}`;
-  // env: tmuxEnv() — without this, if the daemon inherited TMUX from a tmux
+  const sockName = `bmx-probe-${process.pid}-${randomBytes(8).toString('base64url')}`;
+  const probeEnv = tmuxEnv();
+  // env: probeEnv — without this, if the daemon inherited TMUX from a tmux
   // session that has since died, this probe would target the dead server
   // (despite the `-L` flag tmux still walks $TMUX in some 2.x paths during
   // startup) and report "ok: false" even on a perfectly healthy install.
-  const run = spawnSync('tmux', ['-L', sockName, 'new-session', '-d', '-s', 'probe', 'true'], {
-    stdio: ['ignore', 'ignore', 'pipe'],
-    timeout: TMUX_FUNCTIONAL_PROBE_TIMEOUT_MS,
-    env: tmuxEnv(),
-  });
-  if (run.status !== 0) {
-    spawnSync('tmux', ['-L', sockName, 'kill-server'], { stdio: 'ignore', timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS, env: tmuxEnv() });
-    cleanupTmuxProbeSocket(sockName);
-    return {
-      ok: false,
-      reason: childFailureReason('tmux new-session', run, TMUX_FUNCTIONAL_PROBE_TIMEOUT_MS),
-      binaryPresent: true,
-      retryable: (run.error as NodeJS.ErrnoException | undefined)?.code !== 'EACCES',
-      version,
-    };
+  try {
+    const run = spawnSync('tmux', ['-L', sockName, 'new-session', '-d', '-s', 'probe', 'true'], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: TMUX_FUNCTIONAL_PROBE_TIMEOUT_MS,
+      env: probeEnv,
+    });
+    if (run.status !== 0) {
+      return {
+        ok: false,
+        reason: childFailureReason('tmux new-session', run, TMUX_FUNCTIONAL_PROBE_TIMEOUT_MS),
+        binaryPresent: true,
+        retryable: (run.error as NodeJS.ErrnoException | undefined)?.code !== 'EACCES',
+        version,
+      };
+    }
+    return { ok: true, version };
+  } finally {
+    // Tear down the probe server and remove the socket file. Some platforms leave
+    // bmx-probe-* sockets behind after the server exits; thousands of stale
+    // entries make later probe storms slower and easier to time out.
+    spawnSync('tmux', ['-L', sockName, 'kill-server'], {
+      stdio: 'ignore',
+      timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS,
+      env: probeEnv,
+    });
+    cleanupTmuxProbeSocket(sockName, probeEnv);
   }
-  // Tear down the probe server and remove the socket file. Some platforms leave
-  // bmx-probe-* sockets behind after the server exits; thousands of stale
-  // entries make later probe storms slower and easier to time out.
-  spawnSync('tmux', ['-L', sockName, 'kill-server'], { stdio: 'ignore', timeout: TMUX_PROBE_CLEANUP_TIMEOUT_MS, env: tmuxEnv() });
-  cleanupTmuxProbeSocket(sockName);
-  return { ok: true, version };
 }
 
 /**
