@@ -222,11 +222,11 @@ export class BackgroundTurnAuthorityHold {
   private wakeCount = 0;
 
   constructor(opts: BackgroundTurnAuthorityOptions = {}) {
-    this.wakePendingTimeoutMs = opts.wakePendingTimeoutMs ?? DEFAULT_WAKE_PENDING_TIMEOUT_MS;
-    this.provisionalWakeEndTimeoutMs = opts.provisionalWakeEndTimeoutMs ?? DEFAULT_PROVISIONAL_WAKE_END_TIMEOUT_MS;
-    this.missingDurationMarkerWakeTimeoutMs = opts.missingDurationMarkerWakeTimeoutMs ?? DEFAULT_MISSING_DURATION_WAKE_TIMEOUT_MS;
-    this.maxHoldDurationMs = opts.maxHoldDurationMs ?? DEFAULT_BACKGROUND_AUTHORITY_MAX_HOLD_MS;
-    this.maxWakeCount = opts.maxWakeCount ?? DEFAULT_BACKGROUND_AUTHORITY_MAX_WAKES;
+    this.wakePendingTimeoutMs = normalizeNonNegativeBound(opts.wakePendingTimeoutMs, DEFAULT_WAKE_PENDING_TIMEOUT_MS);
+    this.provisionalWakeEndTimeoutMs = normalizeNonNegativeBound(opts.provisionalWakeEndTimeoutMs, DEFAULT_PROVISIONAL_WAKE_END_TIMEOUT_MS);
+    this.missingDurationMarkerWakeTimeoutMs = normalizeNonNegativeBound(opts.missingDurationMarkerWakeTimeoutMs, DEFAULT_MISSING_DURATION_WAKE_TIMEOUT_MS);
+    this.maxHoldDurationMs = normalizeNonNegativeBound(opts.maxHoldDurationMs, DEFAULT_BACKGROUND_AUTHORITY_MAX_HOLD_MS);
+    this.maxWakeCount = Math.floor(normalizeNonNegativeBound(opts.maxWakeCount, DEFAULT_BACKGROUND_AUTHORITY_MAX_WAKES));
   }
 
   phase(): BackgroundAuthorityPhase {
@@ -370,22 +370,25 @@ export class BackgroundTurnAuthorityHold {
     _nowMs = Date.now(),
   ): BackgroundAuthorityTransition {
     if (!launch.taskId) return { action: 'none' };
-    if (launch.atMs !== undefined && launch.atMs < this.liveSinceMs) return { action: 'none' };
+    if (!passesLiveFloor(launch.atMs, this.liveSinceMs)) return { action: 'none' };
+
+    const inActiveTurn = (this.currentPhase === 'FOREGROUND' || this.currentPhase === 'WAKE_ACTIVE')
+      && this.currentOwner !== undefined;
 
     const existingLive = this.allLiveTaskIds.get(launch.taskId);
     if (existingLive) {
-      if (launch.resumed && launch.atMs !== undefined
+      const owned = inActiveTurn ? this.ownedLiveTasks.get(launch.taskId) : undefined;
+      if (owned && launch.resumed && launch.atMs !== undefined
         && (existingLive.sinceMs === undefined || launch.atMs > existingLive.sinceMs)) {
         existingLive.sinceMs = launch.atMs;
-        const owned = this.ownedLiveTasks.get(launch.taskId);
-        if (owned) owned.sinceMs = launch.atMs;
+        owned.sinceMs = launch.atMs;
       }
       return { action: 'none' };
     }
 
     if (this.allSettledTaskIds.has(launch.taskId)) {
       const stoppedAtMs = this.allSettledTaskIds.get(launch.taskId);
-      if (!launch.resumed || launch.atMs === undefined || stoppedAtMs === undefined || launch.atMs <= stoppedAtMs) {
+      if (!inActiveTurn || !launch.resumed || launch.atMs === undefined || stoppedAtMs === undefined || launch.atMs <= stoppedAtMs) {
         return { action: 'none' };
       }
       this.allSettledTaskIds.delete(launch.taskId);
@@ -395,9 +398,7 @@ export class BackgroundTurnAuthorityHold {
       ...(launch.atMs !== undefined ? { sinceMs: launch.atMs } : {}),
     });
 
-    if ((this.currentPhase === 'FOREGROUND' || this.currentPhase === 'WAKE_ACTIVE')
-      && this.currentOwner
-      && isAuthorityHoldEligibleTask(launch.kind)) {
+    if (inActiveTurn && isAuthorityHoldEligibleTask(launch.kind)) {
       this.ownedLiveTasks.set(launch.taskId, {
         taskId: launch.taskId,
         kind: launch.kind,
@@ -501,10 +502,21 @@ export class BackgroundTurnAuthorityHold {
         if (this.ownedLiveTasks.size === 0 && this.pendingWakeTaskIds.size === 0) {
           return this.revokeHeld('all_tasks_settled');
         }
+        if (this.holdStartedAtMs !== undefined && nowMs - this.holdStartedAtMs >= this.maxHoldDurationMs) {
+          return this.revokeHeld('hold_ttl_exceeded');
+        }
+        if (this.currentPhase === 'WAKE_PENDING' && this.pendingWakeTaskIds.size === 0 && this.ownedLiveTasks.size > 0) {
+          this.currentPhase = 'HELD_WAITING_BG';
+          this.wakePendingSinceMs = undefined;
+          return { action: 'entered_idle_hold', turn: { ...this.currentOwner } };
+        }
         return { action: 'none' };
       }
       if (this.holdStartedAtMs !== undefined && nowMs - this.holdStartedAtMs >= this.maxHoldDurationMs) {
         return this.revokeHeld('hold_ttl_exceeded');
+      }
+      if (this.wakeCount >= this.maxWakeCount) {
+        return this.revokeHeld('wake_depth_exceeded');
       }
       this.currentPhase = 'WAKE_ACTIVE';
       this.wakeCount++;
@@ -513,13 +525,25 @@ export class BackgroundTurnAuthorityHold {
       return { action: 'entered_wake_active', turn: { ...this.currentOwner } };
     }
 
-    // Already WAKE_ACTIVE: a same-turn absorbed notice or a back-to-back
-    // delivered notice is folded into the active wake micro-turn. The notice
-    // is not a response boundary, so the in-flight assistant response's tool
-    // identity must survive: clearing it would let a same-ID trailing block
-    // re-arm the provisional wake-end timer and revoke authority before the
-    // tool returns. Real boundaries reset the identity through api-request
-    // continuation, displacement by a different response id, or wake end.
+    // Already WAKE_ACTIVE: enforce hard TTL before folding or chaining notices,
+    // and enforce wake depth cap on back-to-back turn-opening deliveries.
+    if (this.holdStartedAtMs !== undefined && nowMs - this.holdStartedAtMs >= this.maxHoldDurationMs) {
+      return this.revokeHeld('hold_ttl_exceeded');
+    }
+    if (input.opensTurn) {
+      if (this.wakeCount >= this.maxWakeCount) {
+        return this.revokeHeld('wake_depth_exceeded');
+      }
+      this.wakeCount++;
+    }
+
+    // A same-turn absorbed notice or a back-to-back delivered notice is folded
+    // into the active wake micro-turn. The notice is not a response boundary,
+    // so the in-flight assistant response's tool identity must survive:
+    // clearing it would let a same-ID trailing block re-arm the provisional
+    // wake-end timer and revoke authority before the tool returns. Real
+    // boundaries reset the identity through api-request continuation,
+    // displacement by a different response id, or wake end.
     this.wakeAwaitingDurationMarkerAtMs = undefined;
     return { action: 'none' };
   }
@@ -671,11 +695,7 @@ export class BackgroundTurnAuthorityHold {
     if (this.isBackgroundHeld()) {
       return this.revokeHeld(reason);
     }
-    if (this.currentPhase === 'FOREGROUND'
-      && (reason === 'superseded_by_clear'
-        || reason === 'superseded_by_interrupt'
-        || reason === 'superseded_by_scheduled'
-        || reason === 'superseded_by_local_turn')) {
+    if (this.currentPhase === 'FOREGROUND') {
       this.clearTurnState();
     }
     return { action: 'none' };
@@ -830,8 +850,33 @@ export interface ParsedTaskNotificationMeta {
   isMonitorExpiry: boolean;
 }
 
-export function extractTaskNotificationMeta(text: string): ParsedTaskNotificationMeta {
-  const parts = extractTaskNotificationParts(text);
+const TASK_NOTIFICATION_OPEN_TAG = '<task-notification>';
+const TASK_NOTIFICATION_CLOSE_TAG = '</task-notification>';
+const TASK_RESULT_OPEN_TAG = '<result>';
+const TASK_RESULT_CLOSE_TAG = '</result>';
+
+interface ParsedTaskNotificationEnvelope {
+  blocks: ParsedTaskNotificationMeta[];
+  hasMixedContent: boolean;
+}
+
+interface ExtractedTaskNotificationPayload {
+  envelope: ParsedTaskNotificationEnvelope;
+  hasMixedContent: boolean;
+}
+
+function normalizeNonNegativeBound(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return value < 0 ? 0 : value;
+}
+
+function passesLiveFloor(atMs: number | undefined, floorMs: number): boolean {
+  if (floorMs <= 0) return atMs === undefined || (Number.isFinite(atMs) && atMs >= floorMs);
+  return atMs !== undefined && Number.isFinite(atMs) && atMs >= floorMs;
+}
+
+function parseSingleTaskNotificationBlock(blockText: string): ParsedTaskNotificationMeta {
+  const parts = extractTaskNotificationParts(blockText);
   const taskIds = [...parts.metaText.matchAll(/<task-id>([^<]+)<\/task-id>/g)]
     .map(m => m[1]!.trim())
     .filter(Boolean);
@@ -845,46 +890,157 @@ export function extractTaskNotificationMeta(text: string): ParsedTaskNotificatio
   };
 }
 
-function userRoleTaskNotificationText(ev: TranscriptEvent): string | undefined {
-  if (ev.type !== 'user') return undefined;
-  const raw = ev.message?.content;
-  const text = typeof raw === 'string'
-    ? raw
-    : Array.isArray(raw)
-      ? ((raw.find((b: any) => b && b.type === 'text' && typeof b.text === 'string') as { text?: string } | undefined)?.text ?? '')
-      : '';
-  return text.trimStart().startsWith('<task-notification>') ? text : undefined;
+function parseTaskNotificationEnvelope(text: string): ParsedTaskNotificationEnvelope {
+  const lower = text.toLowerCase();
+  const blocks: ParsedTaskNotificationMeta[] = [];
+  let hasMixedContent = false;
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const openIdx = lower.indexOf(TASK_NOTIFICATION_OPEN_TAG, cursor);
+    if (openIdx === -1) {
+      if (text.slice(cursor).trim().length > 0) hasMixedContent = true;
+      break;
+    }
+    if (text.slice(cursor, openIdx).trim().length > 0) {
+      hasMixedContent = true;
+    }
+    const contentStart = openIdx + TASK_NOTIFICATION_OPEN_TAG.length;
+    const closeIdx = lower.indexOf(TASK_NOTIFICATION_CLOSE_TAG, contentStart);
+    if (closeIdx === -1) {
+      hasMixedContent = true;
+      blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx)));
+      cursor = text.length;
+      break;
+    }
+    const nextOpenIdx = lower.indexOf(TASK_NOTIFICATION_OPEN_TAG, contentStart);
+    if (nextOpenIdx !== -1 && nextOpenIdx < closeIdx) {
+      const resultOpen = lower.indexOf(TASK_RESULT_OPEN_TAG, contentStart);
+      const resultClose = resultOpen !== -1 && resultOpen < closeIdx
+        ? lower.lastIndexOf(TASK_RESULT_CLOSE_TAG, closeIdx)
+        : -1;
+      const insideResult = resultOpen !== -1 && resultOpen < nextOpenIdx
+        && (resultClose === -1 || nextOpenIdx < resultClose);
+      if (!insideResult) {
+        hasMixedContent = true;
+        blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx, nextOpenIdx)));
+        cursor = nextOpenIdx;
+        continue;
+      }
+    }
+    const blockEnd = closeIdx + TASK_NOTIFICATION_CLOSE_TAG.length;
+    blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx, blockEnd)));
+    cursor = blockEnd;
+  }
+
+  return { blocks, hasMixedContent };
 }
 
-function absorbedAttachmentTaskNotificationText(ev: TranscriptEvent): string | undefined {
-  if (ev.type !== 'attachment' || ev.attachment?.type !== 'queued_command') return undefined;
-  const prompt = ev.attachment.prompt;
-  const text = typeof prompt === 'string'
-    ? prompt
-    : Array.isArray(prompt)
-      ? extractUserTextParts(prompt).join('\n')
-      : '';
-  return text.trimStart().startsWith('<task-notification>') ? text : undefined;
+function summarizeTaskNotificationBlocks(blocks: readonly ParsedTaskNotificationMeta[]): ParsedTaskNotificationMeta {
+  if (blocks.length === 1) return { ...blocks[0]! };
+  const taskIds: string[] = [];
+  for (const block of blocks) taskIds.push(...block.taskIds);
+  const statuses = blocks.map(b => b.status);
+  const firstStatus = statuses[0];
+  let status: string | undefined;
+  if (firstStatus !== undefined && statuses.every(s => s === firstStatus)) {
+    status = firstStatus;
+  } else if (statuses.every(s => s === 'completed' || s === 'failed')) {
+    status = firstStatus;
+  }
+  return {
+    taskIds,
+    ...(status ? { status } : {}),
+    hasTerminalStatus: blocks.length > 0 && blocks.every(b => b.hasTerminalStatus),
+    isMonitorExpiry: blocks.some(b => b.isMonitorExpiry),
+  };
 }
+
+export function extractTaskNotificationMeta(text: string): ParsedTaskNotificationMeta {
+  const envelope = parseTaskNotificationEnvelope(text);
+  if (envelope.blocks.length === 0) {
+    return parseSingleTaskNotificationBlock(text);
+  }
+  return summarizeTaskNotificationBlocks(envelope.blocks);
+}
+
+function extractTaskNotificationPayload(raw: unknown): ExtractedTaskNotificationPayload | undefined {
+  if (typeof raw === 'string') {
+    if (!raw.toLowerCase().includes(TASK_NOTIFICATION_OPEN_TAG)) return undefined;
+    const envelope = parseTaskNotificationEnvelope(raw);
+    return { envelope, hasMixedContent: envelope.hasMixedContent };
+  }
+  if (!Array.isArray(raw)) return undefined;
+  const blocks: ParsedTaskNotificationMeta[] = [];
+  let hasNotificationBlock = false;
+  let hasMixedContent = false;
+  for (const item of raw) {
+    if (item && typeof item === 'object'
+      && (item as Record<string, unknown>).type === 'text'
+      && typeof (item as Record<string, unknown>).text === 'string') {
+      const text = (item as { text: string }).text;
+      if (text.toLowerCase().includes(TASK_NOTIFICATION_OPEN_TAG)) {
+        hasNotificationBlock = true;
+        const parsed = parseTaskNotificationEnvelope(text);
+        blocks.push(...parsed.blocks);
+        if (parsed.hasMixedContent) hasMixedContent = true;
+      } else if (text.trim().length > 0) {
+        hasMixedContent = true;
+      }
+    } else {
+      hasMixedContent = true;
+    }
+  }
+  if (!hasNotificationBlock) return undefined;
+  return {
+    envelope: { blocks, hasMixedContent },
+    hasMixedContent,
+  };
+}
+
+function userRoleTaskNotificationPayload(ev: TranscriptEvent): ExtractedTaskNotificationPayload | undefined {
+  if (ev.type !== 'user') return undefined;
+  return extractTaskNotificationPayload(ev.message?.content);
+}
+
+function absorbedAttachmentTaskNotificationPayload(ev: TranscriptEvent): ExtractedTaskNotificationPayload | undefined {
+  if (ev.type !== 'attachment' || ev.attachment?.type !== 'queued_command') return undefined;
+  return extractTaskNotificationPayload(ev.attachment.prompt);
+}
+
+const MAX_LEGACY_AGENT_PAIRER_ENTRIES = 512;
 
 /** Pairs legacy pre-`toolUseResult` `Agent`/`Task` dispatches with their
  *  `agentId:` launch-ack text without mutating `BackgroundTaskTracker`. */
 export class LegacyAgentAckPairer {
   private readonly ackByToolUse = new Map<string, string>();
   private readonly awaitingAck = new Set<string>();
+  private readonly maxPendingEntries: number;
+
+  constructor(maxPendingEntries = MAX_LEGACY_AGENT_PAIRER_ENTRIES) {
+    this.maxPendingEntries = Number.isFinite(maxPendingEntries) && maxPendingEntries > 0
+      ? Math.floor(maxPendingEntries)
+      : MAX_LEGACY_AGENT_PAIRER_ENTRIES;
+  }
 
   observe(ev: TranscriptEvent): Array<{ taskId: string; kind: 'agent' }> {
     if (!ev || ev.isSidechain === true || isClaudeApiRequestBlob(ev)) return [];
     const launched: Array<{ taskId: string; kind: 'agent' }> = [];
     for (const toolUseId of backgroundTaskDispatchToolUseIds(ev)) {
       const agentId = this.ackByToolUse.get(toolUseId);
-      if (agentId) launched.push({ taskId: agentId, kind: 'agent' });
-      else this.awaitingAck.add(toolUseId);
+      if (agentId) {
+        this.ackByToolUse.delete(toolUseId);
+        launched.push({ taskId: agentId, kind: 'agent' });
+      } else {
+        this.rememberAwaiting(toolUseId);
+      }
     }
     for (const ack of backgroundTaskDispatchAcks(ev)) {
-      this.ackByToolUse.set(ack.toolUseId, ack.agentId);
       if (this.awaitingAck.delete(ack.toolUseId)) {
+        this.ackByToolUse.delete(ack.toolUseId);
         launched.push({ taskId: ack.agentId, kind: 'agent' });
+      } else {
+        this.rememberAck(ack.toolUseId, ack.agentId);
       }
     }
     return launched;
@@ -893,6 +1049,28 @@ export class LegacyAgentAckPairer {
   reset(): void {
     this.ackByToolUse.clear();
     this.awaitingAck.clear();
+  }
+
+  private rememberAwaiting(toolUseId: string): void {
+    if (this.awaitingAck.has(toolUseId)) return;
+    while (this.awaitingAck.size >= this.maxPendingEntries) {
+      const oldest = this.awaitingAck.values().next().value;
+      if (oldest === undefined) break;
+      this.awaitingAck.delete(oldest);
+    }
+    this.awaitingAck.add(toolUseId);
+  }
+
+  private rememberAck(toolUseId: string, agentId: string): void {
+    if (this.ackByToolUse.has(toolUseId)) {
+      this.ackByToolUse.delete(toolUseId);
+    }
+    while (this.ackByToolUse.size >= this.maxPendingEntries) {
+      const oldest = this.ackByToolUse.keys().next().value;
+      if (oldest === undefined) break;
+      this.ackByToolUse.delete(oldest);
+    }
+    this.ackByToolUse.set(toolUseId, agentId);
   }
 }
 
@@ -922,20 +1100,25 @@ export function applyClaudeTranscriptEventToAuthorityHold(
   // 1. Queue operations (`enqueue` settles with wakes=true only for completed/failed;
   //    `remove` drops pending wake; `dequeue` is a no-op).
   if (ev.type === 'queue-operation') {
+    if (!passesLiveFloor(atMs, hold.liveFloorMs())) return { action: 'none' };
     const content = typeof ev.content === 'string' ? ev.content : '';
-    if (!content.trimStart().startsWith('<task-notification>')) return { action: 'none' };
-    const meta = extractTaskNotificationMeta(content);
+    if (!content.toLowerCase().includes(TASK_NOTIFICATION_OPEN_TAG)) return { action: 'none' };
+    const envelope = parseTaskNotificationEnvelope(content);
+    if (envelope.blocks.length === 0) return { action: 'none' };
     if (ev.operation === 'enqueue') {
-      if (!meta.hasTerminalStatus && !meta.isMonitorExpiry) return { action: 'none' };
-      const wakes = meta.status === 'completed' || meta.status === 'failed';
       let result: BackgroundAuthorityTransition = { action: 'none' };
-      for (const id of meta.taskIds) {
-        result = pickHigherPriorityTransition(result, hold.onTaskSettled(id, { wakes, atMs }, nowMs));
+      for (const block of envelope.blocks) {
+        if (!block.hasTerminalStatus && !block.isMonitorExpiry) continue;
+        const wakes = block.status === 'completed' || block.status === 'failed';
+        for (const id of block.taskIds) {
+          result = pickHigherPriorityTransition(result, hold.onTaskSettled(id, { wakes, atMs }, nowMs));
+        }
       }
       return result;
     }
     if (ev.operation === 'remove') {
-      return hold.onPendingWakeRemoved(meta.taskIds, nowMs);
+      const taskIds = envelope.blocks.flatMap(b => b.taskIds);
+      return hold.onPendingWakeRemoved(taskIds, nowMs);
     }
     return { action: 'none' };
   }
@@ -972,36 +1155,64 @@ export function applyClaudeTranscriptEventToAuthorityHold(
   }
 
   // 6. Delivered `type: 'user'` `<task-notification>`.
-  const deliveredUserNotice = userRoleTaskNotificationText(ev);
+  const deliveredUserNotice = userRoleTaskNotificationPayload(ev);
   if (deliveredUserNotice !== undefined) {
-    const meta = extractTaskNotificationMeta(deliveredUserNotice);
+    const blocks = deliveredUserNotice.envelope.blocks;
+    const taskIds = blocks.flatMap(b => b.taskIds);
+    const allTerminal = blocks.length > 0 && blocks.every(b => b.hasTerminalStatus || b.isMonitorExpiry);
     const verifiedSystemWake = ev.promptSource === 'system'
       && (ev.turnOrigin === undefined || ev.turnOrigin === 'task_notification')
+      && !deliveredUserNotice.hasMixedContent
+      && blocks.length > 0
       && atMs !== undefined
+      && Number.isFinite(atMs)
       && atMs >= hold.liveFloorMs();
-    return hold.onWakeDelivered({
-      taskIds: meta.taskIds,
+    let result = hold.onWakeDelivered({
+      taskIds,
       opensTurn: true,
-      terminalStatus: meta.hasTerminalStatus || meta.isMonitorExpiry,
+      terminalStatus: allTerminal,
       verifiedSystemWake,
       atMs,
     }, nowMs);
+    if (verifiedSystemWake && !allTerminal && result.action !== 'revoke') {
+      for (const block of blocks) {
+        if (!block.hasTerminalStatus && !block.isMonitorExpiry) continue;
+        for (const id of block.taskIds) {
+          result = pickHigherPriorityTransition(result, hold.onTaskSettled(id, { wakes: false, atMs }, nowMs));
+        }
+      }
+    }
+    return result;
   }
 
   // 7. Absorbed `attachment(queued_command)` `<task-notification>`.
-  const absorbedNotice = absorbedAttachmentTaskNotificationText(ev);
+  const absorbedNotice = absorbedAttachmentTaskNotificationPayload(ev);
   if (absorbedNotice !== undefined) {
-    const meta = extractTaskNotificationMeta(absorbedNotice);
+    const blocks = absorbedNotice.envelope.blocks;
+    const taskIds = blocks.flatMap(b => b.taskIds);
+    const allTerminal = blocks.length > 0 && blocks.every(b => b.hasTerminalStatus || b.isMonitorExpiry);
     const verifiedSystemWake = ev.attachment?.commandMode === 'task-notification'
+      && !absorbedNotice.hasMixedContent
+      && blocks.length > 0
       && atMs !== undefined
+      && Number.isFinite(atMs)
       && atMs >= hold.liveFloorMs();
-    return hold.onWakeDelivered({
-      taskIds: meta.taskIds,
+    let result = hold.onWakeDelivered({
+      taskIds,
       opensTurn: false,
-      terminalStatus: meta.hasTerminalStatus || meta.isMonitorExpiry,
+      terminalStatus: allTerminal,
       verifiedSystemWake,
       atMs,
     }, nowMs);
+    if (verifiedSystemWake && !allTerminal && result.action !== 'revoke') {
+      for (const block of blocks) {
+        if (!block.hasTerminalStatus && !block.isMonitorExpiry) continue;
+        for (const id of block.taskIds) {
+          result = pickHigherPriorityTransition(result, hold.onTaskSettled(id, { wakes: false, atMs }, nowMs));
+        }
+      }
+    }
+    return result;
   }
 
   // 8. Real user or queued prompt (supersedes held authority; closes marker-less foreground).
@@ -1041,7 +1252,7 @@ export function applyClaudeTranscriptEventToAuthorityHold(
   // 10. `TaskStop` (`toolUseResult: { task_id, task_type }`) — settles immediately with wakes=false.
   const isUserRole = hasTranscriptRole(ev, 'user');
   const r = ev.toolUseResult as Record<string, unknown> | undefined;
-  if (isUserRole && r && typeof r === 'object' && !Array.isArray(r)
+  if (passesLiveFloor(atMs, hold.liveFloorMs()) && isUserRole && r && typeof r === 'object' && !Array.isArray(r)
     && typeof r.task_id === 'string' && r.task_id && typeof r.task_type === 'string') {
     transition = pickHigherPriorityTransition(
       transition,
