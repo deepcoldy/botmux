@@ -53,54 +53,76 @@ export interface CliUsageLimitNotDetected {
 
 export type CliUsageLimitDetection = CliUsageLimitState | CliUsageLimitNotDetected;
 
-const USAGE_LIMIT_PATTERNS = [
+/** Maximum accepted parsed reset horizon (1 leap year). Covers daily, weekly,
+ *  monthly and annual quotas while rejecting pathological durations (e.g.
+ *  "99999999d" or year-9999 stamps) that would lock sessions or overflow
+ *  downstream 32-bit timers. */
+export const MAX_PARSED_RESET_DURATION_MS = 366 * 86_400_000;
+
+const USAGE_LIMIT_LINE_PATTERNS = [
   /\bhit (?:your )?(?:usage )?limits?\b/i,
-  /\busage limits?.*(?:reached|exceeded|try again)\b/i,
   /\b(?:quota|limit)[ \t]+(?:reached|exceeded)\b/i,
   /\b(?:reached|exceeded) (?:your )?(?:usage )?(?:limit|quota)\b/i,
 ];
 
-const RATE_LIMIT_PATTERNS = [
-  /\brate limits?.*(?:reached|exceeded)\b/i,
+const USAGE_LIMIT_PREFIX_PATTERN = /\busage limits?/i;
+const USAGE_LIMIT_VERB_PATTERN = /(?:reached|exceeded|try again)\b/i;
+
+const RATE_LIMIT_LINE_PATTERNS = [
   /\brate limited\b/i,
-  // HTTP-style hard rate limits from CLI/provider retries (Codex/OpenAI path).
-  // Anchor 429 to rate-limit context. A bare /\b429\b/ (or a bare "too many
-  // requests") false-positives on ordinary TUI content — port numbers, log
-  // line numbers, and especially agent command output (e.g. code/docs that
-  // literally print "Too Many Requests"). This detector runs on every screen
-  // frame, so keep it tight: only 429 that sits next to a status word or the
-  // full "429 Too Many Requests" phrase, plus the explicit retry-exhaustion line.
+  /\bexceeded retry limit\b/i,
+];
+
+const RATE_LIMIT_PREFIX_PATTERN = /\brate limits?/i;
+const RATE_LIMIT_VERB_PATTERN = /(?:reached|exceeded)\b/i;
+
+// Provider error ENVELOPE whose 429 is the status code, not a status word:
+//   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
+//   Retry failed after 3 attempts: 429: {"code":"429", ...}
+// (OpenAI-compatible providers such as MiMo v2.6 Flash; Pi shows these lines
+// verbatim). Three guards keep ordinary code/tool output from matching — this
+// detector runs on every screen frame:
+//  1. The `error:` / retry-exhaustion label is anchored to the logical line
+//     start (lookbehind, optional indent), so an identifier or string merely
+//     CONTAINING the token — `const error: …`, `parseError: …`,
+//     `console.log("error:", …)` — cannot anchor a match. A line whose first
+//     token is a different label (e.g. `HTTPError: …`) is likewise excluded.
+//  2. The outer 429 keeps its `\b`, so `1429:` / `x429:` cannot match.
+//  3. No `{` may appear between the label and the outer 429 (the envelope's
+//     own brace is the first one), and the gap is one line / ≤40 chars, so a
+//     line-start object property such as `error: {429: {code: 429}}` cannot.
+const RATE_LIMIT_ENVELOPE_PATTERN = /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i;
+
+// HTTP-style hard rate limits from CLI/provider retries (Codex/OpenAI path).
+// Anchor 429 to rate-limit context. A bare /\b429\b/ (or a bare "too many
+// requests") false-positives on ordinary TUI content — port numbers, log
+// line numbers, and especially agent command output (e.g. code/docs that
+// literally print "Too Many Requests"). This detector runs on every screen
+// frame, so keep it tight: only 429 that sits next to a status word or the
+// full "429 Too Many Requests" phrase, plus the explicit retry-exhaustion line.
+// These patterns may span a line break via `\s`, so they scan full text via
+// precompiled global regexes rather than per-line matching.
+const RATE_LIMIT_MULTILINE_PATTERNS = [
   /status:\s*429\b/i,
   /\b429\s+too many requests\b/i,
-  /\bexceeded retry limit\b/i,
-  // Provider error ENVELOPE whose 429 is the status code, not a status word:
-  //   Error: 429: {"code":"429","message":"Too many requests","type":"limitation"}
-  //   Retry failed after 3 attempts: 429: {"code":"429", ...}
-  // (OpenAI-compatible providers such as MiMo v2.6 Flash; Pi shows these lines
-  // verbatim). Three guards keep ordinary code/tool output from matching — this
-  // detector runs on every screen frame:
-  //  1. The `error:` / retry-exhaustion label is anchored to the logical line
-  //     start (lookbehind, optional indent), so an identifier or string merely
-  //     CONTAINING the token — `const error: …`, `parseError: …`,
-  //     `console.log("error:", …)` — cannot anchor a match. A line whose first
-  //     token is a different label (e.g. `HTTPError: …`) is likewise excluded.
-  //  2. The outer 429 keeps its `\b`, so `1429:` / `x429:` cannot match.
-  //  3. No `{` may appear between the label and the outer 429 (the envelope's
-  //     own brace is the first one), and the gap is one line / ≤40 chars, so a
-  //     line-start object property such as `error: {429: {code: 429}}` cannot.
-  /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
+  RATE_LIMIT_ENVELOPE_PATTERN,
 ];
+
+const RATE_LIMIT_MULTILINE_PATTERNS_G = RATE_LIMIT_MULTILINE_PATTERNS.map(
+  pattern => new RegExp(pattern.source, 'gi'),
+);
 
 // Hard rate-limit signatures that often omit a wall-clock retry time.
 // Only these get the fixed-cooldown fallback so generic "try again later"
 // usage copy stays non-blocking (existing product decision). Same tightened
 // contexts as above — never a bare 429 / bare "too many requests".
 const HARD_RATE_LIMIT_WITHOUT_TIME_PATTERNS = [
-  /status:\s*429\b/i,
-  /\b429\s+too many requests\b/i,
+  ...RATE_LIMIT_MULTILINE_PATTERNS,
   /\bexceeded retry limit\b/i,
-  /(?<=^|\n)[ \t]*(?:error:|retry failed after \d+ attempts:)[^\n{]{0,40}?\b429:\s*\{\s*"?code"?\s*:\s*"?429\b/i,
 ];
+
+const COMPOUND_DURATION_PART_PATTERN = /(\d+(?:\.\d+)?)([dhms])/gi;
+const DEFAULT_CONSUMED_QUOTA_KEYS_LIMIT = 32;
 
 // Quantized cooldown for hard 429-style errors without a parseable clock time.
 // Bucketed so repeated screen ticks produce a stable usageLimitStateKey.
@@ -111,11 +133,96 @@ const RETRY_TIME_PATTERNS = [
   /\bresets?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)\b/i,
 ];
 
+function validEpochMs(now: Date): number | null {
+  const ms = now.getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
 function hasPattern(text: string, patterns: RegExp[]): boolean {
   return patterns.some(pattern => pattern.test(text));
 }
 
+/** Linear-time equivalent of `/<prefix>.*<verb>/i` within a single JS line
+ *  segment (no `\n`, `\r`, `\u2028`, or `\u2029`), eliminating O(N^2) regex
+ *  backtracking on pathological single-line inputs. */
+function hasInlinePrefixThenVerb(line: string, prefix: RegExp, verb: RegExp): boolean {
+  if (line.includes('\r') || line.includes('\u2028') || line.includes('\u2029')) {
+    for (const segment of line.split(/[\r\u2028\u2029]/)) {
+      const prefixMatch = prefix.exec(segment);
+      if (prefixMatch && verb.test(segment.slice(prefixMatch.index + prefixMatch[0].length))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const prefixMatch = prefix.exec(line);
+  return Boolean(prefixMatch && verb.test(line.slice(prefixMatch.index + prefixMatch[0].length)));
+}
+
+function lineMatchesUsageLimit(line: string): boolean {
+  return hasPattern(line, USAGE_LIMIT_LINE_PATTERNS)
+    || hasInlinePrefixThenVerb(line, USAGE_LIMIT_PREFIX_PATTERN, USAGE_LIMIT_VERB_PATTERN);
+}
+
+function lineMatchesRateLimit(line: string): boolean {
+  return hasPattern(line, RATE_LIMIT_LINE_PATTERNS)
+    || hasInlinePrefixThenVerb(line, RATE_LIMIT_PREFIX_PATTERN, RATE_LIMIT_VERB_PATTERN);
+}
+
+/** Reverse-scan LF-delimited lines and return the start offset of the latest
+ *  matching line, or -1 if none match. */
+function lastMatchingLineStart(text: string, matcher: (line: string) => boolean): number {
+  let lineEnd = text.length;
+  while (lineEnd >= 0) {
+    const prevNewline = lineEnd > 0 ? text.lastIndexOf('\n', lineEnd - 1) : -1;
+    const lineStart = prevNewline + 1;
+    if (matcher(text.slice(lineStart, lineEnd))) {
+      return lineStart;
+    }
+    if (prevNewline < 0) break;
+    lineEnd = prevNewline;
+  }
+  return -1;
+}
+
+function lastUsageRefusalLine(text: string): number {
+  return lastMatchingLineStart(text, lineMatchesUsageLimit);
+}
+
+function lastRateRefusalLine(text: string): number {
+  let start = lastMatchingLineStart(text, lineMatchesRateLimit);
+  for (const pattern of RATE_LIMIT_MULTILINE_PATTERNS_G) {
+    for (const match of text.matchAll(pattern)) {
+      start = Math.max(start, text.lastIndexOf('\n', match.index - 1) + 1);
+    }
+  }
+  return start;
+}
+
+function hasUsageLimitPattern(text: string): boolean {
+  return lastUsageRefusalLine(text) >= 0;
+}
+
+function hasRateLimitPattern(text: string): boolean {
+  return lastMatchingLineStart(text, lineMatchesRateLimit) >= 0
+    || hasPattern(text, RATE_LIMIT_MULTILINE_PATTERNS);
+}
+
+/** Allocation-free check that every character in `text[start..end)` is
+ *  whitespace (matching `String.prototype.trim()`). */
+function isOnlyWhitespaceBetween(text: string, start: number, end: number): boolean {
+  for (let i = end - 1; i >= start; i--) {
+    const code = text.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13)) continue;
+    if (code < 128 || !/\s/.test(text[i]!)) return false;
+  }
+  return true;
+}
+
 function parseMeridiemTime(text: string, now: Date): { retryAtMs: number; retryLabel: string } | null {
+  const nowMs = validEpochMs(now);
+  if (nowMs === null) return null;
+
   for (const pattern of RETRY_TIME_PATTERNS) {
     const match = pattern.exec(text);
     if (!match) continue;
@@ -129,18 +236,21 @@ function parseMeridiemTime(text: string, now: Date): { retryAtMs: number; retryL
     let hour = rawHour % 12;
     if (meridiem === 'pm') hour += 12;
 
-    const retryAt = new Date(now);
+    const retryAt = new Date(nowMs);
     retryAt.setHours(hour, minute, 0, 0);
     // CLI output only includes a wall-clock time, not a date. Roll passed AM
     // times into tomorrow because afternoon→midnight resets are common. Passed
     // PM times stay on today: they might mean "just reset" or "tomorrow PM",
     // and a wrong ready state self-heals when the CLI rejects the retry again.
-    if (retryAt.getTime() < now.getTime() && hour < 12) {
+    if (retryAt.getTime() < nowMs && hour < 12) {
       retryAt.setDate(retryAt.getDate() + 1);
     }
 
+    const retryAtMs = retryAt.getTime();
+    if (!Number.isFinite(retryAtMs)) return null;
+
     return {
-      retryAtMs: retryAt.getTime(),
+      retryAtMs,
       retryLabel: match[0].replace(/^(?:try\s+again\s+at|resets?(?:\s+at)?)\s+/i, '').trim(),
     };
   }
@@ -152,13 +262,26 @@ function parseCompoundDuration(label: string): number | null {
   const scales: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
   let duration = 0;
   let previousScale = Infinity;
-  for (const part of label.matchAll(/(\d+(?:\.\d+)?)([dhms])/gi)) {
+  let matched = false;
+  let matchedLength = 0;
+  for (const part of label.matchAll(COMPOUND_DURATION_PART_PATTERN)) {
     const scale = scales[part[2]!.toLowerCase()]!;
     if (scale >= previousScale) return null;
     previousScale = scale;
-    duration += Number(part[1]) * scale;
+    const value = Number(part[1]);
+    if (!Number.isFinite(value) || value < 0) return null;
+    const segmentMs = value * scale;
+    if (!Number.isFinite(segmentMs) || segmentMs > MAX_PARSED_RESET_DURATION_MS) return null;
+    duration += segmentMs;
+    if (!Number.isFinite(duration) || duration > MAX_PARSED_RESET_DURATION_MS) return null;
+    matched = true;
+    matchedLength += part[0].length;
   }
-  return Number.isSafeInteger(duration) ? duration : null;
+  if (!matched || matchedLength !== label.length) return null;
+  const rounded = Math.round(duration);
+  return Number.isSafeInteger(rounded) && rounded >= 0 && rounded <= MAX_PARSED_RESET_DURATION_MS
+    ? rounded
+    : null;
 }
 
 // A dated reset with an explicit zone, as gateways and proxies phrase account
@@ -226,7 +349,7 @@ function datedResetFromMatch(match: RegExpMatchArray): StatedReset | null {
   if (wallClock.getUTCFullYear() !== year || wallClock.getUTCMonth() !== month! - 1
     || wallClock.getUTCDate() !== day) return null;
   const retryAtMs = wallClock.getTime() - offsetMs;
-  if (!Number.isFinite(retryAtMs)) return null;
+  if (!Number.isSafeInteger(retryAtMs) || !Number.isFinite(new Date(retryAtMs).getTime())) return null;
   return { retryAtMs, retryLabel: match[0].replace(/^(?:at|until|after)\s+/i, '').trim() };
 }
 
@@ -243,28 +366,47 @@ function datedResetFromMatch(match: RegExpMatchArray): StatedReset | null {
 function statedResetCandidates(text: string, nowMs: number, anchorMs: number): StatedReset[] {
   const candidates: StatedReset[] = [];
   const datedEnds: number[] = [];
+  const maxRetryAtMs = nowMs + MAX_PARSED_RESET_DURATION_MS;
   for (const match of text.matchAll(DATED_RESET_PATTERN)) {
     const reset = datedResetFromMatch(match);
     // Register the endpoint only for a usable reset in reset context: an
-    // invalid date or an unrelated validity/request stamp must not suppress
-    // an adjacent "(in …)" that states its own well-formed wait.
-    if (!reset || !clauseHasResetContext(text, match.index)) continue;
+    // invalid date, an out-of-horizon stamp, or an unrelated validity/request
+    // stamp must not suppress an adjacent "(in …)" that states its own
+    // well-formed wait.
+    if (!reset || reset.retryAtMs > maxRetryAtMs || !clauseHasResetContext(text, match.index)) continue;
     datedEnds.push(match.index + match[0].length);
     candidates.push(reset);
   }
   for (const pattern of STATED_RELATIVE_RESET_PATTERNS) {
+    let datedCursor = 0;
+    let checkedDatedCursor = -1;
     for (const match of text.matchAll(pattern)) {
-      if (match[0].startsWith('(')
-        && datedEnds.some(end => end <= match.index && text.slice(end, match.index).trim() === '')) continue;
-      // A bare "(in …)" carries no reset verb; its governing clause must
-      // state a reset/exhaustion context, or a token-expiry duration in the
-      // same error body would be read as the rate-limit reset wait.
-      if (match[0].startsWith('(') && !clauseHasResetContext(text, match.index)) continue;
+      if (match[0].startsWith('(')) {
+        if (datedEnds.length > 0) {
+          while (datedCursor + 1 < datedEnds.length && datedEnds[datedCursor + 1]! <= match.index) {
+            datedCursor++;
+          }
+          if (datedEnds[datedCursor]! <= match.index && datedCursor !== checkedDatedCursor) {
+            checkedDatedCursor = datedCursor;
+            if (isOnlyWhitespaceBetween(text, datedEnds[datedCursor]!, match.index)) continue;
+          }
+        }
+        // A bare "(in …)" carries no reset verb; its governing clause must
+        // state a reset/exhaustion context, or a token-expiry duration in the
+        // same error body would be read as the rate-limit reset wait.
+        if (!clauseHasResetContext(text, match.index)) continue;
+      }
       const label = match[1]!.replace(/\s+/g, '');
       const duration = parseCompoundDuration(label);
       if (duration === null) continue;
       const retryAtMs = anchorMs + duration;
-      if (Number.isFinite(new Date(retryAtMs).getTime())) candidates.push({ retryAtMs, retryLabel: label });
+      if (
+        Number.isSafeInteger(retryAtMs)
+        && retryAtMs <= maxRetryAtMs
+        && Number.isFinite(new Date(retryAtMs).getTime())
+      ) {
+        candidates.push({ retryAtMs, retryLabel: label });
+      }
     }
   }
   return candidates;
@@ -273,13 +415,21 @@ function statedResetCandidates(text: string, nowMs: number, anchorMs: number): S
 function parseRelativeReset(text: string, now: Date): {
   retryAtMs: number; retryLabel: string; relativeResetKey: string;
 } | null {
+  const nowMs = validEpochMs(now);
+  if (nowMs === null) return null;
   const match = /\bresets?\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/i.exec(text);
   if (!match) return null;
   const label = match[1]!.replace(/\s+/g, '');
   const duration = parseCompoundDuration(label);
   if (duration === null) return null;
-  const retryAtMs = now.getTime() + duration;
-  if (!Number.isFinite(new Date(retryAtMs).getTime())) return null;
+  const retryAtMs = nowMs + duration;
+  if (
+    !Number.isSafeInteger(retryAtMs)
+    || retryAtMs > nowMs + MAX_PARSED_RESET_DURATION_MS
+    || !Number.isFinite(new Date(retryAtMs).getTime())
+  ) {
+    return null;
+  }
   const errorId = /(?:^|\n)[ \t]*Error ID:[ \t]*([a-zA-Z0-9-]+)/.exec(text)?.[1] ?? '';
   return { retryAtMs, retryLabel: label, relativeResetKey: `${duration}:${errorId}` };
 }
@@ -304,7 +454,7 @@ export function isTransientRateLimit(state: CliUsageLimitState): boolean {
 }
 
 function hardRateLimitFallbackTime(now: Date): { retryAtMs: number; retryLabel: string } {
-  const nowMs = now.getTime();
+  const nowMs = validEpochMs(now) ?? Date.now();
   const bucketStart = Math.floor(nowMs / HARD_RATE_LIMIT_COOLDOWN_MS) * HARD_RATE_LIMIT_COOLDOWN_MS;
   // End of the *next* full bucket so the wait is always in (5min, 10min].
   // Within one bucket every screen tick returns the same retryAtMs/key.
@@ -434,6 +584,11 @@ export function detectCliUsageLimit(
   now = new Date(),
   opts: DetectUsageLimitOptions = {},
 ): CliUsageLimitDetection {
+  const nowMs = validEpochMs(now);
+  if (nowMs === null) {
+    return { limited: false };
+  }
+
   // Hot path: runs on every screen tick for every active session. Gate heavier
   // regex work behind one cheap scan for the >99% no-limit case.
   // Include 429 / retry-limit tokens — "retry" does not contain "again".
@@ -443,22 +598,15 @@ export function detectCliUsageLimit(
 
   // A viewport may retain several refusals. Parse the newest matching line
   // and the reset/Error ID below it, never a previous episode above it.
-  const lastRefusalLine = (patterns: RegExp[]): number => {
-    let start = -1;
-    for (const pattern of patterns) {
-      for (const match of text.matchAll(new RegExp(pattern.source, 'gi'))) {
-        start = Math.max(start, text.lastIndexOf('\n', match.index - 1) + 1);
-      }
-    }
-    return start;
-  };
-  const rateLine = lastRefusalLine(RATE_LIMIT_PATTERNS);
-  const usageLine = lastRefusalLine(USAGE_LIMIT_PATTERNS);
+  // When rate detection is suppressed (structured-authoritative CLIs), skip
+  // scanning rate patterns entirely so residual 429/rate-limit text below or
+  // alongside a genuine usage quota banner never shadows it.
+  const rateLine = opts.suppressRateKind ? -1 : lastRateRefusalLine(text);
+  const usageLine = lastUsageRefusalLine(text);
   const start = Math.max(rateLine, usageLine);
   if (start < 0) return { limited: false };
   const latest = text.slice(start);
   const isRate = rateLine >= 0 && rateLine >= usageLine;
-  if (isRate && opts.suppressRateKind) return { limited: false };
   const isUsage = !isRate && usageLine >= 0;
   const time = parseMeridiemTime(latest, now) ?? parseRelativeReset(latest, now);
   if (!isRate && !isUsage) return { limited: false };
@@ -469,7 +617,7 @@ export function detectCliUsageLimit(
       kind: isRate ? 'rate' : 'usage',
       retryAtMs: time.retryAtMs,
       retryLabel: time.retryLabel,
-      retryReady: now.getTime() >= time.retryAtMs,
+      retryReady: nowMs >= time.retryAtMs,
       ...('relativeResetKey' in time ? { relativeResetKey: `${isRate ? 'rate' : 'usage'}:${time.relativeResetKey}` } : {}),
     };
   }
@@ -484,7 +632,7 @@ export function detectCliUsageLimit(
       kind: 'rate',
       retryAtMs: fallback.retryAtMs,
       retryLabel: fallback.retryLabel,
-      retryReady: now.getTime() >= fallback.retryAtMs,
+      retryReady: nowMs >= fallback.retryAtMs,
     };
   }
 
@@ -593,24 +741,41 @@ export function isAntigravityEpisodeConsumed(
 }
 
 /** Append all native keys of one or more settled episodes into a bounded FIFO
- *  consumed list (default cap 32), avoiding duplicates. */
+ *  consumed list (default cap 32), avoiding duplicates. Enforces cap and
+ *  uniqueness even when `existing` was already oversized or contained duplicates. */
 export function appendConsumedAntigravityQuotaKeys(
   existing: readonly string[] | undefined,
   episodes: readonly (CliUsageLimitState | undefined)[],
-  limit = 32,
+  limit = DEFAULT_CONSUMED_QUOTA_KEYS_LIMIT,
 ): readonly string[] | undefined {
-  const next = existing ? [...existing] : [];
-  let changed = false;
+  const cap = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : DEFAULT_CONSUMED_QUOTA_KEYS_LIMIT;
+  const seen = new Set<string>();
+  const next: string[] = [];
+  let hadDuplicates = false;
+  if (existing) {
+    for (const key of existing) {
+      if (seen.has(key)) {
+        hadDuplicates = true;
+        continue;
+      }
+      seen.add(key);
+      next.push(key);
+    }
+  }
+  let added = false;
   for (const episode of episodes) {
     for (const key of cliUsageLimitNativeKeys(episode)) {
-      if (!next.includes(key)) {
+      if (!seen.has(key)) {
+        seen.add(key);
         next.push(key);
-        changed = true;
+        added = true;
       }
     }
   }
-  if (!changed) return existing;
-  return next.length > limit ? next.slice(next.length - limit) : next;
+  const exceedsCap = next.length > cap;
+  if (!added && !hadDuplicates && !exceedsCap) return existing;
+  if (cap === 0) return [];
+  return exceedsCap ? next.slice(next.length - cap) : next;
 }
 
 export function usageLimitStateKey(state: CliUsageLimitState): string {
@@ -677,7 +842,13 @@ export function computeUsageLimitTurnScope(
   dispatchAttempt: number | undefined,
   directInputEpoch: number | undefined,
 ): string {
-  return JSON.stringify([turnId ?? null, dispatchAttempt ?? null, directInputEpoch ?? 0]);
+  const normalizedAttempt = typeof dispatchAttempt === 'number' && Number.isFinite(dispatchAttempt)
+    ? dispatchAttempt
+    : null;
+  const normalizedEpoch = typeof directInputEpoch === 'number' && Number.isFinite(directInputEpoch)
+    ? directInputEpoch
+    : 0;
+  return JSON.stringify([turnId ?? null, normalizedAttempt, normalizedEpoch]);
 }
 
 /** Fields of a {@link computeUsageLimitTurnScope} scope, or `undefined` when unparsable. */
@@ -689,8 +860,8 @@ export function parseUsageLimitTurnScope(scope: string | undefined):
     if (!Array.isArray(parsed) || parsed.length !== 3) return undefined;
     const [turnId, dispatchAttempt, directInputEpoch] = parsed;
     if (turnId !== null && typeof turnId !== 'string') return undefined;
-    if (dispatchAttempt !== null && typeof dispatchAttempt !== 'number') return undefined;
-    if (typeof directInputEpoch !== 'number') return undefined;
+    if (dispatchAttempt !== null && (typeof dispatchAttempt !== 'number' || !Number.isFinite(dispatchAttempt))) return undefined;
+    if (typeof directInputEpoch !== 'number' || !Number.isFinite(directInputEpoch)) return undefined;
     return { turnId, dispatchAttempt, directInputEpoch };
   } catch {
     return undefined;
@@ -723,33 +894,45 @@ export function reconcileUsageLimitState(
   incoming: CliUsageLimitState,
   nowMsOrOpts: number | ReconcileUsageLimitOptions = Date.now(),
 ): CliUsageLimitState {
-  if (!previous || !Number.isFinite(previous.retryAtMs)) return incoming;
-  const nowMs = typeof nowMsOrOpts === 'number' ? nowMsOrOpts : (nowMsOrOpts.nowMs ?? Date.now());
+  const prevValid = Boolean(previous && Number.isFinite(previous.retryAtMs));
+  if (!Number.isFinite(incoming.retryAtMs)) {
+    return prevValid ? previous! : incoming;
+  }
+  if (!prevValid) return incoming;
+  const prev = previous!;
+  const rawNowMs = typeof nowMsOrOpts === 'number' ? nowMsOrOpts : nowMsOrOpts.nowMs;
+  const nowMs = typeof rawNowMs === 'number' && Number.isFinite(rawNowMs) ? rawNowMs : Date.now();
   const sameTransientTurn = typeof nowMsOrOpts === 'number' ? false : nowMsOrOpts.sameTransientTurn === true;
 
-  if (sameTransientTurn && isTransientRateLimit(previous) && isTransientRateLimit(incoming)) {
+  if (sameTransientTurn && isTransientRateLimit(prev) && isTransientRateLimit(incoming)) {
+    // Under monotonic wall-clock progress incoming >= prev so Math.min keeps
+    // prev's pinned bucket deadline; on backward clock jumps (NTP step back),
+    // Math.min converges downward instead of freezing the session for hours.
+    const retryAtMs = Math.min(prev.retryAtMs, incoming.retryAtMs);
     return {
       ...incoming,
-      retryAtMs: previous.retryAtMs,
-      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+      retryAtMs,
+      retryReady: prev.retryReady || nowMs >= retryAtMs,
     };
   }
 
-  const prevKeys = cliUsageLimitNativeKeys(previous);
+  const prevKeys = cliUsageLimitNativeKeys(prev);
   const nextKeys = cliUsageLimitNativeKeys(incoming);
+  const sameRelativeReset = Boolean(prev.relativeResetKey && prev.relativeResetKey === incoming.relativeResetKey);
 
   // 1. Same native or linked episode, or same generic relativeResetKey.
-  if (isSameUsageLimitEpisode(previous, incoming)) {
+  if (isSameUsageLimitEpisode(prev, incoming)) {
     const mergedKeys = [...new Set([...nextKeys, ...prevKeys])];
     const logKey = mergedKeys.find(k => k.startsWith('log:'));
     const composerKey = mergedKeys.find(k => k.startsWith('composer:'));
     const primaryKey = logKey ?? composerKey;
     const linkedKey = logKey && composerKey ? composerKey : undefined;
-    const source = incoming.source ?? previous.source;
+    const source = incoming.source ?? prev.source;
+    const retryAtMs = sameRelativeReset ? Math.min(prev.retryAtMs, incoming.retryAtMs) : prev.retryAtMs;
     const next: CliUsageLimitState = {
       ...incoming,
-      retryAtMs: previous.retryAtMs,
-      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+      retryAtMs,
+      retryReady: prev.retryReady || nowMs >= retryAtMs,
       ...(source ? { source } : {}),
     };
     if (primaryKey) next.nativeEpisodeKey = primaryKey;
@@ -763,13 +946,14 @@ export function reconcileUsageLimitState(
   if (
     prevKeys.length === 0
     && nextKeys.length > 0
-    && previous.kind === incoming.kind
-    && Boolean(previous.relativeResetKey && previous.relativeResetKey === incoming.relativeResetKey)
+    && prev.kind === incoming.kind
+    && sameRelativeReset
   ) {
+    const retryAtMs = Math.min(prev.retryAtMs, incoming.retryAtMs);
     return {
       ...incoming,
-      retryAtMs: previous.retryAtMs,
-      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
+      retryAtMs,
+      retryReady: prev.retryReady || nowMs >= retryAtMs,
     };
   }
 
@@ -778,17 +962,18 @@ export function reconcileUsageLimitState(
   if (
     prevKeys.length > 0
     && nextKeys.length === 0
-    && previous.kind === incoming.kind
-    && Boolean(previous.relativeResetKey && previous.relativeResetKey === incoming.relativeResetKey)
-    && !isExpiredNativeAntigravityQuota(previous, nowMs)
+    && prev.kind === incoming.kind
+    && sameRelativeReset
+    && !isExpiredNativeAntigravityQuota(prev, nowMs)
   ) {
+    const retryAtMs = Math.min(prev.retryAtMs, incoming.retryAtMs);
     return {
       ...incoming,
-      retryAtMs: previous.retryAtMs,
-      retryReady: previous.retryReady || nowMs >= previous.retryAtMs,
-      ...(previous.source ? { source: previous.source } : {}),
-      ...(previous.nativeEpisodeKey ? { nativeEpisodeKey: previous.nativeEpisodeKey } : {}),
-      ...(previous.linkedNativeEpisodeKey ? { linkedNativeEpisodeKey: previous.linkedNativeEpisodeKey } : {}),
+      retryAtMs,
+      retryReady: prev.retryReady || nowMs >= retryAtMs,
+      ...(prev.source ? { source: prev.source } : {}),
+      ...(prev.nativeEpisodeKey ? { nativeEpisodeKey: prev.nativeEpisodeKey } : {}),
+      ...(prev.linkedNativeEpisodeKey ? { linkedNativeEpisodeKey: prev.linkedNativeEpisodeKey } : {}),
     };
   }
 
@@ -891,20 +1076,26 @@ export function structuredRateLimitState(
   // have passed relative to the decision clock and take the earliest; it counts
   // only when it is past the same-CLI retry window, otherwise the transient
   // cooldown applies and the chain still retries.
-  const nowMs = now.getTime();
-  const anchorMs = typeof eventAtMs === 'number' && Number.isFinite(eventAtMs) ? eventAtMs : nowMs;
+  const nowMs = validEpochMs(now) ?? Date.now();
+  const effectiveNow = nowMs === now.getTime() ? now : new Date(nowMs);
+  // Clamp eventAtMs to [0, nowMs] so backward host clock jumps, skewing remote
+  // clocks, or mis-scaled microsecond timestamps cannot inflate a short
+  // transient hint ("resets in 30s") past STATED_RESET_EXHAUSTED_MIN_WAIT_MS.
+  const anchorMs = typeof eventAtMs === 'number' && Number.isFinite(eventAtMs) && eventAtMs >= 0
+    ? Math.min(eventAtMs, nowMs)
+    : nowMs;
   const earliest = statedResetCandidates(text, nowMs, anchorMs)
     .filter(reset => reset.retryAtMs > nowMs)
     .reduce<StatedReset | null>((min, reset) => (!min || reset.retryAtMs < min.retryAtMs ? reset : min), null);
-  const parsed = parseMeridiemTime(text, now)
+  const parsed = parseMeridiemTime(text, effectiveNow)
     ?? (earliest && earliest.retryAtMs - nowMs >= STATED_RESET_EXHAUSTED_MIN_WAIT_MS ? earliest : null);
-  const { retryAtMs, retryLabel } = parsed ?? hardRateLimitFallbackTime(now);
+  const { retryAtMs, retryLabel } = parsed ?? hardRateLimitFallbackTime(effectiveNow);
   return {
     limited: true,
     kind: 'rate',
     retryAtMs,
     retryLabel,
-    retryReady: now.getTime() >= retryAtMs,
+    retryReady: nowMs >= retryAtMs,
   };
 }
 
@@ -924,6 +1115,6 @@ export function structuredCodexLimitState(
 ): CliUsageLimitState {
   const state = structuredRateLimitState(text, now, eventAtMs);
   const resolved = kind
-    ?? (!hasPattern(text, RATE_LIMIT_PATTERNS) && hasPattern(text, USAGE_LIMIT_PATTERNS) ? 'usage' : 'rate');
+    ?? (!hasRateLimitPattern(text) && hasUsageLimitPattern(text) ? 'usage' : 'rate');
   return { ...state, kind: resolved };
 }
