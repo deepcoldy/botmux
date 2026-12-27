@@ -48,7 +48,7 @@ export function createSessionContentSearch(deps: ContentSearchDependencies) {
     try {
       const byId = new Map(rows.map(row => [row.sessionId, row]));
       const result = await deps.search({ query, limit: 20, hits: 1 }, {
-        visibleSessionIds: new Set(byId.keys()), candidateLimit: 5_000, busyTimeoutMs: READ_BUSY_TIMEOUT_MS,
+        visibleSessionIds: new Set(byId.keys()), busyTimeoutMs: READ_BUSY_TIMEOUT_MS,
       });
       const sessions: T[] = [];
       const contentMatches: ContentMatch[] = [];

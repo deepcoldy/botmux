@@ -51,7 +51,7 @@ describe('Dashboard content search', () => {
       expect(rows[0]).not.toHaveProperty('snippet');
       const options = f.search.mock.calls[0][1];
       expect([...options.visibleSessionIds!]).toEqual(['s1','s2','s3']);
-      expect(options).toMatchObject({ candidateLimit: 5000,busyTimeoutMs: 250 });
+      expect(options).toMatchObject({ busyTimeoutMs: 250 });
       expect(options).not.toHaveProperty('sessions');
       expect(options).not.toHaveProperty('anchors');
     },

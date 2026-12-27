@@ -10751,6 +10751,7 @@ ${SEND_HELP_BODY}
   topic search [<词...>] [--tag path] [--exact-tag] [--exclude-anchor anchor]
           [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
                                        按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
+                                       短语加双引号，例如：botmux topic search '"claude code"'
   topic show <anchor|messageId|threadId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
