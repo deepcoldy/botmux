@@ -40,7 +40,13 @@ import {
 } from './route-lifecycle.js';
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
-import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import {
+  BOT_ONBOARDING_COMPLETED_EVENT,
+  BotOnboardingCreateButton,
+  LazyBotOnboardingHost,
+  createBotOnboardingModuleLoader,
+  requestOpenBotOnboarding,
+} from './bot-onboarding-events.js';
 import { normalizeRevertDirectLocation } from './revert-direct-model.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
 import { startPluginDashboardSummarySync, type PluginDashboardSummarySync } from './plugin-dashboard-summaries.js';
@@ -406,7 +412,7 @@ function consumeDesktopShellRouteAction(): boolean {
   // re-renders do not reopen the same dialog.
   history.replaceState(null, '', query ? `${action.path}?${query}` : action.path);
   if (open === 'bot-onboarding') {
-    window.dispatchEvent(new Event(OPEN_BOT_ONBOARDING_EVENT));
+    requestOpenBotOnboarding();
   } else {
     requestOpenCreateSession();
   }
@@ -542,8 +548,10 @@ function idlePreloadCommandPalette(): void {
   void loadCommandPaletteModule().catch(() => { /* 真正唤起时再报错 */ });
 }
 
+const loadBotOnboardingModule = createBotOnboardingModuleLoader(() => import('./bot-onboarding.js'));
+
 function openCreateBotFromPalette(): void {
-  void openBotOnboarding();
+  requestOpenBotOnboarding();
 }
 
 function CommandPaletteTrigger(props: { onOpen(): void }): React.JSX.Element {
@@ -1356,7 +1364,6 @@ function DashboardShell(): React.JSX.Element {
   const [workspaceStore] = useState(() => createWorkspacePersonalizationStore());
   const [workspace, setWorkspace] = useState(workspaceStore.read);
   const [catalogOpen, setCatalogOpen] = useState(false);
-  const [botOnboardingOpen, setBotOnboardingOpen] = useState(false);
   const [authExpiredOpen, setAuthExpiredOpen] = useState(false);
   // 每次唤起 seq+1 作为面板的 key：重新挂载 = 查询 / 分类 / 选中项从零开始。
   const [palette, setPalette] = useState<{ open: boolean; seq: number }>({ open: false, seq: 0 });
@@ -1410,11 +1417,6 @@ function DashboardShell(): React.JSX.Element {
       });
   }, []);
 
-  useEffect(() => {
-    const open = () => setBotOnboardingOpen(true);
-    window.addEventListener(OPEN_BOT_ONBOARDING_EVENT, open);
-    return () => window.removeEventListener(OPEN_BOT_ONBOARDING_EVENT, open);
-  }, []);
   useEffect(() => {
     const open = () => setAuthExpiredOpen(true);
     window.addEventListener(AUTH_EXPIRED_EVENT, open);
@@ -1650,7 +1652,20 @@ function DashboardShell(): React.JSX.Element {
           </aside>
           <div className="workspace">
             <dialog id="create-session-modal" className="create-session-modal" />
-            <BotOnboardingDialog open={botOnboardingOpen} onClose={() => setBotOnboardingOpen(false)} />
+            <LazyBotOnboardingHost
+              loadModule={loadBotOnboardingModule}
+              tr={t}
+              onLoadError={error => {
+                if (maybeReloadBrowserForStaleRouteChunk(error, {
+                  href: window.location.href,
+                  hash: location.hash || '#/',
+                  getSessionStorage: () => window.sessionStorage,
+                  reload: () => window.location.reload(),
+                })) return true;
+                console.error('botmux bot onboarding dialog failed to load', error);
+                return false;
+              }}
+            />
             <WorkspaceGuideBanner
               item={currentNavItem}
               state={workspace}
