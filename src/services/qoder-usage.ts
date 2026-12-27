@@ -90,6 +90,17 @@ const isPositiveInt = (value: unknown): value is number =>
 const isNonNegativeFinite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
+const isPositiveNumericOverflow = (value: unknown): boolean =>
+  typeof value === 'number' && !Number.isNaN(value) && value > Number.MAX_SAFE_INTEGER;
+
+const isSafeMicroCredits = (value: number): boolean =>
+  Number.isFinite(value) && Number.isSafeInteger(Math.round(value * 1e6));
+
+function isWithinTtl(nowMs: number, checkedAtMs: number, ttlMs: number): boolean {
+  const elapsed = nowMs - checkedAtMs;
+  return elapsed >= 0 && elapsed < ttlMs;
+}
+
 function trimLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -337,7 +348,7 @@ export function findQoderSessionJsonlPath(
       if (
         !opts?.fresh
         && sameDirSignature(cached.projectsSig, projectsSig)
-        && now - cached.checkedAtMs < PATH_MISS_TTL_MS
+        && isWithinTtl(now, cached.checkedAtMs, PATH_MISS_TTL_MS)
       ) {
         touchCacheEntry(sessionPathCache, cacheKey, cached);
         return null;
@@ -364,10 +375,12 @@ const O_NOFOLLOW_ANY_DARWIN = 0x20000000;
 /** Lexically prove that candidate is strictly below the host-trusted writable
  *  tree root and return every component that the anchored open must walk. */
 function qoderPathComponentsUnderRoot(root: string, candidate: string): string[] | null {
+  if (!root || root.includes('\0') || !candidate || candidate.includes('\0')) return null;
   const resolvedRoot = resolve(root);
   const suffix = relative(resolvedRoot, resolve(candidate));
   if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) return null;
-  return suffix.split(sep).filter(Boolean);
+  const parts = suffix.split(sep).filter(Boolean);
+  return parts.length > 0 ? parts : null;
 }
 
 /** Cache hits do not open the leaf, so revalidate every agent-writable ancestor
@@ -375,8 +388,10 @@ function qoderPathComponentsUnderRoot(root: string, candidate: string): string[]
  *  the check→open race when a reparse is required. */
 function validateQoderNoFollowUnderRoot(root: string, candidate: string): boolean {
   const components = qoderPathComponentsUnderRoot(root, candidate);
-  if (!components || !isRealDirectory(root)) return false;
-  let current = resolve(root);
+  if (!components) return false;
+  const resolvedRoot = resolve(root);
+  if (!isRealDirectory(resolvedRoot)) return false;
+  let current = resolvedRoot;
   for (let i = 0; i < components.length; i++) {
     current = join(current, components[i]!);
     const st = lstatBigInt(current);
@@ -392,8 +407,12 @@ function validateQoderNoFollowUnderRoot(root: string, candidate: string): boolea
  *  directory inode before descending, so a concurrent rename/symlink swap
  *  either fails closed or keeps reading the originally pinned tree. */
 function openQoderJsonlUnderWritableRoot(jsonlPath: string, writableTreeRoot: string): number {
-  const components = qoderPathComponentsUnderRoot(writableTreeRoot, jsonlPath);
-  if (!components || !isRealDirectory(writableTreeRoot)) {
+  if (!jsonlPath || jsonlPath.includes('\0') || !writableTreeRoot || writableTreeRoot.includes('\0')) {
+    throw new Error('invalid Qoder JSONL or writable-tree root path');
+  }
+  const resolvedRoot = resolve(writableTreeRoot);
+  const components = qoderPathComponentsUnderRoot(resolvedRoot, jsonlPath);
+  if (!components || !isRealDirectory(resolvedRoot)) {
     throw new Error('Qoder JSONL is not strictly below its trusted writable-tree root');
   }
 
@@ -401,7 +420,7 @@ function openQoderJsonlUnderWritableRoot(jsonlPath: string, writableTreeRoot: st
     // Only the host-trusted root is canonicalized (its ancestors may include a
     // supported symlinked HOME). O_NOFOLLOW_ANY protects every component below
     // it, including the Qoder config root; that root itself is never realpath'd.
-    const canonicalRoot = realpathSync(writableTreeRoot);
+    const canonicalRoot = realpathSync(resolvedRoot);
     return openSync(
       join(canonicalRoot, ...components),
       constants.O_RDONLY | constants.O_NONBLOCK | O_NOFOLLOW_ANY_DARWIN,
@@ -412,7 +431,7 @@ function openQoderJsonlUnderWritableRoot(jsonlPath: string, writableTreeRoot: st
   }
 
   let directoryFd = openSync(
-    writableTreeRoot,
+    resolvedRoot,
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
   );
   try {
@@ -447,7 +466,15 @@ interface QoderJsonlOpenPlan {
 }
 
 function qoderJsonlOpenPlan(jsonlPath: string): QoderJsonlOpenPlan {
-  const parentDir = dirname(jsonlPath);
+  if (!jsonlPath || jsonlPath.includes('\0')) {
+    throw new Error('invalid Qoder JSONL path');
+  }
+  const normalized = resolve(jsonlPath);
+  const parentDir = dirname(normalized);
+  const leafName = basename(normalized);
+  if (parentDir === normalized || !leafName) {
+    throw new Error('Qoder JSONL path must point to a file below a directory');
+  }
   const projectsDir = dirname(parentDir);
   const underProjects = basename(projectsDir) === 'projects';
   const authorityRoot = underProjects ? projectsDir : parentDir;
@@ -458,17 +485,11 @@ function qoderJsonlOpenPlan(jsonlPath: string): QoderJsonlOpenPlan {
   return {
     authorityRoot: join(canonicalAuthorityParent, basename(authorityRoot)),
     ...(underProjects ? { projectDir: basename(parentDir) } : {}),
-    leafName: basename(jsonlPath),
+    leafName,
   };
 }
 
-/** Open a JSONL leaf without a check-then-open window on its protected parents.
- *  Linux holds directory capabilities and opens through /proc/self/fd, so later
- *  renames/symlink swaps cannot redirect the leaf. Darwin checks every path
- *  component atomically with O_NOFOLLOW_ANY. Other platforms fail closed rather
- *  than claiming a symlink boundary that their path-based open cannot enforce. */
-export function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: string): number {
-  if (writableTreeRoot) return openQoderJsonlUnderWritableRoot(jsonlPath, writableTreeRoot);
+function openQoderJsonlDirectNoSymlinks(jsonlPath: string): number {
   const plan = qoderJsonlOpenPlan(jsonlPath);
   const parentPath = plan.projectDir
     ? join(plan.authorityRoot, plan.projectDir)
@@ -510,6 +531,28 @@ export function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: s
   }
 }
 
+/** Open a regular JSONL leaf without a check-then-open window on its protected
+ *  parents. Linux holds directory capabilities and opens through /proc/self/fd,
+ *  so later renames/symlink swaps cannot redirect the leaf. Darwin checks every
+ *  path component atomically with O_NOFOLLOW_ANY. Verifies `fstatSync(fd).isFile()`
+ *  before returning so FIFOs, directories, and device nodes fail closed with
+ *  zero descriptor leaks. */
+export function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: string): number {
+  const fd = writableTreeRoot !== undefined
+    ? openQoderJsonlUnderWritableRoot(jsonlPath, writableTreeRoot)
+    : openQoderJsonlDirectNoSymlinks(jsonlPath);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error('refusing to open non-regular Qoder JSONL file');
+    }
+    return fd;
+  } catch (err) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
 /** Open and read a regular JSONL file strictly bounded to `MAX_QODER_JSONL_BYTES`
  *  without following protected-parent/leaf symlinks or stalling on a FIFO. */
 function readRegularJsonlBounded(
@@ -522,15 +565,10 @@ function readRegularJsonlBounded(
     const openedFd = fd;
     const stat = fstatSync(openedFd, { bigint: true });
     if (!stat.isFile() || stat.size > BigInt(MAX_QODER_JSONL_BYTES)) return null;
-    // This fstat is deliberately on the SAME descriptor as the content read.
-    // A second lexical path open could follow a swapped parent and pair the
-    // snapshot with another file's mtime.
-    const result = (content: string) => {
-      const current = fstatSync(openedFd, { bigint: true });
-      const measuredAtMs = qoderMtimeMs(current.mtimeNs);
-      return { content, stat, ...(measuredAtMs !== undefined ? { measuredAtMs } : {}) };
-    };
-    if (stat.size === 0n) return result('');
+    if (stat.size === 0n) {
+      const measuredAtMs = qoderMtimeMs(stat.mtimeNs);
+      return { content: '', stat, ...(measuredAtMs !== undefined ? { measuredAtMs } : {}) };
+    }
 
     const chunks: Buffer[] = [];
     let total = 0;
@@ -543,7 +581,25 @@ function readRegularJsonlBounded(
       if (total > MAX_QODER_JSONL_BYTES) return null;
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
-    return result(total > 0 ? Buffer.concat(chunks, total).toString('utf8') : '');
+
+    const content = total > 0 ? Buffer.concat(chunks, total).toString('utf8') : '';
+    // Re-stat the SAME descriptor after reaching EOF. Only promote `current`
+    // as both the cached stat and observation mtime when `content` covers its
+    // exact byte length; otherwise fall back to pre-read `stat` so concurrent
+    // post-EOF appends never stamp unread writes onto stale content and the
+    // next lookup immediately observes the changed stat.
+    const current = fstatSync(openedFd, { bigint: true });
+    const effectiveStat = current.isFile()
+      && current.size === BigInt(total)
+      && current.size <= BigInt(MAX_QODER_JSONL_BYTES)
+      ? current
+      : stat;
+    const measuredAtMs = qoderMtimeMs(effectiveStat.mtimeNs);
+    return {
+      content,
+      stat: effectiveStat,
+      ...(measuredAtMs !== undefined ? { measuredAtMs } : {}),
+    };
   } catch {
     return null;
   } finally {
@@ -573,18 +629,38 @@ interface AssistantUsageRecord {
   cacheReadTokens: number;
   cacheCreateTokens: number;
   credits?: number;
+  creditsOverflow?: boolean;
   /** Last positive assignment OR explicit non-billable clear. */
   creditsOrder: number;
   billable?: boolean;
   billableOrder: number;
+  contextOverflow?: boolean;
   contextRatio?: QoderContextRatio;
   contextWindow?: number;
   contextWindowOrder: number;
 }
 
 function contextRelevantTokens(rec: AssistantUsageRecord): number | null {
+  if (rec.contextOverflow) return null;
   const used = rec.inputTokens + rec.cacheReadTokens + rec.cacheCreateTokens;
   return Number.isSafeInteger(used) ? used : null;
+}
+
+function hasMeaningfulUserContentBlock(blocks: readonly unknown[]): boolean {
+  for (const block of blocks) {
+    if (typeof block === 'string') {
+      if (block.trim().length > 0) return true;
+      continue;
+    }
+    if (!isRecord(block)) continue;
+    if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
+      return true;
+    }
+    if (block.type === 'image' || block.type === 'document') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isMeaningfulQoderUserEvent(ev: Record<string, unknown>): boolean {
@@ -601,16 +677,19 @@ function isMeaningfulQoderUserEvent(ev: Record<string, unknown>): boolean {
   }
   if (Array.isArray(content)) {
     if (content.length === 0 || isPureToolResultUserEvent(content)) return false;
-    // Tool results are intra-turn transport. Classify the remaining text blocks
-    // with Claude's complete synthetic-prefix list rather than treating every
-    // mixed array as a fresh human prompt.
+    // Tool results are intra-turn transport. Require at least one substantive
+    // non-tool payload block, then classify it against Claude's interrupt and
+    // synthetic-prefix lists rather than treating empty/whitespace arrays as a
+    // fresh human prompt.
     const nonToolContent = content.filter(block => !(isRecord(block) && block.type === 'tool_result'));
-    if (nonToolContent.length === 0) return false;
+    if (nonToolContent.length === 0 || !hasMeaningfulUserContentBlock(nonToolContent)) {
+      return false;
+    }
     const nonToolEvent = {
       ...ev,
       message: { ...msg, content: nonToolContent },
     } as TranscriptEvent;
-    return !isSyntheticUserPrefixEvent(nonToolEvent);
+    return !isClaudeUserInterruptEvent(nonToolEvent) && !isSyntheticUserPrefixEvent(nonToolEvent);
   }
   return false;
 }
@@ -652,11 +731,13 @@ function mergeQoderUsageRecords(
 
   const latestCredits = a.creditsOrder >= b.creditsOrder ? a : b;
   target.credits = latestCredits.credits;
+  target.creditsOverflow = latestCredits.creditsOverflow;
   target.creditsOrder = latestCredits.creditsOrder;
   const latestBillable = a.billableOrder >= b.billableOrder ? a : b;
   target.billable = latestBillable.billable;
   target.billableOrder = latestBillable.billableOrder;
 
+  target.contextOverflow = (a.contextOverflow || b.contextOverflow) ? true : undefined;
   const latestRatio = (a.contextRatio?.order ?? -1) >= (b.contextRatio?.order ?? -1) ? a : b;
   target.contextRatio = latestRatio.contextRatio;
   const latestWindow = a.contextWindowOrder >= b.contextWindowOrder ? a : b;
@@ -684,6 +765,7 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
   let runtimeReasoningEffort: string | undefined;
   let runtimeContextWindow: number | undefined;
   let currentTurnIndex = 0;
+  let tokenOverflow = false;
 
   const recordByAlias = new Map<string, AssistantUsageRecord>();
   const records = new Set<AssistantUsageRecord>();
@@ -787,29 +869,49 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
 
     if (isNonNegativeInt(usage.input_tokens)) {
       rec.inputTokens = Math.max(rec.inputTokens, usage.input_tokens);
+    } else if (isPositiveNumericOverflow(usage.input_tokens)) {
+      tokenOverflow = true;
+      rec.contextOverflow = true;
     }
     if (isNonNegativeInt(usage.output_tokens)) {
       rec.outputTokens = Math.max(rec.outputTokens, usage.output_tokens);
+    } else if (isPositiveNumericOverflow(usage.output_tokens)) {
+      tokenOverflow = true;
     }
     if (isNonNegativeInt(usage.cache_read_input_tokens)) {
       rec.cacheReadTokens = Math.max(rec.cacheReadTokens, usage.cache_read_input_tokens);
+    } else if (isPositiveNumericOverflow(usage.cache_read_input_tokens)) {
+      tokenOverflow = true;
+      rec.contextOverflow = true;
     }
     if (isNonNegativeInt(usage.cache_creation_input_tokens)) {
       rec.cacheCreateTokens = Math.max(rec.cacheCreateTokens, usage.cache_creation_input_tokens);
+    } else if (isPositiveNumericOverflow(usage.cache_creation_input_tokens)) {
+      tokenOverflow = true;
+      rec.contextOverflow = true;
     }
 
     if (usage.billable === false) {
       rec.billable = false;
       rec.billableOrder = i;
       rec.credits = undefined;
+      rec.creditsOverflow = undefined;
       rec.creditsOrder = i;
     } else {
       if (usage.billable === true) {
         rec.billable = true;
         rec.billableOrder = i;
       }
-      if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
+      if (
+        isPositiveNumericOverflow(usage.credits)
+        || (typeof usage.credits === 'number' && !Number.isNaN(usage.credits) && usage.credits > 0 && !isSafeMicroCredits(usage.credits))
+      ) {
+        rec.credits = undefined;
+        rec.creditsOverflow = true;
+        rec.creditsOrder = i;
+      } else if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
         rec.credits = usage.credits;
+        rec.creditsOverflow = undefined;
         rec.creditsOrder = i;
       }
     }
@@ -838,13 +940,20 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
   let turnOutputTokens = 0;
   let latestAssistantModel: string | undefined;
   let totalCredits = 0;
-  let tokenOverflow = false;
+  let creditsOverflow = false;
   const byModel = new Map<string, ModelTokenUsage>();
 
   for (const rec of orderedRecords) {
     if (rec.model) latestAssistantModel = rec.model;
-    if (rec.billable !== false && rec.credits !== undefined && rec.credits > 0) {
-      totalCredits += rec.credits;
+    if (rec.billable !== false) {
+      if (rec.creditsOverflow) {
+        creditsOverflow = true;
+      } else if (rec.credits !== undefined && rec.credits > 0) {
+        totalCredits += rec.credits;
+        if (!isSafeMicroCredits(totalCredits)) {
+          creditsOverflow = true;
+        }
+      }
     }
 
     const hasTokens = rec.inputTokens > 0
@@ -964,7 +1073,7 @@ export function parseQoderUsageJsonl(content: string): SessionUsageSnapshot {
   if (effectiveModel) snapshot.model = effectiveModel;
   if (runtimeReasoningEffort) snapshot.reasoningEffort = runtimeReasoningEffort;
 
-  if (Number.isFinite(totalCredits) && totalCredits > 0) {
+  if (!creditsOverflow && totalCredits > 0 && isSafeMicroCredits(totalCredits)) {
     const rounded = roundCredits(totalCredits);
     if (Number.isFinite(rounded) && rounded > 0) snapshot.credits = rounded;
   }
@@ -987,11 +1096,14 @@ export function readQoderUsageWithMtime(
   rawJsonlPath: string,
   opts: { fresh?: boolean; writableTreeRoot?: string } = {},
 ): { snapshot: SessionUsageSnapshot; measuredAtMs?: number } | null {
-  if (!rawJsonlPath) return null;
+  if (!rawJsonlPath || rawJsonlPath.includes('\0')) return null;
+  if (opts.writableTreeRoot !== undefined && (!opts.writableTreeRoot || opts.writableTreeRoot.includes('\0'))) {
+    return null;
+  }
   const jsonlPath = resolve(rawJsonlPath);
   const fresh = opts.fresh === true;
 
-  if (opts.writableTreeRoot && !validateQoderNoFollowUnderRoot(opts.writableTreeRoot, jsonlPath)) {
+  if (opts.writableTreeRoot !== undefined && !validateQoderNoFollowUnderRoot(opts.writableTreeRoot, jsonlPath)) {
     usageCache.delete(jsonlPath);
     return null;
   }
@@ -1025,7 +1137,7 @@ export function readQoderUsageWithMtime(
       return cachedResult(cached);
     }
     const truncated = st.size < cached.size;
-    if (!fresh && !truncated && now - cached.checkedAtMs < CACHE_THROTTLE_MS) {
+    if (!fresh && !truncated && isWithinTtl(now, cached.checkedAtMs, CACHE_THROTTLE_MS)) {
       touchCacheEntry(usageCache, jsonlPath, cached);
       return cachedResult(cached);
     }
