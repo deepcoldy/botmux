@@ -2912,13 +2912,17 @@ export interface CommandReplyDeps {
  * quick reload already has enough time in the main loop, and a failed reload
  * keeps the original deadline and one final nudge/read. CI saw a mode restore
  * fail while the bot had answered within a second because the view had stopped
- * rendering new messages — the answers were all there after a reload.
+ * rendering new messages — the answers were all there after a reload. The
+ * default matcher is replyAfterCommand; exact-id waits can inject a matcher
+ * without forking the reopen, hydration and closed-page protections.
  */
 export async function awaitCommandReply(
   deps: CommandReplyDeps,
   command: string,
   pattern: RegExp,
   timeoutMs: number,
+  matchReply: (text: string) => RegExpMatchArray | null =
+    (text) => replyAfterCommand(text, command, pattern),
 ): Promise<RegExpMatchArray | null> {
   const started = deps.now();
   const deadline = started + timeoutMs;
@@ -2926,7 +2930,7 @@ export async function awaitCommandReply(
   let reopened = false;
   let reopenCompletedAt: number | null = null;
   while (deps.now() < deadline) {
-    const match = replyAfterCommand(await deps.read(), command, pattern);
+    const match = matchReply(await deps.read());
     if (match) return match;
     if (deps.reopen && !reopened && deps.now() - started > timeoutMs / 2) {
       reopened = true;
@@ -2971,7 +2975,7 @@ export async function awaitCommandReply(
     await deps.nudge();
     const text = await deps.read();
     assertPageOpen();
-    return replyAfterCommand(text, command, pattern);
+    return matchReply(text);
   }
   // Reopening only mounts the chat shell; the conversation may hydrate a few
   // seconds later. Keep polling for a short, separate grace period instead of
@@ -2986,7 +2990,7 @@ export async function awaitCommandReply(
     // Check before parsing and before either return path: a matching reply read
     // from a page that just closed is stale evidence, not a successful answer.
     assertPageOpen();
-    const match = replyAfterCommand(text, command, pattern);
+    const match = matchReply(text);
     if (match) return match;
     if (deps.now() >= graceDeadline) return null;
     await deps.sleep(2_000);
