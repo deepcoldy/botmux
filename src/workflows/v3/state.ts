@@ -13,7 +13,8 @@
  * a fast-path the runtime refreshes after every event.
  */
 
-import { writeFileSync, renameSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { writeFileSync, renameSync, readFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
   StoredEvent,
@@ -653,10 +654,12 @@ interface StateFile {
 }
 
 /**
- * Write the snapshot to `statePath` atomically: write a sibling `.tmp` then
- * `rename` over the target (rename is atomic on the same filesystem), so a
- * crash mid-write never leaves a half-written STATE — readers see either the
- * old or the new file, never a torn one.
+ * Write the snapshot to `statePath` atomically: write a unique sibling temp
+ * file (pid + random suffix, exclusive create) then `rename` over the target
+ * (rename is atomic on the same filesystem), so concurrent writers never
+ * clobber each other's temp file and a crash mid-write never leaves a
+ * half-written STATE — readers see either the old or the new file, never a
+ * torn one.
  */
 export function writeState(statePath: string, snap: V3RunSnapshot): void {
   const dir = dirname(statePath);
@@ -678,9 +681,14 @@ export function writeState(statePath: string, snap: V3RunSnapshot): void {
     assignments: snap.assignments.size > 0 ? Object.fromEntries(snap.assignments) : undefined,
     updatedAt: Date.now(),
   };
-  const tmp = `${statePath}.tmp`;
-  writeFileSync(tmp, JSON.stringify(file, null, 2));
-  renameSync(tmp, statePath);
+  const tmp = `${statePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(file, null, 2), { flag: 'wx' });
+    renameSync(tmp, statePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
 }
 
 /** Read a previously-written STATE checkpoint back into a snapshot.  Returns

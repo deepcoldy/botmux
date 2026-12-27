@@ -1256,8 +1256,8 @@ export function planV3DagRevision(input: PlanV3DagRevisionInput): PlanV3DagRevis
   //    but a blocked node re-queued on its same instance
   //    (nodeRetryRequested resetGate) and then skipped KEEPS the instance, so
   //    the same cone-supersede revival applies to it.
+  const redone = new Set([...rerun].flatMap((nodeId) => affectedNodesFrom(next, nodeId)));
   if (input.nodeExecutor === 'bot') {
-    const redone = new Set([...rerun].flatMap((nodeId) => affectedNodesFrom(next, nodeId)));
     const settled = (nodeId: string): boolean => {
       if (added.has(nodeId)) return false;
       const state = snap.nodes.get(nodeId);
@@ -1294,7 +1294,10 @@ export function planV3DagRevision(input: PlanV3DagRevisionInput): PlanV3DagRevis
     const node = nextById.get(nodeId)!;
     const before = originalById.get(nodeId);
     for (const dep of node.depends) {
-      if (snap.nodes.get(dep.from)?.status !== 'done') continue;
+      // A done node inside this patch's rerun cone is about to be superseded
+      // and run as a fresh instance: skip validating its obsolete manifest and
+      // emitting a stale edgeResolved for the superseded instance.
+      if (snap.nodes.get(dep.from)?.status !== 'done' || redone.has(dep.from)) continue;
       const products = readProducts(dep.from);
       if (!products) {
         problems.push(`node "${nodeId}" depends on done node "${dep.from}" whose products cannot be read`);
@@ -1697,23 +1700,39 @@ export function missingV3RevisionFollowUps(
   if (!events.some((event) => event.type === 'dagRevised' && (event.effects?.retry || event.effects?.assign))) return [];
   const snap = materialize([...events]);
   if (snap.runStatus !== 'running' && snap.runStatus !== 'blocked') return [];
+  const emittedAssign = new Set<string>();
+  const emittedRetry = new Set<string>();
   const missing: FollowUpEvent[] = [];
   events.forEach((event, index) => {
     if (event.type !== 'dagRevised' || (!event.effects?.retry && !event.effects?.assign)) return;
     const later = events.slice(index + 1);
-    const assign = (event.effects.assign ?? []).filter((item) => !later.some((after) =>
-      (after.type === 'nodeReassigned' && after.nodeId === item.nodeId) ||
-      (after.type === 'dagRevised' && after.effects?.assign?.some((other) => other.nodeId === item.nodeId))));
-    const retry = (event.effects.retry ?? []).filter((item) => !later.some((after) =>
-      after.type === 'nodeRetryRequested' && after.nodeId === item.nodeId));
+    const assign = (event.effects.assign ?? []).filter((item) =>
+      !emittedAssign.has(item.nodeId) &&
+      !later.some((after) =>
+        (after.type === 'nodeReassigned' && after.nodeId === item.nodeId) ||
+        (after.type === 'dagRevised' && after.effects?.assign?.some((other) => other.nodeId === item.nodeId))));
+    const retry = (event.effects.retry ?? []).filter((item) =>
+      !emittedRetry.has(item.nodeId) &&
+      !later.some((after) =>
+        (after.type === 'nodeRetryRequested' && after.nodeId === item.nodeId) ||
+        (after.type === 'dagRevised' && after.effects?.retry?.some((other) => other.nodeId === item.nodeId))));
     if (assign.length === 0 && retry.length === 0) return;
-    missing.push(...v3RevisionFollowUps(events, {
+    for (const followUp of v3RevisionFollowUps(events, {
       assign,
       retry,
       by: event.by,
       ...(event.auto ? { auto: event.auto } : {}),
       ...(liveNodeIds ? { liveNodeIds } : {}),
-    }));
+    })) {
+      if (followUp.type === 'nodeReassigned') {
+        if (emittedAssign.has(followUp.nodeId)) continue;
+        emittedAssign.add(followUp.nodeId);
+      } else {
+        if (emittedRetry.has(followUp.nodeId)) continue;
+        emittedRetry.add(followUp.nodeId);
+      }
+      missing.push(followUp);
+    }
   });
   return missing;
 }
