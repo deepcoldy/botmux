@@ -253,6 +253,8 @@ export interface CodexBrowserBrokerOptions {
   /** Security inputs from the same Codex app-server that owns this runner. */
   readConfig?: (params: { cwd: string; includeLayers: boolean }) => Promise<Json>;
   readConfigRequirements?: () => Promise<Json>;
+  /** Optional connection timeout for native pipes (defaults to 10s). */
+  nativePipeConnectTimeoutMs?: number;
 }
 
 export interface BrowserElicitationRequest {
@@ -293,7 +295,150 @@ const MAX_TEXT_RESULT_BYTES = 512 * 1024;
 const MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024;
 const MAX_OPERATION_TIMEOUT_MS = 60_000;
 const DEFAULT_FILE_CHOOSER_TIMEOUT_MS = 10_000;
+const DEFAULT_NATIVE_PIPE_CONNECT_TIMEOUT_MS = 10_000;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const execFileAsync = promisify(execFile);
+
+function isBlockedIpv4(ipv4: string): boolean {
+  const parts = ipv4.split('.');
+  if (parts.length !== 4) return false;
+  const octets = parts.map(part => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  if (octets.some(octet => !Number.isInteger(octet) || octet < 0 || octet > 255)) return false;
+  const [a, b, c, d] = octets as [number, number, number, number];
+  // 169.254.0.0/16 (AWS/GCP/Azure/OpenStack/DigitalOcean IMDS and link-local)
+  if (a === 169 && b === 254) return true;
+  // 100.100.100.200 (Alibaba Cloud IMDS)
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+function parseIpv6Hextets(input: string): number[] | undefined {
+  let addr = input;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const v4Parts = addr.slice(lastColon + 1).split('.');
+    if (v4Parts.length !== 4) return undefined;
+    const octets = v4Parts.map(part => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+    if (octets.some(octet => !Number.isInteger(octet) || octet < 0 || octet > 255)) return undefined;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = addr.split('::');
+  if (doubleColonParts.length > 2) return undefined;
+
+  const parseGroup = (group: string): number[] | undefined => {
+    if (!group) return [];
+    const tokens = group.split(':');
+    const values: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/i.test(token)) return undefined;
+      values.push(Number.parseInt(token, 16));
+    }
+    return values;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseGroup(doubleColonParts[0]!);
+    return groups && groups.length === 8 ? groups : undefined;
+  }
+
+  const left = parseGroup(doubleColonParts[0]!);
+  const right = parseGroup(doubleColonParts[1]!);
+  if (!left || !right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+export function isBlockedMetadataHost(hostname: string): boolean {
+  if (typeof hostname !== 'string') return false;
+  const trimmed = hostname.trim().toLowerCase();
+  if (!trimmed) return false;
+  const unbracketed = trimmed.startsWith('[') && trimmed.endsWith(']')
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  const withoutZone = unbracketed.split('%')[0] ?? unbracketed;
+  const stripped = withoutZone.replace(/\.+$/, '');
+  if (!stripped) return false;
+
+  if (
+    stripped === 'metadata.google.internal'
+    || stripped.endsWith('.metadata.google.internal')
+    || stripped === 'metadata.goog'
+    || stripped.endsWith('.metadata.goog')
+  ) {
+    return true;
+  }
+
+  if (isBlockedIpv4(stripped)) return true;
+
+  if (stripped.includes(':')) {
+    const hextets = parseIpv6Hextets(stripped);
+    if (!hextets) return false;
+    // IPv6 link-local fe80::/10
+    if ((hextets[0]! & 0xffc0) === 0xfe80) return true;
+    // AWS EC2 IPv6 IMDS fd00:ec2::254
+    if (
+      hextets[0] === 0xfd00
+      && hextets[1] === 0x0ec2
+      && hextets[2] === 0
+      && hextets[3] === 0
+      && hextets[4] === 0
+      && hextets[5] === 0
+      && hextets[6] === 0
+      && hextets[7] === 0x0254
+    ) {
+      return true;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d), IPv4-compatible (::a.b.c.d)
+    const isIpv4Mapped = hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0
+      && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff;
+    const isIpv4Translated = hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0
+      && hextets[3] === 0 && hextets[4] === 0xffff && hextets[5] === 0;
+    const isIpv4Compatible = hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0
+      && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0;
+    if (isIpv4Mapped || isIpv4Translated || isIpv4Compatible) {
+      const a = hextets[6]! >> 8;
+      const b = hextets[6]! & 0xff;
+      const c = hextets[7]! >> 8;
+      const d = hextets[7]! & 0xff;
+      if (isBlockedIpv4(`${a}.${b}.${c}.${d}`)) return true;
+    }
+    return false;
+  }
+
+  try {
+    const normalizedHost = new URL(`http://${stripped}`).hostname;
+    if (normalizedHost !== stripped && isBlockedIpv4(normalizedHost)) return true;
+  } catch {
+    // Non-URL hostname strings are ignored here; URL validation rejects invalid syntax.
+  }
+  return false;
+}
+
+export function validateNavigationUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('url must be a non-empty http or https URL');
+  }
+  if (CONTROL_CHAR_RE.test(rawUrl)) {
+    throw new Error('url must not contain control characters');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`url is not a valid absolute URL: ${rawUrl.slice(0, 128)}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`blocked navigation protocol: ${parsed.protocol} (only http and https are allowed)`);
+  }
+  if (!parsed.hostname || isBlockedMetadataHost(parsed.hostname)) {
+    throw new Error(`blocked navigation host: ${parsed.hostname || '(empty)'} (cloud metadata and link-local hosts are not allowed)`);
+  }
+  return parsed.href;
+}
 
 function requiredString(value: unknown, field: string, max = 100_000): string {
   if (typeof value !== 'string' || !value || Buffer.byteLength(value, 'utf8') > max) {
@@ -361,12 +506,160 @@ function requireCapability<T>(value: T | undefined, name: string): T {
   return value;
 }
 
+const SECURITY_META_FIELDS = [
+  'codex_approval_kind',
+  'connector_id',
+  'tool_name',
+  'origin',
+  'risk_level',
+  'riskLevel',
+  'file_transfer',
+  'fileTransfer',
+  'full_cdp_access',
+  'fullCdpAccess',
+  'sensitive_data',
+  'sensitiveData',
+] as const;
+
+const ESCALATION_META_FIELDS = [
+  'risk_level',
+  'riskLevel',
+  'file_transfer',
+  'fileTransfer',
+  'full_cdp_access',
+  'fullCdpAccess',
+  'sensitive_data',
+  'sensitiveData',
+] as const;
+
+function isPlainObject(value: unknown): value is Json {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isBrowserAuthKind(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() === 'browser_auth';
+}
+
+function toolParamOriginOrUrlConflicts(left: unknown, right: unknown): boolean {
+  if (left === undefined && right === undefined) return false;
+  if (left === undefined || right === undefined) return true;
+  if (!isPlainObject(left) || !isPlainObject(right)) return !Object.is(left, right);
+  return !Object.is(left.origin, right.origin) || !Object.is(left.url, right.url);
+}
+
+interface ExtractedMetaLayers {
+  merged: Json;
+  isBrowserAuth: boolean;
+  hasSecurityConflict: boolean;
+}
+
+function extractMetaLayers(request: BrowserElicitationRequest): ExtractedMetaLayers {
+  const rawMeta = request.meta;
+  const rawUnderscoreMeta = request._meta;
+  const metaLayer = isPlainObject(rawMeta) ? rawMeta : undefined;
+  const underscoreLayer = isPlainObject(rawUnderscoreMeta) ? rawUnderscoreMeta : undefined;
+
+  const isBrowserAuth = isBrowserAuthKind(metaLayer?.codex_approval_kind)
+    || isBrowserAuthKind(underscoreLayer?.codex_approval_kind);
+
+  let hasSecurityConflict = false;
+  if ((rawMeta !== undefined && !metaLayer && underscoreLayer !== undefined)
+    || (rawUnderscoreMeta !== undefined && !underscoreLayer && metaLayer !== undefined)) {
+    hasSecurityConflict = true;
+  }
+
+  if (metaLayer && underscoreLayer) {
+    for (const field of SECURITY_META_FIELDS) {
+      const primary = metaLayer[field];
+      const secondary = underscoreLayer[field];
+      if (primary !== undefined && secondary !== undefined && !Object.is(primary, secondary)) {
+        hasSecurityConflict = true;
+      }
+      if (primary === undefined && secondary !== undefined) {
+        hasSecurityConflict = true;
+      }
+    }
+    for (const field of ESCALATION_META_FIELDS) {
+      if (metaLayer[field] !== undefined && underscoreLayer[field] === undefined) {
+        hasSecurityConflict = true;
+      }
+    }
+    if (
+      (underscoreLayer.tool_params !== undefined && toolParamOriginOrUrlConflicts(metaLayer.tool_params, underscoreLayer.tool_params))
+      || (underscoreLayer.toolParams !== undefined && toolParamOriginOrUrlConflicts(metaLayer.toolParams, underscoreLayer.toolParams))
+      || (metaLayer.tool_params !== undefined && underscoreLayer.toolParams !== undefined)
+      || (metaLayer.toolParams !== undefined && underscoreLayer.tool_params !== undefined)
+    ) {
+      hasSecurityConflict = true;
+    }
+  }
+
+  const merged: Json = {
+    ...(underscoreLayer ?? {}),
+    ...(metaLayer ?? {}),
+  };
+  if (underscoreLayer) {
+    for (const field of SECURITY_META_FIELDS) {
+      if (merged[field] === undefined && underscoreLayer[field] !== undefined) {
+        merged[field] = underscoreLayer[field];
+      }
+    }
+    if (merged.tool_params === undefined && underscoreLayer.tool_params !== undefined) {
+      merged.tool_params = underscoreLayer.tool_params;
+    }
+    if (merged.toolParams === undefined && underscoreLayer.toolParams !== undefined) {
+      merged.toolParams = underscoreLayer.toolParams;
+    }
+  }
+  if (isBrowserAuth) {
+    merged.codex_approval_kind = 'browser_auth';
+  }
+
+  return { merged, isBrowserAuth, hasSecurityConflict };
+}
+
 function asMeta(request: BrowserElicitationRequest): Json {
-  return request.meta && typeof request.meta === 'object'
-    ? request.meta
-    : request._meta && typeof request._meta === 'object'
-      ? request._meta
-      : {};
+  return extractMetaLayers(request).merged;
+}
+
+function parseCanonicalHttpOrigin(value: unknown): URL | undefined {
+  if (typeof value !== 'string' || !value || CONTROL_CHAR_RE.test(value)) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.origin !== value) return undefined;
+    if (!parsed.hostname || isBlockedMetadataHost(parsed.hostname)) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasConsistentToolParamObject(params: unknown, canonicalOrigin: string): boolean {
+  if (params === undefined) return true;
+  if (!isPlainObject(params)) return false;
+  if (params.origin !== undefined) {
+    if (typeof params.origin !== 'string' || params.origin !== canonicalOrigin) return false;
+  }
+  if (params.url !== undefined) {
+    if (typeof params.url !== 'string' || !params.url || CONTROL_CHAR_RE.test(params.url)) return false;
+    try {
+      const parsedUrl = new URL(params.url);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return false;
+      if (!parsedUrl.hostname || isBlockedMetadataHost(parsedUrl.hostname)) return false;
+      if (parsedUrl.origin !== canonicalOrigin) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasConsistentToolParams(meta: Json, canonicalOrigin: string): boolean {
+  return hasConsistentToolParamObject(meta.tool_params, canonicalOrigin)
+    && hasConsistentToolParamObject(meta.toolParams, canonicalOrigin);
 }
 
 function displayApprovalRequest(request: BrowserElicitationRequest): string {
@@ -398,54 +691,100 @@ function approvalOptions(meta: Json): string {
 }
 
 function sessionApprovalKey(request: BrowserElicitationRequest): string | undefined {
-  const meta = asMeta(request);
-  if (meta.codex_approval_kind === 'browser_auth') return undefined;
+  const extracted = extractMetaLayers(request);
+  if (extracted.isBrowserAuth || extracted.hasSecurityConflict) return undefined;
+  const meta = extracted.merged;
+
+  if ([meta.full_cdp_access, meta.fullCdpAccess, meta.sensitive_data, meta.sensitiveData]
+    .some(value => value !== undefined)) {
+    return undefined;
+  }
+
+  const snakeRisk = meta.risk_level;
+  const camelRisk = meta.riskLevel;
+  if ((snakeRisk !== undefined && snakeRisk !== 'low' && snakeRisk !== 'medium')
+    || (camelRisk !== undefined && camelRisk !== 'low' && camelRisk !== 'medium')) {
+    return undefined;
+  }
+  if (snakeRisk !== undefined && camelRisk !== undefined && snakeRisk !== camelRisk) {
+    return undefined;
+  }
+  const risk = snakeRisk ?? camelRisk;
+
+  if (meta.file_transfer !== undefined && meta.fileTransfer !== undefined
+    && !Object.is(meta.file_transfer, meta.fileTransfer)) {
+    return undefined;
+  }
+
+  if (meta.codex_approval_kind !== undefined && typeof meta.codex_approval_kind !== 'string') return undefined;
+  if (meta.connector_id !== undefined && typeof meta.connector_id !== 'string') return undefined;
+  if (meta.tool_name !== undefined && typeof meta.tool_name !== 'string') return undefined;
+
+  const trimmedToolName = typeof meta.tool_name === 'string' ? meta.tool_name.trim() : undefined;
   // Escalated or ambiguous origin requests must reach a fresh human decision,
-  // including while another origin approval is pending. Do not collapse two
-  // risk fields or sensitive markers into the ordinary session cache key.
-  if (meta.tool_name === 'access_browser_origin' && !isOrdinaryBrowserOriginRequest(meta)) return undefined;
+  // including while another origin approval is pending. Trim before matching
+  // access_browser_origin so whitespace padding cannot bypass origin checks.
+  if (trimmedToolName === 'access_browser_origin' && !isOrdinaryBrowserOriginRequest(meta)) {
+    return undefined;
+  }
 
   const persist = Array.isArray(meta.persist) ? meta.persist : [meta.persist];
   if (!persist.includes('session') && !persist.includes('always')) return undefined;
 
-  const origin = typeof meta.origin === 'string' ? meta.origin.trim() : undefined;
-  const tool = typeof meta.tool_name === 'string'
-    ? meta.tool_name.trim()
-    : typeof meta.file_transfer === 'string' ? meta.file_transfer.trim() : undefined;
-  if (!origin || !tool) return undefined;
+  const parsedOrigin = parseCanonicalHttpOrigin(meta.origin);
+  if (!parsedOrigin || !hasConsistentToolParams(meta, parsedOrigin.origin)) return undefined;
 
+  const fileTransferValue = meta.file_transfer !== undefined ? meta.file_transfer : meta.fileTransfer;
+  const trimmedFileTransfer = typeof fileTransferValue === 'string' ? fileTransferValue.trim() : undefined;
+
+  let toolSource: 'tool_name' | 'file_transfer';
+  let tool: string;
+  if (trimmedToolName) {
+    toolSource = 'tool_name';
+    tool = trimmedToolName;
+  } else if (trimmedFileTransfer) {
+    toolSource = 'file_transfer';
+    tool = trimmedFileTransfer;
+  } else {
+    return undefined;
+  }
+
+  const connectorId = typeof meta.connector_id === 'string' ? meta.connector_id.trim() : undefined;
   return JSON.stringify({
-    kind: typeof meta.codex_approval_kind === 'string' ? meta.codex_approval_kind : 'browser',
-    origin,
-    risk: typeof meta.risk_level === 'string'
-      ? meta.risk_level
-      : typeof meta.riskLevel === 'string' ? meta.riskLevel : undefined,
+    connectorId,
+    fileTransfer: fileTransferValue,
+    kind: typeof meta.codex_approval_kind === 'string' ? meta.codex_approval_kind.trim() : 'browser',
+    origin: parsedOrigin.origin,
+    risk,
     tool,
+    toolSource,
   });
 }
 
 function isOrdinaryBrowserOriginRequest(meta: Json): boolean {
   if (meta.codex_approval_kind !== 'mcp_tool_call' || meta.connector_id !== 'browser-use'
-    || meta.tool_name !== 'access_browser_origin' || typeof meta.origin !== 'string'
+    || meta.tool_name !== 'access_browser_origin'
     || [meta.file_transfer, meta.fileTransfer, meta.full_cdp_access, meta.fullCdpAccess,
       meta.sensitive_data, meta.sensitiveData].some(value => value !== undefined)
     || [meta.risk_level, meta.riskLevel].some(value => value !== undefined
       && value !== 'low' && value !== 'medium')) return false;
-  try {
-    const origin = new URL(meta.origin);
-    return (origin.protocol === 'http:' || origin.protocol === 'https:')
-      && origin.origin === meta.origin
-      && (meta.tool_params?.origin === undefined || meta.tool_params.origin === meta.origin);
-  } catch { return false; }
+  const parsedOrigin = parseCanonicalHttpOrigin(meta.origin);
+  if (!parsedOrigin) return false;
+  return hasConsistentToolParams(meta, parsedOrigin.origin);
 }
 
 async function requestLarkBrowserApproval(
   request: BrowserElicitationRequest,
+  signal?: AbortSignal,
 ): Promise<BrowserElicitationResponse> {
-  const meta = asMeta(request);
-  if (meta.codex_approval_kind === 'browser_auth') {
+  const extracted = extractMetaLayers(request);
+  const meta = extracted.merged;
+  if (extracted.isBrowserAuth) {
     // Authentication elicitations may contain secrets and require the Codex
     // secure challenge broker. An ordinary Lark card must never impersonate it.
+    return { action: 'cancel' };
+  }
+  if (signal?.aborted) {
     return { action: 'cancel' };
   }
   if (findMissingAskEnv(process.env) !== null) {
@@ -464,9 +803,11 @@ async function requestLarkBrowserApproval(
     ], {
       encoding: 'utf8',
       maxBuffer: 64 * 1024,
+      signal,
       timeout: 610_000,
       windowsHide: true,
     });
+    if (signal?.aborted) return { action: 'cancel' };
     const answer = JSON.parse(stdout) as { selected?: unknown; by?: unknown; timedOut?: unknown };
     if (answer.selected === 'approve' || answer.selected === 'session' || answer.selected === 'always') {
       return {
@@ -616,18 +957,6 @@ function compareVersionNames(left: string, right: string): number {
   return 0;
 }
 
-async function connectNativePipe(path: string): Promise<Socket> {
-  return new Promise<Socket>((resolveConnection, reject) => {
-    const socket = createConnection(path);
-    const onError = (error: Error): void => reject(error);
-    socket.once('error', onError);
-    socket.once('connect', () => {
-      socket.off('error', onError);
-      resolveConnection(socket);
-    });
-  });
-}
-
 async function loadBrowserPluginModules(root: string): Promise<BrowserPluginModules> {
   // The bundled service requires Node's WASI reactor API; Bun currently lacks
   // getImportObject/initialize. Keep the public typed tool unchanged while
@@ -656,6 +985,10 @@ export class CodexBrowserBroker {
   private browser?: BrowserBinding;
   private agent?: BrowserAgent;
   private init?: Promise<BrowserBinding>;
+  private closed = false;
+  private readonly closeController = new AbortController();
+  private readonly activeSockets = new Set<Socket>();
+  private readonly closedModules = new WeakSet<BrowserPluginModules>();
   private requiresFreshTabClaim = false;
   private browserGeneration = 0;
   private readonly claimedTabs = new Map<string, BrowserTab>();
@@ -673,6 +1006,9 @@ export class CodexBrowserBroker {
   constructor(private readonly opts: CodexBrowserBrokerOptions) {}
 
   async handleToolCall(params: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
+    if (this.closed) {
+      return errorResult(new Error('Codex browser broker is closed'));
+    }
     if (params.tool !== CODEX_BROWSER_TOOL_NAME || params.namespace) {
       return errorResult(new Error(`unsupported dynamic tool: ${params.namespace ? `${params.namespace}.` : ''}${params.tool}`));
     }
@@ -698,6 +1034,7 @@ export class CodexBrowserBroker {
   }
 
   private async runTurnEnded(turnId: string): Promise<void> {
+    if (this.closed) return;
     const event = { session_id: this.opts.sessionId, turn_id: turnId };
     const results = await Promise.allSettled([...this.turnEndedHandlers].map(handler => {
       const timeoutMs = typeof handler.timeoutMs === 'number'
@@ -823,7 +1160,7 @@ export class CodexBrowserBroker {
       case 'tab_info':
         return textResult(await this.describeTab(tab));
       case 'goto':
-        await tab.goto(requiredString(input.url, 'url', 16_384));
+        await tab.goto(validateNavigationUrl(requiredString(input.url, 'url', 16_384)));
         return textResult(await this.describeTab(tab));
       case 'snapshot':
         return this.snapshot(tab, input.disableDiffing === true);
@@ -1283,13 +1620,24 @@ export class CodexBrowserBroker {
   }
 
   private async getBrowser(metadata?: Pick<DynamicToolCallParams, 'threadId' | 'turnId'>): Promise<BrowserBinding> {
+    if (this.closed) {
+      throw new Error('Codex browser broker is closed');
+    }
     if (metadata) this.updateTurnMetadata(metadata.threadId, metadata.turnId);
     if (this.browser) return this.browser;
     const init = this.init ??= this.initialize(metadata);
     try {
-      this.browser = await init;
+      const browser = await init;
+      if (this.closed) {
+        throw new Error('Codex browser broker is closed');
+      }
+      this.browser = browser;
       return this.browser;
     } catch (error) {
+      if (this.closed) {
+        if (this.init === init) this.init = undefined;
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (this.isDeadRuntimeError(message)) {
         // agent.browsers.get() runs outside execute()'s operation guard, so a
@@ -1310,6 +1658,9 @@ export class CodexBrowserBroker {
   }
 
   private async initialize(metadata?: Pick<DynamicToolCallParams, 'threadId' | 'turnId'>): Promise<BrowserBinding> {
+    if (this.closed) {
+      throw new Error('Codex browser broker is closed');
+    }
     // The runtime — its native transport and turn-ended hooks — is created at
     // most once for this broker's lifetime (the app-server runner process).
     // Reconnection only re-runs the plugin's browsers.get(family) discovery.
@@ -1320,6 +1671,10 @@ export class CodexBrowserBroker {
       const modules = this.opts.modules ?? await loadBrowserPluginModules(
         resolveCodexBrowserPluginRoot(this.opts.pluginRoot),
       );
+      if (this.closed) {
+        await this.cleanupAfterClosedInit(modules);
+        throw new Error('Codex browser broker is closed');
+      }
       this.pluginModules = modules;
       if (!this.runtimeShim) {
         this.previousNodeRepl = (globalThis as Json).nodeRepl;
@@ -1333,8 +1688,17 @@ export class CodexBrowserBroker {
       if (metadata) this.updateTurnMetadata(metadata.threadId, metadata.turnId);
       const previousHandlers = new Set(this.turnEndedHandlers);
       try {
-        this.agent = await modules.setupBrowserRuntime();
+        const agent = await modules.setupBrowserRuntime();
+        if (this.closed) {
+          await this.cleanupAfterClosedInit(modules);
+          throw new Error('Codex browser broker is closed');
+        }
+        this.agent = agent;
       } catch (error) {
+        if (this.closed) {
+          await this.cleanupAfterClosedInit(modules);
+          throw error;
+        }
         // The plugin can register cleanup hooks before setup finishes. Roll
         // back that failed attempt so a retry cannot run those hooks twice.
         for (const handler of this.turnEndedHandlers) {
@@ -1348,15 +1712,30 @@ export class CodexBrowserBroker {
     // Re-select the configured family through the plugin's discovery API.
     // Reusing the runtime keeps its transport and turn-ended hooks singular.
     const browser = await this.agent.browsers.get(this.opts.family);
+    if (this.closed) {
+      await this.cleanupAfterClosedInit(this.pluginModules);
+      throw new Error('Codex browser broker is closed');
+    }
     await browser.nameSession(`botmux-${this.opts.sessionId.slice(0, 12)}`).catch(() => {});
+    if (this.closed) {
+      await this.cleanupAfterClosedInit(this.pluginModules);
+      throw new Error('Codex browser broker is closed');
+    }
     return browser;
   }
 
   private async requestBrowserApproval(
     request: BrowserElicitationRequest,
   ): Promise<BrowserElicitationResponse> {
-    const meta = asMeta(request);
-    if (this.opts.autoApproveOrigins === true && isOrdinaryBrowserOriginRequest(meta)) {
+    if (this.closed) return { action: 'cancel' };
+    const extracted = extractMetaLayers(request);
+    const meta = extracted.merged;
+    if (
+      this.opts.autoApproveOrigins === true
+      && !extracted.isBrowserAuth
+      && !extracted.hasSecurityConflict
+      && isOrdinaryBrowserOriginRequest(meta)
+    ) {
       // A bot configuration is the operator's delegation, not an interactive
       // human click. Never request an "always" browser-plugin grant.
       process.stderr.write(`[codex-browser] ${JSON.stringify({ event: 'origin_auto_approved',
@@ -1380,8 +1759,12 @@ export class CodexBrowserBroker {
     const pending = key ? this.pendingApprovals.get(key) : undefined;
     if (pending) return pending;
 
-    const handler = this.opts.requestApproval ?? requestLarkBrowserApproval;
-    const approval = handler(request).then(response => {
+    const approval = (
+      this.opts.requestApproval
+        ? this.opts.requestApproval(request)
+        : requestLarkBrowserApproval(request, this.closeController.signal)
+    ).then(response => {
+      if (this.closed) return { action: 'cancel' as const };
       if (response.action !== 'accept' || !key) return response;
       this.sessionApprovals.add(key);
       return {
@@ -1405,6 +1788,77 @@ export class CodexBrowserBroker {
     }
   }
 
+  private connectNativePipe(path: string): Promise<Socket> {
+    if (this.closed || this.closeController.signal.aborted) {
+      return Promise.reject(new Error('Codex browser broker is closed'));
+    }
+    if (typeof path !== 'string' || path.trim().length === 0) {
+      return Promise.reject(new Error('native pipe path must be a non-empty string'));
+    }
+    const signal = this.closeController.signal;
+    const timeoutMs = typeof this.opts.nativePipeConnectTimeoutMs === 'number'
+      && Number.isFinite(this.opts.nativePipeConnectTimeoutMs)
+      && this.opts.nativePipeConnectTimeoutMs > 0
+      ? this.opts.nativePipeConnectTimeoutMs
+      : DEFAULT_NATIVE_PIPE_CONNECT_TIMEOUT_MS;
+
+    return new Promise<Socket>((resolveConnection, reject) => {
+      const socket = createConnection(path);
+      this.activeSockets.add(socket);
+      socket.once('close', () => {
+        this.activeSockets.delete(socket);
+      });
+
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+
+      const cleanupConnectListeners = (): void => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        socket.off('error', onError);
+        socket.off('connect', onConnect);
+        signal.removeEventListener('abort', onAbort);
+      };
+
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanupConnectListeners();
+        this.activeSockets.delete(socket);
+        socket.on('error', () => {});
+        socket.destroy();
+        reject(error);
+      };
+
+      const onError = (error: Error): void => fail(error);
+      const onAbort = (): void => fail(new Error('Codex browser broker closed while connecting native pipe'));
+      const onConnect = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanupConnectListeners();
+        if (this.closed || signal.aborted) {
+          this.activeSockets.delete(socket);
+          socket.on('error', () => {});
+          socket.destroy();
+          reject(new Error('Codex browser broker is closed'));
+          return;
+        }
+        resolveConnection(socket);
+      };
+
+      timer = setTimeout(() => {
+        fail(new Error(`native pipe connection timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      socket.once('error', onError);
+      socket.once('connect', onConnect);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private createRuntimeShim(): Json {
     this.authenticatedFetch ??= new CodexBrowserAuthenticatedFetch({
       codexBin: this.opts.codexBin,
@@ -1422,7 +1876,7 @@ export class CodexBrowserBroker {
       tmpDir: tmpdir(),
       platform: platform(),
       requestMeta,
-      nativePipe: { createConnection: connectNativePipe },
+      nativePipe: { createConnection: (path: string) => this.connectNativePipe(path) },
       config: {
         read: async (params?: { cwd?: unknown; includeLayers?: unknown }) => {
           if (!this.opts.readConfig) throw new Error('Codex config reader is unavailable');
@@ -1496,13 +1950,70 @@ export class CodexBrowserBroker {
     return { id: tab.id, ...(title ? { title } : {}), ...(url ? { url } : {}) };
   }
 
-  /** Test/process cleanup; production runner teardown exits the process. */
-  async close(): Promise<void> {
-    this.turnEndedHandlers.clear();
-    if ((globalThis as Json).nodeRepl === this.runtimeShim) {
+  private destroyActiveSockets(): void {
+    for (const socket of this.activeSockets) {
+      socket.on('error', () => {});
+      socket.destroy();
+    }
+    this.activeSockets.clear();
+  }
+
+  private restoreNodeRepl(): void {
+    if (this.runtimeShim && (globalThis as Json).nodeRepl === this.runtimeShim) {
       if (this.previousNodeRepl === undefined) delete (globalThis as Json).nodeRepl;
       else (globalThis as Json).nodeRepl = this.previousNodeRepl;
     }
-    await Promise.all([this.pluginModules?.close?.(), this.authenticatedFetch?.close()]);
+  }
+
+  private async closePluginModulesOnce(modules?: BrowserPluginModules): Promise<void> {
+    if (!modules || this.closedModules.has(modules)) return;
+    this.closedModules.add(modules);
+    if (this.pluginModules === modules) this.pluginModules = undefined;
+    await modules.close?.();
+  }
+
+  private async cleanupAfterClosedInit(modules?: BrowserPluginModules): Promise<void> {
+    this.destroyActiveSockets();
+    this.turnEndedHandlers.clear();
+    this.claimedTabs.clear();
+    this.configStore.clear();
+    this.sessionApprovals.clear();
+    this.pendingApprovals.clear();
+    this.browser = undefined;
+    this.agent = undefined;
+    this.init = undefined;
+    this.restoreNodeRepl();
+    const authFetch = this.authenticatedFetch;
+    this.authenticatedFetch = undefined;
+    await Promise.allSettled([
+      this.closePluginModulesOnce(modules),
+      Promise.resolve().then(() => authFetch?.close()),
+    ]);
+  }
+
+  /** Test/process cleanup; production runner teardown exits the process. */
+  async close(): Promise<void> {
+    this.closed = true;
+    this.closeController.abort();
+    this.destroyActiveSockets();
+    this.turnEndedHandlers.clear();
+    this.claimedTabs.clear();
+    this.configStore.clear();
+    this.sessionApprovals.clear();
+    this.pendingApprovals.clear();
+    this.browser = undefined;
+    this.agent = undefined;
+    this.init = undefined;
+    this.restoreNodeRepl();
+    const modules = this.pluginModules;
+    this.pluginModules = undefined;
+    const authFetch = this.authenticatedFetch;
+    this.authenticatedFetch = undefined;
+    const results = await Promise.allSettled([
+      this.closePluginModulesOnce(modules),
+      Promise.resolve().then(() => authFetch?.close()),
+    ]);
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 }
