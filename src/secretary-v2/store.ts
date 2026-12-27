@@ -11,9 +11,9 @@
  *   post-confirm idempotent reconciliation, and `taskBatchId` isolation across close/reopen/`off`.
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { assertBindingActive, boardDirFor, getBinding } from './bindings.js';
 import {
   beijingIsoWeek,
@@ -73,6 +73,71 @@ export interface StoreContext {
   faults?: FaultInjector;
 }
 
+const ARCHIVE_WEEK_RE = /^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$/;
+const ARCHIVE_WEEK_FILE_RE = /^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])\.json$/;
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isValidArchiveWeek(week: unknown): week is string {
+  return typeof week === 'string' && ARCHIVE_WEEK_RE.test(week);
+}
+
+function assertValidArchiveWeek(week: string): string {
+  if (!isValidArchiveWeek(week)) {
+    throw new SecretaryV2Error('secretary_invalid_path_segment', `invalid archive week: ${String(week)}`);
+  }
+  return week;
+}
+
+function isSafeRecordKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
+function assertSafeRecordKey(key: string, label: string): string {
+  if (!isSafeRecordKey(key)) {
+    throw new SecretaryV2Error('secretary_invalid_path_segment', `invalid ${label}: ${String(key)}`);
+  }
+  return key;
+}
+
+function getOwnRecord<T>(record: Record<string, T>, key: string): T | undefined {
+  if (!isSafeRecordKey(key) || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function assertNotSymlink(targetPath: string, expectedKind: 'file' | 'dir'): void {
+  let st;
+  try {
+    st = lstatSync(targetPath);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return;
+    throw new SecretaryV2Error(
+      'secretary_state_corrupt',
+      `failed to stat ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new SecretaryV2Error('secretary_state_corrupt', `refusing to follow symlink: ${targetPath}`);
+  }
+  if (expectedKind === 'dir' && !st.isDirectory()) {
+    throw new SecretaryV2Error('secretary_state_corrupt', `expected directory at ${targetPath}`);
+  }
+  if (expectedKind === 'file' && !st.isFile()) {
+    throw new SecretaryV2Error('secretary_state_corrupt', `expected regular file at ${targetPath}`);
+  }
+}
+
+function withBoardLock<T>(boardDir: string, fn: () => T): T {
+  assertNotSymlink(boardDir, 'dir');
+  return withDirLock(boardDir, () => {
+    assertNotSymlink(boardDir, 'dir');
+    return fn();
+  });
+}
+
 export function stateFilePath(boardDir: string): string {
   return join(boardDir, 'state.json');
 }
@@ -82,7 +147,15 @@ export function archiveDirPath(boardDir: string): string {
 }
 
 export function weeklyArchivePath(boardDir: string, week: string): string {
-  return join(archiveDirPath(boardDir), `${week}.json`);
+  const safeWeek = assertValidArchiveWeek(week);
+  const archDir = archiveDirPath(boardDir);
+  const candidate = join(archDir, `${safeWeek}.json`);
+  const resolvedArchDir = resolve(archDir);
+  const resolvedCandidate = resolve(candidate);
+  if (!resolvedCandidate.startsWith(`${resolvedArchDir}${sep}`) || dirname(resolvedCandidate) !== resolvedArchDir) {
+    throw new SecretaryV2Error('secretary_invalid_path_segment', `archive week escapes archive directory: ${week}`);
+  }
+  return candidate;
 }
 
 export function archiveIndexPath(boardDir: string): string {
@@ -158,7 +231,7 @@ export function nodeDepth(nodes: Record<string, SecretaryNode>, nodeId: string):
       throw new SecretaryV2Error('secretary_tree_cycle', `cycle detected at node ${cur}`);
     }
     seen.add(cur);
-    const node: SecretaryNode | undefined = nodes[cur];
+    const node: SecretaryNode | undefined = getOwnRecord(nodes, cur);
     if (!node) {
       throw new SecretaryV2Error('secretary_state_corrupt', `missing node ${cur} in parent chain`);
     }
@@ -211,7 +284,7 @@ export function isDescendantOrSelf(
     if (cur === ancestorNodeId) return true;
     if (seen.has(cur)) return false;
     seen.add(cur);
-    const node: SecretaryNode | undefined = nodes[cur];
+    const node: SecretaryNode | undefined = getOwnRecord(nodes, cur);
     if (!node) return false;
     cur = node.parentId;
   }
@@ -228,7 +301,7 @@ export function validateStateInvariants(raw: unknown): SecretaryStateFile {
     s.version !== SECRETARY_V2_VERSION
     || typeof s.secretaryAppId !== 'string' || !s.secretaryAppId
     || typeof s.ownerUnionId !== 'string' || !s.ownerUnionId
-    || typeof s.rootId !== 'string' || !s.rootId
+    || !isSafeRecordKey(s.rootId)
     || !Array.isArray(s.recentRequests)
     || !Array.isArray(s.pendingArchiveOps)
     || !Array.isArray(s.pendingNudges)
@@ -240,25 +313,38 @@ export function validateStateInvariants(raw: unknown): SecretaryStateFile {
   }
 
   const nodes = s.nodes as Record<string, SecretaryNode>;
-  const root = nodes[s.rootId];
+  const root = getOwnRecord(nodes, s.rootId);
   if (!root || root.kind !== 'dm' || root.parentId !== null || root.id !== s.rootId) {
     throw new SecretaryV2Error('secretary_state_corrupt', 'root DM node missing or invalid');
   }
 
   const seenActiveRefs = new Set<string>();
   for (const [id, node] of Object.entries(nodes)) {
-    if (!node || typeof node !== 'object' || node.id !== id) {
+    if (!isSafeRecordKey(id)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `forbidden node id ${id}`);
+    }
+    if (!node || typeof node !== 'object' || Array.isArray(node) || node.id !== id) {
       throw new SecretaryV2Error('secretary_state_corrupt', `node id mismatch for ${id}`);
+    }
+    if (!isSafeRecordKey(node.chatId)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `node ${id} has invalid chatId`);
+    }
+    if (node.topicId !== undefined && !isSafeRecordKey(node.topicId)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `node ${id} has invalid topicId`);
     }
     if (id === s.rootId) {
       if (node.parentId !== null || node.kind !== 'dm') {
         throw new SecretaryV2Error('secretary_state_corrupt', 'root node must be dm with parentId=null');
       }
     } else {
-      if (node.parentId === null || !nodes[node.parentId]) {
+      if (node.parentId === null || !isSafeRecordKey(node.parentId)) {
         throw new SecretaryV2Error('secretary_state_corrupt', `node ${id} has invalid parentId ${String(node.parentId)}`);
       }
-      if (nodes[node.parentId].kind === 'topic') {
+      const parentNode = getOwnRecord(nodes, node.parentId);
+      if (!parentNode) {
+        throw new SecretaryV2Error('secretary_state_corrupt', `node ${id} has invalid parentId ${String(node.parentId)}`);
+      }
+      if (parentNode.kind === 'topic') {
         throw new SecretaryV2Error('secretary_topic_cannot_have_children', `topic ${node.parentId} cannot have child ${id}`);
       }
       if (node.kind === 'dm') {
@@ -278,11 +364,15 @@ export function validateStateInvariants(raw: unknown): SecretaryStateFile {
     }
     for (const task of node.tasks) {
       if (
-        !task || typeof task !== 'object'
+        !task || typeof task !== 'object' || Array.isArray(task)
         || typeof task.ref !== 'string' || !task.ref
         || typeof task.taskBatchId !== 'string' || !task.taskBatchId
+        || typeof task.title !== 'string'
         || !isActiveTaskStatus(task.status)
-        || !task.assignee || typeof task.assignee.appId !== 'string' || !task.assignee.appId
+        || !task.assignee || typeof task.assignee !== 'object' || Array.isArray(task.assignee)
+        || typeof task.assignee.appId !== 'string' || !task.assignee.appId
+        || !Array.isArray(task.log)
+        || !task.artifacts || typeof task.artifacts !== 'object' || Array.isArray(task.artifacts)
       ) {
         throw new SecretaryV2Error('secretary_state_corrupt', `corrupt active task on node ${id}`);
       }
@@ -290,6 +380,65 @@ export function validateStateInvariants(raw: unknown): SecretaryStateFile {
         throw new SecretaryV2Error('secretary_state_corrupt', `duplicate active task ref ${task.ref}`);
       }
       seenActiveRefs.add(task.ref);
+    }
+  }
+
+  for (const rawReq of s.recentRequests) {
+    if (!rawReq || typeof rawReq !== 'object' || Array.isArray(rawReq)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', 'recentRequests entry must be an object');
+    }
+    const req = rawReq as Record<string, unknown>;
+    if (typeof req.turnId !== 'string' || typeof req.requestId !== 'string') {
+      throw new SecretaryV2Error('secretary_state_corrupt', 'corrupt recentRequests entry');
+    }
+    if (req.resultWeek !== undefined && !isValidArchiveWeek(req.resultWeek)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `corrupt recentRequests resultWeek ${String(req.resultWeek)}`);
+    }
+  }
+
+  for (const rawOp of s.pendingArchiveOps) {
+    if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', 'pendingArchiveOps entry must be an object');
+    }
+    const op = rawOp as Record<string, unknown>;
+    if (
+      (op.kind !== 'close' && op.kind !== 'reopen')
+      || typeof op.ref !== 'string' || !op.ref
+      || typeof op.completionId !== 'string' || !op.completionId
+      || !isValidArchiveWeek(op.week)
+    ) {
+      throw new SecretaryV2Error('secretary_state_corrupt', 'corrupt pendingArchiveOps entry');
+    }
+    if (op.kind === 'close') {
+      const item = op.item as Record<string, unknown> | null | undefined;
+      if (!item || typeof item !== 'object' || Array.isArray(item) || item.ref !== op.ref || item.completionId !== op.completionId) {
+        throw new SecretaryV2Error('secretary_state_corrupt', `corrupt close pendingArchiveOps item for ${op.ref}`);
+      }
+    } else if (typeof op.reopenedAt !== 'string' || !op.reopenedAt) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `corrupt reopen pendingArchiveOps entry for ${op.ref}`);
+    }
+  }
+
+  for (const rawPending of s.pendingNudges) {
+    if (!rawPending || typeof rawPending !== 'object' || Array.isArray(rawPending)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', 'pendingNudges entry must be an object');
+    }
+    const pending = rawPending as Record<string, unknown>;
+    const auth = pending.authSnapshot as Record<string, unknown> | null | undefined;
+    if (
+      !isSafeRecordKey(pending.requestKey)
+      || (pending.state !== 'not_attempted' && pending.state !== 'sent_unknown' && pending.state !== 'confirmed')
+      || !auth || typeof auth !== 'object' || Array.isArray(auth)
+      || typeof auth.bindingRevision !== 'number' || !Number.isFinite(auth.bindingRevision)
+    ) {
+      throw new SecretaryV2Error('secretary_state_corrupt', 'corrupt pendingNudges entry');
+    }
+  }
+
+  const nudgeOutcomes = s.nudgeOutcomes as Record<string, unknown>;
+  for (const [key, rec] of Object.entries(nudgeOutcomes)) {
+    if (!isSafeRecordKey(key) || !rec || typeof rec !== 'object' || Array.isArray(rec)) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `corrupt nudgeOutcomes entry for ${key}`);
     }
   }
 
@@ -303,6 +452,7 @@ export function createInitialState(input: {
   rootName?: string;
   now?: Date | number | string;
 }): SecretaryStateFile {
+  assertSafeRecordKey(input.dmChatId, 'dmChatId');
   const nowIso = formatBeijingIso(input.now ?? new Date());
   return {
     version: SECRETARY_V2_VERSION,
@@ -331,8 +481,11 @@ export function createInitialState(input: {
 }
 
 function commitStateUnlocked(boardDir: string, state: SecretaryStateFile, faults?: FaultInjector): void {
+  assertNotSymlink(boardDir, 'dir');
+  const statePath = stateFilePath(boardDir);
+  assertNotSymlink(statePath, 'file');
   validateStateInvariants(state);
-  writeJsonAtomic(stateFilePath(boardDir), state, {
+  writeJsonAtomic(statePath, state, {
     mode: 0o600,
     fsyncParentDir: true,
     beforeRename: () => faults?.onPoint?.('before_state_rename'),
@@ -346,12 +499,17 @@ function loadWeeklyArchiveUnlocked(
   ownerUnionId: string,
   week: string,
 ): WeeklyArchiveFile {
-  const file = readJsonStrict<WeeklyArchiveFile>(weeklyArchivePath(boardDir, week));
+  assertNotSymlink(boardDir, 'dir');
+  assertNotSymlink(archiveDirPath(boardDir), 'dir');
+  const filePath = weeklyArchivePath(boardDir, week);
+  assertNotSymlink(filePath, 'file');
+  const file = readJsonStrict<WeeklyArchiveFile>(filePath);
   if (file === null) {
     return { version: SECRETARY_V2_VERSION, secretaryAppId, ownerUnionId, week, items: [] };
   }
   if (
-    file.version !== SECRETARY_V2_VERSION
+    !file || typeof file !== 'object' || Array.isArray(file)
+    || file.version !== SECRETARY_V2_VERSION
     || file.secretaryAppId !== secretaryAppId
     || file.ownerUnionId !== ownerUnionId
     || file.week !== week
@@ -379,6 +537,13 @@ function applyArchiveOpToWeekly(weekly: WeeklyArchiveFile, op: PendingArchiveOp)
     }
     weekly.items.push(op.item);
     return;
+  }
+
+  if (op.kind !== 'reopen') {
+    throw new SecretaryV2Error(
+      'secretary_state_corrupt',
+      `unknown pendingArchiveOp kind: ${String((op as { kind?: unknown }).kind)}`,
+    );
   }
 
   // kind === 'reopen'
@@ -410,14 +575,19 @@ function flushPendingArchiveOpsUnlocked(
   faults?: FaultInjector,
 ): void {
   if (state.pendingArchiveOps.length === 0) return;
-  ensureDirPrivate(archiveDirPath(boardDir));
+  assertNotSymlink(boardDir, 'dir');
+  const archDir = archiveDirPath(boardDir);
+  assertNotSymlink(archDir, 'dir');
+  ensureDirPrivate(archDir);
+  assertNotSymlink(archDir, 'dir');
 
   // Group ops by week while preserving order within each week.
   const opsByWeek = new Map<string, PendingArchiveOp[]>();
   for (const op of state.pendingArchiveOps) {
-    const list = opsByWeek.get(op.week) ?? [];
+    const safeWeek = assertValidArchiveWeek(op.week);
+    const list = opsByWeek.get(safeWeek) ?? [];
     list.push(op);
-    opsByWeek.set(op.week, list);
+    opsByWeek.set(safeWeek, list);
   }
 
   for (const [week, ops] of opsByWeek.entries()) {
@@ -426,7 +596,9 @@ function flushPendingArchiveOpsUnlocked(
       applyArchiveOpToWeekly(weekly, op);
     }
     faults?.onPoint?.('before_archive_write');
-    writeJsonAtomic(weeklyArchivePath(boardDir, week), weekly, {
+    const weekPath = weeklyArchivePath(boardDir, week);
+    assertNotSymlink(weekPath, 'file');
+    writeJsonAtomic(weekPath, weekly, {
       mode: 0o600,
       fsyncParentDir: true,
     });
@@ -452,13 +624,15 @@ function reconcileConfirmedNudgesUnlocked(
   state: SecretaryStateFile,
   nowIso: string,
 ): void {
-  const confirmedList = state.pendingNudges.filter(p => p.state === 'confirmed' && p.feishuMessageId);
+  const confirmedList = state.pendingNudges.filter(p => p.state === 'confirmed' && isNonEmptyString(p.feishuMessageId));
   if (confirmedList.length === 0) return;
 
   const liveBinding = getBinding(ctx.dataDir, ctx.secretaryAppId);
   const bindingIsOn = !!liveBinding && liveBinding.status === 'on' && liveBinding.ownerUnionId === ctx.ownerUnionId;
 
   for (const pending of confirmedList) {
+    assertSafeRecordKey(pending.requestKey, 'requestKey');
+    const messageId = pending.feishuMessageId!.trim();
     // Only append active task log if binding is ON at the SAME revision the nudge was authorized
     // under AND the exact active taskBatchId still exists! Never resurrect closed tasks, never
     // pollute a reopened task's new taskBatchId, and never append active task log after
@@ -470,7 +644,7 @@ function reconcileConfirmedNudgesUnlocked(
           at: nowIso,
           by: pending.by,
           text: `上级推进：${pending.bodySummary}`,
-          feishuMessageId: pending.feishuMessageId,
+          feishuMessageId: messageId,
         });
         found.task.updatedAt = nowIso;
         found.node.updatedAt = nowIso;
@@ -487,24 +661,26 @@ function reconcileConfirmedNudgesUnlocked(
       targetChatId: pending.targetChatId,
       ...(pending.targetTopicId ? { targetTopicId: pending.targetTopicId } : {}),
       outcome: 'confirmed',
-      feishuMessageId: pending.feishuMessageId,
+      feishuMessageId: messageId,
       settledAt: nowIso,
     };
     state.nudgeOutcomes[pending.requestKey] = outcome;
   }
 
-  state.pendingNudges = state.pendingNudges.filter(p => !(p.state === 'confirmed' && p.feishuMessageId));
+  state.pendingNudges = state.pendingNudges.filter(p => !(p.state === 'confirmed' && isNonEmptyString(p.feishuMessageId)));
   commitStateUnlocked(boardDir, state, ctx.faults);
   refreshProjectionsAfterCommit(boardDir, state, 'board');
 }
 
 /** Independently rebuild `archive/index.json` and `board.md` from `state.json` + `archive/*.json`. */
 export function rebuildDerivedProjectionsUnlocked(boardDir: string, state: SecretaryStateFile): ArchiveIndexFile {
+  assertNotSymlink(boardDir, 'dir');
   const archDir = archiveDirPath(boardDir);
+  assertNotSymlink(archDir, 'dir');
   const weeks: ArchiveIndexFile['weeks'] = {};
   if (existsSync(archDir)) {
     const files = readdirSync(archDir)
-      .filter(f => /^\d{4}-W\d{2}\.json$/.test(f))
+      .filter(f => ARCHIVE_WEEK_FILE_RE.test(f))
       .sort();
     for (const file of files) {
       const week = file.replace(/\.json$/, '');
@@ -528,15 +704,26 @@ export function rebuildDerivedProjectionsUnlocked(boardDir: string, state: Secre
     weeks,
   };
   ensureDirPrivate(archDir);
-  writeJsonAtomic(archiveIndexPath(boardDir), index, { mode: 0o600, fsyncParentDir: true });
+  assertNotSymlink(archDir, 'dir');
+  const idxPath = archiveIndexPath(boardDir);
+  assertNotSymlink(idxPath, 'file');
+  writeJsonAtomic(idxPath, index, { mode: 0o600, fsyncParentDir: true });
   rebuildBoardMarkdownUnlocked(boardDir, state);
   return index;
 }
 
 function rebuildBoardMarkdownUnlocked(boardDir: string, state: SecretaryStateFile): void {
+  assertNotSymlink(boardDir, 'dir');
   const md = renderBoardMarkdown(state);
   const mdPath = boardMarkdownPath(boardDir);
-  if (existsSync(mdPath)) {
+  let canCompare = false;
+  try {
+    const st = lstatSync(mdPath);
+    canCompare = !st.isSymbolicLink() && st.isFile();
+  } catch {
+    canCompare = false;
+  }
+  if (canCompare) {
     try {
       if (readFileSync(mdPath, 'utf8') === md) return;
     } catch { /* rewrite */ }
@@ -574,7 +761,10 @@ function loadAndRecoverStateUnlocked(
   boardDir: string,
   opts: { initIfMissing?: { dmChatId: string; rootName?: string; now?: Date | number | string } } = {},
 ): SecretaryStateFile {
-  const raw = readJsonStrict<unknown>(stateFilePath(boardDir));
+  assertNotSymlink(boardDir, 'dir');
+  const statePath = stateFilePath(boardDir);
+  assertNotSymlink(statePath, 'file');
+  const raw = readJsonStrict<unknown>(statePath);
   let state: SecretaryStateFile;
   if (raw === null) {
     if (!opts.initIfMissing) {
@@ -598,7 +788,7 @@ function loadAndRecoverStateUnlocked(
   if (state.pendingArchiveOps.length > 0) {
     flushPendingArchiveOpsUnlocked(boardDir, state, ctx.faults);
   }
-  if (state.pendingNudges.some(p => p.state === 'confirmed' && p.feishuMessageId)) {
+  if (state.pendingNudges.some(p => p.state === 'confirmed' && isNonEmptyString(p.feishuMessageId))) {
     reconcileConfirmedNudgesUnlocked(ctx, boardDir, state, formatBeijingIso());
   }
   return state;
@@ -610,13 +800,13 @@ export function loadSecretaryState(
   opts: { initIfMissing?: { dmChatId: string; rootName?: string; now?: Date | number | string } } = {},
 ): SecretaryStateFile {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  return withDirLock(boardDir, () => loadAndRecoverStateUnlocked(ctx, boardDir, opts));
+  return withBoardLock(boardDir, () => loadAndRecoverStateUnlocked(ctx, boardDir, opts));
 }
 
 /** Independently rebuild `archive/index.json` and `board.md` under lock. */
 export function rebuildSecretaryProjections(ctx: StoreContext): ArchiveIndexFile {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     return rebuildDerivedProjectionsUnlocked(boardDir, state);
   });
@@ -624,17 +814,21 @@ export function rebuildSecretaryProjections(ctx: StoreContext): ArchiveIndexFile
 
 /** Load all weekly archive items (recovering any pending archive ops first). */
 export function loadArchivedItems(ctx: StoreContext, opts: { week?: string } = {}): ArchivedTaskItem[] {
+  if (opts.week !== undefined) {
+    assertValidArchiveWeek(opts.week);
+  }
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const archDir = archiveDirPath(boardDir);
+    assertNotSymlink(archDir, 'dir');
     if (!existsSync(archDir)) return [];
-    if (opts.week) {
+    if (opts.week !== undefined) {
       const weekly = loadWeeklyArchiveUnlocked(boardDir, state.secretaryAppId, state.ownerUnionId, opts.week);
       return weekly.items;
     }
     const files = readdirSync(archDir)
-      .filter(f => /^\d{4}-W\d{2}\.json$/.test(f))
+      .filter(f => ARCHIVE_WEEK_FILE_RE.test(f))
       .sort()
       .reverse();
     const out: ArchivedTaskItem[] = [];
@@ -653,8 +847,9 @@ function generateUniqueTaskRef(boardDir: string, state: SecretaryStateFile): str
     for (const t of n.tasks) used.add(t.ref);
   }
   const archDir = archiveDirPath(boardDir);
+  assertNotSymlink(archDir, 'dir');
   if (existsSync(archDir)) {
-    for (const file of readdirSync(archDir).filter(f => /^\d{4}-W\d{2}\.json$/.test(f))) {
+    for (const file of readdirSync(archDir).filter(f => ARCHIVE_WEEK_FILE_RE.test(f))) {
       const week = file.replace(/\.json$/, '');
       const weekly = loadWeeklyArchiveUnlocked(boardDir, state.secretaryAppId, state.ownerUnionId, week);
       for (const item of weekly.items) used.add(item.ref);
@@ -709,10 +904,14 @@ export function ensureNodeInStore(
     now?: Date | number | string;
   },
 ): SecretaryNode {
+  assertSafeRecordKey(input.chatId, 'chatId');
+  if (input.topicId !== undefined && input.topicId !== '') {
+    assertSafeRecordKey(input.topicId, 'topicId');
+  }
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const binding = assertBindingActive(
       ctx.dataDir,
       ctx.secretaryAppId,
@@ -724,7 +923,8 @@ export function ensureNodeInStore(
     });
 
     const id = nodeIdFor(input.chatId, input.kind === 'topic' ? input.topicId : undefined);
-    const existing = state.nodes[id];
+    assertSafeRecordKey(id, 'nodeId');
+    const existing = getOwnRecord(state.nodes, id);
     if (existing) {
       let changed = false;
       if (input.name && existing.name !== input.name) {
@@ -755,7 +955,7 @@ export function ensureNodeInStore(
         throw new SecretaryV2Error('secretary_topic_provenance_unverified', 'topic node requires topicId');
       }
       // Physical parent group must exist (auto-create group under root if not registered yet).
-      if (!state.nodes[input.chatId]) {
+      if (!getOwnRecord(state.nodes, input.chatId)) {
         state.nodes[input.chatId] = {
           id: input.chatId,
           kind: 'group',
@@ -771,13 +971,13 @@ export function ensureNodeInStore(
       parentId = input.chatId;
     } else {
       const requestedParent = input.parentId ?? state.rootId;
-      const parentNode = state.nodes[requestedParent];
+      const parentNode = getOwnRecord(state.nodes, requestedParent);
       if (!parentNode) {
         throw new SecretaryV2Error('secretary_node_not_found', `parent node ${requestedParent} not found`);
       }
       // Hoist group created inside a topic to that topic's parent group.
       if (parentNode.kind === 'topic') {
-        if (!parentNode.parentId || !state.nodes[parentNode.parentId]) {
+        if (!parentNode.parentId || !getOwnRecord(state.nodes, parentNode.parentId)) {
           throw new SecretaryV2Error('secretary_state_corrupt', `topic ${parentNode.id} has no parent group`);
         }
         parentId = parentNode.parentId;
@@ -824,11 +1024,11 @@ export function attachNodeParent(
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    const target = state.nodes[input.targetNodeId];
-    const newParent = state.nodes[input.newParentId];
+    const target = getOwnRecord(state.nodes, input.targetNodeId);
+    const newParent = getOwnRecord(state.nodes, input.newParentId);
     if (!target) throw new SecretaryV2Error('secretary_node_not_found', `target node ${input.targetNodeId} not found`);
     if (!newParent) throw new SecretaryV2Error('secretary_node_not_found', `parent node ${input.newParentId} not found`);
     if (target.kind === 'dm') throw new SecretaryV2Error('secretary_out_of_scope', 'cannot reparent root DM');
@@ -871,10 +1071,10 @@ export function updateNodeSummaryInStore(
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    const node = state.nodes[input.nodeId];
+    const node = getOwnRecord(state.nodes, input.nodeId);
     if (!node) throw new SecretaryV2Error('secretary_node_not_found', `node ${input.nodeId} not found`);
     node.summary = input.summary.trim();
     if (input.name) node.name = input.name.trim();
@@ -900,10 +1100,10 @@ export function archiveNodeInStore(
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    const node = state.nodes[input.nodeId];
+    const node = getOwnRecord(state.nodes, input.nodeId);
     if (!node) throw new SecretaryV2Error('secretary_node_not_found', `node ${input.nodeId} not found`);
     if (node.kind === 'dm') throw new SecretaryV2Error('secretary_out_of_scope', 'cannot archive root DM');
     node.archived = true;
@@ -933,10 +1133,10 @@ export function createTaskInStore(
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    const node = state.nodes[input.nodeId];
+    const node = getOwnRecord(state.nodes, input.nodeId);
     if (!node) throw new SecretaryV2Error('secretary_node_not_found', `node ${input.nodeId} not found`);
 
     // Request-level idempotency by (turnId, requestId) — never guesses from body text.
@@ -1015,12 +1215,13 @@ export function updateTaskInStore(
   const nowDate = input.now !== undefined ? new Date(input.now) : new Date();
   const nowIso = formatBeijingIso(nowDate);
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
 
     const fingerprint = taskRequestFingerprint('task.update', {
       ref: input.ref,
+      actorKind: input.actorKind,
       status: input.status,
       title: input.title?.trim() || undefined,
       note: input.note?.trim() || undefined,
@@ -1034,10 +1235,24 @@ export function updateTaskInStore(
         if (prev.resultCompletionId && prev.resultWeek) {
           const weekly = loadWeeklyArchiveUnlocked(boardDir, state.secretaryAppId, state.ownerUnionId, prev.resultWeek);
           const item = weekly.items.find(i => i.ref === input.ref && i.completionId === prev.resultCompletionId);
-          if (item) return { task: item.task, archivedItem: item, duplicate: true };
+          if (!item) {
+            throw new SecretaryV2Error(
+              'secretary_archive_batch_not_found',
+              `archived close batch (${input.ref}, ${prev.resultCompletionId}) missing in ${prev.resultWeek}`,
+            );
+          }
+          return { task: item.task, archivedItem: item, duplicate: true };
         }
         const cur = findActiveTaskInState(state, input.ref);
-        if (cur) return { task: cur.task, duplicate: true };
+        if (cur) {
+          if (input.expectedTaskBatchId !== undefined && cur.task.taskBatchId !== input.expectedTaskBatchId) {
+            throw new SecretaryV2Error(
+              'secretary_task_batch_changed',
+              `task ${input.ref} was closed and reopened since authorization (batch ${input.expectedTaskBatchId} -> ${cur.task.taskBatchId}); late replay rejected`,
+            );
+          }
+          return { task: cur.task, duplicate: true };
+        }
       }
     }
 
@@ -1178,10 +1393,11 @@ export function reopenTaskInStore(
     now?: Date | number | string;
   },
 ): SecretaryTask {
+  assertValidArchiveWeek(input.week);
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     if (findActiveTaskInState(state, input.ref)) {
@@ -1203,7 +1419,7 @@ export function reopenTaskInStore(
       );
     }
 
-    const targetNode = state.nodes[batch.nodeId];
+    const targetNode = getOwnRecord(state.nodes, batch.nodeId);
     if (!targetNode) {
       throw new SecretaryV2Error('secretary_node_not_found', `original node ${batch.nodeId} missing`);
     }
@@ -1268,11 +1484,12 @@ export function runMaintenanceSweep(
   const nowMs = nowDate.getTime();
   const nowIso = formatBeijingIso(nowDate);
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const binding = getBinding(ctx.dataDir, ctx.secretaryAppId);
     if (!binding || binding.status !== 'on' || binding.ownerUnionId !== ctx.ownerUnionId) {
       return { autoCompletedRefs: [], autoArchivedNodeIds: [] };
     }
+    assertNotSymlink(stateFilePath(boardDir), 'file');
     if (!existsSync(stateFilePath(boardDir))) {
       return { autoCompletedRefs: [], autoArchivedNodeIds: [] };
     }
@@ -1438,7 +1655,7 @@ export function claimNudgeSend(
     bodyDigest,
   });
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const binding = assertBindingActive(
       ctx.dataDir,
       ctx.secretaryAppId,
@@ -1448,7 +1665,7 @@ export function claimNudgeSend(
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
 
     // 1. Check durable outcome ledger first (never evicted by recentRequests).
-    const existingOutcome = state.nudgeOutcomes[requestKey];
+    const existingOutcome = getOwnRecord(state.nudgeOutcomes, requestKey);
     if (existingOutcome) {
       if (existingOutcome.requestFingerprint !== requestFingerprint) {
         throw new SecretaryV2Error(
@@ -1486,10 +1703,18 @@ export function claimNudgeSend(
         if (!recoverableUncrossed) return { action: 'delivery_unknown', requestKey, uuid: existingPending.uuid };
         // 新版未 crossed 的进程残留超过宽限期：确定没到飞书，落入下方同 key 接管。
       }
-      if (existingPending.state === 'confirmed' && existingPending.feishuMessageId) {
+      if (existingPending.state === 'confirmed') {
+        const messageId = typeof existingPending.feishuMessageId === 'string' ? existingPending.feishuMessageId.trim() : '';
+        if (!messageId) {
+          return { action: 'delivery_unknown', requestKey, uuid: existingPending.uuid };
+        }
+        existingPending.feishuMessageId = messageId;
         reconcileConfirmedNudgesUnlocked(ctx, boardDir, state, nowIso);
-        const settled = state.nudgeOutcomes[requestKey];
-        return { action: 'already_confirmed', feishuMessageId: existingPending.feishuMessageId, outcome: settled };
+        const settled = getOwnRecord(state.nudgeOutcomes, requestKey);
+        if (!settled) {
+          throw new SecretaryV2Error('secretary_state_corrupt', `confirmed nudge ${requestKey} failed to reconcile`);
+        }
+        return { action: 'already_confirmed', feishuMessageId: messageId, outcome: settled };
       }
       // not_attempted，或新版超时未 crossed 的 sent_unknown：同 key 活体调用接管并轮换 claim 代次。
       const found = findActiveTaskInState(state, input.ref);
@@ -1585,7 +1810,7 @@ export function markNudgeCrossed(
 ): string {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
@@ -1615,12 +1840,16 @@ export function confirmNudgeSent(
     now?: Date | number | string;
   },
 ): NudgeOutcomeRecord {
+  const feishuMessageId = typeof input.feishuMessageId === 'string' ? input.feishuMessageId.trim() : '';
+  if (!feishuMessageId) {
+    throw new SecretaryV2Error('secretary_state_corrupt', `feishuMessageId must be non-empty for ${input.requestKey}`);
+  }
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    const already = state.nudgeOutcomes[input.requestKey];
+    const already = getOwnRecord(state.nudgeOutcomes, input.requestKey);
     if (already) return already;
 
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
@@ -1630,13 +1859,17 @@ export function confirmNudgeSent(
 
     // Step 1: persist `confirmed + feishuMessageId` durably BEFORE merging log (fault-injectable boundary B).
     pending.state = 'confirmed';
-    pending.feishuMessageId = input.feishuMessageId;
+    pending.feishuMessageId = feishuMessageId;
     commitStateUnlocked(boardDir, state, ctx.faults);
     ctx.faults?.onPoint?.('after_confirmed_before_reconcile');
 
     // Step 2: reconcile factually into nudgeOutcomes (+ active task log iff binding ON at same revision & taskBatchId matches).
     reconcileConfirmedNudgesUnlocked(ctx, boardDir, state, nowIso);
-    return state.nudgeOutcomes[input.requestKey];
+    const settled = getOwnRecord(state.nudgeOutcomes, input.requestKey);
+    if (!settled) {
+      throw new SecretaryV2Error('secretary_state_corrupt', `confirmed nudge ${input.requestKey} missing after reconcile`);
+    }
+    return settled;
   });
 }
 
@@ -1650,9 +1883,9 @@ export function releaseNudgeClaim(
   input: { requestKey: string; claimId: string },
 ): void {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  withDirLock(boardDir, () => {
+  withBoardLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    if (state.nudgeOutcomes[input.requestKey]) return;
+    if (getOwnRecord(state.nudgeOutcomes, input.requestKey)) return;
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
     if (!pending || pending.state !== 'sent_unknown' || pending.claimId !== input.claimId || pending.crossedAt !== undefined) return;
     pending.state = 'not_attempted';
@@ -1677,9 +1910,9 @@ export function failNudgeSend(
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
-    const already = state.nudgeOutcomes[input.requestKey];
+    const already = getOwnRecord(state.nudgeOutcomes, input.requestKey);
     if (already) return already;
 
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
@@ -1690,6 +1923,7 @@ export function failNudgeSend(
       throw new SecretaryV2Error('secretary_turn_stale', `nudge claim ${input.requestKey} changed before failure settlement`);
     }
 
+    assertSafeRecordKey(pending.requestKey, 'requestKey');
     const outcome: NudgeOutcomeRecord = {
       requestKey: pending.requestKey,
       turnId: pending.turnId,
@@ -1766,15 +2000,25 @@ export function exportRollbackNudgeManifest(
         ...(pending.targetTopicId ? { targetTopicId: pending.targetTopicId } : {}),
         createdAt: pending.createdAt,
       });
-    } else if (pending.state === 'confirmed' && pending.feishuMessageId) {
+    } else if (pending.state === 'confirmed' && isNonEmptyString(pending.feishuMessageId)) {
       confirmed.push({
         requestKey: pending.requestKey,
         ref: pending.ref,
         taskBatchId: pending.taskBatchId,
         targetChatId: pending.targetChatId,
         ...(pending.targetTopicId ? { targetTopicId: pending.targetTopicId } : {}),
-        feishuMessageId: pending.feishuMessageId,
+        feishuMessageId: pending.feishuMessageId.trim(),
         settledAt: pending.createdAt,
+      });
+    } else if (pending.state === 'confirmed') {
+      sentUnknown.push({
+        requestKey: pending.requestKey,
+        uuid: pending.uuid,
+        ref: pending.ref,
+        taskBatchId: pending.taskBatchId,
+        targetChatId: pending.targetChatId,
+        ...(pending.targetTopicId ? { targetTopicId: pending.targetTopicId } : {}),
+        createdAt: pending.createdAt,
       });
     }
   }
@@ -1847,9 +2091,10 @@ export function claimDueEscalations(
   const nowMs = nowDate.getTime();
   const nowIso = formatBeijingIso(nowDate);
 
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const binding = getBinding(ctx.dataDir, ctx.secretaryAppId);
     if (!binding || binding.status !== 'on' || binding.ownerUnionId !== ctx.ownerUnionId) return [];
+    assertNotSymlink(stateFilePath(boardDir), 'file');
     if (!existsSync(stateFilePath(boardDir))) return [];
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const intents: EscalationIntent[] = [];
@@ -1876,7 +2121,7 @@ export function claimDueEscalations(
             changed = true;
           }
         }
-        const next = ESCALATION_NEXT[esc.level];
+        const next = getOwnRecord(ESCALATION_NEXT, esc.level) ?? null;
         if (!next) continue;
         const sinceMs = Date.parse(esc.levelSince);
         const wait = next === 'group' ? input.thresholds.toGroupMs : input.thresholds.toDmMs;
@@ -1885,7 +2130,7 @@ export function claimDueEscalations(
         const claimId = newId('clm', 8);
         esc.pending = { level: next, claimId, uuid, claimedAt: nowIso };
         changed = true;
-        const parent = node.parentId ? state.nodes[node.parentId] : undefined;
+        const parent = node.parentId ? getOwnRecord(state.nodes, node.parentId) : undefined;
         const reason = [...task.log].reverse().find(l => l.by !== 'auto')?.text;
         intents.push({
           ref: task.ref,
@@ -1925,7 +2170,7 @@ export function markEscalationCrossed(
 ): string {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const found = findActiveTaskInState(state, input.ref);
@@ -1966,7 +2211,8 @@ export function settleEscalation(
 ): 'sent' | 'skipped' | 'cancelled' | null {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
   const nowIso = formatBeijingIso(input.now ?? new Date());
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
+    assertNotSymlink(stateFilePath(boardDir), 'file');
     if (!existsSync(stateFilePath(boardDir))) return null;
     let outcome = input.outcome;
     if (outcome === 'skipped') {
@@ -2052,14 +2298,34 @@ export function clearEscalationsForOwnerActivity(
     if (p.level === 'dm') return input.isDm;
     return !input.isDm && !input.topicId && node.chatId === input.chatId;
   };
-  const peek = () => {
-    if (!existsSync(stateFilePath(boardDir))) return false;
-    const state = loadSecretaryState(ctx);
-    return Object.values(state.nodes).some(n => n.tasks.some(t => t.escalation && (hits(n, t.escalation) || inFlightHit(n, t.escalation))));
+  const peek = (): boolean => {
+    const statePath = stateFilePath(boardDir);
+    assertNotSymlink(boardDir, 'dir');
+    assertNotSymlink(statePath, 'file');
+    let raw: unknown;
+    try {
+      raw = readJsonStrict<unknown>(statePath);
+    } catch {
+      // Snapshot read may race with rewrite or hit corrupt JSON: fall through to authoritative locked path.
+      return true;
+    }
+    if (raw === null) return false;
+    let state: SecretaryStateFile;
+    try {
+      state = validateStateInvariants(raw);
+    } catch {
+      return true;
+    }
+    if (state.secretaryAppId !== ctx.secretaryAppId || state.ownerUnionId !== ctx.ownerUnionId) {
+      return true;
+    }
+    return Object.values(state.nodes).some(n =>
+      n.tasks.some(t => t.escalation && (hits(n, t.escalation) || inFlightHit(n, t.escalation))),
+    );
   };
-  // 绝大多数入站没有待升级任务：先只读判断，避免每条消息都拿锁写盘。
+  // 绝大多数入站没有待升级任务：先无锁只读判断，避免每条消息都拿锁写盘。
   if (!peek()) return [];
-  return withDirLock(boardDir, () => {
+  return withBoardLock(boardDir, () => {
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const cleared: string[] = [];
     let changed = false;
