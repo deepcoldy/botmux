@@ -74,6 +74,7 @@ const VIEWPORT_LINES = 40;
 const NON_PRINTING_ESCAPES = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\|\x1b\[[0-?]*[ -\/]*[@-~]|\x1b[()*+][0-9A-Za-z]|\x1b[78=>]/g;
 
 function stripAnsi(line: string): string {
+  if (!line.includes('\x1b') && !line.includes('\r')) return line;
   return line.replace(NON_PRINTING_ESCAPES, '').replace(/\r/g, '');
 }
 
@@ -84,48 +85,67 @@ function stripAnsi(line: string): string {
  *  50-row pane puts the startup menu on rows 1-11) leaves dozens of empty rows
  *  below it, and slicing first would cut the menu off. */
 function activeViewport(snapshot: string): string[] {
-  const lines = snapshot.split('\n').map(stripAnsi);
-  let end = lines.length;
-  while (end > 0 && lines[end - 1].trim() === '') end--;
-  return lines.slice(Math.max(0, end - VIEWPORT_LINES), end);
+  const rawLines = snapshot.split('\n');
+  let end = rawLines.length;
+  let lastVisible = '';
+  while (end > 0) {
+    const stripped = stripAnsi(rawLines[end - 1]);
+    if (stripped.trim() !== '') {
+      lastVisible = stripped;
+      break;
+    }
+    end--;
+  }
+  if (end === 0) return [];
+  const start = Math.max(0, end - VIEWPORT_LINES);
+  const out = new Array<string>(end - start);
+  for (let i = start; i < end - 1; i++) {
+    out[i - start] = stripAnsi(rawLines[i]);
+  }
+  out[end - 1 - start] = lastVisible;
+  return out;
 }
 
-/** A footer line as a normalised set of control hints, e.g.
+/** A footer line as a normalised, sorted key of control hints, e.g.
  *  "Press t to trust all; enter to review hooks; esc to close",
  *  "t trust all · enter review · esc close" and
  *  "t trust all  |  enter review hooks  |  esc close" all become
- *  ["esc close", "enter review hooks"|"enter review", "t trust all"]. */
-function footerHints(line: string): string[] {
+ *  "enter review hooks\nesc close\nt trust all" (or "enter review\n..."). */
+function footerHintsKey(line: string): string {
   return line
     .trim()
     .replace(/^press\s+/i, '')
     .split(/\s*(?:·|\||;|\bor\b)\s*/i)
     .map(hint => hint.trim().toLowerCase().replace(/\s+to\s+/g, ' ').replace(/\s+/g, ' '))
     .filter(Boolean)
-    .sort();
+    .sort()
+    .join('\n');
 }
 
-function footerIs(line: string, accepted: ReadonlyArray<ReadonlyArray<string>>): boolean {
-  const hints = footerHints(line).join('\n');
-  return accepted.some(set => [...set].sort().join('\n') === hints);
+function compileFooters(sets: ReadonlyArray<ReadonlyArray<string>>): ReadonlySet<string> {
+  return new Set(sets.map(set => [...set].sort().join('\n')));
 }
 
-const L1_FOOTERS = [
+function footerIs(footerKey: string, accepted: ReadonlySet<string>): boolean {
+  return accepted.has(footerKey);
+}
+
+const L1_FOOTERS = compileFooters([
   ['t trust all', 'enter review hooks', 'esc close'], // 0.147, traex 0.213
   ['t trust all', 'enter review', 'esc close'],       // codex 0.162+
-] as const;
-const L2_FOOTERS = [
+]);
+const L2_FOOTERS = compileFooters([
   ['t trust', 'esc go back'], // 0.147, traex 0.213
   ['t trust', 'esc back'],    // codex 0.162+
-] as const;
-const STARTUP_FOOTERS = [
+]);
+const STARTUP_FOOTERS = compileFooters([
   ['enter confirm', 'esc go back'], // 0.147, traex 0.213
   ['enter confirm', 'esc skip'],    // codex 0.162+
-] as const;
-const SESSION_LOCK_FOOTERS = [
+]);
+const SESSION_LOCK_FOOTERS = compileFooters([
   ['r retry', 'esc/ctrl+c/q exit', 'ctrl+o transcript'],                // traex 0.213
   ['r retry', '←/esc dashboard', 'ctrl+c/q exit', 'ctrl+o transcript'], // traex 0.214
-] as const;
+]);
 
 /** "1 hook needs review before it can run." / "2 hooks need review before they can run." */
 const PENDING_REVIEW_STATE = /\b\d+\s+hooks?\s+needs?\s+review before (?:it|they) can run\b/i;
@@ -145,17 +165,15 @@ export function isKimiCacheExpiryPage(pageType: string | undefined): pageType is
   return pageType === 'kimi cache expiry' || pageType === 'kimi cache expiry moved';
 }
 
-/** Hooks browser (level 1) or per-event detail (level 2). The startup menu is
- *  recognised separately — see classifyStuckPage. */
-export function matchHookReviewScreen(snapshot: string): 'hook review level 1' | 'hook review level 2' | undefined {
-  if (!snapshot) return undefined;
-  const trimmed = activeViewport(snapshot);
+function matchHookReviewViewport(
+  trimmed: readonly string[],
+  footerKey: string,
+): 'hook review level 1' | 'hook review level 2' | undefined {
   if (trimmed.length === 0) return undefined;
   const footerIdx = trimmed.length - 1;
-  const lastLine = trimmed[footerIdx];
   let level: 1 | 2 | undefined;
-  if (footerIs(lastLine, L1_FOOTERS)) level = 1;
-  else if (footerIs(lastLine, L2_FOOTERS)) level = 2;
+  if (footerIs(footerKey, L1_FOOTERS)) level = 1;
+  else if (footerIs(footerKey, L2_FOOTERS)) level = 2;
   if (!level) return undefined;
 
   // Nearest title above the footer, within the active region.
@@ -186,15 +204,22 @@ export function matchHookReviewScreen(snapshot: string): 'hook review level 1' |
   return /^\s*[›>»❯]?\s*Event\s+Installed\s+Active\s+Review\b/im.test(region) ? 'hook review level 1' : undefined;
 }
 
+/** Hooks browser (level 1) or per-event detail (level 2). The startup menu is
+ *  recognised separately — see classifyStuckPage. */
+export function matchHookReviewScreen(snapshot: string): 'hook review level 1' | 'hook review level 2' | undefined {
+  if (!snapshot) return undefined;
+  const trimmed = activeViewport(snapshot);
+  if (trimmed.length === 0) return undefined;
+  return matchHookReviewViewport(trimmed, footerHintsKey(trimmed[trimmed.length - 1]));
+}
+
 /** Startup three-choice menu. It owns Enter/arrow keys, so normal BotMux input
  *  must not be pasted into it. Keep the signature strict and footer-anchored to
  *  avoid treating quoted discussion text as an active menu. A custom keymap
  *  that changes the hint fails open rather than guessing. */
-function isStartupHookReviewScreen(snapshot: string): boolean {
-  if (!snapshot) return false;
-  const trimmed = activeViewport(snapshot);
+function isStartupHookReviewViewport(trimmed: readonly string[], footerKey: string): boolean {
   if (trimmed.length === 0) return false;
-  if (!footerIs(trimmed[trimmed.length - 1], STARTUP_FOOTERS)) return false;
+  if (!footerIs(footerKey, STARTUP_FOOTERS)) return false;
   const region = trimmed.slice(Math.max(0, trimmed.length - 18)).join('\n');
   // Selection cursor: › (0.147), » (codex ≥0.154), ❯ (traex), >.
   return /^\s*Hooks need review$/im.test(region)
@@ -208,9 +233,7 @@ function isStartupHookReviewScreen(snapshot: string): boolean {
  *  traecli.yaml and no .coco-migrated marker). Pasted text is consumed as
  *  keystrokes: `n` clears the selection, `4` persists "don't ask again", and
  *  Enter runs the migration. Esc = "Skip for now". */
-function isCliMigrationMenu(snapshot: string): boolean {
-  if (!snapshot) return false;
-  const trimmed = activeViewport(snapshot);
+function isCliMigrationViewport(trimmed: readonly string[]): boolean {
   if (trimmed.length === 0) return false;
   const footer = trimmed[trimmed.length - 1].trim();
   if (!/^Use ↑\/↓ to move, space to toggle, 1\/2\/3\/4 to choose, a\/n for all\/none$/.test(footer)) return false;
@@ -220,21 +243,27 @@ function isCliMigrationMenu(snapshot: string): boolean {
     && /^\s*[›>»❯]?\s*2\.\s+Skip for now$/m.test(region);
 }
 
-function isSessionLockScreen(snapshot: string): boolean {
-  const rows = activeViewport(snapshot).map(row => row.trim()).filter(Boolean);
+function isSessionLockViewport(trimmed: readonly string[], footerKey: string): boolean {
+  if (trimmed.length === 0) return false;
+  const lastRow = trimmed[trimmed.length - 1].trim();
+  const isCodexLockFooter = /^r retry\s+f fork\s+esc\/\^c\/q exit\s+\^t transcript$/.test(lastRow);
+  const isTraexLockFooter = !isCodexLockFooter && footerIs(footerKey, SESSION_LOCK_FOOTERS);
+  if (!isCodexLockFooter && !isTraexLockFooter) return false;
+
+  const rows = trimmed.map(row => row.trim()).filter(Boolean);
   // Codex 0.164 does not print the owner's PID. Its fork/exit/transcript row
   // and lowercase retry hint distinguish it from the TraeX lock screen.
   const instruction = 'Close it there and press R to continue here.';
-  if (rows.at(-2) === instruction
-    && /^🔒\uFE0F?\s+This conversation is open in another app\s+r to retry$/.test(rows.at(-3) ?? '')
-    && /^r retry\s+f fork\s+esc\/\^c\/q exit\s+\^t transcript$/.test(rows.at(-1) ?? '')) return true;
+  if (isCodexLockFooter) {
+    return rows.at(-2) === instruction
+      && /^🔒\uFE0F?\s+This conversation is open in another app\s+r to retry$/.test(rows.at(-3) ?? '');
+  }
 
   const tail = rows.slice(-4);
   return tail.length === 4
     && /^(?:🔒\uFE0F?\s+)?This conversation is open in another app(?:\s+R to Retry)?$/.test(tail[0]!)
     && /^Owner:\s+PID\s+[1-9]\d*$/.test(tail[1]!)
-    && tail[2] === instruction
-    && footerIs(tail[3]!, SESSION_LOCK_FOOTERS);
+    && tail[2] === instruction;
 }
 
 /** Which known blocking page (if any) the active screen shows, read as the
@@ -262,11 +291,14 @@ export function classifyStuckPage(snapshot: string, family: StuckPageFamily = 'c
   }
   // agy's question picker / permission dialog (utils/antigravity-blocking-page.ts).
   if (family === 'antigravity') return matchAntigravityBlockingPage(snapshot);
-  const hookPage = matchHookReviewScreen(snapshot);
+  const viewport = activeViewport(snapshot);
+  if (viewport.length === 0) return undefined;
+  const footerKey = footerHintsKey(viewport[viewport.length - 1]);
+  const hookPage = matchHookReviewViewport(viewport, footerKey);
   if (hookPage) return hookPage;
-  if (isStartupHookReviewScreen(snapshot)) return 'hook review startup';
-  if (isCliMigrationMenu(snapshot)) return 'cli migration menu';
-  if (isSessionLockScreen(snapshot)) return 'session lock';
+  if (isStartupHookReviewViewport(viewport, footerKey)) return 'hook review startup';
+  if (isCliMigrationViewport(viewport)) return 'cli migration menu';
+  if (isSessionLockViewport(viewport, footerKey)) return 'session lock';
   return undefined;
 }
 
@@ -275,8 +307,12 @@ export function classifyStuckPage(snapshot: string, family: StuckPageFamily = 'c
  * otherwise a message submit can accidentally select "Trust all" or be lost
  * before it reaches the model. Kept pure so the worker wiring is testable. */
 export function shouldHoldInputForHookReview(snapshot: string): boolean {
-  return matchHookReviewScreen(snapshot) !== undefined
-    || isStartupHookReviewScreen(snapshot);
+  if (!snapshot) return false;
+  const viewport = activeViewport(snapshot);
+  if (viewport.length === 0) return false;
+  const footerKey = footerHintsKey(viewport[viewport.length - 1]);
+  return matchHookReviewViewport(viewport, footerKey) !== undefined
+    || isStartupHookReviewViewport(viewport, footerKey);
 }
 
 /** Any known blocking page of the family (Codex family: hook review, migration

@@ -20,6 +20,7 @@
  * with this snapshot every screenshot/screen-update means there is no
  * accumulated state to drift.
  */
+import { createHash } from 'node:crypto';
 import xtermHeadless from '@xterm/headless';
 const { Terminal } = xtermHeadless;
 import { isObserveBackend } from '../adapters/backend/types.js';
@@ -32,6 +33,18 @@ export interface TransientSnapshot {
   rows: number;
   /** Raw ANSI captured from tmux capture-pane. Useful for hashing/dedup. */
   ansi: string;
+}
+
+export interface RenderedSnapshotPng extends TransientSnapshot {
+  png: Buffer;
+  content: string;
+}
+
+/** Compact dedup fingerprint for a captured viewport snapshot.
+ *  Includes dimensions (same ANSI on a resized canvas renders a different frame)
+ *  and an MD5 digest of the raw ANSI payload. */
+export function snapshotFingerprint(snap: TransientSnapshot): string {
+  return `${snap.cols}x${snap.rows}:${createHash('md5').update(snap.ansi).digest('hex')}`;
 }
 
 /** Attempt to capture a fresh ANSI snapshot from an observe backend. Returns
@@ -91,25 +104,24 @@ export function shouldCaptureScreen(opts: {
 /** Feed an ANSI snapshot into a transient xterm-headless and yield the
  *  terminal once tmux's bytes have been consumed by the parser. Caller MUST
  *  dispose() the terminal when done. */
-async function buildTransientTerminal(snap: TransientSnapshot): Promise<InstanceType<typeof Terminal>> {
-  const terminal = new Terminal({ cols: snap.cols, rows: snap.rows, allowProposedApi: true });
+export async function buildTransientTerminal(snap: TransientSnapshot): Promise<InstanceType<typeof Terminal>> {
+  // Single-frame viewport snapshots never need xterm's default 1000-row
+  // scrollback ring buffer. Strip the single trailing line terminator that
+  // tmux capture-pane appends after the last row so seeding a full-height
+  // viewport does not scroll row 0 out of a zero-scrollback buffer.
+  const terminal = new Terminal({ cols: snap.cols, rows: snap.rows, scrollback: 0, allowProposedApi: true });
+  const seed = snap.ansi.replace(/\r?\n$/, '');
   // xterm.write() with a callback resolves after the async parser has fully
   // consumed the chunk. Without awaiting this, reading the buffer can race
   // and pick up partial state mid-parse.
-  await new Promise<void>(resolve => terminal.write(snap.ansi, () => resolve()));
+  await new Promise<void>(resolve => terminal.write(seed, () => resolve()));
   return terminal;
 }
 
-/** Render a tmux pipe-pane snapshot to a PNG buffer. Returns null when the
- *  backend can't provide a snapshot — caller falls back to the legacy
- *  long-lived-renderer path. */
-export async function snapshotToPng(
-  backend: unknown,
-  fallbackCols: number,
-  fallbackRows: number,
-): Promise<{ png: Buffer; ansi: string; content: string; cols: number; rows: number } | null> {
-  const snap = tryCapturePipeSnapshot(backend, fallbackCols, fallbackRows);
-  if (!snap) return null;
+/** Render an already-captured viewport snapshot to a PNG buffer and filtered
+ *  text. Callers can deduplicate via `snapshotFingerprint(snap)` before
+ *  allocating the transient terminal and canvas. */
+export async function renderSnapshotToPng(snap: TransientSnapshot): Promise<RenderedSnapshotPng> {
   const terminal = await buildTransientTerminal(snap);
   try {
     // This is already a viewport snapshot, not a live output stream. Trailing
@@ -126,6 +138,19 @@ export async function snapshotToPng(
   } finally {
     terminal.dispose();
   }
+}
+
+/** Render a tmux pipe-pane snapshot to a PNG buffer. Returns null when the
+ *  backend can't provide a snapshot — caller falls back to the legacy
+ *  long-lived-renderer path. */
+export async function snapshotToPng(
+  backend: unknown,
+  fallbackCols: number,
+  fallbackRows: number,
+): Promise<RenderedSnapshotPng | null> {
+  const snap = tryCapturePipeSnapshot(backend, fallbackCols, fallbackRows);
+  if (!snap) return null;
+  return renderSnapshotToPng(snap);
 }
 
 /** Render a tmux pipe-pane snapshot to filtered text (drops the bare prompt
