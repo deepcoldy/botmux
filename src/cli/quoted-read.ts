@@ -2,6 +2,7 @@ import { getQuotedMessageDetail, renderQuotedMessage, type ExpandMergeForwardFn,
 import { mapHistoryReads } from './history-read.js';
 import { withMessageReadContext } from '../im/lark/message-read-context.js';
 import type { MessageResource } from '../im/lark/message-parser.js';
+import type { ResourceDownloadRefusal } from '../core/session-manager.js';
 import type { LarkAttachment } from '../types.js';
 
 interface QuotedReadOptions {
@@ -16,6 +17,7 @@ interface QuotedReadOptions {
 export type QuotedReadMessage = RenderedQuotedMessage & {
   attachments?: LarkAttachment[];
   needLogin?: boolean;
+  attachmentRefusals?: ResourceDownloadRefusal[];
   cardJson?: unknown;
   rawContent?: string;
   attachmentDownloadSkipped?: boolean;
@@ -54,7 +56,7 @@ export async function readQuotedMessages(
     getMessageDetail: Parameters<typeof getQuotedMessageDetail>[2];
     expandMergeForward: ExpandMergeForwardFn;
     resolveMergedCard: ResolveMergedCardFn;
-    downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean }>;
+    downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean; refusals?: ResourceDownloadRefusal[] }>;
     decorate: (message: QuotedReadMessage) => Promise<unknown>;
     /** Authoritative per-chat policy check. When installed, every message and
      *  every merge-forward descendant must be allowed; a missing/unprovable
@@ -91,6 +93,7 @@ export async function readQuotedMessages(
             const downloaded = await deps.downloadResources(appId, messageId, message.resources);
             message.attachments = downloaded.attachments;
             if (downloaded.needLogin) message.needLogin = true;
+            if (downloaded.refusals?.length) message.attachmentRefusals = downloaded.refusals;
           } else message.attachmentDownloadSkipped = true;
         }
         return { messageId, message: await deps.decorate(message) };

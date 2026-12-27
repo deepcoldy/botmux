@@ -33,6 +33,7 @@ function hasDaemonBufferedInput(ds: DaemonSession): boolean {
     || ds.pendingRawInput !== undefined
     || ds.pendingFollowUpInput !== undefined
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || ds.pendingCodexAppText !== undefined
     || (ds.pendingCodexAppFollowUps?.length ?? 0) > 0

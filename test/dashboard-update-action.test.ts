@@ -11,6 +11,7 @@ import {
   classifyOtherUpdate,
   observedInstallCompleted,
   pollUpdateStatus,
+  fetchBotmuxUpdate,
   type BinaryUpdateStatus,
 } from '../src/dashboard/web/update-action.js';
 
@@ -19,6 +20,32 @@ function json(status: number, body: unknown): Response {
 }
 
 describe('dashboard update and restart action', () => {
+  it('waits for a background install beyond the gateway budget before restarting', async () => {
+    vi.useFakeTimers();
+    try {
+      let installed = false;
+      const paths: string[] = [];
+      const fetchImpl = vi.fn(async (path: string) => {
+        paths.push(path);
+        if (path.startsWith('/api/update/run')) return json(202, { ok: true, operationId: 'update-test' });
+        if (path.startsWith('/api/update/operations/')) return json(200, installed ? {
+          ok: true, operationId: 'update-test', state: 'completed',
+          result: { status: 200, body: { ok: true, oldVersion: '3.91.0', newVersion: '3.94.0', changed: true } },
+        } : { ok: true, operationId: 'update-test', state: 'running' });
+        if (path === '/api/update/restart') return json(202, { ok: true });
+        throw new Error('unexpected request: ' + path);
+      });
+      const result = updateAndRestartBotmux(fetchImpl).then(value => ({ value }), error => ({ error: error.message }));
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(paths).not.toContain('/api/update/restart');
+      installed = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toMatchObject({ value: { newVersion: '3.94.0', restarted: true } });
+      expect(paths.filter(path => path.startsWith('/api/update/run'))).toHaveLength(1);
+      expect(paths.filter(path => path === '/api/update/restart')).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('installs first, then restarts with the installed version delta', async () => {
     const fetchImpl = vi.fn()
       .mockResolvedValueOnce(json(200, {
@@ -37,12 +64,14 @@ describe('dashboard update and restart action', () => {
       restarted: true,
     });
     expect(phases).toEqual(['updating', 'restarting']);
-    expect(fetchImpl).toHaveBeenNthCalledWith(1, '/api/update/run', { method: 'POST' });
-    expect(fetchImpl).toHaveBeenNthCalledWith(2, '/api/update/restart', {
+    expect(fetchImpl).toHaveBeenNthCalledWith(1,
+      expect.stringMatching(/^\/api\/update\/run\?async=1&operationId=[a-f0-9-]+$/),
+      expect.objectContaining({ method: 'POST' }));
+    expect(fetchImpl).toHaveBeenNthCalledWith(2, '/api/update/restart', expect.objectContaining({
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ update: { oldVersion: '3.0.0', newVersion: '3.1.0' } }),
-    });
+    }));
   });
 
   it('still restarts when another updater already installed the latest version', async () => {
@@ -74,7 +103,9 @@ describe('dashboard update and restart action', () => {
       oldVersion: '3.48.0', newVersion: '3.48.0', changed: false, restarted: false,
     });
     expect(phases).toEqual(['updating']);
-    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith('/api/update/run', { method: 'POST' });
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/^\/api\/update\/run\?async=1&operationId=[a-f0-9-]+$/),
+      expect.objectContaining({ method: 'POST' }));
   });
 
   it('still restarts a same-version rebuild that requires a restart', async () => {
@@ -316,6 +347,118 @@ describe('observedInstallCompleted — install state, never a reload gate', () =
     expect(observedInstallCompleted(
       { current: '3.41.0', latest: '3.40.0', behind: false }, '3.41.0', true,
     )).toBe(false);
+  });
+});
+
+describe('background update result recovery', () => {
+  it.each(['gateway', 'network', 'proxy'])('recovers a lost %s acknowledgement without replaying installation', async kind => {
+    vi.useFakeTimers();
+    try {
+      let id = '';
+      let installed = false;
+      let reads = 0;
+      const writes: string[] = [];
+      const fetchImpl = async (path: string): Promise<Response> => {
+        if (path.startsWith('/api/update/run')) {
+          writes.push(path);
+          id = new URL(path, 'http://dashboard.test').searchParams.get('operationId')!;
+          if (kind === 'network') throw new TypeError('Failed to fetch');
+          if (kind === 'proxy') return json(502, { ok: false, error: 'proxy_failed', detail: 'EOF' });
+          return new Response('<h1>Gateway Timeout</h1>', { status: 504 });
+        }
+        expect(path).toBe('/api/update/operations/' + id);
+        reads++;
+        if (reads === 1) return json(404, { ok: false, error: 'update_operation_not_found' });
+        if (reads === 2) return json(503, { ok: false, error: 'unavailable' });
+        return json(200, installed ? {
+          ok: true, operationId: id, state: 'completed',
+          result: { status: 200, body: { ok: true, newVersion: '3.94.0', changed: true } },
+        } : { ok: true, operationId: id, state: 'running' });
+      };
+      const pending = fetchBotmuxUpdate(fetchImpl);
+      await vi.advanceTimersByTimeAsync(61_000);
+      installed = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      const response = await pending;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, newVersion: '3.94.0' });
+      expect(writes).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('reports an unconfirmed result when the host keeps losing its result, without another install', async () => {
+    vi.useFakeTimers();
+    try {
+      let writes = 0;
+      const fetchImpl = async (path: string): Promise<Response> => {
+        if (path.startsWith('/api/update/run')) { writes++; throw new TypeError('Failed to fetch'); }
+        return json(404, { ok: false, error: 'update_operation_not_found' });
+      };
+      const result = fetchBotmuxUpdate(fetchImpl).catch(error => error);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(await result).toMatchObject({ code: 'update_result_unknown' });
+      expect(writes).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('stops polling immediately when the operation result endpoint rejects auth', async () => {
+    const fetchImpl = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/update/run')) {
+        return json(202, { ok: true, operationId: 'update-test' });
+      }
+      return json(401, { ok: false, error: 'unauthorized' });
+    });
+    await expect(fetchBotmuxUpdate(fetchImpl)).rejects.toMatchObject({ code: 'update_result_unknown' });
+    expect(fetchImpl.mock.calls.filter(([path]) => path.startsWith('/api/update/operations/'))).toHaveLength(1);
+  });
+
+  it('keeps a completed installer failure as a failure and does not restart', async () => {
+    let id = '';
+    const paths: string[] = [];
+    const fetchImpl = async (path: string): Promise<Response> => {
+      paths.push(path);
+      if (path.startsWith('/api/update/run')) {
+        id = new URL(path, 'http://dashboard.test').searchParams.get('operationId')!;
+        return json(202, { ok: true, operationId: id });
+      }
+      return json(200, { ok: true, operationId: id, state: 'completed',
+        result: { status: 500, body: { ok: false, error: 'install_failed', detail: 'checksum mismatch' } } });
+    };
+    await expect(updateAndRestartBotmux(fetchImpl)).rejects.toThrow('checksum mismatch');
+    expect(paths).not.toContain('/api/update/restart');
+  });
+
+  it('bounds hung reads and clears pending timers when the overall result is unknown', async () => {
+    vi.useFakeTimers();
+    try {
+      let id = '';
+      let reads = 0;
+      const fetchImpl = async (path: string): Promise<Response> => {
+        if (path.startsWith('/api/update/run')) {
+          id = new URL(path, 'http://dashboard.test').searchParams.get('operationId')!;
+          return json(202, { ok: true, operationId: id });
+        }
+        if (++reads === 1) return json(200, { ok: true, operationId: id, state: 'running' });
+        return new Promise(() => {});
+      };
+      const result = fetchBotmuxUpdate(fetchImpl).catch(error => error);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(await result).toMatchObject({ code: 'update_result_unknown' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([200, 504])('preserves installed success when restart returns an unreadable HTTP %s response', async status => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(json(200, { ok: true, oldVersion: '3.91.0', newVersion: '3.94.0', changed: true }))
+      .mockResolvedValueOnce(new Response('<h1>Gateway response</h1>', { status }));
+    await expect(updateAndRestartBotmux(fetchImpl)).resolves.toMatchObject({
+      oldVersion: '3.91.0', newVersion: '3.94.0', changed: true,
+      restarted: false, restartUnconfirmed: true, restartError: expect.any(String),
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 });
 
