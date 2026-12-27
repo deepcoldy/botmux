@@ -1,5 +1,28 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  copyFileSync,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { rm } from 'node:fs/promises';
 import type { ChildProcess } from 'node:child_process';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
@@ -107,18 +130,108 @@ function sessionTempRoot(cacheRoot: string = sessionTempCacheRoot()): string {
  * secrets (the alias it holds does). Only the three facts that would mean
  * someone else owns the path stay fatal — see below.
  */
+function isStrictSubpath(parentPhysical: string, candidatePhysical: string): boolean {
+  const rel = relative(parentPhysical, candidatePhysical);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isSameInode(a: { dev: number; ino: number }, b: { dev: number; ino: number }): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Verify that `dirPath` is a real, non-symlink directory owned by the current
+ * uid. When `tightenMode` is true, any wider permission or special bit
+ * (including 0o7000 SUID/SGID/sticky) is tightened back to 0o700.
+ */
+function assertPrivateOwnedDir(
+  dirPath: string,
+  opts: { tightenMode?: boolean; errorMessage?: string } = {},
+): void {
+  const entry = lstatSync(dirPath);
+  const uid = process.getuid?.();
+  if (!entry.isDirectory() || entry.isSymbolicLink() || (uid !== undefined && entry.uid !== uid)) {
+    throw new Error(opts.errorMessage ?? `session temp path is not a real directory: ${dirPath}`);
+  }
+  if (opts.tightenMode && process.platform !== 'win32' && (entry.mode & 0o7777) !== 0o700) {
+    chmodSync(dirPath, 0o700);
+  }
+}
+
+/**
+ * Verify that `profileDir` (and optional `leafPath`) are real owned directories
+ * without symlinks whose canonical physical paths remain strictly inside
+ * `cacheRootPhysical`.
+ */
+function assertDirContainedInRoot(
+  cacheRootPhysical: string,
+  profileDir: string,
+  leafPath?: string,
+  opts: { allowMissingLeaf?: boolean } = {},
+): void {
+  const rootPhys = resolve(cacheRootPhysical);
+  const uid = process.getuid?.();
+  const profileStat = lstatSync(profileDir);
+  if (!profileStat.isDirectory() || profileStat.isSymbolicLink() || (uid !== undefined && profileStat.uid !== uid)) {
+    throw new Error(`session temp profile path is not a real directory: ${profileDir}`);
+  }
+  const profilePhys = realpathSync(profileDir);
+  if (!isStrictSubpath(rootPhys, profilePhys)) {
+    throw new Error(`session temp profile path escapes cache root: ${profileDir}`);
+  }
+  if (leafPath === undefined) return;
+  if (resolve(dirname(leafPath)) !== resolve(profileDir)) {
+    throw new Error(`session temp path escapes profile directory: ${leafPath}`);
+  }
+  let leafStat;
+  try {
+    leafStat = lstatSync(leafPath);
+  } catch (error) {
+    if (opts.allowMissingLeaf && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (!leafStat.isDirectory() || leafStat.isSymbolicLink() || (uid !== undefined && leafStat.uid !== uid)) {
+    throw new Error(`session temp path is not a real directory: ${leafPath}`);
+  }
+  const leafPhys = realpathSync(leafPath);
+  if (!isStrictSubpath(profilePhys, leafPhys)) {
+    throw new Error(`session temp path escapes profile directory: ${leafPath}`);
+  }
+}
+
+/**
+ * Resolve symlinks for `targetPath`, falling back to canonicalizing the longest
+ * existing ancestor when the leaf does not exist yet.
+ */
+function resolvePhysicalPath(targetPath: string): string {
+  const absolute = resolve(targetPath);
+  const missingSegments: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return missingSegments.length === 0 ? real : join(real, ...missingSegments.reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return absolute;
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      missingSegments.push(current.slice(parent.length).replace(/^[/\\]+/, ''));
+      current = parent;
+    }
+  }
+}
+
 function ensureSessionTempHub(hub: string): void {
-  const uid = process.getuid!();
   try { mkdirSync(hub, { mode: 0o700 }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  const entry = lstatSync(hub);
   // Someone else's directory, or a symlink to one: fail closed rather than
   // chmod a path we do not own (and rather than write aliases through a link).
-  if (!entry.isDirectory() || entry.isSymbolicLink() || entry.uid !== uid) {
-    throw new Error(`session temp alias parent is not a private owned directory: ${hub}`);
-  }
-  // Widened by the wrapper's `mkdir -p`: ours to tighten back down.
-  if ((entry.mode & 0o777) !== 0o700) chmodSync(hub, 0o700);
+  // Widened by the wrapper's `mkdir -p` (or special bits): ours to tighten back down.
+  assertPrivateOwnedDir(hub, {
+    tightenMode: true,
+    errorMessage: `session temp alias parent is not a private owned directory: ${hub}`,
+  });
 }
 
 /**
@@ -188,95 +301,287 @@ function ensureSessionTempAlias(alias: string, cache: string): void {
  * this runs on, and unlike a lock FILE it needs no cleanup contract: a crashed
  * holder's directory is cleared by the next one that notices it is stale.
  */
-function adoptDirectoryOntoCacheRoot(alias: string, target: string): void {
-  mkdirSync(target, { recursive: true, mode: 0o700 });
-  withAdoptionLock(alias, () => {
+export function adoptDirectoryOntoCacheRoot(
+  alias: string,
+  target: string,
+  opts: { forceCopy?: boolean; staleMs?: number } = {},
+): void {
+  ensureDefaultCacheRootDir(target);
+  withAdoptionLock(alias, heartbeat => {
     // Another process may have finished the whole adoption while we waited.
     const entry = lstatSync(alias);
     if (entry.isSymbolicLink()) return;
-    mergeIntoCacheRoot(alias, target);
-    try { rmdirSync(alias); } catch { /* not empty (a concurrent writer won): reported below */ }
+    if (!entry.isDirectory() || (process.getuid && entry.uid !== process.getuid())) {
+      throw new Error(`session temp alias does not point to its cache directory: ${alias}`);
+    }
+    mergeIntoCacheRoot(alias, target, heartbeat, opts.forceCopy);
+    let aliasAfter;
+    try { aliasAfter = lstatSync(alias); } catch { aliasAfter = undefined; }
+    if (aliasAfter && aliasAfter.isDirectory() && !aliasAfter.isSymbolicLink()) {
+      try { rmdirSync(alias); } catch { /* not empty (a concurrent writer won): reported below */ }
+    }
     // A concurrent first-writer may have linked it (or re-created the directory)
     // between the rmdir and here; EEXIST is not an error, the check follows.
     try { symlinkSync(target, alias, 'dir'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  });
+  }, { staleMs: opts.staleMs });
   const link = lstatSync(alias);
-  if (!link.isSymbolicLink() || link.uid !== process.getuid!() || readlinkSync(alias) !== target) {
+  if (!link.isSymbolicLink() || (process.getuid && link.uid !== process.getuid()) || readlinkSync(alias) !== target) {
     throw new Error(`session temp alias does not point to its cache directory: ${alias}`);
   }
 }
 
 const ADOPTION_LOCK_STALE_MS = 60_000;
+const SESSION_TEMP_LOCK_OWNER_FILE = 'owner';
+const LOCK_EVICT_STALE_MS = 10_000;
 
-/** Run `body` holding an exclusive lock next to the alias. */
-function withAdoptionLock(alias: string, body: () => void): void {
-  const lock = `${alias}.adopt-lock`;
-  const deadline = Date.now() + ADOPTION_LOCK_STALE_MS;
+function readOwnedLockToken(lockPath: string): string | undefined {
+  let lockStat;
+  try { lockStat = lstatSync(lockPath); } catch { return undefined; }
+  if (!lockStat.isDirectory() || lockStat.isSymbolicLink()) return undefined;
+  const ownerFile = join(lockPath, SESSION_TEMP_LOCK_OWNER_FILE);
+  let ownerStat;
+  try { ownerStat = lstatSync(ownerFile); } catch { return undefined; }
+  if (!ownerStat.isFile() || ownerStat.isSymbolicLink()) return undefined;
+  try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
+}
+
+/**
+ * Serialize stale-lock eviction and owner-checked release through an adjacent
+ * lightweight empty directory (`${lockPath}.evict`) so two concurrent reclaimers
+ * or a stalled releaser can never unlink a successor's freshly acquired lock.
+ */
+function withLockEvictGuard<T>(
+  lockPath: string,
+  body: () => T,
+  opts: { maxWaitMs?: number } = {},
+): { acquired: true; value: T } | { acquired: false } {
+  const evictLock = `${lockPath}.evict`;
+  const deadline = Date.now() + (opts.maxWaitMs ?? 0);
   for (;;) {
     try {
-      mkdirSync(lock, { mode: 0o700 });
+      mkdirSync(evictLock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return { acquired: false };
+      let evictStat;
+      try { evictStat = lstatSync(evictLock); } catch { continue; }
+      if (evictStat.isDirectory() && !evictStat.isSymbolicLink() && Date.now() - evictStat.mtimeMs > LOCK_EVICT_STALE_MS) {
+        try { rmdirSync(evictLock); } catch { /* raced */ }
+        continue;
+      }
+      if (Date.now() >= deadline) return { acquired: false };
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  try {
+    return { acquired: true, value: body() };
+  } finally {
+    try { rmdirSync(evictLock); } catch { /* best effort */ }
+  }
+}
+
+/**
+ * Reclaim an expired lock directory safely under `${lockPath}.evict`,
+ * re-verifying inside the evict guard that the target is still a real owned
+ * directory, still exceeds `staleMs`, and (when provided) still matches the
+ * previously observed `(dev, ino, mtimeMs)` fingerprint.
+ */
+export function tryReclaimStaleLock(
+  lockPath: string,
+  staleMs: number,
+  now?: number,
+  observed?: { dev: number; ino: number; mtimeMs: number },
+): boolean {
+  const result = withLockEvictGuard(lockPath, () => {
+    let stat;
+    try { stat = lstatSync(lockPath); } catch { return false; }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined && stat.uid !== uid) return false;
+    if (observed && (stat.dev !== observed.dev || stat.ino !== observed.ino || stat.mtimeMs !== observed.mtimeMs)) {
+      return false;
+    }
+    const checkNow = now ?? Date.now();
+    if (checkNow - stat.mtimeMs <= staleMs) return false;
+    try {
+      rmSync(lockPath, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  return result.acquired ? result.value : false;
+}
+
+function releaseOwnedLock(lockPath: string, token: string): void {
+  withLockEvictGuard(lockPath, () => {
+    if (readOwnedLockToken(lockPath) === token) {
+      try { rmSync(lockPath, { recursive: true, force: true }); } catch { /* next claimant handles a stale lock */ }
+    }
+  }, { maxWaitMs: 200 });
+}
+
+function withDirectoryLock<T>(
+  lockPath: string,
+  staleMs: number,
+  label: string,
+  body: (heartbeat: () => void) => T,
+): T {
+  const ownerFile = join(lockPath, SESSION_TEMP_LOCK_OWNER_FILE);
+  const token = `${process.pid}-${randomBytes(12).toString('hex')}`;
+  const deadline = Date.now() + Math.max(staleMs, 100);
+  const uid = process.getuid?.();
+  for (;;) {
+    try {
+      mkdirSync(lockPath, { mode: 0o700 });
+      try {
+        writeFileSync(ownerFile, token, { mode: 0o600, flag: 'wx' });
+      } catch (error) {
+        // Only remove an empty directory we created; never rmSync a successor's lock.
+        try { rmdirSync(lockPath); } catch { /* non-empty or already reclaimed */ }
+        throw error;
+      }
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      // A holder that died mid-adoption must not wedge every future boot.
-      // Its tree is the one under `alias`, so anything older than the window
-      // below belongs to a process that is gone (adoption is a local rename or
-      // copy, not a network wait).
-      let ageMs = 0;
-      try { ageMs = Date.now() - lstatSync(lock).mtimeMs; } catch { continue; }
-      if (ageMs > ADOPTION_LOCK_STALE_MS) {
-        try { rmSync(lock, { recursive: true, force: true }); } catch { /* raced */ }
+      let stat;
+      try { stat = lstatSync(lockPath); } catch { continue; }
+      if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) {
+        throw new Error(`${label} lock is not a private owned directory: ${lockPath}`);
+      }
+      if (Date.now() - stat.mtimeMs > staleMs) {
+        tryReclaimStaleLock(lockPath, staleMs, undefined, { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs });
         continue;
       }
-      if (Date.now() > deadline) throw new Error(`session temp alias adoption is locked: ${lock}`);
-      // Short spins: the critical section is a handful of renames.
+      if (Date.now() > deadline) throw new Error(`${label} is locked: ${lockPath}`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
-  try { body(); }
-  finally { try { rmSync(lock, { recursive: true, force: true }); } catch { /* best effort */ } }
+  const heartbeat = () => {
+    if (readOwnedLockToken(lockPath) !== token) {
+      throw new Error(`${label} lock ownership lost: ${lockPath}`);
+    }
+    const now = new Date();
+    utimesSync(lockPath, now, now);
+  };
+  try { return body(heartbeat); }
+  finally { releaseOwnedLock(lockPath, token); }
+}
+
+/** Run `body` holding an exclusive owner-verified lock next to the alias. */
+export function withAdoptionLock<T>(
+  alias: string,
+  body: (heartbeat: () => void) => T,
+  opts: { staleMs?: number } = {},
+): T {
+  return withDirectoryLock(
+    `${alias}.adopt-lock`,
+    opts.staleMs ?? ADOPTION_LOCK_STALE_MS,
+    'session temp alias adoption',
+    body,
+  );
+}
+
+function removeAdoptedSource(source: string): void {
+  try {
+    rmSync(source, { recursive: true, force: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOTEMPTY') return;
+    try {
+      makeSessionTempTreeWritable(source);
+      rmSync(source, { recursive: true, force: true });
+    } catch { /* best effort */ }
+  }
 }
 
 /** Merge every entry under `from` into `to`, recursing where both are dirs. */
-function mergeIntoCacheRoot(from: string, to: string): void {
+export function mergeIntoCacheRoot(
+  from: string,
+  to: string,
+  heartbeat?: () => void,
+  forceCopy = false,
+): void {
+  let fromStat;
+  try { fromStat = lstatSync(from); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  // If a concurrent process already replaced `from` (or an ancestor) with a
+  // symlink to `to`, stop immediately rather than deleting our own cache data.
+  if (fromStat.isSymbolicLink() || !fromStat.isDirectory()) return;
+  let toStat;
+  try { toStat = lstatSync(to); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (isSameInode(fromStat, toStat)) return;
+  try {
+    if (realpathSync(from) === realpathSync(to)) return;
+  } catch { /* fallback to per-entry inode checks */ }
+  const uid = process.getuid?.();
+  if (
+    process.platform !== 'win32'
+    && (uid === undefined || fromStat.uid === uid)
+    && (fromStat.mode & 0o700) !== 0o700
+  ) {
+    let fromFd: number | undefined;
+    try {
+      fromFd = openSync(from, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      const stat = fstatSync(fromFd);
+      if (stat.isDirectory()) fchmodSync(fromFd, (stat.mode & 0o0777) | 0o700);
+    } catch { /* best effort */ }
+    finally { if (fromFd !== undefined) try { closeSync(fromFd); } catch { /* best effort */ } }
+  }
+
   let names: string[];
   try { names = readdirSync(from); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
+  let processed = 0;
   for (const name of names) {
+    if (++processed % 64 === 0) heartbeat?.();
     const source = join(from, name);
     const destination = join(to, name);
-    // `from` can resolve INTO `to` if a concurrent adoption already replaced
-    // the alias with a symlink to the cache root while this walk was running:
-    // the two names are then the same entry, and "merge source into itself"
-    // would delete what it was carrying. Stop instead — the other process has
-    // finished the job.
-    if (resolve(source) === resolve(destination)) continue;
-    if (!existsSync(destination)) {
-      moveEntry(source, destination);
-      continue;
-    }
-    // Both names exist. Two directories still have to be merged, or the /tmp
-    // side's children are lost with the directory that held them.
-    let sourceEntry, destinationEntry;
+    let sourceEntry;
     try { sourceEntry = lstatSync(source); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw error;
     }
-    if (existsSync(destination)) { destinationEntry = lstatSync(destination); } else continue;
-    if (sourceEntry.isDirectory() && !sourceEntry.isSymbolicLink()
-      && destinationEntry.isDirectory() && !destinationEntry.isSymbolicLink()) {
-      // Same hazard one level down: the resolved paths can coincide here too.
-      if (resolve(source) === resolve(destination)) continue;
-      mergeIntoCacheRoot(source, destination);
-      try { rmdirSync(source); } catch { /* raced with a writer; the parent rmdir reports leftovers */ }
+    // Use lstatSync rather than existsSync so dangling symlinks at `destination`
+    // are detected as existing entries and never followed as write targets.
+    let destinationEntry;
+    try { destinationEntry = lstatSync(destination); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (!destinationEntry) {
+      moveEntry(source, destination, heartbeat, forceCopy);
       continue;
     }
-    // A genuine name collision at the same level (a file, a symlink, or
-    // dir-vs-file): the cache copy is the one published paths point at.
-    try { rmSync(source, { recursive: true, force: true }); } catch { /* best effort */ }
+    // Same underlying inode (e.g. `alias` was replaced by a symlink to `cacheRoot`
+    // mid-walk): never treat this as a collision and never delete `source`.
+    if (isSameInode(sourceEntry, destinationEntry)) continue;
+    // Both names exist and are distinct real directories: merge recursively so
+    // the /tmp side's unique children are preserved.
+    if (sourceEntry.isDirectory() && !sourceEntry.isSymbolicLink()
+      && destinationEntry.isDirectory() && !destinationEntry.isSymbolicLink()) {
+      mergeIntoCacheRoot(source, destination, heartbeat, forceCopy);
+      // Re-verify before removing the now-empty source directory.
+      let recheckedFrom, recheckedSource;
+      try {
+        recheckedFrom = lstatSync(from);
+        recheckedSource = lstatSync(source);
+      } catch { continue; }
+      if (!recheckedFrom.isSymbolicLink() && !isSameInode(recheckedSource, destinationEntry)) {
+        try { rmdirSync(source); } catch { /* raced with a writer; parent reports leftovers */ }
+      }
+      continue;
+    }
+    // A genuine distinct-inode collision at the same level (file, symlink,
+    // dangling symlink, or dir-vs-file): keep the destination and drop source.
+    removeAdoptedSource(source);
   }
 }
 
@@ -291,16 +596,18 @@ function mergeIntoCacheRoot(from: string, to: string): void {
  * nothing that matters, and a failure here must not leave the caller believing
  * a tmpfs tree is the session's home.
  */
-function moveEntry(from: string, to: string): void {
-  try { renameSync(from, to); return; }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    // Gone already: another process adopted it. Nothing left to do.
-    if (code === 'ENOENT') return;
-    if (code !== 'EXDEV') throw error;
+function moveEntry(from: string, to: string, heartbeat?: () => void, forceCopy = false): void {
+  if (!forceCopy) {
+    try { renameSync(from, to); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // Gone already: another process adopted it. Nothing left to do.
+      if (code === 'ENOENT') return;
+      if (code !== 'EXDEV') throw error;
+    }
   }
-  copyEntry(from, to);
-  try { rmSync(from, { recursive: true, force: true }); } catch { /* best effort */ }
+  copyEntry(from, to, heartbeat);
+  removeAdoptedSource(from);
 }
 
 /**
@@ -336,11 +643,38 @@ function moveEntry(from: string, to: string): void {
  * blocking inside the adoption lock or failing the adoption — that is what
  * turned a stale entry into a permanently unbootable host.
  */
-function copyEntry(from: string, to: string): void {
-  const entry = lstatSync(from);
+function copyEntry(from: string, to: string, heartbeat?: () => void, state = { count: 0 }): void {
+  if (++state.count % 64 === 0) heartbeat?.();
+  let entry;
+  try { entry = lstatSync(from); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
   if (entry.isDirectory()) {
-    mkdirSync(to, { mode: entry.mode & 0o777 });
-    for (const name of readdirSync(from)) copyEntry(join(from, name), join(to, name));
+    // Always create with 0o700 first so readonly source directories (e.g. 0o500)
+    // can receive their children before tightening back to their owner mode.
+    try {
+      mkdirSync(to, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const existing = lstatSync(to);
+      if (!existing.isDirectory() || existing.isSymbolicLink()) return;
+    }
+    let names: string[];
+    try { names = readdirSync(from); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    for (const name of names) copyEntry(join(from, name), join(to, name), heartbeat, state);
+    const ownerMode = entry.mode & 0o700;
+    if (process.platform !== 'win32' && ownerMode !== 0o700) {
+      let dirFd: number | undefined;
+      try {
+        dirFd = openSync(to, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+        if (fstatSync(dirFd).isDirectory()) fchmodSync(dirFd, ownerMode);
+      } catch { /* best effort */ }
+      finally { if (dirFd !== undefined) try { closeSync(dirFd); } catch { /* best effort */ } }
+    }
     return;
   }
   // Symlinks inside a session scratch are the CLI's own (a sandbox view);
@@ -350,8 +684,39 @@ function copyEntry(from: string, to: string): void {
     return;
   }
   if (!entry.isFile()) return; // FIFO, socket, device: see above
-  copyFileSync(from, to);
-  try { chmodSync(to, entry.mode & 0o777); } catch { /* best effort */ }
+  // COPYFILE_EXCL refuses to overwrite an existing destination or follow a
+  // dangling symlink to create an external file.
+  try {
+    copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+    throw error;
+  }
+  if (process.platform !== 'win32') {
+    const ownerMode = entry.mode & 0o700;
+    let fd: number | undefined;
+    try {
+      fd = openSync(to, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      if (fstatSync(fd).isFile()) fchmodSync(fd, ownerMode);
+    } catch { /* best effort */ }
+    finally { if (fd !== undefined) try { closeSync(fd); } catch { /* best effort */ } }
+  }
+}
+
+function ensureDefaultCacheRootDir(cacheRoot: string): void {
+  try {
+    const existing = lstatSync(cacheRoot);
+    if (!existing.isDirectory() || existing.isSymbolicLink()) {
+      throw new Error(`session temp cache root is not a real directory: ${cacheRoot}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+  }
+  assertPrivateOwnedDir(cacheRoot, {
+    tightenMode: true,
+    errorMessage: `session temp cache root is not a private owned directory: ${cacheRoot}`,
+  });
 }
 
 function ensureSessionTempRoot(location: SessionTempLocation = sessionTempLocation()): void {
@@ -369,7 +734,7 @@ function ensureSessionTempRoot(location: SessionTempLocation = sessionTempLocati
   const hub = sessionTempHub();
   if (!hub) return;
   ensureSessionTempHub(hub);
-  if (!location.custom) mkdirSync(location.cacheRoot, { recursive: true, mode: 0o700 });
+  if (!location.custom) ensureDefaultCacheRootDir(location.cacheRoot);
   ensureSessionTempAlias(location.root, location.cacheRoot);
 }
 
@@ -476,51 +841,82 @@ export function sessionTempDir(dataDir: string, sessionId: string, root: string 
 /** Create and validate the session scratch directory before exposing it. */
 export function ensureSessionTempDir(dataDir: string, sessionId: string, root?: string): string {
   let path: string;
+  let effectiveRoot: string;
+  let rootIsAlias = false;
   if (root === undefined) {
     const location = sessionTempLocation();
     ensureSessionTempRoot(location);
+    effectiveRoot = location.root;
+    rootIsAlias = !!sessionTempHub();
     path = sessionTempDir(dataDir, sessionId, location.root);
   } else {
     const location = sessionTempLocation();
-    if (root === location.root) ensureSessionTempRoot(location);
+    if (root === location.root) {
+      ensureSessionTempRoot(location);
+      rootIsAlias = !!sessionTempHub();
+    }
+    effectiveRoot = root;
     path = sessionTempDir(dataDir, sessionId, root);
   }
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  if (!rootIsAlias) {
+    ensureDefaultCacheRootDir(effectiveRoot);
+  }
+  const rootPhysical = realpathSync(effectiveRoot);
+  const profileDir = dirname(path);
+  const ensureProfileDir = (): void => {
+    try { mkdirSync(profileDir, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    assertPrivateOwnedDir(profileDir, {
+      tightenMode: true,
+      errorMessage: `session temp profile path is not a real directory: ${profileDir}`,
+    });
+    assertDirContainedInRoot(rootPhysical, profileDir);
+  };
+  ensureProfileDir();
   return withSessionTempClaimLock(path, () => {
+    ensureProfileDir();
     let existed = true;
     try {
-      const existing = lstatSync(path);
-      if (!existing.isDirectory() || existing.isSymbolicLink()) {
-        throw new Error(`session temp path is not a real directory: ${path}`);
-      }
+      assertPrivateOwnedDir(path, {
+        tightenMode: true,
+        errorMessage: `session temp path is not a real directory: ${path}`,
+      });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       existed = false;
     }
     if (existed) {
+      assertDirContainedInRoot(rootPhysical, profileDir, path);
       // Fresh mtime = "just claimed": the orphan sweep's grace window then covers
       // a resume that lands after the sweep read the store.
       try { const now = new Date(); utimesSync(path, now, now); } catch { /* best-effort */ }
     } else {
-      try { mkdirSync(path, { recursive: true, mode: 0o700 }); }
+      try { mkdirSync(path, { mode: 0o700 }); }
       catch (error) {
         // The sweep may rmdir an empty profile between our parent and leaf mkdir.
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        mkdirSync(path, { recursive: true, mode: 0o700 });
+        ensureProfileDir();
+        mkdirSync(path, { mode: 0o700 });
       }
-      const stat = lstatSync(path);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) {
-        throw new Error(`session temp path is not a real directory: ${path}`);
-      }
+      assertPrivateOwnedDir(path, {
+        tightenMode: true,
+        errorMessage: `session temp path is not a real directory: ${path}`,
+      });
+      assertDirContainedInRoot(rootPhysical, profileDir, path);
     }
-    writeProfileDataDirMarker(dirname(path), dataDir);
+    writeProfileDataDirMarker(profileDir, dataDir);
     return path;
   });
 }
 
 function writeProfileDataDirMarker(profileDir: string, dataDir: string): void {
   const marker = join(profileDir, PROFILE_DATA_DIR_MARKER);
-  if (existsSync(marker)) return;
+  try {
+    lstatSync(marker);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
+  }
   try { writeFileSync(marker, `${resolve(dataDir)}\n`, { mode: 0o600, flag: 'wx' }); }
   catch { /* best-effort: a concurrent writer won; without a marker only emptiness is decidable */ }
 }
@@ -592,7 +988,7 @@ export async function cleanupSessionTempDir(
       sessionTempDir(dataDir, sessionId, cache),
       join(cache, sessionTempProfile(dataDir, 16), sessionTempSegment(sessionId)),
     ]) {
-      try { await retireSessionTempPath(path, options.beforeRetire); }
+      try { await retireSessionTempPath(path, options.beforeRetire, cache); }
       catch (error) { errors.push(error); }
     }
   }
@@ -602,15 +998,64 @@ export async function cleanupSessionTempDir(
 
 /** Repair only a tree already selected for deletion. Never follow a symlink
  * into an external tree; read-only snapshot fixtures otherwise survive rm as
- * EACCES/EPERM forever on non-root hosts. */
+ * EACCES/EPERM forever on non-root hosts. Uses O_NOFOLLOW + fchmodSync so a
+ * symlink swap cannot pivot permission changes onto an external path, strips
+ * 0o7000 special bits, and avoids granting execute bits to regular files. */
 function makeSessionTempTreeWritable(path: string): void {
   let entry;
   try { entry = lstatSync(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
   if (entry.isSymbolicLink()) return;
-  chmodSync(path, (entry.mode & 0o7777) | 0o700);
-  if (!entry.isDirectory()) return;
-  for (const name of readdirSync(path)) makeSessionTempTreeWritable(join(path, name));
+  if (entry.isDirectory()) {
+    const targetMode = (entry.mode & 0o0777) | 0o700;
+    let repaired = false;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+      const stat = fstatSync(fd);
+      if (stat.isDirectory()) {
+        fchmodSync(fd, (stat.mode & 0o0777) | 0o700);
+        repaired = true;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return;
+    } finally {
+      if (fd !== undefined) try { closeSync(fd); } catch { /* best effort */ }
+    }
+    if (!repaired) {
+      // Unreadable directories (e.g. 0o000/0o111) cannot be opened O_RDONLY;
+      // re-verify lstatSync immediately before chmodSync and never follow symlinks.
+      try {
+        const rechecked = lstatSync(path);
+        if (!rechecked.isDirectory() || rechecked.isSymbolicLink()) return;
+        chmodSync(path, targetMode);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+        throw error;
+      }
+    }
+    let names: string[];
+    try { names = readdirSync(path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    for (const name of names) makeSessionTempTreeWritable(join(path, name));
+    return;
+  }
+  if (!entry.isFile()) return;
+  // Open regular files with O_NOFOLLOW + O_NONBLOCK so a symlink swap fails
+  // closed with ELOOP and special files never block; add only owner-write
+  // (0o200) without preserving 0o7000 special bits or adding execute bits.
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (stat.isFile()) {
+      fchmodSync(fd, (stat.mode & 0o0777) | 0o200);
+    }
+  } catch { /* ENOENT, ELOOP, EACCES on 0o000 files: parent dir 0o700 suffices for unlink */ }
+  finally {
+    if (fd !== undefined) try { closeSync(fd); } catch { /* best effort */ }
+  }
 }
 
 function assertSessionTempTreeUnmounted(path: string): void {
@@ -621,11 +1066,17 @@ function assertSessionTempTreeUnmounted(path: string): void {
 }
 
 async function removeSessionTempTree(path: string): Promise<void> {
+  let entry;
+  try { entry = lstatSync(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  if (!entry.isDirectory() || entry.isSymbolicLink()) {
+    throw new Error(`session temp path is not a real directory: ${path}`);
+  }
   assertSessionTempTreeUnmounted(path);
   try { await rm(path, { recursive: true, force: true }); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EACCES' && code !== 'EPERM') throw error;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw error;
     makeSessionTempTreeWritable(path);
     assertSessionTempTreeUnmounted(path);
     await rm(path, { recursive: true, force: true });
@@ -633,7 +1084,6 @@ async function removeSessionTempTree(path: string): Promise<void> {
 }
 
 const SESSION_TEMP_CLAIM_LOCK_STALE_MS = 5 * 60_000;
-const SESSION_TEMP_CLAIM_OWNER_FILE = 'owner';
 
 /** Serialize a normal claim with the final path-based rename. Asynchronous rm
  * happens OUTSIDE it; a final whole-tree scan may hold it, with heartbeat.
@@ -642,66 +1092,66 @@ const SESSION_TEMP_CLAIM_OWNER_FILE = 'owner';
  * stale window can have its lock reclaimed by a successor, and an unconditional
  * `rmSync(lock)` in the old holder's `finally` would then delete the
  * successor's fresh lock and let a third party walk in. Every acquisition writes
- * an unforgeable token into `lock/owner`; heartbeat and release only act while
- * the token still matches, so a displaced holder can neither refresh nor remove
- * the successor's lock. */
-export function withSessionTempClaimLock<T>(path: string, body: (heartbeat: () => void) => T): T {
-  const lock = `${path}.claim-lock`;
-  const ownerFile = join(lock, SESSION_TEMP_CLAIM_OWNER_FILE);
-  const token = `${process.pid}-${randomBytes(12).toString('hex')}`;
-  const deadline = Date.now() + SESSION_TEMP_CLAIM_LOCK_STALE_MS;
-  const readOwner = (): string | undefined => {
-    try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
-  };
-  for (;;) {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      try {
-        writeFileSync(ownerFile, token, { mode: 0o600, flag: 'wx' });
-      } catch (error) {
-        // Another writer won the owner file inside the directory we just made;
-        // drop our empty directory and re-observe the lock.
-        rmSync(lock, { recursive: true, force: true });
-        throw error;
-      }
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let ageMs = 0;
-      try { ageMs = Date.now() - lstatSync(lock).mtimeMs; } catch { continue; }
-      if (ageMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
-        try { rmSync(lock, { recursive: true, force: true }); } catch { /* raced */ }
-        continue;
-      }
-      if (Date.now() > deadline) throw new Error(`session temp claim is locked: ${lock}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-  }
-  const heartbeat = () => {
-    // A disappearing/replaced lock is not a healthy cleanup lease: fail the
-    // operation instead of continuing an unprotected final scan or refreshing
-    // a successor's lock mtime.
-    if (readOwner() !== token) throw new Error(`session temp claim lock ownership lost: ${lock}`);
-    utimesSync(lock, new Date(), new Date());
-  };
-  try { return body(heartbeat); }
-  finally {
-    // Release only a lock this acquisition still owns. A stale takeover may
-    // already have replaced `lock` with a successor's directory/token.
-    if (readOwner() === token) {
-      try { rmSync(lock, { recursive: true, force: true }); } catch { /* next claimant handles a stale lock */ }
-    }
-  }
+ * an unforgeable token into `lock/owner`; heartbeat, stale eviction, and
+ * release are serialized through `${lock}.evict` and only act while the token
+ * or observed stale fingerprint still matches. */
+export function withSessionTempClaimLock<T>(
+  path: string,
+  body: (heartbeat: () => void) => T,
+  opts: { staleMs?: number } = {},
+): T {
+  return withDirectoryLock(
+    `${path}.claim-lock`,
+    opts.staleMs ?? SESSION_TEMP_CLAIM_LOCK_STALE_MS,
+    'session temp claim',
+    body,
+  );
 }
 
 async function retireSessionTempPath(
   path: string,
   beforeRetire?: (heartbeat: () => void) => boolean,
+  expectedCacheRoot?: string,
 ): Promise<boolean> {
+  const profileDir = dirname(path);
+  const validateContainment = (): boolean => {
+    try {
+      lstatSync(profileDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+    if (expectedCacheRoot !== undefined) {
+      assertDirContainedInRoot(expectedCacheRoot, profileDir, path, { allowMissingLeaf: true });
+    } else {
+      assertPrivateOwnedDir(profileDir, {
+        errorMessage: `session temp profile path is not a real directory: ${profileDir}`,
+      });
+      try {
+        assertPrivateOwnedDir(path, {
+          errorMessage: `session temp path is not a real directory: ${path}`,
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    try {
+      lstatSync(path);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  };
+  // Pre-validate before creating `.claim-lock` inside `profileDir`, so a
+  // symlinked profileDir can never be tricked into receiving lock dirs or rm.
+  if (!validateContainment()) return false;
+
   const retiredPath = `${path}.retired-${process.pid}-${randomBytes(8).toString('hex')}`;
   let claimed: boolean;
   try {
     claimed = withSessionTempClaimLock(path, heartbeat => {
+      if (!validateContainment()) return false;
       assertSessionTempTreeUnmounted(path);
       if (beforeRetire && !beforeRetire(heartbeat)) return false;
       // Claim the old tree synchronously. A resume during asynchronous removal
@@ -770,6 +1220,7 @@ const SESSION_TEMP_SWEEP_GRACE_MS = 60_000;
 const RETIRED_ENTRY = /\.retired-\d+-[0-9a-f]{16}$/;
 const SESSION_TEMP_PROFILE = /^(?:[0-9a-f]{8}|[0-9a-f]{16})$/;
 const SESSION_TEMP_CLAIM_LOCK = /\.claim-lock$/;
+const SESSION_TEMP_CLAIM_LOCK_EVICT = /\.claim-lock\.evict$/;
 
 function isRealDir(path: string): boolean {
   try {
@@ -781,9 +1232,13 @@ function isRealDir(path: string): boolean {
 /** The data dir a foreign profile recorded is gone, so no session row can ever
  *  resume into it. Any other answer (no marker, unreadable, still there) keeps it. */
 function profileDataDirGone(profileDir: string): boolean {
+  const marker = join(profileDir, PROFILE_DATA_DIR_MARKER);
   let recorded: string;
-  try { recorded = readFileSync(join(profileDir, PROFILE_DATA_DIR_MARKER), 'utf8').trim(); }
-  catch { return false; }
+  try {
+    const stat = lstatSync(marker);
+    if (!stat.isFile() || stat.isSymbolicLink()) return false;
+    recorded = readFileSync(marker, 'utf8').trim();
+  } catch { return false; }
   if (!recorded.startsWith('/')) return false;
   try { statSync(recorded); return false; }
   catch (error) {
@@ -877,7 +1332,11 @@ async function sweepSessionTempRoot(
     const keep = keepByProfile.get(profile);
     const foreignGone = !keep && profileDataDirGone(profileDir);
     for (const entry of entries) {
-      if (entry === PROFILE_DATA_DIR_MARKER || SESSION_TEMP_CLAIM_LOCK.test(entry)) continue;
+      if (
+        entry === PROFILE_DATA_DIR_MARKER
+        || SESSION_TEMP_CLAIM_LOCK.test(entry)
+        || SESSION_TEMP_CLAIM_LOCK_EVICT.test(entry)
+      ) continue;
       const path = join(profileDir, entry);
       if (!isRealDir(path) || !isOld(path)) continue;
       if (RETIRED_ENTRY.test(entry)) {
@@ -907,43 +1366,70 @@ async function sweepSessionTempRoot(
       if (spellings.get(path)!.some(spelling => live!.has(spelling)) || !isOld(path)) continue;
       try {
         const observed = idleActive ? lstatSync(path) : undefined;
-        const didRemove = detached
-          ? await removeSessionTempTree(path).then(() => true)
-          : await retireSessionTempPath(path, heartbeat => {
-              // Mount state is checked immediately before this callback. A fresh
-              // nested write must fail a FINAL whole-tree scan, not merely a root
-              // mtime comparison that cannot observe existing-file rewrites.
-              if (!isOld(path)) return false;
-              if (observed) {
-                const current = lstatSync(path);
-                if (current.dev !== observed.dev || current.ino !== observed.ino || current.mtimeMs !== observed.mtimeMs) return false;
-              }
-              if (idleActive && !isIdle(path, heartbeat)) return false;
-              return true;
-            });
+        let didRemove = false;
+        if (detached) {
+          // Re-verify after the async probe that neither profileDir nor the
+          // detached tree was swapped to a symlink or escaped `root`.
+          assertDirContainedInRoot(root, dirname(path), path);
+          await removeSessionTempTree(path);
+          didRemove = true;
+        } else {
+          didRemove = await retireSessionTempPath(path, heartbeat => {
+            // Mount state is checked immediately before this callback. A fresh
+            // nested write must fail a FINAL whole-tree scan, not merely a root
+            // mtime comparison that cannot observe existing-file rewrites.
+            if (!isOld(path)) return false;
+            if (observed) {
+              const current = lstatSync(path);
+              if (current.dev !== observed.dev || current.ino !== observed.ino || current.mtimeMs !== observed.mtimeMs) return false;
+            }
+            if (idleActive && !isIdle(path, heartbeat)) return false;
+            return true;
+          }, root);
+        }
         if (didRemove) removed.push(path);
       } catch { /* best-effort: the next round retries */ }
     }
   }
   for (const profileDir of profileDirs) {
+    try { assertDirContainedInRoot(root, profileDir); } catch { continue; }
     let entries: string[];
     try { entries = readdirSync(profileDir); } catch { continue; }
     // A crashed claimant cannot run its finally. Fresh locks (including the
     // heartbeat of a long final scan) stay untouched; stale real directories
-    // are reclaimed before deciding whether the profile is now empty.
+    // are reclaimed safely through `.evict` before deciding whether the profile is empty.
     for (const entry of entries) {
-      if (!SESSION_TEMP_CLAIM_LOCK.test(entry)) continue;
-      const lock = join(profileDir, entry);
-      try {
-        if (isRealDir(lock) && now - lstatSync(lock).mtimeMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
-          rmSync(lock, { recursive: true, force: true });
-        }
-      } catch { /* vanished or not safely removable; retry next round */ }
+      if (SESSION_TEMP_CLAIM_LOCK.test(entry)) {
+        const lock = join(profileDir, entry);
+        try {
+          const stat = lstatSync(lock);
+          if (stat.isDirectory() && !stat.isSymbolicLink() && now - stat.mtimeMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
+            tryReclaimStaleLock(lock, SESSION_TEMP_CLAIM_LOCK_STALE_MS, now, {
+              dev: stat.dev,
+              ino: stat.ino,
+              mtimeMs: stat.mtimeMs,
+            });
+          }
+        } catch { /* vanished or not safely removable; retry next round */ }
+      } else if (SESSION_TEMP_CLAIM_LOCK_EVICT.test(entry)) {
+        const evict = join(profileDir, entry);
+        try {
+          const stat = lstatSync(evict);
+          if (stat.isDirectory() && !stat.isSymbolicLink() && now - stat.mtimeMs > LOCK_EVICT_STALE_MS) {
+            rmdirSync(evict);
+          }
+        } catch { /* active or vanished */ }
+      }
     }
+    try { assertDirContainedInRoot(root, profileDir); } catch { continue; }
     try { entries = readdirSync(profileDir); } catch { continue; }
     if (entries.some(entry => entry !== PROFILE_DATA_DIR_MARKER) || !isOld(profileDir)) continue;
     try {
-      if (entries.length > 0) unlinkSync(join(profileDir, PROFILE_DATA_DIR_MARKER));
+      if (entries.length > 0) {
+        const marker = join(profileDir, PROFILE_DATA_DIR_MARKER);
+        const markerStat = lstatSync(marker);
+        if (!markerStat.isDirectory()) unlinkSync(marker);
+      }
       rmdirSync(profileDir);
     } catch { /* a session claimed it meanwhile */ }
   }
@@ -1037,15 +1523,19 @@ function isSessionTempScratchPath(path: string, currentRoots: readonly string[] 
   if (hasCacheRootSequence) {
     return true;
   }
-  // Short-alias spelling under the uid-private hub:
-  // /tmp/bm<uid>/<cacheAlias8>/<profile8>/<sessionKey16>[/<descendants>].
+  // Short-alias spelling under the uid-private hub (including physical hub
+  // aliases such as macOS `/private/tmp/bm<uid>`):
+  // <hub>/<cacheAlias8>/<profile8>/<sessionKey16>[/<descendants>].
   const hub = sessionTempHub();
   if (hub) {
-    const hubParts = hub.split(sep);
-    if (parts.length > hubParts.length && hubParts.every((part, index) => parts[index] === part)) {
-      const rest = parts.slice(hubParts.length);
-      if (rest.length >= 3 && HEX8_SEGMENT.test(rest[0]) && HEX8_SEGMENT.test(rest[1]) && HEX16_SEGMENT.test(rest[2])) {
-        return true;
+    const hubVariants = [...new Set([hub, resolvePhysicalPath(hub)])];
+    for (const hubVariant of hubVariants) {
+      const hubParts = hubVariant.split(sep);
+      if (parts.length > hubParts.length && hubParts.every((part, index) => parts[index] === part)) {
+        const rest = parts.slice(hubParts.length);
+        if (rest.length >= 3 && HEX8_SEGMENT.test(rest[0]) && HEX8_SEGMENT.test(rest[1]) && HEX16_SEGMENT.test(rest[2])) {
+          return true;
+        }
       }
     }
   }
@@ -1060,9 +1550,11 @@ function isSessionTempScratchPath(path: string, currentRoots: readonly string[] 
  * socket root and g.sock would again exceed the AF_UNIX limit. Only scratch
  * paths are removed: an operator's own short TMPDIR is kept.
  *
- * Matching is two-layered: the roots derived from the current HOME cover the
- * ordinary same-HOME boundary, and {@link isSessionTempScratchPath} recognises
- * the layout across a per-bot HOME override where the two HOMEs differ.
+ * Matching is two-layered: the roots derived from the current HOME and any
+ * configured historical custom roots (in both lexical and canonical physical
+ * spellings) cover same-HOME and symlinked paths, and
+ * {@link isSessionTempScratchPath} recognises the layout across a per-bot HOME
+ * override where the two HOMEs differ.
  *
  * `cwd` is the working directory the spawned child will use. A plugin manifest
  * may pair a relative TMPDIR with its own absolute `cwd`
@@ -1074,13 +1566,37 @@ function isSessionTempScratchPath(path: string, currentRoots: readonly string[] 
  * absolute values and empty envs without throwing uv_cwd.
  */
 export function scrubSessionTempEnv(env: NodeJS.ProcessEnv, cwd?: string): void {
-  const location = sessionTempLocation();
-  const roots = [location.root, location.cacheRoot];
+  const settings = readSessionTempConfig();
+  const location = sessionTempLocation(settings);
+  const rawRoots = new Set<string>([location.root, location.cacheRoot]);
+  const fallback = resolve(defaultSessionTempCacheRoot());
+  rawRoots.add(fallback);
+  rawRoots.add(sessionTempRoot(fallback));
+  for (const candidate of settings.sessionTmpRootHistory ?? []) {
+    const normalized = normalizeSessionTmpRoot(candidate);
+    if (!normalized) continue;
+    const cacheRoot = resolveSessionTmpRoot(normalized);
+    if (cacheRoot === parse(cacheRoot).root || sessionTmpRootInsideBotmuxHome(cacheRoot)) continue;
+    rawRoots.add(cacheRoot);
+    rawRoots.add(sessionTempRoot(cacheRoot));
+  }
+  const rootsSet = new Set<string>();
+  for (const root of rawRoots) {
+    const lexical = resolve(root);
+    rootsSet.add(lexical);
+    rootsSet.add(resolvePhysicalPath(lexical));
+  }
+  const roots = [...rootsSet];
   for (const key of SESSION_TEMP_ENV_KEYS) {
     const value = env[key]?.trim();
     if (!value) continue;
-    const path = isAbsolute(value) ? resolve(value) : resolve(cwd ?? process.cwd(), value);
-    const underCurrentRoots = roots.some(root => path === root || path.startsWith(`${root}${sep}`));
-    if (underCurrentRoots || isSessionTempScratchPath(path, roots)) delete env[key];
+    const lexicalPath = isAbsolute(value) ? resolve(value) : resolve(cwd ?? process.cwd(), value);
+    const physicalPath = resolvePhysicalPath(lexicalPath);
+    const candidates = physicalPath === lexicalPath ? [lexicalPath] : [lexicalPath, physicalPath];
+    const matched = candidates.some(candidate =>
+      roots.some(root => candidate === root || candidate.startsWith(`${root}${sep}`))
+      || isSessionTempScratchPath(candidate, roots),
+    );
+    if (matched) delete env[key];
   }
 }
