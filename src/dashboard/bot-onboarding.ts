@@ -71,7 +71,10 @@ import {
   type HostedEnrollmentLocalOptions,
   type HostedMachineClaim,
 } from '../im/lark/hosted/hosted-enrollment.js';
-import type { LarkTransportConfig } from '../im/lark/hosted/transport-config.js';
+import {
+  hostedLoopbackHttpAllowed,
+  type LarkTransportConfig,
+} from '../im/lark/hosted/transport-config.js';
 
 // Static default-imports of qrcode-terminal's vendored QRCode class (its public
 // API only prints to a terminal; we need the low-level class to render a QR into
@@ -86,8 +89,52 @@ import QRErrorCorrectLevel from 'qrcode-terminal/vendor/QRCode/QRErrorCorrectLev
 
 export const MANUAL_FEISHU_APP_ID_RE = /^cli_[A-Za-z0-9]{1,64}$/;
 export const MANUAL_APP_SECRET_MAX_LENGTH = 256;
+export const MAX_TERMINAL_ONBOARDING_JOBS = 256;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export interface SanitizeOnboardingExternalUrlOptions {
+  allowLoopbackHttp?: boolean;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'localhost'
+    || normalized === '127.0.0.1'
+    || normalized === '::1'
+    || normalized === '[::1]';
+}
+
+/**
+ * Validate and normalize an external URL before storing it on an onboarding
+ * snapshot (`hostedHandoffUrl`, `qrUrl`).
+ *
+ * Fail-closed: only `https:` is allowed by default (with optional loopback
+ * `http:` when explicitly enabled). Control characters, embedded credentials
+ * (`username`/`password`), empty hostnames, and non-allowlisted schemes
+ * (`javascript:`, `data:`, `file:`, etc.) are rejected.
+ */
+export function sanitizeOnboardingExternalUrl(
+  raw: unknown,
+  opts: SanitizeOnboardingExternalUrlOptions = {},
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (CONTROL_CHAR_RE.test(raw) || /\p{Cc}/u.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (!url.hostname) return undefined;
+  if (url.username || url.password) return undefined;
+  const allowed = url.protocol === 'https:'
+    || (opts.allowLoopbackHttp === true && url.protocol === 'http:' && isLoopbackHostname(url.hostname));
+  if (!allowed) return undefined;
+  return url.toString();
+}
 
 export class DuplicateAppIdError extends Error {
   readonly code = 'DUPLICATE_APP_ID' as const;
@@ -617,6 +664,10 @@ export class BotOnboardingManager {
   private readonly jobs = new Map<string, BotOnboardingSnapshot>();
   private readonly cancelledJobs = new Set<string>();
   private readonly committedJobs = new Set<string>();
+  private readonly submittingOwners = new Set<string>();
+  private readonly jobSecretsToRedact = new Map<string, Set<string>>();
+  private readonly terminalOrder = new Map<string, number>();
+  private terminalSequence = 0;
   // Refcount of platform apply calls still unresolved per onboarding job.
   // A status poll must not finalize the job (and delete the owner draft) while
   // an apply is between commit and lifecycle settlement; a later start failure
@@ -736,6 +787,7 @@ export class BotOnboardingManager {
           addedBotIndex: existingIndex,
           updatedAt: this.now(),
         });
+        this.recordTerminalOrder(snapshot.id);
         continue;
       }
       this.jobs.set(snapshot.id, { ...snapshot });
@@ -743,6 +795,7 @@ export class BotOnboardingManager {
     }
     // 丢弃损坏项，以及「bot 已落盘但恢复文件尚未来得及清理」的旧凭证。
     this.savePendingJobs();
+    this.pruneTerminalJobs();
   }
 
   /** 原子保存所有 needs_owner 任务；文件不为空时始终是 0600。 */
@@ -1181,7 +1234,8 @@ export class BotOnboardingManager {
         && this.criticalScopePollIntervalMs > 0
       ) {
         await new Promise<void>(resolve => {
-          setTimeout(resolve, this.criticalScopePollIntervalMs);
+          const timer = setTimeout(resolve, this.criticalScopePollIntervalMs);
+          timer.unref?.();
         });
       }
     }
@@ -1565,6 +1619,85 @@ export class BotOnboardingManager {
     return this.cancelledJobs.has(id);
   }
 
+  private registerJobSecret(id: string, secret: unknown): void {
+    if (typeof secret !== 'string') return;
+    const trimmed = secret.trim();
+    if (!trimmed) return;
+    let secrets = this.jobSecretsToRedact.get(id);
+    if (!secrets) {
+      secrets = new Set<string>();
+      this.jobSecretsToRedact.set(id, secrets);
+    }
+    secrets.add(trimmed);
+    if (secret !== trimmed && secret.length > 0) {
+      secrets.add(secret);
+    }
+  }
+
+  private redactJobMessage(id: string, raw: string): string {
+    const secrets = this.jobSecretsToRedact.get(id);
+    if (!secrets || secrets.size === 0 || !raw) return raw;
+    let sanitized = raw;
+    const ordered = [...secrets].sort((a, b) => b.length - a.length);
+    for (const secret of ordered) {
+      sanitized = sanitized.split(secret).join('[REDACTED]');
+    }
+    return sanitized;
+  }
+
+  private recordTerminalOrder(id: string): void {
+    this.terminalOrder.set(id, ++this.terminalSequence);
+  }
+
+  private pruneTerminalJobs(preserveId?: string): void {
+    const referencedPredecessors = new Set<string>();
+    for (const snapshot of this.jobs.values()) {
+      if (snapshot.recoveryOfJobId) referencedPredecessors.add(snapshot.recoveryOfJobId);
+    }
+
+    const ordinaryTerminal: BotOnboardingSnapshot[] = [];
+    for (const [id, job] of this.jobs) {
+      if (job.status !== 'completed' && job.status !== 'failed') continue;
+      if (
+        this.pendingBots.has(id)
+        || this.jobAbortControllers.has(id)
+        || this.submittingOwners.has(id)
+        || (this.hostedApplyInFlight.get(id) ?? 0) > 0
+        || this.scopePropagationFlights.has(id)
+        || job.recoveryOfJobId
+        || referencedPredecessors.has(id)
+        || job.criticalScopeActivationRequired === true
+        || job.activationPending === true
+        || job.activationDeactivating === true
+        || job.activationCommitting === true
+        || managedActivationStateForSnapshot(job) !== undefined
+      ) {
+        continue;
+      }
+      ordinaryTerminal.push(job);
+    }
+
+    if (ordinaryTerminal.length <= MAX_TERMINAL_ONBOARDING_JOBS) return;
+
+    ordinaryTerminal.sort((a, b) => (
+      (a.updatedAt - b.updatedAt)
+      || ((this.terminalOrder.get(a.id) ?? 0) - (this.terminalOrder.get(b.id) ?? 0))
+      || (a.createdAt - b.createdAt)
+    ));
+
+    let overflow = ordinaryTerminal.length - MAX_TERMINAL_ONBOARDING_JOBS;
+    for (const candidate of ordinaryTerminal) {
+      if (overflow <= 0) break;
+      if (candidate.id === preserveId) continue;
+      this.jobs.delete(candidate.id);
+      this.cancelledJobs.delete(candidate.id);
+      this.committedJobs.delete(candidate.id);
+      this.jobSecretsToRedact.delete(candidate.id);
+      this.terminalOrder.delete(candidate.id);
+      overflow -= 1;
+    }
+  }
+
   /**
    * Cooperatively cancel an in-flight onboarding job so switching from QR scan to
    * manual entry (or closing the modal) can never leave an abandoned background
@@ -1598,6 +1731,7 @@ export class BotOnboardingManager {
       updatedAt: this.now(),
     };
     this.jobs.set(id, next);
+    this.recordTerminalOrder(id);
     if (hadPending) {
       this.savePendingJobs();
     }
@@ -1605,18 +1739,14 @@ export class BotOnboardingManager {
     if (controller && !controller.signal.aborted) {
       controller.abort(new OnboardingCancelledError());
     }
+    this.pruneTerminalJobs(id);
     return { ok: true, job: { ...next } };
   }
 
   start(input: BotOnboardingInput = {}): BotOnboardingJob {
     const id = `bot_${Math.random().toString(36).slice(2)}_${this.now().toString(36)}`;
     const createdAt = this.now();
-    const secretToRedact = typeof input.appSecret === 'string' && input.appSecret.trim()
-      ? input.appSecret.trim()
-      : '';
-    const sanitizeErrorMessage = (raw: string): string => (
-      secretToRedact ? raw.split(secretToRedact).join('[REDACTED]') : raw
-    );
+    this.registerJobSecret(id, input.appSecret);
     const abortController = new AbortController();
     this.jobAbortControllers.set(id, abortController);
     this.jobs.set(id, { id, status: 'starting', createdAt, updatedAt: createdAt });
@@ -1632,11 +1762,16 @@ export class BotOnboardingManager {
         this.patch(id, {
           status: 'failed',
           error,
-          message: sanitizeErrorMessage(rawMessage),
+          message: this.redactJobMessage(id, rawMessage),
+          qrUrl: undefined,
+          qrDataUrl: undefined,
+          platformQrDataUrl: undefined,
         });
       })
       .finally(() => {
         this.jobAbortControllers.delete(id);
+        this.jobSecretsToRedact.delete(id);
+        this.pruneTerminalJobs(id);
       });
     return { id, done };
   }
@@ -1957,6 +2092,9 @@ export class BotOnboardingManager {
     if (!current) return;
     const next = { ...current, ...patch, updatedAt: this.now() };
     this.jobs.set(id, next);
+    if (next.status === 'completed' || next.status === 'failed') {
+      this.recordTerminalOrder(id);
+    }
     if (
       current.recoveryOfJobId
       || next.recoveryOfJobId
@@ -1964,6 +2102,9 @@ export class BotOnboardingManager {
       || managedActivationStateForSnapshot(next) !== undefined
     ) {
       this.savePermissionRecoveryJobsBestEffort();
+    }
+    if (next.status === 'completed' || next.status === 'failed') {
+      this.pruneTerminalJobs(id);
     }
   }
 
@@ -2169,7 +2310,7 @@ export class BotOnboardingManager {
     if (this.isCancelled(id)) return;
     if (!cred.ok) {
       const reason = 'message' in cred && typeof cred.message === 'string' && cred.message.trim()
-        ? cred.message.split(appSecret).join('[REDACTED]')
+        ? this.redactJobMessage(id, cred.message)
         : 'App ID 或 App Secret 校验未通过，请确认凭证及飞书/Lark 区域选择是否正确。';
       this.patch(id, {
         status: 'failed',
@@ -2379,6 +2520,7 @@ export class BotOnboardingManager {
       this.patch(id, { status: 'failed', error: result.error, message: result.message, qrUrl: undefined, qrDataUrl: undefined });
       return;
     }
+    this.registerJobSecret(id, result.appSecret);
     // brand (feishu / lark) 由扫码 tenant_brand 自动识别后落盘；daemon 链路
     // 全程从 BotConfig.brand 派生域名，feishu / lark 都能直接跑。
     this.patch(id, {
@@ -2394,10 +2536,13 @@ export class BotOnboardingManager {
       : await this.validateCredentials(result.appId, result.appSecret, result.brand);
     if (this.isCancelled(id)) return;
     if (!validation.ok) {
+      const rawMessage = 'message' in validation && typeof validation.message === 'string' && validation.message.trim()
+        ? validation.message
+        : 'credential validation failed';
       this.patch(id, {
         status: 'failed',
         error: 'credential_validation_failed',
-        message: 'message' in validation ? validation.message : 'credential validation failed',
+        message: this.redactJobMessage(id, rawMessage),
       });
       return;
     }
@@ -2613,10 +2758,20 @@ export class BotOnboardingManager {
       const claim = await this.createHostedHandoff(job.appId);
       if (this.isCancelled(id) || this.jobs.get(id)?.status !== 'needs_hosted_enrollment'
         || !this.pendingBots.has(id)) return false;
+      const safeHandoffUrl = sanitizeOnboardingExternalUrl(claim?.handoffUrl, {
+        allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+      });
+      if (!safeHandoffUrl) {
+        throw new HostedEnrollmentError(
+          'invalid_enrollment_response',
+          '中心化平台返回的托管确认链接协议不安全或格式无效；已保留 App ID 与 owner 进度，未打开该链接。',
+          502,
+        );
+      }
       this.patch(id, {
         status: 'needs_hosted_enrollment',
         accessMode: 'hosted',
-        hostedHandoffUrl: claim.handoffUrl,
+        hostedHandoffUrl: safeHandoffUrl,
         hostedClaimExpiresAt: claim.expiresAt,
         error: undefined,
         message: '托管确认链接已就绪；请在打开的开放平台页面用当前账号确认，完成后本机将自动接入。',
@@ -2624,7 +2779,8 @@ export class BotOnboardingManager {
       this.savePendingJobs();
       return true;
     } catch (error) {
-      if (this.isCancelled(id)) return false;
+      if (this.isCancelled(id) || this.jobs.get(id)?.status !== 'needs_hosted_enrollment'
+        || !this.pendingBots.has(id)) return false;
       this.patch(id, {
         status: 'needs_hosted_enrollment',
         hostedHandoffUrl: undefined,
@@ -2646,12 +2802,18 @@ export class BotOnboardingManager {
     if (!job || !pending) return { ok: false, error: 'unknown_onboarding_job' };
     if (job.status !== 'needs_hosted_enrollment') return { ok: false, error: 'not_awaiting_hosted_enrollment' };
     if (this.isCancelled(id) || !job.appId) return { ok: false, error: 'onboarding_cancelled' };
+    if ((this.hostedApplyInFlight.get(id) ?? 0) > 0) {
+      return { ok: false, error: 'hosted_apply_in_flight', message: '正在执行托管接入，请稍候再试。' };
+    }
     const detected = await this.readExistingApp({
       appId: job.appId,
       disableQrLogin: true,
       disableBytedcliFallback: true,
     });
     if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled' };
+    if ((this.hostedApplyInFlight.get(id) ?? 0) > 0) {
+      return { ok: false, error: 'hosted_apply_in_flight', message: '正在执行托管接入，请稍候再试。' };
+    }
     if (this.pendingBots.get(id) !== pending) return { ok: false, error: 'hosted_retry_superseded' };
     if (this.jobs.get(id)?.status !== 'needs_hosted_enrollment') {
       return { ok: false, error: 'hosted_retry_superseded' };
@@ -2718,10 +2880,14 @@ export class BotOnboardingManager {
           .some(entry => entry?.larkAppId === request.appId && entry.larkTransport?.mode === 'hosted');
         if (rowStillHosted) {
           this.committedJobs.add(pending[0]);
-        } else {
+        } else if (
+          !this.isCancelled(pending[0])
+          && this.jobs.get(pending[0])?.status === 'needs_hosted_enrollment'
+        ) {
           // This apply's commit was rolled back or never landed. Re-arm the
           // private owner draft so the job stays retryable instead of becoming
           // an orphan that returns unknown_onboarding_job after a restart.
+          // Guard against resurrecting drafts for cancelled or superseded jobs.
           this.committedJobs.delete(pending[0]);
           this.pendingBots.set(pending[0], pending[1]);
           this.patch(pending[0], {
@@ -2776,24 +2942,62 @@ export class BotOnboardingManager {
   }
 
   private async registerWithSdk(id: string, options?: RegisterAppOptions, signal?: AbortSignal): Promise<RegisterAppResult> {
-    return this.registerApp({
-      ...options,
-      ...(signal ? { signal } : {}),
-      onQRCodeReady: info => {
-        if (this.isCancelled(id)) return;
-        this.patch(id, {
-          status: 'waiting_for_scan',
-          qrUrl: info.url,
-          qrDataUrl: options?.addons ? undefined : this.renderQrDataUrl(info.url),
-          expireAt: this.now() + info.expireIn * 1000,
-        });
-      },
-      onStatusChange: info => {
-        if (this.isCancelled(id)) return;
-        if (info.status === 'slow_down') this.patch(id, { message: 'slow_down' });
-        if (info.status === 'domain_switched') this.patch(id, { message: 'domain_switched' });
-      },
-    });
+    let invalidQrUrl = false;
+    const localAbort = new AbortController();
+    const onOuterAbort = () => localAbort.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) localAbort.abort(signal.reason);
+      else signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    try {
+      const result = await this.registerApp({
+        ...options,
+        signal: localAbort.signal,
+        onQRCodeReady: info => {
+          if (this.isCancelled(id)) return;
+          const safeQrUrl = sanitizeOnboardingExternalUrl(info?.url);
+          if (!safeQrUrl) {
+            invalidQrUrl = true;
+            this.patch(id, {
+              qrUrl: undefined,
+              qrDataUrl: undefined,
+            });
+            localAbort.abort(new Error('invalid_qr_url'));
+            return;
+          }
+          this.patch(id, {
+            status: 'waiting_for_scan',
+            qrUrl: safeQrUrl,
+            qrDataUrl: options?.addons ? undefined : this.renderQrDataUrl(safeQrUrl),
+            expireAt: this.now() + info.expireIn * 1000,
+          });
+        },
+        onStatusChange: info => {
+          if (this.isCancelled(id) || invalidQrUrl) return;
+          if (info.status === 'slow_down') this.patch(id, { message: 'slow_down' });
+          if (info.status === 'domain_switched') this.patch(id, { message: 'domain_switched' });
+        },
+      });
+      if (invalidQrUrl) {
+        return {
+          ok: false,
+          error: 'unknown',
+          message: '扫码注册链接协议不安全或格式无效，已阻止展示。',
+        };
+      }
+      return result;
+    } catch (err) {
+      if (invalidQrUrl) {
+        return {
+          ok: false,
+          error: 'unknown',
+          message: '扫码注册链接协议不安全或格式无效，已阻止展示。',
+        };
+      }
+      throw err;
+    } finally {
+      signal?.removeEventListener('abort', onOuterAbort);
+    }
   }
 
   /**
@@ -2868,8 +3072,18 @@ export class BotOnboardingManager {
     }
   }
 
-  /** Create-only atomic append for manual onboarding: rejects duplicate larkAppId & colliding process names under lock, and reconciles uncertain post-rename commits. */
-  private async persistNewManualBot(id: string, bot: Record<string, any>): Promise<number> {
+  /** Create-only atomic append for manual onboarding; delegates to locked create-only `persistBot`. */
+  private persistNewManualBot(id: string, bot: Record<string, any>): Promise<number> {
+    return this.persistBot(id, bot);
+  }
+
+  /**
+   * Create-only atomic append into `bots.json` under lock: rejects duplicate
+   * `larkAppId` and colliding process names instead of silently overwriting an
+   * existing bot, while still reconciling uncertain post-rename coordinator
+   * commits via exact `sameBotRecord` matching.
+   */
+  private async persistBot(id: string, bot: Record<string, any>): Promise<number> {
     if (this.isCancelled(id)) throw new OnboardingCancelledError();
     const normalized = normalizeBotConfig(bot);
     let writeAttempted = false;
@@ -2884,10 +3098,7 @@ export class BotOnboardingManager {
         assertUniqueBotProcessNames(next);
         writeAttempted = true;
         this.committedJobs.add(id);
-        return {
-          bots: next,
-          result: index,
-        };
+        return { bots: next, result: index };
       }));
     } catch (error) {
       if (
@@ -2897,40 +3108,6 @@ export class BotOnboardingManager {
       ) {
         throw error;
       }
-      // If `renameSync` already committed the file before a coordinator post-write
-      // error threw, reconcile our exact record and continue to live-start instead
-      // of stranding the user with `duplicate_app` on retry.
-      const bots = readBotsJsonOrEmpty(this.opts.botsJsonPath);
-      const index = bots.findIndex(entry => sameBotRecord(entry, normalized));
-      if (index < 0) {
-        this.committedJobs.delete(id);
-        throw error;
-      }
-      return index;
-    }
-  }
-
-  /** 把 bot append/更新进 bots.json（按 larkAppId upsert, 幂等），返回它的行号。 */
-  private async persistBot(id: string, bot: Record<string, any>): Promise<number> {
-    if (this.isCancelled(id)) throw new OnboardingCancelledError();
-    const normalized = normalizeBotConfig(bot);
-    let writeAttempted = false;
-    try {
-      return await this.runBotsMutation(() => this.mutateBotsJsonValidated(previous => {
-        if (this.isCancelled(id)) throw new OnboardingCancelledError();
-        const existing = previous.findIndex((b: any) => b?.larkAppId === bot.larkAppId);
-        writeAttempted = true;
-        this.committedJobs.add(id);
-        if (existing >= 0) {
-          const next = [...previous];
-          next[existing] = normalized;
-          return { bots: next, result: existing };
-        }
-        const index = previous.length;
-        return { bots: [...previous, normalized], result: index };
-      }));
-    } catch (error) {
-      if (!writeAttempted || error instanceof OnboardingCancelledError) throw error;
       // A coordinator may lose its post-rename ACK. Reconcile the complete record
       // before reporting failure, and never leave a failed next-generation check
       // looking like a committed job to cancel().
@@ -2952,6 +3129,9 @@ export class BotOnboardingManager {
    */
   async submitOwner(id: string, rawEntries: string[]): Promise<{ ok: boolean; error?: string; message?: string }> {
     if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
+    if (this.submittingOwners.has(id)) {
+      return { ok: false, error: 'owner_submission_in_flight', message: '正在提交管理员配置，请勿重复操作。' };
+    }
     const job = this.jobs.get(id);
     if (!job) return { ok: false, error: 'unknown_onboarding_job' };
     if (job.status !== 'needs_owner') return { ok: false, error: 'not_awaiting_owner' };
@@ -2989,53 +3169,65 @@ export class BotOnboardingManager {
       };
     }
 
-    const unusable = await this.detectUnusableOwners(appId, appSecret, brand, entries);
-    if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
-    if (unusable.length > 0) {
-      return {
-        ok: false,
-        error: 'unusable_owner',
-        message: `以下身份在当前应用里无法解析（可能是其他应用的 open_id，或邮箱/手机号不在本企业）：${unusable.join(', ')}。请改用本企业邮箱、手机号或 union_id(on_)。`,
-      };
-    }
-
-    if (job.keylessTspRequired || job.accessMode === 'hosted') {
-      // Owner is now confirmed, but the bot still stays out of bots.json until
-      // the platform's signed apply supplies hosted credentials.
-      this.pendingBots.set(id, { ...pending, allowedUsers: entries });
-      this.patch(id, {
-        status: 'needs_hosted_enrollment',
-        error: undefined,
-        message: 'owner 已确认；请在中心化平台一步确认完成托管，App ID 与权限进度均已保留。',
-      });
-      this.savePendingJobs();
-      await this.prepareHostedHandoff(id);
-      return { ok: true };
-    }
-
-    // 校验通过才落盘：此刻 bot 第一次进入 bots.json, 且带着非空 allowedUsers。
-    let addedBotIndex: number;
+    this.submittingOwners.add(id);
     try {
-      addedBotIndex = await this.persistBot(id, { ...pending, allowedUsers: entries });
-    } catch (err) {
-      if (err instanceof OnboardingCancelledError) {
-        return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
+      const unusable = await this.detectUnusableOwners(appId, appSecret, brand, entries);
+      if (this.isCancelled(id)) return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
+      if (this.jobs.get(id)?.status !== 'needs_owner' || this.pendingBots.get(id) !== pending) {
+        return { ok: false, error: 'not_awaiting_owner' };
       }
-      if (err instanceof InvalidBotsJsonError) {
-        return { ok: false, error: 'invalid_bots_json', message: err.message };
+      if (unusable.length > 0) {
+        return {
+          ok: false,
+          error: 'unusable_owner',
+          message: `以下身份在当前应用里无法解析（可能是其他应用的 open_id，或邮箱/手机号不在本企业）：${unusable.join(', ')}。请改用本企业邮箱、手机号或 union_id(on_)。`,
+        };
       }
-      throw err;
+
+      if (job.keylessTspRequired || job.accessMode === 'hosted') {
+        // Owner is now confirmed, but the bot still stays out of bots.json until
+        // the platform's signed apply supplies hosted credentials.
+        this.pendingBots.set(id, { ...pending, allowedUsers: entries });
+        this.patch(id, {
+          status: 'needs_hosted_enrollment',
+          error: undefined,
+          message: 'owner 已确认；请在中心化平台一步确认完成托管，App ID 与权限进度均已保留。',
+        });
+        this.savePendingJobs();
+        await this.prepareHostedHandoff(id);
+        return { ok: true };
+      }
+
+      // 校验通过才落盘：此刻 bot 第一次进入 bots.json, 且带着非空 allowedUsers。
+      let addedBotIndex: number;
+      try {
+        addedBotIndex = await this.persistBot(id, { ...pending, allowedUsers: entries });
+      } catch (err) {
+        if (err instanceof OnboardingCancelledError) {
+          return { ok: false, error: 'onboarding_cancelled', message: '该添加任务已取消。' };
+        }
+        if (err instanceof InvalidBotsJsonError) {
+          return { ok: false, error: 'invalid_bots_json', message: err.message };
+        }
+        if (err instanceof DuplicateAppIdError) {
+          return { ok: false, error: 'duplicate_app', message: err.message };
+        }
+        throw err;
+      }
+      this.pendingBots.delete(id);
+      if (pending.activationPending === true) {
+        this.patch(id, { activationPending: true });
+      } else if (!this.isCancelled(id)) {
+        await this.runLiveStart(id, appId);
+      }
+      this.patch(id, { status: 'completed', addedBotIndex });
+      this.requireDurableManagedInitialJobs();
+      this.savePendingJobs();
+      return { ok: true };
+    } finally {
+      this.submittingOwners.delete(id);
+      this.pruneTerminalJobs(id);
     }
-    this.pendingBots.delete(id);
-    if (pending.activationPending === true) {
-      this.patch(id, { activationPending: true });
-    } else if (!this.isCancelled(id)) {
-      await this.runLiveStart(id, appId);
-    }
-    this.patch(id, { status: 'completed', addedBotIndex });
-    this.requireDurableManagedInitialJobs();
-    this.savePendingJobs();
-    return { ok: true };
   }
 
   /**
@@ -3145,7 +3337,7 @@ export class BotOnboardingManager {
       return {
         ok: false,
         reason: 'api_error',
-        message: err instanceof Error ? err.message : String(err),
+        message: this.redactJobMessage(id, err instanceof Error ? err.message : String(err)),
       };
     }
   }
