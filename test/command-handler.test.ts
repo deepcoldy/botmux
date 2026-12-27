@@ -11669,7 +11669,18 @@ describe('handleCommand', () => {
           vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('out of range'), { code: 230013 }));
           const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
           await handleCommand(content.startsWith('/subscribe') ? '/subscribe-lark-doc' : '/login', ROOT_ID, makeLarkMessage(content), deps, LARK_APP_ID);
-          expect(factory).toHaveBeenCalledWith(LARK_APP_ID, 'ou_sender');
+          expect(factory).toHaveBeenCalledTimes(1);
+          const [factoryAppId, factoryOpenId, isCurrent, sourceContext] = factory.mock.calls[0]!;
+          expect(factoryAppId).toBe(LARK_APP_ID);
+          expect(factoryOpenId).toBe('ou_sender');
+          expect(typeof isCurrent === 'function' || isCurrent === undefined).toBe(true);
+          expect(sourceContext).toMatchObject({
+            chatId: CHAT_ID,
+            chatType: 'group',
+            messageId: 'msg_001',
+            rootMessageId: ROOT_ID,
+          });
+          if (content.startsWith('/subscribe')) expect(sourceContext.reason).toBe('subscribe_doc');
           expect(relay).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/https?:/));
           expect(notifyAdmins).not.toHaveBeenCalled();
           expect(replies(deps)).toEqual([t('auth_link.sent_by_platform', undefined, 'zh')]);

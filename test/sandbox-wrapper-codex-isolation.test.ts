@@ -39,6 +39,7 @@ import {
   shouldTrackArgvBakedFirstPrompt,
 } from '../src/utils/pending-input-queue.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
+import { syncGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
 
 const STOP_AT_RECONCILE = 'STOP_AT_RECONCILE';
@@ -312,9 +313,10 @@ function buildSpawnScope(opts: {
     hookCommandFor: () => '',
     sessionIdentityBinDir: (d: string, id: string) => join(d, 'cli-identity', `${id}.bin`),
     larkToolBindingPath: (d: string, id: string) => join(d, 'cli-identity', `${id}.bin`, '.data', 'lark-tool-binding.json'),
-    ensureGatewayEntry: (input: { id: string; mcpGateway: { configPath: string } }) => {
-      gatewayCalls.push({ id: input.id, configPath: input.mcpGateway.configPath });
-      return {};
+    syncGatewayEntry: (...args: Parameters<typeof syncGatewayEntry>) => {
+      const [adapter] = args;
+      if (adapter.mcpGateway) gatewayCalls.push({ id: adapter.id, configPath: adapter.mcpGateway.configPath });
+      return syncGatewayEntry(...args);
     },
     seedIsolatedCodexHome: (seedOpts: Parameters<typeof seedIsolatedCodexHome>[0]) =>
       seedIsolatedCodexHome({ ...seedOpts, hostHome: opts.hostHome }),

@@ -167,15 +167,6 @@ function hasRegisteredLegacyCommand(argv: readonly string[], candidates: readonl
     return visit(0, 0);
   }));
 }
-/** The only legacy --file grammar is the audited-native remote diff selector.
- * Recognize its path even when a host declaration adds flags that make the
- * worker's default parser fail, so the client never snapshots a local path. */
-export function hasBytedcliRemoteFileSelector(argv: readonly string[]): boolean {
-  try {
-    const args = validateBytedcliArgv(argv);
-    return hasRegisteredLegacyCommand(args, entries().filter(entry => entry.flags.some(flag => flag.name === '--file')));
-  } catch { return false; }
-}
 function result(id: string, effect: BytedcliOperationEffect, argv: string[], resources: Record<string, string>,
   stagedInputs: BytedcliStagedInput[] = [], execution: BytedcliOperationExecution = effect === 'auth' || effect === 'help' ? 'host-api' : 'audited-native', requiredRuntime?: 'db-cli' | 'python3'): BytedcliOperation {
   const wireId=effect==='help'&&id.length>128?'help.'+bytedcliFallbackOperationId(argv).slice('unknown.'.length):id;

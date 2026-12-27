@@ -28,7 +28,7 @@ it('compiled actual catalog, configuration and parser execute after every source
   const root = privateRoot();
   // 非文本断言：将真实模块复制进私有编译夹具，删除它们后验证实际二进制结果；不钉源码文本。
   for (const rel of ['core/bytedcli-operation-catalog.ts', 'core/bytedcli-operation-catalog.json',
-    'core/bytedcli-skill-api.ts', 'core/bytedcli-skill-api-services.ts', 'core/bytedcli-api-command-seed.json',
+    'core/bytedcli-skill-api.ts', 'core/bytedcli-api-command-seed.json',
     'core/bytedcli-business-command-seed.json', 'core/bytedcli-config-expression.ts', 'core/bytedcli-config-types.ts', 'core/bytedcli-registry-context.ts',
     'core/bytedcli-business-command-catalog.ts', 'core/bytedcli-fallback-operation.ts', 'core/bytedcli-custom-commands.ts', 'core/bytedcli-command-declaration.ts', 'core/bytedcli-command-path.ts',
     'core/bytedcli-operation-policy-config.ts', 'core/bytedcli-operation-policy.ts', 'core/git-push-operation.ts', 'cli/bytedcli-exec-protocol.ts',

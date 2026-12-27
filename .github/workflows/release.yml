@@ -10,6 +10,14 @@ on:
         description: Existing GitHub Release tag to refresh (for example, v3.3.0)
         required: true
         type: string
+      macos_runner:
+        description: Hosted arm64 runner for the desktop build (both support the macOS 13 deployment target)
+        required: true
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
 
 jobs:
   desktop:
@@ -24,7 +32,10 @@ jobs:
           (!contains(github.ref_name, '-') && needs.sign-darwin-binaries.result == 'success')
         )
       }}
-    runs-on: macos-15
+    # Only the two standard hosted arm64 images are selectable. An unknown or
+    # omitted input fails closed to macos-15 instead of becoming an arbitrary
+    # runner label. Both images provide Swift/Xcode SDKs that can target macOS 13.
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     environment: macos-signing
     permissions:
       contents: read
@@ -55,7 +66,7 @@ jobs:
         # built from a commit the tag no longer names). On workflow_dispatch this
         # also catches a mis-resolved ref (e.g. accidental master checkout).
         run: |
-          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force --quiet 2>/dev/null || true
+          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force --quiet
           TAG_SHA=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
           HEAD_SHA=$(git rev-parse HEAD)
           echo "tag ${RELEASE_TAG} → $TAG_SHA ; HEAD (built) → $HEAD_SHA"
@@ -703,8 +714,8 @@ jobs:
         # re-running this workflow via workflow_dispatch with this release_tag.
         run: |
           echo "npm ${GITHUB_REF_NAME#v} published and GitHub Release ${GITHUB_REF_NAME} created."
-          echo "macOS desktop assets (.dmg/.zip) attach asynchronously in attach-desktop-assets after signing."
-          echo "If Desktop signing is rejected/fails/cancelled, re-run this workflow via workflow_dispatch with release_tag=${GITHUB_REF_NAME} to rebuild+sign and attach Desktop assets."
+          echo "macOS desktop assets (.dmg/.zip) attach asynchronously after signing; a 0-step desktop cancellation gets one bounded macos-26 retry."
+          echo "If Desktop signing is rejected/fails or its retry fails, re-run via workflow_dispatch with release_tag=${GITHUB_REF_NAME} to rebuild+sign and attach Desktop assets."
   bun-binaries:
     # Build the self-contained Bun single-file executables (see
     # scripts/build-bun-binary.mjs). These let users run botmux with NO Node on
@@ -727,15 +738,13 @@ jobs:
     # Release once `release` has created it (keeping install.sh's
     # `botmux-<os>-<arch>` + `.sha256` asset names intact).
     #
-    # WHY a per-OS matrix: Bun and the optional canvas native must match the
-    # target libc. herdr-core is embedded from a separate, pinned upstream
-    # release for each OS/arch (static on Linux; signed on macOS).
-    # Linux compiles inside manylinux_2_28; darwin uses macos-15.
+    # Linux uses native-arch containers so a foreign Bun or canvas binary can
+    # never be shipped accidentally. Darwin has separate stable/prerelease jobs
+    # below: stable builds and signs on ONE protected macOS runner, while
+    # prereleases build ad-hoc binaries without entering macos-signing.
     needs: [preflight]
-    # WHY a per-arch matrix as well: the Bun/canvas native and the herdr-core
-    # file asset are both selected for the exact target architecture.
-    # darwin emits both arches on one runner; Linux uses native-arch containers
-    # so a foreign Bun or canvas binary can never be shipped accidentally.
+    # WHY a per-arch matrix: the Bun/canvas native and the herdr-core file asset
+    # are both selected for the exact target architecture.
     strategy:
       fail-fast: false
       matrix:
@@ -748,10 +757,6 @@ jobs:
             targets: bun-linux-arm64
             artifact: linux-arm64
             glibc_baseline: '2.28'
-          - os: macos-15
-            targets: bun-darwin-x64 bun-darwin-arm64
-            artifact: darwin
-            glibc_baseline: ''
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -760,34 +765,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v6
-        if: matrix.glibc_baseline == ''
-        with:
-          node-version: 22
-      - uses: ./.github/actions/setup-bun
-        if: matrix.glibc_baseline == ''
-        with:
-          bun-version: 1.5.0
-      # Only the darwin leg installs here (linux installs inside the glibc-baseline
-      # container). herdr-core is fetched and verified by the compile script.
-      - if: matrix.glibc_baseline == ''
-        run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-
-      - name: Sync version from git tag to package.json
-        if: matrix.glibc_baseline == ''
-        run: npm version "${RELEASE_TAG#v}" --no-git-tag-version --allow-same-version
-
-      # On the macos-15 leg: macos-15 runners have 7 GB RAM, so Node's default old-space cap is
-      # smaller than on the 16 GB linux runners, and the whole-repo `tsc` in
-      # `bun run build` (~2.4 GB used locally, `tsc --extendedDiagnostics`)
-      # now sits right at it: a PR adding ~30 MB of types aborted with
-      # "Reached heap limit … JavaScript heap out of memory" (exit 134) while
-      # its base passed. Give it explicit headroom instead of riding the edge.
-      - if: matrix.glibc_baseline == ''
-        run: bun run build
-        env:
-          NODE_OPTIONS: --max-old-space-size=6144
-
       - name: Build Linux binary on the glibc 2.28 floor
         if: matrix.glibc_baseline != ''
         run: |
@@ -795,96 +772,6 @@ jobs:
           scripts/build-linux-glibc-baseline.sh \
             "$target" "dist-bin/botmux-${target#bun-}" \
             "${RELEASE_TAG#v}"
-
-      - name: Compile Bun single-file executables
-        if: matrix.glibc_baseline == ''
-        # Build each target this runner is responsible for. The script fails
-        # closed if the target's pinned herdr-core or canvas asset is absent or
-        # fails SHA256 verification rather than shipping a broken binary.
-        run: |
-          mkdir -p dist-bin
-          host_arch="$(node -p 'process.arch')"
-          for t in ${{ matrix.targets }}; do
-            compile_mode=()
-            if [ "$t" != "bun-darwin-${host_arch}" ]; then
-              # Bun 1.5 AOT only supports the native OS/arch. Keep the
-              # cross-compiled cell on the legacy JIT runtime explicitly.
-              compile_mode=(--no-aot)
-            fi
-            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
-          done
-
-      - name: Verify Mach-O signatures on every darwin binary
-        if: matrix.glibc_baseline == '' && runner.os == 'macOS'
-        # `bun build --compile` ad-hoc-signs darwin binaries, and Bun 1.4.0 wrote
-        # an INVALID signature (oven-sh/bun#39764, fixed in #39837 → 1.4.1). The
-        # macos-14 runner tolerated it, so 3.18.14 built, smoke-passed and shipped
-        # — and macOS 27 SIGKILLed it before main(), which is all `botmux upgrade`
-        # saw. The smoke step below only runs the HOST arch; this verifies BOTH
-        # darwin outputs (the cross-built one included) with the same strictness
-        # newer macOS applies, so a bad signature fails the release here instead
-        # of on a user machine.
-        run: |
-          shopt -s nullglob
-          found=0
-          for f in dist-bin/botmux-darwin-*; do
-            case "$f" in *.map|*.sha256) continue;; esac
-            found=1
-            echo "verifying signature: $f"
-            codesign --verify --strict --verbose=2 "$f"
-          done
-          if [ "$found" = 0 ]; then echo "no darwin binaries in dist-bin"; exit 1; fi
-
-      - name: Verify the canvas skia native is embedded in every darwin binary
-        if: matrix.glibc_baseline == '' && runner.os == 'macOS'
-        # botmux-darwin-x64 shipped in v3.40.0 without @napi-rs/canvas's skia native:
-        # the cross-built x64 target could not resolve it, and the smoke below runs
-        # only the host arch, so nothing ever inspected the x64 file. Bun embeds the
-        # skia .node as raw bytes, so a skia-only symbol name is a cheap presence
-        # check. `SkBitmap` (not the generic napi-rs `Create Custom GC
-        # ThreadsafeFunction`, which rolldown/lightningcss also carry, and not
-        # `SkCanvas`/`GrDirectContext`, which are stripped out of the published
-        # .node) is measurably present 3x in the pinned skia and absent from every
-        # other embedded native. Fail closed: a darwin binary without it cannot
-        # render cards and must not ship.
-        run: |
-          shopt -s nullglob
-          found=0
-          for f in dist-bin/botmux-darwin-*; do
-            case "$f" in *.map|*.sha256) continue;; esac
-            found=1
-            if ! grep -aq "SkBitmap" "$f"; then
-              echo "::error::skia native missing from $f"
-              exit 1
-            fi
-            echo "skia native present: $f"
-          done
-          if [ "$found" = 0 ]; then echo "no darwin binaries in dist-bin"; exit 1; fi
-
-      - name: Smoke-test the host-arch binary
-        if: matrix.glibc_baseline == ''
-        # Each leg executes the binary it just built for its OWN arch, so with the
-        # per-arch matrix every linux target is now genuinely run (linux-x64 on the
-        # x64 runner, linux-arm64 on the arm64 runner). Only darwin still has one
-        # cross-built arch that cannot be executed here: the macOS leg emits both
-        # x64 and arm64 from prebuilds, and a runner can only run its own.
-        #
-        # Shares scripts/smoke-bun-binary.mjs with the CI `bun-binary` job so the
-        # release gate is never weaker than the PR gate. It used to run only
-        # `capabilities --json`, which is a static feature-flag document: it
-        # proved the module graph loaded and nothing else, and a crashlooping
-        # dashboard shipped straight past it. The shared script instead exercises
-        # the hidden self-spawn entries, the supervised dashboard member booting
-        # with its embedded modules, its HTTP listener, and the wrapper-write
-        # self-destruct guard — from a scratch HOME with no node_modules, so a
-        # broken native/embedded module surfaces here instead of being masked by a
-        # sibling install.
-        run: |
-          HOST_ARCH="$(node -e 'process.stdout.write(process.arch)')"
-          HOST_OS="$(node -e 'process.stdout.write(process.platform==="darwin"?"darwin":"linux")')"
-          BIN="dist-bin/botmux-${HOST_OS}-${HOST_ARCH}"
-          if [ ! -x "$BIN" ]; then echo "host-arch binary $BIN not built on this runner"; exit 1; fi
-          node scripts/smoke-bun-binary.mjs "$BIN"
 
       - name: Checksums
         # `sha256sum` is GNU coreutils and DOES NOT EXIST on the macOS runner —
@@ -917,6 +804,60 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bun-binaries-${{ matrix.artifact }}
+          path: dist-bin/botmux-*
+          if-no-files-found: error
+          retention-days: 7
+
+  bun-binaries-darwin:
+    # Prereleases keep the original ad-hoc path and NEVER enter the protected
+    # signing environment. Stable tags use sign-darwin-binaries below instead,
+    # which performs this same build and Developer ID signing on one runner.
+    if: github.event_name == 'push' && needs.preflight.outputs.tag != 'latest'
+    needs: [preflight]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify HEAD is the tagged commit
+        run: |
+          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force --quiet
+          TAG_SHA=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "tag ${RELEASE_TAG} → $TAG_SHA ; HEAD (built) → $HEAD_SHA"
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "REFUSING: tag ${RELEASE_TAG} moved from $HEAD_SHA to $TAG_SHA."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.5.0
+      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+
+      - name: Build and validate both ad-hoc darwin binaries
+        uses: ./.github/actions/build-darwin-binaries
+        with:
+          release_tag: ${{ github.ref_name }}
+
+      - name: Checksums
+        run: |
+          cd dist-bin
+          for f in botmux-*; do shasum -a 256 "$f" > "$f.sha256"; done
+          ls -la
+
+      - name: Upload ad-hoc darwin binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bun-binaries-darwin
           path: dist-bin/botmux-*
           if-no-files-found: error
           retention-days: 7
@@ -1084,11 +1025,17 @@ jobs:
         needs.bun-binaries.result == 'success' &&
         needs.bun-binaries-musl.result == 'success' &&
         (
-          needs.preflight.outputs.tag != 'latest' ||
-          needs.sign-darwin-binaries.result == 'success'
+          (
+            needs.preflight.outputs.tag == 'latest' &&
+            needs.sign-darwin-binaries.result == 'success'
+          ) ||
+          (
+            needs.preflight.outputs.tag != 'latest' &&
+            needs.bun-binaries-darwin.result == 'success'
+          )
         )
       }}
-    needs: [preflight, bun-binaries, bun-binaries-musl, sign-darwin-binaries]
+    needs: [preflight, bun-binaries, bun-binaries-darwin, bun-binaries-musl, sign-darwin-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1127,28 +1074,51 @@ jobs:
 
   sign-darwin-binaries:
     # Stable CLI releases need a stable code identity, not merely a structurally
-    # valid ad-hoc signature. macOS TCC records an ad-hoc executable by cdhash;
-    # replacing the binary on upgrade changes that hash and invalidates Full Disk
-    # Access / App Data grants. The Developer ID identity already used by the
-    # desktop release gives both architectures one durable designated requirement.
+    # valid ad-hoc signature. Build BOTH darwin architectures and sign them in
+    # this ONE protected macOS job: the old compile job released its runner and
+    # this job then queued for a second macos-15 acquisition before signing.
     #
-    # This intentionally gates stable publication on the protected environment's
-    # manual approval. Prereleases remain ad-hoc signed so contributors can publish
-    # canary/beta/rc builds without access to the repository owner's certificate.
+    # The protected environment still gates stable publication on manual approval.
+    # Prereleases use bun-binaries-darwin above, remain ad-hoc signed, and never
+    # receive this job's certificate secrets.
     if: github.event_name == 'push' && needs.preflight.outputs.tag == 'latest'
-    needs: [preflight, bun-binaries]
+    needs: [preflight]
     runs-on: macos-15
     environment: macos-signing
     permissions:
       contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v6
-
-      - name: Download ad-hoc signed darwin binaries
-        uses: actions/download-artifact@v4
         with:
-          name: bun-binaries-darwin
-          path: dist-bin
+          ref: ${{ github.sha }}
+
+      - name: Verify HEAD is the tagged commit
+        # Approval can lag for days. Re-resolve the tag immediately before using
+        # the certificate so a moved tag fails closed instead of signing new bytes.
+        run: |
+          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force --quiet
+          TAG_SHA=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "tag ${RELEASE_TAG} → $TAG_SHA ; HEAD (built) → $HEAD_SHA"
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "REFUSING: tag ${RELEASE_TAG} moved from $HEAD_SHA to $TAG_SHA."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.5.0
+      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+
+      - name: Build and validate both darwin binaries before signing
+        uses: ./.github/actions/build-darwin-binaries
+        with:
+          release_tag: ${{ github.ref_name }}
 
       - name: Developer ID sign darwin CLI binaries
         env:
@@ -1167,7 +1137,16 @@ jobs:
       - name: Smoke-test the signed embedded herdr-core release
         run: dist-bin/botmux-darwin-arm64 __hc-smoke
 
-      - name: Replace darwin artifact with Developer ID signed binaries
+      - name: Checksums after signing
+        run: |
+          cd dist-bin
+          for f in botmux-*; do
+            case "$f" in *.sha256) continue;; esac
+            shasum -a 256 "$f" > "$f.sha256"
+          done
+          ls -la
+
+      - name: Upload Developer ID signed darwin binaries
         uses: actions/upload-artifact@v4
         with:
           name: bun-binaries-darwin
@@ -1200,11 +1179,17 @@ jobs:
         needs.bun-binaries.result == 'success' &&
         needs.bun-binaries-musl.result == 'success' &&
         (
-          needs.preflight.outputs.tag != 'latest' ||
-          needs.sign-darwin-binaries.result == 'success'
+          (
+            needs.preflight.outputs.tag == 'latest' &&
+            needs.sign-darwin-binaries.result == 'success'
+          ) ||
+          (
+            needs.preflight.outputs.tag != 'latest' &&
+            needs.bun-binaries-darwin.result == 'success'
+          )
         )
       }}
-    needs: [preflight, publish-gate, bun-binaries, bun-binaries-musl, sign-darwin-binaries]
+    needs: [preflight, publish-gate, bun-binaries, bun-binaries-darwin, bun-binaries-musl, sign-darwin-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1394,6 +1379,329 @@ jobs:
             --json isDraft,isPrerelease,assets \
             --jq '"published: isDraft=\(.isDraft) prerelease=\(.isPrerelease) assets=\(.assets|length)"'
 
+  desktop-retry-gate:
+    # A cancelled desktop need does not reveal whether it executed any steps.
+    # Inspect the CURRENT attempt on an unprivileged Linux job before allowing
+    # the protected macOS retry to start. API/shape failures fail closed; a
+    # started desktop step produces a successful `false` output so the retry is
+    # skipped and the existing manual workflow_dispatch recovery remains intact.
+    needs: [desktop, release, publish-github-release, sign-darwin-binaries]
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'push' &&
+        github.actor == 'deepcoldy' &&
+        github.triggering_actor == 'deepcoldy' &&
+        !contains(github.ref_name, '-') &&
+        needs.desktop.result == 'cancelled' &&
+        needs.release.result == 'success' &&
+        needs.publish-github-release.result == 'success' &&
+        needs.sign-darwin-binaries.result == 'success'
+      }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      zero_step_cancelled: ${{ steps.inspect.outputs.zero_step_cancelled }}
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Require zero executed desktop steps in this attempt
+        id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs_json="$RUNNER_TEMP/desktop-retry-jobs.json"
+          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" > "$jobs_json"
+          zero_step="$(
+            node - "$jobs_json" <<'NODE'
+          const fs = require('node:fs');
+          const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
+          const desktop = jobs.filter((job) => job.name === 'desktop' && job.conclusion === 'cancelled');
+          if (desktop.length !== 1) {
+            console.error(`REFUSING automatic retry: expected one cancelled desktop job, found ${desktop.length}`);
+            process.exit(1);
+          }
+          const rawSteps = desktop[0].steps;
+          if (rawSteps != null && !Array.isArray(rawSteps)) {
+            console.error('REFUSING automatic retry: desktop steps are not an array');
+            process.exit(1);
+          }
+          const steps = rawSteps ?? [];
+          if (steps.some((step) => step === null || typeof step !== 'object' || Array.isArray(step))) {
+            console.error('REFUSING automatic retry: desktop steps contain a non-object entry');
+            process.exit(1);
+          }
+          // A missing/empty step list is proof of a zero-step cancellation only
+          // when the job itself explicitly has not started. A non-empty list is
+          // accepted only when every entry is explicitly queued and has neither
+          // started nor completed; ambiguous/malformed metadata never retries.
+          const zeroStep = steps.length === 0
+            ? desktop[0].started_at === null
+            : steps.every((step) =>
+              step.status === 'queued' &&
+              step.conclusion === null &&
+              step.started_at === null &&
+              step.completed_at === null
+            );
+          process.stdout.write(zeroStep ? 'true' : 'false');
+          NODE
+          )"
+          case "$zero_step" in
+            true|false) ;;
+            *) echo "REFUSING automatic retry: invalid step inspection result: $zero_step"; exit 1 ;;
+          esac
+          echo "zero_step_cancelled=$zero_step" >> "$GITHUB_OUTPUT"
+          if [ "$zero_step" = true ]; then
+            echo "Confirmed zero executed desktop steps in run $RUN_ID attempt $RUN_ATTEMPT."
+          else
+            echo "Desktop executed at least one step; skip automatic retry and keep manual recovery."
+          fi
+
+  desktop-retry:
+    # ONE bounded, in-run retry for the hosted-runner capacity failure shape:
+    # desktop waited for a runner and was cancelled before it could do any work.
+    # desktop-retry-gate proves that zero-step shape on the current attempt.
+    # A normal desktop success skips this job; a build/sign/notary failure also
+    # skips it and keeps the existing manual workflow_dispatch recovery path.
+    #
+    # This deliberately does NOT dispatch another workflow or rerun the release:
+    # the original actor/triggering_actor, immutable github.sha, protected
+    # environment, and one-attempt limit all remain in this run. npm and the
+    # public CLI Release have already succeeded before this job can start.
+    needs: [desktop, desktop-retry-gate, release, publish-github-release, sign-darwin-binaries]
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'push' &&
+        github.actor == 'deepcoldy' &&
+        github.triggering_actor == 'deepcoldy' &&
+        !contains(github.ref_name, '-') &&
+        needs.desktop.result == 'cancelled' &&
+        needs.release.result == 'success' &&
+        needs.publish-github-release.result == 'success' &&
+        needs.sign-darwin-binaries.result == 'success' &&
+        needs.desktop-retry-gate.result == 'success' &&
+        needs.desktop-retry-gate.outputs.zero_step_cancelled == 'true'
+      }}
+    # Use the other CURRENT standard arm64 image for the single retry. Both the
+    # primary and fallback images cross-compile the same arm64/x64 Swift targets
+    # with a macOS 13 deployment target; no Intel/larger runner is introduced.
+    runs-on: macos-26
+    environment: macos-signing
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify HEAD is the tagged commit
+        run: |
+          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --force --quiet
+          TAG_SHA=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "tag ${RELEASE_TAG} → $TAG_SHA ; HEAD (built) → $HEAD_SHA"
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "REFUSING: tag ${RELEASE_TAG} moved from $HEAD_SHA to $TAG_SHA."
+            exit 1
+          fi
+
+      - name: Record the bounded capacity retry
+        run: |
+          {
+            echo "### Automatic desktop capacity retry"
+            echo "The primary desktop job was cancelled; this is its only automatic retry, on macos-26."
+            echo "Existing Release assets are preserved; only missing .dmg/.zip files are uploaded."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.5.0
+      - run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
+
+      - name: Sync version from git tag to package.json
+        run: npm version "${RELEASE_TAG#v}" --no-git-tag-version --allow-same-version
+
+      - name: Download signed darwin CLI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bun-binaries-darwin
+          path: dist-bin
+
+      - name: Build, sign, and notarize native macOS app (arm64 + x64)
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          BOTMUX_DESKTOP_VERSION="${RELEASE_TAG#v}" \
+            scripts/release-native-macos-desktop.sh dist-bin dist/native-desktop
+
+      - name: Verify macOS signature and notarization
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          for arch in arm64 x64; do
+            APP_PATH="dist/native-desktop/${arch}/Botmux.app"
+            DMG_PATH="dist/native-desktop/Botmux-${VERSION}-mac-${arch}.dmg"
+            ZIP_PATH="dist/native-desktop/Botmux-${VERSION}-mac-${arch}.zip"
+            test -d "$APP_PATH"
+            test -s "$DMG_PATH"
+            test -s "$ZIP_PATH"
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+            spctl --assess --verbose --type exec "$APP_PATH"
+            xcrun stapler validate "$APP_PATH"
+            CLI_ID="$(codesign -dv --verbose=4 "$APP_PATH/Contents/Resources/bin/botmux" 2>&1 | awk -F= '/^Identifier=/{print $2; exit}')"
+            test "$CLI_ID" = "com.botmux.cli"
+            codesign --verify --strict --verbose=2 "$DMG_PATH"
+            spctl --assess --verbose --type open --context context:primary-signature "$DMG_PATH"
+            xcrun stapler validate "$DMG_PATH"
+          done
+
+      - name: Attach only missing macOS assets (never overwrite)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          EXISTING="$RUNNER_TEMP/existing-desktop-assets.txt"
+          UPLOADED="$RUNNER_TEMP/uploaded-desktop-assets.txt"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' > "$EXISTING"
+          : > "$UPLOADED"
+          upload=()
+          preserved=0
+          for arch in arm64 x64; do
+            for ext in dmg zip; do
+              name="Botmux-${VERSION}-mac-${arch}.${ext}"
+              file="dist/native-desktop/${name}"
+              test -s "$file"
+              if grep -Fqx "$name" "$EXISTING"; then
+                echo "Preserving existing Release asset: $name"
+                preserved=$((preserved + 1))
+              else
+                upload+=("$file")
+                printf '%s\n' "$name" >> "$UPLOADED"
+              fi
+            done
+          done
+          if [ "${#upload[@]}" -gt 0 ]; then
+            # No --clobber: a concurrent/manual upload wins and this command
+            # fails rather than replacing a successfully uploaded asset.
+            gh release upload "$RELEASE_TAG" "${upload[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+          echo "Desktop retry upload: ${#upload[@]} missing, ${preserved} preserved." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify uploaded release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          mkdir downloaded-assets
+          gh release download "$RELEASE_TAG" \
+            --pattern 'Botmux-*.dmg' \
+            --pattern 'Botmux-*.zip' \
+            --dir downloaded-assets \
+            --repo "$GITHUB_REPOSITORY"
+          verify_binary_arch() {
+            local binary_path="$1"
+            local expected_arch="$2"
+            local label="$3"
+            local actual_arch
+            test -f "$binary_path"
+            actual_arch="$(lipo -archs "$binary_path" | tr -d '[:space:]')"
+            if [ "$actual_arch" != "$expected_arch" ]; then
+              echo "REFUSING: $label has Mach-O arch $actual_arch, expected $expected_arch: $binary_path"
+              return 1
+            fi
+          }
+          verify_downloaded_app() {
+            local app_path="$1"
+            local arch="$2"
+            local expected_macho
+            case "$arch" in
+              arm64) expected_macho="arm64" ;;
+              x64) expected_macho="x86_64" ;;
+              *) echo "REFUSING: unsupported desktop arch $arch"; return 1 ;;
+            esac
+            test -d "$app_path"
+            local plist="$app_path/Contents/Info.plist"
+            local app_binary="$app_path/Contents/MacOS/Botmux"
+            local cli_binary="$app_path/Contents/Resources/bin/botmux"
+            local actual_version
+            test -f "$plist"
+            actual_version="$(plutil -extract CFBundleVersion raw -o - "$plist")"
+            if [ "$actual_version" != "$VERSION" ]; then
+              echo "REFUSING: preserved app has version $actual_version, expected $VERSION: $app_path"
+              return 1
+            fi
+            verify_binary_arch "$app_binary" "$expected_macho" "Swift shell"
+            verify_binary_arch "$cli_binary" "$expected_macho" "embedded CLI"
+            codesign --verify --deep --strict --verbose=2 "$app_path"
+            spctl --assess --verbose --type exec "$app_path"
+            xcrun stapler validate "$app_path"
+            local cli_id
+            cli_id="$(codesign -dv --verbose=4 "$cli_binary" 2>&1 | awk -F= '/^Identifier=/{print $2; exit}')"
+            test "$cli_id" = "com.botmux.cli"
+          }
+          mounted_dmg=""
+          detach_mounted_dmg() {
+            if [ -n "$mounted_dmg" ]; then
+              hdiutil detach "$mounted_dmg" -quiet || true
+              mounted_dmg=""
+            fi
+          }
+          trap detach_mounted_dmg EXIT
+          for arch in arm64 x64; do
+            for ext in dmg zip; do
+              name="Botmux-${VERSION}-mac-${arch}.${ext}"
+              asset="downloaded-assets/${name}"
+              test -s "$asset"
+              if grep -Fqx "$name" "$RUNNER_TEMP/uploaded-desktop-assets.txt"; then
+                cmp "dist/native-desktop/${name}" "$asset"
+                continue
+              fi
+
+              # A previous attempt may already have uploaded this asset. Never
+              # compare it with a fresh rebuild (signing/archive metadata may
+              # legitimately differ), but DO independently prove the preserved
+              # bytes have this release's version and architecture in addition
+              # to valid signatures/notarization.
+              if [ "$ext" = dmg ]; then
+                codesign --verify --strict --verbose=2 "$asset"
+                spctl --assess --verbose --type open --context context:primary-signature "$asset"
+                xcrun stapler validate "$asset"
+                mounted_dmg="$RUNNER_TEMP/preserved-${arch}-dmg"
+                mkdir "$mounted_dmg"
+                hdiutil attach "$asset" -readonly -nobrowse -mountpoint "$mounted_dmg"
+                verify_downloaded_app "$mounted_dmg/Botmux.app" "$arch"
+                hdiutil detach "$mounted_dmg" -quiet
+                mounted_dmg=""
+              else
+                unpack="$RUNNER_TEMP/preserved-${arch}-zip"
+                mkdir "$unpack"
+                ditto -x -k "$asset" "$unpack"
+                verify_downloaded_app "$unpack/Botmux.app" "$arch"
+              fi
+              echo "Preserved asset passed version, architecture, signature, and notarization checks: $name"
+            done
+          done
+          echo "All four desktop assets are present; new uploads matched the retry build and preserved uploads passed version, architecture, signature, and notarization checks." >> "$GITHUB_STEP_SUMMARY"
+
   attach-desktop-assets:
     # npm-first tail: once the parallel `desktop` job has signed+notarized the
     # macOS build AND the `release` job has created the GitHub Release, upload
@@ -1402,16 +1710,12 @@ jobs:
     # `needs: [desktop, release]` both must succeed: desktop for the artifact,
     # release so the GitHub Release exists to upload onto.
     #
-    # FAILURE MODE (accepted trade-off of npm-first): the `desktop` job sits
-    # behind the macos-signing environment approval, which can wait up to 30
-    # days and may be rejected / the build may fail / the run may be cancelled.
-    # In any of those cases npm + the GitHub Release are already live but this
-    # job never runs, so the Release keeps npm-only (no .dmg/.zip). There is no
-    # auto-retry here on purpose — signing needs a human approval, so retrying
-    # would just re-block. Recovery is manual and idempotent: re-run this
-    # workflow via workflow_dispatch with release_tag=vX.Y.Z; that rebuilds+signs
-    # macOS (fresh artifact, so the 7-day retention is irrelevant) and
-    # `refresh-desktop-assets` --clobber-attaches to the existing Release.
+    # FAILURE MODE (accepted trade-off of npm-first): npm + the GitHub Release
+    # are live before desktop packaging finishes. A 0-step capacity cancellation
+    # gets exactly one automatic desktop-retry on macos-26. Rejected approval,
+    # build/sign/notary failure, or a failed retry keeps the manual, idempotent
+    # recovery path: workflow_dispatch with release_tag=vX.Y.Z rebuilds+signs and
+    # refresh-desktop-assets explicitly --clobber-attaches to the existing Release.
     if: ${{ !cancelled() && github.event_name == 'push' && needs.desktop.result == 'success' && needs.release.result == 'success' }}
     needs: [desktop, release]
     runs-on: ubuntu-latest

@@ -67,7 +67,6 @@ export const SUPERAGENT_LIMITS = {
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
 const MSG_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
-const TICKET_ID_RE = /^T-([1-9][0-9]*)$/;
 
 export const SUPERAGENT_GLOBAL_SCOPES = ['allowlist', 'all_chats'] as const;
 export type SuperAgentGlobalScope = typeof SUPERAGENT_GLOBAL_SCOPES[number];
@@ -314,10 +313,6 @@ export function isValidMessageId(value: unknown): value is string {
   return typeof value === 'string' && MSG_ID_RE.test(value.trim());
 }
 
-export function isSuperAgentTicketStatus(value: unknown): value is SuperAgentTicketStatus {
-  return typeof value === 'string' && (SUPERAGENT_TICKET_STATUSES as readonly string[]).includes(value);
-}
-
 export function isSuperAgentSubscriptionKind(value: unknown): value is SuperAgentSubscriptionKind {
   return typeof value === 'string' && (SUPERAGENT_SUBSCRIPTION_KINDS as readonly string[]).includes(value);
 }
@@ -346,10 +341,6 @@ export function normalizeTicketId(raw: unknown): string | null {
   return `T-${m[1]}`;
 }
 
-export function isCanonicalTicketId(value: unknown): value is string {
-  return typeof value === 'string' && TICKET_ID_RE.test(value);
-}
-
 /**
  * 解析消息开头的显式工单标签，例如：
  *   - `#T-3 顺便补个单测` → `{ ticketId: 'T-3', strippedText: '顺便补个单测' }`
@@ -370,18 +361,6 @@ export function parseExplicitTicketTag(text: string): { ticketId: string; stripp
   const rest = (match[4] ?? '').trim();
   if (!seq || !rest) return null;
   return { ticketId: `T-${seq}`, strippedText: rest };
-}
-
-/**
- * 判定当前聊天是否为该 Bot 的全局 Router 入口面。
- *
- * 安全不变量：
- * - `excludedChatIds` 优先级最高，命中即永不进入全局 Router；
- * - `globalScope === 'all_chats'` 时，非 `globalChatIds` 白名单的外部群**必须满足 `opts.isOwner === true`**
- *   （fail-closed），防止非 Owner 在外部业务群触发直通或窥探 Owner 私有工单表。
- */
-export function isSuperAgentConversationMode(config: SuperAgentConfig | undefined): boolean {
-  return config?.enabled === true;
 }
 
 /** 开启 Super-Agent 对话模式且当前已认证发送者确属 Router DM 面时，才折叠为连续会话。 */
