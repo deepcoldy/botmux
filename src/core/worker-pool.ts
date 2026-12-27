@@ -5359,6 +5359,7 @@ const turnNoticeOutbox = new RecoveryNoticeOutbox<ReturnType<typeof setTimeout>,
   cancel: timer => clearTimeout(timer),
   log: (level, message) => logger[level](`[turn-notice] ${message}`),
   retryable: turnNoticeSendRetryable,
+  requirePreSendPersist: true,
 });
 
 function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord> {
@@ -5458,6 +5459,12 @@ async function retireStructuredNoticeCard(
   }
 }
 
+function turnNoticeBlocksNewSend(entry: TurnNoticeRecord): boolean {
+  return entry.delivery.state === 'pending'
+    || entry.delivery.state === 'delivered'
+    || (entry.delivery.state === 'abandoned' && entry.delivery.uncertainSince !== undefined);
+}
+
 /** Send a failure card / worker notice. When `durablePreSend` is enabled, a
  *  write-ahead `TurnNoticeRecord` (carrying stable `uuid`, frozen `replyTarget`
  *  & `replyContext`, and `uncertainSince`) is persisted BEFORE dialing Feishu so
@@ -5490,12 +5497,11 @@ async function sendTurnNotice(
 
   if (notice.durablePreSend) {
     const existing = ds.session.turnNotices?.find(
-      entry => entry.delivery.uuid === uuid
+      entry => turnNoticeBlocksNewSend(entry) && (
+        entry.delivery.uuid === uuid
         || (notice.kind === 'turn_failure' && notice.turnId !== undefined
-          && entry.kind === 'turn_failure' && entry.turnId === notice.turnId
-          && (entry.delivery.state === 'pending'
-            || entry.delivery.state === 'delivered'
-            || (entry.delivery.state === 'abandoned' && entry.delivery.uncertainSince !== undefined))),
+          && entry.kind === 'turn_failure' && entry.turnId === notice.turnId)
+      ),
     );
     if (existing) {
       if (existing.delivery.state === 'pending') resumeTurnNotices(ds);
@@ -5530,6 +5536,7 @@ async function sendTurnNotice(
     }
 
     let shouldResumeOutbox = false;
+    let deferredReceipt: { deliveredAt: number; messageId: string | undefined } | undefined;
     try {
       return await turnNoticeOutbox.runExclusive(ds.session.sessionId, uuid, async () => {
         try {
@@ -5566,9 +5573,10 @@ async function sendTurnNotice(
           } catch (receiptErr) {
             // sessionStore.updateSession reloads the durable pre-send WAL row
             // (`state: 'pending', uncertainSince: attemptStartedAt, uuid`) on
-            // failure. Arm outbox reconciliation so a retry inside Feishu's 55m
-            // dedupe window settles the receipt, while >55m abandons safely.
-            shouldResumeOutbox = true;
+            // failure. While this process stays online, retry ONLY persisting
+            // the receipt we already received (never re-dial Feishu); if the
+            // process crashes first, restart still uses the pre-send WAL row.
+            deferredReceipt = { deliveredAt, messageId };
             logger.warn(`[${tag(ds)}] Failed to persist ${notice.kind} delivery receipt (${messageId ?? '-'}): `
               + `${receiptErr instanceof Error ? receiptErr.message : String(receiptErr)}`);
           }
@@ -5626,7 +5634,11 @@ async function sendTurnNotice(
         }
       });
     } finally {
-      if (shouldResumeOutbox) resumeTurnNotices(ds);
+      if (deferredReceipt) {
+        turnNoticeOutbox.deferDeliveredReceipt(turnNoticeHost(ds), uuid, deferredReceipt);
+      } else if (shouldResumeOutbox) {
+        resumeTurnNotices(ds);
+      }
     }
   }
 
@@ -5754,9 +5766,7 @@ function claimSupersededLegacyFailureCard(ds: DaemonSession, turnId: string): ((
   if (ds.session.turnNotices?.some(
     entry => entry.kind === 'turn_failure'
       && entry.turnId === turnId
-      && (entry.delivery.state === 'pending'
-        || entry.delivery.state === 'delivered'
-        || (entry.delivery.state === 'abandoned' && entry.delivery.uncertainSince !== undefined)),
+      && turnNoticeBlocksNewSend(entry),
   )) {
     return undefined;
   }

@@ -3177,7 +3177,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(server.delivered.filter(d => d.turnId === 'om_wal_r3_audit')).toHaveLength(1);
   });
 
-  it('R4: RecoveryNoticeOutbox aborts without dialing Feishu when pre-send WAL persist fails, and delivers once persistence recovers', async () => {
+  it('R4: RecoveryNoticeOutbox respects requirePreSendPersist (WAL aborts on persist error; ordinary best-effort still delivers once)', async () => {
     let now = Date.parse('2026-12-27T11:00:00.000Z');
     let timerSeq = 0;
     const timers = new Map<number, { at: number; run: () => void }>();
@@ -3205,7 +3205,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     }];
     let failPersist = true;
     const sent: string[] = [];
-    const outbox = new RecoveryNoticeOutbox<number, TurnNoticeRecord>({
+    const walOutbox = new RecoveryNoticeOutbox<number, TurnNoticeRecord>({
       schedule: (delayMs, run) => {
         const id = ++timerSeq;
         timers.set(id, { at: now + delayMs, run });
@@ -3213,6 +3213,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       },
       cancel: id => { timers.delete(id); },
       now: () => now,
+      requirePreSendPersist: true,
     });
     const host: RecoveryNoticeHost<TurnNoticeRecord> = {
       key: 'sid_r4',
@@ -3231,8 +3232,8 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       canDeliver: () => true,
     };
 
-    // Pre-send persist fails -> MUST NOT call host.send()!
-    await outbox.deliver(host, 'sf_r4_uuid');
+    // With requirePreSendPersist=true (turnNoticeOutbox): pre-send persist fails -> MUST NOT call host.send()!
+    await walOutbox.deliver(host, 'sf_r4_uuid');
     expect(sent).toHaveLength(0);
     expect(records[0]!.delivery.state).toBe('pending');
     expect(records[0]!.delivery.uncertainSince).toBeUndefined();
@@ -3244,5 +3245,349 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(records[0]!.delivery.state).toBe('delivered');
     expect(records[0]!.delivery.messageId).toBe('om_r4_delivered');
     expect(records[0]!.delivery.uncertainSince).toBeUndefined();
+
+    // Control with requirePreSendPersist=false (ordinaryRecoveryNoticeOutbox): storage failure
+    // still delivers from memory ONCE without re-dialing Feishu during follow-up receipt retries.
+    const ordinaryRecords: TurnNoticeRecord[] = [{
+      kind: 'turn_failure',
+      turnId: 'om_ord_r4',
+      msgType: 'interactive',
+      content: '{"card":"ord"}',
+      createdAt: now,
+      delivery: { state: 'pending', attempts: 0, uuid: 'ord_r4_uuid', nextAttemptAt: now },
+    }];
+    let ordinarySent = 0;
+    const ordinaryOutbox = new RecoveryNoticeOutbox<number, TurnNoticeRecord>({
+      schedule: (delayMs, run) => {
+        const id = ++timerSeq;
+        timers.set(id, { at: now + delayMs, run });
+        return id;
+      },
+      cancel: id => { timers.delete(id); },
+      now: () => now,
+    });
+    const ordinaryHost: RecoveryNoticeHost<TurnNoticeRecord> = {
+      key: 'sid_ord_r4',
+      list: () => ordinaryRecords,
+      update: () => { throw new Error('disk full on opt-off'); },
+      send: async () => {
+        ordinarySent += 1;
+        return 'om_ord_delivered';
+      },
+      canDeliver: () => true,
+    };
+    await ordinaryOutbox.deliver(ordinaryHost, 'ord_r4_uuid');
+    await advance(5 * 60_000);
+    expect(ordinarySent).toBe(1);
+    ordinaryOutbox.disposeHost('sid_ord_r4');
+  });
+
+  it('P2A: post-send receipt save failure schedules online receipt settlement without re-calling host.send (outbox & direct deferDeliveredReceipt)', async () => {
+    let now = Date.parse('2026-12-27T12:00:00.000Z');
+    let timerSeq = 0;
+    const timers = new Map<number, { at: number; run: () => void }>();
+    const advance = async (ms: number) => {
+      const until = now + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].run();
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      }
+      now = until;
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    const records: TurnNoticeRecord[] = [{
+      kind: 'turn_failure',
+      turnId: 'om_p2a_turn',
+      msgType: 'interactive',
+      content: '{"card":"p2a"}',
+      createdAt: now,
+      delivery: { state: 'pending', attempts: 1, uuid: 'sf_p2a_uuid', nextAttemptAt: now },
+    }];
+    let failReceiptSave = false;
+    let sendCalls = 0;
+    const persistedReceipts: Array<{ turnId: string; messageId: string }> = [];
+    const outbox = new RecoveryNoticeOutbox<number, TurnNoticeRecord>({
+      schedule: (delayMs, run) => {
+        const id = ++timerSeq;
+        timers.set(id, { at: now + delayMs, run });
+        return id;
+      },
+      cancel: id => { timers.delete(id); },
+      now: () => now,
+      requirePreSendPersist: true,
+    });
+    const host: RecoveryNoticeHost<TurnNoticeRecord> = {
+      key: 'sid_p2a',
+      list: () => records,
+      update: (uuid, mutate) => {
+        if (failReceiptSave) throw new Error('SQLITE_BUSY: post-send receipt write failed');
+        const rec = records.find(r => r.delivery.uuid === uuid);
+        if (!rec) return undefined;
+        mutate(rec);
+        if (rec.delivery.state === 'delivered' && rec.delivery.messageId) {
+          persistedReceipts.push({ turnId: rec.turnId!, messageId: rec.delivery.messageId });
+        }
+        return rec;
+      },
+      send: async () => {
+        sendCalls += 1;
+        failReceiptSave = true;
+        return 'om_p2a_msg_1';
+      },
+      canDeliver: () => true,
+    };
+
+    await outbox.deliver(host, 'sf_p2a_uuid');
+    expect(sendCalls).toBe(1);
+    expect(records[0]!.delivery.state).toBe('pending');
+    expect(persistedReceipts).toHaveLength(0);
+
+    // Even if resume() runs while storage is still failing, host.send MUST NOT be re-invoked!
+    outbox.resume(host);
+    await advance(2 * 60_000);
+    expect(sendCalls).toBe(1);
+    expect(records[0]!.delivery.state).toBe('pending');
+
+    // Storage recovers while process remains online (even past 60m) -> scheduled settlement writes receipt once!
+    await advance(60 * 60_000);
+    expect(sendCalls).toBe(1);
+    failReceiptSave = false;
+    await advance(15 * 60_000);
+    expect(sendCalls).toBe(1);
+    expect(records[0]!.delivery.state).toBe('delivered');
+    expect(records[0]!.delivery.messageId).toBe('om_p2a_msg_1');
+    expect(persistedReceipts).toEqual([{ turnId: 'om_p2a_turn', messageId: 'om_p2a_msg_1' }]);
+
+    // Direct WAL path (`deferDeliveredReceipt`): settles deferred receipt without ever calling host.send.
+    records.push({
+      kind: 'turn_failure',
+      turnId: 'om_p2a_direct',
+      msgType: 'interactive',
+      content: '{"card":"p2a-direct"}',
+      createdAt: now,
+      delivery: { state: 'pending', attempts: 0, uuid: 'sf_p2a_direct', uncertainSince: now, nextAttemptAt: now + 30_000 },
+    });
+    failReceiptSave = true;
+    outbox.deferDeliveredReceipt(host, 'sf_p2a_direct', { deliveredAt: now, messageId: 'om_p2a_direct_msg' });
+    outbox.resume(host);
+    await advance(35_000);
+    expect(sendCalls).toBe(1);
+    failReceiptSave = false;
+    await advance(2 * 60_000);
+    expect(sendCalls).toBe(1);
+    expect(records[1]!.delivery.state).toBe('delivered');
+    expect(records[1]!.delivery.messageId).toBe('om_p2a_direct_msg');
+    expect(records[1]!.delivery.uncertainSince).toBeUndefined();
+    expect(persistedReceipts).toContainEqual({ turnId: 'om_p2a_direct', messageId: 'om_p2a_direct_msg' });
+
+    // Non-rollback failure (e.g. sessionStore.loadForWrite() throws after in-memory mutation):
+    // record is already `'delivered'` in memory while disk still holds `'pending'`; settlement
+    // MUST still flush to disk once storage recovers without double-incrementing attempts or re-sending.
+    records.push({
+      kind: 'turn_failure',
+      turnId: 'om_p2a_norollback',
+      msgType: 'interactive',
+      content: '{"card":"p2a-norollback"}',
+      createdAt: now,
+      delivery: { state: 'delivered', attempts: 1, uuid: 'sf_p2a_norollback', deliveredAt: now, messageId: 'om_p2a_nr_msg' },
+    });
+    failReceiptSave = true;
+    outbox.deferDeliveredReceipt(host, 'sf_p2a_norollback', { deliveredAt: now, messageId: 'om_p2a_nr_msg' });
+    outbox.resume(host);
+    await advance(35_000);
+    expect(persistedReceipts.some(r => r.turnId === 'om_p2a_norollback')).toBe(false);
+    failReceiptSave = false;
+    await advance(2 * 60_000);
+    expect(sendCalls).toBe(1);
+    expect(records[2]!.delivery.attempts).toBe(1);
+    expect(persistedReceipts).toContainEqual({ turnId: 'om_p2a_norollback', messageId: 'om_p2a_nr_msg' });
+
+    // Real production sendTurnNotice + real SQLite sessionStore path (both real persistRow rollback AND
+    // non-rollback updateSession throw): initial send lands on Feishu, immediate receipt save fails,
+    // process stays online -> scheduled settlement persists receipt & deliveredFailureCardTurnIds to
+    // SQLite without ever re-calling sessionReply.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T12:15:00.000Z'));
+    sessionStore.init(APP_LEGACY);
+    for (const mode of ['rollback', 'no-rollback'] as const) {
+      const turnId = mode === 'rollback' ? 'om_p2a_real_rb' : 'om_p2a_real_nr';
+      let armed = false;
+      let realSends = 0;
+      let failRealReceipt = false;
+      const origUpdateSession = sessionStore.updateSession;
+      const updateSpy = mode === 'no-rollback'
+        ? vi.spyOn(sessionStore, 'updateSession').mockImplementation((...args) => {
+          if (failRealReceipt) throw new Error('SQLITE_BUSY: loadForWrite receipt write');
+          return origUpdateSession(...args);
+        })
+        : undefined;
+      if (mode === 'rollback') {
+        sessionStore.__testOnly_setBeforeRowPersist(() => {
+          if (failRealReceipt) throw new Error('SQLITE_BUSY: persistRow receipt write');
+        });
+      }
+      try {
+        initWorkerPool({
+          larkAppId: APP_LEGACY,
+          sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, tid?: string) => {
+            if (!armed || tid !== turnId) return 'om_non_target';
+            realSends += 1;
+            failRealReceipt = true;
+            return `om_p2a_real_msg_${mode}`;
+          },
+          getSessionWorkingDir: () => dataDir,
+          getActiveCount: () => sessions.size,
+          closeSession: async () => ({ ok: true }),
+        } as never);
+
+        const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: `oc_p2a_${mode}` });
+        freezeTopicTurn(ds, turnId, `om_p2a_root_${mode}`, 'ou_user_a');
+        const w = bootSession(ds, turnId, 'grok', { commitFirstTurn: false });
+        await vi.advanceTimersByTimeAsync(10);
+        armed = true;
+
+        w.emit('message', {
+          type: 'turn_terminal',
+          sessionId: ds.session.sessionId,
+          turnId,
+          status: 'ambiguous',
+          errorCode: 'grok_turn_cancelled',
+          supersededByLocal: true,
+        } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(realSends, mode).toBe(1);
+
+        // Verify disk STILL holds pending pre-send WAL before storage recovers.
+        const diskBefore = sessionStore.getSessionFresh(ds.session.sessionId);
+        expect(diskBefore?.turnNotices?.find(n => n.turnId === turnId)?.delivery.state, mode).toBe('pending');
+        expect(diskBefore?.deliveredFailureCardTurnIds ?? [], mode).not.toContain(turnId);
+
+        // Storage recovers while process stays online -> outbox settles receipt on disk without re-sending!
+        failRealReceipt = false;
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(realSends, mode).toBe(1);
+        const diskAfter = sessionStore.getSessionFresh(ds.session.sessionId);
+        const settled = diskAfter?.turnNotices?.find(n => n.turnId === turnId);
+        expect(settled?.delivery.state, mode).toBe('delivered');
+        expect(settled?.delivery.messageId, mode).toBe(`om_p2a_real_msg_${mode}`);
+        expect(settled?.delivery.attempts, mode).toBe(1);
+        expect(diskAfter?.deliveredFailureCardTurnIds, mode).toContain(turnId);
+      } finally {
+        updateSpy?.mockRestore();
+        sessionStore.__testOnly_setBeforeRowPersist(undefined);
+      }
+    }
+  });
+
+  it('P2B: abandoned definite-never-landed record allows safe retry, while abandoned uncertain record still strictly blocks retry', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T12:30:00.000Z'));
+    sessionStore.init(APP_LEGACY);
+
+    let phase: 'dns' | 'reset' | 'audit400' | 'ok' = 'dns';
+    const sent: Array<{ turnId?: string; uuid?: string }> = [];
+    let armed = false;
+
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || (turnId !== 'om_p2b_safe' && turnId !== 'om_p2b_uncertain')) return 'om_non_target';
+        if (phase === 'dns') {
+          throw Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+        }
+        if (phase === 'reset') {
+          throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        }
+        if (phase === 'audit400') {
+          throw Object.assign(new Error('Request failed with status code 400'), {
+            response: { status: 400, data: { code: 230028, msg: 'content audit' } },
+          });
+        }
+        sent.push({ turnId, uuid: opts?.uuid });
+        return `om_p2b_ok_${sent.length}`;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_p2b' });
+    freezeTopicTurn(ds, 'om_p2b_safe', 'om_p2b_root_1', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_p2b_uncertain', 'om_p2b_root_2', 'ou_user_a');
+    const w = bootSession(ds, 'om_p2b_safe', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    armed = true;
+
+    // 1. Safe retry case: Attempt 1 ENOTFOUND (definite never-landed) -> Attempt 2 HTTP 400 content audit
+    //    (abandoned, uncertainSince === undefined) -> subsequent retry MUST succeed!
+    phase = 'dns';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_p2b_safe',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.turnNotices?.find(n => n.turnId === 'om_p2b_safe')?.delivery.uncertainSince).toBeUndefined();
+
+    phase = 'audit400';
+    await vi.advanceTimersByTimeAsync(31_000);
+    const abandonedSafe = ds.session.turnNotices?.find(n => n.turnId === 'om_p2b_safe');
+    expect(abandonedSafe?.delivery.state).toBe('abandoned');
+    expect(abandonedSafe?.delivery.uncertainSince).toBeUndefined();
+    expect(ds.session.uncertainFailureCardTurnIds ?? []).not.toContain('om_p2b_safe');
+
+    phase = 'ok';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_p2b_safe',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent.filter(s => s.turnId === 'om_p2b_safe')).toHaveLength(1);
+    expect(ds.session.deliveredFailureCardTurnIds).toContain('om_p2b_safe');
+
+    // 2. Negative control: Attempt 1 ECONNRESET (commit-unknown, uncertainSince set) -> Attempt 2 HTTP 400
+    //    (abandoned WITH uncertainSince preserved!) -> subsequent retry MUST remain strictly blocked!
+    phase = 'reset';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_p2b_uncertain',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.turnNotices?.find(n => n.turnId === 'om_p2b_uncertain')?.delivery.uncertainSince).toEqual(expect.any(Number));
+
+    phase = 'audit400';
+    await vi.advanceTimersByTimeAsync(31_000);
+    const abandonedUncertain = ds.session.turnNotices?.find(n => n.turnId === 'om_p2b_uncertain');
+    expect(abandonedUncertain?.delivery.state).toBe('abandoned');
+    expect(abandonedUncertain?.delivery.uncertainSince).toEqual(expect.any(Number));
+    expect(ds.session.uncertainFailureCardTurnIds).toContain('om_p2b_uncertain');
+
+    phase = 'ok';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_p2b_uncertain',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent.filter(s => s.turnId === 'om_p2b_uncertain')).toHaveLength(0);
   });
 });

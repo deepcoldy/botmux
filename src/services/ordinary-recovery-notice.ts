@@ -509,6 +509,20 @@ export interface RecoveryNoticeOutboxDeps<TTimer = unknown> {
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
   /** Absent ⇒ every failed send is retried; false ⇒ the record is abandoned. */
   retryable?: (error: unknown) => boolean;
+  /** When true, require persisting `uncertainSince` via `host.update` BEFORE
+   *  each `host.send` call (aborting without sending if pre-send persistence
+   *  fails). Enabled for durable WAL-backed turn notices while preserving
+   *  ordinary recovery notices' best-effort memory delivery when storage fails. */
+  requirePreSendPersist?: boolean;
+}
+
+interface PendingDeliveredReceipt {
+  readonly uuid: string;
+  readonly deliveredAt: number;
+  readonly messageId: string | undefined;
+  readonly priorUncertainSince: number | undefined;
+  readonly ownerCanDeliver: () => boolean;
+  persistAttempts: number;
 }
 
 function errorText(error: unknown): string {
@@ -519,6 +533,7 @@ function errorText(error: unknown): string {
 export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNoticeRecord = OrdinaryRecoveryNoticeRecord> {
   private readonly timers = new Map<string, TTimer>();
   private readonly inFlight = new Set<string>();
+  private readonly pendingReceipts = new Map<string, PendingDeliveredReceipt>();
   private readonly now: () => number;
 
   constructor(private readonly deps: RecoveryNoticeOutboxDeps<TTimer>) {
@@ -538,10 +553,18 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
    *  to deliver and stop). */
   resume(host: RecoveryNoticeHost<TRecord>): void {
     for (const record of host.list()) {
-      if (record.delivery.state !== 'pending' || record.carrier === 'card' || record.carrier === 'silent') continue;
+      if (record.carrier === 'card' || record.carrier === 'silent') continue;
       const recordKey = outboxNoticeKey(record);
       const key = this.keyOf(host.key, recordKey);
       if (this.inFlight.has(key)) continue;
+      const pendingReceipt = this.activePendingReceipt(key, record);
+      if (pendingReceipt) {
+        if (!this.persistDeliveredReceipt(host, recordKey, pendingReceipt)) {
+          this.scheduleReceiptSettlement(host, recordKey, pendingReceipt);
+        }
+        continue;
+      }
+      if (record.delivery.state !== 'pending') continue;
       this.clearTimer(host.key, recordKey);
       const delayMs = Math.max(0, (record.delivery.nextAttemptAt ?? this.now()) - this.now());
       this.arm(host, recordKey, delayMs);
@@ -555,6 +578,28 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
       this.deps.cancel(timer);
       this.timers.delete(key);
     }
+    for (const key of [...this.pendingReceipts.keys()]) {
+      if (key.startsWith(`${hostKey}\u0000`)) this.pendingReceipts.delete(key);
+    }
+  }
+
+  /** Schedule online receipt persistence for an already-delivered notice whose
+   *  immediate receipt write failed. Retries only `host.update` (never re-calls
+   *  `host.send`), preventing both stuck `pending` rows and unnecessary re-sends. */
+  deferDeliveredReceipt(
+    host: RecoveryNoticeHost<TRecord>,
+    logicalTurnId: string,
+    receipt: { deliveredAt: number; messageId?: string; priorUncertainSince?: number; uuid?: string },
+  ): void {
+    const current = host.list().find(entry => outboxNoticeKey(entry) === logicalTurnId);
+    this.scheduleReceiptSettlement(host, logicalTurnId, {
+      uuid: receipt.uuid ?? current?.delivery.uuid ?? logicalTurnId,
+      deliveredAt: receipt.deliveredAt,
+      messageId: receipt.messageId,
+      priorUncertainSince: receipt.priorUncertainSince,
+      ownerCanDeliver: host.canDeliver,
+      persistAttempts: 1,
+    });
   }
 
   /** Run a caller-managed initial send while holding the in-flight lock so a
@@ -602,10 +647,83 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
     }
   }
 
+  private activePendingReceipt(key: string, record?: TRecord): PendingDeliveredReceipt | undefined {
+    const pending = this.pendingReceipts.get(key);
+    if (!pending) return undefined;
+    if (!pending.ownerCanDeliver() || (record && record.delivery.uuid !== pending.uuid)) {
+      this.pendingReceipts.delete(key);
+      return undefined;
+    }
+    return pending;
+  }
+
+  private persistDeliveredReceipt(
+    host: RecoveryNoticeHost<TRecord>,
+    logicalTurnId: string,
+    receipt: PendingDeliveredReceipt,
+  ): boolean {
+    const key = this.keyOf(host.key, logicalTurnId);
+    const current = host.list().find(entry => outboxNoticeKey(entry) === logicalTurnId);
+    if (!current || current.delivery.uuid !== receipt.uuid || !receipt.ownerCanDeliver()
+      || recoveryNoticeExpired(current, this.now())) {
+      this.pendingReceipts.delete(key);
+      return true;
+    }
+    const updated = this.safeUpdate(host, logicalTurnId, entry => {
+      if (entry.delivery.state !== 'delivered') {
+        entry.delivery.state = 'delivered';
+        entry.delivery.attempts += 1;
+      }
+      entry.delivery.deliveredAt = receipt.deliveredAt;
+      entry.delivery.nextAttemptAt = undefined;
+      entry.delivery.lastError = undefined;
+      if (receipt.priorUncertainSince === undefined) delete entry.delivery.uncertainSince;
+      else entry.delivery.uncertainSince = receipt.priorUncertainSince;
+      if (receipt.messageId) entry.delivery.messageId = receipt.messageId;
+    });
+    if (updated) {
+      this.pendingReceipts.delete(key);
+      this.deps.log?.('info', `recovery notice ${logicalTurnId.slice(0, 16)} delivered`);
+      return true;
+    }
+    return false;
+  }
+
+  private scheduleReceiptSettlement(
+    host: RecoveryNoticeHost<TRecord>,
+    logicalTurnId: string,
+    receipt: PendingDeliveredReceipt,
+  ): void {
+    const key = this.keyOf(host.key, logicalTurnId);
+    if (!host.canDeliver() || !receipt.ownerCanDeliver()) {
+      this.pendingReceipts.delete(key);
+      return;
+    }
+    this.pendingReceipts.set(key, receipt);
+    const delayMs = recoveryNoticeRetryDelayMs(receipt.persistAttempts);
+    this.clearTimer(host.key, logicalTurnId);
+    this.timers.set(key, this.deps.schedule(delayMs, () => {
+      this.timers.delete(key);
+      const pending = this.activePendingReceipt(key);
+      if (!pending || !host.canDeliver()) return;
+      if (this.persistDeliveredReceipt(host, logicalTurnId, pending)) return;
+      pending.persistAttempts += 1;
+      this.scheduleReceiptSettlement(host, logicalTurnId, pending);
+    }));
+  }
+
   private async attempt(host: RecoveryNoticeHost<TRecord>, logicalTurnId: string): Promise<void> {
     const key = this.keyOf(host.key, logicalTurnId);
     if (this.inFlight.has(key)) return;
     const record = host.list().find(entry => outboxNoticeKey(entry) === logicalTurnId);
+    const pendingReceipt = this.activePendingReceipt(key, record);
+    if (pendingReceipt) {
+      if (!this.persistDeliveredReceipt(host, logicalTurnId, pendingReceipt)) {
+        pendingReceipt.persistAttempts += 1;
+        this.scheduleReceiptSettlement(host, logicalTurnId, pendingReceipt);
+      }
+      return;
+    }
     if (!record || record.delivery.state !== 'pending' || record.carrier === 'card' || record.carrier === 'silent') return;
     const now = this.now();
     if (recoveryNoticeExpired(record, now)) {
@@ -632,27 +750,29 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
     try {
       const priorUncertainSince = record.delivery.uncertainSince;
       const attemptStartedAt = this.now();
-      // Write-ahead durability: persist `uncertainSince` BEFORE dialing Feishu.
-      // If this attempt lands on Feishu and the process crashes or receipt
-      // persistence fails, recovery sees `uncertainSince` on disk and refuses to
-      // re-send after Feishu's UUID de-duplication window closes (e.g. +56m).
-      // If pre-send persistence itself fails, abort without dialing Feishu.
-      let armedRecord: TRecord | undefined;
-      try {
-        armedRecord = host.update(logicalTurnId, entry => {
-          if (entry.delivery.state !== 'pending') return;
-          if (entry.delivery.uncertainSince === undefined) {
-            entry.delivery.uncertainSince = attemptStartedAt;
-          }
-        });
-      } catch (error) {
-        const delayMs = recoveryNoticeRetryDelayMs(record.delivery.attempts + 1);
-        this.deps.log?.('error', `recovery notice ${logicalTurnId.slice(0, 16)}: pre-send persist failed `
-          + `(${errorText(error)}); delaying retry by ${Math.round(delayMs / 1000)}s`);
-        this.arm(host, logicalTurnId, delayMs);
-        return;
+      let armedRecord: TRecord | undefined = record;
+      if (this.deps.requirePreSendPersist) {
+        // Write-ahead durability: persist `uncertainSince` BEFORE dialing Feishu.
+        // If this attempt lands on Feishu and the process crashes or receipt
+        // persistence fails, recovery sees `uncertainSince` on disk and refuses to
+        // re-send after Feishu's UUID de-duplication window closes (e.g. +56m).
+        // If pre-send persistence itself fails, abort without dialing Feishu.
+        try {
+          armedRecord = host.update(logicalTurnId, entry => {
+            if (entry.delivery.state !== 'pending') return;
+            if (entry.delivery.uncertainSince === undefined) {
+              entry.delivery.uncertainSince = attemptStartedAt;
+            }
+          });
+        } catch (error) {
+          const delayMs = recoveryNoticeRetryDelayMs(record.delivery.attempts + 1);
+          this.deps.log?.('error', `recovery notice ${logicalTurnId.slice(0, 16)}: pre-send persist failed `
+            + `(${errorText(error)}); delaying retry by ${Math.round(delayMs / 1000)}s`);
+          this.arm(host, logicalTurnId, delayMs);
+          return;
+        }
+        if (!armedRecord || armedRecord.delivery.state !== 'pending') return;
       }
-      if (!armedRecord || armedRecord.delivery.state !== 'pending') return;
 
       let messageId: string | undefined;
       try {
@@ -705,18 +825,17 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
         this.arm(host, logicalTurnId, delayMs);
         return;
       }
-      const deliveredAt = this.now();
-      this.safeUpdate(host, logicalTurnId, entry => {
-        entry.delivery.state = 'delivered';
-        entry.delivery.attempts += 1;
-        entry.delivery.deliveredAt = deliveredAt;
-        entry.delivery.nextAttemptAt = undefined;
-        entry.delivery.lastError = undefined;
-        if (priorUncertainSince === undefined) delete entry.delivery.uncertainSince;
-        else entry.delivery.uncertainSince = priorUncertainSince;
-        if (messageId) entry.delivery.messageId = messageId;
-      });
-      this.deps.log?.('info', `recovery notice ${logicalTurnId.slice(0, 16)} delivered`);
+      const receipt: PendingDeliveredReceipt = {
+        uuid: armedRecord.delivery.uuid,
+        deliveredAt: this.now(),
+        messageId,
+        priorUncertainSince,
+        ownerCanDeliver: host.canDeliver,
+        persistAttempts: 1,
+      };
+      if (!this.persistDeliveredReceipt(host, logicalTurnId, receipt)) {
+        this.scheduleReceiptSettlement(host, logicalTurnId, receipt);
+      }
     } finally {
       this.inFlight.delete(key);
     }
