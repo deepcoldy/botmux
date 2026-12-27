@@ -3,10 +3,11 @@ import { loadBotConfigs, type BotConfig } from '../../bot-registry.js';
 import type { Session } from '../../types.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
 import { chatAppLink, threadAppLink } from '../../im/lark/lark-hosts.js';
-import { docSchema, entryKindSchema, kindPriority, timeMs, type TopicDocument } from './documents.js';
-import { collectDocumentRelatedSessionIds, hydrateDocumentRelations, openTopicIndex, TopicIndexError, normalizeTopicTagPath, topicTagPrefixes } from './index-store.js';
+import { docSchema, timeMs, type TopicDocument } from './documents.js';
+import { collectDocumentRelatedSessionIds, hydrateDocumentRelations, openTopicIndex, TopicIndexError, normalizeTopicTagPath, topicTagPrefixes, isIndexedCjkTerm, cjkToken } from './index-store.js';
 import { readTopicSessions, sessionQueueAnchor } from './sources.js';
 import type { DatabaseSyncLike } from '../sqlite-compat.js';
+import { bestQuerySpan, foldForMatch, isAsciiShortTerm, normalizeTopicQuery, parseQueryTerms } from './query-terms.js';
 
 export class TopicQueryError extends Error {
   readonly exitCode = 2;
@@ -42,11 +43,12 @@ export function parseTopicQuery(input: SearchRequest): {
   const value = parsed.data;
   const raw = Array.isArray(value.query) ? value.query.join(' ') : value.query ?? '';
   if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) throw new TopicQueryError('invalid_topic_query_control_character');
-  const query = raw.trim().replace(/\s+/g,' ');
+  const query = normalizeTopicQuery(raw);
   if (query.length > 200) throw new TopicQueryError('invalid_topic_query_length');
   const tag = value.tag === undefined ? undefined : normalizeTopicTagPath(value.tag);
   if (value.tag !== undefined && !tag) throw new TopicQueryError('invalid_topic_tag');
-  if (!query && !tag) throw new TopicQueryError('topic_search_requires_query_or_tag');
+  const terms = parseQueryTerms(query);
+  if (!terms.length && !tag) throw new TopicQueryError('topic_search_requires_query_or_tag');
   if (value.exactTag && !tag) throw new TopicQueryError('exact_tag_requires_tag');
   const excludeAnchor = value.excludeAnchor?.trim();
   if (value.excludeAnchor !== undefined && (!excludeAnchor || /[\u0000-\u001f\u007f-\u009f]/.test(excludeAnchor))) {
@@ -55,17 +57,15 @@ export function parseTopicQuery(input: SearchRequest): {
   const since = value.since === undefined ? undefined : timeMs(value.since);
   const until = value.until === undefined ? undefined : timeMs(value.until);
   if (since === null || until === null || (since !== undefined && until !== undefined && since > until)) throw new TopicQueryError('invalid_topic_time_range');
-  return { query, terms: query ? [...new Set(query.split(' '))] : [], tag, exactTag: value.exactTag === true,
+  return { query, terms, tag, exactTag: value.exactTag === true,
     excludeAnchor, limit: value.limit, hits: value.hits, since, until, bot: value.bot };
 }
 export function topicSnippet(text: string, terms: readonly string[]): string {
   const compact = text.replace(/\s+/g,' ').trim();
   const points = Array.from(compact);
   if (points.length <= 160) return compact;
-  const lower = compact.toLowerCase();
-  let index = -1;
-  for (const term of terms) { index = lower.indexOf(term.toLowerCase()); if (index >= 0) break; }
-  const center = index < 0 ? 0 : Array.from(compact.slice(0,index)).length;
+  const span = bestQuerySpan(compact, terms);
+  const center = span ? Math.floor((span.start + span.end) / 2) : 0;
   let start = Math.max(0,center-79);
   const end = Math.min(points.length,start+158);
   start = Math.max(0,end-158);
@@ -74,31 +74,6 @@ export function topicSnippet(text: string, terms: readonly string[]): string {
 function configuredBots(provided?: readonly BotDisplay[]): readonly BotDisplay[] {
   if (provided) return provided;
   try { return loadBotConfigs(); } catch { return []; }
-}
-interface MatchingHit {
-  id: number;
-  anchor: string;
-  kind: TopicDocument['kind'];
-  time_ms: number | null;
-  session_id: string | null;
-  reply_truncated: number;
-}
-function parseHit(raw: unknown): MatchingHit {
-  if (raw === null || typeof raw !== 'object' || !('id' in raw)
-    || typeof raw.id !== 'number' || !Number.isFinite(raw.id)) throw new Error('invalid_topic_hit.id');
-  if (!('anchor' in raw) || typeof raw.anchor !== 'string') throw new Error('invalid_topic_hit.anchor');
-  const kind = 'kind' in raw ? entryKindSchema.options.find(kind => kind === raw.kind) : undefined;
-  if (kind === undefined) throw new Error('invalid_topic_hit.kind');
-  if (!('time_ms' in raw) || (raw.time_ms !== null
-    && (typeof raw.time_ms !== 'number' || !Number.isFinite(raw.time_ms)))) throw new Error('invalid_topic_hit.time_ms');
-  if (!('session_id' in raw) || (raw.session_id !== null && typeof raw.session_id !== 'string')) {
-    throw new Error('invalid_topic_hit.session_id');
-  }
-  if (!('reply_truncated' in raw) || typeof raw.reply_truncated !== 'number' || !Number.isFinite(raw.reply_truncated)) {
-    throw new Error('invalid_topic_hit.reply_truncated');
-  }
-  return { id: raw.id, anchor: raw.anchor, kind, time_ms: raw.time_ms,
-    session_id: raw.session_id, reply_truncated: raw.reply_truncated };
 }
 interface SessionIndex {
   byAnchor: Map<string, Session[]>;
@@ -123,9 +98,6 @@ function indexSessions(sessions: readonly Session[]): SessionIndex {
 }
 function lastActiveAt(sessions: readonly Session[]): number {
   return sessions.reduce((latest, session) => Math.max(latest, timeMs(session.lastMessageAt ?? session.createdAt) ?? 0), 0);
-}
-function compareHits(a: Pick<TopicDocument, 'id' | 'kind' | 'time_ms'>, b: Pick<TopicDocument, 'id' | 'kind' | 'time_ms'>): number {
-  return (b.time_ms ?? 0)-(a.time_ms ?? 0) || kindPriority(a.kind)-kindPriority(b.kind) || a.id-b.id;
 }
 function missingHitSession(hit: Pick<TopicDocument, 'kind' | 'session_id'>, sessions: SessionIndex): boolean {
   return (hit.kind === 'reply' || hit.kind === 'final')
@@ -183,8 +155,6 @@ export interface TopicSearchOptions {
   sessions?: readonly Session[];
   /** Restrict candidates before ranking/truncation (Dashboard's visible rows). */
   anchors?: ReadonlySet<string>;
-  /** Maximum light rows materialized per term; excess rows mark the result truncated. */
-  candidateLimit?: number;
   /** Read/filter session stores in the caller (the Dashboard query child). */
   visibleSessionIds?: ReadonlySet<string>;
   /** Personal-assistant visibility is an additional mandatory intersection. */
@@ -225,10 +195,6 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
   query: string; results: TopicResult[]; truncated: boolean;
 } {
   const request = parseTopicQuery(input);
-  const candidateLimit = options.candidateLimit ?? 10_000;
-  if (!Number.isInteger(candidateLimit) || candidateLimit < 1 || candidateLimit > 100_000) {
-    throw new TopicQueryError('invalid_topic_candidate_limit');
-  }
   if (options.anchors?.size === 0 || options.visibleSessionIds?.size === 0) {
     return { query: request.query,results: [],truncated: false };
   }
@@ -252,7 +218,6 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
   let effectiveAnchors = options.anchors ? new Set(options.anchors) : (visibleSessionIds
     ? new Set(scopedSessions.map(sessionQueueAnchor)) : undefined);
   if (effectiveAnchors?.size === 0) return { query: request.query,results: [],truncated: false };
-  let candidateTruncated = false;
   const db = openTopicIndex(dataDir,{ readOnly: true, busyTimeoutMs: options.busyTimeoutMs });
   try {
     if (!request.tag && visibleSessionIds?.size && options.anchors === undefined) {
@@ -276,51 +241,122 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
     if (request.excludeAnchor) effectiveAnchors?.delete(request.excludeAnchor);
     if (effectiveAnchors?.size === 0) return { query: request.query,results: [],truncated: false };
     const allowedAnchors = effectiveAnchors ? JSON.stringify([...effectiveAnchors]) : undefined;
-    const long = request.terms.filter(term => Array.from(term).length >= 3);
-    const short = request.terms.filter(term => Array.from(term).length < 3);
-    const matching = new Map<string, { terms: Set<string>; docs: Map<number, MatchingHit> }>();
+    const matching = new Map<string, { terms: number; latest: number; tier: number }>();
     if (!request.terms.length) {
-      for (const anchor of effectiveAnchors ?? []) matching.set(anchor, { terms: new Set(), docs: new Map() });
-    }
-    let candidates: Set<string> | undefined;
-    // Byte suffix comparison preserves endsWith semantics even with embedded NULs.
-    const columns = `d.id,d.anchor,d.kind,d.time_ms,d.session_id,
-      CASE WHEN d.kind='reply' THEN substr(CAST(d.text AS BLOB),-3)=CAST('…' AS BLOB) ELSE 0 END AS reply_truncated`;
-    for (const term of [...long,...short]) {
-      const isLong = Array.from(term).length >= 3;
-      const params: unknown[] = [isLong ? `"${term.replace(/"/g,'""')}"` : `%${term.replace(/[\\%_]/g,'\\$&')}%`];
-      let sql = isLong ? `SELECT ${columns} FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?`
-        : `SELECT ${columns} FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
-      if (allowedAnchors) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(allowedAnchors); }
-      if (request.excludeAnchor) { sql += ' AND d.anchor <> ?'; params.push(request.excludeAnchor); }
-      if (request.since !== undefined) { sql += ' AND d.time_ms>=?'; params.push(request.since); }
-      if (request.until !== undefined) { sql += ' AND d.time_ms<=?'; params.push(request.until); }
-      if (!isLong && candidates) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(JSON.stringify([...candidates])); }
-      sql += ` ORDER BY d.time_ms DESC,CASE d.kind WHEN 'final' THEN 0 WHEN 'group' THEN 1 WHEN 'inbound' THEN 2 WHEN 'reply' THEN 3 ELSE 4 END,d.id LIMIT ?`;
-      params.push(candidateLimit + 1);
-      const selectedRows = db.prepare(sql).all(...params);
-      if (selectedRows.length > candidateLimit) candidateTruncated = true;
-      const rows = selectedRows.slice(0,candidateLimit);
-      const anchors = new Set<string>();
-      for (const raw of rows) {
-        const doc = parseHit(raw);
-        anchors.add(doc.anchor);
-        let group = matching.get(doc.anchor);
-        if (!group) { group = { terms: new Set(),docs: new Map() }; matching.set(doc.anchor,group); }
-        group.terms.add(term); group.docs.set(doc.id,doc);
+      for (const anchor of effectiveAnchors ?? []) matching.set(anchor, { terms: 0, latest: 0, tier: 0 });
+    } else {
+      // TEMP is private to this connection; the main index remains read-only.
+      // Each term populates it once and all later ranking reuses these rowids.
+      db.exec('CREATE TEMP TABLE topic_matches(id INTEGER NOT NULL,term INTEGER NOT NULL,whole INTEGER NOT NULL,PRIMARY KEY(id,term)) WITHOUT ROWID');
+      request.terms.forEach((term, index) => {
+        // Quoted phrases keep whitespace inside the term; storage keeps raw
+        // whitespace, so retrieve a broad superset by word candidates and
+        // verify the normalized phrase in JS (spaces/newlines are equivalent).
+        const phrase = /\s/u.test(term);
+        const isLong = Array.from(term).length >= 3;
+        const cjk = !phrase && !isLong && isIndexedCjkTerm(term);
+        const shortAscii = !phrase && isAsciiShortTerm(term);
+        const params: unknown[] = [];
+        let whole = '0';
+        if (shortAscii) {
+          whole = '(d.id IN (SELECT rowid FROM docs_short WHERE docs_short MATCH ?))';
+          params.push('w' + term.toLowerCase());
+        }
+        let sql: string;
+        if (phrase) {
+          // Candidate retrieval must fold non-ASCII case too: SQLite LIKE only
+          // folds ASCII, while the trigram FTS tokenizer folds Unicode case.
+          const words = term.split(/\s+/u).filter(Boolean);
+          const longest = words.reduce((a, b) =>
+            Array.from(b).length > Array.from(a).length ? b : a, words[0]);
+          const longWord = words.find(word => Array.from(word).length >= 3);
+          const filterClauses: string[] = [];
+          const filterParams: unknown[] = [];
+          if (allowedAnchors) { filterClauses.push('d.anchor IN (SELECT value FROM json_each(?))'); filterParams.push(allowedAnchors); }
+          if (request.excludeAnchor) { filterClauses.push('d.anchor <> ?'); filterParams.push(request.excludeAnchor); }
+          if (request.since !== undefined) { filterClauses.push('d.time_ms>=?'); filterParams.push(request.since); }
+          if (request.until !== undefined) { filterClauses.push('d.time_ms<=?'); filterParams.push(request.until); }
+          const filterSql = filterClauses.length ? ` AND ${filterClauses.join(' AND ')}` : '';
+          const insert = (from: string, where: string, baseParams: unknown[]): void => {
+            db.prepare(`INSERT INTO topic_matches(id,term,whole) SELECT d.id,${index},${whole} ${from} WHERE ${where}${filterSql}`)
+              .run(...baseParams, ...filterParams);
+          };
+          // FTS word AND is whitespace-flexible and Unicode-case-insensitive;
+          // LIKE is only ASCII case-insensitive; scan is the correct fallback
+          // for all-short non-ASCII words. Verification below stays authoritative.
+          const strategies: Array<() => void> = [];
+          if (longWord) {
+            const match = words
+              .filter(word => Array.from(word).length >= 3)
+              .map(word => `"${word.replace(/"/g, '""')}"`).join(' ');
+            strategies.push(() => insert(
+              'FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id', 'docs_fts MATCH ?', [match]));
+          }
+          if (/^[\x00-\x7F]+$/.test(longest)) {
+            strategies.push(() => insert(
+              'FROM docs d', `d.text LIKE ? ESCAPE '\\'`,
+              [`%${longest.replace(/[\\%_]/g, '\\$&')}%`]));
+          }
+          strategies.push(() => insert('FROM docs d', '1=1', []));
+          let inserted = false;
+          for (const strategy of strategies) {
+            try { strategy(); inserted = true; break; }
+            catch { /* try the broader superset strategy */ }
+          }
+          if (!inserted) throw new TopicQueryError('topic_search_query_failed');
+          const needle = foldForMatch(term);
+          const candidates = db.prepare(
+            'SELECT m.id AS id,d.text AS text FROM topic_matches m JOIN docs d ON d.id=m.id WHERE m.term=?',
+          ).all(index) as { id: number; text: string }[];
+          const remove = db.prepare('DELETE FROM topic_matches WHERE term=? AND id=?');
+          for (const candidate of candidates) {
+            if (!foldForMatch(candidate.text).includes(needle)) remove.run(index, candidate.id);
+          }
+          return;
+        }
+        if (isLong) {
+          sql = 'FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?';
+          params.push(`"${term.replace(/"/g, '""')}"`);
+        } else if (cjk) {
+          sql = 'FROM docs d JOIN docs_short ON docs_short.rowid=d.id WHERE docs_short MATCH ?';
+          params.push(`${cjkToken(term)}${Array.from(term).length === 1 ? '*' : ''}`);
+        } else {
+          sql = `FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
+          params.push(`%${term.replace(/[\\%_]/g, '\\$&')}%`);
+        }
+        if (allowedAnchors) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(allowedAnchors); }
+        if (request.excludeAnchor) { sql += ' AND d.anchor <> ?'; params.push(request.excludeAnchor); }
+        if (request.since !== undefined) { sql += ' AND d.time_ms>=?'; params.push(request.since); }
+        if (request.until !== undefined) { sql += ' AND d.time_ms<=?'; params.push(request.until); }
+        db.prepare(`INSERT INTO topic_matches(id,term,whole) SELECT d.id,${index},${whole} ${sql}`).run(...params);
+      });
+      const eligible = request.terms.filter(isAsciiShortTerm).length;
+      const groups = db.prepare(`WITH scored AS (
+        SELECT d.anchor,d.time_ms,COUNT(*) AS score,SUM(m.whole) AS whole
+        FROM topic_matches m JOIN docs d ON d.id=m.id GROUP BY m.id
+      ) SELECT anchor,MAX(COALESCE(time_ms,0)) AS latest,
+        MAX(CASE WHEN score=? AND whole=? THEN 2 WHEN score=? THEN 1 ELSE 0 END) AS tier
+        FROM scored GROUP BY anchor`).all(request.terms.length,eligible,request.terms.length);
+      // Each anchor must match every term, including terms in separate messages.
+      const allTerms = db.prepare(`SELECT d.anchor,COUNT(DISTINCT m.term) AS terms
+        FROM topic_matches m JOIN docs d ON d.id=m.id GROUP BY d.anchor`).all();
+      for (const raw of groups) {
+        const row = z.object({ anchor: z.string(), latest: z.number(), tier: z.number() }).parse(raw);
+        matching.set(row.anchor, { terms: 0, latest: row.latest, tier: row.tier });
       }
-      if (isLong) candidates = candidates ? new Set([...candidates].filter(anchor => anchors.has(anchor))) : anchors;
+      for (const raw of allTerms) {
+        const row = z.object({ anchor: z.string(), terms: z.number() }).parse(raw);
+        matching.get(row.anchor)!.terms = row.terms;
+      }
     }
     const sessions = indexSessions(request.tag ? scopedSessions : allSessions);
     const bots = configuredBots(providedBots);
     const botApps = new Set(bots.filter(bot => bot.name === request.bot).map(bot => bot.larkAppId));
-    const ranked: Array<{ anchor: string; docs: MatchingHit[]; lastActiveAt: number; notes: HitNotes }> = [];
+    const ranked: Array<{ anchor: string; latest: number; lastActiveAt: number; tier: number }> = [];
     for (const [anchor,group] of matching) {
       if (effectiveAnchors && !effectiveAnchors.has(anchor)) continue;
-      // Final gate for every query shape (notably keyword-only searches, where
-      // effectiveAnchors is undefined and the SQL clause above is the other half).
       if (request.excludeAnchor && anchor === request.excludeAnchor) continue;
-      if (group.terms.size !== request.terms.length) continue;
+      if (group.terms !== request.terms.length) continue;
       const topicSessions = sessions.byAnchor.get(anchor) ?? [];
       if (!request.terms.length) {
         const activeAt = lastActiveAt(topicSessions);
@@ -329,16 +365,38 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       }
       if (request.bot && !topicSessions.some(session => session.larkAppId === request.bot
         || (session.larkAppId !== undefined && botApps.has(session.larkAppId)))) continue;
-      const docs = [...group.docs.values()].sort(compareHits);
-      ranked.push({ anchor, docs, lastActiveAt: lastActiveAt(topicSessions), notes: {
-        metaMissing: docs.some(doc => missingHitSession(doc, sessions)),
-        replyTruncated: docs.some(doc => doc.reply_truncated !== 0),
-      } });
+      ranked.push({ anchor, latest: group.latest, lastActiveAt: lastActiveAt(topicSessions), tier: group.tier });
     }
-    ranked.sort((a,b) => (b.docs[0]?.time_ms ?? 0)-(a.docs[0]?.time_ms ?? 0)
+    ranked.sort((a,b) => b.tier-a.tier || b.latest-a.latest
       || b.lastActiveAt-a.lastActiveAt || a.anchor.localeCompare(b.anchor));
     const selected = ranked.slice(0,request.limit);
-    const ids = selected.flatMap(topic => topic.docs.slice(0,request.hits).map(doc => doc.id));
+    const hitInfo = new Map<string, { count: number; notes: HitNotes; ids: number[] }>();
+    if (request.terms.length && selected.length) {
+      const anchors = JSON.stringify(selected.map(row => row.anchor));
+      const knownSessions = JSON.stringify([...sessions.ids]);
+      const rows = db.prepare(`WITH scored AS (
+        SELECT d.id,d.anchor,d.kind,d.time_ms,d.session_id,COUNT(*) AS score,SUM(m.whole) AS whole,
+          CASE WHEN d.kind='reply' AND substr(CAST(d.text AS BLOB),-3)=CAST('…' AS BLOB) THEN 1 ELSE 0 END AS reply_truncated
+        FROM topic_matches m JOIN docs d ON d.id=m.id
+        WHERE d.anchor IN (SELECT value FROM json_each(?)) GROUP BY d.id
+      ), ordered AS (
+        SELECT *,COUNT(*) OVER (PARTITION BY anchor) AS hit_count,
+          MAX(CASE WHEN kind IN ('reply','final') AND (session_id IS NULL OR session_id NOT IN (SELECT value FROM json_each(?))) THEN 1 ELSE 0 END)
+            OVER (PARTITION BY anchor) AS missing,
+          MAX(reply_truncated) OVER (PARTITION BY anchor) AS any_truncated,
+          ROW_NUMBER() OVER (PARTITION BY anchor ORDER BY score DESC,whole DESC,COALESCE(time_ms,0) DESC,
+            CASE kind WHEN 'final' THEN 0 WHEN 'group' THEN 1 WHEN 'inbound' THEN 2 WHEN 'reply' THEN 3 ELSE 4 END,id) AS position
+        FROM scored
+      ) SELECT id,anchor,hit_count,missing,any_truncated AS reply_truncated,position FROM ordered WHERE position<=? ORDER BY anchor,position`)
+        .all(anchors,knownSessions,request.hits);
+      const schema = z.object({ id: z.number(), anchor: z.string(), hit_count: z.number(), missing: z.number(), reply_truncated: z.number(), position: z.number() });
+      for (const raw of rows) {
+        const row = schema.parse(raw);
+        const group = hitInfo.get(row.anchor) ?? { count: row.hit_count, notes: { metaMissing: !!row.missing, replyTruncated: !!row.reply_truncated }, ids: [] };
+        group.ids.push(row.id); hitInfo.set(row.anchor,group);
+      }
+    }
+    const ids = selected.flatMap(topic => hitInfo.get(topic.anchor)?.ids ?? []);
     const fullDocs = ids.length
       ? db.prepare('SELECT * FROM docs WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)).map(raw => docSchema.parse(raw))
       : [];
@@ -348,18 +406,20 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       if (group) group.push(doc); else fullByAnchor.set(doc.anchor, [doc]);
     }
     const relatedByAnchor = collectDocumentRelatedSessionIds(db, fullDocs);
-    const results: TopicResult[] = selected.map(({ anchor, docs, notes }) => {
-      const topic = summary(db,anchor,sessions,bots,notes,fullByAnchor.get(anchor) ?? [],
+    const results: TopicResult[] = selected.map(({ anchor }) => {
+      const info = hitInfo.get(anchor) ?? { count: 0, notes: { metaMissing: false, replyTruncated: false }, ids: [] };
+      const topic = summary(db,anchor,sessions,bots,info.notes,fullByAnchor.get(anchor) ?? [],
         request.tag ? { tag: request.tag, exact: request.exactTag } : undefined,
         relatedByAnchor.get(anchor) ?? new Set());
-      const hits = (fullByAnchor.get(anchor) ?? []).sort(compareHits);
-      return { ...topic,hits: { count: docs.length,items: hits.map(doc => ({
+      const byId = new Map((fullByAnchor.get(anchor) ?? []).map(doc => [doc.id, doc]));
+      const hits = info.ids.map(id => byId.get(id)!).filter(Boolean);
+      return { ...topic,hits: { count: info.count,items: hits.map(doc => ({
         kind: doc.kind,messageId: doc.message_id ?? undefined,senderType: doc.sender_type ?? undefined,time: doc.time_ms,
         snippet: topicSnippet(doc.text,request.terms),bot: doc.sender_type === 'bot'
           ? bots.find(bot => bot.larkAppId === doc.lark_app_id)?.name ?? doc.lark_app_id ?? undefined : undefined,
       })) } };
     });
-    return { query: request.query,results,truncated: candidateTruncated || ranked.length > request.limit };
+    return { query: request.query,results,truncated: ranked.length > request.limit };
   } finally { db.close(); }
 }
 

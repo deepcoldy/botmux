@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
+import * as sqliteCompat from '../src/services/sqlite-compat.js';
 import { parseTopicQuery, searchTopics, showTopic, topicSnippet } from '../src/services/topic-search/query.js';
 import { createSession, init, updateSession } from '../src/services/session-store.js';
 import { chatAppLink, threadAppLink } from '../src/im/lark/lark-hosts.js';
@@ -62,6 +63,208 @@ describe('topic query validation and snippets', () => {
   });
 });
 
+describe('topic search quality', () => {
+  it('parses quoted phrases while preserving unmatched quotes and ignoring empty quotes', () => {
+    expect(parseTopicQuery({ query: '中文 "claude code" x"y' }).terms).toEqual(['中文', 'claude code', 'x"y']);
+    expect(parseTopicQuery({ query: '"" foo' }).terms).toEqual(['foo']);
+    expect(parseTopicQuery({ query: '"claude  code"' })).toMatchObject({ query: '"claude code"', terms: ['claude code'] });
+    expect(() => parseTopicQuery({ query: '""' })).toThrow('topic_search_requires_query_or_tag');
+    expect(parseTopicQuery({ query: 'key="value" {"name":"x"}' }).terms).toEqual(['key="value"', '{"name":"x"}']);
+    expect(parseTopicQuery({ query: '"open phrase' }).terms).toEqual(['"open', 'phrase']);
+    expect(parseTopicQuery({ query: '"abc"def' }).terms).toEqual(['"abc"def']);
+  });
+
+  it('centers on the tightest cluster across emoji', () => {
+    const text = 'alpha' + '😀'.repeat(190) + 'alpha βeta' + '😀'.repeat(190);
+    const excerpt = topicSnippet(text, ['alpha', 'βeta']);
+    expect(excerpt).toContain('alpha βeta');
+    expect(Array.from(excerpt).length).toBeLessThanOrEqual(160);
+  });
+
+  it('chooses the densest visible cluster when not all terms fit in a snippet', () => {
+    const text = 'alpha' + '😀'.repeat(250) + 'beta gamma' + '😀'.repeat(250);
+    const excerpt = topicSnippet(text, ['alpha', 'beta', 'gamma']);
+    expect(excerpt).toContain('beta gamma');
+    expect(Array.from(excerpt).length).toBeLessThanOrEqual(160);
+  });
+
+  it('prefers a standalone short word over an earlier embedded occurrence in snippets', () => {
+    const text = 'main' + '😀'.repeat(190) + '用AI做' + '😀'.repeat(190);
+    const excerpt = topicSnippet(text, ['AI']);
+    expect(excerpt).toContain('用AI做');
+    expect(excerpt).not.toContain('main');
+  });
+
+  it('ranks co-occurrence and preserves topics beyond the per-term message limit', async () => {
+    topic('om_combined'); topic('om_split'); topic('om_hidden');
+    queue('om_combined', [{ id: 'om_both', text: '风险 alpha', time: 1 }]);
+    queue('om_split', [
+      ...Array.from({ length: 12 }, (_, i) => ({ id: `om_s${i}`, text: '风险', time: 100 + i })),
+      { id: 'om_alpha', text: 'alpha', time: 200 },
+    ]);
+    queue('om_hidden', [{ id: 'om_h', text: '风险 alpha', time: 300 }]);
+    await syncTopicIndex(dataDir);
+    const result = searchTopics(dataDir, { query: '风险 alpha', limit: 2, hits: 1 }, bots,
+      { anchors: new Set(['om_combined', 'om_split']) });
+    expect(result.results.map(row => row.anchor)).toEqual(['om_combined', 'om_split']);
+    expect(result.results[0].hits.items[0].messageId).toBe('om_both');
+    expect(result.truncated).toBe(false);
+  });
+
+  it('does not drop an older topic after more than ten thousand newer hits', async () => {
+    queue('om_older', [{ id: 'om_old_hit', text: 'needle', time: 1 }]);
+    queue('om_busy', Array.from({ length: 10001 }, (_, i) => ({ id: `om_busy_${i}`, text: 'needle', time: i + 100 })));
+    await syncTopicIndex(dataDir);
+    const result = search('needle');
+    expect(result.results.map(row => row.anchor)).toEqual(['om_busy', 'om_older']);
+    expect(result.results[0].hits.count).toBe(10001);
+    expect(result.truncated).toBe(false);
+  }, 30000);
+
+  it('ranks complete topics ahead of more recent split matches', async () => {
+    topic('om_full_quality'); topic('om_split_quality');
+    queue('om_full_quality', [{ id: 'om_full_match', text: 'alpha 风险', time: 10 }]);
+    queue('om_split_quality', [
+      { id: 'om_split_a', text: 'alpha', time: 20 },
+      { id: 'om_split_b', text: '风险', time: 30 },
+    ]);
+    await syncTopicIndex(dataDir);
+    expect(search('alpha 风险').results.map(row => row.anchor)).toEqual(['om_full_quality', 'om_split_quality']);
+  });
+
+  it('selects the message with the most terms before newer partial matches', async () => {
+    topic('om_mixed');
+    queue('om_mixed', [
+      { id: 'om_full', text: '风险 alpha', time: 1 },
+      { id: 'om_partial', text: 'alpha', time: 100 },
+    ]);
+    await syncTopicIndex(dataDir);
+    expect(search('风险 alpha', { hits: 1 }).results[0].hits.items[0].messageId).toBe('om_full');
+  });
+
+  it('excludes hidden complete matches from ranking and truncation for visible and assistant sessions', async () => {
+    const visible = topic('om_visible_quality');
+    const hidden = topic('om_hidden_quality');
+    visible.assistantOwnerOpenId = 'ou_owner';
+    hidden.assistantOwnerOpenId = 'ou_other';
+    queue('om_visible_quality', [
+      { id: 'om_v1', text: 'alpha', time: 1 },
+      { id: 'om_v2', text: '风险', time: 2 },
+    ]);
+    queue('om_hidden_quality', [{ id: 'om_h1', text: 'alpha 风险', time: 100 }]);
+    await syncTopicIndex(dataDir);
+    for (const options of [
+      { sessions: [visible, hidden], visibleSessionIds: new Set([visible.sessionId]) },
+      { sessions: [visible, hidden], assistantMode: true, assistantOwnerOpenId: 'ou_owner' },
+    ]) {
+      const result = searchTopics(dataDir, { query: 'alpha 风险', limit: 1 }, bots, options);
+      expect(result.results.map(row => row.anchor)).toEqual(['om_visible_quality']);
+      expect(result.truncated).toBe(false);
+    }
+  });
+
+  it('prioritizes standalone short ASCII terms while retaining embedded matches', async () => {
+    topic('om_whole'); topic('om_embedded'); topic('om_split_ascii');
+    queue('om_whole', [
+      { id: 'om_whole_old', text: '用AI做 风险 V6', time: 10 },
+      { id: 'om_whole_new', text: 'OpenAI 风险 v6plus', time: 100 },
+    ]);
+    queue('om_embedded', [{ id: 'om_embedded_hit', text: 'main 风险 _V6_', time: 200 }]);
+    queue('om_split_ascii', [
+      { id: 'om_split_ai', text: 'AI 编程', time: 300 },
+      { id: 'om_split_risk', text: '风险', time: 400 },
+    ]);
+    await syncTopicIndex(dataDir);
+    const result = search('AI 风险');
+    expect(result.results.map(row => row.anchor)).toEqual(['om_whole', 'om_embedded', 'om_split_ascii']);
+    expect(result.results[0].hits.items[0].messageId).toBe('om_whole_old');
+    expect(search('V6').results.map(row => row.anchor)).toEqual(['om_whole', 'om_embedded']);
+    expect(search('AI').results.map(row => row.anchor)).toEqual(['om_split_ascii', 'om_whole', 'om_embedded']);
+  });
+
+  it('scans docs at most once per short non-CJK term and indexes CJK terms', async () => {
+    queue('om_plan', [{ id: 'om_plan_hit', text: 'AI V6 风险', time: 1 }]);
+    await syncTopicIndex(dataDir);
+    const original = sqliteCompat.openDatabaseSyncOrThrow;
+    const plans: { sql: string; details: string[] }[] = [];
+    const spy = vi.spyOn(sqliteCompat, 'openDatabaseSyncOrThrow').mockImplementation((path, options) => {
+      const db = original(path, options);
+      if (path !== topicIndexPath(dataDir) || !options?.readOnly) return db;
+      return { exec: sql => db.exec(sql), close: () => db.close(), prepare: sql => {
+        const stmt = db.prepare(sql);
+        return { get: (...args: unknown[]) => stmt.get(...args), all: (...args: unknown[]) => stmt.all(...args),
+          run: (...args: unknown[]) => {
+            if (sql.startsWith('INSERT INTO topic_matches(')) {
+              const rows = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args) as { detail: string }[];
+              plans.push({ sql, details: rows.map(row => row.detail) });
+            }
+            return stmt.run(...args);
+          } };
+      } };
+    });
+    try {
+      expect(search('AI V6 风险').results).toHaveLength(1);
+      expect(plans).toHaveLength(3);
+      expect(plans.filter(plan => plan.details.some(detail => /SCAN d(?: |$)/.test(detail)))).toHaveLength(2);
+      const cjk = plans.find(plan => plan.sql.includes('JOIN docs_short'));
+      expect(cjk).toBeDefined();
+      expect(cjk!.details.some(detail => /SCAN d(?: |$)/.test(detail))).toBe(false);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('searches embedded quotes as literal text', async () => {
+    queue('om_literal_quotes', [{ id: 'om_literal_q', text: 'config key="value" {"name":"x"}' }]);
+    await syncTopicIndex(dataDir);
+    expect(search('key="value"').results.map(row => row.anchor)).toEqual(['om_literal_quotes']);
+    expect(search('{"name":"x"}').results.map(row => row.anchor)).toEqual(['om_literal_quotes']);
+  });
+
+  it('finds a quoted phrase as a literal unit', async () => {
+    queue('om_phrase', [{ id: 'om_p', text: 'run claude code today' }]);
+    queue('om_scattered', [{ id: 'om_s', text: 'claude other code' }]);
+    await syncTopicIndex(dataDir);
+    expect(search('"claude code"').results.map(row => row.anchor)).toEqual(['om_phrase']);
+  });
+
+  it('matches a phrase across repeated spaces and newlines after whitespace normalization', async () => {
+    queue('om_ws', [
+      { id: 'om_ws1', text: 'run claude code today', time: 1 },
+      { id: 'om_ws2', text: 'run claude  code today', time: 2 },
+      { id: 'om_ws3', text: 'run claude\ncode today', time: 3 },
+    ]);
+    queue('om_gap', [{ id: 'om_gap1', text: 'claude other code', time: 4 }]);
+    await syncTopicIndex(dataDir);
+    for (const query of ['"claude code"', '"claude  code"']) {
+      const result = search(query, { hits: 10 });
+      expect(result.results.map(row => row.anchor)).toEqual(['om_ws']);
+      const anchor = result.results[0];
+      expect(anchor.hits.items.map(item => item.messageId)).toEqual(['om_ws3', 'om_ws2', 'om_ws1']);
+    }
+  });
+
+  it('matches phrases across non-ASCII case folding in the stored text', async () => {
+    queue('om_greek', [{ id: 'om_g1', text: 'ΟΣ ΒΑΡ', time: 1 }]);
+    queue('om_accent', [{ id: 'om_a1', text: 'ÉLÉPHANT ROSE', time: 2 }]);
+    await syncTopicIndex(dataDir);
+    expect(search('"οσ βαρ"').results.map(row => row.anchor)).toEqual(['om_greek']);
+    expect(search('"ΟΣ ΒΑΡ"').results.map(row => row.anchor)).toEqual(['om_greek']);
+    expect(search('"éléphant rose"').results.map(row => row.anchor)).toEqual(['om_accent']);
+    expect(search('"ÉLÉPHANT ROSE"').results.map(row => row.anchor)).toEqual(['om_accent']);
+  });
+
+  it('trims trailing phrase whitespace so snippets can locate the hit', () => {
+    expect(parseTopicQuery({ query: '"claude code "' }).terms).toEqual(['claude code']);
+    const snippet = topicSnippet('run claude code', ['claude code']);
+    expect(snippet).toContain('claude code');
+  });
+
+  it('locates a Greek final-sigma phrase in a long snippet', () => {
+    const snippet = topicSnippet('前'.repeat(200) + ' ΟΣ ' + '后'.repeat(200), ['ΟΣ']);
+    expect(snippet).toContain('ΟΣ');
+    expect(Array.from(snippet).length).toBeLessThanOrEqual(160);
+  });
+});
+
 describe('FTS and LIKE topic search', () => {
   it('matches one/two-character Chinese words and mixed text, with AND across separate messages of a topic', async () => {
     topic('om_one'); topic('om_two');
@@ -89,7 +292,7 @@ describe('FTS and LIKE topic search', () => {
     }
     expect(search('100%').results.map(result => result.anchor)).toEqual(['om_literal_8']);
     expect(search('a_b').results.map(result => result.anchor)).toEqual(['om_literal_9']);
-    expect(search('" OR "').results.map(result => result.anchor)).toEqual(['om_operator_phrase']);
+    expect(search('" OR "').results.map(result => result.anchor)).toEqual(['om_literal_0','om_operator_phrase']);
   });
 
   it('orders by last matching time, topic activity and anchor and returns only the requested hits/topics', async () => {
@@ -173,7 +376,7 @@ describe('FTS and LIKE topic search', () => {
     expect(readFileSync(source)).toEqual(sourceBefore); expect(statSync(source).mtimeMs).toBe(sourceTime);
   });
 
-  it('restricts visible anchors before ranking and bounds candidate materialization', async () => {
+  it('restricts visible anchors before ranking and counts all matching messages', async () => {
     topic('om_newest'); const visible = topic('om_visible'); topic('om_oldest');
     queue('om_newest',[{ id: 'om_n',text: 'needle newest',time: 3000 }]);
     queue('om_visible',[{ id: 'om_v',text: 'needle visible',time: 2000 }]);
@@ -188,9 +391,9 @@ describe('FTS and LIKE topic search', () => {
     queue('om_many',Array.from({ length: 30 },(_,i) => ({ id: `om_many_${i}`,text: 'budget needle',time: i+1 })));
     await syncTopicIndex(dataDir);
     const full = searchTopics(dataDir,{ query: 'budget',hits: 20 },bots).results.find(result => result.anchor === 'om_many');
-    const bounded = searchTopics(dataDir,{ query: 'budget',hits: 20 },bots,{ candidateLimit: 5 });
+    const bounded = searchTopics(dataDir,{ query: 'budget',hits: 20 },bots);
     expect(full?.hits.count).toBe(30);
-    expect(bounded.results.find(result => result.anchor === 'om_many')?.hits.count).toBe(5);
-    expect(bounded.truncated).toBe(true);
+    expect(bounded.results.find(result => result.anchor === 'om_many')?.hits.count).toBe(30);
+    expect(bounded.truncated).toBe(false);
   });
 });
