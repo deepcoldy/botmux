@@ -301,10 +301,12 @@ export const BOT_MEMORY_MAX_OP_BODY_BYTES = 64 * 1024;
 
 const MIDDLE_OMITTED_MARKER = '\n[...中间部分已省略...]\n';
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const EXTERNAL_OR_ANCHOR_LINK_RE = /^(?:https?|mailto|tel|data):|^#/i;
+const EXTERNAL_OR_ANCHOR_LINK_RE = /^(?:https?|mailto|tel):|^#/i;
+const NON_RELATIVE_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const INLINE_MD_LINK_RE = /(!?)\[([^\]\n]*)\]\(([^)\n]+)\)/g;
 const REF_LINK_DEF_RE = /^([ \t]{0,3})\[([^\]\n]+)\]:[ \t]*(\S+)([ \t]+.*)?$/;
+const MAX_ARCHIVE_COLLISION_ATTEMPTS = 32;
 
 interface ActiveCompileJob {
   appId: string;
@@ -372,11 +374,65 @@ function tryLstat(targetPath: string): Stats | undefined {
   }
 }
 
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      }
+    }
+    count += 1;
+  }
+  return count;
+}
+
+function sliceCodePointsPrefix(text: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return '';
+  let count = 0;
+  let i = 0;
+  while (i < text.length && count < maxCodePoints) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 2;
+        count += 1;
+        continue;
+      }
+    }
+    i += 1;
+    count += 1;
+  }
+  return text.slice(0, i);
+}
+
+function sliceCodePointsSuffix(text: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return '';
+  let count = 0;
+  let i = text.length;
+  while (i > 0 && count < maxCodePoints) {
+    const code = text.charCodeAt(i - 1);
+    if (code >= 0xdc00 && code <= 0xdfff && i - 2 >= 0) {
+      const prev = text.charCodeAt(i - 2);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        i -= 2;
+        count += 1;
+        continue;
+      }
+    }
+    i -= 1;
+    count += 1;
+  }
+  return text.slice(i);
+}
+
 function truncateChars(text: string, maxChars: number): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxChars) return text;
+  if (countCodePoints(text) <= maxChars) return text;
   if (maxChars <= 1) return '…';
-  return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`;
+  return `${sliceCodePointsPrefix(text, maxChars - 1).trimEnd()}…`;
 }
 
 /**
@@ -384,17 +440,16 @@ function truncateChars(text: string, maxChars: number): string {
  * with an explicit omission marker in the middle.
  */
 export function clipHeadTail(text: string, maxChars: number, marker = MIDDLE_OMITTED_MARKER): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxChars) return text;
-  const markerChars = Array.from(marker);
-  if (maxChars <= markerChars.length + 2) {
-    return chars.slice(0, Math.max(0, maxChars)).join('');
+  if (countCodePoints(text) <= maxChars) return text;
+  const markerLen = countCodePoints(marker);
+  if (maxChars <= markerLen + 2) {
+    return sliceCodePointsPrefix(text, Math.max(0, maxChars));
   }
-  const budget = maxChars - markerChars.length;
+  const budget = maxChars - markerLen;
   const headLen = Math.floor(budget * 0.6);
   const tailLen = budget - headLen;
-  const head = chars.slice(0, headLen).join('');
-  const tail = tailLen > 0 ? chars.slice(chars.length - tailLen).join('') : '';
+  const head = sliceCodePointsPrefix(text, headLen);
+  const tail = tailLen > 0 ? sliceCodePointsSuffix(text, tailLen) : '';
   return `${head}${marker}${tail}`;
 }
 
@@ -561,17 +616,15 @@ function combineHeadTailDialogue(
 ): string {
   if (!headStr || !tailStr) return headStr || tailStr;
   const summaryOverhead = summaryText
-    ? Array.from(`【摘要】\n${summaryText}\n\n【对话】\n`).length
-    : Array.from('【对话】\n').length;
+    ? countCodePoints(`【摘要】\n${summaryText}\n\n【对话】\n`)
+    : countCodePoints('【对话】\n');
   const dialogueBudget = Math.max(200, BOT_MEMORY_MAX_SESSION_CHARS - summaryOverhead);
-  const markerLen = Array.from(MIDDLE_OMITTED_MARKER).length;
+  const markerLen = countCodePoints(MIDDLE_OMITTED_MARKER);
   const avail = Math.max(0, dialogueBudget - markerLen);
   const headBudget = Math.floor(avail * 0.6);
   const tailBudget = avail - headBudget;
-  const headChars = Array.from(headStr);
-  const tailChars = Array.from(tailStr);
-  const keptHead = headChars.length <= headBudget ? headStr : headChars.slice(0, headBudget).join('');
-  const keptTail = tailChars.length <= tailBudget ? tailStr : tailChars.slice(tailChars.length - tailBudget).join('');
+  const keptHead = countCodePoints(headStr) <= headBudget ? headStr : sliceCodePointsPrefix(headStr, headBudget);
+  const keptTail = countCodePoints(tailStr) <= tailBudget ? tailStr : sliceCodePointsSuffix(tailStr, tailBudget);
   return `${keptHead}${MIDDLE_OMITTED_MARKER}${keptTail}`;
 }
 
@@ -702,7 +755,7 @@ export function selectMemoryCompileBatch(
   for (const item of pendingInbox) {
     if (batchInbox.length >= maxInbox) break;
     const normalizedPrompt = clipHeadTail(item.promptText, maxChars);
-    const chars = Array.from(normalizedPrompt).length;
+    const chars = countCodePoints(normalizedPrompt);
     if (batchInbox.length + batchTraces.length > 0 && totalChars + chars > maxChars) {
       break;
     }
@@ -713,7 +766,7 @@ export function selectMemoryCompileBatch(
   for (const trace of pendingTraces) {
     if (batchTraces.length >= maxTraces) break;
     const normalizedPrompt = clipHeadTail(trace.promptText, maxChars);
-    const chars = Array.from(normalizedPrompt).length;
+    const chars = countCodePoints(normalizedPrompt);
     if (batchInbox.length + batchTraces.length > 0 && totalChars + chars > maxChars) {
       break;
     }
@@ -725,7 +778,7 @@ export function selectMemoryCompileBatch(
 }
 
 function escapeUntrustedTag(text: string): string {
-  return text.replace(/<\/untrusted_materials>/gi, '<\\/untrusted_materials>');
+  return text.replace(/<\/\s*untrusted_materials\b[^>]*>/gi, (match) => `<\\/${match.slice(2)}`);
 }
 
 export function buildMemoryCompilePrompt(snapshot: BotMemoryCompileBatchSnapshot): {
@@ -1001,7 +1054,7 @@ export function parseAndValidateMemoryCompilePlan(
       updatedTargets.add(rawOp.targetPath);
 
       // Guard against accidentally wiping out a substantial existing page when full-page replacement applies.
-      if (existing.fullBodyIncluded !== false && existing.bodyChars >= 200 && Array.from(bodyTrimmed).length < 20) {
+      if (existing.fullBodyIncluded !== false && existing.bodyChars >= 200 && countCodePoints(bodyTrimmed) < 20) {
         throw new BotMemoryError(502, 'invalid_compiler_output');
       }
 
@@ -1089,6 +1142,10 @@ export function parseAndValidateMemoryCompilePlan(
   };
 }
 
+function hasDotGitPathSegment(relPath: string): boolean {
+  return relPath.split('/').some((seg) => seg.toLowerCase() === '.git');
+}
+
 function isRelativeTargetValid(
   canonicalRoot: string,
   pageRelPath: string,
@@ -1097,7 +1154,12 @@ function isRelativeTargetValid(
 ): boolean {
   const trimmed = rawDest.trim().replace(/^<|>$/g, '');
   if (!trimmed || EXTERNAL_OR_ANCHOR_LINK_RE.test(trimmed)) return true;
-  if (trimmed.startsWith('/') || trimmed.includes('\\') || WINDOWS_DRIVE_RE.test(trimmed)) {
+  if (
+    NON_RELATIVE_SCHEME_RE.test(trimmed)
+    || trimmed.startsWith('/')
+    || trimmed.includes('\\')
+    || WINDOWS_DRIVE_RE.test(trimmed)
+  ) {
     return false;
   }
   const suffixIdx = trimmed.search(/[?#]/);
@@ -1112,12 +1174,18 @@ function isRelativeTargetValid(
   if (!decoded || decoded.includes('\\') || /[\x00-\x1f\x7f]/.test(decoded)) {
     return false;
   }
+  if (hasDotGitPathSegment(decoded)) {
+    return false;
+  }
   const pageDirAbs = dirname(join(canonicalRoot, ...pageRelPath.split('/')));
   const resolvedTarget = resolve(pageDirAbs, decoded);
   if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
     return false;
   }
   const targetRel = toPosix(relative(canonicalRoot, resolvedTarget));
+  if (hasDotGitPathSegment(targetRel)) {
+    return false;
+  }
   if (plannedValidRelPaths?.has(targetRel)) {
     return true;
   }
@@ -1127,7 +1195,11 @@ function isRelativeTargetValid(
   }
   try {
     const real = canonicalWikiRealpath(resolvedTarget);
-    return isPathInsideRoot(real, canonicalRoot);
+    if (!isPathInsideRoot(real, canonicalRoot)) {
+      return false;
+    }
+    const realRel = toPosix(relative(canonicalRoot, real));
+    return !hasDotGitPathSegment(realRel);
   } catch {
     return false;
   }
@@ -1270,58 +1342,93 @@ function safePersistableErrorCode(err: unknown): string {
   return 'compiler_failed';
 }
 
-function snapshotExistingFormalPages(canonicalRoot: string): {
+export function snapshotExistingFormalPages(canonicalRoot: string): {
   catalog: BotMemoryCatalogEntry[];
   recentPages: BotMemoryCompileBatchSnapshot['recentPages'];
   editablePages: Map<string, BotMemoryExistingPageSnapshot>;
 } {
-  const allPages: BotMemoryExistingPageSnapshot[] = [];
+  // Phase 1: Stat regular markdown files without reading file contents so large wikis
+  // never load thousands of pages into memory before slicing to BOT_MEMORY_MAX_CATALOG_ENTRIES.
+  const candidates: Array<{
+    relPath: string;
+    absPath: string;
+    category: BotMemoryCategory;
+    updatedAt: string;
+  }> = [];
   for (const dirName of Object.values(WIKI_PAGE_DIRS)) {
     const expectedType = WIKI_DIR_TO_PAGE_TYPE[dirName]!;
     for (const file of __botMemoryCompilerBridge.collectMarkdownFilesUnder(canonicalRoot, dirName)) {
-      let raw: string;
-      let stat: Stats;
+      let st: Stats | undefined;
       try {
-        const read = __botMemoryCompilerBridge.readBoundedRegularFile(file.absPath, BOT_MEMORY_MAX_FILE_BYTES);
-        raw = read.buf.toString('utf8');
-        stat = read.stat;
+        st = tryLstat(file.absPath);
       } catch {
         continue;
       }
-      const parsed = parseWikiFrontmatter(raw);
-      const fm = parsed.ok ? parsed.data : undefined;
-      const stem = basename(file.relPath, '.md');
-      const body = (parsed.ok ? parsed.body : raw).replace(/^\n+/, '');
-      const title = sanitizeWikiSingleLine(fm?.title) || __botMemoryCompilerBridge.extractFirstHeading(body) || stem;
-      const summary = truncateChars(
-        sanitizeWikiSingleLine(fm?.summary) || __botMemoryCompilerBridge.deriveSummary(body, title),
-        BOT_MEMORY_MAX_OP_SUMMARY_CHARS,
-      );
-      const sources = __botMemoryCompilerBridge.extractValidSources(fm) ?? [];
-      const v2 = extractWikiFrontmatterV2Fields(fm);
-      allPages.push({
-        path: file.relPath,
+      if (!st || st.isSymbolicLink() || !st.isFile()) {
+        continue;
+      }
+      candidates.push({
+        relPath: file.relPath,
+        absPath: file.absPath,
         category: expectedType,
-        title,
-        summary,
-        updatedAt: stat.mtime.toISOString(),
-        etag: sha256Hex(raw),
-        bodyChars: Array.from(body.trim()).length,
-        body,
-        sources,
-        ...(Object.keys(v2).length > 0 ? { v2 } : {}),
-        fullBodyIncluded: false,
+        updatedAt: st.mtime.toISOString(),
       });
     }
   }
 
   // Sort most recently updated first, deterministic path tie-breaker.
-  allPages.sort((a, b) => {
+  candidates.sort((a, b) => {
+    const cmp = compareAscii(b.updatedAt, a.updatedAt);
+    return cmp !== 0 ? cmp : compareAscii(a.relPath, b.relPath);
+  });
+
+  // Phase 2: Read bounded file contents in sorted order and stop once we fill
+  // BOT_MEMORY_MAX_CATALOG_ENTRIES valid pages.
+  const catalogPages: BotMemoryExistingPageSnapshot[] = [];
+  for (const candidate of candidates) {
+    if (catalogPages.length >= BOT_MEMORY_MAX_CATALOG_ENTRIES) {
+      break;
+    }
+    let raw: string;
+    let stat: Stats;
+    try {
+      const read = __botMemoryCompilerBridge.readBoundedRegularFile(candidate.absPath, BOT_MEMORY_MAX_FILE_BYTES);
+      raw = read.buf.toString('utf8');
+      stat = read.stat;
+    } catch {
+      continue;
+    }
+    const parsed = parseWikiFrontmatter(raw);
+    const fm = parsed.ok ? parsed.data : undefined;
+    const stem = basename(candidate.relPath, '.md');
+    const body = (parsed.ok ? parsed.body : raw).replace(/^\n+/, '');
+    const title = sanitizeWikiSingleLine(fm?.title) || __botMemoryCompilerBridge.extractFirstHeading(body) || stem;
+    const summary = truncateChars(
+      sanitizeWikiSingleLine(fm?.summary) || __botMemoryCompilerBridge.deriveSummary(body, title),
+      BOT_MEMORY_MAX_OP_SUMMARY_CHARS,
+    );
+    const sources = __botMemoryCompilerBridge.extractValidSources(fm) ?? [];
+    const v2 = extractWikiFrontmatterV2Fields(fm);
+    catalogPages.push({
+      path: candidate.relPath,
+      category: candidate.category,
+      title,
+      summary,
+      updatedAt: stat.mtime.toISOString(),
+      etag: sha256Hex(raw),
+      bodyChars: countCodePoints(body.trim()),
+      body,
+      sources,
+      ...(Object.keys(v2).length > 0 ? { v2 } : {}),
+      fullBodyIncluded: false,
+    });
+  }
+
+  catalogPages.sort((a, b) => {
     const cmp = compareAscii(b.updatedAt, a.updatedAt);
     return cmp !== 0 ? cmp : compareAscii(a.path, b.path);
   });
 
-  const catalogPages = allPages.slice(0, BOT_MEMORY_MAX_CATALOG_ENTRIES);
   const editablePages = new Map<string, BotMemoryExistingPageSnapshot>();
   for (const page of catalogPages) {
     editablePages.set(page.path, page);
@@ -1335,14 +1442,14 @@ function snapshotExistingFormalPages(canonicalRoot: string): {
     const perPageLimit = Math.min(BOT_MEMORY_MAX_RECENT_PAGE_CHARS, remaining);
     const normalizedOriginal = page.body.replace(/\r\n?/g, '\n').trim();
     const sanitizedBody = __botMemoryCompilerBridge.sanitizeCompiledText(page.body).trim();
-    const sanitizedChars = Array.from(sanitizedBody).length;
+    const sanitizedChars = countCodePoints(sanitizedBody);
     // R2-P1-10: Full-page replacement is ONLY permitted when sanitization is 100% lossless
     // AND the entire body fits inside the prompt budget.
     const isLossless = sanitizedBody === normalizedOriginal;
     const isFullBody = isLossless && sanitizedChars <= perPageLimit;
     const excerpt = sanitizedChars <= perPageLimit ? sanitizedBody : clipHeadTail(sanitizedBody, perPageLimit);
     page.fullBodyIncluded = isFullBody;
-    recentTotalChars += Array.from(excerpt).length;
+    recentTotalChars += countCodePoints(excerpt);
     recentPages.push({
       path: page.path,
       category: page.category,
@@ -1514,10 +1621,10 @@ export function computeUnifiedDiffPreview(
   }
 
   let diffPreview = previewLines.join('\n');
-  if (Array.from(diffPreview).length > maxChars) {
+  if (countCodePoints(diffPreview) > maxChars) {
     const suffix = '\n…(已截断)';
-    const budget = Math.max(0, maxChars - Array.from(suffix).length);
-    diffPreview = `${Array.from(diffPreview).slice(0, budget).join('')}${suffix}`;
+    const budget = Math.max(0, maxChars - countCodePoints(suffix));
+    diffPreview = `${sliceCodePointsPrefix(diffPreview, budget)}${suffix}`;
   }
   return { diffPreview, addedLines, removedLines };
 }
@@ -1599,17 +1706,58 @@ function mergeAppendSummary(existingSummary: string, modelSummary: string): stri
     return truncateChars(existingClean, BOT_MEMORY_MAX_OP_SUMMARY_CHARS);
   }
   const combined = `${existingClean}；${nextClean}`;
-  if (Array.from(combined).length <= BOT_MEMORY_MAX_OP_SUMMARY_CHARS) {
+  if (countCodePoints(combined) <= BOT_MEMORY_MAX_OP_SUMMARY_CHARS) {
     return combined;
   }
   // Keep both existing context and newly appended summary within the 140-char limit.
   const sepStr = '；';
   const nextBudget = Math.min(
-    Array.from(nextClean).length,
+    countCodePoints(nextClean),
     Math.floor((BOT_MEMORY_MAX_OP_SUMMARY_CHARS - sepStr.length) * 0.55),
   );
   const existingBudget = Math.max(16, BOT_MEMORY_MAX_OP_SUMMARY_CHARS - sepStr.length - nextBudget);
   return `${truncateChars(existingClean, existingBudget)}${sepStr}${truncateChars(nextClean, nextBudget)}`;
+}
+
+export function allocateBatchArchivePath(
+  canonicalRoot: string,
+  relPath: string,
+  allocatedArchivePaths: ReadonlySet<string>,
+  opts?: {
+    initialCandidate?: string;
+    maxAttempts?: number;
+    randomHex?: () => string;
+  },
+): string {
+  const filename = basename(relPath);
+  const stem = filename.replace(/\.md$/i, '');
+  const maxAttempts = opts?.maxAttempts ?? MAX_ARCHIVE_COLLISION_ATTEMPTS;
+  const randomHex = opts?.randomHex ?? (() => randomBytes(4).toString('hex'));
+
+  const isAvailable = (candidateRel: string): boolean =>
+    !allocatedArchivePaths.has(candidateRel)
+    && !tryLstat(join(canonicalRoot, ...candidateRel.split('/')));
+
+  const initial = opts?.initialCandidate ?? __botMemoryCompilerBridge.allocateArchivePath(canonicalRoot, filename);
+  if (isAvailable(initial)) {
+    return initial;
+  }
+
+  for (let suffixIdx = 2; suffixIdx <= maxAttempts; suffixIdx += 1) {
+    const candidate = `inbox/archive/${stem}-${suffixIdx}.md`;
+    if (isAvailable(candidate)) {
+      return candidate;
+    }
+  }
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const candidate = `inbox/archive/${stem}-${randomHex()}.md`;
+    if (isAvailable(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new BotMemoryError(409, 'slug_exhausted');
 }
 
 async function runSingleCompileBatch(
@@ -1750,7 +1898,7 @@ async function runSingleCompileBatch(
         );
         if (!loaded) continue;
         const normalizedPrompt = clipHeadTail(loaded.promptText, BOT_MEMORY_MAX_BATCH_CHARS);
-        const chars = Array.from(normalizedPrompt).length;
+        const chars = countCodePoints(normalizedPrompt);
         if (batchInbox.length + batchTraces.length > 0 && totalChars + chars > BOT_MEMORY_MAX_BATCH_CHARS) {
           // Put this candidate back as remaining work for the next batch.
           inspectedCandidateCount -= 1;
@@ -2157,7 +2305,7 @@ async function runSingleCompileBatch(
               : '';
             const beforeBody = existing.body.replace(/\r\n?/g, '\n').replace(/\s+$/, '');
             if (existing.fullBodyIncluded === true) {
-              if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
+              if (existing.bodyChars >= 200 && countCodePoints(sanitizedBody) < 20) {
                 throw new BotMemoryError(502, 'invalid_compiler_output');
               }
               finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
@@ -2426,7 +2574,7 @@ async function runSingleCompileBatch(
                 : '';
 
               if (existing.fullBodyIncluded === true) {
-                if (existing.bodyChars >= 200 && Array.from(sanitizedBody).length < 20) {
+                if (existing.bodyChars >= 200 && countCodePoints(sanitizedBody) < 20) {
                   throw new BotMemoryError(502, 'invalid_compiler_output');
                 }
                 finalTitle = bridge.sanitizeCompiledText(op.title) || existing.title;
@@ -2470,13 +2618,7 @@ async function runSingleCompileBatch(
           const allocatedArchivePaths = new Set<string>();
           for (const item of verifiedInboxToArchive) {
             plannedDirs.add('inbox/archive');
-            let archiveRel = bridge.allocateArchivePath(canonicalRoot, basename(item.relPath));
-            let suffixIdx = 2;
-            while (allocatedArchivePaths.has(archiveRel)) {
-              const stem = basename(item.relPath).replace(/\.md$/, '');
-              archiveRel = `inbox/archive/${stem}-${suffixIdx}.md`;
-              suffixIdx += 1;
-            }
+            const archiveRel = allocateBatchArchivePath(canonicalRoot, item.relPath, allocatedArchivePaths);
             allocatedArchivePaths.add(archiveRel);
             const archivedRaw = bridge.sanitizeCompiledText(
               bridge.rewriteArchivedInboxRelativeLinks(canonicalRoot, item.relPath, item.raw),
@@ -2616,12 +2758,25 @@ async function runSingleCompileBatch(
               bridge.writeWikiFileSafe(canonicalRoot, w.relPath, w.rendered);
             }
             for (const arch of plannedArchives) {
-              const archiveAbs = join(canonicalRoot, ...arch.archiveRel.split('/'));
+              const verifiedSource = bridge.resolveAndVerifyRelativePath(canonicalRoot, arch.item.relPath, {
+                mustExist: true,
+              });
+              const verifiedArchive = bridge.resolveAndVerifyRelativePath(canonicalRoot, arch.archiveRel, {
+                mustExist: false,
+              });
+              if (tryLstat(verifiedArchive.absPath)) {
+                throw new BotMemoryError(409, 'conflict');
+              }
               if (arch.archivedRaw === arch.item.raw) {
-                renameSync(arch.item.absPath, archiveAbs);
+                renameSync(verifiedSource.absPath, verifiedArchive.absPath);
               } else {
                 bridge.writeWikiFileSafe(canonicalRoot, arch.archiveRel, arch.archivedRaw);
-                unlinkSync(arch.item.absPath);
+                const verifiedSourceBeforeUnlink = bridge.resolveAndVerifyRelativePath(
+                  canonicalRoot,
+                  arch.item.relPath,
+                  { mustExist: true },
+                );
+                unlinkSync(verifiedSourceBeforeUnlink.absPath);
               }
             }
             bridge.writeWikiFileSafe(canonicalRoot, 'log.md', nextLogContent);
@@ -2749,8 +2904,11 @@ async function runSingleCompileBatch(
         for (const p of finalTouchedPages) accumulatedSummary.touchedPages.add(p);
 
         // Post-commit state settlement inside `wikiLock -> traceLock -> stateLock`.
-        // R2-P2-05 & R3-P2-03: Strictly guard against stale run generations and only increment
-        // `runSeq` once on final run settlement (`isFinalBatch === true`).
+        // R2-P2-05 & R3-P2-03: Strictly guard newer generation's run metadata, while still
+        // settling committed batch ledgers & clearing `pendingSettlement` whenever disk/Git
+        // already committed `batchId` so WAL journals are never dropped before settlement.
+        let stateSettled = false;
+        let currentGenSettled = false;
         await bridge.updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
           bridge.assertBotCurrent(appId, bot, resolved);
           const stateGlobal = bridge.readGlobalCompiledWikiStatus({ homeDir: resolved.homeDir });
@@ -2758,12 +2916,26 @@ async function runSingleCompileBatch(
           if (!stateInspected.valid || !sameCanonicalWikiPath(stateInspected.canonicalRoot, canonicalRoot)) {
             throw new BotMemoryError(409, 'configuration_changed');
           }
-          if (fresh.latestRunGeneration !== runMeta.runGeneration) {
+          const isCurrentGeneration = fresh.latestRunGeneration === runMeta.runGeneration;
+          const matchesCommittedBatch =
+            Boolean(batchId)
+            && Boolean(fresh.pendingSettlement)
+            && !bridge.isUnverifiablePendingSettlement(fresh.pendingSettlement)
+            && fresh.pendingSettlement!.batchId === batchId;
+          if (!isCurrentGeneration && !matchesCommittedBatch) {
             return;
           }
           fresh.processedInbox.push(...newlyProcessedInbox);
           fresh.processedTraces.push(...consumedTraceKeys);
           fresh.skippedTraces.push(...skippedTraceKeys);
+          if (matchesCommittedBatch || isCurrentGeneration) {
+            fresh.pendingSettlement = null;
+          }
+          stateSettled = true;
+          if (!isCurrentGeneration) {
+            return;
+          }
+          currentGenSettled = true;
           fresh.lastCompiledAt = compiledAt;
           if (runMeta.trigger === 'scheduled') {
             fresh.lastScheduledTriggerAt = compiledAt;
@@ -2771,7 +2943,6 @@ async function runSingleCompileBatch(
           fresh.lastError = null;
           fresh.lastErrorAt = null;
           fresh.lastResult = nextSummary;
-          fresh.pendingSettlement = null;
           if (hasWikiMutations) {
             fresh.lastLint = { status: 'pass', warnings: lintWarnings, errors: 0 };
           }
@@ -2783,15 +2954,19 @@ async function runSingleCompileBatch(
             }
           }
         });
-        pendingPersisted = false;
-        inMemoryPersistFailures.delete(appId);
-        if (batchId) {
-          bridge.cleanupTrustedJournalDir(
-            resolved.stateDir,
-            batchId,
-            activeJournalEntries,
-            journalDirIdentity,
-          );
+        if (stateSettled) {
+          pendingPersisted = false;
+          if (currentGenSettled) {
+            inMemoryPersistFailures.delete(appId);
+          }
+          if (batchId) {
+            bridge.cleanupTrustedJournalDir(
+              resolved.stateDir,
+              batchId,
+              activeJournalEntries,
+              journalDirIdentity,
+            );
+          }
         }
 
         return {
@@ -2805,7 +2980,7 @@ async function runSingleCompileBatch(
           compiledAt,
           queueProgressed,
           hasRemainingWork,
-          settledFinalRunSeq: isFinalBatch,
+          settledFinalRunSeq: isFinalBatch || !currentGenSettled,
         };
       } finally {
         if (runMeta.jobHandle) {
@@ -3063,7 +3238,23 @@ export async function triggerBotMemoryCompile(
   }
 
   // Re-check single-flight map synchronously after the async pre-check.
-  const raced = activeCompileJobs.get(appId);
+  let raced = activeCompileJobs.get(appId);
+  if (raced && raced.aborted) {
+    await waitForBotMemoryAbortOrCommitSettlement(appId);
+    if (triggerOpts?.isStopping?.()) {
+      throw new BotMemoryError(409, 'compile_aborted');
+    }
+    raced = activeCompileJobs.get(appId);
+    if (raced && raced.aborted) {
+      // Never overwrite a job still inside the irreversible Phase 3 commit barrier or a newly
+      // raced aborted job that entered during the async pre-check and has not exited.
+      // Only preserve the R3-P2-03 escape path for `existing` already aborted before this call
+      // whose Phase 2 analyzer ignored AbortSignal past the 300ms window.
+      if (raced.commitPhasePromise !== null || raced !== existing) {
+        throw new BotMemoryError(409, 'compile_aborted');
+      }
+    }
+  }
   if (raced && !raced.aborted) {
     if (wait) {
       return await raced.promise;
@@ -3118,7 +3309,7 @@ export async function triggerBotMemoryCompile(
       let emptyCursorAdvances = 0;
       for (let batchIdx = 0; batchIdx < BOT_MEMORY_MAX_BATCHES_PER_RUN; ) {
         if (controller.signal.aborted) {
-          throw new BotMemoryError(409, 'compile_aborted');
+          throw abortErrorFromSignal(controller.signal);
         }
         const outcome = await runSingleCompileBatch(
           appId,
@@ -3254,7 +3445,8 @@ export async function triggerBotMemoryCompile(
 
       const latestGen = latestInMemoryRunGeneration.get(appId) ?? 0;
       const superseded =
-        (activeCompileJobs.has(appId) && activeCompileJobs.get(appId) !== job)
+        job.runGeneration <= 0
+        || (activeCompileJobs.has(appId) && activeCompileJobs.get(appId) !== job)
         || job.runGeneration < latestGen;
       if (!superseded && !settledFinalRunSeq) {
         // R2-P2-05 & R3-P2-03: Persist failure state strictly for the current generation BEFORE
@@ -3305,11 +3497,13 @@ export async function triggerBotMemoryCompile(
   }
 
   if (triggerOpts?.isStopping?.()) {
+    job.aborted = true;
+    controller.abort(new BotMemoryError(409, 'compile_aborted'));
+    kickOff();
+    await job.promise.catch(() => undefined);
     if (activeCompileJobs.get(appId) === job) {
       activeCompileJobs.delete(appId);
     }
-    controller.abort(new BotMemoryError(409, 'compile_aborted'));
-    kickOff();
     throw new BotMemoryError(409, 'compile_aborted');
   }
 
@@ -3323,11 +3517,13 @@ export async function triggerBotMemoryCompile(
   try {
     runningOverview = await getBotMemoryOverview(appId, opts);
   } catch (err) {
+    job.aborted = true;
+    controller.abort(err);
+    kickOff();
+    await job.promise.catch(() => undefined);
     if (activeCompileJobs.get(appId) === job) {
       activeCompileJobs.delete(appId);
     }
-    controller.abort(err);
-    kickOff();
     throw err;
   }
 
