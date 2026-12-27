@@ -254,6 +254,15 @@ import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
 import { createLiveOwnerSendSignatureProvider } from '../../src/core/plugins/owner-send.js';
+import {
+  applyLaunchSettingsFromIpc,
+  createBackendGenerationFence,
+  decideFirstPromptTimeoutGateAction,
+  decideResumeFallbackToFresh,
+  decideSandboxPaneRelayReattachSafety,
+  fenceToGeneration,
+  shouldUseBwrapArgsFile,
+} from '../../src/core/worker-lifecycle-seams.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -392,6 +401,13 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'applyLaunchSettingsFromIpc') return applyLaunchSettingsFromIpc;
+  if (key === 'createBackendGenerationFence') return createBackendGenerationFence;
+  if (key === 'decideFirstPromptTimeoutGateAction') return decideFirstPromptTimeoutGateAction;
+  if (key === 'decideResumeFallbackToFresh') return decideResumeFallbackToFresh;
+  if (key === 'decideSandboxPaneRelayReattachSafety') return decideSandboxPaneRelayReattachSafety;
+  if (key === 'fenceToGeneration') return fenceToGeneration;
+  if (key === 'shouldUseBwrapArgsFile') return shouldUseBwrapArgsFile;
   if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
   if (key === 'matchesSteerScope') return matchesSteerScope;
   if (key === 'codexAppSteerFields') return codexAppSteerFields;
