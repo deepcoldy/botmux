@@ -1,7 +1,7 @@
 import {validInternalHostUsageSummary,type InternalHostUsageSummary} from '../services/internal-task-usage-summary.js';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
@@ -36,18 +36,332 @@ interface RuntimeDocument {
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const executionKey = (taskId: string, revision: number, attempt: number) => JSON.stringify([taskId, revision, attempt]);
 const own = <T>(map: Record<string, T>, key: string): T | undefined => Object.hasOwn(map, key) ? map[key] : undefined;
+const MAX_RUNTIME_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const MAX_OPERATION_AUTHORITY_BYTES = 2 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+const CORRUPT_RUNTIME_ERROR = 'unsupported/corrupt internal task runtime; refusing authority reset';
+const CORRUPT_OPERATION_ERROR = 'corrupt operation authority';
+const VALID_PHASES = new Set(['active', 'waiting', 'review', 'cancelled']);
+const VALID_TASK_STATUSES = new Set(['pending', 'offered', 'running', 'completed', 'failed', 'cancelled']);
+const VALID_ACTION_KINDS = new Set(['offer', 'cancel', 'wake_review']);
+const VALID_OPERATION_STATUSES = new Set(['inflight', 'none', 'confirmed', 'unknown', 'conflict']);
+const VALID_SIDE_EFFECTS = new Set(['none', 'confirmed', 'unknown']);
+const VALID_OUTCOMES = new Set(['completed', 'failed']);
+
+interface OperationClaimBinding {
+  parentTaskId: string;
+  taskId: string;
+  revision: number;
+  attempt: number;
+  producerId: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+function assertSafeDirectory(dirPath: string, allowMissing = false): boolean {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(dirPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && allowMissing) return false;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error('refusing symlink directory in internal task runtime store');
+  if (!stat.isDirectory()) throw new Error('refusing non-directory path in internal task runtime store');
+  return true;
+}
+
+function ensureSafeDirectory(dirPath: string): void {
+  if (!assertSafeDirectory(dirPath, true)) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    assertSafeDirectory(dirPath, false);
+  }
+}
+
+function assertSafeWriteTarget(targetPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error('refusing symlink in internal task runtime store');
+  if (!stat.isFile()) throw new Error('refusing non-regular file in internal task runtime store');
+}
+
+function readRegularFileNoFollowSync(filePath: string, maxBytes: number): string | undefined {
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (lst.isSymbolicLink()) throw new Error('refusing symlink in internal task runtime store');
+  if (!lst.isFile()) throw new Error('refusing non-regular file in internal task runtime store');
+  const flags = constants.O_RDONLY
+    | (process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return undefined;
+    if (code === 'ELOOP' || code === 'EMLINK') throw new Error('refusing symlink in internal task runtime store');
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error('refusing non-regular file in internal task runtime store');
+    if (st.size > maxBytes) throw new Error('internal task runtime file exceeds maximum size');
+    const chunks: Buffer[] = [];
+    const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, Math.max(1, maxBytes + 1)));
+    let total = 0;
+    for (;;) {
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new Error('internal task runtime file exceeds maximum size');
+      chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // JSON.parse yields ordinary objects, but a planner-supplied stable key may be
 // "__proto__". Assignment onto a plain object invokes the prototype setter and
 // silently drops the ledger row; rebuild the flat record maps as null-prototype
 // so reserved keys stay ordinary own entries.
 function nullProtoRecord<T>(value: unknown): Record<string, T> {
   const out = Object.create(null) as Record<string, T>;
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    for (const key of Object.keys(value as Record<string, unknown>)) {
-      (out as Record<string, unknown>)[key] = (value as Record<string, unknown>)[key];
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      (out as Record<string, unknown>)[key] = value[key];
     }
   }
   return out;
+}
+
+function parseValidatedRuntimeDocument(raw: string, expectedParentTaskId: string): RuntimeDocument {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(CORRUPT_RUNTIME_ERROR);
+  }
+  if (!isPlainObject(parsed)) throw new Error(CORRUPT_RUNTIME_ERROR);
+  if (parsed.format !== 2
+    || !Number.isSafeInteger(parsed.readyEpoch) || (parsed.readyEpoch as number) < 0
+    || !isPlainObject(parsed.state)
+    || !Array.isArray(parsed.outbox)
+    || !isPlainObject(parsed.inbound)
+    || !isPlainObject(parsed.observations)
+    || !isPlainObject(parsed.executions)
+    || !isPlainObject(parsed.operations)
+    || (parsed.eventExecutions !== undefined && !isPlainObject(parsed.eventExecutions))
+    || (parsed.unattributedConflicts !== undefined && !isPlainObject(parsed.unattributedConflicts))
+    || (parsed.resolutions !== undefined && !Array.isArray(parsed.resolutions))) {
+    throw new Error(CORRUPT_RUNTIME_ERROR);
+  }
+  const state = parsed.state;
+  if (state.parentTaskId !== expectedParentTaskId
+    || !Number.isSafeInteger(state.version) || (state.version as number) < 0
+    || !Number.isSafeInteger(state.planRevision) || (state.planRevision as number) < 0
+    || !Number.isSafeInteger(state.reviewGeneration) || (state.reviewGeneration as number) < 0
+    || typeof state.phase !== 'string' || !VALID_PHASES.has(state.phase)
+    || !isPlainObject(state.tasks)
+    || !isStringArray(state.seenEvents)
+    || !isStringArray(state.cancellationTombstones)
+    || !isStringArray(state.replayBarriers)
+    || !isStringArray(state.reconciledOperations)
+    || !isStringArray(state.intents)) {
+    throw new Error(CORRUPT_RUNTIME_ERROR);
+  }
+  const tasks = nullProtoRecord<InternalTask>(state.tasks);
+  for (const [taskKey, task] of Object.entries(tasks)) {
+    if (!isPlainObject(task)
+      || typeof task.taskId !== 'string' || !task.taskId
+      || task.taskId !== taskKey
+      || typeof task.operationId !== 'string' || !task.operationId
+      || typeof task.producerId !== 'string' || !task.producerId
+      || typeof task.inputDigest !== 'string'
+      || typeof task.contractDigest !== 'string'
+      || !Number.isSafeInteger(task.executionRevision) || task.executionRevision < 1
+      || !Number.isSafeInteger(task.attempt) || task.attempt < 1
+      || typeof task.status !== 'string' || !VALID_TASK_STATUSES.has(task.status)
+      || !isStringArray(task.dependencies)
+      || !isPlainObject(task.dependencyResults)
+      || Object.values(task.dependencyResults).some(v => typeof v !== 'string')
+      || (task.blocks !== undefined && !isPlainObject(task.blocks))) {
+      throw new Error(CORRUPT_RUNTIME_ERROR);
+    }
+    task.dependencyResults = nullProtoRecord<string>(task.dependencyResults);
+    if (task.blocks !== undefined) task.blocks = nullProtoRecord(task.blocks);
+  }
+  state.tasks = tasks;
+
+  for (const row of parsed.outbox) {
+    if (!isPlainObject(row)
+      || typeof row.delivered !== 'boolean'
+      || !isPlainObject(row.action)
+      || typeof row.action.id !== 'string' || !row.action.id
+      || typeof row.action.kind !== 'string' || !VALID_ACTION_KINDS.has(row.action.kind)
+      || (row.payload !== undefined && !isPlainObject(row.payload))) {
+      throw new Error(CORRUPT_RUNTIME_ERROR);
+    }
+  }
+
+  const inbound = nullProtoRecord<string>(parsed.inbound);
+  for (const val of Object.values(inbound)) {
+    if (typeof val !== 'string') throw new Error(CORRUPT_RUNTIME_ERROR);
+  }
+
+  const eventExecutions = nullProtoRecord<string>(parsed.eventExecutions ?? {});
+  for (const val of Object.values(eventExecutions)) {
+    if (typeof val !== 'string') throw new Error(CORRUPT_RUNTIME_ERROR);
+  }
+
+  let unattributedConflicts: RuntimeDocument['unattributedConflicts'];
+  if (parsed.unattributedConflicts !== undefined) {
+    unattributedConflicts = nullProtoRecord(parsed.unattributedConflicts);
+    for (const entry of Object.values(unattributedConflicts)) {
+      if (!isPlainObject(entry)
+        || typeof entry.eventKey !== 'string'
+        || typeof entry.fingerprint !== 'string'
+        || typeof entry.sourceAppId !== 'string'
+        || typeof entry.reason !== 'string') {
+        throw new Error(CORRUPT_RUNTIME_ERROR);
+      }
+    }
+  }
+
+  const observations = nullProtoRecord<{ seq: number; kind: string }>(parsed.observations);
+  for (const entry of Object.values(observations)) {
+    if (!isPlainObject(entry) || !Number.isSafeInteger(entry.seq) || typeof entry.kind !== 'string') {
+      throw new Error(CORRUPT_RUNTIME_ERROR);
+    }
+  }
+
+  if (parsed.resolutions !== undefined) {
+    for (const entry of parsed.resolutions) {
+      if (!isPlainObject(entry)
+        || typeof entry.eventId !== 'string'
+        || typeof entry.taskId !== 'string'
+        || typeof entry.operationId !== 'string'
+        || typeof entry.factDigest !== 'string'
+        || typeof entry.factsDigest !== 'string'
+        || !isStringArray(entry.evidence)) {
+        throw new Error(CORRUPT_RUNTIME_ERROR);
+      }
+    }
+  }
+
+  const executions = nullProtoRecord<ExecutionRecord>(parsed.executions);
+  for (const [key, exec] of Object.entries(executions)) {
+    if (!isPlainObject(exec)
+      || typeof exec.taskId !== 'string' || !exec.taskId
+      || typeof exec.operationId !== 'string' || !exec.operationId
+      || typeof exec.producerId !== 'string' || !exec.producerId
+      || !Number.isSafeInteger(exec.revision) || exec.revision < 1
+      || !Number.isSafeInteger(exec.attempt) || exec.attempt < 1
+      || key !== executionKey(exec.taskId, exec.revision, exec.attempt)
+      || typeof exec.inputDigest !== 'string'
+      || typeof exec.contractDigest !== 'string'
+      || !Array.isArray(exec.facts)) {
+      throw new Error(CORRUPT_RUNTIME_ERROR);
+    }
+    if (exec.route !== undefined) {
+      if (!isPlainObject(exec.route)
+        || typeof exec.route.chatId !== 'string' || !exec.route.chatId.trim()
+        || typeof exec.route.rootId !== 'string' || !exec.route.rootId.trim()) {
+        throw new Error(CORRUPT_RUNTIME_ERROR);
+      }
+    }
+    for (const fact of exec.facts) {
+      if (!isPlainObject(fact)
+        || typeof fact.eventKey !== 'string'
+        || typeof fact.fingerprint !== 'string'
+        || typeof fact.digest !== 'string'
+        || typeof fact.outcome !== 'string' || !VALID_OUTCOMES.has(fact.outcome)
+        || !isPlainObject(fact.result)
+        || !isStringArray(fact.result.evidence)
+        || typeof fact.result.sideEffect !== 'string' || !VALID_SIDE_EFFECTS.has(fact.result.sideEffect)) {
+        throw new Error(CORRUPT_RUNTIME_ERROR);
+      }
+    }
+  }
+
+  const operations = nullProtoRecord<OperationRecord>(parsed.operations);
+  for (const [opId, op] of Object.entries(operations)) {
+    if (!isPlainObject(op)
+      || typeof op.status !== 'string' || !VALID_OPERATION_STATUSES.has(op.status)
+      || !isStringArray(op.executions)) {
+      throw new Error(CORRUPT_RUNTIME_ERROR);
+    }
+    for (const execKey of op.executions) {
+      const exec = own(executions, execKey);
+      if (!exec || exec.operationId !== opId) throw new Error(CORRUPT_RUNTIME_ERROR);
+    }
+  }
+  for (const [execKey, exec] of Object.entries(executions)) {
+    const op = own(operations, exec.operationId);
+    if (!op || !op.executions.includes(execKey)) throw new Error(CORRUPT_RUNTIME_ERROR);
+  }
+
+  const doc = parsed as unknown as RuntimeDocument;
+  doc.inbound = inbound;
+  doc.eventExecutions = eventExecutions;
+  if (unattributedConflicts !== undefined) doc.unattributedConflicts = unattributedConflicts;
+  doc.observations = observations;
+  doc.executions = executions;
+  doc.operations = operations;
+  return doc;
+}
+
+function parseValidatedOperationAuthority(raw: string, expectedOperationId: string): OperationClaimBinding[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(CORRUPT_OPERATION_ERROR);
+  }
+  if (!isPlainObject(parsed)
+    || parsed.format !== 1
+    || parsed.operationId !== expectedOperationId
+    || !Array.isArray(parsed.claims)
+    || parsed.claims.length === 0) {
+    throw new Error(CORRUPT_OPERATION_ERROR);
+  }
+  const claims: OperationClaimBinding[] = [];
+  for (const claim of parsed.claims) {
+    if (!isPlainObject(claim)
+      || typeof claim.parentTaskId !== 'string' || !claim.parentTaskId.trim()
+      || typeof claim.taskId !== 'string' || !claim.taskId.trim()
+      || typeof claim.producerId !== 'string' || !claim.producerId.trim()
+      || !Number.isSafeInteger(claim.revision) || (claim.revision as number) < 1
+      || !Number.isSafeInteger(claim.attempt) || (claim.attempt as number) < 1) {
+      throw new Error(CORRUPT_OPERATION_ERROR);
+    }
+    claims.push({
+      parentTaskId: claim.parentTaskId,
+      taskId: claim.taskId,
+      revision: claim.revision as number,
+      attempt: claim.attempt as number,
+      producerId: claim.producerId,
+    });
+  }
+  return claims;
 }
 /** Local durable execution facts and operation barriers. operationId is assigned
  * by the trusted planner from a stable business operation, never by a worker or
@@ -59,8 +373,14 @@ export class InternalTaskRuntimeStore {
   private readonly readyListeners = new Set<(parentTaskId: string) => void>();
   constructor(dataDir: string, readonly receiverAppId: string) {
     if (!receiverAppId) throw new Error('missing receiver');
-    this.directory = join(dataDir, 'internal-task-runtime-v1', digest(receiverAppId));
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const rootDirectory = join(dataDir, 'internal-task-runtime-v1');
+    ensureSafeDirectory(rootDirectory);
+    this.directory = join(rootDirectory, digest(receiverAppId));
+    ensureSafeDirectory(this.directory);
+  }
+  private assertStoreDirectories(): void {
+    assertSafeDirectory(dirname(this.directory), false);
+    assertSafeDirectory(this.directory, false);
   }
   onReady(listener: (parentTaskId: string) => void): () => void {
     this.readyListeners.add(listener); return () => this.readyListeners.delete(listener);
@@ -72,39 +392,39 @@ export class InternalTaskRuntimeStore {
   }
   private path(parentTaskId: string): string {
     if (typeof parentTaskId !== 'string' || !parentTaskId.trim()) throw new Error('invalid parent task');
+    this.assertStoreDirectories();
     return join(this.directory, `${digest(parentTaskId)}.json`);
   }
   private read(parentTaskId: string): RuntimeDocument | undefined {
     const path = this.path(parentTaskId);
-    if (!existsSync(path)) return undefined;
-    const value = JSON.parse(readFileSync(path, 'utf8')) as RuntimeDocument;
-    if (value.format !== 2 || value.state?.parentTaskId !== parentTaskId || !Number.isSafeInteger(value.state.version)
-      || !Number.isSafeInteger(value.readyEpoch) || !Array.isArray(value.outbox) || !value.inbound || !value.observations || !value.executions || !value.operations) {
-      throw new Error('unsupported/corrupt internal task runtime; refusing authority reset');
-    }
-    value.inbound = nullProtoRecord<string>(value.inbound);
-    value.eventExecutions = nullProtoRecord<string>(value.eventExecutions??{});
-    value.observations = nullProtoRecord<{ seq: number; kind: string }>(value.observations);
-    value.executions = nullProtoRecord<ExecutionRecord>(value.executions);
-    value.operations = nullProtoRecord<OperationRecord>(value.operations);
-    return value;
+    const raw = readRegularFileNoFollowSync(path, MAX_RUNTIME_DOCUMENT_BYTES);
+    if (raw === undefined) return undefined;
+    return parseValidatedRuntimeDocument(raw, parentTaskId);
   }
   private write(document: RuntimeDocument): void {
-    atomicWriteFileSync(this.path(document.state.parentTaskId), `${JSON.stringify(document)}\n`, { durable: true, mode: 0o600, followTargetSymlink: false });
+    atomicWriteFileSync(this.path(document.state.parentTaskId), `${JSON.stringify(document)}\n`, {
+      durable: true,
+      mode: 0o600,
+      followTargetSymlink: false,
+      preRename: assertSafeWriteTarget,
+    });
   }
   private reconcile(document: RuntimeDocument, operationId: string, reason: string, eventId: string): InternalAction[] {
     const next = transitionInternalTask(document.state, { kind: 'reconcile', eventId, parentTaskId: document.state.parentTaskId, planRevision: document.state.planRevision, operationId, reason });
+    next.state.tasks = nullProtoRecord<InternalTask>(next.state.tasks);
     document.state = next.state;
     return next.actions;
   }
   private apply(document: RuntimeDocument, event: InternalTaskEvent): void {
     const next = transitionInternalTask(document.state, event);
+    next.state.tasks = nullProtoRecord<InternalTask>(next.state.tasks);
     document.state = next.state;
     const queue = [...next.actions];
     while (queue.length) {
       const action = queue.shift()!;
       if (action.kind === 'offer') {
-        const task = document.state.tasks[action.taskId!] as InternalTask;
+        const task = action.taskId ? own(document.state.tasks, action.taskId) : undefined;
+        if (!task) throw new Error(CORRUPT_RUNTIME_ERROR);
         const key = executionKey(task.taskId, task.executionRevision, task.attempt);
         const operation = own(document.operations, task.operationId);
         const existing = own(document.executions, key);
@@ -125,7 +445,9 @@ export class InternalTaskRuntimeStore {
   }
   transition(event: InternalTaskEvent, expectedVersion?: number): InternalTaskState {
     const state = withFileLockSync(this.path(event.parentTaskId), () => {
-      const document = this.read(event.parentTaskId) ?? { format: 2 as const, readyEpoch: 0, state: createInternalTaskState(event.parentTaskId), outbox: [], inbound: Object.create(null), observations: Object.create(null), executions: Object.create(null), operations: Object.create(null) };
+      const initialState = createInternalTaskState(event.parentTaskId);
+      initialState.tasks = nullProtoRecord<InternalTask>(initialState.tasks);
+      const document = this.read(event.parentTaskId) ?? { format: 2 as const, readyEpoch: 0, state: initialState, outbox: [], inbound: Object.create(null), observations: Object.create(null), executions: Object.create(null), operations: Object.create(null) };
       if (expectedVersion !== undefined && document.state.version !== expectedVersion) throw new Error('internal task version conflict');
       const version = document.state.version;
       this.apply(document, event);
@@ -149,20 +471,28 @@ export class InternalTaskRuntimeStore {
   }
   readyEpoch(parentTaskId: string): number { return this.read(parentTaskId)?.readyEpoch ?? 0; }
   listReadyParents(): Array<{ parentTaskId: string; epoch: number }> {
+    this.assertStoreDirectories();
     const result: Array<{ parentTaskId: string; epoch: number }> = [];
     for (const file of readdirSync(this.directory).filter(name => name.endsWith('.json'))) {
       // Isolate a corrupt parent; it must not grant a readiness epoch or stop
       // recovery of another task. Its pending reports retain their own errors.
       try {
-        const value = JSON.parse(readFileSync(join(this.directory, file), 'utf8')) as RuntimeDocument;
+        const raw = readRegularFileNoFollowSync(join(this.directory, file), MAX_RUNTIME_DOCUMENT_BYTES);
+        if (raw === undefined) continue;
+        const value = JSON.parse(raw) as unknown;
         // Every persisted transition/bind bumps readyEpoch from 0, so a
         // format-2 document with epoch 0/negative is semantically corrupt.
         // Skip it rather than feeding inbox.ready() an invalid epoch and
         // aborting the whole receiver's recovery sweep.
-        if (value.format === 2 && typeof value.state?.parentTaskId === 'string'
+        if (isPlainObject(value)
+          && value.format === 2
+          && isPlainObject(value.state)
+          && typeof value.state.parentTaskId === 'string'
+          && value.state.parentTaskId.trim().length > 0
           && file === `${digest(value.state.parentTaskId)}.json`
-          && Number.isSafeInteger(value.readyEpoch) && value.readyEpoch >= 1) {
-          result.push({ parentTaskId: value.state.parentTaskId, epoch: value.readyEpoch });
+          && Number.isSafeInteger(value.state.version) && (value.state.version as number) >= 0
+          && Number.isSafeInteger(value.readyEpoch) && (value.readyEpoch as number) >= 1) {
+          result.push({ parentTaskId: value.state.parentTaskId, epoch: value.readyEpoch as number });
         }
       } catch { /* no readiness proof from this document */ }
     }
@@ -198,8 +528,13 @@ export class InternalTaskRuntimeStore {
       const execution = own(document.executions, executionKey(taskId, task.executionRevision, task.attempt));
       const fact = execution?.facts.find(f => f.digest === factDigest);
       if (!execution || !fact || fact.outcome !== 'completed' || fact.result.sideEffect === 'unknown'
+        || task.operationId !== execution.operationId || task.producerId !== execution.producerId
         || task.inputDigest !== execution.inputDigest || task.contractDigest !== execution.contractDigest
-        || task.dependencies.some(id => document.state.tasks[id]?.resultIdentity !== task.dependencyResults[id])) throw new Error('no reusable successful fact');
+        || task.dependencies.some(id => {
+          const dep = own(document.state.tasks, id);
+          const expected = own(task.dependencyResults, id);
+          return !dep?.resultIdentity || typeof expected !== 'string' || !expected.trim() || dep.resultIdentity !== expected;
+        })) throw new Error('no reusable successful fact');
       this.apply(document, {kind:'resolve_result', eventId, parentTaskId, planRevision:task.executionRevision,
         taskId, attempt:task.attempt, result:fact.result});
       (document.resolutions ??= []).push({eventId,taskId,operationId:task.operationId,factDigest,evidence:structuredClone(evidence),
@@ -208,9 +543,7 @@ export class InternalTaskRuntimeStore {
     });
     this.ready(parentTaskId); return state;
   }
-  pendingActions(parentTaskId: string): InternalAction[] {
-    const document = this.read(parentTaskId);
-    if (!document) return [];
+  private pendingActionsFromDocument(document: RuntimeDocument): InternalAction[] {
     return document.outbox.filter(row => {
       if (row.delivered) return false;
       const action = row.action, state = document.state;
@@ -223,10 +556,15 @@ export class InternalTaskRuntimeStore {
         && task.status === 'offered' && operation?.status === 'inflight';
     }).map(row => row.action);
   }
+  pendingActions(parentTaskId: string): InternalAction[] {
+    const document = this.read(parentTaskId);
+    return document ? this.pendingActionsFromDocument(document) : [];
+  }
   /** Nearest program deadline; completed history has no high-frequency work. */
   nextMaintenanceAt(parentTaskId:string,now=Date.now(),idleTimeoutMs=EXECUTION_IDLE_MS):number|undefined {
-    if(this.pendingActions(parentTaskId).length)return now;
-    const document=this.read(parentTaskId);if(!document||document.state.phase==='cancelled')return;
+    const document=this.read(parentTaskId);if(!document)return;
+    if(this.pendingActionsFromDocument(document).length)return now;
+    if(document.state.phase==='cancelled')return;
     let deadline:number|undefined;
     for(const task of Object.values(document.state.tasks)){
       if(!['offered','running'].includes(task.status)||Object.keys(task.blocks??{}).length)continue;
@@ -241,7 +579,7 @@ export class InternalTaskRuntimeStore {
   markDispatchStarted(parentTaskId: string, actionId: string): void {
     withFileLockSync(this.path(parentTaskId), () => {
       const document = this.read(parentTaskId), row = document?.outbox.find(r => r.action.id === actionId);
-      if (!document || !row || row.action.kind !== 'offer' || !this.pendingActions(parentTaskId).some(a => a.id === actionId)) throw new Error('stale dispatch preparation');
+      if (!document || !row || row.action.kind !== 'offer' || !this.pendingActionsFromDocument(document).some(a => a.id === actionId)) throw new Error('stale dispatch preparation');
       const execution = own(document.executions, executionKey(row.action.taskId!, row.action.planRevision, row.action.attempt!));
       if (!execution) throw new Error('unknown dispatch execution');
       execution.dispatchStartedAt ??= Date.now(); this.write(document);
@@ -250,7 +588,7 @@ export class InternalTaskRuntimeStore {
   markOfferAttempted(parentTaskId:string,actionId:string):void {
     withFileLockSync(this.path(parentTaskId),()=>{
       const document=this.read(parentTaskId),row=document?.outbox.find(r=>r.action.id===actionId);
-      if(!document||!row||row.action.kind!=='offer'||!this.pendingActions(parentTaskId).some(a=>a.id===actionId))throw new Error('stale offer attempt');
+      if(!document||!row||row.action.kind!=='offer'||!this.pendingActionsFromDocument(document).some(a=>a.id===actionId))throw new Error('stale offer attempt');
       const execution=own(document.executions,executionKey(row.action.taskId!,row.action.planRevision,row.action.attempt!));
       if(!execution)throw new Error('unknown offer execution');execution.attemptedAt??=Date.now();this.write(document);
     });
@@ -298,18 +636,18 @@ export class InternalTaskRuntimeStore {
     withFileLockSync(this.path(action.parentTaskId),()=>{
     const document = this.read(action.parentTaskId);
     const execution = document && own(document.executions, executionKey(taskId, action.planRevision, attempt));
-    if (!document || !execution || !this.pendingActions(action.parentTaskId).some(a => a.id === action.id)) throw new Error('stale operation claim');
+    if (!document || !execution || !this.pendingActionsFromDocument(document).some(a => a.id === action.id)) throw new Error('stale operation claim');
     const directory = join(this.directory, 'operations');
-    if(!reserve&&!existsSync(directory))return;
-    if(reserve)mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const dirExists = assertSafeDirectory(directory, true);
+    if(!reserve&&!dirExists)return;
+    if(reserve&&!dirExists)ensureSafeDirectory(directory);
     const path = join(directory, `${digest(execution.operationId)}.json`);
-    const binding = { parentTaskId: action.parentTaskId, taskId, revision: action.planRevision, attempt, producerId: execution.producerId };
+    const binding: OperationClaimBinding = { parentTaskId: action.parentTaskId, taskId, revision: action.planRevision, attempt, producerId: execution.producerId };
     withFileLockSync(path, () => {
-      let claims: Array<typeof binding> = [];
-      if (existsSync(path)) {
-        const record = JSON.parse(readFileSync(path, 'utf8')) as { format: number; operationId: string; claims: Array<typeof binding> };
-        if (record.format !== 1 || record.operationId !== execution.operationId || !Array.isArray(record.claims) || !record.claims.length) throw new Error('corrupt operation authority');
-        claims = record.claims;
+      let claims: OperationClaimBinding[] = [];
+      const raw = readRegularFileNoFollowSync(path, MAX_OPERATION_AUTHORITY_BYTES);
+      if (raw !== undefined) {
+        claims = parseValidatedOperationAuthority(raw, execution.operationId);
         if (claims.some(old => canonicalJson(old) === canonicalJson(binding))) return;
         for (const old of claims) {
           const oldExecution = own(document.executions, executionKey(old.taskId, old.revision, old.attempt));
@@ -329,7 +667,7 @@ export class InternalTaskRuntimeStore {
       }
       if(!reserve)return;
       atomicWriteFileSync(path, `${JSON.stringify({ format: 1, operationId: execution.operationId, claims: [...claims, binding] })}\n`,
-        { durable: true, mode: 0o600, followTargetSymlink: false });
+        { durable: true, mode: 0o600, followTargetSymlink: false, preRename: assertSafeWriteTarget });
     });
     });
   }
@@ -353,9 +691,20 @@ export class InternalTaskRuntimeStore {
             ? 'dispatch_preparation_liveness_unknown' : 'execution_liveness_unknown', observedAt: now, lastActivityAt: activity }, sideEffect: 'unknown' };
         const fingerprint = digest(canonicalJson(result));
         execution.facts.push({ eventKey: eventId, fingerprint, digest: digest(canonicalJson({outcome:'failed',result})), outcome: 'failed', result });
-        document.operations[execution.operationId].status = 'unknown';
+        const opRecord = own(document.operations, execution.operationId);
+        if (!opRecord) throw new Error(CORRUPT_RUNTIME_ERROR);
+        if (opRecord.status !== 'conflict') opRecord.status = 'unknown';
         for (const action of this.reconcile(document, execution.operationId, 'execution liveness expired; effects unknown', eventId)) {
           if (!document.outbox.some(row => row.action.id === action.id)) document.outbox.push({ action, delivered: false });
+        }
+        for (const opId of document.state.reconciledOperations) {
+          if (opId === execution.operationId) continue;
+          const downstreamOp = own(document.operations, opId);
+          if (!downstreamOp) {
+            document.operations[opId] = { status: 'unknown', executions: [] };
+          } else if (downstreamOp.status !== 'conflict' && downstreamOp.status !== 'confirmed') {
+            downstreamOp.status = 'unknown';
+          }
         }
         count++;
       }
@@ -446,9 +795,21 @@ export class InternalTaskRuntimeStore {
         document.unattributedConflicts??=Object.create(null);
         document.unattributedConflicts![conflictId]={eventKey:options.originalEventKey,fingerprint,sourceAppId:envelope.sourceAppId,
           reason:'legacy_event_execution_unproven_parent_frozen'};
-        for(const operationId of new Set(Object.values(document.state.tasks).map(t=>t.operationId))){
+        const affectedOperations = new Set<string>([
+          ...Object.values(document.state.tasks).map(t => t.operationId),
+          ...Object.keys(document.operations),
+        ]);
+        for(const operationId of affectedOperations){
           const actions=this.reconcile(document,operationId,'unattributed conflicting report: original execution proof unavailable',`unattributed:${conflictId}:${operationId}`);
           for(const action of actions)if(!document.outbox.some(r=>r.action.id===action.id))document.outbox.push({action,delivered:false});
+          const op = own(document.operations, operationId);
+          if (op) op.status = 'conflict';
+          else document.operations[operationId] = { status: 'conflict', executions: [] };
+        }
+        for (const opId of document.state.reconciledOperations) {
+          const op = own(document.operations, opId);
+          if (op) op.status = 'conflict';
+          else document.operations[opId] = { status: 'conflict', executions: [] };
         }
         document.readyEpoch++;changed=true;this.write(document);return 'processed';
       }
@@ -486,14 +847,15 @@ export class InternalTaskRuntimeStore {
         const sameSemanticFact = execution.facts.some(f => f.digest === factDigest);
         const conflict = !!options.originalEventKey || execution.facts.some(f => f.digest !== factDigest) || !!seen;
         if (!execution.facts.some(f => f.eventKey === eventKey && f.fingerprint === fingerprint)) execution.facts.push({ eventKey, fingerprint, digest: factDigest, outcome, result: structuredClone(result) });
-        const operation = document.operations[execution.operationId];
+        const operation = own(document.operations, execution.operationId);
+        if (!operation) throw new Error(CORRUPT_RUNTIME_ERROR);
         // A later attempt cannot downgrade an older confirmed/unknown/conflicting
         // fact to 'none'. All executions of the same business operation count.
-        const facts = operation.executions.flatMap(id => document.executions[id].facts);
+        const facts = operation.executions.flatMap(id => own(document.executions, id)!.facts);
         if (conflict || operation.status === 'conflict') operation.status = 'conflict';
         else if (facts.some(f => f.result.sideEffect === 'unknown')) operation.status = 'unknown';
         else if (facts.some(f => f.result.sideEffect === 'confirmed')) operation.status = 'confirmed';
-        else if (operation.executions.some(id => document.executions[id].facts.length === 0)) operation.status = 'inflight';
+        else if (operation.executions.some(id => own(document.executions, id)!.facts.length === 0)) operation.status = 'inflight';
         else operation.status = 'none';
         const lateUnsafe = !activeExecution && !sameSemanticFact && (result.sideEffect !== 'none' || outcome === 'completed');
         let reconciledNow = false;
