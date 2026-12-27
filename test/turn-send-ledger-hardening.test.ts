@@ -1,0 +1,683 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  FinalPublicationUnknownError,
+  TurnSendLedger,
+  TURN_SEND_LEDGER_COMPLETED_RETENTION_MS,
+} from '../src/services/turn-send-ledger.js';
+import {
+  scheduleResultTargetSerializationTurnId,
+  scheduleResultTargetTurnId,
+} from '../src/core/schedule-result-ledger-key.js';
+
+const baseKey = {
+  larkAppId: 'cli_hardening',
+  sessionId: 'session_hardening',
+  turnId: 'turn_hardening',
+  dispatchAttempt: 1,
+};
+
+async function withLedger(fn: (ledger: TurnSendLedger, dataDir: string) => Promise<void> | void): Promise<void> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ledger-hardening-'));
+  const ledger = new TurnSendLedger(dataDir);
+  try {
+    await fn(ledger, dataDir);
+  } finally {
+    vi.restoreAllMocks();
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+function reservationPathFor(ledger: TurnSendLedger, key: typeof baseKey): string {
+  return join(
+    ledger.sessionDirectory(key.sessionId),
+    `.schedule-result-event-${ledger.id(key)}.json`,
+  );
+}
+
+function legacyPathFor(ledger: TurnSendLedger, key: typeof baseKey): string {
+  return join(ledger.directory, `${ledger.id(key)}.json`);
+}
+
+function handoffFencePathFor(ledger: TurnSendLedger, key: typeof baseKey): string {
+  return join(ledger.sessionDirectory(key.sessionId), `.final-handoff-${ledger.id(key)}`);
+}
+
+describe('TurnSendLedger hardening: reserveScheduleResultEventAtMs & validateRecord', () => {
+  it('isolates reservation timestamps from other apps and other sessions (including legacy flat records and corrupt peer sessions)', async () => {
+    await withLedger(async (ledger) => {
+      const target = { kind: 'user' as const, id: 'ou_target' };
+      const serializationTurnId = scheduleResultTargetSerializationTurnId('schedule:job', target);
+      const samePrefixTurnId = scheduleResultTargetTurnId('schedule:job', target, 'payload');
+
+      const ownSerializationKey = { ...baseKey, turnId: serializationTurnId };
+      const otherAppSameSessionKey = {
+        ...baseKey,
+        larkAppId: 'cli_other_app',
+        turnId: samePrefixTurnId,
+      };
+      const otherSessionSameAppKey = {
+        ...baseKey,
+        sessionId: 'session_other',
+        turnId: samePrefixTurnId,
+      };
+      const legacyOtherAppKey = {
+        ...baseKey,
+        larkAppId: 'cli_legacy_other_app',
+        turnId: scheduleResultTargetTurnId('schedule:job', target, 'legacy-payload'),
+      };
+
+      const farFuture = Date.now() + 10 * 365 * 24 * 60 * 60_000;
+
+      // Seed records with far-future timestamps in another app (same session),
+      // another session (same app), and another app migrated to legacy flat root.
+      await ledger.execute(otherAppSameSessionKey, 'final', 'other app', async () => 'om_other_app', {
+        scheduleResultEventAtMs: farFuture,
+      });
+      await ledger.execute(otherSessionSameAppKey, 'final', 'other session', async () => 'om_other_session', {
+        scheduleResultEventAtMs: farFuture + 1000,
+      });
+      await ledger.execute(legacyOtherAppKey, 'final', 'legacy other app', async () => 'om_legacy_other', {
+        scheduleResultEventAtMs: farFuture + 2000,
+      });
+      renameSync(ledger.recordPath(legacyOtherAppKey), legacyPathFor(ledger, legacyOtherAppKey));
+
+      // Also drop a corrupt JSON file in the peer session directory; scanning must
+      // stay scoped to ownSession + legacy flat root and never touch session_other.
+      writeFileSync(
+        join(ledger.sessionDirectory(otherSessionSameAppKey.sessionId), `${'a'.repeat(32)}.json`),
+        '{corrupt-peer-session',
+      );
+
+      const before = Date.now();
+      const reserved = await ledger.reserveScheduleResultEventAtMs(ownSerializationKey);
+      const after = Date.now();
+
+      expect(reserved).toBeGreaterThanOrEqual(before);
+      expect(reserved).toBeLessThanOrEqual(after + 1000);
+      expect(reserved).toBeLessThan(farFuture);
+    });
+  });
+
+  it('tolerates concurrently vanished records during reservation scan', async () => {
+    await withLedger(async (ledger) => {
+      const target = { kind: 'user' as const, id: 'ou_vanish' };
+      const serializationKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:vanish', target),
+      };
+      const ownRecordKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetTurnId('schedule:vanish', target, 'body'),
+      };
+      const observedMs = Date.now() + 60_000;
+      await ledger.execute(ownRecordKey, 'final', 'body', async () => 'om_live', {
+        scheduleResultEventAtMs: observedMs,
+      });
+
+      const ghostPath = join(ledger.sessionDirectory(baseKey.sessionId), `${'f'.repeat(32)}.json`);
+      vi.spyOn(ledger as unknown as { recordPathsForSession(sessionId: string): string[] }, 'recordPathsForSession')
+        .mockReturnValue([ghostPath, ledger.recordPath(ownRecordKey)]);
+
+      const reserved = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      expect(reserved).toBe(observedMs + 1);
+    });
+  });
+
+  it('rejects null/non-object/malformed reservation JSON cleanly without TypeError and fails closed on symlinks', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      const target = { kind: 'user' as const, id: 'ou_corrupt_res' };
+      const serializationKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:corrupt-res', target),
+      };
+      mkdirSync(ledger.sessionDirectory(serializationKey.sessionId), { recursive: true });
+      const resPath = reservationPathFor(ledger, serializationKey);
+
+      for (const badPayload of ['null', '[]', '123', '"str"', '{"version":1,"lastEventMs":0}', '{"version":1,"lastEventMs":1.5}', '{"version":2,"lastEventMs":100}']) {
+        writeFileSync(resPath, badPayload);
+        await expect(ledger.reserveScheduleResultEventAtMs(serializationKey))
+          .rejects.toThrow('Invalid scheduled-result event reservation');
+      }
+
+      // Dangling symlink must fail closed rather than slipping past existsSync.
+      rmSync(resPath, { force: true });
+      symlinkSync(join(dataDir, 'nonexistent-target'), resPath);
+      await expect(ledger.reserveScheduleResultEventAtMs(serializationKey))
+        .rejects.toThrow('Unsafe scheduled-result event reservation');
+    });
+  });
+
+  it('normalizes float observed timestamps and rejects MAX_SAFE_INTEGER overflow in reserveScheduleResultEventAtMs', async () => {
+    await withLedger(async (ledger) => {
+      const target = { kind: 'user' as const, id: 'ou_norm' };
+      const serializationKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:norm', target),
+      };
+      const recordKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetTurnId('schedule:norm', target, 'float-body'),
+      };
+      await ledger.execute(recordKey, 'final', 'float-body', async () => 'om_float');
+
+      // Patch deliveredAtMs on disk to a float (passes Number.isFinite in validateRecord).
+      const floatTs = Date.now() + 120_000 + 0.75;
+      const parsed = JSON.parse(readFileSync(ledger.recordPath(recordKey), 'utf8'));
+      parsed.final.deliveredAtMs = floatTs;
+      writeFileSync(ledger.recordPath(recordKey), JSON.stringify(parsed));
+
+      const first = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      expect(Number.isSafeInteger(first)).toBe(true);
+      expect(first).toBe(Math.trunc(floatTs) + 1);
+
+      // A follow-up reservation must succeed because the persisted value is a safe integer.
+      const second = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      expect(second).toBe(first + 1);
+
+      // Out-of-range huge float (1e25) is ignored during observation rather than poisoning the reservation.
+      parsed.final.deliveredAtMs = 1e25;
+      writeFileSync(ledger.recordPath(recordKey), JSON.stringify(parsed));
+      const third = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      expect(third).toBe(second + 1);
+
+      // MAX_SAFE_INTEGER in reservation causes reserved + 1 to overflow safe integer -> fail closed.
+      const resPath = reservationPathFor(ledger, serializationKey);
+      writeFileSync(resPath, JSON.stringify({ version: 1, lastEventMs: Number.MAX_SAFE_INTEGER }));
+      await expect(ledger.reserveScheduleResultEventAtMs(serializationKey))
+        .rejects.toThrow('Invalid scheduled-result event reservation');
+    });
+  });
+
+  it('rejects null, array, and primitive ledger record JSON with a domain error instead of TypeError', async () => {
+    await withLedger(async (ledger) => {
+      mkdirSync(ledger.sessionDirectory(baseKey.sessionId), { recursive: true });
+      const path = ledger.recordPath(baseKey);
+
+      for (const bad of ['null', '[]', '42', '"hello"', 'true']) {
+        writeFileSync(path, bad);
+        expect(() => ledger.read(baseKey)).toThrow('Invalid turn-send ledger record');
+        expect(() => ledger.inspect()).toThrow('Invalid turn-send ledger record');
+      }
+    });
+  });
+});
+
+describe('TurnSendLedger hardening: state-machine invariants, attempt & legacy isolation', () => {
+  it('clears scheduleResultRejected in restoreFinalReceipt and never leaks derived sentAtMs on replay', async () => {
+    await withLedger(async (ledger) => {
+      const rejectedKey = { ...baseKey, turnId: 'schedule-result:restore-after-reject:item' };
+      const rejectedAtMs = Date.now();
+      await expect(ledger.execute(rejectedKey, 'final', 'restored payload', async () => {
+        throw new Error('rejected before commit');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: rejectedAtMs }))
+        .rejects.toThrow('rejected before commit');
+      expect(ledger.read(rejectedKey)?.scheduleResultRejected).toEqual({ rejectedAtMs });
+
+      const restored = await ledger.restoreFinalReceipt(rejectedKey, 'restored payload', {
+        messageId: 'om_restored',
+        sentAtMs: rejectedAtMs + 50,
+      });
+      expect(restored).toEqual({
+        messageId: 'om_restored',
+        replayed: false,
+        sentAtMs: rejectedAtMs + 50,
+      });
+      // Record must remain readable and valid without scheduleResultRejected coexisting with final.
+      const onDisk = ledger.read(rejectedKey);
+      expect(onDisk?.scheduleResultRejected).toBeUndefined();
+      expect(onDisk?.final?.messageId).toBe('om_restored');
+      expect(ledger.inspect({ sessionId: rejectedKey.sessionId, turnId: rejectedKey.turnId })[0])
+        .toMatchObject({ state: 'completed', messageId: 'om_restored' });
+
+      // Derived sentAtMs on an existing final must NOT leak via restoreFinalReceipt replay.
+      const derivedKey = { ...baseKey, turnId: 'turn_derived_restore' };
+      await ledger.execute(derivedKey, 'final', 'derived payload', async () => 'om_derived');
+      expect(ledger.read(derivedKey)?.final?.sentAtMsDerived).toBe(true);
+      const replay = await ledger.restoreFinalReceipt(derivedKey, 'derived payload', {
+        messageId: 'om_other',
+        sentAtMs: Date.now() + 999,
+      });
+      expect(replay).toEqual({ messageId: 'om_derived', replayed: true });
+      expect(replay.sentAtMs).toBeUndefined();
+    });
+  });
+
+  it('clears scheduleResultRejected before writing nonIdempotentSequence checkpoints and final', async () => {
+    await withLedger(async (ledger) => {
+      const seqKey = { ...baseKey, turnId: 'schedule-result:seq-after-reject:item' };
+      const rejectedAtMs = Date.now();
+      await expect(ledger.execute(seqKey, 'final', 'doc payload', async () => {
+        throw new Error('rejected');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: rejectedAtMs }))
+        .rejects.toThrow('rejected');
+
+      // Fail mid-sequence after step 0 completes: intermediate checkpoint on disk must be valid!
+      await expect(ledger.executeNonIdempotentSequence(
+        seqKey,
+        'final',
+        'doc payload',
+        2,
+        async (index, effects) => {
+          effects.providerRequestStarted();
+          if (index === 0) {
+            // Even while step 0 is in-flight, the persisted record must be readable and valid.
+            expect(ledger.read(seqKey)?.scheduleResultRejected).toBeUndefined();
+            return;
+          }
+          effects.providerRequestNotDelivered();
+          throw new Error('transient step 1 rejection');
+        },
+        'doc:comment-seq',
+      )).rejects.toThrow('transient step 1 rejection');
+
+      expect(ledger.inspect({ sessionId: seqKey.sessionId, turnId: seqKey.turnId })[0])
+        .toMatchObject({ state: 'incomplete', completedSteps: 1, stepCount: 2 });
+
+      // Finish step 1: final must also be readable and free of scheduleResultRejected.
+      const completed = await ledger.executeNonIdempotentSequence(
+        seqKey,
+        'final',
+        'doc payload',
+        2,
+        async (_index, effects) => {
+          effects.providerRequestStarted();
+        },
+        'doc:comment-seq',
+      );
+      expect(completed).toEqual({ messageId: 'doc:comment-seq', replayed: false });
+      expect(ledger.read(seqKey)?.scheduleResultRejected).toBeUndefined();
+      expect(ledger.read(seqKey)?.final?.messageId).toBe('doc:comment-seq');
+    });
+  });
+
+  it('enforces cross-dispatchAttempt originalImReply isolation in executeNonIdempotentSequence', async () => {
+    await withLedger(async (ledger) => {
+      const attempt1Final = { ...baseKey, turnId: 'turn_seq_attempt_final', dispatchAttempt: 1 };
+      ledger.enableHandoffFence(attempt1Final, true);
+      await ledger.executeNonIdempotentSequence(
+        attempt1Final, 'final', 'chunked reply', 1, async () => {}, 'doc:c1',
+      );
+
+      // Same dispatchAttempt replays cleanly.
+      await expect(ledger.executeNonIdempotentSequence(
+        attempt1Final, 'final', 'chunked reply', 1, async () => { throw new Error('must not run'); }, 'doc:c1',
+      )).resolves.toEqual({ messageId: 'doc:c1', replayed: true });
+
+      // A newer dispatchAttempt must fail closed with FinalPublicationUnknownError.
+      await expect(ledger.executeNonIdempotentSequence(
+        { ...attempt1Final, dispatchAttempt: 2 }, 'final', 'chunked reply', 1, async () => {}, 'doc:c1',
+      )).rejects.toBeInstanceOf(FinalPublicationUnknownError);
+
+      // Also applies when attempt 1 left an incomplete nonIdempotentSequence.
+      const attempt1Partial = { ...baseKey, turnId: 'turn_seq_attempt_partial', dispatchAttempt: 1 };
+      ledger.enableHandoffFence(attempt1Partial, true);
+      await expect(ledger.executeNonIdempotentSequence(
+        attempt1Partial,
+        'final',
+        'partial reply',
+        2,
+        async (index, effects) => {
+          effects.providerRequestStarted();
+          if (index === 1) {
+            effects.providerRequestNotDelivered();
+            throw new Error('step 1 failed');
+          }
+        },
+        'doc:c2',
+      )).rejects.toThrow('step 1 failed');
+
+      await expect(ledger.executeNonIdempotentSequence(
+        { ...attempt1Partial, dispatchAttempt: 2 }, 'final', 'partial reply', 2, async () => {}, 'doc:c2',
+      )).rejects.toBeInstanceOf(FinalPublicationUnknownError);
+    });
+  });
+
+  it('preserves R16/R17 matchedLegacy ownership isolation on sequence resume and replay', async () => {
+    await withLedger(async (ledger) => {
+      const legacyIdentity = JSON.stringify({ version: 1, content: 'doc chunks' });
+      const newIdentity = JSON.stringify({ version: 2, content: 'doc chunks', pluginCardActionId: 'plugin-x' });
+      const legacyFp = createHash('sha256').update(legacyIdentity).digest('hex');
+      const seqKey = { ...baseKey, turnId: 'turn_seq_legacy_r16_r17' };
+
+      mkdirSync(ledger.sessionDirectory(seqKey.sessionId), { recursive: true });
+      writeFileSync(ledger.recordPath(seqKey), JSON.stringify({
+        ...seqKey,
+        version: 1,
+        nonIdempotentSequence: {
+          fingerprint: legacyFp,
+          target: 'doc:legacy-1',
+          stepCount: 2,
+          completedSteps: 1,
+          sentAtMs: Date.now(),
+        },
+      }), { mode: 0o600 });
+
+      // R16: resume grounded in legacy sequence returns matchedLegacy: true and
+      // R17: anchors record.final.fingerprint to legacyFp (not newIdentity fp).
+      const resumed = await ledger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2, async () => {}, 'doc:legacy-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(resumed).toEqual({ messageId: 'doc:legacy-1', replayed: false, matchedLegacy: true });
+      expect(ledger.read(seqKey)?.final?.fingerprint).toBe(legacyFp);
+
+      // Every subsequent replay across all paths keeps matchedLegacy: true.
+      const seqReplay = await ledger.executeNonIdempotentSequence(
+        seqKey, 'final', newIdentity, 2, async () => { throw new Error('must not run'); }, 'doc:legacy-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(seqReplay).toEqual({ messageId: 'doc:legacy-1', replayed: true, matchedLegacy: true });
+      await expect(ledger.replayOrThrow(seqKey, 'final', newIdentity, legacyIdentity))
+        .resolves.toEqual({ messageId: 'doc:legacy-1', replayed: true, matchedLegacy: true });
+
+      // Contrast: a fresh current-identity sequence does NOT set matchedLegacy.
+      const currentKey = { ...baseKey, turnId: 'turn_seq_current_no_legacy' };
+      const fresh = await ledger.executeNonIdempotentSequence(
+        currentKey, 'final', newIdentity, 1, async () => {}, 'doc:current-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(fresh).toEqual({ messageId: 'doc:current-1', replayed: false });
+      expect(fresh.matchedLegacy).toBeUndefined();
+      const currentReplay = await ledger.executeNonIdempotentSequence(
+        currentKey, 'final', newIdentity, 1, async () => { throw new Error('must not run'); }, 'doc:current-1',
+        { legacyRenderedContent: legacyIdentity },
+      );
+      expect(currentReplay).toEqual({ messageId: 'doc:current-1', replayed: true });
+      expect(currentReplay.matchedLegacy).toBeUndefined();
+    });
+  });
+});
+
+describe('TurnSendLedger hardening: lock split-brain & TOCTOU elimination', () => {
+  it('unifies pruneCompleted locking on canonical recordPath for legacy flat completed and rejected records', async () => {
+    await withLedger(async (ledger) => {
+      const legacyDoneKey = { ...baseKey, turnId: 'turn_legacy_lock_done' };
+      const legacyRejectedKey = { ...baseKey, turnId: 'schedule-result:legacy-lock:rej' };
+      const now = Date.now();
+      const future = now + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 24 * 60 * 60_000;
+
+      ledger.enableHandoffFence(legacyDoneKey, true);
+      await ledger.execute(legacyDoneKey, 'final', 'done', async () => 'om_legacy_done');
+      await expect(ledger.execute(legacyRejectedKey, 'final', 'rej', async () => {
+        throw new Error('rejected');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: now }))
+        .rejects.toThrow('rejected');
+
+      // Move both records to the pre-session legacy flat layout.
+      const legacyDonePath = legacyPathFor(ledger, legacyDoneKey);
+      const legacyRejectedPath = legacyPathFor(ledger, legacyRejectedKey);
+      renameSync(ledger.recordPath(legacyDoneKey), legacyDonePath);
+      renameSync(ledger.recordPath(legacyRejectedKey), legacyRejectedPath);
+
+      // While canonical locks are held via withReceiptLock, pruneCompleted MUST
+      // observe contention and retain the legacy flat records instead of deleting them.
+      await ledger.withReceiptLock(legacyDoneKey, async () => {
+        await ledger.withReceiptLock(legacyRejectedKey, async () => {
+          const busy = await ledger.pruneCompleted(future);
+          expect(busy).toEqual({ removed: 0, retained: 2 });
+          expect(existsSync(legacyDonePath)).toBe(true);
+          expect(existsSync(legacyRejectedPath)).toBe(true);
+        });
+      });
+
+      // Even if the session directory itself is missing when pruning legacy flat
+      // records, pruneCompleted recreates it to acquire the canonical lock and cleans up.
+      rmSync(ledger.sessionDirectory(baseKey.sessionId), { recursive: true, force: true });
+      const cleaned = await ledger.pruneCompleted(future);
+      expect(cleaned).toEqual({ removed: 2, retained: 0 });
+      expect(existsSync(legacyDonePath)).toBe(false);
+      expect(existsSync(legacyRejectedPath)).toBe(false);
+      expect(existsSync(handoffFencePathFor(ledger, legacyDoneKey))).toBe(false);
+    });
+  });
+
+  it('re-scans live records under reservation lock, enforces lastEventMs gate, sweeps corrupt expired orphans, and fails closed on symlinks', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      const targetA = { kind: 'user' as const, id: 'ou_toctou' };
+      const serKeyA = { ...baseKey, turnId: scheduleResultTargetSerializationTurnId('schedule:toctou', targetA) };
+      const recKeyA = { ...baseKey, turnId: scheduleResultTargetTurnId('schedule:toctou', targetA, 'body') };
+      const eventAtMsA = await ledger.reserveScheduleResultEventAtMs(serKeyA);
+      await ledger.execute(recKeyA, 'final', 'body', async () => 'om_live_a', {
+        scheduleResultEventAtMs: eventAtMsA,
+      });
+      const resPathA = reservationPathFor(ledger, serKeyA);
+      const oldDate = new Date(Date.now() - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS - 10_000);
+      utimesSync(resPathA, oldDate, oldDate);
+
+      // Simulate a TOCTOU race: the outer pre-scan returns [] (as if the record
+      // did not exist yet), while the record exists on disk when the reservation
+      // lock is acquired. Under-lock recordPathsForSession rescan must keep it!
+      const recordPathsSpy = vi.spyOn(
+        ledger as unknown as { recordPaths(): string[] },
+        'recordPaths',
+      ).mockReturnValue([]);
+      await ledger.pruneCompleted(Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 60_000);
+      recordPathsSpy.mockRestore();
+      expect(existsSync(resPathA)).toBe(true);
+
+      // Case 2: Orphan reservation whose mtime is old (<= cutoffMs), but whose
+      // internal lastEventMs is newer (> cutoffMs) MUST be retained.
+      const targetB = { kind: 'user' as const, id: 'ou_mtime_skew' };
+      const serKeyB = { ...baseKey, turnId: scheduleResultTargetSerializationTurnId('schedule:skew', targetB) };
+      const resPathB = reservationPathFor(ledger, serKeyB);
+      const now = Date.now();
+      const cutoffCheckNow = now + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 60_000;
+      const futureEventMs = cutoffCheckNow - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 5_000; // > cutoffMs
+      writeFileSync(resPathB, JSON.stringify({ version: 1, lastEventMs: futureEventMs }));
+      utimesSync(resPathB, oldDate, oldDate);
+
+      // Case 3: Corrupt expired orphan reservations (invalid JSON / null / array)
+      // with old mtime MUST be swept cleanly.
+      const corruptPaths: string[] = [];
+      for (const [idx, payload] of (['{bad', 'null', '[]', '{}'] as const).entries()) {
+        const serKeyC = {
+          ...baseKey,
+          turnId: scheduleResultTargetSerializationTurnId(`schedule:corrupt-${idx}`, targetB),
+        };
+        const resPathC = reservationPathFor(ledger, serKeyC);
+        writeFileSync(resPathC, payload);
+        utimesSync(resPathC, oldDate, oldDate);
+        corruptPaths.push(resPathC);
+      }
+
+      // Pin recKeyA so only orphan behavior is exercised here.
+      ledger.retainFinal(recKeyA);
+      await ledger.pruneCompleted(cutoffCheckNow);
+
+      expect(existsSync(resPathB)).toBe(true);
+      for (const p of corruptPaths) {
+        expect(existsSync(p)).toBe(false);
+      }
+
+      // Once now advances past futureEventMs + retention, resPathB is pruned.
+      await ledger.pruneCompleted(futureEventMs + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 1000);
+      expect(existsSync(resPathB)).toBe(false);
+
+      // Case 4: Symlink at reservation path fails closed.
+      const serKeySym = {
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:symlink', targetB),
+      };
+      const symPath = reservationPathFor(ledger, serKeySym);
+      symlinkSync(join(dataDir, 'missing-symlink-target'), symPath);
+      await expect(ledger.pruneCompleted(cutoffCheckNow))
+        .rejects.toThrow('Unsafe scheduled-result event reservation');
+    });
+  });
+
+  it('serializes enableHandoffFence under its file lock so a concurrent false call cannot race or downgrade v1-im', async () => {
+    await withLedger(async (ledger) => {
+      const fenceKey = { ...baseKey, turnId: 'turn_handoff_lock_race' };
+      mkdirSync(ledger.sessionDirectory(fenceKey.sessionId), { recursive: true });
+      const fencePath = handoffFencePathFor(ledger, fenceKey);
+      const lockPath = `${fencePath}.lock`;
+
+      // Child holds fencePath.lock, waits 120ms to verify parent did not bypass
+      // the lock and write early, then upgrades fencePath to v1-im\n and unlocks.
+      const childScript = `
+        const fs = require('node:fs');
+        const fencePath = process.argv[1];
+        const lockPath = process.argv[2];
+        const fd = fs.openSync(lockPath, 'wx', 0o600);
+        fs.writeSync(fd, String(process.pid));
+        fs.closeSync(fd);
+        process.stdout.write('LOCKED\\n');
+        setTimeout(() => {
+          const raced = fs.existsSync(fencePath);
+          if (!raced) fs.writeFileSync(fencePath, 'v1-im\\n', { mode: 0o600 });
+          fs.unlinkSync(lockPath);
+          process.stdout.write(raced ? 'RACED\\n' : 'SERIALIZED\\n');
+          process.exit(0);
+        }, 120);
+      `;
+
+      const child = spawn(process.execPath, ['-e', childScript, fencePath, lockPath], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += String(chunk); });
+
+      await new Promise<void>((resolve, reject) => {
+        child.on('error', reject);
+        child.stdout.on('data', chunk => {
+          stdout += String(chunk);
+          if (stdout.includes('LOCKED\n')) resolve();
+        });
+      });
+
+      // Synchronous call must block until child finishes upgrading and unlocks,
+      // then observe handoffFenced === true and preserve 'v1-im\n'.
+      ledger.enableHandoffFence(fenceKey, false);
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', code => resolve(code));
+      });
+
+      expect(exitCode, stderr).toBe(0);
+      expect(stdout).toContain('SERIALIZED');
+      expect(stdout).not.toContain('RACED');
+      expect(readFileSync(fencePath, 'utf8')).toBe('v1-im\n');
+      expect(ledger.requiresOriginalImReply(fenceKey)).toBe(true);
+    });
+  }, 15_000);
+
+  it('returns false from requiresOriginalImReply when the fence disappears after handoffFenced check', async () => {
+    await withLedger(async (ledger) => {
+      const key = { ...baseKey, turnId: 'turn_fence_enoent' };
+      ledger.enableHandoffFence(key, true);
+      const fencePath = handoffFencePathFor(ledger, key);
+
+      // Simulate concurrent unlink between handoffFenced() and readFileSync().
+      vi.spyOn(ledger, 'handoffFenced').mockImplementation(() => {
+        rmSync(fencePath, { force: true });
+        return true;
+      });
+
+      expect(ledger.requiresOriginalImReply(key)).toBe(false);
+    });
+  });
+
+  it('tolerates concurrent session directory removal in recordPaths and scheduleResultReservationPaths', async () => {
+    await withLedger(async (ledger) => {
+      await ledger.execute(baseKey, 'final', 'done', async () => 'om_done');
+      const target = { kind: 'user' as const, id: 'ou_dir_enoent' };
+      await ledger.reserveScheduleResultEventAtMs({
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:dir-enoent', target),
+      });
+
+      // Remove ledger root entirely; internal enumerators must return [] cleanly instead of throwing ENOENT.
+      rmSync(ledger.directory, { recursive: true, force: true });
+      const internal = ledger as unknown as {
+        recordPaths(): string[];
+        scheduleResultReservationPaths(): string[];
+      };
+      expect(internal.recordPaths()).toEqual([]);
+      expect(internal.scheduleResultReservationPaths()).toEqual([]);
+    });
+  });
+});
+
+describe('TurnSendLedger hardening: pruneCompletedIfDue clock-skew & marker recovery', () => {
+  it('self-heals when system clock rolls back behind lastRunMs instead of freezing prune', async () => {
+    await withLedger(async (ledger) => {
+      const expiredKey = { ...baseKey, turnId: 'turn_clock_rollback' };
+      await ledger.execute(expiredKey, 'final', 'old', async () => 'om_old');
+
+      const markerPath = join(ledger.directory, '.completed-prune');
+      const nowMs = Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 24 * 60 * 60_000;
+      // Marker recorded 1 year ahead of nowMs (e.g. clock jumped forward then rolled back).
+      writeFileSync(markerPath, JSON.stringify({ lastRunMs: nowMs + 365 * 24 * 60 * 60_000 }));
+
+      const healed = await ledger.pruneCompletedIfDue(nowMs);
+      expect(healed).toEqual({ ran: true, removed: 1, retained: 0 });
+      expect(existsSync(ledger.recordPath(expiredKey))).toBe(false);
+      expect(JSON.parse(readFileSync(markerPath, 'utf8'))).toEqual({ lastRunMs: nowMs });
+
+      // Subsequent call within 24h honors the healed marker.
+      await expect(ledger.pruneCompletedIfDue(nowMs + 60_000))
+        .resolves.toEqual({ ran: false, removed: 0, retained: 0 });
+    });
+  });
+
+  it('recovers from corrupt, empty, non-object, or non-finite prune marker JSON and rewrites it', async () => {
+    for (const badMarker of ['{broken', '', 'null', '[]', '123', '{}', '{"lastRunMs":"bad"}', '{"lastRunMs":null}']) {
+      await withLedger(async (ledger) => {
+        const expiredKey = { ...baseKey, turnId: 'turn_bad_marker' };
+        await ledger.execute(expiredKey, 'final', 'old', async () => 'om_old');
+
+        const markerPath = join(ledger.directory, '.completed-prune');
+        writeFileSync(markerPath, badMarker);
+
+        const nowMs = Date.now() + TURN_SEND_LEDGER_COMPLETED_RETENTION_MS + 24 * 60 * 60_000;
+        const result = await ledger.pruneCompletedIfDue(nowMs);
+        expect(result).toEqual({ ran: true, removed: 1, retained: 0 });
+        expect(JSON.parse(readFileSync(markerPath, 'utf8'))).toEqual({ lastRunMs: nowMs });
+      });
+    }
+  });
+
+  it('fails closed when the prune marker is a symlink (including dangling) or a directory', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      mkdirSync(ledger.directory, { recursive: true });
+      const markerPath = join(ledger.directory, '.completed-prune');
+
+      // Symlink pointing to an existing file.
+      const targetFile = join(dataDir, 'outside.json');
+      writeFileSync(targetFile, JSON.stringify({ lastRunMs: Date.now() }));
+      symlinkSync(targetFile, markerPath);
+      await expect(ledger.pruneCompletedIfDue(Date.now()))
+        .rejects.toThrow('Unsafe turn-send ledger prune marker');
+
+      // Dangling symlink.
+      rmSync(markerPath, { force: true });
+      symlinkSync(join(dataDir, 'nonexistent-marker'), markerPath);
+      await expect(ledger.pruneCompletedIfDue(Date.now()))
+        .rejects.toThrow('Unsafe turn-send ledger prune marker');
+
+      // Directory instead of regular file.
+      rmSync(markerPath, { force: true });
+      mkdirSync(markerPath);
+      await expect(ledger.pruneCompletedIfDue(Date.now()))
+        .rejects.toThrow('Unsafe turn-send ledger prune marker');
+    });
+  });
+});
