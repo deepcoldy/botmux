@@ -1,0 +1,388 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+let tempDir: string;
+vi.mock('@larksuiteoapi/node-sdk', () => {
+  class FakeClient { constructor(public opts: Record<string, unknown>) {} }
+  return { Client: FakeClient };
+});
+vi.mock('../src/config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/config.js')>();
+  return {
+    ...actual,
+    config: {
+      ...actual.config,
+      session: { ...actual.config.session, get dataDir() { return tempDir; } },
+    },
+  };
+});
+
+import {
+  BOT_ROUND_DEFAULT_MAX_ROUNDS,
+  BOT_ROUND_MAX_MAX_ROUNDS,
+  BOT_ROUND_MIN_MAX_ROUNDS,
+  applyBotGroupChatPolicyPatch,
+  applyChatGroupChatPolicyPatch,
+  hasConfiguredGroupFreeTalk,
+  normalizeChatGroupChatPolicyMap,
+  normalizeGroupChatPolicyConfig,
+  resolveGroupChatPolicy,
+  strictNormalizeBotGroupChatPolicy,
+  strictNormalizeBotRoundPolicy,
+} from '../src/core/group-chat-policy.js';
+import { botHasConfiguredAllowlist } from '../src/core/bot-allowlist.js';
+import { v3RelayScheduleBotHasAllowlist } from '../src/workflows/v3/session-relay.js';
+import {
+  getBot,
+  loadBotConfigs,
+  parseBotConfigsFromText,
+  registerBot,
+  type BotConfig,
+} from '../src/bot-registry.js';
+import { checkAllowedChatGroupsConfig } from '../src/services/allowed-chat-groups.js';
+import { logger } from '../src/utils/logger.js';
+import { coerceConfigValue, findConfigField } from '../src/services/bot-config-store.js';
+import {
+  getBotGroupChatPolicy,
+  getChatGroupChatPolicyState,
+  updateBotGroupChatPolicy,
+  updateChatGroupChatPolicy,
+} from '../src/services/group-chat-policy-store.js';
+import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
+
+describe('group-chat-policy pure model & resolution', () => {
+  it('preserves legacy behavior when both bot and chat are unconfigured', () => {
+    const resolved = resolveGroupChatPolicy(undefined, 'oc_group_1');
+    expect(resolved.humans).toEqual({
+      effective: 'restricted',
+      source: 'default',
+      override: null,
+      botDefault: 'restricted',
+    });
+    expect(resolved.bots).toEqual({
+      effective: 'restricted',
+      source: 'default',
+      override: null,
+      botDefault: 'restricted',
+    });
+    expect(resolved.botRounds).toEqual({
+      effective: { mode: 'unlimited', maxRounds: BOT_ROUND_DEFAULT_MAX_ROUNDS },
+      source: 'default',
+      override: null,
+      botDefault: { mode: 'unlimited', maxRounds: BOT_ROUND_DEFAULT_MAX_ROUNDS },
+    });
+    expect(hasConfiguredGroupFreeTalk(undefined)).toBe(false);
+  });
+
+  it('applies bot-level defaults across chats and tracks provenance as bot', () => {
+    const botCfg = {
+      groupChatPolicy: {
+        humans: 'open' as const,
+        bots: 'open' as const,
+        botRounds: { mode: 'confirm' as const, maxRounds: 10 },
+      },
+    };
+    const resolved = resolveGroupChatPolicy(botCfg, 'oc_any_group');
+    expect(resolved.humans.effective).toBe('open');
+    expect(resolved.humans.source).toBe('bot');
+    expect(resolved.bots.effective).toBe('open');
+    expect(resolved.bots.source).toBe('bot');
+    expect(resolved.botRounds.effective).toEqual({ mode: 'confirm', maxRounds: 10 });
+    expect(resolved.botRounds.source).toBe('bot');
+    expect(hasConfiguredGroupFreeTalk(botCfg)).toBe(true);
+  });
+
+  it('supports per-chat override, reverse override (open -> restricted), and selective field inheritance', () => {
+    const botCfg = {
+      groupChatPolicy: {
+        humans: 'open' as const,
+        bots: 'open' as const,
+        botRounds: { mode: 'confirm' as const, maxRounds: 10 },
+      },
+      chatGroupChatPolicies: {
+        oc_strict: {
+          humans: 'restricted' as const,
+          botRounds: { mode: 'unlimited' as const },
+        },
+        oc_pause: {
+          bots: 'restricted' as const,
+          botRounds: { mode: 'pause' as const, maxRounds: 5 },
+        },
+      },
+    };
+
+    const strict = resolveGroupChatPolicy(botCfg, 'oc_strict');
+    expect(strict.humans).toEqual({
+      effective: 'restricted',
+      source: 'chat',
+      override: 'restricted',
+      botDefault: 'open',
+    });
+    expect(strict.bots).toEqual({
+      effective: 'open',
+      source: 'bot',
+      override: null,
+      botDefault: 'open',
+    });
+    expect(strict.botRounds).toEqual({
+      effective: { mode: 'unlimited', maxRounds: BOT_ROUND_DEFAULT_MAX_ROUNDS },
+      source: 'chat',
+      override: { mode: 'unlimited' },
+      botDefault: { mode: 'confirm', maxRounds: 10 },
+    });
+
+    const paused = resolveGroupChatPolicy(botCfg, 'oc_pause');
+    expect(paused.humans.effective).toBe('open');
+    expect(paused.humans.source).toBe('bot');
+    expect(paused.bots.effective).toBe('restricted');
+    expect(paused.bots.source).toBe('chat');
+    expect(paused.botRounds.effective).toEqual({ mode: 'pause', maxRounds: 5 });
+    expect(paused.botRounds.source).toBe('chat');
+
+    const other = resolveGroupChatPolicy(botCfg, 'oc_other');
+    expect(other.humans.effective).toBe('open');
+    expect(other.bots.effective).toBe('open');
+    expect(other.botRounds.effective).toEqual({ mode: 'confirm', maxRounds: 10 });
+  });
+
+  it('supports clearing individual fields or entire chat/bot policy to restore inheritance', () => {
+    const initial = applyChatGroupChatPolicyPatch(undefined, {
+      humans: 'open',
+      bots: 'restricted',
+      botRounds: { mode: 'confirm', maxRounds: 12 },
+    });
+    expect(initial).toEqual({
+      humans: 'open',
+      bots: 'restricted',
+      botRounds: { mode: 'confirm', maxRounds: 12 },
+    });
+
+    const partialClear = applyChatGroupChatPolicyPatch(initial, { humans: 'inherit' });
+    expect(partialClear).toEqual({
+      bots: 'restricted',
+      botRounds: { mode: 'confirm', maxRounds: 12 },
+    });
+
+    expect(applyChatGroupChatPolicyPatch(partialClear, { clear: true })).toBeUndefined();
+    expect(applyChatGroupChatPolicyPatch(partialClear, { clearAll: true })).toBeUndefined();
+
+    expect(applyBotGroupChatPolicyPatch(
+      { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } },
+      { clear: true },
+    )).toBeUndefined();
+    expect(applyBotGroupChatPolicyPatch(
+      { humans: 'open' },
+      { reset: true },
+    )).toBeUndefined();
+  });
+
+  it('validates botRounds mode and maxRounds strictly and defaults maxRounds to 10', () => {
+    expect(strictNormalizeBotRoundPolicy({ mode: 'confirm' })).toEqual({
+      mode: 'confirm',
+      maxRounds: BOT_ROUND_DEFAULT_MAX_ROUNDS,
+    });
+    expect(strictNormalizeBotRoundPolicy({ mode: 'pause' })).toEqual({
+      mode: 'pause',
+      maxRounds: BOT_ROUND_DEFAULT_MAX_ROUNDS,
+    });
+    expect(strictNormalizeBotRoundPolicy({ mode: 'confirm', maxRounds: BOT_ROUND_MIN_MAX_ROUNDS })).toEqual({
+      mode: 'confirm',
+      maxRounds: 1,
+    });
+    expect(strictNormalizeBotRoundPolicy({ mode: 'confirm', maxRounds: BOT_ROUND_MAX_MAX_ROUNDS })).toEqual({
+      mode: 'confirm',
+      maxRounds: 1000,
+    });
+    expect(strictNormalizeBotRoundPolicy({ mode: 'unlimited' })).toEqual({
+      mode: 'unlimited',
+    });
+
+    for (const bad of [0, -1, 1001, 1.5, NaN, 'abc']) {
+      expect(() => strictNormalizeBotRoundPolicy({ mode: 'confirm', maxRounds: bad })).toThrow();
+    }
+    expect(() => strictNormalizeBotRoundPolicy({ mode: 'bogus' })).toThrow();
+    expect(() => strictNormalizeBotGroupChatPolicy({ humans: 'everyone' })).toThrow();
+  });
+
+  it('leniently normalizes persisted config while dropping invalid entries', () => {
+    // Valid mode + out-of-range maxRounds falls back to default 10; invalid bots string is dropped
+    expect(normalizeGroupChatPolicyConfig({ humans: 'open', bots: 'bad', botRounds: { mode: 'confirm', maxRounds: 0 } }))
+      .toEqual({ humans: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } });
+    // Completely invalid botRounds mode is dropped
+    expect(normalizeGroupChatPolicyConfig({ humans: 'open', botRounds: { mode: 'bogus' } }))
+      .toEqual({ humans: 'open' });
+    expect(normalizeChatGroupChatPolicyMap({
+      oc_valid: { humans: 'restricted', bots: 'open', botRounds: { mode: 'pause', maxRounds: 7 } },
+      not_a_chat: { humans: 'open' },
+      oc_empty: {},
+    })).toEqual({
+      oc_valid: { humans: 'restricted', bots: 'open', botRounds: { mode: 'pause', maxRounds: 7 } },
+    });
+  });
+
+  it('counts free-talk configuration as an allowlist anchor so missing allowedUsers never fails open', () => {
+    const botCfg = {
+      groupChatPolicy: { humans: 'open' as const },
+    };
+    expect(botHasConfiguredAllowlist({ config: botCfg as BotConfig })).toBe(true);
+    expect(v3RelayScheduleBotHasAllowlist(botCfg)).toBe(true);
+    expect(v3RelayScheduleBotHasAllowlist({ groupChatPolicy: { humans: 'restricted' } })).toBe(false);
+    expect(botHasConfiguredAllowlist({
+      config: { chatGroupChatPolicies: { oc_1: { bots: 'open' } } } as BotConfig,
+    })).toBe(true);
+    expect(botHasConfiguredAllowlist({
+      config: { groupChatPolicy: { humans: 'restricted', bots: 'restricted' } } as BotConfig,
+    })).toBe(false);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      checkAllowedChatGroupsConfig({
+        config: { larkAppId: 'cli_no_owner', ...botCfg } as BotConfig,
+        resolvedAllowedUsers: [],
+      } as any);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('allowedUsers'));
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('integrates with bot-registry JSON parsing and bot-config-store coercion', () => {
+    const parsed = parseBotConfigsFromText(JSON.stringify([
+      {
+        name: 'Alpha',
+        larkAppId: 'cli_alpha',
+        larkAppSecret: 'sec_alpha',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+        groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } },
+        chatGroupChatPolicies: {
+          oc_strict: { humans: 'restricted', bots: 'restricted', botRounds: { mode: 'pause', maxRounds: 4 } },
+        },
+      },
+    ]));
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].groupChatPolicy).toEqual({
+      humans: 'open',
+      bots: 'open',
+      botRounds: { mode: 'confirm', maxRounds: 10 },
+    });
+    expect(parsed[0].chatGroupChatPolicies).toEqual({
+      oc_strict: { humans: 'restricted', bots: 'restricted', botRounds: { mode: 'pause', maxRounds: 4 } },
+    });
+
+    const spec = findConfigField('groupChatPolicy');
+    expect(spec).toBeDefined();
+    expect(coerceConfigValue(spec!, JSON.stringify({ humans: 'open', botRounds: { mode: 'confirm', maxRounds: 8 } })))
+      .toEqual({ ok: true, value: { humans: 'open', botRounds: { mode: 'confirm', maxRounds: 8 } } });
+    expect(coerceConfigValue(spec!, JSON.stringify({ botRounds: { mode: 'confirm', maxRounds: 0 } })).ok).toBe(false);
+  });
+});
+
+describe('group-chat-policy-store persistence & hot updates', () => {
+  let botsPath: string;
+  let origBotsConfig: string | undefined;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'botmux-gcp-store-'));
+    botsPath = join(tempDir, 'bots.json');
+    origBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+
+    const initialBots = [
+      {
+        name: 'Alpha',
+        larkAppId: 'cli_store_alpha',
+        larkAppSecret: 'sec_a',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner_a'],
+        allowedChatGroups: ['oc_legacy'],
+      },
+      {
+        name: 'Beta',
+        larkAppId: 'cli_store_beta',
+        larkAppSecret: 'sec_b',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner_b'],
+      },
+    ];
+    writeFileSync(botsPath, JSON.stringify(initialBots, null, 2));
+    for (const b of loadBotConfigs()) {
+      registerBot(b);
+      const state = getBot(b.larkAppId);
+      state.config = b;
+      state.resolvedAllowedUsers = [...(b.allowedUsers ?? [])];
+    }
+    initSessionGroups('cli_store_alpha');
+  });
+
+  afterEach(() => {
+    if (origBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+    else process.env.BOTS_CONFIG = origBotsConfig;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('persists bot defaults and per-chat overrides for a single bot without modifying legacy records or sibling bots', async () => {
+    const botRes = await updateBotGroupChatPolicy('cli_store_alpha', {
+      humans: 'open',
+      bots: 'open',
+      botRounds: { mode: 'confirm', maxRounds: 10 },
+    });
+    expect(botRes.ok).toBe(true);
+    expect(getBotGroupChatPolicy('cli_store_alpha')).toEqual({
+      humans: 'open',
+      bots: 'open',
+      botRounds: { mode: 'confirm', maxRounds: 10 },
+    });
+    expect(getBotGroupChatPolicy('cli_store_beta')).toBeNull();
+
+    const chatRes = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_strict', {
+      humans: 'restricted',
+      botRounds: { mode: 'pause', maxRounds: 3 },
+    });
+    expect(chatRes.ok).toBe(true);
+    if (!chatRes.ok) return;
+    expect(chatRes.state.resolved.humans.effective).toBe('restricted');
+    expect(chatRes.state.resolved.humans.source).toBe('chat');
+    expect(chatRes.state.resolved.bots.effective).toBe('open');
+    expect(chatRes.state.resolved.bots.source).toBe('bot');
+    expect(chatRes.state.resolved.botRounds.effective).toEqual({ mode: 'pause', maxRounds: 3 });
+
+    const legacyState = getChatGroupChatPolicyState('cli_store_alpha', 'oc_legacy');
+    expect(legacyState.legacyWholeChatGranted).toBe(true);
+    const savedOnDisk = JSON.parse(readFileSync(botsPath, 'utf8'));
+    expect(savedOnDisk[0].allowedChatGroups).toEqual(['oc_legacy']);
+    expect(savedOnDisk[1].groupChatPolicy).toBeUndefined();
+
+    const cleared = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_strict', { clear: true });
+    expect(cleared.ok).toBe(true);
+    if (!cleared.ok) return;
+    expect(cleared.state.override).toBeNull();
+    expect(cleared.state.resolved.humans.effective).toBe('open');
+    expect(cleared.state.resolved.humans.source).toBe('bot');
+    expect(cleared.state.resolved.botRounds.effective).toEqual({ mode: 'confirm', maxRounds: 10 });
+  });
+
+  it('refuses per-chat policy writes on session groups (p2pMode=group)', async () => {
+    registerSessionGroup('oc_session_grp', {
+      larkAppId: 'cli_store_alpha',
+      ownerOpenId: 'ou_owner_a',
+      createdAt: Date.now(),
+    });
+    try {
+      const res = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_session_grp', { humans: 'open' });
+      expect(res).toEqual({ ok: false, reason: 'session_group_not_configurable', status: 409 });
+      expect(getChatGroupChatPolicyState('cli_store_alpha', 'oc_session_grp').isSessionGroup).toBe(true);
+    } finally {
+      removeSessionGroup('oc_session_grp');
+    }
+  });
+
+  it('rejects invalid maxRounds on both bot and chat endpoints without corrupting disk', async () => {
+    const r1 = await updateBotGroupChatPolicy('cli_store_alpha', { botRounds: { mode: 'confirm', maxRounds: 0 } });
+    expect(r1.ok).toBe(false);
+    const r2 = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_1', { botRounds: { mode: 'confirm', maxRounds: 9999 } });
+    expect(r2.ok).toBe(false);
+    expect(getBotGroupChatPolicy('cli_store_alpha')).toBeNull();
+  });
+});

@@ -472,6 +472,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `ownerOpenId` | 显式指定主管理员 `ou_xxx`。只有它仍在 `allowedUsers` 里时才算数；不填时取 `allowedUsers` 里第一个人 |
 | `ownerUnionId` | 用 `on_xxx` 显式指定主管理员，可在同一人的多个 bot 间复制。这个 `on_xxx` 必须同时写在 `allowedUsers` 里并解析成功才算数；与 `ownerOpenId` 同时填写时两者必须是同一个人，否则视为未指定主管理员 |
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
+| `groupChatPolicy` | 单个接收 Bot 的普通群/话题群默认策略：`{ "humans"?: "open" \| "restricted", "bots"?: "open" \| "restricted", "botRounds"?: { "mode": "unlimited" \| "confirm" \| "pause", "maxRounds"?: 1..1000 } }`。仅开放普通对话，不影响私聊和会话群，不扩张管理权限，防失控 `botLoopBreaker` 仍独立生效。配了自由对话时至少要有一个管理员 |
+| `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |

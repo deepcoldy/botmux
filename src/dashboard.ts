@@ -422,6 +422,7 @@ import {
   setCardModeForGroup,
   setIdleCloseForGroup,
   setReplyModeForGroup,
+  setGroupChatPolicyForGroup,
   getChatModeForGroup,
   unbindOncall,
   type GroupsActionDeps,
@@ -4610,7 +4611,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         const {
           oncallChat,
-          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
+          defaultModels, serialInput, idleClose, replyMode, groupChatPolicy, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           firstSeenAt,
           hasRole,
           hasMessageListener,
@@ -4644,6 +4645,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           serialInput: serialInput === true,
           idleClose,
           ...(replyMode ? { replyMode } : {}),
+          ...(groupChatPolicy ? { groupChatPolicy } : {}),
           agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           hasRole: hasRole ?? false,
           hasMessageListener: hasMessageListener ?? false,
@@ -10019,6 +10021,18 @@ const server = createServer(async (req, res) => {
       catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       const result = await setReplyModeForGroup(
         decodeURIComponent(mReplyMode[1]), decodeURIComponent(mReplyMode[2]),
+        JSON.stringify(body), groupsActionDeps,
+      );
+      return writeHandlerResult(res, result);
+    }
+
+    let mChatPolicy: RegExpMatchArray | null;
+    if (req.method === 'PUT' && (mChatPolicy = url.pathname.match(/^\/api\/groups\/([^/]+)\/chat-policy\/([^/]+)$/))) {
+      let body: unknown;
+      try { body = await readJsonBody(req, 4096); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+      const result = await setGroupChatPolicyForGroup(
+        decodeURIComponent(mChatPolicy[1]), decodeURIComponent(mChatPolicy[2]),
         JSON.stringify(body), groupsActionDeps,
       );
       return writeHandlerResult(res, result);

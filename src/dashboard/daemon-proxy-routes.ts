@@ -287,6 +287,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('provider-recovery'),
   // bot-loop-breaker：`{ botLoopBreaker: { enabled?, limit? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('bot-loop-breaker'),
+  // group-chat-policy：per-bot 普通群/话题群自由对话与无人智能体往返默认策略（null/{clear:true} 恢复系统默认）。
+  putBotConfig('group-chat-policy', { kind: 'json', maxBytes: 4096 }),
   // idle-suspend-minutes：`{ idleSuspendMinutes: number | null }`（null = 关闭空闲 TTL）。
   putBotConfig('idle-suspend-minutes'),
   // session-owner-reminder：per-bot 周期性 owner 提醒策略；owning daemon 校验、落盘并热更新。

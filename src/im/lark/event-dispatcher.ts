@@ -34,6 +34,9 @@ import { createHostedFileCredentialProvider } from './hosted/hosted-credential.j
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
+import { getBotRoundGuardStore } from '../../services/bot-round-guard.js';
+import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
 import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
@@ -2686,7 +2689,7 @@ export async function tryHandleIntroduceCommand(
   if (!INTRODUCE_RE.test(stripped)) return false;
   logger.debug(`[${larkAppId}] /introduce from ${senderOpenId ?? 'unknown'} (no auth required)`);
 
-  if (grantCommandRestriction(larkAppId, message.chat_id, senderOpenId).blocked) {
+  if (grantCommandRestriction(larkAppId, message.chat_id, senderOpenId, message.chat_type === 'p2p' ? 'p2p' : 'group').blocked) {
     const loc = localeForBot(larkAppId);
     await replyMessage(larkAppId, message.message_id, t('cmd.grant_restricted', { cmd: '/introduce' }, loc)).catch(err => logger.debug(`introduce grant_restricted reply failed: ${err}`));
     return true;
@@ -3358,6 +3361,7 @@ export const TALK_REASONS = [
   'teamBot',
   'teamMember',
   'allowedChatGroup',
+  'groupFreeTalk',
   'open',
   'chatGrant',
   'globalGrant',
@@ -3404,10 +3408,14 @@ export function grantCommandRestriction(
   larkAppId: string,
   chatId: string | undefined,
   senderOpenId: string | undefined,
+  chatType?: ChatKind,
+  botSender?: boolean,
 ): { blocked: boolean; reason?: GrantCommandRestrictionReason } {
   const bot = getBot(larkAppId);
   if (bot.config.restrictGrantCommands !== true) return { blocked: false };
-  const ev = evaluateTalk(larkAppId, chatId, senderOpenId);
+  const ev = botSender
+    ? evaluateBotTalk(larkAppId, chatId, senderOpenId)
+    : evaluateTalk(larkAppId, chatId, senderOpenId, undefined, undefined, chatType);
   if (ev.reason === 'chatGrant' || ev.reason === 'globalGrant') {
     return { blocked: true, reason: ev.reason };
   }
@@ -3655,7 +3663,7 @@ export function loginRecoveryStillAllowed(
 ): boolean {
   const source = recoveryTalkContext(chatId, senderOpenId, chatType);
   return canTalk(larkAppId, source.chatId, senderOpenId, undefined, undefined, source.chatType)
-    && !grantCommandRestriction(larkAppId, source.chatId, senderOpenId).blocked;
+    && !grantCommandRestriction(larkAppId, source.chatId, senderOpenId, source.chatType).blocked;
 }
 
 // Feed/login recovery must use this exact policy without importing the whole
@@ -3678,6 +3686,7 @@ registerRecoveryTalkAdmission(recoveryTalkAdmission);
 export function evaluateTalk(
   larkAppId: string, chatId: string | undefined, senderOpenId: string | undefined,
   senderUnionId?: string, memberUnionId?: string, chatType?: ChatKind, senderAppId?: string,
+  botSender?: boolean,
 ): TalkEvaluation {
   const bot = getBot(larkAppId);
   // allowedChatGroups 是"talk-open 的 chat_id 列表"：当前消息来自其中之一即放行（仅 canTalk）。
@@ -3741,6 +3750,18 @@ export function evaluateTalk(
     return { allowed: true, reason: 'teamMember' };
   }
   if (hasAllowedChatGroup(larkAppId, chatId)) return { allowed: true, reason: 'allowedChatGroup' };
+
+  // 群聊自由对话（groupChatPolicy / chatGroupChatPolicies）：仅在普通群和话题群生效
+  // （chatType === 'group' 且非会话群 !sessionGroup），按真人 vs 其他智能体独立控制；
+  // 排在 blocked 否决之后、chatGrant/globalGrant 之前——不耗个人额度、不授 canOperate、
+  // 绝不影响私聊（chatType 省略或 'p2p' 时 fail-closed）与特殊会话群。
+  if (chatType === 'group' && chatId && !sessionGroup) {
+    const groupPolicy = resolveGroupChatPolicy(bot.config, chatId);
+    const freeTalkOpen = botSender === true
+      ? groupPolicy.bots.effective === 'open'
+      : groupPolicy.humans.effective === 'open';
+    if (freeTalkOpen) return { allowed: true, reason: 'groupFreeTalk' };
+  }
 
   // p2pOpen：私聊维度的 talk-open，与 oncall（群维度）同一个安全模型——放行 canTalk，
   // canOperate 一行不读它（管理仍限 allowedUsers）。谁能私聊由飞书应用「可用范围」控制。
@@ -3816,7 +3837,9 @@ export function evaluateBotTalk(
   senderUnionId?: string,
   senderAppId?: string,
 ): TalkEvaluation {
-  const ev = evaluateTalk(larkAppId, chatId, senderOpenId, senderUnionId, undefined, undefined, senderAppId);
+  // 飞书里 bot 之间不存在私聊，chatType 固定传 'group'：p2pOpen 腿只认 'p2p' 故仍 fail-closed，
+  // 同时 botSender=true 让 groupFreeTalk 仅按 policy.bots 判定，不与真人 policy.humans 混用。
+  const ev = evaluateTalk(larkAppId, chatId, senderOpenId, senderUnionId, undefined, 'group', senderAppId, true);
   if (ev.allowed) return ev;
   // 黑名单否决不可被 bot 独有的团队拉群 chat 维度腿复活：被黑 bot 即使出现在团队
   // 拉群里也照样拒绝（人侧 evaluateTalk 已挡 union 腿，这里挡 chat 腿）。
@@ -4145,7 +4168,7 @@ export function humanCanRunDaemonCommand(
   cmd: string,
   chatType: 'p2p' | 'group',
 ): boolean {
-  if (grantCommandRestriction(larkAppId, chatId, openId).blocked) return false;
+  if (grantCommandRestriction(larkAppId, chatId, openId, chatType, false).blocked) return false;
   return canRunDaemonCommand(larkAppId, chatId, openId, undefined, cmd, unionId, chatType, false, false);
 }
 
@@ -4291,7 +4314,11 @@ export async function maybeSendGrantRequestCard(
       }
       if (reason === 'pending') return 'held';
       // claimPendingGrant 批准后 pending 已删除，throttleReason 看不见该终态；以实际授权态为准。
-      if (evaluateTalk(larkAppId, chatId, requesterOpenId).allowed) return 'held';
+      const isBotRequester = senderType === 'app' || senderType === 'bot';
+      const nowAllowed = isBotRequester
+        ? evaluateBotTalk(larkAppId, chatId, requesterOpenId).allowed
+        : evaluateTalk(larkAppId, chatId, requesterOpenId, undefined, undefined, chatType).allowed;
+      if (nowAllowed) return 'held';
       return 'send_failed';
     }
     const loc = localeForBot(larkAppId);
@@ -4392,6 +4419,147 @@ async function replyThrottledRequester(
   }
 }
 
+function resolveBotRoundPeerName(larkAppId: string, chatId: string, senderOpenId?: string, senderAppId?: string): string | undefined {
+  if (senderOpenId) {
+    const observed = listObservedBots(config.session.dataDir, larkAppId, chatId)
+      .find(b => b.openId === senderOpenId);
+    if (observed?.name?.trim()) return observed.name.trim();
+  }
+  for (const bot of getAllBots()) {
+    if ((senderAppId && bot.config.larkAppId === senderAppId)
+        || (senderOpenId && bot.botOpenId === senderOpenId)) {
+      const label = (bot.botName ?? bot.config.name ?? '').trim();
+      if (label) return label;
+    }
+  }
+  return undefined;
+}
+
+function botRoundPeerKeyForSender(senderOpenId?: string, senderAppId?: string): string {
+  return senderOpenId ?? senderAppId ?? 'unknown';
+}
+
+/**
+ * Evaluate and enforce the soft per-(receiver × chat × topic × sender bot)
+ * unattended round guard (`botRounds.mode === 'confirm' | 'pause'`).
+ *
+ * Independent of `BotLoopBreaker` (hard anti-runaway breaker stays active)
+ * and never revokes talk authorization. Returns `true` to continue dispatching
+ * this bot turn, or `false` when held / paused / stopped.
+ */
+export async function admitBotRoundGuardIfNeeded(input: {
+  larkAppId: string;
+  chatId: string;
+  chatType: ChatKind;
+  rootId: string | undefined;
+  peerKey: string;
+  peerName?: string;
+  messageId: string;
+  data: any;
+  primary: boolean;
+  replyInThread: boolean;
+}): Promise<boolean> {
+  if (input.chatType !== 'group' || !input.chatId || getSessionGroup(input.chatId)) return true;
+  const policy = resolveGroupChatPolicy(getBot(input.larkAppId).config, input.chatId).botRounds.effective;
+  if (policy.mode === 'unlimited') return true;
+
+  let store: ReturnType<typeof getBotRoundGuardStore>;
+  let result: ReturnType<ReturnType<typeof getBotRoundGuardStore>['evaluateInboundBotTrigger']>;
+  try {
+    store = getBotRoundGuardStore(config.session.dataDir);
+    result = store.evaluateInboundBotTrigger({
+      appId: input.larkAppId,
+      chatId: input.chatId,
+      rootId: input.rootId,
+      peerKey: input.peerKey,
+      peerName: input.peerName,
+      messageId: input.messageId,
+      policy,
+      payload: input.data,
+    });
+  } catch (err) {
+    logger.warn(`[bot-round:${input.larkAppId}] guard unavailable: ${err}`);
+    return true;
+  }
+
+  if (result.decision === 'allow') return true;
+  if (result.decision === 'drop_stopped') {
+    logger.info(
+      `[bot-round:${input.larkAppId}] dropped bot msg=${input.messageId.substring(0, 12)} `
+      + `(topic=${result.topicKey.substring(0, 12)} stopped until human speaks)`,
+    );
+    return false;
+  }
+  if (result.decision === 'pause') {
+    logger.info(
+      `[bot-round:${input.larkAppId}] paused topic=${result.topicKey.substring(0, 12)} `
+      + `after ${result.completedRounds}/${result.budgetRounds} rounds msg=${input.messageId.substring(0, 12)}`,
+    );
+    if (result.sendPauseNotice) {
+      if (input.primary || input.data?.__durableRecovery?.ingressGap === true) {
+        store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
+      } else {
+        const notice = buildBotRoundPauseNoticeText({
+          peerName: input.peerName,
+          peerKey: input.peerKey,
+          limit: result.budgetRounds,
+          locale: localeForBot(input.larkAppId),
+        });
+        try {
+          await replyMessage(input.larkAppId, input.messageId, notice, 'text', input.replyInThread);
+        } catch (err) {
+          logger.warn(`[bot-round:${input.larkAppId}] pause notice failed: ${err}`);
+          store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
+        }
+      }
+    }
+    return false;
+  }
+  if (result.decision === 'confirm_held') {
+    logger.info(
+      `[bot-round:${input.larkAppId}] held bot msg=${input.messageId.substring(0, 12)} `
+      + `topic=${result.topicKey.substring(0, 12)} held=${result.heldCount} overflow=${result.overflow} dup=${result.duplicate}`,
+    );
+    return false;
+  }
+
+  // decision === 'confirm_new'
+  if (input.primary || input.data?.__durableRecovery?.ingressGap === true) {
+    store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    return false;
+  }
+  if (result.coalescedWithLocalPeerCard) {
+    logger.info(
+      `[bot-round:${input.larkAppId}] coalesced confirm card with active local peer card `
+      + `chat=${input.chatId.substring(0, 12)} topic=${result.topicKey.substring(0, 12)}`,
+    );
+    return false;
+  }
+  const cardJson = buildBotRoundConfirmCard({
+    appId: input.larkAppId,
+    chatId: input.chatId,
+    topicKey: result.topicKey,
+    peerKey: input.peerKey,
+    peerName: input.peerName,
+    nonce: result.nonce,
+    completedRounds: result.completedRounds,
+    budgetRounds: result.budgetRounds,
+    continueStep: result.continueStep,
+    heldCount: result.heldCount,
+    locale: localeForBot(input.larkAppId),
+  });
+  try {
+    const cardMsgId = await replyMessage(input.larkAppId, input.messageId, cardJson, 'interactive', input.replyInThread);
+    if (cardMsgId) {
+      store.attachPendingCardMessageId(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce, cardMsgId);
+    }
+  } catch (err) {
+    logger.warn(`[bot-round:${input.larkAppId}] confirm card send failed; rolling back pending state: ${err}`);
+    store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+  }
+  return false;
+}
+
 /** 把自助申请卡投到管理员私聊。返回 false = 没发出去（owner 维度超限或发送失败），由调用方撤 pending。 */
 async function sendGrantRequestToApproverDm(o: {
   larkAppId: string;
@@ -4490,8 +4658,8 @@ export async function checkGroupMessageAccess(
   },
 ): Promise<'allowed' | 'not_allowed' | 'ignore'> {
   const mentioned = isBotMentioned(larkAppId, message, senderOpenId);
-  // 群消息访问检查只在人路径调用，union 走 memberUnionId 腿（不进 bot-trust）。
-  const isAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, memberUnionId);
+  // 群消息访问检查只在人路径调用，union 走 memberUnionId 腿（不进 bot-trust），chatType 明确为 'group'。
+  const isAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, memberUnionId, 'group');
 
   logger.debug(`Check group message access: mentioned=${mentioned}, isAllowed=${isAllowed}`);
   if (mentioned) {
@@ -9704,6 +9872,21 @@ export function createLarkEventDispatcherRuntime(
                   .catch(err => logger.error(`Error sending grant card for foreign-bot new topic: ${err}`));
                 return;
               }
+              if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
+                const roundAdmitted = await admitBotRoundGuardIfNeeded({
+                  larkAppId,
+                  chatId,
+                  chatType,
+                  rootId: seedAnchor,
+                  peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+                  peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
+                  messageId,
+                  data,
+                  primary: Boolean(primary),
+                  replyInThread: true,
+                });
+                if (!roundAdmitted) return;
+              }
               logger.info(
                 `[auto-start:新话题] ${chatId.substring(0, 12)} 其他机器人开新话题免@自动开工 ` +
                 `msg=${messageId.substring(0, 12)} sender=${senderOpenId?.substring(0, 12) ?? '-'} reason=${seedBotTalk.reason}`,
@@ -9803,6 +9986,21 @@ export function createLarkEventDispatcherRuntime(
         if (botCrossChatFollowUp) {
           // 跨群提前返回也计入 ingress-gap 上限；实时跨群及 source-only 的既有路径不变。
           if (data.__durableRecovery?.ingressGap === true && !admitBotMessageWithLoopBreaker(false)) return;
+          if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
+            const roundAdmitted = await admitBotRoundGuardIfNeeded({
+              larkAppId,
+              chatId,
+              chatType,
+              rootId: botTopicReply?.rootMessageId ?? botCrossChatFollowUp.followedRootMessageId,
+              peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+              peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
+              messageId,
+              data,
+              primary: Boolean(primary),
+              replyInThread: true,
+            });
+            if (!roundAdmitted) return;
+          }
           logger.info(
             `[cross-chat-thread:${larkAppId}] bot @mention in chat=${chatId.substring(0, 12)} `
             + `root=${botCrossChatFollowUp.followedRootMessageId.substring(0, 12)} → `
@@ -9926,6 +10124,28 @@ export function createLarkEventDispatcherRuntime(
         if (!substituteTrigger && (!data.__durableRecovery || data.__durableRecovery.ingressGap === true)
             && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)
             && !admitBotMessageWithLoopBreaker(data.__durableRecovery?.ingressGap !== true)) return;
+        // 无人自动往返软治理放在硬熔断之后：独立于 BotLoopBreaker，不影响授权本身，
+        // 按 (接收 Bot × 群 × 话题 × 发送方) 计数有效完整往返并在第 N+1 轮前弹卡或暂停。
+        // 注意：普通群主时间线的引用回复也会带 root_id（但无 thread_id），必须用
+        // larkThreadReply(message)?.rootMessageId 区分真正话题内回复与主时间线平铺回复。
+        if (!substituteTrigger && (!data.__durableRecovery || data.__durableRecovery.ingressGap === true)
+            && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
+          const threadReplyRoot = larkThreadReply(message)?.rootMessageId;
+          const roundRootId = ctx.scope === 'thread' ? ctx.anchor : (replyRootId ?? threadReplyRoot);
+          const roundAdmitted = await admitBotRoundGuardIfNeeded({
+            larkAppId,
+            chatId,
+            chatType,
+            rootId: roundRootId,
+            peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+            peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
+            messageId,
+            data,
+            primary: Boolean(primary),
+            replyInThread: ctx.scope === 'thread' || Boolean(replyRootId || threadReplyRoot),
+          });
+          if (!roundAdmitted) return;
+        }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
         // A substitute handoff must not be preempted by the recovered ask root,
         // mirroring the human-path gate below.
@@ -10011,6 +10231,28 @@ export function createLarkEventDispatcherRuntime(
             humanSenderUnionId,
             chatType,
           );
+        }
+      }
+      // 可信真人在普通群 / 话题群内正常发言（实时、非历史回放、非合并转发、已通过 canTalk 且未被封禁）：
+      // 重置本话题下所有智能体无人自动往返计数，并清理未处理的确认卡与暂存消息。
+      // 放在 @ 闸门之前：真人无需专门 @ 本 bot，只要在话题里正常插话即可接管并重置。
+      // 与 bot 入站口径对齐：仅当消息真正在话题内（thread_id 存在）时按话题根重置，
+      // 普通群主时间线引用回复（有 root_id 无 thread_id）仍重置主时间线桶 chat:<chatId>。
+      const humanBotRoundResetEligible = senderType === 'user'
+        && chatType === 'group'
+        && isAllowed
+        && (!data.__durableRecovery || data.__durableRecovery.live === true)
+        && message.message_type !== 'merge_forward'
+        && !getSessionGroup(chatId);
+      if (humanBotRoundResetEligible) {
+        try {
+          getBotRoundGuardStore(config.session.dataDir).resetTopicOnHumanMessage({
+            appId: larkAppId,
+            chatId,
+            rootId: larkThreadReply(message)?.rootMessageId,
+          });
+        } catch (err) {
+          logger.warn(`[bot-round:${larkAppId}] human reset failed: ${err}`);
         }
       }
       const privateOncallReply = chatType === 'p2p' ? findPrivateOncallReply(larkAppId, message) : undefined;
@@ -10169,6 +10411,17 @@ export function createLarkEventDispatcherRuntime(
       const rootlessTopicRecovery = isAllowed
         ? recoverRootlessTopicRouting(handlers, larkAppId, message, routing)
         : null;
+      if (humanBotRoundResetEligible && rootlessTopicRecovery?.messageRootId) {
+        try {
+          getBotRoundGuardStore(config.session.dataDir).resetTopicOnHumanMessage({
+            appId: larkAppId,
+            chatId,
+            rootId: rootlessTopicRecovery.messageRootId,
+          });
+        } catch (err) {
+          logger.warn(`[bot-round:${larkAppId}] recovered-topic human reset failed: ${err}`);
+        }
+      }
       const rootlessTopicRecoveryIsCurrent = () => !!rootlessTopicRecovery
         && routing.scope === rootlessTopicRecovery.scope
         && routing.anchor === rootlessTopicRecovery.anchor;

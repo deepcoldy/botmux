@@ -625,6 +625,7 @@ import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
+import { getBotRoundGuardStore } from '../services/bot-round-guard.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
@@ -632,6 +633,38 @@ import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-run
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
 import { turnResultEnabled, turnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
+
+/**
+ * Record an effective final reply for unattended bot-to-bot round governance.
+ * Only turns previously admitted as bot triggers in `bot_round_admitted_turns`
+ * increment `completed_rounds`, and each `triggerMessageId` is counted at most
+ * once (idempotent across duplicate deliveries and retries).
+ */
+function recordBotRoundEffectiveReply(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  replyMessageId: string | undefined,
+): void {
+  if (!turnId || !replyMessageId) return;
+  const triggerId = ds.session.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+  try {
+    const store = getBotRoundGuardStore(config.session.dataDir);
+    const res = store.recordEffectiveReply({
+      appId: ds.larkAppId,
+      triggerMessageId: triggerId,
+      replyMessageId,
+    });
+    if (!res.recorded && res.reason === 'not_tracked' && triggerId !== turnId) {
+      store.recordEffectiveReply({
+        appId: ds.larkAppId,
+        triggerMessageId: turnId,
+        replyMessageId,
+      });
+    }
+  } catch (err) {
+    logger.warn(`[bot-round:${ds.larkAppId}] recordEffectiveReply failed: ${err}`);
+  }
+}
 
 /** A random id minted once per daemon process (this lifetime). Stamped onto
  *  isolated persistent panes so a suspend→resume reattach (same id) is
@@ -3036,6 +3069,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
             && !settled.output.turnFailed && !settled.output.emptyCompletedNotice) {
             const { turnId, dispatchAttempt, content } = settled.output;
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, settled.receipt.messageId);
+            recordBotRoundEffectiveReply(ds, turnId, settled.receipt.messageId);
             noteFinalOutputReceipt(ds, turnId,
               { text: settled.receipt.owner === REUSED_IM_FINAL_RECEIPT ? undefined : content },
               { exactAttempt: { dispatchAttempt } });
@@ -35770,6 +35804,7 @@ function setupWorkerHandlers(
           const { turnId, content } = record.output;
           if (record.receipt?.messageId) {
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, record.receipt.messageId);
+            recordBotRoundEffectiveReply(ds, turnId, record.receipt.messageId);
           }
           noteFinalOutputReceipt(ds, turnId, { text: reusedImFinal ? undefined : content },
             { exactAttempt: { dispatchAttempt: record.output.dispatchAttempt } });
@@ -42610,6 +42645,7 @@ function setupWorkerHandlers(
             // flip the audit row to answered with a foreign message id.
             if (ownsLifecycleMutation() && msg.messageId && msg.responseKind === 'final') {
               recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, msg.messageId);
+              recordBotRoundEffectiveReply(ds, msg.turnId, msg.messageId);
             }
             const verifiedFinal = readVerifiedFinalForCapacity(ds, msg.turnId, msg.dispatchAttempt);
             if (verifiedFinal) {
@@ -46156,6 +46192,7 @@ function setupWorkerHandlers(
           if (ownsLifecycleMutation() && msg.turnReply && typeof result.value === 'string' && result.value) {
             recordTurnTerminalCarrier(ds, msg.turnId, { messageId: result.value, kind: 'non_patchable', responseKind: 'final' });
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, result.value);
+            recordBotRoundEffectiveReply(ds, msg.turnId, result.value);
             noteFinalOutputReceipt(ds, msg.turnId, { text: msg.answer });
           }
           // IPC arrival is not delivery. Only the successful POST lets the
@@ -50620,6 +50657,7 @@ function deliverFinalOutput(
       }
       if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
         recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
+        recordBotRoundEffectiveReply(ds, msg.turnId, messageId);
       }
       if (!isStillOwned()) {
         // The provider already returned its stable message id. Ownership loss

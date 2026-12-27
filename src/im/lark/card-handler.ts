@@ -43,7 +43,7 @@ import { runPreviewHook } from '../../features/preview-card/lifecycle-hook.js';
 import { config } from '../../config.js';
 import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../../core/turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
-import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getConfiguredOwnerOpenId, getStrictOwnerOpenId } from '../../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getConfiguredOwnerOpenId, getStrictOwnerOpenId, loadBotConfigsCached, type BotConfig } from '../../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, submittedNextStepElement } from './next-step-card.js';
 import { serializeCardWrite } from '../../core/card-element-writes.js';
@@ -66,6 +66,10 @@ import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
 import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand, isKnownPeerBot } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
+import { hasConfiguredGroupFreeTalk, resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
+import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
+import { handleBotRoundConfirmCardAction, isBotRoundConfirmAction } from './bot-round-confirm-card.js';
+import { getBotRoundGuardStore, type CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
 import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId, resolveCardKitId, replaceCardElement } from './client.js';
@@ -281,6 +285,8 @@ export interface CardHandlerDeps {
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
+  /** Returns true when `larkAppId` owns a live in-process message dispatcher (for local vs IPC peer replay). */
+  canReplayLocally?: (larkAppId: string) => boolean;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
    *  deliverPassthroughToExistingSession（raw_input 透传，含完整 turn 绑定/卡片冻结/
    *  turn-starting 逻辑）。未接线时 compact_session 走 unsupported toast 兜底。 */
@@ -3131,6 +3137,98 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const continuing = meegoAuthorizationContinuation.consentGranted(larkAppId, operatorOpenId) > 0;
     return JSON.parse(sharedLoginConsentResultCard(continuing ? 'continuing' : 'allowed', 'Meego', loc));
   }
+  // ─── 群内智能体无人自动往返确认卡动作（bot_round_continue/exempt/stop）──────
+  // 不绑定 session，必须在 session 解析之前处理。仅获准真人可操作，严守 nonce +
+  // card_message_id + chat_id + app_id + 24h TTL + 实时策略模式校验，绝不撤销对话授权或关闭硬熔断。
+  if (isBotRoundConfirmAction(value?.action) && larkAppId) {
+    const resolvedOperator = await resolveCardOperatorUnionId(data, larkAppId);
+    const resolvedUnionId = resolvedOperator.unionId ?? data.operator?.union_id;
+    const enrichedData = resolvedUnionId && data.operator && !data.operator.union_id
+      ? { ...data, operator: { ...data.operator, union_id: resolvedUnionId } }
+      : data;
+    return handleBotRoundConfirmCardAction(enrichedData, larkAppId, {
+      dataDir: config.session.dataDir,
+      isAuthorizedHuman: ({ larkAppId: appId, chatId, operatorOpenId: opOpenId, operatorUnionId }) => {
+        if (isKnownPeerBot(config.session.dataDir, appId, opOpenId)) return false;
+        // Mirror evaluateTalk / canOperateInternal: bot admins always take
+        // precedence over blockedUsers; non-admins fall through to canTalk
+        // which enforces resolvedBlockedUsers.
+        if (isBotAdmin(appId, opOpenId)) return true;
+        return canTalk(appId, chatId, opOpenId, undefined, operatorUnionId, 'group');
+      },
+      getCurrentPolicyMode: (appId, chatId) => {
+        try {
+          return resolveGroupChatPolicy(getBot(appId).config, chatId).botRounds.effective.mode;
+        } catch {
+          return undefined;
+        }
+      },
+      listAuthorizedCoHostedPeers: ({ excludeAppId, chatId, operatorUnionId }) => {
+        // Production runs one daemon process per bot, so getAllBots() only holds
+        // this process's own bot. Merge loadBotConfigsCached() from disk with
+        // getAllBots() so both multi-process daemons and in-memory tests discover
+        // all co-hosted bots cleanly.
+        const peerConfigs = new Map<string, BotConfig>();
+        try {
+          for (const cfg of loadBotConfigsCached()) {
+            if (cfg.larkAppId && cfg.larkAppId !== excludeAppId) {
+              peerConfigs.set(cfg.larkAppId, cfg);
+            }
+          }
+        } catch { /* config file optional in isolated unit tests */ }
+        for (const candidate of getAllBots()) {
+          const peerAppId = candidate.config.larkAppId;
+          if (peerAppId && peerAppId !== excludeAppId) {
+            peerConfigs.set(peerAppId, candidate.config);
+          }
+        }
+        const peers: CoHostedPeerPolicy[] = [];
+        for (const [peerAppId, peerCfg] of peerConfigs) {
+          const peerPolicy = resolveGroupChatPolicy(peerCfg, chatId);
+          // Cross-app authorization NEVER reuses app-scoped `ou_` from `excludeAppId`.
+          // Require either tenant-scoped `union_id` match against the peer bot's
+          // published admin unions, OR open human talk in this chat with no blockedUsers.
+          let peerAuthorized = false;
+          if (operatorUnionId) {
+            const adminUnions = readBotAdminUnions(config.session.dataDir, peerAppId, peerCfg.allowedUsers);
+            if (adminUnions?.admins.has(operatorUnionId)) peerAuthorized = true;
+          }
+          if (!peerAuthorized && peerPolicy.humans.effective === 'open' && !(peerCfg.blockedUsers?.length)) {
+            peerAuthorized = true;
+          }
+          if (!peerAuthorized) continue;
+          peers.push({
+            appId: peerAppId,
+            mode: peerPolicy.botRounds.effective.mode,
+            maxRounds: peerPolicy.botRounds.effective.maxRounds,
+          });
+        }
+        return peers;
+      },
+      notifyPeerReplay: (peerAppId, nonce) => {
+        // Same-process (tests or multi-bot process): claim and replay directly.
+        if (deps.canReplayLocally?.(peerAppId) && deps.replayGrantedMessage) {
+          const store = getBotRoundGuardStore(config.session.dataDir);
+          for (const payload of store.claimApprovedHeldMessages(peerAppId, nonce)) {
+            try { deps.replayGrantedMessage(payload, peerAppId); } catch { /* logged by dispatcher */ }
+          }
+          return;
+        }
+        // Separate daemon process: trigger the owning peer daemon via authenticated
+        // loopback IPC so it claims and replays its own approved held rows safely.
+        const peerDaemon = listOnlineDaemons().find(d => d.larkAppId === peerAppId);
+        if (!peerDaemon) return;
+        void fetchDaemonIpc(peerDaemon.ipcPort, '/api/bot-round-replay', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ nonce }),
+        }).catch(err => {
+          logger.warn(`[bot-round:${larkAppId}] peer replay IPC trigger failed for ${peerAppId}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      },
+      replayHeldMessage: deps.replayGrantedMessage,
+    });
+  }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────
   // 不绑定 session，必须在 session 解析之前处理。owner 强闸门 + nonce 校验。
   if (value?.action && (
@@ -4685,10 +4783,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const hasAllowlist = allowedUsers.length > 0
         || bots.some(b => (b.config.allowedChatGroups?.length ?? 0) > 0)
         || bots.some(b => (b.config.globalGrants?.length ?? 0) > 0)
-        // p2pOpen 同理（与 evaluateTalk 的 hasConfiguredAllowlist 保持一致）：它是一次显式的
-        // 权限边界声明，不能让这条 fallback 把「只配 p2pOpen」的部署算成无白名单 → 敏感卡片
-        // 动作 fall through 成全开放。
-        || bots.some(b => b.config.p2pOpen === true);
+        // p2pOpen 与群聊自由对话配置同理（与 evaluateTalk 的 botHasConfiguredAllowlist
+        // 保持一致）：它们都是显式的权限边界声明，不能让这条 fallback 把只配自由对话的
+        // 部署算成无白名单 → 敏感卡片动作 fall through 成全开放。
+        || bots.some(b => b.config.p2pOpen === true)
+        || bots.some(b => hasConfiguredGroupFreeTalk(b.config));
       if (hasAllowlist && (!operatorOpenId || !allowedUsers.includes(operatorOpenId))) {
         logger.info(`Card action "${value?.action}" blocked for non-allowed user: ${operatorOpenId}`);
         // 与上面 non-operator 分支同理：仅 get_write_link 破例给 toast，其余保持静默。

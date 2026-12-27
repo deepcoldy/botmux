@@ -470,6 +470,13 @@ import {
   setChatReplyMode,
   type ChatReplyMode,
 } from '../services/chat-reply-mode-store.js';
+import {
+  getBotGroupChatPolicy,
+  getChatGroupChatPolicyState,
+  updateBotGroupChatPolicy,
+  updateChatGroupChatPolicy,
+} from '../services/group-chat-policy-store.js';
+import { getBotRoundGuardStore } from '../services/bot-round-guard.js';
 
 import * as chatFirstSeenStore from '../services/chat-first-seen-store.js';
 import * as scheduler from './scheduler.js';
@@ -15476,6 +15483,27 @@ ipcRoute('PUT', '/api/group-reply-mode/:chatId', async (req, res, p) => {
   return jsonRes(res, 200, { ...result, chatId: p.chatId });
 });
 
+// Per-chat group chat policy override (talk-only free talk for humans/bots +
+// unattended bot-to-bot round governance). Supports per-field inherit/override
+// and `{ clear: true }` to restore full inheritance from bot defaults.
+ipcRoute('PUT', '/api/group-chat-policy/:chatId', requireBoundBot(async (req, res, p) => {
+  if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
+  let body: unknown;
+  try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const result = await updateChatGroupChatPolicy(cachedLarkAppId, p.chatId, body);
+  if (!result.ok) {
+    const status = result.status ?? (result.reason === 'session_group_not_configurable'
+      ? 409
+      : result.reason === 'bot_not_registered'
+        ? 404
+        : result.reason.startsWith('invalid_')
+          ? 400
+          : 500);
+    return jsonRes(res, status, { ok: false, error: result.reason });
+  }
+  return jsonRes(res, 200, { ok: true, ...result.state });
+}, NOT_BOUND_BODY.okFalse));
+
 // Per-chat @ policy companion to /api/group-reply-mode. Host clients and local
 // E2E teardown can restore a baseline without another fragile round of browser
 // commands. Same HMAC, topology and hot-write path as /mention-mode.
@@ -15648,6 +15676,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
         serialInput: groupSerialInput[c.chatId] === true,
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeState(cachedLarkAppId, c.chatId),
+        groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId),
         mentionMode: resolveGroupMentionMode(cachedLarkAppId, c.chatId),
         ...(groupDefaultModels[c.chatId] ? { defaultModels: groupDefaultModels[c.chatId] } : {}),
         firstSeenAt: seenMap.get(c.chatId) ?? null,
@@ -17706,6 +17735,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     autoApprovePermissionRequests: grantPrefs.autoApprovePermissionRequests,
     messageQuotaDefaultLimit: grantPrefs.messageQuotaDefaultLimit,
     grantDefaultDurationMs: grantPrefs.grantDefaultDurationMs,
+    groupChatPolicy: getBotGroupChatPolicy(cachedLarkAppId),
     p2pMode,
     // Read-only compatibility field for stale Dashboard chunks: hook injection is now default-on.
     envelopeInjection: 'auto',
@@ -20357,6 +20387,62 @@ botConfigPutRoute<{ botLoopBreaker?: unknown }>('/api/bot-bot-loop-breaker', 'bo
   },
   respond: value => ({ ok: true, botLoopBreaker: value ?? null }),
 });
+
+let botRoundReplayHandler: ((larkAppId: string, payload: unknown) => void) | undefined;
+
+export function setBotRoundReplayHandler(fn: (larkAppId: string, payload: unknown) => void): void {
+  botRoundReplayHandler = fn;
+}
+
+// Cross-daemon wakeup for co-hosted peer bots whose coalesced held messages
+// were approved by a sibling bot's round confirmation card. Claims approved
+// rows atomically from the shared SQLite guard store and replays locally.
+ipcRoute('POST', '/api/bot-round-replay', requireBoundBot(async (req, res) => {
+  let body: unknown = {};
+  try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const nonce = body && typeof body === 'object' && typeof (body as { nonce?: unknown }).nonce === 'string'
+    ? (body as { nonce: string }).nonce
+    : undefined;
+  if (!botRoundReplayHandler) {
+    return jsonRes(res, 503, { ok: false, error: 'replay_handler_not_ready' });
+  }
+  const store = getBotRoundGuardStore(config.session.dataDir);
+  const payloads = store.claimApprovedHeldMessages(cachedLarkAppId, nonce);
+  for (const payload of payloads) {
+    try {
+      botRoundReplayHandler(cachedLarkAppId, payload);
+    } catch (err) {
+      logger.warn(`[bot-round:${cachedLarkAppId}] IPC peer replay failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return jsonRes(res, 200, { ok: true, replayed: payloads.length });
+}, NOT_BOUND_BODY.okFalse));
+
+// Per-bot default group chat policy (talk-only free talk for humans/bots +
+// unattended bot-to-bot round governance). Body accepts either
+// `{ groupChatPolicy: { humans?, bots?, botRounds? } | null }` or a direct
+// patch object `{ humans?, bots?, botRounds? }` / `{ clear: true }`.
+ipcRoute('PUT', '/api/bot-group-chat-policy', requireBoundBot(async (req, res) => {
+  let body: unknown;
+  try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_group_chat_policy' });
+  }
+  const rec = body as Record<string, unknown>;
+  const patch = Object.prototype.hasOwnProperty.call(rec, 'groupChatPolicy')
+    ? (rec.groupChatPolicy === null ? { clear: true } : rec.groupChatPolicy)
+    : body;
+  const result = await updateBotGroupChatPolicy(cachedLarkAppId, patch);
+  if (!result.ok) {
+    const status = result.status ?? (result.reason === 'bot_not_registered'
+      ? 404
+      : result.reason.startsWith('invalid_')
+        ? 400
+        : 500);
+    return jsonRes(res, status, { ok: false, error: result.reason });
+  }
+  return jsonRes(res, 200, { ok: true, groupChatPolicy: result.groupChatPolicy, resolved: result.resolved });
+}, NOT_BOUND_BODY.okFalse));
 
 // Per-bot execution admission overrides. null/缺省/空对象 → 删除本 bot 层并继承
 // config.json；共享 normalizer 拒绝非法阈值，写盘后由容量 tick/准入实时读取。
