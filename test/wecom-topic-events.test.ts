@@ -3,6 +3,7 @@ import {
   handleWecomTopicEvent,
   renderWecomTopicContent,
   resetWecomTopicSeen,
+  WECOM_TOPIC_MAX_SEEN_ENTRIES,
   type WecomTopicDeps,
 } from '../src/im/wecom/gateway/topic.js';
 import { wecomRouteForMessage, DEFAULT_WECOM_SESSION_MODE } from '../src/im/wecom/config/session-mode.js';
@@ -424,5 +425,196 @@ describe('频道事件并发与保序', () => {
     await Promise.all([p1, p2]);
     expect(received).toEqual(['ok']);
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('同进程双 Bot 接收同一帖子与回复时各自独立去重并送达', async () => {
+    const botA = deps({ botId: 'bot-a' });
+    const botB = deps({ botId: 'bot-b' });
+
+    const postEvt = event({ msgid: 'msg-post-1' });
+    const postAtEvt = event({
+      msgid: 'msg-post-at-1',
+      event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: POST } },
+    });
+    const repEvt = replyEvent('msg-reply-1', 'reply-1');
+
+    await handleWecomTopicEvent(postEvt, botA.deps);
+    await handleWecomTopicEvent(postAtEvt, botA.deps);
+    await handleWecomTopicEvent(postEvt, botB.deps);
+    await handleWecomTopicEvent(postAtEvt, botB.deps);
+
+    await handleWecomTopicEvent(repEvt, botA.deps);
+    await handleWecomTopicEvent(repEvt, botB.deps);
+
+    expect(botA.received.map(m => m.topicReplyId ?? 'post')).toEqual(['post', 'reply-1']);
+    expect(botB.received.map(m => m.topicReplyId ?? 'post')).toEqual(['post', 'reply-1']);
+  });
+
+  it('Bot A 自回环忽略自己发的帖子后，同进程 Bot B 仍能正常接收该帖子', async () => {
+    const sharedRequest = vi.fn(async () => ({
+      errcode: 0,
+      post_list: [{
+        post_id: POST,
+        content: 'Bot A 发的同步通知',
+        creator: { type: 1, aibotid: 'bot-a' },
+      }],
+    })) as unknown as WecomTopicDeps['request'];
+
+    const botA = deps({ botId: 'bot-a', request: sharedRequest });
+    const botB = deps({ botId: 'bot-b', request: sharedRequest });
+
+    await handleWecomTopicEvent(event({ msgid: 'msg-a', aibotid: 'bot-a' }), botA.deps);
+    await handleWecomTopicEvent(event({ msgid: 'msg-b', aibotid: 'bot-b' }), botB.deps);
+
+    expect(botA.received).toHaveLength(0);
+    expect(botB.received).toHaveLength(1);
+    expect(botB.received[0].text).toBe('Bot A 发的同步通知');
+  });
+
+  it('同进程双 Bot 处理同一帖子时串行链互不阻塞', async () => {
+    let releaseA: (() => void) | undefined;
+    const gateA = new Promise<void>(resolve => { releaseA = resolve; });
+    const botA = deps({
+      botId: 'bot-a',
+      request: (async () => {
+        await gateA;
+        return {
+          errcode: 0,
+          post_list: [{ post_id: POST, content: '给 A 的正文', creator: { type: 0, userid: 'user-1' } }],
+        };
+      }) as unknown as WecomTopicDeps['request'],
+    });
+    const botB = deps({ botId: 'bot-b' });
+
+    const pA = handleWecomTopicEvent(event({ msgid: 'msg-a', aibotid: 'bot-a' }), botA.deps);
+    // Bot A 仍在阻塞等待拉取，Bot B 处理同一帖子应立即完成而非排队等待 A。
+    const pB = handleWecomTopicEvent(event({ msgid: 'msg-b', aibotid: 'bot-b' }), botB.deps);
+    const botBStatus = await Promise.race([
+      pB.then(() => 'done'),
+      new Promise<'blocked'>(resolve => setTimeout(() => resolve('blocked'), 200)),
+    ]);
+
+    try {
+      expect(botBStatus).toBe('done');
+      expect(botB.received).toHaveLength(1);
+      expect(botA.received).toHaveLength(0);
+    } finally {
+      releaseA!();
+      await Promise.all([pA, pB]);
+    }
+    expect(botA.received).toHaveLength(1);
+  });
+
+  it('下游 receive 抛错时释放去重键，重投可成功且不毒化同帖后续串行链', async () => {
+    let attempts = 0;
+    const delivered: string[] = [];
+    const { deps: d } = deps({
+      receive: async (message) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('downstream temporary failure');
+        delivered.push(message.topicReplyId ?? 'post');
+      },
+    });
+
+    // 同帖三个事件连续排队：首次原帖下游失败 -> companion 重投原帖 -> 后续回复。
+    const pFail = handleWecomTopicEvent(event({ msgid: 'msg-1' }), d);
+    const pRetry = handleWecomTopicEvent(event({
+      msgid: 'msg-2',
+      event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: POST } },
+    }), d);
+    const pReply = handleWecomTopicEvent(replyEvent('msg-3', 'reply-1'), d);
+
+    await expect(pFail).rejects.toThrow('downstream temporary failure');
+    await Promise.all([pRetry, pReply]);
+
+    expect(attempts).toBe(3);
+    expect(delivered).toEqual(['post', 'reply-1']);
+  });
+});
+
+describe('去重表容量上限保护', () => {
+  it('未过期条目超过上限时按插入顺序淘汰最早条目，未淘汰条目仍保持去重', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      const { deps: d, received } = deps({ postEmoji: undefined });
+      for (let i = 0; i < WECOM_TOPIC_MAX_SEEN_ENTRIES; i += 1) {
+        await handleWecomTopicEvent(event({
+          msgid: `msg-${i}`,
+          event: { eventtype: 'topic_event', topic_event: { type: 1, post_id: `post-${i}` } },
+        }), d);
+      }
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES);
+
+      // 插入第 MAX + 1 条，触发淘汰最早的 post-0。
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-overflow',
+        event: { eventtype: 'topic_event', topic_event: { type: 1, post_id: 'post-overflow' } },
+      }), d);
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES + 1);
+
+      // post-1 尚未被淘汰，重投仍被去重。
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-dup-1',
+        event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: 'post-1' } },
+      }), d);
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES + 1);
+
+      // post-0 已被淘汰，重投会再次被受理。
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-reenter-0',
+        event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: 'post-0' } },
+      }), d);
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES + 2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('插入前先淘汰过期条目，避免容量检查误淘汰尚未过期的最早条目', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const { deps: d, received } = deps({ postEmoji: undefined });
+
+      // t=1_000_000 写入 1 条旧条目。
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-old',
+        event: { eventtype: 'topic_event', topic_event: { type: 1, post_id: 'post-old' } },
+      }), d);
+
+      // t=1_030_000 填满剩余容量（MAX - 1 条）。
+      now = 1_030_000;
+      for (let i = 0; i < WECOM_TOPIC_MAX_SEEN_ENTRIES - 1; i += 1) {
+        await handleWecomTopicEvent(event({
+          msgid: `msg-fresh-${i}`,
+          event: { eventtype: 'topic_event', topic_event: { type: 1, post_id: `post-fresh-${i}` } },
+        }), d);
+      }
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES);
+
+      // t=1_061_000：post-old 已超 60s TTL 过期，但 post-fresh-0 仅过 31s 未过期。
+      now = 1_061_000;
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-extra',
+        event: { eventtype: 'topic_event', topic_event: { type: 1, post_id: 'post-extra' } },
+      }), d);
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES + 1);
+
+      // post-old 先被 TTL 清理，容量回到上限内，post-fresh-0 不应被误淘汰。
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-fresh-0-dup',
+        event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: 'post-fresh-0' } },
+      }), d);
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES + 1);
+
+      // 已过期的 post-old 可以重新受理。
+      await handleWecomTopicEvent(event({
+        msgid: 'msg-old-reenter',
+        event: { eventtype: 'topic_at_bot', topic_at_bot: { post_id: 'post-old' } },
+      }), d);
+      expect(received).toHaveLength(WECOM_TOPIC_MAX_SEEN_ENTRIES + 2);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

@@ -52,17 +52,31 @@ export const WECOM_TOPIC_EMOJI_DONE = 3;
 
 /**
  * 同一条帖子/回复可能先推 `topic_event` 再推 `topic_at_bot`（msgid 不同）。
- * 以 topic/post/reply 三元组做短 TTL 去重，避免同一内容触发两次任务。
+ * 以 botId + topic/post/reply 做短 TTL 去重，避免同一内容触发两次任务，
+ * 同时隔离同进程多企微 Bot 共处同一频道时的事件状态。
  */
 const seen = new Map<string, number>();
 const SEEN_TTL_MS = 60_000;
+export const WECOM_TOPIC_MAX_SEEN_ENTRIES = 10_000;
 
 function seenBefore(key: string): boolean {
   const now = Date.now();
+  // Map 按插入顺序保存时间戳，从队头淘汰已过期条目即可；若发生时钟回拨，
+  // 下方命中分支仍会对目标键单独校验 TTL。
   for (const [k, at] of seen) {
     if (now - at > SEEN_TTL_MS) seen.delete(k);
+    else break;
   }
-  if (seen.has(key)) return true;
+  const existing = seen.get(key);
+  if (existing !== undefined) {
+    if (now - existing <= SEEN_TTL_MS) return true;
+    seen.delete(key);
+  }
+  while (seen.size >= WECOM_TOPIC_MAX_SEEN_ENTRIES) {
+    const oldest = seen.keys().next().value;
+    if (oldest === undefined) break;
+    seen.delete(oldest);
+  }
   seen.set(key, now);
   return false;
 }
@@ -170,7 +184,7 @@ function num(value: unknown): number {
  */
 const postChains = new Map<string, Promise<void>>();
 
-function topicContainerKey(raw: Record<string, unknown>): string {
+function topicContainerKey(raw: Record<string, unknown>, botId: string): string {
   const topicId = text(raw.topic_id);
   if (!topicId) return '';
   const event = asRecord(raw.event);
@@ -179,11 +193,11 @@ function topicContainerKey(raw: Record<string, unknown>): string {
     : eventtype === 'topic_reply_event' ? 'topic_reply_event'
       : eventtype === 'topic_at_bot' ? 'topic_at_bot' : '';
   const postId = sub ? text(asRecord(event[sub]).post_id) : '';
-  return postId ? `${topicId}/${postId}` : '';
+  return postId ? `${botId}\0${topicId}/${postId}` : '';
 }
 
 /**
- * 频道事件入口：按帖子串行化后交给 {@link processWecomTopicEvent}。
+ * 频道事件入口：按 botId + 帖子串行化后交给 {@link processWecomTopicEvent}。
  * 并发到达的同三元组 companion（topic_event + topic_at_bot）会排在首个事件之后，
  * 等它落定再判重：成功则跳过，失败释放键后由 companion 重试，不会被同步去重吞掉。
  */
@@ -191,7 +205,7 @@ export function handleWecomTopicEvent(
   raw: Record<string, unknown>,
   deps: WecomTopicDeps,
 ): Promise<void> {
-  const key = topicContainerKey(raw);
+  const key = topicContainerKey(raw, deps.botId);
   if (!key) return processWecomTopicEvent(raw, deps);
   const previous = postChains.get(key) ?? Promise.resolve();
   const job = previous.then(() => processWecomTopicEvent(raw, deps));
@@ -250,7 +264,7 @@ async function processWecomTopicEvent(
   }
   if (!postId) return;
 
-  const dedupKey = `${topicId}/${postId}/${replyId}`;
+  const dedupKey = `${deps.botId}\0${topicId}/${postId}/${replyId}`;
   if (seenBefore(dedupKey)) return;
 
   let node: TopicNode | undefined;
@@ -327,5 +341,10 @@ async function processWecomTopicEvent(
     deps.log?.(`[topic] 贴表情失败: ${(error as Error).message}`);
   }
 
-  await deps.receive(message);
+  try {
+    await deps.receive(message);
+  } catch (error) {
+    forgetSeen(dedupKey);
+    throw error;
+  }
 }
