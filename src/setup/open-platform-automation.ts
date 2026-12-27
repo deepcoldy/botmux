@@ -1,7 +1,20 @@
 /** Developer-console fallback for setup, platform configuration and permission recovery. */
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import qrcode from 'qrcode-terminal';
@@ -527,13 +540,73 @@ export function bytedcliFeishuSessionFilePath(homeDir = homedir()): string {
   return join(homeDir, '.local', 'share', 'bytedcli', 'data', 'feishu_session.json');
 }
 
-export function readStoredCookiesFromSessionFile(filePath: string): StoredCookie[] | null {
-  if (!existsSync(filePath)) return null;
-  let parsed: unknown;
+const OFFICIAL_FEISHU_LARK_BASE_DOMAINS = ['feishu.cn', 'larkoffice.com', 'larksuite.com'] as const;
+const OFFICIAL_OPEN_PLATFORM_HOSTS = new Set([
+  'open.feishu.cn',
+  'open.larkoffice.com',
+  'open.larksuite.com',
+]);
+
+function parseHttpsOfficialUrl(input: string | URL): URL | null {
+  let parsed: URL;
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    parsed = input instanceof URL ? new URL(input.toString()) : new URL(input);
   } catch {
     return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port !== '') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.startsWith('.') || host.endsWith('.')) return null;
+  return parsed;
+}
+
+/**
+ * 校验飞书/Lark 官方认证与跳转目标 URL：强制 `https:`、默认端口、无内嵌凭据，
+ * 且主机名必须属于飞书/Lark 官方根域（`feishu.cn` / `larkoffice.com` / `larksuite.com`）或其子域。
+ */
+export function isAllowedFeishuAuthUrl(url: string | URL): boolean {
+  const parsed = parseHttpsOfficialUrl(url);
+  if (!parsed) return false;
+  const host = parsed.hostname.toLowerCase();
+  return OFFICIAL_FEISHU_LARK_BASE_DOMAINS.some(
+    base => host === base || host.endsWith(`.${base}`),
+  );
+}
+
+/**
+ * 校验飞书/Lark 开放平台控制台 Origin：强制 `https:`、默认端口、无内嵌凭据，
+ * 且主机名必须为官方开放平台控制台域名。
+ */
+export function isAllowedOpenPlatformOrigin(url: string | URL): boolean {
+  const parsed = parseHttpsOfficialUrl(url);
+  if (!parsed) return false;
+  return OFFICIAL_OPEN_PLATFORM_HOSTS.has(parsed.hostname.toLowerCase());
+}
+
+export function readStoredCookiesFromSessionFile(filePath: string): StoredCookie[] | null {
+  const openFlags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, openFlags);
+  } catch {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return null;
+    parsed = JSON.parse(readFileSync(fd, 'utf-8'));
+  } catch {
+    return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failures on read-only fd.
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const cookies = (parsed as { cookies?: unknown }).cookies;
@@ -547,30 +620,52 @@ export function readStoredCookiesFromBytedcliSession(filePath: string): StoredCo
 
 export function writeStoredCookiesToSessionFile(filePath: string, cookies: StoredCookie[]): void {
   const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = join(dir, `.${basename(filePath)}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`);
+  const payload = JSON.stringify({ cookies: pruneExpiredCookies(cookies) }, null, 2);
+  const createFlags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  let tmpCreated = false;
   try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Best-effort on non-POSIX filesystems.
-  }
-  const tmpPath = join(dir, `.${basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
-  try {
-    writeFileSync(tmpPath, JSON.stringify({ cookies: pruneExpiredCookies(cookies) }, null, 2), {
-      encoding: 'utf-8',
-      mode: 0o600,
-    });
-    renameSync(tmpPath, filePath);
-  } finally {
+    fd = openSync(tmpPath, createFlags, 0o600);
+    tmpCreated = true;
+    writeFileSync(fd, payload, 'utf-8');
     try {
-      unlinkSync(tmpPath);
+      fchmodSync(fd, 0o600);
     } catch {
-      // Ignore.
+      // Best-effort on non-POSIX filesystems.
     }
-  }
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    // Best-effort on non-POSIX filesystems.
+    closeSync(fd);
+    fd = undefined;
+    try {
+      const existing = lstatSync(filePath);
+      if (existing.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink session file: ${filePath}`);
+      }
+      if (!existing.isFile()) {
+        throw new Error(`Refusing to overwrite non-regular session file: ${filePath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    renameSync(tmpPath, filePath);
+    tmpCreated = false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore.
+      }
+    }
+    if (tmpCreated) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore.
+      }
+    }
   }
 }
 
@@ -1029,20 +1124,65 @@ function mergeApprovalCandidates(
 const openPlatformAppQueues = new Map<string, Promise<void>>();
 const openPlatformAppLockContext = new AsyncLocalStorage<string>();
 
+export interface OpenPlatformAppLockOptions {
+  signal?: AbortSignal;
+}
+
+function waitForPromiseOrAbort(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new FeishuWebSessionError('用户已取消操作', 'aborted'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new FeishuWebSessionError('用户已取消操作', 'aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Serialize one app's draft mutation AND its approvalDeferredScopes persistence.
  * The async-context reentrant fast path lets callers wrap `automateOpenPlatformSetup`
  * together with result persistence without deadlocking on the lock it takes internally.
  */
-export async function withOpenPlatformAppLock<T>(appId: string, fn: () => Promise<T>): Promise<T> {
+export async function withOpenPlatformAppLock<T>(
+  appId: string,
+  fn: () => Promise<T>,
+  opts: OpenPlatformAppLockOptions = {},
+): Promise<T> {
+  const signal = opts.signal;
+  throwIfAborted(signal);
   if (openPlatformAppLockContext.getStore() === appId) return fn();
   const prev = openPlatformAppQueues.get(appId) ?? Promise.resolve();
   let release!: () => void;
   const next = new Promise<void>(resolve => { release = resolve; });
   const tail = prev.then(() => next);
   openPlatformAppQueues.set(appId, tail);
-  await prev;
+  void tail.finally(() => {
+    if (openPlatformAppQueues.get(appId) === tail) {
+      openPlatformAppQueues.delete(appId);
+    }
+  });
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    release();
+  };
   try {
+    await waitForPromiseOrAbort(prev, signal);
+    throwIfAborted(signal);
     return await openPlatformAppLockContext.run(appId, async () => {
       const safeId = appId.replace(/[^A-Za-z0-9_-]/g, '_');
       const lockDir = join(homedir(), '.botmux', 'data', 'locks');
@@ -1054,13 +1194,14 @@ export async function withOpenPlatformAppLock<T>(appId: string, fn: () => Promis
         // Read-only / restricted filesystem: retain in-process FIFO exclusion.
       }
       if (!canFileLock) return await fn();
-      return await withFileLock(join(lockDir, `open-platform-${safeId}`), fn, { maxWaitMs: 120_000 });
+      return await withFileLock(
+        join(lockDir, `open-platform-${safeId}`),
+        fn,
+        { maxWaitMs: 120_000, ...(signal ? { signal } : {}) },
+      );
     });
   } finally {
-    release();
-    if (openPlatformAppQueues.get(appId) === tail) {
-      openPlatformAppQueues.delete(appId);
-    }
+    releaseOnce();
   }
 }
 
@@ -1798,7 +1939,7 @@ export async function prepareFeishuWebSession(
   }
   if (!options.forceQrLogin) {
     const cached = readStoredCookiesFromSessionFile(sessionFile);
-    if (cached && cached.length > 0 && await validateFeishuWebSession(cached, fetcher)) {
+    if (cached && cached.length > 0 && await validateFeishuWebSession(cached, fetcher, options.signal)) {
       if (options.signal?.aborted) {
         return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
       }
@@ -1809,6 +1950,9 @@ export async function prepareFeishuWebSession(
         cookies: cached,
         cookieCount: cached.length,
       };
+    }
+    if (options.signal?.aborted) {
+      return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
     }
   }
 
@@ -1842,8 +1986,14 @@ export async function prepareFeishuWebSession(
 
   const fallbackSessionFile = options.bytedcliFallbackSessionFilePath ?? bytedcliFeishuSessionFilePath();
   if (!options.forceQrLogin && !options.disableBytedcliFallback) {
+    if (options.signal?.aborted) {
+      return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
+    }
     const fallback = readStoredCookiesFromBytedcliSession(fallbackSessionFile);
-    if (fallback && fallback.length > 0 && await validateFeishuWebSession(fallback, fetcher)) {
+    if (fallback && fallback.length > 0 && await validateFeishuWebSession(fallback, fetcher, options.signal)) {
+      if (options.signal?.aborted) {
+        return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
+      }
       // The validated in-memory cookies are sufficient for this batch. Cache
       // persistence is only an optimization for the next call and must not turn
       // a usable silent fallback into login_required / a filesystem exception.
@@ -1856,6 +2006,9 @@ export async function prepareFeishuWebSession(
         cookies: fallback,
         cookieCount: fallback.length,
       };
+    }
+    if (options.signal?.aborted) {
+      return { ok: false, reason: 'aborted', message: '用户已取消操作', sessionFile };
     }
   }
 
@@ -1928,7 +2081,8 @@ export async function automateOpenPlatformSetup(
 
   const sessionFile = preparedSession.sessionFile;
   const session = new MutableCookieJar(preparedSession.cookies);
-  return withOpenPlatformAppLock(options.appId, async () => {
+  try {
+  return await withOpenPlatformAppLock(options.appId, async () => {
   const defaultOrigin = 'https://open.feishu.cn';
   const defaultAppHome = `${defaultOrigin}/app/${options.appId}`;
   // The botmux-managed Feishu Web login yields reusable cookies, not Open
@@ -1944,17 +2098,54 @@ export async function automateOpenPlatformSetup(
   let approvalDisabledRefreshToken: boolean | undefined;
   let approvalCompatibility: ApprovalCompatibilityOutcome | undefined;
   try {
-    const authPage = await session.fetchTextWithUrl(fetcher, `${defaultAppHome}/auth`);
+    const authPage = await session.fetchTextWithUrl(fetcher, `${defaultAppHome}/auth`, options.signal);
+    const authCsrf = extractOpenPlatformCsrfToken(authPage.text);
+    if (!isAllowedOpenPlatformOrigin(authPage.finalUrl)) {
+      if (isAllowedFeishuAuthUrl(authPage.finalUrl) && !authCsrf) {
+        return {
+          ok: false,
+          reason: 'missing_csrf',
+          message:
+            'Feishu session 可读取，但开放平台页面没有返回 window.csrfToken；可能需要在浏览器完成开放平台登录',
+          sessionFile,
+          redirectConfigured: false,
+        };
+      }
+      throw new Error(`开放平台页面重定向到不受信任的来源: ${authPage.finalUrl}`);
+    }
     apiOrigin = new URL(authPage.finalUrl).origin;
     appHome = `${apiOrigin}/app/${options.appId}`;
-    csrfToken = extractOpenPlatformCsrfToken(authPage.text);
+    csrfToken = authCsrf;
     if (!csrfToken) {
-      const homePage = await session.fetchTextWithUrl(fetcher, appHome);
+      const homePage = await session.fetchTextWithUrl(fetcher, appHome, options.signal);
+      const homeCsrf = extractOpenPlatformCsrfToken(homePage.text);
+      if (!isAllowedOpenPlatformOrigin(homePage.finalUrl)) {
+        if (isAllowedFeishuAuthUrl(homePage.finalUrl) && !homeCsrf) {
+          return {
+            ok: false,
+            reason: 'missing_csrf',
+            message:
+              'Feishu session 可读取，但开放平台页面没有返回 window.csrfToken；可能需要在浏览器完成开放平台登录',
+            sessionFile,
+            redirectConfigured: false,
+          };
+        }
+        throw new Error(`开放平台页面重定向到不受信任的来源: ${homePage.finalUrl}`);
+      }
       apiOrigin = new URL(homePage.finalUrl).origin;
       appHome = `${apiOrigin}/app/${options.appId}`;
-      csrfToken = extractOpenPlatformCsrfToken(homePage.text);
+      csrfToken = homeCsrf;
     }
   } catch (err: any) {
+    if (options.signal?.aborted || (err instanceof FeishuWebSessionError && err.reason === 'aborted')) {
+      return {
+        ok: false,
+        reason: 'aborted',
+        message: '用户已取消操作',
+        sessionFile,
+        redirectConfigured: false,
+      };
+    }
     return {
       ok: false,
       reason: 'network',
@@ -2820,7 +3011,12 @@ export async function automateOpenPlatformSetup(
           // 也一样会卡，见 versionPendingReview 的注释）。不说清楚，用户看到「已提交发布」会
           // 以为 botmux 卡住了。只读回读，不撤回、不重提、不绕过审核。
           const review = await settleCommittedVersionReview(
-            postJson, options.appId, versionId, after, options.reviewSettleDelaysMs ?? DEFAULT_REVIEW_SETTLE_DELAYS_MS,
+            postJson,
+            options.appId,
+            versionId,
+            after,
+            options.reviewSettleDelaysMs ?? DEFAULT_REVIEW_SETTLE_DELAYS_MS,
+            options.signal,
           );
           if (review.versionStatus === CONSOLE_VERSION_STATUS_DRAFT) {
             // 人工可能在复查窗口内撤回。最终已回到草稿时不能沿用首读的 committed 结论，
@@ -2896,7 +3092,19 @@ export async function automateOpenPlatformSetup(
       ...(approvalDisabledRefreshToken ? { approvalDisabledRefreshToken: true } : {}),
     };
   }
-  });
+  }, { signal: options.signal });
+  } catch (err) {
+    if (options.signal?.aborted || (err instanceof FeishuWebSessionError && err.reason === 'aborted')) {
+      return {
+        ok: false,
+        reason: 'aborted',
+        message: '用户已取消操作',
+        sessionFile,
+        redirectConfigured: false,
+      };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -2973,10 +3181,21 @@ export async function createOpenPlatformApiClient(
   let referer = `${apiOrigin}/app`;
   let identity: FeishuWebSessionIdentity | undefined;
   try {
-    const page = await session.fetchTextWithUrl(fetcher, `${apiOrigin}/app`);
+    const page = await session.fetchTextWithUrl(fetcher, `${apiOrigin}/app`, defaultSignal);
+    const pageCsrf = extractOpenPlatformCsrfToken(page.text);
+    if (!isAllowedOpenPlatformOrigin(page.finalUrl)) {
+      if (isAllowedFeishuAuthUrl(page.finalUrl) && !pageCsrf) {
+        return {
+          ok: false,
+          reason: 'missing_csrf',
+          message: '开放平台页面没有返回 window.csrfToken；Web session 可能已过期或未完成开放平台登录',
+        };
+      }
+      throw new Error(`开放平台页面重定向到不受信任的来源: ${page.finalUrl}`);
+    }
     apiOrigin = new URL(page.finalUrl).origin;
     referer = page.finalUrl;
-    csrfToken = extractOpenPlatformCsrfToken(page.text);
+    csrfToken = pageCsrf;
     identity = extractOpenPlatformSessionIdentity(page.text) ?? undefined;
   } catch (err) {
     return { ok: false, reason: 'network', message: `读取开放平台页面失败: ${safeErrorMessage(err)}` };
@@ -3977,12 +4196,19 @@ export async function fetchOpenPlatformAppSecret(
   return result.appSecret;
 }
 
-async function validateFeishuWebSession(cookies: StoredCookie[], fetcher: typeof fetch): Promise<boolean> {
-  if (cookies.length === 0) return false;
+async function validateFeishuWebSession(
+  cookies: StoredCookie[],
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (cookies.length === 0 || signal?.aborted) return false;
   const session = new MutableCookieJar(cookies);
   try {
-    const response = await session.fetchRaw(fetcher, `${ASK_FEISHU_ORIGIN}/`, { method: 'GET' });
-    if (!response.ok) return false;
+    const response = await session.fetchRaw(fetcher, `${ASK_FEISHU_ORIGIN}/`, {
+      method: 'GET',
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok || signal?.aborted) return false;
     const text = await response.text();
     return !isFeishuLoginLikeValue(text);
   } catch {
@@ -3992,59 +4218,97 @@ async function validateFeishuWebSession(cookies: StoredCookie[], fetcher: typeof
 
 async function loginFeishuWebSession(fetcher: typeof fetch, options: FeishuWebSessionOptions): Promise<StoredCookie[]> {
   throwIfAborted(options.signal);
-  const session = new MutableCookieJar([]);
-  const redirectUrl = `${ASK_FEISHU_ORIGIN}/`;
-  // Implements Feishu Web QR session login directly: initialize
-  // `/accounts/qrlogin/init`, poll `/accounts/qrlogin/polling`, follow the
-  // returned cross-login URI, then persist the resulting cookie jar privately.
-  const qrInit = await initFeishuQrLogin(session, fetcher, redirectUrl, options.signal);
-  throwIfAborted(options.signal);
-  const qrPayload = buildFeishuQrPayload(qrInit.token);
-  const qrText = await renderTerminalQr(qrPayload);
-  throwIfAborted(options.signal);
-  const onQrCode = options.onQrCode ?? defaultPrintFeishuQrCode;
-  await onQrCode({ qrText, qrPayload });
-
   const pollIntervalMs = options.pollIntervalMs ?? 1500;
   const maxWaitMs = options.maxWaitMs ?? 120_000;
-  const start = Date.now();
-  let lastStatusMessage = '';
-  let scanConfirmationEmitted = false;
-  for (;;) {
-    throwIfAborted(options.signal);
-    if (Date.now() - start > maxWaitMs) {
-      throw new FeishuWebSessionError('等待飞书扫码超时', 'timeout');
-    }
+  const timeoutError = new FeishuWebSessionError('等待飞书扫码超时', 'timeout');
+  const timeoutController = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    timeoutController.abort(timeoutError);
+  }, maxWaitMs);
+  deadlineTimer.unref?.();
+  const effectiveSignal = options.signal
+    ? AbortSignal.any([options.signal, timeoutController.signal])
+    : timeoutController.signal;
 
-    const poll = await pollFeishuQrLogin(session, fetcher, qrInit.flowKey, options.signal);
-    throwIfAborted(options.signal);
-    if (poll.status === 2 && !scanConfirmationEmitted) {
-      scanConfirmationEmitted = true;
-      await options.onQrScanConfirmed?.({ confirmedAt: Date.now() });
+  const throwIfLoginStopped = (): void => {
+    if (options.signal?.aborted) {
+      throw new FeishuWebSessionError('用户已取消扫码登录', 'aborted');
     }
-    if (poll.nextStep === 'enter_app') {
-      if (poll.crossLoginUri) {
-        await session.fetchRaw(fetcher, poll.crossLoginUri, { method: 'GET', ...(options.signal ? { signal: options.signal } : {}) });
-      }
-      await session.fetchRaw(fetcher, redirectUrl, { method: 'GET', ...(options.signal ? { signal: options.signal } : {}) });
-      throwIfAborted(options.signal);
-      const cookies = session.toJSON();
-      if (!await validateFeishuWebSession(cookies, fetcher)) {
-        throw new FeishuWebSessionError('飞书扫码已完成，但没有拿到可复用的 Web session', 'invalid_session');
-      }
-      throwIfAborted(options.signal);
-      return cookies;
+    if (timeoutController.signal.aborted) {
+      throw timeoutError;
     }
+  };
+  const isAbortLikeError = (err: unknown): boolean =>
+    err === timeoutError
+    || (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+    || (err instanceof FeishuWebSessionError && err.reason === 'aborted');
 
-    const statusMessage = mapFeishuQrPollingStatus(poll.status);
-    if (options.onStatus && statusMessage !== lastStatusMessage) {
-      lastStatusMessage = statusMessage;
-      await options.onStatus(statusMessage);
+  const session = new MutableCookieJar([]);
+  const redirectUrl = `${ASK_FEISHU_ORIGIN}/`;
+  try {
+    // Implements Feishu Web QR session login directly: initialize
+    // `/accounts/qrlogin/init`, poll `/accounts/qrlogin/polling`, follow the
+    // returned cross-login URI, then persist the resulting cookie jar privately.
+    const qrInit = await initFeishuQrLogin(session, fetcher, redirectUrl, effectiveSignal);
+    throwIfLoginStopped();
+    const qrPayload = buildFeishuQrPayload(qrInit.token);
+    const qrText = await renderTerminalQr(qrPayload);
+    throwIfLoginStopped();
+    const onQrCode = options.onQrCode ?? defaultPrintFeishuQrCode;
+    await onQrCode({ qrText, qrPayload });
+
+    let lastStatusMessage = '';
+    let scanConfirmationEmitted = false;
+    for (;;) {
+      throwIfLoginStopped();
+
+      const poll = await pollFeishuQrLogin(session, fetcher, qrInit.flowKey, effectiveSignal);
+      throwIfLoginStopped();
+      if (poll.status === 2 && !scanConfirmationEmitted) {
+        scanConfirmationEmitted = true;
+        await options.onQrScanConfirmed?.({ confirmedAt: Date.now() });
+      }
+      if (poll.nextStep === 'enter_app') {
+        if (poll.crossLoginUri) {
+          if (!isAllowedFeishuAuthUrl(poll.crossLoginUri)) {
+            throw new FeishuWebSessionError(
+              `拒绝访问非官方飞书登录跳转地址: ${poll.crossLoginUri}`,
+              'login_failed',
+            );
+          }
+          await session.fetchRaw(fetcher, poll.crossLoginUri, { method: 'GET', signal: effectiveSignal });
+        }
+        await session.fetchRaw(fetcher, redirectUrl, { method: 'GET', signal: effectiveSignal });
+        throwIfLoginStopped();
+        const cookies = session.toJSON();
+        if (!await validateFeishuWebSession(cookies, fetcher, effectiveSignal)) {
+          throwIfLoginStopped();
+          throw new FeishuWebSessionError('飞书扫码已完成，但没有拿到可复用的 Web session', 'invalid_session');
+        }
+        throwIfLoginStopped();
+        return cookies;
+      }
+
+      const statusMessage = mapFeishuQrPollingStatus(poll.status);
+      if (options.onStatus && statusMessage !== lastStatusMessage) {
+        lastStatusMessage = statusMessage;
+        await options.onStatus(statusMessage);
+      }
+      if (poll.status === 5) {
+        throw new FeishuWebSessionError('二维码已过期', 'qr_expired');
+      }
+      await sleep(pollIntervalMs, effectiveSignal);
     }
-    if (poll.status === 5) {
-      throw new FeishuWebSessionError('二维码已过期', 'qr_expired');
+  } catch (err) {
+    if (options.signal?.aborted) {
+      throw new FeishuWebSessionError('用户已取消扫码登录', 'aborted');
     }
-    await sleep(pollIntervalMs, options.signal);
+    if (timeoutController.signal.aborted && isAbortLikeError(err)) {
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    clearTimeout(deadlineTimer);
   }
 }
 
@@ -4226,6 +4490,24 @@ function isLikelyTransientNetworkError(err: unknown, depth = 0): boolean {
   return isLikelyTransientNetworkError((err as { cause?: unknown }).cause, depth + 1);
 }
 
+const SENSITIVE_CROSS_ORIGIN_HEADERS = [
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-csrf-token',
+  'x-flow-key',
+  'origin',
+  'referer',
+] as const;
+
+const REQUEST_BODY_HEADERS = [
+  'content-type',
+  'content-length',
+  'content-encoding',
+  'content-language',
+  'content-location',
+] as const;
+
 class MutableCookieJar {
   private cookies: StoredCookie[];
 
@@ -4238,13 +4520,17 @@ class MutableCookieJar {
     return this.cookies.map(cookie => ({ ...cookie }));
   }
 
-  async fetchText(fetcher: typeof fetch, url: string): Promise<string> {
-    const response = await this.fetchRaw(fetcher, url, { method: 'GET' });
+  async fetchText(fetcher: typeof fetch, url: string, signal?: AbortSignal): Promise<string> {
+    const response = await this.fetchRaw(fetcher, url, { method: 'GET', ...(signal ? { signal } : {}) });
     return await response.text();
   }
 
-  async fetchTextWithUrl(fetcher: typeof fetch, url: string): Promise<{ text: string; finalUrl: string }> {
-    const response = await this.fetchRaw(fetcher, url, { method: 'GET' });
+  async fetchTextWithUrl(
+    fetcher: typeof fetch,
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; finalUrl: string }> {
+    const response = await this.fetchRaw(fetcher, url, { method: 'GET', ...(signal ? { signal } : {}) });
     return {
       text: await response.text(),
       finalUrl: finalResponseUrl(response, url),
@@ -4259,6 +4545,9 @@ class MutableCookieJar {
     opts: { idempotent?: boolean } = {},
   ): Promise<Response> {
     let current = url;
+    let currentMethod = (init.method ?? 'GET').toUpperCase();
+    let currentBody = init.body;
+    const baseHeaders = new Headers(init.headers);
     let referer: string | undefined;
     // 幂等的 GET/HEAD：任意瞬态网络错误都可小步退避重试。
     // POST 全是 console 写操作或登录流程，传输错误时服务端可能已 commit（结果
@@ -4270,10 +4559,10 @@ class MutableCookieJar {
     // switch 设值、只读拉 Secret），从而与 GET/HEAD 同权：认全部瞬态错误。
     // 关键是预算**只此一层**——历史上这三处在外层另包了一轮 retry，与内层相乘
     // 成 9 次（实测 4.8s 退避）；预算集中在这里后总尝试恒为 3。
-    const method = (init.method ?? 'GET').toUpperCase();
-    const retryable = opts.idempotent === true || method === 'GET' || method === 'HEAD';
     for (let hop = 0; hop <= maxHops; hop += 1) {
-      const headers = new Headers(init.headers);
+      const retryable = opts.idempotent === true || currentMethod === 'GET' || currentMethod === 'HEAD';
+      const headers = new Headers(baseHeaders);
+      headers.delete('cookie');
       const cookieHeader = getCookieHeader(this.cookies, current);
       if (cookieHeader) headers.set('cookie', cookieHeader);
       headers.set('user-agent', headers.get('user-agent') ?? DEFAULT_BROWSER_USER_AGENT);
@@ -4283,7 +4572,13 @@ class MutableCookieJar {
       for (let attempt = 0; ; attempt += 1) {
         try {
           init.signal?.throwIfAborted();
-          response = await fetcher(current, { ...init, headers, redirect: 'manual' });
+          response = await fetcher(current, {
+            ...init,
+            method: currentMethod,
+            body: currentBody,
+            headers,
+            redirect: 'manual',
+          });
           break;
         } catch (err) {
           if (init.signal?.aborted) throw init.signal.reason;
@@ -4303,8 +4598,34 @@ class MutableCookieJar {
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
         if (!location) return response;
-        referer = current;
-        current = new URL(location, current).toString();
+        const prevUrl = new URL(current);
+        const nextUrl = new URL(location, current);
+        if (prevUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+          throw new Error(`Refusing insecure redirect downgrade from ${prevUrl.protocol} to ${nextUrl.protocol}`);
+        }
+        if (!isAllowedFeishuAuthUrl(nextUrl)) {
+          throw new Error(`Refusing redirect to untrusted origin: ${nextUrl.origin}`);
+        }
+        const crossOrigin = prevUrl.origin !== nextUrl.origin;
+        if (crossOrigin) {
+          for (const name of SENSITIVE_CROSS_ORIGIN_HEADERS) {
+            baseHeaders.delete(name);
+          }
+          referer = undefined;
+        } else {
+          referer = current;
+        }
+        if (
+          (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+          || ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
+        ) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+          for (const name of REQUEST_BODY_HEADERS) {
+            baseHeaders.delete(name);
+          }
+        }
+        current = nextUrl.toString();
         continue;
       }
       markFinalResponseUrl(response, current);
@@ -4689,13 +5010,22 @@ async function settleCommittedVersionReview(
   versionId: string,
   firstReadback: unknown,
   delaysMs: readonly number[],
+  signal?: AbortSignal,
 ): Promise<{ versionStatus: unknown; appVersion?: string }> {
   let record = findConsoleVersion(firstReadback, versionId);
   for (const delay of delaysMs) {
-    if (record?.versionStatus !== CONSOLE_VERSION_STATUS_IN_REVIEW) break;
-    await sleep(delay);
+    if (record?.versionStatus !== CONSOLE_VERSION_STATUS_IN_REVIEW || signal?.aborted) break;
     try {
-      record = findConsoleVersion(await postJson(`/developers/v1/app_version/list/${appId}`, {}), versionId) ?? record;
+      await sleep(delay, signal);
+    } catch {
+      break;
+    }
+    if (signal?.aborted) break;
+    try {
+      record = findConsoleVersion(
+        await postJson(`/developers/v1/app_version/list/${appId}`, {}, signal ? { signal } : {}),
+        versionId,
+      ) ?? record;
     } catch {
       break;
     }
@@ -4982,8 +5312,40 @@ function splitSetCookieHeader(header: string | null): string[] {
   return parts.filter(Boolean);
 }
 
-function parseSetCookie(responseUrl: string, header: string): StoredCookie | null {
+const COMMON_MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn', 'mil.cn',
+  'co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'net.uk',
+  'co.jp', 'ne.jp', 'or.jp', 'go.jp', 'ac.jp',
+  'com.hk', 'org.hk', 'gov.hk', 'edu.hk', 'net.hk',
+  'com.tw', 'org.tw', 'gov.tw', 'edu.tw', 'net.tw',
+  'com.sg', 'org.sg', 'gov.sg', 'edu.sg', 'net.sg',
+  'com.au', 'org.au', 'gov.au', 'edu.au', 'net.au',
+  'co.kr', 'or.kr', 'go.kr', 'ac.kr',
+  'com.br', 'org.br', 'gov.br', 'net.br',
+  'co.in', 'org.in', 'gov.in', 'net.in',
+]);
+
+function isIpLiteralHostname(hostname: string): boolean {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) return true;
+  return hostname.includes(':');
+}
+
+function isCookiePublicSuffix(domain: string): boolean {
+  const labels = domain.split('.');
+  if (labels.length < 2) return true;
+  if (labels.some(label => !label)) return true;
+  return COMMON_MULTI_LABEL_PUBLIC_SUFFIXES.has(domain);
+}
+
+function cookieDomainMatchesHost(requestHost: string, cookieDomain: string): boolean {
+  if (requestHost === cookieDomain) return true;
+  if (isIpLiteralHostname(requestHost) || isIpLiteralHostname(cookieDomain)) return false;
+  return requestHost.endsWith(`.${cookieDomain}`);
+}
+
+export function parseSetCookie(responseUrl: string, header: string): StoredCookie | null {
   const url = new URL(responseUrl);
+  const requestHost = url.hostname.toLowerCase();
   const parts = header.split(';').map(part => part.trim()).filter(Boolean);
   const first = parts.shift();
   if (!first) return null;
@@ -4992,19 +5354,19 @@ function parseSetCookie(responseUrl: string, header: string): StoredCookie | nul
   const cookie: StoredCookie = {
     name: first.slice(0, eq),
     value: first.slice(eq + 1),
-    domain: url.hostname,
+    domain: requestHost,
     path: '/',
     secure: false,
     httpOnly: false,
     hostOnly: true,
   };
+  let rawDomainAttr: string | undefined;
   for (const part of parts) {
     const partEq = part.indexOf('=');
     const key = (partEq >= 0 ? part.slice(0, partEq) : part).trim().toLowerCase();
     const value = partEq >= 0 ? part.slice(partEq + 1).trim() : '';
     if (key === 'domain' && value) {
-      cookie.domain = value.toLowerCase();
-      cookie.hostOnly = false;
+      rawDomainAttr = value;
     } else if (key === 'path' && value) {
       cookie.path = value;
     } else if (key === 'secure') {
@@ -5020,6 +5382,28 @@ function parseSetCookie(responseUrl: string, header: string): StoredCookie | nul
     } else if (key === 'samesite' && value) {
       cookie.sameSite = value;
     }
+  }
+  if (rawDomainAttr !== undefined) {
+    // RFC 6265 §5.2.3 & §5.3: strip at most one leading '.', reject public
+    // suffixes / single-label domains, and require requestHost to domain-match.
+    const normalizedDomain = rawDomainAttr.toLowerCase().replace(/^\./, '');
+    if (
+      !normalizedDomain
+      || normalizedDomain.startsWith('.')
+      || normalizedDomain.endsWith('.')
+      || normalizedDomain.includes('..')
+      || !/^[a-z0-9.-]+$/.test(normalizedDomain)
+    ) {
+      return null;
+    }
+    if (!isIpLiteralHostname(normalizedDomain) && isCookiePublicSuffix(normalizedDomain)) {
+      return null;
+    }
+    if (!cookieDomainMatchesHost(requestHost, normalizedDomain)) {
+      return null;
+    }
+    cookie.domain = normalizedDomain;
+    cookie.hostOnly = false;
   }
   return cookie;
 }
