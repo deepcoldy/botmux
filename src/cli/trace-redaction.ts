@@ -24,6 +24,9 @@ export const FEISHU_ID_EXACT_RE = /^(cli|ou|oc|on|omt|om)_[A-Za-z0-9_-]{1,128}$/
 const PATH_DELIM_CLASS = `\\s"'` + '`' + `<>()[\\]{},;:，。；！？（）【】「」`;
 const PATH_TAIL = `[^${PATH_DELIM_CLASS}]*`;
 const HOST_USER_SEG = `[^\\/${PATH_DELIM_CLASS}\\\\]+`;
+const WIN_PATH_SEP = `(?:\\\\{1,7}|\\/)`;
+const WIN_HOST_ROOT = `(?:[Uu][Ss][Ee][Rr][Ss]|[Pp][Rr][Oo][Gg][Rr][Aa][Mm][Dd][Aa][Tt][Aa]|[Tt][Ee][Mm][Pp])`;
+const WIN_PATH_TAIL = `(?:[^${PATH_DELIM_CLASS}\\\\]|\\\\(?!["']))*`;
 // Colon is allowed before the path (e.g. cwd:/Users/..., PATH=/opt/a:/srv/b)
 // while alphanumeric/dot/slash/backslash prefixes stay excluded so URL paths
 // such as https://example.com/opt/a remain intact.
@@ -32,7 +35,7 @@ const HOST_PATH_SOURCE =
     `\\/(?:Users|home|Volumes)\\/${HOST_USER_SEG}(?:\\/${PATH_TAIL})?` +
     `|\\/root(?:\\/${PATH_TAIL}|(?=$|[${PATH_DELIM_CLASS}]))` +
     `|\\/(?:srv|opt|mnt|var|etc|private|tmp)\\/${PATH_TAIL}` +
-  `)|(?<![A-Za-z0-9_\\\\])[A-Za-z]:\\\\(?:Users|ProgramData|Temp)\\\\[^\\s"'` + '`' + `<>()[\\]{},;]*`;
+  `)|(?<![A-Za-z0-9_./\\\\])(?:file:\\/{2,3})?[A-Za-z]:${WIN_PATH_SEP}${WIN_HOST_ROOT}${WIN_PATH_SEP}${WIN_PATH_TAIL}`;
 export const HOST_PATH_RE = new RegExp(HOST_PATH_SOURCE, 'g');
 
 const LS_OWNER_RE = /^([dlcbps-][rwxstST-]{9}[@+]?\s+\d+\s+)\S+(\s+)\S+/gm;
@@ -260,53 +263,115 @@ function isAsciiWhitespaceCode(code: number): boolean {
   return code === 32 || (code >= 9 && code <= 13);
 }
 
-function isWordCharCode(code: number): boolean {
+function isHorizontalWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9;
+}
+
+function isAsciiAlphaNumCode(code: number): boolean {
   return (code >= 65 && code <= 90)
     || (code >= 97 && code <= 122)
-    || (code >= 48 && code <= 57)
-    || code === 95;
+    || (code >= 48 && code <= 57);
 }
 
-function isPemLabelCharCode(code: number): boolean {
-  return (code >= 65 && code <= 90)
+function isPemLabelCharCode(upper: string, cur: number, fwd: number): boolean {
+  const code = upper.charCodeAt(cur);
+  if ((code >= 65 && code <= 90)
     || (code >= 48 && code <= 57)
-    || code === 32;
+    || code === 32
+    || code === 9
+    || code === 95) {
+    return true;
+  }
+  // Allow single hyphen inside labels (e.g. PRIVATE-KEY, PUTTY-USER-KEY-FILE-2,
+  // NIST P-256 PRIVATE KEY) while stopping at `--` closing fences (`-----`).
+  return code === 45 && cur > fwd && upper.charCodeAt(cur + 1) !== 45;
 }
 
-/** Linear-time PEM private/secret key header detector (replaces `/-{3,}\s*BEGIN\s+[A-Z0-9 ]{0,40}KEY\b/i`). */
+function endsWithPrivateOrSecretKeyword(upper: string, fwd: number, cur: number): boolean {
+  let end = cur;
+  while (end > fwd) {
+    const ch = upper.charCodeAt(end - 1);
+    if (isAsciiAlphaNumCode(ch)) break;
+    end -= 1;
+  }
+  for (const kw of ['PRIVATE', 'SECRET']) {
+    const kwStart = end - kw.length;
+    if (kwStart >= fwd
+      && upper.startsWith(kw, kwStart)
+      && (kwStart === fwd || !isAsciiAlphaNumCode(upper.charCodeAt(kwStart - 1)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesKeyTokenAt(upper: string, pos: number): boolean {
+  return pos + 3 <= upper.length
+    && upper.charCodeAt(pos) === 75
+    && upper.charCodeAt(pos + 1) === 69
+    && upper.charCodeAt(pos + 2) === 89
+    && (pos + 3 === upper.length || !isAsciiAlphaNumCode(upper.charCodeAt(pos + 3)));
+}
+
+function hasDashedPemPrefix(upper: string, keywordPos: number, allowNewline: boolean): boolean {
+  let back = keywordPos - 1;
+  while (back >= 0 && (allowNewline ? isAsciiWhitespaceCode(upper.charCodeAt(back)) : isHorizontalWhitespaceCode(upper.charCodeAt(back)))) {
+    back -= 1;
+  }
+  return back >= 2
+    && upper.charCodeAt(back) === 45
+    && upper.charCodeAt(back - 1) === 45
+    && upper.charCodeAt(back - 2) === 45;
+}
+
+function scanPemMarkerLabelForKey(upper: string, fwd: number, requirePrivateOrSecret: boolean): boolean {
+  const maxEnd = Math.min(upper.length, fwd + 43);
+  let cur = fwd;
+  while (cur < maxEnd) {
+    const ch = upper.charCodeAt(cur);
+    if (cur - fwd <= 40 && matchesKeyTokenAt(upper, cur)) {
+      if (!requirePrivateOrSecret || endsWithPrivateOrSecretKeyword(upper, fwd, cur)) {
+        return true;
+      }
+    }
+    if (ch === 10 || ch === 13) {
+      if (endsWithPrivateOrSecretKeyword(upper, fwd, cur)) {
+        let next = cur + 1;
+        while (next < upper.length && isAsciiWhitespaceCode(upper.charCodeAt(next))) next += 1;
+        if (next - fwd <= 40 && matchesKeyTokenAt(upper, next)) return true;
+      }
+      break;
+    }
+    if (!isPemLabelCharCode(upper, cur, fwd)) break;
+    cur += 1;
+  }
+  return false;
+}
+
+/** Linear-time PEM private/secret key header & footer detector. */
 export function hasPemKeyLeak(text: string): boolean {
   if (!text.includes('---')) return false;
   const upper = text.toUpperCase();
   let pos = upper.indexOf('BEGIN');
   while (pos !== -1) {
-    let back = pos - 1;
-    while (back >= 0 && isAsciiWhitespaceCode(upper.charCodeAt(back))) back -= 1;
-    if (back >= 2
-      && upper.charCodeAt(back) === 45
-      && upper.charCodeAt(back - 1) === 45
-      && upper.charCodeAt(back - 2) === 45) {
+    if (hasDashedPemPrefix(upper, pos, true)) {
       let fwd = pos + 5;
       while (fwd < upper.length && isAsciiWhitespaceCode(upper.charCodeAt(fwd))) fwd += 1;
-      if (fwd > pos + 5) {
-        const maxEnd = Math.min(upper.length, fwd + 43);
-        let cur = fwd;
-        while (cur < maxEnd) {
-          const ch = upper.charCodeAt(cur);
-          if (cur - fwd <= 40
-            && cur + 3 <= upper.length
-            && ch === 75
-            && upper.charCodeAt(cur + 1) === 69
-            && upper.charCodeAt(cur + 2) === 89
-            && (cur + 3 === upper.length || !isWordCharCode(upper.charCodeAt(cur + 3)))) {
-            return true;
-          }
-          if (!isPemLabelCharCode(ch)) break;
-          cur += 1;
-        }
-      }
+      if (fwd > pos + 5 && scanPemMarkerLabelForKey(upper, fwd, false)) return true;
       pos = upper.indexOf('BEGIN', fwd);
     } else {
       pos = upper.indexOf('BEGIN', pos + 5);
+    }
+  }
+  pos = upper.indexOf('END');
+  while (pos !== -1) {
+    if (hasDashedPemPrefix(upper, pos, false)) {
+      let fwd = pos + 3;
+      while (fwd < upper.length && isHorizontalWhitespaceCode(upper.charCodeAt(fwd))) fwd += 1;
+      if (fwd > pos + 3 && scanPemMarkerLabelForKey(upper, fwd, true)) return true;
+      pos = upper.indexOf('END', fwd);
+    } else {
+      pos = upper.indexOf('END', pos + 3);
     }
   }
   return false;
@@ -346,7 +411,7 @@ function looksLikeHostPath(value: string): boolean {
     || trimmed === '~'
     || trimmed.startsWith('~/')
     || /^file:\/\//i.test(trimmed)
-    || /^[A-Za-z]:\\/.test(trimmed);
+    || /^[A-Za-z]:[\\/]/.test(trimmed);
 }
 
 function looksLikeJsonContainer(trimmed: string): boolean {
@@ -614,8 +679,68 @@ function processEmbeddedJsonIdentityFields(
 }
 
 const SENDER_TAG_RE = /<sender\b[^>]{0,1024}>/g;
-const AT_TAG_RE = /<at\b[^>]{0,512}\b(?:user_id|open_id|id)\s*=\s*["'][^"']{1,128}["'][^>]{0,512}>([^<]{1,128})<\/at>/g;
-const TAG_ATTR_RE = /\b(name|sender_name|senderName|display_name|displayName|chat_name|chatName)\s*=\s*(["'])([^"']{0,256})\2/g;
+const AT_TAG_RE = /<at\b[^>]{0,512}\b(?:user_id|open_id|id)\s*=\s*(?:"[^">]{1,128}"|'[^'>]{1,128}'|(\\{1,7})"[^"\\>]{1,128}\1")[^>]{0,512}>([^<]{1,128})(<\\{0,7}\/at>)/g;
+const TAG_ATTR_RE = /\b(name|sender_name|senderName|display_name|displayName|chat_name|chatName)\s*=\s*(?:"((?:[^"\\>]|\\[^>\r\n]){0,256})"|'((?:[^'\\>]|\\[^>\r\n]){0,256})'|(\\{1,7})")/g;
+
+function decodeTagValue(raw: string, bsLen: number): string {
+  if (bsLen > 0) {
+    const level = escapeLevelFromBackslashes(bsLen);
+    return decodeEscapedString(raw, level > 0 ? level : 1).trim();
+  }
+  if (!raw.includes('\\')) return raw.trim();
+  return decodeJsonEscapesOnce(raw.replace(/\\'/g, "'")).trim();
+}
+
+function processTagAttributes(
+  tag: string,
+  keepNames: boolean,
+  onName: (kind: 'person' | 'chat', raw: string) => void,
+  replace: boolean,
+): string {
+  const attrRe = new RegExp(TAG_ATTR_RE.source, TAG_ATTR_RE.flags);
+  let out = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(tag)) !== null) {
+    const attr = match[1]!;
+    const dqVal = match[2];
+    const sqVal = match[3];
+    const escBs = match[4];
+    const isChat = attr === 'chat_name' || attr === 'chatName';
+    let rawVal: string;
+    let delim: string;
+    let matchEnd = match.index + match[0].length;
+    let bsLen = 0;
+    if (dqVal !== undefined) {
+      rawVal = dqVal;
+      delim = '"';
+    } else if (sqVal !== undefined) {
+      rawVal = sqVal;
+      delim = "'";
+    } else if (escBs !== undefined) {
+      bsLen = escBs.length;
+      const quoteStart = matchEnd - bsLen - 1;
+      const str = readEscapedJsonString(tag, quoteStart, escBs);
+      if (!str || !str.terminated || str.rawInner.length > 256) continue;
+      rawVal = str.rawInner;
+      delim = `${escBs}"`;
+      matchEnd = str.valueEnd;
+      attrRe.lastIndex = matchEnd;
+    } else {
+      continue;
+    }
+    if (isChat && keepNames) continue;
+    const decoded = decodeTagValue(rawVal, bsLen);
+    if (!decoded || PLACEHOLDER_RE.test(decoded)) continue;
+    onName(isChat ? 'chat' : 'person', decoded);
+    if (replace) {
+      out += tag.slice(cursor, match.index) + `${attr}=${delim}${isChat ? '<chat>' : '<person>'}${delim}`;
+      cursor = matchEnd;
+    }
+  }
+  if (!replace || cursor === 0) return tag;
+  return out + tag.slice(cursor);
+}
 
 function processIdentityTags(
   text: string,
@@ -626,24 +751,20 @@ function processIdentityTags(
   if (!text.includes('<')) return text;
   let result = text;
   if (result.includes('<sender')) {
-    result = result.replace(SENDER_TAG_RE, tag => tag.replace(TAG_ATTR_RE, (full, attr: string, quote: string, val: string) => {
-      const isChat = attr === 'chat_name' || attr === 'chatName';
-      if (isChat && keepNames) return full;
-      const trimmed = val.trim();
-      if (!trimmed || PLACEHOLDER_RE.test(trimmed)) return full;
-      onName(isChat ? 'chat' : 'person', trimmed);
-      return replace ? `${attr}=${quote}${isChat ? '<chat>' : '<person>'}${quote}` : full;
-    }));
+    result = result.replace(SENDER_TAG_RE, tag => processTagAttributes(tag, keepNames, onName, replace));
   }
   if (result.includes('<at')) {
-    result = result.replace(AT_TAG_RE, (full, inner: string) => {
-      const trimmed = inner.trim();
-      if (!trimmed || PLACEHOLDER_RE.test(trimmed)) return full;
-      onName('person', trimmed);
-      if (!replace) return full;
-      const closeIdx = full.lastIndexOf('</at>');
+    result = result.replace(AT_TAG_RE, (full, escBs: string | undefined, inner: string, closeTag: string) => {
       const openEnd = full.indexOf('>');
-      return `${full.slice(0, openEnd + 1)}<person>${full.slice(closeIdx)}`;
+      const openTagRaw = full.slice(0, openEnd + 1);
+      const openTag = processTagAttributes(openTagRaw, keepNames, onName, replace);
+      const decoded = decodeTagValue(inner, escBs ? escBs.length : 0);
+      if (!decoded || PLACEHOLDER_RE.test(decoded)) {
+        return replace && openTag !== openTagRaw ? `${openTag}${full.slice(openEnd + 1)}` : full;
+      }
+      onName('person', decoded);
+      if (!replace) return full;
+      return `${openTag}<person>${closeTag}`;
     });
   }
   return result;
@@ -672,11 +793,13 @@ function classifyNameFieldInObject(
   return undefined;
 }
 
-function toJsonUnicodeEscape(value: string): string {
+function toJsonUnicodeEscapePattern(value: string): string {
   let out = '';
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    out += code > 0x7f ? `\\u${code.toString(16).padStart(4, '0')}` : value[i]!;
+    out += code > 0x7f
+      ? `\\\\{1,7}u${code.toString(16).padStart(4, '0')}`
+      : escapeRegExp(value[i]!);
   }
   return out;
 }
@@ -688,7 +811,7 @@ function compileNameRegex(names: ReadonlySet<string>, unicodeEscaped = false): R
   for (const raw of sorted) {
     if (unicodeEscaped) {
       if (ASCII_ONLY_RE.test(raw)) continue;
-      parts.push(escapeRegExp(toJsonUnicodeEscape(raw)));
+      parts.push(toJsonUnicodeEscapePattern(raw));
       continue;
     }
     const escaped = escapeRegExp(raw);
@@ -935,7 +1058,7 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
       let text = input;
       if (chatRe) text = text.replace(chatRe, '<chat>');
       if (personRe) text = text.replace(personRe, '<person>');
-      if (text.includes('\\u')) {
+      if (text.includes('\\u') || text.includes('\\U')) {
         if (chatEscRe) text = text.replace(chatEscRe, '<chat>');
         if (personEscRe) text = text.replace(personEscRe, '<person>');
       }
@@ -1069,7 +1192,7 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
         chatRe.lastIndex = 0;
         if (chatRe.test(text)) throw new TraceRedactionLeakError('chat_name');
       }
-      if (text.includes('\\u')) {
+      if (text.includes('\\u') || text.includes('\\U')) {
         if (personEscRe) {
           personEscRe.lastIndex = 0;
           if (personEscRe.test(text)) throw new TraceRedactionLeakError('person_name');
