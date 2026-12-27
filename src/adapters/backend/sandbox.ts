@@ -32,7 +32,7 @@ import { mkdirSync, existsSync, writeFileSync, chmodSync, readdirSync, readFileS
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, isBunVirtualFsPath, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapSupportsRoBindFd, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
@@ -2364,6 +2364,79 @@ export function stageRelayMedia(staging: string, outbox: string, requestId: stri
   return dest;
 }
 
+export const MAX_OUTBOX_REQUEST_BYTES = 1024 * 1024;
+const OUTBOX_REQUEST_SUFFIX = '.req.json';
+const OUTBOX_REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export type ReadOutboxRequestFileResult =
+  | { ok: true; id: string; raw: string }
+  | {
+      ok: false;
+      id?: string;
+      reason: 'invalid_name' | 'open_failed' | 'not_regular_file' | 'too_large' | 'read_failed';
+      error: string;
+    };
+
+/**
+ * Safely read an outbox `<id>.req.json` file without blocking on FIFOs,
+ * following symlinks, or buffering unbounded data into memory.
+ *
+ * Mirrors {@link materializeOutboxFile}:
+ *  1. Strictly validates the request id (bounded safe chars, no `..`, no path separators).
+ *  2. Opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and `fstatSync(fd).isFile()`
+ *     so symlinks, FIFOs (no writer), directories and devices fail immediately.
+ *  3. Reads in bounded chunks up to `maxBytes` (default 1 MiB) and aborts as soon
+ *     as the limit is exceeded, always closing the descriptor in `finally`.
+ */
+export function readOutboxRequestFileSafe(
+  outbox: string,
+  name: string,
+  maxBytes: number = MAX_OUTBOX_REQUEST_BYTES,
+): ReadOutboxRequestFileResult {
+  if (typeof name !== 'string' || !name.endsWith(OUTBOX_REQUEST_SUFFIX)) {
+    return { ok: false, reason: 'invalid_name', error: 'request filename must end with .req.json' };
+  }
+  const id = name.slice(0, -OUTBOX_REQUEST_SUFFIX.length);
+  if (!OUTBOX_REQUEST_ID_RE.test(id) || id.includes('..')) {
+    return { ok: false, reason: 'invalid_name', error: 'request id contains invalid characters or path traversal' };
+  }
+  const limit = Number.isFinite(maxBytes) && maxBytes >= 0 ? Math.floor(maxBytes) : 0;
+  let fd: number;
+  try {
+    fd = openSync(join(outbox, name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch {
+    return { ok: false, id, reason: 'open_failed', error: 'request file could not be opened safely' };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      return { ok: false, id, reason: 'not_regular_file', error: 'request is not a regular file' };
+    }
+    if (stat.size > limit) {
+      return { ok: false, id, reason: 'too_large', error: `request exceeds ${limit} byte limit` };
+    }
+    const chunkSize = Math.min(64 * 1024, Math.max(1, limit + 1));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const maxRead = Math.min(buf.length, (limit - total) + 1);
+      const n = readSync(fd, buf, 0, maxRead, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > limit) {
+        return { ok: false, id, reason: 'too_large', error: `request exceeds ${limit} byte limit` };
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return { ok: true, id, raw: Buffer.concat(chunks, total).toString('utf8') };
+  } catch {
+    return { ok: false, id, reason: 'read_failed', error: 'failed to read request file' };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function materializeOutboxFile(outbox: string, name: string, dest: string): boolean {
   let fd: number;
   try { fd = openSync(join(outbox, name), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
@@ -2499,6 +2572,10 @@ export function startOutboxWatcher(
         }
       | { ok: false; error: string };
     cliPath?: string;
+    /** Optional executable override for the host re-exec child (tests). */
+    cliCommand?: string;
+    /** Optional byte ceiling for `<id>.req.json` reads (default MAX_OUTBOX_REQUEST_BYTES). */
+    maxRequestBytes?: number;
     /** Accept send routing flags (--top-level/--chat-id/--into). Only the
      *  file / scratch sandbox watchers set this; the credential-only relay
      *  keeps rejecting them. */
@@ -2516,8 +2593,14 @@ export function startOutboxWatcher(
   } = {},
 ): () => void {
   const cliInvocation = botmuxCliInvocation(opts.cliPath);
+  if (opts.cliCommand) {
+    cliInvocation.command = opts.cliCommand;
+    cliInvocation.args = opts.cliPath ? [opts.cliPath] : [];
+  }
   const authorize = opts.authorize;
   const inFlight = new Set<string>();
+  const activeChildren = new Set<ChildProcess>();
+  let stopped = false;
   // Host-private staging — a sibling of the outbox, NOT bound into the sandbox.
   const staging = join(dirname(outbox), 'relay-staging');
   // The pane can write inside the outbox; on macOS it could also try to replace
@@ -2555,7 +2638,8 @@ export function startOutboxWatcher(
     // 先消费请求、再发布响应：任何人看到 res.json 时，req.json 都已不在。
     // 反过来的话，两步之间这条已执行完的请求看上去仍在排队，接手同一 outbox
     // 的 watcher（restore / transfer 之后）会把它再执行一遍。
-    try { rmSync(reqPath, { force: true }); } catch { /* */ }
+    try { rmSync(reqPath, { force: true }); }
+    catch { try { rmdirSync(reqPath); } catch { /* non-empty dir or already absent */ } }
     // 原子写：沙盒侧 CLI 在 existsSync 轮询这个 res.json，rename 保证它读到完整 JSON。
     // outbox 对沙盒可写：res.json 可能被预先放成指向宿主文件的软链，必须替换而不是写穿；
     // outbox 目录本身被换掉（rename + 软链）时干脆不写。
@@ -2600,6 +2684,7 @@ export function startOutboxWatcher(
           ? { dispatchAttempt: authorization.origin.dispatchAttempt } : {}),
       });
       const { runRemoteRunnerSessionTool } = await import('../../services/remote-runner-session-tool.js');
+      if (stopped) { inFlight.delete(name); return; }
       // Relayed `quoted` downloads land in a host-private sibling of the outbox,
       // never in the shared attachments bucket the sandbox can write to (where a
       // pre-planted symlink could redirect the host's write). Only bytes go back.
@@ -2629,16 +2714,31 @@ export function startOutboxWatcher(
   };
 
   const tick = () => {
+    if (stopped) return;
     let entries: string[] = [];
     try { entries = readdirSync(outbox); } catch { return; }
     for (const name of entries) {
-      if (!name.endsWith('.req.json') || inFlight.has(name)) continue;
+      if (stopped) return;
+      if (!name.endsWith(OUTBOX_REQUEST_SUFFIX) || inFlight.has(name)) continue;
       inFlight.add(name);
       const reqPath = join(outbox, name);
-      const id = name.slice(0, -'.req.json'.length);
       const staged: string[] = [];
+      const read = readOutboxRequestFileSafe(outbox, name, opts.maxRequestBytes);
+      if (!read.ok) {
+        if (read.reason === 'invalid_name' || !read.id) {
+          if (outboxIntact() && !name.includes('/') && !name.includes('\\') && name !== '.' && name !== '..') {
+            try { unlinkSync(reqPath); }
+            catch { try { rmdirSync(reqPath); } catch { /* non-empty dir or already absent */ } }
+          }
+          inFlight.delete(name);
+          continue;
+        }
+        finish(read.id, reqPath, name, staged, 1, '', `relay rejected: ${read.error}`);
+        continue;
+      }
+      const id = read.id;
       let req: RelayRequest;
-      try { req = JSON.parse(readFileSync(reqPath, 'utf8')); }
+      try { req = JSON.parse(read.raw); }
       catch { finish(id, reqPath, name, staged, 1, '', 'relay: bad json'); continue; }
 
       if (req && typeof req === 'object' && req.command === 'session-tool') {
@@ -2771,18 +2871,62 @@ export function startOutboxWatcher(
       } else {
         delete requestEnv.BOTMUX_LINK_REF_TURN_MODE;
       }
-      const child = spawn(cliInvocation.command, [...cliInvocation.args, v.value.command, ...hostArgs], { env: requestEnv });
+      if (stopped) {
+        for (const p of staged) { removeTreeUnlessMounted(p); }
+        inFlight.delete(name);
+        return;
+      }
+      let child: ChildProcess;
+      try {
+        child = spawn(cliInvocation.command, [...cliInvocation.args, v.value.command, ...hostArgs], { env: requestEnv });
+      } catch (spawnErr) {
+        const message = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+        finish(id, reqPath, name, staged, 1, '', `relay spawn failed: ${message}`);
+        continue;
+      }
+      activeChildren.add(child);
       let out = '', err = '';
-      child.stdout.on('data', d => { out += d; });
-      child.stderr.on('data', d => { err += d; });
-      child.on('close', (code) => finish(id, reqPath, name, staged, code ?? 1, out, err));
+      let settled = false;
+      const settle = (code: number, stdout: string, stderr: string) => {
+        if (settled) return;
+        settled = true;
+        activeChildren.delete(child);
+        finish(id, reqPath, name, staged, code, stdout, stderr);
+      };
+      child.stdout?.on('data', d => { out += d; });
+      child.stderr?.on('data', d => { err += d; });
+      child.on('error', (spawnErr) => {
+        const message = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+        settle(1, out, err ? `${err}\nrelay spawn failed: ${message}` : `relay spawn failed: ${message}`);
+      });
+      child.on('close', (code) => {
+        settle(code ?? 1, out, err);
+      });
+      if (stopped) {
+        try { child.kill('SIGTERM'); } catch { /* already exited */ }
+      }
     }
   };
 
   const timer = setInterval(tick, 200);
   timer.unref?.();
   return () => {
+    if (stopped) return;
+    stopped = true;
     clearInterval(timer);
+    for (const child of [...activeChildren]) {
+      try { child.kill('SIGTERM'); } catch { /* already exited */ }
+      const forceKillTimer = setTimeout(() => {
+        if (activeChildren.has(child) && child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        }
+      }, 2_000);
+      forceKillTimer.unref?.();
+      const cancelForceKill = () => clearTimeout(forceKillTimer);
+      child.once('exit', cancelForceKill);
+      child.once('close', cancelForceKill);
+      child.once('error', cancelForceKill);
+    }
     if (hostToolServer && opts.hostToolServer) {
       hostToolServer.close();
       try {
