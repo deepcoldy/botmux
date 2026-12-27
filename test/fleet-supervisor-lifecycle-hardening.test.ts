@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -206,6 +206,7 @@ describe('FleetSupervisor restart timers, generation atomicity, and start() guar
     sup.start([spec]);
     expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
     const livePid = readFleetState(statePath)!.procs[0].pid;
+    const liveGeneration = readFleetState(statePath)!.procs[0].generation;
     strayPids.push(livePid);
 
     // Simulate a stale/desynced state file so startOneBot's state check does not short-circuit.
@@ -215,15 +216,108 @@ describe('FleetSupervisor restart timers, generation atomicity, and start() guar
       return cur;
     });
 
-    sup.startOneBot(spec);
+    expect(sup.startOneBot(spec)).toBe('already-online');
     await delay(200);
 
-    // spawnBot must protect the live child: no second spawn, original child still owned and reaped by stopAll.
+    // spawnBot must protect the live child: no second spawn, and the stale row
+    // is repaired to the same owned generation instead of falsely staying stopped.
     expect(readLines(marker)).toEqual(['boot']);
     expect(pidAlive(livePid)).toBe(true);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({
+      status: 'online',
+      pid: livePid,
+      generation: liveGeneration,
+    });
 
     await sup.stopAll();
     expect(pidAlive(livePid)).toBe(false);
+  });
+
+  it('reports already-online and repairs stale owned rows through both start-member and legacy start-bot', async () => {
+    const root = tmp();
+    const marker = join(root, 'member-stale-row.log');
+    const spec = externalSpec('wecom-stale-owned-row', stayScript(marker, 'boot'), { configHash: 'h1' }, { group: 'wecom' });
+    const results: FleetCommandResult[] = [];
+    const { sup, statePath, commandPath } = createSupervisor(root, {
+      resolveGroup: () => ({ members: [spec], indeterminate: [] }),
+      onMemberCommandResult: result => results.push(result),
+    });
+    sup.start([spec]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const original = readFleetState(statePath)!.procs[0];
+    const makeStale = () => mutateFleetState(statePath, cur => {
+      const row = cur.procs.find(p => p.name === spec.name)!;
+      row.status = 'stopped';
+      row.pid = 0;
+      return cur;
+    });
+
+    makeStale();
+    enqueueFleetCommand(commandPath, {
+      id: 'start-member-stale-owned-row', op: 'start-member', name: spec.name,
+      appId: '', botIndex: -1, at: new Date(Date.now() + 10).toISOString(),
+    });
+    await sup.drainCommands(readFleetCommands(commandPath));
+    expect(results).toEqual([
+      expect.objectContaining({ ok: true, state: 'already-online', id: 'start-member-stale-owned-row' }),
+    ]);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({
+      status: 'online', pid: original.pid, generation: original.generation, configHash: 'h1',
+    });
+
+    makeStale();
+    enqueueFleetCommand(commandPath, {
+      id: 'start-bot-stale-owned-row', op: 'start-bot', name: spec.name,
+      appId: '', botIndex: -1, at: new Date().toISOString(),
+    });
+    await sup.drainCommands(readFleetCommands(commandPath));
+    expect(readFleetCommands(commandPath)).toEqual([]);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({
+      status: 'online', pid: original.pid, generation: original.generation, configHash: 'h1',
+    });
+    expect(readLines(marker)).toEqual(['boot']);
+    expect(pidAlive(original.pid)).toBe(true);
+  });
+
+  it('converges the old generation before reporting a changed start-member definition as started', async () => {
+    const root = tmp();
+    const marker = join(root, 'member-new-definition.log');
+    const v1 = externalSpec('wecom-new-definition', stayScript(marker, 'v1'), { configHash: 'h1' }, { group: 'wecom' });
+    const v2 = externalSpec('wecom-new-definition', stayScript(marker, 'v2'), { configHash: 'h2' }, { group: 'wecom' });
+    let resolution: FleetGroupResolution = { members: [v1], indeterminate: [] };
+    const results: FleetCommandResult[] = [];
+    const { sup, statePath, commandPath } = createSupervisor(root, {
+      resolveGroup: () => resolution,
+      onMemberCommandResult: result => results.push(result),
+    });
+    sup.start([v1]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const oldPid = readFleetState(statePath)!.procs[0].pid;
+    const oldGeneration = readFleetState(statePath)!.procs[0].generation;
+    mutateFleetState(statePath, cur => {
+      const row = cur.procs.find(p => p.name === v1.name)!;
+      row.status = 'stopped';
+      row.pid = 0;
+      return cur;
+    });
+    resolution = { members: [v2], indeterminate: [] };
+    enqueueFleetCommand(commandPath, {
+      id: 'start-member-new-definition', op: 'start-member', name: v1.name,
+      appId: '', botIndex: -1, at: new Date(Date.now() + 10).toISOString(),
+    });
+
+    await sup.drainCommands(readFleetCommands(commandPath));
+
+    expect(results).toEqual([
+      expect.objectContaining({ ok: true, state: 'started', id: 'start-member-new-definition' }),
+    ]);
+    expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['v1', 'v2']);
+    expect(await waitFor(() => !pidAlive(oldPid))).toBe(true);
+    const current = readFleetState(statePath)!.procs[0];
+    expect(current).toMatchObject({ status: 'online', configHash: 'h2' });
+    expect(current.pid).not.toBe(oldPid);
+    expect(current.generation).toBe(oldGeneration + 1);
   });
 
   it('returns false from start() after stopAll() without reclaiming supervisorPid or mutating state', async () => {
@@ -296,6 +390,145 @@ describe('FleetSupervisor restart timers, generation atomicity, and start() guar
     expect(procs.find((p) => p.name === specA.name)).toMatchObject({ status: 'stopped', pid: 0 });
     expect(procs.find((p) => p.name === specB.name)).toBeUndefined();
     expect(procs.find((p) => p.name === specC.name)?.status).toBe('online');
+  });
+});
+
+describe('FleetSupervisor automatic spawn failure containment', () => {
+  async function assertCrashRetryContainsSyncFailure(restartPolicy?: ExternalRestartPolicy): Promise<void> {
+    const root = tmp();
+    const name = restartPolicy ? 'policy-sync-spawn-failure' : 'crash-sync-spawn-failure';
+    const marker = join(root, `${name}.log`);
+    const policyExtra = restartPolicy ? { restartPolicy } : {};
+    const initial = externalSpec(name, stayScript(marker, 'boot'), { configHash: 'h1', ...policyExtra }, { group: 'wecom' });
+    const malformed = externalSpec(name, '', { command: 'bad\0command', configHash: 'bad', ...policyExtra }, { group: 'wecom' });
+    const recovered = externalSpec(name, stayScript(marker, 'recovered'), { configHash: 'h2', ...policyExtra }, { group: 'wecom' });
+    let resolution: FleetGroupResolution = { members: [initial], indeterminate: [] };
+    const { sup, statePath } = createSupervisor(root, {
+      policy: { maxRestarts: 5, restartDelayMs: 50 },
+      resolveGroup: () => resolution,
+    });
+    sup.start([initial]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    process.kill(readFleetState(statePath)!.procs[0].pid, 'SIGKILL');
+    expect(await waitFor(() => {
+      const row = readFleetState(statePath)?.procs[0];
+      return row?.status === 'launching' && row.restarts === 1;
+    })).toBe(true);
+
+    resolution = { members: [malformed], indeterminate: [] };
+    expect((await sup.reconcileGroup('wecom')).updated).toEqual([name]);
+    expect(await waitFor(() => {
+      const row = readFleetState(statePath)?.procs[0];
+      return row?.status === 'launching' && row.restarts >= 2;
+    })).toBe(true);
+    expect(readLines(marker)).toEqual(['boot']);
+
+    // A synchronous admission failure feeds the same bounded decision as a
+    // crash. A later good definition can therefore recover on the pending retry.
+    resolution = { members: [recovered], indeterminate: [] };
+    expect((await sup.reconcileGroup('wecom')).updated).toEqual([name]);
+    expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['boot', 'recovered']);
+    const recoveredRow = readFleetState(statePath)!.procs[0];
+    expect(recoveredRow).toMatchObject({ status: 'online', configHash: 'h2' });
+    expect(recoveredRow.restarts).toBeGreaterThanOrEqual(2);
+  }
+
+  it('contains synchronous spawn failures on the supervisor-wide crash backoff and retries durably', async () => {
+    await assertCrashRetryContainsSyncFailure();
+  });
+
+  it('contains synchronous spawn failures on the external policy backoff and retries durably', async () => {
+    await assertCrashRetryContainsSyncFailure({
+      noRestartExitCodes: [42], initialDelayMs: 50, maxDelayMs: 50, stableRunMs: 10_000,
+    });
+  });
+
+  it('contains synchronous failures from the orphan 100ms deferral and saturates into cooldown', async () => {
+    const root = tmp();
+    const orphanPid = 888_003;
+    const runtime: FleetProcessIdentityRuntime = {
+      ...fleetProcessIdentityRuntime,
+      pidExists: pid => pid === orphanPid || fleetProcessIdentityRuntime.pidExists(pid),
+    };
+    const { sup, statePath } = createSupervisor(root, {
+      policy: { maxRestarts: 2, restartDelayMs: 40, restartCooldownMs: 1_000 },
+      processIdentityRuntime: runtime,
+    });
+    sup.start([]);
+    vi.useFakeTimers();
+    try {
+      const spec = externalSpec('orphan-sync-failure', 'setInterval(() => {}, 1000);');
+      const malformed = externalSpec(spec.name, '', { command: 'bad\0command' });
+      mutateFleetState(statePath, cur => {
+        cur.procs.push(freshProc(spec.name, '', orphanPid, new Date().toISOString()));
+        return cur;
+      });
+      const internal = sup as unknown as {
+        orphanStops: Map<string, Promise<void>>;
+        knownSpecs: Map<string, FleetBotSpec>;
+      };
+      internal.orphanStops.set(spec.name, new Promise<void>(() => {}));
+      expect(sup.startOneBot(spec)).toBe('deferred');
+      expect(vi.getTimerCount()).toBe(1);
+
+      internal.orphanStops.delete(spec.name);
+      internal.knownSpecs.set(spec.name, malformed);
+      mutateFleetState(statePath, cur => {
+        const row = cur.procs.find(p => p.name === spec.name)!;
+        row.status = 'launching';
+        row.pid = 0;
+        return cur;
+      });
+      vi.advanceTimersByTime(100);
+      expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'launching', pid: 0, restarts: 1 });
+      expect(vi.getTimerCount()).toBe(1);
+
+      vi.advanceTimersByTime(40);
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(2);
+      vi.advanceTimersByTime(40);
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(999);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(1);
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+      await sup.stopAll();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('contains synchronous failures from the maintenance 1000ms deferral and keeps a retry', async () => {
+    const root = tmp();
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const controlPath = join(dataDir, 'feedback-maintenance.json');
+    writeFileSync(controlPath, JSON.stringify({
+      migrationId: 'test', state: 'frozen', generation: 1, participants: [], blockers: [],
+    }));
+    const { sup, statePath } = createSupervisor(root, {
+      daemonEnv: { SESSION_DATA_DIR: dataDir },
+      daemonNodeArgs: ['bad\0argument'],
+      policy: { maxRestarts: 3, restartDelayMs: 100 },
+    });
+    sup.start([]);
+    vi.useFakeTimers();
+    try {
+      const spec: FleetBotSpec = { name: 'botmux-0', appId: 'cli_a', botIndex: 0 };
+      expect(sup.startOneBot(spec)).toBe('deferred');
+      expect(vi.getTimerCount()).toBe(1);
+      unlinkSync(controlPath);
+      vi.advanceTimersByTime(1_000);
+      expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'launching', pid: 0, restarts: 1 });
+      expect(vi.getTimerCount()).toBe(1);
+      await sup.stopAll();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -543,7 +776,7 @@ describe('FleetSupervisor stopOne, stopOneBot, and stopAll hardening', () => {
 
     // A retry after the EPERM fault clears stops the remaining child cleanly.
     await sup.stopAll();
-    expect(pidAlive(stuckPid)).toBe(false);
+    expect(await waitFor(() => !pidAlive(stuckPid))).toBe(true);
     expect(readFleetState(statePath)!.procs.find((p) => p.name === stuckSpec.name)).toMatchObject({
       status: 'stopped',
       pid: 0,
@@ -670,6 +903,9 @@ describe('FleetSupervisor retireUnowned SIGKILL escalation order', () => {
       if (pid === orphanPid) {
         if (signal === 0) return true;
         signals.push(signal);
+        // The hard deadline must start AFTER dispatch returns, not at the
+        // pre-dispatch poll timestamp. Simulate a host pause inside signalling.
+        if (signal === 'SIGKILL') vi.setSystemTime(baseTime + 70_000);
         return true;
       }
       return origProcessKill(pid, signal as never);
@@ -693,13 +929,13 @@ describe('FleetSupervisor retireUnowned SIGKILL escalation order', () => {
       expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
       expect(settled).toBe('pending');
 
-      // Advance 4.5s after SIGKILL: still within the 5s confirmation window.
-      vi.setSystemTime(baseTime + 64_500);
+      // Advance 4.5s after SIGKILL dispatch (base + 70s): still within the window.
+      vi.setSystemTime(baseTime + 74_500);
       await vi.advanceTimersByTimeAsync(100);
       expect(settled).toBe('pending');
 
-      // Cross 5s after SIGKILL: now it rejects with stop not confirmed.
-      vi.setSystemTime(baseTime + 65_100);
+      // Cross 5s after SIGKILL dispatch: now it rejects with stop not confirmed.
+      vi.setSystemTime(baseTime + 75_100);
       await vi.advanceTimersByTimeAsync(100);
       expect(settled).toBe('rejected');
       expect(errorMsg).toContain(`stop not confirmed for unowned ${spec.name}`);

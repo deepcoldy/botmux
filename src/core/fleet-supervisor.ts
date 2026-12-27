@@ -303,6 +303,9 @@ function stopCommandMatchesProc(cmd: FleetCommand, proc: FleetProcState): boolea
   return stopCommandTargetsIdentity(cmd, proc);
 }
 
+type StartOneBotResult = 'started' | 'already-online' | 'definition-mismatch' | 'deferred';
+type SpawnBotResult = 'started' | 'already-running' | 'definition-mismatch' | 'deferred';
+
 export class FleetSupervisor {
   private readonly children = new Map<string, ChildProcess>();
   private readonly spawnReady = new WeakMap<ChildProcess, Promise<void>>();
@@ -310,6 +313,8 @@ export class FleetSupervisor {
   private readonly failedAdmissions = new Map<FleetBotSpec, ChildProcess>();
   /** Per-name generation the live child was spawned with — guards stale exits. */
   private readonly liveGeneration = new Map<string, number>();
+  /** Exact definition admitted for each live generation; knownSpecs may be newer. */
+  private readonly activeSpecSignatures = new Map<string, string>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Pending staggered cold starts from start(); cleared on spawn or stopAll. */
   private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -828,7 +833,7 @@ export class FleetSupervisor {
           const nowMs = Date.now();
           if (hardDeadline === undefined && nowMs >= killAt) {
             signalAttestedFleetProcess(target, 'SIGKILL', runtime);
-            hardDeadline = nowMs + 5_000;
+            hardDeadline = Date.now() + 5_000;
           } else if (hardDeadline !== undefined && nowMs >= hardDeadline) {
             throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
           }
@@ -949,17 +954,18 @@ export class FleetSupervisor {
   }
 
   /** Start (or reconcile) ONE bot without touching the rest — the live side of
-   *  `botmux start-bot`. Idempotent: a no-op if that bot is already online+alive.
+   *  `botmux start-bot`. Idempotent: an already-live matching generation repairs
+   *  its durable row and reports already-online instead of spawning a duplicate.
    *  Registers the spec so a later exit is handled with the right identity, and
    *  clears any explicit-stop mark (an explicit start overrides a prior stop). */
-  startOneBot(spec: FleetBotSpec, startCommandId?: string): void {
-    if (this.stopping) return;
+  startOneBot(spec: FleetBotSpec, startCommandId?: string): StartOneBotResult {
+    if (this.stopping) return 'deferred';
     spec = this.resolveDaemonSpec(spec);
     const occupant = this.knownSpecs.get(spec.name);
     if (occupant && occupant.appId !== spec.appId
       && (this.children.has(spec.name) || this.restartTimers.has(spec.name))) {
       this.log(`start-bot ${spec.name}: name belongs to another active App ID`);
-      return;
+      return 'deferred';
     }
     this.knownSpecs.set(spec.name, spec);
     this.explicitStop.delete(spec.name);
@@ -980,12 +986,8 @@ export class FleetSupervisor {
     // parked 'errored'.
     const pendingStagger = this.startStaggerTimers.get(spec.name);
     if (pendingStagger) { clearTimeout(pendingStagger); this.startStaggerTimers.delete(spec.name); }
-    const proc = readFleetState(this.opts.statePath)?.procs.find((p) => p.name === spec.name);
-    if (proc && proc.status === 'online' && pidAlive(proc.pid) && this.children.has(spec.name)) {
-      this.log(`start-bot ${spec.name}: already online (pid ${proc.pid})`);
-      return;
-    }
-    this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
+    const result = this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
+    return result === 'already-running' ? 'already-online' : result;
   }
 
   /** Replace one external definition only after its previous child has exited.
@@ -999,7 +1001,11 @@ export class FleetSupervisor {
     if (known && JSON.stringify(known.external) !== JSON.stringify(spec.external)) {
       await this.stopOneBot(spec.name);
     }
-    this.startOneBot(spec);
+    const started = this.startOneBot(spec);
+    if (started === 'definition-mismatch') {
+      await this.stopOneBot(spec.name);
+      this.startOneBot(spec);
+    }
     const child = this.children.get(spec.name);
     if (!child) throw new Error(`fleet: failed to start ${spec.name}`);
     // spawn() returns before exec succeeds. A command acknowledgement must not
@@ -1013,6 +1019,7 @@ export class FleetSupervisor {
     await this.stopOneBot(name);
     this.knownSpecs.delete(name);
     this.liveGeneration.delete(name);
+    this.activeSpecSignatures.delete(name);
     this.policySpawnedAt.delete(name);
     mutateFleetState(this.opts.statePath, (cur) => {
       cur.procs = cur.procs.filter(p => p.name !== name);
@@ -1094,6 +1101,8 @@ export class FleetSupervisor {
       // Nothing live to signal (already down, or mid-backoff we just cancelled).
       // Reflect stopped in state so status is truthful and no restart is pending.
       this.explicitStop.delete(name);
+      this.activeSpecSignatures.delete(name);
+      this.policySpawnedAt.delete(name);
       mutateFleetState(this.opts.statePath, (cur) => {
         const p = cur.procs.find((x) => x.name === name);
         if (p && p.status !== 'errored') { p.status = 'stopped'; p.pid = 0; }
@@ -1202,7 +1211,11 @@ export class FleetSupervisor {
           };
         }
         try {
-          this.startOneBot(spec, cmd.startCommandId);
+          const started = this.startOneBot(spec, cmd.startCommandId);
+          if (started === 'definition-mismatch') {
+            await this.stopOneBot(spec.name);
+            this.startOneBot(spec, cmd.startCommandId);
+          }
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
@@ -1354,12 +1367,21 @@ export class FleetSupervisor {
       if (alreadyOnline && live.pid !== undefined && shuttingDownPid === live.pid) {
         return refuse('member_stopping', `its process (pid ${live.pid}) is shutting down; nothing was started`);
       }
+      let started: StartOneBotResult;
       try {
-        this.startOneBot(resolved);
+        started = this.startOneBot(resolved);
+        if (started === 'definition-mismatch') {
+          // A start request for a newer definition must not borrow the old
+          // generation's ready promise. Converge that generation first, then
+          // admit the requested one and await its own exec boundary below.
+          await this.stopOneBot(resolved.name);
+          started = this.startOneBot(resolved);
+        }
       } catch (err) {
         return refuse('spawn_failed', err instanceof Error ? err.message : String(err));
       }
-      if (alreadyOnline) return done('already-online');
+      if (started === 'already-online') return done('already-online');
+      if (started !== 'started') return refuse('spawn_failed', 'no child was spawned');
       const child = this.children.get(resolved.name);
       const ready = child ? this.spawnReady.get(child) : undefined;
       if (!child || !ready) return refuse('spawn_failed', 'no child was spawned');
@@ -1454,34 +1476,79 @@ export class FleetSupervisor {
     return { status: 'reconciled', started, removed, updated, failed };
   }
 
+  private repairOwnedOnlineRow(
+    spec: FleetBotSpec,
+    child: ChildProcess,
+    runtime: FleetProcessIdentityRuntime,
+    generation: number,
+  ): void {
+    const now = new Date().toISOString();
+    mutateFleetState(this.opts.statePath, cur => {
+      let row = cur.procs.find(p => p.name === spec.name);
+      if (!row) {
+        row = freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash);
+        cur.procs.push(row);
+      }
+      row.appId = spec.appId;
+      row.pid = child.pid ?? 0;
+      row.generation = generation;
+      row.status = 'online';
+      row.lastExitCode = null;
+      if (spec.external?.configHash !== undefined) row.configHash = spec.external.configHash;
+      else delete row.configHash;
+      if (child.pid) {
+        row.processStart = readFleetDurableProcessIdentity(child.pid);
+        row.pidNamespace = runtime.readPidNamespace(child.pid);
+      }
+      return cur;
+    });
+  }
+
   // Explicit starts report admission failure to the caller. Deferred and
-  // crash-restart timers have no caller and must not take down healthy peers.
+  // crash-restart timers have no caller: route EVERY synchronous failure through
+  // the same durable, bounded restart policy as an observable child crash.
   private spawnBot(
     spec: FleetBotSpec, isRestart: boolean,
-    rejectAdmission: (error: unknown) => void = error => this.log(`scheduled start of ${spec.name} failed: ${error}`),
+    rejectAdmission?: (error: unknown) => void,
     startCommandId?: string,
-  ): void {
-    if (this.stopping) return;
-    // A full reconcile may remove/reassign this member while retirement waits.
-    if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
-    const active = this.children.get(spec.name);
-    if (active && active.exitCode === null && active.signalCode === null) {
-      this.log(`spawn ${spec.name}: skipped because child (pid ${active.pid ?? 'unknown'}) is still live`);
-      return;
+  ): SpawnBotResult {
+    const reject = rejectAdmission
+      ?? ((error: unknown) => this.handleAutomaticSpawnFailure(spec, error, startCommandId));
+    try {
+      return this.spawnBotInternal(spec, isRestart, startCommandId);
+    } catch (error) {
+      reject(error);
+      return 'deferred';
     }
+  }
+
+  private spawnBotInternal(
+    spec: FleetBotSpec, isRestart: boolean,
+    startCommandId?: string,
+  ): SpawnBotResult {
+    if (this.stopping) return 'deferred';
+    // A full reconcile may remove/reassign this member while retirement waits.
+    if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return 'deferred';
     if (spec.external) {
-      try {
-        // Crash/backoff and linked restarts must re-read the entry, not reuse
-        // the runtime decision persisted for an older file generation.
-        spec = this.resolveExternalSpec(spec);
-        this.knownSpecs.set(spec.name, spec);
-      } catch (error) {
-        if (isRestart) this.markStopped(spec.name, { code: 1, signal: null }, 'errored');
-        rejectAdmission(error);
-        return;
-      }
+      // Crash/backoff and linked restarts must re-read the entry, not reuse
+      // the runtime decision persisted for an older file generation.
+      spec = this.resolveExternalSpec(spec);
+      this.knownSpecs.set(spec.name, spec);
     }
     const runtime = this.opts.processIdentityRuntime ?? fleetProcessIdentityRuntime;
+    const active = this.children.get(spec.name);
+    if (active && active.exitCode === null && active.signalCode === null) {
+      const generation = this.liveGeneration.get(spec.name);
+      if (active.pid === undefined || generation === undefined) return 'deferred';
+      const activeSignature = this.activeSpecSignatures.get(spec.name);
+      if (activeSignature !== undefined && activeSignature !== JSON.stringify(spec)) {
+        this.log(`spawn ${spec.name}: live child (pid ${active.pid}) uses an older definition`);
+        return 'definition-mismatch';
+      }
+      this.repairOwnedOnlineRow(spec, active, runtime, generation);
+      this.log(`spawn ${spec.name}: already online (pid ${active.pid}); repaired owned state`);
+      return 'already-running';
+    }
     const unowned = (readFleetState(this.opts.statePath)?.procs ?? []).filter(p =>
       (p.name === spec.name
         || (!spec.external && (spec.entry ?? 'daemon') === 'daemon' && spec.appId && p.appId === spec.appId))
@@ -1497,13 +1564,13 @@ export class FleetSupervisor {
       } else {
         this.log(`start-bot ${spec.name}: blocked by an unowned live process`);
       }
-      return;
+      return 'deferred';
     }
     const entry = spec.entry ?? 'daemon';
     for (const failed of this.failedAdmissions.keys()) {
       if (failed.name === spec.name || (!spec.external && !failed.external && entry === 'daemon'
         && (failed.entry ?? 'daemon') === 'daemon' && spec.appId && spec.appId === failed.appId)) {
-        return rejectAdmission(new Error(`fleet: waiting for unrecorded child of ${failed.name} to exit`));
+        throw new Error(`fleet: waiting for unrecorded child of ${failed.name} to exit`);
       }
     }
     if (!spec.external && entry === 'daemon' && feedbackMaintenanceActive(resolveBotmuxDataDir({ env: this.opts.daemonEnv }))) {
@@ -1531,7 +1598,7 @@ export class FleetSupervisor {
         if (currentSpec && currentSpec.appId !== spec.appId) return;
         this.spawnBot(currentSpec ?? spec, isRestart, undefined, startCommandId);
       });
-      return;
+      return 'deferred';
     }
     // An external member (a plugin service) runs an arbitrary command instead of
     // one of our entry modules. Everything BELOW this point — logs, state,
@@ -1694,13 +1761,14 @@ export class FleetSupervisor {
           // stale row. Its exit must not enter normal crash-restart accounting.
           try { child.kill('SIGKILL'); } catch (err) { this.log(`could not stop unrecorded ${spec.name}: ${err}`); }
         }
-        return rejectAdmission(error);
+        throw error;
       }
       this.log(`verified ${spec.name} generation ${generation} after a fleet-state write error`);
     }
 
     this.children.set(spec.name, child);
     this.liveGeneration.set(spec.name, generation);
+    this.activeSpecSignatures.set(spec.name, JSON.stringify(spec));
     if (spec.external?.restartPolicy) this.policySpawnedAt.set(spec.name, this.now());
     else this.policySpawnedAt.delete(spec.name);
     this.log(`${isRestart ? 'restarted' : 'started'} ${spec.name} (pid ${child.pid}, gen ${generation})`);
@@ -1712,6 +1780,28 @@ export class FleetSupervisor {
       // child until its exit event, especially when removal must fail closed.
       if (!spawned) this.onChildExit(spec, generation, { code: 1, signal: null });
     });
+    return 'started';
+  }
+
+  private handleAutomaticSpawnFailure(
+    spec: FleetBotSpec,
+    error: unknown,
+    startCommandId?: string,
+  ): void {
+    this.log(`scheduled start of ${spec.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (this.stopping || this.explicitStop.has(spec.name)) return;
+    if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
+    const current = readFleetState(this.opts.statePath)?.procs.find(p => p.name === spec.name);
+    const exit: ChildExit = { code: 1, signal: null };
+    if (spec.external?.autorestart === false) {
+      this.markStopped(spec.name, exit, 'stopped');
+      return;
+    }
+    if (spec.external?.restartPolicy) {
+      this.onPolicyMemberExit(spec, spec.external.restartPolicy, exit, current?.restarts ?? 0, startCommandId);
+      return;
+    }
+    this.scheduleCrashRestart(spec, exit, startCommandId, current);
   }
 
   private onChildExit(spec: FleetBotSpec, generation: number, exit: ChildExit): void {
@@ -1721,6 +1811,7 @@ export class FleetSupervisor {
     // Consume this generation atomically so duplicate terminal events (e.g.
     // spawn error + exit) run exit handling at most once.
     this.liveGeneration.delete(spec.name);
+    this.activeSpecSignatures.delete(spec.name);
     this.children.delete(spec.name);
     if (this.stopping) return;
 
@@ -1745,6 +1836,15 @@ export class FleetSupervisor {
       this.onPolicyMemberExit(spec, spec.external.restartPolicy, exit, current?.restarts ?? 0);
       return;
     }
+    this.scheduleCrashRestart(spec, exit, undefined, current);
+  }
+
+  private scheduleCrashRestart(
+    spec: FleetBotSpec,
+    exit: ChildExit,
+    startCommandId?: string,
+    current: FleetProcState | undefined = readFleetState(this.opts.statePath)?.procs.find(p => p.name === spec.name),
+  ): void {
     // The 90 sentinel is honoured ONLY for stops this supervisor itself
     // requested — the two guards above (stopping / explicitStop) are the sole
     // record of that intent. A 90 reaching here is therefore an UNSOLICITED
@@ -1784,7 +1884,7 @@ export class FleetSupervisor {
     this.scheduleRestartTimer(spec.name, decision.delayMs, () => {
       const currentSpec = this.knownSpecs.get(spec.name);
       if (currentSpec && currentSpec.appId !== spec.appId) return;
-      this.spawnBot(currentSpec ?? spec, true);
+      this.spawnBot(currentSpec ?? spec, true, undefined, startCommandId);
     });
   }
 
@@ -1803,6 +1903,7 @@ export class FleetSupervisor {
     policy: ExternalRestartPolicy,
     exit: ChildExit,
     restarts: number,
+    startCommandId?: string,
   ): void {
     const spawnedAt = this.policySpawnedAt.get(spec.name);
     const ranMs = spawnedAt === undefined ? 0 : this.now() - spawnedAt;
@@ -1831,7 +1932,7 @@ export class FleetSupervisor {
     this.scheduleRestartTimer(spec.name, decision.delayMs, () => {
       const currentSpec = this.knownSpecs.get(spec.name);
       if (currentSpec && currentSpec.appId !== spec.appId) return;
-      this.spawnBot(currentSpec ?? spec, true);
+      this.spawnBot(currentSpec ?? spec, true, undefined, startCommandId);
     });
   }
 
@@ -1842,6 +1943,7 @@ export class FleetSupervisor {
       return cur;
     });
     this.liveGeneration.delete(name);
+    this.activeSpecSignatures.delete(name);
     this.policySpawnedAt.delete(name);
   }
 
@@ -1874,6 +1976,7 @@ export class FleetSupervisor {
         stoppedOwned.add(name);
         if (this.children.get(name) === child) this.children.delete(name);
         this.liveGeneration.delete(name);
+        this.activeSpecSignatures.delete(name);
         this.explicitStop.delete(name);
       } else if (!hasError) {
         hasError = true;
