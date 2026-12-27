@@ -2578,7 +2578,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && config.bypassCodexHookTrust
         && (cfg.cliId === 'codex'
           ? rpcAdapter.supportsInvisiblePromptHook === true
-          : probeTraexHookTrustSupport(cliBin).status !== 'unsupported'),
+          : probeTraexHookTrustSupport(cliBin, { cwd: cfg.workingDir }).status !== 'unsupported'),
       appServerConfig: cfg.cliId === 'traex'
         ? [traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand())]
         : undefined,
