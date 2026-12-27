@@ -941,6 +941,80 @@ describe('TemplateRunPanel 启动锁、卸载守卫、畸形 issues 收窄与拉
     act(() => { renderer.unmount(); });
   });
 
+  it('launch 在途时切换项目：晚到的旧失败响应不得把旧草稿绑回当前表单，重试按新项目重新 /run', async () => {
+    const detail = makeDetail({ workflowId: 'wf_inflight', displayName: '在途切换模板' });
+    const runProjects: Array<string | undefined> = [];
+    const launchRunIds: string[] = [];
+    let runCalls = 0;
+    const launchADeferred = deferred<Response>();
+
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      if (url.endsWith('/library/wf_inflight')) return jsonResponse({ ok: true, template: detail });
+      if (url === '/api/v3/orchestration/bots') return jsonResponse({ ok: true, bots: [] });
+      if (url === '/api/v3/orchestration/initiator') return jsonResponse({ ok: true, initiator: { openId: 'ou_owner', source: 'dashboard-local' } });
+      if (url.startsWith('/api/v3/orchestration/projects?')) {
+        return jsonResponse({
+          ok: true,
+          project: { kind: 'pick', candidates: [{ path: '/repo/a', name: 'A' }, { path: '/repo/b', name: 'B' }] },
+        });
+      }
+      if (url.endsWith('/library/wf_inflight/run')) {
+        runCalls += 1;
+        runProjects.push(typeof body?.project === 'string' ? body.project : undefined);
+        const runId = runCalls === 1 ? 'draft-a' : 'draft-b';
+        return jsonResponse({ ok: true, draft: { runId, version: 2, phase: 'flow_confirmed', title: '在途切换模板' } });
+      }
+      const launchMatch = url.match(/\/drafts\/([^/]+)\/launch$/);
+      if (launchMatch) {
+        const runId = launchMatch[1]!;
+        launchRunIds.push(runId);
+        if (runId === 'draft-a') return launchADeferred.promise;
+        return jsonResponse({ ok: true, draft: { runId, version: 3, phase: 'launching' } });
+      }
+      return jsonResponse({ ok: false, error: 'not_found' }, 404);
+    });
+
+    locationStub.hash = '#/workflows/library/wf_inflight';
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(WorkflowTemplatePage, { workflowId: 'wf_inflight' }));
+    });
+    await flush();
+
+    const findProjectSelect = () => renderer.root.find((n) => n.type === 'select' && n.props.id === 'wfl-project');
+    await act(async () => { findProjectSelect().props.onChange({ target: { value: '/repo/a' } }); });
+    await act(async () => {
+      renderer.root.find((n) => n.type === 'button' && n.props.className === 'primary').props.onClick();
+    });
+    // /run 已返回，launch 仍在途
+    await flush(4);
+    expect(runCalls).toBe(1);
+    expect(launchRunIds).toEqual(['draft-a']);
+    // 在途期间项目选择必须禁用，避免用户切到与草稿不一致的项目
+    expect(findProjectSelect().props.disabled).toBe(true);
+
+    // 即便绕过 disabled（程序化 onChange）切到 B，旧 launch 的晚到失败也不能绑回 draft-a
+    await act(async () => { findProjectSelect().props.onChange({ target: { value: '/repo/b' } }); });
+    await act(async () => {
+      launchADeferred.resolve(jsonResponse({ ok: false, error: 'daemon_offline' }, 502));
+    });
+    await flush();
+    expect(renderer.root.findAll((n) => n.type === 'a' && n.props.href === '#/workflows/drafts/draft-a')).toHaveLength(0);
+
+    // busy 结束后用项目 B 重新启动：必须重新 /run，而不是复用 draft-a
+    await act(async () => {
+      renderer.root.find((n) => n.type === 'button' && n.props.className === 'primary').props.onClick();
+    });
+    await flush();
+    expect(runCalls).toBe(2);
+    expect(runProjects).toEqual(['/repo/a', '/repo/b']);
+    expect(launchRunIds).toEqual(['draft-a', 'draft-b']);
+    expect(locationStub.hash).toBe('#/workflows/drafts/draft-b');
+
+    act(() => { renderer.unmount(); });
+  });
+
   it('同一 tick 双击只发 1 次 /run，卸载后延迟返回的响应绝不劫持 location.hash', async () => {
     const detail = makeDetail({ workflowId: 'wf_double', displayName: '双击测试' });
     const runDeferred = deferred<Response>();

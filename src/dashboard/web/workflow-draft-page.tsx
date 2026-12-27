@@ -315,6 +315,8 @@ export function ProjectField(props: {
   picked: string;
   onPick: (path: string) => void;
   onRetry: () => void;
+  /** Disable the picker while a run is in flight (form inputs stay bound to it). */
+  disabled?: boolean;
 }): React.JSX.Element | null {
   const tr = useT();
   const check = props.check;
@@ -324,7 +326,7 @@ export function ProjectField(props: {
     return (
       <p className="wfd-project wfd-error" role="alert">
         {tr('workflow.draft.project.loadFailed', { reason: describeError(tr, check) })}
-        {check.retryable ? <> <button type="button" className="wfd-small" onClick={props.onRetry}>{tr('workflow.draft.retry')}</button></> : null}
+        {check.retryable ? <> <button type="button" className="wfd-small" disabled={props.disabled} onClick={props.onRetry}>{tr('workflow.draft.retry')}</button></> : null}
       </p>
     );
   }
@@ -344,7 +346,7 @@ export function ProjectField(props: {
       {candidates.length === 0 ? (
         <p className="wfd-error" role="alert">{tr('workflow.draft.project.noCandidates')}</p>
       ) : (
-        <select id={props.id} required value={props.picked} aria-describedby={`${props.id}-help`} onChange={(event) => props.onPick(event.target.value)}>
+        <select id={props.id} required value={props.picked} disabled={props.disabled} aria-describedby={`${props.id}-help`} onChange={(event) => props.onPick(event.target.value)}>
           <option value="" disabled>{tr('workflow.draft.project.pick')}</option>
           {candidates.map((candidate) => <option key={candidate.path} value={candidate.path}>{projectOptionLabel(candidate)}</option>)}
         </select>

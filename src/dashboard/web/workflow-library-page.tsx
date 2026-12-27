@@ -483,6 +483,13 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
   const [fieldErrors, setFieldErrors] = useState<Set<string>>(() => new Set());
   const [pendingDraft, setPendingDraft] = useState<{ runId: string; version: number; title: string } | null>(null);
   const startingRef = useRef(false);
+  // Bumped whenever draft-bound inputs (params / project) change, so a late
+  // response from an earlier start cannot bind a draft to the current form.
+  const draftEpochRef = useRef(0);
+  const invalidateDraft = () => {
+    draftEpochRef.current += 1;
+    setPendingDraft(null);
+  };
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -498,7 +505,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
     if (FORBIDDEN_PARAM_KEYS.has(name)) return;
     // The draft is already created with the previous params; an edit means the
     // next start must create a fresh draft instead of reusing the stale one.
-    setPendingDraft(null);
+    invalidateDraft();
     setValues((currentValues) => {
       const next = Object.assign(createParamValueStore(), currentValues);
       next[name] = value;
@@ -548,6 +555,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
     startingRef.current = true;
     setBusy(true);
     setNotice(null);
+    const epoch = draftEpochRef.current;
     try {
       let draft: { runId: string; version: number; title: string; phase: 'flow_confirmed' | 'dag_ready' };
       if (pendingDraft) {
@@ -574,6 +582,9 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
           phase: createdDraft.phase === 'flow_confirmed' ? 'flow_confirmed' : 'dag_ready',
         };
       }
+      // Inputs changed while /run was in flight: this draft no longer matches
+      // the form; abandon it instead of launching or reusing it.
+      if (epoch !== draftEpochRef.current) return;
       const trimmedGroupName = groupName.trim();
       const setup = {
         ...(trimmedGroupName !== draft.title ? { groupName: trimmedGroupName } : {}),
@@ -584,6 +595,9 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
         const launched = await postDraftAction(draft.runId, { kind: 'launch', ...setup }, draft.version);
         if (!mountedRef.current) return;
         if (!launched.ok) {
+          // The user changed draft-bound inputs while launch was in flight;
+          // do not bind this late failure's draft to the current form.
+          if (epoch !== draftEpochRef.current) return;
           try { sessionStorage.setItem(`${TEMPLATE_GROUP_SETUP_KEY}:${draft.runId}`, JSON.stringify({ groupName: trimmedGroupName, members })); } catch { /* private mode */ }
           setPendingDraft({ runId: draft.runId, version: draft.version, title: draft.title });
           setNotice({ text: describeError(trRef.current, launched), error: true });
@@ -609,7 +623,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
         <span className="sect-head-hint">{tr('workflow.library.runHint', { version: current.humanVersion })}</span>
       </div>
       <p className="muted">{entry.savedFromDraft ? tr('workflow.library.runFromDraftVersion') : tr('workflow.library.runNoConfirm')}</p>
-      <ProjectField id="wfl-project" check={projectCheck} picked={pickedProject} onPick={(projectId) => { setPendingDraft(null); setPickedProject(projectId); }} onRetry={retryProjects} />
+      <ProjectField id="wfl-project" check={projectCheck} picked={pickedProject} disabled={busy} onPick={(projectId) => { invalidateDraft(); setPickedProject(projectId); }} onRetry={retryProjects} />
       <div className="wfd-form wfl-param-form">
         {fields.map((field) => {
           const id = `wfl-param-${field.name}`;
@@ -640,7 +654,9 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
             </div>
           );
         })}
-        {unsupported.length ? <p className="wfd-warning">{tr('workflow.library.unsupportedParams', { names: unsupported.map((f) => f.name).join('、') })}</p> : null}
+        {unsupported.length ? (
+          <p className="wfd-warning">{tr(hasRequiredUnsupported ? 'workflow.library.unsupportedRequiredParams' : 'workflow.library.unsupportedParams', { names: (hasRequiredUnsupported ? requiredUnsupported : unsupported).map((f) => f.name).join('、') })}</p>
+        ) : null}
         <label htmlFor="wfl-group-name" className="wfd-label">{tr('workflow.draft.launch.groupName')}</label>
         <input id="wfl-group-name" type="text" value={groupName} maxLength={100} disabled={busy} aria-invalid={!nameOk}
           aria-describedby="wfl-group-name-help" onChange={(event) => setGroupName(event.target.value)} />
