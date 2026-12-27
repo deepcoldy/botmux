@@ -365,6 +365,65 @@ describe('搜索快捷键闭环与防抢焦', () => {
     }
   });
 
+  it('焦点位于 body 时文档级兜底监听仍能按 / 展开折叠侧栏，且不重复处理工作台内事件', async () => {
+    const storage = new MemoryStorage();
+    storage.setItem(RAIL_PREFS_KEY, JSON.stringify({ railWidth: 300, railCollapsed: true }));
+    const listeners = new Map<string, (event: KeyboardEvent) => void>();
+    const previousDocument = (globalThis as { document?: unknown }).document;
+    const body = { focus: () => {} };
+    const mainMock = {
+      contains: () => false,
+      querySelector: () => ({ focus: () => {} }),
+    };
+    const documentMock = {
+      activeElement: null,
+      body,
+      documentElement: {},
+      addEventListener: (type: string, listener: (event: KeyboardEvent) => void) => listeners.set(type, listener),
+      removeEventListener: (type: string, listener: (event: KeyboardEvent) => void) => {
+        if (listeners.get(type) === listener) listeners.delete(type);
+      },
+    };
+    (globalThis as { document: unknown }).document = documentMock;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, buildProps({ storage })), {
+          createNodeMock: (element: { type: unknown }) => (element.type === 'main' ? mainMock : null),
+        });
+      });
+      expect(renderer.root.findAllByProps({ className: 'wb-rail-expand' })).toHaveLength(1);
+
+      const onDocumentKeyDown = listeners.get('keydown');
+      expect(onDocumentKeyDown).toBeTypeOf('function');
+      const bodyPreventDefault = vi.fn();
+      await act(async () => {
+        onDocumentKeyDown?.({ key: '/', target: body, preventDefault: bodyPreventDefault } as unknown as KeyboardEvent);
+      });
+      expect(bodyPreventDefault).toHaveBeenCalledTimes(1);
+      expect(renderer.root.findAllByProps({ className: 'wb-rail-expand' })).toHaveLength(0);
+      expect(renderer.root.findAllByProps({ className: 'wb-session-list' })).toHaveLength(1);
+
+      // 焦点在工作台内部时仍由 React 根处理器负责，文档兜底不得再处理一次。
+      mainMock.contains = () => true;
+      const insidePreventDefault = vi.fn();
+      await act(async () => {
+        onDocumentKeyDown?.({
+          key: '/',
+          target: { tagName: 'DIV', closest: () => ({}) },
+          preventDefault: insidePreventDefault,
+        } as unknown as KeyboardEvent);
+      });
+      expect(insidePreventDefault).not.toHaveBeenCalled();
+
+      act(() => renderer.unmount());
+    } finally {
+      if (previousDocument === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document: unknown }).document = previousDocument;
+    }
+  });
+
   it('搜索框支持 Esc 清空并安全归焦、支持 Enter 打开首条匹配会话终端', async () => {
     const { api } = createTrackingApi();
     const events: string[] = [];

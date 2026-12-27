@@ -681,6 +681,25 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     }
   };
 
+  const rootKeyDownRef = useRef(rootKeyDown);
+  rootKeyDownRef.current = rootKeyDown;
+
+  // 侧栏折叠/首次进入时焦点可能在 body 上，事件目标不在 <main> 内，React 的根级
+  // onKeyDown 收不到。只补这种「页面级焦点」事件；焦点已在工作台内时仍由上面的
+  // React 处理器负责，避免同一次按键处理两遍。
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      const target = event.target;
+      const root = rootRef.current;
+      if (root && typeof root.contains === 'function' && root.contains(target as Node | null)) return;
+      if (target !== document.body && target !== document.documentElement && target !== document) return;
+      rootKeyDownRef.current(event as unknown as ReactKeyboardEvent<HTMLElement>);
+    };
+    document.addEventListener('keydown', onDocumentKeyDown);
+    return () => document.removeEventListener('keydown', onDocumentKeyDown);
+  }, []);
+
   const markTerminalPointerDown = () => {
     pointerDownInTerminalRef.current = true;
     if (pointerDownResetTimerRef.current !== null) {
