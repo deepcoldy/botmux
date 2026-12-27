@@ -1,15 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
+import { LocalCopyError, isLocalCopyError } from '../src/core/skills/local-copy-error.js';
 import { skillRegistryPath } from '../src/core/skills/registry-paths.js';
 import { withFileLock } from '../src/utils/file-lock.js';
-import { __testOnly_setLocalSkillCopyOps, __testOnly_setStoreTreeRemovalOps, buildSkillInstallAuditSummary, discoverLocalSkillCandidates, installLocalSkill, installLocalSkillCopies, installLocalSkillCopiesAsync, installLocalSkillLinks, readSkillRegistry, removeInstalledSkill, removeInstalledSkills, sweepStoreTrash } from '../src/services/skill-registry-store.js';
+import { __testOnly_setLocalSkillCopyOps, __testOnly_setStoreTreeRemovalOps, buildSkillInstallAuditSummary, discoverLocalSkillCandidates, installLocalSkill, installLocalSkillCopies, installLocalSkillCopiesAsync, installLocalSkillLinks, readInstalledSkillContent, readSkillRegistry, removeInstalledSkill, removeInstalledSkills, saveInstalledSkillContent, sweepStoreTrash, updateInstalledSkill, updateInstalledSkillAsync } from '../src/services/skill-registry-store.js';
 
 function write(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, content);
+}
+
+function makeTreeWritableForTeardown(root: string): void {
+  if (!existsSync(root)) return;
+  const stat = lstatSync(root);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    chmodSync(root, (stat.mode & 0o777) | 0o700);
+    for (const entry of readdirSync(root)) {
+      makeTreeWritableForTeardown(join(root, entry));
+    }
+  } else if (stat.isFile()) {
+    chmodSync(root, (stat.mode & 0o777) | 0o600);
+  }
 }
 
 describe('skill registry store', () => {
@@ -27,6 +42,7 @@ describe('skill registry store', () => {
     __testOnly_setLocalSkillCopyOps(undefined);
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+    makeTreeWritableForTeardown(src);
     rmSync(src, { recursive: true, force: true });
   });
 
@@ -383,8 +399,297 @@ describe('skill registry store', () => {
     write(join(src, 'deploy', 'SKILL.md'), '---\nname: deploy\n---\n# Deploy');
     const pkg = installLocalSkill(join(src, 'deploy'), { link: false });
 
-    expect(() => installLocalSkill(pkg.rootDir, { link: false })).toThrow(/local_skill_source_overlaps_store_target/);
+    let caught: unknown;
+    try {
+      installLocalSkill(pkg.rootDir, { link: false });
+    } catch (err) {
+      caught = err;
+    }
+    expect(isLocalCopyError(caught)).toBe(true);
+    const err = caught as LocalCopyError;
+    expect(err.stage).toBe('prepare');
+    expect(err.code).toBe('local_skill_source_overlaps_store_target');
+    expect(err.message).toMatch(/local_skill_source_overlaps_store_target/);
+    expect(err.message).not.toContain(home);
     expect(readFileSync(join(pkg.rootDir, 'SKILL.md'), 'utf-8')).toContain('name: deploy');
     expect(readSkillRegistry().skills.deploy.rootDir).toBe(pkg.rootDir);
+  });
+
+  for (const mode of ['sync', 'async'] as const) {
+    it(`normalizes read-only 0o555 dirs and 0o444 files on ${mode} copy so edits, updates, and cleanup never hit EACCES`, async () => {
+      const roSource = join(src, `ro-${mode}`);
+      const skillName = `ro-${mode}`;
+      write(join(roSource, 'SKILL.md'), `---\nname: ${skillName}\n---\n# V1`);
+      write(join(roSource, 'references', 'guide.md'), 'guide v1');
+      write(join(roSource, 'bin', 'run.sh'), '#!/bin/sh\necho ok\n');
+      chmodSync(join(roSource, 'SKILL.md'), 0o444);
+      chmodSync(join(roSource, 'references', 'guide.md'), 0o444);
+      chmodSync(join(roSource, 'bin', 'run.sh'), 0o555);
+      chmodSync(join(roSource, 'references'), 0o555);
+      chmodSync(join(roSource, 'bin'), 0o555);
+      chmodSync(roSource, 0o555);
+
+      const pkg = mode === 'sync'
+        ? installLocalSkill(roSource, { link: false })
+        : (await installLocalSkillCopiesAsync([roSource]))[0]!;
+      const storeDir = dirname(pkg.rootDir);
+
+      // Copied directories must be owner rwx (0o700) without setuid/setgid,
+      // and copied files must be owner rw (0o600) while preserving executable bits.
+      expect(statSync(pkg.rootDir).mode & 0o6700).toBe(0o700);
+      expect(statSync(join(pkg.rootDir, 'references')).mode & 0o6700).toBe(0o700);
+      expect(statSync(join(pkg.rootDir, 'SKILL.md')).mode & 0o6600).toBe(0o600);
+      expect(statSync(join(pkg.rootDir, 'references', 'guide.md')).mode & 0o6600).toBe(0o600);
+      expect(statSync(join(pkg.rootDir, 'bin', 'run.sh')).mode & 0o777).toBe(0o755);
+
+      // Managed copy must remain editable through the content service.
+      const readRes = readInstalledSkillContent(skillName);
+      expect(readRes.ok).toBe(true);
+      if (readRes.ok) {
+        expect(readRes.editable).toBe(true);
+        const saveRes = saveInstalledSkillContent(skillName, {
+          content: `---\nname: ${skillName}\n---\n# Edited`,
+          expectedRevision: readRes.revision,
+        });
+        expect(saveRes.ok).toBe(true);
+      }
+
+      // Overwrite/update from the still-read-only source and verify trash drains cleanly.
+      const updateRes = mode === 'sync'
+        ? updateInstalledSkill(skillName)
+        : await updateInstalledSkillAsync(skillName);
+      expect(updateRes.ok).toBe(true);
+      expect(readFileSync(join(pkg.rootDir, 'SKILL.md'), 'utf-8')).toContain('# V1');
+      await vi.waitFor(() => {
+        expect(readdirSync(storeDir).filter(name => name.startsWith('.trash-'))).toEqual([]);
+      }, { timeout: 2000, interval: 25 });
+
+      // Remove and verify background unlink drains without EACCES leftovers.
+      expect(removeInstalledSkill(skillName)).toEqual({ ok: true });
+      await vi.waitFor(() => {
+        expect(readdirSync(storeDir)).toEqual([]);
+      }, { timeout: 2000, interval: 25 });
+    });
+  }
+
+  it('cleans up staging containing already-copied read-only source subdirs when a later entry fails', () => {
+    const partialSource = join(src, 'partial-ro');
+    write(join(partialSource, 'SKILL.md'), '---\nname: partial-ro\n---\n# Partial');
+    write(join(partialSource, 'a-readonly', 'note.txt'), 'locked');
+    chmodSync(join(partialSource, 'a-readonly', 'note.txt'), 0o444);
+    chmodSync(join(partialSource, 'a-readonly'), 0o555);
+    symlinkSync(join(partialSource, 'missing.txt'), join(partialSource, 'z-broken-link.txt'));
+
+    let caught: unknown;
+    try {
+      installLocalSkillCopies([partialSource]);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isLocalCopyError(caught)).toBe(true);
+    const err = caught as LocalCopyError;
+    expect(err.stage).toBe('copy');
+    expect(err.code).toBe('local_skill_symlink_unresolvable');
+    expect(err.sourceLabel).toBe('partial-ro');
+    expect(err.relativePath).toBe('z-broken-link.txt');
+    expect(err.message).not.toContain(src);
+    expect(err.message).not.toContain(home);
+    expect(JSON.stringify(err.toDiagnostic())).not.toContain(src);
+    expect(JSON.stringify(err.toDiagnostic())).not.toContain(home);
+
+    const storeDir = join(home, '.botmux', 'skills', 'store');
+    expect(readdirSync(storeDir).filter(name => name.startsWith('.copy-staging-'))).toEqual([]);
+  });
+
+  it('reclaims pre-existing read-only store trees during update and removal without leaving .trash-* behind', async () => {
+    const source = join(src, 'legacy-ro');
+    write(join(source, 'SKILL.md'), '---\nname: legacy-ro\n---\n# V1');
+    write(join(source, 'sub', 'data.txt'), 'v1');
+    const pkg = installLocalSkill(source, { link: false });
+    const storeDir = dirname(pkg.rootDir);
+
+    // Simulate a legacy install whose store tree was left read-only (0o555/0o444).
+    chmodSync(join(pkg.rootDir, 'sub', 'data.txt'), 0o444);
+    chmodSync(join(pkg.rootDir, 'sub'), 0o555);
+    chmodSync(join(pkg.rootDir, 'SKILL.md'), 0o444);
+    chmodSync(pkg.rootDir, 0o555);
+
+    write(join(source, 'SKILL.md'), '---\nname: legacy-ro\n---\n# V2');
+    const updated = await updateInstalledSkillAsync('legacy-ro');
+    expect(updated.ok).toBe(true);
+    expect(readFileSync(join(pkg.rootDir, 'SKILL.md'), 'utf-8')).toContain('# V2');
+    await vi.waitFor(() => {
+      expect(readdirSync(storeDir).filter(name => name.startsWith('.trash-'))).toEqual([]);
+    }, { timeout: 2000, interval: 25 });
+
+    // Lock the installed tree again and confirm removeInstalledSkill drains trash cleanly.
+    chmodSync(join(pkg.rootDir, 'sub', 'data.txt'), 0o444);
+    chmodSync(join(pkg.rootDir, 'sub'), 0o555);
+    chmodSync(pkg.rootDir, 0o555);
+    expect(removeInstalledSkill('legacy-ro')).toEqual({ ok: true });
+    await vi.waitFor(() => {
+      expect(readdirSync(storeDir)).toEqual([]);
+    }, { timeout: 2000, interval: 25 });
+  });
+
+  it('emits structured, path-redacted LocalCopyError diagnostics across prepare, copy, validate, and commit stages', async () => {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+    // 1. copy stage: permission denied with relative path and errno (both sync and async)
+    const lockedSource = join(src, 'locked');
+    write(join(lockedSource, 'SKILL.md'), '---\nname: locked\n---\n# Locked');
+    write(join(lockedSource, 'nested', 'secret.txt'), 'top-secret');
+    if (!isRoot) {
+      chmodSync(join(lockedSource, 'nested', 'secret.txt'), 0o000);
+    } else {
+      __testOnly_setLocalSkillCopyOps({
+        copySync: () => {
+          throw new LocalCopyError({
+            code: 'local_copy_permission_denied',
+            stage: 'copy',
+            relativePath: 'nested/secret.txt',
+            errno: 'EACCES',
+          });
+        },
+        copyAsync: async () => {
+          throw new LocalCopyError({
+            code: 'local_copy_permission_denied',
+            stage: 'copy',
+            relativePath: 'nested/secret.txt',
+            errno: 'EACCES',
+          });
+        },
+      });
+    }
+
+    for (const run of [
+      () => Promise.resolve().then(() => installLocalSkillCopies([lockedSource])),
+      () => installLocalSkillCopiesAsync([lockedSource]),
+    ]) {
+      let caught: unknown;
+      try {
+        await run();
+      } catch (err) {
+        caught = err;
+      }
+      expect(isLocalCopyError(caught)).toBe(true);
+      const err = caught as LocalCopyError;
+      expect(err.stage).toBe('copy');
+      expect(err.code).toBe('local_copy_permission_denied');
+      expect(err.errno).toBe('EACCES');
+      expect(err.sourceLabel).toBe('locked');
+      expect(err.relativePath).toBe('nested/secret.txt');
+      expect(err.message.startsWith('local_copy_failed:')).toBe(true);
+      expect(err.message).not.toContain(src);
+      expect(err.message).not.toContain(home);
+      expect(JSON.stringify(err.toDiagnostic())).not.toContain(src);
+      expect(JSON.stringify(err.toDiagnostic())).not.toContain(home);
+    }
+    __testOnly_setLocalSkillCopyOps(undefined);
+
+    // 2. prepare stage: missing SKILL.md without leaking absolute source dir
+    const emptySource = join(src, 'no-manifest');
+    mkdirSync(emptySource, { recursive: true });
+    let prepareErr: unknown;
+    try {
+      installLocalSkillCopies([emptySource]);
+    } catch (err) {
+      prepareErr = err;
+    }
+    expect(isLocalCopyError(prepareErr)).toBe(true);
+    expect((prepareErr as LocalCopyError).toDiagnostic()).toMatchObject({
+      stage: 'prepare',
+      code: 'local_skill_missing_manifest',
+      sourceLabel: 'no-manifest',
+    });
+    expect((prepareErr as LocalCopyError).message).not.toContain(src);
+
+    // 3. validate stage: staged SKILL.md identity mismatch
+    const mutatingSource = join(src, 'mutating');
+    write(join(mutatingSource, 'SKILL.md'), '---\nname: mutating\n---\n# Original');
+    __testOnly_setLocalSkillCopyOps({
+      copySync: (_sourceDir, targetDir) => {
+        write(join(targetDir, 'SKILL.md'), '---\nname: hijacked\n---\n# Hijacked');
+      },
+    });
+    let validateErr: unknown;
+    try {
+      installLocalSkillCopies([mutatingSource]);
+    } catch (err) {
+      validateErr = err;
+    }
+    expect(isLocalCopyError(validateErr)).toBe(true);
+    expect((validateErr as LocalCopyError).toDiagnostic()).toMatchObject({
+      stage: 'validate',
+      code: 'local_skill_identity_changed',
+      sourceLabel: 'mutating',
+      detail: 'mutating->hijacked',
+    });
+    expect((validateErr as LocalCopyError).message).not.toContain(src);
+    expect((validateErr as LocalCopyError).message).not.toContain(home);
+    __testOnly_setLocalSkillCopyOps(undefined);
+
+    // 4. commit stage: rename failure redacts store paths
+    const commitSource = join(src, 'commit-fail');
+    write(join(commitSource, 'SKILL.md'), '---\nname: commit-fail\n---\n# Commit');
+    __testOnly_setLocalSkillCopyOps({
+      renameSync: (from, to) => {
+        throw Object.assign(
+          new Error(`EACCES: permission denied, rename '${from}' -> '${to}'`),
+          { code: 'EACCES' },
+        );
+      },
+    });
+    let commitErr: unknown;
+    try {
+      installLocalSkillCopies([commitSource]);
+    } catch (err) {
+      commitErr = err;
+    }
+    expect(isLocalCopyError(commitErr)).toBe(true);
+    expect((commitErr as LocalCopyError).toDiagnostic()).toMatchObject({
+      stage: 'commit',
+      code: 'local_copy_permission_denied',
+      sourceLabel: 'commit-fail',
+      errno: 'EACCES',
+    });
+    expect((commitErr as LocalCopyError).message).not.toContain(home);
+    expect((commitErr as LocalCopyError).message).not.toContain(src);
+  });
+
+  it('updates local-copy and local-link skills asynchronously without hitting skill_registry_busy under concurrent async lock', async () => {
+    const copySource = join(src, 'async-copy-update');
+    const linkSource = join(src, 'async-link-update');
+    const holderSource = join(src, 'async-holder');
+    write(join(copySource, 'SKILL.md'), '---\nname: async-copy-update\n---\n# V1');
+    write(join(linkSource, 'SKILL.md'), '---\nname: async-link-update\n---\n# Link V1');
+    write(join(holderSource, 'SKILL.md'), '---\nname: async-holder\n---\n# Holder');
+    const copied = installLocalSkill(copySource, { link: false });
+    installLocalSkill(linkSource, { link: true });
+
+    write(join(copySource, 'SKILL.md'), '---\nname: async-copy-update\n---\n# V2');
+    write(join(linkSource, 'SKILL.md'), '---\nname: async-link-update\ndescription: updated\n---\n# Link V2');
+
+    let copyUpdatePromise: Promise<{ ok: true; skill: unknown } | { ok: false; reason: string }> | undefined;
+    let linkUpdatePromise: Promise<{ ok: true; skill: unknown } | { ok: false; reason: string }> | undefined;
+    __testOnly_setLocalSkillCopyOps({
+      beforeRegistryWrite: () => {
+        if (!copyUpdatePromise) {
+          // Trigger both updates while an in-process async registry lock is held.
+          // Synchronous fallback here would throw `skill_registry_busy`.
+          copyUpdatePromise = updateInstalledSkillAsync('async-copy-update');
+          linkUpdatePromise = updateInstalledSkillAsync('async-link-update');
+        }
+      },
+    });
+
+    await installLocalSkillCopiesAsync([holderSource]);
+    const [copyResult, linkResult] = await Promise.all([copyUpdatePromise!, linkUpdatePromise!]);
+
+    expect(copyResult.ok).toBe(true);
+    expect(linkResult.ok).toBe(true);
+    expect(readFileSync(join(copied.rootDir, 'SKILL.md'), 'utf-8')).toContain('# V2');
+    expect(readSkillRegistry().skills['async-link-update'].description).toBe('updated');
   });
 });

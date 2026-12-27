@@ -1,6 +1,6 @@
 import { withManagedDirectories, withManagedDirectoriesAsync } from './managed-directory-retention.js';
 import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, type Stats } from 'node:fs';
-import { chmod as chmodAsync, copyFile as copyFileAsync, mkdir as mkdirAsync, readdir as readdirAsync, realpath as realpathAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises';
+import { chmod as chmodAsync, copyFile as copyFileAsync, lstat as lstatAsync, mkdir as mkdirAsync, readdir as readdirAsync, realpath as realpathAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -11,6 +11,14 @@ import { logger } from '../utils/logger.js';
 import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { githubGitAuthEnv } from '../core/github-auth.js';
 import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
+import {
+  LocalCopyError,
+  createLocalCopyRollbackError,
+  isLocalCopyRollbackError,
+  sanitizeLocalCopyRelativePath,
+  sanitizeLocalCopySourceLabel,
+  wrapLocalCopyError,
+} from '../core/skills/local-copy-error.js';
 import { isPathWithin, isValidSkillName, loadSkillPackage } from '../core/skills/package.js';
 import { skillRegistryPath, skillSourcesDir, skillStoreDir } from '../core/skills/registry-paths.js';
 import type { SkillPackage, SkillSource } from '../core/skills/types.js';
@@ -261,14 +269,93 @@ interface StagedLocalSkillCopy extends PreparedLocalSkillCopy {
   pkg: SkillPackage;
 }
 
-function localCopyError(sourceDir: string, err: unknown): Error {
-  return new Error(`local_copy_failed:${sourceDir}:${err instanceof Error ? err.message : String(err)}`, { cause: err });
+const SPECIAL_MODE_BITS = 0o6000;
+const PERMISSION_MODE_MASK = 0o7777;
+const OWNER_DIR_RWX = 0o700;
+const OWNER_FILE_RW = 0o600;
+
+/** Ensure staged/installed local-copy files and directories remain owner-writable
+ *  for subsequent edits, overwrites, and cleanup, while stripping setuid/setgid. */
+export function normalizeLocalCopyMode(mode: number, kind: 'file' | 'directory'): number {
+  const sanitized = (mode & PERMISSION_MODE_MASK) & ~SPECIAL_MODE_BITS;
+  return kind === 'directory'
+    ? sanitized | OWNER_DIR_RWX
+    : sanitized | OWNER_FILE_RW;
+}
+
+function isPermissionError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'EACCES' || code === 'EPERM' || code === 'ENOTEMPTY';
+}
+
+function relaxManagedTreePermissionsSync(rootPath: string): void {
+  let stat: Stats;
+  try {
+    stat = lstatSync(rootPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    try { chmodSync(rootPath, normalizeLocalCopyMode(stat.mode, 'directory')); } catch { /* best-effort */ }
+    let entries: string[];
+    try { entries = readdirSync(rootPath); } catch { return; }
+    for (const entry of entries) relaxManagedTreePermissionsSync(join(rootPath, entry));
+  } else if (stat.isFile()) {
+    try { chmodSync(rootPath, normalizeLocalCopyMode(stat.mode, 'file')); } catch { /* best-effort */ }
+  }
+}
+
+async function relaxManagedTreePermissionsAsync(rootPath: string): Promise<void> {
+  let stat: Stats;
+  try {
+    stat = await lstatAsync(rootPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    try { await chmodAsync(rootPath, normalizeLocalCopyMode(stat.mode, 'directory')); } catch { /* best-effort */ }
+    let entries: string[];
+    try { entries = await readdirAsync(rootPath); } catch { return; }
+    for (const entry of entries) await relaxManagedTreePermissionsAsync(join(rootPath, entry));
+  } else if (stat.isFile()) {
+    try { await chmodAsync(rootPath, normalizeLocalCopyMode(stat.mode, 'file')); } catch { /* best-effort */ }
+  }
+}
+
+function removeManagedTreeSync(path: string): void {
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch (err) {
+    if (!isPermissionError(err)) throw err;
+    relaxManagedTreePermissionsSync(path);
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
+async function removeManagedTreeAsync(path: string): Promise<void> {
+  try {
+    await rmAsync(path, { recursive: true, force: true });
+  } catch (err) {
+    if (!isPermissionError(err)) throw err;
+    await relaxManagedTreePermissionsAsync(path);
+    await rmAsync(path, { recursive: true, force: true });
+  }
 }
 
 function prepareLocalSkillCopies(uniqueDirs: readonly string[]): { items: PreparedLocalSkillCopy[]; stagingRoot: string } {
   const storeRoot = skillStoreDir();
-  mkdirSync(storeRoot, { recursive: true });
-  const canonicalStoreRoot = realpathSync(storeRoot);
+  let canonicalStoreRoot: string;
+  try {
+    mkdirSync(storeRoot, { recursive: true });
+    canonicalStoreRoot = realpathSync(storeRoot);
+  } catch (err) {
+    throw wrapLocalCopyError(err, {
+      stage: 'prepare',
+      redactRoots: [storeRoot],
+    });
+  }
   const byName = new Map<string, Omit<PreparedLocalSkillCopy, 'stagedDir'>>();
   for (const originalPath of uniqueDirs) {
     try {
@@ -286,14 +373,26 @@ function prepareLocalSkillCopies(uniqueDirs: readonly string[]): { items: Prepar
         targetDir,
       });
     } catch (err) {
-      throw localCopyError(originalPath, err);
+      throw wrapLocalCopyError(err, {
+        stage: 'prepare',
+        sourceLabel: sanitizeLocalCopySourceLabel(originalPath),
+        redactRoots: [originalPath, canonicalStoreRoot],
+      });
     }
   }
-  const stagingRoot = mkdtempSync(join(canonicalStoreRoot, LOCAL_COPY_STAGING_PREFIX));
-  atomicWriteFileSync(join(stagingRoot, LOCAL_COPY_STAGING_OWNER_FILE), JSON.stringify({
-    pid: process.pid,
-    identity: readDurableProcessIdentity(process.pid),
-  }) + '\n', { mode: 0o600 });
+  let stagingRoot: string;
+  try {
+    stagingRoot = mkdtempSync(join(canonicalStoreRoot, LOCAL_COPY_STAGING_PREFIX));
+    atomicWriteFileSync(join(stagingRoot, LOCAL_COPY_STAGING_OWNER_FILE), JSON.stringify({
+      pid: process.pid,
+      identity: readDurableProcessIdentity(process.pid),
+    }) + '\n', { mode: 0o600 });
+  } catch (err) {
+    throw wrapLocalCopyError(err, {
+      stage: 'prepare',
+      redactRoots: [canonicalStoreRoot],
+    });
+  }
   return {
     stagingRoot,
     items: [...byName.values()].map(item => ({ ...item, stagedDir: join(stagingRoot, item.name) })),
@@ -301,26 +400,52 @@ function prepareLocalSkillCopies(uniqueDirs: readonly string[]): { items: Prepar
 }
 
 function resolveLocalCopySymlinkSync(rootDir: string, linkPath: string): string {
-  const rel = relative(rootDir, linkPath) || '.';
+  const rel = sanitizeLocalCopyRelativePath(rootDir, linkPath) ?? '.';
   let target: string;
   try {
     target = realpathSync(linkPath);
   } catch (err) {
-    throw new Error(`local_skill_symlink_unresolvable:${rel}`, { cause: err });
+    const errno = (err as { code?: unknown } | null)?.code;
+    throw new LocalCopyError({
+      code: 'local_skill_symlink_unresolvable',
+      stage: 'copy',
+      relativePath: rel,
+      ...(typeof errno === 'string' && /^E[A-Z0-9_]{2,}$/.test(errno) ? { errno } : {}),
+      cause: err,
+    });
   }
-  if (!isPathWithin(rootDir, target)) throw new Error(`local_skill_symlink_outside_source:${rel}`);
+  if (!isPathWithin(rootDir, target)) {
+    throw new LocalCopyError({
+      code: 'local_skill_symlink_outside_source',
+      stage: 'copy',
+      relativePath: rel,
+    });
+  }
   return target;
 }
 
 async function resolveLocalCopySymlinkAsync(rootDir: string, linkPath: string): Promise<string> {
-  const rel = relative(rootDir, linkPath) || '.';
+  const rel = sanitizeLocalCopyRelativePath(rootDir, linkPath) ?? '.';
   let target: string;
   try {
     target = await realpathAsync(linkPath);
   } catch (err) {
-    throw new Error(`local_skill_symlink_unresolvable:${rel}`, { cause: err });
+    const errno = (err as { code?: unknown } | null)?.code;
+    throw new LocalCopyError({
+      code: 'local_skill_symlink_unresolvable',
+      stage: 'copy',
+      relativePath: rel,
+      ...(typeof errno === 'string' && /^E[A-Z0-9_]{2,}$/.test(errno) ? { errno } : {}),
+      cause: err,
+    });
   }
-  if (!isPathWithin(rootDir, target)) throw new Error(`local_skill_symlink_outside_source:${rel}`);
+  if (!isPathWithin(rootDir, target)) {
+    throw new LocalCopyError({
+      code: 'local_skill_symlink_outside_source',
+      stage: 'copy',
+      relativePath: rel,
+    });
+  }
   return target;
 }
 
@@ -330,32 +455,69 @@ async function resolveLocalCopySymlinkAsync(rootDir: string, linkPath: string): 
  *  directory stack rejects both direct and multi-directory cycles. */
 function copyLocalSkillTreeSync(rootDir: string, targetRoot: string): void {
   const active = new Set<string>();
+  const redactRoots = [rootDir, targetRoot];
   const copyDirectory = (sourceDir: string, targetDir: string): void => {
-    const canonicalDir = realpathSync(sourceDir);
-    if (active.has(canonicalDir)) throw new Error(`local_skill_symlink_cycle:${relative(rootDir, canonicalDir) || '.'}`);
+    const fallbackDirRel = sanitizeLocalCopyRelativePath(rootDir, sourceDir) ?? '.';
+    let canonicalDir: string;
+    try {
+      canonicalDir = realpathSync(sourceDir);
+    } catch (err) {
+      throw wrapLocalCopyError(err, { stage: 'copy', relativePath: fallbackDirRel, redactRoots });
+    }
+    const dirRel = sanitizeLocalCopyRelativePath(rootDir, canonicalDir) ?? fallbackDirRel;
+    if (active.has(canonicalDir)) {
+      throw new LocalCopyError({
+        code: 'local_skill_symlink_cycle',
+        stage: 'copy',
+        relativePath: dirRel,
+      });
+    }
     active.add(canonicalDir);
     try {
-      const directoryStat = statSync(canonicalDir);
-      mkdirSync(targetDir, { recursive: true });
-      for (const entry of readdirSync(canonicalDir, { withFileTypes: true })) {
+      let directoryStat: Stats;
+      let entries;
+      try {
+        directoryStat = statSync(canonicalDir);
+        mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+        entries = readdirSync(canonicalDir, { withFileTypes: true });
+      } catch (err) {
+        throw wrapLocalCopyError(err, { stage: 'copy', relativePath: dirRel, redactRoots });
+      }
+      for (const entry of entries) {
         const entryPath = join(canonicalDir, entry.name);
+        const entryRel = sanitizeLocalCopyRelativePath(rootDir, entryPath);
         const sourcePath = entry.isSymbolicLink()
           ? resolveLocalCopySymlinkSync(rootDir, entryPath)
           : entryPath;
-        const sourceStat = statSync(sourcePath);
+        let sourceStat: Stats;
+        try {
+          sourceStat = statSync(sourcePath);
+        } catch (err) {
+          throw wrapLocalCopyError(err, { stage: 'copy', relativePath: entryRel, redactRoots });
+        }
         const targetPath = join(targetDir, entry.name);
         if (sourceStat.isDirectory()) {
           copyDirectory(sourcePath, targetPath);
         } else if (sourceStat.isFile()) {
-          copyFileSync(sourcePath, targetPath);
-          chmodSync(targetPath, sourceStat.mode);
+          try {
+            copyFileSync(sourcePath, targetPath);
+            chmodSync(targetPath, normalizeLocalCopyMode(sourceStat.mode, 'file'));
+          } catch (err) {
+            throw wrapLocalCopyError(err, { stage: 'copy', relativePath: entryRel, redactRoots });
+          }
         } else {
-          throw new Error(`local_skill_unsupported_special_file:${relative(rootDir, entryPath)}`);
+          throw new LocalCopyError({
+            code: 'local_skill_unsupported_special_file',
+            stage: 'copy',
+            relativePath: entryRel,
+          });
         }
       }
-      // Apply source directory modes only after children are written, so a
-      // read-only source directory cannot make its staged destination unwritable.
-      chmodSync(targetDir, directoryStat.mode);
+      try {
+        chmodSync(targetDir, normalizeLocalCopyMode(directoryStat.mode, 'directory'));
+      } catch (err) {
+        throw wrapLocalCopyError(err, { stage: 'copy', relativePath: dirRel, redactRoots });
+      }
     } finally {
       active.delete(canonicalDir);
     }
@@ -365,30 +527,69 @@ function copyLocalSkillTreeSync(rootDir: string, targetRoot: string): void {
 
 async function copyLocalSkillTreeAsync(rootDir: string, targetRoot: string): Promise<void> {
   const active = new Set<string>();
+  const redactRoots = [rootDir, targetRoot];
   const copyDirectory = async (sourceDir: string, targetDir: string): Promise<void> => {
-    const canonicalDir = await realpathAsync(sourceDir);
-    if (active.has(canonicalDir)) throw new Error(`local_skill_symlink_cycle:${relative(rootDir, canonicalDir) || '.'}`);
+    const fallbackDirRel = sanitizeLocalCopyRelativePath(rootDir, sourceDir) ?? '.';
+    let canonicalDir: string;
+    try {
+      canonicalDir = await realpathAsync(sourceDir);
+    } catch (err) {
+      throw wrapLocalCopyError(err, { stage: 'copy', relativePath: fallbackDirRel, redactRoots });
+    }
+    const dirRel = sanitizeLocalCopyRelativePath(rootDir, canonicalDir) ?? fallbackDirRel;
+    if (active.has(canonicalDir)) {
+      throw new LocalCopyError({
+        code: 'local_skill_symlink_cycle',
+        stage: 'copy',
+        relativePath: dirRel,
+      });
+    }
     active.add(canonicalDir);
     try {
-      const directoryStat = await statAsync(canonicalDir);
-      await mkdirAsync(targetDir, { recursive: true });
-      for (const entry of await readdirAsync(canonicalDir, { withFileTypes: true })) {
+      let directoryStat: Stats;
+      let entries;
+      try {
+        directoryStat = await statAsync(canonicalDir);
+        await mkdirAsync(targetDir, { recursive: true, mode: 0o700 });
+        entries = await readdirAsync(canonicalDir, { withFileTypes: true });
+      } catch (err) {
+        throw wrapLocalCopyError(err, { stage: 'copy', relativePath: dirRel, redactRoots });
+      }
+      for (const entry of entries) {
         const entryPath = join(canonicalDir, entry.name);
+        const entryRel = sanitizeLocalCopyRelativePath(rootDir, entryPath);
         const sourcePath = entry.isSymbolicLink()
           ? await resolveLocalCopySymlinkAsync(rootDir, entryPath)
           : entryPath;
-        const sourceStat = await statAsync(sourcePath);
+        let sourceStat: Stats;
+        try {
+          sourceStat = await statAsync(sourcePath);
+        } catch (err) {
+          throw wrapLocalCopyError(err, { stage: 'copy', relativePath: entryRel, redactRoots });
+        }
         const targetPath = join(targetDir, entry.name);
         if (sourceStat.isDirectory()) {
           await copyDirectory(sourcePath, targetPath);
         } else if (sourceStat.isFile()) {
-          await copyFileAsync(sourcePath, targetPath);
-          await chmodAsync(targetPath, sourceStat.mode);
+          try {
+            await copyFileAsync(sourcePath, targetPath);
+            await chmodAsync(targetPath, normalizeLocalCopyMode(sourceStat.mode, 'file'));
+          } catch (err) {
+            throw wrapLocalCopyError(err, { stage: 'copy', relativePath: entryRel, redactRoots });
+          }
         } else {
-          throw new Error(`local_skill_unsupported_special_file:${relative(rootDir, entryPath)}`);
+          throw new LocalCopyError({
+            code: 'local_skill_unsupported_special_file',
+            stage: 'copy',
+            relativePath: entryRel,
+          });
         }
       }
-      await chmodAsync(targetDir, directoryStat.mode);
+      try {
+        await chmodAsync(targetDir, normalizeLocalCopyMode(directoryStat.mode, 'directory'));
+      } catch (err) {
+        throw wrapLocalCopyError(err, { stage: 'copy', relativePath: dirRel, redactRoots });
+      }
     } finally {
       active.delete(canonicalDir);
     }
@@ -398,16 +599,36 @@ async function copyLocalSkillTreeAsync(rootDir: string, targetRoot: string): Pro
 
 function stageLocalSkillCopiesSync(items: readonly PreparedLocalSkillCopy[], ops: LocalSkillCopyOps): StagedLocalSkillCopy[] {
   return items.map(item => {
+    const redactRoots = [item.sourceDir, item.originalPath, item.stagedDir, item.targetDir];
     try {
       ops.copySync(item.sourceDir, item.stagedDir);
+    } catch (err) {
+      throw wrapLocalCopyError(err, {
+        stage: 'copy',
+        sourceLabel: item.name,
+        redactRoots,
+      });
+    }
+    try {
       const pkg = loadSkillPackage(item.stagedDir, {
         source: { type: 'local-copy', originalPath: item.originalPath },
         id: item.id,
       });
-      if (pkg.name !== item.name) throw new Error(`local_skill_identity_changed:${item.name}->${pkg.name}`);
+      if (pkg.name !== item.name) {
+        throw new LocalCopyError({
+          code: 'local_skill_identity_changed',
+          stage: 'validate',
+          sourceLabel: item.name,
+          detail: `${item.name}->${pkg.name}`,
+        });
+      }
       return { ...item, pkg };
     } catch (err) {
-      throw localCopyError(item.originalPath, err);
+      throw wrapLocalCopyError(err, {
+        stage: 'validate',
+        sourceLabel: item.name,
+        redactRoots,
+      });
     }
   });
 }
@@ -417,16 +638,36 @@ async function stageLocalSkillCopiesAsync(items: readonly PreparedLocalSkillCopy
   // Deliberately sequential: hundreds of large copies must not saturate the
   // fs threadpool / disk, while each await still leaves the event loop free.
   for (const item of items) {
+    const redactRoots = [item.sourceDir, item.originalPath, item.stagedDir, item.targetDir];
     try {
       await ops.copyAsync(item.sourceDir, item.stagedDir);
+    } catch (err) {
+      throw wrapLocalCopyError(err, {
+        stage: 'copy',
+        sourceLabel: item.name,
+        redactRoots,
+      });
+    }
+    try {
       const pkg = loadSkillPackage(item.stagedDir, {
         source: { type: 'local-copy', originalPath: item.originalPath },
         id: item.id,
       });
-      if (pkg.name !== item.name) throw new Error(`local_skill_identity_changed:${item.name}->${pkg.name}`);
+      if (pkg.name !== item.name) {
+        throw new LocalCopyError({
+          code: 'local_skill_identity_changed',
+          stage: 'validate',
+          sourceLabel: item.name,
+          detail: `${item.name}->${pkg.name}`,
+        });
+      }
       staged.push({ ...item, pkg });
     } catch (err) {
-      throw localCopyError(item.originalPath, err);
+      throw wrapLocalCopyError(err, {
+        stage: 'validate',
+        sourceLabel: item.name,
+        redactRoots,
+      });
     }
   }
   return staged;
@@ -465,7 +706,7 @@ function localCopyJournalPath(storeRoot: string, id: string): string {
 
 function cleanupLocalCopyTrash(paths: readonly string[]): void {
   for (const path of paths) {
-    void rmAsync(path, { recursive: true, force: true }).catch(err => {
+    void removeManagedTreeAsync(path).catch(err => {
       logger.warn(`[skills] Local-copy trash cleanup failed for ${basename(path)}; startup sweep will retry: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
@@ -522,7 +763,7 @@ function recoverLocalCopyJournal(journalPath: string, storeRoot: string): void {
           // A failed rollback can leave BOTH the old target and its backup.
           // The backup preserves the old generation, so this duplicate target
           // is safe to replace with the staged new generation.
-          rmSync(item.targetDir, { recursive: true, force: true });
+          removeManagedTreeSync(item.targetDir);
         } else if (item.hadTarget) {
           // Exit during rollback after the old target was restored but before
           // the journal was removed: move that old target aside once more.
@@ -541,7 +782,7 @@ function recoverLocalCopyJournal(journalPath: string, storeRoot: string): void {
   for (const pkg of journal.installed) registry.skills[pkg.name] = pkg;
   writeSkillRegistry(registry);
   const trashDirs = finalizeLocalCopyJournal(journalPath, journal, ops);
-  rmSync(journal.stagingRoot, { recursive: true, force: true });
+  removeManagedTreeSync(journal.stagingRoot);
   cleanupLocalCopyTrash(trashDirs);
 }
 
@@ -567,7 +808,7 @@ function reclaimDeadLocalCopyStagingLocked(storeRoot: string): void {
     if (!entry.isDirectory() || !entry.name.startsWith(LOCAL_COPY_STAGING_PREFIX)) continue;
     const stagingRoot = join(storeRoot, entry.name);
     if (!localCopyStagingOwnerAlive(stagingRoot)) {
-      rmSync(stagingRoot, { recursive: true, force: true });
+      removeManagedTreeSync(stagingRoot);
     }
   }
 }
@@ -617,12 +858,11 @@ export function recoverLocalSkillCopyTransactions(): void {
   withSkillRegistryLockSync(() => undefined);
 }
 
-class LocalCopyRollbackFailedError extends AggregateError {}
-
 function commitLocalSkillCopies(items: readonly StagedLocalSkillCopy[], ops: LocalSkillCopyOps): SkillPackage[] {
   if (items.length === 0) return [];
   const stagingRoot = dirname(items[0]!.stagedDir);
   const storeRoot = dirname(stagingRoot);
+  const redactRoots = [stagingRoot, storeRoot];
   const id = randomBytes(8).toString('hex');
   const journalPath = localCopyJournalPath(storeRoot, id);
   const now = new Date().toISOString();
@@ -648,19 +888,31 @@ function commitLocalSkillCopies(items: readonly StagedLocalSkillCopy[], ops: Loc
   };
   // Durable commit intent precedes the first target rename. Recovery merges
   // only this transaction's packages, preserving unrelated registry entries.
-  atomicWriteFileSync(journalPath, JSON.stringify(journal, null, 2) + '\n', { mode: 0o600 });
+  try {
+    atomicWriteFileSync(journalPath, JSON.stringify(journal, null, 2) + '\n', { mode: 0o600 });
+  } catch (err) {
+    throw wrapLocalCopyError(err, {
+      stage: 'commit',
+      sourceLabel: items.length === 1 ? items[0]!.name : undefined,
+      redactRoots,
+    });
+  }
   const backups: LocalCopyJournalItem[] = [];
   const committed: LocalCopyJournalItem[] = [];
+  let currentSourceLabel: string | undefined = items.length === 1 ? items[0]!.name : undefined;
   try {
     for (const item of journal.items) {
       if (!item.hadTarget) continue;
+      currentSourceLabel = item.name;
       ops.renameSync(item.targetDir, item.backupDir);
       backups.push(item);
     }
     for (const item of journal.items) {
+      currentSourceLabel = item.name;
       ops.renameSync(item.stagedDir, item.targetDir);
       committed.push(item);
     }
+    currentSourceLabel = items.length === 1 ? items[0]!.name : undefined;
     const registry = readSkillRegistry();
     for (const pkg of installed) registry.skills[pkg.name] = pkg;
     ops.beforeRegistryWrite();
@@ -676,8 +928,17 @@ function commitLocalSkillCopies(items: readonly StagedLocalSkillCopy[], ops: Loc
     if (rollbackErrors.length === 0) {
       try { rmSync(journalPath, { force: true }); } catch (rollbackErr) { rollbackErrors.push(rollbackErr); }
     }
-    if (rollbackErrors.length > 0) throw new LocalCopyRollbackFailedError([err, ...rollbackErrors], 'local_copy_rollback_failed');
-    throw err;
+    if (rollbackErrors.length > 0) {
+      throw createLocalCopyRollbackError(err, rollbackErrors, {
+        sourceLabel: currentSourceLabel,
+        redactRoots,
+      });
+    }
+    throw wrapLocalCopyError(err, {
+      stage: 'commit',
+      sourceLabel: currentSourceLabel,
+      redactRoots,
+    });
   }
   let trashDirs: string[];
   try {
@@ -693,7 +954,7 @@ function commitLocalSkillCopies(items: readonly StagedLocalSkillCopy[], ops: Loc
 }
 
 function cleanupLocalCopyStaging(stagingRoot: string): void {
-  try { rmSync(stagingRoot, { recursive: true, force: true }); } catch (err) {
+  try { removeManagedTreeSync(stagingRoot); } catch (err) {
     logger.warn(`[skills] Local-copy staging cleanup failed for ${basename(stagingRoot)}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -709,7 +970,7 @@ export function installLocalSkillCopies(dirs: readonly string[]): SkillPackage[]
       const staged = stageLocalSkillCopiesSync(items, ops);
       return withSkillRegistryLockSync(() => commitLocalSkillCopies(staged, ops));
     } catch (err) {
-      if (err instanceof LocalCopyRollbackFailedError) preserveStagingForRecovery = true;
+      if (isLocalCopyRollbackError(err)) preserveStagingForRecovery = true;
       throw err;
     } finally {
       if (!preserveStagingForRecovery) cleanupLocalCopyStaging(stagingRoot);
@@ -728,11 +989,11 @@ export async function installLocalSkillCopiesAsync(dirs: readonly string[]): Pro
       const staged = await stageLocalSkillCopiesAsync(items, ops);
       return await withSkillRegistryLockAsync(async () => commitLocalSkillCopies(staged, ops));
     } catch (err) {
-      if (err instanceof LocalCopyRollbackFailedError) preserveStagingForRecovery = true;
+      if (isLocalCopyRollbackError(err)) preserveStagingForRecovery = true;
       throw err;
     } finally {
       if (!preserveStagingForRecovery) {
-        try { await rmAsync(stagingRoot, { recursive: true, force: true }); } catch (err) {
+        try { await removeManagedTreeAsync(stagingRoot); } catch (err) {
           logger.warn(`[skills] Local-copy staging cleanup failed for ${basename(stagingRoot)}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
@@ -1861,7 +2122,7 @@ type StagedStoreTreeRemoval = {
 
 const REAL_STORE_TREE_REMOVAL_OPS: StoreTreeRemovalOps = {
   rename: renameSync,
-  removeAsync: (path) => rmAsync(path, { recursive: true, force: true }),
+  removeAsync: (path) => removeManagedTreeAsync(path),
 };
 let storeTreeRemovalTestOps: StoreTreeRemovalOps | undefined;
 
@@ -1910,7 +2171,7 @@ export function sweepStoreTrash(): void {
   }
   for (const entry of entries) {
     if (!entry.startsWith(STORE_TRASH_PREFIX)) continue;
-    void rmAsync(join(skillStoreDir(), entry), { recursive: true, force: true })
+    void removeManagedTreeAsync(join(skillStoreDir(), entry))
       .catch((err) => {
         logger.warn(
           `[skills] Startup sweep could not remove ${entry}; a later startup will retry: `
@@ -2014,12 +2275,31 @@ export function updateInstalledSkill(name: string): { ok: true; skill: SkillPack
   return { ok: false, reason: `unsupported_source:${source.type}` };
 }
 
+async function installLocalSkillLinkAsync(dir: string): Promise<SkillPackage> {
+  const sourceDir = resolve(dir);
+  return withManagedDirectoriesAsync(sourceDir, async () => {
+    const pkg = loadSkillPackage(sourceDir, { source: { type: 'local-link', path: sourceDir } });
+    return withSkillRegistryLockAsync(async () => {
+      const now = new Date().toISOString();
+      const registry = readSkillRegistry();
+      registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
+      writeSkillRegistry(registry);
+      return registry.skills[pkg.name];
+    });
+  });
+}
+
 export async function updateInstalledSkillAsync(name: string): Promise<{ ok: true; skill: SkillPackage } | { ok: false; reason: string }> {
   const current = readSkillRegistry().skills[name];
   if (!current) return { ok: false, reason: 'skill_not_installed' };
   const source = current.source;
-  if (source.type === 'local-copy') return { ok: true, skill: installLocalSkill(source.originalPath, { link: false }) };
-  if (source.type === 'local-link') return { ok: true, skill: installLocalSkill(source.path, { link: true }) };
+  if (source.type === 'local-copy') {
+    const [skill] = await installLocalSkillCopiesAsync([source.originalPath]);
+    return { ok: true, skill: skill! };
+  }
+  if (source.type === 'local-link') {
+    return { ok: true, skill: await installLocalSkillLinkAsync(source.path) };
+  }
   if (source.type === 'git') {
     return { ok: true, skill: await installGitSkillAsync({ url: source.url, path: source.path, ref: source.ref }) };
   }
