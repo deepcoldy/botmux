@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
@@ -308,6 +308,42 @@ function withoutRuntimeAskOwners(record: TurnReplyCardRecord): TurnReplyCardReco
   }) };
 }
 
+function normalizePluginId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function lstatIfExists(targetPath: string) {
+  try {
+    return lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function renderBoundedCard(
+  record: TurnReplyCardRecord,
+  renderFn: (record: TurnReplyCardRecord) => string,
+): string {
+  const finish = (body: string) => applyImageFallback(body, record);
+  const body = finish(renderFn(record));
+  // The「本轮回顾」panel and the「下一步」row are optional chrome, sized
+  // before the transport adds its own (the on-call control): when only
+  // they make the card too big, leave them off (the panel first) rather
+  // than move the answer into an attachment.
+  const fits = (candidate: string) => turnReplyCardRequestBytes(candidate, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES;
+  if ((!record.nextStep && !record.recap) || fits(body)) return body;
+  if (record.recap) {
+    const withoutPanel = finish(renderFn({ ...record, recap: undefined }));
+    if (!record.nextStep || fits(withoutPanel)) return withoutPanel;
+  }
+  return finish(renderFn({ ...record, recap: undefined, nextStep: undefined }));
+}
+
 function replyImageState(record: TurnReplyCardRecord) {
   return {
     omitImages: record.omitImages === true,
@@ -347,36 +383,46 @@ export class TurnReplyCardStore {
 
   private path(key: TurnReplyCardKey): string { return join(this.directory, `${this.id(key)}.json`); }
 
+  private parseRecordJson(raw: string, expectedId: string): TurnReplyCardRecord {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) throw new Error('Invalid reply-card record');
+    const record = parsed as unknown as TurnReplyCardRecord;
+    if (record.version !== 1 || this.id(record) !== expectedId
+      || !['unified', 'final-only'].includes(record.mode)
+      || !Array.isArray(record.progress) || !Array.isArray(record.tools)) {
+      throw new Error('Invalid reply-card record');
+    }
+    return withoutRuntimeAskOwners(record);
+  }
+
   findByMessageId(larkAppId: string, messageId: string): TurnReplyCardRecord | undefined {
-    if (!existsSync(this.directory)) return undefined;
-    if (lstatSync(this.directory).isSymbolicLink()) throw new Error('Unsafe reply-card directory');
+    const dirStat = lstatIfExists(this.directory);
+    if (!dirStat) return undefined;
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new Error('Unsafe reply-card directory');
     for (const file of readdirSync(this.directory)) {
       if (!/^[0-9a-f]{32}\.json$/.test(file)) continue;
       try {
         const path = join(this.directory, file);
         const stat = lstatSync(path);
         if (!stat.isFile() || stat.isSymbolicLink()) continue;
-        const key = JSON.parse(readFileSync(path, 'utf8')) as TurnReplyCardKey;
-        if (key.larkAppId !== larkAppId || this.id(key) + '.json' !== file) continue;
-        const record = this.read(key);
-        if (record?.messageId === messageId && !record.withdrawn) return record;
+        const expectedId = file.slice(0, -5);
+        const record = this.parseRecordJson(readFileSync(path, 'utf8'), expectedId);
+        if (record.larkAppId !== larkAppId) continue;
+        if (record.messageId === messageId && !record.withdrawn) return record;
       } catch { /* An unrelated damaged record must not block other cards. */ }
     }
     return undefined;
   }
 
   read(key: TurnReplyCardKey): TurnReplyCardRecord | undefined {
+    const dirStat = lstatIfExists(this.directory);
+    if (!dirStat) return undefined;
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new Error('Unsafe reply-card record');
     const path = this.path(key);
-    if (!existsSync(path)) return undefined;
-    const stat = lstatSync(path);
-    if (lstatSync(this.directory).isSymbolicLink() || stat.isSymbolicLink() || !stat.isFile()) throw new Error('Unsafe reply-card record');
-    const record = JSON.parse(readFileSync(path, 'utf8')) as TurnReplyCardRecord;
-    if (record.version !== 1 || this.id(record) !== this.id(key)
-      || !['unified', 'final-only'].includes(record.mode)
-      || !Array.isArray(record.progress) || !Array.isArray(record.tools)) {
-      throw new Error('Invalid reply-card record');
-    }
-    return withoutRuntimeAskOwners(record);
+    const stat = lstatIfExists(path);
+    if (!stat) return undefined;
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Unsafe reply-card record');
+    return this.parseRecordJson(readFileSync(path, 'utf8'), this.id(key));
   }
 
   /** Whether this turn's question has waited `afterMs` (0: always, unset: never).
@@ -472,7 +518,11 @@ export class TurnReplyCardStore {
       );
       const ids = new Set(record.activity.map(item => `${item.kind}:${item.id}`));
       for (const item of incoming) {
-        if (!ids.has(`${item.kind}:${item.id}`)) record.activity.push(item);
+        const itemKey = `${item.kind}:${item.id}`;
+        if (!ids.has(itemKey)) {
+          ids.add(itemKey);
+          record.activity.push(item);
+        }
       }
       if (record.pendingPatch) {
         // Absorption supersedes every older PATCH, including final=true. The
@@ -611,7 +661,7 @@ export class TurnReplyCardStore {
   }
 
   async update(key: TurnReplyCardKey, inputEvent: TurnReplyCardEvent | (() => TurnReplyCardEvent), io: TurnReplyCardTransport): Promise<{
-    messageId?: string; delivered: boolean; card?: string; record: TurnReplyCardRecord;
+    messageId?: string; delivered: boolean; card?: string; record: TurnReplyCardRecord; delivery?: ReplyCardDeliveryEvidence;
   }> {
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
@@ -638,9 +688,12 @@ export class TurnReplyCardStore {
         const provisionalAsk = (record.asks ?? []).some(entry => entry.runtimeInvalidated);
         const cleanTerminal = replyCardIsTerminal(record) && record.phase !== 'ambiguous'
           && !record.pendingPatch && !record.publishPending;
+        const needsFinalDeliveryReconciliation =
+          (event.finalDelivery === 'external' && !record.externalFinal && !record.finalCard)
+          || (event.finalDelivery === 'card' && !!record.finalCard && !record.finalDelivered);
         // Selection must happen after acquiring the same lock as live writers.
         if (!record.messageId || (event.beforeMs !== undefined && (record.updatedAtMs ?? record.createdAtMs) >= event.beforeMs)
-          || (cleanTerminal && !provisionalAsk)) {
+          || (cleanTerminal && !provisionalAsk && !needsFinalDeliveryReconciliation)) {
           return { messageId: record.messageId, delivered: false, record };
         }
         // Reconcile the broker's durable outcome and derive orphans from the SAME
@@ -675,33 +728,40 @@ export class TurnReplyCardStore {
           }
         }
         // A final already proven by the send ledger (or by an earlier card
-        // acknowledgement) outranks a stale ambiguous/queued/disconnected
+        // acknowledgement) outranks a stale active/ambiguous/disconnected
         // display. This is startup/sweep reconciliation: no new answer is
         // fabricated, and a separate final is represented by externalFinal.
         let reconciledDeliveredFinal = false;
         const reconcilablePhase = record.failureFinal !== true
-          && (record.phase === 'ambiguous' || record.phase === 'queued'
+          && (!replyCardIsTerminal(record)
+            || record.phase === 'ambiguous'
             || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
         // On the card itself, or as the separate message whose id is on record.
         const answerDelivered = (record.finalDelivered === true && !!record.finalCard) || !!record.externalFinalMessageId;
         if (event.finalDelivery || (answerDelivered && reconcilablePhase)) {
-          if (event.finalDelivery === 'external') record.externalFinal = true;
+          if (event.finalDelivery === 'external' && !record.finalCard) record.externalFinal = true;
           if ((event.finalDelivery === 'card' || record.finalDelivered === true) && record.finalCard) {
             record.finalDelivered = true;
             delete record.finalPatchMayHaveCommitted;
           }
           if (reconcilablePhase && (record.finalDelivered || record.externalFinal)) {
-            record.phase = 'completed';
+            record.phase = record.phase === 'stopping' ? 'cancelled' : 'completed';
             delete record.disconnected;
             delete record.stage;
             record.completedAtMs ??= Date.now();
+            for (const entry of record.asks ?? []) {
+              if (!entry.result && orphanAskIds.includes(entry.ask.askId)) {
+                entry.result = { kind: 'invalidated', reason: 'Task no longer awaiting this answer', selected: null, by: null, comment: null, timedOut: false };
+                entry.runtimeInvalidated = true;
+              }
+            }
             reconciledDeliveredFinal = true;
-          } else if (event.finalDelivery && record.failureFinal !== true) {
+          } else if (event.finalDelivery && record.failureFinal !== true && (record.finalDelivered || record.externalFinal)) {
             // A destination/external-final mark is still a render revision on
             // an already-terminal card (it suppresses the missing-answer body).
             reconciledDeliveredFinal = true;
           }
-          record.publishPending = true;
+          if (reconciledDeliveredFinal) record.publishPending = true;
         }
         // A pending or freshly reconciled Ask includes live responder state.
         // Re-render instead of replaying a body cached before that state changed.
@@ -823,6 +883,8 @@ export class TurnReplyCardStore {
         ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
       ];
       const priorOverflowText = record.overflowMessageId ? record.finalText ?? record.progress.join('\n\n') : undefined;
+      let appliedFinalEvent = false;
+      let appliedFinalOwner: string | undefined;
       if (event.kind === 'ask') {
         record.asks ??= [];
         const prior = record.asks.find(item => item.ask.askId === event.entry.ask.askId);
@@ -841,6 +903,8 @@ export class TurnReplyCardStore {
         // The first explicit final is authoritative. Transcript fallback and
         // command retries may acknowledge it, but must not replace it.
         if (!record.finalDelivered && (record.finalSource !== 'explicit' || event.source === 'explicit')) {
+          appliedFinalEvent = true;
+          appliedFinalOwner = normalizePluginId(event.senderPluginId);
           // An unresolved pendingCreate means a prior create was accepted by
           // Lark but its response was lost; the publish block below replays
           // the STORED create body (and its idempotency key), so the retry
@@ -860,9 +924,7 @@ export class TurnReplyCardStore {
             // text, different card/plugin) does NOT re-apply this event, so the
             // original owner survives and crash recovery can attribute the
             // visible card correctly (Kimi 6252471190 P2-2).
-            record.senderPluginId = typeof event.senderPluginId === 'string' && event.senderPluginId.trim()
-              ? event.senderPluginId.trim()
-              : undefined;
+            record.senderPluginId = appliedFinalOwner;
           }
           if (record.displayRetired && record.phase === 'ambiguous') {
             record.phase = 'completed';
@@ -992,7 +1054,11 @@ export class TurnReplyCardStore {
           const incoming = collapseThinkingActivity(event.activity ?? event.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })), false);
           const ids = new Set(record.activity.map(item => `${item.kind}:${item.id}`));
           for (const item of incoming) {
-            if (!ids.has(`${item.kind}:${item.id}`)) record.activity.push(item);
+            const itemKey = `${item.kind}:${item.id}`;
+            if (!ids.has(itemKey)) {
+              ids.add(itemKey);
+              record.activity.push(item);
+            }
           }
         } else if (event.kind === 'start' && !record.finalDelivered) {
           record.phase = 'working';
@@ -1008,7 +1074,8 @@ export class TurnReplyCardStore {
           record.phase = event.phase;
         }
       }
-      const overflowText = record.finalText ?? record.progress.join('\n\n');
+      const hideFinalText = hideUndeliveredFinal && !record.finalDelivered;
+      const overflowText = hideFinalText ? record.progress.join('\n\n') : (record.finalText ?? record.progress.join('\n\n'));
       // A late final (or a corrected, still-undelivered final) must not keep
       // pointing at an attachment containing the previous progress/answer.
       if (record.overflowMessageId && overflowText !== priorOverflowText) delete record.overflowMessageId;
@@ -1067,19 +1134,7 @@ export class TurnReplyCardStore {
         const visibleRecord = hideUndeliveredFinal && !record.finalDelivered ? { ...record, finalCard: undefined } : record;
         const shown: TurnReplyCardRecord = visibleRecord.displayRetired && visibleRecord.finalCard && visibleRecord.phase === 'ambiguous'
           ? { ...visibleRecord, phase: 'completed' } : visibleRecord;
-        const finish = (body: string) => applyImageFallback(body, record);
-        const body = finish(io.render(shown));
-        // The「本轮回顾」panel and the「下一步」row are optional chrome, sized
-        // before the transport adds its own (the on-call control): when only
-        // they make the card too big, leave them off (the panel first) rather
-        // than move the answer into an attachment.
-        const fits = (candidate: string) => turnReplyCardRequestBytes(candidate, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES;
-        if ((!shown.nextStep && !shown.recap) || fits(body)) return body;
-        if (shown.recap) {
-          const withoutPanel = finish(io.render({ ...shown, recap: undefined }));
-          if (!shown.nextStep || fits(withoutPanel)) return withoutPanel;
-        }
-        return finish(io.render({ ...shown, recap: undefined, nextStep: undefined }));
+        return renderBoundedCard(shown, io.render);
       };
       // The display can retire before this turn ends (a newer turn replaced
       // it, a push failed, the channel was switched off, or a restart lost it).
@@ -1147,11 +1202,12 @@ export class TurnReplyCardStore {
           // send result. Beyond Feishu's dedupe window we fail rather than mint
           // a second message whose predecessor may already be visible.
           const replayingPendingCreate = !!record.pendingCreate;
-          const pendingOwner = record.pendingCreate?.senderPluginId;
+          const pendingOwner = normalizePluginId(record.pendingCreate?.senderPluginId);
+          const currentOwner = normalizePluginId(record.senderPluginId);
           record.pendingCreate ??= {
             content: card,
             atMs: Date.now(),
-            ...(record.senderPluginId ? { senderPluginId: record.senderPluginId } : {}),
+            ...(currentOwner ? { senderPluginId: currentOwner } : {}),
           };
           const createdAt = record.pendingCreate.atMs;
           const checkWindow = () => {
@@ -1170,7 +1226,8 @@ export class TurnReplyCardStore {
           const createdTarget = io.deliveredTarget?.();
           if (createdTarget) record.deliveredTarget = createdTarget;
           record.lastCard = record.pendingCreate.content;
-          const createOwner = pendingOwner ?? record.senderPluginId;
+          const createOwner = replayingPendingCreate ? pendingOwner : currentOwner;
+          if (replayingPendingCreate) record.senderPluginId = createOwner;
           delete record.pendingCreate;
           delivery.action = replayingPendingCreate ? 'create-replayed' : 'created';
           delivery.senderPluginId = createOwner;
@@ -1180,30 +1237,30 @@ export class TurnReplyCardStore {
         const contentChanged = record.lastCard !== card;
         if (contentChanged || io.forcePatch || record.forceRepublish) {
           const messageId = record.messageId;
-          const patchEventOwner = (event as { senderPluginId?: unknown }).senderPluginId;
-          const patchOwner = typeof patchEventOwner === 'string' && patchEventOwner.trim()
-            ? patchEventOwner.trim()
-            : undefined;
+          const effectivePatchOwner = appliedFinalEvent ? appliedFinalOwner : normalizePluginId(record.senderPluginId);
           record.pendingPatch = {
             content: card,
             final: !!record.finalCard && !(event.kind === 'terminal' && event.disconnected),
-            ...(patchOwner ? { senderPluginId: patchOwner } : {}),
+            ...(effectivePatchOwner ? { senderPluginId: effectivePatchOwner } : {}),
           };
           this.write(key, record);
           await publish(card, body => io.patch(messageId, body));
           record.lastCard = card;
-          // Only a genuinely new authoritative final with an explicit publisher
-          // may replace the owner. Terminal/progress/recovery PATCHes retain the
-          // existing owner; an unknown owner must never fall back to the caller.
-          const rebindFinalOwner = event.kind === 'final'
-            && record.finalDelivered !== true && patchOwner !== undefined;
+          // Only an applied authoritative final may change the card owner
+          // (including clearing it when an ownerless final replaces an older
+          // plugin card). Non-final updates and ignored non-authoritative
+          // bridge finals preserve the existing durable owner.
           if (contentChanged) {
-            if (rebindFinalOwner) record.senderPluginId = patchOwner;
+            if (appliedFinalEvent) record.senderPluginId = appliedFinalOwner;
             delivery.action = 'patched';
           }
-          delivery.senderPluginId = record.senderPluginId;
-          if (!record.senderPluginId && !rebindFinalOwner) delivery.legacyReplayWithoutOwner = true;
-          else delete delivery.legacyReplayWithoutOwner;
+          const finalOwner = normalizePluginId(record.senderPluginId);
+          delivery.senderPluginId = finalOwner;
+          if ((contentChanged && appliedFinalEvent && !appliedFinalOwner) || !finalOwner) {
+            delivery.legacyReplayWithoutOwner = true;
+          } else {
+            delete delivery.legacyReplayWithoutOwner;
+          }
         }
         delete record.pendingPatch;
         delete record.taskProgressSourceCard;
@@ -1269,9 +1326,9 @@ export class TurnReplyCardStore {
       const oncallBeforeEffect = typeof io.oncall === 'function' ? io.oncall(record) : io.oncall;
       if (oncallBeforeEffect) return undefined;
       const messageId = record.messageId!;
-      const finishLocked = () => {
-        // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。
-        if (record.pendingPatch?.final) {
+      const finishLocked = (settledAction: SettledReplyCardProcessAction) => {
+        // 仅在 strip 完成且卡上带有最终答复时记为已送达；recall 撤回整张卡不得误置。
+        if (settledAction === 'strip' && record.finalCard) {
           record.finalDelivered = true;
           delete record.finalPatchMayHaveCommitted;
         }
@@ -1292,15 +1349,38 @@ export class TurnReplyCardStore {
         if (recalled) {
           record.withdrawn = true;
           record.processSettled = 'recalled';
-          finishLocked();
+          finishLocked('recall');
           return 'recall';
         }
         action = 'strip';
       }
-      record.processStripped = true;
-      const card = io.render(record);
-      if (card !== record.lastCard) {
-        try { await io.patch(messageId, card); } catch (error) {
+      const strippedRecord: TurnReplyCardRecord = {
+        ...record,
+        ...(record.finalCard ? { finalCard: applyImageFallback(record.finalCard, record) } : {}),
+        processStripped: true,
+      };
+      let card = renderBoundedCard(strippedRecord, io.render);
+      if (card !== record.lastCard || record.forceRepublish) {
+        const imageFallback = replyImageState(record);
+        if (record.finalCard && !record.finalDelivered) {
+          const pendingOwner = normalizePluginId(record.senderPluginId);
+          record.pendingPatch = {
+            content: card,
+            final: true,
+            ...(pendingOwner ? { senderPluginId: pendingOwner } : {}),
+          };
+          this.write(key, record);
+        }
+        try {
+          await replyWithImageFallback(card, 'interactive', async body => {
+            if (rememberImageFallback(record, imageFallback)) {
+              card = applyImageFallback(card, record);
+              this.write(key, record);
+            }
+            await io.beforeEffect();
+            await io.patch(messageId, body);
+          }, imageFallback);
+        } catch (error) {
           if (io.isWithdrawn(error)) {
             record.withdrawn = true;
             this.write(key, record);
@@ -1310,8 +1390,9 @@ export class TurnReplyCardStore {
         }
         record.lastCard = card;
       }
+      record.processStripped = true;
       record.processSettled = 'stripped';
-      finishLocked();
+      finishLocked('strip');
       return 'strip';
     }, { maxWaitMs: 60_000 });
   }
@@ -1336,15 +1417,15 @@ export class TurnReplyCardStore {
         // snapshotted with the pendingPatch (symmetric to pendingCreate). A
         // legacy pendingPatch without an owner commits undefined so later
         // finalDelivered recovery fails closed (Kimi 6253156567).
-        const targetOwner = typeof pending.senderPluginId === 'string' && pending.senderPluginId.trim()
-          ? pending.senderPluginId.trim()
-          : undefined;
+        const targetOwner = normalizePluginId(pending.senderPluginId);
         record.senderPluginId = targetOwner;
         evidence.senderPluginId = targetOwner;
         if (!targetOwner) evidence.legacyReplayWithoutOwner = true;
       } else {
         // Same-content/force replay: preserve the existing durable owner.
-        evidence.senderPluginId = record.senderPluginId;
+        const existingOwner = normalizePluginId(record.senderPluginId);
+        evidence.senderPluginId = existingOwner;
+        if (!existingOwner) evidence.legacyReplayWithoutOwner = true;
       }
       if (pending.final) {
         record.finalDelivered = true;
