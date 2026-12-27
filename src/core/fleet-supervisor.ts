@@ -620,7 +620,7 @@ export class FleetSupervisor {
     );
     const startCandidateNames = [...specByName.keys()].filter((name) => !stoppedSpecNames.has(name));
     const toStart = planStart(startCandidateNames, current,
-      p => p.status === 'online' && pidAlive(p.pid) && this.children.has(p.name));
+      p => p.status === 'online' && pidAlive(p.pid) && this.children.has(p.name) && !this.ownedStopFlights.has(p.name));
 
     // Acknowledge each honored pending stop-bot ONLY once its target is durably
     // stopped (no live child or orphan retirement still running). If this
@@ -1045,8 +1045,7 @@ export class FleetSupervisor {
       try {
         const started = this.startOneBot(spec, startCommandId);
         if (started === 'definition-mismatch') {
-          this.convergeStartOneBot(spec, startCommandId);
-          resolve('deferred');
+          void this.convergeStartOneBot(spec, startCommandId).then(resolve);
         } else {
           resolve(started);
         }
@@ -1065,10 +1064,10 @@ export class FleetSupervisor {
     return this.deferredStarts.get(name)?.promise ?? result;
   }
 
-  /** Synchronous callers cannot await stop-then-start. Keep the requested spec,
-   * but serialize replacement through the resolved live name and invalidate the
-   * continuation whenever a newer start/stop/full-start intent intervenes. */
-  private convergeStartOneBot(spec: FleetBotSpec, startCommandId?: string): void {
+  /** Synchronous callers may ignore this promise. Awaiters observe the final
+   * started/already-online result or a real supersession, never an intermediate
+   * stop failure while the same convergence is still retrying in the background. */
+  private convergeStartOneBot(spec: FleetBotSpec, startCommandId?: string): Promise<StartOneBotResult> {
     const known = this.knownSpecs.get(spec.name);
     const requested = known?.appId === spec.appId ? known : spec;
     const resolved = this.resolveDaemonSpec(requested);
@@ -1077,22 +1076,30 @@ export class FleetSupervisor {
       started = this.startOneBot(resolved, startCommandId);
     } catch (error) {
       this.handleAutomaticSpawnFailure(resolved, error, startCommandId);
-      return;
+      return Promise.resolve('deferred');
     }
-    if (started !== 'definition-mismatch') return;
+    if (started !== 'definition-mismatch') return Promise.resolve(started);
     const intent = this.startIntents.get(resolved.name);
-    const continueStart = () => {
-      if (this.stopping || this.startIntents.get(resolved.name) !== intent) return;
-      this.convergeStartOneBot(requested, startCommandId);
-    };
-    void this.stopOneBot(resolved.name, undefined, /* preserveStartIntent */ true).then(
-      continueStart,
-      error => {
-        if (this.stopping || this.startIntents.get(resolved.name) !== intent) return;
-        this.log(`start ${resolved.name}: old generation did not stop; retrying convergence: ${error instanceof Error ? error.message : String(error)}`);
-        this.scheduleRestartTimer(resolved.name, 1_000, continueStart);
-      },
-    );
+    return new Promise<StartOneBotResult>(resolve => {
+      const continueStart = () => {
+        if (this.stopping || this.startIntents.get(resolved.name) !== intent) {
+          resolve('deferred');
+          return;
+        }
+        void this.convergeStartOneBot(requested, startCommandId).then(resolve);
+      };
+      void this.stopOneBot(resolved.name, undefined, /* preserveStartIntent */ true).then(
+        continueStart,
+        error => {
+          if (this.stopping || this.startIntents.get(resolved.name) !== intent) {
+            resolve('deferred');
+            return;
+          }
+          this.log(`start ${resolved.name}: old generation did not stop; retrying convergence: ${error instanceof Error ? error.message : String(error)}`);
+          this.scheduleRestartTimer(resolved.name, 1_000, continueStart);
+        },
+      );
+    });
   }
 
   /** Replace one external definition only after its previous child has exited.

@@ -632,6 +632,89 @@ describe('FleetSupervisor stop-window deferred starts', () => {
     await assertStopWindowStart('direct', 'default', true);
   });
 
+  for (const policy of ['default', 'autorestart-false', 'no-restart-policy'] as const) {
+    it(`queues full start behind an ordinary stop with ${policy}`, async () => {
+      await assertStopWindowStart('full', policy, true);
+    });
+  }
+
+  for (const kind of ['member', 'upsert'] as const) {
+    it(`keeps a deferred ${kind} request pending through stop EPERM until changed definition starts`, async () => {
+      const root = tmp();
+      const marker = join(root, `eperm-${kind}-definition.log`);
+      const v1 = externalSpec(`eperm-${kind}-definition`, stayScript(marker, 'v1'), {
+        killTimeoutMs: 0, configHash: 'h1',
+      }, { group: 'wecom' });
+      const v2 = externalSpec(`eperm-${kind}-definition`, stayScript(marker, 'v2'), {
+        killTimeoutMs: 0, configHash: 'h2',
+      }, { group: 'wecom' });
+      let resolution: FleetGroupResolution = { members: [v1], indeterminate: [] };
+      const results: FleetCommandResult[] = [];
+      const { sup, statePath, commandPath } = createSupervisor(root, {
+        resolveGroup: () => resolution,
+        onMemberCommandResult: result => results.push(result),
+      });
+      sup.start([v1]);
+      expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+      const original = readFleetState(statePath)!.procs[0];
+      resolution = { members: [v2], indeterminate: [] };
+      expect((await sup.reconcileGroup('wecom')).updated).toEqual([v1.name]);
+
+      const originalKill = ChildProcess.prototype.kill;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      ChildProcess.prototype.kill = function (this: ChildProcess, signal?: NodeJS.Signals | number) {
+        if (this.pid === original.pid && (signal === 'SIGTERM' || signal === 'SIGKILL')) {
+          this.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM' }));
+          return false;
+        }
+        return originalKill.call(this, signal);
+      };
+      let operation: Promise<void>;
+      let settled = false;
+      try {
+        const stopPromise = sup.stopOneBot(v1.name);
+        const rejection = expect(stopPromise).rejects.toThrow('stop not confirmed');
+        if (kind === 'member') {
+          enqueueFleetCommand(commandPath, {
+            id: 'start-member-eperm-definition', op: 'start-member', name: v1.name,
+            appId: '', botIndex: -1, at: new Date(Date.now() + 10).toISOString(),
+          });
+          operation = sup.drainCommands(readFleetCommands(commandPath));
+        } else {
+          operation = sup.upsertExternal(v2);
+        }
+        void operation.then(() => { settled = true; }, () => { settled = true; });
+        await vi.advanceTimersByTimeAsync(5_500);
+        await rejection;
+        expect(settled).toBe(false);
+        // The deferred replacement gets its own failed stop flight first. Only
+        // after that rejection does convergence schedule its 1s retry.
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(settled).toBe(false);
+
+        ChildProcess.prototype.kill = originalKill;
+        await vi.advanceTimersByTimeAsync(1_000);
+        await operation;
+        expect(settled).toBe(true);
+      } finally {
+        ChildProcess.prototype.kill = originalKill;
+        vi.useRealTimers();
+      }
+
+      expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+      expect(readLines(marker)).toEqual(['v1', 'v2']);
+      const current = readFleetState(statePath)!.procs.find(p => p.name === v1.name)!;
+      expect(current).toMatchObject({ status: 'online', configHash: 'h2' });
+      expect(current.pid).not.toBe(original.pid);
+      expect(current.generation).toBe(original.generation + 1);
+      if (kind === 'member') {
+        expect(results).toEqual([
+          expect.objectContaining({ ok: true, state: 'started', id: 'start-member-eperm-definition' }),
+        ]);
+      }
+    });
+  }
+
   it('invalidates a deferred start when a newer stop supersedes it before the old generation exits', async () => {
     const root = tmp();
     const marker = join(root, 'deferred-stop-superseded.log');
