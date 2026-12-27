@@ -25754,3 +25754,60 @@ describe('im.message.receive_v1 — cross-chat follow keys on Lark thread placem
     expect(contexts[0].chatId ?? TASK_CHAT).toBe(TASK_CHAT);
   });
 });
+
+describe('application.bot.menu_v6 event wiring', () => {
+  async function flushMenuWork() {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+
+  it('parses and forwards menu clicks after ACK and dedupes redelivered event_ids', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleBotMenu = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleBotMenu });
+    const payload = {
+      event_id: 'evt-menu-1',
+      event_key: 'botmux.menu.v1.status',
+      timestamp: 123,
+      operator: { operator_id: { open_id: USER_OPEN_ID } },
+    };
+
+    await capturedHandlers['application.bot.menu_v6'](payload);
+    await flushMenuWork();
+    expect(handleBotMenu).toHaveBeenCalledTimes(1);
+    expect(handleBotMenu).toHaveBeenCalledWith(
+      { eventKey: 'botmux.menu.v1.status', operatorOpenId: USER_OPEN_ID, eventId: 'evt-menu-1', timestamp: 123 },
+      MY_APP_ID,
+    );
+
+    await capturedHandlers['application.bot.menu_v6'](payload);
+    await flushMenuWork();
+    expect(handleBotMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores malformed menu payloads without invoking the daemon handler', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleBotMenu = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleBotMenu });
+
+    await capturedHandlers['application.bot.menu_v6']({ event_key: 'botmux.menu.v1.status' });
+    await flushMenuWork();
+    expect(handleBotMenu).not.toHaveBeenCalled();
+  });
+
+  it('isolates handler errors so the long-connection dispatcher keeps running', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleBotMenu = vi.fn(async () => { throw new Error('menu handler failed'); });
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleBotMenu });
+    expect(() => capturedHandlers['application.bot.menu_v6']({
+      event_id: 'evt-menu-error',
+      event_key: 'botmux.menu.v1.status',
+      operator: { operator_id: { open_id: USER_OPEN_ID } },
+    })).not.toThrow();
+    await flushMenuWork();
+    expect(handleBotMenu).toHaveBeenCalledTimes(1);
+  });
+});

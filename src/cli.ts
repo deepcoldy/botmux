@@ -10596,6 +10596,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               启动有鉴权的本机模型协议入口（Chat Completions 子集）
   env-policy get|set <JSON>|unset [--bot <name|appId>]
               查看或配置本 bot 的进程环境继承（仅显示模式/变量名）
+  menu print [--json] [--lang zh|en]
+              输出飞书私聊机器人自定义菜单配置表（分组、命令与 event_key）
   status      查看 daemon 与 dashboard 状态（--json 输出结构化 JSON）
   upgrade     升级到最新版本（别名：update）
               支持可选 target：canary / beta / rc 等频道，或具体版本号（默认 latest）；--restart 升级后自动重启 daemon
@@ -28416,6 +28418,11 @@ if(command!=='bytedcli-config'&&!isolatedCliProcess()&&!isSessionScopedCliProces
   (await import('./core/bytedcli-registry-host-context.js')).useExistingBytedcliConfiguration();
 }
 switch (command) {
+  case 'menu': {
+    const { botMenuConfigCommand } = await import('./cli/bot-menu-config.js');
+    await botMenuConfigCommand(process.argv.slice(3));
+    break;
+  }
   case 'managed-directories': {
     const { managedDirectoriesCommand } = await import('./cli/managed-directories.js');
     await managedDirectoriesCommand(process.argv.slice(3));
