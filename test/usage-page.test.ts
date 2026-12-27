@@ -221,4 +221,166 @@ describe('token usage page', () => {
     const callerReq = requests.find(r => r.url.pathname === '/api/usage/summary' && r.url.searchParams.get('caller') === 'on_alice');
     expect(callerReq).toBeDefined();
   });
+
+  it('renders session 4-bucket burn mix, cache hit badges, anomaly quick filters, and extended session sorts', async () => {
+    const report = body(100_000);
+    report.summary = {
+      ...emptyUsageTotals(),
+      inputTokens: 25_000,
+      outputTokens: 15_000,
+      cacheReadTokens: 55_000,
+      cacheCreateTokens: 5_000,
+      totalTokens: 100_000,
+      records: 10,
+      costCny: 16,
+      pricedRecords: 9,
+    };
+    report.sessionCount = 3;
+    report.sessions = [
+      {
+        id: 's-healthy',
+        bot: 'bot-a',
+        title: 'Healthy Long Session',
+        primaryCallerId: 'on_alice',
+        primaryCallerName: 'Alice',
+        inputTokens: 2_000,
+        cacheReadTokens: 25_000,
+        cacheCreateTokens: 1_000,
+        outputTokens: 2_000,
+        totalTokens: 30_000,
+        costCny: 1.5,
+        pricedRecords: 4,
+        records: 4,
+      },
+      {
+        id: 's-burn',
+        bot: 'bot-a',
+        title: 'Cache Busting Burn',
+        primaryCallerId: 'ou_bob',
+        primaryCallerName: 'Bob',
+        inputTokens: 23_000,
+        cacheReadTokens: 2_000,
+        cacheCreateTokens: 4_000,
+        outputTokens: 13_000,
+        totalTokens: 42_000,
+        costCny: 14.5,
+        pricedRecords: 5,
+        records: 5,
+      },
+      // Legacy session with missing 4-bucket fields and null cost.
+      {
+        id: 's-legacy',
+        bot: 'bot-a',
+        title: 'Legacy No Buckets',
+        primaryCallerId: 'ou_carol',
+        primaryCallerName: 'Carol',
+        totalTokens: 28_000,
+        records: 1,
+      } as unknown as UsageReport['sessions'][number],
+    ];
+
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UsagePage as React.FC<{ initialData?: UsageReport; initialBots?: { larkAppId: string; botName?: string }[] }>, {
+        initialData: report,
+        initialBots: [{ larkAppId: 'bot-a', botName: 'Alpha Bot' }],
+      }));
+    });
+    const text = (node: TestRenderer.ReactTestInstance): string => node.children.map(c => typeof c === 'string' ? c : text(c)).join('');
+    const sessionsPanel = renderer!.root.findByProps({ 'data-usage-breakdown': 'sessions' });
+    const rowTitles = () => sessionsPanel.findByType('tbody').findAllByType('tr').map(tr => text(tr.findByType('th')));
+
+    // Default order by totalTokens desc: Cache Busting Burn (42k) -> Healthy Long Session (30k) -> Legacy No Buckets (28k).
+    expect(rowTitles()).toEqual(['Cache Busting Burn', 'Healthy Long Session', 'Legacy No Buckets']);
+
+    // Verify no NaN leaks for legacy rows and cache badges + anomaly tags render properly.
+    const fullText = text(sessionsPanel);
+    expect(fullText).not.toContain('NaN');
+    const cacheBadges = sessionsPanel.findAllByProps({ 'data-session-cache-badge': '' });
+    expect(cacheBadges.map(b => b.props['data-cache-health'])).toEqual(['low', 'healthy', 'unknown']);
+    const anomalyBadges = sessionsPanel.findAll(n => typeof n.props['data-session-anomaly'] === 'string');
+    const anomalyCodes = anomalyBadges.map(b => b.props['data-session-anomaly']);
+    expect(anomalyCodes).toContain('low-cache-high-input');
+    expect(anomalyCodes).toContain('high-cost-burn');
+
+    // Sort by cacheHitRate desc -> Healthy (89.3%) -> Cache Busting (6.9%) -> Legacy (null last).
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-sort-key': 'cacheHitRate' }).props.onClick();
+    });
+    expect(rowTitles()).toEqual(['Healthy Long Session', 'Cache Busting Burn', 'Legacy No Buckets']);
+    // Toggle cacheHitRate asc -> Cache Busting (worst hit) first, Legacy still last.
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-sort-key': 'cacheHitRate' }).props.onClick();
+    });
+    expect(rowTitles()).toEqual(['Cache Busting Burn', 'Healthy Long Session', 'Legacy No Buckets']);
+
+    // Sort by costCny desc -> Cache Busting (14.5) -> Healthy (1.5) -> Legacy (null last).
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-sort-key': 'costCny' }).props.onClick();
+    });
+    expect(rowTitles()).toEqual(['Cache Busting Burn', 'Healthy Long Session', 'Legacy No Buckets']);
+
+    // Sort by outputTokens desc -> Cache Busting (13k) -> Healthy (2k) -> Legacy (0/missing).
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-sort-key': 'outputTokens' }).props.onClick();
+    });
+    expect(rowTitles()).toEqual(['Cache Busting Burn', 'Healthy Long Session', 'Legacy No Buckets']);
+
+    // Quick filter: low-cache surfaces only Cache Busting Burn.
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-filter-low-cache' }).props.onClick();
+    });
+    expect(rowTitles()).toEqual(['Cache Busting Burn']);
+
+    // Quick filter: high-cost surfaces only Cache Busting Burn.
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-filter-high-cost' }).props.onClick();
+    });
+    expect(rowTitles()).toEqual(['Cache Busting Burn']);
+
+    // Back to all & switch to clustered view, sort clusters by cost.
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-filter-all' }).props.onClick();
+    });
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-view-clustered' }).props.onClick();
+    });
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'cluster-sort-cost' }).props.onClick();
+    });
+    const clusters = sessionsPanel.findByProps({ 'data-usage-session-clusters': true }).findAllByType('details');
+    expect(clusters.map(c => c.props['data-caller-cluster'])).toEqual(['ou_bob', 'on_alice', 'ou_carol']);
+  });
+
+  it('shows resettable empty state when a quick filter matches zero sessions', async () => {
+    const report = body(10_000);
+    report.sessionCount = 1;
+    report.sessions = [
+      {
+        id: 's-ok',
+        bot: 'bot-a',
+        title: 'Clean Session',
+        inputTokens: 1_000,
+        cacheReadTokens: 8_500,
+        cacheCreateTokens: 0,
+        outputTokens: 500,
+        totalTokens: 10_000,
+        costCny: 0.2,
+        pricedRecords: 2,
+        records: 2,
+      },
+    ];
+    await act(async () => {
+      renderer = TestRenderer.create(page(report));
+    });
+    const sessionsPanel = renderer!.root.findByProps({ 'data-usage-breakdown': 'sessions' });
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-filter-low-cache' }).props.onClick();
+    });
+    expect(sessionsPanel.findAllByProps({ 'data-usage-session-filter-empty': '' })).toHaveLength(1);
+    await act(async () => {
+      sessionsPanel.findByProps({ 'data-action': 'sessions-filter-reset' }).props.onClick();
+    });
+    expect(sessionsPanel.findAllByProps({ 'data-usage-session-filter-empty': '' })).toHaveLength(0);
+    expect(sessionsPanel.findByType('tbody').findAllByType('tr')).toHaveLength(1);
+  });
 });

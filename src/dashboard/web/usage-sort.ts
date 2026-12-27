@@ -4,6 +4,7 @@ import type {
   UsageCallerBreakdown,
   UsageSession,
 } from '../usage-types.js';
+import { computeSessionCacheHitRate } from './usage-session-insights.js';
 
 export type SortDirection = 'asc' | 'desc';
 
@@ -36,12 +37,27 @@ export type AgentProviderSortKey =
 
 export type CallerSortKey = BreakdownSortKey | 'sessionCount';
 
-export type SessionSortKey = 'session' | 'caller' | 'bot' | 'totalTokens' | 'records';
+export type SessionSortKey =
+  | 'session'
+  | 'caller'
+  | 'bot'
+  | 'inputTokens'
+  | 'outputTokens'
+  | 'cacheHitRate'
+  | 'totalTokens'
+  | 'costCny'
+  | 'records';
 
 export interface SessionCallerCluster {
   callerId: string;
   callerName: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
   totalTokens: number;
+  costCny: number | null;
+  cacheHitRate: number | null;
   records: number;
   sessionCount: number;
   sessions: UsageSession[];
@@ -221,15 +237,34 @@ export function sortUsageSessions(
       case 'bot':
         cmp = compareText(a.bot ? botName(a.bot) : '', b.bot ? botName(b.bot) : '', sort.dir);
         break;
+      case 'inputTokens':
+        cmp = compareNullableNumber(a.inputTokens, b.inputTokens, sort.dir);
+        break;
+      case 'outputTokens':
+        cmp = compareNullableNumber(a.outputTokens, b.outputTokens, sort.dir);
+        break;
+      case 'cacheHitRate':
+        cmp = compareNullableNumber(computeSessionCacheHitRate(a), computeSessionCacheHitRate(b), sort.dir);
+        break;
       case 'totalTokens':
         cmp = compareNullableNumber(a.totalTokens, b.totalTokens, sort.dir);
+        break;
+      case 'costCny':
+        cmp = compareNullableNumber(a.costCny, b.costCny, sort.dir);
         break;
       case 'records':
         cmp = compareNullableNumber(a.records, b.records, sort.dir);
         break;
     }
-    return cmp || b.totalTokens - a.totalTokens || textCollator.compare(a.id, b.id);
+    return cmp
+      || compareNullableNumber(a.totalTokens, b.totalTokens, 'desc')
+      || textCollator.compare(a.id, b.id)
+      || textCollator.compare(a.bot, b.bot);
   });
+}
+
+function finiteNonNegative(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 /** Group sessions by their primary dialogue user (clustered natural person) and
@@ -248,7 +283,13 @@ export function clusterSessionsByCaller(
       cluster = {
         callerId,
         callerName,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
         totalTokens: 0,
+        costCny: null,
+        cacheHitRate: null,
         records: 0,
         sessionCount: 0,
         sessions: [],
@@ -256,8 +297,15 @@ export function clusterSessionsByCaller(
       byCaller.set(callerId, cluster);
     }
     if (!cluster.callerName && callerName) cluster.callerName = callerName;
-    cluster.totalTokens += session.totalTokens;
-    cluster.records += session.records;
+    cluster.inputTokens += finiteNonNegative(session.inputTokens);
+    cluster.outputTokens += finiteNonNegative(session.outputTokens);
+    cluster.cacheReadTokens += finiteNonNegative(session.cacheReadTokens);
+    cluster.cacheCreateTokens += finiteNonNegative(session.cacheCreateTokens);
+    cluster.totalTokens += finiteNonNegative(session.totalTokens);
+    if (typeof session.costCny === 'number' && Number.isFinite(session.costCny) && session.costCny >= 0) {
+      cluster.costCny = (cluster.costCny ?? 0) + session.costCny;
+    }
+    cluster.records += finiteNonNegative(session.records);
     cluster.sessionCount += 1;
     cluster.sessions.push(session);
   }
@@ -267,6 +315,7 @@ export function clusterSessionsByCaller(
     : sort;
   const clusters = [...byCaller.values()];
   for (const cluster of clusters) {
+    cluster.cacheHitRate = computeSessionCacheHitRate(cluster);
     cluster.sessions = sortUsageSessions(cluster.sessions, innerSort, botName);
   }
 
@@ -274,6 +323,14 @@ export function clusterSessionsByCaller(
     let cmp = 0;
     if (sort.key === 'caller') {
       cmp = compareText(a.callerName || a.callerId, b.callerName || b.callerId, sort.dir);
+    } else if (sort.key === 'inputTokens') {
+      cmp = compareNullableNumber(a.inputTokens, b.inputTokens, sort.dir);
+    } else if (sort.key === 'outputTokens') {
+      cmp = compareNullableNumber(a.outputTokens, b.outputTokens, sort.dir);
+    } else if (sort.key === 'cacheHitRate') {
+      cmp = compareNullableNumber(a.cacheHitRate, b.cacheHitRate, sort.dir);
+    } else if (sort.key === 'costCny') {
+      cmp = compareNullableNumber(a.costCny, b.costCny, sort.dir);
     } else if (sort.key === 'records') {
       cmp = compareNullableNumber(a.records, b.records, sort.dir);
     } else if (sort.key === 'totalTokens') {

@@ -1,9 +1,21 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { DashboardRequestError, requestJson } from './dashboard-api.js';
 import { usageAnalyticsQuery, usageDateRange, type UsagePageFilters, type UsagePreset } from './usage-filters.js';
 import { usageMetricNumber, usageMetricShare } from './usage-format.js';
+import {
+  buildSessionInsightContext,
+  computeSessionBurnProfile,
+  countSessionsByQuickFilter,
+  filterUsageSessions,
+  getSessionInsightCopy,
+  type SessionAnomalyCode,
+  type SessionBurnProfile,
+  type SessionCacheHealth,
+  type SessionInsightCopy,
+  type SessionQuickFilter,
+} from './usage-session-insights.js';
 import {
   clusterSessionsByCaller,
   sortAgentProviders,
@@ -23,6 +35,7 @@ import type {
   UsageCallerBreakdown,
   UsageReport,
   UsageSession,
+  UsageTotals,
 } from '../usage-types.js';
 
 type Bot = { larkAppId: string; botName?: string; name?: string };
@@ -191,39 +204,245 @@ function CallerTable({
   </table>{!rows.length && <p className="usage-empty">{t('usage.empty')}</p>}</div>;
 }
 
+const QUICK_FILTERS: readonly SessionQuickFilter[] = ['all', 'anomalies', 'low-cache', 'high-cost'];
+
+function cacheHealthPillStyle(health: SessionCacheHealth): CSSProperties | undefined {
+  if (health === 'healthy') {
+    return {
+      marginLeft: 0,
+      color: 'var(--ok)',
+      borderColor: 'color-mix(in srgb, var(--ok) 38%, var(--border-soft))',
+      background: 'color-mix(in srgb, var(--ok) 10%, var(--surface))',
+    };
+  }
+  if (health === 'moderate') {
+    return {
+      marginLeft: 0,
+      color: 'var(--warning, var(--warn))',
+      borderColor: 'color-mix(in srgb, var(--warning, var(--warn)) 38%, var(--border-soft))',
+      background: 'var(--warning-soft, var(--surface-muted))',
+    };
+  }
+  if (health === 'low') {
+    return {
+      marginLeft: 0,
+      color: 'var(--danger, var(--err))',
+      borderColor: 'color-mix(in srgb, var(--danger, var(--err)) 42%, var(--border-soft))',
+      background: 'var(--danger-soft, var(--surface-muted))',
+    };
+  }
+  return { marginLeft: 0 };
+}
+
+function anomalyPillStyle(code: SessionAnomalyCode): CSSProperties {
+  const isCritical = code === 'low-cache-high-input' || code === 'high-cost-burn';
+  if (isCritical) {
+    return {
+      marginLeft: 0,
+      color: 'var(--danger, var(--err))',
+      borderColor: 'color-mix(in srgb, var(--danger, var(--err)) 42%, var(--border-soft))',
+      background: 'var(--danger-soft, var(--surface-muted))',
+    };
+  }
+  return {
+    marginLeft: 0,
+    color: 'var(--warning, var(--warn))',
+    borderColor: 'color-mix(in srgb, var(--warning, var(--warn)) 38%, var(--border-soft))',
+    background: 'var(--warning-soft, var(--surface-muted))',
+  };
+}
+
+function CacheHitBadge({
+  rate,
+  health,
+  copy,
+}: {
+  rate: number | null;
+  health: SessionCacheHealth;
+  copy: SessionInsightCopy;
+}): React.JSX.Element {
+  return (
+    <span
+      className="usage-cluster-pill"
+      data-session-cache-badge=""
+      data-cache-health={health}
+      title={copy.cacheHealth[health]}
+      style={cacheHealthPillStyle(health)}
+    >
+      {usageMetricShare(rate)}
+    </span>
+  );
+}
+
+function SessionBurnCell({
+  profile,
+  copy,
+}: {
+  profile: SessionBurnProfile;
+  copy: SessionInsightCopy;
+}): React.JSX.Element {
+  const tooltip = profile.hasBucketBreakdown
+    ? [
+      `${copy.buckets.inputFull}: ${exact(profile.inputTokens)} (${usageMetricShare(profile.inputShare)})`,
+      `${copy.buckets.cacheReadFull}: ${exact(profile.cacheReadTokens)} (${usageMetricShare(profile.cacheReadTotalShare)})`,
+      `${copy.buckets.cacheCreateFull}: ${exact(profile.cacheCreateTokens)} (${usageMetricShare(profile.cacheCreateShare)})`,
+      `${copy.buckets.outputFull}: ${exact(profile.outputTokens)} (${usageMetricShare(profile.outputShare)})`,
+    ].join('\n')
+    : copy.noBreakdown;
+
+  const segments = [
+    { key: 'inputTokens', share: profile.inputShare ?? 0 },
+    { key: 'cacheReadTokens', share: profile.cacheReadTotalShare ?? 0 },
+    { key: 'cacheCreateTokens', share: profile.cacheCreateShare ?? 0 },
+    { key: 'outputTokens', share: profile.outputShare ?? 0 },
+  ] as const;
+
+  return (
+    <td
+      data-session-burn-cell=""
+      title={tooltip}
+      style={{ textAlign: 'left', whiteSpace: 'normal', minWidth: 196 }}
+    >
+      {profile.hasBucketBreakdown ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div
+            aria-hidden="true"
+            style={{
+              display: 'flex',
+              width: '100%',
+              maxWidth: 210,
+              height: 6,
+              borderRadius: 'var(--radius-full)',
+              overflow: 'hidden',
+              background: 'var(--surface-muted)',
+            }}
+          >
+            {segments.map(seg => (seg.share > 0 ? (
+              <i
+                key={seg.key}
+                className={`usage-color-${seg.key}`}
+                style={{ width: `${seg.share * 100}%`, display: 'block', height: '100%' }}
+              />
+            ) : null))}
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--muted)', lineHeight: 1.4 }}>
+            {`${copy.buckets.inputShort} ${usageMetricShare(profile.inputShare)} · ${copy.buckets.cacheReadShort} ${usageMetricShare(profile.cacheReadTotalShare)} · ${copy.buckets.cacheCreateShort} ${usageMetricShare(profile.cacheCreateShare)} · ${copy.buckets.outputShort} ${usageMetricShare(profile.outputShare)}`}
+          </div>
+        </div>
+      ) : (
+        <span style={{ fontSize: 11, color: 'var(--muted)' }}>{copy.noBreakdown}</span>
+      )}
+      {profile.anomalies.length > 0 ? (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+          {profile.anomalies.map(code => (
+            <small
+              key={code}
+              className="usage-cluster-pill"
+              data-session-anomaly={code}
+              title={copy.anomalies[code].hint}
+              style={anomalyPillStyle(code)}
+            >
+              {copy.anomalies[code].label}
+            </small>
+          ))}
+        </div>
+      ) : null}
+    </td>
+  );
+}
+
 function SessionsSection({
   sessions,
   sessionCount,
+  summary,
   botName,
   onSelectCaller,
 }: {
   sessions: UsageSession[];
   sessionCount: number;
+  summary?: UsageTotals;
   botName: (id: string) => string;
   onSelectCaller: (callerId: string) => void;
 }): React.JSX.Element {
   const t = useT();
+  const locale = useDashboardLocale();
+  const copy = useMemo(() => getSessionInsightCopy(locale), [locale]);
   const [viewMode, setViewMode] = useState<'flat' | 'clustered'>('flat');
+  const [quickFilter, setQuickFilter] = useState<SessionQuickFilter>('all');
   const [sort, setSort] = useState<SortState<SessionSortKey>>({ key: 'totalTokens', dir: 'desc' });
   const onSort = (key: SessionSortKey) => setSort(prev => toggleSort(prev, key, SESSION_TEXT_KEYS));
-  const sortedSessions = useMemo(() => sortUsageSessions(sessions, sort, botName), [sessions, sort, botName]);
-  const clusters = useMemo(
-    () => (viewMode === 'clustered' ? clusterSessionsByCaller(sessions, sort, botName) : []),
-    [viewMode, sessions, sort, botName],
+
+  const insightContext = useMemo(
+    () => buildSessionInsightContext(sessions, summary, sessionCount),
+    [sessions, summary, sessionCount],
   );
+  const filterCounts = useMemo(
+    () => countSessionsByQuickFilter(sessions, insightContext),
+    [sessions, insightContext],
+  );
+  const filteredSessions = useMemo(
+    () => filterUsageSessions(sessions, quickFilter, insightContext),
+    [sessions, quickFilter, insightContext],
+  );
+  const sortedSessions = useMemo(
+    () => sortUsageSessions(filteredSessions, sort, botName),
+    [filteredSessions, sort, botName],
+  );
+  const clusters = useMemo(
+    () => (viewMode === 'clustered' ? clusterSessionsByCaller(filteredSessions, sort, botName) : []),
+    [viewMode, filteredSessions, sort, botName],
+  );
+  const profilesByKey = useMemo(() => {
+    const map = new Map<string, SessionBurnProfile>();
+    for (const row of filteredSessions) {
+      map.set(`${row.bot}:${row.id}`, computeSessionBurnProfile(row, insightContext));
+    }
+    return map;
+  }, [filteredSessions, insightContext]);
 
   const callerLabel = (session: UsageSession): string => (
     session.primaryCallerName || session.primaryCallerId || t('usage.unknownCaller')
   );
+
+  const clusterSortItems: { key: SessionSortKey; action: string; label: string }[] = [
+    { key: 'totalTokens', action: 'cluster-sort-tokens', label: t('usage.total') },
+    { key: 'costCny', action: 'cluster-sort-cost', label: copy.columns.cost },
+    { key: 'cacheHitRate', action: 'cluster-sort-cache', label: copy.columns.cacheHitRate },
+    { key: 'inputTokens', action: 'cluster-sort-input', label: copy.columns.uncachedInput },
+    { key: 'outputTokens', action: 'cluster-sort-output', label: copy.columns.output },
+    { key: 'caller', action: 'cluster-sort-caller', label: t('usage.caller') },
+    { key: 'records', action: 'cluster-sort-records', label: t('usage.records') },
+  ];
 
   return (
     <section className="panel" data-usage-breakdown="sessions">
       <div className="usage-section-bar">
         <div>
           <h2>{t('usage.sessions')}</h2>
-          <p className="usage-hint">{t('usage.sessionHint', { shown: sessions.length, count: sessionCount })}</p>
+          <p className="usage-hint">
+            {quickFilter === 'all'
+              ? t('usage.sessionHint', { shown: sessions.length, count: sessionCount })
+              : copy.filteredSummary(filteredSessions.length, sessions.length, sessionCount)}
+          </p>
         </div>
         <div className="usage-session-controls">
+          <div className="usage-cluster-sort-group" role="group" aria-label={copy.filterGroupLabel} data-usage-session-filters="">
+            {QUICK_FILTERS.map(filterKey => {
+              const active = quickFilter === filterKey;
+              return (
+                <button
+                  key={filterKey}
+                  type="button"
+                  aria-pressed={active ? 'true' : 'false'}
+                  className={`usage-sort-chip${active ? ' is-active' : ''}`}
+                  data-action={`sessions-filter-${filterKey}`}
+                  onClick={() => setQuickFilter(filterKey)}
+                >
+                  {`${copy.filters[filterKey]} (${filterCounts[filterKey]})`}
+                </button>
+              );
+            })}
+          </div>
           <div className="segmented usage-view-toggle" role="tablist" aria-label={t('usage.sessionViewLabel')}>
             <button
               type="button"
@@ -244,24 +463,15 @@ function SessionsSection({
           </div>
           {viewMode === 'clustered' ? (
             <div className="usage-cluster-sort-group" role="group" aria-label={t('usage.clusterSortLabel')}>
-              <button
-                type="button"
-                className={`usage-sort-chip${sort.key === 'totalTokens' ? ' is-active' : ''}`}
-                data-action="cluster-sort-tokens"
-                onClick={() => onSort('totalTokens')}
-              >{t('usage.total')} {sort.key === 'totalTokens' ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
-              <button
-                type="button"
-                className={`usage-sort-chip${sort.key === 'caller' ? ' is-active' : ''}`}
-                data-action="cluster-sort-caller"
-                onClick={() => onSort('caller')}
-              >{t('usage.caller')} {sort.key === 'caller' ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
-              <button
-                type="button"
-                className={`usage-sort-chip${sort.key === 'records' ? ' is-active' : ''}`}
-                data-action="cluster-sort-records"
-                onClick={() => onSort('records')}
-              >{t('usage.records')} {sort.key === 'records' ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+              {clusterSortItems.map(item => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`usage-sort-chip${sort.key === item.key ? ' is-active' : ''}`}
+                  data-action={item.action}
+                  onClick={() => onSort(item.key)}
+                >{item.label} {sort.key === item.key ? (sort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+              ))}
             </div>
           ) : null}
         </div>
@@ -269,6 +479,16 @@ function SessionsSection({
 
       {!sessions.length ? (
         <p className="usage-empty">{t('usage.empty')}</p>
+      ) : !filteredSessions.length ? (
+        <div className="usage-empty" data-usage-session-filter-empty="">
+          <p style={{ margin: '0 0 10px' }}>{copy.emptyFiltered}</p>
+          <button
+            type="button"
+            className="usage-sort-chip"
+            data-action="sessions-filter-reset"
+            onClick={() => setQuickFilter('all')}
+          >{copy.resetFilter}</button>
+        </div>
       ) : viewMode === 'flat' ? (
         <div className="usage-table-scroll">
           <table className="usage-table">
@@ -277,15 +497,22 @@ function SessionsSection({
                 <SortHeader columnKey="session" label={t('usage.session')} sort={sort} onSort={onSort} />
                 <SortHeader columnKey="caller" label={t('usage.caller')} sort={sort} onSort={onSort} />
                 <SortHeader columnKey="bot" label={t('usage.bot')} sort={sort} onSort={onSort} />
+                <th scope="col" style={{ textAlign: 'left' }}>{copy.columns.composition}</th>
+                <SortHeader columnKey="inputTokens" label={copy.columns.uncachedInput} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="outputTokens" label={copy.columns.output} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="cacheHitRate" label={copy.columns.cacheHitRate} sort={sort} onSort={onSort} />
                 <SortHeader columnKey="totalTokens" label={t('usage.total')} sort={sort} onSort={onSort} />
+                <SortHeader columnKey="costCny" label={copy.columns.cost} sort={sort} onSort={onSort} />
                 <SortHeader columnKey="records" label={t('usage.records')} sort={sort} onSort={onSort} />
               </tr>
             </thead>
             <tbody>
               {sortedSessions.map(row => {
+                const key = `${row.bot}:${row.id}`;
+                const profile = profilesByKey.get(key) ?? computeSessionBurnProfile(row, insightContext);
                 const extraCallers = Math.max(0, (row.callerCount ?? 0) - 1);
                 return (
-                  <tr key={`${row.bot}:${row.id}`}>
+                  <tr key={key}>
                     <th scope="row" title={row.id}>{row.title || row.id}</th>
                     <td className="usage-caller-cell" title={row.primaryCallerId || t('usage.unknownCaller')}>
                       {row.primaryCallerId ? (
@@ -307,8 +534,26 @@ function SessionsSection({
                       )}
                     </td>
                     <td>{botName(row.bot)}</td>
-                    <td title={exact(row.totalTokens)}>{count(row.totalTokens)}</td>
-                    <td>{row.records}</td>
+                    <SessionBurnCell profile={profile} copy={copy} />
+                    <td title={profile.hasBucketBreakdown ? exact(profile.inputTokens) : undefined}>
+                      {profile.hasBucketBreakdown ? count(profile.inputTokens) : '—'}
+                    </td>
+                    <td title={profile.hasBucketBreakdown ? exact(profile.outputTokens) : undefined}>
+                      {profile.hasBucketBreakdown ? count(profile.outputTokens) : '—'}
+                    </td>
+                    <td>
+                      <CacheHitBadge rate={profile.cacheHitRate} health={profile.cacheHealth} copy={copy} />
+                    </td>
+                    <td title={exact(profile.totalTokens)}>
+                      <strong>{count(profile.totalTokens)}</strong>
+                      {profile.windowTokenShare !== null && insightContext.sessionCount !== undefined && insightContext.sessionCount !== null && insightContext.sessionCount >= 2 ? (
+                        <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                          {copy.windowShareLabel(usageMetricShare(profile.windowTokenShare))}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td>{money(profile.costCny)}</td>
+                    <td>{profile.records}</td>
                   </tr>
                 );
               })}
@@ -317,52 +562,67 @@ function SessionsSection({
         </div>
       ) : (
         <div className="usage-session-clusters" data-usage-session-clusters>
-          {clusters.map(cluster => (
-            <details className="usage-session-cluster" data-caller-cluster={cluster.callerId || '__unknown__'} open key={cluster.callerId || '__unknown__'}>
-              <summary className="usage-session-cluster-summary">
-                <span className="usage-session-cluster-title">
-                  <strong>{cluster.callerName || cluster.callerId || t('usage.unknownCaller')}</strong>
-                  <small>{t('usage.clusterSessionCount', { count: cluster.sessionCount })}</small>
-                </span>
-                <span className="usage-session-cluster-metrics">
-                  <strong title={exact(cluster.totalTokens)}>{count(cluster.totalTokens)}</strong>
-                  <small>{t('usage.clusterRecords', { count: cluster.records })}</small>
-                </span>
-              </summary>
-              <div className="usage-table-scroll">
-                <table className="usage-table">
-                  <thead>
-                    <tr>
-                      <th>{t('usage.session')}</th>
-                      <th>{t('usage.bot')}</th>
-                      <th>{t('usage.total')}</th>
-                      <th>{t('usage.records')}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {cluster.sessions.map(row => {
-                      const extraCallers = Math.max(0, (row.callerCount ?? 0) - 1);
-                      return (
-                        <tr key={`${row.bot}:${row.id}`}>
-                          <th scope="row" title={row.id}>
-                            <span>{row.title || row.id}</span>
-                            {extraCallers > 0 ? (
-                              <small className="usage-cluster-pill" title={t('usage.sessionMultiCallerHint', { count: row.callerCount ?? 0 })}>
-                                +{extraCallers}
-                              </small>
-                            ) : null}
-                          </th>
-                          <td>{botName(row.bot)}</td>
-                          <td title={exact(row.totalTokens)}>{count(row.totalTokens)}</td>
-                          <td>{row.records}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </details>
-          ))}
+          {clusters.map(cluster => {
+            const clusterProfile = computeSessionBurnProfile(cluster, insightContext);
+            return (
+              <details className="usage-session-cluster" data-caller-cluster={cluster.callerId || '__unknown__'} open key={cluster.callerId || '__unknown__'}>
+                <summary className="usage-session-cluster-summary">
+                  <span className="usage-session-cluster-title">
+                    <strong>{cluster.callerName || cluster.callerId || t('usage.unknownCaller')}</strong>
+                    <small>{t('usage.clusterSessionCount', { count: cluster.sessionCount })}</small>
+                  </span>
+                  <span className="usage-session-cluster-metrics">
+                    <CacheHitBadge rate={clusterProfile.cacheHitRate} health={clusterProfile.cacheHealth} copy={copy} />
+                    <strong title={exact(cluster.totalTokens)}>{count(cluster.totalTokens)}</strong>
+                    {cluster.costCny !== null ? <small>{money(cluster.costCny)}</small> : null}
+                    <small>{t('usage.clusterRecords', { count: cluster.records })}</small>
+                  </span>
+                </summary>
+                <div className="usage-table-scroll">
+                  <table className="usage-table">
+                    <thead>
+                      <tr>
+                        <th>{t('usage.session')}</th>
+                        <th>{t('usage.bot')}</th>
+                        <th style={{ textAlign: 'left' }}>{copy.columns.composition}</th>
+                        <th>{copy.columns.cacheHitRate}</th>
+                        <th>{t('usage.total')}</th>
+                        <th>{copy.columns.cost}</th>
+                        <th>{t('usage.records')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {cluster.sessions.map(row => {
+                        const key = `${row.bot}:${row.id}`;
+                        const profile = profilesByKey.get(key) ?? computeSessionBurnProfile(row, insightContext);
+                        const extraCallers = Math.max(0, (row.callerCount ?? 0) - 1);
+                        return (
+                          <tr key={key}>
+                            <th scope="row" title={row.id}>
+                              <span>{row.title || row.id}</span>
+                              {extraCallers > 0 ? (
+                                <small className="usage-cluster-pill" title={t('usage.sessionMultiCallerHint', { count: row.callerCount ?? 0 })}>
+                                  +{extraCallers}
+                                </small>
+                              ) : null}
+                            </th>
+                            <td>{botName(row.bot)}</td>
+                            <SessionBurnCell profile={profile} copy={copy} />
+                            <td>
+                              <CacheHitBadge rate={profile.cacheHitRate} health={profile.cacheHealth} copy={copy} />
+                            </td>
+                            <td title={exact(profile.totalTokens)}><strong>{count(profile.totalTokens)}</strong></td>
+                            <td>{money(profile.costCny)}</td>
+                            <td>{profile.records}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            );
+          })}
         </div>
       )}
     </section>
@@ -568,6 +828,7 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
       <SessionsSection
         sessions={data.sessions}
         sessionCount={data.sessionCount}
+        summary={data.summary}
         botName={botName}
         onSelectCaller={callerId => apply({ ...draft, caller: callerId })}
       />
