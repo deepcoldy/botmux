@@ -149,6 +149,37 @@ function nonNegativeInt(value: unknown, name: string): number {
   return value;
 }
 
+function positiveInt(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function classifyExistingSettlement(
+  existing: DurableScheduleSettlement,
+  incoming: DurableScheduleSettlement,
+): 'idempotent' | 'conflict' {
+  if (incoming.outcome !== existing.outcome) return 'conflict';
+  if (existing.untilDone) {
+    if (!incoming.untilDone || incoming.untilDone.status !== existing.untilDone.status) {
+      return 'conflict';
+    }
+  } else if (incoming.untilDone) {
+    return 'conflict';
+  }
+  if (existing.repeat) {
+    if (!incoming.repeat
+      || incoming.repeat.completed !== existing.repeat.completed
+      || incoming.repeat.exhausted !== existing.repeat.exhausted) {
+      return 'conflict';
+    }
+  } else if (incoming.repeat) {
+    return 'conflict';
+  }
+  return 'idempotent';
+}
+
 function toEpochMs(iso: string | undefined): number | undefined {
   if (!iso) return undefined;
   const ms = Date.parse(iso);
@@ -416,6 +447,9 @@ export function createDurableScheduleCoordinator(input: {
     throw new Error('gcIntervalMs must be an integer >= 1000');
   }
   const leaseDurationMs = input.leaseDurationMs ?? DURABLE_SCHEDULE_FIRE_LEASE_MS;
+  if (!Number.isSafeInteger(leaseDurationMs) || leaseDurationMs < 1_000) {
+    throw new Error('leaseDurationMs must be an integer >= 1000');
+  }
   const unadmittedTimeoutMs = input.unadmittedTimeoutMs ?? DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS;
   if (!Number.isSafeInteger(unadmittedTimeoutMs) || unadmittedTimeoutMs < 1_000) {
     throw new Error('unadmittedTimeoutMs must be an integer >= 1000');
@@ -462,7 +496,10 @@ export function createDurableScheduleCoordinator(input: {
     task: ScheduledTask;
     larkAppId: string;
     untilDone: ScheduleUntilDone & { status: 'done' | 'expired' };
-  }): Promise<{ kind: 'published' } | { kind: 'unavailable'; reason: string }> {
+  }): Promise<
+    | { kind: 'published'; untilDone: ScheduleUntilDone & { status: 'done' | 'expired' } }
+    | { kind: 'unavailable'; reason: string }
+  > {
     const larkAppId = safeSegment(writeInput.larkAppId, 'larkAppId');
     const taskId = safeSegment(writeInput.task.id, 'taskId');
     const key = durableUntilDoneTerminalKey(larkAppId, taskId);
@@ -478,7 +515,7 @@ export function createDurableScheduleCoordinator(input: {
           }
           // Human completion is authoritative over an automatic expiry race.
           if (current.untilDone.status === 'done' && writeInput.untilDone.status === 'expired') {
-            return { kind: 'published' };
+            return { kind: 'published', untilDone: current.untilDone };
           }
         }
         const record = parseUntilDoneTerminalRecord({
@@ -494,7 +531,9 @@ export function createDurableScheduleCoordinator(input: {
           expectedRevision: existing?.revision ?? null,
           value: record as unknown as DurableJson,
         });
-        return written.kind === 'written' ? { kind: 'published' } : { kind: 'unavailable', reason: written.kind };
+        return written.kind === 'written'
+          ? { kind: 'published', untilDone: record.untilDone }
+          : { kind: 'unavailable', reason: written.kind };
       } finally {
         await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
       }
@@ -519,15 +558,28 @@ export function createDurableScheduleCoordinator(input: {
       if (acquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
       try {
         const existing = await input.store.readAuxiliaryState(key);
+        let effectiveSettledAt = writeInput.settledAt;
+        let effectiveExhausted = writeInput.repeat.exhausted;
         if (existing) {
           const current = parseRepeatStateRecord(existing.value);
           if (current.larkAppId !== larkAppId || current.taskId !== taskId) {
             return { kind: 'unavailable', reason: 'repeat_state_mismatch' };
           }
-          if (current.completed > writeInput.repeat.completed || current.settledAt > writeInput.settledAt
-            || (current.completed === writeInput.repeat.completed && current.exhausted && !writeInput.repeat.exhausted)) {
+          // Order strictly by monotonic logical progress (completed, then exhausted)
+          // so cross-replica wall-clock skew cannot suppress a higher-progress settlement.
+          if (writeInput.repeat.completed < current.completed) {
             return { kind: 'published' };
           }
+          if (writeInput.repeat.completed === current.completed) {
+            if (current.exhausted && !writeInput.repeat.exhausted) {
+              return { kind: 'published' };
+            }
+            if (current.exhausted === writeInput.repeat.exhausted && writeInput.settledAt < current.settledAt) {
+              return { kind: 'published' };
+            }
+          }
+          effectiveSettledAt = Math.max(current.settledAt, writeInput.settledAt);
+          effectiveExhausted = current.exhausted || writeInput.repeat.exhausted;
         }
         const record = parseRepeatStateRecord({
           version: DURABLE_SCHEDULE_FIRE_VERSION,
@@ -535,8 +587,8 @@ export function createDurableScheduleCoordinator(input: {
           larkAppId,
           taskId,
           completed: writeInput.repeat.completed,
-          exhausted: writeInput.repeat.exhausted,
-          settledAt: writeInput.settledAt,
+          exhausted: effectiveExhausted,
+          settledAt: effectiveSettledAt,
           ...(writeInput.plannedNextRunAt ? { plannedNextRunAt: writeInput.plannedNextRunAt } : {}),
         });
         const written = await input.store.writeAuxiliaryState({
@@ -574,43 +626,122 @@ export function createDurableScheduleCoordinator(input: {
       const lifecycle = lifecycleFor(claimInput.task, claimInput.deadlineDue);
       let foldPair: { firstKey: string; firstOccurrenceKey: string } | undefined;
       let recoverPendingFoldPair = false;
+      type AcquiredLease = Extract<
+        Awaited<ReturnType<DurableCoordinationStore['acquireSessionLease']>>,
+        { kind: 'acquired' }
+      >['lease'];
       const finalizePendingFoldPair = async (
-        peer: DurableScheduleFireRecord,
+        firstKey: string,
+        firstOccurrenceKey: string,
+        initialPeer: DurableScheduleFireRecord,
+        existingFirst?: { lease: AcquiredLease; raw: DurableAuxiliaryStateRecord },
       ): Promise<DurableScheduleClaimResult> => {
-        const acquiredSecond = await input.store.acquireSessionLease({
-          sessionKey: key, ownerId, leaseDurationMs,
-        });
-        if (acquiredSecond.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+        let ownedFirstLease: AcquiredLease | undefined;
+        let firstLease: AcquiredLease;
+        if (existingFirst) {
+          firstLease = existingFirst.lease;
+        } else {
+          const acquiredFirst = await input.store.acquireSessionLease({
+            sessionKey: firstKey, ownerId, leaseDurationMs,
+          });
+          if (acquiredFirst.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+          ownedFirstLease = acquiredFirst.lease;
+          firstLease = acquiredFirst.lease;
+        }
         try {
-          const currentRaw = await input.store.readAuxiliaryState(key);
-          if (!currentRaw) return { kind: 'fold_claimed' };
-          const current = parseDurableScheduleFireRecord(currentRaw.value, {
-            larkAppId, taskId, occurrenceKey,
-          });
-          // Only the exact unfinished pair may finalize. Any other record is an
-          // observation, never permission to execute this wall time again.
-          if (current.foldPairPending !== true || current.runId !== peer.runId
-            || current.cronWallTime !== peer.cronWallTime) {
-            return { kind: 'already_claimed', record: current };
+          let firstRaw: DurableAuxiliaryStateRecord;
+          let peer: DurableScheduleFireRecord;
+          if (existingFirst) {
+            firstRaw = existingFirst.raw;
+            peer = initialPeer;
+          } else {
+            const refreshedFirst = await input.store.readAuxiliaryState(firstKey);
+            if (!refreshedFirst) {
+              return { kind: 'unavailable', reason: 'claim_not_found' };
+            }
+            firstRaw = refreshedFirst;
+            peer = parseDurableScheduleFireRecord(firstRaw.value, {
+              larkAppId, taskId, occurrenceKey: firstOccurrenceKey,
+            });
+            const stillRepeated = peer.cronWallTime !== undefined
+              ? peer.cronWallTime === claimInput.cronWallTime
+              : peer.plannedNextRunAt !== claimInput.nextRunAt;
+            if (!stillRepeated) {
+              return { kind: 'unavailable', reason: 'fold_peer_changed' };
+            }
           }
-          const finalized = parseDurableScheduleFireRecord({ ...current, foldPairPending: undefined });
-          const written = await input.store.writeAuxiliaryState({
-            lease: acquiredSecond.lease, expectedRevision: currentRaw.revision,
-            value: finalized as unknown as DurableJson,
+          const acquiredSecond = await input.store.acquireSessionLease({
+            sessionKey: key, ownerId, leaseDurationMs,
           });
-          if (written.kind === 'written') {
-            maybeTriggerBackgroundPrune();
-            return { kind: 'claimed', record: finalized };
-          }
-          if (written.kind === 'conflict' && written.current) {
-            const winner = parseDurableScheduleFireRecord(written.current.value, {
+          if (acquiredSecond.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
+          try {
+            const currentRaw = await input.store.readAuxiliaryState(key);
+            if (!currentRaw) return { kind: 'fold_claimed' };
+            const current = parseDurableScheduleFireRecord(currentRaw.value, {
               larkAppId, taskId, occurrenceKey,
             });
-            return { kind: 'already_claimed', record: winner };
+            // Only the exact unfinished pair may finalize. Any other record is an
+            // observation, never permission to execute this wall time again.
+            if (current.foldPairPending !== true || current.runId !== peer.runId
+              || current.cronWallTime !== peer.cronWallTime) {
+              return { kind: 'already_claimed', record: current };
+            }
+            if (claimInput.stale) {
+              return { kind: 'stale', reason: 'stale_unclaimed' };
+            }
+            // Transfer ownership and refresh claim timestamps to the adopting replica
+            // so downstream admit/settle/inspect calls with claimInput.runId match.
+            const finalized = parseDurableScheduleFireRecord({
+              ...current,
+              ownerReplicaId: replicaId,
+              runId: claimInput.runId,
+              claimedAt: ts,
+              expiresAt: ts + retentionMs,
+              plannedNextRunAt: current.plannedNextRunAt ?? claimInput.plannedNextRunAt,
+              occurrenceRunAt: current.occurrenceRunAt ?? claimInput.nextRunAt,
+              foldPairPending: undefined,
+            });
+            const written = await input.store.writeAuxiliaryState({
+              lease: acquiredSecond.lease, expectedRevision: currentRaw.revision,
+              value: finalized as unknown as DurableJson,
+            });
+            if (written.kind === 'written') {
+              const syncedFirst = parseDurableScheduleFireRecord({
+                ...peer,
+                ownerReplicaId: replicaId,
+                runId: claimInput.runId,
+                claimedAt: ts,
+                expiresAt: ts + retentionMs,
+                plannedNextRunAt: peer.plannedNextRunAt ?? finalized.plannedNextRunAt,
+                occurrenceRunAt: peer.occurrenceRunAt ?? finalized.occurrenceRunAt,
+              });
+              await input.store.writeAuxiliaryState({
+                lease: firstLease,
+                expectedRevision: firstRaw.revision,
+                value: syncedFirst as unknown as DurableJson,
+              }).catch(error => {
+                input.onWarn?.(
+                  `finalizePendingFoldPair(${taskId}) first-fold metadata sync failed: `
+                  + `${error instanceof Error ? error.message : String(error)}`,
+                );
+              });
+              maybeTriggerBackgroundPrune();
+              return { kind: 'claimed', record: finalized };
+            }
+            if (written.kind === 'conflict' && written.current) {
+              const winner = parseDurableScheduleFireRecord(written.current.value, {
+                larkAppId, taskId, occurrenceKey,
+              });
+              return { kind: 'already_claimed', record: winner };
+            }
+            return { kind: 'unavailable', reason: written.kind };
+          } finally {
+            await input.store.releaseSessionLease(acquiredSecond.lease).catch(() => undefined);
           }
-          return { kind: 'unavailable', reason: written.kind };
         } finally {
-          await input.store.releaseSessionLease(acquiredSecond.lease).catch(() => undefined);
+          if (ownedFirstLease) {
+            await input.store.releaseSessionLease(ownedFirstLease).catch(() => undefined);
+          }
         }
       };
 
@@ -622,23 +753,26 @@ export function createDurableScheduleCoordinator(input: {
             task: claimInput.task, deadlineDue: false, nextRunAt: claimInput.firstFoldAt,
           });
           const firstKey = durableScheduleFireKey(larkAppId, taskId, firstOccurrenceKey);
-          const first = await input.store.readAuxiliaryState(firstKey);
-          if (first) {
-            const peer = parseDurableScheduleFireRecord(first.value, {
-              larkAppId, taskId, occurrenceKey: firstOccurrenceKey,
-            });
-            // The same instant can be 00:30 in the old zone and 01:30 in
-            // the new one. Older peers only recorded their next occurrence.
-            const repeated = peer.cronWallTime !== undefined
-              ? peer.cronWallTime === claimInput.cronWallTime
-              : peer.plannedNextRunAt !== claimInput.nextRunAt;
-            if (repeated) return await finalizePendingFoldPair(peer);
-            // A different wall time is a valid occurrence, not a fold replay.
-            // If an earlier paired write stopped halfway, its current-key marker
-            // is recoverable below; no first-fold alias was committed for it.
-            recoverPendingFoldPair = true;
-          } else {
-            foldPair = { firstKey, firstOccurrenceKey };
+          // Guard against same-second firstFoldAt collapsing onto key and self-locking.
+          if (firstKey !== key) {
+            const first = await input.store.readAuxiliaryState(firstKey);
+            if (first) {
+              const peer = parseDurableScheduleFireRecord(first.value, {
+                larkAppId, taskId, occurrenceKey: firstOccurrenceKey,
+              });
+              // The same instant can be 00:30 in the old zone and 01:30 in
+              // the new one. Older peers only recorded their next occurrence.
+              const repeated = peer.cronWallTime !== undefined
+                ? peer.cronWallTime === claimInput.cronWallTime
+                : peer.plannedNextRunAt !== claimInput.nextRunAt;
+              if (repeated) return await finalizePendingFoldPair(firstKey, firstOccurrenceKey, peer);
+              // A different wall time is a valid occurrence, not a fold replay.
+              // If an earlier paired write stopped halfway, its current-key marker
+              // is recoverable below; no first-fold alias was committed for it.
+              recoverPendingFoldPair = true;
+            } else {
+              foldPair = { firstKey, firstOccurrenceKey };
+            }
           }
         }
         if (lifecycle === 'repeat') {
@@ -684,7 +818,14 @@ export function createDurableScheduleCoordinator(input: {
               const repeated = peer.cronWallTime !== undefined
                 ? peer.cronWallTime === claimInput.cronWallTime
                 : peer.plannedNextRunAt !== claimInput.nextRunAt;
-              if (repeated) return await finalizePendingFoldPair(peer);
+              if (repeated) {
+                return await finalizePendingFoldPair(
+                  foldPair.firstKey,
+                  foldPair.firstOccurrenceKey,
+                  peer,
+                  { lease: firstAcquired.lease, raw: firstExisting },
+                );
+              }
               recoverPendingFoldPair = true;
             } else {
               const secondAcquired = await input.store.acquireSessionLease({
@@ -704,6 +845,9 @@ export function createDurableScheduleCoordinator(input: {
                     || previous.cronWallTime !== claimInput.cronWallTime) {
                     return { kind: 'already_claimed', record: previous };
                   }
+                }
+                if (claimInput.stale) {
+                  return { kind: 'stale', reason: 'stale_unclaimed' };
                 }
                 const secondRecord = parseDurableScheduleFireRecord({
                   version: DURABLE_SCHEDULE_FIRE_VERSION, type: 'botmux.schedule-fire',
@@ -747,6 +891,29 @@ export function createDurableScheduleCoordinator(input: {
                     const current = parseDurableScheduleFireRecord(firstWritten.current.value, {
                       larkAppId, taskId, occurrenceKey: foldPair.firstOccurrenceKey,
                     });
+                    const repeated = current.cronWallTime !== undefined
+                      ? current.cronWallTime === claimInput.cronWallTime
+                      : current.plannedNextRunAt !== claimInput.nextRunAt;
+                    if (!repeated) {
+                      const finalizedSecond = parseDurableScheduleFireRecord({
+                        ...secondRecord, foldPairPending: undefined,
+                      });
+                      const finalizedWrite = await input.store.writeAuxiliaryState({
+                        lease: secondAcquired.lease, expectedRevision: secondWritten.record.revision,
+                        value: finalizedSecond as unknown as DurableJson,
+                      });
+                      if (finalizedWrite.kind === 'written') {
+                        maybeTriggerBackgroundPrune();
+                        return { kind: 'claimed', record: finalizedSecond };
+                      }
+                      if (finalizedWrite.kind === 'conflict' && finalizedWrite.current) {
+                        const winner = parseDurableScheduleFireRecord(finalizedWrite.current.value, {
+                          larkAppId, taskId, occurrenceKey,
+                        });
+                        return { kind: 'already_claimed', record: winner };
+                      }
+                      return { kind: 'unavailable', reason: finalizedWrite.kind };
+                    }
                     return { kind: 'already_claimed', record: current };
                   }
                   return { kind: 'unavailable', reason: firstWritten.kind };
@@ -799,6 +966,9 @@ export function createDurableScheduleCoordinator(input: {
               });
               if (recoverPendingFoldPair && parsed.foldPairPending === true
                 && parsed.cronWallTime === claimInput.cronWallTime) {
+                if (claimInput.stale) {
+                  return { kind: 'stale', reason: 'stale_unclaimed' };
+                }
                 // A different first wall time cannot conflict with this occurrence.
                 // The pending marker proves its writer never got a first-fold fence,
                 // hence never reached execution; replace only that recoverable claim.
@@ -824,9 +994,13 @@ export function createDurableScheduleCoordinator(input: {
               }
               const releasedUntilDone = parsed.settlement?.untilDone?.status === 'open'
                 && !parsed.settlement.untilDone.finalRetryAt;
-              const unadmittedExpired = !!parsed.lifecycle && !parsed.settlement && !parsed.admittedAt
+              const unadmittedExpired = !!parsed.lifecycle && !parsed.settlement
+                && parsed.admittedAt === undefined
                 && ts - parsed.claimedAt >= unadmittedTimeoutMs;
               if (releasedUntilDone || unadmittedExpired) {
+                if (claimInput.stale) {
+                  return { kind: 'stale', reason: 'stale_unclaimed' };
+                }
                 // Operator cancellation releases the closing run without
                 // incrementing finalFailures. Re-open that same key by CAS so
                 // any healthy replica can retry instead of waiting forever.
@@ -937,10 +1111,13 @@ export function createDurableScheduleCoordinator(input: {
       const larkAppId = safeSegment(settleInput.larkAppId, 'larkAppId');
       const taskId = safeSegment(settleInput.task.id, 'taskId');
       const runId = safeSegment(settleInput.runId, 'runId');
+      const expectedOccurrenceKey = settleInput.occurrenceKey !== undefined
+        ? safeSegment(settleInput.occurrenceKey, 'occurrenceKey')
+        : undefined;
       let key: string | undefined;
       try {
-        if (settleInput.occurrenceKey) {
-          key = durableScheduleFireKey(larkAppId, taskId, settleInput.occurrenceKey);
+        if (expectedOccurrenceKey) {
+          key = durableScheduleFireKey(larkAppId, taskId, expectedOccurrenceKey);
         } else {
           // Normal settlements retain the exact occurrence key in memory. The
           // runId scan is the bounded restart-recovery path after that locator is
@@ -971,9 +1148,19 @@ export function createDurableScheduleCoordinator(input: {
         try {
           const existing = await input.store.readAuxiliaryState(key);
           if (!existing) return { kind: 'unavailable', reason: 'claim_not_found' };
-          const parsed = parseDurableScheduleFireRecord(existing.value, { larkAppId, taskId });
+          const parsed = parseDurableScheduleFireRecord(existing.value, {
+            larkAppId,
+            taskId,
+            ...(expectedOccurrenceKey ? { occurrenceKey: expectedOccurrenceKey } : {}),
+          });
           if (parsed.runId !== runId) return { kind: 'unavailable', reason: 'run_mismatch' };
+          if (parsed.foldPairPending === true) return { kind: 'unavailable', reason: 'fold_pair_pending' };
           const settlement = optionalScheduleSettlement(settleInput.settlement)!;
+          if (parsed.settlement) {
+            return classifyExistingSettlement(parsed.settlement, settlement) === 'idempotent'
+              ? { kind: 'settled', record: parsed }
+              : { kind: 'unavailable', reason: 'already_settled' };
+          }
           if (settlement.repeat) {
             const state = await writeRepeatState({
               task: settleInput.task,
@@ -984,6 +1171,7 @@ export function createDurableScheduleCoordinator(input: {
             });
             if (state.kind !== 'published') return state;
           }
+          let effectiveSettlement = settlement;
           if (settlement.untilDone && settlement.untilDone.status !== 'open') {
             const terminal = await writeUntilDoneTerminal({
               task: settleInput.task,
@@ -991,13 +1179,14 @@ export function createDurableScheduleCoordinator(input: {
               untilDone: settlement.untilDone as ScheduleUntilDone & { status: 'done' | 'expired' },
             });
             if (terminal.kind !== 'published') return terminal;
+            effectiveSettlement = { ...settlement, untilDone: terminal.untilDone };
           }
           const updated = parseDurableScheduleFireRecord({
             ...parsed,
             // Retain the settlement for a full observation window even when the
             // original claim was already close to its retention deadline.
             expiresAt: now() + retentionMs,
-            settlement,
+            settlement: effectiveSettlement,
           });
           const written = await input.store.writeAuxiliaryState({
             lease: acquired.lease,
@@ -1020,21 +1209,33 @@ export function createDurableScheduleCoordinator(input: {
       const larkAppId = safeSegment(admitInput.larkAppId, 'larkAppId');
       const taskId = safeSegment(admitInput.task.id, 'taskId');
       const runId = safeSegment(admitInput.runId, 'runId');
-      const key = durableScheduleFireKey(larkAppId, taskId, admitInput.occurrenceKey);
-      try {
-        if (admitInput.task.untilDone) {
-          const terminalRaw = await input.store.readAuxiliaryState(durableUntilDoneTerminalKey(larkAppId, taskId));
-          if (terminalRaw) return { kind: 'unavailable', reason: 'already_terminated' };
+      const occurrenceKey = safeSegment(admitInput.occurrenceKey, 'occurrenceKey');
+      const key = durableScheduleFireKey(larkAppId, taskId, occurrenceKey);
+      const checkUntilDoneTerminal = async (): Promise<DurableScheduleAdmissionResult | undefined> => {
+        if (!admitInput.task.untilDone) return undefined;
+        const terminalRaw = await input.store.readAuxiliaryState(durableUntilDoneTerminalKey(larkAppId, taskId));
+        if (!terminalRaw) return undefined;
+        const terminal = parseUntilDoneTerminalRecord(terminalRaw.value);
+        if (terminal.larkAppId !== larkAppId || terminal.taskId !== taskId) {
+          return { kind: 'unavailable', reason: 'terminal_mismatch' };
         }
+        return { kind: 'unavailable', reason: 'already_terminated' };
+      };
+      try {
+        const preCheck = await checkUntilDoneTerminal();
+        if (preCheck) return preCheck;
         const acquired = await input.store.acquireSessionLease({ sessionKey: key, ownerId, leaseDurationMs });
         if (acquired.kind !== 'acquired') return { kind: 'unavailable', reason: 'lease_occupied' };
         try {
+          const lockedCheck = await checkUntilDoneTerminal();
+          if (lockedCheck) return lockedCheck;
           const existing = await input.store.readAuxiliaryState(key);
           if (!existing) return { kind: 'unavailable', reason: 'claim_not_found' };
-          const parsed = parseDurableScheduleFireRecord(existing.value, { larkAppId, taskId });
+          const parsed = parseDurableScheduleFireRecord(existing.value, { larkAppId, taskId, occurrenceKey });
           if (parsed.runId !== runId) return { kind: 'unavailable', reason: 'run_mismatch' };
+          if (parsed.foldPairPending === true) return { kind: 'unavailable', reason: 'fold_pair_pending' };
           if (parsed.settlement) return { kind: 'unavailable', reason: 'already_settled' };
-          if (parsed.admittedAt) return { kind: 'admitted', record: parsed };
+          if (parsed.admittedAt !== undefined) return { kind: 'admitted', record: parsed };
           const updated = parseDurableScheduleFireRecord({ ...parsed, admittedAt: now() });
           const written = await input.store.writeAuxiliaryState({
             lease: acquired.lease,
@@ -1060,6 +1261,9 @@ export function createDurableScheduleCoordinator(input: {
           const terminalRaw = await input.store.readAuxiliaryState(durableUntilDoneTerminalKey(larkAppId, taskId));
           if (terminalRaw) {
             const terminal = parseUntilDoneTerminalRecord(terminalRaw.value);
+            if (terminal.larkAppId !== larkAppId || terminal.taskId !== taskId) {
+              return { kind: 'unavailable', reason: 'terminal_mismatch' };
+            }
             return { kind: 'terminated', untilDone: terminal.untilDone };
           }
         }
@@ -1098,7 +1302,8 @@ export function createDurableScheduleCoordinator(input: {
       }
     },
     async publishUntilDoneTerminal(publishInput) {
-      return writeUntilDoneTerminal(publishInput);
+      const result = await writeUntilDoneTerminal(publishInput);
+      return result.kind === 'published' ? { kind: 'published' } : result;
     },
   };
 
@@ -1107,6 +1312,9 @@ export function createDurableScheduleCoordinator(input: {
     pageLimit?: number;
     maxPages?: number;
   }): Promise<PruneExpiredScheduleClaimsResult> {
+    const maxDeletesPerPass = positiveInt(options?.maxDeletesPerPass ?? 64, 'maxDeletesPerPass');
+    const pageLimit = positiveInt(options?.pageLimit ?? 256, 'pageLimit');
+    const maxPages = positiveInt(options?.maxPages ?? 64, 'maxPages');
     const deleteAuxiliaryState = (input.store as DurableCoordinationStore & {
       deleteAuxiliaryState?: (arg: {
         lease: { sessionKey: string; ownerId: string; epoch: number; leaseUntil: number };
@@ -1116,9 +1324,6 @@ export function createDurableScheduleCoordinator(input: {
     if (!deleteAuxiliaryState || !input.store.listAuxiliaryStates) {
       return { supported: false, scanned: 0, deleted: 0, skippedConflict: 0, skippedOccupied: 0 };
     }
-    const maxDeletesPerPass = options?.maxDeletesPerPass ?? 64;
-    const pageLimit = options?.pageLimit ?? 256;
-    const maxPages = options?.maxPages ?? 64;
 
     const gcLease = await input.store.acquireSessionLease({
       sessionKey: DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY,
@@ -1143,6 +1348,7 @@ export function createDurableScheduleCoordinator(input: {
       let skippedOccupied = 0;
       let attempted = 0;
       let afterStateKey: string | undefined;
+      let gcLeaseExpired = false;
 
       const isRecordExpired = (rec: DurableAuxiliaryStateRecord, checkNow: number): boolean => {
         try {
@@ -1156,7 +1362,8 @@ export function createDurableScheduleCoordinator(input: {
         }
       };
 
-      for (let page = 0; page < maxPages && attempted < maxDeletesPerPass; page += 1) {
+      for (let page = 0; page < maxPages && attempted < maxDeletesPerPass && !gcLeaseExpired; page += 1) {
+        if (now() >= gcLease.lease.leaseUntil) break;
         const res = await input.store.listAuxiliaryStates({
           prefix: DURABLE_SCHEDULE_FIRE_PREFIX,
           ...(afterStateKey ? { afterStateKey } : {}),
@@ -1164,6 +1371,10 @@ export function createDurableScheduleCoordinator(input: {
         });
         const ts = now();
         for (const rec of res.records as DurableAuxiliaryStateRecord[]) {
+          if (now() >= gcLease.lease.leaseUntil) {
+            gcLeaseExpired = true;
+            break;
+          }
           if (!rec.stateKey.startsWith(DURABLE_SCHEDULE_FIRE_PREFIX)) continue;
           if (rec.stateKey === DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY) continue;
           scanned += 1;
@@ -1180,6 +1391,10 @@ export function createDurableScheduleCoordinator(input: {
             continue;
           }
           try {
+            if (now() >= gcLease.lease.leaseUntil) {
+              gcLeaseExpired = true;
+              break;
+            }
             const latest = await input.store.readAuxiliaryState(rec.stateKey);
             if (!latest) continue;
             if (latest.revision !== rec.revision || !isRecordExpired(latest, now())) {
@@ -1196,6 +1411,7 @@ export function createDurableScheduleCoordinator(input: {
             await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
           }
         }
+        if (gcLeaseExpired) break;
         if (!res.nextStateKey) break;
         if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) break;
         afterStateKey = res.nextStateKey;
