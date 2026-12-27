@@ -45,6 +45,20 @@ describe('personal substitute target policy', () => {
       .toEqual({ ok: false, error: 'personalSubstitute_targets_required' });
   });
 
+  it('requires a single app-local owner and a pinned native model for tiered traffic only', () => {
+    const tiered = personal({ tieredAccessEnabled: true, readOnlyTools: false });
+    for (const cliId of ['claude-code', 'codex-app']) {
+      const supported = bot({ cliId, model: 'fixture' });
+      expect(validatePersonalSubstituteTargetBot(supported, tiered).ok).toBe(true);
+      expect(validatePersonalSubstituteTargetBot(bot({ cliId }), tiered).ok).toBe(false);
+      expect(validatePersonalSubstituteTargetBot({ ...supported, env: { ANY: 'x' } }, tiered).ok).toBe(false);
+      expect(validatePersonalSubstituteTargetBot(supported, { ...tiered, targets: [{ openId: 'ou_a' }, { openId: 'ou_b' }] }).ok).toBe(false);
+    }
+    for (const cliId of ['codex', 'traex', 'pi', 'opencode', 'antigravity', 'dsh']) {
+      expect(validatePersonalSubstituteTargetBot(bot({ cliId, model: 'fixture' }), tiered).ok).toBe(true);
+    }
+  });
+
   it('checks read-only and transcript support independently', () => {
     expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'codex' }), personal()))
       .toEqual({ ok: false, error: 'personalSubstitute_read_only_cli_unsupported' });

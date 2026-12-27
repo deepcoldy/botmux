@@ -1,3 +1,4 @@
+import { ALL_CLI_IDS } from '../src/adapters/cli/registry.js';
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -144,6 +145,7 @@ describe('personal substitute settings projection', () => {
       customPrompt: '',
       ownerSendSignature: DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: true,
+      tieredAccessEnabled: false,
       botOptions: [],
       defaultOwnerTarget: null,
       legacyOwnerBotAppIds: [],
@@ -190,6 +192,7 @@ describe('personal substitute settings projection', () => {
         customPrompt: 'Be concise',
         ownerSendSignature: '— owner',
         readOnlyTools: false,
+        tieredAccessEnabled: true,
         botOptions: [{ larkAppId: 'cli_target', botName: null, cliId: 'codex', online: false, legacyReplyAsOwner: true, readOnlySupported: false }],
         legacyOwnerBotAppIds: ['cli_old'],
       },
@@ -230,6 +233,7 @@ describe('personal substitute settings projection', () => {
       customPrompt: 'Be concise',
       ownerSendSignature: '— owner',
       readOnlyTools: false,
+      tieredAccessEnabled: true,
     });
   });
 
@@ -1165,6 +1169,101 @@ describe('PersonalSubstituteSettingsEditor', () => {
     }));
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
       .toContain('无需 @/前缀');
+  });
+
+  it('shows a capability and a restriction for each supported entry when tiered access is selected', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({ targets: [{ openId: 'ou_owner' }] }));
+    const toggle = renderer.root.findByProps({ 'data-action': 'personal-substitute-tiered' });
+    expect(toggle.props.checked).toBe(false);
+    act(() => toggle.props.onChange({ currentTarget: { checked: true } }));
+    const entries = renderer.root.findAll(node => !!node.props['data-guest-entry']);
+    expect(entries.map(node => node.props['data-guest-entry']).sort()).toEqual(
+      [...ALL_CLI_IDS, 'gemini'].sort());
+    for (const node of entries) {
+      expect(node.props['data-strategy']).toBeTruthy();
+      expect(String(node.children.at(-1)).trim()).not.toHaveLength(0);
+    }
+  });
+
+  it.each([
+    [{ openId: 'ou_a' }, { openId: 'ou_b' }],
+    [{ unionId: 'on_portable' }],
+    [{ userId: 'no-open-id' }],
+  ].map(targets => ({ targets })))('blocks tiered saves without one app-scoped owner $targets', async ({ targets }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({ enabled: true, targets }));
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-tiered' }).props.onChange({ currentTarget: { checked: true } }));
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('uniqueOwner');
+    expect(save.props.disabled).toBe(true);
+    act(() => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it.each(['linbo', 'antigravity', 'doubao', 'codex'])('requires informed confirmation for %s independent of legacy read-only support', async cliId => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
+      botOptions: [{ larkAppId: 'cli_target', cliId, readOnlySupported: false, guestLaunchSupported: true }],
+    }));
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-tiered' }).props.onChange({ currentTarget: { checked: true } }));
+    const row = renderer.root.findByProps({ 'data-guest-entry': cliId });
+    const capability = renderer.root.findByProps({ 'data-testid': 'personal-substitute-guest-capability' });
+    expect(capability.props['data-strategy']).toBe(row.props['data-strategy']);
+    const save = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick();
+    act(save);
+    expect(onSave).not.toHaveBeenCalled();
+    expect(confirm.mock.calls[0][0]).toContain(row.children.at(-1));
+    act(save);
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ tieredAccessEnabled: true, confirmAccessExpansion: true }));
+  });
+
+  it('shows the actual unsupported launch before toggling tiered access', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({
+      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'codex-app', readOnlySupported: true, guestLaunchSupported: false }],
+    }));
+    const capability = renderer.root.findByProps({ 'data-testid': 'personal-substitute-guest-capability' });
+    expect(capability.props['data-strategy']).toBe('unsupported');
+    expect(capability.children.at(-1)).toBe(createDashboardTranslator('zh')('settings.guestCapability.launch'));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('valid');
+  });
+
+  it('localizes tiered settings save failures in both supported languages', () => {
+    for (const code of ['unique_owner_required', 'guest_launch_unsupported', 'confirm_access_expansion']) {
+      const key = 'settings.saveError.personalSubstitute_' + code;
+      const zh = createDashboardTranslator('zh')(key);
+      const en = createDashboardTranslator('en')(key);
+      expect(zh).toMatch(/\p{Script=Han}/u);
+      expect(en).not.toBe(key);
+      expect(en).not.toBe(zh);
+    }
+  });
+
+  it('restores the dormant preference and requires explicit confirmation before expanding access', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
+    const { renderer, onSave } = await mountEditor(value({
+      targets: [{ openId: 'ou_owner' }], enabled: true, tieredAccessEnabled: true, readOnlyTools: false,
+    }));
+    openAdvanced(renderer);
+    const previous = { 'data-action': 'personal-substitute-read-only' };
+    expect(renderer.root.findAllByProps(previous)).toHaveLength(0);
+    closeAdvanced(renderer);
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-tiered' }).props.onChange({ currentTarget: { checked: false } }));
+    openAdvanced(renderer);
+    expect(renderer.root.findByProps(previous).props.checked).toBe(false);
+    closeAdvanced(renderer);
+    const save = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick();
+    act(save);
+    expect(onSave).not.toHaveBeenCalled();
+    act(save);
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ readOnlyTools: false, tieredAccessEnabled: false, confirmAccessExpansion: true }));
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {
