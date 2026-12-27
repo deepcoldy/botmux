@@ -37,7 +37,7 @@ import type { Duplex } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename } from 'node:path';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import * as pty from '../utils/pty.js';
@@ -69,6 +69,13 @@ import { OutputRing, TerminalModeTracker, incompleteTailStart } from './host-ter
 
 /** 同时存在的宿主终端上限——挡住失控泄漏 PTY。 */
 const MAX_TERMINALS = 16;
+/** 单个终端允许同时连接的浏览器数上限——防止连接风暴放大 resync 内存开销。 */
+const MAX_CLIENTS_PER_TERMINAL = 32;
+/** 主动销毁时 SIGHUP 到 SIGKILL 的宽限期：交互式登录 shell 默认忽略 SIGTERM，先发 SIGHUP 再超时强杀。 */
+const KILL_GRACE_MS = 1_500;
+/** 托管终端串行操作队列条目数与累计输入字节上限——防止 resize 屏障期间 OOM。 */
+const MAX_MANAGED_OPS = 512;
+const MAX_MANAGED_INPUT_BYTES = 2 * 1024 * 1024;
 /** 没有浏览器连着之后多久回收：shell 留得久（里面可能有正在跑的东西）；tmux/herdr
  *  只是 attach 客户端，断了不丢任何状态，早点回收。 */
 const SHELL_IDLE_MS = 30 * 60_000;
@@ -158,8 +165,12 @@ interface HostTerminal {
   idleTimer: NodeJS.Timeout | null;
   /** 固定原生网格的窗口尺寸轮询句柄（仅 fixedSize）。 */
   sizeTimer: NodeJS.Timeout | null;
+  /** 主动销毁时 SIGHUP 超时升级 SIGKILL 的句柄。 */
+  killTimer: NodeJS.Timeout | null;
   /** 尺寸探测、resize 与其后的真实用户输入共用一个保序队列。 */
   managedOps: ManagedOperation[];
+  /** 当前滞留在 managedOps 中的用户输入总字节数。 */
+  managedInputBytes: number;
   managedProcessing: boolean;
   managedPollPending: boolean;
   /** 失败的前台意图留到后续 poll 重试；每端只保留最新一次。 */
@@ -172,6 +183,8 @@ interface HostTerminal {
   sizeProbe: NativeSizeProbe | null;
   lastRedrawAt: number;
   exited: boolean;
+  /** 底层 PTY 进程是否已收到 onExit，用于防重及取消 SIGKILL 升级定时器。 */
+  processExited: boolean;
 }
 
 export interface HostTerminalManager {
@@ -207,6 +220,8 @@ export interface HostTerminalDeps {
   loginShell?: string;
   /** 测试注入：固定原生网格的尺寸轮询间隔（ms），生产默认 FIXED_SIZE_POLL_MS。 */
   fixedSizePollMs?: number;
+  /** 测试注入：主动销毁时 SIGHUP 到 SIGKILL 的宽限期（ms），生产默认 KILL_GRACE_MS。 */
+  killGraceMs?: number;
   /** 测试注入：读取托管窗口尺寸原始结果；生产走 `tmux display-message`。 */
   readManagedSize?: (probe: NativeSizeProbe) => Promise<{ ok: boolean; stdout: string }>;
 }
@@ -334,8 +349,34 @@ function signalForegroundWinch(pid: number): void {
   });
 }
 
+/** 安全解码 URL 路径片段：畸形百分号编码返回 null，不向调用方同步抛出 URIError。 */
+function safeDecodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** 恒定时间比对管理 token（定长 SHA-256 摘要，避免长度与字节级时间侧信道）。 */
+function timingSafeTokenEqual(a: string, b: string): boolean {
+  const da = createHash('sha256').update(a, 'utf8').digest();
+  const db = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(da, db);
+}
+
+/** 归一化判定 Origin 是否为 opaque `null`（覆盖大小写、首尾空白与多值头）。 */
+function isOpaqueNullOrigin(origin: string | string[] | undefined): boolean {
+  if (origin === undefined) return false;
+  const values = Array.isArray(origin) ? origin : [origin];
+  return values.some(value => String(value).trim().toLowerCase() === 'null');
+}
+
 export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalManager {
   const terminals = new Map<string, HostTerminal>();
+  let shuttingDown = false;
+  let pendingCreates = 0;
+  const killGraceMs = deps.killGraceMs ?? KILL_GRACE_MS;
   const tmuxPrefix = deps.tmuxArgs ?? [];
   const managedTmuxPrefix = deps.managedTmuxArgs ?? tmuxSocketArgs(preferredManagedTmuxSocket());
   const managedOnSeparateServer = managedTmuxPrefix.join('\0') !== tmuxPrefix.join('\0');
@@ -514,29 +555,89 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     };
   }
 
-  function sendControl(ws: WebSocket, msg: HostTerminalServerControl): void {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  function sendControl(ws: WebSocket, msg: HostTerminalServerControl): boolean {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(msg));
+      return true;
+    } catch (err) {
+      logger.debug(`[host-terminal] ws control send failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  function dropBrokenClient(term: HostTerminal, c: Client): void {
+    try {
+      c.ws.terminate();
+    } catch {
+      try { c.ws.close(1011, 'send_failed'); } catch { /* ignore */ }
+    }
+    detach(term, c);
+  }
+
+  function sendClientControl(term: HostTerminal, c: Client, msg: HostTerminalServerControl): boolean {
+    if (c.ws.readyState !== WebSocket.OPEN) return false;
+    const ok = sendControl(c.ws, msg);
+    if (!ok && !term.exited) dropBrokenClient(term, c);
+    return ok;
+  }
+
+  function writeToPty(term: HostTerminal, data: string | Buffer): boolean {
+    if (term.exited) return false;
+    try {
+      term.proc.write(data);
+      // Bun 下 PTY 读端空闲时是 20ms 一轮的重试；刚写了输入，回显马上就到，催一下。
+      pty.nudgeRead(term.proc);
+      return true;
+    } catch (err) {
+      logger.debug(`[host-terminal] pty write failed for ${term.id}: ${err instanceof Error ? err.message : String(err)}`);
+      if (!term.exited) destroy(term, 'pty_write_failed');
+      return false;
+    }
   }
 
   function destroy(term: HostTerminal, reason: string, exit?: { code: number | null; signal: number | null }): void {
     if (term.exited) return;
     term.exited = true;
-    if (term.idleTimer) clearTimeout(term.idleTimer);
-    if (term.stallTimer) clearTimeout(term.stallTimer);
-    if (term.sizeTimer) clearInterval(term.sizeTimer);
-    term.sizeTimer = null;
+    terminals.delete(term.id);
+    if (term.idleTimer) { clearTimeout(term.idleTimer); term.idleTimer = null; }
+    if (term.stallTimer) { clearTimeout(term.stallTimer); term.stallTimer = null; }
+    if (term.sizeTimer) { clearInterval(term.sizeTimer); term.sizeTimer = null; }
+    if (term.killTimer && (exit || term.processExited)) {
+      clearTimeout(term.killTimer);
+      term.killTimer = null;
+    }
     term.managedOps.length = 0;
+    term.managedInputBytes = 0;
     term.managedRetries.clear();
     term.managedIntents.clear();
     term.inFlightResize = null;
-    flush(term);
-    for (const c of term.clients) {
-      sendControl(c.ws, { t: 'exit', code: exit?.code ?? null, signal: exit?.signal ?? null });
+    try {
+      flush(term);
+    } catch (err) {
+      logger.debug(`[host-terminal] flush during destroy failed for ${term.id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    for (const c of [...term.clients]) {
+      try {
+        sendControl(c.ws, { t: 'exit', code: exit?.code ?? null, signal: exit?.signal ?? null });
+      } catch { /* ignore */ }
       try { c.ws.close(1000, reason.slice(0, 100)); } catch { /* ignore */ }
     }
     term.clients.clear();
-    try { term.proc.kill(); } catch { /* already gone */ }
-    terminals.delete(term.id);
+    if (!exit && !term.processExited) {
+      try {
+        term.proc.kill('SIGHUP');
+      } catch { /* already gone */ }
+      if (!term.processExited) {
+        if (term.killTimer) clearTimeout(term.killTimer);
+        term.killTimer = setTimeout(() => {
+          term.killTimer = null;
+          if (term.processExited) return;
+          try { term.proc.kill('SIGKILL'); } catch { /* already gone */ }
+        }, killGraceMs);
+        term.killTimer.unref?.();
+      }
+    }
     logger.info(`[host-terminal] destroyed ${term.id} ${hostTerminalTargetKey(term.target)} (${reason})`);
   }
 
@@ -573,16 +674,23 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     term.pending = [];
     term.pendingBytes = 0;
     term.ring.push(frame, term.pendingAlt, term.pendingCarry);
-    for (const c of term.clients) deliver(term, c, frame);
+    for (const c of [...term.clients]) deliver(term, c, frame);
     updateBackpressure(term);
   }
 
-  function sendTerminalFrame(c: Client, frame: Buffer): void {
+  function sendTerminalFrame(term: HostTerminal, c: Client, frame: Buffer): boolean {
+    if (c.ws.readyState !== WebSocket.OPEN) return false;
     if (c.jsonFrames) {
-      sendControl(c.ws, { t: 'data', d: frame.toString('base64') });
-      return;
+      return sendClientControl(term, c, { t: 'data', d: frame.toString('base64') });
     }
-    c.ws.send(frame, { binary: true });
+    try {
+      c.ws.send(frame, { binary: true });
+      return true;
+    } catch (err) {
+      logger.debug(`[host-terminal] ws frame send failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!term.exited) dropBrokenClient(term, c);
+      return false;
+    }
   }
 
   function deliver(term: HostTerminal, c: Client, frame: Buffer): void {
@@ -591,8 +699,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       markStale(term, c);
       return;
     }
-    sendTerminalFrame(c, frame);
-    c.unacked += frame.length;
+    if (sendTerminalFrame(term, c, frame)) {
+      c.unacked += frame.length;
+    }
   }
 
   function updateBackpressure(term: HostTerminal): void {
@@ -648,9 +757,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     ]);
     if (c.ws.readyState === WebSocket.OPEN) {
       // 先告诉客户端下一帧是重放：消化它时 xterm 对历史查询的应答要丢掉。
-      sendControl(c.ws, { t: 'replay' });
-      sendTerminalFrame(c, replay);
-      c.unacked += replay.length;
+      if (sendClientControl(term, c, { t: 'replay' }) && sendTerminalFrame(term, c, replay)) {
+        c.unacked += replay.length;
+      }
     }
     if (term.modes.altScreen || term.target.kind !== 'shell') requestRedraw(term);
     updateBackpressure(term);
@@ -679,71 +788,88 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   }
 
   async function create(target: HostTerminalTarget, size: { cols: number; rows: number } | null): Promise<HostTerminal | { error: string }> {
-    if (terminals.size >= MAX_TERMINALS) return { error: 'too_many_terminals' };
-    const spec = await resolveSpawn(target);
-    if ('error' in spec) return spec;
-    // resolveSpawn 是异步的，两个并发创建可能同时过了上面的上限检查。
-    if (terminals.size >= MAX_TERMINALS) return { error: 'too_many_terminals' };
-    const cols = spec.size?.cols ?? size?.cols ?? DEFAULT_COLS;
-    const rows = spec.size?.rows ?? size?.rows ?? DEFAULT_ROWS;
-    let proc: pty.IPty;
+    if (shuttingDown) return { error: 'shutting_down' };
+    if (terminals.size + pendingCreates >= MAX_TERMINALS) return { error: 'too_many_terminals' };
+    pendingCreates++;
     try {
-      // encoding:null 让输出保持原始字节（零转码）；由 sh 先 `stty iutf8` 再 exec
-      // 目标程序（同一 pid、同一 argv），保证规范模式（cat / read / python input）
-      // 里中文退格不会留下半个字符。平台不支持 stty iutf8 时照常 exec。
-      proc = pty.spawn('/bin/sh', ['-c', 'stty iutf8 2>/dev/null; exec "$@"', 'sh', spec.file, ...spec.args], {
-        name: 'xterm-256color',
+      const spec = await resolveSpawn(target);
+      if (shuttingDown) return { error: 'shutting_down' };
+      if ('error' in spec) return spec;
+      // 防御性再核对：实际入表前确认未越过终端上限。
+      if (terminals.size >= MAX_TERMINALS) return { error: 'too_many_terminals' };
+      const cols = spec.size?.cols ?? size?.cols ?? DEFAULT_COLS;
+      const rows = spec.size?.rows ?? size?.rows ?? DEFAULT_ROWS;
+      let proc: pty.IPty;
+      try {
+        // encoding:null 让输出保持原始字节（零转码）；由 sh 先 `stty iutf8` 再 exec
+        // 目标程序（同一 pid、同一 argv），保证规范模式（cat / read / python input）
+        // 里中文退格不会留下半个字符。平台不支持 stty iutf8 时照常 exec。
+        proc = pty.spawn('/bin/sh', ['-c', 'stty iutf8 2>/dev/null; exec "$@"', 'sh', spec.file, ...spec.args], {
+          name: 'xterm-256color',
+          cols,
+          rows,
+          cwd: spec.env.HOME || homedir(),
+          env: spec.env,
+          encoding: null,
+        });
+      } catch (err: any) {
+        return { error: `spawn_failed: ${err?.message ?? err}` };
+      }
+      const term: HostTerminal = {
+        id: randomBytes(9).toString('base64url'),
+        target,
+        label: spec.label,
+        createdAt: Date.now(),
         cols,
         rows,
-        cwd: spec.env.HOME || homedir(),
-        env: spec.env,
-        encoding: null,
+        fixedSize: !!spec.size,
+        proc,
+        ring: new OutputRing(RING_BYTES),
+        modes: new TerminalModeTracker(),
+        clients: new Set(),
+        owner: null,
+        pending: [],
+        pendingBytes: 0,
+        pendingAlt: false,
+        pendingCarry: null,
+        flushQueued: false,
+        paused: false,
+        stallTimer: null,
+        idleTimer: null,
+        sizeTimer: null,
+        killTimer: null,
+        managedOps: [],
+        managedInputBytes: 0,
+        managedProcessing: false,
+        managedPollPending: false,
+        managedRetries: new Map(),
+        managedIntents: new Map(),
+        inFlightResize: null,
+        resizeSeq: 0,
+        sizeProbe: spec.sizeProbe ?? null,
+        lastRedrawAt: 0,
+        exited: false,
+        processExited: false,
+      };
+      // encoding:null 下是 Buffer（测试桩也可能给 string）。
+      proc.onData((d: string | Buffer) => onOutput(term, typeof d === 'string' ? Buffer.from(d, 'utf8') : d));
+      // signal 0 表示「不是被信号杀的」。
+      proc.onExit(({ exitCode, signal }) => {
+        term.processExited = true;
+        if (term.killTimer) {
+          clearTimeout(term.killTimer);
+          term.killTimer = null;
+        }
+        destroy(term, 'process_exited', { code: exitCode ?? null, signal: signal || null });
       });
-    } catch (err: any) {
-      return { error: `spawn_failed: ${err?.message ?? err}` };
+      terminals.set(term.id, term);
+      armIdleTimer(term);
+      if (term.fixedSize && term.sizeProbe) startFixedSizeWatch(term);
+      logger.info(`[host-terminal] created ${term.id} ${hostTerminalTargetKey(target)} ${cols}x${rows} (total ${terminals.size})`);
+      return term;
+    } finally {
+      pendingCreates--;
     }
-    const term: HostTerminal = {
-      id: randomBytes(9).toString('base64url'),
-      target,
-      label: spec.label,
-      createdAt: Date.now(),
-      cols,
-      rows,
-      fixedSize: !!spec.size,
-      proc,
-      ring: new OutputRing(RING_BYTES),
-      modes: new TerminalModeTracker(),
-      clients: new Set(),
-      owner: null,
-      pending: [],
-      pendingBytes: 0,
-      pendingAlt: false,
-      pendingCarry: null,
-      flushQueued: false,
-      paused: false,
-      stallTimer: null,
-      idleTimer: null,
-      sizeTimer: null,
-      managedOps: [],
-      managedProcessing: false,
-      managedPollPending: false,
-      managedRetries: new Map(),
-      managedIntents: new Map(),
-      inFlightResize: null,
-      resizeSeq: 0,
-      sizeProbe: spec.sizeProbe ?? null,
-      lastRedrawAt: 0,
-      exited: false,
-    };
-    // encoding:null 下是 Buffer（测试桩也可能给 string）。
-    proc.onData((d: string | Buffer) => onOutput(term, typeof d === 'string' ? Buffer.from(d, 'utf8') : d));
-    // signal 0 表示「不是被信号杀的」。
-    proc.onExit(({ exitCode, signal }) => destroy(term, 'process_exited', { code: exitCode ?? null, signal: signal || null }));
-    terminals.set(term.id, term);
-    armIdleTimer(term);
-    if (term.fixedSize && term.sizeProbe) startFixedSizeWatch(term);
-    logger.info(`[host-terminal] created ${term.id} ${hostTerminalTargetKey(target)} ${cols}x${rows} (total ${terminals.size})`);
-    return term;
   }
 
   /**
@@ -765,29 +891,57 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     return next?.cols === request.cols && next.rows === request.rows;
   }
 
+  function scheduleManagedQueue(term: HostTerminal): void {
+    void processManagedQueue(term).catch((err) => {
+      logger.warn(`[host-terminal] managed queue error for ${term.id}: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
   /** 没发生尺寸广播时，逐端撤销浏览器的乐观尺寸；hidden 端回前台后也能重新 fit。 */
   function confirmManagedRequests(term: HostTerminal, requests: ManagedResize[]): void {
     const confirmed = new Set<Client>();
     for (const request of requests) {
       if (confirmed.has(request.client) || !term.clients.has(request.client)) continue;
       confirmed.add(request.client);
-      sendControl(request.client.ws, { t: 'size', cols: term.cols, rows: term.rows });
+      sendClientControl(term, request.client, { t: 'size', cols: term.cols, rows: term.rows });
     }
   }
 
   function queueManagedResize(term: HostTerminal, client: Client, cols: number, rows: number): void {
+    if (term.exited) return;
     const request: ManagedResize = { client, cols, rows, seq: ++term.resizeSeq, queued: false };
     term.managedIntents.set(client, request);
     // 新的用户意图取代上次失败留下的重试；队列里的旧重试会在取出时识别并跳过。
     term.managedRetries.delete(client);
+    const tail = term.managedOps[term.managedOps.length - 1];
+    if (tail?.kind === 'resize' && !tail.fallback && tail.request.client === client) {
+      tail.request.queued = false;
+      tail.request = request;
+      tail.retry = false;
+      request.queued = true;
+      scheduleManagedQueue(term);
+      return;
+    }
+    if (term.managedOps.length >= MAX_MANAGED_OPS) {
+      logger.warn(`[host-terminal] ${term.id}: dropping managed resize (queued ${term.managedOps.length} ops)`);
+      return;
+    }
     request.queued = true;
     term.managedOps.push({ kind: 'resize', request, retry: false, fallback: false });
-    void processManagedQueue(term);
+    scheduleManagedQueue(term);
   }
 
   function queueManagedInput(term: HostTerminal, client: Client, data: Buffer): void {
+    if (term.exited) return;
+    if (term.managedOps.length >= MAX_MANAGED_OPS || term.managedInputBytes + data.length > MAX_MANAGED_INPUT_BYTES) {
+      logger.warn(
+        `[host-terminal] ${term.id}: dropping managed input (${data.length}B; queued ${term.managedOps.length} ops, ${term.managedInputBytes}B)`,
+      );
+      return;
+    }
+    term.managedInputBytes += data.length;
     term.managedOps.push({ kind: 'input', client, data });
-    void processManagedQueue(term);
+    scheduleManagedQueue(term);
   }
 
   function latestManagedIntent(term: HostTerminal): ManagedResize | undefined {
@@ -798,13 +952,15 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
 
   /** hidden/disconnect/visible 或 attempt 状态变化后，重新选择最近仍可见端。 */
   function queueManagedFallback(term: HostTerminal): void {
+    if (term.exited) return;
     const candidate = latestManagedIntent(term);
     if (!candidate || candidate.queued || term.inFlightResize === candidate) return;
     // 另一个 attempt 仍可能改窗，必须先让它完成；没有 attempt 且网格已一致则无需重排。
     if (!term.inFlightResize && candidate.cols === term.cols && candidate.rows === term.rows) return;
+    if (term.managedOps.length >= MAX_MANAGED_OPS) return;
     candidate.queued = true;
     term.managedOps.push({ kind: 'resize', request: candidate, retry: false, fallback: true });
-    void processManagedQueue(term);
+    scheduleManagedQueue(term);
   }
 
   function queueManagedPoll(term: HostTerminal): void {
@@ -816,12 +972,14 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
         continue;
       }
       if (request.queued) continue;
+      if (term.managedOps.length >= MAX_MANAGED_OPS) break;
       request.queued = true;
       term.managedOps.push({ kind: 'resize', request, retry: true, fallback: false });
     }
+    if (term.managedOps.length >= MAX_MANAGED_OPS) return;
     term.managedPollPending = true;
     term.managedOps.push({ kind: 'poll' });
-    void processManagedQueue(term);
+    scheduleManagedQueue(term);
   }
 
   async function attemptManagedResize(
@@ -861,11 +1019,11 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
         const op = term.managedOps[0];
         if (op.kind === 'input') {
           term.managedOps.shift();
+          term.managedInputBytes = Math.max(0, term.managedInputBytes - op.data.length);
           // 断线前尚未越过 resize 屏障的输入不得迟到写入 successor / 新主控端。
           if (term.clients.has(op.client)) {
             setOwner(term, op.client);
-            term.proc.write(op.data);
-            pty.nudgeRead(term.proc);
+            if (!writeToPty(term, op.data)) return;
           }
           continue;
         }
@@ -938,7 +1096,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     } finally {
       term.inFlightResize = null;
       term.managedProcessing = false;
-      if (!term.exited && term.managedOps.length > 0) void processManagedQueue(term);
+      if (!term.exited && term.managedOps.length > 0) scheduleManagedQueue(term);
     }
   }
 
@@ -948,7 +1106,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     term.cols = cols;
     term.rows = rows;
     try { term.proc.resize(cols, rows); } catch { /* pty gone */ }
-    for (const other of term.clients) sendControl(other.ws, { t: 'size', cols, rows });
+    for (const other of [...term.clients]) sendClientControl(term, other, { t: 'size', cols, rows });
   }
 
   async function readManagedKernelSize(term: HostTerminal): Promise<{ cols: number; rows: number } | null> {
@@ -984,10 +1142,10 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     const active = deps.getActiveToken();
     if (!active) return false;
     // `Origin: null` 只可能来自 opaque origin 文档（沙箱化的网页预览就是一个）。这条 WS
-    // 是「拿宿主 shell」的最后一跳，不依赖单一层防线，这里显式拒死。
-    if (req.headers.origin === 'null') return false;
+    // 是「拿宿主 shell」的最后一跳，不依赖单一层防线，这里显式拒死（含大小写/空白/多值变体）。
+    if (isOpaqueNullOrigin(req.headers.origin)) return false;
     const cookieTok = parseCookie(req.headers.cookie);
-    const cookieAuthed = Boolean(cookieTok && cookieTok === active);
+    const cookieAuthed = Boolean(cookieTok && timingSafeTokenEqual(cookieTok, active));
     // 身份门是唯一权威，与 HTTP 侧的 `legacyAuthed` 同源（deps.isLegacyManagementRequest
     // 走 dashboardRequestIdentity → resolveDashboardIdentity）：
     //  - cookie 有效但身份不是 legacy（平台隧道注入角色）→ 拒，防终端分享 guest 拿宿主 shell；
@@ -1005,6 +1163,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   }
 
   function json(res: ServerResponse, status: number, body: unknown): void {
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(JSON.stringify(body));
   }
@@ -1049,7 +1208,9 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
         if (!target) return json(res, 400, { ok: false, error: 'bad_target' });
         const r = await create(target, clampTerminalSize(body?.cols, body?.rows));
         if ('error' in r) {
-          const status = r.error === 'too_many_terminals' ? 429 : r.error.endsWith('_not_found') ? 404
+          const status = r.error === 'shutting_down' ? 503
+            : r.error === 'too_many_terminals' ? 429
+            : r.error.endsWith('_not_found') ? 404
             : r.error.endsWith('_unavailable') ? 409 : 500;
           return json(res, status, { ok: false, error: r.error });
         }
@@ -1061,7 +1222,12 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     // 关闭：POST /api/host-terminal/<id>/close
     const m = p.match(/^\/api\/host-terminal\/([^/]+)\/close$/);
     if (req.method === 'POST' && m) {
-      const term = terminals.get(decodeURIComponent(m[1]));
+      const id = safeDecodePathSegment(m[1]);
+      if (id === null) {
+        json(res, 400, { ok: false, error: 'bad_id' });
+        return true;
+      }
+      const term = terminals.get(id);
       if (term) destroy(term, 'closed_by_user');
       json(res, 200, { ok: true });
       return true;
@@ -1082,7 +1248,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   function setOwner(term: HostTerminal, owner: Client | null): void {
     if (term.owner === owner) return;
     term.owner = owner;
-    for (const c of term.clients) sendControl(c.ws, { t: 'role', owner: c === owner });
+    for (const c of [...term.clients]) sendClientControl(term, c, { t: 'role', owner: c === owner });
   }
 
   /**
@@ -1116,9 +1282,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       if (data.length === 0) return;
       if (term.sizeProbe) { queueManagedInput(term, c, data); return; }
       setOwner(term, c);
-      term.proc.write(data);
-      // Bun 下 PTY 读端空闲时是 20ms 一轮的重试；刚写了输入，回显马上就到，催一下。
-      pty.nudgeRead(term.proc);
+      writeToPty(term, data);
       return;
     }
     const msg = parseClientControl(String(raw));
@@ -1128,13 +1292,11 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       if (data.length === 0) return;
       if (term.sizeProbe) { queueManagedInput(term, c, data); return; }
       setOwner(term, c);
-      term.proc.write(data);
-      pty.nudgeRead(term.proc);
+      writeToPty(term, data);
     } else if (msg.t === 'reply') {
       // 主控交接按输出顺序生效：旧主控可能还在合法地应答交接点之前的查询，不能因此把主控
       // 交回给它。
-      term.proc.write(msg.data);
-      pty.nudgeRead(term.proc);
+      writeToPty(term, msg.data);
     } else if (msg.t === 'ack') {
       c.unacked = Math.max(0, c.unacked - msg.bytes);
       c.lastAckAt = Date.now();
@@ -1148,7 +1310,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
         queueManagedResize(term, c, msg.cols, msg.rows);
       } else if (msg.cols === term.cols && msg.rows === term.rows) {
         // 没变也回给发起者：它的乐观尺寸可能和真实 PTY 对不上，让它对齐。
-        sendControl(c.ws, { t: 'size', cols: term.cols, rows: term.rows });
+        sendClientControl(term, c, { t: 'size', cols: term.cols, rows: term.rows });
       } else {
         applySize(term, msg.cols, msg.rows);
       }
@@ -1169,6 +1331,20 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (term.exited) return;
     term.managedRetries.delete(c);
     term.managedIntents.delete(c);
+    if (term.managedOps.length > 0) {
+      let droppedBytes = 0;
+      let writeIdx = 0;
+      for (let readIdx = 0; readIdx < term.managedOps.length; readIdx++) {
+        const op = term.managedOps[readIdx];
+        if (op.kind === 'input' && op.client === c) {
+          droppedBytes += op.data.length;
+          continue;
+        }
+        term.managedOps[writeIdx++] = op;
+      }
+      term.managedOps.length = writeIdx;
+      term.managedInputBytes = Math.max(0, term.managedInputBytes - droppedBytes);
+    }
     if (term.sizeProbe) queueManagedFallback(term);
     // 主控端走了：交给最合适的那个，总得有一端应答终端查询。
     if (term.owner === c) setOwner(term, pickOwner(term, null));
@@ -1181,9 +1357,15 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
     if (!pathname.startsWith(HOST_TERMINAL_WS_PREFIX)) return false;
     const m = pathname.match(/^\/host-terminal\/([^/]+)\/ws$/);
     if (!m) { try { socket.destroy(); } catch { /* ignore */ } return true; }
+    if (shuttingDown) { try { socket.destroy(); } catch { /* ignore */ } return true; }
     if (!isAuthed(req)) { try { socket.destroy(); } catch { /* ignore */ } return true; }
-    const term = terminals.get(decodeURIComponent(m[1]));
-    if (!term || term.exited) { try { socket.destroy(); } catch { /* ignore */ } return true; }
+    const id = safeDecodePathSegment(m[1]);
+    if (id === null) { try { socket.destroy(); } catch { /* ignore */ } return true; }
+    const term = terminals.get(id);
+    if (!term || term.exited || term.clients.size >= MAX_CLIENTS_PER_TERMINAL) {
+      try { socket.destroy(); } catch { /* ignore */ }
+      return true;
+    }
     wss.handleUpgrade(req, socket as any, head, (ws) => {
       // Must precede the term.exited early return below: on bun 1.4.4 (and npm
       // ws) a server-side socket with no 'error' listener turns a malformed frame
@@ -1195,17 +1377,25 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
       // detach is idempotent).
       ws.on('error', () => { /* closing or detached by the path-specific handler */ });
       if (term.exited) { try { ws.close(1000, 'process_exited'); } catch { /* ignore */ } return; }
+      if (shuttingDown) { try { ws.close(1001, 'shutting_down'); } catch { /* ignore */ } return; }
+      if (term.clients.size >= MAX_CLIENTS_PER_TERMINAL) {
+        try { ws.close(1013, 'too_many_clients'); } catch { /* ignore */ }
+        return;
+      }
       const jsonFrames = isPlatformTunnelTextFramesPeer(req.socket) || /[?&]enc=json(?:&|$)/.test(req.url ?? '');
       const c: Client = { ws, unacked: 0, hidden: false, stale: false, lastAckAt: Date.now(), jsonFrames };
       term.clients.add(c);
       heartbeat.watch(ws);
       if (term.idleTimer) { clearTimeout(term.idleTimer); term.idleTimer = null; }
-      sendControl(ws, jsonFrames ? { t: 'hello', terminal: info(term), frameEncoding: 'json' } : { t: 'hello', terminal: info(term) });
+      sendClientControl(term, c, jsonFrames ? { t: 'hello', terminal: info(term), frameEncoding: 'json' } : { t: 'hello', terminal: info(term) });
+      if (!term.clients.has(c)) return;
       // 现任主控端已经收不到输出（停投 / 后台）时，新连上的端直接接任——它的尺寸若恰好
       // 和 PTY 一样就不会发 resize，等不到靠交互接管，终端查询就没人应答。
       if (!term.owner || term.owner.stale || term.owner.hidden) setOwner(term, c);
-      else sendControl(ws, { t: 'role', owner: false });
+      else sendClientControl(term, c, { t: 'role', owner: false });
+      if (!term.clients.has(c)) return;
       resync(term, c);
+      if (!term.clients.has(c)) return;
       ws.on('message', (raw, isBinary) => onClientMessage(term, c, raw, isBinary));
       ws.on('close', () => detach(term, c));
       ws.on('error', () => detach(term, c));
@@ -1214,6 +1404,7 @@ export function createHostTerminalManager(deps: HostTerminalDeps): HostTerminalM
   };
 
   const shutdown: HostTerminalManager['shutdown'] = () => {
+    shuttingDown = true;
     heartbeat.stop();
     for (const term of [...terminals.values()]) destroy(term, 'dashboard_shutdown');
   };
