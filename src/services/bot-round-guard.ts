@@ -3852,6 +3852,49 @@ export function resetBotRoundTopicOnHumanMessageIfTracked(
   return getBotRoundGuardStore(dataDir).resetTopicOnHumanMessage(input);
 }
 
+export interface BotRoundSessionProbeTarget {
+  larkAppId: string;
+  worker: unknown | null;
+  currentTurnId?: string;
+  pendingTurnId?: string;
+  replyCardRunningTurnId?: string;
+  managedTurnOrigin?: { turnId?: string; identityTurnId?: string };
+  remoteFollowUpQueued?: { turnId?: string };
+  busySinceAt?: number;
+  pendingWaitPromises?: Map<string, unknown>;
+  session: {
+    status?: string;
+    turnReplyContexts?: Record<string, { sourceMessageId?: string }>;
+    lastFailedTurn?: { turnId?: string };
+    lastTurn?: { turnId?: string; outcome?: string };
+  };
+}
+
+/**
+ * Collect ALL deduplicated active runtime turn IDs owned by a session — single
+ * source of truth shared by BOTH `probeBotRoundTurnLiveness` AND confirmed
+ * `closeSessionBody` cleanup so runtime fields can never drift out of sync.
+ *
+ * Lives in this leaf service module (re-exported by `bot-round-recovery.ts`) so
+ * lightweight test harnesses like `worker-pool-function-harness.ts` can bind
+ * the real function without transitively importing `event-dispatcher.ts`.
+ */
+export function collectBotRoundActiveTurnIds(ds: BotRoundSessionProbeTarget): string[] {
+  const activeIds = new Set<string>();
+  if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
+  if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
+  if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
+  if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
+  if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
+  if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
+  if (ds.pendingWaitPromises) {
+    for (const k of ds.pendingWaitPromises.keys()) {
+      if (k) activeIds.add(k);
+    }
+  }
+  return [...activeIds];
+}
+
 export function __resetBotRoundGuardStoresForTest(): void {
   for (const store of storesByDir.values()) {
     try { store.close(); } catch { /* ignore */ }

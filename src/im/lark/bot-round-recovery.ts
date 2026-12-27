@@ -14,10 +14,12 @@ import { localeForBot } from '../../i18n/index.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import {
   BOT_ROUND_CLAIM_LEASE_MS,
+  collectBotRoundActiveTurnIds,
   getBotRoundGuardStore,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundGuardStore,
+  type BotRoundSessionProbeTarget,
   type BotRoundTurnLiveness,
   type PairHumanResetRecord,
   type PendingOutboundNotification,
@@ -28,23 +30,7 @@ import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-ro
 import { replyMessage } from './client.js';
 import { evaluateBotTalk } from './event-dispatcher.js';
 
-export interface BotRoundSessionProbeTarget {
-  larkAppId: string;
-  worker: unknown | null;
-  currentTurnId?: string;
-  pendingTurnId?: string;
-  replyCardRunningTurnId?: string;
-  managedTurnOrigin?: { turnId?: string; identityTurnId?: string };
-  remoteFollowUpQueued?: { turnId?: string };
-  busySinceAt?: number;
-  pendingWaitPromises?: Map<string, unknown>;
-  session: {
-    status?: string;
-    turnReplyContexts?: Record<string, { sourceMessageId?: string }>;
-    lastFailedTurn?: { turnId?: string };
-    lastTurn?: { turnId?: string; outcome?: string };
-  };
-}
+export { collectBotRoundActiveTurnIds, type BotRoundSessionProbeTarget };
 
 /**
  * Tri-state runtime liveness probe for an admitted bot-round turn.
@@ -59,27 +45,6 @@ export interface BotRoundSessionProbeTarget {
  *   `currentTurnId`/`pendingTurnId` registration). For a live owning daemon,
  *   `'unknown'` NEVER triggers premature budget release!
  */
-/**
- * Collect ALL deduplicated active runtime turn IDs owned by a session — single
- * source of truth shared by BOTH `probeBotRoundTurnLiveness` AND confirmed
- * `closeSessionBody` cleanup so runtime fields can never drift out of sync.
- */
-export function collectBotRoundActiveTurnIds(ds: BotRoundSessionProbeTarget): string[] {
-  const activeIds = new Set<string>();
-  if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
-  if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
-  if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
-  if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
-  if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
-  if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
-  if (ds.pendingWaitPromises) {
-    for (const k of ds.pendingWaitPromises.keys()) {
-      if (k) activeIds.add(k);
-    }
-  }
-  return [...activeIds];
-}
-
 export function probeBotRoundTurnLiveness(
   sessions: Iterable<BotRoundSessionProbeTarget>,
   appId: string,

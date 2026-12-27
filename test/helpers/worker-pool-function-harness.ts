@@ -41,11 +41,10 @@ import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../sr
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import {
   botRoundTopicKey,
+  collectBotRoundActiveTurnIds,
   recordBotRoundEffectiveReplyIfTracked,
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../../src/services/bot-round-guard.js';
-import { collectBotRoundActiveTurnIds } from '../../src/im/lark/bot-round-recovery.js';
-import { evaluateBotTalk } from '../../src/im/lark/event-dispatcher.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
@@ -189,9 +188,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   }
   if (key === 'collectBotRoundActiveTurnIds') return collectBotRoundActiveTurnIds;
   if (key === 'botRoundTopicKey') return botRoundTopicKey;
-  if (key === 'evaluateBotTalk') {
-    return scope[key] ?? evaluateBotTalk;
-  }
+  // Do NOT statically import `evaluateBotTalk` (or `bot-round-recovery.ts`) from
+  // `event-dispatcher.ts` here: that pulls `worker-pool.ts` and `verify-permissions.ts`
+  // into every sliced test file and breaks partial `vi.mock()` suites. Callers that
+  // exercise bot-actor permission checks inject `evaluateBotTalk` in `scope` (matching
+  // `evaluateTalk` and `canTalk`).
   // PR #5546 owner-identity final delivery: sliced deliverFinalOutput erases the
   // module imports, so wire the real decision/transport/error bindings. Fixtures
   // without substituteOwnerSession resolve to not_requested and never send.
