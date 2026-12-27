@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { atomicCreateFileSync, atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, acquireFileLockSync, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
@@ -241,11 +241,23 @@ export class TurnSendLedger {
   enableHandoffFence(key: TurnSendLedgerKey, originalImReply = false): void {
     this.ensureSessionDirectory(key);
     const path = this.handoffFencePath(key);
-    withFileLockSync(path, () => {
-      if (!originalImReply && this.handoffFenced(key)) return;
-      atomicWriteFileSync(path, originalImReply ? 'v1-im\n' : 'v1\n',
+    if (originalImReply) {
+      // Stronger marker always wins (v1 -> v1-im). The atomic rename is idempotent.
+      atomicWriteFileSync(path, 'v1-im\n',
         { mode: 0o600, durable: true, followTargetSymlink: false });
-    }, { maxWaitMs: 60_000 });
+      return;
+    }
+    // Downgrade-safe create: publish v1 only when no marker exists. The
+    // create-only hard link is kernel-enforced, so concurrent callers never
+    // overwrite an existing v1-im marker without a blocking cross-process lock
+    // (which would stall this daemon/worker event loop for its max wait).
+    const created = atomicCreateFileSync(path, 'v1\n',
+      { mode: 0o600, durable: true });
+    if (!created) {
+      // An existing marker is preserved; validate it fails closed on a
+      // symlink or non-regular file.
+      this.handoffFenced(key);
+    }
   }
 
   /** Sample receipts at a publication boundary. A live sender keeps the turn:
@@ -483,7 +495,7 @@ export class TurnSendLedger {
       throw new Error('Invalid turn-send ledger record');
     }
     if (record.final && (!record.final.fingerprint || !record.final.messageId
-      || !Number.isFinite(record.final.deliveredAtMs)
+      || !Number.isSafeInteger(record.final.deliveredAtMs) || record.final.deliveredAtMs <= 0
       || (record.final.restoredAtMs !== undefined
         && (!Number.isSafeInteger(record.final.restoredAtMs) || record.final.restoredAtMs <= 0))
       || (record.final.sentAtMs !== undefined
@@ -898,19 +910,25 @@ export class TurnSendLedger {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
             throw error;
           }
-          let lastEventMs: number | undefined;
+          let validEventMs: number | undefined;
           try {
             const parsed = JSON.parse(raw) as unknown;
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            // Mirror reserveScheduleResultEventAtMs's schema exactly: an
+            // invalid/unsafe lastEventMs must not outrun the mtime gate, or an
+            // expired orphan could be retained forever while reserve rejects it.
+            if (
+              parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              && (parsed as { version?: unknown }).version === 1
+            ) {
               const candidate = (parsed as { lastEventMs?: unknown }).lastEventMs;
-              if (typeof candidate === 'number' && Number.isFinite(candidate)) {
-                lastEventMs = candidate;
+              if (Number.isSafeInteger(candidate) && (candidate as number) > 0) {
+                validEventMs = candidate as number;
               }
             }
           } catch {
-            // Corrupt JSON in an expired orphan reservation falls back to mtime cleanup.
+            // Corrupt JSON in an expired orphan falls back to mtime cleanup.
           }
-          if (lastEventMs !== undefined && lastEventMs > cutoffMs) return;
+          if (validEventMs !== undefined && validEventMs > cutoffMs) return;
           unlinkSync(path);
         }, { maxWaitMs: 0 });
       } catch (error) {

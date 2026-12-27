@@ -1,16 +1,5 @@
-import { spawn } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  symlinkSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -19,6 +8,8 @@ import {
   TurnSendLedger,
   TURN_SEND_LEDGER_COMPLETED_RETENTION_MS,
 } from '../src/services/turn-send-ledger.js';
+import { settleScheduledSend } from '../src/core/scheduled-send.js';
+import { recordScheduleResultRoute } from '../src/services/schedule-result-route-store.js';
 import {
   scheduleResultTargetSerializationTurnId,
   scheduleResultTargetTurnId,
@@ -163,7 +154,7 @@ describe('TurnSendLedger hardening: reserveScheduleResultEventAtMs & validateRec
     });
   });
 
-  it('normalizes float observed timestamps and rejects MAX_SAFE_INTEGER overflow in reserveScheduleResultEventAtMs', async () => {
+  it('fails closed on non-safe-integer final timestamps and rejects MAX_SAFE_INTEGER reservation overflow', async () => {
     await withLedger(async (ledger) => {
       const target = { kind: 'user' as const, id: 'ou_norm' };
       const serializationKey = {
@@ -175,28 +166,27 @@ describe('TurnSendLedger hardening: reserveScheduleResultEventAtMs & validateRec
         turnId: scheduleResultTargetTurnId('schedule:norm', target, 'float-body'),
       };
       await ledger.execute(recordKey, 'final', 'float-body', async () => 'om_float');
+      const recordPath = ledger.recordPath(recordKey);
 
-      // Patch deliveredAtMs on disk to a float (passes Number.isFinite in validateRecord).
-      const floatTs = Date.now() + 120_000 + 0.75;
-      const parsed = JSON.parse(readFileSync(ledger.recordPath(recordKey), 'utf8'));
-      parsed.final.deliveredAtMs = floatTs;
-      writeFileSync(ledger.recordPath(recordKey), JSON.stringify(parsed));
+      // A float or out-of-range deliveredAtMs is illegal persisted state: it
+      // must not be silently skipped during ordering (which would let a newer
+      // rejection lose to an unorderable old final). Reads fail closed.
+      for (const badTs of [Date.now() + 120_000 + 0.75, 1e25]) {
+        const parsed = JSON.parse(readFileSync(recordPath, 'utf8'));
+        parsed.final.deliveredAtMs = badTs;
+        writeFileSync(recordPath, JSON.stringify(parsed));
+        expect(() => ledger.read(recordKey)).toThrow('Invalid turn-send final record');
+        await expect(ledger.reserveScheduleResultEventAtMs(serializationKey))
+          .rejects.toThrow('Invalid turn-send final record');
+      }
 
-      const first = await ledger.reserveScheduleResultEventAtMs(serializationKey);
-      expect(Number.isSafeInteger(first)).toBe(true);
-      expect(first).toBe(Math.trunc(floatTs) + 1);
+      // Restore a valid record so the scan succeeds and the reservation value
+      // itself drives the overflow.
+      const validRecord = JSON.parse(readFileSync(recordPath, 'utf8'));
+      validRecord.final.deliveredAtMs = Date.now();
+      writeFileSync(recordPath, JSON.stringify(validRecord));
 
-      // A follow-up reservation must succeed because the persisted value is a safe integer.
-      const second = await ledger.reserveScheduleResultEventAtMs(serializationKey);
-      expect(second).toBe(first + 1);
-
-      // Out-of-range huge float (1e25) is ignored during observation rather than poisoning the reservation.
-      parsed.final.deliveredAtMs = 1e25;
-      writeFileSync(ledger.recordPath(recordKey), JSON.stringify(parsed));
-      const third = await ledger.reserveScheduleResultEventAtMs(serializationKey);
-      expect(third).toBe(second + 1);
-
-      // MAX_SAFE_INTEGER in reservation causes reserved + 1 to overflow safe integer -> fail closed.
+      // MAX_SAFE_INTEGER in a valid reservation makes reserved + 1 overflow.
       const resPath = reservationPathFor(ledger, serializationKey);
       writeFileSync(resPath, JSON.stringify({ version: 1, lastEventMs: Number.MAX_SAFE_INTEGER }));
       await expect(ledger.reserveScheduleResultEventAtMs(serializationKey))
@@ -521,63 +511,48 @@ describe('TurnSendLedger hardening: lock split-brain & TOCTOU elimination', () =
     });
   });
 
-  it('serializes enableHandoffFence under its file lock so a concurrent false call cannot race or downgrade v1-im', async () => {
+  it('creates v1 once and never downgrades an existing v1-im marker', async () => {
     await withLedger(async (ledger) => {
-      const fenceKey = { ...baseKey, turnId: 'turn_handoff_lock_race' };
+      const fenceKey = { ...baseKey, turnId: 'turn_handoff_downgrade' };
       mkdirSync(ledger.sessionDirectory(fenceKey.sessionId), { recursive: true });
       const fencePath = handoffFencePathFor(ledger, fenceKey);
-      const lockPath = `${fencePath}.lock`;
 
-      // Child holds fencePath.lock, waits 120ms to verify parent did not bypass
-      // the lock and write early, then upgrades fencePath to v1-im\n and unlocks.
-      const childScript = `
-        const fs = require('node:fs');
-        const fencePath = process.argv[1];
-        const lockPath = process.argv[2];
-        const fd = fs.openSync(lockPath, 'wx', 0o600);
-        fs.writeSync(fd, String(process.pid));
-        fs.closeSync(fd);
-        process.stdout.write('LOCKED\\n');
-        setTimeout(() => {
-          const raced = fs.existsSync(fencePath);
-          if (!raced) fs.writeFileSync(fencePath, 'v1-im\\n', { mode: 0o600 });
-          fs.unlinkSync(lockPath);
-          process.stdout.write(raced ? 'RACED\\n' : 'SERIALIZED\\n');
-          process.exit(0);
-        }, 120);
-      `;
-
-      const child = spawn(process.execPath, ['-e', childScript, fencePath, lockPath], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-      child.stderr.on('data', chunk => { stderr += String(chunk); });
-
-      await new Promise<void>((resolve, reject) => {
-        child.on('error', reject);
-        child.stdout.on('data', chunk => {
-          stdout += String(chunk);
-          if (stdout.includes('LOCKED\n')) resolve();
-        });
-      });
-
-      // Synchronous call must block until child finishes upgrading and unlocks,
-      // then observe handoffFenced === true and preserve 'v1-im\n'.
       ledger.enableHandoffFence(fenceKey, false);
+      expect(readFileSync(fencePath, 'utf8')).toBe('v1\n');
+      // A second false call leaves the marker untouched.
+      ledger.enableHandoffFence(fenceKey, false);
+      expect(readFileSync(fencePath, 'utf8')).toBe('v1\n');
 
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        child.on('error', reject);
-        child.on('close', code => resolve(code));
-      });
+      // The stronger original-IM marker upgrades an existing v1.
+      ledger.enableHandoffFence(fenceKey, true);
+      expect(readFileSync(fencePath, 'utf8')).toBe('v1-im\n');
 
-      expect(exitCode, stderr).toBe(0);
-      expect(stdout).toContain('SERIALIZED');
-      expect(stdout).not.toContain('RACED');
+      // A later false call must not downgrade v1-im.
+      ledger.enableHandoffFence(fenceKey, false);
       expect(readFileSync(fencePath, 'utf8')).toBe('v1-im\n');
       expect(ledger.requiresOriginalImReply(fenceKey)).toBe(true);
     });
-  }, 15_000);
+  });
+
+  it('does not block on a held fence lock sidecar (event-loop safety)', async () => {
+    await withLedger(async (ledger) => {
+      const fenceKey = { ...baseKey, turnId: 'turn_handoff_no_block' };
+      mkdirSync(ledger.sessionDirectory(fenceKey.sessionId), { recursive: true });
+      const fencePath = handoffFencePathFor(ledger, fenceKey);
+      // Simulate a live process holding the legacy `<fence>.lock` sidecar. The
+      // create-only fence protocol must ignore it and return immediately rather
+      // than synchronously waiting up to its maxWait on the event loop.
+      const lockFd = openSync(`${fencePath}.lock`, 'wx', 0o600);
+      const started = Date.now();
+      try {
+        ledger.enableHandoffFence(fenceKey, false);
+        expect(Date.now() - started).toBeLessThan(500);
+        expect(readFileSync(fencePath, 'utf8')).toBe('v1\n');
+      } finally {
+        closeSync(lockFd);
+      }
+    });
+  });
 
   it('returns false from requiresOriginalImReply when the fence disappears after handoffFenced check', async () => {
     await withLedger(async (ledger) => {
@@ -678,6 +653,83 @@ describe('TurnSendLedger hardening: pruneCompletedIfDue clock-skew & marker reco
       mkdirSync(markerPath);
       await expect(ledger.pruneCompletedIfDue(Date.now()))
         .rejects.toThrow('Unsafe turn-send ledger prune marker');
+    });
+  });
+});
+
+describe('TurnSendLedger hardening: settlement consistency and reservation self-heal', () => {
+  const SETTLE_TURN = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+  const TARGET = { kind: 'user' as const, id: 'ou_target' };
+
+  it('does not settle an old final as delivered when its timestamp is unorderable and a newer rejection exists', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      const session = {
+        sessionId: baseKey.sessionId,
+        larkAppId: baseKey.larkAppId,
+        chatId: 'oc_execution',
+        scheduledRun: {
+          taskId: 'abcdef12', runId: 'run_review', turnId: SETTLE_TURN,
+          resultDelivery: { users: ['ou_target'], chats: [] },
+        },
+      } as never;
+      recordScheduleResultRoute(
+        dataDir,
+        { sessionId: baseKey.sessionId, larkAppId: baseKey.larkAppId, turnId: SETTLE_TURN },
+        { users: ['ou_target'], chats: [] },
+      );
+
+      const oldKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetTurnId(SETTLE_TURN, TARGET, 'old body'),
+      };
+      await ledger.execute(oldKey, 'final', 'old body', async () => 'om_old');
+      const oldPath = ledger.recordPath(oldKey);
+      const oldRecord = JSON.parse(readFileSync(oldPath, 'utf8'));
+      // Out-of-range timestamp still passes Number.isFinite but cannot be
+      // ordered against the newer rejection.
+      oldRecord.final.deliveredAtMs = 1e25;
+      writeFileSync(oldPath, JSON.stringify(oldRecord));
+
+      const newKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetTurnId(SETTLE_TURN, TARGET, 'new body'),
+      };
+      await expect(ledger.execute(newKey, 'final', 'new body', async () => {
+        throw Object.assign(new Error('definite rejection'), {
+          response: { status: 400, data: { code: 230099 } },
+        });
+      }, {
+        fenced: true,
+        noSideEffect: () => true,
+        scheduleResultEventAtMs: Date.now(),
+      })).rejects.toThrow('definite rejection');
+
+      const settlement = settleScheduledSend(dataDir, session, SETTLE_TURN);
+      expect(settlement.state).not.toBe('delivered');
+      expect(settlement).toMatchObject({ state: 'failed', errorCode: 'schedule_send_unknown' });
+      expect((settlement as { messageId?: string }).messageId).toBeUndefined();
+    });
+  });
+
+  it('sweeps an expired orphan reservation with an unsafe lastEventMs so the key can reserve again', async () => {
+    await withLedger(async (ledger) => {
+      const serializationKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId('schedule:unsafe-res', TARGET),
+      };
+      const resPath = reservationPathFor(ledger, serializationKey);
+      mkdirSync(ledger.sessionDirectory(serializationKey.sessionId), { recursive: true });
+      writeFileSync(resPath, JSON.stringify({ version: 1, lastEventMs: 1e25 }));
+      const expired = new Date(Date.now() - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS - 10_000);
+      utimesSync(resPath, expired, expired);
+
+      const prune = await ledger.pruneCompleted(Date.now());
+      expect(existsSync(resPath)).toBe(false);
+      expect(prune).toEqual({ removed: 0, retained: 0 });
+
+      const nextEventMs = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      expect(Number.isSafeInteger(nextEventMs)).toBe(true);
+      expect(nextEventMs).toBeGreaterThan(0);
     });
   });
 });
