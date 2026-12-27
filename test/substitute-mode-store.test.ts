@@ -292,10 +292,15 @@ describe('substitute-mode store', () => {
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
     const mode = { enabled: true, targets: [{ openId: 'ou_bob', name: 'Bob' }] };
     const save = (options: object) => store.updateBotSubstituteMode('app_default', { ...mode, ...options });
-    await save({ codexAppSubstituteSteer: true });
+    expect(readConfig().codexAppMixedSubstituteSteer).toBeUndefined();
+    await save({ codexAppSubstituteSteer: true, codexAppMixedSubstituteSteer: true });
     await save({ substituteTopicSessions: true, substituteIntentPlugin: 'intent-demo' });
     expect(readConfig().codexAppSubstituteSteer).toBe(true);
     expect(registry.getBot('app_default').config.codexAppSubstituteSteer).toBe(true);
+    expect(readConfig().codexAppMixedSubstituteSteer).toBe(true);
+    await save({ codexAppMixedSubstituteSteer: false });
+    expect(readConfig().codexAppMixedSubstituteSteer).toBeUndefined();
+    expect(readConfig().codexAppSubstituteSteer).toBe(true);
     await save({ codexAppSubstituteSteer: false });
     expect(readConfig().codexAppSubstituteSteer).toBeUndefined();
     expect(readConfig().substituteTopicSessions).toBe(true);

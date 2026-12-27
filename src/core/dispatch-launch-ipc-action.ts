@@ -1,7 +1,8 @@
-import type {
-  DispatchLaunchCancelRequestV1,
-  DispatchLaunchPrepareRequestV1,
-  DispatchLaunchStartRequestV1,
+import {
+  dispatchLaunchHasDirectoryOverride,
+  type DispatchLaunchCancelRequestV1,
+  type DispatchLaunchPrepareRequestV1,
+  type DispatchLaunchStartRequestV1,
 } from './dispatch-launch-contract.js';
 import { dispatchLaunchIpcSourceAccepted } from './dispatch-launch-ipc-auth.js';
 import type { DispatchLaunchIpcMutation } from './dispatch-launch-ipc-body.js';
@@ -55,7 +56,7 @@ export async function handleDispatchLaunchIpcAction(
 
   if (!input.action) {
     const operation = input.coordinator.query(input.dispatchId);
-    if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) {
+    if (operation && !sourceAccepted(operation.sourceLarkAppId, dispatchLaunchHasDirectoryOverride(operation.kickoff.payload))) {
       return sourceRefusal();
     }
     return operation
@@ -68,13 +69,13 @@ export async function handleDispatchLaunchIpcAction(
     // Policy disable closes only a brand-new dispatch. A lost prepare response
     // may already own prepared/starting/launched checkpoints and must reconcile.
     const existing = input.coordinator.query(input.dispatchId);
-    if (existing && !sourceAccepted(existing.sourceLarkAppId, !!existing.kickoff.payload.topicStart)) {
+    if (existing && !sourceAccepted(existing.sourceLarkAppId, dispatchLaunchHasDirectoryOverride(existing.kickoff.payload))) {
       return sourceRefusal();
     }
     if (!existing && body.requestedOverride !== null && !input.managedEnabled) {
       return { status: 403, payload: { ok: false, errorCode: 'POLICY_DENIED' } };
     }
-    if (!sourceAccepted(body.source.larkAppId, !!body.kickoff.payload.topicStart)) return sourceRefusal();
+    if (!sourceAccepted(body.source.larkAppId, dispatchLaunchHasDirectoryOverride(body.kickoff.payload))) return sourceRefusal();
     const result = await input.coordinator.prepare(body, {
       sourceProofVerified: input.verifiedSourceLarkAppId === body.source.larkAppId,
     });
@@ -82,7 +83,7 @@ export async function handleDispatchLaunchIpcAction(
   }
 
   const operation = input.coordinator.query(input.dispatchId);
-  if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) {
+  if (operation && !sourceAccepted(operation.sourceLarkAppId, dispatchLaunchHasDirectoryOverride(operation.kickoff.payload))) {
     return sourceRefusal();
   }
   const result = input.action === 'start'
