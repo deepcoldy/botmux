@@ -117,7 +117,15 @@ import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncal
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
-import { isSchedulePrivateSessionChatId } from './core/types.js';
+import {
+  clearAgentAttentionIfHumanInbound,
+  decideCrossPrincipalControlNoticeAction,
+  normalizeSavedWorkflowCommandInput,
+  recordNewTurnBookkeeping,
+  resolveEffectiveVcMeetingAgentConfig,
+  resolveSessionReplyTransport,
+  type SavedWorkflowCommandMentions,
+} from './core/daemon-turn-seams.js';
 import { scheduledTaskExecutionChatMatches } from './core/schedule-execution-target.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
@@ -273,7 +281,6 @@ import {
   resolveVcMeetingConsumerProfiles,
   setResolvedAllowedUsersRepublishHook,
   setAllowedUsersResolveRetryHook,
-  vcMeetingAgentConfigActive,
   botAcceptsSlashFromBots,
   getLoadedConfigPath,
   getLoadedConfigProvenance,
@@ -821,8 +828,8 @@ import {
   rawInputFenceFor,
   type WorkerPoolCallbacks,
 } from './core/worker-pool.js';
-import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
-import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
+import { runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
+import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
 import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
 import { ensureServerThenReapOrphanTmuxServers, orphanTmuxReaperEnabled, reaperCandidateSocketNames } from './core/orphan-tmux-reaper.js';
 import { runPeriodicOrphanSessionSweep, loadRichProcsLinux, enumerateThreadLockHolders, enumerateOrphanPanes, readProcEnviron } from './core/orphan-session-reaper.js';
@@ -1051,7 +1058,6 @@ import {
   waitForSessionReadyAck,
 } from './core/session-ready-handshake.js';
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
-import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
@@ -1327,7 +1333,6 @@ import {
   crossPrincipalWaitPrompt,
   isCrossPrincipalChoiceOnlyText,
   parseCrossPrincipalChoiceText,
-  parseCrossPrincipalControlNotice,
   stripCrossPrincipalAsToken,
   type CrossPrincipalChoice,
 } from './core/cross-principal-choice.js';
@@ -1768,11 +1773,10 @@ import {
   publishNativeTopicLinkPatch,
   publishSessionMessagePreviewPatch,
   publishClosedSessionPatch,
-  clearAgentAttention,
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { isTurnBlocked, isTurnOutcomeExcluded, nextTurnInputOrder, noteHumanTurnBlockResolved, noteTurnBlockedAndSettle, noteTurnInputActivity, noteTurnStarted, turnDispatchedAt, turnFinalText } from './core/turn-outcome.js';
+import { isTurnBlocked, isTurnOutcomeExcluded, nextTurnInputOrder, noteTurnBlockedAndSettle, noteTurnInputActivity, turnDispatchedAt, turnFinalText } from './core/turn-outcome.js';
 import { hasBlockingTurnDeliveryBlock } from './core/session-task-status.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
@@ -1885,7 +1889,6 @@ import {
   computeVcMeetingConsumerProfileHash,
   normalizeVcMeetingProfileInstructions,
 } from './services/vc-meeting-profile-instructions.js';
-import { bindVcMeetingConsumerCatalogToBot } from './services/vc-meeting-shared-consumer-catalog.js';
 import {
   getVcMeetingPreparation,
   normalizeVcMeetingNumber,
@@ -7164,14 +7167,13 @@ async function sessionReply(
   // the result as a card id, so the falsy-guarded scheduleCardPatch/updateMessage
   // never fire on a synthetic id. Returning `anchor` would be a latent bug: it
   // would be stored as streamCardId and a later PATCH would dial Feishu.
-  const transportAllowed = larkTransportEnabled({
+  const replyTransport = resolveSessionReplyTransport({
     chatId: ds?.chatId ?? anchor,
     apiOnly: getBot(appId).config.apiOnly,
   });
-  if (getBot(appId).config.apiOnly === true
-    || (!transportAllowed && !isSchedulePrivateSessionChatId(ds?.chatId ?? anchor))) {
+  if (replyTransport.mode === 'suppress') {
     logger.debug(`[lark-transport] suppressed reply for no-transport session (app=${appId} anchor=${anchor.substring(0, 16)})`);
-    return '';
+    return replyTransport.suppressedMessageId;
   }
   let effectiveGroupUuid = opts?.uuid;
   const explicitScheduledResult = ds ? scheduledResultDeliveryForTurn(ds.session, turnId) : undefined;
@@ -7193,9 +7195,9 @@ async function sessionReply(
         .slice(0, 32)}`;
     }
   }
-  if (!transportAllowed) {
+  if (!replyTransport.transportAllowed) {
     logger.debug(`[lark-transport] suppressed reply for no-chat session (app=${appId} anchor=${anchor.substring(0, 16)})`);
-    return '';
+    return replyTransport.suppressedMessageId;
   }
   const hookContext = ds ? {
     sessionId: ds.session.sessionId,
@@ -8393,6 +8395,7 @@ function tag(ds: DaemonSession): string {
 
 interface V3SavedWorkflowImInvocation {
   content: string;
+  mentions?: SavedWorkflowCommandMentions;
   anchor: string;
   replyRootId?: string;
   messageId: string;
@@ -8626,6 +8629,7 @@ async function handleV3SavedWorkflowCommandIfAny(
 ): Promise<boolean> {
   const {
     content,
+    mentions,
     anchor,
     replyRootId,
     messageId,
@@ -8638,7 +8642,15 @@ async function handleV3SavedWorkflowCommandIfAny(
     memberUnionId,
     botSender,
   } = invocation;
-  const command = parseV3SavedWorkflowCommand(content);
+  // 与话题指令头同理（D8）：统一在入口剥掉本 bot 在任意位置的 @，避免结尾
+  // `@机器人` 漏进 `/workflow save` 的名称或 `run` 的引用。
+  const normalizedContent = normalizeSavedWorkflowCommandInput({
+    content,
+    mentions,
+    botOpenId: getBot(larkAppId)?.botOpenId,
+    larkAppId,
+  });
+  const command = parseV3SavedWorkflowCommand(normalizedContent);
   if (!command) return false;
 
   const targets = resolveV3SavedWorkflowMessageTargets({ anchor, replyRootId, messageId });
@@ -9129,18 +9141,9 @@ function runIdleAutoCompact(): void {
 // The re-fork branches cannot call this (no live card to freeze) and share
 // core/refork-turn-start.ts instead: keep worker-independent steps in both.
 function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
-  noteTurnStarted(ds, turnId);
-  // The previous turn's「下一步」row stops being the last card's.
-  noteReplyCardTurnStarted(ds, turnId);
-  // A real turn ends the idle stretch a prompt-cache keep-alive was extending
-  // (an unattended /compact only once it actually runs — see the helper).
-  notePromptCacheKeepaliveTurnStarted(ds, opts);
-  // Any turn other than an in-flight idle auto-compact opens a fresh stretch.
-  // Persist a real turn's retry invalidation before its busy edge: the whole
-  // turn may finish while the daemon is down, and an old retry must not revive.
-  if (noteIdleAutoCompactTurnStarted(ds, turnId, Date.now(), { preserveRetry: opts.preserveIdleCompactRetry })) {
-    sessionStore.updateSession(ds.session);
-  }
+  recordNewTurnBookkeeping(ds, turnId, opts, {
+    persistSession: session => { sessionStore.updateSession(session); },
+  });
   // docCommentTargets 改为 per-turn map（按 turnId 索引），不再需要每轮清空：
   // 非文档轮的 BOTMUX_TURN_ID 不会命中 map，天然不会误投；旧 entry 由
   // deliverFinalOutput / botmux send 成功路径清理。
@@ -17209,57 +17212,12 @@ ipcRoute('POST', '/api/vc-meetings/consumer-catch-up', async (req, res) => {
 });
 
 function effectiveVcMeetingAgentConfig(larkAppId: string): VcMeetingAgentConfig | undefined {
-  // Delegate to the pure predicate (bot-registry) so the apiOnly fail-close and the
-  // enabled check live in ONE tested place. apiOnly (core-only) bots have no Feishu
-  // connection — a VC listener drives `lark-cli vc +meeting-events --as bot`, which
-  // breaks the zero-Feishu-network contract. This accessor gates every VC entry
-  // (config read / event fetch / sync) INCLUDING the boot-time
-  // `restoreVcMeetingRuntimeSessionsForBot`, whose call site sits OUTSIDE the
-  // `!cfg.apiOnly` boot block — so a migrated bots.json (normal VC bot flipped to
-  // apiOnly, stale runtime record on disk) can no longer re-spawn lark-cli at boot.
-  //
-  // 这是 daemon 侧唯一一处产出 VcMeetingAgentConfig 的地方，所以角色预设的绑定也在
-  // 这里做：没有自己 consumerProfiles 的 bot 继承 fleet 共享目录，且**所有**预设的
-  // 执行方一律重绑为 larkAppId 本人——「拉 A 进会却拉 B 进群」在这一层被彻底切断，
-  // 历史配置里写歪的 agentAppId 也在读路径上被纠正，不需要迁移写盘。
-  const cfg = vcMeetingAgentConfigActive(getBot(larkAppId)?.config);
-  if (!cfg) return cfg;
-  return withDefaultVcMeetingJoinProfile(larkAppId, bindVcMeetingConsumerCatalogToBot(larkAppId, cfg));
-}
-
-/**
- * 没配 `larkCliProfile` 的 bot，入会身份默认用它**自己的 appId** 作为 lark-cli
- * profile 名。
- *
- * 背景：入会门禁 {@link ensureVcMeetingJoinProfile} 要求 `larkCliProfile` 非空，
- * 否则以 `no_profile` 拒绝入会。而这个字段过去只有 Dashboard 的「配置权限」按钮
- * 会落盘（见 preflightVcMeetingBot），于是 fleet 里绝大多数从没点过那颗按钮的 bot
- * 被拉进会一律被拒——正是「拉别的 bot 进会还是不行」。
- *
- * 把默认值放在**读路径**而不是要求人工点按钮，是因为这个默认值是纯确定性的：
- *   - 就是 bot **自己的 appId**，既不是跨 app 身份、也不含任何 secret，app-scoped，
- *     不触碰 owner 身份边界；
- *   - profile 一旦有名字，{@link ensureLarkCliBotProfile} 会用该 bot **自己**保存的
- *     appSecret 走 `--app-secret-stdin`（不进 argv、只落 lark-cli 加密库、只在受信
- *     daemon 里）自动注册它——PR #392 当年之所以 fail-closed（“no faked profile”），
- *     是因为那时没有自动注册、写个名字会 ringing；PR #782 补上自动注册后这个顾虑
- *     已消除。
- *
- * 真正需要人在场的是**开放平台权限开通 / 事件订阅**（可能要扫码登录），那部分仍留在
- * 「配置权限」按钮里；权限/secret 真缺时，入会会在后面以 `missing_secret` /
- * `add_failed` / scope 校验等**可操作**错误失败，而不是这里这条造出来的 `no_profile`。
- *
- * apiOnly bot 在 {@link vcMeetingAgentConfigActive} 已返回 undefined，走不到这里，
- * 所以默认只加给结构上真能入会的 bot。纯函数，不改入参、不写盘。
- */
-function withDefaultVcMeetingJoinProfile(
-  larkAppId: string,
-  cfg: VcMeetingAgentConfig,
-): VcMeetingAgentConfig {
-  if (cfg.larkCliProfile?.trim()) return cfg;
-  const appId = larkAppId.trim();
-  if (!appId) return cfg;
-  return { ...cfg, larkCliProfile: appId };
+  // Delegate to the pure seam (daemon-turn-seams → bot-registry) so the apiOnly
+  // fail-close, enabled check, shared consumer catalog binding, and default
+  // join profile live in ONE behaviour-tested place.
+  return resolveEffectiveVcMeetingAgentConfig(larkAppId, {
+    getBotConfig: id => getBot(id)?.config,
+  });
 }
 
 function configuredVcMeetingListenerChatId(cfg: VcMeetingAgentConfig): string | undefined {
@@ -33585,13 +33543,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Workflow 保留动词必须先于即兴 grill，避免 `run/save/cancel/list/show`
   // 被当成自由文本目标；v2 runtime 已没有回退路径。
   if (await handleV3SavedWorkflowCommandIfAny({
-    // 与话题指令头同理（D8）：剥掉本 bot 在任意位置的 @。只剥前导 @ 时，
-    // 结尾的 `@机器人` 会作为文本进入 `/workflow save` 的名称或 `run` 的引用。
-    content: stripBotMentions(
-      cmdContent,
-      followupMentions,
-      { botOpenId: getBot(larkAppId).botOpenId, larkAppId },
-    ),
+    content: cmdContent,
+    mentions: followupMentions,
     anchor,
     replyRootId,
     messageId: parsed.messageId,
@@ -36742,10 +36695,12 @@ async function handleThreadReplyAdmittedInner(
   const threadTrustedCaller = ctx.crossChatThreadFollowUp ? undefined : ctx.messageListener && rawThreadTrustedCaller
     ? { ...rawThreadTrustedCaller, observedByListener: true as const } : rawThreadTrustedCaller;
   const turnTrustedCaller = threadTrustedCaller ?? continuationTrustedCaller;
-  const xpiControlNotice = rawThreadTrustedCaller?.senderType === 'bot'
-    ? parseCrossPrincipalControlNotice(parsed.content)
-    : undefined;
-  if (xpiControlNotice) {
+  const xpiControlNoticeDecision = decideCrossPrincipalControlNoticeAction({
+    senderType: rawThreadTrustedCaller?.senderType,
+    content: parsed.content,
+  });
+  if (xpiControlNoticeDecision.action === 'consume') {
+    const xpiControlNotice = xpiControlNoticeDecision.notice;
     // Legacy protocol traffic is never a business turn. New builds no longer
     // publish these markers; consuming historical/mixed-version copies before
     // session auto-create keeps an old loop from re-entering XPI staging.
@@ -36758,23 +36713,22 @@ async function handleThreadReplyAdmittedInner(
   }
   const threadChatId = ctxChatId ?? data?.message?.chat_id;
   const clearAgentAttentionForHumanInbound = (): void => {
-    if (isForeignBot || isBotSenderType || ctx.crossChatThreadFollowUp) return;
-    const ds = activeSessions.get(runtimeSessionKey);
-    if (ds) {
-      if (ds.session.reportReplyInputId !== undefined && markReportReplyInput(ds.session, parsed.messageId)) {
-        sessionStore.updateSession(ds.session);
-      }
-      if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry && !ctx.effortTaskReentry) {
-        const parsedAt = Number(parsed.createTime);
-        noteHumanTurnBlockResolved(
-          ds,
-          parsed.messageId,
-          Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : Date.now(),
-          ds.agentAttention?.source === 'agent' ? ds.agentAttention.turnId : undefined,
-        );
-      }
-      clearAgentAttention(ds);
-    }
+    clearAgentAttentionIfHumanInbound(
+      {
+        isForeignBot,
+        isBotSenderType,
+        crossChatThreadFollowUp: ctx.crossChatThreadFollowUp,
+        messageId: parsed.messageId,
+        createTime: parsed.createTime,
+        completionProposalContinuation: ctx.completionProposalContinuation,
+        cascadeBodyReentry: ctx.cascadeBodyReentry,
+        effortTaskReentry: ctx.effortTaskReentry,
+      },
+      {
+        getSession: () => activeSessions.get(runtimeSessionKey),
+        updateSession: session => { sessionStore.updateSession(session); },
+      },
+    );
   };
   // Any human-authored reply means the user has seen/touched the raised-hand
   // blocker. Do this before command, callback, workflow, and ask-custom early
@@ -36853,12 +36807,8 @@ async function handleThreadReplyAdmittedInner(
 
   // v3 Workflow 命令在 thread 内同样由 host 直接处理，不转发给 CLI。
   if (await handleV3SavedWorkflowCommandIfAny({
-    // 同上（D8）：结尾的 `@机器人` 不能进入 Saved Workflow 的名称或引用。
-    content: stripBotMentions(
-      cmdContent,
-      parsed.mentions,
-      { botOpenId: getBot(larkAppId).botOpenId, larkAppId },
-    ),
+    content: cmdContent,
+    mentions: parsed.mentions,
     anchor,
     replyRootId,
     messageId: parsed.messageId,
