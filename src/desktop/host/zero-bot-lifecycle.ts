@@ -61,7 +61,12 @@ export interface ZeroBotLifecycleRuntime {
   getState(): Promise<DesktopRuntimeState>;
   start(options?: { signal?: AbortSignal }): Promise<RunResult>;
   stop(options?: { timeoutMs?: number }): Promise<RunResult>;
-  stopIfEmpty(options?: { supervisorPid?: number; hostPid?: number; timeoutMs?: number }): Promise<RunResult>;
+  stopIfEmpty(options?: {
+    supervisorPid?: number;
+    hostPid?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<RunResult>;
   restart(options?: { signal?: AbortSignal }): Promise<RunResult>;
   restartBundled(options?: { signal?: AbortSignal }): Promise<RunResult>;
   takeover(): Promise<RunResult>;
@@ -248,11 +253,19 @@ export function createFileZeroBotOwnershipStore(
   };
 }
 
+type WaitForPromiseOutcome<T> =
+  | { settled: true; ok: true; value: T }
+  | { settled: true; ok: false; error: unknown }
+  | { settled: false };
+
 function waitForPromiseOrTimeout<T>(
   promise: Promise<T>,
   ms: number,
-): Promise<{ settled: true; value: T } | { settled: false }> {
-  if (ms <= 0) return Promise.resolve({ settled: false });
+): Promise<WaitForPromiseOutcome<T>> {
+  if (ms <= 0) {
+    promise.then(() => {}, () => {});
+    return Promise.resolve({ settled: false });
+  }
   return new Promise(resolve => {
     let done = false;
     const timer = setTimeout(() => {
@@ -266,13 +279,13 @@ function waitForPromiseOrTimeout<T>(
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve({ settled: true, value });
+        resolve({ settled: true, ok: true, value });
       },
-      () => {
+      error => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve({ settled: true, value: undefined as unknown as T });
+        resolve({ settled: true, ok: false, error });
       },
     );
   });
@@ -524,8 +537,9 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
     kind: 'start' | 'restart',
     invoker: (options?: { signal?: AbortSignal }) => Promise<RunResult>,
     shouldTrack: boolean,
+    callerOptions?: { signal?: AbortSignal },
   ): Promise<RunResult> {
-    if (!shouldTrack) return invoker();
+    if (!shouldTrack) return invoker(callerOptions);
     const myGen = ++opGen;
     const previousSupervisor = kind === 'restart' && ownedSupervisor ? { ...ownedSupervisor } : undefined;
     if (kind === 'restart') {
@@ -539,6 +553,12 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
     // still lets the relaunched host in the same session adopt and reap it.
     persistPendingOwnership(previousSupervisor);
     const controller = new AbortController();
+    const callerSignal = callerOptions?.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
     let launch!: ActiveLaunch;
     const promise = (async () => {
       try {
@@ -554,6 +574,7 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
         }, myGen);
         throw error;
       } finally {
+        callerSignal?.removeEventListener('abort', onCallerAbort);
         activeLaunches.delete(launch);
         if (activeStartLaunch === launch) activeStartLaunch = null;
       }
@@ -564,9 +585,12 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
     return promise;
   }
 
-  async function start(): Promise<RunResult> {
+  async function start(options?: { signal?: AbortSignal }): Promise<RunResult> {
     if (quitRequested) {
       return { code: 1, stdout: '', stderr: 'Desktop is shutting down', signal: null };
+    }
+    if (options?.signal?.aborted) {
+      return { code: 1, stdout: '', stderr: 'Command aborted', signal: null };
     }
     tryResolvePendingRecovery();
     const configBefore = safeReadBotConfig();
@@ -577,7 +601,7 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
     }
     const liveBefore = safeReadLiveSupervisor();
     const shouldTrack = configBefore.status === 'not_configured' && liveBefore === null;
-    return launchTracked('start', opts => deps.runtime.start(opts), shouldTrack);
+    return launchTracked('start', opts => deps.runtime.start(opts), shouldTrack, options);
   }
 
   async function stop(options?: ZeroBotStopOptions): Promise<RunResult> {
@@ -654,16 +678,20 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
 
   async function runZeroBotAwareRestart(
     invoker: (options?: { signal?: AbortSignal }) => Promise<RunResult>,
+    options?: { signal?: AbortSignal },
   ): Promise<RunResult> {
     if (quitRequested) {
       return { code: 1, stdout: '', stderr: 'Desktop is shutting down', signal: null };
+    }
+    if (options?.signal?.aborted) {
+      return { code: 1, stdout: '', stderr: 'Command aborted', signal: null };
     }
     tryResolvePendingRecovery();
     const configBefore = safeReadBotConfig();
     const liveBefore = safeReadLiveSupervisor();
     const shouldTrack = configBefore.status === 'not_configured'
       && (phase === 'active' || phase === 'starting' || activeLaunches.size > 0 || liveBefore === null);
-    return launchTracked('restart', invoker, shouldTrack);
+    return launchTracked('restart', invoker, shouldTrack, options);
   }
 
   /** Adopt an already-live app-owned 0-bot supervisor when a reopened app takes over. */
@@ -821,10 +849,17 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
     }
 
     const stopTimeoutMs = Math.max(1_500, remainingMs);
+    const stopController = new AbortController();
     try {
-      const stopArgs: { supervisorPid: number; hostPid?: number; timeoutMs: number } = {
+      const stopArgs: {
+        supervisorPid: number;
+        hostPid?: number;
+        timeoutMs: number;
+        signal: AbortSignal;
+      } = {
         supervisorPid: live.supervisorPid,
         timeoutMs: stopTimeoutMs,
+        signal: stopController.signal,
       };
       if (typeof deps.hostPid === 'number' && Number.isSafeInteger(deps.hostPid) && deps.hostPid > 0) {
         stopArgs.hostPid = deps.hostPid;
@@ -832,11 +867,15 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
       const stopPromise = deps.runtime.stopIfEmpty(stopArgs);
       const stopRace = await waitForPromiseOrTimeout(stopPromise, Math.max(100, remainingMs));
       if (!stopRace.settled) {
+        stopController.abort();
         phase = 'idle';
         ownedSupervisor = null;
         clearOwnershipStore();
         deps.warn?.('0-bot quit cleanup exceeded total timeout budget');
         return 'timeout';
+      }
+      if (!stopRace.ok) {
+        throw stopRace.error;
       }
       if (stopRace.value.code !== 0) {
         phase = 'idle';
@@ -914,8 +953,8 @@ export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>
     ...deps.runtime,
     start,
     stop,
-    restart: () => runZeroBotAwareRestart(opts => deps.runtime.restart(opts)),
-    restartBundled: () => runZeroBotAwareRestart(opts => deps.runtime.restartBundled(opts)),
+    restart: (options?: { signal?: AbortSignal }) => runZeroBotAwareRestart(opts => deps.runtime.restart(opts), options),
+    restartBundled: (options?: { signal?: AbortSignal }) => runZeroBotAwareRestart(opts => deps.runtime.restartBundled(opts), options),
   };
 
   return {

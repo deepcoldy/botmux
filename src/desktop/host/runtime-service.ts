@@ -37,11 +37,13 @@ export interface RunCommandOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   signal?: AbortSignal;
+  postExitCloseTimeoutMs?: number;
 }
 
 type RunCommand = (cmd: BotmuxCommand, options?: RunCommandOptions) => Promise<RunResult>;
 type DashboardEndpointCaller = (path: '/__cli/current') => Promise<DashboardResult>;
 const defaultCommandTimeoutMs = 30_000;
+const defaultPostExitCloseTimeoutMs = 250;
 const defaultCommandOutputLimitBytes = 1024 * 1024;
 const deviceStatusOutputLimitBytes = 4 * 1024;
 
@@ -77,6 +79,7 @@ function defaultRun(
   timeoutMs = defaultCommandTimeoutMs,
   maxOutputBytes = defaultCommandOutputLimitBytes,
   signal?: AbortSignal,
+  postExitCloseTimeoutMs = defaultPostExitCloseTimeoutMs,
 ): Promise<RunResult> {
   if (signal?.aborted) {
     return Promise.resolve({
@@ -95,14 +98,60 @@ function defaultRun(
     let terminationMessage: string | null = null;
     let forceKillTimer: NodeJS.Timeout | undefined;
     let postKillTimer: NodeJS.Timeout | undefined;
+    let postExitCloseTimer: NodeJS.Timeout | undefined;
+
+    const safeKill = (killSignal?: NodeJS.Signals) => {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          if (killSignal) child.kill(killSignal);
+          else child.kill();
+        }
+      } catch {
+        // Ignore ESRCH/EPERM races when the child already exited.
+      }
+    };
+
+    const ignoreStreamError = () => {};
+    const onStdoutData = (chunk: Buffer | string) => {
+      appendOutput('stdout', chunk);
+    };
+    const onStderrData = (chunk: Buffer | string) => {
+      appendOutput('stderr', chunk);
+    };
+
+    const teardownStreams = () => {
+      if (child.stdout) {
+        child.stdout.off('data', onStdoutData);
+        if (!child.stdout.destroyed) child.stdout.destroy();
+      }
+      if (child.stderr) {
+        child.stderr.off('data', onStderrData);
+        if (!child.stderr.destroyed) child.stderr.destroy();
+      }
+    };
+
+    const clearAllTimers = () => {
+      clearTimeout(timer);
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = undefined;
+      }
+      if (postKillTimer) {
+        clearTimeout(postKillTimer);
+        postKillTimer = undefined;
+      }
+      if (postExitCloseTimer) {
+        clearTimeout(postExitCloseTimer);
+        postExitCloseTimer = undefined;
+      }
+    };
 
     const finish = (result: RunResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
-      if (postKillTimer) clearTimeout(postKillTimer);
+      clearAllTimers();
       signal?.removeEventListener('abort', onAbort);
+      teardownStreams();
       resolve(terminationMessage !== null
         ? { code: 1, stdout, stderr: terminationMessage, signal: result.signal ?? null }
         : result);
@@ -111,7 +160,7 @@ function defaultRun(
     const terminateChild = (forceDelayMs: number, message: string) => {
       if (settled || terminationMessage !== null) return;
       terminationMessage = message;
-      clearTimeout(timer);
+      clearAllTimers();
       signal?.removeEventListener('abort', onAbort);
       if (child.exitCode !== null || child.signalCode !== null) {
         finish({ code: 1, stdout, stderr: message, signal: child.signalCode });
@@ -120,15 +169,16 @@ function defaultRun(
       // Wait for actual child exit (bounded by SIGTERM -> forceDelayMs -> SIGKILL
       // -> 200ms fallback) so abortGraceMs genuinely lets the child stop before
       // callers inspect fleet-state.json.
-      child.kill();
+      safeKill();
       forceKillTimer = setTimeout(() => {
         if (settled) return;
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        safeKill('SIGKILL');
         postKillTimer = setTimeout(() => {
           finish({ code: 1, stdout, stderr: message, signal: null });
         }, 200);
         postKillTimer.unref?.();
       }, forceDelayMs);
+      forceKillTimer.unref?.();
     };
     const onAbort = () => {
       terminateChild(500, 'Command aborted');
@@ -143,7 +193,7 @@ function defaultRun(
       const text = String(chunk);
       const bytes = Buffer.byteLength(text);
       if (outputBytes + bytes > maxOutputBytes) {
-        child.kill('SIGKILL');
+        safeKill('SIGKILL');
         finish({
           code: 1,
           stdout,
@@ -157,21 +207,37 @@ function defaultRun(
       else stderr += text;
     };
 
-    child.stdout.on('data', chunk => {
-      appendOutput('stdout', chunk);
-    });
-    child.stderr.on('data', chunk => {
-      appendOutput('stderr', chunk);
-    });
+    child.stdout?.on('error', ignoreStreamError);
+    child.stderr?.on('error', ignoreStreamError);
+    child.stdout?.on('data', onStdoutData);
+    child.stderr?.on('data', onStderrData);
     child.on('error', error => {
       finish({ code: 1, stdout, stderr: stderr || error.message, signal: null });
     });
-    child.on('exit', (_code, exitSignal) => {
+    child.on('exit', (exitCode, exitSignal) => {
       // On abort/timeout, settle immediately on child exit instead of waiting for
       // stdio 'close' in case a grandchild inherited open pipes.
       if (terminationMessage !== null) {
         finish({ code: 1, stdout, stderr: terminationMessage, signal: exitSignal });
+        return;
       }
+      if (settled || postExitCloseTimer) return;
+      // The child itself has already exited. Stop the overall command timeout
+      // and give buffered stdio bytes a bounded grace window to drain into
+      // 'close'; if a detached grandchild inherited stdio FDs, destroy the
+      // streams and settle with the child's real exit status instead of
+      // hanging until timeoutMs.
+      clearTimeout(timer);
+      const graceMs = Math.max(0, postExitCloseTimeoutMs);
+      postExitCloseTimer = setTimeout(() => {
+        finish({
+          code: exitCode ?? 1,
+          stdout,
+          stderr: exitSignal && !stderr ? `Process terminated by signal ${exitSignal}` : stderr,
+          signal: exitSignal,
+        });
+      }, graceMs);
+      postExitCloseTimer.unref?.();
     });
     child.on('close', (code, closeSignal) => {
       // Signal-only exits still represent a failed desktop action to the UI.
@@ -214,6 +280,7 @@ export interface RuntimeServiceDeps {
   run?: RunCommand;
   dashboardEndpoint?: DashboardEndpointCaller;
   commandTimeoutMs?: number;
+  postExitCloseTimeoutMs?: number;
   externalRuntime?: ExternalRuntimeCandidate | null;
   discoverExternalRuntime?: () => ExternalRuntimeCandidate | null;
   bundledRuntime?: BundledRuntimeCandidate;
@@ -237,6 +304,7 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
     options?.timeoutMs ?? deps.commandTimeoutMs,
     options?.maxOutputBytes ?? defaultCommandOutputLimitBytes,
     options?.signal,
+    options?.postExitCloseTimeoutMs ?? deps.postExitCloseTimeoutMs,
   ));
   const botsPath = join(deps.paths.botmuxHome, 'bots.json');
   const installCliMessage = deps.bundledRuntime
@@ -297,6 +365,7 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
     if (options.timeoutMs !== undefined) cleaned.timeoutMs = options.timeoutMs;
     if (options.maxOutputBytes !== undefined) cleaned.maxOutputBytes = options.maxOutputBytes;
     if (options.signal !== undefined) cleaned.signal = options.signal;
+    if (options.postExitCloseTimeoutMs !== undefined) cleaned.postExitCloseTimeoutMs = options.postExitCloseTimeoutMs;
     return Object.keys(cleaned).length > 0 ? run(cmd, cleaned) : run(cmd);
   }
 
@@ -571,7 +640,12 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
     async stop(options?: { timeoutMs?: number }): Promise<RunResult> {
       return runCliAction(['stop'], { timeoutMs: options?.timeoutMs });
     },
-    async stopIfEmpty(options?: { supervisorPid?: number; hostPid?: number; timeoutMs?: number }): Promise<RunResult> {
+    async stopIfEmpty(options?: {
+      supervisorPid?: number;
+      hostPid?: number;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    }): Promise<RunResult> {
       const runtime = deps.bundledRuntime ?? activeRuntime();
       if (!runtime) return rejectedCliRequired();
       const args = ['stop', '--if-empty'];
@@ -581,7 +655,10 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
       if (typeof options?.hostPid === 'number' && Number.isSafeInteger(options.hostPid) && options.hostPid > 0) {
         args.push('--host-pid', String(options.hostPid));
       }
-      return invokeRun(command(runtime, args), { timeoutMs: options?.timeoutMs });
+      return invokeRun(command(runtime, args), {
+        timeoutMs: options?.timeoutMs,
+        signal: options?.signal,
+      });
     },
     async restart(options?: { signal?: AbortSignal }): Promise<RunResult> {
       return runStartOrRestartAction('restart', { signal: options?.signal });

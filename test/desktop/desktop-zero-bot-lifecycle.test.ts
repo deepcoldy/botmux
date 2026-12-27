@@ -44,7 +44,7 @@ function makeHarness(initial: {
   owned?: boolean;
   startImpl?: (opts?: { signal?: AbortSignal }) => Promise<RunResult>;
   stopImpl?: (opts?: { timeoutMs?: number }) => Promise<RunResult>;
-  stopIfEmptyImpl?: (opts?: { supervisorPid?: number; timeoutMs?: number }) => Promise<RunResult>;
+  stopIfEmptyImpl?: (opts?: { supervisorPid?: number; hostPid?: number; timeoutMs?: number; signal?: AbortSignal }) => Promise<RunResult>;
 } = {}) {
   let config: BotConfigStatus = initial.config ?? { status: 'not_configured', count: 0 };
   let live: LiveSupervisorSnapshot | null = initial.live ?? null;
@@ -636,6 +636,69 @@ describe('zero-bot lifecycle quit cleanup', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('preserves the original rejection error when stopIfEmpty rejects during quit cleanup', async () => {
+    const h = makeHarness({
+      stopIfEmptyImpl: async () => {
+        throw new Error('EACCES: fleet lock denied');
+      },
+    });
+    await h.lifecycle.runtime.start();
+
+    const outcome = await h.lifecycle.cleanupOnQuit({ totalTimeoutMs: 2_000 });
+    expect(outcome).toBe('failed');
+    expect(h.lifecycle.needsQuitCleanup()).toBe(false);
+    expect(h.lifecycle.getPhase()).toBe('idle');
+    expect(h.spies.warn).toHaveBeenCalledWith(expect.stringContaining('EACCES: fleet lock denied'));
+    expect(h.spies.warn).not.toHaveBeenCalledWith(expect.stringContaining('Cannot read properties of undefined'));
+  });
+
+  it('aborts the stopIfEmpty AbortSignal when quit cleanup exceeds its total timeout budget', async () => {
+    let observedSignal: AbortSignal | undefined;
+    const h = makeHarness({
+      stopIfEmptyImpl: opts => new Promise<RunResult>(() => {
+        observedSignal = opts?.signal;
+      }),
+    });
+    await h.lifecycle.runtime.start();
+
+    const outcome = await h.lifecycle.cleanupOnQuit({ totalTimeoutMs: 120 });
+    expect(outcome).toBe('timeout');
+    expect(observedSignal).toBeDefined();
+    expect(observedSignal?.aborted).toBe(true);
+    expect(h.lifecycle.needsQuitCleanup()).toBe(false);
+    expect(h.spies.warn).toHaveBeenCalledWith(expect.stringContaining('exceeded total timeout budget'));
+  });
+
+  it('forwards caller AbortSignal through wrapped start, restart, and restartBundled', async () => {
+    let trackedStartAborted = false;
+    const h0 = makeHarness({
+      startImpl: opts => new Promise<RunResult>(resolve => {
+        opts?.signal?.addEventListener('abort', () => {
+          trackedStartAborted = true;
+          resolve({ code: 1, stdout: '', stderr: 'Command aborted', signal: null });
+        }, { once: true });
+      }),
+    });
+    const startController = new AbortController();
+    const pendingStart = h0.lifecycle.runtime.start({ signal: startController.signal });
+    startController.abort();
+    const abortedStart = await pendingStart;
+    expect(trackedStartAborted).toBe(true);
+    expect(abortedStart).toMatchObject({ code: 1, stderr: 'Command aborted' });
+    expect(h0.lifecycle.getPhase()).toBe('idle');
+
+    const h1 = makeHarness({
+      config: { status: 'configured', count: 1 },
+    });
+    const restartController = new AbortController();
+    await h1.lifecycle.runtime.restart({ signal: restartController.signal });
+    expect(h1.spies.restart).toHaveBeenCalledWith({ signal: restartController.signal });
+
+    const bundledController = new AbortController();
+    await h1.lifecycle.runtime.restartBundled({ signal: bundledController.signal });
+    expect(h1.spies.restartBundled).toHaveBeenCalledWith({ signal: bundledController.signal });
   });
 });
 

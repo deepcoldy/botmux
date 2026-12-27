@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -730,5 +730,179 @@ describe('runtime service', () => {
       fleetApps: async () => { throw new Error('Invalid fleet state'); },
     });
     expect((await fleetErrSvc.getState()).degradedReason).toBe('fleet_discovery');
+  });
+
+  it('settles promptly with the real exit status when a grandchild inherits open stdout/stderr pipes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-runtime-pipe-leak-'));
+    const pidFile = join(dir, 'grandchild.pid');
+    const okScript = join(dir, 'spawn-and-exit-ok');
+    const failScript = join(dir, 'spawn-and-exit-fail');
+    const grandchildPids: number[] = [];
+
+    const makeHolderScript = (exitCode: number, outputStream: 'stdout' | 'stderr', outputText: string) => [
+      '#!/usr/bin/env node',
+      "const { spawn } = require('node:child_process');",
+      "const { writeFileSync } = require('node:fs');",
+      `const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {`,
+      "  detached: true,",
+      "  stdio: ['ignore', 1, 2],",
+      '});',
+      `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      'child.unref();',
+      `process.${outputStream}.write(${JSON.stringify(outputText)});`,
+      `process.exit(${exitCode});`,
+      '',
+    ].join('\n');
+
+    writeFileSync(okScript, makeHolderScript(0, 'stdout', 'started-before-grandchild-hold\n'));
+    chmodSync(okScript, 0o755);
+    writeFileSync(failScript, makeHolderScript(7, 'stderr', 'cli-failed-before-grandchild-hold\n'));
+    chmodSync(failScript, 0o755);
+
+    const recordGrandchildPid = () => {
+      try {
+        const raw = readFileSync(pidFile, 'utf-8').trim();
+        const pid = Number(raw);
+        if (Number.isSafeInteger(pid) && pid > 0) grandchildPids.push(pid);
+      } catch { /* ignore */ }
+    };
+
+    try {
+      const okSvc = createRuntimeService({
+        paths,
+        appVersion: '1.0.0',
+        execPath: process.execPath,
+        env: { PATH: process.env.PATH },
+        fs: { existsSync: () => true, readFileSync: () => configuredBots },
+        commandTimeoutMs: 5_000,
+        postExitCloseTimeoutMs: 60,
+        externalRuntime: {
+          ...globalCli(),
+          root: dir,
+          cliPath: join(dir, 'dist/cli.js'),
+          binPath: okScript,
+        },
+      });
+
+      const startedAt = Date.now();
+      const okResult = await okSvc.start();
+      const elapsedMs = Date.now() - startedAt;
+      recordGrandchildPid();
+
+      expect(okResult).toMatchObject({
+        code: 0,
+        signal: null,
+        stderr: '',
+      });
+      expect(okResult.stdout).toContain('started-before-grandchild-hold');
+      expect(elapsedMs).toBeLessThan(2_500);
+
+      const failSvc = createRuntimeService({
+        paths,
+        appVersion: '1.0.0',
+        execPath: process.execPath,
+        env: { PATH: process.env.PATH },
+        fs: { existsSync: () => true, readFileSync: () => configuredBots },
+        commandTimeoutMs: 5_000,
+        postExitCloseTimeoutMs: 60,
+        externalRuntime: {
+          ...globalCli(),
+          root: dir,
+          cliPath: join(dir, 'dist/cli.js'),
+          binPath: failScript,
+        },
+      });
+
+      const failStartedAt = Date.now();
+      const failResult = await failSvc.start();
+      const failElapsedMs = Date.now() - failStartedAt;
+      recordGrandchildPid();
+
+      expect(failResult).toMatchObject({
+        code: 7,
+        signal: null,
+      });
+      expect(failResult.stderr).toContain('cli-failed-before-grandchild-hold');
+      expect(failResult.stderr).not.toContain('timed out');
+      expect(failElapsedMs).toBeLessThan(2_500);
+    } finally {
+      for (const pid of grandchildPids) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('forwards AbortSignal through stopIfEmpty and aborts a running stop subprocess', async () => {
+    const runSpy = vi.fn(async () => ({ code: 0, stdout: 'ok', stderr: '' }));
+    const controller = new AbortController();
+    const spySvc = createRuntimeService({
+      paths,
+      appVersion: '1.0.0',
+      execPath: process.execPath,
+      env: {},
+      fs: { existsSync: () => false, readFileSync: () => '' },
+      bundledRuntime: bundledRuntime(),
+      run: runSpy,
+    });
+
+    await spySvc.stopIfEmpty({ supervisorPid: 4321, timeoutMs: 3_000, signal: controller.signal });
+    expect(runSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        args: [bundledRuntime().cliPath, 'stop', '--if-empty', '--supervisor-pid', '4321'],
+      }),
+      { timeoutMs: 3_000, signal: controller.signal },
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-stop-if-empty-abort-'));
+    const hangScript = join(dir, 'hang-stop.sh');
+    writeFileSync(hangScript, '#!/bin/sh\nsleep 10\n');
+    chmodSync(hangScript, 0o755);
+    try {
+      const realSvc = createRuntimeService({
+        paths,
+        appVersion: '1.0.0',
+        execPath: process.execPath,
+        env: {},
+        fs: { existsSync: () => false, readFileSync: () => '' },
+        externalRuntime: {
+          ...globalCli(),
+          root: dir,
+          cliPath: join(dir, 'dist/cli.js'),
+          binPath: hangScript,
+        },
+      });
+
+      const liveAbort = new AbortController();
+      const abortTimer = setTimeout(() => liveAbort.abort(), 40);
+      const startedAt = Date.now();
+      const result = await realSvc.stopIfEmpty({
+        supervisorPid: 4321,
+        timeoutMs: 5_000,
+        signal: liveAbort.signal,
+      });
+      clearTimeout(abortTimer);
+
+      expect(result).toMatchObject({
+        code: 1,
+        stderr: 'Command aborted',
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2_500);
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const immediate = await realSvc.stopIfEmpty({
+        supervisorPid: 4321,
+        timeoutMs: 5_000,
+        signal: preAborted.signal,
+      });
+      expect(immediate).toMatchObject({
+        code: 1,
+        stderr: 'Command aborted',
+        signal: null,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
