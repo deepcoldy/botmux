@@ -1,13 +1,15 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   RESOLVE_COMMAND_SCRIPT,
+  createMinimaxAdapter,
   macOSBundledCodexCandidates,
   resolveCommand,
   resolveCommandAsync,
+  resolveCommandEntry,
   resolveCommandReal,
 } from '../src/adapters/cli/registry.js';
 import { shellPathProbes } from '../src/desktop/host/shell-path-probes.js';
@@ -129,7 +131,7 @@ describe('resolveCommand shell output parsing', () => {
     const cmd = 'botmux-test-probe-path';
     writeFileSync(join(cwd, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     try {
-      for (const pathValue of ['.', ':']) {
+      for (const pathValue of ['.', ':', '.:/usr/bin:', '/usr/bin:']) {
         const flags = shell.endsWith('/bash') ? ['--noprofile', '--norc']
           : shell.endsWith('/zsh') ? ['-f'] : [];
         const output = execFileSync(shell, [...flags, '-c', RESOLVE_COMMAND_SCRIPT, 'botmux-resolve-command', cmd], {
@@ -178,10 +180,89 @@ describe('resolveCommand shell output parsing', () => {
           ...flags, '-c', `cd "$1"; shift; ${RESOLVE_COMMAND_SCRIPT}`,
           'botmux-resolve-command', workDir, cmd,
         ], { cwd: root, env: { PATH: '../bin' }, encoding: 'utf8' }).trim();
-        expect(output).toContain(`../bin/${cmd}`);
-        expect(resolve(output)).toBe(join(binDir, cmd));
+        expect(output).toBe(join(realpathSync(binDir), cmd));
       }
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('canonicalizes symlink/.. PATH directories in the probe shell', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-probe-symlink-'));
+    const realBin = join(root, 'real', 'bin');
+    const shellCwd = join(root, 'cwd');
+    mkdirSync(realBin, { recursive: true });
+    mkdirSync(shellCwd, { recursive: true });
+    const cmd = 'botmux-test-probe-symlink';
+    writeFileSync(join(realBin, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    symlinkSync(realBin, join(shellCwd, 'link'));
+    try {
+      for (const shell of ['/bin/bash', '/bin/zsh', '/bin/sh']) {
+        if (!existsSync(shell)) continue;
+        const flags = shell.endsWith('/bash') ? ['--noprofile', '--norc']
+          : shell.endsWith('/zsh') ? ['-f'] : [];
+        const output = execFileSync(shell, [
+          ...flags, '-c', RESOLVE_COMMAND_SCRIPT, 'botmux-resolve-command', cmd,
+        ], { cwd: shellCwd, env: { PATH: 'link/../bin' }, encoding: 'utf8' }).trim();
+        expect(output).toBe(join(realpathSync(realBin), cmd));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps resolve/real/entry and MiniMax execution aligned through symlink dotdot', async () => {
+    if (!existsSync('/bin/bash')) return;
+    const root = mkdtempSync(join(tmpdir(), 'botmux-probe-e2e-'));
+    const actualBin = join(root, 'bin');
+    const cwd = join(root, 'cwd');
+    mkdirSync(actualBin, { recursive: true });
+    mkdirSync(join(root, 'actual'), { recursive: true });
+    mkdirSync(join(cwd, 'bin'), { recursive: true });
+    const cmd = 'botmux-test-probe-e2e';
+    writeFileSync(join(actualBin, cmd), '#!/bin/sh\necho actual-os-target\n', { mode: 0o755 });
+    writeFileSync(join(cwd, 'bin', cmd), '#!/bin/sh\necho lexical-target\n', { mode: 0o755 });
+    symlinkSync(join(root, 'actual'), join(cwd, 'link'));
+    const wrapper = join(root, 'shell-wrapper');
+    writeFileSync(wrapper, '#!/bin/sh\nexec /bin/bash --noprofile --norc "$@"\n', { mode: 0o755 });
+
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    const prevShell = process.env.SHELL;
+    try {
+      process.chdir(cwd);
+      process.env.PATH = 'link/../bin';
+      process.env.SHELL = wrapper;
+      const expected = join(realpathSync(actualBin), cmd);
+
+      const syncResolved = resolveCommand(cmd);
+      expect(syncResolved).toBe(expected);
+      expect(execFileSync(syncResolved, [], { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+
+      const asyncResolved = await resolveCommandAsync(cmd, {
+        env: { SHELL: wrapper, PATH: 'link/../bin' },
+      });
+      expect(asyncResolved.resolved).toBe(expected);
+      expect(execFileSync(asyncResolved.resolved, [], { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+
+      const realPath = resolveCommandReal(cmd);
+      expect(realPath).toBe(expected);
+      expect(execFileSync(realPath, [], { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+
+      const entryPath = resolveCommandEntry(cmd);
+      expect(entryPath).toBe(expected);
+      expect(execFileSync(entryPath, [], { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+
+      const minimax = createMinimaxAdapter(cmd);
+      const extraPaths = minimax.sandboxExtraExecPaths?.() ?? [];
+      expect(extraPaths[0]).toBe(expected);
+      expect(execFileSync(extraPaths[0]!, [], { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = prevShell;
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -244,7 +325,7 @@ describe('asynchronous shell discovery', () => {
     const result = await resolveCommandAsync('botmux-test-rc-only', {
       env: { HOME: dir, ZDOTDIR: dir, SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
     });
-    expect(result).toEqual({ resolved: tool, inconclusive: false });
+    expect(result).toEqual({ resolved: realpathSync(tool), inconclusive: false });
   });
   it('finds a Bash rc-only install after the login lookup misses', async () => {
     const { dir, bin, tool } = fixture();
@@ -254,7 +335,7 @@ describe('asynchronous shell discovery', () => {
     chmodSync(shell, 0o755);
     expect(await resolveCommandAsync('botmux-test-rc-only', {
       env: { HOME: dir, ZDOTDIR: dir, SHELL: shell, TEST_RC: join(dir, 'bashrc'), PATH: '/usr/bin:/bin' },
-    })).toEqual({ resolved: tool, inconclusive: false });
+    })).toEqual({ resolved: realpathSync(tool), inconclusive: false });
   });
   it('retains literal argv and never evaluates command substitutions', async () => {
     const { dir } = fixture();

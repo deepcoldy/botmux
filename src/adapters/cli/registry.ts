@@ -260,13 +260,15 @@ while [ -n "$remaining" ]; do
   if [ -z "$dir" ]; then dir="."; fi
   candidate="$dir/$cmd"
   if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-    case "$dir" in
-      /*) abs_dir="$dir" ;;
-      .)  abs_dir="$PWD" ;;
-      *)  abs_dir="$PWD/$dir" ;;
-    esac
-    printf '%s/%s\\n' "$abs_dir" "$cmd"
-    exit 0
+    # Canonicalize the PATH directory in the probe shell. Lexically collapsing
+    # dot-dot in the parent Node process can disagree with kernel resolution
+    # when a preceding PATH component is a symlink. Keep the final entry name
+    # (and its symlink chain) untouched; only the directory is made physical.
+    abs_dir=$(cd -P "$dir" 2>/dev/null && pwd -P)
+    if [ -n "$abs_dir" ]; then
+      printf '%s/%s\\n' "$abs_dir" "$cmd"
+      exit 0
+    fi
   fi
 done
 exit 127
