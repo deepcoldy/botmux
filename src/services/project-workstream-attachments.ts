@@ -5,11 +5,12 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync,
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, statSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import {
-  readSecureHostFileSync, secureHostFilePath, writeSecureHostFileSync,
+  UnsafeHostAuthorityFileError,
+  readSecureHostFileSync, secureHostFilePath, withSecureHostParentSync, writeSecureHostFileSync,
 } from '../platform/secure-host-file.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { updateDispatchRegistry } from '../core/dispatch-registry.js';
@@ -136,7 +137,19 @@ export interface ProjectWorkstreamAttachmentDeps {
   actorAllowed?(actor: ProjectAttachmentActor): boolean;
   lookupRoot?(chatId: string, rootMessageId: string): Promise<boolean>;
   now?(): string;
+  /** Optional capacity / cleanup overrides (defaults enforce bounded storage). */
+  maxAttachmentsPerChat?: number;
+  maxTotalAttachmentRecords?: number;
+  pendingGraceMs?: number;
 }
+
+export const MAX_ATTACHMENTS_PER_CHAT = 128;
+export const MAX_TOTAL_ATTACHMENT_RECORDS = 512;
+export const MAX_ATTACHMENT_RECORD_BYTES = 16 * 1024;
+export const DEFAULT_PENDING_GRACE_MS = 24 * 60 * 60 * 1000;
+
+const JOURNAL_FILE_RE = /^[a-f0-9]{64}\.json$/u;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 
 function fail(error: string): never { throw new Error(error); }
 function id(value: unknown, prefix?: string): value is string {
@@ -145,12 +158,33 @@ function id(value: unknown, prefix?: string): value is string {
     && (!prefix || new RegExp(`^${prefix}[A-Za-z0-9_-]{1,128}$`, 'u').test(value));
 }
 function sourceValid(source: ProjectAttachmentSource): boolean {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
   return id(source.sessionId) && id(source.larkAppId, 'cli_')
     && id(source.chatId, 'oc_') && id(source.rootMessageId, 'om_')
+    && (source.scope === 'chat' || source.scope === 'thread')
+    && (source.chatType === undefined || source.chatType === 'group' || source.chatType === 'p2p')
+    && id(source.status) && source.status.length <= 64
+    && typeof source.ordinary === 'boolean'
     && Number.isSafeInteger(source.routeRevision) && source.routeRevision >= 1
     && ['relay', 'bind', 'adopt', 'resume_import', 'fork', 'manual'].includes(source.source)
     && ['verified', 'manual', 'unavailable'].includes(source.reportCapability)
     && (source.ownerKey === undefined || id(source.ownerKey));
+}
+function pickPersistedSource(source: ProjectAttachmentSource): ProjectAttachmentSource {
+  return {
+    sessionId: source.sessionId,
+    larkAppId: source.larkAppId,
+    chatId: source.chatId,
+    rootMessageId: source.rootMessageId,
+    scope: source.scope,
+    ...(source.chatType !== undefined ? { chatType: source.chatType } : {}),
+    status: source.status,
+    ...(source.ownerKey !== undefined ? { ownerKey: source.ownerKey } : {}),
+    routeRevision: source.routeRevision,
+    source: source.source,
+    ordinary: source.ordinary,
+    reportCapability: source.reportCapability,
+  };
 }
 function sourceIdentity(source: ProjectAttachmentSource): string {
   return JSON.stringify([
@@ -178,17 +212,118 @@ function context(
     cardPublication: actor.repostOnExpired ? 'repost' : policy,
   };
 }
+function assertValidDataDir(dataDir: string): void {
+  if (typeof dataDir !== 'string' || dataDir.trim().length === 0
+    || dataDir.length > 4096 || CONTROL_CHAR_RE.test(dataDir)) {
+    fail('unsafe_attachment_directory');
+  }
+}
+function sameInode(
+  left: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+  right: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+function isSafeDirStats(stats: import('node:fs').Stats): boolean {
+  if (!stats.isDirectory()) return false;
+  if (process.platform !== 'win32') {
+    if ((stats.mode & 0o022) !== 0) return false;
+    if (process.getuid && stats.uid !== process.getuid()) return false;
+  }
+  return true;
+}
+function safeSecureHostFilePath(path: string): string {
+  try {
+    return secureHostFilePath(path);
+  } catch (error) {
+    if (error instanceof UnsafeHostAuthorityFileError) fail('unsafe_attachment_directory');
+    throw error;
+  }
+}
+function ensureJournalDirReady(dir: string, createIfMissing: boolean): import('node:fs').Stats | undefined {
+  let stats: import('node:fs').Stats;
+  try {
+    stats = lstatSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!createIfMissing) return undefined;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    stats = lstatSync(dir);
+  }
+  if (stats.isSymbolicLink() || !isSafeDirStats(stats)) fail('unsafe_attachment_directory');
+  return stats;
+}
+function withSafeJournalDirSync<T>(
+  dir: string,
+  options: { createIfMissing: boolean },
+  run: (pinnedDir: string) => T,
+): T | undefined {
+  const initial = ensureJournalDirReady(dir, options.createIfMissing);
+  if (!initial) return undefined;
+  if (process.platform !== 'linux') {
+    const canonicalDir = dirname(safeSecureHostFilePath(join(dir, '.anchor')));
+    const current = lstatSync(dir);
+    const canonicalStats = statSync(canonicalDir);
+    if (current.isSymbolicLink() || !isSafeDirStats(current) || !sameInode(current, canonicalStats)) {
+      fail('unsafe_attachment_directory');
+    }
+    return run(canonicalDir);
+  }
+  let fd: number;
+  try {
+    fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'ENOTDIR') fail('unsafe_attachment_directory');
+    if (code === 'ENOENT' && !options.createIfMissing) return undefined;
+    throw error;
+  }
+  try {
+    const openedStats = fstatSync(fd);
+    if (!isSafeDirStats(openedStats)) fail('unsafe_attachment_directory');
+    const anchored = `/proc/self/fd/${fd}`;
+    let anchoredStats: import('node:fs').Stats | undefined;
+    try {
+      anchoredStats = statSync(anchored);
+    } catch {
+      anchoredStats = undefined;
+    }
+    if (anchoredStats) {
+      if (!sameInode(openedStats, anchoredStats)) fail('unsafe_attachment_directory');
+      return run(anchored);
+    }
+    const canonicalDir = dirname(safeSecureHostFilePath(join(dir, '.anchor')));
+    const canonicalStats = statSync(canonicalDir);
+    if (!sameInode(openedStats, canonicalStats)) fail('unsafe_attachment_directory');
+    return run(canonicalDir);
+  } finally {
+    closeSync(fd);
+  }
+}
 function journalDir(dataDir: string): string {
+  assertValidDataDir(dataDir);
   return join(dataDir, '.dashboard-secret.project-attachments');
+}
+function journalFileName(rootMessageId: string): string {
+  return `${createHash('sha256').update(rootMessageId).digest('hex')}.json`;
 }
 export function projectAttachmentRecordPath(dataDir: string, rootMessageId: string): string {
   if (!id(rootMessageId, 'om_')) fail('invalid_workstream_root');
-  return join(journalDir(dataDir), `${createHash('sha256').update(rootMessageId).digest('hex')}.json`);
+  return join(journalDir(dataDir), journalFileName(rootMessageId));
 }
-function readRecord(path: string): ProjectAttachmentRecord | undefined {
-  const raw = readSecureHostFileSync(path);
+function readRecord(path: string, expectedFileName?: string): ProjectAttachmentRecord | undefined {
+  const raw = readSecureHostFileSync(path, MAX_ATTACHMENT_RECORD_BYTES);
   if (raw === null) return;
-  const value = JSON.parse(raw) as ProjectAttachmentRecord;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    fail('invalid_project_attachment_record');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail('invalid_project_attachment_record');
+  }
+  const value = parsed as ProjectAttachmentRecord;
   if (value.version !== 1 || !id(value.operationId) || !id(value.chatId, 'oc_')
     || !id(value.rootMessageId, 'om_') || !id(value.coordinatorSessionId)
     || !id(value.coordinatorLarkAppId, 'cli_') || !id(value.coordinatorOwnerKey)
@@ -201,12 +336,20 @@ function readRecord(path: string): ProjectAttachmentRecord | undefined {
     || (value.pendingRename !== undefined && typeof value.pendingRename !== 'boolean')
     || (value.pendingRenamePreviousTitle !== undefined && typeof value.pendingRenamePreviousTitle !== 'string')
     || (value.pendingReport !== undefined && (!value.pendingReport
+      || typeof value.pendingReport !== 'object' || Array.isArray(value.pendingReport)
       || !id(value.pendingReport.sourceSessionId)
       || !Number.isSafeInteger(value.pendingReport.revision) || value.pendingReport.revision < 1
       || !Number.isSafeInteger(value.pendingReport.routeRevision) || value.pendingReport.routeRevision < 1
       || !['pending', 'in_progress', 'blocked', 'completed', 'failed'].includes(value.pendingReport.status)
-      || typeof value.pendingReport.content !== 'string' || typeof value.pendingReport.at !== 'string'))
+      || typeof value.pendingReport.content !== 'string' || typeof value.pendingReport.at !== 'string'
+      || (value.pendingReport.progress !== undefined
+        && (!Number.isInteger(value.pendingReport.progress) || value.pendingReport.progress < 0 || value.pendingReport.progress > 100))
+      || (value.pendingReport.remaining !== undefined
+        && (typeof value.pendingReport.remaining !== 'string' || value.pendingReport.remaining.length > 300))))
     || typeof value.createdAt !== 'string' || typeof value.updatedAt !== 'string') {
+    fail('invalid_project_attachment_record');
+  }
+  if (expectedFileName !== undefined && journalFileName(value.rootMessageId) !== expectedFileName) {
     fail('invalid_project_attachment_record');
   }
   return value;
@@ -218,14 +361,43 @@ export function readProjectAttachmentRecord(
 ): ProjectAttachmentRecord | undefined {
   const rootMessageId = providedRoot ?? chatIdOrRoot;
   const chatId = providedRoot ? chatIdOrRoot : undefined;
-  const record = readRecord(projectAttachmentRecordPath(dataDir, rootMessageId));
+  if (!id(rootMessageId, 'om_')) fail('invalid_workstream_root');
+  const fileName = journalFileName(rootMessageId);
+  const record = withSafeJournalDirSync(
+    journalDir(dataDir),
+    { createIfMissing: false },
+    pinnedDir => readRecord(join(pinnedDir, fileName)),
+  );
   if (record && ((chatId && record.chatId !== chatId) || record.rootMessageId !== rootMessageId)) {
     fail('project_attachment_route_mismatch');
   }
   return record;
 }
 function saveRecord(path: string, record: ProjectAttachmentRecord): void {
-  writeSecureHostFileSync(path, JSON.stringify(record));
+  const serialized = JSON.stringify(record);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_ATTACHMENT_RECORD_BYTES) {
+    fail('project_attachment_record_too_large');
+  }
+  writeSecureHostFileSync(path, serialized, MAX_ATTACHMENT_RECORD_BYTES);
+}
+function removeRecordSafely(path: string): boolean {
+  return withSecureHostParentSync(path, handle => handle.removeLeaf(MAX_ATTACHMENT_RECORD_BYTES));
+}
+function scanJournalRecords(dataDir: string): ProjectAttachmentRecord[] {
+  const records = withSafeJournalDirSync(journalDir(dataDir), { createIfMissing: false }, pinnedDir => {
+    const files = readdirSync(pinnedDir).filter(file => JOURNAL_FILE_RE.test(file)).sort();
+    const valid: ProjectAttachmentRecord[] = [];
+    for (const file of files) {
+      try {
+        const record = readRecord(join(pinnedDir, file), file);
+        if (record) valid.push(record);
+      } catch {
+        // Isolate per-file corruption, hash mismatch, symlink leaf, or concurrent deletion.
+      }
+    }
+    return valid;
+  });
+  return records ?? [];
 }
 function requestValid(request: ProjectAttachmentRequest): void {
   if (!id(request.sourceSessionId) || !id(request.sourceLarkAppId, 'cli_')
@@ -245,25 +417,44 @@ function cleanText(text: string | undefined, max: number): string {
 async function withRecordLock<T>(
   path: string, run: (pinnedPath: string) => Promise<T>,
 ): Promise<T> {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  if (lstatSync(dirname(path)).isSymbolicLink()) fail('unsafe_attachment_directory');
+  const dir = dirname(path);
+  ensureJournalDirReady(dir, true);
   if (process.platform !== 'linux') {
-    const secure = secureHostFilePath(path);
+    const secure = safeSecureHostFilePath(path);
+    const current = lstatSync(dir);
+    const canonicalStats = statSync(dirname(secure));
+    if (current.isSymbolicLink() || !isSafeDirStats(current) || !sameInode(current, canonicalStats)) {
+      fail('unsafe_attachment_directory');
+    }
     return withFileLock(secure, () => run(secure));
   }
-  const fd = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let fd: number;
+  try {
+    fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'ENOTDIR') fail('unsafe_attachment_directory');
+    throw error;
+  }
   try {
     const stats = fstatSync(fd);
-    if (!stats.isDirectory() || (stats.mode & 0o022) !== 0
-      || (process.getuid && stats.uid !== process.getuid())) fail('unsafe_attachment_directory');
-    const pinned = join(`/proc/self/fd/${fd}`, basename(path));
+    if (!isSafeDirStats(stats)) fail('unsafe_attachment_directory');
+    const anchored = `/proc/self/fd/${fd}`;
+    const pinned = join(anchored, basename(path));
     // A minimal Linux environment may not mount procfs. Never fall back to an
     // unprotected async path in that case.
-    try { lstatSync(`/proc/self/fd/${fd}`); }
-    catch {
-      const secure = secureHostFilePath(path);
+    let anchoredStats: import('node:fs').Stats | undefined;
+    try {
+      anchoredStats = statSync(anchored);
+    } catch {
+      anchoredStats = undefined;
+    }
+    if (!anchoredStats) {
+      const secure = safeSecureHostFilePath(path);
+      if (!sameInode(stats, statSync(dirname(secure)))) fail('unsafe_attachment_directory');
       return await withFileLock(secure, () => run(secure));
     }
+    if (!sameInode(stats, anchoredStats)) fail('unsafe_attachment_directory');
     return await withFileLock(pinned, () => run(pinned));
   } finally {
     closeSync(fd);
@@ -271,8 +462,88 @@ async function withRecordLock<T>(
 }
 
 export function createProjectWorkstreamAttachments(deps: ProjectWorkstreamAttachmentDeps) {
+  assertValidDataDir(deps.dataDir);
   const now = () => deps.now?.() ?? new Date().toISOString();
+  const nowMs = () => {
+    const parsed = Date.parse(now());
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  };
+  const maxAttachmentsPerChat = Number.isSafeInteger(deps.maxAttachmentsPerChat) && deps.maxAttachmentsPerChat! > 0
+    ? deps.maxAttachmentsPerChat!
+    : MAX_ATTACHMENTS_PER_CHAT;
+  const maxTotalAttachmentRecords = Number.isSafeInteger(deps.maxTotalAttachmentRecords) && deps.maxTotalAttachmentRecords! > 0
+    ? deps.maxTotalAttachmentRecords!
+    : MAX_TOTAL_ATTACHMENT_RECORDS;
+  const pendingGraceMs = typeof deps.pendingGraceMs === 'number' && Number.isFinite(deps.pendingGraceMs) && deps.pendingGraceMs >= 0
+    ? deps.pendingGraceMs
+    : DEFAULT_PENDING_GRACE_MS;
   const registryPath = join(deps.dataDir, 'orchestrate-dispatch.json');
+
+  function isStaleRecord(record: ProjectAttachmentRecord, currentTimeMs: number): boolean {
+    const currentProject = deps.getProject(record.chatId);
+    if (currentProject && currentProject.createdAt !== record.projectGeneration) {
+      return true;
+    }
+    if (record.phase === 'pending') {
+      const hasWorkstream = currentProject?.workstreams.some(item => item.dispatchRoot === record.rootMessageId) ?? false;
+      if (!hasWorkstream) {
+        const updatedMs = Date.parse(record.updatedAt);
+        const createdMs = Date.parse(record.createdAt);
+        const refMs = Number.isFinite(updatedMs) ? updatedMs : createdMs;
+        if (Number.isFinite(refMs) && (currentTimeMs - refMs) >= pendingGraceMs) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async function removeRegistryEntryIfOwned(rootMessageId: string, operationId: string): Promise<void> {
+    if (!existsSync(registryPath)) return;
+    await updateDispatchRegistry(registryPath, registry => {
+      const raw = registry[rootMessageId];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      const entry = raw as Record<string, unknown>;
+      if (entry.projectAttachmentOperationId !== operationId) return;
+      delete registry[rootMessageId];
+    });
+  }
+
+  async function removeStaleRecordUnderLock(pinnedPath: string, record: ProjectAttachmentRecord): Promise<boolean> {
+    await removeRegistryEntryIfOwned(record.rootMessageId, record.operationId);
+    return removeRecordSafely(pinnedPath);
+  }
+
+  async function cleanupStaleRecords(filterChatId?: string): Promise<Set<string>> {
+    const removed = new Set<string>();
+    const scanned = scanJournalRecords(deps.dataDir);
+    const currentTimeMs = nowMs();
+    for (const candidate of scanned) {
+      if (filterChatId && candidate.chatId !== filterChatId) continue;
+      if (!isStaleRecord(candidate, currentTimeMs)) continue;
+      try {
+        await withRecordLock(projectAttachmentRecordPath(deps.dataDir, candidate.rootMessageId), async pinnedPath => {
+          const latest = readRecord(pinnedPath, basename(pinnedPath));
+          if (!latest) return;
+          // Re-verify inside the lock so concurrent attach/update cannot lose a newly updated or activated record.
+          if (latest.operationId !== candidate.operationId
+            || latest.revision !== candidate.revision
+            || latest.phase !== candidate.phase
+            || latest.updatedAt !== candidate.updatedAt) {
+            return;
+          }
+          if (!isStaleRecord(latest, nowMs())) return;
+          if (await removeStaleRecordUnderLock(pinnedPath, latest)) {
+            removed.add(latest.rootMessageId);
+          }
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message === 'unsafe_attachment_directory') throw error;
+        // Isolate per-record transient or corrupt-leaf errors during cleanup.
+      }
+    }
+    return removed;
+  }
 
   function authorizeActor(actor: ProjectAttachmentActor): ProjectGroupState {
     if (deps.actorAllowed && !deps.actorAllowed(actor)) fail('project_attachment_turn_stale');
@@ -477,88 +748,137 @@ export function createProjectWorkstreamAttachments(deps: ProjectWorkstreamAttach
 
     async attach(actor: ProjectAttachmentActor, request: ProjectAttachmentRequest): Promise<ProjectAttachmentResult> {
       requestValid(request);
-      return withRecordLock(projectAttachmentRecordPath(deps.dataDir, request.rootMessageId), async path => {
-        const { source, project } = await authorizeSource(actor, request);
-        const old = readRecord(path);
-        if (old && (old.chatId !== actor.chatId || old.coordinatorLarkAppId !== actor.larkAppId
-          || old.coordinatorOwnerKey !== actor.ownerKey
-          || old.projectGeneration !== project.createdAt)) fail('workstream_root_already_registered');
-        if (old && request.expectedRevision !== undefined && request.expectedRevision !== old.revision) {
-          fail('attachment_revision_conflict');
-        }
-        const changed = !!old && sourceIdentity(source) !== sourceIdentity(old.source);
-        if (changed && request.expectedRevision !== old!.revision) fail('attachment_revision_required');
-        const existingItem = project.workstreams.find(item => item.dispatchRoot === request.rootMessageId);
-        const explicitCandidate = request.title !== undefined
-          ? cleanText(request.title, 80)
-          : cleanText(old?.title ?? existingItem?.title, 80);
-        const title = request.title !== undefined
-          ? explicitCandidate
-          : (explicitCandidate && explicitCandidate !== '子任务' && explicitCandidate !== '子项目' && Array.from(explicitCandidate).length <= 24
-            ? explicitCandidate
-            : synthesizeWorkstreamTitle(source));
-        if (!title || title === '子任务' || title === '子项目' || Array.from(title).length > 24) {
-          fail('project_workstream_title_required');
-        }
-        const stamp = now();
-        const record: ProjectAttachmentRecord = {
-          version: 1, operationId: old?.operationId ?? randomUUID(),
-          projectGeneration: project.createdAt, chatId: actor.chatId,
-          rootMessageId: request.rootMessageId,
-          coordinatorSessionId: actor.sessionId, coordinatorLarkAppId: actor.larkAppId,
-          coordinatorOwnerKey: actor.ownerKey!,
-          source: { ...source, title: undefined, recentSummary: undefined, botName: undefined }, revision: old ? old.revision + (changed ? 1 : 0) : 1,
-          state: 'pending', phase: 'pending', title,
-          purpose: cleanText(request.purpose ?? old?.purpose ?? existingItem?.purpose, 300),
-          createdAt: old?.createdAt ?? stamp, updatedAt: stamp,
-        };
-        // The pending binding cannot report. Recovery reuses the operation and
-        // never blindly clobbers an ordinary dispatch/workflow registry row.
-        await writeRegistry(record, async () => {
-          const fresh = await authorizeSource(actor, request);
-          if (fresh.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
-          if (sourceIdentity(fresh.source) !== sourceIdentity(record.source)) fail('source_changed');
-          saveRecord(path, record);
-        });
-        const sourceOwnerLabel = cleanText(source.botName, 80) || source.larkAppId;
-        let publishError: string | undefined;
-        try {
-          await authorizeSource(actor, request);
-          await deps.projectRun(context(actor, deps.dataDir), {
-            action: 'dispatch', dispatchRoot: request.rootMessageId, title: record.title,
-            purpose: record.purpose,
-            // Preserve business status/progress for every existing row; upgrade raw appId owner if botName is known.
-            ...(!existingItem
-              ? { status: 'pending' as const, progress: 0, owners: [sourceOwnerLabel] }
-              : (existingItem.owners.length === 1 && existingItem.owners[0] === source.larkAppId && sourceOwnerLabel !== source.larkAppId
-                ? { owners: [sourceOwnerLabel] }
-                : {})),
-          }, actorCommitGuard(actor, record.projectGeneration));
-        } catch (error) {
-          const after = deps.getProject(actor.chatId);
-          if (!after?.workstreams.some(item => item.dispatchRoot === request.rootMessageId)) {
-            return { registered: false, cardSynced: false, attachment: view(record),
-              error: error instanceof Error ? error.message : String(error) };
+      const recordPath = projectAttachmentRecordPath(deps.dataDir, request.rootMessageId);
+      let cleanupAttempted = false;
+      while (true) {
+        const outcome = await withRecordLock(recordPath, async path => {
+          const { source, project } = await authorizeSource(actor, request);
+          const old = readRecord(path, basename(path));
+          if (old && (old.chatId !== actor.chatId || old.coordinatorLarkAppId !== actor.larkAppId
+            || old.coordinatorOwnerKey !== actor.ownerKey
+            || old.projectGeneration !== project.createdAt)) fail('workstream_root_already_registered');
+          if (old && request.expectedRevision !== undefined && request.expectedRevision !== old.revision) {
+            fail('attachment_revision_conflict');
           }
-          publishError = error instanceof Error ? error.message : String(error);
-        }
-        const latest = await authorizeSource(actor, request);
-        if (latest.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
-        if (sourceIdentity(latest.source) !== sourceIdentity(record.source)) fail('source_changed');
-        record.phase = 'active';
-        record.state = 'active';
-        record.updatedAt = now();
-        await updateProjectAttachment(record, true, actorCommitGuard(actor, record.projectGeneration), cleanText(latest.source.botName, 80) || sourceOwnerLabel);
-        saveRecord(path, record);
-        await writeRegistry(record, async () => {
-          const fresh = await authorizeSource(actor, request);
-          if (fresh.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
-          if (sourceIdentity(fresh.source) !== sourceIdentity(record.source)) fail('source_changed');
+          const changed = !!old && sourceIdentity(source) !== sourceIdentity(old.source);
+          if (changed && request.expectedRevision !== old!.revision) fail('attachment_revision_required');
+          if (!old) {
+            const existingRecords = scanJournalRecords(deps.dataDir);
+            const chatCount = existingRecords.filter(item => item.chatId === actor.chatId).length;
+            if (chatCount >= maxAttachmentsPerChat || existingRecords.length >= maxTotalAttachmentRecords) {
+              if (!cleanupAttempted) return { needsCleanup: true as const };
+              fail('project_attachment_limit_exceeded');
+            }
+          }
+          const existingItem = project.workstreams.find(item => item.dispatchRoot === request.rootMessageId);
+          const explicitCandidate = request.title !== undefined
+            ? cleanText(request.title, 80)
+            : cleanText(old?.title ?? existingItem?.title, 80);
+          const title = request.title !== undefined
+            ? explicitCandidate
+            : (explicitCandidate && explicitCandidate !== '子任务' && explicitCandidate !== '子项目' && Array.from(explicitCandidate).length <= 24
+              ? explicitCandidate
+              : synthesizeWorkstreamTitle(source));
+          if (!title || title === '子任务' || title === '子项目' || Array.from(title).length > 24) {
+            fail('project_workstream_title_required');
+          }
+          const stamp = now();
+          const persistedSource = pickPersistedSource(source);
+          const sourceOwnerLabel = cleanText(source.botName, 80) || source.larkAppId;
+          const isActiveReattach = old?.phase === 'active';
+          const record: ProjectAttachmentRecord = {
+            version: 1, operationId: old?.operationId ?? randomUUID(),
+            projectGeneration: project.createdAt, chatId: actor.chatId,
+            rootMessageId: request.rootMessageId,
+            coordinatorSessionId: actor.sessionId, coordinatorLarkAppId: actor.larkAppId,
+            coordinatorOwnerKey: actor.ownerKey!,
+            source: persistedSource,
+            revision: old ? old.revision + (changed ? 1 : 0) : 1,
+            state: isActiveReattach ? 'active' : 'pending',
+            phase: isActiveReattach ? 'active' : 'pending',
+            title,
+            purpose: cleanText(request.purpose ?? old?.purpose ?? existingItem?.purpose, 300),
+            createdAt: old?.createdAt ?? stamp, updatedAt: stamp,
+          };
+          if (!isActiveReattach) {
+            // The pending binding cannot report. Recovery reuses the operation and
+            // never blindly clobbers an ordinary dispatch/workflow registry row.
+            await writeRegistry(record, async () => {
+              const fresh = await authorizeSource(actor, request);
+              if (fresh.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
+              if (sourceIdentity(fresh.source) !== sourceIdentity(record.source)) fail('source_changed');
+              saveRecord(path, record);
+            });
+          }
+          const beforeProjectRevision = project.revision;
+          let publishError: string | undefined;
+          try {
+            await authorizeSource(actor, request);
+            await deps.projectRun(context(actor, deps.dataDir), {
+              action: 'dispatch', dispatchRoot: request.rootMessageId, title: record.title,
+              purpose: record.purpose,
+              // Preserve business status/progress for every existing row; upgrade raw appId owner if botName is known.
+              ...(!existingItem
+                ? { status: 'pending' as const, progress: 0, owners: [sourceOwnerLabel] }
+                : (existingItem.owners.length === 1 && existingItem.owners[0] === source.larkAppId && sourceOwnerLabel !== source.larkAppId
+                  ? { owners: [sourceOwnerLabel] }
+                  : {})),
+            }, actorCommitGuard(actor, record.projectGeneration));
+          } catch (error) {
+            const after = deps.getProject(actor.chatId);
+            const afterItem = after?.workstreams.find(item => item.dispatchRoot === request.rootMessageId);
+            if (!afterItem) {
+              return {
+                needsCleanup: false as const,
+                result: {
+                  registered: false, cardSynced: false,
+                  attachment: view(isActiveReattach ? old : record),
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              };
+            }
+            // For an already-active attachment, do not advance/mutate journal or registry
+            // when projectRun failed before committing the project mutation.
+            if (isActiveReattach && (!after || after.revision === beforeProjectRevision || afterItem.title !== record.title)) {
+              throw error;
+            }
+            publishError = error instanceof Error ? error.message : String(error);
+          }
+          const latest = await authorizeSource(actor, request);
+          if (latest.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
+          if (sourceIdentity(latest.source) !== sourceIdentity(record.source)) fail('source_changed');
+          record.phase = 'active';
+          record.state = 'active';
+          record.updatedAt = now();
+          await updateProjectAttachment(record, true, actorCommitGuard(actor, record.projectGeneration), cleanText(latest.source.botName, 80) || sourceOwnerLabel);
+          if (isActiveReattach) {
+            await writeRegistry(record, async () => {
+              const fresh = await authorizeSource(actor, request);
+              if (fresh.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
+              if (sourceIdentity(fresh.source) !== sourceIdentity(record.source)) fail('source_changed');
+              saveRecord(path, record);
+            });
+          } else {
+            saveRecord(path, record);
+            await writeRegistry(record, async () => {
+              const fresh = await authorizeSource(actor, request);
+              if (fresh.project.createdAt !== record.projectGeneration) fail('project_generation_changed');
+              if (sourceIdentity(fresh.source) !== sourceIdentity(record.source)) fail('source_changed');
+            });
+          }
+          const refreshed = await projectRefresh(actor);
+          return {
+            needsCleanup: false as const,
+            result: {
+              registered: true, attachment: view(record), ...refreshed,
+              ...(!refreshed.error && publishError ? { error: publishError } : {}),
+            },
+          };
         });
-        const refreshed = await projectRefresh(actor);
-        return { registered: true, attachment: view(record), ...refreshed,
-          ...(!refreshed.error && publishError ? { error: publishError } : {}) };
-      });
+        if (!outcome.needsCleanup) return outcome.result;
+        cleanupAttempted = true;
+        await cleanupStaleRecords();
+      }
     },
 
     async update(actor: ProjectAttachmentActor, request: {
@@ -576,7 +896,7 @@ export function createProjectWorkstreamAttachments(deps: ProjectWorkstreamAttach
       const inline = projectContext.cardPublication !== 'deferred';
       return withRecordLock(projectAttachmentRecordPath(deps.dataDir, request.rootMessageId), async path => {
         const project = authorizeActor(actor);
-        const record = readRecord(path);
+        const record = readRecord(path, basename(path));
         if (!record) {
           // Ordinary non-imported dispatch workstream owned by this project coordinator.
           if (!id(request.rootMessageId, 'om_') || request.expectedRevision !== undefined) {
@@ -691,7 +1011,7 @@ export function createProjectWorkstreamAttachments(deps: ProjectWorkstreamAttach
       if (!project.workstreams.some(item => item.dispatchRoot === request.rootMessageId)) fail('workstream_not_found');
       return withRecordLock(projectAttachmentRecordPath(deps.dataDir, request.rootMessageId), async path => {
         authorizeActor(actor);
-        const record = readRecord(path);
+        const record = readRecord(path, basename(path));
         if (record && (record.chatId !== actor.chatId || record.coordinatorLarkAppId !== actor.larkAppId
           || record.coordinatorOwnerKey !== actor.ownerKey || record.projectGeneration !== project.createdAt)) {
           fail('workstream_root_already_registered');
@@ -748,107 +1068,124 @@ export function createProjectWorkstreamAttachments(deps: ProjectWorkstreamAttach
 
     async reconcile(actor: ProjectAttachmentActor, request: { rootMessageId?: string } = {}) {
       const project = authorizeActor(actor);
+      const isBatch = !request.rootMessageId;
       let roots: string[];
-      if (request.rootMessageId) roots = [request.rootMessageId];
-      else {
-        try {
-          if (lstatSync(journalDir(deps.dataDir)).isSymbolicLink()) fail('unsafe_attachment_directory');
-          roots = readdirSync(journalDir(deps.dataDir)).filter(file => /^[a-f0-9]{64}\.json$/u.test(file))
-            .slice(0, 512).flatMap(file => {
-              const record = readRecord(join(journalDir(deps.dataDir), file));
-              return record?.chatId === actor.chatId ? [record.rootMessageId] : [];
-            });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') roots = [];
-          else throw error;
+      if (request.rootMessageId) {
+        roots = [request.rootMessageId];
+      } else {
+        const removed = await cleanupStaleRecords(actor.chatId);
+        const seen = new Set<string>();
+        roots = [];
+        for (const record of scanJournalRecords(deps.dataDir)) {
+          if (record.chatId !== actor.chatId || removed.has(record.rootMessageId) || seen.has(record.rootMessageId)) continue;
+          seen.add(record.rootMessageId);
+          roots.push(record.rootMessageId);
         }
       }
       const outcomes: (ProjectAttachmentView & {
         rootMessageId: string; phase: ProjectAttachmentRecord['phase'];
       })[] = [];
+      const fatalBatchErrors = new Set([
+        'unsafe_attachment_directory',
+        'project_attachment_turn_stale',
+        'source_owner_authorization_required',
+        'project_attachment_actor_unproven',
+        'project_mode_required',
+        'project_coordinator_required',
+        'project_not_found',
+        'project_coordinator_mismatch',
+        'project_generation_changed',
+      ]);
       for (const root of roots) {
-        await withRecordLock(projectAttachmentRecordPath(deps.dataDir, root), async path => {
-          authorizeActor(actor);
-          const record = readRecord(path);
-          if (!record || record.chatId !== actor.chatId
-            || record.projectGeneration !== project.createdAt || record.coordinatorLarkAppId !== actor.larkAppId
-            || record.coordinatorOwnerKey !== actor.ownerKey) return;
-          const source = await deps.getSource(record.source.larkAppId, record.source.sessionId);
-          const beforeApply = actorCommitGuard(actor, record.projectGeneration);
-          beforeApply();
-          let state: DispatchReportAttachment['state'] = 'unknown';
-          if (source?.status === 'closed') state = 'closed';
-          else if (source && sourceValid(source)) {
-            if (source.chatId !== record.chatId || source.rootMessageId !== root
-              || source.scope !== 'thread' || source.routeRevision !== record.source.routeRevision) state = 'moved';
-            else if (source.status === 'active' && source.ownerKey === record.source.ownerKey
-              && source.ordinary && source.reportCapability === record.source.reportCapability) {
-              // Status may inspect/recover a partial write, but only an
-              // explicit attach can activate a pending association.
-              state = record.phase === 'pending' ? 'pending' : 'active';
+        try {
+          await withRecordLock(projectAttachmentRecordPath(deps.dataDir, root), async path => {
+            authorizeActor(actor);
+            const record = readRecord(path, basename(path));
+            if (!record || record.chatId !== actor.chatId
+              || record.projectGeneration !== project.createdAt || record.coordinatorLarkAppId !== actor.larkAppId
+              || record.coordinatorOwnerKey !== actor.ownerKey) return;
+            const source = await deps.getSource(record.source.larkAppId, record.source.sessionId);
+            const beforeApply = actorCommitGuard(actor, record.projectGeneration);
+            beforeApply();
+            let state: DispatchReportAttachment['state'] = 'unknown';
+            if (source?.status === 'closed') state = 'closed';
+            else if (source && sourceValid(source)) {
+              if (source.chatId !== record.chatId || source.rootMessageId !== root
+                || source.scope !== 'thread' || source.routeRevision !== record.source.routeRevision) state = 'moved';
+              else if (source.status === 'active' && source.ownerKey === record.source.ownerKey
+                && source.ordinary && source.reportCapability === record.source.reportCapability) {
+                // Status may inspect/recover a partial write, but only an
+                // explicit attach can activate a pending association.
+                state = record.phase === 'pending' ? 'pending' : 'active';
+              }
             }
-          }
-          if (record.state !== state || record.coordinatorSessionId !== actor.sessionId) {
-            record.state = state;
-            record.coordinatorSessionId = actor.sessionId;
-            record.updatedAt = now();
-            saveRecord(path, record);
-          }
-          // Reconcile projections even if the authority is unchanged: a crash
-          // between journal, registry and project must not leave a stale view.
-          await writeRegistry(record, async () => beforeApply());
-          if (record.pendingRename) {
-            await mutateProjectGroup(deps.dataDir, record.chatId, current => {
-              beforeApply();
-              const item = current?.workstreams.find(item => item.dispatchRoot === root);
-              if (!current || !item) fail('workstream_not_found');
-              if (item.title === record.title) return current;
-              if (item.title !== record.pendingRenamePreviousTitle) {
-                // A newer human title wins; don't replay the obsolete rename.
-                record.title = item.title;
-                return current;
-              }
-              item.title = record.title;
-              item.updatedAt = now();
-              current.revision += 1;
-              current.updatedAt = now();
-              return current;
-            });
-            beforeApply();
-            delete record.pendingRename;
-            delete record.pendingRenamePreviousTitle;
-            saveRecord(path, record);
+            if (record.state !== state || record.coordinatorSessionId !== actor.sessionId) {
+              record.state = state;
+              record.coordinatorSessionId = actor.sessionId;
+              record.updatedAt = now();
+              saveRecord(path, record);
+            }
+            // Reconcile projections even if the authority is unchanged: a crash
+            // between journal, registry and project must not leave a stale view.
             await writeRegistry(record, async () => beforeApply());
-          }
-          if (record.pendingReport) {
-            const intent = record.pendingReport;
-            await updateDispatchRegistry(registryPath, registry => {
+            if (record.pendingRename) {
+              await mutateProjectGroup(deps.dataDir, record.chatId, current => {
+                beforeApply();
+                const item = current?.workstreams.find(item => item.dispatchRoot === root);
+                if (!current || !item) fail('workstream_not_found');
+                if (item.title === record.title) return current;
+                if (item.title !== record.pendingRenamePreviousTitle) {
+                  // A newer human title wins; don't replay the obsolete rename.
+                  record.title = item.title;
+                  return current;
+                }
+                item.title = record.title;
+                item.updatedAt = now();
+                current.revision += 1;
+                current.updatedAt = now();
+                return current;
+              });
               beforeApply();
-              const item = deps.getProject(actor.chatId)?.workstreams.find(item => item.dispatchRoot === root);
-              const raw = registry[root] as Record<string, unknown> | undefined;
-              if (!raw || raw.projectAttachmentOperationId !== record.operationId) fail('workstream_root_already_registered');
-              if (intent.sourceSessionId === record.source.sessionId
-                && intent.revision === record.revision && intent.routeRevision === record.source.routeRevision
-                && item?.attachment?.sourceSessionId === intent.sourceSessionId
-                && item.attachment.revision === intent.revision
-                && item.status === intent.status && item.lastReport === intent.content
-                && (intent.progress === undefined || item.progress === intent.progress)
-                && item.remaining === intent.remaining) {
-                recordDispatchLastReport(registry, root, intent);
-              }
-            });
-            // Whether committed or superseded, never replay the business write.
-            beforeApply();
-            delete record.pendingReport;
-            saveRecord(path, record);
+              delete record.pendingRename;
+              delete record.pendingRenamePreviousTitle;
+              saveRecord(path, record);
+              await writeRegistry(record, async () => beforeApply());
+            }
+            if (record.pendingReport) {
+              const intent = record.pendingReport;
+              await updateDispatchRegistry(registryPath, registry => {
+                beforeApply();
+                const item = deps.getProject(actor.chatId)?.workstreams.find(item => item.dispatchRoot === root);
+                const raw = registry[root] as Record<string, unknown> | undefined;
+                if (!raw || raw.projectAttachmentOperationId !== record.operationId) fail('workstream_root_already_registered');
+                if (intent.sourceSessionId === record.source.sessionId
+                  && intent.revision === record.revision && intent.routeRevision === record.source.routeRevision
+                  && item?.attachment?.sourceSessionId === intent.sourceSessionId
+                  && item.attachment.revision === intent.revision
+                  && item.status === intent.status && item.lastReport === intent.content
+                  && (intent.progress === undefined || item.progress === intent.progress)
+                  && item.remaining === intent.remaining) {
+                  recordDispatchLastReport(registry, root, intent);
+                }
+              });
+              // Whether committed or superseded, never replay the business write.
+              beforeApply();
+              delete record.pendingReport;
+              saveRecord(path, record);
+            }
+            if (deps.getProject(actor.chatId)?.workstreams.some(item => item.dispatchRoot === root)) {
+              await updateProjectAttachment(record, true, beforeApply, source?.botName);
+            } else if (record.phase === 'active') {
+              fail('workstream_not_found');
+            }
+            outcomes.push({ ...view(record), rootMessageId: root, phase: record.phase });
+          });
+        } catch (error) {
+          if (!isBatch || (error instanceof Error && fatalBatchErrors.has(error.message))) {
+            throw error;
           }
-          if (deps.getProject(actor.chatId)?.workstreams.some(item => item.dispatchRoot === root)) {
-            await updateProjectAttachment(record, true, beforeApply, source?.botName);
-          } else if (record.phase === 'active') {
-            fail('workstream_not_found');
-          }
-          outcomes.push({ ...view(record), rootMessageId: root, phase: record.phase });
-        });
+          // Isolate per-record corruption, missing workstream, or registry conflict during batch reconciliation.
+        }
       }
       const refreshed = outcomes.length ? await projectRefresh(actor) : { cardSynced: true, project };
       return { attachments: outcomes, ...refreshed };
@@ -859,51 +1196,58 @@ export function createProjectWorkstreamAttachments(deps: ProjectWorkstreamAttach
      * new source, revive a moved attachment or change coordinator authority. */
     async observe(source: ProjectAttachmentSource): Promise<string[]> {
       if (!id(source.sessionId) || !id(source.larkAppId, 'cli_')) return [];
-      let files: string[];
-      try {
-        if (lstatSync(journalDir(deps.dataDir)).isSymbolicLink()) fail('unsafe_attachment_directory');
-        files = readdirSync(journalDir(deps.dataDir)).filter(file => /^[a-f0-9]{64}\.json$/u.test(file)).slice(0, 512);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-      }
+      const candidates = scanJournalRecords(deps.dataDir);
       const projectChats = new Set<string>();
-      for (const file of files) {
-        const candidate = readRecord(join(journalDir(deps.dataDir), file));
-        if (!candidate
-          || candidate.source.sessionId !== source.sessionId
+      for (const candidate of candidates) {
+        if (candidate.source.sessionId !== source.sessionId
           || candidate.source.larkAppId !== source.larkAppId) continue;
-        await withRecordLock(projectAttachmentRecordPath(deps.dataDir, candidate.rootMessageId), async path => {
-          const record = readRecord(path);
-          if (!record || record.source.sessionId !== source.sessionId
-            || record.source.larkAppId !== source.larkAppId) return;
-          const current = await deps.getSource(source.larkAppId, source.sessionId) ?? source;
-          let state: DispatchReportAttachment['state'] = record.state;
-          if (current.status === 'closed') state = 'closed';
-          else if (current.chatId !== record.chatId || current.rootMessageId !== record.rootMessageId
-            || current.scope !== 'thread' || current.routeRevision !== record.source.routeRevision) state = 'moved';
-          else if (current.status !== 'active' || current.ownerKey !== record.source.ownerKey
-            || !current.ordinary || current.reportCapability !== record.source.reportCapability) state = 'unknown';
-          if (state !== record.state) {
-            // This never changes moved/closed/unknown back to active.
-            record.state = state;
-            record.updatedAt = now();
-            saveRecord(path, record);
-          }
-          await writeRegistry(record);
-          const project = deps.getProject(record.chatId);
-          if (!project || project.createdAt !== record.projectGeneration
-            || project.larkAppId !== record.coordinatorLarkAppId) return;
-          if (project.workstreams.some(item => item.dispatchRoot === record.rootMessageId)) {
-            await updateProjectAttachment(record, false, undefined, current.botName);
-          } else if (record.phase === 'active') {
-            fail('workstream_not_found');
-          }
-          const mode = deps.getMode(record.chatId);
-          if (mode?.mode === 'project' && mode.coordinatorAppId === record.coordinatorLarkAppId) {
-            projectChats.add(record.chatId);
-          }
-        });
+        try {
+          await withRecordLock(projectAttachmentRecordPath(deps.dataDir, candidate.rootMessageId), async path => {
+            const record = readRecord(path, basename(path));
+            if (!record || record.source.sessionId !== source.sessionId
+              || record.source.larkAppId !== source.larkAppId) return;
+            const project = deps.getProject(record.chatId);
+            if (!project || project.createdAt !== record.projectGeneration
+              || project.larkAppId !== record.coordinatorLarkAppId) {
+              if (project && project.createdAt !== record.projectGeneration) {
+                await removeStaleRecordUnderLock(path, record);
+              }
+              return;
+            }
+            const current = await deps.getSource(source.larkAppId, source.sessionId) ?? source;
+            let state: DispatchReportAttachment['state'] = record.state;
+            if (current.status === 'closed') state = 'closed';
+            else if (!sourceValid(current)) state = 'unknown';
+            else if (current.chatId !== record.chatId || current.rootMessageId !== record.rootMessageId
+              || current.scope !== 'thread' || current.routeRevision !== record.source.routeRevision) state = 'moved';
+            else if (current.status !== 'active' || current.ownerKey !== record.source.ownerKey
+              || !current.ordinary || current.reportCapability !== record.source.reportCapability) state = 'unknown';
+            if (state !== record.state) {
+              // This never changes moved/closed/unknown back to active.
+              record.state = state;
+              record.updatedAt = now();
+              saveRecord(path, record);
+            }
+            await writeRegistry(record);
+            const latestProject = deps.getProject(record.chatId);
+            if (!latestProject || latestProject.createdAt !== record.projectGeneration
+              || latestProject.larkAppId !== record.coordinatorLarkAppId) return;
+            if (latestProject.workstreams.some(item => item.dispatchRoot === record.rootMessageId)) {
+              await updateProjectAttachment(record, false, undefined, current.botName);
+            } else if (record.phase === 'active') {
+              // Journal and registry are already downgraded; skip missing project row
+              // so other healthy groups for this source still complete downgrade.
+              return;
+            }
+            const mode = deps.getMode(record.chatId);
+            if (mode?.mode === 'project' && mode.coordinatorAppId === record.coordinatorLarkAppId) {
+              projectChats.add(record.chatId);
+            }
+          });
+        } catch (error) {
+          if (error instanceof Error && error.message === 'unsafe_attachment_directory') throw error;
+          // Isolate per-record errors so healthy project groups still receive downgrades.
+        }
       }
       // The daemon feeds these groups into runtime sync so association events
       // share the same PATCH budget as task events and periodic ticks.
