@@ -14,7 +14,24 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, PROVISIONAL_EXIT_WATCH_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
+import {
+  BridgeTurnQueue,
+  CLI_QUEUE_HOLD_MAX_MS,
+  MAX_CLI_QUEUE_MIRROR,
+  MAX_PENDING_CRON_CREATES,
+  MAX_SCHEDULED_TASK_ANCHORS,
+  MAX_SEEN_EVENT_KEYS,
+  PROVISIONAL_EXIT_WATCH_MS,
+  WRITE_IN_FLIGHT_HOLD_MAX_MS,
+  evaluatePendingTurnExpiry,
+  isHeldInCliQueue,
+  isHeldPendingMark,
+  makeFingerprint,
+  isTruncatedMatch,
+  normaliseForFingerprint,
+  takeAbsorbedReplyCandidates,
+  type BridgePendingTurn,
+} from '../src/services/bridge-turn-queue.js';
 import { shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 import type { AbsorbedReplyCollector, TranscriptEvent } from '../src/services/claude-transcript.js';
 import { normaliseTranscriptFingerprintCandidateSet } from '../src/services/claude-transcript.js';
@@ -6226,5 +6243,464 @@ describe('BridgeTurnQueue safety refusal, recorded shapes (Claude Code 2.1.299â€
   it('reads a synthetic frame without stop_details as a refusal (a gateway on 2.1.303 omits it)', () => {
     const emitted = play([...continueOnce(1, 3), noFallback(5), syntheticFrame(5, false), duration(6)], { explicitTerminalOnly: true });
     expect(emitted[0]!.terminalOutcome).toEqual({ status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true });
+  });
+});
+
+describe('BridgeTurnQueue unified expiry seam, clock injection, and bounded tracking', () => {
+  const TTL = 120_000;
+  const BASE = Date.parse('2026-12-01T10:00:00.000Z');
+
+  function makeClock(initialMs = BASE) {
+    let nowMs = initialMs;
+    return {
+      now: () => nowMs,
+      set: (ms: number) => { nowMs = ms; },
+      advance: (deltaMs: number) => { nowMs += deltaMs; return nowMs; },
+    };
+  }
+
+  function makePendingTurn(overrides: Partial<BridgePendingTurn> = {}): BridgePendingTurn {
+    return {
+      turnId: 'om_pending',
+      started: false,
+      assistantUuids: [],
+      markTimeMs: BASE,
+      ...overrides,
+    };
+  }
+
+  describe('evaluatePendingTurnExpiry pure seam', () => {
+    it('filters non-finite TTL candidate timestamps instead of poisoning Math.max with NaN or Infinity', () => {
+      const now = BASE + TTL + 1;
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        for (const field of ['cliQueueReleasedAtMs', 'writeSettledAtMs', 'heldWhileBusyAtMs'] as const) {
+          const turn = makePendingTurn({ [field]: bad });
+          expect(
+            evaluatePendingTurnExpiry(turn, { maxAgeMs: TTL, now, busy: false }),
+          ).toEqual({ expired: true, reason: 'ttl_expired' });
+        }
+      }
+    });
+
+    it('clamps future TTL candidate timestamps to now so NTP rollback yields non-negative age', () => {
+      const turn = makePendingTurn({ writeSettledAtMs: BASE + 3_000 });
+      // At now = BASE (before settled timestamp), clamped to now => age 0 => within TTL.
+      expect(
+        evaluatePendingTurnExpiry(turn, { maxAgeMs: TTL, now: BASE, busy: false }),
+      ).toEqual({ expired: false, reason: 'within_ttl' });
+      // At now = BASE + 3_000 + TTL, exact boundary => within TTL.
+      expect(
+        evaluatePendingTurnExpiry(turn, { maxAgeMs: TTL, now: BASE + 3_000 + TTL, busy: false }),
+      ).toEqual({ expired: false, reason: 'within_ttl' });
+      // At now = BASE + 3_000 + TTL + 1 => expired.
+      expect(
+        evaluatePendingTurnExpiry(turn, { maxAgeMs: TTL, now: BASE + 3_000 + TTL + 1, busy: false }),
+      ).toEqual({ expired: true, reason: 'ttl_expired' });
+    });
+
+    it('filters non-finite writeHoldStartedAtMs and falls back to markTimeMs without extending write hold', () => {
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const turn = makePendingTurn({
+          writeInFlight: true,
+          writeHoldStartedAtMs: bad,
+          markTimeMs: BASE,
+        });
+        // Within write-hold cap measured from markTimeMs: still held.
+        expect(
+          evaluatePendingTurnExpiry(turn, { maxAgeMs: TTL, now: BASE + WRITE_IN_FLIGHT_HOLD_MAX_MS, busy: false }),
+        ).toEqual({ expired: false, reason: 'write_hold' });
+        // Past write-hold cap measured from markTimeMs: stale hold clears and TTL expires.
+        expect(
+          evaluatePendingTurnExpiry(turn, { maxAgeMs: TTL, now: BASE + WRITE_IN_FLIGHT_HOLD_MAX_MS + 1, busy: false }),
+        ).toEqual({ expired: true, reason: 'ttl_expired', clearStaleWriteHold: true });
+      }
+      // If both writeHoldStartedAtMs and markTimeMs are non-finite, write hold never stalls expiry.
+      const corruptBoth = makePendingTurn({
+        writeInFlight: true,
+        writeHoldStartedAtMs: Number.NaN,
+        markTimeMs: Number.NaN,
+      });
+      expect(
+        evaluatePendingTurnExpiry(corruptBoth, { maxAgeMs: TTL, now: BASE + TTL + 1, busy: false }),
+      ).toEqual({ expired: false, reason: 'within_ttl', clearStaleWriteHold: true });
+    });
+
+    it('returns ineligible when now is non-finite or turn is already started/confirmed', () => {
+      expect(
+        evaluatePendingTurnExpiry(makePendingTurn(), { maxAgeMs: TTL, now: Number.NaN, busy: false }),
+      ).toEqual({ expired: false, reason: 'ineligible' });
+      expect(
+        evaluatePendingTurnExpiry(makePendingTurn({ started: true }), { maxAgeMs: TTL, now: BASE + TTL + 1, busy: false }),
+      ).toEqual({ expired: false, reason: 'ineligible' });
+      expect(
+        evaluatePendingTurnExpiry(makePendingTurn({ nativeEnqueueConfirmedAtMs: BASE }), { maxAgeMs: TTL, now: BASE + TTL + 1, busy: false }),
+      ).toEqual({ expired: false, reason: 'ineligible' });
+    });
+  });
+
+  describe('peekExpired and pruneExpired strict parity under clock skew and non-finite timestamps', () => {
+    it.each([
+      ['writeSettledAtMs'],
+      ['cliQueueReleasedAtMs'],
+      ['heldWhileBusyAtMs'],
+    ] as const)('keeps peekExpired and pruneExpired strictly identical when %s is NaN or +/-Infinity', field => {
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const q = new BridgeTurnQueue();
+        q.mark('om_corrupt', undefined, BASE);
+        const turn = q.peek()[0] as Record<string, unknown>;
+        turn[field] = bad;
+        const afterTtl = BASE + TTL + 1;
+        const peeked = q.peekExpired(TTL, afterTtl).map(t => t.turnId);
+        const pruned = q.pruneExpired(TTL, afterTtl).map(t => t.turnId);
+        expect(peeked).toEqual(['om_corrupt']);
+        expect(pruned).toEqual(peeked);
+      }
+    });
+
+    it('keeps cliQueueReleasedAtMs=NaN from re-arming isHeldInCliQueue when cliQueuedAtMs is set', () => {
+      const q = new BridgeTurnQueue();
+      q.mark('om_released_nan', 'fp-released', BASE, 'released turn content long enough');
+      const turn = q.peek()[0] as unknown as Record<string, unknown>;
+      turn.cliQueuedAtMs = BASE - 1_000;
+      turn.cliQueueReleasedAtMs = Number.NaN;
+      expect(isHeldInCliQueue(q.peek()[0]!)).toBe(false);
+
+      // Before TTL: pruneExpired must not clear cliQueueReleasedAtMs to undefined
+      // and accidentally re-enable CLI queue hold.
+      expect(q.peekExpired(TTL, BASE + TTL)).toEqual([]);
+      expect(q.pruneExpired(TTL, BASE + TTL)).toEqual([]);
+      expect(isHeldInCliQueue(q.peek()[0]!)).toBe(false);
+
+      // Past TTL: both peekExpired and pruneExpired expire it consistently.
+      expect(q.peekExpired(TTL, BASE + TTL + 1).map(t => t.turnId)).toEqual(['om_released_nan']);
+      expect(q.pruneExpired(TTL, BASE + TTL + 1).map(t => t.turnId)).toEqual(['om_released_nan']);
+    });
+
+    it.each([
+      ['writeSettledAtMs'],
+      ['cliQueueReleasedAtMs'],
+      ['heldWhileBusyAtMs'],
+    ] as const)('clamps sub-skew NTP rollback on %s so peekExpired and pruneExpired agree and TTL is not stretched', field => {
+      const clock = makeClock(BASE);
+      const q = new BridgeTurnQueue({ now: clock.now });
+      q.mark('om_ntp_ttl', undefined, BASE - 10_000);
+      // Suppose timestamp was stamped at BASE + 3_000 (within 5s skew), then NTP rolled clock back to BASE.
+      (q.peek()[0] as unknown as Record<string, unknown>)[field] = BASE + 3_000;
+
+      // At rolled-back BASE: both peek and prune agree it is not yet expired; prune clamps anchor to BASE.
+      expect(q.peekExpired(TTL)).toEqual([]);
+      expect(q.pruneExpired(TTL)).toEqual([]);
+      expect((q.peek()[0] as unknown as Record<string, unknown>)[field]).toBe(BASE);
+
+      // Advance exactly TTL ms from rolled-back BASE: still within TTL.
+      clock.advance(TTL);
+      expect(q.peekExpired(TTL)).toEqual([]);
+      expect(q.pruneExpired(TTL)).toEqual([]);
+
+      // 1ms past TTL from rolled-back BASE (not stretched by the 3s rollback): both expire.
+      clock.advance(1);
+      const peeked = q.peekExpired(TTL).map(t => t.turnId);
+      const pruned = q.pruneExpired(TTL).map(t => t.turnId);
+      expect(peeked).toEqual(['om_ntp_ttl']);
+      expect(pruned).toEqual(peeked);
+    });
+
+    it('clamps sub-skew NTP rollback and filters non-finite writeHoldStartedAtMs consistently across peek and prune', () => {
+      // Case 1: sub-skew NTP rollback (3s future) on writeHoldStartedAtMs.
+      const clock = makeClock(BASE);
+      const qRollback = new BridgeTurnQueue({ now: clock.now });
+      qRollback.mark('om_write_ntp', undefined, BASE - 10_000);
+      qRollback.holdForWrite('om_write_ntp', undefined, BASE + 3_000);
+
+      expect(qRollback.peekExpired(TTL)).toEqual([]);
+      expect(qRollback.pruneExpired(TTL)).toEqual([]);
+      expect(qRollback.peek()[0]?.writeHoldStartedAtMs).toBe(BASE);
+
+      clock.advance(WRITE_IN_FLIGHT_HOLD_MAX_MS);
+      expect(qRollback.peekExpired(TTL)).toEqual([]);
+      expect(qRollback.pruneExpired(TTL)).toEqual([]);
+
+      // 1ms past write-hold cap from rolled-back BASE (not +3s): both peek and prune expire it.
+      clock.advance(1);
+      expect(qRollback.peekExpired(TTL).map(t => t.turnId)).toEqual(['om_write_ntp']);
+      expect(qRollback.pruneExpired(TTL).map(t => t.turnId)).toEqual(['om_write_ntp']);
+
+      // Case 2: corrupted NaN / Infinity writeHoldStartedAtMs never causes peek/prune divergence.
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const qBad = new BridgeTurnQueue();
+        qBad.mark('om_write_bad', undefined, BASE);
+        qBad.holdForWrite('om_write_bad', undefined, BASE);
+        (qBad.peek()[0] as unknown as Record<string, unknown>).writeHoldStartedAtMs = bad;
+
+        const atExpired = BASE + WRITE_IN_FLIGHT_HOLD_MAX_MS + 1;
+        const peeked = qBad.peekExpired(TTL, atExpired).map(t => t.turnId);
+        const pruned = qBad.pruneExpired(TTL, atExpired).map(t => t.turnId);
+        expect(peeked).toEqual(['om_write_bad']);
+        expect(pruned).toEqual(peeked);
+      }
+    });
+
+    it('clamps sub-skew NTP rollback on cliQueuedAtMs and conflict sinceMs consistently across peek and prune', () => {
+      const clock = makeClock(BASE);
+      const q = new BridgeTurnQueue({ now: clock.now });
+      q.mark('om_cli_ntp', 'fp-cli', BASE - 10_000, 'cli queued turn content long enough');
+      (q.peek()[0] as unknown as Record<string, unknown>).cliQueuedAtMs = BASE + 2_500;
+
+      expect(q.peekExpired(TTL)).toEqual([]);
+      expect(q.pruneExpired(TTL)).toEqual([]);
+      expect(q.peek()[0]?.cliQueuedAtMs).toBe(BASE);
+
+      clock.advance(CLI_QUEUE_HOLD_MAX_MS);
+      expect(q.peekExpired(TTL)).toEqual([]);
+      expect(q.pruneExpired(TTL)).toEqual([]);
+
+      clock.advance(1);
+      expect(q.peekExpired(TTL).map(t => t.turnId)).toEqual(['om_cli_ntp']);
+      expect(q.pruneExpired(TTL).map(t => t.turnId)).toEqual(['om_cli_ntp']);
+    });
+  });
+
+  describe('deterministic clock injection (opts.now)', () => {
+    it('drives mark, write-hold release, peekExpired, and pruneExpired deterministically without fake timers', () => {
+      const clock = makeClock(BASE);
+      const startedLark: string[] = [];
+      const q = new BridgeTurnQueue(
+        undefined,
+        undefined,
+        turn => { startedLark.push(turn.turnId); },
+        undefined,
+        { now: clock.now },
+      );
+
+      q.mark('om_clock_1', makeFingerprint('clock injected prompt'));
+      expect(q.peek()[0]?.markTimeMs).toBe(BASE);
+
+      // Hold for write at BASE + 10s, release at BASE + 50s.
+      clock.advance(10_000);
+      q.holdForWrite('om_clock_1');
+      expect(q.peek()[0]?.writeHoldStartedAtMs).toBe(BASE);
+
+      clock.advance(40_000);
+      q.releaseWriteHold('om_clock_1');
+      expect(q.peek()[0]?.writeSettledAtMs).toBe(BASE + 50_000);
+
+      // Advance exactly TTL from release -> not expired.
+      clock.advance(TTL);
+      expect(q.peekExpired(TTL)).toEqual([]);
+      expect(q.pruneExpired(TTL)).toEqual([]);
+
+      // Advance 1 more ms -> both peek and prune expire it.
+      clock.advance(1);
+      expect(q.peekExpired(TTL).map(t => t.turnId)).toEqual(['om_clock_1']);
+      expect(q.pruneExpired(TTL).map(t => t.turnId)).toEqual(['om_clock_1']);
+      expect(startedLark).toEqual([]);
+    });
+
+    it('uses injected clock for liveSinceMs so background wake routing respects deterministic time', () => {
+      const clock = makeClock(BASE);
+      const q = new BridgeTurnQueue({ now: clock.now });
+      const prompt = 'launch background task deterministically';
+      q.mark('om_launcher', makeFingerprint(prompt), BASE, normaliseForFingerprint(prompt));
+      q.ingest([
+        user('u-launch', prompt, new Date(BASE).toISOString()),
+        {
+          type: 'user',
+          uuid: 'u-tool-launch',
+          timestamp: new Date(BASE + 1_000).toISOString(),
+          toolUseResult: { backgroundTaskId: 'bg-task-1' },
+          message: {
+            role: 'user',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'tool-bg-1',
+              content: 'Command running in background with ID: bg-task-1. Output is being written to: /tmp/bg.log',
+            }] as any,
+          },
+        } as TranscriptEvent,
+        assistant('a-launch', 'started background job'),
+        { type: 'system', subtype: 'turn_duration', uuid: 'd-launch', timestamp: new Date(BASE + 2_000).toISOString() },
+      ]);
+      expect(q.drainEmittable({ explicitTerminalOnly: true }).map(t => t.turnId)).toEqual(['om_launcher']);
+
+      // A wake stamped BEFORE injected liveSinceMs (BASE - 1) must NOT route as background wake.
+      q.ingest([
+        {
+          type: 'user',
+          uuid: 'u-old-notice',
+          promptSource: 'system',
+          timestamp: new Date(BASE - 1).toISOString(),
+          message: { role: 'user', content: '<task-notification><task-id>bg-task-1</task-id><status>completed</status></task-notification>' },
+        } as TranscriptEvent,
+        assistant('a-old-wake', 'replayed wake'),
+        { type: 'system', subtype: 'turn_duration', uuid: 'd-old-wake', timestamp: new Date(BASE + 3_000).toISOString() },
+      ]);
+      const [oldWake] = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(oldWake?.isBackgroundWake).not.toBe(true);
+
+      // A wake stamped AT/AFTER injected liveSinceMs (BASE + 4_000) DOES route to om_launcher.
+      q.ingest([
+        {
+          type: 'user',
+          uuid: 'u-live-notice',
+          promptSource: 'system',
+          timestamp: new Date(BASE + 4_000).toISOString(),
+          message: { role: 'user', content: '<task-notification><task-id>bg-task-1</task-id><status>completed</status></task-notification>' },
+        } as TranscriptEvent,
+        assistant('a-live-wake', 'live wake answer'),
+        { type: 'system', subtype: 'turn_duration', uuid: 'd-live-wake', timestamp: new Date(BASE + 5_000).toISOString() },
+      ]);
+      const [liveWake] = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(liveWake?.isBackgroundWake).toBe(true);
+      expect(liveWake?.replyAnchorTurnId).toBe('om_launcher');
+    });
+  });
+
+  describe('bounded internal tracking collections', () => {
+    it('exports positive default bounds for internal tracking sets and maps', () => {
+      expect(MAX_SEEN_EVENT_KEYS).toBeGreaterThanOrEqual(1_000);
+      expect(MAX_PENDING_CRON_CREATES).toBeGreaterThanOrEqual(64);
+      expect(MAX_SCHEDULED_TASK_ANCHORS).toBeGreaterThanOrEqual(128);
+      expect(MAX_CLI_QUEUE_MIRROR).toBeGreaterThanOrEqual(256);
+    });
+
+    it('evicts oldest seen keys FIFO when exceeding maxSeenKeys while preserving dedup for recent and active turns', () => {
+      const q = new BridgeTurnQueue({ maxSeenKeys: 4 });
+      // Absorb 6 historical events; only the newest 4 remain in the dedup window.
+      q.absorb([
+        assistant('hist-1', 'old 1'),
+        assistant('hist-2', 'old 2'),
+        assistant('hist-3', 'old 3'),
+        assistant('hist-4', 'old 4'),
+        assistant('hist-5', 'old 5'),
+        assistant('hist-6', 'old 6'),
+      ]);
+
+      // Replaying events inside the bounded window is still deduplicated (no headless turn created).
+      q.ingest([assistant('hist-5', 'old 5'), assistant('hist-6', 'old 6')]);
+      expect(q.drainEmittable()).toEqual([]);
+
+      // Active turn attribution and immediate replay dedup still work cleanly.
+      q.mark('om_active', makeFingerprint('active question'));
+      const activeEvents = [user('u-active', 'active question'), assistant('a-active', 'active answer')];
+      q.ingest(activeEvents);
+      q.ingest(activeEvents); // duplicate replay within window must be ignored
+      const drained = q.drainEmittable();
+      expect(drained).toHaveLength(1);
+      expect(drained[0]?.turnId).toBe('om_active');
+      expect(drained[0]?.assistantUuids).toEqual(['a-active']);
+
+      // Oldest evicted key ('hist-1') was dropped from seen to cap memory growth.
+      q.ingest([assistant('hist-1', 'evicted oldest')]);
+      const afterEvict = q.drainEmittable();
+      expect(afterEvict).toHaveLength(1);
+      expect(afterEvict[0]?.assistantUuids).toEqual(['hist-1']);
+    });
+
+    it('evicts oldest unacknowledged pendingCronCreates while keeping recent CronCreate calls pairable', () => {
+      const anchored: Array<[string, string | undefined]> = [];
+      const q = new BridgeTurnQueue(
+        undefined,
+        (taskId, anchor) => { anchored.push([taskId, anchor]); },
+        undefined,
+        undefined,
+        { maxPendingCronCreates: 2 },
+      );
+
+      q.mark('om_topic_a', makeFingerprint('schedule tasks'));
+      q.ingest([
+        user('u-cron', 'schedule tasks'),
+        cronCreateCall('call-1'),
+        cronCreateCall('call-2'),
+        cronCreateCall('call-3'),
+      ]);
+
+      // call-1 was evicted when call-3 arrived; call-2 and call-3 remain pairable.
+      q.ingest([
+        cronCreateAck('call-1', 'task-1'),
+        cronCreateAck('call-2', 'task-2'),
+        cronCreateAck('call-3', 'task-3'),
+      ]);
+
+      expect(anchored).toEqual([
+        ['task-2', 'om_topic_a'],
+        ['task-3', 'om_topic_a'],
+      ]);
+      expect(q.scheduledTaskAnchor('task-1')).toBeUndefined();
+      expect(q.scheduledTaskAnchor('task-2')).toBe('om_topic_a');
+      expect(q.scheduledTaskAnchor('task-3')).toBe('om_topic_a');
+    });
+
+    it('bounds scheduledTaskAnchors FIFO on live creation and preserves live entries during bounded restore', () => {
+      const q = new BridgeTurnQueue({ maxScheduledTaskAnchors: 3 });
+      q.mark('om_topic_1', makeFingerprint('create schedules'));
+      q.ingest([
+        user('u-sched', 'create schedules'),
+        cronCreateCall('c1'), cronCreateAck('c1', 'task-1'),
+        cronCreateCall('c2'), cronCreateAck('c2', 'task-2'),
+        cronCreateCall('c3'), cronCreateAck('c3', 'task-3'),
+        cronCreateCall('c4'), cronCreateAck('c4', 'task-4'),
+      ]);
+
+      // task-1 evicted, latest 3 retained.
+      expect(q.scheduledTaskAnchorsSnapshot().map(e => e.taskId)).toEqual(['task-2', 'task-3', 'task-4']);
+
+      // Fresh queue with 1 live anchor + restoring 5 disk entries must keep the live entry
+      // untouched and cap total entries at maxScheduledTaskAnchors (3).
+      const qRestore = new BridgeTurnQueue({ maxScheduledTaskAnchors: 3 });
+      qRestore.mark('om_live', makeFingerprint('live schedule'));
+      qRestore.ingest([
+        user('u-live', 'live schedule'),
+        cronCreateCall('c-live'), cronCreateAck('c-live', 'task-live'),
+      ]);
+      qRestore.restoreScheduledTaskAnchors(new Map([
+        ['task-live', 'om_stale_disk'],
+        ['disk-1', 'om_d1'],
+        ['disk-2', 'om_d2'],
+        ['disk-3', 'om_d3'],
+        ['disk-4', 'om_d4'],
+      ]));
+
+      expect(qRestore.scheduledTaskAnchor('task-live')).toBe('om_live');
+      expect(qRestore.scheduledTaskAnchorsSnapshot()).toHaveLength(3);
+      expect(qRestore.scheduledTaskAnchor('disk-3')).toBe('om_d3');
+      expect(qRestore.scheduledTaskAnchor('disk-4')).toBe('om_d4');
+      expect(qRestore.scheduledTaskAnchor('disk-1')).toBeUndefined();
+    });
+
+    it('bounds cliQueue mirror length and gracefully releases evicted held turns to normal TTL', () => {
+      const clock = makeClock(BASE);
+      const q = new BridgeTurnQueue({ now: clock.now, maxCliQueueMirror: 2 });
+      const text1 = 'first queued prompt with enough length to match';
+      const text2 = 'second queued prompt with enough length to match';
+      const text3 = 'third queued prompt with enough length to match';
+      q.mark('om_q1', makeFingerprint(text1), BASE, normaliseForFingerprint(text1));
+      q.mark('om_q2', makeFingerprint(text2), BASE, normaliseForFingerprint(text2));
+      q.mark('om_q3', makeFingerprint(text3), BASE, normaliseForFingerprint(text3));
+
+      const enqueue = (offsetMs: number, content: string): TranscriptEvent => ({
+        type: 'queue-operation',
+        operation: 'enqueue',
+        timestamp: new Date(BASE + offsetMs).toISOString(),
+        content,
+      } as unknown as TranscriptEvent);
+
+      q.ingest([
+        enqueue(1_000, text1),
+        enqueue(2_000, text2),
+      ]);
+      expect(q.peek().map(isHeldInCliQueue)).toEqual([true, true, false]);
+
+      // 3rd enqueue exceeds maxCliQueueMirror=2: oldest entry (om_q1) is evicted
+      // from the mirror and released to normal TTL at 3_000ms.
+      q.ingest([enqueue(3_000, text3)]);
+      expect(q.peek().map(isHeldInCliQueue)).toEqual([false, true, true]);
+      expect(q.peek()[0]?.cliQueueReleasedAtMs).toBe(BASE + 3_000);
+
+      // om_q1 now expires after 1 normal TTL from release (BASE + 3_000 + TTL + 1),
+      // while om_q2 and om_q3 stay held in the CLI queue.
+      clock.set(BASE + 3_000 + TTL + 1);
+      expect(q.peekExpired(TTL).map(t => t.turnId)).toEqual(['om_q1']);
+      expect(q.pruneExpired(TTL).map(t => t.turnId)).toEqual(['om_q1']);
+    });
   });
 });
