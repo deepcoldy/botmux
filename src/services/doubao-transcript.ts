@@ -191,7 +191,7 @@ function scanRawLinesFromFd(fd: number, opts: RawLineScanOptions): RawLineScanRe
         truncatedByWindow = true;
         break;
       }
-      if (lineOversized && bytesScanned >= DOUBAO_OVERSIZED_SKIP_MAX_BYTES) {
+      if ((lineOversized || skippingFirst) && bytesScanned >= DOUBAO_OVERSIZED_SKIP_MAX_BYTES) {
         hadOversizedLine = true;
         oversizedTruncatedMidLine = true;
         lastCompleteEnd = readCursor;
@@ -277,14 +277,14 @@ function scanRawLinesFromFd(fd: number, opts: RawLineScanOptions): RawLineScanRe
     };
   }
   if (lineBytes > 0) {
-    if (lineOversized) {
-      opts.onOversizedLine?.(lineStart, readCursor, lineBytes);
+    if (lineOversized || skippingFirst) {
+      if (lineOversized) opts.onOversizedLine?.(lineStart, readCursor, lineBytes);
       return {
         newOffset: readCursor,
         pendingTail: '',
         truncatedByWindow: false,
         skippedFirstLine,
-        hadOversizedLine: true,
+        hadOversizedLine: hadOversizedLine || lineOversized,
         oversizedTruncatedMidLine: true,
       };
     }
@@ -598,6 +598,10 @@ export interface DoubaoBridgeDrainState {
   /** A resume baseline retained an unfinished historical row. Its completion
    *  belongs to history too, even if it lands alongside the next live prompt. */
   skipTrajectoryTail?: true;
+  /** An oversized native record destroyed turn-boundary evidence. Pairing stays
+   *  fail-closed until a native request row matched to a complete assignment
+   *  section re-anchors occurrence order (or trajectory starts a new generation). */
+  pairingBlocked?: true;
   /** A request row of an input the attribution queue is waiting for, whose
    *  assignment section was not parsed yet: the trajectory frontier waits at
    *  it (bounded in time) instead of passing its answer as ownerless. Owner
@@ -810,6 +814,9 @@ interface ParsedAssignmentScan {
   pendingTail: string;
   truncatedByWindow: boolean;
   hadOversizedLine: boolean;
+  /** Start of the last dropped section; later sections need a fresh native
+   *  request row before they can safely re-anchor trajectory pairing. */
+  oversizedSectionStart?: number;
 }
 
 /** Stream assignment.md turn sections directly from an open regular-file
@@ -831,6 +838,14 @@ function parseAssignmentFromFd(
   const sections: ParsedAssignmentSection[] = [];
   let current: { start: number; headingTs: string; bodyLines: string[]; bodyBytes: number; oversized: boolean } | undefined;
   let completedSections = 0;
+  let oversizedSectionStart: number | undefined;
+
+  const markCurrentOversized = (): void => {
+    if (!current) return;
+    current.oversized = true;
+    current.bodyLines = [];
+    oversizedSectionStart = current.start;
+  };
 
   const flush = (end: number): void => {
     if (!current) return;
@@ -871,8 +886,7 @@ function parseAssignmentFromFd(
       if (!current || current.oversized) return;
       current.bodyBytes += lineEnd - lineStart;
       if (current.bodyBytes > opts.maxLineBytes) {
-        current.oversized = true;
-        current.bodyLines = [];
+        markCurrentOversized();
         logger.warn(`[doubao-transcript] skipping oversized assignment section at ${path}:${current.start}`);
         return;
       }
@@ -880,10 +894,7 @@ function parseAssignmentFromFd(
     },
     onOversizedLine: (lineStart, _lineEnd, rawBytes) => {
       logger.warn(`[doubao-transcript] skipping oversized assignment line (${rawBytes} bytes) at ${path}:${lineStart}`);
-      if (current) {
-        current.oversized = true;
-        current.bodyLines = [];
-      }
+      if (current) markCurrentOversized();
     },
   });
 
@@ -895,6 +906,7 @@ function parseAssignmentFromFd(
         pendingTail: '',
         truncatedByWindow: true,
         hadOversizedLine: scan.hadOversizedLine,
+        ...(oversizedSectionStart !== undefined ? { oversizedSectionStart } : {}),
       };
     }
     return {
@@ -903,6 +915,7 @@ function parseAssignmentFromFd(
       pendingTail: '',
       truncatedByWindow: true,
       hadOversizedLine: scan.hadOversizedLine,
+      ...(oversizedSectionStart !== undefined ? { oversizedSectionStart } : {}),
     };
   }
 
@@ -920,6 +933,7 @@ function parseAssignmentFromFd(
     pendingTail: scan.pendingTail,
     truncatedByWindow: false,
     hadOversizedLine: scan.hadOversizedLine,
+    ...(oversizedSectionStart !== undefined ? { oversizedSectionStart } : {}),
   };
 }
 
@@ -1346,6 +1360,9 @@ export function stripDoubaoExportToolStatus(
 interface ParsedTrajectoryEvent {
   event?: CodexBridgeEvent;
   userRow?: string;
+  /** An opaque oversized JSONL record. Its role is unknowable under the memory
+   *  cap, so it is a pairing barrier rather than a silently discarded row. */
+  oversized?: true;
   start: number;
 }
 
@@ -1357,6 +1374,21 @@ const PARKED_USER_ROW_MAX_MS = 120_000;
 const SECTION_ROW_WAIT_MS = 3_000;
 const STARTED_REQUESTS_KEPT = 32;
 const requestDigest = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 32);
+
+/** Close queue-owned turns without inventing answer text once an oversized
+ *  native record makes occurrence attribution unknowable. Stable synthetic ids
+ *  keep a re-read barrier from aborting the same native occurrence twice. */
+function oversizedTurnAborts(path: string, start: number, nowMs: number, count: number): CodexBridgeEvent[] {
+  return Array.from({ length: count }, (_, index) => ({
+    uuid: `${path}:${start}:oversized-abort-${index}`,
+    timestampMs: nowMs,
+    kind: 'turn_aborted' as const,
+    text: '',
+    terminalStatus: 'ambiguous' as const,
+    terminalErrorCode: 'doubao_oversized_transcript_record',
+    terminalErrorSummary: 'Oversized Doubao transcript record made turn attribution unsafe.',
+  }));
+}
 
 const normaliseRequestText = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
@@ -1518,6 +1550,7 @@ interface SanitisedDrainState {
   trajectoryOffset: number;
   assignmentFileIdentity?: string;
   trajectoryFileIdentity?: string;
+  pairingBlocked: boolean;
   skipTrajectoryTail: boolean;
   parkedUserRow?: NonNullable<DoubaoBridgeDrainState['parkedUserRow']>;
   userRowsMatch: boolean;
@@ -1572,6 +1605,7 @@ function sanitiseDrainState(raw: unknown, nowMs: number): SanitisedDrainState {
     trajectoryOffset,
     assignmentFileIdentity,
     trajectoryFileIdentity,
+    pairingBlocked: prev?.pairingBlocked === true,
     skipTrajectoryTail: prev?.skipTrajectoryTail === true,
     parkedUserRow,
     userRowsMatch: prev?.userRowsMatch === true,
@@ -1694,6 +1728,7 @@ export function drainDoubaoTranscript(
   let assignmentFileIdentity = prevState.assignmentFileIdentity;
   let assignmentReset = false;
   let assignmentTruncatedByWindow = false;
+  let assignmentOversizedSectionStart: number | undefined;
   let parsedSections: ParsedAssignmentSection[] = [];
   const assignmentOpen = openRegularFileNoFollowDetailed(assignmentPath);
   if (assignmentOpen.ok) {
@@ -1715,6 +1750,7 @@ export function drainDoubaoTranscript(
         parsedSections = parsed.sections;
         assignmentWindowEnd = parsed.windowEnd;
         assignmentTruncatedByWindow = parsed.truncatedByWindow;
+        assignmentOversizedSectionStart = parsed.oversizedSectionStart;
       } else {
         assignmentWindowEnd = assignmentOffset;
       }
@@ -1782,6 +1818,7 @@ export function drainDoubaoTranscript(
           },
           onOversizedLine: (lineStart, _lineEnd, rawBytes) => {
             logger.warn(`[doubao-transcript] skipping oversized trajectory line (${rawBytes} bytes) at ${path}:${lineStart}`);
+            if (!prevState.exportOnly) trajectoryEvents.push({ oversized: true, start: lineStart });
           },
         });
         if (scan.skippedFirstLine) skipTrajectoryTail = false;
@@ -1812,6 +1849,11 @@ export function drainDoubaoTranscript(
   const prevParkedUserRow = trajectoryReset ? undefined : prevState.parkedUserRow;
   const prevSectionRowWait = assignmentReset ? undefined : prevState.sectionRowWait;
   const prevUserRowsMatch = anyReset ? false : prevState.userRowsMatch;
+  const prevPairingBlocked = trajectoryReset ? false : prevState.pairingBlocked;
+  let pairingBlocked = prevPairingBlocked || assignmentOversizedSectionStart !== undefined;
+  // Only sections after the LAST oversized assignment section can re-anchor a
+  // blocked drain. Earlier request rows belong to the already-uncertain prefix.
+  let assignmentPairingBarrier = assignmentOversizedSectionStart ?? -1;
 
   // ── pair the two streams against queue-owned open turns ──────────────────
   const events: CodexBridgeEvent[] = [];
@@ -1905,10 +1947,33 @@ export function drainDoubaoTranscript(
   let remainingOpen = openTurns;
   let nextUser = 0;
   let hasOwner = remainingOpen > 0;
+  if (pairingBlocked) {
+    if (!prevPairingBlocked && remainingOpen > 0) {
+      events.push(...oversizedTurnAborts(assignmentPath, assignmentOversizedSectionStart ?? 0, nowMs, remainingOpen));
+    }
+    remainingOpen = 0;
+    hasOwner = false;
+  }
   for (let index = 0; index < trajectoryEvents.length; index++) {
-    const { event, userRow, start } = trajectoryEvents[index]!;
+    const { event, userRow, oversized, start } = trajectoryEvents[index]!;
+    if (oversized) {
+      // The role of this row is unknowable under the byte cap. Close every
+      // currently-owned turn without output and suppress subsequent ownerless
+      // rows; a later matched request row is the only safe re-anchor.
+      if (remainingOpen > 0) events.push(...oversizedTurnAborts(path, start, nowMs, remainingOpen));
+      pairingBlocked = true;
+      remainingOpen = 0;
+      hasOwner = false;
+      continue;
+    }
+    if (pairingBlocked && userRow === undefined) continue;
     if (userRow !== undefined) {
-      if (nextUser < orderedSections.length && sectionRowAt[nextUser] === index) {
+      if (pairingBlocked && nextUser < orderedSections.length && sectionRowAt[nextUser] === index
+        && orderedSections[nextUser]!.start > assignmentPairingBarrier) {
+        pairingBlocked = false;
+        assignmentPairingBarrier = -1;
+      }
+      if (!pairingBlocked && nextUser < orderedSections.length && sectionRowAt[nextUser] === index) {
         // A new request starts here; whatever ran before it is over.
         noteStarted(orderedSections[nextUser]!);
         events.push(orderedSections[nextUser++]!.event!);
@@ -1919,7 +1984,7 @@ export function drainDoubaoTranscript(
       const ambiguousOldRow = nextUser < orderedSections.length
         && sectionRowAt[nextUser] === undefined
         && ambiguousOldRowAt.get(orderedSections[nextUser]!.start) === index;
-      if (!hasOwner && ambiguousOldRow) {
+      if (!pairingBlocked && !hasOwner && ambiguousOldRow) {
         if (holdForRequestRow(nextUser, start)) break;
         // The ambiguous native occurrence never acquired positive evidence
         // within the bounded wait. Consume its section and events WITHOUT
@@ -1983,10 +2048,10 @@ export function drainDoubaoTranscript(
   }
   // A pending prompt may precede its first trajectory row by several polls.
   // Empty windows wait too: the next poll may begin with earlier work's final.
-  if (holdSectionsFrom === undefined && nextUser < orderedSections.length) {
+  if (!pairingBlocked && holdSectionsFrom === undefined && nextUser < orderedSections.length) {
     holdForRequestRow(nextUser);
   }
-  if (holdSectionsFrom === undefined) {
+  if (!pairingBlocked && holdSectionsFrom === undefined) {
     for (; nextUser < orderedSections.length; nextUser++) {
       noteStarted(orderedSections[nextUser]!);
       events.push(orderedSections[nextUser]!.event!);
@@ -1996,7 +2061,12 @@ export function drainDoubaoTranscript(
   // Park assignment bytes at a torn trailing heading, if any; every complete
   // section above has been emitted and its bytes may be committed. A section
   // held back for its request row is re-read from its own start.
-  if (holdSectionsFrom !== undefined) assignmentOffset = orderedSections[holdSectionsFrom]!.start;
+  if (pairingBlocked) {
+    // Complete sections consumed under a barrier must not be replayed as fresh
+    // prompts on the next tick. Only a genuinely torn trailing heading remains
+    // pending; a future matched request row can then re-anchor it safely.
+    assignmentOffset = trailingIncomplete ? trailingIncomplete.start : assignmentWindowEnd;
+  } else if (holdSectionsFrom !== undefined) assignmentOffset = orderedSections[holdSectionsFrom]!.start;
   else if (trailingIncomplete) assignmentOffset = trailingIncomplete.start;
   else assignmentOffset = assignmentWindowEnd;
 
@@ -2004,6 +2074,7 @@ export function drainDoubaoTranscript(
     ...(prevState.exportOnly ? { exportOnly: true } : {}),
     assignmentOffset,
     trajectoryOffset,
+    ...(pairingBlocked ? { pairingBlocked: true as const } : {}),
     ...(skipTrajectoryTail ? { skipTrajectoryTail: true } : {}),
     ...(parkedUserRow ? { parkedUserRow } : {}),
     ...(userRowsMatch ? { userRowsMatch: true } : {}),

@@ -414,6 +414,161 @@ describe('doubao-transcript bounded I/O and OOM protection', () => {
     expect(second.state.assignmentOffset).toBe(assignmentSize);
   });
 
+  it('fails closed after an oversized assignment section and re-anchors only on a later native request row', () => {
+    const root = makeTempDir('doubao-oversized-assignment-pairing-');
+    const { assignment, trajectory } = makeSession(root);
+    const giantChunk = 'a'.repeat(1024 * 1024);
+
+    writeFileSync(assignment, `## [${TS1}] 需求\n`);
+    for (let i = 0; i < 17; i++) appendFileSync(assignment, giantChunk);
+    appendFileSync(assignment, `\n${heading(TS2, 'PROMPT_B')}`);
+    writeFileSync(trajectory,
+      `${JSON.stringify({ role: 'assistant', content: 'ANSWER_A' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'ANSWER_B' })}\n`);
+
+    const first = drainDoubaoTranscript(trajectory, 0, { openTurns: 0 });
+    expect(first.events.filter(event => event.kind === 'user' || event.kind === 'assistant_final')).toEqual([]);
+    expect(first.state.pairingBlocked).toBe(true);
+    expect(first.state.assignmentOffset).toBe(statSync(assignment).size);
+    expect(first.state.trajectoryOffset).toBe(statSync(trajectory).size);
+
+    // A later exact native request row is positive occurrence evidence. It can
+    // resume pairing without reviving either suppressed historical answer.
+    appendFileSync(assignment, heading(TS3, 'REANCHOR_C'));
+    appendFileSync(trajectory,
+      `${JSON.stringify({ role: 'user', content: 'REANCHOR_C' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'ANSWER_C' })}\n`);
+    const second = drainDoubaoTranscript(trajectory, first.newOffset, {
+      state: first.state,
+      openTurns: 0,
+    });
+    expect(second.events.map(event => [event.kind, event.text])).toEqual([
+      ['user', 'REANCHOR_C'],
+      ['assistant_final', 'ANSWER_C'],
+    ]);
+    expect(second.state.pairingBlocked).toBeUndefined();
+  });
+
+  it('does not let a valid final after an oversized trajectory row close the preceding prompt', () => {
+    const root = makeTempDir('doubao-oversized-trajectory-pairing-');
+    const { assignment, trajectory } = makeSession(root);
+    const giantChunk = 'a'.repeat(1024 * 1024);
+    writeFileSync(assignment, heading(TS1, 'PROMPT_A') + heading(TS2, 'PROMPT_B'));
+    writeFileSync(trajectory, '{"role":"assistant","content":"');
+    for (let i = 0; i < 17; i++) appendFileSync(trajectory, giantChunk);
+    appendFileSync(trajectory,
+      `"}\n${JSON.stringify({ role: 'assistant', content: 'ANSWER_B' })}\n`);
+
+    const first = drainDoubaoTranscript(trajectory, 0, { openTurns: 1 });
+    expect(first.events.map(event => event.kind)).toEqual(['turn_aborted']);
+    expect(first.state.pairingBlocked).toBe(true);
+    expect(first.state.trajectoryOffset).toBe(statSync(trajectory).size);
+
+    appendFileSync(assignment, heading(TS3, 'REANCHOR_C'));
+    appendFileSync(trajectory,
+      `${JSON.stringify({ role: 'user', content: 'REANCHOR_C' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'ANSWER_C' })}\n`);
+    const second = drainDoubaoTranscript(trajectory, first.newOffset, {
+      state: first.state,
+      openTurns: 0,
+    });
+    expect(second.events.map(event => [event.kind, event.text])).toEqual([
+      ['user', 'REANCHOR_C'],
+      ['assistant_final', 'ANSWER_C'],
+    ]);
+    expect(second.state.pairingBlocked).toBeUndefined();
+  });
+
+  it('does not re-anchor on a request row from before an oversized assignment section', () => {
+    const root = makeTempDir('doubao-oversized-assignment-reanchor-order-');
+    const { assignment, trajectory } = makeSession(root);
+    const giantChunk = 'b'.repeat(1024 * 1024);
+    writeFileSync(assignment, heading(TS1, 'PROMPT_A'));
+    appendFileSync(assignment, `## [${TS2}] 需求\n`);
+    for (let i = 0; i < 17; i++) appendFileSync(assignment, giantChunk);
+    appendFileSync(assignment, `\n${heading(TS3, 'PROMPT_C')}`);
+    writeFileSync(trajectory,
+      `${JSON.stringify({ role: 'user', content: 'PROMPT_A' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'ANSWER_A' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'ANSWER_B' })}\n`
+      + `${JSON.stringify({ role: 'user', content: 'PROMPT_C' })}\n`
+      + `${JSON.stringify({ role: 'assistant', content: 'ANSWER_C' })}\n`);
+
+    const first = drainDoubaoTranscript(trajectory, 0, { openTurns: 0 });
+    expect(first.events.map(event => [event.kind, event.text])).toEqual([
+      ['user', 'PROMPT_A'],
+      ['assistant_final', 'ANSWER_A'],
+    ]);
+
+    const second = drainDoubaoTranscript(trajectory, first.newOffset, {
+      state: first.state,
+      openTurns: 0,
+    });
+    expect(second.events.map(event => [event.kind, event.text])).toEqual([
+      ['user', 'PROMPT_C'],
+      ['assistant_final', 'ANSWER_C'],
+    ]);
+    expect(second.state.pairingBlocked).toBeUndefined();
+  });
+
+  it('clears an oversized pairing barrier when trajectory starts a new generation', () => {
+    const root = makeTempDir('doubao-pairing-barrier-generation-reset-');
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(assignment, heading(TS1, 'NEW_PROMPT'));
+    const finalRow = `${JSON.stringify({ role: 'assistant', content: 'NEW_FINAL' })}\n`;
+    writeFileSync(trajectory, finalRow);
+
+    const drained = drainDoubaoTranscript(trajectory, 10_000, {
+      openTurns: 0,
+      state: {
+        assignmentOffset: 0,
+        trajectoryOffset: 10_000,
+        pairingBlocked: true,
+      },
+    });
+    expect(drained.events.map(event => [event.kind, event.text])).toEqual([
+      ['user', 'NEW_PROMPT'],
+      ['assistant_final', 'NEW_FINAL'],
+    ]);
+    expect(drained.state.pairingBlocked).toBeUndefined();
+  });
+
+  it('advances oversized skip-tail continuations and applies the 64 MiB budget on every drain', () => {
+    const root = makeTempDir('doubao-skip-tail-continuation-bounds-');
+    const { assignment, trajectory } = makeSession(root);
+    writeFileSync(assignment, '');
+    writeFileSync(trajectory, 'x'.repeat(17 * 1024 * 1024));
+
+    const first = drainDoubaoTranscript(trajectory, 0, { openTurns: 0 });
+    expect(first.state.trajectoryOffset).toBe(17 * 1024 * 1024);
+    expect(first.state.skipTrajectoryTail).toBe(true);
+
+    appendFileSync(trajectory, 'y'.repeat(1024 * 1024));
+    const second = drainDoubaoTranscript(trajectory, first.newOffset, {
+      state: first.state,
+      openTurns: 0,
+    });
+    expect(second.state.trajectoryOffset).toBe(18 * 1024 * 1024);
+    expect(second.state.skipTrajectoryTail).toBe(true);
+
+    appendFileSync(trajectory,
+      `${'z'.repeat(65 * 1024 * 1024)}\n${JSON.stringify({ role: 'assistant', content: 'AFTER_SKIP' })}\n`);
+    const third = drainDoubaoTranscript(trajectory, second.newOffset, {
+      state: second.state,
+      openTurns: 0,
+    });
+    expect(third.state.trajectoryOffset - second.state.trajectoryOffset).toBe(64 * 1024 * 1024);
+    expect(third.state.skipTrajectoryTail).toBe(true);
+
+    const fourth = drainDoubaoTranscript(trajectory, third.newOffset, {
+      state: third.state,
+      openTurns: 0,
+    });
+    expect(fourth.state.trajectoryOffset).toBe(statSync(trajectory).size);
+    expect(fourth.state.skipTrajectoryTail).toBeUndefined();
+    expect(fourth.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
   it('enforces file/preamble bounds in doubaoExportFrontier and offset/scan bounds in doubaoAssignmentHasInputSince', () => {
     const root = makeTempDir('doubao-export-bounds-');
     const { assignment, trajectory } = makeSession(root);
