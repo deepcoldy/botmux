@@ -130,6 +130,31 @@ export type EvaluateInboundBotTriggerResult =
 
 export type BotRoundConfirmAction = 'continue' | 'exempt' | 'stop';
 
+export interface ApprovedHeldMessageMeta {
+  appId: string;
+  nonce: string;
+  messageId: string;
+  chatId: string;
+  topicKey: string;
+  peerKey: string;
+  heldAt: number;
+  approvedAt: number | null;
+  approvedByUnionId: string | null;
+  approvedAction: BotRoundConfirmAction | null;
+  payload: unknown;
+}
+
+export type ApprovedHeldMessageDecision = 'allow' | 'drop' | 'drop_and_revert_grant' | 'defer';
+
+export interface ClaimApprovedHeldOptions {
+  now?: number;
+  /**
+   * Optional live policy/auth re-validator called inside the atomic SQLite claim
+   * transaction for each non-expired, non-stopped, non-reset `approved = 1` row.
+   */
+  evaluateRow?: (meta: ApprovedHeldMessageMeta) => ApprovedHeldMessageDecision;
+}
+
 export interface CoHostedPeerPolicy {
   appId: string;
   mode: ResolvedBotRoundPolicy['mode'];
@@ -295,6 +320,11 @@ export class BotRoundGuardStore {
           payload_json TEXT NOT NULL,
           held_at INTEGER NOT NULL,
           approved INTEGER NOT NULL DEFAULT 0,
+          approved_at INTEGER,
+          approved_by_union_id TEXT,
+          approved_action TEXT,
+          peer_prior_budget INTEGER,
+          peer_prior_exempt INTEGER,
           PRIMARY KEY (app_id, nonce, message_id)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_bot_round_held_topic
@@ -304,6 +334,11 @@ export class BotRoundGuardStore {
       try { db.exec('ALTER TABLE bot_round_buckets ADD COLUMN pending_coalesced INTEGER NOT NULL DEFAULT 0;'); } catch { /* already present */ }
       try { db.exec('ALTER TABLE bot_round_buckets ADD COLUMN peer_app_id TEXT;'); } catch { /* already present */ }
       try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;'); } catch { /* already present */ }
+      try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN approved_at INTEGER;'); } catch { /* already present */ }
+      try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN approved_by_union_id TEXT;'); } catch { /* already present */ }
+      try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN approved_action TEXT;'); } catch { /* already present */ }
+      try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN peer_prior_budget INTEGER;'); } catch { /* already present */ }
+      try { db.exec('ALTER TABLE bot_round_held_messages ADD COLUMN peer_prior_exempt INTEGER;'); } catch { /* already present */ }
       db.exec(`
         CREATE INDEX IF NOT EXISTS idx_bot_round_buckets_pair_pending
           ON bot_round_buckets (app_id, chat_id, topic_key, peer_app_id, pending_created_at);
@@ -783,34 +818,139 @@ export class BotRoundGuardStore {
 
   /**
    * Atomically claim and delete approved held messages for a co-hosted peer
-   * bot (called either locally in single-process tests or by the peer bot's
-   * daemon via `POST /api/bot-round-replay`).
+   * bot (called on daemon startup recovery or via `POST /api/bot-round-replay`).
+   *
+   * Enforces built-in SQLite invariants inside `BEGIN IMMEDIATE` before any
+   * row is returned:
+   *  - drops rows expired past 24h TTL (`held_at` or `approved_at`),
+   *  - drops rows already admitted or completed (at-most-once deduplication),
+   *  - drops rows whose bucket is missing, stopped/paused, or human-reset after `held_at`,
+   *  - optionally runs `options.evaluateRow` for live auth/policy re-verification
+   *    (supporting `'drop_and_revert_grant'` when an offline approval was revoked).
    */
-  claimApprovedHeldMessages(appId: string, nonce?: string): unknown[] {
+  claimApprovedHeldMessages(
+    appId: string,
+    nonce?: string,
+    options?: ClaimApprovedHeldOptions,
+  ): unknown[] {
     const a = safeToken(appId);
+    const now = options?.now ?? Date.now();
     return this.withWriteTransaction(() => {
       const rows = nonce
         ? (this.stmt(`
-            SELECT payload_json FROM bot_round_held_messages
+            SELECT nonce, message_id, chat_id, topic_key, peer_key, payload_json, held_at,
+                   approved_at, approved_by_union_id, approved_action,
+                   peer_prior_budget, peer_prior_exempt
+            FROM bot_round_held_messages
             WHERE app_id = ? AND nonce = ? AND approved = 1
             ORDER BY seq ASC
-          `).all(a, nonce) as Array<{ payload_json?: unknown }>)
+          `).all(a, nonce) as Array<Record<string, unknown>>)
         : (this.stmt(`
-            SELECT payload_json FROM bot_round_held_messages
+            SELECT nonce, message_id, chat_id, topic_key, peer_key, payload_json, held_at,
+                   approved_at, approved_by_union_id, approved_action,
+                   peer_prior_budget, peer_prior_exempt
+            FROM bot_round_held_messages
             WHERE app_id = ? AND approved = 1
             ORDER BY held_at ASC, seq ASC
-          `).all(a) as Array<{ payload_json?: unknown }>);
-      if (nonce) {
-        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND approved = 1')
-          .run(a, nonce);
-      } else {
-        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND approved = 1')
-          .run(a);
-      }
+          `).all(a) as Array<Record<string, unknown>>);
+
+      const deleteRow = (rowNonce: string, messageId: string): void => {
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 1')
+          .run(a, rowNonce, messageId);
+      };
+
       const payloads: unknown[] = [];
       for (const row of rows) {
-        if (typeof row.payload_json !== 'string') continue;
-        try { payloads.push(JSON.parse(row.payload_json)); } catch { /* ignore malformed */ }
+        const rowNonce = String(row.nonce ?? '');
+        const messageId = String(row.message_id ?? '');
+        const chatId = String(row.chat_id ?? '');
+        const topicKey = String(row.topic_key ?? '');
+        const peerKey = String(row.peer_key ?? '');
+        const heldAt = Number(row.held_at) || 0;
+        const approvedAt = row.approved_at == null ? null : Number(row.approved_at);
+        const approvedByUnionId = typeof row.approved_by_union_id === 'string' && row.approved_by_union_id
+          ? row.approved_by_union_id
+          : null;
+        const rawAction = typeof row.approved_action === 'string' ? row.approved_action : null;
+        const approvedAction: BotRoundConfirmAction | null = rawAction === 'continue' || rawAction === 'exempt' || rawAction === 'stop'
+          ? rawAction
+          : null;
+        const peerPriorBudget = row.peer_prior_budget == null ? null : Number(row.peer_prior_budget);
+        const peerPriorExempt = row.peer_prior_exempt == null ? null : Number(row.peer_prior_exempt);
+
+        if (typeof row.payload_json !== 'string') {
+          deleteRow(rowNonce, messageId);
+          continue;
+        }
+        let payload: unknown;
+        try {
+          payload = JSON.parse(row.payload_json);
+        } catch {
+          deleteRow(rowNonce, messageId);
+          continue;
+        }
+
+        // Reject rows expired past 24h TTL.
+        if (
+          now - heldAt >= BOT_ROUND_PENDING_TTL_MS
+          || (approvedAt !== null && now - approvedAt >= BOT_ROUND_PENDING_TTL_MS)
+        ) {
+          deleteRow(rowNonce, messageId);
+          continue;
+        }
+
+        // Strict at-most-once deduplication against admitted/completed ledgers.
+        const alreadyAdmitted = this.stmt(
+          'SELECT 1 FROM bot_round_admitted_turns WHERE app_id = ? AND trigger_message_id = ?',
+        ).get(a, messageId);
+        const alreadyCompleted = this.stmt(
+          'SELECT 1 FROM bot_round_completed_turns WHERE app_id = ? AND trigger_message_id = ?',
+        ).get(a, messageId);
+        if (alreadyAdmitted || alreadyCompleted) {
+          deleteRow(rowNonce, messageId);
+          continue;
+        }
+
+        // Reject rows whose bucket is missing, stopped/paused, or reset by a human after hold time.
+        const bucket = this.readBucket(a, chatId, topicKey, peerKey);
+        if (!bucket || bucket.stoppedUntilHuman || bucket.humanResetAt > heldAt) {
+          deleteRow(rowNonce, messageId);
+          continue;
+        }
+
+        const decision: ApprovedHeldMessageDecision = options?.evaluateRow
+          ? options.evaluateRow({
+              appId: a,
+              nonce: rowNonce,
+              messageId,
+              chatId,
+              topicKey,
+              peerKey,
+              heldAt,
+              approvedAt,
+              approvedByUnionId,
+              approvedAction,
+              payload,
+            })
+          : 'allow';
+
+        if (decision === 'defer') continue;
+        deleteRow(rowNonce, messageId);
+
+        if (decision === 'drop_and_revert_grant') {
+          if (approvedAt !== null && bucket.updatedAt === approvedAt) {
+            bucket.budgetRounds = peerPriorBudget;
+            if (peerPriorExempt !== null) {
+              bucket.exemptUntilHuman = peerPriorExempt === 1;
+            }
+            bucket.updatedAt = now;
+            this.upsertBucket(bucket);
+          }
+          continue;
+        }
+        if (decision === 'drop') continue;
+
+        payloads.push(payload);
       }
       return payloads;
     });
@@ -913,6 +1053,8 @@ export class BotRoundGuardStore {
     cardMessageId?: string;
     /** Live resolved policy mode for this (appId, chatId); if no longer `'confirm'`, stale cards fail closed. */
     currentPolicyMode?: BotRoundMode;
+    /** Tenant-scoped union_id of the human who clicked the card (persisted on peer approved rows for live re-validation). */
+    operatorUnionId?: string;
     /** Co-hosted peer bots in this chat for which the clicking human is also authorized. */
     coHostedPeers?: CoHostedPeerPolicy[];
     now?: number;
@@ -1012,6 +1154,8 @@ export class BotRoundGuardStore {
         for (const rawRow of peerRows) {
           const peerBucket = rowToBucket(rawRow);
           const peerBudget = peerBucket.budgetRounds ?? peer.maxRounds;
+          const priorBudget = peerBucket.budgetRounds;
+          const priorExempt = peerBucket.exemptUntilHuman ? 1 : 0;
           const hasPending = peerBucket.pendingNonce !== null;
           const nearOrAtLimit = peerBucket.completedRounds >= Math.max(1, peerBudget - 1);
           const participated = peerBucket.completedRounds > 0 || hasPending;
@@ -1042,9 +1186,9 @@ export class BotRoundGuardStore {
               this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ?')
                 .run(peerAppId, peerNonce);
             } else {
-              // Keep held messages durable (`approved = 1`) so the owning peer
-              // daemon can claim & replay them via IPC without losing messages
-              // across multi-process boundaries!
+              // Keep held messages durable (`approved = 1`) along with approver &
+              // prior-grant metadata so the owning peer daemon can re-verify live
+              // auth/policy/TTL and claim atomically either via IPC or on restart.
               const pIds = this.stmt(`
                 SELECT message_id FROM bot_round_held_messages
                 WHERE app_id = ? AND nonce = ? AND approved = 0
@@ -1062,8 +1206,19 @@ export class BotRoundGuardStore {
                   .run(peerAppId, peerNonce, id);
               }
               if (keepIds.length > 0) {
-                this.stmt('UPDATE bot_round_held_messages SET approved = 1 WHERE app_id = ? AND nonce = ? AND approved = 0')
-                  .run(peerAppId, peerNonce);
+                const approvedByUnionId = typeof input.operatorUnionId === 'string' && input.operatorUnionId.trim()
+                  ? input.operatorUnionId.trim()
+                  : null;
+                this.stmt(`
+                  UPDATE bot_round_held_messages
+                  SET approved = 1,
+                      approved_at = ?,
+                      approved_by_union_id = ?,
+                      approved_action = ?,
+                      peer_prior_budget = ?,
+                      peer_prior_exempt = ?
+                  WHERE app_id = ? AND nonce = ? AND approved = 0
+                `).run(now, approvedByUnionId, input.action, priorBudget, priorExempt, peerAppId, peerNonce);
                 peerReplayTargets.push({ appId: peerAppId, nonce: peerNonce });
               }
             }

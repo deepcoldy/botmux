@@ -77,6 +77,7 @@ import { handleSandboxSendRouteRequest, SANDBOX_SEND_ROUTE_AUTHORIZE_ROUTE } fro
 import { currentGatewayCallerOpenId } from './core/gateway-turn-caller.js';
 import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUTE } from './core/session-chat-tools.js';
 import { sessionChatAuthority } from './core/session-chat-authority.js';
+import { recoverApprovedBotRoundHeldMessages } from './im/lark/bot-round-recovery.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from './platform/binding.js';
@@ -43650,14 +43651,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // Expose the activeSessions Map (owned by daemon) to worker-pool readers,
   // so dashboard IPC and other consumers can list/lookup live sessions.
   setActiveSessionsRegistry(activeSessions);
-  setBotRoundReplayHandler((appId, payload) => {
+  const recoverApprovedBotRoundHeldMessagesForDaemon = (appId: string, nonce?: string) => {
     const handlers = botHandlers.get(appId);
-    if (!handlers?.replayMessageEvent) {
-      logger.warn(`[bot-round:${appId}] replay handler missing for IPC peer replay`);
-      return;
-    }
-    handlers.replayMessageEvent(payload);
-  });
+    return recoverApprovedBotRoundHeldMessages({
+      appId,
+      dataDir: config.session.dataDir,
+      nonce,
+      isReady: () => durableCoordinationRuntime?.mode !== 'primary' && Boolean(handlers?.replayMessageEvent),
+      replayMessageEvent: payload => handlers!.replayMessageEvent!(payload),
+    });
+  };
+  setBotRoundReplayHandler((appId, nonce) => recoverApprovedBotRoundHeldMessagesForDaemon(appId, nonce));
   registerPinStreamingCardChangeHandler(reconcileBotStreamingCardPins);
   registerFollowUpReplyChangeHandler((larkAppId, enabled) => {
     broadcastFollowUpReplyToWorkers(activeSessions.values(), larkAppId, enabled);
@@ -45944,6 +45948,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   startHookAskReclaim();
 
   for (const startDispatcher of startEventDispatchers) startDispatcher();
+  // Automatically recover co-hosted approved bot-round held messages persisted
+  // while this daemon was offline, once identity resolution, session restore,
+  // and `handlers.replayMessageEvent` are all ready. Atomic SQLite claiming
+  // prevents duplicates against concurrent `/api/bot-round-replay` IPC calls.
+  if (!cfg.apiOnly && durableCoordinationRuntime?.mode !== 'primary') {
+    const recovered = recoverApprovedBotRoundHeldMessagesForDaemon(cfg.larkAppId);
+    if (recovered.replayed > 0) {
+      logger.info(`[bot-round:${cfg.larkAppId}] recovered ${recovered.replayed} approved held message(s) on startup`);
+    }
+  }
   if (!cfg.apiOnly) void closeSessionsInGoneChatsOnStartup({ larkAppId: cfg.larkAppId, activeSessions });
   if (externalAuthorizationCoordinator) {
     await externalAuthorizationCoordinator.recoverHeld();

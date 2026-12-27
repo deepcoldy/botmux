@@ -357,7 +357,10 @@ describe('Multi-process co-hosted bot-round-guard & authenticated loopback IPC',
 
     // Process A receives round 11 right after -> coalesces with Process B's confirmed card
     // in shared SQLite (NO second confirm card emitted; message held for IPC wakeup!).
-    const heldForA = { message: { message_id: 'om_ba_11', content: '{"text":"round 11 -> A"}' } };
+    const heldForA = {
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_beta_in_a', union_id: 'on_bot_beta' } },
+      message: { message_id: 'om_ba_11', chat_id: chatId, root_id: rootId, content: '{"text":"round 11 -> A"}' },
+    };
     const hitA = await procA.rpc('inbound_bot_trigger', {
       chatId, rootId,
       senderOpenId: 'ou_beta_in_a',
@@ -797,8 +800,13 @@ describe('Multi-process co-hosted bot-round-guard & authenticated loopback IPC',
         chatId: chat, rootId: topic1, senderOpenId: 'ou_a_in_b', senderUnionId: 'on_sec_a', messageId: 'om_i_ab2', payload: { pair: 't1_B' },
       });
       // Bot A <-> Bot B in topic1 coalesces with Bot B's card
+      const heldT1FromB = {
+        pair: 't1_A_from_B',
+        sender: { sender_type: 'app', sender_id: { open_id: 'ou_b_in_a', union_id: 'on_sec_b' } },
+        message: { message_id: 'om_i_ba2', chat_id: chat, root_id: topic1 },
+      };
       await procA.rpc('inbound_bot_trigger', {
-        chatId: chat, rootId: topic1, senderOpenId: 'ou_b_in_a', senderUnionId: 'on_sec_b', messageId: 'om_i_ba2', payload: { pair: 't1_A_from_B' },
+        chatId: chat, rootId: topic1, senderOpenId: 'ou_b_in_a', senderUnionId: 'on_sec_b', messageId: 'om_i_ba2', payload: heldT1FromB,
       });
       // Bot A <-> Bot C in topic1 MUST NOT coalesce (emits its own card!)
       await procA.rpc('inbound_bot_trigger', {
@@ -834,7 +842,7 @@ describe('Multi-process co-hosted bot-round-guard & authenticated loopback IPC',
         s => s.ipcReplays.length >= 1,
       );
       expect(stateAT1B.ipcReplays).toHaveLength(1);
-      expect(stateAT1B.ipcReplays[0].payload).toEqual({ pair: 't1_A_from_B' });
+      expect(stateAT1B.ipcReplays[0].payload).toEqual(heldT1FromB);
       expect(stateAT1B.bucket?.budgetRounds).toBe(2);
 
       // Verify all 3 non-participating buckets on Process A remain 100% UNTOUCHED!

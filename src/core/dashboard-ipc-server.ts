@@ -476,7 +476,6 @@ import {
   updateBotGroupChatPolicy,
   updateChatGroupChatPolicy,
 } from '../services/group-chat-policy-store.js';
-import { getBotRoundGuardStore } from '../services/bot-round-guard.js';
 
 import * as chatFirstSeenStore from '../services/chat-first-seen-store.js';
 import * as scheduler from './scheduler.js';
@@ -20388,15 +20387,22 @@ botConfigPutRoute<{ botLoopBreaker?: unknown }>('/api/bot-bot-loop-breaker', 'bo
   respond: value => ({ ok: true, botLoopBreaker: value ?? null }),
 });
 
-let botRoundReplayHandler: ((larkAppId: string, payload: unknown) => void) | undefined;
+export type BotRoundReplayHandler = (
+  larkAppId: string,
+  nonce?: string,
+) => { ready: boolean; replayed: number };
 
-export function setBotRoundReplayHandler(fn: (larkAppId: string, payload: unknown) => void): void {
+let botRoundReplayHandler: BotRoundReplayHandler | undefined;
+
+export function setBotRoundReplayHandler(fn: BotRoundReplayHandler): void {
   botRoundReplayHandler = fn;
 }
 
 // Cross-daemon wakeup for co-hosted peer bots whose coalesced held messages
-// were approved by a sibling bot's round confirmation card. Claims approved
-// rows atomically from the shared SQLite guard store and replays locally.
+// were approved by a sibling bot's round confirmation card. Delegates to the
+// daemon's ready-checked recovery handler so unready receivers return 503
+// WITHOUT deleting approved rows from SQLite, while ready receivers re-verify
+// live auth/policy/TTL and claim atomically via BEGIN IMMEDIATE.
 ipcRoute('POST', '/api/bot-round-replay', requireBoundBot(async (req, res) => {
   let body: unknown = {};
   try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
@@ -20406,16 +20412,11 @@ ipcRoute('POST', '/api/bot-round-replay', requireBoundBot(async (req, res) => {
   if (!botRoundReplayHandler) {
     return jsonRes(res, 503, { ok: false, error: 'replay_handler_not_ready' });
   }
-  const store = getBotRoundGuardStore(config.session.dataDir);
-  const payloads = store.claimApprovedHeldMessages(cachedLarkAppId, nonce);
-  for (const payload of payloads) {
-    try {
-      botRoundReplayHandler(cachedLarkAppId, payload);
-    } catch (err) {
-      logger.warn(`[bot-round:${cachedLarkAppId}] IPC peer replay failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+  const result = botRoundReplayHandler(cachedLarkAppId, nonce);
+  if (!result.ready) {
+    return jsonRes(res, 503, { ok: false, error: 'replay_handler_not_ready' });
   }
-  return jsonRes(res, 200, { ok: true, replayed: payloads.length });
+  return jsonRes(res, 200, { ok: true, replayed: result.replayed });
 }, NOT_BOUND_BODY.okFalse));
 
 // Per-bot default group chat policy (talk-only free talk for humans/bots +

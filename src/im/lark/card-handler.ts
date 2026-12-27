@@ -69,8 +69,9 @@ import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand, isK
 import { isBotAdmin } from './grant-owner.js';
 import { hasConfiguredGroupFreeTalk, resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
-import { handleBotRoundConfirmCardAction, isBotRoundConfirmAction } from './bot-round-confirm-card.js';
-import { getBotRoundGuardStore, type CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
+import { handleBotRoundConfirmCardActionAsync, isBotRoundConfirmAction } from './bot-round-confirm-card.js';
+import { recoverApprovedBotRoundHeldMessages } from './bot-round-recovery.js';
+import type { CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
 import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId, resolveCardKitId, replaceCardElement } from './client.js';
@@ -3147,7 +3148,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const enrichedData = resolvedUnionId && data.operator && !data.operator.union_id
       ? { ...data, operator: { ...data.operator, union_id: resolvedUnionId } }
       : data;
-    return handleBotRoundConfirmCardAction(enrichedData, larkAppId, {
+    return await handleBotRoundConfirmCardActionAsync(enrichedData, larkAppId, {
       dataDir: config.session.dataDir,
       isAuthorizedHuman: ({ larkAppId: appId, chatId, operatorOpenId: opOpenId, operatorUnionId }) => {
         if (isKnownPeerBot(config.session.dataDir, appId, opOpenId)) return false;
@@ -3214,26 +3215,44 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         return peers;
       },
-      notifyPeerReplay: (peerAppId, nonce) => {
-        // Same-process (tests or multi-bot process): claim and replay directly.
+      notifyPeerReplay: async (peerAppId, nonce) => {
+        // Same-process (tests or multi-bot process): validate, claim, and replay directly.
         if (deps.canReplayLocally?.(peerAppId) && deps.replayGrantedMessage) {
-          const store = getBotRoundGuardStore(config.session.dataDir);
-          for (const payload of store.claimApprovedHeldMessages(peerAppId, nonce)) {
-            try { deps.replayGrantedMessage(payload, peerAppId); } catch { /* logged by dispatcher */ }
-          }
-          return;
+          recoverApprovedBotRoundHeldMessages({
+            appId: peerAppId,
+            dataDir: config.session.dataDir,
+            nonce,
+            isReady: () => true,
+            replayMessageEvent: payload => deps.replayGrantedMessage!(payload, peerAppId),
+          });
+          return 'replayed';
         }
         // Separate daemon process: trigger the owning peer daemon via authenticated
-        // loopback IPC so it claims and replays its own approved held rows safely.
+        // loopback IPC (bounded 500ms timeout to preserve Feishu's 3s card SLA).
+        // If offline/unready, approved rows remain durable in SQLite for automatic
+        // re-verified recovery when the peer comes back online.
         const peerDaemon = listOnlineDaemons(config.session.dataDir).find(d => d.larkAppId === peerAppId);
-        if (!peerDaemon) return;
-        void fetchDaemonIpc(peerDaemon.ipcPort, '/api/bot-round-replay', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ nonce }),
-        }).catch(err => {
+        if (!peerDaemon) {
+          logger.info(
+            `[bot-round:${larkAppId}] co-hosted peer ${peerAppId} is offline; `
+            + `approved held message(s) persisted for automatic recovery on restart`,
+          );
+          return 'deferred_offline';
+        }
+        try {
+          const res = await fetchDaemonIpc(peerDaemon.ipcPort, '/api/bot-round-replay', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ nonce }),
+            signal: AbortSignal.timeout(500),
+          });
+          if (res.ok) return 'replayed';
+          logger.warn(`[bot-round:${larkAppId}] peer replay IPC returned HTTP ${res.status} for ${peerAppId}; deferred for automatic recovery`);
+          return 'deferred_offline';
+        } catch (err) {
           logger.warn(`[bot-round:${larkAppId}] peer replay IPC trigger failed for ${peerAppId}: ${err instanceof Error ? err.message : String(err)}`);
-        });
+          return 'deferred_offline';
+        }
       },
       replayHeldMessage: deps.replayGrantedMessage,
     });

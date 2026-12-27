@@ -115,21 +115,32 @@ export function buildBotRoundResultCard(input: {
   newBudget?: number;
   continueStep?: number;
   peerName?: string;
+  /** Number of co-hosted peer bots with approved held messages that were offline/not ready for immediate wakeup. */
+  peerDeferredCount?: number;
   locale?: Locale;
 }): Record<string, unknown> {
   const loc = input.locale;
   const peerLabel = escapeMd((input.peerName ?? '').trim() || '');
+  const peerDeferred = (input.peerDeferredCount ?? 0) > 0;
   let content: string;
   let template: 'green' | 'grey' = 'green';
 
   if (input.action === 'continue') {
-    content = t('card.bot_round.result_continue', {
-      peer: peerLabel,
-      step: input.continueStep ?? 10,
-      budget: input.newBudget ?? (input.completedRounds + (input.continueStep ?? 10)),
-    }, loc);
+    content = t(
+      peerDeferred ? 'card.bot_round.result_continue_peer_offline' : 'card.bot_round.result_continue',
+      {
+        peer: peerLabel,
+        step: input.continueStep ?? 10,
+        budget: input.newBudget ?? (input.completedRounds + (input.continueStep ?? 10)),
+      },
+      loc,
+    );
   } else if (input.action === 'exempt') {
-    content = t('card.bot_round.result_exempt', { peer: peerLabel }, loc);
+    content = t(
+      peerDeferred ? 'card.bot_round.result_exempt_peer_offline' : 'card.bot_round.result_exempt',
+      { peer: peerLabel },
+      loc,
+    );
   } else {
     template = 'grey';
     content = t('card.bot_round.result_stop', { peer: peerLabel }, loc);
@@ -157,6 +168,8 @@ export function buildBotRoundPauseNoticeText(input: {
   return t('bot_round.paused_notice', { peer, limit: input.limit }, input.locale);
 }
 
+export type PeerReplayNotifyOutcome = 'replayed' | 'deferred_offline';
+
 export interface BotRoundCardActionDeps {
   dataDir: string;
   store?: BotRoundGuardStore;
@@ -176,7 +189,7 @@ export interface BotRoundCardActionDeps {
   /** Optional live policy mode lookup; rejects stale cards when mode is no longer `'confirm'`. */
   getCurrentPolicyMode?(larkAppId: string, chatId: string): BotRoundMode | undefined;
   /** Optional cross-daemon trigger to wake a co-hosted peer bot to claim & replay its approved held rows. */
-  notifyPeerReplay?(peerAppId: string, nonce: string): void;
+  notifyPeerReplay?(peerAppId: string, nonce: string): PeerReplayNotifyOutcome | void | Promise<PeerReplayNotifyOutcome | void>;
   replayHeldMessage?(payload: unknown, larkAppId: string): void;
   localeForBot?: (larkAppId: string) => Locale;
   now?: () => number;
@@ -196,19 +209,22 @@ function mapActionToGuardOp(action: string): BotRoundConfirmAction | null {
   return null;
 }
 
-/**
- * Handle a Feishu interactive card click on a bot-round confirmation card.
- * Returns either a `{ toast }` error/rejection or an in-place updated card object.
- */
-export function handleBotRoundConfirmCardAction(
+function settleBotRoundCardCore(
   data: BotRoundCardActionData,
   larkAppId: string,
   deps: BotRoundCardActionDeps,
-): any {
+):
+  | { kind: 'immediate'; response: any }
+  | {
+      kind: 'settled';
+      loc: Locale;
+      store: BotRoundGuardStore;
+      result: Extract<ReturnType<BotRoundGuardStore['resolveConfirmAction']>, { ok: true }>;
+    } {
   const value = data.action?.value;
   const rawAction = typeof value?.action === 'string' ? value.action : '';
   const op = mapActionToGuardOp(rawAction);
-  if (!op) return undefined;
+  if (!op) return { kind: 'immediate', response: undefined };
 
   const loc = (deps.localeForBot ?? localeForBot)(larkAppId);
   const appId = typeof value?.app_id === 'string' ? value.app_id : '';
@@ -218,17 +234,17 @@ export function handleBotRoundConfirmCardAction(
   const nonce = typeof value?.nonce === 'string' ? value.nonce : '';
 
   if (!appId || !chatId || !topicKey || !peerKey || !nonce || appId !== larkAppId) {
-    return { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } };
+    return { kind: 'immediate', response: { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } } };
   }
 
   const contextChatId = data.context?.open_chat_id;
   if (contextChatId && contextChatId !== chatId) {
-    return { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } };
+    return { kind: 'immediate', response: { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } } };
   }
 
   const operatorOpenId = data.operator?.open_id;
   if (!operatorOpenId || !operatorOpenId.startsWith('ou_')) {
-    return { toast: { type: 'error', content: t('card.bot_round.toast_unauthorized', undefined, loc) } };
+    return { kind: 'immediate', response: { toast: { type: 'error', content: t('card.bot_round.toast_unauthorized', undefined, loc) } } };
   }
 
   if (!deps.isAuthorizedHuman({
@@ -237,7 +253,7 @@ export function handleBotRoundConfirmCardAction(
     operatorOpenId,
     operatorUnionId: data.operator?.union_id,
   })) {
-    return { toast: { type: 'error', content: t('card.bot_round.toast_unauthorized', undefined, loc) } };
+    return { kind: 'immediate', response: { toast: { type: 'error', content: t('card.bot_round.toast_unauthorized', undefined, loc) } } };
   }
 
   const cardMessageId = data.open_message_id ?? data.context?.open_message_id;
@@ -258,12 +274,13 @@ export function handleBotRoundConfirmCardAction(
     action: op,
     cardMessageId,
     currentPolicyMode,
+    operatorUnionId: data.operator?.union_id,
     coHostedPeers,
     now: deps.now?.(),
   });
 
   if (!result.ok) {
-    return { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } };
+    return { kind: 'immediate', response: { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } } };
   }
 
   if (result.heldPayloads.length > 0 && deps.replayHeldMessage) {
@@ -275,14 +292,33 @@ export function handleBotRoundConfirmCardAction(
       }
     }
   }
+  return { kind: 'settled', loc, store, result };
+}
+
+/**
+ * Synchronous handler for Feishu interactive card clicks (unit tests / sync callers).
+ */
+export function handleBotRoundConfirmCardAction(
+  data: BotRoundCardActionData,
+  larkAppId: string,
+  deps: BotRoundCardActionDeps,
+): any {
+  const settled = settleBotRoundCardCore(data, larkAppId, deps);
+  if (settled.kind === 'immediate') return settled.response;
+  const { loc, store, result } = settled;
+
+  let peerDeferredCount = 0;
   if (result.peerReplayTargets && result.peerReplayTargets.length > 0) {
     for (const target of result.peerReplayTargets) {
       if (deps.notifyPeerReplay) {
         try {
-          deps.notifyPeerReplay(target.appId, target.nonce);
-        } catch { /* best effort cross-daemon wakeup; rows stay durable in SQLite */ }
+          const outcome = deps.notifyPeerReplay(target.appId, target.nonce);
+          if (outcome === 'deferred_offline') peerDeferredCount += 1;
+        } catch {
+          peerDeferredCount += 1;
+        }
       } else if (deps.replayHeldMessage) {
-        const peerPayloads = store.claimApprovedHeldMessages(target.appId, target.nonce);
+        const peerPayloads = store.claimApprovedHeldMessages(target.appId, target.nonce, { now: deps.now?.() });
         for (const payload of peerPayloads) {
           try {
             deps.replayHeldMessage(payload, target.appId);
@@ -298,6 +334,53 @@ export function handleBotRoundConfirmCardAction(
     newBudget: result.newBudget,
     continueStep: result.continueStep,
     peerName: result.peerName,
+    peerDeferredCount,
+    locale: loc,
+  });
+}
+
+/**
+ * Async handler used by production `card-handler.ts`: awaits bounded loopback
+ * peer wakeup so the returned result card accurately reports when a co-hosted
+ * peer bot is offline/unready and deferred for automatic recovery on restart.
+ */
+export async function handleBotRoundConfirmCardActionAsync(
+  data: BotRoundCardActionData,
+  larkAppId: string,
+  deps: BotRoundCardActionDeps,
+): Promise<any> {
+  const settled = settleBotRoundCardCore(data, larkAppId, deps);
+  if (settled.kind === 'immediate') return settled.response;
+  const { loc, store, result } = settled;
+
+  let peerDeferredCount = 0;
+  if (result.peerReplayTargets && result.peerReplayTargets.length > 0) {
+    for (const target of result.peerReplayTargets) {
+      if (deps.notifyPeerReplay) {
+        try {
+          const outcome = await deps.notifyPeerReplay(target.appId, target.nonce);
+          if (outcome === 'deferred_offline') peerDeferredCount += 1;
+        } catch {
+          peerDeferredCount += 1;
+        }
+      } else if (deps.replayHeldMessage) {
+        const peerPayloads = store.claimApprovedHeldMessages(target.appId, target.nonce, { now: deps.now?.() });
+        for (const payload of peerPayloads) {
+          try {
+            deps.replayHeldMessage(payload, target.appId);
+          } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  return buildBotRoundResultCard({
+    action: result.action,
+    completedRounds: result.completedRounds,
+    newBudget: result.newBudget,
+    continueStep: result.continueStep,
+    peerName: result.peerName,
+    peerDeferredCount,
     locale: loc,
   });
 }

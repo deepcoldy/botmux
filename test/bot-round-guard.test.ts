@@ -720,4 +720,56 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
       .toBe('allow');
     expect(botRoundTopicKey('oc_g1', undefined)).toBe('chat:oc_g1');
   });
+
+  it('enforces TTL, human-reset, stopped, dedup, and grant-revert invariants inside atomic claimApprovedHeldMessages', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 13_000_000;
+    const setupApprovedPeer = (topic: string, msgSuffix: string) => {
+      store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_cl', rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: `om_a1_${msgSuffix}`, policy: p1, now: t0 });
+      store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: `om_a1_${msgSuffix}`, replyMessageId: `om_ar1_${msgSuffix}`, now: t0 + 5 });
+      store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_cl', rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: `om_b1_${msgSuffix}`, policy: p1, now: t0 + 5 });
+      store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: `om_b1_${msgSuffix}`, replyMessageId: `om_br1_${msgSuffix}`, now: t0 + 10 });
+
+      const cA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_cl', rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: `om_a2_${msgSuffix}`, policy: p1, payload: { a: msgSuffix }, now: t0 + 20 });
+      if (cA.decision !== 'confirm_new') throw new Error('expected confirm_new');
+      store.attachPendingCardMessageId('cli_a', 'oc_cl', cA.topicKey, 'ou_b', cA.nonce, `om_card_${msgSuffix}`);
+      const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_cl', rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: `om_b2_${msgSuffix}`, policy: p1, payload: { b: msgSuffix }, now: t0 + 25 });
+      if (cB.decision !== 'confirm_new') throw new Error('expected coalesced confirm_new');
+      const res = store.resolveConfirmAction({
+        appId: 'cli_a', chatId: 'oc_cl', topicKey: cA.topicKey, peerKey: 'ou_b', nonce: cA.nonce,
+        action: 'continue', cardMessageId: `om_card_${msgSuffix}`, operatorUnionId: 'on_admin',
+        coHostedPeers: [{ appId: 'cli_b', mode: 'confirm', maxRounds: 1 }], now: t0 + 50,
+      });
+      if (!res.ok) throw new Error('expected ok');
+      return cB.nonce;
+    };
+
+    // 1) Expired past 24h TTL -> claimed returns [] and deletes row
+    const nonceExp = setupApprovedPeer('om_cl_exp', 'exp');
+    expect(store.claimApprovedHeldMessages('cli_b', nonceExp, { now: t0 + 50 + BOT_ROUND_PENDING_TTL_MS + 1 })).toEqual([]);
+    expect(store.countHeldMessages('cli_b', nonceExp)).toBe(0);
+
+    // 2) drop_and_revert_grant -> deletes row AND reverts offline budget bump on bucket
+    const nonceRev = setupApprovedPeer('om_cl_rev', 'rev');
+    expect(store.inspectBucket('cli_b', 'oc_cl', 'om_cl_rev', 'ou_a')?.budgetRounds).toBe(2);
+    expect(store.claimApprovedHeldMessages('cli_b', nonceRev, {
+      now: t0 + 100,
+      evaluateRow: meta => {
+        expect(meta.approvedByUnionId).toBe('on_admin');
+        expect(meta.approvedAction).toBe('continue');
+        return 'drop_and_revert_grant';
+      },
+    })).toEqual([]);
+    expect(store.inspectBucket('cli_b', 'oc_cl', 'om_cl_rev', 'ou_a')?.budgetRounds).toBeNull();
+    expect(store.countHeldMessages('cli_b', nonceRev)).toBe(0);
+
+    // 3) defer leaves row untouched for later claim
+    const nonceDef = setupApprovedPeer('om_cl_def', 'def');
+    expect(store.claimApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 100, evaluateRow: () => 'defer' })).toEqual([]);
+    expect(store.countHeldMessages('cli_b', nonceDef)).toBe(1);
+    expect(store.claimApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 120, evaluateRow: () => 'allow' })).toEqual([{ b: 'def' }]);
+    expect(store.countHeldMessages('cli_b', nonceDef)).toBe(0);
+    // Second claim is strictly empty (at-most-once)
+    expect(store.claimApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 130 })).toEqual([]);
+  });
 });

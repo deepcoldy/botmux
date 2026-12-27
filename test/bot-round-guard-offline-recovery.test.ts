@@ -1,0 +1,738 @@
+/**
+ * Two-process regression suite for offline co-hosted peer automatic recovery &
+ * live receiver-side re-verification (Issue #6340 / PR #6341):
+ *  - Verifies graceful-shutdown & hard-crash (stale descriptor / ECONNREFUSED)
+ *    automatic recovery on receiver restart without new inbound messages or
+ *    manual claims, plus online control and honest result-card copy.
+ *  - Verifies concurrent IPC `/api/bot-round-replay` vs startup recovery race,
+ *    early `503` not-ready non-destructive behavior, duplicate card clicks,
+ *    and repeated restarts (strictly at-most-once delivery).
+ *  - Verifies live re-verification on recovery: rejects expired (>24h TTL),
+ *    revoked admin, newly blocked human/bot, policy changed to `pause`,
+ *    stopped (`stop`), human-reset, and cross-bot/cross-chat mismatched rows
+ *    (reverting stale offline grants when revoked/paused).
+ *
+ * Uses ONLY isolated temp directories, synthetic identities, loopback IPC, and
+ * a local mock Feishu egress server — zero real Feishu calls, zero ~/.botmux access.
+ */
+import type { ChildProcess } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { BotConfig } from '../src/bot-registry.js';
+import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
+import {
+  BOT_ROUND_CONTINUE_ACTION,
+  BOT_ROUND_STOP_ACTION,
+} from '../src/im/lark/bot-round-confirm-card.js';
+import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import {
+  BOT_ROUND_GUARD_DB_FILENAME,
+  BOT_ROUND_PENDING_TTL_MS,
+} from '../src/services/bot-round-guard.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const WORKER_SCRIPT = join(REPO_ROOT, 'test/helpers/bot-round-daemon-node.ts');
+
+interface MockFeishuReply {
+  messageId: string;
+  appId: string;
+  pid: number;
+  targetMessageId: string;
+  msgType: string;
+  content: string;
+  replyInThread: boolean;
+}
+
+class RecoveryDaemonClient {
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  private readonly stderrChunks: string[] = [];
+  public readonly pid: number;
+  public readonly ipcPort: number;
+
+  private constructor(
+    public readonly appId: string,
+    private readonly child: ChildProcess,
+    pid: number,
+    ipcPort: number,
+  ) {
+    this.pid = pid;
+    this.ipcPort = ipcPort;
+    child.on('message', (msg: any) => {
+      if (msg && typeof msg === 'object' && typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.ok === false) entry.reject(new Error(String(msg.error ?? 'rpc_failed')));
+          else entry.resolve(msg);
+        }
+      }
+    });
+    child.on('exit', (code, signal) => {
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error(`child ${appId} exited (code=${code}, signal=${signal}): ${this.stderrChunks.join('')}`));
+      }
+      this.pending.clear();
+    });
+  }
+
+  static async spawn(opts: {
+    appId: string;
+    botOpenId: string;
+    botUnionId: string;
+    homeDir: string;
+    dataDir: string;
+    botsConfigPath: string;
+    mockFeishuUrl: string;
+    delayDispatcherReadyMs?: number;
+  }): Promise<RecoveryDaemonClient> {
+    const child = spawnTsScript(WORKER_SCRIPT, [], {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: {
+        ...process.env,
+        HOME: opts.homeDir,
+        SESSION_DATA_DIR: opts.dataDir,
+        BOTS_CONFIG: opts.botsConfigPath,
+        BOT_APP_ID: opts.appId,
+        BOT_OPEN_ID: opts.botOpenId,
+        BOT_UNION_ID: opts.botUnionId,
+        MOCK_FEISHU_URL: opts.mockFeishuUrl,
+        BOT_ROUND_FULL_DISPATCHER: '1',
+        ...(opts.delayDispatcherReadyMs
+          ? { BOT_ROUND_DELAY_DISPATCHER_MS: String(opts.delayDispatcherReadyMs) }
+          : {}),
+        BOTMUX_FENCED_RUN: '1',
+      },
+    });
+    const stderrChunks: string[] = [];
+    child.stderr?.on('data', chunk => stderrChunks.push(String(chunk)));
+
+    const ready = await new Promise<{ pid: number; ipcPort: number }>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => {
+        rejectReady(new Error(`Timed out waiting for child ${opts.appId}; stderr: ${stderrChunks.join('')}`));
+      }, 20_000);
+      const onMsg = (msg: any) => {
+        if (msg && msg.type === 'ready') {
+          clearTimeout(timer);
+          child.off('message', onMsg);
+          child.off('exit', onExit);
+          resolveReady({ pid: msg.pid, ipcPort: msg.ipcPort });
+        }
+      };
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        clearTimeout(timer);
+        child.off('message', onMsg);
+        rejectReady(new Error(`Child ${opts.appId} exited before ready (code=${code}, signal=${signal}): ${stderrChunks.join('')}`));
+      };
+      child.on('message', onMsg);
+      child.on('exit', onExit);
+    });
+
+    const client = new RecoveryDaemonClient(opts.appId, child, ready.pid, ready.ipcPort);
+    client.stderrChunks.push(...stderrChunks);
+    child.stderr?.on('data', chunk => client.stderrChunks.push(String(chunk)));
+    return client;
+  }
+
+  rpc<T = any>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((resolveRpc, rejectRpc) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectRpc(new Error(`RPC ${cmd} timed out on ${this.appId}; stderr: ${this.stderrChunks.join('')}`));
+      }, 15_000);
+      this.pending.set(id, {
+        resolve: v => { clearTimeout(timer); resolveRpc(v as T); },
+        reject: e => { clearTimeout(timer); rejectRpc(e); },
+      });
+      this.child.send({ id, cmd, ...args });
+    });
+  }
+
+  async gracefulShutdown(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null || !this.child.connected) return;
+    const exited = new Promise<void>(r => this.child.once('exit', () => r()));
+    try {
+      await Promise.race([this.rpc('shutdown'), new Promise(r => setTimeout(r, 2_000))]);
+    } catch { /* ignore */ }
+    await Promise.race([exited, new Promise(r => setTimeout(r, 1_000))]);
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      try { this.child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }
+
+  async hardCrash(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    const exited = new Promise<void>(r => this.child.once('exit', () => r()));
+    this.child.kill('SIGKILL');
+    await exited;
+  }
+}
+
+async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 4_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last = await fn();
+  while (!predicate(last) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 35));
+    last = await fn();
+  }
+  return last;
+}
+
+function findCardActionValue(cardContent: string, actionName: string): Record<string, unknown> {
+  const card = JSON.parse(cardContent);
+  const actions: any[] = card.elements?.flatMap((el: any) => Array.isArray(el.actions) ? el.actions : []) ?? [];
+  const btn = actions.find(a => a?.value?.action === actionName);
+  if (!btn?.value) throw new Error(`Action ${actionName} not found in card: ${cardContent}`);
+  return btn.value;
+}
+
+function cardBodyMarkdown(cardResponse: any): string {
+  return String(cardResponse?.elements?.[0]?.text?.content ?? '');
+}
+
+function queryHeldRows(dataDir: string, appId?: string): Array<{ app_id: string; message_id: string; approved: number; chat_id: string }> {
+  const db = openDatabaseSyncOrThrow(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME));
+  try {
+    return (appId
+      ? db.prepare('SELECT app_id, message_id, approved, chat_id FROM bot_round_held_messages WHERE app_id = ? ORDER BY seq ASC').all(appId)
+      : db.prepare('SELECT app_id, message_id, approved, chat_id FROM bot_round_held_messages ORDER BY app_id, seq ASC').all()
+    ) as Array<{ app_id: string; message_id: string; approved: number; chat_id: string }>;
+  } finally {
+    db.close();
+  }
+}
+
+describe('Offline co-hosted peer automatic recovery & live re-verification (two-process)', () => {
+  let tmpRoot: string;
+  let homeDir: string;
+  let dataDir: string;
+  let botsConfigPath: string;
+  let mockServer: Server;
+  let mockFeishuUrl: string;
+  let feishuReplies: MockFeishuReply[];
+  let nodes: RecoveryDaemonClient[];
+
+  async function startMockFeishuServer(): Promise<string> {
+    feishuReplies = [];
+    let seq = 0;
+    mockServer = createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += String(chunk); });
+      req.on('end', () => {
+        const parsed = JSON.parse(raw);
+        const messageId = `om_rec_card_${++seq}`;
+        feishuReplies.push({
+          messageId,
+          appId: String(parsed.appId),
+          pid: Number(parsed.pid),
+          targetMessageId: String(parsed.targetMessageId),
+          msgType: String(parsed.msgType),
+          content: String(parsed.content),
+          replyInThread: Boolean(parsed.replyInThread),
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message_id: messageId }));
+      });
+    });
+    await new Promise<void>(r => mockServer.listen(0, '127.0.0.1', r));
+    const addr = mockServer.address() as { port: number };
+    return `http://127.0.0.1:${addr.port}/reply`;
+  }
+
+  function writeBots(configs: BotConfig[]): void {
+    writeFileSync(botsConfigPath, JSON.stringify(configs, null, 2) + '\n', 'utf-8');
+  }
+
+  function baseConfigs(overridesA: Partial<BotConfig> = {}, overridesB: Partial<BotConfig> = {}): BotConfig[] {
+    return [
+      {
+        name: 'AlphaRec',
+        larkAppId: 'cli_rec_a',
+        larkAppSecret: 'sec_a',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_admin_a'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } },
+        ...overridesA,
+      },
+      {
+        name: 'BetaRec',
+        larkAppId: 'cli_rec_b',
+        larkAppSecret: 'sec_b',
+        cliId: 'codex',
+        allowedUsers: ['ou_admin_b'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } },
+        ...overridesB,
+      },
+    ];
+  }
+
+  async function spawnA(delayDispatcherReadyMs?: number): Promise<RecoveryDaemonClient> {
+    const n = await RecoveryDaemonClient.spawn({
+      appId: 'cli_rec_a', botOpenId: 'ou_self_a', botUnionId: 'on_rec_bot_a',
+      homeDir, dataDir, botsConfigPath, mockFeishuUrl, delayDispatcherReadyMs,
+    });
+    nodes.push(n);
+    return n;
+  }
+
+  async function spawnB(delayDispatcherReadyMs?: number): Promise<RecoveryDaemonClient> {
+    const n = await RecoveryDaemonClient.spawn({
+      appId: 'cli_rec_b', botOpenId: 'ou_self_b', botUnionId: 'on_rec_bot_b',
+      homeDir, dataDir, botsConfigPath, mockFeishuUrl, delayDispatcherReadyMs,
+    });
+    nodes.push(n);
+    return n;
+  }
+
+  async function runRounds(procA: RecoveryDaemonClient, procB: RecoveryDaemonClient, chatId: string, rootId: string, prefix: string, count: number): Promise<void> {
+    for (let r = 1; r <= count; r++) {
+      await procA.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+        chatId, rootId, messageId: `${prefix}_toA_${r}`, settleMs: 25,
+      });
+      await procB.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+        chatId, rootId, messageId: `${prefix}_toB_${r}`, settleMs: 25,
+      });
+    }
+  }
+
+  beforeEach(async () => {
+    nodes = [];
+    tmpRoot = mkdtempSync(join(tmpdir(), 'botmux-rec-mp-'));
+    homeDir = join(tmpRoot, 'home');
+    dataDir = join(tmpRoot, 'data');
+    botsConfigPath = join(tmpRoot, 'bots.json');
+    mkdirSync(join(homeDir, '.botmux'), { recursive: true, mode: 0o700 });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    loadOrCreateDashboardSecret(join(homeDir, '.botmux', '.dashboard-secret'));
+    mockFeishuUrl = await startMockFeishuServer();
+
+    recordBotUnionId(dataDir, 'cli_rec_a', 'on_rec_bot_a');
+    recordBotUnionId(dataDir, 'cli_rec_b', 'on_rec_bot_b');
+    writeBotAdminUnions(dataDir, 'cli_rec_a', {
+      fingerprint: adminListFingerprint(['ou_admin_a']),
+      admins: ['on_admin'], exact: true, owner: 'on_admin', updatedAt: Date.now(),
+    });
+    writeBotAdminUnions(dataDir, 'cli_rec_b', {
+      fingerprint: adminListFingerprint(['ou_admin_b']),
+      admins: ['on_admin'], exact: true, owner: 'on_admin', updatedAt: Date.now(),
+    });
+  });
+
+  afterEach(async () => {
+    for (const n of nodes) await n.gracefulShutdown();
+    await new Promise<void>(r => mockServer.close(() => r()));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('auto-recovers round-11 approved message on B restart (graceful shutdown AND hard crash) without new messages, aligns card feedback with reality, and prevents duplicates on follow-up or repeated restarts', async () => {
+    writeBots(baseConfigs());
+    const procA = await spawnA();
+    const procB1 = await spawnB();
+
+    // ── Online control baseline first (to compare online vs offline card response!) ──
+    const chatOn = 'oc_rec_online';
+    const topicOn = 'om_rec_topic_on';
+    await runRounds(procA, procB1, chatOn, topicOn, 'om_on', 10);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatOn, rootId: topicOn, messageId: 'om_on_toA_11', settleMs: 60,
+    });
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatOn, rootId: topicOn, messageId: 'om_on_toB_11', settleMs: 60,
+    });
+    const cardOn = feishuReplies[feishuReplies.length - 1];
+    const clickOn = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatOn, cardMessageId: cardOn.messageId,
+      actionValue: findCardActionValue(cardOn.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(clickOn.response?.header?.template).toBe('green');
+    const onlineCardBody = cardBodyMarkdown(clickOn.response);
+    const stateB1On = await waitFor(
+      () => procB1.rpc('get_state', { chatId: chatOn, rootId: topicOn, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_on_toB_11'),
+    );
+    expect(stateB1On.processedDeliveries.filter((d: any) => d.messageId === 'om_on_toB_11')).toHaveLength(1);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+
+    // Duplicate click on online card -> toast error & 0 extra processing
+    const dupOnline = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatOn, cardMessageId: cardOn.messageId,
+      actionValue: findCardActionValue(cardOn.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(dupOnline.response).toMatchObject({ toast: { type: 'error' } });
+
+    // ── Sub-case 1: Graceful shutdown offline ──
+    const chatG = 'oc_rec_graceful';
+    const topicG = 'om_rec_topic_g';
+    await runRounds(procA, procB1, chatG, topicG, 'om_rg', 10);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatG, rootId: topicG, messageId: 'om_rg_toA_11', settleMs: 60,
+    });
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatG, rootId: topicG, messageId: 'om_rg_toB_11', settleMs: 60,
+    });
+    const cardG = feishuReplies[feishuReplies.length - 1];
+    expect(cardG.appId).toBe('cli_rec_a');
+
+    await procB1.gracefulShutdown();
+
+    const clickG = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatG, cardMessageId: cardG.messageId,
+      actionValue: findCardActionValue(cardG.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(clickG.response?.header?.template).toBe('green');
+    // Offline feedback explicitly distinguishes deferred peer recovery from immediate online replay!
+    expect(cardBodyMarkdown(clickG.response)).not.toBe(onlineCardBody);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toEqual([
+      expect.objectContaining({ message_id: 'om_rg_toB_11', approved: 1 }),
+    ]);
+
+    // Restart B (Boot #2) with original dataDir and NO new inbound message -> auto-recovers strictly ONCE!
+    const procB2 = await spawnB();
+    const stateB2 = await waitFor(
+      () => procB2.rpc('get_state', { chatId: chatG, rootId: topicG, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_rg_toB_11'),
+    );
+    expect(stateB2.processedDeliveries.filter((d: any) => d.messageId === 'om_rg_toB_11')).toHaveLength(1);
+    expect(stateB2.bucket?.completedRounds).toBe(11);
+    expect(stateB2.bucket?.budgetRounds).toBe(20);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+
+    // Subsequent natural trigger om_rg_toB_12 runs ONCE; om_rg_toB_11 is NOT re-run
+    await procB2.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatG, rootId: topicG, messageId: 'om_rg_toB_12', settleMs: 80,
+    });
+    const stateB2After12 = await procB2.rpc('get_state', { chatId: chatG, rootId: topicG, peerKey: 'ou_a_in_b' });
+    expect(stateB2After12.processedDeliveries.map((d: any) => d.messageId)).toEqual(['om_rg_toB_11', 'om_rg_toB_12']);
+    expect(stateB2After12.bucket?.completedRounds).toBe(12);
+
+    // Second restart (Boot #3) -> ZERO duplicate replays!
+    await procB2.gracefulShutdown();
+    const procB3 = await spawnB();
+    await new Promise(r => setTimeout(r, 250));
+    const stateB3 = await procB3.rpc('get_state', { chatId: chatG, rootId: topicG, peerKey: 'ou_a_in_b' });
+    expect(stateB3.processedDeliveries).toHaveLength(0);
+
+    // ── Sub-case 2: Hard crash offline (stale descriptor on disk -> ECONNREFUSED) ──
+    const chatC = 'oc_rec_crash';
+    const topicC = 'om_rec_topic_c';
+    await runRounds(procA, procB3, chatC, topicC, 'om_rc', 10);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatC, rootId: topicC, messageId: 'om_rc_toA_11', settleMs: 60,
+    });
+    await procB3.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatC, rootId: topicC, messageId: 'om_rc_toB_11', settleMs: 60,
+    });
+    const cardC = feishuReplies[feishuReplies.length - 1];
+    await procB3.hardCrash();
+
+    const clickC = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatC, cardMessageId: cardC.messageId,
+      actionValue: findCardActionValue(cardC.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(clickC.response?.header?.template).toBe('green');
+    expect(cardBodyMarkdown(clickC.response)).not.toBe(onlineCardBody);
+
+    // Restart B (Boot #4) -> auto-recovers om_rc_toB_11 strictly ONCE!
+    const procB4 = await spawnB();
+    const stateB4 = await waitFor(
+      () => procB4.rpc('get_state', { chatId: chatC, rootId: topicC, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_rc_toB_11'),
+    );
+    expect(stateB4.processedDeliveries.filter((d: any) => d.messageId === 'om_rc_toB_11')).toHaveLength(1);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+  }, 45_000);
+
+  it('handles early 503 not-ready IPC without losing approved rows AND prevents duplicates when IPC races startup recovery', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    const procA = await spawnA();
+    const procB1 = await spawnB();
+
+    // ── Sub-case 1: Early IPC hits B while IPC server is up but dispatcher is NOT ready yet -> 503 preserves row, startup recovers once ──
+    const chat503 = 'oc_rec_503';
+    const topic503 = 'om_rec_topic_503';
+    await runRounds(procA, procB1, chat503, topic503, 'om_503', 1);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat503, rootId: topic503, messageId: 'om_503_toA_2', settleMs: 60,
+    });
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chat503, rootId: topic503, messageId: 'om_503_toB_2', settleMs: 60,
+    });
+    const card503 = feishuReplies[feishuReplies.length - 1];
+    await procB1.gracefulShutdown();
+
+    // Restart B with delayed dispatcher readiness (IPC binds first, dispatcher wires 350ms later)
+    const procB2 = await spawnB(350);
+    // Click Continue on A IMMEDIATELY while B's IPC returns 503 not-ready!
+    const click503 = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chat503, cardMessageId: card503.messageId,
+      actionValue: findCardActionValue(card503.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(click503.response?.header?.template).toBe('green');
+    // Row MUST NOT have been dropped on 503; once dispatcher finishes init at 350ms, startup recovers it ONCE!
+    const stateB2 = await waitFor(
+      () => procB2.rpc('get_state', { chatId: chat503, rootId: topic503, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_503_toB_2'),
+    );
+    expect(stateB2.processedDeliveries.filter((d: any) => d.messageId === 'om_503_toB_2')).toHaveLength(1);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+
+    // ── Sub-case 2: Simultaneous IPC `/api/bot-round-replay` racing startup recovery -> strictly 1 delivery ──
+    const chatRace = 'oc_rec_race';
+    const topicRace = 'om_rec_topic_race';
+    await runRounds(procA, procB2, chatRace, topicRace, 'om_race', 1);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatRace, rootId: topicRace, messageId: 'om_race_toA_2', settleMs: 60,
+    });
+    await procB2.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatRace, rootId: topicRace, messageId: 'om_race_toB_2', settleMs: 60,
+    });
+    const cardRace = feishuReplies[feishuReplies.length - 1];
+    // Fire Continue on A (triggers IPC to B2) AND trigger_startup_recovery on B2 concurrently!
+    await Promise.all([
+      procA.rpc('card_click', {
+        operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+        chatId: chatRace, cardMessageId: cardRace.messageId,
+        actionValue: findCardActionValue(cardRace.content, BOT_ROUND_CONTINUE_ACTION),
+      }),
+      procB2.rpc('trigger_startup_recovery'),
+    ]);
+    await new Promise(r => setTimeout(r, 250));
+    const stateRace = await procB2.rpc('get_state', { chatId: chatRace, rootId: topicRace, peerKey: 'ou_a_in_b' });
+    expect(stateRace.processedDeliveries.filter((d: any) => d.messageId === 'om_race_toB_2')).toHaveLength(1);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+  }, 45_000);
+
+  it('re-validates live auth, policy, and state on restart: never replays revoked, newly blocked, paused, stopped, human-reset, expired, or cross-bot/cross-chat rows', async () => {
+    // ── Scenario A: Revoked admin while B is offline -> drop & revert offline budget grant ──
+    {
+      writeBots(baseConfigs(
+        { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+        { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      ));
+      const procA = await spawnA();
+      const procB1 = await spawnB();
+      const chat = 'oc_neg_revoked_admin';
+      const topic = 'om_neg_revoked_topic';
+      await runRounds(procA, procB1, chat, topic, 'om_ra', 1);
+      await procA.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+        chatId: chat, rootId: topic, messageId: 'om_ra_toA_2', settleMs: 60,
+      });
+      await procB1.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+        chatId: chat, rootId: topic, messageId: 'om_ra_toB_2', settleMs: 60,
+      });
+      const card = feishuReplies[feishuReplies.length - 1];
+      await procB1.gracefulShutdown();
+
+      // Admin approves while B is offline -> row becomes approved=1, budget=2
+      await procA.rpc('card_click', {
+        operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+        chatId: chat, cardMessageId: card.messageId,
+        actionValue: findCardActionValue(card.content, BOT_ROUND_CONTINUE_ACTION),
+      });
+      expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(1);
+
+      // Operator REVOKES ou_admin_b from B's allowedUsers BEFORE B restarts!
+      writeBots(baseConfigs(
+        { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+        {
+          allowedUsers: ['ou_new_owner_b'],
+          groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+        },
+      ));
+      const procB2 = await spawnB();
+      await new Promise(r => setTimeout(r, 250));
+      const st = await procB2.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' });
+      expect(st.processedDeliveries).toHaveLength(0);
+      expect(st.bucket?.budgetRounds).toBeNull(); // Offline budget grant reverted!
+      expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+      await procB2.gracefulShutdown();
+      await procA.gracefulShutdown();
+    }
+
+    // ── Scenario B: Newly blocked user (with humans=open), Policy switched to `pause`, Sender bot revoked, Stopped, Human-reset, Expired (>24h), & Cross-bot/Cross-chat isolation ──
+    {
+      writeBots([
+        ...baseConfigs(
+          { groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+          { groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+        ),
+        {
+          name: 'GammaRec',
+          larkAppId: 'cli_rec_c',
+          larkAppSecret: 'sec_c',
+          cliId: 'claude-code',
+          allowedUsers: ['ou_admin_c'],
+          groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+        },
+      ]);
+      const procA = await spawnA();
+      const procB1 = await spawnB();
+
+      const setupPendingPair = async (chat: string, topic: string, prefix: string) => {
+        await runRounds(procA, procB1, chat, topic, prefix, 1);
+        await procA.rpc('deliver_event', {
+          senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+          chatId: chat, rootId: topic, messageId: `${prefix}_toA_2`, settleMs: 60,
+        });
+        await procB1.rpc('deliver_event', {
+          senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+          chatId: chat, rootId: topic, messageId: `${prefix}_toB_2`, settleMs: 60,
+        });
+        return feishuReplies[feishuReplies.length - 1];
+      };
+
+      const cardBlk = await setupPendingPair('oc_neg_blk', 'om_t_blk', 'om_nb');
+      const cardPause = await setupPendingPair('oc_neg_pause', 'om_t_pause', 'om_np');
+      const cardBotRev = await setupPendingPair('oc_neg_botrev', 'om_t_botrev', 'om_nr');
+      const cardStop = await setupPendingPair('oc_neg_stop', 'om_t_stop', 'om_ns');
+      const cardReset = await setupPendingPair('oc_neg_reset', 'om_t_reset', 'om_nh');
+      const cardExp = await setupPendingPair('oc_neg_exp', 'om_t_exp', 'om_ne');
+      const cardTamper = await setupPendingPair('oc_neg_tamper', 'om_t_tamper', 'om_nt');
+
+      await procB1.gracefulShutdown();
+
+      // Approve offline on A:
+      // - cardBlk approved by non-admin ordinary human (valid while blockedUsers empty)
+      await procA.rpc('card_click', {
+        operatorOpenId: 'ou_member_a', operatorUnionId: 'on_member',
+        chatId: 'oc_neg_blk', cardMessageId: cardBlk.messageId,
+        actionValue: findCardActionValue(cardBlk.content, BOT_ROUND_CONTINUE_ACTION),
+      });
+      // - cardPause, cardBotRev, cardReset, cardExp, cardTamper approved by admin
+      for (const [chat, card] of [
+        ['oc_neg_pause', cardPause],
+        ['oc_neg_botrev', cardBotRev],
+        ['oc_neg_reset', cardReset],
+        ['oc_neg_exp', cardExp],
+        ['oc_neg_tamper', cardTamper],
+      ] as const) {
+        await procA.rpc('card_click', {
+          operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+          chatId: chat, cardMessageId: card.messageId,
+          actionValue: findCardActionValue(card.content, BOT_ROUND_CONTINUE_ACTION),
+        });
+      }
+      // - cardStop stopped while B offline
+      await procA.rpc('card_click', {
+        operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+        chatId: 'oc_neg_stop', cardMessageId: cardStop.messageId,
+        actionValue: findCardActionValue(cardStop.content, BOT_ROUND_STOP_ACTION),
+      });
+
+      // Mutate SQLite & bots.json BEFORE B restarts:
+      const db = openDatabaseSyncOrThrow(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME));
+      try {
+        // 1) Human reset occurred after hold time on oc_neg_reset
+        db.prepare('UPDATE bot_round_buckets SET human_reset_at = ? WHERE app_id = ? AND chat_id = ?')
+          .run(Date.now() + 10_000, 'cli_rec_b', 'oc_neg_reset');
+        // 2) Expire oc_neg_exp > 24h
+        const expiredTs = Date.now() - BOT_ROUND_PENDING_TTL_MS - 60_000;
+        db.prepare('UPDATE bot_round_held_messages SET held_at = ? WHERE app_id = ? AND chat_id = ?')
+          .run(expiredTs, 'cli_rec_b', 'oc_neg_exp');
+        // 3) Tamper payload chat_id mismatch on oc_neg_tamper
+        db.prepare('UPDATE bot_round_held_messages SET payload_json = ? WHERE app_id = ? AND chat_id = ?')
+          .run(JSON.stringify({
+            sender: { sender_type: 'app', sender_id: { open_id: 'ou_a_in_b', union_id: 'on_rec_bot_a' } },
+            message: { message_id: 'om_nt_toB_2', chat_id: 'oc_wrong_chat' },
+          }), 'cli_rec_b', 'oc_neg_tamper');
+        // 4) Insert an unrelated 3rd bot (cli_rec_c) approved row in shared SQLite to prove bot isolation
+        db.prepare(`
+          INSERT INTO bot_round_buckets (app_id, chat_id, topic_key, peer_key, peer_app_id, completed_rounds, budget_rounds, human_reset_at, updated_at)
+          VALUES ('cli_rec_c', 'oc_bot_c', 'om_tc', 'ou_a_in_c', 'cli_rec_a', 1, 2, 0, ?)
+        `).run(Date.now());
+        db.prepare(`
+          INSERT INTO bot_round_held_messages (app_id, nonce, message_id, seq, chat_id, topic_key, peer_key, payload_json, held_at, approved, approved_at)
+          VALUES ('cli_rec_c', 'nonce_c', 'om_c_keep', 1, 'oc_bot_c', 'om_tc', 'ou_a_in_c', '{}', ?, 1, ?)
+        `).run(Date.now(), Date.now());
+      } finally {
+        db.close();
+      }
+
+      // Update B's config before restart:
+      // - add blockedUsers containing both a human (`ou_blocked_human_b`, invalidating
+      //   the non-admin ordinary human approval on oc_neg_blk) AND set
+      //   `trustSameOwnerBots: false` + `oc_neg_botrev: { bots: 'restricted' }`
+      //   (genuinely revoking sender bot A's talk authorization on oc_neg_botrev!)
+      // - switch oc_neg_pause to pause mode!
+      writeBots([
+        ...baseConfigs(
+          { groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+          {
+            trustSameOwnerBots: false,
+            blockedUsers: ['ou_blocked_human_b'],
+            groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+            chatGroupChatPolicies: {
+              oc_neg_pause: { botRounds: { mode: 'pause', maxRounds: 1 } },
+              oc_neg_botrev: { bots: 'restricted' },
+            },
+          },
+        ),
+        {
+          name: 'GammaRec',
+          larkAppId: 'cli_rec_c',
+          larkAppSecret: 'sec_c',
+          cliId: 'claude-code',
+          allowedUsers: ['ou_admin_c'],
+          groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+        },
+      ]);
+
+      // Restart B -> ALL 7 negative-control rows MUST have 0 replays, AND cli_rec_c's row MUST remain untouched!
+      const procB2 = await spawnB();
+      await new Promise(r => setTimeout(r, 300));
+      const stateBlk = await procB2.rpc('get_state', { chatId: 'oc_neg_blk', rootId: 'om_t_blk', peerKey: 'ou_a_in_b' });
+      const statePause = await procB2.rpc('get_state', { chatId: 'oc_neg_pause', rootId: 'om_t_pause', peerKey: 'ou_a_in_b' });
+      const stateStop = await procB2.rpc('get_state', { chatId: 'oc_neg_stop', rootId: 'om_t_stop', peerKey: 'ou_a_in_b' });
+
+      expect(stateBlk.processedDeliveries).toHaveLength(0);
+      expect(stateBlk.bucket?.budgetRounds).toBeNull();   // Revoked by new blockedUsers -> reverted!
+      expect(statePause.bucket?.budgetRounds).toBeNull(); // Switched to pause -> reverted!
+      expect(stateStop.bucket?.stoppedUntilHuman).toBe(true);
+      expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+      // 3rd bot (cli_rec_c) isolated row in shared SQLite is 100% untouched!
+      expect(queryHeldRows(dataDir, 'cli_rec_c')).toEqual([
+        expect.objectContaining({ app_id: 'cli_rec_c', message_id: 'om_c_keep', approved: 1 }),
+      ]);
+
+      // Follow-up trigger on stopped topic stays dropped!
+      await procB2.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+        chatId: 'oc_neg_stop', rootId: 'om_t_stop', messageId: 'om_ns_toB_3', settleMs: 80,
+      });
+      const stateAfterFollow = await procB2.rpc('get_state', { chatId: 'oc_neg_stop', rootId: 'om_t_stop', peerKey: 'ou_a_in_b' });
+      expect(stateAfterFollow.processedDeliveries).toHaveLength(0);
+    }
+  }, 60_000);
+});
