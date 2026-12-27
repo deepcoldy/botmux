@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isSchedulePrivateSessionChatId } from '../core/types.js';
 import {
   getUserProfile,
   listChatBotMembers,
@@ -56,6 +57,11 @@ function cleanId(value: unknown): string | undefined {
   return /^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/.test(id) ? id : undefined;
 }
 
+function cleanOpenId(value: unknown): string | undefined {
+  const id = cleanId(value);
+  return id && id.startsWith('ou_') ? id : undefined;
+}
+
 function cleanName(value: unknown, fallback: string): string {
   const name = typeof value === 'string' ? value.trim() : '';
   return (name || fallback).slice(0, 200);
@@ -72,7 +78,7 @@ function cleanAvatar(value: unknown): string | undefined {
 }
 
 function userMember(member: ChatUserMember): SessionMember | undefined {
-  const openId = cleanId(member?.openId);
+  const openId = cleanOpenId(member?.openId);
   if (!openId) return undefined;
   return { kind: 'user', name: cleanName(member?.name, openId), openId };
 }
@@ -82,7 +88,7 @@ function botMember(member: ChatBotMember): SessionMember | undefined {
   // @ target in this observer app. Keep the selector honest rather than handing
   // the platform an open_id that Feishu will reject.
   if (member?.mentionable !== true) return undefined;
-  const openId = cleanId(member?.openId);
+  const openId = cleanOpenId(member?.openId);
   const botAppId = cleanId(member?.larkAppId);
   if (!openId && !botAppId) return undefined;
   const fallback = botAppId ?? openId!;
@@ -232,10 +238,23 @@ export async function handleSessionMembersGet(
   const q = (url.searchParams.get('q') ?? '').trim();
   if (q.length > MAX_QUERY_LENGTH) return sendJson(res, 400, { ok: false, error: 'invalid_query' });
 
+  // The Dashboard applies the same host-only boundary as /history. The marker
+  // also covers a stale aggregate row whose chatId no longer identifies this
+  // synthetic private schedule chat.
+  if (isSchedulePrivateSessionChatId(session.chatId)) {
+    return sendJson(res, 200, {
+      ok: true,
+      source: 'local',
+      members: [],
+      total: 0,
+      hasMore: false,
+    });
+  }
+
   const self = deps.getSelfIdentity(appId);
-  const selfOpenId = cleanId(self?.botOpenId);
+  const selfOpenId = cleanOpenId(self?.botOpenId);
   const selfAppId = cleanId(appId);
-  const ownerOpenId = cleanId(session.ownerOpenId ?? session.creatorOpenId);
+  const ownerOpenId = cleanOpenId(session.ownerOpenId ?? session.creatorOpenId);
   const candidates: SessionMember[] = [];
   let degraded = false;
   let hint: string | undefined;

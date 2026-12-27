@@ -339,6 +339,9 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
       res.end(JSON.stringify({ sessions: [
         { sessionId: 'sess-card', status: 'active', cliId: 'codex-app', chatId: 'oc_platform', rootMessageId: 'om_root' },
         { sessionId: 'sess-local', status: 'active', cliId: 'codex-app', chatId: 'schedule-private:local', rootMessageId: 'local-root' },
+        // The aggregator can retain a stale normal chatId while the owning
+        // daemon resolves the same session as a private schedule chat.
+        { sessionId: 'sess-stale-local', status: 'active', cliId: 'codex-app', chatId: 'oc_stale', rootMessageId: 'stale-root' },
       ] }));
       return;
     }
@@ -359,6 +362,11 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
       || url.pathname === '/api/sessions/sess-local/members') {
       upstreamCalls.push(req.url!);
       res.end(JSON.stringify(url.pathname.endsWith('/members') ? members : restoredCards));
+      return;
+    }
+    if (url.pathname === '/api/sessions/sess-stale-local/members') {
+      upstreamCalls.push(req.url!);
+      res.end(JSON.stringify({ ok: true, source: 'local', members: [], total: 0, hasMore: false }));
       return;
     }
     res.end('{"schedules":[]}');
@@ -399,6 +407,11 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
     // Only the legacy host owner may cross the private local-history boundary.
     expect((await send(base, 'GET', '/api/sessions/sess-local/history/cards', admin)).status).toBe(200);
     expect((await send(base, 'GET', '/api/sessions/sess-local/members', admin)).status).toBe(200);
+
+    const staleLocalMembers = await send(base, 'GET', '/api/sessions/sess-stale-local/members', manager);
+    expect(staleLocalMembers).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
+    const staleLocalAdmin = await send(base, 'GET', '/api/sessions/sess-stale-local/members', admin);
+    expect(staleLocalAdmin).toMatchObject({ status: 200, body: { source: 'local' } });
   } finally {
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));

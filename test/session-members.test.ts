@@ -115,6 +115,27 @@ describe('GET /api/sessions/:sessionId/members', () => {
     expect(byId.json().members.map((member: { openId: string }) => member.openId)).toEqual(['ou_alice']);
   });
 
+  it('prefers the runtime self open_id over an app-id fallback from the bot roster', async () => {
+    const deps = makeDeps({
+      listChatBotMembers: vi.fn(async () => [
+        bot({
+          openId: 'cli_self',
+          larkAppId: 'cli_self',
+          displayName: 'Self Bot',
+          mentionSource: 'self',
+        }),
+      ]),
+    });
+    const res = await getMembers('/api/sessions/sess-members/members', deps);
+    const self = res.json().members.find((member: { botAppId?: string }) => member.botAppId === 'cli_self');
+    expect(self).toMatchObject({
+      kind: 'bot',
+      name: 'Self Bot',
+      openId: 'ou_self',
+      botAppId: 'cli_self',
+    });
+  });
+
   it('paginates the combined roster with opaque cursors and rejects invalid inputs before remote reads', async () => {
     const listUsers = vi.fn(async () => [
       { openId: 'ou_a', name: 'A' }, { openId: 'ou_b', name: 'B' }, { openId: 'ou_c', name: 'C' },
@@ -172,6 +193,24 @@ describe('GET /api/sessions/:sessionId/members', () => {
     ]));
     expect(listUsers).not.toHaveBeenCalled();
     expect(listBots).not.toHaveBeenCalled();
+  });
+
+  it('marks private schedule sessions local before fetching roster or profile data', async () => {
+    const listUsers = vi.fn(async () => { throw new Error('must not scan a private schedule session'); });
+    const listBots = vi.fn(async () => { throw new Error('must not scan a private schedule session'); });
+    const getUserProfile = vi.fn(async () => { throw new Error('must not fetch a private owner profile'); });
+    const deps = makeDeps({
+      findSessionRecord: () => ({ ...groupSession, chatId: 'schedule-private:local' }),
+      listChatUserMembers: listUsers,
+      listChatBotMembers: listBots,
+      getUserProfile,
+    });
+    const res = await getMembers('/api/sessions/sess-members/members', deps);
+    expect(res.status).toBe(200);
+    expect(res.json()).toMatchObject({ ok: true, source: 'local', members: [], total: 0, hasMore: false });
+    expect(listUsers).not.toHaveBeenCalled();
+    expect(listBots).not.toHaveBeenCalled();
+    expect(getUserProfile).not.toHaveBeenCalled();
   });
 
   it('degrades to healthy rows plus the current bot and owner when live roster reads fail', async () => {

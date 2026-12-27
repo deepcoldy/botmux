@@ -8828,8 +8828,15 @@ const server = createServer(async (req, res) => {
         `/api/sessions/${encodeURIComponent(sid)}/${route}${url.search ?? ''}`,
         { method: 'GET' },
       );
+      const routeBody = await upstream.text();
+      // The aggregator row can be stale while the owning daemon resolves a
+      // private schedule session. Apply the same post-response boundary as
+      // /history so the pre-check cannot be bypassed by a missing/stale chatId.
+      if (!localHistoryResponsePermitted(routeBody, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      res.end(await upstream.text());
+      res.end(routeBody);
       return;
     }
 
