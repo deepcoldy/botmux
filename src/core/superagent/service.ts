@@ -347,9 +347,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   const brand = (): Brand => deps.getBrand?.() ?? 'feishu';
   const dmOpenToEveryone = (): boolean => deps.isDmOpenToEveryone?.() ?? false;
   const deliveryLeaseOwner = randomUUID();
-  const explicitCallbackAt = new Map<string, number>();
+  const explicitCallbackTurns = new Set<string>();
+  const explicitLegacyCallbackAt = new Map<string, number>();
   const autoRelayedTurns = new Set<string>();
   const autoRelayInFlight = new Set<string>();
+  const activeInternalCompletions = new Set<string>();
   const MAX_CALLBACK_TRACK_ENTRIES = 500;
   const activeInboundMessages = new Map<string, number>();
   const activeExternalRequests = new Map<string, number>();
@@ -416,13 +418,23 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     };
   }
 
-  function noteExplicitCallback(routerAppId: string, ticketId: string, at: number): void {
-    const key = `${routerAppId}:${ticketId}`;
-    if (explicitCallbackAt.size >= MAX_CALLBACK_TRACK_ENTRIES && !explicitCallbackAt.has(key)) {
-      const oldest = explicitCallbackAt.keys().next().value;
-      if (oldest !== undefined) explicitCallbackAt.delete(oldest);
+  function noteExplicitCallback(routerAppId: string, ticketId: string, at: number, workerTurnId?: string): void {
+    const cleanTurnId = workerTurnId?.trim();
+    if (cleanTurnId) {
+      const turnKey = `${routerAppId}:${ticketId}:${cleanTurnId}`;
+      if (explicitCallbackTurns.size >= MAX_CALLBACK_TRACK_ENTRIES && !explicitCallbackTurns.has(turnKey)) {
+        const oldest = explicitCallbackTurns.values().next().value;
+        if (oldest !== undefined) explicitCallbackTurns.delete(oldest);
+      }
+      explicitCallbackTurns.add(turnKey);
+      return;
     }
-    explicitCallbackAt.set(key, at);
+    const key = `${routerAppId}:${ticketId}`;
+    if (explicitLegacyCallbackAt.size >= MAX_CALLBACK_TRACK_ENTRIES && !explicitLegacyCallbackAt.has(key)) {
+      const oldest = explicitLegacyCallbackAt.keys().next().value;
+      if (oldest !== undefined) explicitLegacyCallbackAt.delete(oldest);
+    }
+    explicitLegacyCallbackAt.set(key, at);
   }
 
   function rememberAutoRelayedTurn(turnKey: string): void {
@@ -512,6 +524,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   function getStore(): SuperAgentStore {
+    if (closed) {
+      throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+    }
     if (!store) {
       store = new SuperAgentStore(superAgentDbPath(deps.dataDir));
     }
@@ -697,6 +712,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         await deps.replyText(message.messageId, `⚠️ ${reason}。`, false).catch(() => undefined);
         return { handled: true, outcome: 'router_home_unsupported', homeChatId: resolvedHomeChatId, reason };
       }
+      if (closed) {
+        return { handled: false, decision: { kind: 'disabled' } };
+      }
       db.upsertRouterState(
         deps.larkAppId,
         {
@@ -712,6 +730,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
       // 来自其他群/私聊的 Slow Path 消息 → 汇聚进唯一 1 个全局 Router 会话
       const resolvedAttachments = await resolveInboundAttachments(message);
+      if (closed) {
+        return { handled: false, decision: { kind: 'disabled' } };
+      }
       const convergeClaim = db.claimRoutingEvent({
         routerAppId: deps.larkAppId,
         sourceChatId: message.chatId,
@@ -736,6 +757,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         } catch (err) {
           log('warn', `post-claim attachment hook for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
         }
+        if (closed) {
+          return { handled: false, decision: { kind: 'disabled' } };
+        }
       }
       const convergedPrompt = formatConvergedRouterPrompt({
         sourceChatId: message.chatId,
@@ -756,6 +780,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           sessionTitle: 'Super-Agent 全局唯一路由',
         });
         handoff.routerHomeChatId = resolvedHomeChatId;
+        if (closed) {
+          return { handled: true, outcome: 'router_converge_failed', homeChatId: resolvedHomeChatId, error: 'superagent_service_closed' };
+        }
         if (!leaseOwned(deps.larkAppId, convergeClaim.event)) return superseded();
         const settled = db.settleRoutingEvent(deps.larkAppId, message.messageId, 'delivered', {
           detail: `converged_to:${resolvedHomeChatId}`,
@@ -766,6 +793,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         if (!settled) return superseded();
         return { handled: true, outcome: 'router_converged', homeChatId: resolvedHomeChatId };
       } catch (err) {
+        if (closed) {
+          return handoff.routerHomeChatId
+            ? { handled: true, outcome: 'router_converge_failed', homeChatId: resolvedHomeChatId, error: 'superagent_service_closed' }
+            : { handled: false, decision: { kind: 'disabled' } };
+        }
         const errorText = err instanceof Error ? err.message : String(err);
         if (!leaseOwned(deps.larkAppId, convergeClaim.event)) return superseded();
         const failed = db.settleRoutingEvent(deps.larkAppId, message.messageId, 'failed', {
@@ -799,6 +831,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     const primaryTicket = decision.tickets[0];
     const resolvedAttachments = await resolveInboundAttachments(message);
+    if (closed) {
+      return { handled: false, decision: { kind: 'disabled' } };
+    }
     const claim = db.claimRoutingEvent({
       routerAppId: deps.larkAppId,
       sourceChatId: message.chatId,
@@ -829,6 +864,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       } catch (err) {
         log('warn', `post-claim attachment hook for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
+      if (closed) {
+        return { handled: false, decision: { kind: 'disabled' } };
+      }
     }
 
     const previouslyDelivered = new Set(claim.event.deliveredTicketIds ?? []);
@@ -839,6 +877,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const errors: string[] = [];
 
     for (const candidate of decision.tickets) {
+      if (closed) break;
       if (previouslyDelivered.has(candidate.ticketId)) continue;
       // 投递前按最新持久态复核（防人工中途关单/退订；允许 done 态自动重开续接，仅拦截 closed）
       const fresh = db.getTicket(deps.larkAppId, candidate.ticketId);
@@ -880,6 +919,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           requesterIsOwner: senderIsOwner,
         });
         handoff.ticketIds.add(fresh.ticketId);
+        if (closed) {
+          return {
+            handled: true,
+            outcome: 'passthrough_failed',
+            ticketIds: [...handoff.ticketIds],
+            error: 'superagent_service_closed',
+          };
+        }
         if (!leaseOwned(deps.larkAppId, claim.event)) return superseded();
         allDeliveredIds.add(fresh.ticketId);
         // 条件写回：允许 done 态自动重开为 running，但若投递 await 期间工单被人工关闭（closed），绝不复活。
@@ -899,10 +946,23 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         if (routed) routedTickets.push(routed);
         deliveredTickets.push(routed ?? fresh);
       } catch (err) {
+        if (closed) break;
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${fresh.ticketId}: ${msg}`);
         log('warn', `passthrough to ${fresh.ticketId} failed: ${msg}`);
       }
+    }
+
+    if (closed) {
+      if (handoff.ticketIds.size > 0) {
+        return {
+          handled: true,
+          outcome: 'passthrough_failed',
+          ticketIds: [...handoff.ticketIds],
+          error: 'superagent_service_closed',
+        };
+      }
+      return { handled: false, decision: { kind: 'disabled' } };
     }
 
     if (deliveredTickets.length === 0 && (allDeliveredIds.size === 0 || errors.length > 0)) {
@@ -990,7 +1050,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           false,
         )
         .catch(() => undefined);
-      if (receiptMessageId) {
+      if (receiptMessageId && !closed) {
         // 只给条件写回成功的工单挂回执锚点：投递期间被人工 closed 的票不再产生可路由订阅。
         for (const t of routedTickets) {
           db.subscribe(deps.larkAppId, t.ticketId, 'anchor_msg', message.chatId, receiptMessageId, now());
@@ -1007,6 +1067,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   async function tryHandleInbound(message: SuperAgentInboundMessage): Promise<SuperAgentInboundHandleResult> {
+    if (closed) {
+      return { handled: false, decision: { kind: 'disabled' } };
+    }
     const key = `${message.routerAppId}:${message.messageId}`;
     const handoff: { ticketIds: Set<string>; routerHomeChatId?: string } = { ticketIds: new Set() };
     trackActive(activeInboundMessages, key, 1);
@@ -1017,6 +1080,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       // 任何下游已接受输入后都不得让 daemon 回落普通管线形成第二个真人回合。
       // 落 failed 供同 turnId 重试；Worker 入口幂等负责抑制交接成功但结算丢失的窗口。
       const errorText = error instanceof Error ? error.message : String(error);
+      if (closed) {
+        if (handoff.routerHomeChatId) {
+          return { handled: true, outcome: 'router_converge_failed', homeChatId: handoff.routerHomeChatId, error: errorText };
+        }
+        return {
+          handled: true,
+          outcome: 'passthrough_failed',
+          ticketIds: [...handoff.ticketIds],
+          error: errorText,
+        };
+      }
       const currentEvent = getStore().getRoutingEvent(deps.larkAppId, message.messageId);
       if (currentEvent && !leaseOwned(deps.larkAppId, currentEvent)) return superseded();
       let failedSettle: SuperAgentRoutingEvent | undefined;
@@ -1060,6 +1134,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     senderOpenId?: string;
     isOwner?: boolean;
   }): string {
+    if (closed) return '';
     const cfg = deps.getConfig();
     // 1. 先检查当前会话是否是某个已绑定的 Worker 子 Thread（即便本 bot 未开启 Router 模式，也可能是跨 Bot 的 Worker）
     if (input.scope === 'thread' && input.rootMessageId) {
@@ -1190,6 +1265,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         botAppId: req.workerAppId?.trim() || undefined,
         includeClosed: true,
       })).filter(s => s.sessionId === adoptId && (!req.workerAppId || s.larkAppId === req.workerAppId.trim()));
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
       if (candidates.length === 0) {
         throw new SuperAgentError(404, 'session_not_found', `未找到可桥接的会话 ${adoptId}（请先运行 botmux superagent sessions 确认）`);
       }
@@ -1219,6 +1297,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         SUPERAGENT_LIMITS.maxTitleChars,
       ) || `桥接会话 ${target.sessionId.slice(0, 8)}`;
       const workerThreadId = targetRoot ? await tryResolveThreadId(targetRoot) : undefined;
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg' | 'external'; chatId: string; refId: string }> = [];
       if (targetRoot) {
         initialSubs.push({ kind: 'thread', chatId: target.chatId, refId: targetRoot });
@@ -1293,6 +1374,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           requesterOpenId: caller.callerOpenId,
           ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
         });
+        if (closed) {
+          throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+        }
         if (res.sessionId) {
           sessionId = res.sessionId;
           db.updateWorkerSessionForTurn(
@@ -1305,14 +1389,19 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           );
         }
       } catch (err) {
+        if (err instanceof SuperAgentError && err.code === 'superagent_service_closed') {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        db.failTicketTurnIfCurrent(
-          deps.larkAppId,
-          ticket.ticketId,
-          adoptTurnId,
-          truncateField(`中途桥接投递失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
-          now(),
-        );
+        if (!closed) {
+          db.failTicketTurnIfCurrent(
+            deps.larkAppId,
+            ticket.ticketId,
+            adoptTurnId,
+            truncateField(`中途桥接投递失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
+            now(),
+          );
+        }
         throw new SuperAgentError(
           502,
           'worker_dispatch_failed',
@@ -1334,7 +1423,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             adoptedLabel,
           });
           receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
-          if (receiptMessageId) {
+          if (receiptMessageId && !closed) {
             db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
           }
         } catch (err) {
@@ -1428,6 +1517,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ].join('\n');
       const threadRoot = await deps.sendText(workerChatId, seedText);
       const workerThreadId = await tryResolveThreadId(threadRoot);
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg' | 'external'; chatId: string; refId: string }> = [
         { kind: 'thread', chatId: workerChatId, refId: threadRoot },
       ];
@@ -1494,6 +1586,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
         });
         sessionId = res.sessionId;
+        if (closed) {
+          throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+        }
         if (sessionId) {
           db.updateWorkerSessionForTurn(
             deps.larkAppId,
@@ -1505,14 +1600,19 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           );
         }
       } catch (err) {
+        if (err instanceof SuperAgentError && err.code === 'superagent_service_closed') {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
-        db.failTicketTurnIfCurrent(
-          deps.larkAppId,
-          ticket.ticketId,
-          initialWorkerTurnId,
-          truncateField(`首次派发失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
-          now(),
-        );
+        if (!closed) {
+          db.failTicketTurnIfCurrent(
+            deps.larkAppId,
+            ticket.ticketId,
+            initialWorkerTurnId,
+            truncateField(`首次派发失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
+            now(),
+          );
+        }
         throw new SuperAgentError(
           502,
           'worker_dispatch_failed',
@@ -1524,7 +1624,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       let latestTicket = db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket;
       if (!latestTicket.workerThreadId) {
         const resolvedAfterSpawn = await tryResolveThreadId(threadRoot);
-        if (resolvedAfterSpawn) {
+        if (resolvedAfterSpawn && !closed) {
           latestTicket = db.updateTicket(deps.larkAppId, ticket.ticketId, {
             workerThreadId: resolvedAfterSpawn,
             now: now(),
@@ -1546,7 +1646,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             groupName: createdGroupName,
           });
           receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
-          db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
+          if (!closed) {
+            db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
+          }
         } catch (err) {
           const receiptWarn = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
           warnings.push(receiptWarn);
@@ -1628,20 +1730,56 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       `（完成后请运行 \`botmux superagent relay --ticket ${ticket.ticketId} --status completed "<结论>"\` 回传全局入口；若不属于本工单请运行 \`botmux superagent handback --ticket ${ticket.ticketId} --reason "<原因>" --message "<原文>"\`。）`,
     ].join('\n');
 
-    const res = await deliverToTargetWorker({
-      ticket,
-      workerAppId,
-      workerChatId: ticket.workerChatId!,
-      workerThreadRoot: ticket.workerThreadRoot,
-      workerSessionId: ticket.workerSessionId,
-      turnId: routeTurnId,
-      prompt,
-      ownerOpenId: workerAppId === deps.larkAppId ? (caller.ownerOpenId ?? ticket.ownerOpenId) : undefined,
-      routerSessionId: caller.sessionId,
-      routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
-      requesterOpenId: caller.callerOpenId,
-      ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
-    });
+    let res: { sessionId?: string; created?: boolean };
+    try {
+      res = await deliverToTargetWorker({
+        ticket,
+        workerAppId,
+        workerChatId: ticket.workerChatId!,
+        workerThreadRoot: ticket.workerThreadRoot,
+        workerSessionId: ticket.workerSessionId,
+        turnId: routeTurnId,
+        prompt,
+        ownerOpenId: workerAppId === deps.larkAppId ? (caller.ownerOpenId ?? ticket.ownerOpenId) : undefined,
+        routerSessionId: caller.sessionId,
+        routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
+        requesterOpenId: caller.callerOpenId,
+        ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
+      });
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
+    } catch (err) {
+      if (err instanceof SuperAgentError && err.code === 'superagent_service_closed') {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!closed) {
+        const failedAt = now();
+        db.failTicketTurnIfCurrent(
+          deps.larkAppId,
+          ticket.ticketId,
+          routeTurnId,
+          truncateField(`追问投递失败：${msg}`, SUPERAGENT_LIMITS.maxSummaryChars),
+          failedAt,
+        );
+        if (externalRequestId) {
+          const extTurn = db.getExternalTurn(deps.larkAppId, externalRequestId);
+          if (extTurn && extTurn.status === 'pending') {
+            db.settleExternalTurn(deps.larkAppId, externalRequestId, 'failed', {
+              error: truncateField(`worker_dispatch_failed: ${msg}`, 500),
+              ticketId: ticket.ticketId,
+              now: failedAt,
+            });
+          }
+        }
+      }
+      throw new SuperAgentError(
+        502,
+        'worker_dispatch_failed',
+        `路由追问到工单 ${ticket.ticketId} 失败：${msg}`,
+      );
+    }
 
     const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
@@ -1677,7 +1815,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           brand: brand(),
         });
         receiptMessageId = await sendCardWithTextFallback(ticketOriginChatId, cardJson, fallbackText);
-        db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', ticketOriginChatId, receiptMessageId, now());
+        if (!closed) {
+          db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', ticketOriginChatId, receiptMessageId, now());
+        }
       } catch { /* best-effort receipt */ }
     }
 
@@ -1706,7 +1846,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   async function trySendFailureNotice(noticeKey: string): Promise<void> {
-    if (!deps.notifyOwner) return;
+    if (closed || !deps.notifyOwner) return;
     const db = getStore();
     const claimedAt = now();
     if (!db.claimFailureNotice(deps.larkAppId, noticeKey, claimedAt)) return;
@@ -1714,6 +1854,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!notice) return;
     try {
       const sent = await deps.notifyOwner(notice.content);
+      if (closed) return;
       if (!sent) {
         const failedAt = now();
         db.rescheduleFailureNotice(
@@ -1728,6 +1869,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
       db.markFailureNoticeSent(deps.larkAppId, noticeKey, now());
     } catch (err) {
+      if (closed) return;
       const failedAt = now();
       db.rescheduleFailureNotice(
         deps.larkAppId,
@@ -1741,7 +1883,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   async function notifyFinalOnlyFailureOnce(key: string, content: string): Promise<void> {
-    if (!deps.notifyOwner) return;
+    if (closed || !deps.notifyOwner) return;
     const db = getStore();
     const ts = now();
     const notice = db.recordFailureNoticePending({
@@ -1760,6 +1902,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     ticketId: string;
     stale: boolean;
   }): Promise<void> {
+    if (closed) return;
     if (!deps.notifyOwner) {
       log('warn', `internal completion ${record.ticketId} failed permanently; owner failure channel unavailable`);
       return;
@@ -1768,6 +1911,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!db.claimInternalCompletionNotice(deps.larkAppId, record.turnId, now())) return;
     try {
       const sent = await deps.notifyOwner(formatInternalCompletionFailureNotice(record.stale));
+      if (closed) return;
       if (!sent) {
         const failedAt = now();
         db.releaseInternalCompletionNotice(
@@ -1779,6 +1923,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         log('warn', `internal completion failure notice not delivered for ${record.ticketId}; owner channel unavailable, will retry`);
       }
     } catch (err) {
+      if (closed) return;
       const failedAt = now();
       db.releaseInternalCompletionNotice(
         deps.larkAppId,
@@ -1882,6 +2027,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     let resolvedThreadId = ticket.workerThreadId;
     if (!resolvedThreadId && ticket.workerThreadRoot) {
       resolvedThreadId = await tryResolveThreadId(ticket.workerThreadRoot);
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
     }
     const application = db.applyRelayForTurn(deps.larkAppId, ticket.ticketId, {
       ...(relayTurnId ? { workerTurnId: relayTurnId } : {}),
@@ -1950,8 +2098,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (finalOnly && updated.status === 'closed') {
       // 人工关闭优先：迟到回传只保留工单摘要历史与子话题镜像留痕，不向 Router 注入会被当作当前结论的完成事件，
       // 也不向只交付最终结果的来源会话发卡。
-      if (!req.autoRelay && !staleTurn) {
-        noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
+      if (!req.autoRelay && (!staleTurn || Boolean(relayTurnId))) {
+        noteExplicitCallback(deps.larkAppId, updated.ticketId, ts, relayTurnId);
       }
       completeRelayDelivery(updated, answerText, undefined, relayTurnId, ts);
       // 用稳定身份落 receipt + 稳定飞书 uuid，保证跨进程/响应丢失重放只留痕一次，不重复发镜像卡。
@@ -1982,7 +2130,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           return undefined;
         });
       }
-      if (relayTurnId && relaySessionId && lateCloseReceiptId) {
+      if (!closed && relayTurnId && relaySessionId && lateCloseReceiptId) {
         try {
           db.recordRelayReceipt({
             routerAppId: deps.larkAppId,
@@ -2052,6 +2200,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         // 同一稳定身份已成功同步过（legacy 无 receipt 路径也靠这里去重），不再重复注入。
         globalMessageId = `internal-router:${internalTurnId}`;
         internalCompletion = true;
+      } else if (activeInternalCompletions.has(internalTurnId)) {
+        // 同一 internalTurnId 正在 recoverStale 或并发 relay 中投递，互斥跳过避免重复注入。
+        internalCompletion = true;
+        internalSyncFailed = true;
       } else {
         // pending 记录若在恢复前已因新回合降级，或已标记 corrective，则必须继续用独立更正身份投递，
         // 不能拿原 turnId 重投而被已接受的旧提示收据静默去重。
@@ -2068,9 +2220,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         if (downgradedExisting && existingCompletion?.status === 'pending') {
           db.markInternalCompletionStale(deps.larkAppId, internalTurnId, deliveryPrompt, ts);
         }
+        activeInternalCompletions.add(internalTurnId);
         try {
           if (await isUnsupportedUnifiedHome(enabledCfg, routerTargetChatId, unified ? 'group' : undefined)) {
             throw new Error('router_home_mode_unsupported');
+          }
+          if (closed) {
+            throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
           }
           await deps.deliverLocalRouterTurn({
             chatId: routerTargetChatId,
@@ -2080,6 +2236,28 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             sessionTitle,
             queueAfterActiveTurn: true,
           });
+          if (closed) {
+            throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+          }
+          const postDeliverTicket = db.getTicket(deps.larkAppId, updated.ticketId);
+          if (!postDeliverTicket || postDeliverTicket.status === 'closed') {
+            const reason = postDeliverTicket ? 'ticket_closed' : 'ticket_not_found';
+            db.markInternalCompletionCancelled(deps.larkAppId, internalTurnId, reason, now());
+            if (!req.autoRelay && (!staleTurn || Boolean(relayTurnId))) {
+              noteExplicitCallback(deps.larkAppId, updated.ticketId, ts, relayTurnId);
+            }
+            return {
+              action: 'relay',
+              ticket: postDeliverTicket ?? updated,
+              globalChatId: updated.originChatId,
+              lateAfterClose: true,
+              ignored: true,
+              ignoredReason: 'ticket_closed',
+              globalMessageId: '',
+              anchorSubscribed: false,
+              staleTurn,
+            };
+          }
           globalMessageId = `internal-router:${internalTurnId}`;
           internalCompletion = true;
           db.recordInternalCompletionDelivered({
@@ -2099,6 +2277,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             now: ts,
           });
         } catch (err) {
+          if (err instanceof SuperAgentError && err.code === 'superagent_service_closed') {
+            throw err;
+          }
+          if (closed) {
+            throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+          }
           const errorText = err instanceof Error ? err.message : String(err);
           log('warn', `internal completion event failed for ${updated.ticketId}; retained for internal retry: ${errorText}`);
           const record = db.recordInternalCompletionPending({
@@ -2134,19 +2318,26 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             internalCompletion = true;
             internalSyncFailed = true;
           }
+        } finally {
+          activeInternalCompletions.delete(internalTurnId);
         }
       }
     } else {
       globalMessageId = await sendVisibleRelayCard();
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
     }
 
     if (internalSyncFailed) {
       // 结果已由 applyRelayForTurn 落库并完整保留在 sa_internal_completions；不写假 receipt/anchor，
       // 保留既有 explicit 回调去重与 external 结算，后续由恢复清扫按同一 turnId 幂等补注入。
-      if (!req.autoRelay && !staleTurn) {
-        noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
+      if (!req.autoRelay && (!staleTurn || Boolean(relayTurnId))) {
+        noteExplicitCallback(deps.larkAppId, updated.ticketId, ts, relayTurnId);
       }
-      completeRelayDelivery(updated, answerText, undefined, relayTurnId, ts);
+      if (!closed) {
+        completeRelayDelivery(updated, answerText, undefined, relayTurnId, ts);
+      }
       return {
         action: 'relay',
         ticket: updated,
@@ -2188,8 +2379,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         staleTurn,
       };
     }
-    if (!req.autoRelay && !staleTurn) {
-      noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
+    if (!req.autoRelay && (!staleTurn || Boolean(relayTurnId))) {
+      noteExplicitCallback(deps.larkAppId, updated.ticketId, ts, relayTurnId);
     }
     // 闭环关键：回传消息立即登记为 anchor_msg（抑制态不登记假 id），并按精确 Worker turn 结算 external 请求。
     completeRelayDelivery(updated, answerText, globalMessageId, relayTurnId, ts);
@@ -2313,6 +2504,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ownerOpenId: ticket.ownerOpenId,
       sessionTitle: unified ? 'Super-Agent 全局唯一路由' : 'Super-Agent 全局路由',
     });
+    if (closed) {
+      throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+    }
     if (unified) {
       db.upsertRouterState(
         deps.larkAppId,
@@ -2322,7 +2516,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
     const settled = db.settleHandbackIfAdmitted(deps.larkAppId, sourceMessageId, hb.event.updatedAt, now());
     if (!settled) throw new SuperAgentError(409, 'handback_settle_conflict', `Handback ${sourceMessageId} 状态已变化，请重试`);
-    noteExplicitCallback(deps.larkAppId, ticket.ticketId, ts);
+    const handbackTurnId = req.workerTurnId ?? context.workerTurnId;
+    noteExplicitCallback(deps.larkAppId, ticket.ticketId, ts, handbackTurnId);
 
     return {
       action: 'handback',
@@ -2332,9 +2527,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       routerSessionId: delivered.sessionId,
     };
     } catch (error) {
-      const detail = `handback_delivery_failed: ${error instanceof Error ? error.message : String(error)}`;
-      try { db.failRoutingEventIfAdmitted(deps.larkAppId, sourceMessageId, hb.event.updatedAt, detail, now()); }
-      catch (rollbackError) { log('warn', `handback rollback ${sourceMessageId} failed: ${String(rollbackError)}`); }
+      if (!closed) {
+        const detail = `handback_delivery_failed: ${error instanceof Error ? error.message : String(error)}`;
+        try { db.failRoutingEventIfAdmitted(deps.larkAppId, sourceMessageId, hb.event.updatedAt, detail, now()); }
+        catch (rollbackError) { log('warn', `handback rollback ${sourceMessageId} failed: ${String(rollbackError)}`); }
+      }
       throw error;
     } finally {
       trackActive(activeInboundMessages, activeKey, -1);
@@ -2373,6 +2570,19 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   function assertExternalGroupOwnerGate(caller: SuperAgentCliCaller, _action: SuperAgentCliRequest['action']): void {
     const cfg = deps.getConfig();
     if (cfg?.enabled !== true) return;
+    const workerCandidates = getStore().findWorkerBindingCandidates({
+      workerAppId: caller.larkAppId,
+      workerChatId: caller.chatId,
+      workerThreadRoot: caller.rootMessageId,
+      workerSessionId: caller.sessionId,
+    });
+    if (workerCandidates.length > 0) {
+      throw new SuperAgentError(
+        403,
+        'superagent_worker_cannot_manage',
+        '子 Worker 执行面禁止调用 Super-Agent 控制面管理命令，请仅使用 relay / handback 回传给 Router。',
+      );
+    }
     const actorOpenId = caller.callerOpenId;
     const ok = deps.isOwnerOpenId ? deps.isOwnerOpenId(actorOpenId) : false;
     const inExternalAllChatsGroup = isExternalAllChatsGroup(cfg, caller.chatId, caller.chatType);
@@ -2390,6 +2600,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   async function handleCli(req: SuperAgentCliRequest, caller: SuperAgentCliCaller): Promise<Record<string, unknown>> {
+    if (closed) {
+      throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+    }
     if (req.action !== 'guide' && req.action !== 'relay' && req.action !== 'handback') {
       assertExternalGroupOwnerGate(caller, req.action);
     }
@@ -2567,6 +2780,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }
 
       case 'external-reply': {
+        getEnabledConfigOrThrow();
         const requestId = req.externalRequestId?.trim();
         if (!requestId) throw new SuperAgentError(400, 'missing_request_id', 'external-reply 必须提供 --request <requestId>');
         const replyText = (req.message ?? req.summary ?? '').trim();
@@ -2615,8 +2829,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             String(forwarded.body.message ?? forwarded.body.error ?? '跨 Bot 回调 Router 失败'),
           );
         }
-        if (forwarded.body.staleTurn !== true) {
-          noteExplicitCallback(bound.routerAppId, bound.ticketId, now());
+        const forwardedTurnId = req.workerTurnId ?? caller.turnId;
+        if (forwarded.body.staleTurn !== true || Boolean(forwardedTurnId)) {
+          noteExplicitCallback(bound.routerAppId, bound.ticketId, now(), forwardedTurnId);
         }
         return forwarded.body;
       }
@@ -2627,21 +2842,52 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   async function handleWorkerDeliver(payload: SuperAgentWorkerDeliverPayload): Promise<{ sessionId: string; created: boolean }> {
+    if (closed) {
+      throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+    }
+    if (!payload || !isValidAppId(payload.routerAppId)) {
+      throw new SuperAgentError(400, 'invalid_router_app', 'routerAppId 非法');
+    }
+    if (!isValidChatId(payload.workerChatId)) {
+      throw new SuperAgentError(400, 'invalid_worker_chat', 'workerChatId 非法');
+    }
+    if (payload.workerThreadRoot !== undefined && !isValidMessageId(payload.workerThreadRoot)) {
+      throw new SuperAgentError(400, 'invalid_worker_thread_root', 'workerThreadRoot 非法');
+    }
+    const ticketId = typeof payload.ticketId === 'string' ? payload.ticketId.trim() : '';
+    if (!ticketId) {
+      throw new SuperAgentError(400, 'invalid_ticket_id', 'ticketId 不能为空');
+    }
+    const turnId = typeof payload.turnId === 'string' ? payload.turnId.trim() : '';
+    if (!turnId) {
+      throw new SuperAgentError(400, 'invalid_turn_id', 'turnId 不能为空');
+    }
+    const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+    if (!prompt.trim()) {
+      throw new SuperAgentError(400, 'missing_prompt', 'prompt 不能为空');
+    }
+    const routerAppId = payload.routerAppId.trim();
+    const workerChatId = payload.workerChatId.trim();
+    const workerThreadRoot = payload.workerThreadRoot?.trim();
+    const ownerOpenId = routerAppId === deps.larkAppId ? payload.ownerOpenId : undefined;
     return deps.deliverLocalWorkerTurn({
-      chatId: payload.workerChatId,
-      ...(payload.workerThreadRoot ? { threadRootId: payload.workerThreadRoot } : {}),
-      turnId: payload.turnId,
-      prompt: payload.prompt,
-      ownerOpenId: payload.ownerOpenId,
-      sessionTitle: `${payload.ticketId} · ${payload.ticketTitle}`,
+      chatId: workerChatId,
+      ...(workerThreadRoot ? { threadRootId: workerThreadRoot } : {}),
+      turnId,
+      prompt,
+      ...(ownerOpenId !== undefined ? { ownerOpenId } : {}),
+      sessionTitle: `${ticketId} · ${payload.ticketTitle ?? ''}`,
       workingDir: payload.workingDir,
       ...(payload.workerSessionId ? { resumeSessionId: payload.workerSessionId } : {}),
-      ticketId: payload.ticketId,
+      ticketId,
       ...(payload.ownerReadDelegation ? { ownerReadDelegation: payload.ownerReadDelegation } : {}),
     });
   }
 
   async function handleRouterCallback(payload: SuperAgentRouterCallbackPayload): Promise<Record<string, unknown>> {
+    if (closed) {
+      throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+    }
     if (payload.routerAppId !== deps.larkAppId) {
       throw new SuperAgentError(403, 'router_app_mismatch', '回调目标 Router App ID 不匹配');
     }
@@ -2680,6 +2926,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   }
 
   async function onWorkerTurnSettled(input: SuperAgentWorkerTurnSettledInput): Promise<SuperAgentAutoRelayResult> {
+    if (closed) {
+      return { relayed: false, reason: 'service_closed' };
+    }
     if (!input.turnId || !input.sessionId) {
       return { relayed: false, reason: 'missing_turn_identity' };
     }
@@ -2696,11 +2945,22 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     const db = getStore();
-    const ticket = (input.rootMessageId
-      ? db.findTicketByWorkerThread(deps.larkAppId, input.chatId, input.rootMessageId)
-      : undefined)
-      ?? db.findTicketByWorkerSession(deps.larkAppId, input.sessionId);
-    if (!ticket || !isTicketActiveStatus(ticket.status)) {
+    const candidates = db.findWorkerBindingCandidates({
+      workerAppId: deps.larkAppId,
+      workerChatId: input.chatId,
+      workerThreadRoot: input.rootMessageId,
+      workerSessionId: input.sessionId,
+    });
+    const activeCandidates = candidates.filter(candidate => isTicketActiveStatus(candidate.status));
+    if (activeCandidates.length > 1) {
+      log(
+        'warn',
+        `auto-relay skipped due to ambiguous active worker bindings: ${activeCandidates.map(t => `${t.routerAppId}/${t.ticketId}`).join(', ')}`,
+      );
+      return { relayed: false, reason: 'worker_binding_ambiguous' };
+    }
+    const ticket = activeCandidates[0];
+    if (!ticket) {
       return { relayed: false, reason: 'no_active_ticket' };
     }
 
@@ -2709,11 +2969,18 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       return { relayed: false, reason: 'already_auto_relayed', ticketId: ticket.ticketId };
     }
 
-    const callbackKey = `${ticket.routerAppId}:${ticket.ticketId}`;
-    const lastExplicitAt = explicitCallbackAt.get(callbackKey);
-    const windowStart = (input.startedAt ?? ((input.settledAt ?? now()) - 60_000)) - 5_000;
-    if (lastExplicitAt !== undefined && lastExplicitAt >= windowStart) {
+    const exactCallbackKey = `${ticket.routerAppId}:${ticket.ticketId}:${input.turnId}`;
+    if (explicitCallbackTurns.has(exactCallbackKey)) {
       return { relayed: false, reason: 'explicit_callback_recorded', ticketId: ticket.ticketId };
+    }
+    const existingReceipt = db.getRelayReceipt(ticket.routerAppId, input.sessionId, input.turnId);
+    if (!existingReceipt) {
+      const legacyCallbackKey = `${ticket.routerAppId}:${ticket.ticketId}`;
+      const lastLegacyExplicitAt = explicitLegacyCallbackAt.get(legacyCallbackKey);
+      const windowStart = (input.startedAt ?? ((input.settledAt ?? now()) - 60_000)) - 5_000;
+      if (lastLegacyExplicitAt !== undefined && lastLegacyExplicitAt >= windowStart) {
+        return { relayed: false, reason: 'explicit_callback_recorded', ticketId: ticket.ticketId };
+      }
     }
 
     autoRelayInFlight.add(turnKey);
@@ -2859,19 +3126,28 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           prompt,
           ownerOpenId: workerAppId === deps.larkAppId ? matchedTicket.ownerOpenId : undefined,
         });
-        db.markExternalTurnAccepted(deps.larkAppId, requestId, now());
+        if (closed) {
+          throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+        }
+        const routedAt = now();
         const routed = db.markRoutedIfActive(deps.larkAppId, matchedTicket.ticketId, {
           ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
           sourceMessageId: `external:${requestId}`,
           workerTurnId: `sa-ext:${requestId}`,
           workerGeneration: turn.workerGeneration,
           allowDoneReopen: true,
-          now: now(),
+          now: routedAt,
         });
         const latestTicket = db.getTicket(deps.larkAppId, matchedTicket.ticketId);
         if (!routed && (!latestTicket || latestTicket.status === 'closed')) {
+          db.settleExternalTurn(deps.larkAppId, requestId, 'failed', {
+            error: 'ticket_closed',
+            ticketId: matchedTicket.ticketId,
+            now: routedAt,
+          });
           throw new SuperAgentError(409, 'ticket_not_active', `工单 ${matchedTicket.ticketId} 在投递期间已关闭`);
         }
+        db.markExternalTurnAccepted(deps.larkAppId, requestId, routedAt);
         const deliveredTicket = routed ?? latestTicket!;
         db.subscribe(deps.larkAppId, matchedTicket.ticketId, 'external', externalChatId, externalThreadId, ts);
         await mirrorToWorkerSubThread(deliveredTicket, {
@@ -2879,13 +3155,22 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           body: strippedText,
           senderName: payload.senderName,
         });
+        if (closed) {
+          throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+        }
         return externalResult(db.getExternalTurn(deps.larkAppId, requestId) ?? turn);
       } catch (err) {
+        if (err instanceof SuperAgentError && err.code === 'superagent_service_closed') {
+          throw err;
+        }
         const errMsg = err instanceof Error ? err.message : String(err);
-        const failed = db.failExternalTurnIfDispatching(deps.larkAppId, requestId, turn.updatedAt, errMsg, now())
-          ?? db.getExternalTurn(deps.larkAppId, requestId)
-          ?? turn;
-        throw new SuperAgentError(502, 'external_passthrough_failed', `外部渠道直通失败：${failed.error ?? errMsg}`);
+        if (!closed) {
+          const failed = db.failExternalTurnIfDispatching(deps.larkAppId, requestId, turn.updatedAt, errMsg, now())
+            ?? db.getExternalTurn(deps.larkAppId, requestId)
+            ?? turn;
+          throw new SuperAgentError(502, 'external_passthrough_failed', `外部渠道直通失败：${failed.error ?? errMsg}`);
+        }
+        throw new SuperAgentError(502, 'external_passthrough_failed', `外部渠道直通失败：${errMsg}`);
       }
     }
 
@@ -2939,17 +3224,29 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ...(payload.isOwner === true && routerOwnerOpenId ? { ownerOpenId: routerOwnerOpenId } : {}),
         sessionTitle: 'Super-Agent 全局唯一路由',
       });
+      if (closed) {
+        throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+      }
       db.markExternalTurnAccepted(deps.larkAppId, requestId, now());
       return externalResult(db.getExternalTurn(deps.larkAppId, requestId) ?? turn);
     } catch (err) {
+      if (err instanceof SuperAgentError && err.code === 'superagent_service_closed') {
+        throw err;
+      }
       const errMsg = err instanceof Error ? err.message : String(err);
-      const failed = db.failExternalTurnIfDispatching(deps.larkAppId, requestId, turn.updatedAt, errMsg, now())
-        ?? db.getExternalTurn(deps.larkAppId, requestId);
-      throw new SuperAgentError(502, 'external_router_deliver_failed', `外部渠道汇聚至全局 Router 失败：${failed?.error ?? errMsg}`);
+      if (!closed) {
+        const failed = db.failExternalTurnIfDispatching(deps.larkAppId, requestId, turn.updatedAt, errMsg, now())
+          ?? db.getExternalTurn(deps.larkAppId, requestId);
+        throw new SuperAgentError(502, 'external_router_deliver_failed', `外部渠道汇聚至全局 Router 失败：${failed?.error ?? errMsg}`);
+      }
+      throw new SuperAgentError(502, 'external_router_deliver_failed', `外部渠道汇聚至全局 Router 失败：${errMsg}`);
     }
   }
 
   async function handleExternalInbound(payload: SuperAgentExternalInboundPayload): Promise<SuperAgentExternalInboundResult> {
+    if (closed) {
+      throw new SuperAgentError(503, 'superagent_service_closed', 'Super-Agent 服务已关闭');
+    }
     getEnabledConfigOrThrow();
     const requestId = payload.requestId?.trim() || `sa_ext_${randomUUID()}`;
     trackActive(activeExternalRequests, requestId, 1);
@@ -3010,6 +3307,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         limit: 50,
       });
       for (const recovery of routingRecoveries) {
+        if (closed) break;
         const event = recovery.event;
         if (activeInboundMessages.has(`${event.routerAppId}:${event.sourceMessageId}`)) continue;
         const replay = recovery.recoveryPayload ? parseInboundRecovery(recovery.recoveryPayload) : undefined;
@@ -3026,7 +3324,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         } catch (error) {
           log('warn', `startup replay ${event.sourceMessageId} failed: ${error instanceof Error ? error.message : String(error)}`);
         }
+        if (closed) break;
       }
+      if (closed) return;
 
       const externalRecoveries = db.listStaleExternalRecoveries(deps.larkAppId, {
         includeAllDispatching: opts.startup === true,
@@ -3034,6 +3334,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         limit: 50,
       });
       for (const recovery of externalRecoveries) {
+        if (closed) break;
         const requestId = recovery.turn.requestId;
         if (activeExternalRequests.has(requestId)) continue;
         if (!recovery.requestPayload) {
@@ -3068,11 +3369,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         } finally {
           trackActive(activeExternalRequests, requestId, -1);
         }
+        if (closed) break;
       }
+      if (closed) return;
 
       const internalRecoveries = db.listDueInternalCompletions(deps.larkAppId, now(), 20);
       for (const record of internalRecoveries) {
         if (closed) break;
+        if (activeInternalCompletions.has(record.turnId)) continue;
         const currentTicket = db.getTicket(deps.larkAppId, record.ticketId);
         if (!currentTicket || currentTicket.status === 'closed') {
           const reason = currentTicket ? 'ticket_closed' : 'ticket_not_found';
@@ -3094,63 +3398,82 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         const deliveryTurnId = corrective
           ? internalCompletionCorrectionTurnId(record.turnId)
           : record.turnId;
+        activeInternalCompletions.add(record.turnId);
         try {
-          await deps.deliverLocalRouterTurn({
-            chatId: record.targetChatId,
-            turnId: deliveryTurnId,
-            prompt: retryPrompt,
-            ...(record.ownerOpenId ? { ownerOpenId: record.ownerOpenId } : {}),
-            ...(record.sessionTitle ? { sessionTitle: record.sessionTitle } : {}),
-            queueAfterActiveTurn: true,
-          });
-        } catch (error) {
-          const errorText = error instanceof Error ? error.message : String(error);
-          const failedAt = now();
-          const attempts = record.attempts + 1;
-          const final = attempts >= SUPERAGENT_LIMITS.internalCompletionMaxAttempts;
-          db.markInternalCompletionRetryFailure(
-            deps.larkAppId,
-            record.turnId,
-            truncateField(errorText, 500),
-            failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs * attempts,
-            final,
-            failedAt,
-          );
-          log('warn', `internal completion retry failed for ${record.ticketId} (attempt ${attempts}): ${errorText}`);
-          if (final) {
-            await notifyInternalSyncFailureOnce(db.getInternalCompletion(deps.larkAppId, record.turnId) ?? record);
-          }
-          continue;
-        }
-        const doneAt = now();
-        db.markInternalCompletionDelivered(deps.larkAppId, record.turnId, doneAt);
-        if (record.workerTurnId && record.workerSessionId) {
           try {
-            db.recordRelayReceipt({
-              routerAppId: deps.larkAppId,
-              sessionId: record.workerSessionId,
-              turnId: record.workerTurnId,
-              ticketId: record.ticketId,
-              kind: record.receiptKind ?? 'explicit',
-              globalMessageId: `internal-router:${record.turnId}`,
-              createdAt: doneAt,
+            await deps.deliverLocalRouterTurn({
+              chatId: record.targetChatId,
+              turnId: deliveryTurnId,
+              prompt: retryPrompt,
+              ...(record.ownerOpenId ? { ownerOpenId: record.ownerOpenId } : {}),
+              ...(record.sessionTitle ? { sessionTitle: record.sessionTitle } : {}),
+              queueAfterActiveTurn: true,
             });
           } catch (error) {
-            log('warn', `internal completion receipt record failed for ${record.ticketId}: ${error instanceof Error ? error.message : String(error)}`);
+            if (closed) break;
+            const errorText = error instanceof Error ? error.message : String(error);
+            const failedAt = now();
+            const attempts = record.attempts + 1;
+            const final = attempts >= SUPERAGENT_LIMITS.internalCompletionMaxAttempts;
+            db.markInternalCompletionRetryFailure(
+              deps.larkAppId,
+              record.turnId,
+              truncateField(errorText, 500),
+              failedAt + SUPERAGENT_LIMITS.internalCompletionRetryDelayMs * attempts,
+              final,
+              failedAt,
+            );
+            log('warn', `internal completion retry failed for ${record.ticketId} (attempt ${attempts}): ${errorText}`);
+            if (final) {
+              await notifyInternalSyncFailureOnce(db.getInternalCompletion(deps.larkAppId, record.turnId) ?? record);
+            }
+            if (closed) break;
+            continue;
           }
+          if (closed) break;
+          const postDeliverTicket = db.getTicket(deps.larkAppId, record.ticketId);
+          if (!postDeliverTicket || postDeliverTicket.status === 'closed') {
+            const reason = postDeliverTicket ? 'ticket_closed' : 'ticket_not_found';
+            db.markInternalCompletionCancelled(deps.larkAppId, record.turnId, reason, now());
+            log('info', `internal completion ${record.ticketId} cancelled after retry delivery: ${reason}`);
+            continue;
+          }
+          const doneAt = now();
+          db.markInternalCompletionDelivered(deps.larkAppId, record.turnId, doneAt);
+          if (record.workerTurnId && record.workerSessionId) {
+            try {
+              db.recordRelayReceipt({
+                routerAppId: deps.larkAppId,
+                sessionId: record.workerSessionId,
+                turnId: record.workerTurnId,
+                ticketId: record.ticketId,
+                kind: record.receiptKind ?? 'explicit',
+                globalMessageId: `internal-router:${record.turnId}`,
+                createdAt: doneAt,
+              });
+            } catch (error) {
+              log('warn', `internal completion receipt record failed for ${record.ticketId}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        } finally {
+          activeInternalCompletions.delete(record.turnId);
         }
       }
+      if (closed) return;
 
       const noticeRetries = db.listInternalCompletionNoticeRetries(deps.larkAppId, now(), 20);
       for (const record of noticeRetries) {
         if (closed) break;
         await notifyInternalSyncFailureOnce(record);
+        if (closed) break;
       }
+      if (closed) return;
 
       const failureNotices = db.listDueFailureNotices(deps.larkAppId, now(), 20);
       for (const notice of failureNotices) {
         if (closed) break;
         await trySendFailureNotice(notice.noticeKey);
+        if (closed) break;
       }
     } finally {
       recoveryRunning = false;
