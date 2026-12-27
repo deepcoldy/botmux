@@ -5,6 +5,7 @@ import {
   type SubstituteOwnerPlatformSendInput,
 } from '../src/core/substitute-owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import { logger } from '../src/utils/logger.js';
 
 vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => [{ config: { larkAppId: 'cli_target' }, botName: 'Demo', botOpenId: 'ou_self' }],
@@ -284,6 +285,33 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(result).toEqual({ ok: false, code: 'lark_send_network', providerAttempted: true });
     expect(beforeSend).toHaveBeenCalledOnce();
+  });
+
+  it('logs sanitized network diagnostics without serializing the request or exception message', async () => {
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const error = Object.assign(new Error('fetch https://example.invalid/private?access_token=user-token-must-not-leak failed'), {
+      name: 'TypeError',
+      code: 'ECONNRESET',
+      cause: { code: 'EAI_AGAIN' },
+      headers: { authorization: 'Bearer user-token-must-not-leak' },
+      body: 'private-body-must-not-leak',
+    });
+    try {
+      const result = await sendSubstituteOwnerPlatform(input(), {
+        requestGrant: vi.fn(async () => grantResult()), post: vi.fn(async () => { throw error; }),
+      });
+      expect(result).toEqual({ ok: false, code: 'lark_send_network', providerAttempted: true });
+      const line = warning.mock.calls.map(call => String(call[0]))
+        .find(message => message.includes('[platform-owner-send]'));
+      expect(line).toContain('name=TypeError');
+      expect(line).toContain('code=ECONNRESET');
+      expect(line).toContain('causeCode=EAI_AGAIN');
+      expect(line).toMatch(/elapsedMs=\d+/);
+      expect(line).not.toContain('user-token-must-not-leak');
+      expect(line).not.toContain('example.invalid');
+      expect(line).not.toContain('private-body-must-not-leak');
+      expect(line).not.toContain('authorization');
+    } finally { warning.mockRestore(); }
   });
 
   it.each([

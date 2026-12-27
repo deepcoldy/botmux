@@ -1,3 +1,4 @@
+import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
 import { resolveSignatureBot } from './substitute-signature-bot.js';
 import { logger } from '../utils/logger.js';
@@ -62,7 +63,9 @@ export interface OwnerPlatformSendInput {
   /** Whole-operation deadline, including lookups, grant and the provider POST. */
   totalTimeoutMs?: number;
   beforeGrant?(): void;
-  beforeSend?(): void;
+  /** Exact provider identity persisted by the output journal before the POST.
+   * Replays must rebuild precisely this URL/body/uuid or the journal fails closed. */
+  beforeSend?(identity: OutputProviderRequestIdentity): void;
 }
 
 export interface OwnerPlatformSendDeps {
@@ -115,6 +118,26 @@ async function defaultResolveUnionId(larkAppId: string, openId: string, signal?:
 
 function providerFailure(code: string): OwnerPlatformSendOutcome {
   return { ok: false, code, providerAttempted: true };
+}
+
+const TRANSPORT_ERROR_NAMES = new Set(['Error', 'TypeError', 'AbortError', 'TimeoutError', 'NetworkError', 'DOMException', 'FetchError']);
+function transportErrorName(value: unknown): string {
+  return typeof value === 'string' && TRANSPORT_ERROR_NAMES.has(value) ? value : 'unknown';
+}
+function transportErrorCode(value: unknown): string {
+  // Do not stringify arbitrary errors: messages, request options and provider
+  // payloads can contain credentials or URLs. Only conventional system/undici
+  // diagnostic codes cross this boundary; anything else becomes "unknown".
+  return typeof value === 'string' && value.length <= 64
+    && /^(?:E[A-Z0-9_]+|UND_ERR_[A-Z0-9_]+)$/.test(value)
+    && !/(?:TOKEN|SECRET|AUTHORIZATION|BEARER|URL)/.test(value)
+    ? value : 'unknown';
+}
+function logLarkTransportFailure(error: unknown, startedAt: number): void {
+  const record = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const cause = record.cause && typeof record.cause === 'object' ? record.cause as Record<string, unknown> : {};
+  const elapsedMs = Math.max(0, Date.now() - startedAt);
+  logger.warn(`[platform-owner-send] Lark POST transport failure name=${transportErrorName(record.name)} code=${transportErrorCode(record.code)} causeCode=${transportErrorCode(cause.code)} elapsedMs=${elapsedMs}`);
 }
 
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,125}$/;
@@ -629,9 +652,17 @@ async function sendOwnerTextViaPlatformInner(
   if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
   // Human ID mapping and bot pagination can all yield while live authority or
   // request cancellation changes. This is the final synchronous pre-POST fence.
+  const requestIdentity: OutputProviderRequestIdentity = {
+    provider: 'lark-send-as-user',
+    providerUuid: uuid,
+    requestFingerprint: createHash('sha256').update(JSON.stringify([url, request.body])).digest('hex'),
+  };
   try {
-    input.beforeSend?.();
+    input.beforeSend?.(requestIdentity);
   } catch (error) {
+    // Journal fence errors are control-plane evidence, not a provider/session
+    // outcome. Preserve them so the worker can fail closed as delivery_uncertain.
+    if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
     return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
   }
   if (Date.now() >= deadlineAt) {
@@ -665,6 +696,7 @@ async function sendOwnerTextViaPlatformInner(
 
   let response: { status: number; json: unknown };
   const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
+  const postStartedAt = Date.now();
   try {
     response = await withHardTimeout(
       signal => (overrides.post ?? postJson)(url, request.body, {
@@ -676,7 +708,8 @@ async function sendOwnerTextViaPlatformInner(
       postTimeoutMs,
       input.signal,
     );
-  } catch {
+  } catch (error) {
+    logLarkTransportFailure(error, postStartedAt);
     return providerFailure('lark_send_network');
   }
   // A provider response body can contain unrelated sensitive data; only status
