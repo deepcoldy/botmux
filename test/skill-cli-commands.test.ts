@@ -329,6 +329,63 @@ describe('botmux skill session command', () => {
     expect(res.code).toBe(2);
     expect(res.stderr).toContain('manifest not found');
   });
+
+  it.each([
+    '../../etc/foo',
+    '../other',
+    '.',
+    '..',
+    's1\0evil',
+    's1\\evil',
+    's1\n',
+    '   ',
+    'x'.repeat(257),
+  ])('fails closed with invalid BOTMUX_SESSION_ID for %j without reading outside JSON files', (badId) => {
+    // Plant a valid JSON file at <dataDir>/other.json that ../other would hit if unguarded.
+    write(join(dataDir, 'other.json'), JSON.stringify({
+      sessionId: '../other',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: [{
+        id: 'leaked',
+        name: 'leaked',
+        description: 'Should never be read',
+        tags: [],
+        rootDir: skillDir,
+        entrypoint: 'SKILL.md',
+        source: { type: 'user', root: skillDir },
+        priorityReason: 'bot:include',
+      }],
+      diagnostics: [],
+      generatedAt: '2026-06-14T00:00:00.000Z',
+    }));
+
+    for (const args of [['list'], ['list', '--json'], ['show', 'deploy'], ['show', 'botmux-send'], ['read', 'deploy', 'SKILL.md'], ['resources', 'deploy']]) {
+      const res = runSkillSessionCommand(args, { BOTMUX_SESSION_ID: badId });
+      expect(res.code, `${JSON.stringify(args)} with ${JSON.stringify(badId)}`).toBe(2);
+      expect(res.stdout).toBe('');
+      expect(res.stderr).toBe('invalid BOTMUX_SESSION_ID\n');
+    }
+  });
+
+  it('reports a manifest with mismatched sessionId or non-object JSON as corrupt (exit 1)', () => {
+    write(join(dataDir, 'skill-manifests', 'mismatch.json'), JSON.stringify({
+      sessionId: 'some-other-session',
+      prioritySkills: [],
+      diagnostics: [],
+    }));
+    const mismatch = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'mismatch' });
+    expect(mismatch.code).toBe(1);
+    expect(mismatch.stdout).toBe('');
+    expect(mismatch.stderr).toContain('corrupt');
+
+    write(join(dataDir, 'skill-manifests', 'array-json.json'), '["not", "a", "manifest"]');
+    const arr = runSkillSessionCommand(['list'], { BOTMUX_SESSION_ID: 'array-json' });
+    expect(arr.code).toBe(1);
+    expect(arr.stdout).toBe('');
+    expect(arr.stderr).toContain('corrupt');
+  });
 });
 
 describe('botmux skill list --json', () => {
@@ -1379,5 +1436,39 @@ describe('resolveSessionId gating (recording lookup, no store)', () => {
     expect(resolveSessionId({
       BOTMUX_SESSION_ID: 'sid-stale-ambient', OPENCODE_SESSION_ID: ocSid,
     }, unreadable)).toBeUndefined();
+  });
+
+  it.each([
+    '../../etc/foo',
+    '../other',
+    '.',
+    '..',
+    's1\0evil',
+    's1\\evil',
+    's1\n',
+    '   ',
+    'x'.repeat(257),
+  ])('fails closed to undefined when BOTMUX_SESSION_ID is unsafe (%j) and never consults native lookup', (badId) => {
+    const lookup = vi.fn(() => 's-safe');
+    expect(resolveSessionId({
+      BOTMUX_SESSION_ID: badId,
+      MCP_VM_CONVERSATION_ID: '38450000000000001',
+    }, lookup)).toBeUndefined();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('fails closed to undefined when native lookup returns an unsafe sessionId', () => {
+    const badDoubao = vi.fn(() => '../escape');
+    expect(resolveSessionId({ MCP_VM_CONVERSATION_ID: '38450000000000001' }, badDoubao)).toBeUndefined();
+
+    const badAgy = vi.fn(() => '../../etc/foo');
+    expect(resolveSessionId({
+      ANTIGRAVITY_CONVERSATION_ID: '278299f3-8715-4d67-b7e6-35d28d2f4f74',
+    }, badAgy)).toBeUndefined();
+
+    const badOc2 = vi.fn(() => '..');
+    expect(resolveSessionId({
+      OPENCODE_SESSION_ID: 'ses_0123456789abcdef0123456789',
+    }, badOc2)).toBeUndefined();
   });
 });

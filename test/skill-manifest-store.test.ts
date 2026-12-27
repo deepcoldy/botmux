@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 
 import {
   __testOnly_setManifestFileReader,
+  assertSafeSessionId,
+  isSafeSessionId,
   readSessionSkillManifest,
+  removeSessionSkillManifest,
   sessionSkillManifestPath,
   writeSessionSkillManifest,
   SkillManifestReadError,
@@ -99,5 +102,67 @@ describe('session skill manifest store', () => {
       throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
     });
     expect(readSessionSkillManifest('not-mounted')).toBeNull();
+  });
+
+  describe('sessionId path traversal & manifest structure hardening', () => {
+    const UNSAFE_SESSION_IDS = [
+      '',
+      '   ',
+      '.',
+      '..',
+      '../other',
+      '../../etc/foo',
+      'a/b',
+      'a\\b',
+      '..\\other',
+      's1\0evil',
+      's1\n',
+      ' s1 ',
+      'x'.repeat(257),
+    ];
+
+    it('accepts safe single-segment sessionIds including UUIDs and 256-char ids', () => {
+      for (const id of ['s1', 'sess-a', 'sess_1', 's.1', '278299f3-8715-4d67-b7e6-35d28d2f4f74', 'x'.repeat(256)]) {
+        expect(isSafeSessionId(id), id).toBe(true);
+        expect(assertSafeSessionId(id), id).toBe(id);
+      }
+    });
+
+    it.each(UNSAFE_SESSION_IDS)('rejects unsafe sessionId %j across path/read/write/remove without touching outside files', (badId) => {
+      const sentinelFile = join(dataDir, 'other.json');
+      writeFileSync(sentinelFile, JSON.stringify({ sessionId: '../other', secret: 'HOST-SECRET' }));
+
+      expect(isSafeSessionId(badId)).toBe(false);
+      expect(() => assertSafeSessionId(badId)).toThrow(/invalid sessionId/i);
+      expect(() => sessionSkillManifestPath(badId, dataDir)).toThrow(/invalid sessionId/i);
+      expect(() => readSessionSkillManifest(badId)).toThrow(/invalid sessionId/i);
+      expect(() => writeSessionSkillManifest({
+        sessionId: badId,
+        cliId: 'codex',
+        workingDir: '/repo',
+        policyMode: 'priority',
+        prioritySkills: [],
+        diagnostics: [],
+        generatedAt: '2026-06-14T00:00:00.000Z',
+      })).toThrow(/invalid sessionId/i);
+      expect(() => removeSessionSkillManifest(badId)).toThrow(/invalid sessionId/i);
+
+      expect(existsSync(sentinelFile)).toBe(true);
+    });
+
+    it.each([
+      ['null', 'null'],
+      ['array', '[{"sessionId":"s1"}]'],
+      ['string', '"s1"'],
+      ['number', '42'],
+      ['boolean', 'true'],
+      ['mismatched sessionId', JSON.stringify({ sessionId: 'other-session', prioritySkills: [] })],
+      ['null sessionId field', JSON.stringify({ sessionId: null, prioritySkills: [] })],
+      ['non-string sessionId field', JSON.stringify({ sessionId: 123, prioritySkills: [] })],
+    ])('rejects non-object or mismatched-sessionId manifest JSON (%s) as SkillManifestParseError', (_label, payload) => {
+      mkdirSync(join(dataDir, 'skill-manifests'), { recursive: true });
+      writeFileSync(sessionSkillManifestPath('s1'), payload);
+      expect(() => readSessionSkillManifest('s1')).toThrow(SkillManifestParseError);
+    });
   });
 });

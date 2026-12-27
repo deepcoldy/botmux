@@ -1,7 +1,7 @@
 import { SEND_REFERENCES } from '../../skills/definitions.js';
 import { isBuiltinSkillBodyOverridden } from '../../skills/effective-builtins.js';
 import { readSendReference } from '../../skills/reply-style-guide.js';
-import { readSessionSkillManifest, SkillManifestReadError, SkillManifestParseError } from './manifest-store.js';
+import { isSafeSessionId, readSessionSkillManifest, SkillManifestReadError, SkillManifestParseError } from './manifest-store.js';
 import { listSkillResources, readSkillEntrypoint, readSkillResource } from './resource-reader.js';
 import { extractLegacySourcePathCandidates, isSafeRedactionCandidate, mergeRedactionCandidates } from './source-health.js';
 import { builtinSkillContent, builtinSkillEntries, isWithheldFromWorkflowNodeSession } from '../../skills/injection-mode.js';
@@ -59,7 +59,13 @@ export function resolveSessionId(
   lookup: CliSessionIdLookup = findActiveSessionIdsByCliSessionId,
   ambientLookup: AmbientSessionCliIdLookup = sessionId => resolveAmbientSessionCliId(undefined, sessionId),
 ): string | undefined {
-  const explicit = env.BOTMUX_SESSION_ID?.trim();
+  const rawExplicit = env.BOTMUX_SESSION_ID;
+  if (rawExplicit !== undefined && rawExplicit !== '') {
+    if (/[\x00-\x1f\x7f]/.test(rawExplicit)) return undefined;
+    const trimmed = rawExplicit.trim();
+    if (!trimmed || !isSafeSessionId(trimmed)) return undefined;
+  }
+  const explicit = rawExplicit?.trim();
   const opencodeSessionId = extractOpencodeSessionIdFromEnv(env);
   // Other CLIs keep their historical explicit-env precedence. OpenCode 2 must
   // first prove a unique active native binding because a shared service's
@@ -74,6 +80,7 @@ export function resolveSessionId(
       const owners = lookup({ cliId: 'doubao', cliSessionId: doubaoId });
       const matches = typeof owners === 'string' ? [owners] : owners ?? [];
       if (matches.length > 1) lookupFailed = true;
+      else if (matches[0] !== undefined && !isSafeSessionId(matches[0])) lookupFailed = true;
       else resolved = matches[0];
     } catch {
       lookupFailed = true;
@@ -105,7 +112,8 @@ export function resolveSessionId(
   if (shared.opencode2Detected) {
     // A fresh per-invocation OpenCode 2 identity outranks stale ambient env,
     // but never outranks an ambiguous or partially unreadable identity set.
-    if (lookupFailed || shared.conflicted || !shared.opencode2Matched || !shared.sessionId) {
+    if (lookupFailed || shared.conflicted || !shared.opencode2Matched || !shared.sessionId
+      || !isSafeSessionId(shared.sessionId)) {
       return undefined;
     }
     if (resolved !== undefined && resolved !== shared.sessionId) return undefined;
@@ -118,7 +126,8 @@ export function resolveSessionId(
   if (resolved !== undefined && shared.sessionId !== undefined && resolved !== shared.sessionId) {
     return undefined;
   }
-  return resolved ?? shared.sessionId;
+  const candidate = resolved ?? shared.sessionId;
+  return candidate !== undefined && isSafeSessionId(candidate) ? candidate : undefined;
 }
 
 /** The built-in botmux bridge skills — the ones the `prompt`-mode catalog
@@ -679,6 +688,13 @@ export function runSkillSessionCommand(
     if (!parsed.ok) return { code: 2, stdout: '', stderr: parsed.error };
     listJson = parsed.json;
   }
+  const rawExplicitSessionId = env.BOTMUX_SESSION_ID;
+  if (rawExplicitSessionId !== undefined && rawExplicitSessionId !== '') {
+    const trimmedExplicit = rawExplicitSessionId.trim();
+    if (/[\x00-\x1f\x7f]/.test(rawExplicitSessionId) || !isSafeSessionId(trimmedExplicit)) {
+      return { code: 2, stdout: '', stderr: 'invalid BOTMUX_SESSION_ID\n' };
+    }
+  }
   // doubao sbox shells arrive without BOTMUX_SESSION_ID; resolve it from the
   // native conversation id and expose it through the canonical env so manifest
   // lookup and downstream helpers observe the same session identity.
@@ -738,8 +754,9 @@ export function runSkillSessionCommand(
       return { code: 1, stdout: '', stderr: `built-in skill ${name} has no resources\n` };
     }
   }
-  const sessionId = sessionIdFromEnv(env);
+  const sessionId = sessionIdFromEnv(env)?.trim();
   if (!sessionId) return { code: 2, stdout: '', stderr: 'missing BOTMUX_SESSION_ID\n' };
+  if (!isSafeSessionId(sessionId)) return { code: 2, stdout: '', stderr: 'invalid BOTMUX_SESSION_ID\n' };
   let manifest;
   try {
     manifest = readSessionSkillManifest(sessionId);

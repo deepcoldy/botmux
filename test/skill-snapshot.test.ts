@@ -26,6 +26,7 @@ import {
   plausibleConfiguredBotmuxHome,
   removeSessionSkillRuntime,
   resolveManagedSkillSource,
+  sessionSkillRuntimeDir,
   sessionSkillSnapshotRoot,
   snapshotSessionSkills,
   type SkillSnapshotTrust,
@@ -597,6 +598,89 @@ describe('session skill snapshots (botmux-managed sources only)', () => {
       // contains a botmux home somewhere other than at $HOME/.botmux
       mkdirSync(join(root, 'x', 'dfl'), { recursive: true });
       expect(plausibleConfiguredBotmuxHome(join(root, 'x'), { ...lay, defaultBotmux: join(root, 'x', 'dfl') })).toBe(false);
+    });
+  });
+
+  describe('sessionId & entrypoint path traversal hardening', () => {
+    const UNSAFE_SESSION_IDS = [
+      '',
+      '.',
+      '..',
+      '../other',
+      '../../etc/foo',
+      'a/b',
+      'a\\b',
+      's1\0evil',
+      'x'.repeat(257),
+    ];
+
+    it.each(UNSAFE_SESSION_IDS)(
+      'rejects unsafe sessionId %j before rmSync/renameSync and never deletes sibling or parent dirs',
+      (badId) => {
+        const siblingDir = join(dataDir, 'other');
+        const siblingSentinel = join(siblingDir, 'keep.txt');
+        write(siblingSentinel, 'DO-NOT-DELETE');
+        write(join(store('deploy'), 'SKILL.md'), '# Deploy');
+        snapshotSessionSkills(manifestOf('safe-sess', [skill('deploy', store('deploy'))]), { trust, dataDir });
+
+        expect(() => sessionSkillRuntimeDir(badId, dataDir)).toThrow(/invalid sessionId/i);
+        expect(() => sessionSkillSnapshotRoot(badId, dataDir)).toThrow(/invalid sessionId/i);
+        expect(() => snapshotSessionSkills(manifestOf(badId, [skill('deploy', store('deploy'))]), { trust, dataDir }))
+          .toThrow(/invalid sessionId/i);
+
+        // Best-effort cleanup must ignore unsafe sessionIds without deleting dataDir, runtime-skills, or siblings.
+        expect(() => removeSessionSkillRuntime(badId, dataDir)).not.toThrow();
+        expect(existsSync(siblingSentinel)).toBe(true);
+        expect(readFileSync(siblingSentinel, 'utf-8')).toBe('DO-NOT-DELETE');
+        expect(existsSync(join(snap('safe-sess'), 'deploy', 'SKILL.md'))).toBe(true);
+      },
+    );
+
+    it.each([
+      ['parent traversal into sibling skill', '../ok/SKILL.md'],
+      ['multi-level parent traversal', '../../../../etc/hosts'],
+      ['absolute POSIX path', '/etc/hosts'],
+      ['backslash traversal', '..\\ok\\SKILL.md'],
+      ['NUL byte', 'SKILL.md\0'],
+      ['empty entrypoint', ''],
+      ['current dir dot', '.'],
+      ['parent dir dotdot', '..'],
+      ['Windows drive prefix', 'C:/Windows/win.ini'],
+    ])('rejects unsafe skill.entrypoint (%s: %j) while still snapshotting valid siblings', (_label, badEntry) => {
+      write(join(store('ok'), 'SKILL.md'), '# Ok');
+      write(join(store('evil'), 'note.txt'), 'not an entrypoint');
+      const evilSkill: ResolvedSkill = {
+        ...skill('evil', store('evil')),
+        entrypoint: badEntry,
+      };
+      const { manifest, diagnostics } = snapshotSessionSkills(
+        manifestOf('s-bad-entry', [skill('ok', store('ok')), evilSkill]),
+        { trust, dataDir },
+      );
+
+      expect(readdirSync(snap('s-bad-entry'))).toEqual(['ok']);
+      const evilResult = manifest.prioritySkills.find(s => s.name === 'evil');
+      expect(evilResult?.snapshotOf).toBeUndefined();
+      expect(evilResult?.rootDir).toBe(store('evil'));
+      expect(manifest.diagnostics).toEqual(expect.arrayContaining([
+        expect.objectContaining({ level: 'error', code: 'skill_snapshot_failed', skillName: 'evil' }),
+      ]));
+      expect(diagnostics.join('\n')).toMatch(/invalid skill entrypoint|escapes snapshot root/i);
+    });
+
+    it('continues to snapshot a valid nested relative entrypoint', () => {
+      write(join(store('nested'), 'docs', 'SKILL.md'), '# Nested');
+      const nestedSkill: ResolvedSkill = {
+        ...skill('nested', store('nested')),
+        entrypoint: 'docs/SKILL.md',
+      };
+      const { manifest, diagnostics } = snapshotSessionSkills(
+        manifestOf('s-nested-ok', [nestedSkill]),
+        { trust, dataDir },
+      );
+      expect(diagnostics).toEqual([]);
+      expect(manifest.prioritySkills[0].snapshotOf).toBe(store('nested'));
+      expect(readFileSync(join(snap('s-nested-ok'), 'nested', 'docs', 'SKILL.md'), 'utf-8')).toBe('# Nested');
     });
   });
 });

@@ -53,13 +53,13 @@ import {
   type Stats,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { config } from '../../config.js';
 import { skillStoreDir } from './registry-paths.js';
 import { pluginsHome } from '../plugins/paths.js';
 import { isPathWithin, isValidSkillName } from './package.js';
 import { baselineDeniedHostPaths, resolveLarkCliLinuxStoreDir } from '../../adapters/cli/fs-policy.js';
-import { removeSessionSkillManifest } from './manifest-store.js';
+import { assertSafeSessionId, isSafeSessionId, removeSessionSkillManifest } from './manifest-store.js';
 import type { ResolvedSkill, SessionSkillManifest, SkillDiagnostic } from './types.js';
 
 export interface SkillSnapshotLimits {
@@ -80,7 +80,15 @@ export const DEFAULT_SKILL_SNAPSHOT_LIMITS: SkillSnapshotLimits = {
 };
 
 export function sessionSkillRuntimeDir(sessionId: string, dataDir: string = config.session.dataDir): string {
-  return join(dataDir, 'runtime-skills', sessionId);
+  const safeId = assertSafeSessionId(sessionId);
+  const runtimeRoot = join(dataDir, 'runtime-skills');
+  const resolved = join(runtimeRoot, safeId);
+  const absRoot = resolve(runtimeRoot);
+  const absTarget = resolve(resolved);
+  if (absTarget === absRoot || !isPathWithin(absRoot, absTarget)) {
+    throw new Error('invalid sessionId: resolved runtime path escapes runtime-skills directory');
+  }
+  return resolved;
 }
 
 export function sessionSkillSnapshotRoot(sessionId: string, dataDir: string = config.session.dataDir): string {
@@ -90,8 +98,33 @@ export function sessionSkillSnapshotRoot(sessionId: string, dataDir: string = co
 /** Session-close cleanup: this session's manifest + every per-session skill
  *  artefact (snapshot, Claude plugin copy, Pi skill root). Best effort. */
 export function removeSessionSkillRuntime(sessionId: string, dataDir: string = config.session.dataDir): void {
+  if (!isSafeSessionId(sessionId)) return;
   try { removeSessionSkillManifest(sessionId); } catch { /* best effort */ }
   try { rmSync(sessionSkillRuntimeDir(sessionId, dataDir), { recursive: true, force: true }); } catch { /* best effort */ }
+}
+
+function resolveSafeSkillEntrypoint(skillOutDir: string, entrypoint: string): string {
+  if (
+    typeof entrypoint !== 'string'
+    || entrypoint.length === 0
+    || entrypoint.startsWith('/')
+    || entrypoint.includes('\\')
+    || entrypoint.includes('\0')
+    || /^[A-Za-z]:/.test(entrypoint)
+    || isAbsolute(entrypoint)
+  ) {
+    throw new Error(`invalid skill entrypoint: ${String(entrypoint)}`);
+  }
+  const segments = entrypoint.split('/');
+  if (segments.some(seg => seg === '..')) {
+    throw new Error(`invalid skill entrypoint: ${entrypoint}`);
+  }
+  const absDir = resolve(skillOutDir);
+  const absEntry = resolve(absDir, entrypoint);
+  if (absEntry === absDir || !isPathWithin(absDir, absEntry)) {
+    throw new Error(`skill entrypoint escapes snapshot root: ${entrypoint}`);
+  }
+  return absEntry;
 }
 
 /** Where botmux keeps the sources it manages, and every place a snapshot
@@ -481,12 +514,21 @@ export function snapshotSessionSkills(
           fail('skill_snapshot_failed', `skill "${skill.name}" was not snapshotted: invalid or duplicate skill name`);
           continue;
         }
+        const skillOutDir = join(tmp.path, skill.name);
+        let safeEntrypointPath: string;
+        try {
+          safeEntrypointPath = resolveSafeSkillEntrypoint(skillOutDir, skill.entrypoint);
+        } catch (err) {
+          fail('skill_snapshot_failed',
+            `skill "${skill.name}" could not be snapshotted: ${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
         try {
           mkdirSync(childPath(tmp, skill.name), { mode: 0o755 });
           const out = openSubdir(tmp, skill.name);
           let stats: CopyStats;
           try { stats = copyManagedTree(source.root, out, limits); } finally { closeSync(out.fd); }
-          if (!lstatSync(join(tmp.path, skill.name, skill.entrypoint)).isFile()) {
+          if (!lstatSync(safeEntrypointPath).isFile()) {
             throw new Error(`entrypoint ${skill.entrypoint} missing from the snapshot`);
           }
           snapshotted.add(skill.name);
