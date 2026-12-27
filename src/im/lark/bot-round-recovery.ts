@@ -59,6 +59,27 @@ export interface BotRoundSessionProbeTarget {
  *   `currentTurnId`/`pendingTurnId` registration). For a live owning daemon,
  *   `'unknown'` NEVER triggers premature budget release!
  */
+/**
+ * Collect ALL deduplicated active runtime turn IDs owned by a session — single
+ * source of truth shared by BOTH `probeBotRoundTurnLiveness` AND confirmed
+ * `closeSessionBody` cleanup so runtime fields can never drift out of sync.
+ */
+export function collectBotRoundActiveTurnIds(ds: BotRoundSessionProbeTarget): string[] {
+  const activeIds = new Set<string>();
+  if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
+  if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
+  if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
+  if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
+  if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
+  if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
+  if (ds.pendingWaitPromises) {
+    for (const k of ds.pendingWaitPromises.keys()) {
+      if (k) activeIds.add(k);
+    }
+  }
+  return [...activeIds];
+}
+
 export function probeBotRoundTurnLiveness(
   sessions: Iterable<BotRoundSessionProbeTarget>,
   appId: string,
@@ -67,16 +88,7 @@ export function probeBotRoundTurnLiveness(
   let sawTerminated = false;
   for (const ds of sessions) {
     if (ds.larkAppId !== appId) continue;
-    const activeIds = new Set<string>();
-    if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
-    if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
-    if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
-    if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
-    if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
-    if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
-    if (ds.pendingWaitPromises) {
-      for (const k of ds.pendingWaitPromises.keys()) activeIds.add(k);
-    }
+    const activeIds = collectBotRoundActiveTurnIds(ds);
 
     const contexts = ds.session.turnReplyContexts;
     const matchesTrigger = (candidateTurnId: string | undefined): boolean => {
@@ -611,6 +623,13 @@ export async function recoverPendingBotRoundStateOnStartup(
     getPolicyMode: chatId => {
       try {
         return resolveGroupChatPolicy(getBot(input.appId).config, chatId).botRounds.effective.mode;
+      } catch {
+        return undefined;
+      }
+    },
+    getPolicyMaxRounds: chatId => {
+      try {
+        return resolveGroupChatPolicy(getBot(input.appId).config, chatId).botRounds.effective.maxRounds;
       } catch {
         return undefined;
       }

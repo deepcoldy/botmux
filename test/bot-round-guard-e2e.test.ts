@@ -6,7 +6,7 @@
  * verification, single replay callback, send-failure rollback, pause notice,
  * and session-group bypass.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -84,15 +84,19 @@ import { getBot, registerBot, type BotConfig } from '../src/bot-registry.js';
 import {
   admitBotRoundGuardIfNeeded,
   createLarkEventDispatcherRuntime,
+  evaluateBotTalk,
   resolveHumanBotRoundResetTarget,
 } from '../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
 import { recoverPendingBotRoundStateOnStartup } from '../src/im/lark/bot-round-recovery.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
+  BOT_ROUND_EXEMPT_ACTION,
   BOT_ROUND_STOP_ACTION,
 } from '../src/im/lark/bot-round-confirm-card.js';
 import {
+  BOT_ROUND_GUARD_DB_FILENAME,
+  BOT_ROUND_MAX_HELD_PAYLOAD_BYTES,
   __resetBotRoundGuardStoresForTest,
   getBotRoundGuardStore,
 } from '../src/services/bot-round-guard.js';
@@ -929,6 +933,324 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
       expect(sentReplies[0].msgType).toBe('interactive');
     } finally {
       runtime.close();
+    }
+  });
+
+  it('Review 6521356813 Item 1 E2E: storage open/corrupt failures fail closed for confirm & pause (retry on primary, reject on standalone/corrupt), preserve unlimited fast path, and recover cleanly', async () => {
+    setupBot('cli_e2e_st_c', { groupChatPolicy: { bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } });
+    setupBot('cli_e2e_st_p', { groupChatPolicy: { bots: 'open', botRounds: { mode: 'pause', maxRounds: 1 } } });
+    setupBot('cli_e2e_st_u', { groupChatPolicy: { bots: 'open', botRounds: { mode: 'unlimited', maxRounds: 10 } } });
+
+    const dbPath = join(tempDir, BOT_ROUND_GUARD_DB_FILENAME);
+    // 1) Simulate SQLite open failure (directory at DB path)
+    mkdirSync(dbPath, { recursive: true });
+    let outConfirmPrim: unknown;
+    let outConfirmStd: unknown;
+    let outPausePrim: unknown;
+    let outUnlimited: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_st_c', chatId: 'oc_st', chatType: 'group', rootId: 'om_rst',
+      peerKey: 'cli_peer_st', messageId: 'om_st_1', data: { m: 1 }, primary: true, replyInThread: true,
+      onOutcome: o => { outConfirmPrim = o; },
+    })).toBe(false);
+    expect(outConfirmPrim).toEqual({ kind: 'retry', reason: 'bot_round_storage_unavailable' });
+
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_st_c', chatId: 'oc_st', chatType: 'group', rootId: 'om_rst',
+      peerKey: 'cli_peer_st', messageId: 'om_st_1', data: { m: 1 }, primary: false, replyInThread: true,
+      onOutcome: o => { outConfirmStd = o; },
+    })).toBe(false);
+    expect(outConfirmStd).toEqual({ kind: 'rejected', reason: 'bot_round_storage_unavailable' });
+
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_st_p', chatId: 'oc_st', chatType: 'group', rootId: 'om_rst',
+      peerKey: 'cli_peer_st', messageId: 'om_st_1', data: { m: 1 }, primary: true, replyInThread: true,
+      onOutcome: o => { outPausePrim = o; },
+    })).toBe(false);
+    expect(outPausePrim).toEqual({ kind: 'retry', reason: 'bot_round_storage_unavailable' });
+
+    // Truly unlimited with no regular DB file still fast-paths allow!
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_st_u', chatId: 'oc_st', chatType: 'group', rootId: 'om_rst',
+      peerKey: 'cli_peer_st', messageId: 'om_st_u', data: { m: 1 }, primary: true, replyInThread: true,
+      onOutcome: o => { outUnlimited = o; },
+    })).toBe(true);
+    expect(outUnlimited).toEqual({ kind: 'allowed', reason: 'unlimited' });
+
+    // 2) Corrupt SQLite file -> explicit permanent rejection (no retry loop!) on BOTH primary and standalone!
+    rmSync(dbPath, { recursive: true, force: true });
+    writeFileSync(dbPath, 'NOT_A_VALID_SQLITE_DATABASE_HEADER_BYTES');
+    let outCorruptPrim: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_st_c', chatId: 'oc_st', chatType: 'group', rootId: 'om_rst',
+      peerKey: 'cli_peer_st', messageId: 'om_st_1', data: { m: 1 }, primary: true, replyInThread: true,
+      onOutcome: o => { outCorruptPrim = o; },
+    })).toBe(false);
+    expect(outCorruptPrim).toEqual({ kind: 'rejected', reason: 'bot_round_storage_corrupt' });
+
+    // 3) Fault recovery: remove bad file -> retry succeeds and enforces normal confirm/pause limits!
+    rmSync(dbPath, { force: true });
+    let outRecovered: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_st_c', chatId: 'oc_st', chatType: 'group', rootId: 'om_rst',
+      peerKey: 'cli_peer_st', messageId: 'om_st_1', data: { m: 1 }, primary: true, replyInThread: true,
+      onOutcome: o => { outRecovered = o; },
+    })).toBe(true);
+    expect(outRecovered).toEqual({ kind: 'allowed', reason: 'within_budget' });
+  });
+
+  it('Review 6521356813 Item 2 E2E: primary retries recoverable 6th trigger until space frees, rejects >64 KiB permanently without empty card or infinite retry, and standalone rejects unpersisted without claiming held', async () => {
+    setupBot('cli_e2e_q2', {
+      allowedUsers: ['ou_admin'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    const b = getBot('cli_e2e_q2');
+    b.botOpenId = 'ou_self_q2';
+    const store = getBotRoundGuardStore(tempDir);
+    const handled: string[] = [];
+
+    const runtime = createLarkEventDispatcherRuntime('cli_e2e_q2', 'sec', {
+      handleNewTopic: async () => {},
+      handleThreadReply: async (data: any, ctx: any) => {
+        const msgId = String(ctx?.messageId ?? data?.message?.message_id ?? '');
+        if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: true };
+        handled.push(msgId);
+        if (msgId === 'om_q2_r1') {
+          store.recordEffectiveReply({ appId: 'cli_e2e_q2', triggerMessageId: msgId, replyMessageId: 'om_rep_q2_1' });
+        }
+      },
+      handleReaction: async () => {},
+      handleCardAction: async () => ({}),
+      handleBotAddedToChat: async () => {},
+      handleChatDisbanded: async () => {},
+      handleMessageRecalled: async () => {},
+      handleMessageUpdated: async () => {},
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+      resolveDurableSession: (ctx: any) => ({
+        sessionId: `sess_q2_${ctx?.anchor ?? 'default'}`,
+        larkAppId: 'cli_e2e_q2',
+        chatId: 'oc_q2',
+        anchor: ctx?.anchor ?? 'default',
+        scope: 'thread',
+        status: 'active',
+      }),
+    } as any);
+
+    const runEv = (messageId: string, rootId: string, text = '@_user_1 ping') => runtime.processDurableMessage(
+      {
+        larkAppId: 'cli_e2e_q2',
+        eventId: `ev:${messageId}`,
+        eventType: 'lark.im.message.receive_v1',
+        partitionKey: `thread:oc_q2:${rootId}`,
+        data: {
+          sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_q2', app_id: 'cli_peer_q2' } },
+          message: {
+            message_id: messageId,
+            chat_id: 'oc_q2',
+            chat_type: 'group',
+            root_id: rootId,
+            thread_id: `omt_${rootId}`,
+            message_type: 'text',
+            content: JSON.stringify({ text }),
+            mentions: [{ key: '@_user_1', id: { open_id: 'ou_self_q2' }, name: 'cli_e2e_q2' }],
+            create_time: String(Date.now()),
+          },
+        },
+      },
+      { claim: { event: { eventId: `ev:${messageId}`, partitionKey: `thread:oc_q2:${rootId}`, createdAt: Date.now() }, attempts: 1 } as any, signal: new AbortController().signal } as any,
+    );
+
+    try {
+      // Round 1 completes -> fills budget 1/1
+      expect(await runEv('om_q2_r1', 'om_root_q2')).toMatchObject({ kind: 'admitted' });
+      // Messages 1..5 are persisted on confirm card
+      for (let i = 1; i <= 5; i++) {
+        expect(await runEv(`om_q2_h${i}`, 'om_root_q2')).toEqual({ kind: 'ignored', reason: 'bot_round_held_pending_confirmation' });
+      }
+      expect(sentReplies).toHaveLength(1);
+      // 6th distinct trigger in primary MUST return retry (NOT ignored / NOT held!)
+      expect(await runEv('om_q2_h6', 'om_root_q2')).toEqual({ kind: 'retry', reason: 'bot_round_confirm_queue_full' });
+      // Standalone 6th trigger MUST report rejected (NOT held!)
+      let stdOut6: unknown;
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_q2', chatId: 'oc_q2', chatType: 'group', rootId: 'om_root_q2',
+        peerKey: 'cli_peer_q2', messageId: 'om_q2_h6', data: { i: 6 }, primary: false, replyInThread: true,
+        onOutcome: o => { stdOut6 = o; },
+      })).toBe(false);
+      expect(stdOut6).toEqual({ kind: 'rejected', reason: 'bot_round_confirm_queue_full' });
+
+      // Oversized >64 KiB trigger MUST terminate with explicit rejection (no retry loop!)
+      const bigText = '@_user_1 ' + 'x'.repeat(BOT_ROUND_MAX_HELD_PAYLOAD_BYTES);
+      expect(await runEv('om_q2_big', 'om_root_q2', bigText)).toEqual({ kind: 'ignored', reason: 'bot_round_payload_too_large' });
+
+      // Exempt card settles original 5 rows in exact FIFO order AND retrying om_q2_h6 now succeeds!
+      const card = JSON.parse(sentReplies[0].content);
+      const exemptBtn = card.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_EXEMPT_ACTION);
+      const replayedIds: string[] = [];
+      const cardDeps = {
+        activeSessions: new Map(),
+        sessionReply: async () => 'om_unused',
+        lastRepoScan: new Map(),
+        canReplayLocally: () => true,
+        resumeBotRoundMessage: async (payload: any) => { replayedIds.push(payload.message.message_id); },
+      } as unknown as CardHandlerDeps;
+      const res = await handleCardAction({
+        operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+        context: { open_chat_id: 'oc_q2', open_message_id: 'om_sent_card_1' },
+        open_message_id: 'om_sent_card_1',
+        action: { value: exemptBtn.value },
+      }, cardDeps, 'cli_e2e_q2');
+      expect(res.header.template).toBe('green');
+      expect(replayedIds).toEqual(['om_q2_h1', 'om_q2_h2', 'om_q2_h3', 'om_q2_h4', 'om_q2_h5']);
+      // Now retrying the previously queue-full 6th message succeeds!
+      expect(await runEv('om_q2_h6', 'om_root_q2')).toMatchObject({ kind: 'admitted' });
+
+      // In-flight defer path: 6th trigger retries in primary, >64 KiB rejects terminally!
+      expect(await runEv('om_q2_inf0', 'om_root_q2_inf')).toMatchObject({ kind: 'admitted' });
+      for (let i = 1; i <= 5; i++) {
+        expect(await runEv(`om_q2_df${i}`, 'om_root_q2_inf')).toEqual({ kind: 'ignored', reason: 'bot_round_deferred_in_flight' });
+      }
+      expect(await runEv('om_q2_df6', 'om_root_q2_inf')).toEqual({ kind: 'retry', reason: 'bot_round_in_flight_queue_full' });
+      expect(await runEv('om_q2_df_big', 'om_root_q2_inf', bigText)).toEqual({ kind: 'ignored', reason: 'bot_round_payload_too_large' });
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it('Review 6521356813 Item 5 E2E: rejects unidentified bot events at both groupFreeTalk auth and round guard without creating shared unknown buckets', async () => {
+    setupBot('cli_e2e_u5', {
+      allowedUsers: ['ou_admin'],
+      allowedChatGroups: ['oc_u5_legacy'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    const b = getBot('cli_e2e_u5');
+    b.botOpenId = 'ou_self_u5';
+
+    // 1) groupFreeTalk (bots: 'open') refuses anonymous bot with no verifiable ID!
+    expect(evaluateBotTalk('cli_e2e_u5', 'oc_u5_open', undefined, undefined, undefined))
+      .toEqual({ allowed: false, reason: 'none' });
+    expect(evaluateBotTalk('cli_e2e_u5', 'oc_u5_open', 'spoofed_name', undefined, 'cli_e2e_u5'))
+      .toEqual({ allowed: false, reason: 'none' });
+
+    // 2) Even if a group is in legacy allowedChatGroups, confirm mode rejects unidentified bots without sharing 'unknown'!
+    const handled: string[] = [];
+    const runtime = createLarkEventDispatcherRuntime('cli_e2e_u5', 'sec', {
+      handleNewTopic: async () => {},
+      handleThreadReply: async (data: any) => { handled.push(data.message.message_id); },
+      handleReaction: async () => {},
+      handleCardAction: async () => ({}),
+      handleBotAddedToChat: async () => {},
+      handleChatDisbanded: async () => {},
+      handleMessageRecalled: async () => {},
+      handleMessageUpdated: async () => {},
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+      resolveDurableSession: () => ({ sessionId: 's5', larkAppId: 'cli_e2e_u5', chatId: 'oc_u5_legacy', anchor: 'om_root_u5', scope: 'thread', status: 'active' }),
+    } as any);
+    try {
+      for (const msgId of ['om_anon_1', 'om_anon_2']) {
+        const res = await runtime.processDurableMessage(
+          {
+            larkAppId: 'cli_e2e_u5',
+            eventId: `ev:${msgId}`,
+            eventType: 'lark.im.message.receive_v1',
+            partitionKey: 'thread:oc_u5_legacy:om_root_u5',
+            data: {
+              sender: { sender_type: 'app', sender_id: {} },
+              message: {
+                message_id: msgId,
+                chat_id: 'oc_u5_legacy',
+                chat_type: 'group',
+                root_id: 'om_root_u5',
+                thread_id: 'omt_om_root_u5',
+                message_type: 'text',
+                content: JSON.stringify({ text: '@_user_1 ping' }),
+                mentions: [{ key: '@_user_1', id: { open_id: 'ou_self_u5' }, name: 'cli_e2e_u5' }],
+                create_time: String(Date.now()),
+              },
+            },
+          },
+          { claim: { event: { eventId: `ev:${msgId}`, partitionKey: 'thread:oc_u5_legacy:om_root_u5', createdAt: Date.now() }, attempts: 1 } as any, signal: new AbortController().signal } as any,
+        );
+        expect(res).toEqual({ kind: 'ignored', reason: 'bot_round_unidentified_sender' });
+      }
+      expect(handled).toEqual([]);
+      expect(sentReplies).toHaveLength(0);
+      expect(existsSync(join(tempDir, BOT_ROUND_GUARD_DB_FILENAME))).toBe(false);
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it('Review 6521356813 Item 6 E2E: ordinary human group message never creates round-guard SQLite when absent, while still resetting active local buckets and co-hosted offline pairs when DB exists', async () => {
+    setupBot('cli_e2e_h6_a', { allowedUsers: ['ou_human_6'] }); // completely unconfigured groupChatPolicy!
+    setupBot('cli_e2e_h6_b', {
+      allowedUsers: ['ou_human_6'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    const dbPath = join(tempDir, BOT_ROUND_GUARD_DB_FILENAME);
+    expect(existsSync(dbPath)).toBe(false);
+
+    const runtimeA = createLarkEventDispatcherRuntime('cli_e2e_h6_a', 'sec', {
+      handleNewTopic: async () => {},
+      handleThreadReply: async () => {},
+      handleReaction: async () => {},
+      handleCardAction: async () => ({}),
+      handleBotAddedToChat: async () => {},
+      handleChatDisbanded: async () => {},
+      handleMessageRecalled: async () => {},
+      handleMessageUpdated: async () => {},
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+      resolveDurableSession: () => ({ sessionId: 's6a', larkAppId: 'cli_e2e_h6_a', chatId: 'oc_h6', anchor: 'om_root_h6', scope: 'thread', status: 'active' }),
+    } as any);
+    const sendHumanOnA = (messageId: string, rootId?: string) => runtimeA.processDurableMessage(
+      {
+        larkAppId: 'cli_e2e_h6_a',
+        eventId: `ev:${messageId}`,
+        eventType: 'lark.im.message.receive_v1',
+        partitionKey: rootId ? `thread:oc_h6:${rootId}` : 'chat:oc_h6',
+        data: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_human_6', union_id: 'on_human_6' } },
+          message: {
+            message_id: messageId,
+            chat_id: 'oc_h6',
+            chat_type: 'group',
+            ...(rootId ? { root_id: rootId, thread_id: `omt_${rootId}` } : {}),
+            message_type: 'text',
+            content: JSON.stringify({ text: 'plain human message' }),
+            create_time: String(Date.now()),
+          },
+        },
+      },
+      { claim: { event: { eventId: `ev:${messageId}`, partitionKey: rootId ? `thread:oc_h6:${rootId}` : 'chat:oc_h6', createdAt: Date.now() }, attempts: 1 } as any, signal: new AbortController().signal } as any,
+    );
+
+    try {
+      // 1) Fresh directory with no round-guard DB -> plain human message MUST NOT create bot-round-guard.sqlite!
+      await sendHumanOnA('om_h6_plain_1');
+      expect(existsSync(dbPath)).toBe(false);
+
+      // 2) Once co-hosted peer B participates in (oc_h6, om_root_h6) with peerAppId = cli_e2e_h6_a (creating DB),
+      //    a human message received by unconfigured Bot A MUST still record the pair-reset for offline Bot B!
+      const store = getBotRoundGuardStore(tempDir);
+      const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+      store.evaluateInboundBotTrigger({
+        appId: 'cli_e2e_h6_b', chatId: 'oc_h6', rootId: 'om_root_h6',
+        peerKey: 'cli_e2e_h6_a', peerAppId: 'cli_e2e_h6_a', messageId: 'om_b_r1', policy: p1,
+      });
+      store.recordEffectiveReply({ appId: 'cli_e2e_h6_b', triggerMessageId: 'om_b_r1', replyMessageId: 'om_b_rep1' });
+      expect(existsSync(dbPath)).toBe(true);
+
+      await sendHumanOnA('om_h6_reset_pair', 'om_root_h6');
+      expect(store.reconcileAuthorizedPairResets({
+        appId: 'cli_e2e_h6_b',
+        isPairResetAuthorized: r => r.humanUnionId === 'on_human_6',
+      })).toBe(1);
+      expect(store.inspectBucket('cli_e2e_h6_b', 'oc_h6', 'om_root_h6', 'cli_e2e_h6_a')?.completedRounds).toBe(0);
+    } finally {
+      runtimeA.close();
     }
   });
 });

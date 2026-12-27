@@ -3172,6 +3172,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           return undefined;
         }
       },
+      getCurrentPolicyMaxRounds: (appId, chatId) => {
+        try {
+          return resolveGroupChatPolicy(getBot(appId).config, chatId).botRounds.effective.maxRounds;
+        } catch {
+          return undefined;
+        }
+      },
       listAuthorizedCoHostedPeers: ({ excludeAppId, chatId, operatorUnionId }) => {
         // Production runs one daemon process per bot, so getAllBots() only holds
         // this process's own bot. Merge loadBotConfigsCached() from disk with

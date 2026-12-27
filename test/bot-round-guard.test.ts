@@ -9,13 +9,16 @@ import {
   BOT_ROUND_GUARD_DB_FILENAME,
   BOT_ROUND_IN_FLIGHT_TTL_MS,
   BOT_ROUND_MAX_HELD_MESSAGES,
+  BOT_ROUND_MAX_HELD_PAYLOAD_BYTES,
   BOT_ROUND_NOTIFY_LEASE_MS,
   BOT_ROUND_PENDING_TTL_MS,
   BotRoundGuardStore,
   __resetBotRoundGuardStoresForTest,
   botRoundTopicKey,
+  resolveEffectiveBotRoundBudget,
 } from '../src/services/bot-round-guard.js';
 import {
+  collectBotRoundActiveTurnIds,
   deliverBotRoundOutboundNotification,
   probeBotRoundTurnLiveness,
   recoverApprovedBotRoundHeldMessages,
@@ -2083,5 +2086,317 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
       larkAppId: 'cli_recv', senderOpenId: 'ou_conflict', dataDir: tmpDir, persistLink: true,
     });
     expect(conflictResolved).toEqual({ peerKey: 'ou_conflict' });
+  });
+
+  it('Review 6521356813 Item 2 (store): distinguishes recoverable queue_full vs permanent >64 KiB overflow across confirm and in-flight paths, preserves exact 64 KiB boundary & FIFO 5 rows', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 35_000_000;
+
+    // 1) Exact 64 KiB boundary vs 64 KiB + 1 byte on fresh confirm_new:
+    store.evaluateInboundBotTrigger({ appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_size', peerKey: 'cli_p', messageId: 'om_s1', policy: p1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_q2', triggerMessageId: 'om_s1', replyMessageId: 'om_sr1', now: t0 + 10 });
+    // Exact 65536-byte JSON payload: `{"t":"..."}` has 8 bytes overhead!
+    const exact64k = { t: 'a'.repeat(BOT_ROUND_MAX_HELD_PAYLOAD_BYTES - 8) };
+    const over64k = { t: 'a'.repeat(BOT_ROUND_MAX_HELD_PAYLOAD_BYTES - 7) };
+    expect(Buffer.byteLength(JSON.stringify(exact64k), 'utf8')).toBe(BOT_ROUND_MAX_HELD_PAYLOAD_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(over64k), 'utf8')).toBe(BOT_ROUND_MAX_HELD_PAYLOAD_BYTES + 1);
+
+    // Oversized sole trigger at limit MUST return reject_unpersisted WITHOUT creating an empty 0-held pending card!
+    const rejBig = store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_size', peerKey: 'cli_p',
+      messageId: 'om_big_sole', policy: p1, payload: over64k, now: t0 + 20,
+    });
+    expect(rejBig).toEqual({
+      decision: 'reject_unpersisted',
+      reason: 'payload_too_large',
+      stage: 'confirm',
+      topicKey: 'om_t_size',
+      completedRounds: 1,
+      budgetRounds: 1,
+      heldCount: 0,
+    });
+    expect(store.inspectBucket('cli_q2', 'oc_q2', 'om_t_size', 'cli_p')?.pendingNonce).toBeNull();
+
+    // Exact 64 KiB payload persists cleanly and emits confirm_new!
+    const ok64k = store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_size', peerKey: 'cli_p',
+      messageId: 'om_ok_64k', policy: p1, payload: exact64k, now: t0 + 25,
+    });
+    expect(ok64k).toMatchObject({ decision: 'confirm_new', heldCount: 1 });
+
+    // 2) Confirm queue 6th distinct trigger -> overflowReason='queue_full'; duplicate of existing 5 -> duplicate=true, overflow=false; original 5 FIFO preserved!
+    store.evaluateInboundBotTrigger({ appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_q', peerKey: 'cli_p', messageId: 'om_q0', policy: p1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_q2', triggerMessageId: 'om_q0', replyMessageId: 'om_qr0', now: t0 + 10 });
+    let nonce = '';
+    for (let i = 1; i <= 5; i++) {
+      const r = store.evaluateInboundBotTrigger({
+        appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_q', peerKey: 'cli_p',
+        messageId: `om_h${i}`, policy: p1, payload: { seq: i }, now: t0 + 20 + i,
+      });
+      if (r.decision === 'confirm_new') {
+        nonce = r.nonce;
+        store.attachPendingCardMessageId('cli_q2', 'oc_q2', 'om_t_q', 'cli_p', r.nonce, 'om_card_q');
+      }
+    }
+    // Duplicate of 3rd row when full is idempotent (NOT overflow)
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_q', peerKey: 'cli_p',
+      messageId: 'om_h3', policy: p1, payload: { seq: 3 }, now: t0 + 30,
+    })).toMatchObject({ decision: 'confirm_held', heldCount: 5, duplicate: true, overflow: false });
+    // 6th distinct trigger -> recoverable queue_full!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_q', peerKey: 'cli_p',
+      messageId: 'om_h6', policy: p1, payload: { seq: 6 }, now: t0 + 31,
+    })).toMatchObject({ decision: 'confirm_held', heldCount: 5, duplicate: false, overflow: true, overflowReason: 'queue_full' });
+    // Oversized 7th trigger when full -> permanent payload_too_large (NOT retried as queue_full)!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_q', peerKey: 'cli_p',
+      messageId: 'om_h7_big', policy: p1, payload: over64k, now: t0 + 32,
+    })).toMatchObject({ decision: 'confirm_held', heldCount: 5, duplicate: false, overflow: true, overflowReason: 'payload_too_large' });
+    // Original 5 rows remain strictly intact in FIFO order and continuable via Exempt!
+    expect(store.resolveConfirmAction({
+      appId: 'cli_q2', chatId: 'oc_q2', topicKey: 'om_t_q', peerKey: 'cli_p', nonce,
+      action: 'exempt', cardMessageId: 'om_card_q', now: t0 + 40,
+    })).toMatchObject({ ok: true, localHeldCount: 5 });
+    const leased5 = store.leaseApprovedHeldMessages('cli_q2', nonce, { now: t0 + 45 });
+    expect(leased5.map(r => r.messageId)).toEqual(['om_h1', 'om_h2', 'om_h3', 'om_h4', 'om_h5']);
+
+    // 3) In-flight defer path: 6th distinct trigger -> queue_full; oversized -> payload_too_large; original 5 intact!
+    store.evaluateInboundBotTrigger({ appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_inf', peerKey: 'cli_p', messageId: 'om_i0', policy: p1, now: t0 });
+    for (let i = 1; i <= 5; i++) {
+      expect(store.evaluateInboundBotTrigger({
+        appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_inf', peerKey: 'cli_p',
+        messageId: `om_df${i}`, policy: p1, payload: { seq: i }, now: t0 + 10 + i,
+      })).toMatchObject({ decision: 'defer_in_flight', heldCount: i, overflow: false });
+    }
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_inf', peerKey: 'cli_p',
+      messageId: 'om_df6', policy: p1, payload: { seq: 6 }, now: t0 + 20,
+    })).toMatchObject({ decision: 'defer_in_flight', heldCount: 5, overflow: true, overflowReason: 'queue_full' });
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_q2', chatId: 'oc_q2', rootId: 'om_t_inf', peerKey: 'cli_p',
+      messageId: 'om_df_big', policy: p1, payload: over64k, now: t0 + 21,
+    })).toMatchObject({ decision: 'defer_in_flight', heldCount: 5, overflow: true, overflowReason: 'payload_too_large' });
+  });
+
+  it('Review 6521356813 Item 3: releases remoteFollowUpQueued, pendingWaitPromises, identityTurnId, and replyCardRunningTurnId strictly after confirmed close with session/subject scoping & deduplication', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 36_000_000;
+    const owner = 'proc:88801:live';
+
+    // Admit 4 turns tracked ONLY in the 4 previously missed runtime fields + 2 out-of-scope controls (other chat & other bot)
+    const entries = [
+      { id: 'om_rfq', root: 'om_t_rfq', field: 'remoteFollowUpQueued' },
+      { id: 'om_wait', root: 'om_t_wait', field: 'pendingWaitPromises' },
+      { id: 'om_ident', root: 'om_t_ident', field: 'identityTurnId' },
+      { id: 'om_rcard', root: 'om_t_rcard', field: 'replyCardRunningTurnId' },
+    ] as const;
+
+    const releaseClosed = loadWorkerPoolFunction<(ds: any, turnIds: readonly string[]) => void>(
+      'releaseClosedSessionBotRoundTurns',
+      { config: { session: { dataDir: tmpDir } } },
+    );
+
+    for (const e of entries) {
+      store.evaluateInboundBotTrigger({
+        appId: 'cli_c3', chatId: 'oc_c3', rootId: e.root, peerKey: 'cli_peer',
+        messageId: e.id, policy: p1, now: t0, ownerId: owner,
+      });
+      const ds: any = {
+        larkAppId: 'cli_c3',
+        chatId: 'oc_c3',
+        scope: 'thread',
+        worker: { alive: true },
+        remoteFollowUpQueued: e.field === 'remoteFollowUpQueued' ? { turnId: 'turn_rfq_alias' } : undefined,
+        pendingWaitPromises: e.field === 'pendingWaitPromises' ? new Map([['turn_wait_alias', {}]]) : new Map(),
+        managedTurnOrigin: e.field === 'identityTurnId' ? { identityTurnId: 'turn_ident_alias' } : undefined,
+        replyCardRunningTurnId: e.field === 'replyCardRunningTurnId' ? 'turn_rcard_alias' : undefined,
+        session: {
+          status: 'active',
+          rootMessageId: e.root,
+          turnReplyContexts: {
+            turn_rfq_alias: { sourceMessageId: 'om_rfq' },
+            turn_wait_alias: { sourceMessageId: 'om_wait' },
+            turn_ident_alias: { sourceMessageId: 'om_ident' },
+            turn_rcard_alias: { sourceMessageId: 'om_rcard' },
+          },
+        },
+      };
+      // Snapshot BEFORE killWorker / rejectDutyWaiter clear runtime fields!
+      const captured = collectBotRoundActiveTurnIds(ds);
+      expect(captured).toHaveLength(1);
+
+      // Live / unclosed session MUST NOT release!
+      releaseClosed(ds, captured);
+      expect(store.countInFlightTurns('cli_c3', 'oc_c3', e.root, 'cli_peer')).toBe(1);
+
+      // Simulate killWorker wiping managedTurnOrigin & rejectDutyWaiter clearing pendingWaitPromises
+      ds.managedTurnOrigin = undefined;
+      ds.remoteFollowUpQueued = undefined;
+      ds.replyCardRunningTurnId = undefined;
+      ds.pendingWaitPromises.clear();
+      // Still unclosed -> MUST NOT release!
+      releaseClosed(ds, captured);
+      expect(store.countInFlightTurns('cli_c3', 'oc_c3', e.root, 'cli_peer')).toBe(1);
+
+      // Confirmed close -> releases cleanly with completedRounds=0!
+      ds.session.status = 'closed';
+      releaseClosed(ds, captured);
+      expect(store.countInFlightTurns('cli_c3', 'oc_c3', e.root, 'cli_peer')).toBe(0);
+      expect(store.inspectBucket('cli_c3', 'oc_c3', e.root, 'cli_peer')?.completedRounds).toBe(0);
+      expect(store.evaluateInboundBotTrigger({
+        appId: 'cli_c3', chatId: 'oc_c3', rootId: e.root, peerKey: 'cli_peer',
+        messageId: `${e.id}_next`, policy: p1, now: t0 + 100, ownerId: owner,
+      })).toMatchObject({ decision: 'allow', completedRounds: 0 });
+    }
+
+    // Strict scoping: closing a session in (cli_c3, oc_c3, om_t_scope_a) MUST NOT release a turn in another topic/chat/bot!
+    store.evaluateInboundBotTrigger({ appId: 'cli_c3', chatId: 'oc_c3', rootId: 'om_t_scope_b', peerKey: 'cli_peer', messageId: 'om_foreign_topic', policy: p1, now: t0, ownerId: owner });
+    store.evaluateInboundBotTrigger({ appId: 'cli_other_bot', chatId: 'oc_c3', rootId: 'om_t_scope_a', peerKey: 'cli_peer', messageId: 'om_foreign_bot', policy: p1, now: t0, ownerId: owner });
+    const dsWrongScope: any = {
+      larkAppId: 'cli_c3', chatId: 'oc_c3', scope: 'thread',
+      session: { status: 'closed', rootMessageId: 'om_t_scope_a' },
+    };
+    releaseClosed(dsWrongScope, ['om_foreign_topic', 'om_foreign_bot']);
+    expect(store.countInFlightTurns('cli_c3', 'oc_c3', 'om_t_scope_b', 'cli_peer')).toBe(1);
+    expect(store.countInFlightTurns('cli_other_bot', 'oc_c3', 'om_t_scope_a', 'cli_peer')).toBe(1);
+  });
+
+  it('Review 6521356813 Item 4: reconciles live maxRounds raises, reductions, and pause switches after Continue consistently across immediate admission and deferred drain without erasing completedRounds or auto-approving held rows', () => {
+    const t0 = 37_000_000;
+    const confirm1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const confirm5 = { mode: 'confirm' as const, maxRounds: 5 };
+    const confirm10 = { mode: 'confirm' as const, maxRounds: 10 };
+    const confirm2 = { mode: 'confirm' as const, maxRounds: 2 };
+    const pause1 = { mode: 'pause' as const, maxRounds: 1 };
+
+    // Pure budget resolution table
+    expect(resolveEffectiveBotRoundBudget({ budgetRounds: 2, budgetPolicyMaxRounds: 1 }, confirm1)).toBe(2); // unchanged
+    expect(resolveEffectiveBotRoundBudget({ budgetRounds: 2, budgetPolicyMaxRounds: 1 }, confirm5)).toBe(5); // raised
+    expect(resolveEffectiveBotRoundBudget({ budgetRounds: 20, budgetPolicyMaxRounds: 10 }, confirm2)).toBe(2); // lowered
+    expect(resolveEffectiveBotRoundBudget({ budgetRounds: 2, budgetPolicyMaxRounds: 1 }, pause1)).toBe(1); // switched to pause
+
+    // 1) Continue (+1) at maxRounds=1 -> unchanged config keeps budget=2; switching to pause(1) pauses immediately!
+    store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t1', peerKey: 'cli_p', messageId: 'om_1', policy: confirm1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_b4', triggerMessageId: 'om_1', replyMessageId: 'om_r1', now: t0 + 5 });
+    const c1 = store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t1', peerKey: 'cli_p', messageId: 'om_2', policy: confirm1, payload: { id: 2 }, now: t0 + 10 });
+    if (c1.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId('cli_b4', 'oc_b4', 'om_t1', 'cli_p', c1.nonce, 'om_card_b4_1');
+    store.resolveConfirmAction({
+      appId: 'cli_b4', chatId: 'oc_b4', topicKey: 'om_t1', peerKey: 'cli_p', nonce: c1.nonce,
+      action: 'continue', cardMessageId: 'om_card_b4_1', currentPolicyMaxRounds: 1, now: t0 + 15,
+    });
+    // Switching to pause(1) immediately pauses instead of allowing old budget=2!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t1', peerKey: 'cli_p',
+      messageId: 'om_2_pause', policy: pause1, now: t0 + 20,
+    })).toMatchObject({ decision: 'pause', completedRounds: 1, budgetRounds: 1 });
+
+    // 2) Continue (+1) at maxRounds=1 -> raise maxRounds to 5 -> runs up to 5 without prematurely prompting at 2!
+    store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t2', peerKey: 'cli_p', messageId: 'om_r_1', policy: confirm1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_b4', triggerMessageId: 'om_r_1', replyMessageId: 'om_rr_1', now: t0 + 5 });
+    const c2 = store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t2', peerKey: 'cli_p', messageId: 'om_r_2', policy: confirm1, payload: { id: 2 }, now: t0 + 10 });
+    if (c2.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId('cli_b4', 'oc_b4', 'om_t2', 'cli_p', c2.nonce, 'om_card_b4_2');
+    store.resolveConfirmAction({
+      appId: 'cli_b4', chatId: 'oc_b4', topicKey: 'om_t2', peerKey: 'cli_p', nonce: c2.nonce,
+      action: 'continue', cardMessageId: 'om_card_b4_2', currentPolicyMaxRounds: 1, now: t0 + 15,
+    });
+    for (let i = 2; i <= 5; i++) {
+      expect(store.evaluateInboundBotTrigger({
+        appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t2', peerKey: 'cli_p',
+        messageId: `om_r_run_${i}`, policy: confirm5, now: t0 + 20 + i * 2,
+      })).toMatchObject({ decision: 'allow', reason: 'within_budget', budgetRounds: 5 });
+      store.recordEffectiveReply({ appId: 'cli_b4', triggerMessageId: `om_r_run_${i}`, replyMessageId: `om_rr_run_${i}`, now: t0 + 21 + i * 2 });
+    }
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t2', peerKey: 'cli_p',
+      messageId: 'om_r_6', policy: confirm5, payload: { id: 6 }, now: t0 + 100,
+    })).toMatchObject({ decision: 'confirm_new', completedRounds: 5, budgetRounds: 5, continueStep: 5 });
+
+    // 3) Continue (+10) at maxRounds=10 (budget=20) -> lower maxRounds to 2 -> immediately requires confirmation,
+    //    preserves completedRounds=10, and clicking Continue (+2) grants 10+2=12 (NOT 20+2=22!), and deferred drain matches!
+    for (let i = 1; i <= 10; i++) {
+      store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t3', peerKey: 'cli_p', messageId: `om_l_${i}`, policy: confirm10, now: t0 + i * 2 });
+      store.recordEffectiveReply({ appId: 'cli_b4', triggerMessageId: `om_l_${i}`, replyMessageId: `om_lr_${i}`, now: t0 + i * 2 + 1 });
+    }
+    const c10 = store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t3', peerKey: 'cli_p', messageId: 'om_l_11', policy: confirm10, payload: { id: 11 }, now: t0 + 50 });
+    if (c10.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId('cli_b4', 'oc_b4', 'om_t3', 'cli_p', c10.nonce, 'om_card_b4_3');
+    store.resolveConfirmAction({
+      appId: 'cli_b4', chatId: 'oc_b4', topicKey: 'om_t3', peerKey: 'cli_p', nonce: c10.nonce,
+      action: 'continue', cardMessageId: 'om_card_b4_3', currentPolicyMaxRounds: 10, now: t0 + 55,
+    });
+    expect(store.inspectBucket('cli_b4', 'oc_b4', 'om_t3', 'cli_p')).toMatchObject({ completedRounds: 10, budgetRounds: 20, budgetPolicyMaxRounds: 10 });
+
+    // Lower maxRounds from 10 -> 2: next trigger immediately hits confirm_new at 10/2 (completedRounds NOT erased!)
+    const cLowered = store.evaluateInboundBotTrigger({
+      appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t3', peerKey: 'cli_p',
+      messageId: 'om_l_after_lower', policy: confirm2, payload: { id: 'after_lower' }, now: t0 + 60,
+    });
+    expect(cLowered).toMatchObject({ decision: 'confirm_new', completedRounds: 10, budgetRounds: 2, continueStep: 2 });
+    if (cLowered.decision !== 'confirm_new') return;
+    store.attachPendingCardMessageId('cli_b4', 'oc_b4', 'om_t3', 'cli_p', cLowered.nonce, 'om_card_b4_3b');
+    const resLowered = store.resolveConfirmAction({
+      appId: 'cli_b4', chatId: 'oc_b4', topicKey: 'om_t3', peerKey: 'cli_p', nonce: cLowered.nonce,
+      action: 'continue', cardMessageId: 'om_card_b4_3b', currentPolicyMaxRounds: 2, now: t0 + 65,
+    });
+    expect(resLowered).toMatchObject({ ok: true, action: 'continue', completedRounds: 10, newBudget: 12, continueStep: 2 });
+    // Rounds 11 and 12 run cleanly under confirm2; round 13 prompts at 12/12!
+    for (const mid of ['om_l_11b', 'om_l_12b']) {
+      expect(store.evaluateInboundBotTrigger({ appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t3', peerKey: 'cli_p', messageId: mid, policy: confirm2, now: t0 + 70 })).toMatchObject({ decision: 'allow', budgetRounds: 12 });
+      store.recordEffectiveReply({ appId: 'cli_b4', triggerMessageId: mid, replyMessageId: `rep_${mid}`, now: t0 + 75 });
+    }
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_b4', chatId: 'oc_b4', rootId: 'om_t3', peerKey: 'cli_p',
+      messageId: 'om_l_13b', policy: confirm2, payload: { id: 13 }, now: t0 + 80,
+    })).toMatchObject({ decision: 'confirm_new', completedRounds: 12, budgetRounds: 12 });
+  });
+
+  it('Review 6521356813 Item 5 (store & identity): never merges unidentified senders into shared unknown bucket, rejects forged/display-name keys, and isolates verified IDs & conflicts', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 38_000_000;
+
+    // 1) Missing, empty, spoofed, or self-app_id sender IDs resolve to unidentified (peerKey: null), NEVER 'unknown'!
+    expect(resolveBotRoundPeerIdentity({ larkAppId: 'cli_r5', dataDir: tmpDir, persistLink: true }))
+      .toEqual({ peerKey: null, unidentified: true });
+    expect(resolveBotRoundPeerIdentity({ larkAppId: 'cli_r5', senderOpenId: 'HelperBot', senderAppId: 'cli_r5', dataDir: tmpDir, persistLink: true }))
+      .toEqual({ peerKey: null, unidentified: true });
+
+    // 2) Store directly rejects literal 'unknown', empty, and display-name peerKeys without creating any bucket!
+    for (const badKey of ['unknown', '', 'HelperBot', 'bot_spoofed']) {
+      expect(store.evaluateInboundBotTrigger({
+        appId: 'cli_r5', chatId: 'oc_r5', rootId: 'om_t5', peerKey: badKey,
+        messageId: `om_bad_${badKey || 'empty'}`, policy: p1, payload: { bad: 1 }, now: t0,
+      })).toEqual({
+        decision: 'reject_unidentified',
+        reason: 'unidentified_sender',
+        topicKey: 'om_t5',
+        completedRounds: 0,
+      });
+    }
+    expect(store.inspectBucket('cli_r5', 'oc_r5', 'om_t5', 'unknown')).toBeUndefined();
+
+    // 3) Contradicting app_id vs verified sibling union_id:
+    //    - without open_id -> fails closed (peerKey: null, conflict: true)
+    //    - with open_id -> isolated strictly to open_id (conflict: true, no merge!)
+    registerBot({ name: 'UnionPeer5', larkAppId: 'cli_union_5', larkAppSecret: 'sec', cliId: 'claude-code', allowedUsers: ['ou_admin'] });
+    recordBotUnionId(tmpDir, 'cli_union_5', 'on_union_5');
+    expect(resolveBotRoundPeerIdentity({
+      larkAppId: 'cli_r5', senderAppId: 'cli_other_5', senderUnionId: 'on_union_5', dataDir: tmpDir, persistLink: true,
+    })).toEqual({ peerKey: null, unidentified: true, conflict: true });
+    expect(resolveBotRoundPeerIdentity({
+      larkAppId: 'cli_r5', senderOpenId: 'ou_iso_5', senderAppId: 'cli_other_5', senderUnionId: 'on_union_5', dataDir: tmpDir, persistLink: true,
+    })).toEqual({ peerKey: 'ou_iso_5', conflict: true });
+
+    // 4) Verified on_* external union_id stays isolated per sender, chat, and topic!
+    const idExt1 = resolveBotRoundPeerIdentity({ larkAppId: 'cli_r5', senderUnionId: 'on_ext_a', dataDir: tmpDir, persistLink: true });
+    const idExt2 = resolveBotRoundPeerIdentity({ larkAppId: 'cli_r5', senderUnionId: 'on_ext_b', dataDir: tmpDir, persistLink: true });
+    expect(idExt1).toEqual({ peerKey: 'on_ext_a' });
+    expect(idExt2).toEqual({ peerKey: 'on_ext_b' });
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_r5', chatId: 'oc_r5', rootId: 'om_t5', peerKey: idExt1.peerKey!, messageId: 'om_ea1', policy: p1, now: t0 }).decision).toBe('allow');
+    store.recordEffectiveReply({ appId: 'cli_r5', triggerMessageId: 'om_ea1', replyMessageId: 'om_ear1', now: t0 + 5 });
+    // Distinct verified sender in same topic still starts at 0 rounds!
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_r5', chatId: 'oc_r5', rootId: 'om_t5', peerKey: idExt2.peerKey!, messageId: 'om_eb1', policy: p1, now: t0 + 10 })).toMatchObject({ decision: 'allow', completedRounds: 0 });
   });
 });

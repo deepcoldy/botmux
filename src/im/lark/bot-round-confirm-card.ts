@@ -205,6 +205,8 @@ export interface BotRoundCardActionDeps {
   }): CoHostedPeerPolicy[];
   /** Optional live policy mode lookup; rejects stale cards when mode is no longer `'confirm'`. */
   getCurrentPolicyMode?(larkAppId: string, chatId: string): BotRoundMode | undefined;
+  /** Optional live configured `maxRounds` lookup so Continue binds its window to the current configured limit. */
+  getCurrentPolicyMaxRounds?(larkAppId: string, chatId: string): number | undefined;
   /** Optional live row validator for local approved rows before leasing. */
   validateLocalReplayRow?(meta: ApprovedHeldMessageMeta): ApprovedHeldMessageDecision;
   /** Optional receiver-side live authorization check for scoped co-hosted pair human resets. */
@@ -299,6 +301,7 @@ function settleBotRoundCardCore(
   const cardMessageId = data.open_message_id ?? data.context?.open_message_id;
   const store = deps.store ?? getBotRoundGuardStore(deps.dataDir);
   const currentPolicyMode = deps.getCurrentPolicyMode?.(appId, chatId);
+  const currentPolicyMaxRounds = deps.getCurrentPolicyMaxRounds?.(appId, chatId);
   const coHostedPeers = deps.listAuthorizedCoHostedPeers?.({
     excludeAppId: appId,
     chatId,
@@ -314,6 +317,7 @@ function settleBotRoundCardCore(
     action: op,
     cardMessageId,
     currentPolicyMode,
+    currentPolicyMaxRounds,
     operatorUnionId: data.operator?.union_id,
     coHostedPeers,
     now: deps.now?.(),

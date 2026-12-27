@@ -62,6 +62,46 @@ export const BOT_ROUND_CLAIM_LEASE_MS = 30_000; // 30s
 const DEFAULT_PROCESS_OWNER_ID = `proc:${process.pid}:${randomUUID()}`;
 const OWNER_PID_RE = /^proc:(\d+):/;
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,160}$/;
+const VERIFIED_BOT_PEER_KEY_RE = /^(?:ou_|cli_|on_)[A-Za-z0-9_-]{1,156}$/;
+
+/**
+ * Verify that a bot-round peer key is a genuine Feishu-stamped identity token
+ * (`ou_*`, `cli_*`, or `on_*`) rather than an empty value, literal `'unknown'`,
+ * display name, or unverified string.
+ */
+export function isVerifiedBotRoundPeerKey(peerKey: string | null | undefined): peerKey is string {
+  if (typeof peerKey !== 'string') return false;
+  const trimmed = peerKey.trim();
+  return VERIFIED_BOT_PEER_KEY_RE.test(trimmed);
+}
+
+/**
+ * Resolve the effective round budget for a bucket against the LIVE configured
+ * `policy`:
+ *  - `pause`: ALWAYS strictly enforces live `policy.maxRounds` (an older
+ *    confirm-mode Continue budget never overrides pause mode).
+ *  - `confirm`:
+ *      * No Continue grant (`budgetRounds === null`): uses live `policy.maxRounds`.
+ *      * Config `maxRounds` was LOWERED below the limit active when Continue was
+ *        clicked (`budgetPolicyMaxRounds !== null && policy.maxRounds < budgetPolicyMaxRounds`):
+ *        immediately adopts the tighter live `policy.maxRounds` (without erasing
+ *        `completedRounds` or auto-approving held rows).
+ *      * Config `maxRounds` is unchanged or RAISED: adopts
+ *        `Math.max(policy.maxRounds, budgetRounds)`, preserving an active
+ *        Continue (+N) window when unchanged and immediately relaxing to the
+ *        new higher limit when raised.
+ */
+export function resolveEffectiveBotRoundBudget(
+  bucket: Pick<BotRoundBucketSnapshot, 'budgetRounds' | 'budgetPolicyMaxRounds'>,
+  policy: ResolvedBotRoundPolicy,
+): number {
+  if (policy.mode === 'pause') return policy.maxRounds;
+  if (bucket.budgetRounds === null) return policy.maxRounds;
+  if (bucket.budgetPolicyMaxRounds !== null && policy.maxRounds < bucket.budgetPolicyMaxRounds) {
+    return policy.maxRounds;
+  }
+  return Math.max(policy.maxRounds, bucket.budgetRounds);
+}
 
 /** Process-local active delivery fence keyed by `${dbPath}\0${appId}\0${nonce}\0${messageId}` -> claimToken. */
 const activeDeliveryTokensByKey = new Map<string, string>();
@@ -112,6 +152,7 @@ export function botRoundTopicKey(chatId: string, rootId: string | undefined | nu
 export type PendingCardDeliveryState = 'none' | 'pending' | 'sending' | 'sent' | 'coalesced';
 export type PauseNoticeDeliveryState = 'none' | 'pending' | 'sending' | 'sent';
 export type BotRoundTurnLiveness = 'active' | 'terminated' | 'unknown';
+export type BotRoundHoldOverflowReason = 'queue_full' | 'payload_too_large';
 
 function normalizeTurnLiveness(value: boolean | BotRoundTurnLiveness | undefined): BotRoundTurnLiveness {
   if (value === true || value === 'active') return 'active';
@@ -128,6 +169,8 @@ export interface BotRoundBucketSnapshot {
   peerAppId: string | null;
   completedRounds: number;
   budgetRounds: number | null;
+  /** The configured `policy.maxRounds` active when `budgetRounds` was granted by Continue (null when unextended or legacy). */
+  budgetPolicyMaxRounds: number | null;
   exemptUntilHuman: boolean;
   stoppedUntilHuman: boolean;
   pauseNoticeSent: boolean;
@@ -172,6 +215,7 @@ export type EvaluateInboundBotTriggerResult =
       budgetRounds: number;
       heldCount: number;
       overflow: boolean;
+      overflowReason?: BotRoundHoldOverflowReason;
       duplicate: boolean;
     }
   | {
@@ -186,6 +230,8 @@ export type EvaluateInboundBotTriggerResult =
       budgetRounds: number;
       continueStep: number;
       heldCount: number;
+      overflow?: boolean;
+      overflowReason?: BotRoundHoldOverflowReason;
       /** True when another local bot has an active confirmed-sent card on the same topic within the coalesce window. */
       coalescedWithLocalPeerCard: boolean;
     }
@@ -198,7 +244,23 @@ export type EvaluateInboundBotTriggerResult =
       budgetRounds: number;
       heldCount: number;
       overflow: boolean;
+      overflowReason?: BotRoundHoldOverflowReason;
       duplicate: boolean;
+    }
+  | {
+      decision: 'reject_unpersisted';
+      reason: BotRoundHoldOverflowReason;
+      stage: 'confirm' | 'in_flight';
+      topicKey: string;
+      completedRounds: number;
+      budgetRounds: number;
+      heldCount: number;
+    }
+  | {
+      decision: 'reject_unidentified';
+      reason: 'unidentified_sender';
+      topicKey: string;
+      completedRounds: number;
     }
   | {
       decision: 'pause';
@@ -403,6 +465,7 @@ interface BucketRow {
   peer_app_id?: unknown;
   completed_rounds: unknown;
   budget_rounds: unknown;
+  budget_policy_max_rounds?: unknown;
   exempt_until_human: unknown;
   stopped_until_human: unknown;
   pause_notice_sent: unknown;
@@ -462,6 +525,7 @@ function rowToBucket(row: BucketRow): BotRoundBucketSnapshot {
     peerAppId: row.peer_app_id == null ? null : String(row.peer_app_id),
     completedRounds: Number(row.completed_rounds) || 0,
     budgetRounds: row.budget_rounds == null ? null : Number(row.budget_rounds),
+    budgetPolicyMaxRounds: row.budget_policy_max_rounds == null ? null : Number(row.budget_policy_max_rounds),
     exemptUntilHuman: Number(row.exempt_until_human) === 1,
     stoppedUntilHuman: Number(row.stopped_until_human) === 1,
     pauseNoticeSent: pauseNoticeState === 'sent' || Number(row.pause_notice_sent) === 1,
@@ -579,6 +643,7 @@ export class BotRoundGuardStore {
           peer_app_id TEXT,
           completed_rounds INTEGER NOT NULL DEFAULT 0,
           budget_rounds INTEGER,
+          budget_policy_max_rounds INTEGER,
           exempt_until_human INTEGER NOT NULL DEFAULT 0,
           stopped_until_human INTEGER NOT NULL DEFAULT 0,
           pause_notice_sent INTEGER NOT NULL DEFAULT 0,
@@ -661,6 +726,7 @@ export class BotRoundGuardStore {
           approved_by_union_id TEXT,
           approved_action TEXT,
           peer_prior_budget INTEGER,
+          peer_prior_policy_max_rounds INTEGER,
           peer_prior_exempt INTEGER,
           is_local_approval INTEGER NOT NULL DEFAULT 0,
           claim_token TEXT,
@@ -675,6 +741,7 @@ export class BotRoundGuardStore {
       const migrations = [
         'ALTER TABLE bot_round_buckets ADD COLUMN pending_coalesced INTEGER NOT NULL DEFAULT 0;',
         'ALTER TABLE bot_round_buckets ADD COLUMN peer_app_id TEXT;',
+        'ALTER TABLE bot_round_buckets ADD COLUMN budget_policy_max_rounds INTEGER;',
         'ALTER TABLE bot_round_buckets ADD COLUMN human_reset_seq INTEGER NOT NULL DEFAULT 0;',
         "ALTER TABLE bot_round_buckets ADD COLUMN pending_card_state TEXT NOT NULL DEFAULT 'none';",
         'ALTER TABLE bot_round_buckets ADD COLUMN pending_card_owner TEXT;',
@@ -700,6 +767,7 @@ export class BotRoundGuardStore {
         'ALTER TABLE bot_round_held_messages ADD COLUMN approved_by_union_id TEXT;',
         'ALTER TABLE bot_round_held_messages ADD COLUMN approved_action TEXT;',
         'ALTER TABLE bot_round_held_messages ADD COLUMN peer_prior_budget INTEGER;',
+        'ALTER TABLE bot_round_held_messages ADD COLUMN peer_prior_policy_max_rounds INTEGER;',
         'ALTER TABLE bot_round_held_messages ADD COLUMN peer_prior_exempt INTEGER;',
         'ALTER TABLE bot_round_held_messages ADD COLUMN held_seq INTEGER NOT NULL DEFAULT 0;',
         "ALTER TABLE bot_round_held_messages ADD COLUMN wait_kind TEXT NOT NULL DEFAULT 'confirm';",
@@ -902,7 +970,7 @@ export class BotRoundGuardStore {
     this.stmt(`
       INSERT INTO bot_round_buckets (
         app_id, chat_id, topic_key, peer_key, peer_app_id,
-        completed_rounds, budget_rounds,
+        completed_rounds, budget_rounds, budget_policy_max_rounds,
         exempt_until_human, stopped_until_human,
         pause_notice_sent, pause_notice_state, pause_notice_owner, pause_notice_token, pause_notice_claimed_at,
         pause_notice_target_msg_id, pause_notice_reply_in_thread, pause_notice_peer_name,
@@ -914,7 +982,7 @@ export class BotRoundGuardStore {
         human_reset_at, human_reset_seq, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?,
-        ?, ?,
+        ?, ?, ?,
         ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?,
@@ -929,6 +997,7 @@ export class BotRoundGuardStore {
         peer_app_id = excluded.peer_app_id,
         completed_rounds = excluded.completed_rounds,
         budget_rounds = excluded.budget_rounds,
+        budget_policy_max_rounds = excluded.budget_policy_max_rounds,
         exempt_until_human = excluded.exempt_until_human,
         stopped_until_human = excluded.stopped_until_human,
         pause_notice_sent = excluded.pause_notice_sent,
@@ -963,6 +1032,7 @@ export class BotRoundGuardStore {
       bucket.peerAppId,
       bucket.completedRounds,
       bucket.budgetRounds,
+      bucket.budgetPolicyMaxRounds,
       bucket.exemptUntilHuman ? 1 : 0,
       bucket.stoppedUntilHuman ? 1 : 0,
       bucket.pauseNoticeSent ? 1 : 0,
@@ -1001,6 +1071,7 @@ export class BotRoundGuardStore {
       peerAppId: null,
       completedRounds: 0,
       budgetRounds: null,
+      budgetPolicyMaxRounds: null,
       exemptUntilHuman: false,
       stoppedUntilHuman: false,
       pauseNoticeSent: false,
@@ -1372,6 +1443,9 @@ export class BotRoundGuardStore {
           budgetRounds: canonical.budgetRounds !== null && legacy.budgetRounds !== null
             ? Math.min(canonical.budgetRounds, legacy.budgetRounds)
             : (canonical.budgetRounds ?? legacy.budgetRounds),
+          budgetPolicyMaxRounds: canonical.budgetPolicyMaxRounds !== null && legacy.budgetPolicyMaxRounds !== null
+            ? Math.min(canonical.budgetPolicyMaxRounds, legacy.budgetPolicyMaxRounds)
+            : (canonical.budgetPolicyMaxRounds ?? legacy.budgetPolicyMaxRounds),
           exemptUntilHuman: canonical.exemptUntilHuman || legacy.exemptUntilHuman,
           stoppedUntilHuman: canonical.stoppedUntilHuman || legacy.stoppedUntilHuman,
           pauseSeq: Math.max(canonical.pauseSeq, legacy.pauseSeq),
@@ -1402,7 +1476,7 @@ export class BotRoundGuardStore {
     payload: unknown,
     now: number,
     opts?: { waitKind?: 'confirm' | 'in_flight' | 'confirm_overflow'; replyInThread?: boolean; peerName?: string },
-  ): { heldCount: number; duplicate: boolean; overflow: boolean } {
+  ): { heldCount: number; duplicate: boolean; overflow: boolean; overflowReason?: BotRoundHoldOverflowReason } {
     const waitKind = opts?.waitKind ?? 'confirm';
     const existing = this.stmt(
       'SELECT 1 FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?',
@@ -1414,12 +1488,14 @@ export class BotRoundGuardStore {
     if (existing) {
       return { heldCount: count, duplicate: true, overflow: false };
     }
-    if (count >= BOT_ROUND_MAX_HELD_MESSAGES) {
-      return { heldCount: count, duplicate: false, overflow: true };
-    }
+    // Check permanent oversize/unserializable limit BEFORE recoverable queue-full
+    // cap so permanently unpersistable payloads (>64 KiB) never enter a retry loop.
     const serialized = serializeHeldPayload(payload);
     if (serialized === null) {
-      return { heldCount: count, duplicate: false, overflow: true };
+      return { heldCount: count, duplicate: false, overflow: true, overflowReason: 'payload_too_large' };
+    }
+    if (count >= BOT_ROUND_MAX_HELD_MESSAGES) {
+      return { heldCount: count, duplicate: false, overflow: true, overflowReason: 'queue_full' };
     }
     const nextSeq = Number(countRow?.max_seq ?? 0) + 1;
     const heldSeq = this.nextTxSeq();
@@ -1684,6 +1760,7 @@ export class BotRoundGuardStore {
     bucket.completedRounds = remainingCompleted;
     if (remainingCompleted === 0) {
       bucket.budgetRounds = null;
+      bucket.budgetPolicyMaxRounds = null;
       bucket.exemptUntilHuman = false;
       bucket.stoppedUntilHuman = false;
       this.clearPauseNoticeFields(bucket);
@@ -1733,11 +1810,20 @@ export class BotRoundGuardStore {
     const appId = safeToken(input.appId);
     const chatId = safeToken(input.chatId);
     const topicKey = botRoundTopicKey(chatId, input.rootId);
-    const canonicalPeerKey = safeToken(input.peerKey);
     const messageId = safeToken(input.messageId);
     const ownerId = input.ownerId ?? DEFAULT_PROCESS_OWNER_ID;
     const replyInThread = input.replyInThread !== false;
     const now = input.now ?? Date.now();
+
+    if (!isVerifiedBotRoundPeerKey(input.peerKey)) {
+      return {
+        decision: 'reject_unidentified',
+        reason: 'unidentified_sender',
+        topicKey,
+        completedRounds: 0,
+      };
+    }
+    const canonicalPeerKey = safeToken(input.peerKey);
 
     if (input.policy.mode === 'unlimited') {
       // Explicit human Stop MUST still be honored even after switching to `unlimited`
@@ -1797,7 +1883,7 @@ export class BotRoundGuardStore {
           reason: 'already_admitted',
           topicKey,
           completedRounds: bucket.completedRounds,
-          budgetRounds: bucket.budgetRounds ?? input.policy.maxRounds,
+          budgetRounds: resolveEffectiveBotRoundBudget(bucket, input.policy),
         };
       }
 
@@ -1817,7 +1903,7 @@ export class BotRoundGuardStore {
             || (bucket.pauseNoticeOwner !== ownerId && !this.isOwnerProvablyDead(bucket.pauseNoticeOwner, input))
           );
         if (input.policy.mode === 'pause' && bucket.pauseNoticeState !== 'sent' && !pauseOwnerAlive) {
-          const effectiveBudget = bucket.budgetRounds ?? input.policy.maxRounds;
+          const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, input.policy);
           if (bucket.pauseSeq <= 0) bucket.pauseSeq = this.nextTxSeq();
           const pauseNoticeToken = randomUUID();
           bucket.pauseNoticeSent = false;
@@ -1886,7 +1972,7 @@ export class BotRoundGuardStore {
         };
       }
 
-      const effectiveBudget = bucket.budgetRounds ?? input.policy.maxRounds;
+      const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, input.policy);
       const inFlight = this.countActiveInFlight(appId, chatId, topicKey, peerKey, bucket, now, input);
 
       if (bucket.completedRounds + inFlight < effectiveBudget) {
@@ -1927,6 +2013,7 @@ export class BotRoundGuardStore {
           budgetRounds: effectiveBudget,
           heldCount: held.heldCount,
           overflow: held.overflow,
+          ...(held.overflowReason ? { overflowReason: held.overflowReason } : {}),
           duplicate: held.duplicate,
         };
       }
@@ -2011,6 +2098,7 @@ export class BotRoundGuardStore {
             budgetRounds: effectiveBudget,
             continueStep,
             heldCount: held.heldCount,
+            ...(held.overflow ? { overflow: true, overflowReason: held.overflowReason } : {}),
             coalescedWithLocalPeerCard: false,
           };
         }
@@ -2040,6 +2128,7 @@ export class BotRoundGuardStore {
               budgetRounds: effectiveBudget,
               heldCount: held.heldCount,
               overflow: held.overflow,
+              ...(held.overflowReason ? { overflowReason: held.overflowReason } : {}),
               duplicate: held.duplicate,
             };
           }
@@ -2063,6 +2152,7 @@ export class BotRoundGuardStore {
             budgetRounds: effectiveBudget,
             continueStep,
             heldCount: held.heldCount,
+            ...(held.overflow ? { overflow: true, overflowReason: held.overflowReason } : {}),
             coalescedWithLocalPeerCard: false,
           };
         }
@@ -2078,6 +2168,7 @@ export class BotRoundGuardStore {
           budgetRounds: effectiveBudget,
           heldCount: held.heldCount,
           overflow: held.overflow,
+          ...(held.overflowReason ? { overflowReason: held.overflowReason } : {}),
           duplicate: held.duplicate,
         };
       }
@@ -2090,6 +2181,18 @@ export class BotRoundGuardStore {
         appId, nonce, chatId, topicKey, peerKey, messageId, input.payload, now,
         { waitKind: 'confirm', replyInThread, peerName: input.peerName },
       );
+      if (held.heldCount === 0 && held.overflow) {
+        // Never create a broken 0-held pending card when the sole trigger is unpersistable (>64 KiB).
+        return {
+          decision: 'reject_unpersisted',
+          reason: held.overflowReason ?? 'payload_too_large',
+          stage: 'confirm',
+          topicKey,
+          completedRounds: bucket.completedRounds,
+          budgetRounds: effectiveBudget,
+          heldCount: 0,
+        };
+      }
       const targetMessageId = absorbed.firstMessageId ?? messageId;
       const targetReplyInThread = absorbed.firstReplyInThread ?? replyInThread;
       const targetPeerName = input.peerName?.trim() || absorbed.firstPeerName || null;
@@ -2120,6 +2223,7 @@ export class BotRoundGuardStore {
         budgetRounds: effectiveBudget,
         continueStep,
         heldCount: held.heldCount,
+        ...(held.overflow ? { overflow: true, overflowReason: held.overflowReason } : {}),
         coalescedWithLocalPeerCard: coalesced,
       };
     });
@@ -2272,6 +2376,7 @@ export class BotRoundGuardStore {
     ownerId?: string;
     now?: number;
     getPolicyMode?: (chatId: string) => BotRoundMode | undefined;
+    getPolicyMaxRounds?: (chatId: string) => number | undefined;
     isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
   }): PendingOutboundNotification[] {
     const a = safeToken(input.appId);
@@ -2344,7 +2449,11 @@ export class BotRoundGuardStore {
                     bucket.pendingCardTargetMessageId = targetMessageId;
                     bucket.updatedAt = now;
                     this.upsertBucket(bucket);
-                    const continueStep = bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
+                    const continueStep = input.getPolicyMaxRounds?.(bucket.chatId) ?? bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
+                    const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, {
+                      mode: liveMode ?? 'confirm',
+                      maxRounds: continueStep,
+                    });
                     out.push({
                       kind: 'confirm_card',
                       chatId: bucket.chatId,
@@ -2355,7 +2464,7 @@ export class BotRoundGuardStore {
                       replyInThread: bucket.pendingCardReplyInThread,
                       peerName: bucket.pendingPeerName ?? undefined,
                       completedRounds: bucket.completedRounds,
-                      budgetRounds: bucket.budgetRounds ?? continueStep,
+                      budgetRounds: effectiveBudget,
                       continueStep,
                       heldCount: Math.max(1, heldCount),
                     });
@@ -2418,10 +2527,14 @@ export class BotRoundGuardStore {
   releaseAdmittedTurn(input: {
     appId: string;
     triggerMessageId: string;
+    chatId?: string;
+    topicKey?: string;
     now?: number;
   }): ReleaseAdmittedTurnResult {
     const appId = safeToken(input.appId);
     const triggerMessageId = safeToken(input.triggerMessageId);
+    const expectedChatId = input.chatId ? safeToken(input.chatId, '') : '';
+    const expectedTopicKey = input.topicKey?.trim() || '';
     const now = input.now ?? Date.now();
     if (!triggerMessageId || triggerMessageId === '-') {
       return { released: false, hasDeferredInFlight: false };
@@ -2442,6 +2555,12 @@ export class BotRoundGuardStore {
       }
       const chatId = String(row.chat_id);
       const topicKey = String(row.topic_key);
+      if (expectedChatId && chatId !== expectedChatId) {
+        return { released: false, hasDeferredInFlight: false };
+      }
+      if (expectedTopicKey && topicKey !== expectedTopicKey) {
+        return { released: false, hasDeferredInFlight: false };
+      }
       const peerKey = String(row.peer_key);
       this.stmt(`
         UPDATE bot_round_admitted_turns
@@ -2685,7 +2804,7 @@ export class BotRoundGuardStore {
         return { kind: 'none' };
       }
 
-      const effectiveBudget = bucket.budgetRounds ?? input.policy.maxRounds;
+      const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, input.policy);
       const inFlight = this.countActiveInFlight(appId, chatId, topicKey, peerKey, bucket, now, input);
       if (bucket.completedRounds + inFlight < effectiveBudget) {
         // Only `in_flight` burst rows can take free budget slots; `confirm_overflow`
@@ -2777,7 +2896,7 @@ export class BotRoundGuardStore {
         ? (this.stmt(`
             SELECT nonce, message_id, chat_id, topic_key, peer_key, payload_json, held_at, held_seq,
                    approved_at, approved_by_union_id, approved_action,
-                   peer_prior_budget, peer_prior_exempt, is_local_approval,
+                   peer_prior_budget, peer_prior_policy_max_rounds, peer_prior_exempt, is_local_approval,
                    claim_token, claimed_at, claim_owner
             FROM bot_round_held_messages
             WHERE app_id = ? AND nonce = ? AND approved = 1
@@ -2786,7 +2905,7 @@ export class BotRoundGuardStore {
         : (this.stmt(`
             SELECT nonce, message_id, chat_id, topic_key, peer_key, payload_json, held_at, held_seq,
                    approved_at, approved_by_union_id, approved_action,
-                   peer_prior_budget, peer_prior_exempt, is_local_approval,
+                   peer_prior_budget, peer_prior_policy_max_rounds, peer_prior_exempt, is_local_approval,
                    claim_token, claimed_at, claim_owner
             FROM bot_round_held_messages
             WHERE app_id = ? AND approved = 1
@@ -2820,6 +2939,7 @@ export class BotRoundGuardStore {
           ? rawAction
           : null;
         const peerPriorBudget = row.peer_prior_budget == null ? null : Number(row.peer_prior_budget);
+        const peerPriorPolicyMaxRounds = row.peer_prior_policy_max_rounds == null ? null : Number(row.peer_prior_policy_max_rounds);
         const peerPriorExempt = row.peer_prior_exempt == null ? null : Number(row.peer_prior_exempt);
         const isLocalApproval = Number(row.is_local_approval) === 1;
         const existingToken = typeof row.claim_token === 'string' && row.claim_token ? row.claim_token : null;
@@ -2925,6 +3045,7 @@ export class BotRoundGuardStore {
           deleteRow(rowNonce, messageId);
           if (!isLocalApproval && approvedAt !== null && bucket.updatedAt === approvedAt) {
             bucket.budgetRounds = peerPriorBudget;
+            bucket.budgetPolicyMaxRounds = peerPriorPolicyMaxRounds;
             if (peerPriorExempt !== null) {
               bucket.exemptUntilHuman = peerPriorExempt === 1;
             }
@@ -3090,9 +3211,7 @@ export class BotRoundGuardStore {
       bucket.updatedAt = now;
       this.upsertBucket(bucket);
       const hasDeferredInFlight = this.hasDeferredInFlightRows(appId, topicKey, peerKey)
-        || (this.hasConfirmOverflowRows(appId, topicKey, peerKey)
-          && bucket.budgetRounds !== null
-          && bucket.completedRounds >= bucket.budgetRounds);
+        || this.hasConfirmOverflowRows(appId, topicKey, peerKey);
       return {
         recorded: true,
         reason: 'recorded',
@@ -3125,6 +3244,8 @@ export class BotRoundGuardStore {
     cardMessageId?: string;
     /** Live resolved policy mode for this (appId, chatId); `'pause'` fails closed while `'unlimited'` keeps explicit human settlement available. */
     currentPolicyMode?: BotRoundMode;
+    /** Live resolved `maxRounds` for this (appId, chatId) so Continue anchors its grant to the live configured limit. */
+    currentPolicyMaxRounds?: number;
     /** Tenant-scoped union_id of the human who clicked the card (persisted on approved rows for live re-validation). */
     operatorUnionId?: string;
     /** Co-hosted peer bots in this chat for which the clicking human is also authorized. */
@@ -3246,8 +3367,9 @@ export class BotRoundGuardStore {
         `).all(peerAppId, chatId, input.topicKey, appId) as BucketRow[];
         for (const rawRow of peerRows) {
           const peerBucket = rowToBucket(rawRow);
-          const peerBudget = peerBucket.budgetRounds ?? peer.maxRounds;
+          const peerBudget = resolveEffectiveBotRoundBudget(peerBucket, { mode: peer.mode, maxRounds: peer.maxRounds });
           const priorBudget = peerBucket.budgetRounds;
+          const priorPolicyMaxRounds = peerBucket.budgetPolicyMaxRounds;
           const priorExempt = peerBucket.exemptUntilHuman ? 1 : 0;
           const hasPending = peerBucket.pendingNonce !== null;
           // Under peer.mode === 'unlimited', ONLY settle an existing unapproved pending card!
@@ -3262,6 +3384,7 @@ export class BotRoundGuardStore {
             if (peer.mode === 'confirm' && !nearOrAtLimit && !hasPending) continue;
             if (peer.mode === 'confirm') {
               peerBucket.budgetRounds = Math.max(peerBudget, peerBucket.completedRounds + peerStep);
+              peerBucket.budgetPolicyMaxRounds = peer.maxRounds;
             }
             peerBucket.stoppedUntilHuman = false;
             this.clearPauseNoticeFields(peerBucket);
@@ -3318,6 +3441,7 @@ export class BotRoundGuardStore {
                       approved_by_union_id = ?,
                       approved_action = ?,
                       peer_prior_budget = ?,
+                      peer_prior_policy_max_rounds = ?,
                       peer_prior_exempt = ?,
                       is_local_approval = 0,
                       wait_kind = 'confirm',
@@ -3325,7 +3449,7 @@ export class BotRoundGuardStore {
                       claimed_at = NULL,
                       claim_owner = NULL
                   WHERE app_id = ? AND nonce = ? AND approved = 0
-                `).run(now, approvedByUnionId, input.action, priorBudget, priorExempt, peerAppId, peerNonce);
+                `).run(now, approvedByUnionId, input.action, priorBudget, priorPolicyMaxRounds, priorExempt, peerAppId, peerNonce);
                 peerReplayTargets.push({ appId: peerAppId, nonce: peerNonce });
               }
             }
@@ -3338,10 +3462,16 @@ export class BotRoundGuardStore {
       };
 
       if (input.action === 'continue') {
-        const base = Math.max(bucket.completedRounds, bucket.budgetRounds ?? 0);
+        const livePolicyMax = input.currentPolicyMaxRounds ?? step;
+        const currentEffective = resolveEffectiveBotRoundBudget(bucket, {
+          mode: input.currentPolicyMode ?? 'confirm',
+          maxRounds: livePolicyMax,
+        });
+        const base = Math.max(bucket.completedRounds, currentEffective);
         const newBudget = base + step;
         if (input.currentPolicyMode !== 'unlimited') {
           bucket.budgetRounds = newBudget;
+          bucket.budgetPolicyMaxRounds = livePolicyMax;
         }
         bucket.stoppedUntilHuman = false;
         this.clearPauseNoticeFields(bucket);
@@ -3490,6 +3620,7 @@ export class BotRoundGuardStore {
         SET
           completed_rounds = 0,
           budget_rounds = NULL,
+          budget_policy_max_rounds = NULL,
           exempt_until_human = 0,
           stopped_until_human = 0,
           pause_notice_sent = 0,
@@ -3648,6 +3779,14 @@ export function getBotRoundGuardStore(dataDir: string): BotRoundGuardStore {
   return store;
 }
 
+export function invalidateBotRoundGuardStore(dataDir: string): void {
+  const existing = storesByDir.get(dataDir);
+  if (existing) {
+    storesByDir.delete(dataDir);
+    try { existing.close(); } catch { /* ignore */ }
+  }
+}
+
 /**
  * Record an effective final reply only when a round-guard database actually
  * exists in `dataDir`. An admitted bot trigger always creates the database on
@@ -3679,6 +3818,8 @@ export function releaseBotRoundAdmittedTurnIfTracked(
   input: {
     appId: string;
     triggerMessageId: string;
+    chatId?: string;
+    topicKey?: string;
     now?: number;
   },
 ): ReleaseAdmittedTurnResult {
@@ -3686,6 +3827,29 @@ export function releaseBotRoundAdmittedTurnIfTracked(
     return { released: false, hasDeferredInFlight: false };
   }
   return getBotRoundGuardStore(dataDir).releaseAdmittedTurn(input);
+}
+
+/**
+ * Reset a topic's bot-round counters on a trusted human message ONLY when
+ * `bot-round-guard.sqlite` already exists in `dataDir`. If the database file
+ * does not exist, neither this bot nor any co-hosted peer in `dataDir` has any
+ * round-guard buckets or held messages, so we avoid creating an empty SQLite
+ * file on unconfigured human-only bots.
+ */
+export function resetBotRoundTopicOnHumanMessageIfTracked(
+  dataDir: string,
+  input: {
+    appId: string;
+    chatId: string;
+    rootId: string | undefined;
+    humanUnionId?: string;
+    now?: number;
+  },
+): number {
+  if (!existsSync(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
+    return 0;
+  }
+  return getBotRoundGuardStore(dataDir).resetTopicOnHumanMessage(input);
 }
 
 export function __resetBotRoundGuardStoresForTest(): void {

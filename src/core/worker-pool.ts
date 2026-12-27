@@ -626,9 +626,11 @@ import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import {
+  botRoundTopicKey,
   recordBotRoundEffectiveReplyIfTracked,
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../services/bot-round-guard.js';
+import { collectBotRoundActiveTurnIds } from '../im/lark/bot-round-recovery.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
@@ -700,15 +702,23 @@ function releaseBotRoundAdmittedTurn(
 ): void {
   if (!turnId) return;
   const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+  const scopedChatId = ds.chatId || undefined;
+  const scopedTopicKey = ds.scope === 'thread' && ds.chatId && ds.session?.rootMessageId
+    ? botRoundTopicKey(ds.chatId, ds.session.rootMessageId)
+    : undefined;
   try {
     let res = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
       appId: ds.larkAppId,
       triggerMessageId: triggerId,
+      ...(scopedChatId ? { chatId: scopedChatId } : {}),
+      ...(scopedTopicKey ? { topicKey: scopedTopicKey } : {}),
     });
     if (!res.released && triggerId !== turnId) {
       res = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
         appId: ds.larkAppId,
         triggerMessageId: turnId,
+        ...(scopedChatId ? { chatId: scopedChatId } : {}),
+        ...(scopedTopicKey ? { topicKey: scopedTopicKey } : {}),
       });
     }
     if (res.hasDeferredInFlight && res.chatId && res.topicKey && res.peerKey) {
@@ -721,6 +731,27 @@ function releaseBotRoundAdmittedTurn(
     }
   } catch (err) {
     logger.warn(`[bot-round:${ds.larkAppId}] releaseAdmittedTurn failed: ${err}`);
+  }
+}
+
+/**
+ * Release every deduplicated active bot-round turn ID captured from a session
+ * ONLY after its close has been durably confirmed. Deduplicates across both
+ * raw runtime turn IDs and their `turnReplyContexts[id].sourceMessageId` so
+ * each tracked trigger is released strictly once within `(ds.larkAppId, ds.chatId, topicKey)`.
+ */
+function releaseClosedSessionBotRoundTurns(
+  ds: DaemonSession,
+  capturedTurnIds: readonly string[],
+): void {
+  if (ds.session?.status !== 'closed' || capturedTurnIds.length === 0) return;
+  const seenTriggers = new Set<string>();
+  for (const turnId of capturedTurnIds) {
+    if (!turnId) continue;
+    const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+    if (seenTriggers.has(triggerId)) continue;
+    seenTriggers.add(triggerId);
+    releaseBotRoundAdmittedTurn(ds, turnId);
   }
 }
 
@@ -20940,6 +20971,11 @@ async function closeSessionBody(
   if (isOwnedRiffClose) riffWorkerGoneSince.delete(sessionId);
 
   if (ds) {
+    // Capture ALL probe-tracked runtime turn IDs (including managedTurnOrigin,
+    // remoteFollowUpQueued, replyCardRunningTurnId, and pendingWaitPromises)
+    // AFTER durable close has committed and BEFORE killWorker / rejectDutyWaiter
+    // clear those runtime fields!
+    const closeBotRoundTurnIds = collectBotRoundActiveTurnIds(ds);
     ds.preparingInteractiveTurn = undefined;
     disposeOrdinaryTurnRecovery(ds.session);
     disposeReadonlyTaskContinuation(ds.session);
@@ -20969,9 +21005,7 @@ async function closeSessionBody(
     // those continuations from re-forking the closed session after its await.
     ds.session.status = 'closed';
     ds.session.closedAt ??= new Date().toISOString();
-    for (const activeTurnId of new Set([ds.currentTurnId, ds.pendingTurnId, ds.managedTurnOrigin?.turnId])) {
-      if (activeTurnId) releaseBotRoundAdmittedTurn(ds, activeTurnId);
-    }
+    releaseClosedSessionBotRoundTurns(ds, closeBotRoundTurnIds);
     const joinTurnId = ds.groupJoinStatusCard?.turnId ?? ds.session.pendingGroupJoinStatusCard?.turnId;
     if (joinTurnId) void settleGroupJoinStatus(ds, joinTurnId, 'incomplete');
     for (const turnId of ds.pendingWaitPromises?.keys() ?? []) {

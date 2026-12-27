@@ -40,9 +40,11 @@ import { ProtectedResultStore } from '../../src/services/protected-result-store.
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import {
+  botRoundTopicKey,
   recordBotRoundEffectiveReplyIfTracked,
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../../src/services/bot-round-guard.js';
+import { collectBotRoundActiveTurnIds } from '../../src/im/lark/bot-round-recovery.js';
 import { evaluateBotTalk } from '../../src/im/lark/event-dispatcher.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
@@ -182,6 +184,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'releaseBotRoundAdmittedTurn') {
     return scope[key] ??= loadWorkerPoolFunction('releaseBotRoundAdmittedTurn', scope);
   }
+  if (key === 'releaseClosedSessionBotRoundTurns') {
+    return scope[key] ??= loadWorkerPoolFunction('releaseClosedSessionBotRoundTurns', scope);
+  }
+  if (key === 'collectBotRoundActiveTurnIds') return collectBotRoundActiveTurnIds;
+  if (key === 'botRoundTopicKey') return botRoundTopicKey;
   if (key === 'evaluateBotTalk') {
     return scope[key] ?? evaluateBotTalk;
   }

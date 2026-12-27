@@ -14,7 +14,7 @@ import * as Lark from '@larksuiteoapi/node-sdk';
 import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getLarkConnectionHealth } from './transport/connection-health.js';
@@ -38,7 +38,10 @@ import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import {
   BOT_ROUND_GUARD_DB_FILENAME,
   getBotRoundGuardStore,
+  invalidateBotRoundGuardStore,
+  isVerifiedBotRoundPeerKey,
   releaseBotRoundAdmittedTurnIfTracked,
+  resetBotRoundTopicOnHumanMessageIfTracked,
   type BotRoundTurnLiveness,
 } from '../../services/bot-round-guard.js';
 import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
@@ -3762,8 +3765,12 @@ export function evaluateTalk(
   // 绝不影响私聊（chatType 省略或 'p2p' 时 fail-closed）与特殊会话群。
   if (chatType === 'group' && chatId && !sessionGroup) {
     const groupPolicy = resolveGroupChatPolicy(bot.config, chatId);
+    const hasVerifiedBotId = botSender !== true
+      || (typeof senderOpenId === 'string' && senderOpenId.trim().startsWith('ou_'))
+      || (typeof senderAppId === 'string' && senderAppId.trim().startsWith('cli_') && senderAppId.trim() !== larkAppId)
+      || (typeof senderUnionId === 'string' && senderUnionId.trim().startsWith('on_'));
     const freeTalkOpen = botSender === true
-      ? groupPolicy.bots.effective === 'open'
+      ? (groupPolicy.bots.effective === 'open' && hasVerifiedBotId)
       : groupPolicy.humans.effective === 'open';
     if (freeTalkOpen) return { allowed: true, reason: 'groupFreeTalk' };
   }
@@ -4472,8 +4479,10 @@ function resolveVerifiedSiblingAppIdByUnion(
 }
 
 export interface ResolvedBotRoundPeerIdentity {
-  peerKey: string;
+  peerKey: string | null;
   legacyPeerKey?: string;
+  unidentified?: true;
+  conflict?: true;
 }
 
 /**
@@ -4484,10 +4493,12 @@ export interface ResolvedBotRoundPeerIdentity {
  *  - Auth-grade unique `senderUnionId` match against `bot-union-ids.json`, OR
  *  - Previously persisted receiver-scoped trusted `(larkAppId, senderOpenId) <-> senderAppId`
  *    link in SQLite (recorded ONLY when both IDs appeared together on a trusted
- *    event without any conflicting link).
+ *    event without any conflicting link), OR
+ *  - Feishu-stamped `senderOpenId` (`ou_*`) or `senderUnionId` (`on_*`).
  *
- * NEVER relies on display names, NEVER merges unknown or conflicting senders,
- * and stays strictly isolated per receiving bot `larkAppId`.
+ * NEVER relies on display names, NEVER falls back to a shared `'unknown'`
+ * bucket, NEVER merges unknown or conflicting senders, and stays strictly
+ * isolated per receiving bot `larkAppId`.
  */
 export function resolveBotRoundPeerIdentity(input: {
   larkAppId: string;
@@ -4503,13 +4514,16 @@ export function resolveBotRoundPeerIdentity(input: {
   const cleanUnion = (input.senderUnionId ?? '').trim();
   const validOpen = cleanOpen.startsWith('ou_') ? cleanOpen : '';
   const validApp = cleanApp.startsWith('cli_') && cleanApp !== input.larkAppId ? cleanApp : '';
+  const validUnion = cleanUnion.startsWith('on_') ? cleanUnion : '';
   const unionApp = resolveVerifiedSiblingAppIdByUnion(input.larkAppId, cleanUnion, dataDir);
   const dbExists = existsSync(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME));
   const openStoreIfNeeded = () => (input.persistLink || dbExists ? getBotRoundGuardStore(dataDir) : undefined);
 
   // Conflict check: Feishu-stamped app_id contradicts verified sibling union_id -> fail closed, do not merge!
   if (validApp && unionApp && validApp !== unionApp) {
-    return { peerKey: validOpen || validApp || 'unknown' };
+    return validOpen
+      ? { peerKey: validOpen, conflict: true }
+      : { peerKey: null, unidentified: true, conflict: true };
   }
 
   const authoritativeApp = validApp || unionApp || '';
@@ -4517,17 +4531,17 @@ export function resolveBotRoundPeerIdentity(input: {
     if (validOpen) {
       const store = openStoreIfNeeded();
       if (store) {
-        const linked = store.recordTrustedPeerLink(input.larkAppId, validOpen, authoritativeApp, cleanUnion || undefined);
+        const linked = store.recordTrustedPeerLink(input.larkAppId, validOpen, authoritativeApp, validUnion || undefined);
         if (!linked) {
           // Conflicting prior link on this receiver -> refuse to merge!
-          return { peerKey: validOpen };
+          return { peerKey: validOpen, conflict: true };
         }
       }
       return { peerKey: authoritativeApp, legacyPeerKey: validOpen };
     }
     // app_id-only (or union-only) event: check if a unique non-conflicted legacy open_id exists on this receiver.
     const store = openStoreIfNeeded();
-    const legacyOpen = store?.lookupTrustedPeerOpenId(input.larkAppId, authoritativeApp, cleanUnion || undefined);
+    const legacyOpen = store?.lookupTrustedPeerOpenId(input.larkAppId, authoritativeApp, validUnion || undefined);
     return {
       peerKey: authoritativeApp,
       ...(legacyOpen ? { legacyPeerKey: legacyOpen } : {}),
@@ -4536,14 +4550,18 @@ export function resolveBotRoundPeerIdentity(input: {
 
   if (validOpen) {
     const store = openStoreIfNeeded();
-    const linkedApp = store?.lookupTrustedPeerAppId(input.larkAppId, validOpen, cleanUnion || undefined);
+    const linkedApp = store?.lookupTrustedPeerAppId(input.larkAppId, validOpen, validUnion || undefined);
     if (linkedApp) {
       return { peerKey: linkedApp, legacyPeerKey: validOpen };
     }
     return { peerKey: validOpen };
   }
 
-  return { peerKey: cleanOpen || cleanApp || 'unknown' };
+  if (validUnion) {
+    return { peerKey: validUnion };
+  }
+
+  return { peerKey: null, unidentified: true };
 }
 
 /**
@@ -4622,9 +4640,23 @@ export function resolveBotRoundPeerAppId(
  * this bot turn, or `false` when held / paused / stopped.
  */
 export type BotRoundGuardOutcome = {
-  kind: 'allowed' | 'held' | 'paused' | 'stopped' | 'deferred_in_flight' | 'retry';
+  kind: 'allowed' | 'held' | 'paused' | 'stopped' | 'deferred_in_flight' | 'retry' | 'rejected';
   reason: string;
+  progressToken?: string;
 };
+
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isPermanentBotRoundStorageError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database|no such table|no such column|syntax error/i.test(msg);
+}
 
 /**
  * Resolve the exact topic scope that a human message in a group should reset
@@ -4675,7 +4707,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
   chatId: string;
   chatType: ChatKind;
   rootId: string | undefined;
-  peerKey: string;
+  peerKey: string | null;
   legacyPeerKey?: string;
   peerAppId?: string;
   peerName?: string;
@@ -4692,9 +4724,18 @@ export async function admitBotRoundGuardIfNeeded(input: {
     return true;
   }
   const policy = resolveGroupChatPolicy(getBot(input.larkAppId).config, input.chatId).botRounds.effective;
-  if (policy.mode === 'unlimited' && !existsSync(join(config.session.dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
+  const dbPath = join(config.session.dataDir, BOT_ROUND_GUARD_DB_FILENAME);
+  if (policy.mode === 'unlimited' && !isExistingRegularFile(dbPath)) {
     input.onOutcome?.({ kind: 'allowed', reason: 'unlimited' });
     return true;
+  }
+  if (!isVerifiedBotRoundPeerKey(input.peerKey)) {
+    logger.warn(
+      `[bot-round:${input.larkAppId}] rejected bot msg=${input.messageId.substring(0, 12)} `
+      + `(unidentified sender cannot share unknown bucket)`,
+    );
+    input.onOutcome?.({ kind: 'rejected', reason: 'bot_round_unidentified_sender' });
+    return false;
   }
 
   let store: ReturnType<typeof getBotRoundGuardStore>;
@@ -4717,16 +4758,59 @@ export async function admitBotRoundGuardIfNeeded(input: {
       isTurnActive: input.isTurnActive,
     });
   } catch (err) {
-    logger.warn(`[bot-round:${input.larkAppId}] guard unavailable: ${err}`);
-    input.onOutcome?.({ kind: 'allowed', reason: 'guard_unavailable' });
-    return true;
+    logger.warn(`[bot-round:${input.larkAppId}] guard storage error (fail closed): ${err}`);
+    invalidateBotRoundGuardStore(config.session.dataDir);
+    if (isPermanentBotRoundStorageError(err)) {
+      input.onOutcome?.({ kind: 'rejected', reason: 'bot_round_storage_corrupt' });
+      return false;
+    }
+    if (input.primary) {
+      input.onOutcome?.({ kind: 'retry', reason: 'bot_round_storage_unavailable' });
+    } else {
+      input.onOutcome?.({ kind: 'rejected', reason: 'bot_round_storage_unavailable' });
+    }
+    return false;
   }
 
   if (result.decision === 'allow') {
     input.onOutcome?.({ kind: 'allowed', reason: result.reason });
     return true;
   }
+  if (result.decision === 'reject_unidentified') {
+    input.onOutcome?.({ kind: 'rejected', reason: 'bot_round_unidentified_sender' });
+    return false;
+  }
+  if (result.decision === 'reject_unpersisted') {
+    const reason = result.reason === 'payload_too_large'
+      ? 'bot_round_payload_too_large'
+      : (result.stage === 'in_flight' ? 'bot_round_in_flight_queue_full' : 'bot_round_confirm_queue_full');
+    logger.warn(
+      `[bot-round:${input.larkAppId}] rejected unpersisted bot msg=${input.messageId.substring(0, 12)} `
+      + `topic=${result.topicKey.substring(0, 12)} reason=${reason}`,
+    );
+    if (result.reason === 'queue_full' && input.primary) {
+      input.onOutcome?.({ kind: 'retry', reason });
+    } else {
+      input.onOutcome?.({ kind: 'rejected', reason });
+    }
+    return false;
+  }
   if (result.decision === 'defer_in_flight') {
+    if (result.overflow) {
+      const reason = result.overflowReason === 'payload_too_large'
+        ? 'bot_round_payload_too_large'
+        : 'bot_round_in_flight_queue_full';
+      logger.warn(
+        `[bot-round:${input.larkAppId}] could not defer burst bot msg=${input.messageId.substring(0, 12)} `
+        + `topic=${result.topicKey.substring(0, 12)} held=${result.heldCount} reason=${reason}`,
+      );
+      if (result.overflowReason === 'queue_full' && input.primary) {
+        input.onOutcome?.({ kind: 'retry', reason });
+      } else {
+        input.onOutcome?.({ kind: 'rejected', reason });
+      }
+      return false;
+    }
     logger.info(
       `[bot-round:${input.larkAppId}] deferred burst bot msg=${input.messageId.substring(0, 12)} `
       + `topic=${result.topicKey.substring(0, 12)} completed=${result.completedRounds} inFlight=${result.inFlightRounds}/${result.budgetRounds} held=${result.heldCount}`,
@@ -4789,6 +4873,21 @@ export async function admitBotRoundGuardIfNeeded(input: {
     return false;
   }
   if (result.decision === 'confirm_held') {
+    if (result.overflow) {
+      const reason = result.overflowReason === 'payload_too_large'
+        ? 'bot_round_payload_too_large'
+        : 'bot_round_confirm_queue_full';
+      logger.warn(
+        `[bot-round:${input.larkAppId}] could not hold bot msg=${input.messageId.substring(0, 12)} `
+        + `topic=${result.topicKey.substring(0, 12)} held=${result.heldCount} reason=${reason}`,
+      );
+      if (result.overflowReason === 'queue_full' && input.primary) {
+        input.onOutcome?.({ kind: 'retry', reason });
+      } else {
+        input.onOutcome?.({ kind: 'rejected', reason });
+      }
+      return false;
+    }
     logger.info(
       `[bot-round:${input.larkAppId}] held bot msg=${input.messageId.substring(0, 12)} `
       + `topic=${result.topicKey.substring(0, 12)} held=${result.heldCount} overflow=${result.overflow} dup=${result.duplicate}`,
@@ -4799,6 +4898,18 @@ export async function admitBotRoundGuardIfNeeded(input: {
 
   // decision === 'confirm_new'
   const effectivePeerKey = result.peerKey;
+  const emitConfirmNewOverflowOutcome = (): boolean => {
+    if (!result.overflow) return false;
+    const reason = result.overflowReason === 'payload_too_large'
+      ? 'bot_round_payload_too_large'
+      : 'bot_round_confirm_queue_full';
+    if (result.overflowReason === 'queue_full' && input.primary) {
+      input.onOutcome?.({ kind: 'retry', reason });
+    } else {
+      input.onOutcome?.({ kind: 'rejected', reason });
+    }
+    return true;
+  };
   // Only historical non-primary ingress-gap backfill skips emitting new confirm cards.
   if (input.data?.__durableRecovery?.ingressGap === true) {
     store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce);
@@ -4810,7 +4921,9 @@ export async function admitBotRoundGuardIfNeeded(input: {
       `[bot-round:${input.larkAppId}] coalesced confirm card with active local peer card `
       + `chat=${input.chatId.substring(0, 12)} topic=${result.topicKey.substring(0, 12)}`,
     );
-    input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_coalesced' });
+    if (!emitConfirmNewOverflowOutcome()) {
+      input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_coalesced' });
+    }
     return false;
   }
   const cardJson = buildBotRoundConfirmCard({
@@ -4831,7 +4944,9 @@ export async function admitBotRoundGuardIfNeeded(input: {
     const cardMsgId = await replyMessage(input.larkAppId, result.targetMessageId, cardJson, 'interactive', result.replyInThread, uuid);
     if (cardMsgId) {
       store.attachPendingCardMessageId(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce, cardMsgId);
-      input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_confirmation' });
+      if (!emitConfirmNewOverflowOutcome()) {
+        input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_confirmation' });
+      }
       return false;
     }
     store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce);
@@ -4847,7 +4962,9 @@ export async function admitBotRoundGuardIfNeeded(input: {
       return false;
     }
   }
-  input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_card_retry' });
+  if (!emitConfirmNewOverflowOutcome()) {
+    input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_card_retry' });
+  }
   return false;
 }
 
@@ -10229,8 +10346,8 @@ export function createLarkEventDispatcherRuntime(
                 if (!roundAdmitted) {
                   if (primary) {
                     return roundGuardOutcome?.kind === 'retry'
-                      ? { kind: 'retry', reason: roundGuardOutcome.reason }
-                      : { kind: 'ignored', reason: roundGuardOutcome?.reason ?? 'bot_round_held' };
+                      ? { kind: 'retry', reason: roundGuardOutcome.reason, ...(roundGuardOutcome.progressToken ? { progressToken: roundGuardOutcome.progressToken } : {}) }
+                      : { kind: 'ignored', reason: roundGuardOutcome?.reason ?? 'bot_round_rejected' };
                   }
                   return;
                 }
@@ -10386,8 +10503,8 @@ export function createLarkEventDispatcherRuntime(
             if (!roundAdmitted) {
               if (primary) {
                 return crossRoundOutcome?.kind === 'retry'
-                  ? { kind: 'retry', reason: crossRoundOutcome.reason }
-                  : { kind: 'ignored', reason: crossRoundOutcome?.reason ?? 'bot_round_held' };
+                  ? { kind: 'retry', reason: crossRoundOutcome.reason, ...(crossRoundOutcome.progressToken ? { progressToken: crossRoundOutcome.progressToken } : {}) }
+                  : { kind: 'ignored', reason: crossRoundOutcome?.reason ?? 'bot_round_rejected' };
               }
               return;
             }
@@ -10574,8 +10691,8 @@ export function createLarkEventDispatcherRuntime(
           if (!roundAdmitted) {
             if (primary) {
               return directRoundOutcome?.kind === 'retry'
-                ? { kind: 'retry', reason: directRoundOutcome.reason }
-                : { kind: 'ignored', reason: directRoundOutcome?.reason ?? 'bot_round_held' };
+                ? { kind: 'retry', reason: directRoundOutcome.reason, ...(directRoundOutcome.progressToken ? { progressToken: directRoundOutcome.progressToken } : {}) }
+                : { kind: 'ignored', reason: directRoundOutcome?.reason ?? 'bot_round_rejected' };
             }
             return;
           }
@@ -10711,7 +10828,7 @@ export function createLarkEventDispatcherRuntime(
             }
           });
           if (resetTarget.shouldReset) {
-            getBotRoundGuardStore(config.session.dataDir).resetTopicOnHumanMessage({
+            resetBotRoundTopicOnHumanMessageIfTracked(config.session.dataDir, {
               appId: larkAppId,
               chatId,
               rootId: resetTarget.rootId,
