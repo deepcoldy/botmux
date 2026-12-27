@@ -1135,6 +1135,31 @@ describe('Feishu E2E command reply wait', () => {
     expect(nudgeAfterReopen).toBe(1);
   });
 
+  it.each([89_999, 90_000])('keeps the hydration window for a reopen ending at %sms', async (reopenEnd) => {
+    let t = 0;
+    let reopened = false;
+    const deps = {
+      read: async () => (t >= 95_000 ? answered : `${command} \n`),
+      nudge: async () => {},
+      reopen: async () => {
+        reopened = true;
+        t = reopenEnd;
+      },
+      isPageClosed: () => false,
+      now: () => t,
+      sleep: async (ms: number) => {
+        t += ms;
+      },
+      log: () => {},
+    };
+
+    const match = await awaitCommandReply(deps, command, updated, 90_000);
+    expect(match).not.toBeNull();
+    expect(reopened).toBe(true);
+    expect(t).toBeGreaterThanOrEqual(95_000);
+    expect(t).toBeLessThanOrEqual(96_000);
+  });
+
   it('rethrows the reopen failure when the page/context is closed instead of masking it', async () => {
     const closedError = new Error(
       'page.waitForFunction: Target page, context or browser has been closed',

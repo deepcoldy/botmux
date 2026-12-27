@@ -2907,11 +2907,12 @@ export interface CommandReplyDeps {
 /**
  * Wait for the answer to an already sent `command` (replyAfterCommand). With
  * `reopen`, a view that shows nothing by half time is opened again once. If
- * that reload consumes the remaining budget, the reopened view gets a short,
- * bounded hydration window; otherwise the original deadline and one final
- * nudge/read remain unchanged. CI saw a mode restore fail while the bot had
- * answered within a second because the view had stopped rendering new
- * messages — the answers were all there after a reload.
+ * that successful reload leaves less than the hydration window of the original
+ * budget, the reopened view gets a bounded window from reload completion; a
+ * quick reload already has enough time in the main loop, and a failed reload
+ * keeps the original deadline and one final nudge/read. CI saw a mode restore
+ * fail while the bot had answered within a second because the view had stopped
+ * rendering new messages — the answers were all there after a reload.
  */
 export async function awaitCommandReply(
   deps: CommandReplyDeps,
@@ -2921,8 +2922,9 @@ export async function awaitCommandReply(
 ): Promise<RegExpMatchArray | null> {
   const started = deps.now();
   const deadline = started + timeoutMs;
+  const hydrationGraceMs = Math.min(15_000, timeoutMs);
   let reopened = false;
-  let reopenOutlastedBudget = false;
+  let reopenCompletedAt: number | null = null;
   while (deps.now() < deadline) {
     const match = replyAfterCommand(await deps.read(), command, pattern);
     if (match) return match;
@@ -2931,7 +2933,7 @@ export async function awaitCommandReply(
       deps.log(`No reply to "${command}" yet; re-opening the view`);
       try {
         await deps.reopen();
-        reopenOutlastedBudget = deps.now() >= deadline;
+        reopenCompletedAt = deps.now();
       } catch (error) {
         deps.log(`Re-opening the view failed: ${(error as Error).message.split('\n')[0]}`);
         // reopen() -> navigateToMessenger() may have destroyed the whole lane
@@ -2962,7 +2964,10 @@ export async function awaitCommandReply(
     }
   };
   assertPageOpen();
-  if (!reopenOutlastedBudget) {
+  if (
+    reopenCompletedAt === null
+    || deadline - reopenCompletedAt > hydrationGraceMs
+  ) {
     await deps.nudge();
     const text = await deps.read();
     assertPageOpen();
@@ -2970,9 +2975,9 @@ export async function awaitCommandReply(
   }
   // Reopening only mounts the chat shell; the conversation may hydrate a few
   // seconds later. Keep polling for a short, separate grace period instead of
-  // assuming one final read is enough after a slow reopen (CI: 90s mode reply
+  // assuming one final read is enough after a late reopen (CI: 90s mode reply
   // missed while the chat-list preview already showed the daemon's answer).
-  const graceDeadline = deps.now() + Math.min(15_000, timeoutMs);
+  const graceDeadline = reopenCompletedAt + hydrationGraceMs;
   for (;;) {
     assertPageOpen();
     await deps.nudge();
