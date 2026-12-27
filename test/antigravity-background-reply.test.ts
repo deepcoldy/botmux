@@ -107,6 +107,7 @@ function rig() {
   const observe = loadWorkerFunction<(event: any, turn: any) => void>('observeCodexMidTurnReply', scope);
   queue.setMidTurnReplyObserver(observe);
   const terminals: Array<{ turnId: string; status: string }> = [];
+  const terminalDispositions: Array<{ turnId: string; outputDisposition: string }> = [];
   const settleScope: Record<string, any> = {
     cliSpawnGeneration: 1,
     isExistingAppServerSharedBridge: () => false,
@@ -145,7 +146,10 @@ function rig() {
     releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
     retireRpcLifecycleFromStructuredTerminal: vi.fn(),
     retireStructuredTurnAttribution: vi.fn(),
-    emitTurnTerminal: (turnId: string, status: string) => { terminals.push({ turnId, status }); },
+    emitTurnTerminal: (turnId: string, status: string, _errorCode?: string, _dispatchAttempt?: number, outputDisposition?: string) => {
+      terminals.push({ turnId, status });
+      if (outputDisposition !== undefined) terminalDispositions.push({ turnId, outputDisposition });
+    },
   };
   for (const [key, value] of Object.entries(settleScope)) {
     if (!(key in scope)) scope[key] = value;
@@ -160,7 +164,7 @@ function rig() {
     scope.codexBridgePendingTail = result.pendingTail;
     queue.ingest(result.events);
   };
-  return { scope, queue, append, tick, settle: realEmitReadyCodexTurns, terminals,
+  return { scope, queue, append, tick, settle: realEmitReadyCodexTurns, terminals, terminalDispositions,
     markers: (records: object[]) => writeFileSync(markerPath, records.map(record => JSON.stringify(record) + '\n').join('')),
     close: () => rmSync(root, { recursive: true, force: true }) };
 }
@@ -493,6 +497,160 @@ describe('Antigravity replies while background work is still running', () => {
       expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({
         turnId: 'om_same_text_send_fallback',
       })).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { postWakeup: '收尾附言：任务结束了。', emitsCleanup: true },
+    { postWakeup: 'BOTMUX_NOTHING_TO_SEND', emitsCleanup: false },
+  ])('recovers a non-empty preserved conclusion with a trailing sentinel and zero send markers (cleanup=$emitsCleanup)', ({ postWakeup, emitsCleanup }) => {
+    vi.useFakeTimers({ now: 1_796_200_100_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+      const turnId = `om_sentinel_conclusion_${emitsCleanup}`;
+      const conclusion = '完整结论：根因、修复与全部验证证据均已确认，不能在轮末丢失。';
+      h.markers([]);
+      h.queue.mark(turnId, '保留带尾哨兵的完整结论', Date.now());
+      h.append(user('保留带尾哨兵的完整结论'), running, answer(`${conclusion}\nBOTMUX_NO_REPLY`));
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      expect(h.scope.send).not.toHaveBeenCalled();
+
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(postWakeup),
+      );
+      expect(h.scope.send).not.toHaveBeenCalled();
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      h.settle();
+
+      const expected: any[] = [expect.objectContaining({
+        type: 'absorbed_reply',
+        turnId,
+        answer: conclusion,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      })];
+      if (emitsCleanup) expected.push(expect.objectContaining({
+        type: 'final_output', turnId, content: postWakeup,
+      }));
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual(expected);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId })).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it('strips a wrapped sentinel and trailing citation on immediate transcript preservation', () => {
+    const h = rig();
+    const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
+    const conclusion = '唤醒前的完整结论必须经即时 preservation 保留，且不能带出包装哨兵。';
+    try {
+      h.scope.replyDeliveryMode = () => 'transcript';
+      h.queue.mark('om_immediate_preserved_sentinel', '即时保留完整结论', Date.now());
+      h.append(
+        user('即时保留完整结论'),
+        running,
+        answer(`${conclusion}\n\`BOTMUX_NO_REPLY\`\n${citation}`),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+      );
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual([
+        expect.objectContaining({
+          type: 'absorbed_reply',
+          turnId: 'om_immediate_preserved_sentinel',
+          answer: conclusion,
+          antigravityPreservedFinal: true,
+        }),
+      ]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { sentinel: 'BOTMUX_NO_REPLY', wrapped: false },
+    { sentinel: '`BOTMUX_NO_REPLY`', wrapped: true },
+  ])('deduplicates identical preserved/final text without leaking the sentinel (wrapped=$wrapped)', ({ sentinel, wrapped }) => {
+    vi.useFakeTimers({ now: 1_796_200_200_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = false;
+      const turnId = `om_same_sentinel_final_${wrapped}`;
+      const conclusion = '唤醒前后逐字相同的完整结论只能交付一次，且不得携带哨兵。';
+      const carrier = `${conclusion}\n${sentinel}`;
+      h.markers([]);
+      h.queue.mark(turnId, '同文包装哨兵去重', Date.now());
+      h.append(
+        user('同文包装哨兵去重'),
+        running,
+        answer(carrier),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(carrier),
+      );
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1_000);
+      h.tick();
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual([
+        expect.objectContaining({ type: 'final_output', turnId, content: conclusion }),
+      ]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({ turnId })).toEqual([]);
+      expect(h.terminalDispositions).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { label: 'bare', text: 'BOTMUX_NOTHING_TO_SEND' },
+    { label: 'backtick', text: '`BOTMUX_NO_REPLY`' },
+    { label: 'fence', text: '```\nBOTMUX_NOTHING_TO_SEND\n```' },
+    { label: 'bold', text: '**BOTMUX_NO_REPLY**' },
+  ])('records deliberate silent terminal evidence without emitting pure $label sentinels', ({ label, text }) => {
+    const h = rig();
+    const turnId = `om_pure_silent_terminal_${label}`;
+    try {
+      h.markers([]);
+      h.queue.mark(turnId, '纯静默终态', Date.now());
+      h.append(user('纯静默终态'), answer(text));
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      h.tick();
+      h.settle();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.terminals).toContainEqual({ turnId, status: 'completed' });
+      expect(h.terminalDispositions).toEqual([{ turnId, outputDisposition: 'nothing_to_send' }]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { label: 'early-bare', text: 'BOTMUX_NOTHING_TO_SEND' },
+    { label: 'early-backtick', text: '`BOTMUX_NO_REPLY`' },
+  ])('keeps silent terminal evidence when the early gate suppresses $label pure text', ({ label, text }) => {
+    const h = rig();
+    const turnId = `om_pure_silent_terminal_${label}`;
+    const markedAt = Date.now();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.queue.mark(turnId, '提前 gate 的纯静默终态', markedAt);
+      h.markers([{
+        sessionId: 'sid-background', turnId, messageId: `om_final_${label}`,
+        sentAtMs: markedAt + 100, responseKind: 'final', deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test', targetRootMessageId: 'om_root',
+      }]);
+      h.append(user('提前 gate 的纯静默终态'), answer(text));
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      h.tick();
+      h.settle();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.terminalDispositions).toEqual([{ turnId, outputDisposition: 'nothing_to_send' }]);
     } finally { h.close(); }
   });
 
@@ -1008,17 +1166,20 @@ describe('Antigravity replies while background work is still running', () => {
     });
 
     it.each([
-      ['BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NOTHING_TO_SEND', ''],
-      ['BOTMUX_NO_REPLY', ''],
-      ['`BOTMUX_NO_REPLY`', ''],
-      ['Report ready.\n\nBOTMUX_NOTHING_TO_SEND', ''],
-      ['Waiting for subagent...\n`BOTMUX_NO_REPLY`', ''],
-      ['Waiting for task-1... BOTMUX_NO_REPLY', ''],
-      ['说明：我们在代码里用 BOTMUX_NO_REPLY 标记静默轮次，目前继续核验中。', '说明：我们在代码里用 BOTMUX_NO_REPLY 标记静默轮次，目前继续核验中。'],
-    ])('suppresses silent-sentinel turns and preserves non-silent text for %s', (text, visible) => {
+      ['BOTMUX_NOTHING_TO_SEND\n\nBOTMUX_NOTHING_TO_SEND', '', ''],
+      ['BOTMUX_NO_REPLY', '', ''],
+      ['`BOTMUX_NO_REPLY`', '', ''],
+      ['Report ready.\n\nBOTMUX_NOTHING_TO_SEND', '', 'Report ready.'],
+      ['Waiting for subagent...\n`BOTMUX_NO_REPLY`', '', 'Waiting for subagent...'],
+      ['Waiting for task-1... BOTMUX_NO_REPLY', '', 'Waiting for task-1...'],
+      ['说明：我们在代码里用 BOTMUX_NO_REPLY 标记静默轮次，目前继续核验中。',
+        '说明：我们在代码里用 BOTMUX_NO_REPLY 标记静默轮次，目前继续核验中。',
+        '说明：我们在代码里用 BOTMUX_NO_REPLY 标记静默轮次，目前继续核验中。'],
+    ])('separates speculative silence from lossless preservation for %s', (text, quietVisible, foldVisible) => {
       const h = rig();
       try {
         drive(h, text);
+        const visible = entry === 'quiet' ? quietVisible : foldVisible;
         if (visible) expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ answer: visible }));
         else expect(h.scope.send).not.toHaveBeenCalled();
       } finally { h.close(); }
@@ -2334,6 +2495,40 @@ describe('antigravityDeferredPreservedFinalSuppressed dispatch_report sentinel g
     })).toBe(false);
   });
 
+  it('keeps the dispatch_report coverage guard when the long candidate itself has a trailing sentinel', () => {
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      ...baseInput,
+      candidateText: `${longConclusion}\nBOTMUX_NO_REPLY`,
+      markers: [reportMarker],
+    })).toBe(false);
+  });
+
+  it('requires full dispatch_report coverage to pass turn and delivery attribution before suppressing', () => {
+    const candidateText = `${longConclusion}\nBOTMUX_NO_REPLY`;
+    const fullReport: BridgeSendMarker = {
+      ...reportMarker,
+      ...(buildBridgeSendMarkerContent(longConclusion) ?? {}),
+    };
+    for (const override of [
+      { turnId: 'om_foreign_turn' },
+      { targetChatId: 'oc_foreign' },
+      { targetRootMessageId: 'om_foreign_root' },
+      { terminalIndependent: true },
+      { replyCardResponseKind: 'progress' },
+    ] as const) {
+      expect(antigravityDeferredPreservedFinalSuppressed({
+        ...baseInput,
+        candidateText,
+        markers: [{ ...fullReport, ...override }],
+      }), JSON.stringify(override)).toBe(false);
+    }
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      ...baseInput,
+      candidateText,
+      markers: [fullReport],
+    })).toBe(true);
+  });
+
   it('still suppresses when the dispatch report itself carried the full conclusion', () => {
     const fullReportMarker: BridgeSendMarker = {
       ...reportMarker,
@@ -2347,7 +2542,7 @@ describe('antigravityDeferredPreservedFinalSuppressed dispatch_report sentinel g
     })).toBe(true);
   });
 
-  it('still suppresses when an explicit final marker is present', () => {
+  it.each([false, true])('still suppresses on an explicit final marker when candidateSentinel=%s', withSentinel => {
     const explicitFinalMarker: BridgeSendMarker = {
       sentAtMs: markedAt + 500,
       sessionId: 'sid-report',
@@ -2362,6 +2557,7 @@ describe('antigravityDeferredPreservedFinalSuppressed dispatch_report sentinel g
     expect(antigravityDeferredPreservedFinalSuppressed({
       ...baseInput,
       turnId: 'om_explicit_final_sentinel',
+      candidateText: withSentinel ? `${longConclusion}\n\`BOTMUX_NO_REPLY\`` : longConclusion,
       markers: [explicitFinalMarker],
     })).toBe(true);
   });
@@ -2475,6 +2671,39 @@ describe('publishAntigravityBackgroundReply production entry (#5304)', () => {
         .peekDeferredPreservedFinals({ turnId });
       expect(deferred).toHaveLength(1);
       expect(deferred[0]!.uuid).toBe('u-prod-half');
+    } finally {
+      h.close();
+    }
+  });
+
+  it('defers a sentinel-bearing conclusion when the same-body report belongs to another turn', () => {
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      const turnId = 'om_prod_foreign_report';
+      const markedAt = 1_700_000_100_000;
+      const conclusion = '只有本轮同话题的有效投递证据才能覆盖这条完整结论。';
+      h.queue.mark(turnId, '生产入口错误 turn 的同文 report', markedAt);
+      h.markers([{
+        sentAtMs: markedAt + 500,
+        sessionId: 'sid-background',
+        turnId: 'om_some_other_turn',
+        messageId: 'om_foreign_report_msg',
+        deliveryKind: 'dispatch_report',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+        ...buildBridgeSendMarkerContent(conclusion),
+      }]);
+      const turn = h.queue.peek().find((t: any) => t.turnId === turnId);
+      const candidate = {
+        uuid: 'u-prod-foreign-report',
+        text: `${conclusion}\n\`BOTMUX_NO_REPLY\``,
+        antigravityBackgroundProgress: true,
+      } as any;
+      expect(h.scope.publishAntigravityBackgroundReply(turn, candidate)).toBe(false);
+      expect(h.scope.antigravityBackgroundReplyPreview
+        .peekDeferredPreservedFinals({ turnId }).map((c: any) => c.uuid))
+        .toEqual(['u-prod-foreign-report']);
     } finally {
       h.close();
     }
@@ -2756,6 +2985,8 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     });
     expect(delivery).toBeDefined();
     expect(antigravityFoldedSuccessorFinalCoversCandidate(candidate, delivery)).toBe(true);
+    expect(antigravityFoldedSuccessorFinalCoversCandidate(`${candidate}\nBOTMUX_NO_REPLY`, delivery)).toBe(true);
+    expect(antigravityFoldedSuccessorFinalCoversCandidate(`${candidate}\n\`BOTMUX_NO_REPLY\``, delivery)).toBe(true);
     expect(antigravityFoldedSuccessorFinalCoversCandidate('另一条从未投递的结论', delivery)).toBe(false);
     expect(antigravityFoldedSuccessorFinalCoversCandidate(candidate, resolveAntigravityFoldedSuccessorFinalDelivery({
       ...baseScope,
@@ -2830,23 +3061,25 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     }
   });
 
-  it('cleans each candidate before combining and drops silent-sentinel and visible-empty sources', () => {
+  it('cleans each candidate before combining and preserves every non-empty sentinel prefix', () => {
     const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
     const batch = buildAntigravityDeferredPreservedBatch([
-      { uuid: 'first', timestampMs: 1, kind: 'cot', text: `FIRST_VISIBLE\n${citation}` },
+      { uuid: 'first', timestampMs: 1, kind: 'cot', text: 'FIRST_VISIBLE\nBOTMUX_NOTHING_TO_SEND' },
       { uuid: 'prefix-sentinel', timestampMs: 2, kind: 'cot', text: 'WAITING_PREFIX\nBOTMUX_NOTHING_TO_SEND' },
-      { uuid: 'backtick-sentinel', timestampMs: 3, kind: 'cot', text: 'Waiting...\n`BOTMUX_NO_REPLY`' },
+      { uuid: 'backtick-sentinel', timestampMs: 3, kind: 'cot', text: 'WRAPPED_PREFIX\n`BOTMUX_NO_REPLY`' },
       { uuid: 'sentinel-only', timestampMs: 4, kind: 'cot', text: 'BOTMUX_NOTHING_TO_SEND' },
-      { uuid: 'citation-only', timestampMs: 5, kind: 'cot', text: citation },
-      { uuid: 'last', timestampMs: 6, kind: 'cot', text: 'SECOND_VISIBLE' },
+      { uuid: 'wrapped-sentinel-only', timestampMs: 5, kind: 'cot', text: '`BOTMUX_NOTHING_TO_SEND`' },
+      { uuid: 'citation-only', timestampMs: 6, kind: 'cot', text: citation },
+      { uuid: 'last', timestampMs: 7, kind: 'cot', text: 'SECOND_VISIBLE' },
     ]);
+    const visible = 'FIRST_VISIBLE\n\nWAITING_PREFIX\n\nWRAPPED_PREFIX\n\nSECOND_VISIBLE';
     expect(batch).toMatchObject({
-      text: 'FIRST_VISIBLE\n\nSECOND_VISIBLE',
-      assistantMessage: 'FIRST_VISIBLE\n\nSECOND_VISIBLE',
+      text: visible,
+      assistantMessage: visible,
       antigravityBackgroundProgress: true,
     });
     expect(buildAntigravityDeferredPreservedBatch([
-      { uuid: 'prefix-sentinel', timestampMs: 1, kind: 'cot', text: 'WAITING_PREFIX\nBOTMUX_NO_REPLY' },
+      { uuid: 'sentinel-only', timestampMs: 1, kind: 'cot', text: 'BOTMUX_NO_REPLY' },
       { uuid: 'backtick-sentinel', timestampMs: 2, kind: 'cot', text: '`BOTMUX_NOTHING_TO_SEND`' },
       { uuid: 'citation-only', timestampMs: 3, kind: 'cot', text: citation },
     ])).toBeUndefined();
@@ -2901,14 +3134,14 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     return b;
   }
 
-  it('retains only the visible source on combined IPC failure and clears both after retry', () => {
+  it('retains the only visible source on IPC failure and clears it after retry', () => {
     vi.useFakeTimers({ now: 1_797_845_950_000 });
     const h = rig();
     const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
     try {
       const b = stageVisibleEmptyIntermediate(h, 'mixed_ipc', [`MIXED_VISIBLE\n${citation}`, citation], 'UNRELATED');
       const preview = h.scope.antigravityBackgroundReplyPreview;
-      expect(preview.peekDeferredPreservedFinals({ turnId: b })).toHaveLength(2);
+      expect(preview.peekDeferredPreservedFinals({ turnId: b })).toHaveLength(1);
       h.scope.send.mockImplementationOnce(() => { throw new Error('mixed batch IPC failure'); });
       expect(() => h.settle()).toThrow('mixed batch IPC failure');
       expect(preview.peekDeferredPreservedFinals({ turnId: b }).map((candidate: any) => candidate.text))
@@ -2944,7 +3177,7 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     const h = rig();
     const citation = '<oai-mem-citation><citation_entries></citation_entries><rollout_ids></rollout_ids></oai-mem-citation>';
     try {
-      const b = stageVisibleEmptyIntermediate(h, 'all_empty', ['BOTMUX_NOTHING_TO_SEND', citation], 'UNRELATED');
+      const b = stageVisibleEmptyIntermediate(h, 'all_empty', ['`BOTMUX_NOTHING_TO_SEND`', citation], 'UNRELATED');
       h.settle();
       expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
         .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === b)).toEqual([]);
@@ -2954,7 +3187,7 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     }
   });
 
-  it('suppresses a silent-sentinel waiting candidate instead of exposing it inside a combined worker reply', () => {
+  it('preserves a non-empty sentinel prefix inside the combined last-chance worker reply', () => {
     vi.useFakeTimers({ now: 1_797_845_850_000 });
     const h = rig();
     try {
@@ -3002,13 +3235,13 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
 
       expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
         .filter((msg: any) => msg.type === 'absorbed_reply' && msg.turnId === 'om_batch_sentinel_b'))
-        .toEqual([expect.objectContaining({ answer: 'B_SECOND_VISIBLE' })]);
+        .toEqual([expect.objectContaining({ answer: 'B_FIRST_WAITING\n\nB_SECOND_VISIBLE' })]);
     } finally {
       h.close();
     }
   });
 
-  it('drops silent-sentinel candidates in deferPreservedFinal and suppresses them in antigravityDeferredPreservedFinalSuppressed', () => {
+  it('defers sentinel-bearing candidates for lossless settlement and still requires positive delivery evidence', () => {
     const preview = new AntigravityBackgroundReplyPreview();
     const owner = { turnId: 'om_defer_silent' };
     preview.deferPreservedFinal(owner, {
@@ -3020,10 +3253,10 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     preview.deferPreservedFinal(owner, {
       uuid: 'visible-1', timestampMs: 3, kind: 'cot', text: '我们在正文里讨论 BOTMUX_NO_REPLY 哨兵的用法，继续等待结果。',
     });
-    expect(preview.peekDeferredPreservedFinals(owner).map(c => c.uuid)).toEqual(['visible-1']);
+    expect(preview.peekDeferredPreservedFinals(owner).map(c => c.uuid)).toEqual(['silent-1', 'visible-1']);
 
-    // Candidate with trailing silent sentinel is suppressed at settlement regardless of markers;
-    // backtick-wrapped turnFinalText also counts as sentinel end when a legacy send marker exists.
+    // A non-empty prefix without delivery evidence must survive settlement;
+    // backtick-wrapped turnFinalText still uses the legacy marker coverage rule.
     expect(antigravityDeferredPreservedFinalSuppressed({
       turnId: 'om_defer_silent',
       markTimeMs: 1_000,
@@ -3032,7 +3265,7 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
       sessionId: 'sid-background',
       chatId: 'oc_test',
       rootMessageId: 'om_root',
-    })).toBe(true);
+    })).toBe(false);
     expect(antigravityDeferredPreservedFinalSuppressed({
       turnId: 'om_defer_silent',
       markTimeMs: 1_000,
@@ -3064,7 +3297,23 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
     })).toBe(false);
   });
 
-  it('intercepts silent-sentinel tool narration and wakeup preservation end-to-end while keeping normal progress and final reply', () => {
+  it('never lets visible-empty sentinels exhaust the bounded deferred queue and evict a real conclusion', () => {
+    const preview = new AntigravityBackgroundReplyPreview();
+    const owner = { turnId: 'om_bounded_empty_sentinels' };
+    preview.deferPreservedFinal(owner, {
+      uuid: 'real-conclusion', timestampMs: 1, kind: 'cot',
+      text: '唯一真实结论必须一直留在有界暂存队列中。\n`BOTMUX_NO_REPLY`',
+    });
+    for (let index = 0; index < 40; index++) {
+      preview.deferPreservedFinal(owner, {
+        uuid: `empty-${index}`, timestampMs: index + 2, kind: 'cot',
+        text: index % 2 === 0 ? '`BOTMUX_NO_REPLY`' : '```\nBOTMUX_NOTHING_TO_SEND\n```',
+      });
+    }
+    expect(preview.peekDeferredPreservedFinals(owner).map(c => c.uuid)).toEqual(['real-conclusion']);
+  });
+
+  it('suppresses speculative sentinel narration but preserves the non-empty wakeup carrier and final reply end-to-end', () => {
     const h = rig();
     try {
       h.scope.lastInitConfig.followUpReply = true;
@@ -3085,7 +3334,8 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
       h.tick();
       expect(h.scope.send).not.toHaveBeenCalled();
 
-      // Wakeup preservation must also suppress the silent waiting text while allowing normal progress & final.
+      // Wakeup preservation is the last lossless carrier, not a speculative
+      // preview: strip the sentinel and retain its non-empty prefix.
       h.append(
         { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
         {
@@ -3098,11 +3348,18 @@ describe('resolveAntigravityFoldedSuccessorFinalDelivery (folded batch deferred 
       );
       const emittedProgress = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
         .filter((msg: any) => msg.type === 'absorbed_reply');
-      expect(emittedProgress).toEqual([expect.objectContaining({
-        turnId: 'om_e2e_silent_wait',
-        answer: '说明：我们在排查中提到 `BOTMUX_NO_REPLY` 只是日志引用，下面汇总最终结果。',
-        antigravityProgress: true,
-      })]);
+      expect(emittedProgress).toEqual([
+        expect.objectContaining({
+          turnId: 'om_e2e_silent_wait',
+          answer: 'Batch 1 launched.\nWaiting for remaining subagents...',
+          antigravityPreservedFinal: true,
+        }),
+        expect.objectContaining({
+          turnId: 'om_e2e_silent_wait',
+          answer: '说明：我们在排查中提到 `BOTMUX_NO_REPLY` 只是日志引用，下面汇总最终结果。',
+          antigravityProgress: true,
+        }),
+      ]);
 
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;

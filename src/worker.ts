@@ -20227,7 +20227,7 @@ function publishAntigravityBackgroundReply(
     return true;
   }
   if (!recoverExpiredPreservedFinal) return false;
-  const visibleText = bridgePostText(candidate.text, adoptMode);
+  const visibleText = antigravityBackgroundReplyPreview.postText(candidate.text, adoptMode);
   return suppressedByFinalSend()
     || antigravityBackgroundReplyPreview.hasAcknowledgedText?.(turn, visibleText, Date.now(), deliveryScope) === true
     || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, visibleText, deliveryScope) === true;
@@ -32546,6 +32546,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // `/adopt`, including both the App prompt and its final reply.
     const adoptMode = terminalAdoptMode
       || (sharedAppServerBridge && turn.isLocal === true && !turn.isScheduled && !zeroPromptTerminalSync());
+    const visibleBridgeText = (text: string): string =>
+      lastInitConfig?.cliId === 'antigravity' && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        ? antigravityBackgroundReplyPreview.postText(text, adoptMode)
+        : bridgePostText(text, adoptMode);
+    const isDeliberateSilentTurn = (): boolean => !adoptMode && (
+      isBridgeNothingToSendFinal(turn.finalText)
+      || (lastInitConfig?.cliId === 'antigravity'
+        && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        && antigravityBackgroundReplyPreview.isPureSilent(turn.finalText ?? ''))
+    );
     const replyRuntime = adoptMode && turn.replyModel
       ? { replyModel: turn.replyModel, ...(turn.replyReasoningEffort ? { replyReasoningEffort: turn.replyReasoningEffort } : {}) }
       : {};
@@ -32727,7 +32737,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           && foldedHostFinalMarkers.length === 0
           && !(fallbackKind === 'empty_completed' && requiresReply)
           && !fallbackSuppressed
-          ? bridgePostText(content, adoptMode)
+          ? visibleBridgeText(content)
           : '';
         const willEmitFinalPostContent = (adoptMode ? content.length > 0 : candidateFinalPostContent.trim().length > 0)
           ? candidateFinalPostContent
@@ -32767,7 +32777,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
             antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
             continue;
           }
-          const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+          const deferredVisibleText = visibleBridgeText(deferredCandidate.text);
           if (!deferredVisibleText.trim()) {
             // Sentinel/citation-only preservation has no user-visible body to
             // recover. Retire it independently of whether a batch is formed.
@@ -32783,7 +32793,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         }
         const deliverDeferredCandidates = (candidates: readonly CodexBridgeEvent[]) => {
           for (const deferredCandidate of candidates) {
-            const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+            const deferredVisibleText = visibleBridgeText(deferredCandidate.text);
             const preview = antigravityBackgroundReplyPreview.take(turn, deferredCandidate, {
               sessionId,
               ...deliveryScope,
@@ -32814,7 +32824,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           // Do not re-post an individually acknowledged/handoff candidate as part
           // of a combined carrier while recovering an interrupted settlement.
           const unacknowledged = deferredCandidatesToDeliver.filter(deferredCandidate => {
-            const visible = bridgePostText(deferredCandidate.text, adoptMode);
+            const visible = visibleBridgeText(deferredCandidate.text);
             const settled = antigravityBackgroundReplyPreview.hasAcknowledgedText?.(
               turn, visible, Date.now(), deliveryScope,
             ) || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, visible, deliveryScope);
@@ -32833,7 +32843,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
               antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
             }
           } else {
-            const batchVisibleText = bridgePostText(batch.text, adoptMode);
+            const batchVisibleText = visibleBridgeText(batch.text);
             const preview = antigravityBackgroundReplyPreview.take(turn, batch, {
               sessionId,
               ...deliveryScope,
@@ -32870,14 +32880,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     if (!durableAnswer && shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       log(`Structured bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (gate)`
         + (fallbackKind === 'failed' ? `; execution remains failed (${turn.terminalErrorCode ?? 'worker_turn_failed'})` : ''));
-      // Distinguish DELIBERATE SILENCE (bare nothing-to-send sentinel, no prose,
-      // no send) from other suppression reasons (already `botmux send`-ed this
-      // turn, local-typed). Only the former is positive evidence that the model
+      // Distinguish DELIBERATE SILENCE (nothing-to-send sentinel, no visible
+      // prose, no send) from other suppression reasons (already `botmux send`-ed
+      // this turn, local-typed). Antigravity's extended wrapped/fenced pure
+      // sentinels carry the same evidence as the shared bare-line protocol.
+      // Only the former is positive evidence that the model
       // chose to produce no output — the terminal below carries it so a durable/
       // async caller can settle completed-with-empty. "Already sent" is NOT
       // silence: its content went out via final_output/botmux send and the async
       // result is captured there, so it must not be stamped.
-      if (!adoptMode && isBridgeNothingToSendFinal(turn.finalText)) {
+      if (isDeliberateSilentTurn()) {
         nothingToSendTurns.add(turn);
       }
       continue;
@@ -32889,8 +32901,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // and skip if not). ADOPT must NEVER touch the text — the adopted CLI is
     // botmux-unaware and may output that literal string as content; the gate
     // already refuses to interpret the sentinel under adoptMode.
-    const postContent = bridgePostText(content, adoptMode);
-    if (!adoptMode && postContent.trim().length === 0) continue;
+    const postContent = visibleBridgeText(content);
+    if (!adoptMode && postContent.trim().length === 0) {
+      // Extended pure sentinels can reach this later exit when the shared gate
+      // did not suppress them; preserve the same positive silent-terminal proof.
+      if (isDeliberateSilentTurn()) nothingToSendTurns.add(turn);
+      continue;
+    }
     // Antigravity wakeup preservation may already have delivered this exact
     // answer as an acknowledged background progress card. When the post-wakeup
     // planner step restates the same conclusion verbatim it lands as a new
