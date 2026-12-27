@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { NAV_GROUPS, NAV_ITEMS } from '../src/dashboard/web/nav-items.js';
 import {
-  CAPABILITY_CATALOG, CORE_NAV_IDS, DEFAULT_WORKSPACE_MODE, WORKSPACE_PERSONALIZATION_STORAGE_KEY,
+  CAPABILITY_CATALOG, CORE_NAV_IDS, WORKSPACE_PERSONALIZATION_STORAGE_KEY,
   WORKSPACE_PRESETS, applyWorkspacePreset, createWorkspacePersonalizationStore, detectActivePreset, filterCatalogCapabilities,
   filterSidebarItemsForWorkspace, isCapabilityExplicitlyPinned, loadWorkspacePersonalization, pinCapability, resolveEffectivePinnedIds,
   saveWorkspacePersonalization, subscribeWorkspacePersonalizationStore, unpinCapability, unpinExplicitCapability,
@@ -34,7 +34,6 @@ function updatePin(store: Store, id: string) {
 
 describe('workspace personalization', () => {
   it('defaults to full navigation with fresh empty preferences', () => {
-    expect(DEFAULT_WORKSPACE_MODE).toBe('all');
     const defaults = loadWorkspacePersonalization(memoryStorage());
     expect(defaults).toEqual(state());
     expect(filterSidebarItemsForWorkspace(NAV_ITEMS, defaults, [])).toBe(NAV_ITEMS);

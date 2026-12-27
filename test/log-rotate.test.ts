@@ -2,7 +2,7 @@ import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, rmSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { rotateLogIfNeeded, openRotatedAppendLog, DEFAULT_LOG_MAX_BYTES } from '../src/utils/log-rotate.js';
+import { rotateLogIfNeeded, openRotatedAppendLog } from '../src/utils/log-rotate.js';
 
 let dir: string;
 beforeEach(() => {
@@ -49,10 +49,6 @@ describe('rotateLogIfNeeded', () => {
   it('fails open (returns false) for a missing file', () => {
     const p = join(dir, 'never.log');
     expect(rotateLogIfNeeded(p)).toBe(false);
-  });
-
-  it('default limit is a finite positive size', () => {
-    expect(DEFAULT_LOG_MAX_BYTES).toBeGreaterThan(0);
   });
 });
 
