@@ -57,6 +57,7 @@ import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
 import { messageTriggerFilterLines, messageTriggerFlagValues, messageTriggerLimitText, messageTriggerReceiptLines, readMessageTriggerFlags, readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
 import { SCHEDULE_HELP_BODY } from './cli/schedule-help.js';
+import { scheduleListErrorJson, scheduleListJson, type ScheduleListTask } from './cli/schedule-list.js';
 import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-update.js';
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
@@ -11797,18 +11798,50 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     ?? (!trustedRemoteRunnerRelay ? argValue(rest, '--lark-app-id') : undefined)
     ?? (!trustedRemoteRunnerRelay ? (await detectCurrentSession())?.larkAppId : undefined)
     ?? process.env.BOTMUX_LARK_APP_ID;
-  // LAZY + sandbox-safe bots.json read: sandboxed sessions always carry a
+  // LAZY + sandbox-safe bots registry read: sandboxed sessions always carry a
   // scope (env-injected appId) and must never touch bots.json — it is denied
   // and `loadBotsJson()` process.exit(1)s on the read error. Only the bare
-  // unsandboxed terminal (aggregate list / cross-store id lookup) reads it,
-  // and even then failure degrades to "no other stores visible".
-  const allBotAppIds = (): string[] => {
-    try {
-      return parseBotConfigsJson(readFileSync(BOTS_JSON_FILE, 'utf-8'), BOTS_JSON_FILE)
-        .map((b: { larkAppId?: unknown }) => b?.larkAppId)
-        .filter((x: unknown): x is string => typeof x === 'string');
-    } catch { return []; } // absent OR sandbox-denied → own scope only
+  // unsandboxed terminal (aggregate list / cross-store id lookup) reads it.
+  // Text listing keeps the historical degrade-to-empty behavior; JSON listing
+  // uses strict=true so a broken registry cannot look like an empty fleet.
+  const uniqueBotAppIds = (bots: readonly unknown[]): string[] => {
+    const seen = new Set<string>();
+    const appIds: string[] = [];
+    for (const bot of bots) {
+      const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+      if (typeof appId === 'string' && appId.length > 0 && !seen.has(appId)) {
+        seen.add(appId);
+        appIds.push(appId);
+      }
+    }
+    return appIds;
   };
+  const readBotAppIds = (strict: boolean): string[] => {
+    const configPath = resolveBotsConfigFile();
+    let bots: unknown[];
+    try {
+      bots = parseBotConfigsJson(readFileSync(configPath, 'utf-8'), configPath);
+    } catch (error) {
+      if (!strict) return []; // absent OR sandbox-denied → own scope only
+      const explicitConfig = process.env.BOTS_CONFIG?.trim();
+      const defaultConfigAbsent = !explicitConfig
+        && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+        && defaultConfigProvenAbsent(configPath, 'ENOENT');
+      if (defaultConfigAbsent) return [];
+      throw error;
+    }
+
+    if (strict) {
+      for (const [index, bot] of bots.entries()) {
+        const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+        if (!bot || typeof bot !== 'object' || typeof appId !== 'string' || appId.length === 0) {
+          throw new Error(`Bot registry entry ${index} is missing a valid larkAppId`);
+        }
+      }
+    }
+    return uniqueBotAppIds(bots as readonly unknown[]);
+  };
+  const allBotAppIds = () => readBotAppIds(false);
   if (cliScopeAppId) scheduleStore.setScheduleScope(cliScopeAppId);
   else {
     const first = allBotAppIds()[0];
@@ -11839,12 +11872,28 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     return;
   }
   if (!sub || sub === 'list' || sub === 'ls') {
-    let tasks: ReturnType<typeof scheduleStore.listTasksStrict>;
+    const json = rest.includes('--json');
+    let tasks: ScheduleListTask[];
     try {
-      tasks = cliScopeAppId
-        ? scheduleStore.listTasksStrict()
-        : scheduleStore.listTasksForBots(allBotAppIds());
+      if (cliScopeAppId) {
+        tasks = scheduleStore.listTasksStrict();
+      } else if (json) {
+        // JSON 巡检不能把 registry 或某个 Bot 存储读失败静默成“其他 Bot 都为空”。
+        // 普通文本列表保留聚合时跳过不可读 registry/store 的既有行为。
+        tasks = [];
+        for (const appId of readBotAppIds(true)) {
+          for (const task of scheduleStore.listTasksStrict(appId)) {
+            tasks.push({ ...task, _storeAppId: appId });
+          }
+        }
+      } else {
+        tasks = scheduleStore.listTasksForBots(allBotAppIds());
+      }
     } catch (error) {
+      if (json) {
+        await writeAndFlush(process.stdout, `${JSON.stringify(scheduleListErrorJson(error))}\n`);
+        process.exit(1);
+      }
       // Never print "no tasks" for a store this process cannot read: inside a
       // personal-assistant sandbox the bot-level store is withheld on purpose
       // (it holds every owner's tasks), and an empty listing would send the
@@ -11854,12 +11903,20 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         + '个人助理模式的沙盒里看不到任务列表；管理任务请用创建时返回的任务 id。');
       process.exit(1);
     }
+    const filter = argValue(rest, '--chat-id');
+    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
+    if (json) {
+      console.log(JSON.stringify(scheduleListJson(
+        filtered,
+        scheduleTimeZone(),
+        scheduleStore.getScheduleScope() ?? undefined,
+      )));
+      return;
+    }
     if (tasks.length === 0) {
       console.log('暂无定时任务。\n\n用法:\n  botmux schedule add "每日17:50" "帮我看AI新闻"\n  botmux schedule add "every 2h" "检查构建"\n  botmux schedule add "0 9 * * *" "每天早安"');
       return;
     }
-    const filter = argValue(rest, '--chat-id');
-    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
     console.log(`定时任务 (${filtered.length}${filter ? '/' + tasks.length : ''}):\n`);
     for (const t of filtered) {
       const status = t.enabled ? '✅' : '⏸️';
@@ -13431,6 +13488,7 @@ import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
+  defaultConfigProvenAbsent,
   effectiveDefaultWorkingDir,
   getBot,
   getBotBrand,
