@@ -1470,15 +1470,15 @@ describe('ZmxBackend history-authoritative transport', () => {
     expect(state.sendInputs[1]!.toString()).toBe('\x1b[201~\x03\n');
   });
 
-  it('detects an opening paste marker split across an ambiguous chunk boundary', () => {
+  it('keeps an opening paste marker intact across chunk boundaries and still recovers on failure', () => {
     const backend = spawnBackend();
     state.failSendAt = 2;
     const splitMarkerPaste = `${'x'.repeat(1_021)}\x1b[200~${'y'.repeat(1_021)}\x1b[201~`;
 
     expect(backend.sendText(splitMarkerPaste)).toBe(false);
     expect(state.sendInputs).toHaveLength(3);
-    expect(state.sendInputs[0]!.subarray(-4).toString()).toBe('\x1b[2\n');
-    expect(state.sendInputs[1]!.subarray(0, 3).toString()).toBe('00~');
+    expect(state.sendInputs[0]!.subarray(0, -1).toString()).toBe('x'.repeat(1_021));
+    expect(state.sendInputs[1]!.subarray(0, 6).toString()).toBe('\x1b[200~');
     expect(state.sendInputs[2]!.toString()).toBe('\x1b[201~\x03\n');
   });
 
@@ -1492,7 +1492,11 @@ describe('ZmxBackend history-authoritative transport', () => {
 
     expect(backend.sendText(markerDenseInput)).toBe(true);
     expect(performance.now() - startedAt).toBeLessThan(1_000);
-    expect(state.sendInputs).toHaveLength(Math.ceil(Buffer.byteLength(markerDenseInput) / 1_024));
+    // Each chunk fits at most floor(1024 / 6) * 6 = 1020 bytes without splitting a 6-byte marker.
+    expect(state.sendInputs).toHaveLength(Math.ceil(Buffer.byteLength(markerDenseInput) / 1_020));
+    expect(
+      Buffer.concat(state.sendInputs.map(frame => frame.subarray(0, -1))).toString('utf8'),
+    ).toBe(markerDenseInput);
   });
 
   it('does not inject partial-send recovery into a replacement session', () => {

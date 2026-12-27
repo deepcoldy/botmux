@@ -84,9 +84,19 @@ const ZMX_SEND_CHUNK_BYTES = 1024;
 // one-shot payloads well below that ceiling before writing any prefix; adapters
 // that intentionally stream larger input already split and throttle their calls.
 const ZMX_SEND_MAX_BYTES = 64 * 1024;
-const BRACKETED_PASTE_START_BYTES = Buffer.from('\x1b[200~');
+const BRACKETED_PASTE_START = '\x1b[200~';
+const BRACKETED_PASTE_START_BYTES = Buffer.from(BRACKETED_PASTE_START);
 const BRACKETED_PASTE_END = '\x1b[201~';
 const BRACKETED_PASTE_END_BYTES = Buffer.from(BRACKETED_PASTE_END);
+const BRACKETED_PASTE_C1_START_BYTES = Buffer.from('\x9b200~', 'utf8');
+const BRACKETED_PASTE_C1_END_BYTES = Buffer.from('\x9b201~', 'utf8');
+const PROTECTED_SEND_SEQUENCES = [
+  BRACKETED_PASTE_START_BYTES,
+  BRACKETED_PASTE_END_BYTES,
+  BRACKETED_PASTE_C1_START_BYTES,
+  BRACKETED_PASTE_C1_END_BYTES,
+] as const;
+const BRACKETED_PASTE_MARKER_PATTERN = /(?:\x1b\[|\x9b)0*20[01]~/g;
 const ZMX_TRANSPORT_LABEL = 'botmux.transport';
 const ZMX_TRANSPORT = 'tail-send-v1';
 const ZMX_SESSION_LABEL = 'botmux.session';
@@ -106,24 +116,120 @@ function bytesMatchAt(bytes: Buffer, marker: Buffer, cursor: number, boundary: n
   return true;
 }
 
-function bracketedPasteOpenStatesAtChunkBoundaries(bytes: Buffer): boolean[] {
+/**
+ * Strip embedded bracketed-paste start/end markers (both 7-bit CSI `\x1b[200~`/
+ * `\x1b[201~` and 8-bit C1 `\x9b200~`/`\x9b201~`, including zero-padded CSI
+ * parameter forms) to a fixed point so nested splices like `\x1b[\x1b[201~201~`
+ * cannot reconstruct a closing sequence and break out of bracketed paste mode.
+ */
+export function sanitizeBracketedPasteText(text: string): string {
+  let sanitized = text;
+  while (true) {
+    const next = sanitized.replace(BRACKETED_PASTE_MARKER_PATTERN, '');
+    if (next === sanitized) return sanitized;
+    sanitized = next;
+  }
+}
+
+function utf8LeadByteLength(byte: number): number {
+  if ((byte & 0x80) === 0) return 1;
+  if ((byte & 0xe0) === 0xc0) return 2;
+  if ((byte & 0xf0) === 0xe0) return 3;
+  if ((byte & 0xf8) === 0xf0) return 4;
+  return 1;
+}
+
+function alignBeforeUtf8Split(bytes: Buffer, start: number, candidate: number): number {
+  if (candidate <= start || candidate >= bytes.length) return candidate;
+  let lead = candidate - 1;
+  let walked = 0;
+  while (lead > start && walked < 3 && (bytes[lead]! & 0xc0) === 0x80) {
+    lead -= 1;
+    walked += 1;
+  }
+  const expected = utf8LeadByteLength(bytes[lead]!);
+  if (expected > 1 && candidate - lead < expected && lead > start) {
+    return lead;
+  }
+  return candidate;
+}
+
+function alignBeforeProtectedSequenceSplit(
+  bytes: Buffer,
+  start: number,
+  candidate: number,
+): number {
+  if (candidate <= start || candidate >= bytes.length) return candidate;
+  for (const seq of PROTECTED_SEND_SEQUENCES) {
+    const earliest = Math.max(start + 1, candidate - seq.length + 1);
+    for (let pos = earliest; pos < candidate; pos += 1) {
+      if (bytesMatchAt(bytes, seq, pos, bytes.length)) {
+        return pos;
+      }
+    }
+  }
+  return candidate;
+}
+
+function nextZmxChunkEnd(bytes: Buffer, start: number, maxChunkBytes: number): number {
+  const limit = Math.min(start + maxChunkBytes, bytes.length);
+  if (limit >= bytes.length) return bytes.length;
+  let end = limit;
+  while (end > start) {
+    const afterSequence = alignBeforeProtectedSequenceSplit(bytes, start, end);
+    const afterUtf8 = alignBeforeUtf8Split(bytes, start, afterSequence);
+    if (afterUtf8 === end) break;
+    end = afterUtf8;
+  }
+  return end;
+}
+
+/**
+ * Compute chunk end offsets (`<= maxChunkBytes` per chunk) without splitting
+ * multi-byte UTF-8 characters or bracketed-paste control sequences across frames.
+ */
+export function computeZmxSendChunkBoundaries(
+  bytes: Buffer,
+  maxChunkBytes = ZMX_SEND_CHUNK_BYTES,
+): number[] {
+  if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes <= 0) {
+    throw new RangeError(`maxChunkBytes must be a positive integer, got ${maxChunkBytes}`);
+  }
+  if (bytes.length === 0) return [];
+  const boundaries: number[] = [];
+  let start = 0;
+  while (start < bytes.length) {
+    const end = nextZmxChunkEnd(bytes, start, maxChunkBytes);
+    boundaries.push(end);
+    start = end;
+  }
+  return boundaries;
+}
+
+export function bracketedPasteOpenStatesAtChunkBoundaries(
+  bytes: Buffer,
+  boundaries: readonly number[] = computeZmxSendChunkBoundaries(bytes),
+): boolean[] {
   const states = [false];
   let openPastes = 0;
   let cursor = 0;
   const shortestMarkerLength = Math.min(
     BRACKETED_PASTE_START_BYTES.length,
     BRACKETED_PASTE_END_BYTES.length,
+    BRACKETED_PASTE_C1_START_BYTES.length,
+    BRACKETED_PASTE_C1_END_BYTES.length,
   );
 
-  for (
-    let boundary = Math.min(ZMX_SEND_CHUNK_BYTES, bytes.length);
-    boundary > 0;
-    boundary = Math.min(boundary + ZMX_SEND_CHUNK_BYTES, bytes.length)
-  ) {
+  for (const boundary of boundaries) {
     while (cursor + shortestMarkerLength <= boundary) {
       if (bytesMatchAt(bytes, BRACKETED_PASTE_START_BYTES, cursor, boundary)) {
         openPastes += 1;
         cursor += BRACKETED_PASTE_START_BYTES.length;
+        continue;
+      }
+      if (bytesMatchAt(bytes, BRACKETED_PASTE_C1_START_BYTES, cursor, boundary)) {
+        openPastes += 1;
+        cursor += BRACKETED_PASTE_C1_START_BYTES.length;
         continue;
       }
       if (bytesMatchAt(bytes, BRACKETED_PASTE_END_BYTES, cursor, boundary)) {
@@ -131,10 +237,14 @@ function bracketedPasteOpenStatesAtChunkBoundaries(bytes: Buffer): boolean[] {
         cursor += BRACKETED_PASTE_END_BYTES.length;
         continue;
       }
+      if (bytesMatchAt(bytes, BRACKETED_PASTE_C1_END_BYTES, cursor, boundary)) {
+        if (openPastes > 0) openPastes -= 1;
+        cursor += BRACKETED_PASTE_C1_END_BYTES.length;
+        continue;
+      }
       cursor += 1;
     }
     states.push(openPastes > 0);
-    if (boundary === bytes.length) break;
   }
 
   return states;
@@ -210,6 +320,7 @@ function readProcessParentPid(pid: number): number | null {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 2000,
+        killSignal: 'SIGKILL',
         env: { PATH: '/usr/bin:/bin', LANG: 'C' },
       }).trim();
       const parent = Number(raw);
@@ -237,6 +348,7 @@ function readProcessCommandLine(pid: number): string | null {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 2000,
+        killSignal: 'SIGKILL',
         env: { PATH: '/usr/bin:/bin', LANG: 'C' },
       }).trim();
       if (raw) return raw;
@@ -369,12 +481,14 @@ export class ZmxBackend implements SessionBackend {
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       });
       const out = execFileSync('zmx', ['list'], {
         encoding: 'utf-8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       });
       const short = parseZmxShortList(shortOut);
@@ -449,6 +563,7 @@ export class ZmxBackend implements SessionBackend {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       }).trim();
       if (expectedSessionId) {
@@ -456,6 +571,7 @@ export class ZmxBackend implements SessionBackend {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 3000,
+          killSignal: 'SIGKILL',
           env,
         }).trim();
       }
@@ -463,6 +579,7 @@ export class ZmxBackend implements SessionBackend {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       }).trim();
     } catch (err) {
@@ -476,6 +593,7 @@ export class ZmxBackend implements SessionBackend {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       }).trim();
     } catch (err) {
@@ -550,6 +668,7 @@ export class ZmxBackend implements SessionBackend {
       execFileSync('zmx', ['kill', name, '--force'], {
         stdio: 'ignore',
         timeout: ZMX_COMMAND_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
         env: zmxEnv(),
       });
     } catch { /* already gone or daemon unavailable */ }
@@ -584,6 +703,7 @@ export class ZmxBackend implements SessionBackend {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: ZMX_COMMAND_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
       env,
     });
     // Successful ZMX kills print `killed session <name>` (and forced stale
@@ -1042,8 +1162,9 @@ export class ZmxBackend implements SessionBackend {
   }
 
   pasteText(text: string): void {
+    const sanitized = sanitizeBracketedPasteText(text);
     if (!this.sendBytes(
-      Buffer.from(`\x1b[200~${text}\x1b[201~`, 'utf8'),
+      Buffer.from(`${BRACKETED_PASTE_START}${sanitized}${BRACKETED_PASTE_END}`, 'utf8'),
       true,
       'text',
     )) {
@@ -1185,6 +1306,7 @@ export class ZmxBackend implements SessionBackend {
         // fake terminal leader and never controls the backing PTY dimensions.
         stdio: ['ignore', 'ignore', 'pipe'],
         timeout: ZMX_COMMAND_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
         // The session PTY inherits THIS env — zmxFreshSessionEnv pins TERM,
         // which the pm2-boundary scrub removed from the daemon/worker env.
         env: zmxFreshSessionEnv(opts, this.opts.socketDir),
@@ -1383,6 +1505,7 @@ export class ZmxBackend implements SessionBackend {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env: this.controlEnv(opts),
       }).trim();
     } catch (err) {
@@ -1467,6 +1590,7 @@ export class ZmxBackend implements SessionBackend {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: ZMX_COMMAND_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
       env: this.controlEnv(opts),
     });
     if (stdout.trim()) {
@@ -1488,12 +1612,14 @@ export class ZmxBackend implements SessionBackend {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       }).trim();
       sessionId = execFileSync('zmx', ['get', this.sessionName, ZMX_SESSION_LABEL], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 3000,
+        killSignal: 'SIGKILL',
         env,
       }).trim();
     } catch (err) {
@@ -1586,6 +1712,7 @@ export class ZmxBackend implements SessionBackend {
       const child = execFile('zmx', ['get', this.sessionName], {
         encoding: 'utf8',
         timeout: ZMX_HISTORY_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
         maxBuffer: 64 * 1024,
         env: this.controlEnv(this.lastOpts),
       }, (err, stdout, stderr) => {
@@ -1946,11 +2073,14 @@ export class ZmxBackend implements SessionBackend {
       return false;
     }
 
+    const chunkBoundaries = computeZmxSendChunkBoundaries(bytes);
     const explicitPasteOpenAtBoundary = bracketedPaste
       ? null
-      : bracketedPasteOpenStatesAtChunkBoundaries(bytes);
-    for (let offset = 0; offset < bytes.length; offset += ZMX_SEND_CHUNK_BYTES) {
-      const chunk = bytes.subarray(offset, Math.min(offset + ZMX_SEND_CHUNK_BYTES, bytes.length));
+      : bracketedPasteOpenStatesAtChunkBoundaries(bytes, chunkBoundaries);
+    for (let chunkIndex = 0; chunkIndex < chunkBoundaries.length; chunkIndex += 1) {
+      const chunkStart = chunkIndex === 0 ? 0 : chunkBoundaries[chunkIndex - 1]!;
+      const chunkEnd = chunkBoundaries[chunkIndex]!;
+      const chunk = bytes.subarray(chunkStart, chunkEnd);
       // ZMX strips exactly one trailing LF from piped stdin. Appending our own
       // framing LF therefore preserves the caller's original bytes exactly,
       // including an original trailing LF, while keeping secrets out of argv.
@@ -1960,7 +2090,6 @@ export class ZmxBackend implements SessionBackend {
       // confirmed prefix misses an opening marker in a first ambiguous frame;
       // looking only through the current frame misses an opening marker whose
       // matching close sits in that ambiguous frame.
-      const chunkIndex = offset / ZMX_SEND_CHUNK_BYTES;
       const mayHaveOpenPasteAfterAmbiguousSend = bracketedPaste
         || explicitPasteOpenAtBoundary?.[chunkIndex] === true
         || explicitPasteOpenAtBoundary?.[chunkIndex + 1] === true;
@@ -2010,6 +2139,7 @@ export class ZmxBackend implements SessionBackend {
             encoding: 'utf8',
             stdio: ['pipe', 'pipe', 'pipe'],
             timeout: ZMX_COMMAND_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
             maxBuffer: 1024 * 1024,
             env: this.controlEnv(this.lastOpts),
           });
@@ -2033,7 +2163,7 @@ export class ZmxBackend implements SessionBackend {
           }
           const probe = this.verifyBackingIdentity('send rejection');
           const closeOpenPaste = mayHaveOpenPasteAfterAmbiguousSend;
-          if (closeOpenPaste || offset > 0) {
+          if (closeOpenPaste || chunkStart > 0) {
             if (probe.state === 'compatible') {
               this.abortPartialSend(closeOpenPaste);
             } else {
@@ -2079,7 +2209,7 @@ export class ZmxBackend implements SessionBackend {
         // Never retry an ambiguous send: ZMX has no PTY-level ACK, so retrying
         // can duplicate a prompt that the daemon already queued.
         const closeOpenPaste = mayHaveOpenPasteAfterAmbiguousSend;
-        if (closeOpenPaste || offset > 0) {
+        if (closeOpenPaste || chunkStart > 0) {
           if (probe.state === 'compatible') {
             this.abortPartialSend(closeOpenPaste);
           } else {
@@ -2139,6 +2269,7 @@ export class ZmxBackend implements SessionBackend {
           encoding: 'utf8',
           stdio: ['pipe', 'pipe', 'pipe'],
           timeout: ZMX_COMMAND_TIMEOUT_MS,
+          killSignal: 'SIGKILL',
           maxBuffer: 1024 * 1024,
           env: this.controlEnv(this.lastOpts),
         });
