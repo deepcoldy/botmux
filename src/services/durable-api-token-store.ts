@@ -102,8 +102,28 @@ function optionalReplicaId(value: unknown): string | undefined {
   return trimmed;
 }
 
+function deriveOwnerId(baseOwnerId: string, suffix: string): string {
+  const maxBaseLen = Math.max(1, 256 - suffix.length);
+  const prefix = baseOwnerId.length <= maxBaseLen ? baseOwnerId : baseOwnerId.slice(0, maxBaseLen);
+  return `${prefix}${suffix}`;
+}
+
 function safeNonNegativeInt(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
+  return value;
+}
+
+function positiveSafeInt(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function nonNegativeSafeInt(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative safe integer`);
+  }
   return value;
 }
 
@@ -151,7 +171,11 @@ export function parseDurableApiTokenRecord(
   ) {
     throw new Error('durable api token tokenHint is invalid');
   }
-  if (!Array.isArray(raw.scopes) || raw.scopes.length === 0) {
+  if (
+    !Array.isArray(raw.scopes)
+    || raw.scopes.length === 0
+    || !raw.scopes.every(s => typeof s === 'string' && s.length > 0 && s.trim() === s)
+  ) {
     throw new Error('durable api token scopes are invalid');
   }
   const scopes = parseApiTokenScopes(raw.scopes);
@@ -255,6 +279,11 @@ interface LiveMirrorEntry {
   seenAt: number;
 }
 
+interface KeyLeaseState {
+  renewalLost: boolean;
+  confirmLease: () => Promise<boolean>;
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -265,52 +294,88 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   const nowFn = input.now ?? Date.now;
   const now = (): number => Math.floor(nowFn());
   const sleep = input.sleep ?? defaultSleep;
-  const leaseDurationMs = input.leaseDurationMs ?? DURABLE_API_TOKEN_LEASE_DEFAULT_MS;
-  const maxActiveRecords = input.maxActiveRecords ?? API_TOKEN_MAX_ACTIVE_RECORDS;
-  const retentionMs = input.retentionMs ?? API_TOKEN_RETENTION_MS;
-  const pageLimit = input.pageLimit ?? DURABLE_API_TOKEN_PAGE_LIMIT_DEFAULT;
-  const maxPages = input.maxPages ?? DURABLE_API_TOKEN_MAX_PAGES_DEFAULT;
+  const leaseDurationMs = positiveSafeInt(
+    input.leaseDurationMs ?? DURABLE_API_TOKEN_LEASE_DEFAULT_MS,
+    'leaseDurationMs',
+  );
+  const maxActiveRecords = positiveSafeInt(
+    input.maxActiveRecords ?? API_TOKEN_MAX_ACTIVE_RECORDS,
+    'maxActiveRecords',
+  );
+  const retentionMs = nonNegativeSafeInt(
+    input.retentionMs ?? API_TOKEN_RETENTION_MS,
+    'retentionMs',
+  );
+  const pageLimit = positiveSafeInt(
+    input.pageLimit ?? DURABLE_API_TOKEN_PAGE_LIMIT_DEFAULT,
+    'pageLimit',
+  );
+  const maxPages = positiveSafeInt(
+    input.maxPages ?? DURABLE_API_TOKEN_MAX_PAGES_DEFAULT,
+    'maxPages',
+  );
 
   const liveMirror = new Map<string, LiveMirrorEntry>();
   // Pending terminal fences are pinned in their own set and never evicted by
-  // unrelated unknown-id traffic. Once the last verify finishes, a fence with no
-  // live entry is dropped; one backing a known connection moves to the bounded
-  // retained LRU. Temporary pending growth is bounded by actual in-flight requests,
-  // and retained eviction remains O(1) even during a large concurrent flood.
+  // unrelated unknown-id traffic. Confirmed terminal observations (revoked,
+  // expired, corrupt, or explicit local revocation) are ALWAYS retained in the
+  // bounded LRU `terminalFences` (and also pinned in `pendingTerminalFences`
+  // while reads are in flight). Missing-row (`!current`) observations for
+  // unknown ids only stay pinned in `pendingTerminalFences` until the last
+  // in-flight read completes, keeping unauthenticated floods from evicting
+  // confirmed fences or live entries.
   const terminalFences = new Map<string, number>();
   const pendingTerminalFences = new Set<string>();
-  const pendingVerifies = new Map<string, number>();
+  const pendingReads = new Map<string, number>();
   let fenceSeq = 0;
   function hasTerminalFence(tokenId: string): boolean {
     return pendingTerminalFences.has(tokenId) || terminalFences.has(tokenId);
   }
   function retainTerminalFence(tokenId: string): void {
+    if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
     fenceSeq += 1;
+    // Delete before set so repeated observations refresh LRU recency.
+    terminalFences.delete(tokenId);
     terminalFences.set(tokenId, fenceSeq);
     if (terminalFences.size > MAX_TERMINAL_FENCES) {
       const oldest = terminalFences.keys().next().value;
       if (oldest !== undefined) terminalFences.delete(oldest);
     }
   }
-  function recordTerminalFence(tokenId: string): void {
+  function recordConfirmedTerminalFence(tokenId: string): void {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
-    if (pendingVerifies.has(tokenId)) pendingTerminalFences.add(tokenId);
-    else retainTerminalFence(tokenId);
+    retainTerminalFence(tokenId);
+    if (pendingReads.has(tokenId)) {
+      pendingTerminalFences.add(tokenId);
+    }
   }
-  function beginVerify(tokenId: string): void {
-    pendingVerifies.set(tokenId, (pendingVerifies.get(tokenId) ?? 0) + 1);
+  function beginRead(tokenId: string): void {
+    pendingReads.set(tokenId, (pendingReads.get(tokenId) ?? 0) + 1);
   }
-  function finishVerify(tokenId: string): void {
-    const pending = (pendingVerifies.get(tokenId) ?? 1) - 1;
+  function finishRead(tokenId: string): void {
+    const pending = (pendingReads.get(tokenId) ?? 1) - 1;
     if (pending > 0) {
-      pendingVerifies.set(tokenId, pending);
+      pendingReads.set(tokenId, pending);
       return;
     }
-    pendingVerifies.delete(tokenId);
+    pendingReads.delete(tokenId);
     const wasPending = pendingTerminalFences.delete(tokenId);
-    // Unknown/negative-only ids retain nothing. Known live entries move their
-    // pending fence into the bounded retained LRU.
+    // Unknown/negative-only ids retain nothing. Known live entries refresh
+    // their retained fence in the bounded LRU.
     if (wasPending && liveMirror.has(tokenId)) retainTerminalFence(tokenId);
+  }
+  function isLocallyTerminated(tokenId: string): boolean {
+    if (hasTerminalFence(tokenId)) return true;
+    const entry = liveMirror.get(tokenId);
+    if (!entry) return false;
+    if (entry.revoked) return true;
+    if (entry.expiresAt !== null && entry.expiresAt <= now()) {
+      entry.revoked = true;
+      entry.expiresAt = null;
+      recordConfirmedTerminalFence(tokenId);
+      return true;
+    }
+    return false;
   }
   // Same-process create serialization. The coordination lease is re-entrant for an
   // unexpired lease owned by the SAME ownerId (the SQLite reference returns the same
@@ -372,18 +437,38 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     });
   }
 
-  function markRevokedLocally(tokenId: string, revision?: number): void {
+  function markMissingObserved(tokenId: string): void {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
     const existing = liveMirror.get(tokenId);
-    // Unknown negative ids must not allocate connection-LRU entries. A local
-    // teardown can still race the first in-flight verify before any entry exists;
-    // record a temporary fence for that pending id instead of dropping the event.
-    if (!existing) {
-      if (pendingVerifies.has(tokenId)) recordTerminalFence(tokenId);
+    if (existing) {
+      recordConfirmedTerminalFence(tokenId);
+      applyMirrorObservation(tokenId, {
+        revision: existing.revision,
+        revoked: true,
+        expiresAt: null,
+      });
       return;
     }
+    // Unknown negative ids must not allocate live-mirror or retained-fence LRU
+    // entries; pin only while a read for this id is actively in flight.
+    if (pendingReads.has(tokenId)) {
+      pendingTerminalFences.add(tokenId);
+    }
+  }
+
+  function markRevokedLocally(tokenId: string, revision?: number): void {
+    if (!API_TOKEN_ID_PATTERN.test(tokenId)) return;
+    // Confirmed local revocation / peer teardown / expired / corrupt verdict:
+    // always retain a bounded terminal fence (even if not cached or evicted
+    // from liveMirror) without allocating a liveMirror slot for unknown ids.
+    recordConfirmedTerminalFence(tokenId);
+    const existing = liveMirror.get(tokenId);
+    if (!existing) return;
+    const nextRevision = revision !== undefined
+      ? Math.max(existing.revision, revision)
+      : existing.revision;
     applyMirrorObservation(tokenId, {
-      revision: revision ?? existing.revision,
+      revision: nextRevision,
       revoked: true,
       expiresAt: null,
     });
@@ -391,7 +476,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
   async function withKeyLease<T>(
     stateKey: string,
-    fn: (lease: SessionLease, leaseState: { renewalLost: boolean }) => Promise<T>,
+    fn: (lease: SessionLease, leaseState: KeyLeaseState) => Promise<T>,
     options: { renew?: boolean } = {},
   ): Promise<T> {
     let lastOccupiedOwner = '';
@@ -413,27 +498,75 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
         // Keep long critical sections (e.g. the create-gate scan over many pages
         // on a slow provider) from expiring while the work is in flight; otherwise
         // another replica could acquire the gate and bypass the active cap.
+        let currentLease: SessionLease = acquired.lease;
         let renewTimer: ReturnType<typeof setInterval> | undefined;
-        const leaseState = { renewalLost: false };
+        let renewInFlight: Promise<boolean> | undefined;
+        let released = false;
+
+        const leaseState: KeyLeaseState = {
+          renewalLost: false,
+          confirmLease: async () => {
+            if (released || leaseState.renewalLost) return false;
+            if (renewInFlight) {
+              const inFlightOk = await renewInFlight;
+              if (!inFlightOk || released || leaseState.renewalLost) return false;
+            }
+            return runRenew();
+          },
+        };
+
+        const runRenew = (): Promise<boolean> => {
+          if (released || leaseState.renewalLost) {
+            return Promise.resolve(false);
+          }
+          if (renewInFlight) {
+            return renewInFlight;
+          }
+          const leaseToRenew = currentLease;
+          const p = input.store.renewSessionLease({
+            lease: leaseToRenew,
+            leaseDurationMs,
+          }).then(result => {
+            if (released) return false;
+            if (result.kind === 'applied') {
+              currentLease = result.lease;
+              return true;
+            }
+            leaseState.renewalLost = true;
+            input.onWarn?.(`durable api token lease renewal lost for ${stateKey}`);
+            return false;
+          }).catch(error => {
+            if (released) return false;
+            leaseState.renewalLost = true;
+            input.onWarn?.(
+              `durable api token lease renewal failed for ${stateKey}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return false;
+          }).finally(() => {
+            if (renewInFlight === p) {
+              renewInFlight = undefined;
+            }
+          });
+          renewInFlight = p;
+          return p;
+        };
+
         if (options.renew) {
-          const renewIntervalMs = Math.max(1_000, Math.floor(leaseDurationMs / 3));
+          const renewIntervalMs = Math.max(
+            50,
+            Math.min(Math.floor(leaseDurationMs / 3), Math.max(50, leaseDurationMs - 50)),
+          );
           renewTimer = setInterval(() => {
-            void input.store.renewSessionLease({ lease: acquired.lease, leaseDurationMs }).then(result => {
-              if (result.kind === 'stale') {
-                leaseState.renewalLost = true;
-                input.onWarn?.(`durable api token lease renewal lost for ${stateKey}`);
-              }
-            }).catch(() => {
-              leaseState.renewalLost = true;
-            });
+            void runRenew();
           }, renewIntervalMs);
           renewTimer.unref?.();
         }
         try {
-          return await fn(acquired.lease, leaseState);
+          return await fn(currentLease, leaseState);
         } finally {
+          released = true;
           if (renewTimer) clearInterval(renewTimer);
-          await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+          await input.store.releaseSessionLease(currentLease).catch(() => undefined);
         }
       }
       lastOccupiedOwner = acquired.ownerId;
@@ -548,10 +681,11 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
       const expiresAt = ttlMs === null ? null : ts + ttlMs;
       for (let idAttempt = 0; idAttempt < 2; idAttempt += 1) {
-        // If the gate lease lost renewal (e.g. store outage), do not commit a
-        // token under a gate another replica may now hold; fail closed and let
-        // the caller retry.
-        if (gateState.renewalLost) {
+        // Actively confirm the create-gate lease is still held by this owner
+        // right before acquiring the per-key lease and committing the token;
+        // otherwise a slow scan or stalled renewal could let another replica
+        // take over the gate and breach maxActiveRecords.
+        if (gateState.renewalLost || !(await gateState.confirmLease())) {
           throw new DurableApiTokenStoreError(
             'store_unavailable',
             'create gate lease renewal was lost; aborting before token write',
@@ -639,12 +773,16 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
           );
         }
         if (!current) {
+          markMissingObserved(id);
           return { kind: 'done', result: { found: false, revoked: false, alreadyRevoked: false, id } };
         }
         let parsed: DurableApiTokenRecord;
         try {
           parsed = parseDurableApiTokenRecord(current.value, id);
         } catch (error) {
+          // Fail-closed locally before surfacing store_unavailable so any
+          // cached connection on this replica is torn down immediately.
+          markRevokedLocally(id, current.revision);
           throw new DurableApiTokenStoreError(
             'store_unavailable',
             `corrupt durable api token record: ${error instanceof Error ? error.message : String(error)}`,
@@ -702,11 +840,11 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
   async function verify(bearerToken: string): Promise<VerifyApiTokenResult> {
     const tokenId = parseTokenIdFromBearer(bearerToken);
     if (!tokenId) return { ok: false, reason: 'invalid' };
-    beginVerify(tokenId);
+    beginRead(tokenId);
     try {
       return await verifyObserved(bearerToken, tokenId);
     } finally {
-      finishVerify(tokenId);
+      finishRead(tokenId);
     }
   }
 
@@ -725,8 +863,7 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
       // high-water and the sticky revoked bit, so a stale active snapshot
       // resolving afterwards could resurrect the mirror. A missing row is a
       // terminal fail-closed observation (unknown or post-retention credential).
-      recordTerminalFence(tokenId);
-      markRevokedLocally(tokenId);
+      markMissingObserved(tokenId);
       return { ok: false, reason: 'invalid' };
     }
     let rec: DurableApiTokenRecord;
@@ -735,7 +872,6 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     } catch (error) {
       // Keep the fence with the corrupt row's revision so an older in-flight
       // active read cannot downgrade the mirror after this fail-closed verdict.
-      recordTerminalFence(tokenId);
       markRevokedLocally(tokenId, current.revision);
       input.onWarn?.(`corrupt durable api token record for ${tokenId}: ${error instanceof Error ? error.message : String(error)}`);
       return { ok: false, reason: 'invalid' };
@@ -746,20 +882,18 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
       return { ok: false, reason: 'invalid' };
     }
     if (rec.revokedAt !== null) {
-      recordTerminalFence(tokenId);
       markRevokedLocally(tokenId, current.revision);
       return { ok: false, reason: 'revoked' };
     }
     const ts = now();
     if (rec.expiresAt !== null && rec.expiresAt <= ts) {
-      recordTerminalFence(tokenId);
       markRevokedLocally(tokenId, current.revision);
       return { ok: false, reason: 'expired' };
     }
     // A newer terminal observation for this id may have landed while this stale
     // read was in flight (the terminal fence exists even without a prior live
     // entry). Do not let the old active snapshot recreate a live mirror entry.
-    if (!hasTerminalFence(tokenId)) {
+    if (!isLocallyTerminated(tokenId)) {
       applyMirrorObservation(tokenId, {
         revision: current.revision,
         revoked: false,
@@ -780,34 +914,41 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
 
   async function isLive(tokenId: string): Promise<boolean> {
     if (!API_TOKEN_ID_PATTERN.test(tokenId)) return false;
-    let current: DurableAuxiliaryStateRecord | undefined;
+    if (isLocallyTerminated(tokenId)) return false;
+    beginRead(tokenId);
     try {
-      current = await input.store.readAuxiliaryState(durableApiTokenKey(tokenId));
-    } catch {
-      return false;
+      let current: DurableAuxiliaryStateRecord | undefined;
+      try {
+        current = await input.store.readAuxiliaryState(durableApiTokenKey(tokenId));
+      } catch {
+        return false;
+      }
+      if (!current) {
+        markMissingObserved(tokenId);
+        return false;
+      }
+      let rec: DurableApiTokenRecord;
+      try {
+        rec = parseDurableApiTokenRecord(current.value, tokenId);
+      } catch {
+        markRevokedLocally(tokenId, current.revision);
+        return false;
+      }
+      const ts = now();
+      if (!isActiveRecord(rec, ts)) {
+        markRevokedLocally(tokenId, current.revision);
+        return false;
+      }
+      if (isLocallyTerminated(tokenId)) return false;
+      applyMirrorObservation(tokenId, {
+        revision: current.revision,
+        revoked: false,
+        expiresAt: rec.expiresAt,
+      });
+      return !isLocallyTerminated(tokenId);
+    } finally {
+      finishRead(tokenId);
     }
-    if (!current) {
-      markRevokedLocally(tokenId);
-      return false;
-    }
-    let rec: DurableApiTokenRecord;
-    try {
-      rec = parseDurableApiTokenRecord(current.value, tokenId);
-    } catch {
-      markRevokedLocally(tokenId);
-      return false;
-    }
-    const ts = now();
-    if (!isActiveRecord(rec, ts)) {
-      markRevokedLocally(tokenId, current.revision);
-      return false;
-    }
-    applyMirrorObservation(tokenId, {
-      revision: current.revision,
-      revoked: false,
-      expiresAt: rec.expiresAt,
-    });
-    return true;
   }
 
   function isCachedTokenLive(tokenId: string): boolean {
@@ -818,6 +959,8 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     const ts = now();
     if (entry.expiresAt !== null && entry.expiresAt <= ts) {
       entry.revoked = true;
+      entry.expiresAt = null;
+      recordConfirmedTerminalFence(tokenId);
       return false;
     }
     return true;
@@ -831,54 +974,79 @@ export function createDurableApiTokenStore(input: CreateDurableApiTokenStoreInpu
     let checked = 0;
     let revoked = 0;
     let errors = 0;
-    const ts = now();
+
+    function invokeOnInactive(tokenId: string): void {
+      try {
+        onInactive(tokenId);
+      } catch (error) {
+        errors += 1;
+        input.onWarn?.(`durable api token onInactive callback failed for ${tokenId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
 
     for (const tokenId of uniqueIds) {
       checked += 1;
-      const cached = liveMirror.get(tokenId);
-      if (cached && (cached.revoked || (cached.expiresAt !== null && cached.expiresAt <= ts))) {
-        markRevokedLocally(tokenId);
+      if (isLocallyTerminated(tokenId)) {
         revoked += 1;
-        onInactive(tokenId);
+        invokeOnInactive(tokenId);
         continue;
       }
 
-      let current: DurableAuxiliaryStateRecord | undefined;
+      beginRead(tokenId);
       try {
-        current = await input.store.readAuxiliaryState(durableApiTokenKey(tokenId));
-      } catch (error) {
-        errors += 1;
-        input.onWarn?.(`durable api token liveness poll failed for ${tokenId}: ${error instanceof Error ? error.message : String(error)}`);
-        continue;
+        let current: DurableAuxiliaryStateRecord | undefined;
+        try {
+          current = await input.store.readAuxiliaryState(durableApiTokenKey(tokenId));
+        } catch (error) {
+          if (isLocallyTerminated(tokenId)) {
+            revoked += 1;
+            invokeOnInactive(tokenId);
+            continue;
+          }
+          errors += 1;
+          input.onWarn?.(`durable api token liveness poll failed for ${tokenId}: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        if (!current) {
+          markMissingObserved(tokenId);
+          revoked += 1;
+          invokeOnInactive(tokenId);
+          continue;
+        }
+        let rec: DurableApiTokenRecord;
+        try {
+          rec = parseDurableApiTokenRecord(current.value, tokenId);
+        } catch (error) {
+          input.onWarn?.(`corrupt durable api token during liveness poll (${tokenId}): ${error instanceof Error ? error.message : String(error)}`);
+          markRevokedLocally(tokenId, current.revision);
+          revoked += 1;
+          invokeOnInactive(tokenId);
+          continue;
+        }
+        const checkNow = now();
+        if (!isActiveRecord(rec, checkNow)) {
+          markRevokedLocally(tokenId, current.revision);
+          revoked += 1;
+          invokeOnInactive(tokenId);
+          continue;
+        }
+        if (isLocallyTerminated(tokenId)) {
+          revoked += 1;
+          invokeOnInactive(tokenId);
+          continue;
+        }
+        applyMirrorObservation(tokenId, {
+          revision: current.revision,
+          revoked: false,
+          expiresAt: rec.expiresAt,
+        });
+        if (isLocallyTerminated(tokenId)) {
+          revoked += 1;
+          invokeOnInactive(tokenId);
+        }
+      } finally {
+        finishRead(tokenId);
       }
-      if (!current) {
-        markRevokedLocally(tokenId);
-        revoked += 1;
-        onInactive(tokenId);
-        continue;
-      }
-      let rec: DurableApiTokenRecord;
-      try {
-        rec = parseDurableApiTokenRecord(current.value, tokenId);
-      } catch (error) {
-        input.onWarn?.(`corrupt durable api token during liveness poll (${tokenId}): ${error instanceof Error ? error.message : String(error)}`);
-        markRevokedLocally(tokenId);
-        revoked += 1;
-        onInactive(tokenId);
-        continue;
-      }
-      const checkNow = now();
-      if (!isActiveRecord(rec, checkNow)) {
-        markRevokedLocally(tokenId, current.revision);
-        revoked += 1;
-        onInactive(tokenId);
-        continue;
-      }
-      applyMirrorObservation(tokenId, {
-        revision: current.revision,
-        revoked: false,
-        expiresAt: rec.expiresAt,
-      });
     }
 
     return { checked, revoked, errors };
@@ -959,12 +1127,18 @@ async function listAllAuxiliaryKeyIds(
   store: DurableCoordinationStore,
   prefix: string,
 ): Promise<Set<string>> {
+  if (typeof store.listAuxiliaryStates !== 'function') {
+    throw new DurableApiTokenStoreError(
+      'store_unavailable',
+      'durable coordination store does not support listAuxiliaryStates',
+    );
+  }
   const ids = new Set<string>();
   let afterStateKey: string | undefined;
   for (let pageIndex = 0; pageIndex < 10_000; pageIndex += 1) {
     let page: { records: DurableAuxiliaryStateRecord[]; nextStateKey?: string };
     try {
-      page = await store.listAuxiliaryStates!({
+      page = await store.listAuxiliaryStates({
         prefix,
         ...(afterStateKey !== undefined ? { afterStateKey } : {}),
         limit: DURABLE_API_TOKEN_PAGE_LIMIT_DEFAULT,
@@ -992,6 +1166,59 @@ async function listAllAuxiliaryKeyIds(
     'store_unavailable',
     `durable auxiliary scan under ${prefix} exceeded the page ceiling`,
   );
+}
+
+/**
+ * Create-only token write under the token's per-key lease with an in-lease
+ * seen-ledger re-check. Because retention/corrupt GC acquires this same
+ * per-key lease and writes the seen ledger BEFORE deleting the token row,
+ * checking `seenKey` inside the lease closes the TOCTOU window between the
+ * initial prefix scans and the per-token write.
+ */
+async function createTokenIfUnseen(
+  store: DurableCoordinationStore,
+  tokenId: string,
+  ownerId: string,
+  value: DurableJson,
+): Promise<'written' | 'conflict' | 'seen' | 'failed'> {
+  const tokenKey = durableApiTokenKey(tokenId);
+  const seenKey = `${DURABLE_API_TOKEN_SEEN_PREFIX}${tokenId}`;
+  for (let attempt = 0; attempt < MAX_REVOKE_CAS_ATTEMPTS; attempt += 1) {
+    let acquired;
+    try {
+      acquired = await store.acquireSessionLease({
+        sessionKey: tokenKey,
+        ownerId,
+        leaseDurationMs: DURABLE_API_TOKEN_LEASE_DEFAULT_MS,
+      });
+    } catch {
+      return 'failed';
+    }
+    if (acquired.kind !== 'acquired') {
+      await new Promise(resolve => setTimeout(resolve, LEASE_RETRY_DELAY_MS * (attempt + 1)));
+      continue;
+    }
+    try {
+      const seenRecord = await store.readAuxiliaryState(seenKey);
+      if (seenRecord !== undefined) {
+        return 'seen';
+      }
+      const written = await store.writeAuxiliaryState({
+        lease: acquired.lease,
+        expectedRevision: null,
+        value,
+      });
+      if (written.kind === 'written') return 'written';
+      if (written.kind === 'conflict') return 'conflict';
+      if (written.kind === 'stale_lease' || written.kind === 'fenced') continue;
+      return 'failed';
+    } catch {
+      return 'failed';
+    } finally {
+      await store.releaseSessionLease(acquired.lease).catch(() => undefined);
+    }
+  }
+  return 'failed';
 }
 
 /** Create-only (`expectedRevision: null`) write under a per-key lease with bounded retries. */
@@ -1089,6 +1316,9 @@ export async function migrateLocalApiTokensIntoDurable(input: {
   tokensPath?: string;
   onWarn?: (message: string) => void;
 }): Promise<MigrateLocalApiTokensResult> {
+  const ownerId = boundedOwnerId(input.ownerId);
+  const seenRepairOwnerId = deriveOwnerId(ownerId, ':seen-repair');
+  const seenOwnerId = deriveOwnerId(ownerId, ':seen');
   const localRecords: StoredApiTokenRecord[] = readLocalApiTokenRecords(input.tokensPath);
   const result: MigrateLocalApiTokensResult = {
     total: localRecords.length,
@@ -1098,10 +1328,10 @@ export async function migrateLocalApiTokensIntoDurable(input: {
   };
   if (localRecords.length === 0) return result;
 
-  const [tokenIds, seenIds] = await Promise.all([
-    listAllAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_PREFIX),
-    listAllAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_SEEN_PREFIX),
-  ]);
+  // Scan the token prefix strictly BEFORE the seen prefix to linearize against
+  // GC's write-seen-then-delete order and eliminate snapshot-inversion races.
+  const tokenIds = await listAllAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_PREFIX);
+  const seenIds = await listAllAuxiliaryKeyIds(input.store, DURABLE_API_TOKEN_SEEN_PREFIX);
 
   for (const rec of localRecords) {
     if (!API_TOKEN_ID_PATTERN.test(rec.id)) {
@@ -1122,7 +1352,7 @@ export async function migrateLocalApiTokensIntoDurable(input: {
       // Token row committed by an earlier run but its seen evidence is missing
       // (crash/failure between the two writes). Repair the ledger only.
       try {
-        await ensureApiTokenSeenEvidence(input.store, id, `${input.ownerId}:seen-repair`);
+        await ensureApiTokenSeenEvidence(input.store, id, seenRepairOwnerId);
         seenIds.add(id);
         result.existing += 1;
       } catch (error) {
@@ -1152,15 +1382,20 @@ export async function migrateLocalApiTokensIntoDurable(input: {
       continue;
     }
 
-    const tokenOutcome = await createOnlyAuxiliaryWrite(
+    const tokenOutcome = await createTokenIfUnseen(
       input.store,
-      durableApiTokenKey(id),
-      input.ownerId,
+      id,
+      ownerId,
       envelope as unknown as DurableJson,
     );
     if (tokenOutcome === 'failed') {
       result.failed += 1;
       input.onWarn?.(`migrate local api token ${id} failed: durable token write rejected; safe to retry on next start`);
+      continue;
+    }
+    if (tokenOutcome === 'seen') {
+      seenIds.add(id);
+      result.existing += 1;
       continue;
     }
     if (tokenOutcome === 'written') {
@@ -1170,7 +1405,7 @@ export async function migrateLocalApiTokensIntoDurable(input: {
     }
 
     try {
-      await ensureApiTokenSeenEvidence(input.store, id, `${input.ownerId}:seen`);
+      await ensureApiTokenSeenEvidence(input.store, id, seenOwnerId);
       seenIds.add(id);
     } catch (error) {
       // Token row is committed; the next run repairs the missing seen evidence
