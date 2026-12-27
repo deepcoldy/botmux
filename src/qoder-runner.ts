@@ -2572,6 +2572,28 @@ async function handleConfigCommand(
   }
 }
 
+/** Settle a prompt frame rejected before admission so its caller does not wait
+ *  for a final that can no longer be produced. Frames without a validated
+ *  turnId keep the historical log-only behavior. */
+function rejectPromptFrame(
+  turnId: string | undefined,
+  dispatchAttempt: number | undefined,
+  reason: string,
+): void {
+  output.line('[Qoder CLI] invalid input frame');
+  output.error(`[qoder-vision] WARN rejected prompt frame: ${reason}\n`);
+  if (!turnId) return;
+  const now = Date.now();
+  writeMinimaxFinal(output, {
+    content: '图片或输入参数未通过校验，本轮未发送给 Qoder CLI。',
+    errorCode: 'execution_failed',
+    startedAtMs: now,
+    completedAtMs: now,
+    turnId,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+  });
+}
+
 function receiveLine(line: string): void {
   if (!line.trim() || closing) return;
   if (!line.startsWith(FRAME_PREFIX)) {
@@ -2688,8 +2710,21 @@ function receiveLine(line: string): void {
       return;
     }
     if (frame.type === 'prompt') {
-      if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
-      const images = parseImages(frame.images);
+      if (typeof frame.text !== 'string') {
+        rejectPromptFrame(turnId, dispatchAttempt, 'invalid prompt text');
+        return;
+      }
+      let images: QoderImagePromptBlock[] | undefined;
+      try {
+        images = parseImages(frame.images);
+      } catch (error) {
+        rejectPromptFrame(
+          turnId,
+          dispatchAttempt,
+          error instanceof Error ? error.message : 'invalid images',
+        );
+        return;
+      }
       const localImages = parseQoderLocalImagePaths(frame.localImages, warning => {
         output.error(`[qoder-vision] WARN ${warning}\n`);
       });

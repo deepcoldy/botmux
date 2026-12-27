@@ -570,7 +570,7 @@ describe('qoder-runner hardening — local image containment and frame.images bo
     const oversizedB64 = Buffer.alloc(QODER_VISION_MAX_IMAGE_BYTES + 3, 0x41).toString('base64');
 
     const rejectedFrames: Array<Record<string, unknown>> = [
-      { type: 'prompt', text: 'too-many', images: tooManyImages, turnId: 'bad-count' },
+      { type: 'prompt', text: 'too-many', images: tooManyImages, turnId: 'bad-count', dispatchAttempt: 7 },
       { type: 'prompt', text: 'bad-mime-svg', images: [{ mimeType: 'image/svg+xml', data: validB64 }], turnId: 'bad-mime-svg' },
       { type: 'prompt', text: 'bad-mime-ctl', images: [{ mimeType: 'image/png\n', data: validB64 }], turnId: 'bad-mime-ctl' },
       { type: 'prompt', text: 'empty-b64', images: [{ mimeType: 'image/png', data: '' }], turnId: 'bad-empty' },
@@ -607,6 +607,20 @@ describe('qoder-runner hardening — local image containment and frame.images bo
 
     const invalidLineCount = (runner.getStdout().match(/\[Qoder CLI\] invalid input frame/g) ?? []).length;
     expect(invalidLineCount).toBe(rejectedFrames.length);
+
+    // Every image-validation rejection must settle its own turn so the caller
+    // does not wait for a final that can no longer be produced.
+    const finalsByTurn = new Map(
+      parseOsc777Markers(runner.getStdout())
+        .filter(m => m.kind === 'final')
+        .map(m => [m.payload.turnId as string, m.payload]),
+    );
+    for (const frame of rejectedFrames) {
+      const rejectedFinal = finalsByTurn.get(frame.turnId as string);
+      expect(rejectedFinal, `missing terminal final for ${String(frame.turnId)}`).toBeDefined();
+      expect(rejectedFinal?.errorCode).toBe('execution_failed');
+    }
+    expect(finalsByTurn.get('bad-count')?.dispatchAttempt).toBe(7);
 
     const prompts = readJsonl(fixture.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt');
     expect(prompts).toHaveLength(1);
