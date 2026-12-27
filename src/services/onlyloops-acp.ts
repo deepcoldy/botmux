@@ -1,9 +1,20 @@
 /** Persistent ACP v1 stdio transport for OnlyLoops, preserving exact native session IDs and warm MCP connections across turns. */
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+  type Stats,
+} from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
+import { attachmentsRoot, hostAttachmentsRoot } from '../core/attachment-path.js';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from './codex-reasoning-effort.js';
@@ -208,21 +219,207 @@ export function sniffOnlyLoopsImageMimeType(buffer: Buffer): string | undefined 
   return undefined;
 }
 
+const UNTRUSTED_ENVELOPE_BLOCK_TAGS = [
+  'user_message',
+  'group_history',
+  'shared_group_context',
+  'quoted_message',
+  'chat_context',
+  'related_topics',
+  'summary_memory',
+  'substitute_trigger',
+] as const;
+
+const USER_MESSAGE_ENVELOPE_RE = /<user_message\b[^>]*>[\s\S]*<\/user_message>/;
+
+interface CanonicalAllowedRoot {
+  raw: string;
+  real: string;
+}
+
+function stripUntrustedEnvelopeBlocks(content: string): string {
+  const excluded: Array<[number, number]> = [];
+  for (const tag of UNTRUSTED_ENVELOPE_BLOCK_TAGS) {
+    const re = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*<\\/${tag}>`, 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(content)) !== null) {
+      excluded.push([match.index, match.index + match[0].length]);
+    }
+  }
+  if (excluded.length === 0) return content;
+  excluded.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of excluded) {
+    const prev = merged.at(-1);
+    if (prev && start <= prev[1]) {
+      if (end > prev[1]) prev[1] = end;
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  let stripped = '';
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor) stripped += content.slice(cursor, start);
+    cursor = Math.max(cursor, end);
+  }
+  if (cursor < content.length) stripped += content.slice(cursor);
+  const trailingUnclosed = /<(?:user_message|group_history|shared_group_context|quoted_message|chat_context)\b[^>]*>/i.exec(stripped);
+  if (trailingUnclosed) {
+    stripped = stripped.slice(0, trailingUnclosed.index);
+  }
+  return stripped;
+}
+
+function isStrictChildOfRoot(candidate: string, root: string): boolean {
+  const rel = relative(root, candidate);
+  return (
+    rel !== ''
+    && rel !== '..'
+    && !rel.startsWith(`..${sep}`)
+    && !rel.startsWith('../')
+    && !rel.startsWith('..\\')
+    && !isAbsolute(rel)
+  );
+}
+
+function isEloopError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as NodeJS.ErrnoException).code === 'ELOOP';
+}
+
+function resolveCanonicalAllowedRoots(roots: readonly string[]): CanonicalAllowedRoot[] {
+  const out: CanonicalAllowedRoot[] = [];
+  const seen = new Set<string>();
+  for (const rawEntry of roots) {
+    const trimmed = typeof rawEntry === 'string' ? rawEntry.trim() : '';
+    if (!trimmed || !isAbsolute(trimmed) || trimmed.includes('\0')) continue;
+    const resolvedRaw = resolve(trimmed);
+    let real: string;
+    try {
+      real = realpathSync(resolvedRaw);
+      if (!statSync(real).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const key = `${resolvedRaw}\0${real}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ raw: resolvedRaw, real });
+  }
+  return out;
+}
+
+/**
+ * Inspect every raw path segment strictly below the matched allowed root with `lstatSync`.
+ * Rejects any intermediate or leaf symlink inside the root as well as `..` traversals escaping the root,
+ * while tolerating OS-level symlink ancestors strictly above the root (e.g. macOS `/var -> /private/var`).
+ */
+function inspectRelativeSegmentsNoSymlink(
+  rawPath: string,
+  root: CanonicalAllowedRoot,
+): 'ok' | 'symlink_not_allowed' | 'path_outside_allowed_root' | 'unreadable_file' {
+  const normalizedPrefixes = [root.real, root.raw];
+  let suffix: string | undefined;
+  for (const prefix of normalizedPrefixes) {
+    const withSep = prefix.endsWith(sep) ? prefix : `${prefix}${sep}`;
+    if (rawPath.startsWith(withSep)) {
+      suffix = rawPath.slice(withSep.length);
+      break;
+    }
+  }
+  if (suffix === undefined) {
+    let parentReal: string;
+    try {
+      parentReal = realpathSync(dirname(rawPath));
+    } catch {
+      return 'path_outside_allowed_root';
+    }
+    if (parentReal !== root.real && !isStrictChildOfRoot(parentReal, root.real)) {
+      return 'path_outside_allowed_root';
+    }
+    const leafSegments: string[] = [];
+    let cur = rawPath;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return 'path_outside_allowed_root';
+      const seg = cur.slice(parent.endsWith(sep) ? parent.length : parent.length + 1);
+      if (seg === '..') return 'path_outside_allowed_root';
+      leafSegments.push(seg);
+      try {
+        const pst = lstatSync(parent);
+        if (pst.isSymbolicLink()) return 'symlink_not_allowed';
+        if (realpathSync(parent) === root.real) {
+          suffix = leafSegments.reverse().join(sep);
+          break;
+        }
+      } catch (err) {
+        return isEloopError(err) ? 'symlink_not_allowed' : 'path_outside_allowed_root';
+      }
+      cur = parent;
+    }
+  }
+
+  const segments = suffix.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0) return 'path_outside_allowed_root';
+
+  let cur = root.real;
+  for (const seg of segments) {
+    if (seg === '.') continue;
+    if (seg === '..') {
+      if (cur === root.real) return 'path_outside_allowed_root';
+      cur = dirname(cur);
+      if (cur !== root.real && !isStrictChildOfRoot(cur, root.real)) {
+        return 'path_outside_allowed_root';
+      }
+      continue;
+    }
+    cur = join(cur, seg);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) return 'symlink_not_allowed';
+    } catch (err) {
+      return isEloopError(err) ? 'symlink_not_allowed' : 'unreadable_file';
+    }
+  }
+  return cur !== root.real && isStrictChildOfRoot(cur, root.real) ? 'ok' : 'path_outside_allowed_root';
+}
+
+function readBoundedFromFd(fd: number, maxBytes: number): Buffer | 'exceeded' {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
+  const scratch = Buffer.allocUnsafe(chunkSize);
+  while (true) {
+    const remaining = maxBytes - total;
+    const toRead = Math.min(scratch.length, remaining + 1);
+    const bytesRead = readSync(fd, scratch, 0, toRead, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return 'exceeded';
+    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+}
+
 /**
  * Extract local image attachment paths emitted by Botmux `<attachments>...<image path="..." /></attachments>` blocks.
- * Strips `<user_message>...</user_message>` before scanning so user prose cannot spoof attachment tags.
+ * Fails closed (returns `[]`) when `content` does not carry a Botmux `<user_message>...</user_message>` envelope
+ * (e.g. solo bare text, passthrough commands, or mid-turn bare steer), and globally strips all untrusted body
+ * blocks (`<user_message>`, `<group_history>`, etc.) before scanning external `<attachments>` blocks.
  */
 export function extractAttachmentImagePaths(
   content: string,
   maxImages = MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN,
 ): ExtractedAttachmentImage[] {
-  if (!content.includes('<attachments')) return [];
-  const withoutUserMessage = content.replace(/<user_message\b[^>]*>[\s\S]*<\/user_message>/, '');
+  if (maxImages <= 0 || !content.includes('<attachments')) return [];
+  if (!USER_MESSAGE_ENVELOPE_RE.test(content)) return [];
+  const trustedEnvelope = stripUntrustedEnvelopeBlocks(content);
+  if (!trustedEnvelope.includes('<attachments')) return [];
   const seen = new Set<string>();
   const out: ExtractedAttachmentImage[] = [];
   const attachRe = /<attachments\b[^>]*>([\s\S]*?)<\/attachments>/g;
   let blockMatch: RegExpExecArray | null;
-  while ((blockMatch = attachRe.exec(withoutUserMessage)) !== null) {
+  while ((blockMatch = attachRe.exec(trustedEnvelope)) !== null) {
     const block = blockMatch[1]!;
     const imgRe = /<image\b([^>]*?)\/?>/g;
     let imgMatch: RegExpExecArray | null;
@@ -241,8 +438,10 @@ export function extractAttachmentImagePaths(
 
 /**
  * Read and validate local image files into ACP `image` content blocks.
- * Enforces absolute paths, regular files, magic-byte verification (PNG/JPEG/GIF/WEBP), and size caps.
- * Never throws on unreadable/unsupported files; records them in `skipped` so text turns still succeed.
+ * Enforces absolute paths, strict no-symlink containment within `allowedRoots` (defaulting to
+ * `attachmentsRoot()` and `hostAttachmentsRoot()`), non-blocking TOCTOU-safe FD open/fstat verification
+ * (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`), magic-byte verification (PNG/JPEG/GIF/WEBP), and size caps.
+ * Never throws on unreadable/unsupported/disallowed files; records them in `skipped` so text turns still succeed.
  */
 export function loadLocalOnlyLoopsAcpImages(
   entries: readonly ExtractedAttachmentImage[],
@@ -250,11 +449,16 @@ export function loadLocalOnlyLoopsAcpImages(
     maxImages?: number;
     maxImageBytes?: number;
     maxTotalBytes?: number;
+    allowedRoots?: readonly string[];
   },
 ): LoadedOnlyLoopsImagesResult {
   const maxImages = opts?.maxImages ?? MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN;
   const maxImageBytes = opts?.maxImageBytes ?? MAX_ONLYLOOPS_ACP_IMAGE_BYTES;
   const maxTotalBytes = opts?.maxTotalBytes ?? MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES;
+  const canonicalRoots = resolveCanonicalAllowedRoots(
+    opts?.allowedRoots ?? [attachmentsRoot(), hostAttachmentsRoot()],
+  );
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   const images: OnlyLoopsAcpImageBlock[] = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   let totalBytes = 0;
@@ -268,39 +472,115 @@ export function loadLocalOnlyLoopsAcpImages(
       skipped.push({ path: entry.path, reason: 'non_absolute_path' });
       continue;
     }
-    let size: number;
+    if (entry.path.includes('\0')) {
+      skipped.push({ path: entry.path, reason: 'invalid_path' });
+      continue;
+    }
+    if (canonicalRoots.length === 0) {
+      skipped.push({ path: entry.path, reason: 'path_outside_allowed_root' });
+      continue;
+    }
+
+    let matchedRoot: CanonicalAllowedRoot | undefined;
+    let sawSymlink = false;
+    let sawUnreadable = false;
+    for (const root of canonicalRoots) {
+      const verdict = inspectRelativeSegmentsNoSymlink(entry.path, root);
+      if (verdict === 'ok') {
+        matchedRoot = root;
+        break;
+      }
+      if (verdict === 'symlink_not_allowed') sawSymlink = true;
+      else if (verdict === 'unreadable_file') sawUnreadable = true;
+    }
+    if (!matchedRoot) {
+      skipped.push({
+        path: entry.path,
+        reason: sawSymlink
+          ? 'symlink_not_allowed'
+          : sawUnreadable
+            ? 'unreadable_file'
+            : 'path_outside_allowed_root',
+      });
+      continue;
+    }
+
+    let lst: Stats;
     try {
-      const st = statSync(entry.path);
-      if (!st.isFile()) {
+      lst = lstatSync(entry.path);
+    } catch (err) {
+      skipped.push({ path: entry.path, reason: isEloopError(err) ? 'symlink_not_allowed' : 'unreadable_file' });
+      continue;
+    }
+    if (lst.isSymbolicLink()) {
+      skipped.push({ path: entry.path, reason: 'symlink_not_allowed' });
+      continue;
+    }
+    if (!lst.isFile()) {
+      skipped.push({ path: entry.path, reason: 'not_a_regular_file' });
+      continue;
+    }
+
+    let realPath: string;
+    try {
+      realPath = realpathSync(entry.path);
+    } catch (err) {
+      skipped.push({ path: entry.path, reason: isEloopError(err) ? 'symlink_not_allowed' : 'unreadable_file' });
+      continue;
+    }
+    if (!isStrictChildOfRoot(realPath, matchedRoot.real)) {
+      skipped.push({ path: entry.path, reason: 'path_outside_allowed_root' });
+      continue;
+    }
+
+    let fd: number;
+    try {
+      fd = openSync(realPath, openFlags);
+    } catch (err) {
+      skipped.push({ path: entry.path, reason: isEloopError(err) ? 'symlink_not_allowed' : 'unreadable_file' });
+      continue;
+    }
+
+    let buf: Buffer | 'exceeded';
+    try {
+      const fst = fstatSync(fd);
+      if (!fst.isFile()) {
         skipped.push({ path: entry.path, reason: 'not_a_regular_file' });
         continue;
       }
-      size = st.size;
+      if (fst.dev !== lst.dev || fst.ino !== lst.ino) {
+        skipped.push({ path: entry.path, reason: 'symlink_not_allowed' });
+        continue;
+      }
+      if (fst.size === 0) {
+        skipped.push({ path: entry.path, reason: 'empty_file' });
+        continue;
+      }
+      if (fst.size > maxImageBytes) {
+        skipped.push({ path: entry.path, reason: 'exceeds_max_image_bytes' });
+        continue;
+      }
+      if (totalBytes + fst.size > maxTotalBytes) {
+        skipped.push({ path: entry.path, reason: 'exceeds_total_image_bytes' });
+        continue;
+      }
+      const allowedBytes = Math.min(maxImageBytes, maxTotalBytes - totalBytes);
+      buf = readBoundedFromFd(fd, allowedBytes);
     } catch {
       skipped.push({ path: entry.path, reason: 'unreadable_file' });
       continue;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch { /* ignore close error */ }
     }
-    if (size === 0) {
-      skipped.push({ path: entry.path, reason: 'empty_file' });
-      continue;
-    }
-    if (size > maxImageBytes) {
-      skipped.push({ path: entry.path, reason: 'exceeds_max_image_bytes' });
-      continue;
-    }
-    if (totalBytes + size > maxTotalBytes) {
-      skipped.push({ path: entry.path, reason: 'exceeds_total_image_bytes' });
-      continue;
-    }
-    let buf: Buffer;
-    try {
-      buf = readFileSync(entry.path);
-    } catch {
-      skipped.push({ path: entry.path, reason: 'unreadable_file' });
-      continue;
-    }
-    if (buf.length === 0 || buf.length > maxImageBytes || totalBytes + buf.length > maxTotalBytes) {
+
+    if (buf === 'exceeded') {
       skipped.push({ path: entry.path, reason: 'exceeds_image_bytes' });
+      continue;
+    }
+    if (buf.length === 0) {
+      skipped.push({ path: entry.path, reason: 'empty_file' });
       continue;
     }
     const mimeType = sniffOnlyLoopsImageMimeType(buf);
@@ -313,7 +593,7 @@ export function loadLocalOnlyLoopsAcpImages(
       type: 'image',
       data: buf.toString('base64'),
       mimeType,
-      uri: pathToFileURL(entry.path).href,
+      uri: pathToFileURL(realPath).href,
     });
   }
 

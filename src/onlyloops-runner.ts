@@ -3,6 +3,7 @@
 import { delimiter, dirname, resolve } from 'node:path';
 import { recordOnlyLoopsUsage } from './services/onlyloops-usage.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
+import { attachmentsRoot, hostAttachmentsRoot } from './core/attachment-path.js';
 import { isCompactCommandContent } from './core/passthrough-commands.js';
 import { rewriteOnlyLoopsCompactPrompt } from './services/onlyloops-compact.js';
 import { OnlyLoopsCotCollector, batchOnlyLoopsCotEntries } from './services/onlyloops-cot.js';
@@ -216,6 +217,7 @@ function resolveTurnImages(content: string, rawFrameImages: unknown, localImages
       maxImages: MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN - blocks.length,
       maxImageBytes: MAX_ONLYLOOPS_ACP_IMAGE_BYTES,
       maxTotalBytes: MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES - totalBytes,
+      allowedRoots: [attachmentsRoot(), hostAttachmentsRoot()],
     });
     for (const skip of loaded.skipped) {
       output.error(`[OnlyLoops] skipped local image (${skip.reason}): ${skip.path}\n`);
