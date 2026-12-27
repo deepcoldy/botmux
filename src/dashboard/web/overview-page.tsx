@@ -482,14 +482,18 @@ export function OverviewPage() {
   useEffect(() => {
     if (!hasWecomBots) return;
     let activeEffect = true;
+    let hasStartedInitialLoad = false;
     // 名册刚变成「有企业微信」时名单可能是别处拉的，先拉一次并重算卡片，之后有变化才重渲染。
-    void loadWecomConnectionsSnapshot().then(() => {
-      if (activeEffect) forceNamesRefresh(v => v + 1);
-    });
     const stopPolling = startVisibilityAwarePolling(async () => {
+      const isInitialLoad = !hasStartedInitialLoad;
+      hasStartedInitialLoad = true;
       const changed = await loadWecomConnectionsSnapshot();
-      if (activeEffect && changed) forceNamesRefresh(v => v + 1);
-    }, WECOM_CONNECTIONS_REFRESH_MS, { refreshOnVisible: true });
+      if (!activeEffect) return;
+      if (isInitialLoad || changed) forceNamesRefresh(v => v + 1);
+    }, WECOM_CONNECTIONS_REFRESH_MS, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
     return () => {
       activeEffect = false;
       stopPolling();

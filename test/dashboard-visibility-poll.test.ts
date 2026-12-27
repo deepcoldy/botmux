@@ -320,6 +320,49 @@ describe('startVisibilityAwarePolling', () => {
     stop();
   });
 
+  it('文档不派发 visibilitychange 时，轮询回调发现 hidden 也会停止定时器', () => {
+    const clock = createFakeClock();
+    const doc = { visibilityState: 'visible', hidden: false } as VisibilityDocumentLike;
+    const cb = vi.fn();
+
+    const stop = startVisibilityAwarePolling(cb, 1_000, {
+      doc,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      now: clock.now,
+    });
+
+    Object.assign(doc, { visibilityState: 'hidden', hidden: true });
+    clock.advance(1_000);
+    expect(cb).toHaveBeenCalledTimes(0);
+    expect(clock.activeTimerCount()).toBe(0);
+
+    stop();
+  });
+
+  it('回调同步抛错后释放 in-flight 标记，后续周期仍可执行', () => {
+    const clock = createFakeClock();
+    let calls = 0;
+    const cb = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) throw new Error('sync boom');
+    });
+
+    const stop = startVisibilityAwarePolling(cb, 1_000, {
+      doc: null,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      now: clock.now,
+    });
+
+    clock.advance(1_000);
+    expect(cb).toHaveBeenCalledTimes(1);
+    clock.advance(1_000);
+    expect(cb).toHaveBeenCalledTimes(2);
+
+    stop();
+  });
+
   it('stop() 卸载监听器与定时器后切回 visible 不再触发，且支持在回调内部调用 stop()', () => {
     const clock = createFakeClock();
     const doc = createFakeDocument('visible');
