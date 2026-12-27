@@ -4,6 +4,7 @@ import { createReadStream, mkdirSync, mkdtempSync, readFileSync, readdirSync, rm
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { botmuxCliInvocation, buildRelayHostEnv } from '../adapters/backend/sandbox.js';
@@ -22,9 +23,24 @@ export const RIFF_HOST_MAX_BYTES = 48 * 1024 * 1024;
 // and JSON metadata within the sandbox client's 48 MiB response limit.
 export const RIFF_HOST_MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
+const DEFAULT_EXIT_DRAIN_MS = 250;
 const RECEIPT_LIMIT = 1000;
 const RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
 let cliSha256: string | undefined;
+
+export interface RiffHostExecOptions {
+  spawnImpl?: typeof spawn;
+  exitDrainMs?: number;
+  killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+export interface RiffHostToolsOptions {
+  cliArtifact?: {
+    available?: () => boolean;
+    path?: string;
+    createStream?: (path: string) => Readable;
+  };
+}
 
 export interface RiffHostBinding { url: string; token: string; sessionId: string; turnId: string; cliSha256?: string; socketPath?: string }
 export interface RiffHostUpload { name: string; dataBase64: string }
@@ -161,7 +177,11 @@ function validateRiffHostSendRequest(request: RiffHostRequest): string | null {
   return validated.ok ? null : validated.message;
 }
 
-export async function executeRiffHostTool(request: RiffHostRequest, ctx: RiffHostContext): Promise<RiffHostResult> {
+export async function executeRiffHostTool(
+  request: RiffHostRequest,
+  ctx: RiffHostContext,
+  options?: RiffHostExecOptions,
+): Promise<RiffHostResult> {
   parseRiffHostRequest(request, ctx.surface);
   const sendError = validateRiffHostSendRequest(request);
   if (sendError) throw new Error(sendError);
@@ -196,25 +216,60 @@ export async function executeRiffHostTool(request: RiffHostRequest, ctx: RiffHos
     if (ctx.dispatchAttempt !== undefined) env.BOTMUX_DISPATCH_ATTEMPT = String(ctx.dispatchAttempt);
     else delete env.BOTMUX_DISPATCH_ATTEMPT;
     const invocation = botmuxCliInvocation(ctx.cliPath);
+    const spawnImpl = options?.spawnImpl ?? spawn;
+    const exitDrainMs = options?.exitDrainMs ?? DEFAULT_EXIT_DRAIN_MS;
+    const killGroup = options?.killProcessGroup ?? ((pid: number, signal: NodeJS.Signals) => {
+      process.kill(-pid, signal);
+    });
+    const detached = process.platform !== 'win32';
     return await new Promise<RiffHostResult>((resolve) => {
-      const child = spawn(invocation.command, [...invocation.args, ...argv], { env, cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
-      let stdout = '', stderr = '', failed = false;
+      const child = spawnImpl(invocation.command, [...invocation.args, ...argv], {
+        env,
+        cwd: dir,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...(detached ? { detached: true } : {}),
+      });
+      let stdout = '', stderr = '', failed = false, settled = false;
+      let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
       const outDecoder = new StringDecoder('utf8'), errDecoder = new StringDecoder('utf8');
-      const fail = () => { failed = true; child.kill('SIGKILL'); };
+      const killChild = () => {
+        if (detached && typeof child.pid === 'number' && child.pid > 0) {
+          try {
+            killGroup(child.pid, 'SIGKILL');
+            return;
+          } catch {
+            // Fall back to direct kill if the process group is gone or unavailable.
+          }
+        }
+        try { child.kill('SIGKILL'); } catch { /* ignore already-exited child */ }
+      };
+      const fail = () => { failed = true; killChild(); };
       const append = (old: string, text: string): string => {
+        if (failed) return old;
         const next = old + text;
         if (Buffer.byteLength(next) > OUTPUT_LIMIT) { fail(); return old; }
         return next;
       };
-      child.stdout.on('data', bytes => { stdout = append(stdout, outDecoder.write(bytes)); });
-      child.stderr.on('data', bytes => { stderr = append(stderr, errDecoder.write(bytes)); });
+      child.stdout?.on('error', () => {});
+      child.stderr?.on('error', () => {});
+      child.stdout?.on('data', bytes => { stdout = append(stdout, outDecoder.write(bytes)); });
+      child.stderr?.on('data', bytes => { stderr = append(stderr, errDecoder.write(bytes)); });
       const deadline = setTimeout(fail, argv[0] === 'ask' ? 61 * 60_000 : 6 * 60_000);
+      deadline.unref?.();
       const fence = setInterval(() => { if (!ctx.isCurrent()) fail(); }, 100);
+      fence.unref?.();
       const finish = (code: number | null) => {
-        clearTimeout(deadline); clearInterval(fence);
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        clearInterval(fence);
+        if (exitDrainTimer !== undefined) {
+          clearTimeout(exitDrainTimer);
+          exitDrainTimer = undefined;
+        }
         stdout += outDecoder.end(); stderr += errDecoder.end();
         try {
-          const packaged = argv[0] === 'quoted' && (code === 0 || (code === 1 && quotedBatch))
+          const packaged = argv[0] === 'quoted' && !failed && (code === 0 || (code === 1 && quotedBatch))
             ? quotedAttachments(stdout, env, RIFF_HOST_MAX_ATTACHMENT_BYTES) : { stdout };
           resolve({ exitCode: failed || code === null ? 1 : code, stdout: packaged.stdout,
             stderr: failed ? 'riff_host_execution_unknown; do not repeat this operation automatically' : stderr,
@@ -235,10 +290,26 @@ export async function executeRiffHostTool(request: RiffHostRequest, ctx: RiffHos
           resolve({ exitCode: 1, stdout: '', stderr: diagnostic });
         }
       };
-      child.once('error', () => { failed = true; });
+      child.on('error', () => {
+        failed = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(null);
+      });
+      child.once('exit', (code) => {
+        if (settled || exitDrainTimer !== undefined) return;
+        exitDrainTimer = setTimeout(() => {
+          exitDrainTimer = undefined;
+          if (settled) return;
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code);
+        }, exitDrainMs);
+        exitDrainTimer.unref?.();
+      });
       child.once('close', finish);
-      child.stdin.on('error', () => {});
-      child.stdin.end(request.stdin ?? '');
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(request.stdin ?? '');
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -254,16 +325,26 @@ export class RiffHostTools {
   private binding?: RiffHostBinding;
   private context?: RiffHostContext;
   private readonly operations = new Map<string, Promise<void>>();
-  constructor(private readonly execute = executeRiffHostTool) {}
+  constructor(
+    private readonly execute: (request: RiffHostRequest, ctx: RiffHostContext) => Promise<RiffHostResult> = executeRiffHostTool,
+    private readonly options: RiffHostToolsOptions = {},
+  ) {}
 
   bind(url: string, context: RiffHostContext): RiffHostBinding {
     this.context = context;
     this.binding = { url, token: randomBytes(32).toString('base64url'), sessionId: context.sessionId, turnId: context.turnId };
     // Riff's sandbox CLI runs on Linux x64; a macOS/ARM host executable is
     // not an installable sandbox artifact. Those hosts keep the npm setup path.
-    if (isStandaloneBinary() && process.platform === 'linux' && process.arch === 'x64') {
-      cliSha256 ??= createHash('sha256').update(readFileSync(process.execPath)).digest('hex');
-      this.binding.cliSha256 = cliSha256;
+    const artifactAvailable = this.options.cliArtifact?.available
+      ?? (() => isStandaloneBinary() && process.platform === 'linux' && process.arch === 'x64');
+    if (artifactAvailable()) {
+      const artifactPath = this.options.cliArtifact?.path ?? process.execPath;
+      if (this.options.cliArtifact?.path) {
+        this.binding.cliSha256 = createHash('sha256').update(readFileSync(artifactPath)).digest('hex');
+      } else {
+        cliSha256 ??= createHash('sha256').update(readFileSync(artifactPath)).digest('hex');
+        this.binding.cliSha256 = cliSha256;
+      }
     }
     this.sweep(context);
     return this.binding;
@@ -311,9 +392,16 @@ export class RiffHostTools {
     if (!b || !ctx || !ctx.isCurrent() || typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)
       || token.length !== b.token.length || !timingSafeEqual(Buffer.from(token), Buffer.from(b.token))) { json(403, { error: 'riff_host_turn_unavailable' }); return; }
     if (req.method === 'GET' && new URL(req.url!, 'http://localhost').searchParams.get('artifact') === 'cli') {
-      if (!b.cliSha256 || !isStandaloneBinary()) { json(404, { error: 'riff_host_cli_artifact_unavailable' }); return; }
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-length': statSync(process.execPath).size });
-      createReadStream(process.execPath).on('error', () => res.destroy()).pipe(res);
+      const artifactAvailable = this.options.cliArtifact?.available ?? isStandaloneBinary;
+      const artifactPath = this.options.cliArtifact?.path ?? process.execPath;
+      if (!b.cliSha256 || !artifactAvailable()) { json(404, { error: 'riff_host_cli_artifact_unavailable' }); return; }
+      let size: number;
+      try { size = statSync(artifactPath).size; } catch { json(404, { error: 'riff_host_cli_artifact_unavailable' }); return; }
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-length': size });
+      const stream = (this.options.cliArtifact?.createStream ?? createReadStream)(artifactPath);
+      stream.on('error', () => { if (!res.destroyed) res.destroy(); });
+      res.once('close', () => { if (!res.writableEnded) stream.destroy(); });
+      stream.pipe(res);
       return;
     }
     try {
