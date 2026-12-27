@@ -20,7 +20,7 @@ import { buildTeamRoster, type LiveBot } from '../services/team-roster.js';
 import { buildFederatedRoster } from '../services/federation-roster.js';
 import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from '../services/federated-bot-admins.js';
 import { getDeploymentIdentity, setDeploymentName } from '../services/deployment-identity.js';
-import { addMembership, listMemberships, removeMembership } from '../services/federation-membership-store.js';
+import { addMembership, listMemberships, removeMembership, type RemoteMembership } from '../services/federation-membership-store.js';
 import { refreshFederationHubRosters } from '../services/federation-hub-roster.js';
 import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import type { FederatedBot } from '../services/federation-store.js';
@@ -193,11 +193,95 @@ async function readBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<any
   return JSON.parse(Buffer.concat(chunks).toString('utf-8'));
 }
 
-/** Normalize a hub base URL (strip trailing slash); only http/https allowed. */
-function normalizeHubUrl(raw: string): string | null {
-  const s = String(raw ?? '').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\/.+/i.test(s)) return null;
-  return s;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const ENCODED_TRAVERSAL_RE = /%2e|%2f|%5c/i;
+const SAFE_GROUP_CHAT_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const HUB_DEPLOYMENT_ID_RE = /^[A-Za-z0-9_-]{1,240}$/;
+const MAX_SYNCED_GROUP_CHAT_IDS = 500;
+const MAX_TEAM_ID_LEN = 128;
+const MAX_TEAM_NAME_LEN = 128;
+const MAX_SYNC_TOKEN_LEN = 512;
+
+/** Normalize a hub base URL (strip trailing slash); only http/https allowed,
+ *  rejecting credentials, query/hash truncation, path traversal, control chars,
+ *  and the composite membership key delimiter `::`. */
+function normalizeHubUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  if (CONTROL_CHAR_RE.test(s) || /\s/.test(s)) return null;
+  if (s.includes('?') || s.includes('#') || s.includes('::') || s.includes('\\')) return null;
+  const schemeEnd = s.indexOf('://');
+  if (schemeEnd < 0) return null;
+  const pathStart = s.indexOf('/', schemeEnd + 3);
+  const rawAuthority = pathStart >= 0 ? s.slice(schemeEnd + 3, pathStart) : s.slice(schemeEnd + 3);
+  if (rawAuthority.includes('@')) return null;
+  const rawPath = pathStart >= 0 ? s.slice(pathStart) : '';
+  if (rawPath && (rawPath.split('/').some(seg => seg === '..') || ENCODED_TRAVERSAL_RE.test(rawPath))) {
+    return null;
+  }
+  let u: URL;
+  try { u = new URL(s); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (!u.hostname || u.username || u.password) return null;
+  if (u.search !== '' || u.hash !== '') return null;
+  if (u.pathname.split('/').some(seg => seg === '..')) return null;
+  const cleanPath = u.pathname.replace(/\/+$/, '');
+  const normalized = `${u.origin}${cleanPath}`;
+  if (normalized.includes('::') || normalized.includes('?') || normalized.includes('#')) return null;
+  return normalized;
+}
+
+/** Outbound hub call wrapper: always disables redirects to prevent 307/308 SSRF
+ *  and Authorization/body credential forwarding. */
+function fetchHub(fetcher: Fetcher, url: string, init: RequestInit = {}): Promise<Response> {
+  return fetchWithTimeout(fetcher, url, { ...init, redirect: 'error' });
+}
+
+type MembershipTrustError = 'hub_identity_conflict' | 'bad_hub_url';
+
+function getMembershipTrustError(m: RemoteMembership): MembershipTrustError | null {
+  if (m.hubIdentityConflict === true) return 'hub_identity_conflict';
+  if (!normalizeHubUrl(m.hubUrl)) return 'bad_hub_url';
+  return null;
+}
+
+function sanitizeSyncedGroupChatIds(raw: unknown, teamId: string): string[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  let truncated = false;
+  for (const item of raw) {
+    if (typeof item !== 'string' || !SAFE_GROUP_CHAT_ID_RE.test(item)) continue;
+    if (seen.has(item)) continue;
+    if (valid.length >= MAX_SYNCED_GROUP_CHAT_IDS) {
+      truncated = true;
+      break;
+    }
+    seen.add(item);
+    valid.push(item);
+  }
+  if (truncated) {
+    logger.warn(`[federation] syncAllMemberships: groupChatIds for team=${teamId} exceeded limit (${MAX_SYNCED_GROUP_CHAT_IDS}); truncated`);
+  }
+  return valid;
+}
+
+function isValidTeamId(raw: unknown): raw is string {
+  return typeof raw === 'string'
+    && raw.length > 0
+    && raw.length <= MAX_TEAM_ID_LEN
+    && raw.trim() === raw
+    && !CONTROL_CHAR_RE.test(raw)
+    && !raw.includes('::');
+}
+
+function isValidSyncToken(raw: unknown): raw is string {
+  return typeof raw === 'string'
+    && raw.length > 0
+    && raw.length <= MAX_SYNC_TOKEN_LEN
+    && !CONTROL_CHAR_RE.test(raw)
+    && !/\s/.test(raw);
 }
 
 /** bots.json (config) order of larkAppIds, so federated rosters match the dashboard. */
@@ -262,8 +346,11 @@ export async function syncAllMemberships(
   const me = getDeploymentIdentity(dataDir);
   let synced = 0, failed = 0;
   for (const m of listMemberships(dataDir)) {
+    const trustErr = getMembershipTrustError(m);
+    if (trustErr) { failed++; continue; }
+    const safeHubUrl = normalizeHubUrl(m.hubUrl)!;
     try {
-      const r = await fetchWithTimeout(fetcher, `${m.hubUrl}/api/federation/sync`, {
+      const r = await fetchHub(fetcher, `${safeHubUrl}/api/federation/sync`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${m.syncToken}` },
         body: JSON.stringify({ syncToken: m.syncToken, bots, ownerUnionId: me.ownerUnionId, ownerName: me.ownerName, name: me.name }),
@@ -272,15 +359,15 @@ export async function syncAllMemberships(
       if (r.ok) {
         try {
           const j = await r.json().catch(() => ({} as any));
-          const groupChatIds: unknown[] = Array.isArray(j?.groupChatIds) ? j.groupChatIds : [];
+          const groupChatIds = sanitizeSyncedGroupChatIds(j?.groupChatIds, m.teamId);
           // Mirror this team's 拉群 groups onto THIS (member) deployment so its
           // auth gate sees the same trust boundary as the hub — a teammate bot
           // talking in one of these groups is then learned + trusted locally
           // (see [[team-bots-store]] / isLegacyTeamGroupChat). Recorded regardless of
           // sessionsProvider; the session-report below is the separate concern.
-          for (const cid of groupChatIds) recordTeamGroup(dataDir, m.teamId, String(cid));
+          for (const cid of groupChatIds) recordTeamGroup(dataDir, m.teamId, cid);
           if (groupChatIds.length && sessionsProvider) {
-            const teamChats = new Set(groupChatIds.map(String));
+            const teamChats = new Set(groupChatIds);
             const sessions = sessionsProvider()
               .filter(s => teamChats.has(String(s.chatId)))
               .sort((a, b) => {
@@ -302,7 +389,7 @@ export async function syncAllMemberships(
                 adopt: s.adopt || undefined,
                 lastMessageAt: Number(s.lastMessageAt ?? 0),
               }));
-            await fetchWithTimeout(fetcher, `${m.hubUrl}/api/federation/team-sessions`, {
+            await fetchHub(fetcher, `${safeHubUrl}/api/federation/team-sessions`, {
               method: 'POST',
               headers: { 'content-type': 'application/json', authorization: `Bearer ${m.syncToken}` },
               body: JSON.stringify({ sessions }),
@@ -370,6 +457,8 @@ export interface FederationSpokeDeps {
   /** Test seam: resolve owner candidates from allowedUsers (defaults to the real
    *  Feishu-backed resolver). */
   ownerCandidates?: () => Promise<OwnerCandidate[]>;
+  /** Test seam: refresh cached hub rosters after joining a hub. */
+  refreshHubRosters?: typeof refreshFederationHubRosters;
 }
 
 export async function handleFederationSpokeApi(
@@ -393,6 +482,9 @@ export async function handleFederationSpokeApi(
   const fetcher = deps.fetcher ?? fetch;
   const method = req.method ?? 'GET';
   const live = deps.liveBots?.(); // live registry bots (authoritative over bots-info.json)
+  const safeDecodePathParam = (raw: string): string | null => {
+    try { return decodeURIComponent(raw); } catch { return null; }
+  };
 
   if (path === '/api/team/federation-status' && method === 'GET') {
     jsonRes(res, 200, { ok: true, memberships: listMemberships(dataDir).map(member => ({
@@ -405,7 +497,8 @@ export async function handleFederationSpokeApi(
   // Edit a LOCAL bot's capability label / team role (federated bots are read-only
   // — they're owned by another deployment and synced over). Local bots only.
   if (localBotEdit) {
-    const larkAppId = decodeURIComponent(localBotEdit[1]);
+    const larkAppId = safeDecodePathParam(localBotEdit[1]);
+    if (larkAppId === null) { jsonRes(res, 400, { ok: false, error: 'bad_request' }); return true; }
     const field = localBotEdit[2];
     const localIds = new Set(buildTeamRoster(dataDir, undefined, undefined, live).bots.map(b => b.larkAppId));
     if (!localIds.has(larkAppId)) { jsonRes(res, 404, { ok: false, error: 'not_a_local_bot' }); return true; }
@@ -562,13 +655,19 @@ export async function handleFederationSpokeApi(
     if (larkAppIds.length === 0) { jsonRes(res, 400, { ok: false, error: 'no_bots_selected' }); return true; }
     const m = listMemberships(dataDir).find(x => x.hubUrl === hubUrl && x.teamId === teamId);
     if (!m) { jsonRes(res, 404, { ok: false, error: 'not_a_member' }); return true; }
+    const trustErr = getMembershipTrustError(m);
+    if (trustErr) {
+      jsonRes(res, trustErr === 'hub_identity_conflict' ? 409 : 400, { ok: false, error: trustErr });
+      return true;
+    }
+    const safeHubUrl = normalizeHubUrl(m.hubUrl)!;
     // Push our latest owner + bots to the hub BEFORE it orchestrates, so the
     // operator union_id (hub-derived from our synced record) is fresh — otherwise
     // a 拉群 right after binding could still see a stale/empty owner (the periodic
     // sync is every 2 min) → operator not invited.
     await syncAllMemberships(dataDir, fetcher, live).catch(() => { /* best-effort; group still works without it */ });
     try {
-      const r = await fetchWithTimeout(fetcher, `${hubUrl}/api/federation/group`, {
+      const r = await fetchHub(fetcher, `${safeHubUrl}/api/federation/group`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${m.syncToken}` },
         body: JSON.stringify({ name, larkAppIds, requestId: randomUUID() }),
@@ -616,7 +715,8 @@ export async function handleFederationSpokeApi(
     return true;
   }
   if (hostedFeedback && method === 'PUT') {
-    const teamId = decodeURIComponent(hostedFeedback[1]);
+    const teamId = safeDecodePathParam(hostedFeedback[1]);
+    if (teamId === null) { jsonRes(res, 400, { ok: false, error: 'bad_request' }); return true; }
     if (!getTeam(dataDir, teamId)) { jsonRes(res, 404, { ok: false, error: 'team_not_found' }); return true; }
     let body: any; try { body = await readBody(req); } catch { jsonRes(res, 400, { ok: false, error: 'bad_json' }); return true; }
     try {
@@ -627,15 +727,17 @@ export async function handleFederationSpokeApi(
   }
   // Remove a member deployment from a team I host (hub kicks a joined spoke).
   if (memberDel && method === 'DELETE') {
-    const teamId = decodeURIComponent(memberDel[1]);
-    const deploymentId = decodeURIComponent(memberDel[2]);
+    const teamId = safeDecodePathParam(memberDel[1]);
+    const deploymentId = safeDecodePathParam(memberDel[2]);
+    if (teamId === null || deploymentId === null) { jsonRes(res, 400, { ok: false, error: 'bad_request' }); return true; }
     if (deploymentId === getDeploymentIdentity(dataDir).deploymentId) { jsonRes(res, 400, { ok: false, error: 'cannot_remove_self' }); return true; }
     const removed = removeDeployment(dataDir, teamId, deploymentId);
     jsonRes(res, removed ? 200 : 404, { ok: removed, ...(removed ? {} : { error: 'member_not_found' }) });
     return true;
   }
   if (hostedDel && method === 'DELETE') {
-    const teamId = decodeURIComponent(hostedDel[1]);
+    const teamId = safeDecodePathParam(hostedDel[1]);
+    if (teamId === null) { jsonRes(res, 400, { ok: false, error: 'bad_request' }); return true; }
     if (teamId === DEFAULT_TEAM_ID) { jsonRes(res, 400, { ok: false, error: 'cannot_delete_default' }); return true; }
     if (!getTeam(dataDir, teamId)) { jsonRes(res, 404, { ok: false, error: 'team_not_found' }); return true; }
     deleteTeam(dataDir, teamId);
@@ -680,7 +782,7 @@ export async function handleFederationSpokeApi(
     const callbackUrl = `http://${formatUrlHost(config.dashboard.externalHost)}:${config.dashboard.port}`;
     let hubRes: Response;
     try {
-      hubRes = await fetchWithTimeout(fetcher, `${hubUrl}/api/federation/join`, {
+      hubRes = await fetchHub(fetcher, `${hubUrl}/api/federation/join`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ inviteCode, deployment: { deploymentId: me.deploymentId, name: me.name, ownerUnionId: me.ownerUnionId, ownerName: me.ownerName, bots: localBots(dataDir, live), callbackUrl, delegationToken } }),
@@ -691,14 +793,56 @@ export async function handleFederationSpokeApi(
       return true;
     }
     const j = await hubRes.json().catch(() => ({} as any));
-    if (!hubRes.ok || !j?.ok) {
+    if (!hubRes.ok || j?.ok !== true) {
       const status = [400, 403, 409].includes(hubRes.status) ? hubRes.status : 502;
-      jsonRes(res, status, { ok: false, error: j?.error || `hub_${hubRes.status}` });
+      const errMsg = typeof j?.error === 'string' && j.error ? j.error : (hubRes.ok ? 'invalid_hub_response' : `hub_${hubRes.status}`);
+      jsonRes(res, status, { ok: false, error: errMsg });
       return true;
     }
-    addMembership(dataDir, { hubUrl, teamId: j.teamId, teamName: j.teamName, syncToken: j.syncToken, deploymentId: me.deploymentId, delegationToken });
-    await refreshFederationHubRosters(dataDir, fetcher as typeof fetch);
-    jsonRes(res, 200, { ok: true, hubUrl, teamId: j.teamId, teamName: j.teamName });
+    if (!isValidTeamId(j.teamId) || !isValidSyncToken(j.syncToken)) {
+      jsonRes(res, 502, { ok: false, error: 'invalid_hub_response' });
+      return true;
+    }
+    let hubDeploymentId: string | undefined;
+    if (j.hubDeploymentId !== undefined) {
+      if (typeof j.hubDeploymentId !== 'string' || !HUB_DEPLOYMENT_ID_RE.test(j.hubDeploymentId)) {
+        jsonRes(res, 502, { ok: false, error: 'invalid_hub_response' });
+        return true;
+      }
+      hubDeploymentId = j.hubDeploymentId;
+    }
+    const teamId = j.teamId;
+    const syncToken = j.syncToken;
+    const cleanedName = typeof j.teamName === 'string' ? j.teamName.replace(/[\u0000-\u001f\u007f]/g, '').trim() : '';
+    const teamName = (cleanedName || teamId).slice(0, MAX_TEAM_NAME_LEN);
+    const existing = listMemberships(dataDir).find(m => m.hubUrl === hubUrl && m.teamId === teamId);
+    if (existing?.hubIdentityConflict === true) {
+      jsonRes(res, 409, { ok: false, error: 'hub_identity_conflict' });
+      return true;
+    }
+    try {
+      addMembership(dataDir, {
+        hubUrl,
+        teamId,
+        teamName,
+        syncToken,
+        deploymentId: me.deploymentId,
+        delegationToken,
+        ...(hubDeploymentId ? { hubDeploymentId } : {}),
+      });
+    } catch (e) {
+      if (e instanceof Error && e.message === 'hub_identity_conflict') {
+        jsonRes(res, 409, { ok: false, error: 'hub_identity_conflict' });
+        return true;
+      }
+      throw e;
+    }
+    try {
+      await (deps.refreshHubRosters ?? refreshFederationHubRosters)(dataDir, fetcher as typeof fetch);
+    } catch (e) {
+      logger.warn(`[federation] join-remote: refreshFederationHubRosters failed after join (team=${teamId}): ${e instanceof Error ? e.message : String(e)}`);
+    }
+    jsonRes(res, 200, { ok: true, hubUrl, teamId, teamName });
     return true;
   }
 
@@ -706,8 +850,14 @@ export async function handleFederationSpokeApi(
   if (path === '/api/team/remote-roster' && method === 'GET') {
     const out: any[] = [];
     for (const m of listMemberships(dataDir)) {
+      const trustErr = getMembershipTrustError(m);
+      if (trustErr) {
+        out.push({ hubUrl: m.hubUrl, teamId: m.teamId, teamName: m.teamName, ok: false, roster: null, error: trustErr });
+        continue;
+      }
+      const safeHubUrl = normalizeHubUrl(m.hubUrl)!;
       try {
-        const r = await fetchWithTimeout(fetcher, `${m.hubUrl}/api/federation/roster`, {
+        const r = await fetchHub(fetcher, `${safeHubUrl}/api/federation/roster`, {
           headers: { authorization: `Bearer ${m.syncToken}` },
         });
         const j = await r.json().catch(() => ({} as any));
@@ -726,14 +876,21 @@ export async function handleFederationSpokeApi(
     const key = String(url.searchParams.get('key') ?? '');
     const m = listMemberships(dataDir).find(mm => `${mm.hubUrl}::${mm.teamId}` === key);
     if (!m) { jsonRes(res, 404, { ok: false, error: 'membership_not_found' }); return true; }
+    const trustErr = getMembershipTrustError(m);
+    if (trustErr) {
+      jsonRes(res, trustErr === 'hub_identity_conflict' ? 409 : 400, { ok: false, error: trustErr });
+      return true;
+    }
+    const safeHubUrl = normalizeHubUrl(m.hubUrl)!;
     try {
-      const r = await fetchWithTimeout(fetcher, `${m.hubUrl}/api/federation/team-board`, {
+      const r = await fetchHub(fetcher, `${safeHubUrl}/api/federation/team-board`, {
         headers: { authorization: `Bearer ${m.syncToken}` },
       });
       const j = await r.json().catch(() => ({} as any));
       jsonRes(res, r.ok ? 200 : 502, j);
     } catch (e) {
-      jsonRes(res, 502, { ok: false, ...hubError(e) });
+      const he = hubError(e);
+      jsonRes(res, he.status, { ok: false, error: he.error });
     }
     return true;
   }
@@ -744,8 +901,14 @@ export async function handleFederationSpokeApi(
     const key = String(body?.key ?? '');
     const m = listMemberships(dataDir).find(mm => `${mm.hubUrl}::${mm.teamId}` === key);
     if (!m) { jsonRes(res, 404, { ok: false, error: 'membership_not_found' }); return true; }
+    const trustErr = getMembershipTrustError(m);
+    if (trustErr) {
+      jsonRes(res, trustErr === 'hub_identity_conflict' ? 409 : 400, { ok: false, error: trustErr });
+      return true;
+    }
+    const safeHubUrl = normalizeHubUrl(m.hubUrl)!;
     try {
-      const r = await fetchWithTimeout(fetcher, `${m.hubUrl}/api/federation/team-board-move`, {
+      const r = await fetchHub(fetcher, `${safeHubUrl}/api/federation/team-board-move`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${m.syncToken}` },
         body: JSON.stringify({ sessionId: body?.sessionId, column: body?.column, position: body?.position }),
@@ -753,7 +916,8 @@ export async function handleFederationSpokeApi(
       const j = await r.json().catch(() => ({} as any));
       jsonRes(res, r.ok ? 200 : 502, j);
     } catch (e) {
-      jsonRes(res, 502, { ok: false, ...hubError(e) });
+      const he = hubError(e);
+      jsonRes(res, he.status, { ok: false, error: he.error });
     }
     return true;
   }
@@ -775,9 +939,10 @@ export async function handleFederationSpokeApi(
     if (!hubUrl || !teamId) { jsonRes(res, 400, { ok: false, error: 'bad_request' }); return true; }
     const m = listMemberships(dataDir).find(x => x.hubUrl === hubUrl && x.teamId === teamId);
     let hubRevoked = false;
-    if (m) {
+    if (m && !getMembershipTrustError(m)) {
+      const safeHubUrl = normalizeHubUrl(m.hubUrl)!;
       try {
-        const r = await fetchWithTimeout(fetcher, `${hubUrl}/api/federation/leave`, {
+        const r = await fetchHub(fetcher, `${safeHubUrl}/api/federation/leave`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${m.syncToken}` },
           body: JSON.stringify({ syncToken: m.syncToken }),
