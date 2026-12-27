@@ -479,6 +479,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
     grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
+    p2pDeniedReply: typeof j?.p2pDeniedReply === 'string' ? j.p2pDeniedReply : null,
     trustSameOwnerBots: j?.trustSameOwnerBots !== false,
     grantDelegateBots: Array.isArray(j?.grantDelegateBots)
       ? j.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string')

@@ -482,6 +482,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `restrictGrantCommands` | `true` 时，只靠单人授权放进来的人不能用任何斜杠命令，只能普通对话 |
 | `canTalkDaemonCommands` | 把列出的 botmux 命令（如 `/status`）放开给「能对话」的人用，默认这些命令只有管理员能用。见[斜杠命令](/slash-commands) |
 | `autoGrantRequestCards` | 默认开启：没权限的人 @ bot 时，自动给管理员发授权申请卡。设 `false` 改为静默忽略 |
+| `p2pDeniedReply` | 默认不回。没有对话权限的人私聊 bot 时回的一句话（最多 500 字符），比如告诉对方去哪个群 @ 它。只回话不放行，同一个人 24 小时最多一次；见[权限与授权](/permissions) |
 | `grantRequestToOwnerDm` | 默认关闭。设 `true` 后，会话里没有能点申请卡的管理员时（比如管理员不在群里，或私聊被挡），申请卡改发到主管理员私聊 |
 | `trustSameOwnerBots` | 默认开启：本机上管理员相同的其它 bot 可以执行管理命令，它 @ 本 bot 时点名的人自动获得本群对话授权。设 `false` 后同机 bot 只能对话 |
 | `grantDelegateBots` | 额外信任的外部 bot 名单（`ou_` 或 `cli_`）。名单里的 bot @ 本 bot 时，同一条消息里被点名的人自动获得本群对话授权（只能对话）。默认为空 |

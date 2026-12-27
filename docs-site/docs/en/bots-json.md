@@ -469,6 +469,7 @@ For the full permission model see [Permissions](/en/permissions).
 | `restrictGrantCommands` | `true`: people allowed in only by a per-person grant can't use any slash command, just chat |
 | `canTalkDaemonCommands` | Open the listed botmux commands (e.g. `/status`) to anyone who can talk to the bot; by default they're admin-only. See [Slash commands](/en/slash-commands) |
 | `autoGrantRequestCards` | On by default: when someone without access @-mentions the bot, send an access request card to the admins. `false` ignores them silently |
+| `p2pDeniedReply` | Unset by default. Text (up to 500 characters) sent when someone without talk permission DMs the bot, e.g. which group to @ it in. It grants no access, and each person gets it at most once every 24 hours; see [Permissions](./permissions.md) |
 | `grantRequestToOwnerDm` | Off by default. With `true`, if nobody in the conversation can act on the request card (e.g. no admin in the group, or a blocked DM), the card goes to the primary admin's DM instead |
 | `trustSameOwnerBots` | On by default: other bots on this machine with the same admins can run admin commands, and people they name when @-mentioning this bot get talk access in that group. With `false`, same-machine bots can only talk |
 | `grantDelegateBots` | Extra external bots to trust (`ou_` or `cli_`). When a listed bot @-mentions this bot, people named in the same message get talk access in that group (talk only). Empty by default |
