@@ -69,6 +69,51 @@ export function analyzerHasNetworkPolicy(bot: BotConfig): boolean {
 const localNativeBackends = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
 const unsupportedLaunchEnv = /^(?:node_extra_ca_certs|node_options|ssl_cert_file|ssl_cert_dir|curl_ca_bundle|requests_ca_bundle|cli_extra_args)$/i;
 const proxyEnv = /^(?:https?_proxy|no_proxy|all_proxy)$/i;
+const invalidCliModelChar = /[\s\u0000-\u001f\u007f]/;
+const toolCallTagPattern = /^(?:(?:server|mcp)[_-]?)?tool(?:[._-]|call|use|result|exec|invok|$)|^(?:function[_-]?(?:call|result|response))/i;
+const stepTypeToolPattern = /(?:^|[._-])tool(?:[._-]|call|use|result|exec|invok|$)/i;
+const toolRolePattern = /^(?:tool|tool[_-]?result|function)$/i;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isValidCliModel(model: string): boolean {
+  return model.length > 0 && !model.startsWith('-') && !invalidCliModelChar.test(model);
+}
+
+export function systemPromptArgs(system: string): string[] {
+  return system.startsWith('-') ? [`--system-prompt=${system}`] : ['--system-prompt', system];
+}
+
+function validatePinnedSubpath(root: string, relPath: string): string[] {
+  if (!isAbsolute(root) || root.includes('\0') || !relPath || relPath.includes('\0') || relPath.includes('\\') || isAbsolute(relPath)) {
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+  const normalizedRoot = resolve(root);
+  const parts = relPath.split('/');
+  if (parts.some(segment => !segment || segment === '.' || segment === '..')) {
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+  const resolved = resolve(normalizedRoot, relPath);
+  if (!withinReviewPath(resolved, normalizedRoot) || resolved === normalizedRoot) {
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+  return parts;
+}
+
+function isToolCallTag(tag: unknown): boolean {
+  return typeof tag === 'string' && toolCallTagPattern.test(tag);
+}
+
+function isStepTypeToolTag(tag: unknown): boolean {
+  return typeof tag === 'string' && (toolCallTagPattern.test(tag) || stepTypeToolPattern.test(tag));
+}
+
+function hasNonEmptyCollection(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  return isPlainObject(value) && Object.keys(value).length > 0;
+}
 
 function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliDriver): ReviewLaunch | ConfigFailure {
   if (analyzerHasNetworkPolicy(bot)) return 'analyzer_network_policy_unsupported';
@@ -92,12 +137,14 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
     const failure = driver.validateEnv?.(env);
     if (failure) return failure;
     const home = env.HOME || userInfo().homedir;
-    const selectedProfile = driver.preserveCodexLaunch ? env.CODEX_HOME
-      : (oneShotProfileEnv(bot)[driver.profile.env] ?? env[driver.profile.env])?.trim() || undefined;
+    const selectedProfile = (driver.preserveCodexLaunch ? env.CODEX_HOME
+      : (oneShotProfileEnv(bot)[driver.profile.env] ?? env[driver.profile.env]))?.trim() || undefined;
     const source = botCodexHome ? join(botHomeForSessionDataDir(dataDir, bot.larkAppId), 'codex')
       : selectedProfile === '~' ? home : selectedProfile?.startsWith('~/') ? join(home, selectedProfile.slice(2))
         : selectedProfile ?? join(home, driver.profile.dir);
     if (!isAbsolute(home) || !isAbsolute(source)) return 'isolated_cli_launch_config';
+    const model = bot.model?.trim() || undefined;
+    if (model !== undefined && !isValidCliModel(model)) return 'isolated_cli_launch_config';
     const workingDir = effectiveDefaultWorkingDir(bot) ?? bot.workingDir;
     const childEnv = driver.preserveCodexLaunch
       ? { ...env, ...(botCodexHome || selectedProfile ? { CODEX_HOME: source } : {}) }
@@ -111,7 +158,7 @@ function currentBotCliLaunch(bot: BotConfig, dataDir: string, driver: ReviewCliD
       botCodexHome, sandbox: !driver.preserveCodexLaunch || mode !== 'off',
       paths,
       workingDir: workingDir ? resolve(expandHomePath(workingDir)) : undefined,
-      model: bot.model?.trim(), env: childEnv,
+      model, env: childEnv,
     };
   } catch { return 'isolated_cli_launch_config'; }
 }
@@ -151,22 +198,30 @@ export function currentBotCliAnalyzer(bot: BotConfig, dataDir: string, currentBo
   const checked = checkedLaunch(bot, dataDir);
   if (typeof checked === 'string') throw new Error(checked);
   const { launch, driver } = checked;
-  return driver.analyzer(loginOnly ? { ...launch, loginOnly } : launch, dataDir, () => {
+  const provider = driver.analyzer(loginOnly ? { ...launch, loginOnly } : launch, dataDir, () => {
     const current = checkedLaunch(currentBot(), dataDir);
     if (typeof current === 'string') throw new Error(current);
     if (!isDeepStrictEqual(launch, current.launch)) throw new Error('authority_changed');
   });
+  return {
+    analyze(system, input, signal) {
+      if (system.includes('\0') || input.includes('\0')) {
+        return Promise.reject(new Error('invalid_analyzer_input'));
+      }
+      return provider.analyze(system, input, signal);
+    },
+  };
 }
-function optionalLoginSettings(path: string): string | undefined {
-  try { return readRegular(path, 1024 * 1024).toString('utf8'); }
+function optionalLoginSettings(path: string, requirePrivateFile = false): string | undefined {
+  try { return readRegular(path, 1024 * 1024, requirePrivateFile).toString('utf8'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
 }
 
-function readCodexProfile(source: string, expectedSource: string, ownProfile: boolean) {
-  const config = optionalLoginSettings(join(source, 'config.toml'));
+export function readCodexProfile(source: string, expectedSource: string, ownProfile: boolean) {
+  const config = optionalLoginSettings(join(source, 'config.toml'), ownProfile);
   let auth: Buffer | undefined;
   try { auth = readRegular(join(source, 'auth.json'), 128 * 1024, ownProfile); }
   catch (error) {
@@ -179,7 +234,8 @@ function readCodexProfile(source: string, expectedSource: string, ownProfile: bo
   const localCatalog = typeof catalogPath === 'string' ? relative(expectedSource, resolve(expectedSource, catalogPath)) : '';
   let catalog: { name: string; bytes: Buffer } | undefined;
   // Other catalog locations are served by the Bot's existing read-only sandbox grants.
-  if (localCatalog && !localCatalog.includes('/') && localCatalog !== '..'
+  if (localCatalog && !localCatalog.includes('/') && !localCatalog.includes('\0')
+    && localCatalog !== '.' && localCatalog !== '..'
     && localCatalog !== 'auth.json' && localCatalog !== 'config.toml') {
     try { catalog = { name: localCatalog, bytes: readRegular(join(source, localCatalog), 8_000_000, ownProfile) }; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
@@ -188,13 +244,15 @@ function readCodexProfile(source: string, expectedSource: string, ownProfile: bo
 }
 
 function readBotCodexProfile(launch: ReviewLaunch, dataDir: string) {
+  if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
   const root = dirname(dataDir);
+  const segments = validatePinnedSubpath(root, relative(root, launch.source));
   const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
   let directory: number | undefined;
   try {
     // Walk the Bot's profile without following aliases to any other Bot's files.
     directory = openSync(realpathSync(root), flags);
-    for (const segment of relative(root, launch.source).split('/')) {
+    for (const segment of segments) {
       const next = openSync(join('/proc/self/fd', String(directory), segment), flags);
       closeSync(directory);
       directory = next;
@@ -248,11 +306,22 @@ function inspectMacCodex(launch: ReviewLaunch, dataDir: string) {
   if (launch.paths?.deny?.length) throw new Error('isolated_cli_sandbox');
   const native = inspectDarwinBinary(launch.command, launch.searchPath, true);
   const source = reviewProfileRoot(launch, dataDir);
-  const settings = parseToml(readDarwinProfile(source, 'config.toml')?.toString() ?? '');
+  let settings: Record<string, unknown>;
+  try { settings = parseToml(readDarwinProfile(source, 'config.toml')?.toString() ?? ''); }
+  catch { throw new Error('isolated_cli_profile_unreadable'); }
   if (settings.profile || settings.openai_base_url || settings.chatgpt_base_url || launch.env.OPENAI_BASE_URL
-    || settings.model_catalog_json || typeof settings.model_providers === 'object' && Object.hasOwn(settings.model_providers, 'openai'))
+    || settings.model_catalog_json || isPlainObject(settings.model_providers) && Object.hasOwn(settings.model_providers, 'openai'))
     throw new Error('isolated_cli_model_provider');
-  const model = launch.model || (typeof settings.model === 'string' ? settings.model : undefined);
+  let settingsModel: string | undefined;
+  if (settings.model !== undefined) {
+    if (typeof settings.model !== 'string') throw new Error('isolated_cli_profile_unreadable');
+    const trimmed = settings.model.trim();
+    if (trimmed) {
+      if (!isValidCliModel(trimmed)) throw new Error('isolated_cli_profile_unreadable');
+      settingsModel = trimmed;
+    }
+  }
+  const model = launch.model || settingsModel;
   if (settings.model_reasoning_effort !== undefined && typeof settings.model_reasoning_effort !== 'string')
     throw new Error('isolated_cli_profile_unreadable');
   const proxy = Object.fromEntries(Object.entries(launch.env).filter(([key]) => proxyEnv.test(key)));
@@ -268,7 +337,9 @@ function inspectMacCodex(launch: ReviewLaunch, dataDir: string) {
       || provider.wire_api !== 'responses' || provider.auth || provider.requires_openai_auth || provider.env_http_headers
       || provider.http_headers || provider.query_params || provider.env_key && provider.experimental_bearer_token)
       throw new Error('isolated_cli_model_provider');
-    const url = new URL(provider.base_url);
+    let url: URL;
+    try { url = new URL(provider.base_url); }
+    catch { throw new Error('isolated_cli_model_provider'); }
     if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:'
       && !(url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname))))
       throw new Error('isolated_cli_model_provider');
@@ -280,8 +351,12 @@ function inspectMacCodex(launch: ReviewLaunch, dataDir: string) {
         base_url: provider.base_url, wire_api: 'responses', env_key: 'REVIEW_API_KEY' } } } };
   }
   const raw = readDarwinProfile(source, 'auth.json', 128 * 1024);
-  const credential = raw && JSON.parse(raw.toString());
-  const tokens = credential?.tokens;
+  let credential: Record<string, unknown> | undefined;
+  if (raw) {
+    try { credential = objectJson(raw); }
+    catch { throw new Error('isolated_cli_profile_unreadable'); }
+  }
+  const tokens = credential?.tokens as Record<string, unknown> | undefined;
   const fileKey = credential?.OPENAI_API_KEY;
   const envKey = launch.env.OPENAI_API_KEY;
   const key = envKey || fileKey;
@@ -310,9 +385,9 @@ async function macCodexReview(launch: ReviewLaunch, dataDir: string, checkCurren
     const catalogPath = join(scratch, 'models.json');
     await mkdir(work, { mode: 0o700 });
     await mkdir(source, { mode: 0o700 });
-    if (auth) await writeFile(join(source, 'auth.json'), JSON.stringify({ ...auth, last_refresh: new Date().toISOString() }), { mode: 0o600 });
+    if (auth) await writeFile(join(source, 'auth.json'), JSON.stringify({ ...auth, last_refresh: new Date().toISOString() }), { mode: 0o600, flag: 'wx' });
     const config = { ...parseToml(CONSTRAINED_CODEX_CONFIG), ...initial.config };
-    await writeFile(join(source, 'config.toml'), stringifyToml(config), { mode: 0o600 });
+    await writeFile(join(source, 'config.toml'), stringifyToml(config), { mode: 0o600, flag: 'wx' });
     const childEnv = {
       ...proxy, HOME: scratch, CODEX_HOME: source, TMPDIR: scratch, PATH: '/no-executables',
       LANG: 'en_US.UTF-8', SSL_CERT_FILE: DARWIN_SSL_CERT_FILE,
@@ -329,43 +404,72 @@ async function macCodexReview(launch: ReviewLaunch, dataDir: string, checkCurren
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
+function inspectLinuxCodex(launch: ReviewLaunch, dataDir: string) {
+  if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
+  const { executable, sandbox } = currentCodexExecutable(launch);
+  if (!isAbsolute(executable)) throw new Error('isolated_cli_unavailable');
+  const source = reviewProfileRoot(launch, dataDir);
+  let resolvedExecutable: string;
+  let executableIdentity: readonly number[];
+  try {
+    resolvedExecutable = realpathSync(executable);
+    const stat = statSync(resolvedExecutable);
+    executableIdentity = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+  } catch {
+    throw new Error('isolated_cli_unavailable');
+  }
+  const profile = currentCodexProfile(launch, dataDir, source, !!sandbox);
+  return { executable, resolvedExecutable, executableIdentity, sandbox, source, profile };
+}
+
 function currentCodexAnalyzer(launch: ReviewLaunch, dataDir: string,
   checkCurrent: () => void): AnalyzerProvider {
   return withAnalyzerTimeout({
     async analyze(system, input, signal) {
       checkCurrent();
       if (process.platform === 'darwin') return macCodexReview(launch, dataDir, checkCurrent, system, input, signal);
-      const { executable, sandbox } = currentCodexExecutable(launch);
-      if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
+      const initial = inspectLinuxCodex(launch, dataDir);
+      const { executable, resolvedExecutable, sandbox, source, profile } = initial;
       const scratch = realpathSync(await mkdtemp(join(tmpdir(), 'oncall-analyzer-')));
       try {
         signal.throwIfAborted();
-        checkCurrent();
-        const source = canonicalReviewPath(launch.source);
+        const verify = () => {
+          checkCurrent();
+          const current = inspectLinuxCodex(launch, dataDir);
+          if (current.executable !== initial.executable
+            || current.resolvedExecutable !== initial.resolvedExecutable
+            || current.source !== initial.source
+            || !isDeepStrictEqual(initial.executableIdentity, current.executableIdentity)
+            || !isDeepStrictEqual(initial.profile, current.profile)) {
+            throw new Error('authority_changed');
+          }
+        };
+        verify();
         const home = canonicalReviewPath(launch.home);
         const work = join(scratch, 'work');
+        const catalogWork = join(scratch, 'catalog-work');
         await mkdir(work, { mode: 0o700 });
-        const profile = currentCodexProfile(launch, dataDir, source, !!sandbox);
+        await mkdir(catalogWork, { mode: 0o700 });
         const profileCopy = join(scratch, 'profile');
         const childEnv = { ...launch.env, ...(sandbox ? { HOME: home, CODEX_HOME: source } : {}) };
         applySessionOwnerEnv(childEnv, undefined);
         const reviewSandbox = sandbox ? createReviewSandboxLauncher(sandbox) : undefined;
         const launchArgs = async (catalog?: string): Promise<ReviewSandboxLaunch> => reviewSandbox
           ? reviewSandbox.launch({
-            cliId: launch.cliId, executable: realpathSync(executable), home, botmuxRoot: canonicalReviewPath(dirname(dataDir)),
-            profile: source, profileCopy, scratch, work, paths: launch.paths, catalog,
-          }, [realpathSync(executable), ...codexReviewOverrides])
+            cliId: launch.cliId, executable: resolvedExecutable, home, botmuxRoot: canonicalReviewPath(dirname(dataDir)),
+            profile: source, profileCopy, scratch, work: catalog ? work : catalogWork, paths: launch.paths, catalog,
+          }, [resolvedExecutable, ...codexReviewOverrides])
           : { bin: executable, args: codexReviewOverrides };
         if (sandbox) {
           await mkdir(profileCopy, { mode: 0o700 });
-          if (profile?.config !== undefined) await writeFile(join(profileCopy, 'config.toml'), profile.config, { mode: 0o600 });
-          if (profile?.auth) await writeFile(join(profileCopy, 'auth.json'), profile.auth, { mode: 0o600 });
-          if (profile?.catalog) await writeFile(join(profileCopy, profile.catalog.name), profile.catalog.bytes, { mode: 0o600 });
+          if (profile?.config !== undefined) await writeFile(join(profileCopy, 'config.toml'), profile.config, { mode: 0o600, flag: 'wx' });
+          if (profile?.auth) await writeFile(join(profileCopy, 'auth.json'), profile.auth, { mode: 0o600, flag: 'wx' });
+          if (profile?.catalog) await writeFile(join(profileCopy, profile.catalog.name), profile.catalog.bytes, { mode: 0o600, flag: 'wx' });
         }
         const catalogPath = join(scratch, 'models.json');
         return await appServerReview({
-          launch, source, work, cliWork: work, childEnv, launchArgs, catalogHostPath: catalogPath,
-          catalogPath, system, input, signal, checkCurrent,
+          launch, source, work, catalogWork, cliWork: work, childEnv, launchArgs, catalogHostPath: catalogPath,
+          catalogPath, system, input, signal, checkCurrent: verify,
         });
       } finally {
         await rm(scratch, { recursive: true, force: true });
@@ -379,6 +483,7 @@ interface AppServerReviewInput {
   launch: ReviewLaunch;
   source: string;
   work: string;
+  catalogWork?: string;
   cliWork: string;
   childEnv: NodeJS.ProcessEnv;
   launchArgs: (catalog?: string) => Promise<ReviewSandboxLaunch>;
@@ -391,11 +496,19 @@ interface AppServerReviewInput {
 }
 
 async function appServerReview(options: AppServerReviewInput): Promise<string> {
-  const { launch, source, work, cliWork, childEnv, launchArgs, catalogHostPath, catalogPath,
+  const { launch, source, work, catalogWork, cliWork, childEnv, launchArgs, catalogHostPath, catalogPath,
     system, input, signal, checkCurrent } = options;
   const catalogLaunch = await launchArgs();
-  const catalog = JSON.parse(await runNative(catalogLaunch.bin, [...catalogLaunch.args, 'debug', 'models'], '', signal,
-    undefined, { cwd: work, env: childEnv, seccompFilter: catalogLaunch.seccompFilter }));
+  const rawCatalogText = await runNative(catalogLaunch.bin, [...catalogLaunch.args, 'debug', 'models'], '', signal,
+    undefined, { cwd: catalogWork ?? work, env: childEnv, seccompFilter: catalogLaunch.seccompFilter });
+  let rawCatalog: unknown;
+  try { rawCatalog = JSON.parse(rawCatalogText); }
+  catch { throw new SyntaxError('isolated_cli_no_tool_mode_unverified'); }
+  if (!isPlainObject(rawCatalog) || !Array.isArray(rawCatalog.models)
+    || !rawCatalog.models.every(isPlainObject)) {
+    throw new Error('isolated_cli_no_tool_mode_unverified');
+  }
+  const catalog = rawCatalog as { models: Record<string, unknown>[] };
   // Model metadata can advertise tools independently of the feature flags.
   // Keep the model IDs and transport metadata from this Bot's catalog.
   for (const model of catalog.models) {
@@ -423,7 +536,11 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
     }
     // Native config overrides merge by key, so an empty table would leave
     // configured MCP servers active. Disable each configured server.
-    const mcp_servers = Object.fromEntries(Object.keys(config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]));
+    const rawMcpServers = config?.mcp_servers;
+    if (rawMcpServers !== undefined && !isPlainObject(rawMcpServers)) {
+      throw new Error('isolated_cli_no_tool_mode_unverified');
+    }
+    const mcp_servers = Object.fromEntries(Object.keys(rawMcpServers ?? {}).map(name => [name, { enabled: false }]));
     const started = await client.request('thread/start', {
       cwd: cliWork, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
       runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], environments: [],
@@ -474,13 +591,16 @@ interface PrintDriver extends SandboxedDriver {
 
 type ProfileReader = (file: string, limit?: number) => Buffer | undefined;
 
-function readPinnedProfileFile(root: string, file: string, limit = 1024 * 1024): Buffer | undefined {
+export function readPinnedProfileFile(root: string, file: string, limit = 1024 * 1024): Buffer | undefined {
+  const fileSegments = validatePinnedSubpath(root, file);
   if (process.platform === 'darwin') return readDarwinProfile(root, file, limit);
+  const normalizedRoot = resolve(root);
+  const rootSegments = normalizedRoot.slice(1).split('/').filter(Boolean);
+  const segments = [...rootSegments, ...fileSegments];
+  const leaf = segments.pop()!;
   const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
   let directory = openSync('/', flags);
   try {
-    const segments = join(root, file).slice(1).split('/');
-    const leaf = segments.pop()!;
     for (const segment of segments) {
       const next = openSync(join('/proc/self/fd', String(directory), segment), flags);
       closeSync(directory);
@@ -494,6 +614,7 @@ function readPinnedProfileFile(root: string, file: string, limit = 1024 * 1024):
 }
 
 function reviewProfileRoot(launch: ReviewLaunch, dataDir: string): string {
+  if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
   const source = canonicalReviewPath(launch.source);
   const userHome = canonicalReviewPath(homedir());
   const own = canonicalReviewPath(botHomeForSessionDataDir(dataDir, launch.appId));
@@ -504,15 +625,17 @@ function reviewProfileRoot(launch: ReviewLaunch, dataDir: string): string {
     ...baselineDeniedHostPaths(process.platform === 'darwin' ? 'darwin' : 'linux', canonicalReviewPath(launch.home))];
   const includes = (path: string, roots: string[]) => roots.some(root => withinReviewPath(path, root));
   if (own !== allowedBotRoot || ['/', '/tmp', '/var/tmp'].includes(source)
-    || includes(source, protectedRoots.map(canonicalReviewPath))
-    || (includes(source, stateRoots) && (!withinReviewPath(source, own) || source === own))
-    || (includes(resolve(launch.source), stateRoots) && !withinReviewPath(source, own))) {
+    || includes(source, protectedRoots.map(canonicalReviewPath))) {
     throw new Error('isolated_cli_unsupported');
   }
   try {
     if (!lstatSync(launch.source).isDirectory()) throw new Error('isolated_cli_profile_unreadable');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if ((includes(source, stateRoots) && (!withinReviewPath(source, own) || source === own))
+    || (includes(resolve(launch.source), stateRoots) && !withinReviewPath(source, own))) {
+    throw new Error('isolated_cli_unsupported');
   }
   return source;
 }
@@ -527,25 +650,36 @@ function readSandboxedProfile(driver: SandboxedDriver, launch: ReviewLaunch, sou
 }
 
 function objectJson(raw: string | Buffer): Record<string, unknown> {
-  const value: unknown = JSON.parse(raw.toString());
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_model_response');
-  return value as Record<string, unknown>;
+  let value: unknown;
+  try { value = JSON.parse(raw.toString()); }
+  catch { throw new Error('invalid_model_response'); }
+  if (!isPlainObject(value)) throw new Error('invalid_model_response');
+  return value;
 }
 
-function reviewEvents(stdout: string): Record<string, unknown>[] {
-  const events = stdout.trim().split('\n').map(objectJson);
+export function reviewEvents(stdout: string): Record<string, unknown>[] {
+  const lines = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (!lines.length) throw new Error('invalid_model_response');
+  const events = lines.map(objectJson);
   // Inspect protocol objects, not strings inside model text or review edits.
   const pending: unknown[] = [...events];
   while (pending.length) {
     const value = pending.pop();
     if (!value || typeof value !== 'object') continue;
+    if (Array.isArray(value)) {
+      for (const item of value) pending.push(item);
+      continue;
+    }
     const event = value as Record<string, unknown>;
-    if ([event.type, event.kind, event.stop_reason, event.finish_reason, event.stopReason].some(tag =>
-      typeof tag === 'string' && /^(?:server_)?tool(?:[._-]|call|$)/i.test(tag))
+    if ([event.type, event.kind, event.event, event.stop_reason, event.finish_reason, event.stopReason, event.finishReason].some(isToolCallTag)
+      || [event.step_type, event.stepType].some(isStepTypeToolTag)
       || (typeof event.tool_calls === 'number' && event.tool_calls > 0)
-      || (Array.isArray(event.tool_calls) && event.tool_calls.length > 0)
-      || event.function_call || event.role === 'tool'
-      || (event.subtype === 'init' && [event.tools, event.mcp_servers].some(value => Array.isArray(value) && value.length > 0))) {
+      || hasNonEmptyCollection(event.tool_calls)
+      || (typeof event.toolCalls === 'number' && event.toolCalls > 0)
+      || hasNonEmptyCollection(event.toolCalls)
+      || Boolean(event.function_call) || Boolean(event.functionCall)
+      || (typeof event.role === 'string' && toolRolePattern.test(event.role))
+      || (event.subtype === 'init' && [event.tools, event.mcp_servers, event.mcpServers].some(hasNonEmptyCollection))) {
       throw new Error('analyzer_tool_call');
     }
     for (const nested of Object.values(event)) pending.push(nested);
@@ -658,8 +792,16 @@ function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: st
     if (!probe || keychain.status === 'absent') {
       const raw = keychain.status === 'absent' ? readDarwinProfile(source, '.credentials.json', 128 * 1024)
         : keychain.credential;
-      const oauth = raw && JSON.parse(raw.toString()).claudeAiOauth;
-      if (!(oauth?.expiresAt > Date.now() + 150_000) || typeof oauth.accessToken !== 'string'
+      let oauth: { expiresAt?: unknown; accessToken?: unknown } | undefined;
+      if (raw) {
+        try {
+          const parsed = objectJson(raw);
+          oauth = isPlainObject(parsed.claudeAiOauth) ? parsed.claudeAiOauth : undefined;
+        } catch {
+          throw new Error('isolated_cli_login_required');
+        }
+      }
+      if (typeof oauth?.expiresAt !== 'number' || !(oauth.expiresAt > Date.now() + 150_000) || typeof oauth.accessToken !== 'string'
         || !/^sk-ant-oat[0-9]+-[A-Za-z0-9_-]+$/.test(oauth.accessToken)) throw new Error('isolated_cli_login_required');
       login.CLAUDE_CODE_OAUTH_TOKEN = oauth.accessToken;
     }
@@ -667,12 +809,12 @@ function inspectMacReview(driver: PrintDriver, launch: ReviewLaunch, dataDir: st
   return { ...native, source, env: login };
 }
 
-async function resolveClaudeKey(profile: ReviewProfile, launch: ReviewLaunch, signal: AbortSignal) {
+async function resolveClaudeKey(profile: ReviewProfile, launch: ReviewLaunch, source: string, signal: AbortSignal) {
   if (!profile.apiKeyHelper) return profile.files;
   try {
     const output = await runNative('/bin/sh', ['-c', profile.apiKeyHelper], '',
       AbortSignal.any([signal, AbortSignal.timeout(10_000)]), undefined, {
-        cwd: '/', env: { HOME: launch.home, PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: launch.source },
+        cwd: '/', env: { HOME: canonicalReviewPath(launch.home), PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: source },
         maxOutputBytes: 64 * 1024, sensitive: true,
       });
     const key = output.replace(/\r?\n$/, '');
@@ -737,7 +879,7 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
               assertSandboxedLaunchUnchanged(initial, inspectSandboxedLaunch(driver, launch, dataDir));
             };
             verifyProfile();
-            const files = await resolveClaudeKey(profile, launch, signal);
+            const files = await resolveClaudeKey(profile, launch, source, signal);
             const runLaunch = await launchFor('profile', files, argv, work, driver.promptFile);
             signal.throwIfAborted();
             checkCurrent();
@@ -764,67 +906,106 @@ function claudeLoginOverride(env: Record<string, unknown> | undefined): boolean 
   return claudeAuthOverrideKeys(env).some(key => !claudeConnectionEnv.test(key));
 }
 
+export function readClaudeReviewProfile(launch: ReviewLaunch, read: ProfileReader): ReviewProfile {
+  const project = launch.workingDir && join(launch.workingDir, '.claude');
+  for (const path of [...(project ? [join(project, 'settings.json'), join(project, 'settings.local.json')] : []),
+    ...CLAUDE_MANAGED_SETTINGS_PATHS]) {
+    const raw = optionalLoginSettings(path);
+    if (raw === undefined) continue;
+    const settings = objectJson(raw);
+    if (settings.env !== undefined && !isPlainObject(settings.env)) {
+      throw new Error('isolated_cli_profile_unreadable');
+    }
+    const env = settings.env as Record<string, unknown> | undefined;
+    if (settings.apiKeyHelper || env?.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).length) {
+      throw new Error('isolated_cli_custom_login');
+    }
+  }
+  const raw = read('settings.json');
+  const settings = raw ? objectJson(raw) : {};
+  if (settings.env !== undefined && !isPlainObject(settings.env)) {
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+  if (settings.model !== undefined && typeof settings.model !== 'string') {
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+  const settingsModel = typeof settings.model === 'string' ? settings.model.trim() || undefined : undefined;
+  if (settingsModel !== undefined && !isValidCliModel(settingsModel)) {
+    throw new Error('isolated_cli_profile_unreadable');
+  }
+  const env = settings.env as Record<string, unknown> | undefined;
+  const helper = settings.apiKeyHelper;
+  if (claudeLoginOverride(env) || (helper !== undefined &&
+    (process.platform !== 'linux' || typeof helper !== 'string' || !helper.trim() || helper.includes('\0')))) {
+    throw new Error('isolated_cli_custom_login');
+  }
+  if (env && Object.keys(env).some(key => !!env[key] && unsupportedLaunchEnv.test(key))) {
+    throw new Error('isolated_cli_environment');
+  }
+  const connection = Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] =>
+    typeof entry[1] === 'string' && (claudeConnectionEnv.test(entry[0]) || proxyEnv.test(entry[0]))));
+  if (process.platform === 'darwin') {
+    // No wrapper or login helpers. Pass only the selected connection in memory.
+    const darwinEnv: NodeJS.ProcessEnv = { ...connection };
+    if (!launch.model && !darwinEnv.ANTHROPIC_MODEL && !launch.env.ANTHROPIC_MODEL && settingsModel) {
+      darwinEnv.ANTHROPIC_MODEL = settingsModel;
+    }
+    return { files: new Map(), env: darwinEnv };
+  }
+  const hasBaseUrl = Boolean(connection.ANTHROPIC_BASE_URL || launch.env.ANTHROPIC_BASE_URL);
+  const hasAuthToken = Boolean(connection.ANTHROPIC_AUTH_TOKEN || launch.env.ANTHROPIC_AUTH_TOKEN);
+  const hasApiKey = Boolean(connection.ANTHROPIC_API_KEY || launch.env.ANTHROPIC_API_KEY);
+  const hasOauthToken = Boolean(connection.CLAUDE_CODE_OAUTH_TOKEN || launch.env.CLAUDE_CODE_OAUTH_TOKEN);
+  // This is the only auxiliary file granted to a wrapper. Both the
+  // profile directories and the file are opened without following links.
+  const key = launch.commandOverride ? read('api-key', 128 * 1024) : undefined;
+  if (launch.loginOnly && (typeof helper === 'string' || key || hasBaseUrl || hasAuthToken || hasApiKey)) {
+    throw new Error('isolated_cli_custom_login');
+  }
+  if ((hasOauthToken && (hasBaseUrl || hasApiKey || hasAuthToken || typeof helper === 'string' || Boolean(key)))
+    || (typeof helper === 'string' && (hasApiKey || hasAuthToken || Boolean(key)))) {
+    throw new Error('isolated_cli_login_conflict');
+  }
+  const files = new Map<string, string | Buffer>();
+  files.set('settings.json', JSON.stringify({ model: settingsModel,
+    env: connection, disableAllHooks: true, disableClaudeAiConnectors: true, autoMemoryEnabled: false }));
+  if (typeof helper === 'string') return { files, apiKeyHelper: helper };
+  if (key) files.set('api-key', key);
+  if (!hasApiKey && !hasAuthToken && !hasOauthToken && !key) {
+    if (hasBaseUrl) {
+      if (!launch.commandOverride) throw new Error('isolated_cli_login_required');
+      return { files };
+    }
+    const rawAuth = read('.credentials.json', 128 * 1024);
+    let oauth: { expiresAt?: unknown; accessToken?: unknown } | undefined;
+    if (rawAuth) {
+      try {
+        const parsed = objectJson(rawAuth);
+        oauth = isPlainObject(parsed.claudeAiOauth) ? parsed.claudeAiOauth : undefined;
+      } catch {
+        throw new Error('isolated_cli_login_required');
+      }
+    }
+    if (typeof oauth?.expiresAt === 'number' && oauth.expiresAt > Date.now() + 150_000
+      && typeof oauth.accessToken === 'string' && /^sk-ant-oat[0-9]+-[A-Za-z0-9_-]+$/.test(oauth.accessToken)) {
+      return { files, env: { CLAUDE_CODE_OAUTH_TOKEN: oauth.accessToken } };
+    }
+    // The wrapper may obtain its auth via its own configured environment.
+    if (!launch.commandOverride) throw new Error('isolated_cli_login_required');
+  }
+  return { files };
+}
+
 const claude = printDriver({
   command: 'claude',
   profile: { env: 'CLAUDE_CONFIG_DIR', dir: '.claude' },
   filterEnv: key => claudeConnectionEnv.test(key),
   validateEnv: env => claudeLoginOverride(env) ? 'isolated_cli_custom_login'
     : Object.keys(env).some(key => !!env[key] && unsupportedLaunchEnv.test(key)) ? 'isolated_cli_environment' : undefined,
-  readProfile(launch, read) {
-    const project = launch.workingDir && join(launch.workingDir, '.claude');
-    for (const path of [...(project ? [join(project, 'settings.json'), join(project, 'settings.local.json')] : []),
-      ...CLAUDE_MANAGED_SETTINGS_PATHS]) {
-      const raw = optionalLoginSettings(path);
-      if (raw === undefined) continue;
-      const settings = objectJson(raw);
-      const env = settings.env as Record<string, unknown> | undefined;
-      if (settings.apiKeyHelper || env?.ANTHROPIC_BASE_URL || claudeAuthOverrideKeys(env).length) {
-        throw new Error('isolated_cli_custom_login');
-      }
-    }
-    const raw = read('settings.json');
-    const settings = raw ? objectJson(raw) : {};
-    const env = settings.env as Record<string, unknown> | undefined;
-    const helper = settings.apiKeyHelper;
-    if (claudeLoginOverride(env) || (helper !== undefined &&
-      (process.platform !== 'linux' || typeof helper !== 'string' || !helper.trim() || helper.includes('\0')))) {
-      throw new Error('isolated_cli_custom_login');
-    }
-    if (env && Object.keys(env).some(key => !!env[key] && unsupportedLaunchEnv.test(key))) {
-      throw new Error('isolated_cli_environment');
-    }
-    const connection = Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] =>
-      typeof entry[1] === 'string' && (claudeConnectionEnv.test(entry[0]) || proxyEnv.test(entry[0]))));
-    if (process.platform === 'darwin') {
-      // No wrapper or login helpers. Pass only the selected connection in memory.
-      const env: NodeJS.ProcessEnv = { ...connection };
-      if (!launch.model && !env.ANTHROPIC_MODEL && !launch.env.ANTHROPIC_MODEL && typeof settings.model === 'string') env.ANTHROPIC_MODEL = settings.model;
-      return { files: new Map(), env };
-    }
-    const files = new Map<string, string | Buffer>();
-    files.set('settings.json', JSON.stringify({ model: typeof settings.model === 'string' ? settings.model : undefined,
-      env: connection, disableAllHooks: true, disableClaudeAiConnectors: true, autoMemoryEnabled: false }));
-    if (typeof helper === 'string') return { files, apiKeyHelper: helper };
-    // This is the only auxiliary file granted to a wrapper. Both the
-    // profile directories and the file are opened without following links.
-    const key = launch.commandOverride ? read('api-key', 128 * 1024) : undefined;
-    if (key) files.set('api-key', key);
-    const login = { ...launch.env, ...connection };
-    if (!login.ANTHROPIC_API_KEY && !login.ANTHROPIC_AUTH_TOKEN && !login.CLAUDE_CODE_OAUTH_TOKEN && !key) {
-      const rawAuth = read('.credentials.json', 128 * 1024);
-      const oauth = (rawAuth && objectJson(rawAuth).claudeAiOauth) as { expiresAt?: number; accessToken?: string } | undefined;
-      if (oauth && typeof oauth.expiresAt === 'number' && oauth.expiresAt > Date.now() + 150_000
-        && typeof oauth.accessToken === 'string' && /^sk-ant-oat[0-9]+-[A-Za-z0-9_-]+$/.test(oauth.accessToken)) {
-        return { files, env: { CLAUDE_CODE_OAUTH_TOKEN: oauth.accessToken } };
-      }
-      // The wrapper may obtain its auth via its own configured environment.
-      if (!launch.commandOverride) throw new Error('isolated_cli_login_required');
-    }
-    return { files };
-  },
+  readProfile: readClaudeReviewProfile,
   args: (system, model) => ['--print', ...(model ? [`--model=${model}`] : []), '--tools', '',
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', process.platform === 'darwin' ? '' : 'user',
-    '--settings', '{"disableAllHooks":true,"disableClaudeAiConnectors":true}', '--system-prompt', system,
+    '--settings', '{"disableAllHooks":true,"disableClaudeAiConnectors":true}', ...systemPromptArgs(system),
     '--no-session-persistence', '--permission-mode', 'dontAsk', '--disable-slash-commands',
     '--output-format', 'stream-json', '--verbose'],
   requiredFlags: ['--print', '--tools', '--strict-mcp-config', '--mcp-config', '--setting-sources', '--settings',
@@ -913,13 +1094,9 @@ const antigravityStdin = (system: string, input: string) => JSON.stringify({
 const antigravityArgs = (_: string, model?: string) => ['--no-server', '--disable-slash-commands',
   '--output-format', 'stream-json', '--print-timeout', ANALYZER_TIMEOUT_MS / 1000 + 's',
   ...(model ? ['--model', model] : []), '--input-format', 'stream-json', '--print', ''];
-function antigravityAnswer(stdout: string): string {
-  let done: Record<string, unknown> | undefined;
-  for (const line of stdout.trim().split('\n')) {
-    const event = objectJson(line);
-    if ((event.step_update as Record<string, unknown> | undefined)?.step_type === 'tool') throw new Error('analyzer_tool_call');
-    done = event;
-  }
+export function antigravityAnswer(stdout: string): string {
+  const events = reviewEvents(stdout);
+  const done = events.at(-1);
   const result = done?.result as Record<string, unknown> | undefined;
   if (done?.event !== 'result' || result?.status !== 'SUCCESS' || typeof result.response !== 'string') {
     throw new Error('invalid_model_response');
@@ -993,7 +1170,7 @@ const qoder = printDriver({
     return { files };
   },
   args: (system, model) => ['--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence',
-    '--strict-mcp-config', '--output-format', 'stream-json', '--system-prompt', system,
+    '--strict-mcp-config', '--output-format', 'stream-json', ...systemPromptArgs(system),
     ...(model ? [`--model=${model}`] : []), '--print', '--'],
   requiredFlags: ['--permission-mode', '--tools', '--no-session-persistence', '--strict-mcp-config',
     '--output-format', '--system-prompt', '--print'],
@@ -1052,7 +1229,7 @@ const pi = printDriver({
     if (read('models.json')) throw new Error('isolated_cli_custom_login');
     return { files, env: { PI_TELEMETRY: '0' } };
   },
-  args: (system, model) => [...piFlags, '--system-prompt', system, ...(model ? [`--model=${model}`] : [])],
+  args: (system, model) => [...piFlags, ...systemPromptArgs(system), ...(model ? [`--model=${model}`] : [])],
   requiredFlags: [...piFlags.filter(flag => flag.startsWith('--')), '--system-prompt'],
   answer(stdout) {
     const events = reviewEvents(stdout);
@@ -1143,7 +1320,7 @@ const traex: ReviewCliDriver = {
           verify();
           const catalogPath = join(scratch, 'models.json');
           return await appServerReview({
-            launch, source, work, cliWork: '/work', childEnv,
+            launch, source, work, catalogWork, cliWork: '/work', childEnv,
             launchArgs: catalog => launchFor(
               catalog ? 'app-server' : 'model-catalog',
               profile.files,
@@ -1168,8 +1345,7 @@ const drivers = new Map<string, ReviewCliDriver>([
     validateEnv: env => env.CLI_EXTRA_ARGS?.trim() ? 'isolated_cli_environment' : undefined,
     inspect(launch, dataDir) {
       if (process.platform === 'darwin') { inspectMacCodex(launch, dataDir); return; }
-      const { sandbox } = currentCodexExecutable(launch);
-      currentCodexProfile(launch, dataDir, canonicalReviewPath(launch.source), !!sandbox);
+      inspectLinuxCodex(launch, dataDir);
     },
     analyzer: currentCodexAnalyzer,
   }],
