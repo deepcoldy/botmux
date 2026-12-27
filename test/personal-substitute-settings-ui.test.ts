@@ -11,6 +11,7 @@ import {
   type PersonalSubstituteSettingsValue,
 } from '../src/dashboard/web/personal-substitute-settings.js';
 import { SettingsPage, parseSettings } from '../src/dashboard/web/settings-page.js';
+import { acceptDashboardSettingsSnapshot, getDashboardPersonalSubstituteTargetEpoch } from '../src/dashboard/web/settings-snapshot.js';
 import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import {
@@ -1442,6 +1443,104 @@ describe('SettingsPage personal substitute integration', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  it('rejects a stale migration after a focus snapshot changes the parent target before effects', async () => {
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const initialPersonal = {
+      enabled: false, revision: 'r1', targetBotAppId: 'cli_a', botOptions, legacyOwnerBotAppIds: ['cli_old'],
+    };
+    const incomingPersonal = {
+      ...initialPersonal, revision: 'r2', targetBotAppId: 'cli_b',
+    };
+    let resolveMigration!: (response: Response) => void;
+    const migrationPromise = new Promise<Response>(resolve => { resolveMigration = resolve; });
+    let resolveFocus!: (response: Response) => void;
+    const focusResponse = new Promise<Response>(resolve => { resolveFocus = resolve; });
+    let migrationSignal: AbortSignal | undefined;
+    let settingsReads = 0;
+    const focusListeners = new Set<() => unknown>();
+    const TestElement = class Element {};
+    const TestHTMLElement = class HTMLElement {};
+    const testWindow = {
+      Element: TestElement,
+      HTMLElement: TestHTMLElement,
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: (event: string, listener: () => unknown) => {
+        if (event === 'focus') focusListeners.add(listener);
+      },
+      removeEventListener: (event: string, listener: () => unknown) => {
+        if (event === 'focus') focusListeners.delete(listener);
+      },
+      location: { hash: '#/settings' },
+    };
+    vi.stubGlobal('location', { hash: '#/settings' });
+    vi.stubGlobal('window', testWindow);
+    vi.stubGlobal('document', {
+      hidden: false,
+      visibilityState: 'visible',
+      defaultView: testWindow,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal('Element', TestElement);
+    vi.stubGlobal('HTMLElement', TestHTMLElement);
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/settings') {
+        settingsReads += 1;
+        if (settingsReads === 1) {
+          return Promise.resolve(Response.json({
+            settings: { personalSubstitute: initialPersonal }, authed: true, bound: false,
+          }));
+        }
+        return focusResponse;
+      }
+      if (url === '/api/settings/personal-substitute/migrate' && init?.method === 'POST') {
+        migrationSignal = init.signal ?? undefined;
+        return migrationPromise;
+      }
+      if (url.startsWith('/api/im-user-bridge/status?')) return Promise.resolve(bridgeResponse([]));
+      return Promise.resolve(Response.json({ error: 'not_available' }, { status: 503 }));
+    }));
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(renderer);
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-open' }).props.onClick());
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({
+      currentTarget: { value: 'Local conflict edit' },
+    }));
+    act(() => { void renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick(); });
+    expect(migrationSignal?.aborted).toBe(false);
+    expect(focusListeners.size).toBe(1);
+
+    let acceptedParentEpoch = -1;
+    await act(async () => {
+      const focused = [...focusListeners][0]!();
+      resolveFocus(Response.json({
+        settings: { personalSubstitute: incomingPersonal }, authed: true, bound: false,
+      }));
+      await focused;
+      acceptedParentEpoch = getDashboardPersonalSubstituteTargetEpoch();
+      // Complete the old A response before React flushes the B passive effect.
+      resolveMigration(Response.json({
+        ok: true,
+        settings: { personalSubstitute: { ...initialPersonal, customPrompt: 'stale A' } },
+        failedBotAppIds: [],
+      }));
+      await migrationPromise;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    expect(acceptedParentEpoch).not.toBe(-1);
+    expect(getDashboardPersonalSubstituteTargetEpoch()).toBe(acceptedParentEpoch);
+    expect(migrationSignal?.aborted).toBe(true);
+  });
+
   it('saves the complete known policy through the existing settings PUT flow', async () => {
     const botOptions = [{
       larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
@@ -2151,6 +2250,7 @@ describe('personal substitute concurrency and lifecycle guards', () => {
       botOptions,
       legacyOwnerBotAppIds: ['cli_old'],
     });
+    acceptDashboardSettingsSnapshot({ personalSubstitute: initial });
     const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
     openAdvanced(renderer);
     act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({
@@ -2165,13 +2265,16 @@ describe('personal substitute concurrency and lifecycle guards', () => {
     // Parent switches target to cli_b with a fresh revision while the local edit
     // makes the conflict-preservation branch early-return.
     await act(async () => {
+      const incoming = value({
+        revision: 'r2',
+        targetBotAppId: 'cli_b',
+        botOptions,
+        legacyOwnerBotAppIds: ['cli_old'],
+      });
+      // The real parent accepts the snapshot synchronously before React commits it.
+      acceptDashboardSettingsSnapshot({ personalSubstitute: incoming });
       renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
-        value: value({
-          revision: 'r2',
-          targetBotAppId: 'cli_b',
-          botOptions,
-          legacyOwnerBotAppIds: ['cli_old'],
-        }),
+        value: incoming,
         disabled: false,
         saving: false,
         onSave,
@@ -2192,5 +2295,104 @@ describe('personal substitute concurrency and lifecycle guards', () => {
     // The conflicting draft edit is still preserved for the user to resolve.
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.value)
       .toBe('Local conflict edit');
+  });
+
+  it('keeps a local B migration alive when refreshed parent props still say A', async () => {
+    let resolveMigration!: (response: Response) => void;
+    const migrationPromise = new Promise<Response>(resolve => { resolveMigration = resolve; });
+    let capturedSignal: AbortSignal | undefined;
+    let migrationPayload: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/settings/personal-substitute/migrate') {
+        capturedSignal = init?.signal ?? undefined;
+        migrationPayload = JSON.parse(String(init?.body));
+        return migrationPromise;
+      }
+      return Promise.resolve(bridgeResponse([]));
+    }));
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const initial = value({
+      revision: 'r1', targetBotAppId: 'cli_a', botOptions, legacyOwnerBotAppIds: ['cli_old'],
+    });
+    acceptDashboardSettingsSnapshot({ personalSubstitute: initial });
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.onChange({
+      currentTarget: { value: 'cli_b' },
+    }));
+    act(() => { void renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick(); });
+    expect(migrationPayload?.targetBotAppId).toBe('cli_b');
+
+    const incoming = value({
+      revision: 'r2', targetBotAppId: 'cli_a', botOptions, legacyOwnerBotAppIds: ['cli_old'],
+    });
+    await act(async () => {
+      acceptDashboardSettingsSnapshot({ personalSubstitute: incoming });
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: incoming, disabled: false, saving: false, onSave, onMigrationComplete,
+      }));
+    });
+    await act(async () => {
+      resolveMigration(Response.json({
+        ok: true,
+        settings: { personalSubstitute: { targetBotAppId: 'cli_b', customPrompt: 'completed B' } },
+        failedBotAppIds: [],
+      }));
+      await migrationPromise;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+    expect(onMigrationComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a stale migration response before the parent-switch passive effect runs', async () => {
+    let resolveMigration!: (response: Response) => void;
+    const migrationPromise = new Promise<Response>(resolve => { resolveMigration = resolve; });
+    let capturedSignal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/settings/personal-substitute/migrate') {
+        capturedSignal = init?.signal ?? undefined;
+        return migrationPromise;
+      }
+      return Promise.resolve(bridgeResponse([]));
+    }));
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const initial = value({
+      revision: 'r1', targetBotAppId: 'cli_a', botOptions, legacyOwnerBotAppIds: ['cli_old'],
+    });
+    acceptDashboardSettingsSnapshot({ personalSubstitute: initial });
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
+    openAdvanced(renderer);
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({
+      currentTarget: { value: 'Local conflict edit' },
+    }));
+    act(() => { void renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick(); });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    let callbacksBeforeEffect = -1;
+    await act(async () => {
+      const incoming = value({
+        revision: 'r2', targetBotAppId: 'cli_b', botOptions, legacyOwnerBotAppIds: ['cli_old'],
+      });
+      acceptDashboardSettingsSnapshot({ personalSubstitute: incoming });
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: incoming, disabled: false, saving: false, onSave, onMigrationComplete,
+      }));
+      resolveMigration(Response.json({
+        ok: true,
+        settings: { personalSubstitute: { targetBotAppId: 'cli_a', customPrompt: 'stale A' } },
+        failedBotAppIds: [],
+      }));
+      await migrationPromise;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      callbacksBeforeEffect = onMigrationComplete.mock.calls.length;
+    });
+    expect(callbacksBeforeEffect).toBe(0);
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });

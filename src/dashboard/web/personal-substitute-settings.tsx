@@ -21,6 +21,7 @@ import {
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
 import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-client.js';
 import { botDefaultsHref } from './bot-defaults.js';
+import { getDashboardPersonalSubstituteTargetEpoch } from './settings-snapshot.js';
 import { mergeVerifiedPersonalSubstituteOwnerUnionId } from '../personal-substitute-owner-identity.js';
 
 export interface PersonalSubstituteBotOption {
@@ -479,10 +480,10 @@ export function PersonalSubstituteSettingsEditor(props: {
   const ownerRefreshEpoch = useRef(0);
   const migrationEpoch = useRef(0);
   const migrationController = useRef<AbortController | null>(null);
-  // Target Bot the active migration was started for; independent of the
-  // render-time draft ref so a parent switch can invalidate it even while a
-  // local conflict edit keeps the draft preserved.
-  const migrationTargetRef = useRef<string | null>(null);
+  // Accepted parent target epoch captured when the active migration started.
+  // Unlike a Bot-ID comparison, same-target parent refreshes do not invalidate
+  // a locally retargeted migration, while every real parent A→B→A sequence does.
+  const migrationParentTargetEpochRef = useRef<number | null>(null);
   const invalidAutoOwners = useRef(new Set<string>());
   const [targetRows, setTargetRows] = useState<PersonalSubstituteTargetRow[]>(() => rowsFromValue(props.value));
   const targetRowsRef = useRef(targetRows);
@@ -556,7 +557,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     migrationEpoch.current += 1;
     migrationController.current?.abort();
     migrationController.current = null;
-    migrationTargetRef.current = null;
+    migrationParentTargetEpochRef.current = null;
   }
 
   useEffect(() => {
@@ -710,11 +711,11 @@ export function PersonalSubstituteSettingsEditor(props: {
   useEffect(() => {
     // A background read can arrive while editing, including after a rejected PUT.
     if (props.value === base) return;
-    // A pending migration belongs to the target it was started for. A parent
-    // target switch must invalidate it even when the conflict-preservation
-    // branch below keeps the local draft (and its target ref) intact.
-    if (migrationTargetRef.current
-        && props.value.targetBotAppId !== migrationTargetRef.current) {
+    // Only an actual accepted parent target change invalidates a migration.
+    // A local A→B draft legitimately keeps receiving parent snapshots for A
+    // until the migration completes; those snapshots retain the same epoch.
+    if (migrationParentTargetEpochRef.current !== null
+        && migrationParentTargetEpochRef.current !== getDashboardPersonalSubstituteTargetEpoch()) {
       cancelActiveMigration();
       setMigration(null);
     }
@@ -1093,10 +1094,24 @@ export function PersonalSubstituteSettingsEditor(props: {
     setOwnerRefresh({ kind: 'idle' });
     cancelActiveMigration();
     const epoch = migrationEpoch.current;
+    const parentTargetEpoch = getDashboardPersonalSubstituteTargetEpoch();
     const controller = new AbortController();
     migrationController.current = controller;
-    migrationTargetRef.current = targetBotAppId;
+    migrationParentTargetEpochRef.current = parentTargetEpoch;
     setMigration({ kind: 'pending' });
+    const discardStaleResponse = (): boolean => {
+      const parentTargetChanged = parentTargetEpoch !== getDashboardPersonalSubstituteTargetEpoch();
+      if (mountedRef.current && !controller.signal.aborted && migrationEpoch.current === epoch
+          && selectedTargetRef.current === targetBotAppId && !parentTargetChanged) return false;
+      // Snapshot acceptance is synchronous and can precede both React commit and
+      // this editor's passive effect. Release this request's pending UI here too,
+      // without touching a newer migration that may already own the controller.
+      if (parentTargetChanged && mountedRef.current && migrationController.current === controller) {
+        cancelActiveMigration();
+        setMigration(null);
+      }
+      return true;
+    };
     try {
       const response = await fetch('/api/settings/personal-substitute/migrate', {
         method: 'POST',
@@ -1109,10 +1124,7 @@ export function PersonalSubstituteSettingsEditor(props: {
           ...(migration?.kind === 'partial' ? { retryBotAppIds: migration.failedBotAppIds ?? [] } : {}),
         }),
       });
-      if (!mountedRef.current || controller.signal.aborted || migrationEpoch.current !== epoch
-          || selectedTargetRef.current !== targetBotAppId) {
-        return;
-      }
+      if (discardStaleResponse()) return;
       const body = await response.json().catch(() => ({})) as {
         ok?: boolean;
         settings?: unknown;
@@ -1120,10 +1132,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         error?: unknown;
         detail?: unknown;
       };
-      if (!mountedRef.current || controller.signal.aborted || migrationEpoch.current !== epoch
-          || selectedTargetRef.current !== targetBotAppId) {
-        return;
-      }
+      if (discardStaleResponse()) return;
       if (!response.ok || body.ok === false || !body.settings) {
         throw new Error(String(body.detail ?? body.error ?? `HTTP ${response.status}`));
       }
@@ -1135,15 +1144,12 @@ export function PersonalSubstituteSettingsEditor(props: {
         ? { kind: 'partial', failedBotAppIds }
         : { kind: 'success' });
     } catch (error) {
-      if (!mountedRef.current || controller.signal.aborted || migrationEpoch.current !== epoch
-          || selectedTargetRef.current !== targetBotAppId) {
-        return;
-      }
+      if (discardStaleResponse()) return;
       setMigration({ kind: 'error', detail: error instanceof Error ? error.message : String(error) });
     } finally {
       if (migrationController.current === controller) {
         migrationController.current = null;
-        migrationTargetRef.current = null;
+        migrationParentTargetEpochRef.current = null;
       }
     }
   }

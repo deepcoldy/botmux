@@ -686,11 +686,14 @@ export function SettingsPage() {
       if (document.hidden) return;
       pending?.abort();
       const request = pending = new AbortController();
+      const generation = beginDashboardSettingsRead();
       try {
         const response = await fetch('/api/settings', { signal: request.signal, cache: 'no-store' });
         if (!response.ok) return;
-        const raw = (await response.json()).settings?.personalSubstitute;
+        const body = await response.json();
+        const raw = body.settings?.personalSubstitute;
         if (!raw?.revision || request.signal.aborted) return;
+        if (!acceptDashboardSettingsRead(body.settings, generation)) return;
         const fresh = parsePersonalSubstituteSettings(raw);
         setSettings(current => current === settings && fresh.revision !== current.personalSubstitute.revision
           ? { ...current, personalSubstitute: fresh } : current);

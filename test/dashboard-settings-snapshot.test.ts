@@ -5,6 +5,7 @@ import {
   acceptDashboardSettingsSnapshot,
   beginDashboardSettingsRead,
   cachedCardBrandLabelEnabled,
+  getDashboardPersonalSubstituteTargetEpoch,
 } from '../src/dashboard/web/settings-snapshot.js';
 
 afterEach(() => {
@@ -75,5 +76,34 @@ describe('dashboard settings first-screen snapshot', () => {
     await expect(reading).resolves.toBe(false);
     expect(cachedCardBrandLabelEnabled()).toBe(false);
     expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the target epoch stable across same-target reads and writes', () => {
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_a', revision: 'r1' } });
+    const started = getDashboardPersonalSubstituteTargetEpoch();
+
+    acceptDashboardSettingsSnapshot({ cardBrandLabel: true });
+    expect(getDashboardPersonalSubstituteTargetEpoch()).toBe(started);
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_a', revision: 'r2' } });
+    expect(getDashboardPersonalSubstituteTargetEpoch()).toBe(started);
+    const read = beginDashboardSettingsRead();
+    expect(acceptDashboardSettingsRead({
+      personalSubstitute: { targetBotAppId: 'cli_a', revision: 'r3' },
+    }, read)).toBe(true);
+    expect(getDashboardPersonalSubstituteTargetEpoch()).toBe(started);
+
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_b', revision: 'r4' } });
+    const switched = getDashboardPersonalSubstituteTargetEpoch();
+    expect(switched).not.toBe(started);
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_b', revision: 'r5' } });
+    expect(getDashboardPersonalSubstituteTargetEpoch()).toBe(switched);
+  });
+
+  it('does not reuse the original target epoch after an A-B-A parent sequence', () => {
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_a' } });
+    const started = getDashboardPersonalSubstituteTargetEpoch();
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_b' } });
+    acceptDashboardSettingsSnapshot({ personalSubstitute: { targetBotAppId: 'cli_a' } });
+    expect(getDashboardPersonalSubstituteTargetEpoch()).not.toBe(started);
   });
 });
