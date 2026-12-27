@@ -17,6 +17,7 @@ const HOSTED_DELIVERY_TOKEN_TYPE = 'botmux-hosted-delivery+jwt';
 const HOSTED_DELIVERY_MAX_TTL_SECONDS = 60;
 const HOSTED_DELIVERY_CLOCK_SKEW_SECONDS = 5;
 const HOSTED_DELIVERY_MAX_TOKEN_LENGTH = 16_384;
+const MAX_JSON_NESTING_DEPTH = 128;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 export interface HostedLarkEnvelope {
@@ -120,47 +121,110 @@ function skipJsonWhitespace(data: Buffer, start: number): number {
   return offset;
 }
 
+function isHexDigit(byte: number): boolean {
+  return (byte >= 0x30 && byte <= 0x39)
+    || (byte >= 0x41 && byte <= 0x46)
+    || (byte >= 0x61 && byte <= 0x66);
+}
+
+function isJsonScalarByte(byte: number): boolean {
+  return (byte >= 0x30 && byte <= 0x39)
+    || (byte >= 0x41 && byte <= 0x5a)
+    || (byte >= 0x61 && byte <= 0x7a)
+    || byte === 0x2b
+    || byte === 0x2d
+    || byte === 0x2e;
+}
+
 /** Return the end of one syntactically valid JSON value, excluding trailing whitespace. */
-function scanJsonValue(data: Buffer, start: number): number {
-  const offset = skipJsonWhitespace(data, start);
-  const first = data[offset];
-  if (first === 0x22) return scanJsonString(data, offset);
-  if (first === 0x7b || first === 0x5b) {
-    const object = first === 0x7b;
-    const close = object ? 0x7d : 0x5d;
-    let cursor = skipJsonWhitespace(data, offset + 1);
-    if (data[cursor] === close) return cursor + 1;
-    while (cursor < data.length) {
-      if (object) {
-        if (data[cursor] !== 0x22) invalid('invalid_hosted_envelope');
-        cursor = skipJsonWhitespace(data, scanJsonString(data, cursor));
-        if (data[cursor] !== 0x3a) invalid('invalid_hosted_envelope');
+function scanJsonValue(data: Buffer, start: number, maxDepth = MAX_JSON_NESTING_DEPTH): number {
+  const containers: Array<0x7d | 0x5d> = [];
+  let cursor = start;
+  while (true) {
+    cursor = skipJsonWhitespace(data, cursor);
+    if (cursor >= data.length) invalid('invalid_hosted_envelope');
+    const first = data[cursor];
+    if (first === 0x7b || first === 0x5b) {
+      if (containers.length >= maxDepth) invalid('invalid_hosted_envelope');
+      const object = first === 0x7b;
+      const close: 0x7d | 0x5d = object ? 0x7d : 0x5d;
+      cursor = skipJsonWhitespace(data, cursor + 1);
+      if (cursor >= data.length) invalid('invalid_hosted_envelope');
+      if (data[cursor] === close) {
         cursor += 1;
+      } else {
+        containers.push(close);
+        if (object) {
+          if (data[cursor] !== 0x22) invalid('invalid_hosted_envelope');
+          cursor = skipJsonWhitespace(data, scanJsonString(data, cursor));
+          if (cursor >= data.length || data[cursor] !== 0x3a) invalid('invalid_hosted_envelope');
+          cursor += 1;
+        }
+        continue;
       }
-      cursor = skipJsonWhitespace(data, scanJsonValue(data, cursor));
-      if (data[cursor] === close) return cursor + 1;
+    } else if (first === 0x22) {
+      cursor = scanJsonString(data, cursor);
+    } else {
+      const tokenStart = cursor;
+      while (cursor < data.length && isJsonScalarByte(data[cursor])) cursor += 1;
+      if (cursor === tokenStart) invalid('invalid_hosted_envelope');
+    }
+
+    while (containers.length > 0) {
+      cursor = skipJsonWhitespace(data, cursor);
+      if (cursor >= data.length) invalid('invalid_hosted_envelope');
+      const close = containers[containers.length - 1];
+      if (data[cursor] === close) {
+        containers.pop();
+        cursor += 1;
+        continue;
+      }
       if (data[cursor] !== 0x2c) invalid('invalid_hosted_envelope');
       cursor = skipJsonWhitespace(data, cursor + 1);
+      if (cursor >= data.length) invalid('invalid_hosted_envelope');
+      if (close === 0x7d) {
+        if (data[cursor] !== 0x22) invalid('invalid_hosted_envelope');
+        cursor = skipJsonWhitespace(data, scanJsonString(data, cursor));
+        if (cursor >= data.length || data[cursor] !== 0x3a) invalid('invalid_hosted_envelope');
+        cursor += 1;
+      }
+      break;
     }
-    invalid('invalid_hosted_envelope');
+    if (containers.length === 0) return cursor;
   }
-  let cursor = offset;
-  while (cursor < data.length
-    && !isJsonWhitespace(data[cursor])
-    && data[cursor] !== 0x2c
-    && data[cursor] !== 0x5d
-    && data[cursor] !== 0x7d) cursor += 1;
-  if (cursor === offset) invalid('invalid_hosted_envelope');
-  return cursor;
 }
 
 function scanJsonString(data: Buffer, start: number): number {
+  if (start >= data.length || data[start] !== 0x22) invalid('invalid_hosted_envelope');
   let cursor = start + 1;
   while (cursor < data.length) {
     const byte = data[cursor];
     if (byte === 0x22) return cursor + 1;
+    if (byte < 0x20) invalid('invalid_hosted_envelope');
     if (byte === 0x5c) {
-      cursor += data[cursor + 1] === 0x75 ? 6 : 2;
+      if (cursor + 1 >= data.length) invalid('invalid_hosted_envelope');
+      const escaped = data[cursor + 1];
+      if (escaped === 0x75) {
+        if (cursor + 6 > data.length
+          || !isHexDigit(data[cursor + 2])
+          || !isHexDigit(data[cursor + 3])
+          || !isHexDigit(data[cursor + 4])
+          || !isHexDigit(data[cursor + 5])) {
+          invalid('invalid_hosted_envelope');
+        }
+        cursor += 6;
+      } else if (escaped === 0x22
+        || escaped === 0x5c
+        || escaped === 0x2f
+        || escaped === 0x62
+        || escaped === 0x66
+        || escaped === 0x6e
+        || escaped === 0x72
+        || escaped === 0x74) {
+        cursor += 2;
+      } else {
+        invalid('invalid_hosted_envelope');
+      }
     } else {
       cursor += 1;
     }
@@ -168,30 +232,33 @@ function scanJsonString(data: Buffer, start: number): number {
   invalid('invalid_hosted_envelope');
 }
 
-/** Locate the exact event bytes after JSON.parse has established valid syntax. */
+/** Locate the exact event bytes while rejecting deep nesting and duplicate top-level keys. */
 function rawHostedEventSlice(data: Buffer): Buffer {
   let cursor = skipJsonWhitespace(data, 0);
-  if (data[cursor] !== 0x7b) invalid('invalid_hosted_envelope');
+  if (cursor >= data.length || data[cursor] !== 0x7b) invalid('invalid_hosted_envelope');
   cursor = skipJsonWhitespace(data, cursor + 1);
   let candidate: Buffer | undefined;
-  if (data[cursor] === 0x7d) invalid('invalid_hosted_envelope');
+  const seenKeys = new Set<string>();
+  if (cursor >= data.length || data[cursor] === 0x7d) invalid('invalid_hosted_envelope');
   while (cursor < data.length) {
     if (data[cursor] !== 0x22) invalid('invalid_hosted_envelope');
     const keyEnd = scanJsonString(data, cursor);
-    const key = JSON.parse(data.subarray(cursor, keyEnd).toString('utf8')) as unknown;
+    const key = parseJson(data.subarray(cursor, keyEnd), 'invalid_hosted_envelope');
+    if (typeof key !== 'string' || seenKeys.has(key)) invalid('invalid_hosted_envelope');
+    seenKeys.add(key);
     cursor = skipJsonWhitespace(data, keyEnd);
-    if (data[cursor] !== 0x3a) invalid('invalid_hosted_envelope');
+    if (cursor >= data.length || data[cursor] !== 0x3a) invalid('invalid_hosted_envelope');
     const colon = cursor;
-    const valueEnd = scanJsonValue(data, cursor + 1);
+    const valueEnd = scanJsonValue(data, cursor + 1, MAX_JSON_NESTING_DEPTH - 1);
     const end = skipJsonWhitespace(data, valueEnd);
     if (key === 'event') candidate = data.subarray(colon + 1, end);
     cursor = end;
-    if (data[cursor] === 0x7d) {
+    if (cursor < data.length && data[cursor] === 0x7d) {
       if (skipJsonWhitespace(data, cursor + 1) !== data.length) invalid('invalid_hosted_envelope');
       if (!candidate) invalid('invalid_hosted_envelope');
       return candidate;
     }
-    if (data[cursor] !== 0x2c) invalid('invalid_hosted_envelope');
+    if (cursor >= data.length || data[cursor] !== 0x2c) invalid('invalid_hosted_envelope');
     cursor = skipJsonWhitespace(data, cursor + 1);
   }
   invalid('invalid_hosted_envelope');
@@ -206,6 +273,7 @@ function parseJson(data: Buffer, message: string): unknown {
 }
 
 export function parseHostedLarkEnvelope(body: Buffer): ParsedHostedLarkEnvelope {
+  const eventBytes = rawHostedEventSlice(body);
   const decoded = parseJson(body, 'invalid_hosted_envelope');
   if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) invalid('invalid_hosted_envelope');
   const value = decoded as Record<string, unknown>;
@@ -227,7 +295,6 @@ export function parseHostedLarkEnvelope(body: Buffer): ParsedHostedLarkEnvelope 
     || (value.turnGrantId !== undefined && !validToken(value.turnGrantId, 200))) {
     invalid('invalid_hosted_turn_source');
   }
-  const eventBytes = rawHostedEventSlice(body);
   const event = parseJson(eventBytes, 'invalid_hosted_envelope');
   if (!event || typeof event !== 'object' || Array.isArray(event)) invalid('invalid_hosted_envelope');
   if (!equalDigest(value.bodySha256, digestBase64Url(eventBytes))) {
@@ -312,7 +379,7 @@ export function verifyHostedLarkDelivery(input: {
     invalidAssertion('invalid_hosted_delivery_assertion');
   }
   const claims = decodedClaims as unknown as HostedLarkDeliveryClaims;
-  const { envelope } = parseHostedLarkEnvelope(body);
+  const { envelope, eventBytes } = parseHostedLarkEnvelope(body);
   const now = input.now ?? new Date();
   const nowSeconds = Math.floor(now.getTime() / 1000);
   const sharedFields = [
@@ -349,7 +416,7 @@ export function verifyHostedLarkDelivery(input: {
   if (envelope.deadlineAt !== 0 && envelope.deadlineAt <= now.getTime()) {
     invalidAssertion('hosted_delivery_expired');
   }
-  return { envelope, eventBytes: rawHostedEventSlice(body), claims };
+  return { envelope, eventBytes, claims };
 }
 
 export function hostedCardResponse(value: unknown): Record<string, unknown> {
