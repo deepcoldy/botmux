@@ -67,7 +67,222 @@ type ResourceDetail = {
   emptyText?: string;
 };
 
+const MONITORING_FETCH_TIMEOUT_MS = 15_000;
+const MAX_SAFE_DATE_MS = 8.64e15;
+
+type FetchJsonResult<T> =
+  | { kind: 'ok'; data: T }
+  | { kind: 'unauthorized' }
+  | { kind: 'aborted' }
+  | { kind: 'error' };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError';
+}
+
+function isValidResourceCurrent(body: unknown): body is ResourceCurrent {
+  if (!isRecord(body)) return false;
+  if (body.ok === false) return false;
+  if ('error' in body && body.error !== undefined && typeof body.supported !== 'boolean') return false;
+  return (
+    typeof body.supported === 'boolean'
+    || isRecord(body.host)
+    || isRecord(body.botmux)
+    || isRecord(body.runtime)
+    || Array.isArray(body.bots)
+    || Array.isArray(body.sessions)
+    || Array.isArray(body.larkConnections)
+  );
+}
+
+function isValidResourceHistory(body: unknown): body is ResourceHistory {
+  if (!isRecord(body)) return false;
+  if (body.ok === false) return false;
+  if ('error' in body && body.error !== undefined && typeof body.supported !== 'boolean') return false;
+  return (
+    typeof body.supported === 'boolean'
+    || isRecord(body.host)
+    || isRecord(body.botmux)
+    || Array.isArray(body.bots)
+    || Array.isArray(body.sessions)
+  );
+}
+
+function isValidReplicaPoolSnapshot(body: unknown): body is ReplicaPoolApiSnapshot {
+  return isRecord(body) && Array.isArray(body.replicas);
+}
+
+function isValidClusterOverview(body: unknown): body is ClusterOverviewApiSnapshot {
+  return isRecord(body) && body.coordinationMode === 'primary';
+}
+
+function isValidCognitionOverview(body: unknown): body is CognitionOverviewApiSnapshot {
+  return isRecord(body) && body.ok === true && Array.isArray(body.plugins) && Array.isArray(body.degradedPlugins);
+}
+
+function fetchJsonWithStatus<T>(
+  url: string,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    validate?: (body: unknown) => body is T;
+  } = {},
+): Promise<FetchJsonResult<T>> {
+  const externalSignal = options.signal;
+  if (externalSignal?.aborted) {
+    return Promise.resolve({ kind: 'aborted' });
+  }
+  const timeoutMs = options.timeoutMs ?? MONITORING_FETCH_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  let settled = false;
+
+  return new Promise<FetchJsonResult<T>>(resolve => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    };
+    const finish = (result: FetchJsonResult<T>) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const onExternalAbort = () => {
+      controller.abort();
+      finish({ kind: 'aborted' });
+    };
+
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        finish({ kind: 'error' });
+      }, timeoutMs);
+    }
+
+    let fetchPromise: Promise<Response>;
+    try {
+      fetchPromise = fetch(url, { cache: 'no-store', signal: controller.signal });
+    } catch (error) {
+      finish(externalSignal?.aborted || (!timedOut && isAbortError(error)) ? { kind: 'aborted' } : { kind: 'error' });
+      return;
+    }
+
+    fetchPromise.then(
+      res => {
+        if (settled || externalSignal?.aborted) {
+          finish({ kind: 'aborted' });
+          return;
+        }
+        if (res.status === 401 || res.status === 403) {
+          finish({ kind: 'unauthorized' });
+          return;
+        }
+        if (!res.ok) {
+          finish({ kind: 'error' });
+          return;
+        }
+        let jsonPromise: Promise<unknown>;
+        try {
+          jsonPromise = res.json();
+        } catch {
+          finish({ kind: 'error' });
+          return;
+        }
+        jsonPromise.then(
+          body => {
+            if (settled || externalSignal?.aborted) {
+              finish({ kind: 'aborted' });
+              return;
+            }
+            if (timedOut || controller.signal.aborted) {
+              finish({ kind: 'error' });
+              return;
+            }
+            if (!isRecord(body)) {
+              finish({ kind: 'error' });
+              return;
+            }
+            if (options.validate && !options.validate(body)) {
+              finish({ kind: 'error' });
+              return;
+            }
+            finish({ kind: 'ok', data: body as T });
+          },
+          error => {
+            finish(externalSignal?.aborted || (!timedOut && isAbortError(error)) ? { kind: 'aborted' } : { kind: 'error' });
+          },
+        );
+      },
+      error => {
+        finish(externalSignal?.aborted || (!timedOut && isAbortError(error)) ? { kind: 'aborted' } : { kind: 'error' });
+      },
+    );
+  });
+}
+
+function createSafeDateTimeFormatter(
+  locale: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat | null {
+  try {
+    return new Intl.DateTimeFormat(locale, options);
+  } catch {
+    try {
+      return new Intl.DateTimeFormat(undefined, options);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function formatSafeDateTime(formatter: Intl.DateTimeFormat | null, value: unknown): string {
+  if (value === null || value === undefined || typeof value === 'boolean') return '—';
+  if (typeof value === 'string' && value.trim() === '') return '—';
+  const ts = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(ts) || Math.abs(ts) > MAX_SAFE_DATE_MS) return '—';
+  try {
+    return formatter ? formatter.format(ts) : new Date(ts).toISOString();
+  } catch {
+    return '—';
+  }
+}
+
+function maskLarkAppId(appId: string | undefined): string {
+  const trimmed = (appId ?? '').trim();
+  if (!trimmed) return '—';
+  if (trimmed.length <= 8) return '***';
+  if (trimmed.length <= 10) return `${trimmed.slice(0, 2)}…${trimmed.slice(-2)}`;
+  return `${trimmed.slice(0, 4)}…${trimmed.slice(-4)}`;
+}
+
+function finiteNonNegative(value: unknown): number {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return 0;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function formatLoad(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '0.00';
+  if (typeof value === 'boolean') return '-';
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n.toFixed(2) : '-';
+}
+
 function formatBytes(value: unknown): string {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return '-';
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return '-';
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GiB`;
@@ -76,6 +291,7 @@ function formatBytes(value: unknown): string {
 }
 
 function formatPct(value: unknown): string {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return '-';
   const n = Number(value);
   return Number.isFinite(n) ? `${n.toFixed(1)}%` : '-';
 }
@@ -89,11 +305,13 @@ function currentCpuReady(current: ResourceCurrent | null | undefined): boolean {
 }
 
 function formatCount(value: unknown): string {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return '-';
   const n = Number(value);
   return Number.isFinite(n) ? String(n) : '-';
 }
 
 function formatDuration(value: unknown): string {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return '-';
   const ms = Number(value);
   if (!Number.isFinite(ms) || ms < 0) return '-';
   if (ms === 0) return '0s';
@@ -114,10 +332,19 @@ function runtimeSessionLabel(session: RuntimeSessionRef | undefined): string {
   return `${session.botName || '-'} · ${session.title || session.sessionId}`;
 }
 
+function finiteOrNegInf(...candidates: unknown[]): number {
+  for (const candidate of candidates) {
+    if (candidate === null || candidate === undefined || candidate === '' || typeof candidate === 'boolean') continue;
+    const n = Number(candidate);
+    if (Number.isFinite(n)) return n;
+  }
+  return Number.NEGATIVE_INFINITY;
+}
+
 function metricValue(session: ResourceSession, sort: SortKey): number | string {
-  if (sort === 'cpu') return Number(session.current?.cpu1mPct ?? session.current?.cpuPct ?? 0);
-  if (sort === 'rss') return Number(session.current?.rssBytes ?? 0);
-  if (sort === 'growth') return Number(session.current?.rssGrowth5mBytes ?? 0);
+  if (sort === 'cpu') return finiteOrNegInf(session.current?.cpu1mPct, session.current?.cpuPct);
+  if (sort === 'rss') return finiteOrNegInf(session.current?.rssBytes);
+  if (sort === 'growth') return finiteOrNegInf(session.current?.rssGrowth5mBytes);
   if (sort === 'bot') return session.botName ?? '';
   return session.status ?? '';
 }
@@ -126,8 +353,13 @@ function sortedSessions(rows: ResourceSession[], sort: SortKey): ResourceSession
   return [...rows].sort((a, b) => {
     const av = metricValue(a, sort);
     const bv = metricValue(b, sort);
-    if (typeof av === 'number' && typeof bv === 'number') return bv - av || a.sessionId.localeCompare(b.sessionId);
-    return String(av).localeCompare(String(bv)) || a.sessionId.localeCompare(b.sessionId);
+    const aId = a.sessionId ?? '';
+    const bId = b.sessionId ?? '';
+    if (typeof av === 'number' && typeof bv === 'number') {
+      if (av !== bv) return bv - av;
+      return aId.localeCompare(bId);
+    }
+    return String(av).localeCompare(String(bv)) || aId.localeCompare(bId);
   });
 }
 
@@ -136,10 +368,10 @@ function formatAxisValue(value: number, unit: 'pct' | 'bytes'): string {
 }
 
 function historyStartLabel(timestamps: number[] | undefined, nowMs: number | undefined, tr: (key: string, params?: Record<string, string | number>) => string): string {
-  const points = (timestamps ?? []).filter(Number.isFinite);
+  const points = (timestamps ?? []).filter(value => typeof value === 'number' && Number.isFinite(value));
   if (points.length < 2) return tr('monitoring.chartNoData');
   const first = points[0];
-  const now = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
   const deltaMs = Math.max(0, now - first);
   const minutes = Math.max(1, Math.round(deltaMs / 60_000));
   if (minutes < 60) return tr('monitoring.chartMinutesAgo', { value: minutes });
@@ -149,8 +381,12 @@ function historyStartLabel(timestamps: number[] | undefined, nowMs: number | und
 }
 
 function lastFiniteValue(values: number[] | undefined): number | undefined {
-  const data = (values ?? []).filter(Number.isFinite);
-  return data.length ? data[data.length - 1] : undefined;
+  if (!Array.isArray(values)) return undefined;
+  for (let i = values.length - 1; i >= 0; i -= 1) {
+    const value = values[i];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
 }
 
 function Sparkline({
@@ -170,20 +406,39 @@ function Sparkline({
   emptyLabel: string;
   className?: string;
 }) {
-  const data = (values ?? []).filter(Number.isFinite);
-  const min = data.length ? Math.min(...data) : 0;
-  const max = data.length ? Math.max(...data) : 0;
+  const raw = Array.isArray(values) ? values : [];
+  const data: number[] = [];
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < raw.length; i += 1) {
+    const v = raw[i];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      data.push(v);
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+  }
+  if (data.length === 0) {
+    min = 0;
+    max = 0;
+  }
   const range = max - min;
-  const points = data.length > 1
-    ? data.map((v, i) => {
-      const x = (i / (data.length - 1)) * 100;
-      const y = range > 0 ? 100 - ((v - min) / range) * 100 : 50;
-      return `${x},${y}`;
-    }).join(' ')
-    : '';
+  let points = '';
+  let lastPoint: [number, number] | null = null;
+  if (data.length > 1) {
+    const parts = new Array<string>(data.length);
+    const denom = data.length - 1;
+    for (let i = 0; i < data.length; i += 1) {
+      const x = (i / denom) * 100;
+      const y = range > 0 ? 100 - ((data[i] - min) / range) * 100 : 50;
+      parts[i] = `${x},${y}`;
+      if (i === denom) {
+        lastPoint = [x, y];
+      }
+    }
+    points = parts.join(' ');
+  }
   const areaPoints = points ? `0,100 ${points} 100,100` : '';
-  const pointParts = points ? points.split(' ') : [];
-  const lastPoint = pointParts.length ? pointParts[pointParts.length - 1].split(',').map(Number) : null;
   return (
     <div className={['resource-chart', className].filter(Boolean).join(' ')}>
       <div className="resource-chart-y" aria-hidden="true">
@@ -217,7 +472,9 @@ function Sparkline({
 }
 
 function ExpandableMetricCard(props: { label: string; onOpen(): void; children: ReactNode }) {
-  const shouldIgnore = (target: EventTarget | null): boolean => target instanceof Element && !!target.closest('.ui-info-tip');
+  const shouldIgnore = (target: EventTarget | null): boolean => (
+    typeof Element !== 'undefined' && target instanceof Element && !!target.closest('.ui-info-tip')
+  );
   return (
     <section
       className="metric-card"
@@ -321,7 +578,7 @@ function LarkConnectionList({ rows }: { rows: LarkConnectionRow[] }) {
   const tr = useT();
   const [query, setQuery] = useState('');
   const [issuesOnly, setIssuesOnly] = useState(false);
-  const date = new Intl.DateTimeFormat(ui.locale, { dateStyle: 'short', timeStyle: 'long' });
+  const date = createSafeDateTimeFormatter(ui.locale, { dateStyle: 'short', timeStyle: 'long' });
   const filteredRows = useMemo(
     () => filterLarkConnections(rows, { query, issuesOnly }),
     [rows, query, issuesOnly],
@@ -361,15 +618,18 @@ function LarkConnectionList({ rows }: { rows: LarkConnectionRow[] }) {
             <th>{tr('monitoring.wsAttempts')}</th><th>{tr('monitoring.wsLastInbound')}</th>
           </tr></thead>
           <tbody>
-            {filteredRows.map(({ larkAppId, botName, larkConnection: ws }) => (
-              <tr key={larkAppId}>
-                <th scope="row">{botName || larkAppId}</th>
-                <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
-                <td>{ws ? date.format(ws.since) : '—'}</td>
-                <td>{ws?.attempts ?? '—'}</td>
-                <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
-              </tr>
-            ))}
+            {filteredRows.map(({ larkAppId, botName, larkConnection: ws }) => {
+              const displayName = (botName ?? '').trim() || maskLarkAppId(larkAppId);
+              return (
+                <tr key={larkAppId}>
+                  <th scope="row">{displayName}</th>
+                  <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
+                  <td>{ws ? formatSafeDateTime(date, ws.since) : '—'}</td>
+                  <td>{ws?.attempts ?? '—'}</td>
+                  <td>{ws?.lastInboundAt != null ? formatSafeDateTime(date, ws.lastInboundAt) : '—'}</td>
+                </tr>
+              );
+            })}
             {filteredRows.length === 0 ? (
               <tr>
                 <td colSpan={5} className="resource-filter-empty resource-connection-empty">
@@ -395,6 +655,7 @@ function LarkConnectionList({ rows }: { rows: LarkConnectionRow[] }) {
 }
 
 function formatClockTime(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs) || Math.abs(timestampMs) > MAX_SAFE_DATE_MS) return '-';
   try {
     return new Intl.DateTimeFormat(ui.locale, {
       hour: '2-digit',
@@ -402,7 +663,11 @@ function formatClockTime(timestampMs: number): string {
       second: '2-digit',
     }).format(timestampMs);
   } catch {
-    return new Date(timestampMs).toTimeString().slice(0, 8);
+    try {
+      return new Date(timestampMs).toTimeString().slice(0, 8);
+    } catch {
+      return '-';
+    }
   }
 }
 
@@ -634,80 +899,70 @@ export function MonitoringPage({
   const [botIssuesOnly, setBotIssuesOnly] = useState(false);
   const [sessionQuery, setSessionQuery] = useState('');
   const [sessionIssuesOnly, setSessionIssuesOnly] = useState(false);
-  // Monotonic token for replica snapshots: only the latest initiated load may
-  // apply, so a slow poll response cannot overwrite the fresher snapshot
-  // from a post-action refresh (or a later poll).
+  // Independent monotonic tokens per monitoring domain so slow responses or
+  // overlapping refreshes never overwrite fresher snapshots.
+  const resourceLoadSeq = useRef(0);
   const replicaLoadSeq = useRef(0);
-  // Independent monotonic token for cognition telemetry so a slow plugin
-  // scrape never blocks host/bot monitoring or overwrites newer snapshots.
   const cognitionLoadSeq = useRef(0);
-  const disposedRef = useRef(false);
+  const mountedRef = useRef(true);
   const pollInFlightRef = useRef(false);
   const cognitionInFlightRef = useRef(false);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const cognitionAbortRef = useRef<AbortController | null>(null);
+  const mutationAbortRef = useRef<AbortController | null>(null);
   // Always perform the mount load: initial* props only seed first paint and do
   // not include replicas/cluster/cognition, so skipping it would regress the
   // replica panel (same as the pre-interval-control polling effect).
   const hasInitialLoadedRef = useRef(false);
+  const hasValidSnapshotRef = useRef(initialCurrent !== null && initialHistory !== null);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadReplicas = useCallback(async (): Promise<ReplicaPoolApiSnapshot | null> => {
-    try {
-      const res = await fetch('/api/replicas', { cache: 'no-store' });
-      if (!res.ok) return null;
-      const body = await res.json() as ReplicaPoolApiSnapshot;
-      return body && Array.isArray(body.replicas) ? body : null;
-    } catch {
-      return null;
-    }
-  }, []);
+  const loadReplicas = useCallback((signal?: AbortSignal): Promise<FetchJsonResult<ReplicaPoolApiSnapshot>> => (
+    fetchJsonWithStatus<ReplicaPoolApiSnapshot>('/api/replicas', {
+      signal,
+      validate: isValidReplicaPoolSnapshot,
+    })
+  ), []);
 
-  const loadClusterOverview = useCallback(async (): Promise<ClusterOverviewApiSnapshot | null> => {
-    try {
-      const res = await fetch('/api/cluster/overview', { cache: 'no-store' });
-      if (!res.ok) return null;
-      const body = await res.json() as ClusterOverviewApiSnapshot;
-      return body && body.coordinationMode === 'primary' ? body : null;
-    } catch {
-      return null;
-    }
-  }, []);
+  const loadClusterOverview = useCallback((signal?: AbortSignal): Promise<FetchJsonResult<ClusterOverviewApiSnapshot>> => (
+    fetchJsonWithStatus<ClusterOverviewApiSnapshot>('/api/cluster/overview', {
+      signal,
+      validate: isValidClusterOverview,
+    })
+  ), []);
 
-  type CognitionOverviewFetchResult =
-    | { kind: 'ok'; snapshot: CognitionOverviewApiSnapshot }
-    | { kind: 'unauthorized' }
-    | { kind: 'error' };
+  const loadCognitionOverview = useCallback((signal?: AbortSignal): Promise<FetchJsonResult<CognitionOverviewApiSnapshot>> => (
+    fetchJsonWithStatus<CognitionOverviewApiSnapshot>('/api/cognition/overview', {
+      signal,
+      validate: isValidCognitionOverview,
+    })
+  ), []);
 
-  const loadCognitionOverview = useCallback(async (signal?: AbortSignal): Promise<CognitionOverviewFetchResult> => {
-    try {
-      const res = await fetch('/api/cognition/overview', {
-        cache: 'no-store',
-        ...(signal ? { signal } : {}),
-      });
-      if (res.status === 401 || res.status === 403) {
-        return { kind: 'unauthorized' };
-      }
-      if (!res.ok) return { kind: 'error' };
-      const body = await res.json() as Partial<CognitionOverviewApiSnapshot>;
-      return body && body.ok === true && Array.isArray(body.plugins) && Array.isArray(body.degradedPlugins)
-        ? { kind: 'ok', snapshot: body as CognitionOverviewApiSnapshot }
-        : { kind: 'error' };
-    } catch {
-      return { kind: 'error' };
-    }
+  const clearAllAuthState = useCallback(() => {
+    resourceLoadSeq.current += 1;
+    replicaLoadSeq.current += 1;
+    cognitionLoadSeq.current += 1;
+    hasValidSnapshotRef.current = false;
+    setCurrent(null);
+    setHistory(null);
+    setReplicas(null);
+    setClusterOverview(null);
+    setCognitionOverview(null);
+    setResourceDetail(null);
+    setLastRefreshedAt(null);
   }, []);
 
   const loadCognition = useCallback(async () => {
-    if (cognitionInFlightRef.current) return;
+    if (cognitionInFlightRef.current || !mountedRef.current) return;
     cognitionInFlightRef.current = true;
     const seq = ++cognitionLoadSeq.current;
     const controller = new AbortController();
     cognitionAbortRef.current = controller;
     try {
       const result = await loadCognitionOverview(controller.signal);
-      if (disposedRef.current || controller.signal.aborted || seq !== cognitionLoadSeq.current) return;
+      if (!mountedRef.current || controller.signal.aborted || seq !== cognitionLoadSeq.current) return;
       if (result.kind === 'ok') {
-        setCognitionOverview(result.snapshot);
+        setCognitionOverview(result.data);
       } else if (result.kind === 'unauthorized') {
         setCognitionOverview(null);
       }
@@ -720,67 +975,163 @@ export function MonitoringPage({
   }, [loadCognitionOverview]);
 
   const loadSnapshot = useCallback(async () => {
+    const resourceSeq = ++resourceLoadSeq.current;
     const replicaSeq = ++replicaLoadSeq.current;
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
     try {
-      const [currentRes, historyRes, nextReplicas] = await Promise.all([
-        fetch('/api/resources/current', { cache: 'no-store' }),
-        fetch('/api/resources/history?range=3h', { cache: 'no-store' }),
-        loadReplicas(),
+      const [currentRes, historyRes, replicaRes] = await Promise.all([
+        fetchJsonWithStatus<ResourceCurrent>('/api/resources/current', {
+          signal: controller.signal,
+          validate: isValidResourceCurrent,
+        }),
+        fetchJsonWithStatus<ResourceHistory>('/api/resources/history?range=3h', {
+          signal: controller.signal,
+          validate: isValidResourceHistory,
+        }),
+        loadReplicas(controller.signal),
       ]);
-      const [nextCurrent, nextHistory, nextOverview] = await Promise.all([
-        currentRes.json() as Promise<ResourceCurrent>,
-        historyRes.json() as Promise<ResourceHistory>,
-        nextReplicas?.coordinationMode === 'primary' ? loadClusterOverview() : Promise.resolve(null),
-      ]);
-      if (!disposedRef.current) {
-        setCurrent(nextCurrent);
-        setHistory(nextHistory);
-        setLastRefreshedAt(nextCurrent?.sampledAt ?? Date.now());
-        hasInitialLoadedRef.current = true;
-        if (replicaSeq === replicaLoadSeq.current && nextReplicas) {
-          setReplicas(nextReplicas);
-          if (nextReplicas.coordinationMode !== 'primary') {
+
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      if (currentRes.kind === 'unauthorized' || historyRes.kind === 'unauthorized') {
+        if (resourceSeq === resourceLoadSeq.current) {
+          cognitionAbortRef.current?.abort();
+          mutationAbortRef.current?.abort();
+          clearAllAuthState();
+          hasInitialLoadedRef.current = true;
+        }
+        return;
+      }
+
+      const shouldFetchOverview = replicaSeq === replicaLoadSeq.current
+        && replicaRes.kind === 'ok'
+        && replicaRes.data.coordinationMode === 'primary';
+      const overviewRes = shouldFetchOverview
+        ? await loadClusterOverview(controller.signal)
+        : null;
+
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      if (resourceSeq === resourceLoadSeq.current) {
+        if (currentRes.kind === 'ok' && historyRes.kind === 'ok') {
+          hasValidSnapshotRef.current = true;
+          setCurrent(currentRes.data);
+          setHistory(historyRes.data);
+          setLastRefreshedAt(
+            typeof currentRes.data.sampledAt === 'number' && Number.isFinite(currentRes.data.sampledAt)
+              ? currentRes.data.sampledAt
+              : Date.now(),
+          );
+          if (currentRes.data.supported === false) {
+            setResourceDetail(null);
+          }
+          hasInitialLoadedRef.current = true;
+        } else if (currentRes.kind === 'error' || historyRes.kind === 'error') {
+          if (!hasValidSnapshotRef.current) {
+            setCurrent({ supported: false, reason: 'fetch_failed', bots: [], sessions: [] });
+            setHistory({ supported: false, bots: [], sessions: [] });
+            setLastRefreshedAt(Date.now());
+          }
+          hasInitialLoadedRef.current = true;
+        }
+      }
+
+      if (replicaSeq === replicaLoadSeq.current) {
+        if (replicaRes.kind === 'unauthorized') {
+          setReplicas(null);
+          setClusterOverview(null);
+        } else if (replicaRes.kind === 'ok') {
+          setReplicas(replicaRes.data);
+          if (replicaRes.data.coordinationMode !== 'primary') {
             setClusterOverview(null);
-          } else if (nextOverview) {
-            setClusterOverview(nextOverview);
+          } else if (overviewRes?.kind === 'unauthorized') {
+            setClusterOverview(null);
+          } else if (overviewRes?.kind === 'ok') {
+            setClusterOverview(overviewRes.data);
           }
         }
       }
-    } catch {
-      if (!disposedRef.current) {
-        setCurrent({ supported: false, reason: 'fetch_failed', bots: [], sessions: [] });
-        setHistory({ supported: false, bots: [], sessions: [] });
-        setLastRefreshedAt(Date.now());
-        hasInitialLoadedRef.current = true;
+    } finally {
+      if (pollAbortRef.current === controller) {
+        pollAbortRef.current = null;
+      }
+    }
+  }, [clearAllAuthState, loadClusterOverview, loadReplicas]);
+
+  const handleReplicaMutated = useCallback(async () => {
+    if (!mountedRef.current) return;
+    mutationAbortRef.current?.abort();
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
+    const seq = ++replicaLoadSeq.current;
+    try {
+      const nextRes = await loadReplicas(controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || seq !== replicaLoadSeq.current) return;
+
+      if (nextRes.kind === 'unauthorized') {
+        setReplicas(null);
+        setClusterOverview(null);
+        return;
+      }
+      if (nextRes.kind !== 'ok') return;
+
+      const nextOverviewRes = nextRes.data.coordinationMode === 'primary'
+        ? await loadClusterOverview(controller.signal)
+        : null;
+      if (!mountedRef.current || controller.signal.aborted || seq !== replicaLoadSeq.current) return;
+
+      setReplicas(nextRes.data);
+      if (nextRes.data.coordinationMode !== 'primary') {
+        setClusterOverview(null);
+      } else if (nextOverviewRes?.kind === 'unauthorized') {
+        setClusterOverview(null);
+      } else if (nextOverviewRes?.kind === 'ok') {
+        setClusterOverview(nextOverviewRes.data);
+      }
+    } finally {
+      if (mutationAbortRef.current === controller) {
+        mutationAbortRef.current = null;
       }
     }
   }, [loadClusterOverview, loadReplicas]);
 
   const triggerRefresh = useCallback(() => {
+    if (!mountedRef.current) return;
     void loadCognition();
     // A poll/auto load already in flight owns the next refresh; the button is
     // disabled via refreshBusy, so a manual click can never be silently dropped.
     if (pollInFlightRef.current) return;
     pollInFlightRef.current = true;
-    if (!disposedRef.current) setRefreshBusy(true);
+    setRefreshBusy(true);
     void loadSnapshot().finally(() => {
       pollInFlightRef.current = false;
-      if (!disposedRef.current) setRefreshBusy(false);
+      if (mountedRef.current) setRefreshBusy(false);
     });
   }, [loadCognition, loadSnapshot]);
 
   useEffect(() => {
-    disposedRef.current = false;
+    mountedRef.current = true;
     return () => {
-      disposedRef.current = true;
+      mountedRef.current = false;
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
       cognitionAbortRef.current?.abort();
       cognitionAbortRef.current = null;
+      mutationAbortRef.current?.abort();
+      mutationAbortRef.current = null;
       if (copyFeedbackTimerRef.current !== null) {
         clearTimeout(copyFeedbackTimerRef.current);
         copyFeedbackTimerRef.current = null;
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!current || current.supported === false) {
+      setResourceDetail(null);
+    }
+  }, [current]);
 
   useEffect(() => {
     if (!poll) return;
@@ -846,14 +1197,14 @@ export function MonitoringPage({
   const handleCopyDiagnostics = async (anchor?: Element | null) => {
     const summary = buildMonitoringDiagnosticSummary(current, history, { locale: ui.locale });
     const copied = await copyText(summary, tr('monitoring.controls.copyPrompt'), anchor);
-    if (disposedRef.current) return;
+    if (!mountedRef.current) return;
     setCopyState(copied ? 'copied' : 'error');
     if (copyFeedbackTimerRef.current !== null) {
       clearTimeout(copyFeedbackTimerRef.current);
     }
     copyFeedbackTimerRef.current = setTimeout(() => {
       copyFeedbackTimerRef.current = null;
-      if (!disposedRef.current) {
+      if (mountedRef.current) {
         setCopyState('idle');
       }
     }, copied ? 2_500 : 3_500);
@@ -889,7 +1240,9 @@ export function MonitoringPage({
   const sessionFiltersActive = sessionQuery.trim().length > 0 || sessionIssuesOnly;
   const supported = current?.supported !== false;
   const cpuReady = currentCpuReady(current);
-  const effectiveUpdatedAt = Math.max(lastRefreshedAt ?? 0, current?.sampledAt ?? 0) || null;
+  const validLastRefreshed = typeof lastRefreshedAt === 'number' && Number.isFinite(lastRefreshedAt) && Math.abs(lastRefreshedAt) <= MAX_SAFE_DATE_MS ? lastRefreshedAt : 0;
+  const validSampledAt = typeof current?.sampledAt === 'number' && Number.isFinite(current.sampledAt) && Math.abs(current.sampledAt) <= MAX_SAFE_DATE_MS ? current.sampledAt : 0;
+  const effectiveUpdatedAt = Math.max(validLastRefreshed, validSampledAt) || null;
   const chartLabels = {
     hostStartLabel: historyStartLabel(history?.host?.timestamps, current?.sampledAt, tr),
     botmuxStartLabel: historyStartLabel(history?.botmux?.timestamps, current?.sampledAt, tr),
@@ -966,19 +1319,7 @@ export function MonitoringPage({
       <ReplicaPoolPanel
         snapshot={replicas}
         overview={clusterOverview}
-        onMutated={async () => {
-          const seq = ++replicaLoadSeq.current;
-          const next = await loadReplicas();
-          const nextOverview = next?.coordinationMode === 'primary' ? await loadClusterOverview() : null;
-          if (next && seq === replicaLoadSeq.current) {
-            setReplicas(next);
-            if (next.coordinationMode !== 'primary') {
-              setClusterOverview(null);
-            } else if (nextOverview) {
-              setClusterOverview(nextOverview);
-            }
-          }
-        }}
+        onMutated={handleReplicaMutated}
       />
       <CognitionHealthPanel snapshot={cognitionOverview} />
 
@@ -1008,7 +1349,7 @@ export function MonitoringPage({
                   onOpen={() => setResourceDetail({
                     title: tr('monitoring.hostCpu'),
                     value: formatCpuPct(current?.host?.cpuPct, cpuReady),
-                    detail: `load ${Number(current?.host?.load1 ?? 0).toFixed(2)}`,
+                    detail: `load ${formatLoad(current?.host?.load1)}`,
                     chart: {
                       values: history?.host?.cpuPct,
                       timestamps: history?.host?.timestamps,
@@ -1021,7 +1362,7 @@ export function MonitoringPage({
                 >
                   <span>{tr('monitoring.hostCpu')}</span>
                   <strong>{formatCpuPct(current?.host?.cpuPct, cpuReady)}</strong>
-                  <small>load {Number(current?.host?.load1 ?? 0).toFixed(2)}</small>
+                  <small>load {formatLoad(current?.host?.load1)}</small>
                 </ExpandableMetricCard>
                 <ExpandableMetricCard
                   label={tr('monitoring.hostMemory')}
@@ -1045,21 +1386,25 @@ export function MonitoringPage({
                 </ExpandableMetricCard>
                 <ExpandableMetricCard
                   label={tr('monitoring.botmuxRss')}
-                  onOpen={() => setResourceDetail({
-                    title: tr('monitoring.botmuxRss'),
-                    value: formatBytes(current?.botmux?.rssBytes),
-                    detail: current?.botmuxBreakdown
-                      ? `${tr('monitoring.botmuxSelf')} ${formatBytes((current.botmuxBreakdown.daemon.rssBytes ?? 0) + (current.botmuxBreakdown.worker.rssBytes ?? 0))}\n${tr('monitoring.botmuxCli')} ${formatBytes(current.botmuxBreakdown.cli.rssBytes)}`
-                      : formatCpuPct(current?.botmux?.cpuPct, cpuReady),
-                    chart: {
-                      values: history?.botmux?.rssBytes,
-                      timestamps: history?.botmux?.timestamps,
-                      unit: 'bytes',
-                      startLabel: chartLabels.botmuxStartLabel,
-                      endLabel: chartLabels.endLabel,
-                      emptyLabel: chartLabels.emptyLabel,
-                    },
-                  })}
+                  onOpen={() => {
+                    const breakdown = current?.botmuxBreakdown;
+                    const selfRss = finiteNonNegative(breakdown?.daemon?.rssBytes) + finiteNonNegative(breakdown?.worker?.rssBytes);
+                    setResourceDetail({
+                      title: tr('monitoring.botmuxRss'),
+                      value: formatBytes(current?.botmux?.rssBytes),
+                      detail: breakdown
+                        ? `${tr('monitoring.botmuxSelf')} ${formatBytes(selfRss)}\n${tr('monitoring.botmuxCli')} ${formatBytes(breakdown.cli?.rssBytes)}`
+                        : formatCpuPct(current?.botmux?.cpuPct, cpuReady),
+                      chart: {
+                        values: history?.botmux?.rssBytes,
+                        timestamps: history?.botmux?.timestamps,
+                        unit: 'bytes',
+                        startLabel: chartLabels.botmuxStartLabel,
+                        endLabel: chartLabels.endLabel,
+                        emptyLabel: chartLabels.emptyLabel,
+                      },
+                    });
+                  }}
                 >
                   <div className="metric-label-with-help">
                     <span>{tr('monitoring.botmuxRss')}</span>
@@ -1069,11 +1414,11 @@ export function MonitoringPage({
                   {current?.botmuxBreakdown && (
                     <>
                       <small className="metric-breakdown">
-                        {tr('monitoring.botmuxSelf')} {formatBytes((current.botmuxBreakdown.daemon.rssBytes ?? 0) + (current.botmuxBreakdown.worker.rssBytes ?? 0))}
-                        <span className="metric-breakdown-detail"> ({tr('monitoring.botmuxDaemon')} {formatBytes(current.botmuxBreakdown.daemon.rssBytes)} · {tr('monitoring.botmuxWorker')} {formatBytes(current.botmuxBreakdown.worker.rssBytes)})</span>
+                        {tr('monitoring.botmuxSelf')} {formatBytes(finiteNonNegative(current.botmuxBreakdown.daemon?.rssBytes) + finiteNonNegative(current.botmuxBreakdown.worker?.rssBytes))}
+                        <span className="metric-breakdown-detail"> ({tr('monitoring.botmuxDaemon')} {formatBytes(current.botmuxBreakdown.daemon?.rssBytes)} · {tr('monitoring.botmuxWorker')} {formatBytes(current.botmuxBreakdown.worker?.rssBytes)})</span>
                       </small>
                       <small className="metric-breakdown">
-                        {tr('monitoring.botmuxCli')} {formatBytes(current.botmuxBreakdown.cli.rssBytes)}
+                        {tr('monitoring.botmuxCli')} {formatBytes(current.botmuxBreakdown.cli?.rssBytes)}
                       </small>
                     </>
                   )}
@@ -1104,7 +1449,7 @@ export function MonitoringPage({
                   onOpen={() => setResourceDetail({
                     title: tr('monitoring.trendHostCpu'),
                     value: formatPct(lastFiniteValue(history?.host?.cpuPct)),
-                    detail: `load ${Number(current?.host?.load1 ?? 0).toFixed(2)}`,
+                    detail: `load ${formatLoad(current?.host?.load1)}`,
                     chart: {
                       values: history?.host?.cpuPct,
                       timestamps: history?.host?.timestamps,
