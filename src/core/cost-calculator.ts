@@ -93,6 +93,18 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
    *  kept. The ledger boundary withholds the positive delta while this is set;
    *  the next fresh read retries recovery. Internal non-enumerable signal. */
   modelRecoveryIncomplete?: boolean;
+  /** Non-enumerable ledger boundary: at least one positive Claude message.id
+   *  group is still replaceable by its terminal settlement. Durable consumers
+   *  must keep their previous baseline until every contributing group is final. */
+  claudeProvisional?: true;
+  /** Non-enumerable stable view with every provisional group removed. Other
+   *  final groups remain independently recordable while an aborted placeholder
+   *  stays unresolved. Null means the transcript has no stable usage yet. */
+  claudeStableUsage?: SessionTokenUsage | null;
+  /** Non-enumerable parser-owned state used to replay a legacy first-wins
+   *  baseline prefix during one-time ledger migration. Use
+   *  legacyClaudeMigrationDelta rather than reading this opaque value. */
+  claudeLegacyState?: unknown;
 }
 
 /** Latest Context Usage reported by the Agent CLI. A missing window means the
@@ -398,24 +410,47 @@ interface TokenUsageAggregate {
    * first row being kept. Keyed by `message.id`; absent for other dialects.
    */
   claudeMessages: Map<string, ClaudeMessageContribution>;
+  /** Id-less rows remain additive in both legacy and replacement semantics;
+   *  retain their fold ordinals for legacy baseline prefix matching. */
+  claudeIdlessMessages: Array<{ ordinal: number; contribution: ClaudeMessageTokenBuckets }>;
   /** Distinct positive-usage Claude messages whose winning row has no
    *  attributable model. Counted (not a monotonic latch) so a later attributed
    *  settlement row can clear the placeholder's unattributed state. */
   claudeUnattributedMessages: number;
 }
 
-/** The winning folded usage contribution of one Claude `message.id` group. */
-interface ClaudeMessageContribution {
+interface ClaudeMessageTokenBuckets {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreateTokens: number;
+}
+
+/** The winning folded usage contribution of one Claude `message.id` group. */
+interface ClaudeMessageContribution extends ClaudeMessageTokenBuckets {
   /** Resolved execution model ('' when the row carried none / `<synthetic>`). */
   model: string;
   /** At least one token bucket was positive on the winning row. */
   positive: boolean;
   /** Winning row carried a non-empty `stop_reason` (terminal settlement). */
   terminal: boolean;
+  /** Explicit proxy message_start placeholder whose full-context input must
+   *  not become a durable ledger baseline before its settlement arrives. */
+  provisional: boolean;
+  /** Fold ordinal of the first row, preserved across every replacement. */
+  firstOrdinal: number;
+  /** First row seen for this id, retained after any replacement. This is the
+   *  contribution a legacy first-wins ledger baseline would have included. */
+  first?: ClaudeMessageTokenBuckets;
+}
+
+function claudeMessageTokenBuckets(c: ClaudeMessageTokenBuckets): ClaudeMessageTokenBuckets {
+  return {
+    inputTokens: c.inputTokens,
+    outputTokens: c.outputTokens,
+    cacheReadTokens: c.cacheReadTokens,
+    cacheCreateTokens: c.cacheCreateTokens,
+  };
 }
 
 /** Per-CLI transcript dialect. Each kind only counts the events that dialect
@@ -505,6 +540,7 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     turnOutputTokens: 0,
     reasoningEffort: '',
     claudeMessages: new Map(),
+    claudeIdlessMessages: [],
     claudeUnattributedMessages: 0,
   };
 }
@@ -632,6 +668,9 @@ function foldClaudeLine(agg: TokenUsageAggregate, entry: any): void {
     model: entryModel,
     positive: hasPositiveUsage,
     terminal: claudeRowIsTerminal(entry),
+    provisional: msg?.stop_reason === null && inputTokens > 0
+      && outputTokens === 0 && cacheReadTokens === 0 && cacheCreateTokens === 0,
+    firstOrdinal: agg.lineOrdinal,
   };
 
   const messageId = typeof msg.id === 'string' ? msg.id : '';
@@ -643,23 +682,27 @@ function foldClaudeLine(agg: TokenUsageAggregate, entry: any): void {
       return;
     }
     const previousModel = existing?.model ?? '';
+    const winning = existing
+      ? { ...contribution, firstOrdinal: existing.firstOrdinal, first: existing.first ?? claudeMessageTokenBuckets(existing) }
+      : contribution;
     if (existing) {
       // Reverse the previous group contribution before folding the winner so
       // placeholder input and settlement cache reads replace rather than add.
       applyClaudeMessageContribution(agg, existing, -1);
     }
-    applyClaudeMessageContribution(agg, contribution, 1);
+    applyClaudeMessageContribution(agg, winning, 1);
     if (previousModel && agg.model === previousModel && !agg.modelTotals.has(previousModel)) {
       // The session's first attributed model was the placeholder's and the
       // settlement re-attributed the same group to another model (or none).
       // Reconcile the first-model latch so it cannot name a bucket that the
       // group replacement removed while other messages keep an earlier model.
-      agg.model = contribution.model;
+      agg.model = winning.model;
     }
-    agg.claudeMessages.set(messageId, contribution);
+    agg.claudeMessages.set(messageId, winning);
     if (!existing) agg.turns++;
   } else {
     // Rows without a message.id carry no dedupe key: keep counting each line.
+    agg.claudeIdlessMessages.push({ ordinal: agg.lineOrdinal, contribution: claudeMessageTokenBuckets(contribution) });
     applyClaudeMessageContribution(agg, contribution, 1);
     agg.turns++;
   }
@@ -1078,7 +1121,7 @@ function readTokenUsageAggregate(path: string, kind: UsageKind): TokenUsageAggre
   return agg;
 }
 
-function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage | null {
+function finalizeTokenUsage(aggregate: TokenUsageAggregate, includeClaudeMetadata = true): SessionTokenUsage | null {
   const { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns, latestCodexUsage } = aggregate;
   if (latestCodexUsage) {
     const modelAttributionIncomplete = aggregate.modelAttributionIncomplete
@@ -1106,13 +1149,115 @@ function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage |
     if (models) result.models = models;
     else result.modelAttributionIncomplete = true;
   }
+  if (includeClaudeMetadata) {
+    const provisional = [...aggregate.claudeMessages.entries()].filter(([, group]) => group.provisional);
+    let stableAggregate = aggregate;
+    if (provisional.length > 0) {
+      stableAggregate = cloneAggregate(aggregate);
+      for (const [messageId, group] of provisional) {
+        applyClaudeMessageContribution(stableAggregate, group, -1);
+        stableAggregate.claudeMessages.delete(messageId);
+        stableAggregate.turns = Math.max(0, stableAggregate.turns - 1);
+      }
+      if (stableAggregate.model && !stableAggregate.modelTotals.has(stableAggregate.model)) {
+        stableAggregate.model = stableAggregate.modelTotals.values().next().value?.model ?? '';
+      }
+      setInternalUsageField(result, 'claudeProvisional', true);
+      const stableResult = finalizeTokenUsage(stableAggregate, false);
+      if (stableResult) {
+        setInternalUsageField(stableResult, 'claudeLegacyState', {
+          groups: stableAggregate.claudeMessages,
+          idless: stableAggregate.claudeIdlessMessages,
+        });
+      }
+      setInternalUsageField(result, 'claudeStableUsage', stableResult);
+    }
+    // Parser-owned state remains opaque to the ledger. Stable views above own a
+    // clone, so later incremental folds cannot change an already emitted view.
+    setInternalUsageField(result, 'claudeLegacyState', {
+      groups: aggregate.claudeMessages,
+      idless: aggregate.claudeIdlessMessages,
+    });
+  }
   return result;
+}
+
+const CLAUDE_TOKEN_BUCKET_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
+
+type ClaudeLegacyState = {
+  groups: ReadonlyMap<string, ClaudeMessageContribution>;
+  idless: ReadonlyArray<{ ordinal: number; contribution: ClaudeMessageTokenBuckets }>;
+};
+
+/**
+ * Reconcile a pre-replacement (first `message.id` wins) ledger baseline with
+ * the current whole-group aggregate without writing negative usage rows.
+ *
+ * The old baseline is located at an exact additive prefix of the legacy event
+ * stream. Groups in that prefix were already billed at their first row: retain
+ * negative corrections as immutable history and emit only positive corrections.
+ * Groups after the prefix are new: bill their final winning row, never their
+ * provisional first row. Id-less rows after the prefix remain additive.
+ *
+ * `undefined` means this is not a Claude parser result; `null` means no exact
+ * legacy prefix exists (rotation/clear or an unrelated baseline), so the caller
+ * must keep its ordinary reset semantics.
+ */
+export function legacyClaudeMigrationDelta(
+  usage: SessionTokenUsage,
+  baseline: ClaudeMessageTokenBuckets,
+): ClaudeMessageTokenBuckets | null | undefined {
+  const state = usage.claudeLegacyState as ClaudeLegacyState | undefined;
+  if (!state) return undefined;
+  if (usage.claudeProvisional) return null;
+  const target = claudeMessageTokenBuckets(baseline);
+  if (CLAUDE_TOKEN_BUCKET_KEYS.some(key => !Number.isFinite(target[key]) || target[key] < 0)) return null;
+  const events = [
+    ...[...state.groups.values()].map(group => ({
+      ordinal: group.firstOrdinal,
+      contribution: group.first ?? claudeMessageTokenBuckets(group),
+    })),
+    ...state.idless,
+  ].sort((a, b) => a.ordinal - b.ordinal);
+  const running = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 };
+  const equalsTarget = () => CLAUDE_TOKEN_BUCKET_KEYS.every(key => running[key] === target[key]);
+  let prefixOrdinal = 0;
+  let matched = equalsTarget();
+  for (const event of events) {
+    if (!Number.isSafeInteger(event.ordinal) || event.ordinal <= 0
+      || CLAUDE_TOKEN_BUCKET_KEYS.some(key => !Number.isFinite(event.contribution[key]) || event.contribution[key] < 0)) return null;
+    for (const key of CLAUDE_TOKEN_BUCKET_KEYS) running[key] += event.contribution[key];
+    if (equalsTarget()) {
+      matched = true;
+      prefixOrdinal = event.ordinal;
+    }
+    if (CLAUDE_TOKEN_BUCKET_KEYS.some(key => running[key] > target[key])) break;
+  }
+  if (!matched) return null;
+
+  const delta = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 };
+  for (const group of state.groups.values()) {
+    const winning = claudeMessageTokenBuckets(group);
+    if (CLAUDE_TOKEN_BUCKET_KEYS.some(key => !Number.isFinite(winning[key]) || winning[key] < 0)) return null;
+    const first = group.first ?? winning;
+    if (group.firstOrdinal <= prefixOrdinal) {
+      for (const key of CLAUDE_TOKEN_BUCKET_KEYS) delta[key] += Math.max(0, winning[key] - first[key]);
+    } else {
+      for (const key of CLAUDE_TOKEN_BUCKET_KEYS) delta[key] += winning[key];
+    }
+  }
+  for (const row of state.idless) {
+    if (row.ordinal <= prefixOrdinal) continue;
+    for (const key of CLAUDE_TOKEN_BUCKET_KEYS) delta[key] += row.contribution[key];
+  }
+  return delta;
 }
 
 function setInternalUsageField(
   usage: SessionTokenUsage,
-  key: 'nativeOffset' | 'nativeDev' | 'nativeIno' | 'nativeModelOffset' | 'modelRecoveryIncomplete',
-  value: number | boolean,
+  key: 'nativeOffset' | 'nativeDev' | 'nativeIno' | 'nativeModelOffset' | 'modelRecoveryIncomplete'
+    | 'claudeProvisional' | 'claudeStableUsage' | 'claudeLegacyState',
+  value: unknown,
 ): void {
   Object.defineProperty(usage, key, { value, enumerable: false, configurable: true });
 }
@@ -1209,6 +1354,7 @@ function cloneAggregate(agg: TokenUsageAggregate): TokenUsageAggregate {
     modelTotals: new Map(agg.modelTotals),
     compactionBoundaries: [...agg.compactionBoundaries],
     claudeMessages: new Map(agg.claudeMessages),
+    claudeIdlessMessages: [...agg.claudeIdlessMessages],
   };
 }
 
