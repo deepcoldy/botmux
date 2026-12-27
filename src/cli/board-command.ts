@@ -3,9 +3,13 @@
  * 发给本 bot 的 daemon（看板唯一写入方）。选项和关联原样传 spec 字符串，由 daemon 统一解析，
  * 两边的报错口径一致。
  */
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, statSync } from 'node:fs';
 import { basename, extname } from 'node:path';
-import { DASHBOARD_IMAGE_MAX_BYTES } from '../core/dashboard-images.js';
+import {
+  DASHBOARD_IMAGE_MAX_BYTES,
+  DASHBOARD_IMAGE_MAX_COUNT,
+  DASHBOARD_IMAGE_MAX_TOTAL_BYTES,
+} from '../core/dashboard-images.js';
 import {
   BOARD_EXPLAINER_MIME_BY_EXT,
   BOARD_EXPLAINERS_PER_ATTACH,
@@ -17,6 +21,7 @@ import {
 import { boardCheckStatus, boardIdleTooLong, boardLastActivity, nestBoardList, readyToWrapUp, type ChildStats } from '../core/decision-board/overview.js';
 import { summarizeBoardSteps, type BoardStep, type BoardStepSummary } from '../core/decision-board/steps.js';
 import { t } from '../i18n/index.js';
+import { readBoundedFileSync } from '../utils/bounded-file.js';
 
 const MB = 1024 * 1024;
 
@@ -118,7 +123,7 @@ function tokenize(args: string[]): Tokens | { error: string } {
       const eq = arg.indexOf('=');
       const name = eq > 0 ? arg.slice(0, eq) : arg;
       if (BOOL_FLAGS.has(name)) {
-        if (name === '--receipt' && eq > 0) return { error: '--receipt 不接受值' };
+        if (eq > 0) return { error: `${name} 不接受值` };
         bools.add(name);
         continue;
       }
@@ -285,17 +290,135 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
   };
 }
 
+type BoundedFileReadError = 'unreadable' | 'not-file' | 'empty' | 'too-large' | 'total-too-large' | 'changed';
+
+/**
+ * 单句柄非阻塞打开 + fstat 验普通文件 + 有界读取：消除 stat→readFile TOCTOU、
+ * 目录 EISDIR 崩溃以及 POSIX FIFO / 字符设备同步阻塞或无界读取 OOM。
+ */
+function readRegularFileBounded(
+  path: string,
+  maxBytes: number,
+  maxTotalRemaining?: number,
+): { ok: true; bytes: Buffer } | { ok: false; kind: BoundedFileReadError } {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'EISDIR') return { ok: false, kind: 'not-file' };
+    return { ok: false, kind: 'unreadable' };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return { ok: false, kind: 'not-file' };
+    if (stat.size === 0) return { ok: false, kind: 'empty' };
+    if (stat.size > maxBytes) return { ok: false, kind: 'too-large' };
+    if (maxTotalRemaining !== undefined && stat.size > maxTotalRemaining) {
+      return { ok: false, kind: 'total-too-large' };
+    }
+    const limit = maxTotalRemaining === undefined ? maxBytes : Math.min(maxBytes, maxTotalRemaining);
+    const bytes = readBoundedFileSync(fd, limit);
+    if (!bytes) {
+      const currentSize = fstatSync(fd).size;
+      if (currentSize > maxBytes) return { ok: false, kind: 'too-large' };
+      if (maxTotalRemaining !== undefined && currentSize > maxTotalRemaining) {
+        return { ok: false, kind: 'total-too-large' };
+      }
+      return { ok: false, kind: 'changed' };
+    }
+    if (bytes.length === 0) return { ok: false, kind: 'empty' };
+    return { ok: true, bytes };
+  } catch {
+    return { ok: false, kind: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function formatImageReadError(kind: BoundedFileReadError, path: string): string {
+  switch (kind) {
+    case 'not-file': return `不是普通文件：${path}`;
+    case 'empty': return `文件是空的：${path}`;
+    case 'too-large': return `图片超过 ${DASHBOARD_IMAGE_MAX_BYTES / MB}MB：${path}`;
+    case 'total-too-large': return `图片总大小超过 ${DASHBOARD_IMAGE_MAX_TOTAL_BYTES / MB}MB：${path}`;
+    case 'changed': return `文件在读取时发生变化或超过大小限制：${path}`;
+    default: return `读不到文件：${path}`;
+  }
+}
+
+function formatExplainerReadError(kind: BoundedFileReadError, mime: string, path: string): string {
+  switch (kind) {
+    case 'not-file': return `不是普通文件：${path}`;
+    case 'empty': return `文件是空的：${path}`;
+    case 'too-large':
+    case 'total-too-large': return boardExplainerTooLargeText(mime, path);
+    case 'changed': return `文件在读取时发生变化或超过大小限制：${path}`;
+    default: return `读不到文件：${path}`;
+  }
+}
+
 /** 读截图文件 → `{name, mimeType, dataBase64}`；只认扩展名，文件头由 daemon 再验一次。 */
-export function readBoardAttachFiles(paths: string[], read: (p: string) => Buffer = p => readFileSync(p),
-  size: (p: string) => number = p => statSync(p).size): { ok: true; files: Array<{ name: string; mimeType: string; dataBase64: string }> } | { ok: false; error: string } {
+export function readBoardAttachFiles(
+  paths: string[],
+  read?: (p: string) => Buffer,
+  size?: (p: string) => number,
+): { ok: true; files: Array<{ name: string; mimeType: string; dataBase64: string }> } | { ok: false; error: string } {
+  if (paths.length > DASHBOARD_IMAGE_MAX_COUNT) {
+    return { ok: false, error: `一次最多附 ${DASHBOARD_IMAGE_MAX_COUNT} 张图片，分几次 attach` };
+  }
+  const useDefaultFs = read === undefined && size === undefined;
   const files: Array<{ name: string; mimeType: string; dataBase64: string }> = [];
+  let totalBytes = 0;
   for (const p of paths) {
     const mimeType = IMAGE_MIME[extname(p).toLowerCase()];
     if (!mimeType) return { ok: false, error: `只支持 png / jpg / gif / webp：${p}` };
-    let bytes: number;
-    try { bytes = size(p); } catch { return { ok: false, error: `读不到文件：${p}` }; }
-    if (bytes > DASHBOARD_IMAGE_MAX_BYTES) return { ok: false, error: `图片超过 10MB：${p}` };
-    files.push({ name: basename(p), mimeType, dataBase64: read(p).toString('base64') });
+    const remaining = DASHBOARD_IMAGE_MAX_TOTAL_BYTES - totalBytes;
+    let data: Buffer;
+    let countedBytes: number;
+    if (useDefaultFs) {
+      const res = readRegularFileBounded(p, DASHBOARD_IMAGE_MAX_BYTES, remaining);
+      if (!res.ok) return { ok: false, error: formatImageReadError(res.kind, p) };
+      data = res.bytes;
+      countedBytes = data.length;
+    } else {
+      let bytes: number;
+      try {
+        if (size) {
+          bytes = size(p);
+        } else {
+          const st = statSync(p);
+          if (!st.isFile()) return { ok: false, error: `不是普通文件：${p}` };
+          bytes = st.size;
+        }
+      } catch {
+        return { ok: false, error: `读不到文件：${p}` };
+      }
+      if (!Number.isFinite(bytes) || bytes < 0) return { ok: false, error: `读不到文件：${p}` };
+      if (bytes === 0) return { ok: false, error: `文件是空的：${p}` };
+      if (bytes > DASHBOARD_IMAGE_MAX_BYTES) {
+        return { ok: false, error: `图片超过 ${DASHBOARD_IMAGE_MAX_BYTES / MB}MB：${p}` };
+      }
+      if (bytes > remaining) {
+        return { ok: false, error: `图片总大小超过 ${DASHBOARD_IMAGE_MAX_TOTAL_BYTES / MB}MB：${p}` };
+      }
+      if (read) {
+        data = read(p);
+      } else {
+        const res = readRegularFileBounded(p, DASHBOARD_IMAGE_MAX_BYTES, remaining);
+        if (!res.ok) return { ok: false, error: formatImageReadError(res.kind, p) };
+        data = res.bytes;
+      }
+      if (data.length === 0) return { ok: false, error: `文件是空的：${p}` };
+      if (data.length > DASHBOARD_IMAGE_MAX_BYTES) {
+        return { ok: false, error: `图片超过 ${DASHBOARD_IMAGE_MAX_BYTES / MB}MB：${p}` };
+      }
+      countedBytes = Math.max(bytes, data.length);
+      if (countedBytes > remaining) {
+        return { ok: false, error: `图片总大小超过 ${DASHBOARD_IMAGE_MAX_TOTAL_BYTES / MB}MB：${p}` };
+      }
+    }
+    totalBytes += countedBytes;
+    files.push({ name: basename(p), mimeType, dataBase64: data.toString('base64') });
   }
   return { ok: true, files };
 }
@@ -313,6 +436,9 @@ export function splitBoardAttachPaths(paths: string[]): { ok: true; images: stri
     else if (BOARD_EXPLAINER_MIME_BY_EXT[ext]) explainers.push(p);
     else return { ok: false, error: `只支持截图（png / jpg / gif / webp）、说明页（.html）和视频（.mp4 / .webm）：${p}` };
   }
+  if (images.length > DASHBOARD_IMAGE_MAX_COUNT) {
+    return { ok: false, error: `一次最多附 ${DASHBOARD_IMAGE_MAX_COUNT} 张图片，分几次 attach` };
+  }
   if (explainers.length > BOARD_EXPLAINERS_PER_ATTACH) {
     return { ok: false, error: `一次最多附 ${BOARD_EXPLAINERS_PER_ATTACH} 个说明页 / 视频，分几次 attach` };
   }
@@ -322,17 +448,52 @@ export function splitBoardAttachPaths(paths: string[]): { ok: true; images: stri
 export interface BoardExplainerFile { name: string; mime: string; bytes: Buffer }
 
 /** 读说明页 / 视频：只认扩展名和大小，文件头和 HTML 写法由 daemon 再验。 */
-export function readBoardExplainerFiles(paths: string[], read: (p: string) => Buffer = p => readFileSync(p),
-  size: (p: string) => number = p => statSync(p).size): { ok: true; files: BoardExplainerFile[] } | { ok: false; error: string } {
+export function readBoardExplainerFiles(
+  paths: string[],
+  read?: (p: string) => Buffer,
+  size?: (p: string) => number,
+): { ok: true; files: BoardExplainerFile[] } | { ok: false; error: string } {
+  if (paths.length > BOARD_EXPLAINERS_PER_ATTACH) {
+    return { ok: false, error: `一次最多附 ${BOARD_EXPLAINERS_PER_ATTACH} 个说明页 / 视频，分几次 attach` };
+  }
+  const useDefaultFs = read === undefined && size === undefined;
   const files: BoardExplainerFile[] = [];
   for (const p of paths) {
     const mime = BOARD_EXPLAINER_MIME_BY_EXT[extname(p).toLowerCase()];
     if (!mime) return { ok: false, error: `说明页只支持 .html，视频只支持 .mp4 / .webm：${p}` };
-    let bytes: number;
-    try { bytes = size(p); } catch { return { ok: false, error: `读不到文件：${p}` }; }
-    if (bytes > boardExplainerMaxBytes(mime)) return { ok: false, error: boardExplainerTooLargeText(mime, p) };
-    if (bytes === 0) return { ok: false, error: `文件是空的：${p}` };
-    files.push({ name: basename(p), mime, bytes: read(p) });
+    const maxBytes = boardExplainerMaxBytes(mime);
+    let data: Buffer;
+    if (useDefaultFs) {
+      const res = readRegularFileBounded(p, maxBytes);
+      if (!res.ok) return { ok: false, error: formatExplainerReadError(res.kind, mime, p) };
+      data = res.bytes;
+    } else {
+      let bytes: number;
+      try {
+        if (size) {
+          bytes = size(p);
+        } else {
+          const st = statSync(p);
+          if (!st.isFile()) return { ok: false, error: `不是普通文件：${p}` };
+          bytes = st.size;
+        }
+      } catch {
+        return { ok: false, error: `读不到文件：${p}` };
+      }
+      if (!Number.isFinite(bytes) || bytes < 0) return { ok: false, error: `读不到文件：${p}` };
+      if (bytes > maxBytes) return { ok: false, error: boardExplainerTooLargeText(mime, p) };
+      if (bytes === 0) return { ok: false, error: `文件是空的：${p}` };
+      if (read) {
+        data = read(p);
+      } else {
+        const res = readRegularFileBounded(p, maxBytes);
+        if (!res.ok) return { ok: false, error: formatExplainerReadError(res.kind, mime, p) };
+        data = res.bytes;
+      }
+      if (data.length > maxBytes) return { ok: false, error: boardExplainerTooLargeText(mime, p) };
+      if (data.length === 0) return { ok: false, error: `文件是空的：${p}` };
+    }
+    files.push({ name: basename(p), mime, bytes: data });
   }
   return { ok: true, files };
 }

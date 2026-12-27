@@ -1,8 +1,13 @@
 /**
  * `botmux board` 的参数解析、截图读取与人读输出。
  */
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BOARD_ACTIONS, formatBoardResult, parseBoardArgs, readBoardAttachFiles } from '../src/cli/board-command.js';
+import { DASHBOARD_IMAGE_MAX_BYTES, DASHBOARD_IMAGE_MAX_COUNT, DASHBOARD_IMAGE_MAX_TOTAL_BYTES } from '../src/core/dashboard-images.js';
 import { stewardGuidePreset } from '../src/core/decision-board/model.js';
 import { validateMentionDecision } from '../src/services/send-policy.js';
 
@@ -158,20 +163,134 @@ describe('parseBoardArgs', () => {
 
   it('未知参数、不支持的组合、缺值都拒绝', () => {
     expect(parseBoardArgs(['list', '--verbose'])).toMatchObject({ ok: false });
+    expect(parseBoardArgs(['list', '--all=foo'])).toEqual({ ok: false, error: '未知参数: --all' });
     expect(parseBoardArgs(['list', '--view', 'nope'])).toMatchObject({ ok: false });
     expect(parseBoardArgs(['show'])).toMatchObject({ ok: false });
     expect(parseBoardArgs(['add', 't', '--key'])).toMatchObject({ ok: false });
     expect(parseBoardArgs(['pending', '--key', 'x'])).toMatchObject({ ok: false });
     expect(parseBoardArgs(['frobnicate'])).toMatchObject({ ok: false });
   });
+
+  it.each([
+    ['--json=false', ['list', '--json=false']],
+    ['--json=', ['list', '--json=']],
+    ['--help=false', ['list', '--help=false']],
+    ['-h=1', ['list', '-h=1']],
+    ['--clear-ask=false', ['set', '3', '--clear-ask=false']],
+    ['--clear-steps=0', ['set', '3', '--clear-steps=0']],
+    ['--dismiss-hint=false', ['set', '3', '--dismiss-hint=false']],
+    ['--allow-unverified-chat=0', ['add', 't', '--no-chat', 'r', '--allow-unverified-chat=0']],
+    ['--handled=false', ['history', '5', '已处理', '--handled=false']],
+    ['--receipt=true', ['history', '5', '已报', '--receipt=true']],
+  ] as const)('布尔标志拒绝非法赋值：%s', (expr, argv) => {
+    const flag = expr.split('=')[0]!;
+    expect(parseBoardArgs([...argv])).toEqual({ ok: false, error: `${flag} 不接受值` });
+  });
 });
 
 describe('readBoardAttachFiles', () => {
-  it('按扩展名定 MIME，超过 10MB 或不是图片的拒绝', () => {
+  const MB = 1024 * 1024;
+
+  it('按扩展名定 MIME，超过 10MB、空文件或不是图片的拒绝', () => {
     const ok = readBoardAttachFiles(['/x/a.PNG'], () => Buffer.from('abc'), () => 3);
     expect(ok).toEqual({ ok: true, files: [{ name: 'a.PNG', mimeType: 'image/png', dataBase64: Buffer.from('abc').toString('base64') }] });
     expect(readBoardAttachFiles(['/x/a.svg'], () => Buffer.alloc(0), () => 1)).toMatchObject({ ok: false });
-    expect(readBoardAttachFiles(['/x/a.png'], () => Buffer.alloc(0), () => 11 * 1024 * 1024)).toMatchObject({ ok: false });
+    expect(readBoardAttachFiles(['/x/a.png'], () => Buffer.alloc(0), () => DASHBOARD_IMAGE_MAX_BYTES + 1)).toMatchObject({ ok: false });
+    const neverRead = () => { throw new Error('空文件不该被读'); };
+    expect(readBoardAttachFiles(['/x/empty.png'], neverRead, () => 0)).toEqual({ ok: false, error: '文件是空的：/x/empty.png' });
+  });
+
+  it('超过 8 张图片立即中止，不触发任何读盘', () => {
+    const eight = Array.from({ length: DASHBOARD_IMAGE_MAX_COUNT }, (_, i) => `/x/${i}.png`);
+    expect(readBoardAttachFiles(eight, () => Buffer.from('x'), () => 1).ok).toBe(true);
+
+    const nine = [...eight, '/x/8.png'];
+    const never = () => { throw new Error('超数量不该触碰文件'); };
+    expect(readBoardAttachFiles(nine, never, never)).toEqual({
+      ok: false,
+      error: `一次最多附 ${DASHBOARD_IMAGE_MAX_COUNT} 张图片，分几次 attach`,
+    });
+  });
+
+  it('总大小超过 25MB 立即中止，超限及后续图片均不再读盘', () => {
+    const readCalls: string[] = [];
+    const sizeCalls: string[] = [];
+    const sizes: Record<string, number> = {
+      'a.png': 10 * MB,
+      'b.png': 10 * MB,
+      'c.png': 5 * MB,
+      'd.png': 6 * MB,
+      'e.png': 1,
+    };
+    const readStub = (p: string) => { readCalls.push(p); return Buffer.from('img'); };
+    const sizeStub = (p: string) => { sizeCalls.push(p); return sizes[p]!; };
+
+    // 10 + 10 + 5 = 25MB 正好放行。
+    expect(readBoardAttachFiles(['a.png', 'b.png', 'c.png'], readStub, sizeStub).ok).toBe(true);
+    expect(readCalls).toEqual(['a.png', 'b.png', 'c.png']);
+
+    // 10 + 10 + 6 = 26MB > 25MB：第 3 张被拦截且不读内容，第 4 张连 size 都不调。
+    readCalls.length = 0;
+    sizeCalls.length = 0;
+    const over = readBoardAttachFiles(['a.png', 'b.png', 'd.png', 'e.png'], readStub, sizeStub);
+    expect(over).toEqual({
+      ok: false,
+      error: `图片总大小超过 ${DASHBOARD_IMAGE_MAX_TOTAL_BYTES / MB}MB：d.png`,
+    });
+    expect(readCalls).toEqual(['a.png', 'b.png']);
+    expect(sizeCalls).toEqual(['a.png', 'b.png', 'd.png']);
+  });
+
+  it('默认文件系统路径：正常读普通文件，拒绝空文件、超限、目录与真实 POSIX FIFO 且不挂死', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-board-attach-'));
+    try {
+      const normal = join(dir, 'ok.png');
+      writeFileSync(normal, Buffer.from('png-bytes'));
+      expect(readBoardAttachFiles([normal])).toEqual({
+        ok: true,
+        files: [{ name: 'ok.png', mimeType: 'image/png', dataBase64: Buffer.from('png-bytes').toString('base64') }],
+      });
+
+      const empty = join(dir, 'empty.png');
+      writeFileSync(empty, Buffer.alloc(0));
+      expect(readBoardAttachFiles([empty])).toEqual({ ok: false, error: `文件是空的：${empty}` });
+
+      const missing = join(dir, 'missing.png');
+      expect(readBoardAttachFiles([missing])).toEqual({ ok: false, error: `读不到文件：${missing}` });
+
+      const tooLarge = join(dir, 'huge.png');
+      writeFileSync(tooLarge, Buffer.alloc(0));
+      truncateSync(tooLarge, DASHBOARD_IMAGE_MAX_BYTES + 1);
+      expect(readBoardAttachFiles([tooLarge])).toEqual({ ok: false, error: `图片超过 10MB：${tooLarge}` });
+
+      // 真实磁盘总字节超 25MB（10MB + 10MB + 6MB 稀疏文件）：第 3 张在 fstat 阶段被拦截。
+      const p1 = join(dir, 'p1.png');
+      const p2 = join(dir, 'p2.png');
+      const p3 = join(dir, 'p3.png');
+      for (const [p, sz] of [[p1, 10 * MB], [p2, 10 * MB], [p3, 6 * MB]] as const) {
+        writeFileSync(p, Buffer.alloc(0));
+        truncateSync(p, sz);
+      }
+      expect(readBoardAttachFiles([p1, p2, p3])).toEqual({ ok: false, error: `图片总大小超过 25MB：${p3}` });
+
+      // 目录不能抛未捕获 EISDIR，应返回清晰错误。
+      const subDir = join(dir, 'folder.png');
+      mkdirSync(subDir);
+      expect(readBoardAttachFiles([subDir])).toEqual({ ok: false, error: `不是普通文件：${subDir}` });
+
+      // 真实 POSIX FIFO（无写端）：必须以 O_NONBLOCK 立即拒绝而非同步阻塞挂死。
+      if (process.platform !== 'win32') {
+        const fifo = join(dir, 'pipe.png');
+        const mk = spawnSync('mkfifo', [fifo]);
+        expect(mk.status).toBe(0);
+        const start = Date.now();
+        const res = readBoardAttachFiles([fifo]);
+        expect(Date.now() - start).toBeLessThan(1000);
+        expect(res).toEqual({ ok: false, error: `不是普通文件：${fifo}` });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1,6 +1,10 @@
 /**
  * `botmux board attach` 附图文说明的 CLI 侧：按扩展名分流、大小上限和报错文案、人读输出。
  */
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { formatBoardResult, readBoardAttachFiles, readBoardExplainerFiles, splitBoardAttachPaths } from '../src/cli/board-command.js';
 
@@ -19,10 +23,14 @@ describe('splitBoardAttachPaths', () => {
     });
   });
 
-  it('一次最多 4 个说明页 / 视频，截图不计入', () => {
-    expect(splitBoardAttachPaths(['1.html', '2.mp4', '3.webm', '4.html', 'a.png', 'b.png']).ok).toBe(true);
+  it('一次最多 4 个说明页 / 视频、8 张截图，彼此独立计数', () => {
+    const eightImages = Array.from({ length: 8 }, (_, i) => `img-${i}.png`);
+    expect(splitBoardAttachPaths(['1.html', '2.mp4', '3.webm', '4.html', ...eightImages]).ok).toBe(true);
     expect(splitBoardAttachPaths(['1.html', '2.mp4', '3.webm', '4.html', '5.html'])).toEqual({
       ok: false, error: '一次最多附 4 个说明页 / 视频，分几次 attach',
+    });
+    expect(splitBoardAttachPaths([...eightImages, 'img-8.png'])).toEqual({
+      ok: false, error: '一次最多附 8 张图片，分几次 attach',
     });
   });
 });
@@ -63,6 +71,52 @@ describe('readBoardExplainerFiles', () => {
 
   it('截图读取照旧：说明页仍不归它管', () => {
     expect(readBoardAttachFiles(['a.html'], read, () => 1)).toEqual({ ok: false, error: '只支持 png / jpg / gif / webp：a.html' });
+  });
+
+  it('超过 4 个说明页直接拒绝，不读任何文件', () => {
+    const never = () => { throw new Error('超数量不该触碰文件'); };
+    expect(readBoardExplainerFiles(['1.html', '2.html', '3.mp4', '4.webm', '5.html'], never, never)).toEqual({
+      ok: false, error: '一次最多附 4 个说明页 / 视频，分几次 attach',
+    });
+  });
+
+  it('默认文件系统路径：正常读说明页，拒绝空文件、超限、目录与真实 POSIX FIFO 且不挂死', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-board-explainer-'));
+    try {
+      const okHtml = join(dir, 'guide.html');
+      writeFileSync(okHtml, '<h1>ok</h1>');
+      expect(readBoardExplainerFiles([okHtml])).toEqual({
+        ok: true,
+        files: [{ name: 'guide.html', mime: 'text/html', bytes: Buffer.from('<h1>ok</h1>') }],
+      });
+
+      const emptyHtml = join(dir, 'empty.html');
+      writeFileSync(emptyHtml, Buffer.alloc(0));
+      expect(readBoardExplainerFiles([emptyHtml])).toEqual({ ok: false, error: `文件是空的：${emptyHtml}` });
+
+      const bigHtml = join(dir, 'big.html');
+      writeFileSync(bigHtml, Buffer.alloc(0));
+      truncateSync(bigHtml, 10 * MB + 1);
+      const bigRes = readBoardExplainerFiles([bigHtml]);
+      expect(bigRes.ok).toBe(false);
+      expect(!bigRes.ok && bigRes.error).toContain('10MB');
+
+      const folderHtml = join(dir, 'dir.html');
+      mkdirSync(folderHtml);
+      expect(readBoardExplainerFiles([folderHtml])).toEqual({ ok: false, error: `不是普通文件：${folderHtml}` });
+
+      if (process.platform !== 'win32') {
+        const fifoHtml = join(dir, 'pipe.html');
+        const mk = spawnSync('mkfifo', [fifoHtml]);
+        expect(mk.status).toBe(0);
+        const start = Date.now();
+        const res = readBoardExplainerFiles([fifoHtml]);
+        expect(Date.now() - start).toBeLessThan(1000);
+        expect(res).toEqual({ ok: false, error: `不是普通文件：${fifoHtml}` });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
