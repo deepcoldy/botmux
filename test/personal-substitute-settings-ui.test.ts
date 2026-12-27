@@ -2127,4 +2127,70 @@ describe('personal substitute concurrency and lifecycle guards', () => {
     expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-migration-partial' })).toHaveLength(0);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-settings' }).props['aria-busy']).toBe(false);
   });
+
+  it('aborts a pending migration when the parent switches Bot despite a local conflict edit', async () => {
+    let resolveMigration!: (response: Response) => void;
+    let capturedSignal: AbortSignal | undefined;
+    const migrationPromise = new Promise<Response>(resolve => { resolveMigration = resolve; });
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/settings/personal-substitute/migrate') {
+        capturedSignal = init?.signal ?? undefined;
+        return migrationPromise;
+      }
+      return Promise.resolve(bridgeResponse([]));
+    }));
+
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const initial = value({
+      revision: 'r1',
+      targetBotAppId: 'cli_a',
+      botOptions,
+      legacyOwnerBotAppIds: ['cli_old'],
+    });
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
+    openAdvanced(renderer);
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({
+      currentTarget: { value: 'Local conflict edit' },
+    }));
+
+    await act(async () => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick();
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Parent switches target to cli_b with a fresh revision while the local edit
+    // makes the conflict-preservation branch early-return.
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: value({
+          revision: 'r2',
+          targetBotAppId: 'cli_b',
+          botOptions,
+          legacyOwnerBotAppIds: ['cli_old'],
+        }),
+        disabled: false,
+        saving: false,
+        onSave,
+        onMigrationComplete,
+      }));
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveMigration(Response.json({
+        ok: true,
+        settings: { personalSubstitute: { enabled: true, targetBotAppId: 'cli_a' } },
+        failedBotAppIds: [],
+      }));
+      await migrationPromise;
+    });
+    expect(onMigrationComplete).not.toHaveBeenCalled();
+    // The conflicting draft edit is still preserved for the user to resolve.
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.value)
+      .toBe('Local conflict edit');
+  });
 });

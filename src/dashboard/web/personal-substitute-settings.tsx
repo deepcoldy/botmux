@@ -479,6 +479,10 @@ export function PersonalSubstituteSettingsEditor(props: {
   const ownerRefreshEpoch = useRef(0);
   const migrationEpoch = useRef(0);
   const migrationController = useRef<AbortController | null>(null);
+  // Target Bot the active migration was started for; independent of the
+  // render-time draft ref so a parent switch can invalidate it even while a
+  // local conflict edit keeps the draft preserved.
+  const migrationTargetRef = useRef<string | null>(null);
   const invalidAutoOwners = useRef(new Set<string>());
   const [targetRows, setTargetRows] = useState<PersonalSubstituteTargetRow[]>(() => rowsFromValue(props.value));
   const targetRowsRef = useRef(targetRows);
@@ -552,6 +556,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     migrationEpoch.current += 1;
     migrationController.current?.abort();
     migrationController.current = null;
+    migrationTargetRef.current = null;
   }
 
   useEffect(() => {
@@ -705,6 +710,14 @@ export function PersonalSubstituteSettingsEditor(props: {
   useEffect(() => {
     // A background read can arrive while editing, including after a rejected PUT.
     if (props.value === base) return;
+    // A pending migration belongs to the target it was started for. A parent
+    // target switch must invalidate it even when the conflict-preservation
+    // branch below keeps the local draft (and its target ref) intact.
+    if (migrationTargetRef.current
+        && props.value.targetBotAppId !== migrationTargetRef.current) {
+      cancelActiveMigration();
+      setMigration(null);
+    }
     if (edited && JSON.stringify(candidate) !== JSON.stringify(personalSubstituteConfigForSave(props.value))) {
       // botOptions carries runtime availability (online/offline) rather than
       // saved config. Refresh it without discarding the in-progress draft so the
@@ -1082,6 +1095,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     const epoch = migrationEpoch.current;
     const controller = new AbortController();
     migrationController.current = controller;
+    migrationTargetRef.current = targetBotAppId;
     setMigration({ kind: 'pending' });
     try {
       const response = await fetch('/api/settings/personal-substitute/migrate', {
@@ -1129,6 +1143,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     } finally {
       if (migrationController.current === controller) {
         migrationController.current = null;
+        migrationTargetRef.current = null;
       }
     }
   }
