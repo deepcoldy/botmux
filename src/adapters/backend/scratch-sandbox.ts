@@ -1102,6 +1102,21 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   const launch = linuxIsolationLaunch(bwrap, []);
   const { sessionRoot, merged, upper, work, slot, subroots } =
     scratchLayout(opts.sessionId, opts.dataDir, storage);
+  // Never build through a symlinked session root: teardown/attach/sweep all
+  // refuse one, and following it would create mounts and state outside
+  // sandboxes/<sid> that teardown can never remove. Check before any mkdir or
+  // mount so a tampered/leftover link fails closed instead of yielding an
+  // unrecoverable mounted tree.
+  try {
+    if (lstatSync(sessionRoot).isSymbolicLink()) {
+      console.error(`[scratch-sandbox] session ${opts.sessionId}: refusing symlinked sessionRoot ${sessionRoot}`);
+      return refuse({ reason: 'state-write-failed', detail: 'sessionRoot is a symlink' });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return refuse({ reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
+    }
+  }
   // A prepare killed between its first mount and its marker left mounts and no
   // marker. The marker is written before any CLI starts, so nothing ever ran on
   // that view: take it down and build afresh (otherwise the session could never

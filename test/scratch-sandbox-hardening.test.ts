@@ -226,6 +226,35 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
     });
   });
 
+  it.skipIf(process.platform !== 'linux')('prepare refuses a symlinked sessionRoot before writing into the target', () => {
+    withTempDir('sbx-symroot-', root => {
+      const dataDir = join(root, 'data');
+      const victim = join(root, 'victim');
+      const work = join(root, 'work');
+      mkdirSync(join(dataDir, 'sandboxes'), { recursive: true });
+      mkdirSync(victim, { recursive: true });
+      mkdirSync(work, { recursive: true });
+      const sid = 'symroot-sid';
+      symlinkSync(victim, join(dataDir, 'sandboxes', sid));
+
+      const prep = prepareScratchSandboxDetailed({
+        sessionId: sid,
+        dataDir,
+        storage: 'disk',
+        chdir: work,
+        home: work,
+        cliBin: '/bin/true',
+        cliArgs: [],
+      });
+      expect(prep.ok).toBe(false);
+      if (!prep.ok) expect(prep.failure.reason).toBe('state-write-failed');
+      // Nothing was created through the link (and therefore nothing mounted
+      // that teardown would refuse to remove).
+      expect(existsSync(join(victim, 'root'))).toBe(false);
+      expect(existsSync(join(victim, 'outbox'))).toBe(false);
+    });
+  });
+
   it('validateScratchMeta rejects tampered merged or slot paths outside expected session boundaries', () => {
     withTempDir('sbx-meta-guard-', root => {
       const dataDir = join(root, 'data');
