@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   createMinimaxAdapter,
+  createCliAdapterSync,
   macOSBundledCodexCandidates,
   resolveCommand,
   resolveCommandAsync,
@@ -153,16 +154,88 @@ describe('resolveCommand shell output parsing', () => {
       expect(execFileSync(real, { encoding: 'utf8' }).trim()).toBe('project');
 
       const minimax = createMinimaxAdapter(cmd);
-      minimax.buildArgs({ sessionId: 's', resume: false, workingDir: project });
-      const launch = minimax.sandboxExtraExecPaths?.()[0];
-      expect(launch).toBe(cmd);
-      expect(execFileSync(launch!, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      const minimaxArgs = minimax.buildArgs({ sessionId: 's', resume: false, workingDir: project });
+      const minimaxEntry = minimaxArgs[minimaxArgs.indexOf('--mcode-bin') + 1]!;
+      expect(minimaxEntry).toBe(cmd);
+      expect(execFileSync(minimaxEntry, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      const minimaxGrant = minimax.sandboxExtraExecPaths?.()[0];
+      expect(minimaxGrant).toBe(real);
+      expect(execFileSync(minimaxGrant!, { encoding: 'utf8' }).trim()).toBe('project');
 
       const onlyloops = createOnlyLoopsAdapter(cmd);
-      onlyloops.buildArgs({ sessionId: 's', resume: false, workingDir: project });
-      const onlyloopsLaunch = onlyloops.sandboxExtraExecPaths?.()[0];
-      expect(onlyloopsLaunch).toBe(cmd);
-      expect(execFileSync(onlyloopsLaunch!, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      const onlyloopsArgs = onlyloops.buildArgs({ sessionId: 's', resume: false, workingDir: project });
+      const onlyloopsEntry = onlyloopsArgs[onlyloopsArgs.indexOf('--onlyloops-bin') + 1]!;
+      expect(onlyloopsEntry).toBe(cmd);
+      expect(execFileSync(onlyloopsEntry, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      const onlyloopsGrant = onlyloops.sandboxExtraExecPaths?.()[0];
+      expect(onlyloopsGrant).toBe(real);
+      expect(execFileSync(onlyloopsGrant!, { encoding: 'utf8' }).trim()).toBe('project');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes session cwd through the Seed factory while preserving the bare launch', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-seed-factory-cwd-'));
+    const daemon = join(root, 'daemon');
+    const project = join(root, 'project');
+    for (const [cwd, output] of [[daemon, 'daemon-seed'], [project, 'project-seed']]) {
+      const pkg = join(cwd, 'pkg');
+      mkdirSync(join(pkg, 'dist'), { recursive: true });
+      writeFileSync(join(pkg, 'dist', 'cli.js'), `#!/bin/sh\necho ${output}\n`, { mode: 0o755 });
+      symlinkSync(join(pkg, 'dist', 'cli.js'), join(cwd, 'seed'));
+    }
+    useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(daemon);
+      process.env.PATH = '.';
+      const adapter = createCliAdapterSync('seed', undefined, {
+        inspection: { cwd: project, env: { PATH: '.' } },
+      });
+      expect(adapter.resolvedBin).toBe('seed');
+      expect(adapter.claudeDataDir).toBe(join(project, 'pkg', '.claude-runtime'));
+      expect(execFileSync(adapter.resolvedBin!, {
+        cwd: project, env: { ...process.env, PATH: '.' }, encoding: 'utf8',
+      }).trim()).toBe('project-seed');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the effective bot PATH for runner inspection and sandbox grants', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-inspection-env-'));
+    const daemon = join(root, 'daemon');
+    const project = join(root, 'project');
+    const botBin = join(root, 'bot-bin');
+    const cmd = 'botmux-inspection-env-target';
+    for (const [dir, output] of [[daemon, 'daemon'], [project, 'project'], [botBin, 'bot']]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, cmd), `#!/bin/sh\necho ${output}\n`, { mode: 0o755 });
+    }
+    useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(daemon);
+      process.env.PATH = '.';
+      for (const [factory, flag] of [[createMinimaxAdapter, '--mcode-bin'], [createOnlyLoopsAdapter, '--onlyloops-bin']] as const) {
+        const adapter = factory(cmd);
+        const args = adapter.buildArgs({ sessionId: 's', resume: false, workingDir: project, env: { PATH: botBin } });
+        const entry = args[args.indexOf(flag) + 1]!;
+        expect(entry).toBe(cmd);
+        expect(execFileSync(entry, { cwd: project, env: { ...process.env, PATH: botBin }, encoding: 'utf8' }).trim()).toBe('bot');
+        const grant = adapter.sandboxExtraExecPaths?.()[0];
+        expect(grant).toBe(realpathSync(join(botBin, cmd)));
+        expect(execFileSync(grant!, { encoding: 'utf8' }).trim()).toBe('bot');
+      }
     } finally {
       process.chdir(prevCwd);
       if (prevPath === undefined) delete process.env.PATH;
@@ -269,10 +342,13 @@ describe('resolveCommand shell output parsing', () => {
       expect(resolveCommandReal(`link/../bin/${cmd}`, { cwd })).toBe(expected);
 
       const minimax = createMinimaxAdapter(cmd);
-      minimax.buildArgs({ sessionId: 's', resume: false, workingDir: cwd });
-      const launch = minimax.sandboxExtraExecPaths?.()[0];
-      expect(launch).toBe(cmd);
-      expect(execFileSync(launch!, { cwd, env: process.env, encoding: 'utf8' }).trim()).toBe('actual-os-target');
+      const minimaxArgs = minimax.buildArgs({ sessionId: 's', resume: false, workingDir: cwd });
+      const minimaxEntry = minimaxArgs[minimaxArgs.indexOf('--mcode-bin') + 1]!;
+      expect(minimaxEntry).toBe(cmd);
+      expect(execFileSync(minimaxEntry, { cwd, env: process.env, encoding: 'utf8' }).trim()).toBe('actual-os-target');
+      const minimaxGrant = minimax.sandboxExtraExecPaths?.()[0];
+      expect(minimaxGrant).toBe(expected);
+      expect(execFileSync(minimaxGrant!, { encoding: 'utf8' }).trim()).toBe('actual-os-target');
     } finally {
       process.chdir(prevCwd);
       if (prevPath === undefined) delete process.env.PATH;

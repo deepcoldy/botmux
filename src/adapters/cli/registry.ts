@@ -419,6 +419,9 @@ export interface CliAdapterOptions {
    * 不支持配置目录的 CLI 忽略此项，见 cliSupportsConfigDir。
    */
   readonly configDir?: string;
+  /** Executable installation metadata context for adapters that inspect bare
+   * PATH entries. Launch entries remain unresolved; only metadata uses it. */
+  readonly inspection?: ExecutableInspectionOptions;
 }
 
 export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshWebAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
@@ -487,7 +490,7 @@ export function isDshOfficialRunnerCliId(
 export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): CliAdapter {
   switch (id.toLowerCase() as CliId) {
     case 'claude-code': return createClaudeCodeAdapter(pathOverride, opts?.configDir || undefined);
-    case 'seed': return createSeedAdapter(pathOverride);
+    case 'seed': return createSeedAdapter(pathOverride, opts?.inspection);
     case 'relay': return createRelayAdapter(pathOverride);
     case 'aiden': return createAidenAdapter(pathOverride);
     case 'coco': return createCocoAdapter(pathOverride);

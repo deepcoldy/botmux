@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveCommand } from './registry.js';
+import { isExecutablePathReference, resolveCommand } from './registry.js';
 import {
   resolveExecutableForInspection,
   type ExecutableInspectionOptions,
@@ -989,6 +989,24 @@ const PI_INSTALL_UPDATED_PATTERN =
 export function parsePiInstallUpdatedNotice(text: string): { installedVersion: string; runningVersion: string } | undefined {
   const match = PI_INSTALL_UPDATED_PATTERN.exec(text);
   return match ? { installedVersion: match[1]!, runningVersion: match[2]! } : undefined;
+}
+
+/** Decide whether a Pi upgrade notice can be proven to belong to another process.
+ * A stable explicit path plus an unchanged installed version provides that proof.
+ * A bare PATH name does not: its first entry may disappear during an upgrade and
+ * inspection can fall through to a different install still at the running version. */
+export function classifyPiInstallUpdatedNotice(
+  bin: string,
+  installedVersion: string | undefined,
+  notice: { installedVersion: string; runningVersion: string },
+): { action: 'ignore' } | { action: 'report'; installedVersion: string } {
+  if (installedVersion === notice.runningVersion && isExecutablePathReference(bin)) return { action: 'ignore' };
+  return {
+    action: 'report',
+    installedVersion: installedVersion === notice.runningVersion
+      ? notice.installedVersion
+      : installedVersion ?? notice.installedVersion,
+  };
 }
 
 /** Version of the Pi install `bin` runs from, read from that package's

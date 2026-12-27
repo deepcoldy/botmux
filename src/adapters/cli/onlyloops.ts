@@ -3,7 +3,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
-import { resolveCommandEntry, resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
+import { isExecutablePathReference, resolveExecutableForInspection } from './executable-inspection.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { RUNNER_INPUT_MAX_LINE_BYTES, writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
@@ -88,8 +89,13 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
   let explicitMcpConfig = configOverride(process.env);
   let nodeBin: string | undefined;
   let inspectionCwd: string | undefined;
+  let inspectionEnv: NodeJS.ProcessEnv | undefined;
   const nativeBin = (): string => (cachedBin ??= resolveCommandEntry(rawBin));
-  const realBin = (): string => resolveCommandReal(nativeBin(), { cwd: inspectionCwd });
+  const realBin = (): string => {
+    const entry = nativeBin();
+    return resolveExecutableForInspection(entry, { cwd: inspectionCwd, env: inspectionEnv }) ?? entry;
+  };
+  const sandboxBin = (): string => isExecutablePathReference(nativeBin()) ? nativeBin() : realBin();
 
   return {
     id: 'onlyloops',
@@ -105,7 +111,7 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
-      return [nativeBin(), ...(nodeBin ? [nodeBin] : [])];
+      return [sandboxBin(), ...(nodeBin ? [nodeBin] : [])];
     },
     sandboxReadonlyPaths() {
       const pkgRoot = onlyloopsPackageRoot(realBin());
@@ -145,6 +151,7 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
       const nativeEnv = { ...inherited, ...env };
       dataDir = onlyloopsDataDir(nativeEnv);
       inspectionCwd = workingDir ?? process.cwd();
+      inspectionEnv = nativeEnv;
       const sessionsDir = join(dataDir, 'sessions');
       mkdirSync(sessionsDir, { recursive: true });
 

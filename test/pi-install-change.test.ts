@@ -7,13 +7,26 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createPiAdapter, parsePiInstallUpdatedNotice, readPiInstallVersion } from '../src/adapters/cli/pi.js';
+import { dirname, join } from 'node:path';
+import { classifyPiInstallUpdatedNotice, createPiAdapter, parsePiInstallUpdatedNotice, readPiInstallVersion } from '../src/adapters/cli/pi.js';
 
 const tempDirs: string[] = [];
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+function makeInstall(version: string, name = '@earendil-works/pi-coding-agent'): { bin: string; pkg: string } {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-pi-install-'));
+  tempDirs.push(root);
+  const pkgDir = join(root, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent');
+  mkdirSync(join(pkgDir, 'dist', 'bundle'), { recursive: true });
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name, version }));
+  writeFileSync(join(pkgDir, 'dist', 'bundle', 'cli.js'), '#!/usr/bin/env node\n');
+  mkdirSync(join(root, 'bin'));
+  const bin = join(root, 'bin', 'pi');
+  symlinkSync(join(pkgDir, 'dist', 'bundle', 'cli.js'), bin);
+  return { bin, pkg: join(pkgDir, 'package.json') };
+}
 
 describe('parsePiInstallUpdatedNotice', () => {
   it('reads both versions off the warning line Pi renders (1.1.0 and 1.3.0 share the format)', () => {
@@ -33,20 +46,32 @@ describe('parsePiInstallUpdatedNotice', () => {
   });
 });
 
-describe('readPiInstallVersion', () => {
-  function makeInstall(version: string, name = '@earendil-works/pi-coding-agent'): { bin: string; pkg: string } {
-    const root = mkdtempSync(join(tmpdir(), 'botmux-pi-install-'));
-    tempDirs.push(root);
-    const pkgDir = join(root, 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent');
-    mkdirSync(join(pkgDir, 'dist', 'bundle'), { recursive: true });
-    writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name, version }));
-    writeFileSync(join(pkgDir, 'dist', 'bundle', 'cli.js'), '#!/usr/bin/env node\n');
-    mkdirSync(join(root, 'bin'));
-    const bin = join(root, 'bin', 'pi');
-    symlinkSync(join(pkgDir, 'dist', 'bundle', 'cli.js'), bin);
-    return { bin, pkg: join(pkgDir, 'package.json') };
-  }
+describe('classifyPiInstallUpdatedNotice', () => {
+  const notice = { installedVersion: '1.1.0', runningVersion: '1.0.0' };
 
+  it('ignores an unchanged version only for a stable explicit executable path', () => {
+    expect(classifyPiInstallUpdatedNotice('/opt/pi/bin/pi', '1.0.0', notice)).toEqual({ action: 'ignore' });
+    expect(classifyPiInstallUpdatedNotice('/opt/pi/bin/pi', '1.2.0', notice)).toEqual({ action: 'report', installedVersion: '1.2.0' });
+  });
+
+  it('reports the notice version when bare PATH inspection falls through to another old install', () => {
+    const later = makeInstall('1.0.0');
+    chmodSync(later.bin, 0o755);
+    const installedVersion = readPiInstallVersion('pi', {
+      cwd: dirname(later.bin),
+      env: { PATH: `missing:${dirname(later.bin)}` },
+    });
+    expect(installedVersion).toBe('1.0.0');
+    expect(classifyPiInstallUpdatedNotice('pi', installedVersion, notice)).toEqual({
+      action: 'report', installedVersion: '1.1.0',
+    });
+    expect(classifyPiInstallUpdatedNotice('pi', undefined, notice)).toEqual({
+      action: 'report', installedVersion: '1.1.0',
+    });
+  });
+});
+
+describe('readPiInstallVersion', () => {
   it('follows the bin symlink up to the Pi package.json', () => {
     const { bin, pkg } = makeInstall('1.1.0');
     expect(readPiInstallVersion(bin)).toBe('1.1.0');
