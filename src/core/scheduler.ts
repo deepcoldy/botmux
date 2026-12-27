@@ -102,6 +102,8 @@ let executeCallback: ((task: ScheduledTask, context: ScheduleExecutionContext) =
 let scheduleNotifier: ((task: ScheduledTask, event: ScheduleNotifyEvent) => Promise<void> | void) | null = null;
 let tickTimer: NodeJS.Timeout | null = null;
 let initialTickTimer: NodeJS.Timeout | null = null;
+let schedulerRunning = false;
+let schedulerGeneration = 0;
 // Last effective schedule timezone seen by the tick loop. When it changes
 // (dashboard config / env / host), enabled CRON tasks' persisted nextRunAt was
 // computed under the OLD zone and must be recomputed — otherwise they'd fire
@@ -2376,16 +2378,41 @@ export function extractScheduleModifiers(prompt: string): {
 
 // ─── next-run computation ───────────────────────────────────────────────────
 
+/** Advance an interval schedule's next run time along its original planned grid.
+ *  Anchoring automatic runs to `plannedMs + (Math.floor((nowMs - plannedMs) / periodMs) + 1) * periodMs`
+ *  prevents 0~30s polling jitter from accumulating across cycles, while skipping straight
+ *  to the next future grid slot whenever multiple periods elapsed (no catch-up storm). */
+export function advanceIntervalNextRun(plannedMs: number, nowMs: number, periodMs: number): number {
+  if (!Number.isFinite(periodMs) || periodMs <= 0 || !Number.isFinite(nowMs)) {
+    return Number.NaN;
+  }
+  if (!Number.isFinite(plannedMs)) {
+    return nowMs + periodMs;
+  }
+  const elapsedPeriods = nowMs >= plannedMs ? Math.floor((nowMs - plannedMs) / periodMs) : 0;
+  return plannedMs + (elapsedPeriods + 1) * periodMs;
+}
+
 /** Keep a cron instant and its originating zone together, even if the host
  * timezone is edited while an asynchronous admission is in flight. */
-export function computeRunPlan(parsed: ParsedSchedule, lastRunAt?: string, timezone?: string) {
+export function computeRunPlan(
+  parsed: ParsedSchedule,
+  lastRunAt?: string,
+  timezone?: string,
+  plannedRunAt?: string,
+) {
   const zone = parsed.kind === 'cron' ? timezone ?? scheduleTimeZone() : undefined;
-  const nextRunAt = computeNextRun(parsed, lastRunAt, zone) ?? undefined;
+  const nextRunAt = computeNextRun(parsed, lastRunAt, zone, plannedRunAt) ?? undefined;
   return { nextRunAt, ...(zone ? { nextRunTimeZone: zone } : {}) };
 }
 
 /** Compute the next run time for a parsed schedule. Returns ISO string, or null if exhausted. */
-export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string, timezone?: string): string | null {
+export function computeNextRun(
+  parsed: ParsedSchedule,
+  lastRunAt?: string,
+  timezone?: string,
+  plannedRunAt?: string,
+): string | null {
   const now = Date.now();
 
   if (parsed.kind === 'once') {
@@ -2398,9 +2425,15 @@ export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string, timez
   }
 
   if (parsed.kind === 'interval') {
-    if (!parsed.minutes || !Number.isFinite(parsed.minutes)) return null;
-    const base = lastRunAt ? new Date(lastRunAt).getTime() : now;
-    const next = new Date(base + parsed.minutes * 60_000);
+    if (!parsed.minutes || !Number.isFinite(parsed.minutes) || parsed.minutes <= 0) return null;
+    const periodMs = parsed.minutes * 60_000;
+    const parsedLast = lastRunAt ? Date.parse(lastRunAt) : Number.NaN;
+    const base = Number.isFinite(parsedLast) ? parsedLast : now;
+    const parsedPlanned = plannedRunAt ? Date.parse(plannedRunAt) : Number.NaN;
+    const nextMs = Number.isFinite(parsedPlanned)
+      ? advanceIntervalNextRun(parsedPlanned, base, periodMs)
+      : base + periodMs;
+    const next = new Date(nextMs);
     // An absurd step (e.g. `every 99999999d`) overflows the Date range; treat
     // it as "no computable next run" so callers reject rather than hit RangeError.
     return Number.isNaN(next.getTime()) ? null : next.toISOString();
@@ -2562,7 +2595,17 @@ function keepCronPlan(task: ScheduledTask, { timezone, mode }: CronRealignContex
   }
 }
 
-async function tick(): Promise<void> {
+function clearSchedulerTimers(): void {
+  if (initialTickTimer) { clearTimeout(initialTickTimer); initialTickTimer = null; }
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+}
+
+function isTickGenerationStale(generation: number): boolean {
+  return generation !== schedulerGeneration;
+}
+
+async function tick(generation = schedulerGeneration): Promise<void> {
+  if (isTickGenerationStale(generation)) return;
   retryPendingDurableSettlements();
   for (const retry of pendingNativeSettlements.values()) retry();
   let tasks = runtimeTasks();
@@ -2588,6 +2631,7 @@ async function tick(): Promise<void> {
   lastTickTz = tz;
 
   for (const task of tasks) {
+    if (isTickGenerationStale(generation)) return;
     if (!taskBelongsToThisDaemon(task)) continue;
     if (pendingCronRealigns.has(task.id)) continue;
     // A message that arrived while a run was in flight fires once that run has
@@ -2671,6 +2715,7 @@ async function tick(): Promise<void> {
     const deadlineDue = untilDoneDeadlineDue(task, now);
     let effectiveNextRunAt = task.nextRunAt;
     let staleRepeatObservation = false;
+    let withinGraceWindow = false;
     if (!deadlineDue) {
       // A failed closing run owns its retry window: while it is open the
       // regular cadence must not claim — even when some writer (a resume, a
@@ -2722,12 +2767,17 @@ async function tick(): Promise<void> {
               continue;
             }
           }
+        } else {
+          withinGraceWindow = true;
         }
       }
     }
 
     const executionContext = createExecutionContext('scheduler');
-    const plan = computeRunPlan(task.parsed, executionContext.startedAt, tz);
+    const plannedAnchor = withinGraceWindow && !task.manualRunRequested && !deadlineDue && task.parsed.kind === 'interval'
+      ? effectiveNextRunAt
+      : undefined;
+    const plan = computeRunPlan(task.parsed, executionContext.startedAt, tz, plannedAnchor);
     if (durableScheduleGate && !task.manualRunRequested) {
       if (task.lastStatus === 'running') continue;
       const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
@@ -2746,6 +2796,7 @@ async function tick(): Promise<void> {
         ...(staleRepeatObservation ? { stale: true } : {}),
         runId: executionContext.runId,
       });
+      if (isTickGenerationStale(generation)) return;
       if (claimRes.kind === 'yielded') {
         logger.debug(`[scheduler] Task "${task.name}" (${task.id}) yielded for replica pool (${claimRes.reason})`);
         continue;
@@ -2850,6 +2901,7 @@ async function tick(): Promise<void> {
         runId: executionContext.runId,
         occurrenceKey: durableClaimOccurrenceByRunId.get(executionContext.runId)!,
       });
+      if (isTickGenerationStale(generation)) return;
       if (admitted.kind !== 'admitted') {
         // The local claim is already durable, but no dispatch is legal until the
         // shared admission fence lands. Roll back without consuming lifecycle.
@@ -3057,10 +3109,12 @@ function settleInterruptedScheduleRun(task: ScheduledTask, outcome?: Interrupted
   emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
 }
 
-async function recoverDurableAdmissionRuns(): Promise<void> {
+async function recoverDurableAdmissionRuns(generation = schedulerGeneration): Promise<void> {
+  if (isTickGenerationStale(generation)) return;
   const inspect = durableScheduleGate?.inspectOccurrence;
   if (!inspect || durableAdmissionRecoveryRunIds.size === 0) return;
   for (const task of runtimeTasks()) {
+    if (isTickGenerationStale(generation)) return;
     const runId = task.lastRunId;
     if (!runId || !durableAdmissionRecoveryRunIds.has(runId)) continue;
     const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
@@ -3068,6 +3122,7 @@ async function recoverDurableAdmissionRuns(): Promise<void> {
     const observed = await inspect.call(durableScheduleGate, {
       task, larkAppId, runId, ...(task.nextRunAt ? { plannedNextRunAt: task.nextRunAt } : {}),
     });
+    if (isTickGenerationStale(generation)) return;
     if (observed.kind === 'terminated') {
       mutateRuntimeTask(task.id, current => ({
         ...current,
@@ -3107,12 +3162,15 @@ async function recoverDurableAdmissionRuns(): Promise<void> {
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
-export function runSchedulerTickNow(): Promise<void> {
+function runTickWithGeneration(generation: number): Promise<void> {
+  if (isTickGenerationStale(generation)) return Promise.resolve();
   if (tickInFlight) return tickInFlight;
   const run = (async () => {
     await flushDurableScheduleSettlements();
-    await recoverDurableAdmissionRuns();
-    await tick();
+    if (isTickGenerationStale(generation)) return;
+    await recoverDurableAdmissionRuns(generation);
+    if (isTickGenerationStale(generation)) return;
+    await tick(generation);
   })().finally(() => {
     if (tickInFlight === run) tickInFlight = null;
   });
@@ -3120,11 +3178,20 @@ export function runSchedulerTickNow(): Promise<void> {
   return run;
 }
 
+export function runSchedulerTickNow(): Promise<void> {
+  return runTickWithGeneration(schedulerGeneration);
+}
+
 export function startScheduler(options: {
   /** A gateway that waits for delivery may already have durably recorded the
    * exact run's receipt before its final task-state transaction. Never resend. */
   interruptedRun?: (task: ScheduledTask) => InterruptedRunOutcome;
 } = {}): void {
+  clearSchedulerTimers();
+  schedulerGeneration += 1;
+  schedulerRunning = false;
+  tickInFlight = null;
+  const generation = schedulerGeneration;
   const startupTasks = runtimeTasks();
   for (const task of startupTasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
@@ -3202,14 +3269,26 @@ export function startScheduler(options: {
   // Seed lastTickTz so the first tick doesn't redundantly re-align what we just did.
   lastTickTz = timezone;
 
+  if (isTickGenerationStale(generation)) return;
+  schedulerRunning = true;
+
   // Run first tick shortly after startup, then on interval
-  initialTickTimer = setTimeout(() => { runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
+  initialTickTimer = setTimeout(() => {
+    initialTickTimer = null;
+    if (!schedulerRunning || isTickGenerationStale(generation)) return;
+    runTickWithGeneration(generation).catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
+  }, 5000);
   tickTimer = setInterval(() => {
-    runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
+    if (!schedulerRunning || isTickGenerationStale(generation)) return;
+    runTickWithGeneration(generation).catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
   }, TICK_INTERVAL_MS);
 }
 
 export function stopScheduler(): void {
+  schedulerRunning = false;
+  schedulerGeneration += 1;
+  clearSchedulerTimers();
+  tickInFlight = null;
   if (pendingCronRealigns.size) {
     try {
       const waiting = runtimeTasks().filter(task => pendingCronRealigns.has(task.id));
@@ -3223,8 +3302,6 @@ export function stopScheduler(): void {
   // final settlement attempt while their authority store is still open.
   for (const retry of pendingNativeSettlements.values()) retry();
   pendingNativeSettlements.clear();
-  if (initialTickTimer) { clearTimeout(initialTickTimer); initialTickTimer = null; }
-  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
   logger.info('[scheduler] Stopped');
 }
 
