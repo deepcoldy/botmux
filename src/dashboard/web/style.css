@@ -33005,6 +33005,8 @@ button.skills-issue-badge:hover {
   background: transparent;
 }
 .wb-session-search input::placeholder { color: var(--wb-faint); }
+/* 自定义清空按钮已经提供 Esc/点击清空；隐藏 search 输入框自带的第二个原生清除钮。 */
+.wb-session-search input::-webkit-search-cancel-button { display: none; }
 
 .wb-session-list {
   position: relative;
