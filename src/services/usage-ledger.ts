@@ -15,13 +15,25 @@
  * callerOpenId, cumulative totals) so a single excerpted line self-validates
  * without joining back to sessions.json.
  */
-import { appendFileSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  type Stats,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { logger } from '../utils/logger.js';
+import { scanJsonlFromFd } from './jsonl-cursor.js';
 import {
   getSessionUsageRecovery,
   getSessionTokenUsage,
@@ -191,8 +203,117 @@ interface LedgerState {
  *  lifetime cannot regress the baseline. */
 const sessionBaselineMemory = new Map<string, SessionBaseline | null>();
 
+export interface UsageLedgerIndexStats {
+  dirCount: number;
+  fileReadCount: number;
+  incrementalReadCount: number;
+  fullRebuildCount: number;
+  bytesRead: number;
+  cachedDirFiles: number;
+  cachedSessions: number;
+}
+
+const DAILY_LEDGER_FILE_RE = /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/;
+const MAX_INDEXED_LEDGER_DIRS = 32;
+const BOUNDARY_CHECK_BYTES = 64;
+
+interface BaselineCandidate {
+  fileName: string;
+  lineOffset: number;
+  baseline: SessionBaseline;
+}
+
+interface LedgerBucketSummary {
+  larkAppId: unknown;
+  cliId: unknown;
+  cliSessionId: unknown;
+  hasIdentity: boolean;
+  ownedSince?: number;
+  bestStandard?: BaselineCandidate;
+  bestLegacyCache?: BaselineCandidate;
+  hasLegacySemantics: boolean;
+}
+
+interface LedgerFileSessionSummary {
+  buckets: Map<string, LedgerBucketSummary>;
+  hasRecoveryAnchor: boolean;
+}
+
+interface LedgerFileIndex {
+  name: string;
+  fullPath: string;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  committedOffset: number;
+  boundaryTail: Buffer;
+  hasTornTail: boolean;
+  pendingTail: string;
+  corruptLines: string[];
+  sessions: Map<string, LedgerFileSessionSummary>;
+}
+
+interface DirSessionEntry {
+  buckets: Map<string, LedgerBucketSummary>;
+  recoveryAnchorFiles: number;
+}
+
+interface LedgerDirIndex {
+  dir: string;
+  files: Map<string, LedgerFileIndex>;
+  sessions: Map<string, DirSessionEntry>;
+  tornFileNames: Set<string>;
+  corruptFileNames: Set<string>;
+}
+
+/** Bounded LRU incremental baseline index per ledger directory. Eliminates
+ *  full-directory rescans when new sessions or restarted sessions resolve
+ *  their baseline, while staying exact under external appends, truncations,
+ *  deletions and inode replacements. */
+const ledgerDirIndices = new Map<string, LedgerDirIndex>();
+
+const ledgerIndexStats = {
+  fileReadCount: 0,
+  incrementalReadCount: 0,
+  fullRebuildCount: 0,
+  bytesRead: 0,
+};
+
+export function __getUsageLedgerIndexStatsForTest(ledgerDir?: string): UsageLedgerIndexStats {
+  let cachedDirFiles = 0;
+  let cachedSessions = 0;
+  if (ledgerDir !== undefined) {
+    const dirIndex = ledgerDirIndices.get(resolve(ledgerDir));
+    if (dirIndex) {
+      cachedDirFiles = dirIndex.files.size;
+      cachedSessions = dirIndex.sessions.size;
+    }
+  } else {
+    for (const dirIndex of ledgerDirIndices.values()) {
+      cachedDirFiles += dirIndex.files.size;
+      cachedSessions += dirIndex.sessions.size;
+    }
+  }
+  return {
+    dirCount: ledgerDirIndices.size,
+    fileReadCount: ledgerIndexStats.fileReadCount,
+    incrementalReadCount: ledgerIndexStats.incrementalReadCount,
+    fullRebuildCount: ledgerIndexStats.fullRebuildCount,
+    bytesRead: ledgerIndexStats.bytesRead,
+    cachedDirFiles,
+    cachedSessions,
+  };
+}
+
 export function __resetUsageLedgerMemoryForTest(): void {
   sessionBaselineMemory.clear();
+  ledgerDirIndices.clear();
+  ledgerIndexStats.fileReadCount = 0;
+  ledgerIndexStats.incrementalReadCount = 0;
+  ledgerIndexStats.fullRebuildCount = 0;
+  ledgerIndexStats.bytesRead = 0;
   ownershipWritten.clear();
   pricingResolver = null;
   providerResolver = null;
@@ -282,106 +403,608 @@ function normalizeBaseline(
   };
 }
 
-/** Reconstruct the newest baseline for a session from the ledger files
- *  themselves. Event dates can precede the wall-clock baseline date.
- *  This is the crash-recovery source of truth: a record that reached the
- *  ledger but whose state advance was lost is still binding. */
-function baselineFromLedger(
-  dir: string, sessionId: string, cliId: string | undefined,
-  larkAppId?: string, threadId?: string,
-): { baseline?: SessionBaseline; ownedSince?: number; tornFiles?: Set<string> } {
-  let files: string[];
+function encodeBucketField(v: unknown): string {
+  if (v === undefined) return 'U';
+  if (typeof v === 'string') return `S:${v}`;
+  return `O:${typeof v}:${String(v)}`;
+}
+
+function ledgerBucketKey(larkAppId: unknown, cliId: unknown, cliSessionId: unknown): string {
+  return `${encodeBucketField(larkAppId)}\u0000${encodeBucketField(cliId)}\u0000${encodeBucketField(cliSessionId)}`;
+}
+
+function updateBoundaryTail(prev: Buffer, appendedUtf8: Buffer): Buffer {
+  if (appendedUtf8.length === 0) return prev;
+  if (appendedUtf8.length >= BOUNDARY_CHECK_BYTES) {
+    return Buffer.from(appendedUtf8.subarray(appendedUtf8.length - BOUNDARY_CHECK_BYTES));
+  }
+  const combined = prev.length === 0 ? appendedUtf8 : Buffer.concat([prev, appendedUtf8]);
+  if (combined.length <= BOUNDARY_CHECK_BYTES) return Buffer.from(combined);
+  return Buffer.from(combined.subarray(combined.length - BOUNDARY_CHECK_BYTES));
+}
+
+function mergeCandidate(
+  existing: BaselineCandidate | undefined,
+  incoming: BaselineCandidate | undefined,
+): BaselineCandidate | undefined {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  // Mirror full-scan encounter order: newer daily file first (descending
+  // filename), and earlier byte offset first within the same file.
+  let first = existing;
+  let second = incoming;
+  const sameFile = existing.fileName === incoming.fileName;
+  if (sameFile ? incoming.lineOffset < existing.lineOffset : incoming.fileName > existing.fileName) {
+    first = incoming;
+    second = existing;
+  }
+  const winner = newerBaseline(first.baseline, second.baseline, sameFile);
+  return winner === second.baseline ? second : first;
+}
+
+function extractRawLedgerBaseline(latest: Record<string, any>): { raw: SessionBaseline; hasLegacySemantics: boolean } {
+  const semanticsPresent = Object.prototype.hasOwnProperty.call(latest, 'inputTokenSemantics');
+  const raw: SessionBaseline = {
+    inputTokens: finiteNum(latest.totalInputTokens),
+    outputTokens: finiteNum(latest.totalOutputTokens),
+    cacheReadTokens: finiteNum(latest.totalCacheReadTokens),
+    cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
+    ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
+    ...(latest.claudeMessageGroups === 1 ? { claudeMessageGroups: 1 as const } : {}),
+    recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
+    ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
+    ...(latest.recoveryAnchor === true ? {
+      recoveryAnchor: true as const,
+      ...(latest.recoveryReplaying === true ? { recoveryReplaying: true as const } : {}),
+      ...(latest.recoveryNotice ? { recoveryNotice: latest.recoveryNotice } : {}),
+      ...(typeof latest.recoveryGeneration === 'number' && Number.isSafeInteger(latest.recoveryGeneration)
+        && latest.recoveryGeneration > 0 ? { recoveryGeneration: latest.recoveryGeneration } : {}),
+      ...(typeof latest.ownedSince === 'number' && Number.isFinite(latest.ownedSince)
+        ? { ownedSince: latest.ownedSince } : {}),
+      ...(typeof latest.nativeOffset === 'number' && Number.isSafeInteger(latest.nativeOffset) && latest.nativeOffset >= 0
+        ? { nativeOffset: latest.nativeOffset } : {}),
+      ...(typeof latest.nativeDev === 'number' && Number.isFinite(latest.nativeDev)
+        ? { nativeDev: latest.nativeDev } : {}),
+      ...(typeof latest.nativeIno === 'number' && Number.isFinite(latest.nativeIno)
+        ? { nativeIno: latest.nativeIno } : {}),
+      ...(typeof latest.recoveryScanOffset === 'number' && Number.isSafeInteger(latest.recoveryScanOffset)
+        && latest.recoveryScanOffset > 0 ? { recoveryScanOffset: latest.recoveryScanOffset } : {}),
+      ...(typeof latest.recoveryScanLineOffset === 'number' && Number.isSafeInteger(latest.recoveryScanLineOffset)
+        && latest.recoveryScanLineOffset >= 0 ? { recoveryScanLineOffset: latest.recoveryScanLineOffset } : {}),
+      ...(typeof latest.recoveryScanCheckpoint === 'string' && latest.recoveryScanCheckpoint
+        ? { recoveryScanCheckpoint: latest.recoveryScanCheckpoint } : {}),
+      ...(typeof latest.recoveryScanDev === 'number' && Number.isFinite(latest.recoveryScanDev)
+        ? { recoveryScanDev: latest.recoveryScanDev } : {}),
+      ...(typeof latest.recoveryScanIno === 'number' && Number.isFinite(latest.recoveryScanIno)
+        ? { recoveryScanIno: latest.recoveryScanIno } : {}),
+      ...(latest.recoveryTokenAt === null ? { recoveryTokenAt: null }
+        : typeof latest.recoveryTokenAt === 'number' && Number.isFinite(latest.recoveryTokenAt)
+          ? { recoveryTokenAt: latest.recoveryTokenAt } : {}),
+      ...(latest.recoveryPreviousAt === null ? { recoveryPreviousAt: null }
+        : typeof latest.recoveryPreviousAt === 'number' && Number.isFinite(latest.recoveryPreviousAt)
+          ? { recoveryPreviousAt: latest.recoveryPreviousAt } : {}),
+    } : {}),
+    ...(typeof latest.model === 'string' ? { model: latest.model } : {}),
+    ...(typeof latest.cliSessionId === 'string' ? { cliSessionId: latest.cliSessionId } : {}),
+    epoch: finiteNum(latest.epoch),
+    models: normalizeModelTokenUsage(latest.modelTotals, {
+      inputTokens: finiteNum(latest.totalInputTokens), outputTokens: finiteNum(latest.totalOutputTokens),
+      cacheReadTokens: finiteNum(latest.totalCacheReadTokens), cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
+    }),
+  };
+  return { raw, hasLegacySemantics: !semanticsPresent };
+}
+
+function getOrCreateBucket(
+  buckets: Map<string, LedgerBucketSummary>,
+  larkAppId: unknown,
+  cliId: unknown,
+  cliSessionId: unknown,
+): LedgerBucketSummary {
+  const key = ledgerBucketKey(larkAppId, cliId, cliSessionId);
+  let bucket = buckets.get(key);
+  if (!bucket) {
+    bucket = {
+      larkAppId,
+      cliId,
+      cliSessionId,
+      hasIdentity: Boolean(larkAppId || cliSessionId),
+      hasLegacySemantics: false,
+    };
+    buckets.set(key, bucket);
+  }
+  return bucket;
+}
+
+function foldRecordIntoBucket(
+  bucket: LedgerBucketSummary,
+  rec: Record<string, any>,
+  fileName: string,
+  lineOffset: number,
+  extracted?: { raw: SessionBaseline; hasLegacySemantics: boolean },
+): void {
+  if (rec.kind === 'ownership') {
+    const parsedTs = Date.parse(rec.ts);
+    bucket.ownedSince = bucket.ownedSince === undefined ? parsedTs : Math.min(bucket.ownedSince, parsedTs);
+    return;
+  }
+  const { raw, hasLegacySemantics } = extracted ?? extractRawLedgerBaseline(rec);
+  const stdBaseline = normalizeBaseline(raw, undefined)!;
+  const stdCandidate: BaselineCandidate = { fileName, lineOffset, baseline: stdBaseline };
+  if (hasLegacySemantics) {
+    const legacyBaseline = normalizeBaseline(raw, 'codex')!;
+    const legacyCandidate: BaselineCandidate = { fileName, lineOffset, baseline: legacyBaseline };
+    if (!bucket.hasLegacySemantics) {
+      bucket.bestLegacyCache = bucket.bestStandard;
+      bucket.hasLegacySemantics = true;
+    }
+    bucket.bestStandard = mergeCandidate(bucket.bestStandard, stdCandidate);
+    bucket.bestLegacyCache = mergeCandidate(bucket.bestLegacyCache, legacyCandidate);
+  } else {
+    bucket.bestStandard = mergeCandidate(bucket.bestStandard, stdCandidate);
+    if (bucket.hasLegacySemantics) {
+      bucket.bestLegacyCache = mergeCandidate(bucket.bestLegacyCache, stdCandidate);
+    }
+  }
+}
+
+function foldParsedRecordIntoFileAndDir(
+  fileEntry: LedgerFileIndex,
+  dirIndex: LedgerDirIndex | null,
+  rec: Record<string, any>,
+  lineOffset: number,
+  skipDirSessions?: Set<string>,
+): void {
+  if (!rec || typeof rec !== 'object' || typeof rec.sessionId !== 'string') return;
+  const sessionId = rec.sessionId;
+  let fileSession = fileEntry.sessions.get(sessionId);
+  if (!fileSession) {
+    fileSession = { buckets: new Map(), hasRecoveryAnchor: false };
+    fileEntry.sessions.set(sessionId, fileSession);
+  }
+  const wasAnchor = fileSession.hasRecoveryAnchor;
+  if (rec.kind !== 'ownership' && rec.recoveryAnchor === true) {
+    fileSession.hasRecoveryAnchor = true;
+  }
+  const extracted = rec.kind === 'ownership' ? undefined : extractRawLedgerBaseline(rec);
+  const fileBucket = getOrCreateBucket(fileSession.buckets, rec.larkAppId, rec.cliId, rec.cliSessionId);
+  foldRecordIntoBucket(fileBucket, rec, fileEntry.name, lineOffset, extracted);
+
+  if (dirIndex && !skipDirSessions?.has(sessionId)) {
+    let dirSession = dirIndex.sessions.get(sessionId);
+    if (!dirSession) {
+      dirSession = { buckets: new Map(), recoveryAnchorFiles: 0 };
+      dirIndex.sessions.set(sessionId, dirSession);
+    }
+    if (!wasAnchor && fileSession.hasRecoveryAnchor) {
+      dirSession.recoveryAnchorFiles += 1;
+    }
+    const dirBucket = getOrCreateBucket(dirSession.buckets, rec.larkAppId, rec.cliId, rec.cliSessionId);
+    foldRecordIntoBucket(dirBucket, rec, fileEntry.name, lineOffset, extracted);
+  }
+}
+
+function mergeFileSessionIntoDirSession(target: DirSessionEntry, incoming: LedgerFileSessionSummary): void {
+  if (incoming.hasRecoveryAnchor) target.recoveryAnchorFiles += 1;
+  for (const [key, srcBucket] of incoming.buckets) {
+    let dst = target.buckets.get(key);
+    if (!dst) {
+      dst = {
+        larkAppId: srcBucket.larkAppId,
+        cliId: srcBucket.cliId,
+        cliSessionId: srcBucket.cliSessionId,
+        hasIdentity: srcBucket.hasIdentity,
+        ownedSince: srcBucket.ownedSince,
+        bestStandard: srcBucket.bestStandard,
+        bestLegacyCache: srcBucket.bestLegacyCache,
+        hasLegacySemantics: srcBucket.hasLegacySemantics,
+      };
+      target.buckets.set(key, dst);
+      continue;
+    }
+    if (srcBucket.ownedSince !== undefined) {
+      dst.ownedSince = dst.ownedSince === undefined
+        ? srcBucket.ownedSince
+        : Math.min(dst.ownedSince, srcBucket.ownedSince);
+    }
+    if (srcBucket.hasLegacySemantics && !dst.hasLegacySemantics) {
+      dst.bestLegacyCache = dst.bestStandard;
+      dst.hasLegacySemantics = true;
+    }
+    dst.bestStandard = mergeCandidate(dst.bestStandard, srcBucket.bestStandard);
+    if (dst.hasLegacySemantics) {
+      const incomingLegacy = srcBucket.hasLegacySemantics ? srcBucket.bestLegacyCache : srcBucket.bestStandard;
+      dst.bestLegacyCache = mergeCandidate(dst.bestLegacyCache, incomingLegacy);
+    }
+  }
+}
+
+function rebuildDirSessions(dirIndex: LedgerDirIndex, sessionIds: Set<string>): void {
+  for (const sid of sessionIds) {
+    dirIndex.sessions.delete(sid);
+  }
+  for (const fileEntry of dirIndex.files.values()) {
+    for (const sid of sessionIds) {
+      const fileSession = fileEntry.sessions.get(sid);
+      if (!fileSession) continue;
+      let dirSession = dirIndex.sessions.get(sid);
+      if (!dirSession) {
+        dirSession = { buckets: new Map(), recoveryAnchorFiles: 0 };
+        dirIndex.sessions.set(sid, dirSession);
+      }
+      mergeFileSessionIntoDirSession(dirSession, fileSession);
+    }
+  }
+}
+
+function touchLedgerDirIndex(dirKey: string): LedgerDirIndex {
+  let existing = ledgerDirIndices.get(dirKey);
+  if (existing) {
+    // Refresh LRU order.
+    ledgerDirIndices.delete(dirKey);
+    ledgerDirIndices.set(dirKey, existing);
+    return existing;
+  }
+  while (ledgerDirIndices.size >= MAX_INDEXED_LEDGER_DIRS) {
+    const oldestKey = ledgerDirIndices.keys().next().value;
+    if (oldestKey === undefined) break;
+    ledgerDirIndices.delete(oldestKey);
+  }
+  existing = {
+    dir: dirKey,
+    files: new Map(),
+    sessions: new Map(),
+    tornFileNames: new Set(),
+    corruptFileNames: new Set(),
+  };
+  ledgerDirIndices.set(dirKey, existing);
+  return existing;
+}
+
+function updateDirFileFlags(dirIndex: LedgerDirIndex, entry: LedgerFileIndex): void {
+  if (entry.hasTornTail) dirIndex.tornFileNames.add(entry.name);
+  else dirIndex.tornFileNames.delete(entry.name);
+  if (entry.corruptLines.length > 0) dirIndex.corruptFileNames.add(entry.name);
+  else dirIndex.corruptFileNames.delete(entry.name);
+}
+
+function readBoundaryMatches(fd: number, committedOffset: number, expectedTail: Buffer): boolean {
+  if (committedOffset === 0 || expectedTail.length === 0) return true;
+  if (committedOffset < expectedTail.length) return false;
+  const checkBuf = Buffer.allocUnsafe(expectedTail.length);
+  const bytesRead = readSync(fd, checkBuf, 0, expectedTail.length, committedOffset - expectedTail.length);
+  return bytesRead === expectedTail.length && checkBuf.equals(expectedTail);
+}
+
+function scanWholeFileFromFd(
+  fd: number,
+  name: string,
+  fullPath: string,
+  stat: Stats,
+): LedgerFileIndex {
+  const entry: LedgerFileIndex = {
+    name,
+    fullPath,
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    committedOffset: 0,
+    boundaryTail: Buffer.alloc(0),
+    hasTornTail: false,
+    pendingTail: '',
+    corruptLines: [],
+    sessions: new Map(),
+  };
+  let scanError: unknown;
+  let tail: Buffer = Buffer.alloc(0);
+  const cursor = scanJsonlFromFd(fd, 0, {
+    endOffset: stat.size,
+    onLine: (line, lineStart) => {
+      tail = updateBoundaryTail(tail, Buffer.from(line + '\n', 'utf8'));
+      if (line.length === 0) return;
+      try {
+        const rec = JSON.parse(line);
+        foldParsedRecordIntoFileAndDir(entry, null, rec, lineStart);
+      } catch {
+        entry.corruptLines.push(line);
+      }
+    },
+    onError: (err) => {
+      scanError = err;
+    },
+  });
+  if (!cursor) {
+    throw scanError ?? new Error(`Failed to scan usage ledger ${name}`);
+  }
+  entry.committedOffset = cursor.newOffset;
+  entry.boundaryTail = tail;
+  entry.pendingTail = cursor.pendingTail;
+  entry.hasTornTail = stat.size > cursor.newOffset;
+  return entry;
+}
+
+function syncLedgerDirIndex(dir: string, strict: boolean): LedgerDirIndex | null {
+  const dirKey = resolve(dir);
+  let diskFileNames: string[];
   try {
-    files = readdirSync(dir)
-      .filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+    diskFileNames = readdirSync(dirKey)
+      .filter((f) => DAILY_LEDGER_FILE_RE.test(f))
       .sort()
       .reverse();
   } catch (err) {
-    if (threadId) throw err;
-    return {};
+    ledgerDirIndices.delete(dirKey);
+    if (strict) throw err;
+    return null;
   }
+
+  const dirIndex = touchLedgerDirIndex(dirKey);
+  const diskSet = new Set(diskFileNames);
+  const affectedSessionsForRebuild = new Set<string>();
+
+  for (const [name, oldEntry] of dirIndex.files) {
+    if (!diskSet.has(name)) {
+      dirIndex.files.delete(name);
+      dirIndex.tornFileNames.delete(name);
+      dirIndex.corruptFileNames.delete(name);
+      for (const sid of oldEntry.sessions.keys()) affectedSessionsForRebuild.add(sid);
+    }
+  }
+
+  for (const name of diskFileNames) {
+    const fullPath = join(dirKey, name);
+    const existing = dirIndex.files.get(name);
+    let stat: Stats;
+    try {
+      stat = statSync(fullPath);
+    } catch (err) {
+      if (strict) throw err;
+      if (existing) {
+        dirIndex.files.delete(name);
+        dirIndex.tornFileNames.delete(name);
+        dirIndex.corruptFileNames.delete(name);
+        for (const sid of existing.sessions.keys()) affectedSessionsForRebuild.add(sid);
+      }
+      continue;
+    }
+
+    if (
+      existing
+      && existing.dev === stat.dev
+      && existing.ino === stat.ino
+      && existing.size === stat.size
+      && existing.mtimeMs === stat.mtimeMs
+      && existing.ctimeMs === stat.ctimeMs
+    ) {
+      continue;
+    }
+
+    let fd: number | null = null;
+    try {
+      fd = openSync(fullPath, 'r');
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) {
+        throw new Error(`Usage ledger entry is not a regular file: ${name}`);
+      }
+
+      const canTryIncremental = Boolean(
+        existing
+        && existing.dev === opened.dev
+        && existing.ino === opened.ino
+        && opened.size >= existing.size
+        && opened.size >= existing.committedOffset
+        && (opened.size > existing.size
+          || (existing.mtimeMs === opened.mtimeMs && existing.ctimeMs === opened.ctimeMs)),
+      );
+
+      let incremented = false;
+      if (canTryIncremental && existing && readBoundaryMatches(fd, existing.committedOffset, existing.boundaryTail)) {
+        const startOffset = existing.committedOffset;
+        const scannedLines: Array<{ line: string; lineStart: number }> = [];
+        let scanError: unknown;
+        let nextTail = existing.boundaryTail;
+        const cursor = scanJsonlFromFd(fd, startOffset, {
+          endOffset: opened.size,
+          onLine: (line, lineStart) => {
+            nextTail = updateBoundaryTail(nextTail, Buffer.from(line + '\n', 'utf8'));
+            scannedLines.push({ line, lineStart });
+          },
+          onError: (err) => {
+            scanError = err;
+          },
+        });
+        if (!cursor) {
+          throw scanError ?? new Error(`Failed to scan usage ledger ${name}`);
+        }
+        const actualEnd = cursor.newOffset + Buffer.byteLength(cursor.pendingTail, 'utf8');
+        if (actualEnd === opened.size) {
+          ledgerIndexStats.fileReadCount += 1;
+          ledgerIndexStats.incrementalReadCount += 1;
+          ledgerIndexStats.bytesRead += Math.max(0, opened.size - startOffset);
+          existing.size = opened.size;
+          existing.mtimeMs = opened.mtimeMs;
+          existing.ctimeMs = opened.ctimeMs;
+          existing.committedOffset = cursor.newOffset;
+          existing.boundaryTail = nextTail;
+          existing.pendingTail = cursor.pendingTail;
+          existing.hasTornTail = opened.size > cursor.newOffset;
+          for (const { line, lineStart } of scannedLines) {
+            if (line.length === 0) continue;
+            try {
+              const rec = JSON.parse(line);
+              foldParsedRecordIntoFileAndDir(existing, dirIndex, rec, lineStart, affectedSessionsForRebuild);
+            } catch {
+              existing.corruptLines.push(line);
+            }
+          }
+          updateDirFileFlags(dirIndex, existing);
+          incremented = true;
+        }
+      }
+
+      if (!incremented) {
+        const finalStat = fstatSync(fd);
+        const rebuilt = scanWholeFileFromFd(fd, name, fullPath, finalStat);
+        ledgerIndexStats.fileReadCount += 1;
+        ledgerIndexStats.bytesRead += finalStat.size;
+        if (existing) ledgerIndexStats.fullRebuildCount += 1;
+
+        dirIndex.files.set(name, rebuilt);
+        updateDirFileFlags(dirIndex, rebuilt);
+
+        if (existing) {
+          for (const sid of existing.sessions.keys()) affectedSessionsForRebuild.add(sid);
+          for (const sid of rebuilt.sessions.keys()) affectedSessionsForRebuild.add(sid);
+        } else {
+          for (const [sid, fileSession] of rebuilt.sessions) {
+            if (affectedSessionsForRebuild.has(sid)) continue;
+            let dirSession = dirIndex.sessions.get(sid);
+            if (!dirSession) {
+              dirSession = { buckets: new Map(), recoveryAnchorFiles: 0 };
+              dirIndex.sessions.set(sid, dirSession);
+            }
+            mergeFileSessionIntoDirSession(dirSession, fileSession);
+          }
+        }
+      }
+    } catch (err) {
+      if (strict) throw err;
+      if (existing) {
+        dirIndex.files.delete(name);
+        dirIndex.tornFileNames.delete(name);
+        dirIndex.corruptFileNames.delete(name);
+        for (const sid of existing.sessions.keys()) affectedSessionsForRebuild.add(sid);
+      }
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+  }
+
+  if (affectedSessionsForRebuild.size > 0) {
+    rebuildDirSessions(dirIndex, affectedSessionsForRebuild);
+  }
+  return dirIndex;
+}
+
+function onLocalLedgerRecordAppended(
+  dir: string,
+  filePath: string,
+  serializedLine: string,
+  record: UsageLedgerRecord,
+): void {
+  const dirKey = resolve(dir);
+  const dirIndex = ledgerDirIndices.get(dirKey);
+  if (!dirIndex) return;
+  const fileName = basename(filePath);
+  if (!DAILY_LEDGER_FILE_RE.test(fileName)) return;
+
+  let st: Stats;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return;
+  }
+
+  const payloadBuf = Buffer.from(serializedLine + '\n', 'utf8');
+  const appendedBytes = payloadBuf.length;
+  const existing = dirIndex.files.get(fileName);
+
+  if (
+    existing
+    && existing.dev === st.dev
+    && existing.ino === st.ino
+    && !existing.hasTornTail
+    && existing.size + appendedBytes === st.size
+  ) {
+    const lineOffset = existing.size;
+    existing.size = st.size;
+    existing.committedOffset = st.size;
+    existing.mtimeMs = st.mtimeMs;
+    existing.ctimeMs = st.ctimeMs;
+    existing.boundaryTail = updateBoundaryTail(existing.boundaryTail, payloadBuf);
+    foldParsedRecordIntoFileAndDir(existing, dirIndex, record, lineOffset);
+    return;
+  }
+
+  if (!existing && st.size === appendedBytes) {
+    const entry: LedgerFileIndex = {
+      name: fileName,
+      fullPath: join(dirKey, fileName),
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      committedOffset: st.size,
+      boundaryTail: updateBoundaryTail(Buffer.alloc(0), payloadBuf),
+      hasTornTail: false,
+      pendingTail: '',
+      corruptLines: [],
+      sessions: new Map(),
+    };
+    dirIndex.files.set(fileName, entry);
+    foldParsedRecordIntoFileAndDir(entry, dirIndex, record, 0);
+  }
+  // If another process concurrently appended or the file had a torn tail, leave
+  // `existing` at its previous committedOffset so the next syncLedgerDirIndex
+  // incrementally scans the intervening bytes safely.
+}
+
+function appendLedgerRecord(dir: string, filePath: string, record: UsageLedgerRecord): void {
+  const serialized = JSON.stringify(record);
+  appendFileSync(filePath, serialized + '\n');
+  onLocalLedgerRecordAppended(dir, filePath, serialized, record);
+}
+
+/** Exact replay for the rare Codex sessions that have persisted pre-ownership
+ *  `recoveryAnchor` checkpoints (which carry non-transitive reset tie-breaking
+ *  and frontier seek hints). Scans only the files containing `sessionId`. */
+function replayRecoveryAnchorSession(
+  dirIndex: LedgerDirIndex,
+  sessionId: string,
+  cliId: string | undefined,
+  larkAppId: string | undefined,
+  threadId: string | undefined,
+  tornFiles: Set<string> | undefined,
+): { baseline?: SessionBaseline; ownedSince?: number; tornFiles?: Set<string> } {
+  const candidateFiles = [...dirIndex.files.keys()]
+    .filter((name) => {
+      const entry = dirIndex.files.get(name);
+      return Boolean(entry && (entry.sessions.has(sessionId) || dirIndex.tornFileNames.has(name)));
+    })
+    .sort()
+    .reverse();
+
   let best: SessionBaseline | undefined;
   let bestFile: string | undefined;
   const frontiers = new Map<string, SessionBaseline>();
   const frontierFiles = new Map<string, string>();
   let ownedSince: number | undefined;
-  let tornFiles: Set<string> | undefined;
-  for (const name of files) {
+
+  for (const name of candidateFiles) {
+    const entry = dirIndex.files.get(name);
+    if (!entry) continue;
     let content: string;
     try {
-      content = readFileSync(join(dir, name), 'utf8');
+      content = readFileSync(entry.fullPath, 'utf8');
     } catch (err) {
       if (threadId) throw err;
       continue;
     }
-
-    // Appending to an unterminated row would swallow the new record, even
-    // when the torn tail belongs to another session.
-    if (threadId && content && !content.endsWith('\n')) (tornFiles ??= new Set()).add(join(dir, name));
     for (const line of content.split('\n')) {
       if (!line.includes(sessionId)) continue;
       try {
         const rec = JSON.parse(line);
         if (rec?.sessionId !== sessionId) continue;
-        // Old aggregate-only records have neither identity, so continue to
-        // normalize those against the topic as before.
         if (cliId === 'codex' && (rec?.larkAppId || rec?.cliSessionId) && rec.larkAppId !== larkAppId) continue;
         if (threadId && (rec.cliSessionId !== threadId || rec.cliId !== cliId)) continue;
-        // Ownership bounds recovery but its zero totals are not a baseline.
         if (rec.kind === 'ownership') {
           if (threadId) ownedSince = Math.min(ownedSince ?? Infinity, Date.parse(rec.ts));
           continue;
         }
-        const latest = rec;
-        const semanticsPresent = Object.prototype.hasOwnProperty.call(latest, 'inputTokenSemantics');
-        const point = normalizeBaseline({
-          inputTokens: finiteNum(latest.totalInputTokens),
-          outputTokens: finiteNum(latest.totalOutputTokens),
-          cacheReadTokens: finiteNum(latest.totalCacheReadTokens),
-          cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
-          ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
-          ...(latest.claudeMessageGroups === 1 ? { claudeMessageGroups: 1 as const } : {}),
-          recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
-          ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
-          ...(latest.recoveryAnchor === true ? {
-            recoveryAnchor: true as const,
-            ...(latest.recoveryReplaying === true ? { recoveryReplaying: true as const } : {}),
-            ...(latest.recoveryNotice ? { recoveryNotice: latest.recoveryNotice } : {}),
-            ...(typeof latest.recoveryGeneration === 'number' && Number.isSafeInteger(latest.recoveryGeneration)
-              && latest.recoveryGeneration > 0 ? { recoveryGeneration: latest.recoveryGeneration } : {}),
-            ...(typeof latest.ownedSince === 'number' && Number.isFinite(latest.ownedSince)
-              ? { ownedSince: latest.ownedSince } : {}),
-            ...(typeof latest.nativeOffset === 'number' && Number.isSafeInteger(latest.nativeOffset) && latest.nativeOffset >= 0
-              ? { nativeOffset: latest.nativeOffset } : {}),
-            ...(typeof latest.nativeDev === 'number' && Number.isFinite(latest.nativeDev)
-              ? { nativeDev: latest.nativeDev } : {}),
-            ...(typeof latest.nativeIno === 'number' && Number.isFinite(latest.nativeIno)
-              ? { nativeIno: latest.nativeIno } : {}),
-            ...(typeof latest.recoveryScanOffset === 'number' && Number.isSafeInteger(latest.recoveryScanOffset)
-              && latest.recoveryScanOffset > 0 ? { recoveryScanOffset: latest.recoveryScanOffset } : {}),
-            ...(typeof latest.recoveryScanLineOffset === 'number' && Number.isSafeInteger(latest.recoveryScanLineOffset)
-              && latest.recoveryScanLineOffset >= 0 ? { recoveryScanLineOffset: latest.recoveryScanLineOffset } : {}),
-            ...(typeof latest.recoveryScanCheckpoint === 'string' && latest.recoveryScanCheckpoint
-              ? { recoveryScanCheckpoint: latest.recoveryScanCheckpoint } : {}),
-            ...(typeof latest.recoveryScanDev === 'number' && Number.isFinite(latest.recoveryScanDev)
-              ? { recoveryScanDev: latest.recoveryScanDev } : {}),
-            ...(typeof latest.recoveryScanIno === 'number' && Number.isFinite(latest.recoveryScanIno)
-              ? { recoveryScanIno: latest.recoveryScanIno } : {}),
-            ...(latest.recoveryTokenAt === null ? { recoveryTokenAt: null }
-              : typeof latest.recoveryTokenAt === 'number' && Number.isFinite(latest.recoveryTokenAt)
-                ? { recoveryTokenAt: latest.recoveryTokenAt } : {}),
-            ...(latest.recoveryPreviousAt === null ? { recoveryPreviousAt: null }
-              : typeof latest.recoveryPreviousAt === 'number' && Number.isFinite(latest.recoveryPreviousAt)
-                ? { recoveryPreviousAt: latest.recoveryPreviousAt } : {}),
-          } : {}),
-          ...(typeof latest.model === 'string' ? { model: latest.model } : {}),
-          ...(typeof latest.cliSessionId === 'string' ? { cliSessionId: latest.cliSessionId } : {}),
-          epoch: finiteNum(latest.epoch),
-          models: normalizeModelTokenUsage(latest.modelTotals, {
-            inputTokens: finiteNum(latest.totalInputTokens), outputTokens: finiteNum(latest.totalOutputTokens),
-            cacheReadTokens: finiteNum(latest.totalCacheReadTokens), cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
-          }),
-        }, cliId);
+        const { raw } = extractRawLedgerBaseline(rec);
+        const point = normalizeBaseline(raw, cliId);
         const nextBest = newerBaseline(best, point, bestFile === name);
         if (nextBest === point) bestFile = name;
         best = nextBest;
@@ -395,26 +1018,122 @@ function baselineFromLedger(
           }
         }
       } catch {
-        // Never infer a zero baseline from an incomplete scan or log raw rows.
         if (threadId) throw new Error(`Invalid usage record in ${name}`);
       }
     }
   }
-  // A crash after the first delta may leave the exact token checkpoint
-  // outside both the tail and the initial scan windows. Retain only the
-  // earlier seek coordinates, never its totals or pre-ownership status.
+
   if (best?.cliSessionId && best.nativeCheckpoint && !best.recoveryAnchor) {
     const hint = frontiers.get(best.cliSessionId);
     if (hint && (hint.epoch ?? 0) < (best.epoch ?? 0)) {
-      best.recoveryScanOffset = hint.recoveryScanOffset;
-      best.recoveryScanLineOffset = hint.recoveryScanLineOffset;
-      best.recoveryScanCheckpoint = hint.recoveryScanCheckpoint;
-      best.recoveryScanDev = hint.recoveryScanDev;
-      best.recoveryScanIno = hint.recoveryScanIno;
-      best.recoveryNotice = hint.recoveryNotice;
+      best = {
+        ...best,
+        recoveryScanOffset: hint.recoveryScanOffset,
+        recoveryScanLineOffset: hint.recoveryScanLineOffset,
+        recoveryScanCheckpoint: hint.recoveryScanCheckpoint,
+        recoveryScanDev: hint.recoveryScanDev,
+        recoveryScanIno: hint.recoveryScanIno,
+        recoveryNotice: hint.recoveryNotice,
+      };
     }
   }
   return { baseline: best, ownedSince, tornFiles };
+}
+
+/** Reconstruct the newest baseline for a session from the ledger files
+ *  themselves via the per-directory incremental index. Event dates can precede
+ *  the wall-clock baseline date. This is the crash-recovery source of truth:
+ *  a record that reached the ledger but whose state advance was lost is still
+ *  binding. */
+function baselineFromLedger(
+  dir: string, sessionId: string, cliId: string | undefined,
+  larkAppId?: string, threadId?: string,
+): { baseline?: SessionBaseline; ownedSince?: number; tornFiles?: Set<string> } {
+  const strict = Boolean(threadId);
+  const dirIndex = syncLedgerDirIndex(dir, strict);
+  if (!dirIndex) return {};
+
+  let tornFiles: Set<string> | undefined;
+  if (strict && dirIndex.tornFileNames.size > 0) {
+    tornFiles = new Set();
+    for (const name of dirIndex.tornFileNames) {
+      tornFiles.add(join(dir, name));
+    }
+  }
+
+  let pendingTailHasAnchor = false;
+  const pendingTailRecords: Array<{ fileName: string; lineOffset: number; rec: Record<string, any> }> = [];
+  if (dirIndex.corruptFileNames.size > 0 || dirIndex.tornFileNames.size > 0) {
+    const inspectNames = new Set<string>([
+      ...(strict ? dirIndex.corruptFileNames : []),
+      ...dirIndex.tornFileNames,
+    ]);
+    for (const name of [...inspectNames].sort().reverse()) {
+      const entry = dirIndex.files.get(name);
+      if (!entry) continue;
+      if (strict && entry.corruptLines.some((line) => line.includes(sessionId))) {
+        throw new Error(`Invalid usage record in ${name}`);
+      }
+      if (entry.hasTornTail && entry.pendingTail.includes(sessionId)) {
+        try {
+          const rec = JSON.parse(entry.pendingTail);
+          if (rec && typeof rec === 'object' && rec.sessionId === sessionId) {
+            if (rec.recoveryAnchor === true) pendingTailHasAnchor = true;
+            pendingTailRecords.push({ fileName: name, lineOffset: entry.committedOffset, rec });
+          }
+        } catch {
+          if (strict) throw new Error(`Invalid usage record in ${name}`);
+        }
+      }
+    }
+  }
+
+  const dirSession = dirIndex.sessions.get(sessionId);
+  if (!dirSession && pendingTailRecords.length === 0) {
+    return { tornFiles };
+  }
+
+  if ((dirSession && dirSession.recoveryAnchorFiles > 0) || pendingTailHasAnchor) {
+    return replayRecoveryAnchorSession(dirIndex, sessionId, cliId, larkAppId, threadId, tornFiles);
+  }
+
+  const useLegacyCache = cliId === 'codex' || cliId === 'traex' || cliId === 'aiden';
+  let bestCandidate: BaselineCandidate | undefined;
+  let ownedSince: number | undefined;
+
+  if (dirSession) {
+    for (const bucket of dirSession.buckets.values()) {
+      if (cliId === 'codex' && bucket.hasIdentity && bucket.larkAppId !== larkAppId) continue;
+      if (threadId && (bucket.cliSessionId !== threadId || bucket.cliId !== cliId)) continue;
+      if (threadId && bucket.ownedSince !== undefined) {
+        ownedSince = ownedSince === undefined ? bucket.ownedSince : Math.min(ownedSince, bucket.ownedSince);
+      }
+      const candidate = useLegacyCache && bucket.hasLegacySemantics
+        ? bucket.bestLegacyCache
+        : bucket.bestStandard;
+      bestCandidate = mergeCandidate(bestCandidate, candidate);
+    }
+  }
+
+  for (const { fileName, lineOffset, rec } of pendingTailRecords) {
+    if (cliId === 'codex' && (rec.larkAppId || rec.cliSessionId) && rec.larkAppId !== larkAppId) continue;
+    if (threadId && (rec.cliSessionId !== threadId || rec.cliId !== cliId)) continue;
+    if (rec.kind === 'ownership') {
+      if (threadId) ownedSince = Math.min(ownedSince ?? Infinity, Date.parse(rec.ts));
+      continue;
+    }
+    const { raw } = extractRawLedgerBaseline(rec);
+    const point = normalizeBaseline(raw, cliId);
+    if (point) {
+      bestCandidate = mergeCandidate(bestCandidate, { fileName, lineOffset, baseline: point });
+    }
+  }
+
+  return {
+    baseline: bestCandidate ? { ...bestCandidate.baseline } : undefined,
+    ownedSince,
+    tornFiles,
+  };
 }
 
 /** Of two baseline candidates, pick the newer. Recovery anchors use their
@@ -690,7 +1409,7 @@ function appendSessionUsage(
       // A state-file failure or a crash before saveState must not erase the new
       // epoch: baselineFromLedger replays this zero-delta control event after
       // restart. It never reaches the budget sink or counts as usage.
-      appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(resetRecord) + '\n');
+      appendLedgerRecord(dir, ledgerFilePath(dir, occurredAt), resetRecord);
       sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
       state.sessions[args.sessionId] = baseline;
       saveState(dir, args.larkAppId, state, now);
@@ -748,7 +1467,7 @@ function appendSessionUsage(
         // Append first, then advance memory/state — same ordering as the reset
         // and positive paths, so a failed state write still leaves the new
         // identity replayable from the ledger.
-        appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(checkpointRecord) + '\n');
+        appendLedgerRecord(dir, ledgerFilePath(dir, occurredAt), checkpointRecord);
       }
       if ((models && !previousModels) || controlChanged) {
         sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
@@ -851,7 +1570,7 @@ function appendSessionUsage(
 
     // Append first, then advance the baseline: a crash in between replays the
     // same transition with the SAME recordId, which the consumer dedupes.
-    appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(record) + '\n');
+    appendLedgerRecord(dir, ledgerFilePath(dir, occurredAt), record);
     // Memory advances immediately after the append: even if saveState throws
     // without killing the process, this process will not re-bill the interval.
     sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
@@ -914,7 +1633,7 @@ function appendCodexAnchor(dir: string, args: RecordSessionUsageArgs, prev: Sess
     totalCacheReadTokens: prev.cacheReadTokens, totalCacheCreateTokens: prev.cacheCreateTokens,
     modelTotals: prev.models,
   };
-  appendFileSync(ledgerFilePath(dir, new Date(prev.recordedAt)), JSON.stringify(record) + '\n');
+  appendLedgerRecord(dir, ledgerFilePath(dir, new Date(prev.recordedAt)), record);
 }
 
 /** Persist the furthest validated complete-line boundary as a zero-delta
@@ -1004,7 +1723,7 @@ function appendCodexRecoveryFrontier(
     totalCacheReadTokens: cur.cacheReadTokens, totalCacheCreateTokens: cur.cacheCreateTokens,
     ...(models ? { modelTotals: models } : {}),
   };
-  appendFileSync(ledgerFilePath(dir, journalAt), JSON.stringify(record) + '\n');
+  appendLedgerRecord(dir, ledgerFilePath(dir, journalAt), record);
   sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
   const state = loadState(dir, args.larkAppId);
   state.sessions[args.sessionId] = baseline;
@@ -1201,7 +1920,7 @@ export function recordSessionOwnership(args: RecordSessionOwnershipArgs): UsageL
       totalCacheReadTokens: 0,
       totalCacheCreateTokens: 0,
     };
-    appendFileSync(ledgerFilePath(dir, now), JSON.stringify(record) + '\n');
+    appendLedgerRecord(dir, ledgerFilePath(dir, now), record);
     ownershipWritten.add(markerKey);
     return record;
   } catch (err: any) {
