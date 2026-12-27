@@ -57,7 +57,7 @@ describe('topic tag schema and synchronization', () => {
 
     const migrated = openTopicIndex(dataDir);
     try {
-      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 });
+      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
       for (const table of ['session_tags', 'topic_tags']) {
         expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table)).toMatchObject({ name: table });
       }

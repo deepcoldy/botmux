@@ -1705,6 +1705,7 @@ export function buildCodexAppTurnInput(opts: {
   responseStyleBlock?: string;
   formattingBlock?: string;
   whiteboardBlock?: string;
+  messageLocationBlock?: string;
   senderBlock?: string;
   substitutePolicyBlock?: string;
   substituteTargetBlock?: string;
@@ -1727,6 +1728,7 @@ export function buildCodexAppTurnInput(opts: {
   addCodexAppContext(additionalContext, 'botmux_response_style', opts.responseStyleBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_formatting', opts.formattingBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_whiteboard', opts.whiteboardBlock ?? '', 'application');
+  addCodexAppContext(additionalContext, 'botmux_messageLocation', opts.messageLocationBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_sender', opts.senderBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_substitute_policy', opts.substitutePolicyBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_substitute_target', opts.substituteTargetBlock ?? '', 'untrusted');
@@ -2175,6 +2177,7 @@ function previewHintFeatures(preview: PromptPreviewTurnOverrides | undefined): P
  *  sidecar 绑定；sessionBackendType 取会话冻结的后端类型（远端后端无本地 hook 进程）。 */
 export type NewTopicOpts = {
   compactDecision?: RoleRenderOptions['compactDecision'];
+  messageLocation?: InboundMessageLocation;
   /** A workflow node session (design 2026-11-03 §4.2): no workflow discovery
    *  hint and no workflow skill family in the opening input. */
   workflowNodeSession?: boolean;
@@ -2215,12 +2218,17 @@ export type NewTopicOpts = {
 
 export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
   | 'summaryMemory' | 'responseStyle' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
-  | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
+  | 'relatedTopics' | 'messageLocation' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
 const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
-  'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics',
+  'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics', 'messageLocation',
 ]);
+
+function renderPromptMessageLocation(location: InboundMessageLocation | undefined, replyDelivery: ReplyDelivery): string {
+  // Transcript delivery routes same-chat turns itself. Keep cross-chat guidance.
+  return replyDelivery === 'send' || location?.crossChatOrigin ? renderInboundMessageLocation(location) : '';
+}
 
 /** Fixed declarations an inline-prompt CLI (Codex) reads once per conversation.
  *  Claude-family CLIs get the same text through their system prompt, so these
@@ -2638,6 +2646,8 @@ export function buildNewTopicBlocks(
   if (chatContextBlock) blocks.push({ key: 'chatContext', text: chatContextBlock });
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
   if (opts?.relatedTopics) blocks.push({ key: 'relatedTopics', text: opts.relatedTopics });
+  const messageLocation = noTransport ? '' : renderPromptMessageLocation(opts?.messageLocation, replyDelivery);
+  if (messageLocation) blocks.push({ key: 'messageLocation', text: messageLocation });
 
   blocks.push({ key: 'userMessage', text: userBlock });
 
@@ -2710,6 +2720,7 @@ export function buildNewTopicCliInput(
     promptInjection?: PromptInjection;
     larkAppId?: string;
     chatId?: string;
+    messageLocation?: InboundMessageLocation;
     whiteboardId?: string;
     relatedTopics?: string;
     substituteTrigger?: SubstituteTrigger;
@@ -2844,6 +2855,12 @@ export function buildNewTopicCliInput(
     );
   }
   const zeroInjection = zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection);
+  const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
+  const replyDelivery = zeroInjection ? 'send' : replyDeliveryFor(
+    opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined,
+    opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined
+      || frozenSessionSubstituteTranscriptDelivery(sessionId),
+  );
   const roleBlock = zeroInjection
     ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId)
     : renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -2853,8 +2870,8 @@ export function buildNewTopicCliInput(
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
     cliId,
     whiteboardId: opts?.whiteboardId,
-    noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
-    replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
+    noTransport,
+    replyDelivery,
     locale,
   });
   const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
@@ -2863,7 +2880,7 @@ export function buildNewTopicCliInput(
   // Codex App clean sidecar: carry the optional response-style contract under
   // the same noTransport / zero-injection gates as the block envelope above.
   const responseStyleBlock = renderResponseStyleBlock(locale, {
-    noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
+    noTransport,
     zeroInjection,
   });
   const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts?.substituteTrigger);
@@ -2904,6 +2921,7 @@ export function buildNewTopicCliInput(
       roleBlock: [roleBlock, summaryMemoryBlock, groupJoinContextBlock].filter(Boolean).join('\n\n'),
       responseStyleBlock,
       whiteboardBlock,
+      messageLocationBlock: zeroInjection || noTransport ? '' : renderPromptMessageLocation(opts?.messageLocation, replyDelivery),
       senderBlock,
       substitutePolicyBlock,
       substituteTargetBlock,

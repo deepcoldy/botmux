@@ -148,6 +148,17 @@ describe('revokeTriggerUserAuth', () => {
     expect(capMock.clearNotices).toHaveBeenNthCalledWith(2, ALICE);
   });
 
+  it('forgets that person had a login, so withdrawing it on purpose is not reported as a lost login', async () => {
+    const { revoke } = await loadRevoke();
+    const { ModelCredentialHealthStore, modelCredentialHealthRoot } = await import('../src/services/credential-health.js');
+    const sessionDataDir = join(homeDir, 'sessions');
+    const store = new ModelCredentialHealthStore(modelCredentialHealthRoot(sessionDataDir));
+    for (const person of [ALICE, BOB]) for (const tool of ['bytedcli', 'lark-cli']) store.resolveToolLogin(APP, person, tool);
+    await revoke.revokeTriggerUserAuth({ openId: ALICE, appId: APP, brand: 'feishu', sessionDataDir });
+    expect(['bytedcli', 'lark-cli'].map(tool => store.hadToolLogin(APP, ALICE, tool))).toEqual([false, false]);
+    expect(['bytedcli', 'lark-cli'].map(tool => store.hadToolLogin(APP, BOB, tool))).toEqual([true, true]);
+  });
+
   it('logs out then deletes only that person, and a second call is a no-op success', async () => {
     plantStores();
     const { revoke } = await loadRevoke();

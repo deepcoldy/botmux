@@ -302,3 +302,126 @@ it('accepts private chat from a Dashboard co-manager without granting owner-only
     await new Promise<void>(done => daemon.close(() => done()));
   }
 }, 25_000);
+
+it('proxies Card 2.0 hydration and mention members through the existing history authorization boundary', async () => {
+  const upstreamCalls: string[] = [];
+  const restoredCards = {
+    ok: true,
+    cardsByMessageId: {
+      om_edited: {
+        card: {
+          schema: '2.0',
+          header: { title: 'Edited answer', template: 'green' },
+          elements: [
+            { tag: 'markdown', content: 'Final edited text' },
+            { tag: 'img', img_key: 'img_v3_edited_image' },
+          ],
+          source: 'merged',
+        },
+        content: 'Final edited text',
+      },
+    },
+  };
+  const members = {
+    ok: true,
+    members: [{ kind: 'user', name: 'Alice', openId: 'ou_alice' }],
+    total: 1,
+    hasMore: false,
+  };
+  const daemon = createServer((req, res) => {
+    if (req.url === '/api/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(': ready\n\n');
+      return;
+    }
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/sessions') {
+      res.end(JSON.stringify({ sessions: [
+        { sessionId: 'sess-card', status: 'active', cliId: 'codex-app', chatId: 'oc_platform', rootMessageId: 'om_root' },
+        { sessionId: 'sess-local', status: 'active', cliId: 'codex-app', chatId: 'schedule-private:local', rootMessageId: 'local-root' },
+        // The aggregator can retain a stale normal chatId while the owning
+        // daemon resolves the same session as a private schedule chat.
+        { sessionId: 'sess-stale-local', status: 'active', cliId: 'codex-app', chatId: 'oc_stale', rootMessageId: 'stale-root' },
+      ] }));
+      return;
+    }
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (url.pathname === '/api/sessions/sess-card/history/cards') {
+      upstreamCalls.push(req.url!);
+      expect([...url.searchParams]).toEqual([['messageIds', 'om_edited,om_cross']]);
+      res.end(JSON.stringify(restoredCards));
+      return;
+    }
+    if (url.pathname === '/api/sessions/sess-card/members') {
+      upstreamCalls.push(req.url!);
+      expect([...url.searchParams]).toEqual([['q', 'alice'], ['limit', '1'], ['pageToken', 'cursor']]);
+      res.end(JSON.stringify(members));
+      return;
+    }
+    if (url.pathname === '/api/sessions/sess-local/history/cards'
+      || url.pathname === '/api/sessions/sess-local/members') {
+      upstreamCalls.push(req.url!);
+      res.end(JSON.stringify(url.pathname.endsWith('/members') ? members : restoredCards));
+      return;
+    }
+    if (url.pathname === '/api/sessions/sess-stale-local/members'
+      || url.pathname === '/api/sessions/sess-stale-local/history/cards') {
+      upstreamCalls.push(req.url!);
+      res.end(JSON.stringify(url.pathname.endsWith('/members')
+        ? { ok: true, source: 'local', members: [], total: 0, hasMore: false }
+        : { ok: true, source: 'local', cardsByMessageId: {} }));
+      return;
+    }
+    res.end('{"schedules":[]}');
+  });
+  daemon.listen(0, '127.0.0.1');
+  await once(daemon, 'listening');
+  try {
+    const { base, cookie } = await startDashboard((daemon.address() as AddressInfo).port);
+    const admin = { cookie };
+    const manager = { cookie, 'x-botmux-actor': 'on_manager', 'x-botmux-role': 'owner', 'x-botmux-scopes': 'terminal:control' };
+    const guest = { cookie, 'x-botmux-actor': 'on_reader', 'x-botmux-role': 'guest' };
+    const actorlessOwner = { cookie, 'x-botmux-role': 'owner', 'x-botmux-scopes': 'terminal:control' };
+    const cardsPath = '/api/sessions/sess-card/history/cards?messageIds=om_edited,om_cross';
+    const membersPath = '/api/sessions/sess-card/members?q=alice&limit=1&pageToken=cursor';
+    await vi.waitFor(async () => {
+      const list = await send(base, 'GET', '/api/sessions', manager);
+      expect(JSON.stringify(list.body)).toContain('schedule-private:local');
+    }, { timeout: 8000 });
+
+    for (const path of [cardsPath, membersPath]) {
+      expect((await send(base, 'GET', path, {})).status).toBe(401);
+      expect((await send(base, 'GET', path, guest)).status).toBe(401);
+      expect((await send(base, 'GET', path, actorlessOwner)).status).not.toBe(200);
+    }
+    expect((await send(base, 'GET', '/api/sessions/not-owned/history/cards', manager)).status).toBe(404);
+    expect((await send(base, 'GET', '/api/sessions/not-owned/members', manager)).status).toBe(404);
+    const localCards = await send(base, 'GET', '/api/sessions/sess-local/history/cards', manager);
+    expect(localCards).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
+    const localMembers = await send(base, 'GET', '/api/sessions/sess-local/members', manager);
+    expect(localMembers).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
+    expect(upstreamCalls).toEqual([]);
+
+    expect(await send(base, 'GET', cardsPath, manager)).toEqual({ status: 200, body: restoredCards });
+    expect((await send(base, 'GET', cardsPath, admin)).status).toBe(200);
+    expect(await send(base, 'GET', membersPath, manager)).toEqual({ status: 200, body: members });
+    expect(upstreamCalls).toEqual([cardsPath, cardsPath, membersPath]);
+
+    // Only the legacy host owner may cross the private local-history boundary.
+    expect((await send(base, 'GET', '/api/sessions/sess-local/history/cards', admin)).status).toBe(200);
+    expect((await send(base, 'GET', '/api/sessions/sess-local/members', admin)).status).toBe(200);
+
+    const staleLocalMembers = await send(base, 'GET', '/api/sessions/sess-stale-local/members', manager);
+    expect(staleLocalMembers).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
+    const staleLocalAdmin = await send(base, 'GET', '/api/sessions/sess-stale-local/members', admin);
+    expect(staleLocalAdmin).toMatchObject({ status: 200, body: { source: 'local' } });
+
+    const staleLocalCards = await send(base, 'GET', '/api/sessions/sess-stale-local/history/cards?messageIds=om_1', manager);
+    expect(staleLocalCards).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
+    const staleLocalCardsAdmin = await send(base, 'GET', '/api/sessions/sess-stale-local/history/cards?messageIds=om_1', admin);
+    expect(staleLocalCardsAdmin).toMatchObject({ status: 200, body: { source: 'local', cardsByMessageId: {} } });
+  } finally {
+    daemon.closeAllConnections();
+    await new Promise<void>(done => daemon.close(() => done()));
+  }
+}, 40_000);

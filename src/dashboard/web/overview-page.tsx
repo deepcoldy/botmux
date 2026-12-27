@@ -23,6 +23,7 @@ import { store } from './store.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import { DocCommentFailures } from './doc-comment-failures.js';
+import { startVisibilityAwarePolling, useVisibilityAwareInterval } from './visibility-poll.js';
 import {
   CreateActionButton,
   HeaderAction,
@@ -114,23 +115,20 @@ function collapsedCardCount(gridEl: HTMLElement | null): number {
  */
 function useSparkline(value: number): { line: string; area: string } {
   const historyRef = useRef<number[] | null>(null);
+  if (historyRef.current === null) {
+    historyRef.current = Array(SPARK_SAMPLES).fill(value);
+  }
   const valueRef = useRef(value);
   valueRef.current = value;
   const [, setTick] = useState(0);
 
-  useEffect(() => {
-    if (historyRef.current === null) {
-      historyRef.current = Array(SPARK_SAMPLES).fill(valueRef.current);
-    }
-    const id = window.setInterval(() => {
-      const history = historyRef.current;
-      if (!history) return;
-      history.push(valueRef.current);
-      if (history.length > SPARK_SAMPLES) history.shift();
-      setTick(tick => tick + 1);
-    }, SPARK_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, []);
+  useVisibilityAwareInterval(() => {
+    const history = historyRef.current;
+    if (!history) return;
+    history.push(valueRef.current);
+    if (history.length > SPARK_SAMPLES) history.shift();
+    setTick(tick => tick + 1);
+  }, SPARK_INTERVAL_MS, { refreshOnVisible: true });
 
   const history = historyRef.current ?? Array(SPARK_SAMPLES).fill(value);
   const min = Math.min(...history);
@@ -483,15 +481,23 @@ export function OverviewPage() {
   // 纯飞书部署的总览不多发任何请求。
   useEffect(() => {
     if (!hasWecomBots) return;
+    let activeEffect = true;
+    let hasStartedInitialLoad = false;
     // 名册刚变成「有企业微信」时名单可能是别处拉的，先拉一次并重算卡片，之后有变化才重渲染。
-    void loadWecomConnectionsSnapshot().then(() => forceNamesRefresh(v => v + 1));
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void loadWecomConnectionsSnapshot().then(changed => {
-        if (changed) forceNamesRefresh(v => v + 1);
-      });
-    }, WECOM_CONNECTIONS_REFRESH_MS);
-    return () => clearInterval(timer);
+    const stopPolling = startVisibilityAwarePolling(async () => {
+      const isInitialLoad = !hasStartedInitialLoad;
+      hasStartedInitialLoad = true;
+      const changed = await loadWecomConnectionsSnapshot();
+      if (!activeEffect) return;
+      if (isInitialLoad || changed) forceNamesRefresh(v => v + 1);
+    }, WECOM_CONNECTIONS_REFRESH_MS, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
+    return () => {
+      activeEffect = false;
+      stopPolling();
+    };
   }, [hasWecomBots]);
 
   const active = useMemo(() => sessions.filter(s => s.status !== 'closed'), [sessions]);

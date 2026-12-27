@@ -8,7 +8,7 @@ const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, projectSendUsageSnapshot, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, projectSendUsageSnapshot, renderReplyFooterTemplate, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -53,7 +53,7 @@ describe('reply footer display policy', () => {
     }
   });
 
-  it.each(['on', 'strict', 'off'] as const)('shows context sharing status %s on reply and live cards unless hidden', status => {
+  it.each(['on', 'strict'] as const)('shows context sharing status %s on reply and live cards unless hidden', status => {
     for (const locale of ['zh', 'en'] as const) {
       const label = t(`card.context_sharing.${status}`, undefined, locale);
       const footer = (footerPreferences: object) => {
@@ -77,6 +77,53 @@ describe('reply footer display policy', () => {
       expect(isUnsignedReplyFooterLine(`⏱ 5s · ${label}`)).toBe(true);
       expect(isUnsignedReplyFooterLine(label)).toBe(false);
     }
+  });
+
+  it('hides the off status on reply and live cards while keeping it in the frozen snapshot', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const label = t('card.context_sharing.off', undefined, locale);
+      const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify(
+        { usage: facts, footerPreferences: {}, contextSharing: 'off' })))!;
+      // 存储/IPC 仍保留 off（100% 向后兼容），只是渲染层不展示。
+      expect(snapshot.contextSharing).toBe('off');
+      const footer = buildReplyCardFooter({ ...opts, locale, usage: snapshot.usage, presentation: snapshot })!.content;
+      expect(footer).not.toContain(label);
+      expect(footer).not.toMatch(/漏读提示|Missed-msg hint/);
+      const live = buildStreamingCard('sid', 'om_root', '', 'title', '', 'idle', 'codex', 'hidden',
+        undefined, undefined, undefined, undefined, locale, undefined, undefined, false, { ...facts, contextSharing: 'off' },
+        undefined, undefined, undefined, undefined, [], false, undefined, false, undefined, true, undefined, undefined, undefined);
+      expect(live).not.toContain(label);
+      expect(live).not.toMatch(/漏读提示|Missed-msg hint/);
+    }
+  });
+
+  it('collapses an empty {contextSharing} template segment without residual separators or brackets', () => {
+    const empty = { model: 'gpt-6.1-sol', contextSharing: null };
+    expect(renderReplyFooterTemplate('{model} · {contextSharing}', empty)).toBe('gpt-6.1-sol');
+    expect(renderReplyFooterTemplate('{contextSharing} · {model}', empty)).toBe('gpt-6.1-sol');
+    expect(renderReplyFooterTemplate('({contextSharing})', empty)).toBeNull();
+    expect(renderReplyFooterTemplate('[{contextSharing}] {model}', empty)).toBe('gpt-6.1-sol');
+    expect(renderReplyFooterTemplate('{model} · {contextSharing}', {
+      model: 'gpt-6.1-sol', contextSharing: '漏读提示：开',
+    })).toBe('gpt-6.1-sol · 漏读提示：开');
+  });
+
+  it.each([
+    ['zh', '漏读提示：开'],
+    ['zh', '漏读提示：开（禁查历史）'],
+    ['zh', '漏读提示：关'],
+    ['zh', '上下文共享：开'],
+    ['zh', '上下文共享：开（严格）'],
+    ['zh', '上下文共享：关'],
+    ['en', 'Missed-msg hint: on'],
+    ['en', 'Missed-msg hint: on (no history)'],
+    ['en', 'Missed-msg hint: off'],
+    ['en', 'Context sharing: on'],
+    ['en', 'Context sharing: on (strict)'],
+    ['en', 'Context sharing: off'],
+  ] as const)('recognizes the %s footer status line %j from new and legacy cards', (_locale, label) => {
+    expect(isUnsignedReplyFooterLine(`⏱ 5s · ${label}`)).toBe(true);
+    expect(isUnsignedReplyFooterLine(label)).toBe(false);
   });
 
   it('omits an unknown or absent context sharing status', () => {

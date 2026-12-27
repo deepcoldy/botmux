@@ -19,6 +19,7 @@ import { confirm } from './confirm-modal.js';
 import { setLeaveGuard } from './leave-guard.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
+import { useVisibilityAwareInterval } from './visibility-poll.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { toast } from './toast.js';
 import { botDefaultsHref } from './bot-defaults.js';
@@ -994,12 +995,14 @@ export function BoardSummaryView(props: { route: BoardRoute }) {
     });
   }, [activeAppId, boardOnline, view, debouncedQuery, reloadTick]);
 
-  // 总览的分组依赖当前时间：页面常开也要在复查到点、闲置跨过阈值后自动重排，不等下一次网络请求。
-  useEffect(() => {
-    if (view !== 'overview' || !list || listView !== 'overview' || listAppId !== activeAppId) return;
-    const timer = window.setInterval(() => setNow(Date.now()), OVERVIEW_CLOCK_MS);
-    return () => window.clearInterval(timer);
-  }, [activeAppId, view, list, listView, listAppId]);
+  // 总览的分组依赖当前时间：页面常开也要在复查到点、闲置跨过阈值后自动重排，不等下一次网络请求；
+  // 后台标签页暂停时钟唤醒，切回前台时立即补刷一次。
+  const overviewClockActive = view === 'overview' && !!list && listView === 'overview' && listAppId === activeAppId;
+  useVisibilityAwareInterval(
+    () => setNow(Date.now()),
+    overviewClockActive ? OVERVIEW_CLOCK_MS : null,
+    { refreshOnVisible: true },
+  );
 
   // 详情页的上一项 / 下一项按当前展示顺序走；时钟刷新导致总览换组时一并重建。
   useEffect(() => {

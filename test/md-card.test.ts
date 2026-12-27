@@ -27,6 +27,7 @@ import {
   cardUsageFooterSegment,
   cardUsageRuntimeSegment,
   contextOverCompactThreshold,
+  contextSharingSegment,
   createReplyCard,
   DEFAULT_BRAND_LABEL,
   extractFirstReplyCardHeading,
@@ -39,6 +40,24 @@ import { extractCardContent } from '../src/im/lark/message-parser.js';
 function mdElements(out: any[]): Array<{ tag: 'markdown'; content: string }> {
   return out.filter(e => e.tag === 'markdown');
 }
+
+describe('contextSharingSegment', () => {
+  it.each([
+    ['zh', 'on', '漏读提示：开'],
+    ['zh', 'strict', '漏读提示：开（禁查历史）'],
+    ['en', 'on', 'Missed-msg hint: on'],
+    ['en', 'strict', 'Missed-msg hint: on (no history)'],
+  ] as const)('renders %s %s with direct copy', (locale, status, expected) => {
+    expect(contextSharingSegment(status, locale)).toBe(expected);
+  });
+
+  it('hides off and absent statuses in both locales', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      expect(contextSharingSegment('off', locale)).toBeNull();
+      expect(contextSharingSegment(undefined, locale)).toBeNull();
+    }
+  });
+});
 
 describe('reply-card layout envelope and title extraction', () => {
   it('keeps the ordinary v2 envelope identical when no header is requested', () => {

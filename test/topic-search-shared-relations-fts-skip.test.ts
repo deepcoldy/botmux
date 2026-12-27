@@ -111,6 +111,8 @@ function verifyFtsIntegrityWritable(): void {
 interface SqlWriteCounts {
   ftsInserts: number;
   ftsDeletes: number;
+  shortInserts: number;
+  shortDeletes: number;
   docsUpdates: number;
   entriesUpdates: number;
   sourceSessionInserts: number;
@@ -121,6 +123,8 @@ function instrumentIndexWrites(): { counts: SqlWriteCounts; restore: () => void 
   const counts: SqlWriteCounts = {
     ftsInserts: 0,
     ftsDeletes: 0,
+    shortInserts: 0,
+    shortDeletes: 0,
     docsUpdates: 0,
     entriesUpdates: 0,
     sourceSessionInserts: 0,
@@ -136,6 +140,8 @@ function instrumentIndexWrites(): { counts: SqlWriteCounts; restore: () => void 
     const trackSql = (sql: string): void => {
       if (/INSERT\s+INTO\s+docs_fts\s*\(\s*docs_fts\b/i.test(sql)) counts.ftsDeletes++;
       else if (/INSERT\s+INTO\s+docs_fts\b/i.test(sql)) counts.ftsInserts++;
+      else if (/INSERT\s+INTO\s+docs_short\b/i.test(sql)) counts.shortInserts++;
+      else if (/DELETE\s+FROM\s+docs_short\b/i.test(sql)) counts.shortDeletes++;
       else if (/UPDATE\s+docs\b/i.test(sql)) counts.docsUpdates++;
       else if (/UPDATE\s+entries\b/i.test(sql)) counts.entriesUpdates++;
       else if (/INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+source_sessions\b/i.test(sql)) counts.sourceSessionInserts++;
@@ -223,7 +229,7 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     // Automatic in-place migration on writable open — no syncTopicIndex required.
     const migrated = openTopicIndex(dataDir);
     try {
-      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 });
+      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
       const entryCols = migrated.prepare('PRAGMA table_info(entries)').all()
         .map(raw => z.object({ name: z.string() }).parse(raw).name);
       const docCols = migrated.prepare('PRAGMA table_info(docs)').all()
@@ -245,7 +251,7 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     // Second open is idempotent.
     const reopened = openTopicIndex(dataDir);
     try {
-      expect(reopened.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 });
+      expect(reopened.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
     } finally {
       reopened.close();
     }
@@ -323,6 +329,8 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     }
     expect(relSpy.counts.ftsInserts).toBe(0);
     expect(relSpy.counts.ftsDeletes).toBe(0);
+    expect(relSpy.counts.shortInserts).toBe(0);
+    expect(relSpy.counts.shortDeletes).toBe(0);
     expect(relSpy.counts.docsUpdates).toBe(0);
     expect(relSpy.counts.entriesUpdates).toBe(0);
     expect(relSpy.counts.sourceSessionInserts).toBe(1);
@@ -349,6 +357,8 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     }
     expect(titleSpy.counts.ftsInserts).toBe(0);
     expect(titleSpy.counts.ftsDeletes).toBe(0);
+    expect(titleSpy.counts.shortInserts).toBe(0);
+    expect(titleSpy.counts.shortDeletes).toBe(0);
     expect(readFtsSnapshot().digest).toBe(beforeTitleMeta.digest);
 
     // 3. Mixed batch in group-context:
@@ -381,6 +391,8 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     // om_same_text MUST NOT trigger any FTS delete or insert despite being in the same batch!
     expect(mixedSpy.counts.ftsDeletes).toBe(1);
     expect(mixedSpy.counts.ftsInserts).toBe(2);
+    expect(mixedSpy.counts.shortDeletes).toBe(1);
+    expect(mixedSpy.counts.shortInserts).toBe(2);
 
     const dbAfter = openTopicIndex(dataDir, { readOnly: true });
     try {
@@ -502,6 +514,8 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     // Verify 0 FTS writes, 0 entries/docs updates, exactly 1 source_sessions insert!
     expect(spy.counts.ftsInserts).toBe(0);
     expect(spy.counts.ftsDeletes).toBe(0);
+    expect(spy.counts.shortInserts).toBe(0);
+    expect(spy.counts.shortDeletes).toBe(0);
     expect(spy.counts.docsUpdates).toBe(0);
     expect(spy.counts.entriesUpdates).toBe(0);
     expect(spy.counts.sourceSessionInserts).toBe(1);

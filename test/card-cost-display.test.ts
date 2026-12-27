@@ -94,6 +94,29 @@ describe('card rendering with cost', () => {
     expect(streaming.length).toBeGreaterThan(footer.length);
   });
 
+  it('renders the session cache hit rate from corrected Claude totals', () => {
+    // Totals produced after same message.id placeholder→settlement folding:
+    // incremental uncached input plus the cache-read split, not the placeholder
+    // row's full-context input.
+    const usage: CardUsageSnapshot = {
+      context: { usedTokens: 661_687 },
+      tokens: {
+        in: 661_687,
+        out: 12_000,
+        inputTokens: 2_355,
+        outputTokens: 12_000,
+        cacheReadTokens: 659_332,
+        cacheCreateTokens: 0,
+      },
+    };
+
+    const footer = cardUsageFooterSegment(usage, 'zh', 'footer', { includeTokens: true })!;
+    expect(footer).toContain('缓存命中 99%');
+    // The old placeholder denominator (498k input, 0 cache reads) would hide
+    // the cache segment entirely; guard that the segment is actually emitted.
+    expect(footer).toContain('↑661.7K');
+  });
+
   it('renders cost-only snapshots on reply footers and streaming cards and keeps off-mode byte-identical', () => {
     const baseUsage: CardUsageSnapshot = { context: null, tokens: null, model: 'claude-sonnet-4' };
     const costUsage: CardUsageSnapshot = { ...baseUsage, cost: { amount: 1.25, currency: 'cny' } };

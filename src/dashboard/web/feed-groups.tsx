@@ -1,5 +1,6 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
+import { startVisibilityAwarePolling } from './visibility-poll.js';
 import {
   dashboardAuthDenialText,
   loadFailureText,
@@ -102,16 +103,14 @@ export function useFeedGroups(options: UseFeedGroupsOptions) {
   useEffect(() => {
     if (!authUrl) return undefined;
     let alive = true;
-    const timer = window.setInterval(() => {
-      void fetchFeedGroups()
-        .then(result => {
-          // 授权未完成时读取仍失败：弹层保留，远程部署走手动粘贴回调。
-          if (!alive || !result.ok) return;
-          applyLoaded(result.loaded);
-          closeAuth();
-        });
-    }, 1_000);
-    return () => { alive = false; window.clearInterval(timer); };
+    const stopPolling = startVisibilityAwarePolling(async () => {
+      const result = await fetchFeedGroups();
+      // 授权未完成时读取仍失败：弹层保留，远程部署走手动粘贴回调。
+      if (!alive || !result.ok) return;
+      applyLoaded(result.loaded);
+      closeAuth();
+    }, 1_000, { refreshOnVisible: true });
+    return () => { alive = false; stopPolling(); };
   }, [authUrl]);
 
   async function openLogin(): Promise<void> {

@@ -301,6 +301,12 @@ function dashboardUrlTier(url: string): number {
     return DASHBOARD_URL_TIER.invalid;
   }
   host = unwrapIpv6Brackets(host);
+  const mappedIpv4 = extractMappedIpv4(host);
+  if (mappedIpv4) {
+    if (isLoopbackIpv4(mappedIpv4)) return DASHBOARD_URL_TIER.loopback;
+    if (isLocalIpv4(mappedIpv4)) return DASHBOARD_URL_TIER.local;
+    return DASHBOARD_URL_TIER.remote;
+  }
   if (isLoopbackHost(host)) return DASHBOARD_URL_TIER.loopback;
   if (isLocalIpv4(host) || isLocalIpv6(host)) return DASHBOARD_URL_TIER.local;
   return DASHBOARD_URL_TIER.remote;
@@ -321,7 +327,11 @@ function unwrapIpv6Brackets(host: string): string {
 function isLoopbackHost(host: string): boolean {
   return host === 'localhost'
     || host === '::1'
-    || (parseIpv4(host)?.[0] === 127);
+    || isLoopbackIpv4(host);
+}
+
+function isLoopbackIpv4(host: string): boolean {
+  return parseIpv4(host)?.[0] === 127;
 }
 
 function parseIpv4(host: string): [number, number, number, number] | null {
@@ -336,8 +346,7 @@ function isLocalIpv4(host: string): boolean {
   const octets = parseIpv4(host);
   if (!octets) return false;
   const [a, b] = octets;
-  return a === 127
-    || a === 10
+  return a === 10
     || (a === 172 && b >= 16 && b <= 31)
     || (a === 192 && b === 168)
     // RFC 6598 shared address space / CGNAT, used by Tailscale and friends.
@@ -346,20 +355,24 @@ function isLocalIpv4(host: string): boolean {
     || (a === 169 && b === 254);
 }
 
-function isLocalIpv6(host: string): boolean {
-  if (!host.includes(':')) return false;
+function extractMappedIpv4(host: string): string | null {
+  if (!host.includes(':')) return null;
   // IPv4-mapped literals: WHATWG URL normalizes `[::ffff:100.64.0.1]` to
-  // `[::ffff:6440:1]`, so decode both the hex-group and dotted forms.
+  // `[::ffff:6440:1]` and `[::ffff:127.0.0.1]` to `[::ffff:7f00:1]`, so
+  // decode both the hex-group and dotted forms.
   const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
   if (mappedHex) {
     const hi = Number.parseInt(mappedHex[1]!, 16);
     const lo = Number.parseInt(mappedHex[2]!, 16);
-    const mappedIpv4 = [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.');
-    return isLocalIpv4(mappedIpv4);
+    return [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.');
   }
   const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host);
-  if (mappedDotted?.[1]) return isLocalIpv4(mappedDotted[1]);
+  if (mappedDotted?.[1]) return mappedDotted[1];
+  return null;
+}
 
+function isLocalIpv6(host: string): boolean {
+  if (!host.includes(':')) return false;
   const firstGroup = Number.parseInt(host.split(':')[0]!.replace(/^0+/, '') || '0', 16);
   if (!Number.isInteger(firstGroup)) return false;
   // fe80::/10 link-local or fc00::/7 unique-local (Tailscale ULA included).

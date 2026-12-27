@@ -50,3 +50,16 @@ export function chooseWebTerminalSeed(opts: {
   }
   return opts.scrollback;
 }
+
+const ALTERNATE_SCREEN_ENTER = '\x1b[?1049h';
+const HISTORY_RESET_OSC = '\x1b]1989;history;0\x07';
+
+/**
+ * Mark a full-history capture as a replacement snapshot for a client that may
+ * already contain the same screen (WebSocket reconnect). Alternate-screen
+ * captures already switch buffers; resetting would erase normal history.
+ */
+export function wrapFullHistorySeed(frame: string): string {
+  if (!frame || frame.startsWith(ALTERNATE_SCREEN_ENTER)) return frame;
+  return `${HISTORY_RESET_OSC}${frame}`;
+}
