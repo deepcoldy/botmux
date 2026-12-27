@@ -793,6 +793,23 @@ describe('discovery is bounded (real sockets)', () => {
   }
 
   /**
+   * Bounded retry for the post-close "port is refused" check. `server.close()`
+   * can call back before the listener is fully torn down in the kernel, and on a
+   * loaded runner one connect can miss the 200ms window. Retry only for a short
+   * bounded interval: a port seized by a foreign responder must still fail.
+   */
+  async function waitForLoopbackPortsDead(ports: number[], budgetMs = 1_000): Promise<boolean[]> {
+    const deadline = Date.now() + budgetMs;
+    return Promise.all(ports.map(async port => {
+      while (true) {
+        if (await loopbackPortIsDead(port)) return true;
+        if (Date.now() >= deadline) return false;
+        await new Promise<void>(r => setTimeout(r, 25));
+      }
+    }));
+  }
+
+  /**
    * Bind `count` ADJACENT accept-and-stall servers with NO gaps, so every port
    * in a discovery scan span is held by this fixture and a concurrent test can
    * never answer a probe there. Retries on fresh ephemeral bases when any port
@@ -869,7 +886,7 @@ describe('discovery is bounded (real sockets)', () => {
     await new Promise<void>(r => probe.listen(0, '127.0.0.1', () => r()));
     const released = (probe.address() as import('node:net').AddressInfo).port;
     await new Promise<void>(r => probe.close(() => r()));
-    expect(await loopbackPortIsDead(released)).toBe(true);
+    expect((await waitForLoopbackPortsDead([released]))[0]).toBe(true);
 
     // The contiguous block holds EVERY port: each accepts a connection, no gaps.
     const span = 6;
@@ -1183,7 +1200,8 @@ describe('discovery is bounded (real sockets)', () => {
     }
     await Promise.all(released.map(s => new Promise<void>(r => s.close(() => r()))));
     // Pin the release: the "down" candidates must really be connection-refused.
-    expect(await Promise.all(releasedPorts.map(p => loopbackPortIsDead(p)))).toEqual([
+    // Bounded retry tolerates the close-to-refused race on loaded CI runners.
+    expect(await waitForLoopbackPortsDead(releasedPorts)).toEqual([
       true,
       true,
       true,

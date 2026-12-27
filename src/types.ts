@@ -1079,6 +1079,11 @@ export interface Session {
   /** Exact scheduled turns cancelled before submission. Durable tombstones keep
    * later promotion/restart from executing them after an operator pause/delete. */
   cancelledActivationTurnIds?: string[];
+  /** Display-only preparation cards still awaiting a best-effort cancelled
+   * terminal PATCH. Independent of pendingRepoSetup so a crash after opening
+   * settlement cannot strand a working card. Never used for execution, replay,
+   * dispatch, identity, or authorization; entries must also be execution-tombstoned. */
+  cancelledPreparationTurnIds?: string[];
   /** Monotonic per-session reservation cursor. Reserved synchronously before
    * async prompt materialization so completion order cannot reorder arrivals. */
   queuedActivationTailNextOrder?: number;
@@ -2968,6 +2973,25 @@ export interface CliTurnPayload {
 /** Exact provider control text plus the host-authenticated caller; no CLI sidecars. */
 export type AcceptedCommandInput = Pick<CliTurnPayload, 'content' | 'trustedCaller'>;
 
+/** Durable source metadata captured when a thread reply is staged into
+ *  `queuedActivationTail` while `pendingRepo` is still true, so if the pending
+ *  opening is stopped and this entry becomes the session's first real user turn,
+ *  it can be rebuilt as a full new-topic opening without losing attachments,
+ *  mentions, sender attribution, or transport context. */
+export interface QueuedActivationOpeningSource {
+  attachments?: LarkAttachment[];
+  mentions?: LarkMention[];
+  sender?: { openId: string; type: 'user' | 'bot'; name?: string };
+  substituteTrigger?: SubstituteTrigger;
+  acceptedInput?: AcceptedCommandInput;
+  codexAppText?: string;
+  codexAppApplicationContext?: string;
+  codexAppMessageContext?: string;
+  linkRefSourceType?: 'user_message' | 'card';
+  solo?: boolean;
+  traexRpcContextEnabled?: boolean;
+}
+
 /** Exact ordered successor retained behind an adapter-ACKed activation. */
 export interface QueuedActivationTailEntry {
   id: string;
@@ -2980,6 +3004,9 @@ export interface QueuedActivationTailEntry {
   dispatchAttempt?: number;
   /** This inbound directly mentioned this bot; carry its silent receipt across the picker. */
   explicitMention?: boolean;
+  /** Optional durable metadata for rebuilding this tail head as a full new-topic
+   *  opening when a stopped pre-worker opening makes it the session's first turn. */
+  openingSource?: QueuedActivationOpeningSource;
   /** Which runtime may execute this queued turn. `'new'` is stamped when the
    *  entry was admitted while an install-change reclaim was pending: it must
    *  never be injected into the old worker being retired, and it must not keep
@@ -3009,6 +3036,11 @@ export interface PendingRepoSetup {
   prompt: string;
   rawInput?: string;
   turnId?: string;
+  /** Display-only turn id of a pre-worker opening cancelled before its
+   *  preparation card could be settled (e.g. daemon restart after Stop).
+   *  Used ONLY to terminalize an existing preparation card as `cancelled`
+   *  (`existingOnly: true`); never read as an execution, dispatch, or auth id. */
+  cancelledCardTurnId?: string;
   baseDir?: string;
   force?: boolean;
   worktreePath?: string;

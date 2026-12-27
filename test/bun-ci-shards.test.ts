@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { bunSuiteHash, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles } from '../scripts/bun-test-shards.mjs';
 import { mergeBunShardReports } from '../scripts/merge-bun-test-timings.mjs';
 import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
+import { spawnSyncNodeJsScript } from './helpers/ts-runner.js';
 
 const names = Array.from({ length: 97 }, (_, i) => `test/file-${i}.test.ts`);
 
@@ -242,12 +244,17 @@ describe('Bun CI matrix and stable required check', () => {
 
   it('keeps bun-test required and refuses any non-success shard result', () => {
     expect(aggregate.name ?? 'bun-test').toBe('bun-test');
-    expect(aggregate.needs).toBe('bun-test-shards');
+    expect(aggregate.needs).toEqual(['build', 'bun-test-shards']);
     expect(aggregate.if).toBe('always()');
     const guard = aggregate.steps[0].run;
     expect(guard).toContain('${{ needs.bun-test-shards.result }}');
     expect(guard).toMatch(/^\s*success\) exit 0 ;;$/m);
     expect(guard).toMatch(/^\s*\*\).*exit 1 ;;$/m);
+    expect(aggregate.steps[1].run).toContain('${{ needs.build.result }}');
+    const checkout = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/checkout@'));
+    const setupNode = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/setup-node@'));
+    expect(aggregate.steps.some((step: { name?: string }) => step.name === 'Synthesize verified PR test merge')).toBe(false);
+    expect(checkout.with.ref).toBe('${{ inputs.base_sha || github.event.pull_request.base.sha || github.sha }}');
     const download = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/download-artifact@'));
     const merge = aggregate.steps.find((step: { run?: string }) => step.run?.includes('merge-bun-test-timings'));
     expect(merge.run).toBe(`node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=${count} --output=artifacts/bun-shard-timings.json`);
@@ -257,11 +264,11 @@ describe('Bun CI matrix and stable required check', () => {
     // aggregator skips download/merge/upload while still running full
     // verification on full PRs, master pushes, and fail-open (empty) outputs.
     const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
-    for (const step of [download, merge, upload]) {
+    for (const step of [checkout, setupNode, download, merge, upload]) {
       const expr = unwrap(String(step.if ?? ''));
       expect(expr).toBeTruthy();
       const evalStep = (docsOnly: string, bunMode: string) => isTruthy(evaluateExpression(expr, {
-        steps: { 'pr-gate': { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+        needs: { build: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
       }, { format }));
       expect(evalStep('false', 'full')).toBe(true);
       expect(evalStep('false', '')).toBe(true);
@@ -269,6 +276,48 @@ describe('Bun CI matrix and stable required check', () => {
       expect(evalStep('true', 'skip')).toBe(false);
       expect(evalStep('false', 'targeted')).toBe(false);
       expect(evalStep('false', 'skip')).toBe(false);
+    }
+  });
+
+  it('executes the timing merger with only the workflow sparse-checkout scripts and no dependency install', () => {
+    const root = mkdtempSync(join(tmpdir(), 'bun-sparse-merge-'));
+    try {
+      const checkout = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/checkout@'));
+      const sparseFiles = String(checkout.with['sparse-checkout']).split(/\r?\n/).map((file: string) => file.trim()).filter(Boolean);
+      expect(sparseFiles).toContain('scripts/merge-bun-test-timings.mjs');
+      for (const file of sparseFiles) {
+        mkdirSync(join(root, file, '..'), { recursive: true });
+        copyFileSync(resolve(import.meta.dirname, '..', file), join(root, file));
+      }
+
+      const file = 'test/pass.test.ts';
+      mkdirSync(join(root, 'artifacts/bun-shards'), { recursive: true });
+      writeFileSync(join(root, 'artifacts/bun-shards/bun-shard-1.json'), JSON.stringify({
+        schemaVersion: 1,
+        runtime: 'bun',
+        revision: 'trusted-revision',
+        runId: 'trusted-run',
+        complete: true,
+        shard: { index: 1, count: 1 },
+        suite: { count: 1, hash: bunSuiteHash([file]) },
+        plannedCount: 1,
+        files: [{ file, seconds: 1, ok: true }],
+      }));
+      const output = join(root, 'artifacts/bun-shard-timings.json');
+      const result = spawnSyncNodeJsScript(join(root, 'scripts/merge-bun-test-timings.mjs'), [
+        join(root, 'artifacts/bun-shards'), '--shards=1', `--output=${output}`,
+      ], {
+        // Match production exactly: plain Node, the sparse temp checkout as cwd,
+        // no tsx loader, and no repository/node_modules fallback.
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, CI: 'true' },
+        timeout: 10_000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(Object.keys(JSON.parse(readFileSync(output, 'utf8')).files)).toEqual([file]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

@@ -162,6 +162,7 @@ import {
   ONCALL_AUTOMATION_SECTION_IDS,
   ONCALL_AUTOMATION_FALLBACK_SECTION_ID,
   isOncallAutomationField,
+  LEGACY_FIELD_SECTION_REDIRECTS,
 } from './bot-defaults.js';
 import { isLinboLocalModel } from '../../linbo-protocol.js';
 import {
@@ -1126,11 +1127,19 @@ export type BotDefaultsDeepLink = { tab: BotDefaultsTab; section: BotDefaultsSec
 
 export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   const requestedField = hashQueryParam('field');
-  const sectionId = hashQueryParam('section');
-  const field = requestedField === 'ocTrace.groupRegexEnabled'
+  let sectionId = hashQueryParam('section');
+  let field = requestedField === 'ocTrace.groupRegexEnabled'
     && (sectionId === 'working-dir' || sectionId === 'oncall-traces')
     ? 'ocTrace.scope'
     : requestedField;
+  // 字段迁到新宿主区块后，旧 section+field 深链显式改投新区块（书签 / 旧卡片）。
+  const legacyRedirect = sectionId && field
+    ? LEGACY_FIELD_SECTION_REDIRECTS[sectionId]?.[field]
+    : undefined;
+  if (legacyRedirect) {
+    sectionId = legacyRedirect.section;
+    if (legacyRedirect.field) field = legacyRedirect.field;
+  }
   // 显式指向企微的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
   // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
   // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
@@ -9055,6 +9064,9 @@ export function WorkingDirSection(props: {
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [autoWorktreeFailClosed, setAutoWorktreeFailClosed] = useState(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
+  // Lark 能力表 autoStart 开启；企微等平台不渲染该 Bot 级开关（与旧 AutoStartControls 门控一致）。
+  const manageTopicStartConfirm = props.capabilities?.autoStart !== false;
+  const [topicStartConfirm, setTopicStartConfirm] = useState(bot.topicStartConfirm === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
@@ -9073,6 +9085,11 @@ export function WorkingDirSection(props: {
     bot.defaultWorkingDirAutoWorktreeNotify,
     bot.defaultWorkingDirAutoWorktreeFailClosed,
   ]);
+  // The launch-model preference syncs on its own: an external /botconfig or
+  // other-client update must not reset unsaved directory/worktree drafts.
+  useEffect(() => {
+    setTopicStartConfirm(bot.topicStartConfirm === true);
+  }, [bot.larkAppId, bot.topicStartConfirm]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
     setOncallTraceBytedcli(bot.defaultOncall?.traceBytedcli === true);
@@ -9086,6 +9103,11 @@ export function WorkingDirSection(props: {
       return;
     }
     const nextAutoWorktree = mode === 'default' && autoWorktree;
+    // Omit the field when the draft matches the confirmed row: an unrelated
+    // directory save must not overwrite a value changed concurrently through
+    // /botconfig or another client. The backend treats omission as "keep".
+    const topicStartConfirmChanged = manageTopicStartConfirm
+      && topicStartConfirm !== (bot.topicStartConfirm === true);
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/working-dir-mode`, {
         mode,
@@ -9093,6 +9115,7 @@ export function WorkingDirSection(props: {
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
         autoWorktreeFailClosed,
+        ...(topicStartConfirmChanged ? { topicStartConfirm } : {}),
         ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
@@ -9115,6 +9138,15 @@ export function WorkingDirSection(props: {
           && confirmedFailClosed !== autoWorktreeFailClosed) {
           throw new Error(tr('botDefaults.autoWorktreeFailClosedUnconfirmed'));
         }
+        const confirmedTopicStartConfirm = typeof body.topicStartConfirm === 'boolean'
+          ? body.topicStartConfirm : undefined;
+        // The confirm-model switch rides this endpoint from the off-mode card.
+        // Older daemons ignore the field; a changed preference must not report
+        // success without an echo (same fail-closed receipt as the worktree flags).
+        if (topicStartConfirmChanged
+          && confirmedTopicStartConfirm !== topicStartConfirm) {
+          throw new Error(tr('botDefaults.topicStartConfirmUnconfirmed'));
+        }
         if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
           && body.traceBytedcli !== oncallTraceBytedcli) {
           throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
@@ -9125,13 +9157,34 @@ export function WorkingDirSection(props: {
           defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
           defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
           defaultWorkingDirAutoWorktreeFailClosed: confirmedFailClosed ?? (bot.defaultWorkingDirAutoWorktreeFailClosed === true),
+          ...(topicStartConfirmChanged && confirmedTopicStartConfirm !== undefined
+            ? { topicStartConfirm: confirmedTopicStartConfirm }
+            : {}),
         });
       },
     });
   }
 
+  // Agent workspace 托管时目录字段在 inert 锁内，且可能与服务端 Agent 配置漂移。
+  // 锁外的 topic 保存只走 card-prefs 稀疏单字段链路：绝不回带旧的 mode/workingDir
+  // 快照，以免一次模型选择保存删掉 Agent 托管目录（card-prefs 只 patch 提交键）。
+  async function saveTopicOnly(): Promise<void> {
+    setStatus(null);
+    await saveBotField({
+      request: () => props.putCardPref({ topicStartConfirm }),
+      strict: false,
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+    });
+  }
+
+  const topicDirty = manageTopicStartConfirm
+    && topicStartConfirm !== (bot.topicStartConfirm === true);
+
   const workingDirDirty = mode !== initial.mode
     || workingDir.trim() !== initial.workingDir.trim()
+    || (manageTopicStartConfirm && topicStartConfirm !== (bot.topicStartConfirm === true))
     || (mode === 'default' && (
       autoWorktree !== (bot.defaultWorkingDirAutoWorktree === true)
       || (autoWorktree && (
@@ -9143,6 +9196,11 @@ export function WorkingDirSection(props: {
       oncallTraceDir.trim() !== (bot.defaultOncall?.traceDir ?? '').trim()
       || oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
     ));
+
+  // Agent workspace 托管时整个目录表单在 inert 锁内；topicStartConfirm 是 Bot 级
+  // 偏好、Agent workspace 模型不管理它，故锁定期把该行与保存链路放在锁外。
+  const workspaceLocked = props.lock?.sections.includes('workspace') === true;
+  const topicManaged = manageTopicStartConfirm && mode === 'off';
 
   return (
     <BotSettingSection title={tr('botDefaults.sectionWorkingDir')}>
@@ -9158,6 +9216,7 @@ export function WorkingDirSection(props: {
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         autoWorktreeFailClosed={autoWorktreeFailClosed}
+        topicStartConfirm={workspaceLocked ? undefined : (manageTopicStartConfirm ? topicStartConfirm : undefined)}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
@@ -9167,16 +9226,24 @@ export function WorkingDirSection(props: {
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
           if (patch.autoWorktreeFailClosed !== undefined) setAutoWorktreeFailClosed(patch.autoWorktreeFailClosed);
+          if (patch.topicStartConfirm !== undefined) setTopicStartConfirm(patch.topicStartConfirm);
         }}
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
       </WorkingDirModeFields>
-      <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={workingDirDirty} onSave={()=>void save()}/>
+      {!(workspaceLocked && topicManaged) && <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={workingDirDirty} onSave={()=>void save()}/>}
       {mode === 'oncall' && props.onOpenOncall && !bot.apiOnly && bot.brand !== 'lark' && <div className="oncall-wd-link">
         <div><strong>{tr('botDefaults.oncallV2Entry')}</strong><p>{tr('botDefaults.oncallV2EntryHelp')}</p></div>
         <button type="button" className="btn-sm btn-primary" onClick={props.onOpenOncall}>{tr('botDefaults.oncallV2Enter')}</button>
       </div>}
       </AgentManagedLock>
+      {workspaceLocked && topicManaged ? (
+        <div className="bd-wd-topic-unlocked" data-wd-topic-unlocked>
+          <TopicStartConfirmRow checked={topicStartConfirm} disabled={busy}
+            onChange={checked => setTopicStartConfirm(checked)} />
+          <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={topicDirty} onSave={()=>void saveTopicOnly()}/>
+        </div>
+      ) : null}
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
         <AutoStartControls bot={bot} putCardPref={props.putCardPref} />
@@ -9205,8 +9272,13 @@ export function WorkingDirModeFields(props: {
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   autoWorktreeFailClosed?: boolean;
+  /**
+   * Bot-only「同时选择启动模型」子开关。仅传入（Bot 配置页）且 mode === 'off'
+   * 时渲染；Agent 工作区模板不传，故不露出该 Bot 级选项。
+   */
+  topicStartConfirm?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean; topicStartConfirm?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -9300,7 +9372,33 @@ export function WorkingDirModeFields(props: {
           <small>{tr('botDefaults.autoWorktreeFailClosedHelp')}</small>
         </span>
       </label>:null}
+      {props.topicStartConfirm !== undefined
+        ? <TopicStartConfirmRow checked={props.topicStartConfirm === true} disabled={disabled} hidden={mode !== 'off'}
+            onChange={checked => props.onChange({ topicStartConfirm: checked })} />
+        : null}
     </>
+  );
+}
+
+/** Bot-level「同时选择启动模型」开关行。Agent workspace 托管时该偏好不归 Agent 管，
+ *  WorkingDirSection 会把它渲染在 inert 锁容器之外。 */
+function TopicStartConfirmRow(props: {
+  checked: boolean;
+  disabled?: boolean;
+  hidden?: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const tr = useT();
+  return (
+    <label className="toggle-row" data-wd-topic-confirm-row hidden={props.hidden}>
+      <input type="checkbox" data-input="topicStartConfirm" checked={props.checked} disabled={props.disabled}
+        onChange={event => props.onChange(event.currentTarget.checked)} />
+      <span className="switch" aria-hidden="true" />
+      <span className="toggle-tx">
+        <strong><FieldTitle help={tr('botDefaults.topicStartConfirmHelp')}>{tr('botDefaults.topicStartConfirm')}</FieldTitle></strong>
+        <small>{tr('botDefaults.topicStartConfirmHelp')}</small>
+      </span>
+    </label>
   );
 }
 
@@ -9568,7 +9666,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
   const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
-  const [topicStartConfirm, setTopicStartConfirm] = useState(bot.topicStartConfirm === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
   const [prompt, setPrompt] = useState(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -9589,15 +9686,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const botSessionRef = useRef(0);
   const requestSequenceRef = useRef(0);
   const fieldGenerationRef = useRef<Record<string, number>>({});
-  const topicConfirmedRef = useRef(bot.topicStartConfirm === true);
-  // Rollback reads the latest confirmed value rather than the preceding
-  // optimistic value. Updating this separately from the broad prop-sync effect
-  // also keeps unrelated saves from overwriting this field's pending value.
-  useLayoutEffect(() => {
-    const confirmed = bot.topicStartConfirm === true;
-    topicConfirmedRef.current = confirmed;
-    setTopicStartConfirm(confirmed);
-  }, [bot.larkAppId, bot.topicStartConfirm]);
   useEffect(() => {
     botSessionRef.current += 1;
     setBusy(null);
@@ -9626,7 +9714,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
     bot.autoStartOnNewTopic,
-    bot.topicStartConfirm,
     bot.autoStartExcludedChats,
     bot.groupJoinCommandEnabled,
     bot.groupJoinCommand,
@@ -9751,17 +9838,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
         void savePatch({ autoStartOnNewTopic: checked }, 'topic');
       }}
     />
-    <ToggleRow
-      checked={topicStartConfirm}
-      disabled={busy === 'topicStartConfirm'}
-      dataAction="toggle-topic-start-confirm"
-      title={tr('botDefaults.topicStartConfirm')}
-      help={tr('botDefaults.topicStartConfirmHelp')}
-      onChange={checked => {
-        setTopicStartConfirm(checked);
-        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm', () => setTopicStartConfirm(topicConfirmedRef.current));
-      }}
-    />
   </>;
   const promptActions = <>
     <div className="actions">
@@ -9820,7 +9896,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
     {inviteAndJoin}{newTopic}
-    {['inviteOwner', 'join', 'joinStatusCard', 'topic', 'topicStartConfirm'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
     <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>

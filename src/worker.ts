@@ -472,6 +472,7 @@ import {
 import { TurnExecutionClock } from './services/turn-execution-clock.js';
 import { InputDeliveryEvidenceTracker, inputDeliveryObservedSessionIdAtSpawn } from './services/input-delivery-evidence.js';
 import {
+  antigravityCursorFromState,
   appendBridgeTurnJournalEntry,
   BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS,
   BridgeRestoreGate,
@@ -511,12 +512,14 @@ import {
 import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from './services/codex-adopt-recovery.js';
 import {
   defaultGatewayEntry,
-  ensureAtomcodeGatewayForEnv,
-  ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
-  ensureQoderGatewayForEnv,
   removeOwnedClaudeGateway,
+  resolveSharedHomeGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
+  syncAtomcodeGatewayForEnv,
+  syncEffectiveHomeGatewayEntry,
+  syncGatewayEntry,
+  syncQoderGatewayForEnv,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
   sessionMcpGatewayPathRegex,
@@ -823,6 +826,7 @@ import {
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   findCompletedAntigravityTurnIdsPaired,
+  foldOutstandingCommands,
   readAntigravitySideAnswer,
   reconcileAntigravityDaemonHistory,
   resolveAntigravityCandidateMinByteOffset,
@@ -4798,35 +4802,39 @@ async function prepareCliPluginGenerationAndGateway(
 ): Promise<SessionMcpRuntimeManifest | null> {
   if (cfg.substituteReadOnly) await refreshSubstituteReadOnlyTrustForLaunch(cfg);
   const isolatedRpcHome = forRpc && cfg.cliId === 'codex' ? prepareIsolatedCodexRpcHome(cfg) : undefined;
-  if (isolatedRpcHome && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
-    const gateway = adapter.mcpGateway;
-    const configPath = join(isolatedRpcHome, 'config.toml');
-    const report = withFileLockSync(configPath, () => ensureGatewayEntry({
-      id: adapter.id, mcpGateway: { ...gateway, configPath },
-    }));
-    if (report.warning) throw new Error('Isolated Codex RPC MCP configuration could not be initialized safely');
-  }
   if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') {
     // RPC calls this before spawnCli. Fence the surviving pane before changing
-    // its gateway/catalog, and install the config before either CLI process
-    // (app-server or TUI) has a chance to read it.
+    // its gateway/catalog; reconciliation below still finishes before either
+    // CLI process (app-server or TUI) can read the config.
     refuseUnverifiableInstanceBinding(cfg);
     if ((cfg.backendType ?? config.daemon.backendType) === 'tmux') {
       assertManagedTmuxInstanceIdentity(cfg);
-    }
-    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
-      const gateway = adapter.mcpGateway;
-      const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
-      const report = withFileLockSync(instanceConfig, () => ensureGatewayEntry({
-        id: adapter.id, mcpGateway: { ...gateway, configPath: instanceConfig },
-      }));
-      if (report.warning) throw new Error('Codex instance MCP configuration could not be initialized safely');
     }
   }
   refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog, isolatedDataHome);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
   if ((cfg.bytedcliContainment || cfg.substituteReadOnly) && manifest) {
     assertHostRestrictedMcpRuntime(manifest, readOnlyMcpToolsForInit(cfg, readGlobalConfig()), cfg.substituteReadOnly ? undefined : cfg.protectedMcpPolicy);
+  }
+  const isolatedGatewayRequired = (manifest?.entries.length || cfg.substituteReadOnly) ? true : undefined;
+  if (isolatedRpcHome && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+    const gateway = adapter.mcpGateway;
+    const configPath = join(isolatedRpcHome, 'config.toml');
+    const report = syncGatewayEntry({
+      id: adapter.id,
+      mcpGateway: { ...gateway, configPath },
+    }, { required: isolatedGatewayRequired, lockConfig: true });
+    if (report.warning) throw new Error('Isolated Codex RPC MCP configuration could not be initialized safely');
+  }
+  if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy'
+    && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+    const gateway = adapter.mcpGateway;
+    const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
+    const report = syncGatewayEntry({
+      id: adapter.id,
+      mcpGateway: { ...gateway, configPath: instanceConfig },
+    }, { required: isolatedGatewayRequired, lockConfig: true });
+    if (report.warning) throw new Error('Codex instance MCP configuration could not be initialized safely');
   }
   stopSessionMcpGatewayHost();
   if (cfg.protectedHttpEgressPolicy) {
@@ -4876,10 +4884,34 @@ async function prepareCliPluginGenerationAndGateway(
       log(`[protected-egress] guard unavailable; continuing deny-only: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  const isSharedHomeManagedAdapter = Boolean(
+    adapter.mcpGateway
+    && adapter.mcpGateway.format !== 'atomcode-json'
+    && adapter.mcpGateway.format !== 'qoder-json'
+    && adapter.mcpGateway.format !== 'onlyloops-json'
+    && !isolatedRpcHome
+    && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy'),
+  );
+  // Bare PATH names stay PATH-resolved; separator-bearing relative paths are
+  // rewritten through the single wrapper resolver rather than the worker cwd.
+  const safeSharedHomeEntry = isSharedHomeManagedAdapter
+    ? resolveSharedHomeGatewayEntry(process.env)
+    : undefined;
   if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
+    // Reconcile the shared-home gateway entry when a session starts or restarts
+    // after the first MCP plugin was enabled without a daemon restart.
+    // AtomCode, Qoder and OnlyLoops pin their effective config in buildArgs.
+    if (safeSharedHomeEntry) {
+      const report = ensureGatewayEntry(adapter, safeSharedHomeEntry);
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     await startAndRecordSessionMcpGatewayHost(cfg.sessionId);
     log(`[mcp-gateway] trusted host listening for ${manifest?.entries.length ?? 0} plugin server(s)${cfg.substituteReadOnly ? ' with substitute session reads' : ''}`);
   } else {
+    if (safeSharedHomeEntry) {
+      const report = syncGatewayEntry(adapter, { entry: safeSharedHomeEntry });
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     clearMcpGatewayLaunchRecord(config.session.dataDir, cfg.sessionId);
   }
   return manifest;
@@ -20825,25 +20857,10 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
   const path = structuredBridgeJournalPath();
   if (!path || !codexBridgeRolloutPath || !structuredBridgeRecoveryAttempted) return;
   const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
-  const antigravityCursor = structuredBridgeIs('antigravity')
-    && driverState?.transcriptPath && driverState.transcriptFileIdentity
-    ? {
-      transcriptPath: driverState.transcriptPath,
-      transcriptFileIdentity: driverState.transcriptFileIdentity,
-      ...(driverState.transcriptMaxStepIndex !== undefined
-        ? { transcriptMaxStepIndex: driverState.transcriptMaxStepIndex } : {}),
-      ...(driverState.transcriptConsumedSteps
-        ? { transcriptConsumedSteps: driverState.transcriptConsumedSteps } : {}),
-      ...(driverState.transcriptConsumedRecordIds
-        ? { transcriptConsumedRecordIds: driverState.transcriptConsumedRecordIds } : {}),
-      ...(driverState.transcriptTail ? { transcriptTail: driverState.transcriptTail } : {}),
-      ...(driverState.transcriptCursorComplete !== undefined
-        ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
-      ...(driverState.transcriptGeneration !== undefined
-        ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
-      ...(driverState.releasedOrphanTaskIds?.length
-        ? { releasedOrphanTaskIds: [...driverState.releasedOrphanTaskIds] } : {}),
-    }
+  // The mark can sit between an earlier RUNNING and the next USER_INPUT.
+  // Keep that command's identity so replay can recognize its callbacks.
+  const antigravityCursor = structuredBridgeIs('antigravity') && driverState
+    ? antigravityCursorFromState({ ...driverState, ...foldOutstandingCommands(driverState) })
     : undefined;
   try {
     checkpointCodexAdoptTurns(
@@ -20968,22 +20985,8 @@ function checkpointAntigravityScheduledRecovery(): void {
     // launch/kill, or a held final. The next quiet settled tick will retry.
     if (!state || state.hasOpenTurn || state.provisionalFinal || state.pendingDaemonKills?.length
       || state.pendingDaemonHints || hasAntigravityPendingTasks(state)) return;
-    const cursor = state.transcriptPath && state.transcriptFileIdentity
-      && state.transcriptCursorComplete === true
-      && state.transcriptTail?.endOffset === codexBridgeOffset
-      ? {
-          transcriptPath: state.transcriptPath,
-          transcriptFileIdentity: state.transcriptFileIdentity,
-          ...(state.transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex: state.transcriptMaxStepIndex } : {}),
-          ...(state.transcriptConsumedSteps ? { transcriptConsumedSteps: state.transcriptConsumedSteps } : {}),
-          ...(state.transcriptConsumedRecordIds ? { transcriptConsumedRecordIds: state.transcriptConsumedRecordIds } : {}),
-          transcriptTail: state.transcriptTail,
-          transcriptCursorComplete: true as const,
-          ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
-          ...(state.releasedOrphanTaskIds?.length
-            ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] } : {}),
-        }
-      : undefined;
+    if (state.transcriptCursorComplete !== true || state.transcriptTail?.endOffset !== codexBridgeOffset) return;
+    const cursor = antigravityCursorFromState(state);
     if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
     scheduledRecoveryMissingFrontierLogged = false;
     const frontier: AntigravityScheduledFrontierEntry = {
@@ -21019,12 +21022,18 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
     // later record (a kill confirmation, a RUNNING, a wake) is folded exactly
     // once, on top of the state as it stood at the baseline.
     const reconciled = reconcileAntigravityDaemonHistory(
-      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline },
+      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline, captureCursor: !structuredBridgeDriverState },
     );
     const scanned = reconciled.state;
+    if (!structuredBridgeDriverState) {
+      // EOF attach has no journal mark. Keep the same cross-turn evidence as
+      // a live quiet flush, without replaying the previous turn's reply.
+      const quiet = clearAntigravityTranscriptTurnState(scanned);
+      if (Object.keys(quiet).length) structuredBridgeDriverState = { ...quiet, ...reconciled.baselineCursor };
+    }
     // A kill awaiting its GENERIC DONE, or a daemon launch whose RUNNING has
     // not landed, straddles the baseline: carry them so the live drain can
-    // settle them. Without either and without a live daemon, nothing to restore.
+    // settle them. Only daemon reconciliation needs to absorb historical events.
     if (!anchored && !scanned.activeDaemonTaskIds?.length && !scanned.pendingDaemonKills?.length
       && !scanned.pendingDaemonHints) return;
     const historical = reconciled.events.filter(event => {
@@ -28167,24 +28176,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       && completeCursorCandidates && cursorGenerations.size === 1
       && cursorIdentities.size === 1 && cursorVariants.size === 1
       ? {
-        transcriptPath: earliestCursor.transcriptPath,
-        transcriptFileIdentity: earliestCursor.transcriptFileIdentity,
-        ...(earliestCursor.transcriptMaxStepIndex !== undefined
-          ? { transcriptMaxStepIndex: earliestCursor.transcriptMaxStepIndex } : {}),
-        ...(earliestCursor.transcriptConsumedSteps
-          ? { transcriptConsumedSteps: earliestCursor.transcriptConsumedSteps } : {}),
-        ...(earliestCursor.transcriptConsumedRecordIds
-          ? { transcriptConsumedRecordIds: earliestCursor.transcriptConsumedRecordIds } : {}),
-        ...(earliestCursor.transcriptTail ? { transcriptTail: earliestCursor.transcriptTail } : {}),
-        ...(earliestCursor.transcriptCursorComplete !== undefined
-          ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
-        ...(earliestCursor.transcriptGeneration !== undefined
-          ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
-        // Released-orphan provenance is identity evidence, not replay state:
-        // restore it so a late stale task notification stays isolated after a
-        // worker restart while the CLI itself is still alive.
-        ...(earliestCursor.releasedOrphanTaskIds?.length
-          ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
+        ...earliestCursor,
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
         ...antigravityStateFromScheduledFrontier(scheduledFrontierEntry?.scheduledFrontier ?? {}),
@@ -28229,10 +28221,17 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // fabricate a false turnOpen=true. Warm reattaches keep the candidate
           // provisional in driver state.
           let verifiedColdResumeFinal: { uuid: string; offset: number } | undefined;
+          const cursorHasRestartEvidence = persistedAntigravityCursor?.lastServerRestartStep !== undefined
+            || !!persistedAntigravityCursor?.foldedCommandRuns?.length
+            || !!persistedAntigravityCursor?.backgroundLaunchSteps;
           if (restorable.length > 0 && structuredBridgeIs('antigravity')
             && restartInterruptionScanEligible
             && !pendingRestartInterruption
             && preRestartBeforeMs !== undefined
+            // A later mark can contain stops or launches beyond this scan's cutoff.
+            && (recoveryPlan.fromOffset === 0 || !cursorHasRestartEvidence || recoveryEntries.some(entry =>
+              entry.antigravityCursor && frontierCursors.includes(entry.antigravityCursor)
+              && Math.max(entry.markTimeMs, entry.passedBySuccessor?.replayFloorMs ?? 0) < preRestartBeforeMs))
             && typeof drainAntigravityTranscriptForRestartScan === 'function'
             && typeof antigravityRestartTurnOpen === 'function') {
             const scan = drainAntigravityTranscriptForRestartScan(
@@ -53910,10 +53909,10 @@ async function spawnCliBody(
             : isQoder
               ? join(botHome, 'qoder', 'settings.json')
               : join(botHome, 'codex', 'config.toml');
-        const report = ensureGatewayEntry({
+        const report = syncGatewayEntry({
           id: adapter.id,
           mcpGateway: { ...adapter.mcpGateway, configPath: isolatedConfigPath },
-        });
+        }, { required: cfg.substituteReadOnly ? true : undefined });
         if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
     };
@@ -59213,12 +59212,18 @@ async function spawnCliBody(
     let antigravitySpawnStoreOptions: AntigravityAccountStoreOptions | undefined;
     if (cfg.cliId === 'antigravity' && !cfg.adoptMode && cfg.sharedServer?.transport !== 'agy-connect' && !isRemoteBackendType(effectiveBackendType)) {
       const effectiveChildEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
-      if (shouldEnsureAntigravityGatewayOnSpawn({
+      const antigravityGatewayRequired = shouldEnsureAntigravityGatewayOnSpawn({
         transport: agyTransport,
         willReattachPersistent,
         runtimeEntryCount: mcpRuntimeManifest?.entries.length,
-      })) {
-        const report = ensureEffectiveHomeGatewayEntry(cliAdapter, effectiveChildEnv.HOME);
+      });
+      // A terminal warm reattach keeps its already-read config. Otherwise
+      // reconcile both directions so removing the last plugin also removes the
+      // relocated stale entry instead of only handling positive installs.
+      if (!willReattachPersistent || agyTransport === 'acp') {
+        const report = syncEffectiveHomeGatewayEntry(cliAdapter, effectiveChildEnv.HOME, {
+          required: antigravityGatewayRequired || !!cfg.substituteReadOnly || undefined,
+        });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
       if (!willReattachPersistent) {
@@ -59245,12 +59250,12 @@ async function spawnCliBody(
         }
       }
     }
+    const runtimeGatewayRequired = (mcpRuntimeManifest?.entries.length ?? 0) > 0 || !!cfg.substituteReadOnly;
     if (
       (cfg.cliId === 'atomcode' || cfg.cliId === 'qodercli')
       && !cfg.adoptMode
       && !scratchRequested
       && !isRemoteBackendType(effectiveBackendType)
-      && (mcpRuntimeManifest?.entries.length ?? 0) > 0
     ) {
       const effectiveChildEnv: NodeJS.ProcessEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
       for (const key of spawnEnvPlan.unsetEnv ?? []) {
@@ -59263,7 +59268,9 @@ async function spawnCliBody(
         const atomcodeEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
           ? { ...effectiveChildEnv, ATOMCODE_HOME: dirname(cliAdapter.mcpGateway.configPath) }
           : effectiveChildEnv;
-        const report = ensureAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv);
+        const report = syncAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv, {
+          required: runtimeGatewayRequired || undefined,
+        });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       } else {
         // On cold spawn, reuse the canonical config dir already pinned by buildArgs()
@@ -59272,9 +59279,18 @@ async function spawnCliBody(
         const qoderEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
           ? { ...effectiveChildEnv, QODER_CONFIG_DIR: dirname(cliAdapter.mcpGateway.configPath) }
           : effectiveChildEnv;
-        const report = ensureQoderGatewayForEnv(cliAdapter, qoderEnv);
+        const report = syncQoderGatewayForEnv(cliAdapter, qoderEnv, {
+          required: runtimeGatewayRequired || undefined,
+        });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
+    }
+    if (cfg.cliId === 'onlyloops' && !cfg.adoptMode && !scratchRequested && !isRemoteBackendType(effectiveBackendType)) {
+      // buildArgs has pinned the same file it passed to the runner, including an explicit --mcp-config.
+      const report = syncGatewayEntry(cliAdapter, {
+        required: runtimeGatewayRequired, entry: resolveSharedHomeGatewayEntry(),
+      });
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
     }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,

@@ -42,14 +42,3 @@ export interface ButtonState {
   /** Optional i18n key explaining why the button is disabled. */
   reasonKey?: string;
 }
-
-/** Explicit "now" injection — keeps relative-time formatters pure and deterministic. */
-export interface NowContext {
-  /** Epoch milliseconds representing the current instant. */
-  nowMs: number;
-}
-
-/** Section limit option bag — caps items per section (default 5, clamp [1, 50]). */
-export interface SectionLimit {
-  limit?: number;
-}

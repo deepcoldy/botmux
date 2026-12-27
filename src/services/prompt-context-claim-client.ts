@@ -43,18 +43,6 @@ export interface PromptContextKeyCandidate {
   prefix?: string;
 }
 
-/** Build a fresh body for every attempt. In capability mode the managed origin
- * may rotate while a retry is waiting, so the caller supplies a live reader
- * rather than a one-time snapshot. */
-export function makePromptContextClaimBody(
-  fingerprint: string,
-  prefix: string | undefined,
-  readOrigin?: () => PromptContextOriginClaim | undefined,
-  keyCandidates?: readonly PromptContextKeyCandidate[],
-): Record<string, unknown> {
-  return buildPromptContextClaimBody(fingerprint, prefix, readOrigin?.(), keyCandidates);
-}
-
 function buildPromptContextClaimBody(
   fingerprint: string,
   prefix: string | undefined,

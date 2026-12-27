@@ -164,6 +164,21 @@ import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
 import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, isEffectiveCodexRpcInputForRestart, latestModelForRespawn, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
+import {
+  commitPendingOpeningCancellation,
+  consumePreAdmissionCardStop,
+  hasBufferedPendingOpening,
+  hasPendingQueuedActivationTail,
+  isPendingOpeningCancelled,
+  isPendingOpeningStopEligible,
+  markPendingOpeningStopBeforeAdmission,
+  pendingOpeningTurnId,
+  persistedCancelledCardTurnId,
+  settleCancelledPendingOpeningInCommit,
+  shouldSettleCancelledOpeningInCommit,
+  transferPendingOpeningStopReceipt,
+} from '../../core/pending-opening-stop.js';
+import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
@@ -221,7 +236,7 @@ import {
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from '../../core/session-mutation-guard.js';
-import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
+import { persistPendingRepoCardMessageId, recordCancelledPreparationTurn } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
 import { closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
@@ -944,6 +959,9 @@ async function confirmTopicStart(
       pinWorkingDir: !useDefaultDir, topicStart,
     });
     if (started) return undefined;
+    if (activeSessions.get(key) === ds && !ds.pendingRepo && ds.session.initialUserTurnPending === true && !ds.worker) {
+      return notice('cmd.stop.stopped', 'info');
+    }
   } catch (err) {
     logger.warn(`[${tag(ds)}] Topic startup failed: ${String(err)}`);
   }
@@ -1302,24 +1320,121 @@ export async function commitRepoSelection(
         candidate => candidate.session.sessionId === targetSessionId
           && candidate.session.status === 'active',
       );
-      if (!current || current !== ds || !current.pendingRepo) return false;
+      if (!current || current !== ds || !current.pendingRepo) return { kind: 'not_started' as const };
       // "Start directly" launches in the resolved default cwd without pinning
       // HOME onto the session for sibling-bot inheritance.
-      const applyDirectory = () => {
+      const applyDirectory = (): void => {
         if (pinWorkingDir) {
           ds.workingDir = dirPath;
           bindSessionWorkingDir(ds.session, dirPath);
         }
-        // Only a multi-repo worktree supplies a repository set (primary first).
+        // riff 多仓 stamp：只有多仓 worktree 流显式传入（保留用户选择顺序，首仓=primary）；
+        // 其它选仓路径一律清除旧 stamp——workingDir 变了，旧的多仓组合不再成立。
         ds.session.riffRepoDirs = opts?.riffRepoDirs;
       };
+      const selfBot = getBot(ds.larkAppId);
+      const botCfg = selfBot.config;
+      const effectiveCliId = sessionCliId(ds);
+      const openingTurnIdAtStart = pendingOpeningTurnId(ds);
+      const hadOpeningAtStart = hasBufferedPendingOpening(ds);
+      const wasAutoWorktree = ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+        || ds.pendingOpeningStop?.setupMeta?.mode === 'auto_worktree';
+
+      const topicStartStillValid = (): boolean => !topicStart || (
+        sessionStillActive()
+        && ds.pendingRepo === true
+        && ds.session.sessionId === commitGenSessionId
+        && isActiveRepoCard(ds, cardMessageId)
+        && topicStartCanConfirm(ds, operatorOpenId)
+        && topicStart.modelStillAllowed()
+        && (pinWorkingDir || resolvePath(getSessionWorkingDir(ds)) === dirPath)
+        && validateWorkingDir(dirPath, locTarget).ok
+      );
+
+      const finishCancelledOpening = async (expectedTurnId?: string) => {
+        if (!topicStartStillValid()) {
+          return { kind: 'not_started' as const };
+        }
+        const workerPool = hasPendingQueuedActivationTail(ds.session)
+          ? await import('../../core/worker-pool.js')
+          : undefined;
+        const promote = workerPool?.promoteQueuedActivationTail ?? (() => false);
+        const outcome = await settleCancelledPendingOpeningInCommit(ds, {
+          expectedTurnId,
+          pinWorkingDir: applyDirectory,
+          commitLaunchSelection: topicStart ? () => {
+            const prior = {
+              runtimeDir: ds.workingDir,
+              workingDir: ds.session.workingDir,
+              riffRepoDirs: ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined,
+              modelPin: ds.session.modelPin,
+            };
+            const writeOptions = topicStart.model ? { modelPinWrite: true as const } : undefined;
+            let saved = false;
+            try {
+              applyDirectory();
+              if (topicStart.model) {
+                const pin: ModelPin = {
+                  model: topicStart.model, source: 'card', setBy: operatorOpenId!, setAt: new Date().toISOString(),
+                };
+                ds.session.modelPin = retainPinEffort(pin, prior.modelPin, effectiveCliId);
+              }
+              sessionStore.updateSession(ds.session, writeOptions);
+              saved = true;
+            } catch (err) {
+              ds.workingDir = prior.runtimeDir;
+              ds.session.workingDir = prior.workingDir;
+              ds.session.riffRepoDirs = prior.riffRepoDirs;
+              ds.session.modelPin = prior.modelPin;
+              throw err;
+            }
+            return () => {
+              ds.workingDir = prior.runtimeDir;
+              ds.session.workingDir = prior.workingDir;
+              ds.session.riffRepoDirs = prior.riffRepoDirs;
+              ds.session.modelPin = prior.modelPin;
+              if (saved) sessionStore.updateSession(ds.session, writeOptions);
+            };
+          } : undefined,
+          retainTopicStartRetry: !!topicStart,
+          ensureSessionWhiteboard,
+          prepareTurn,
+          canPrepareTurn: (target, turnId) =>
+            workerPool?.canPrepareQueuedActivationTailTurn(target, turnId) ?? false,
+          isStillCurrent: () => sessionStillActive()
+            && ds.session.sessionId === commitGenSessionId
+            && topicStartStillValid(),
+          isCodexApp: effectiveCliId === 'codex-app',
+          wasAutoWorktree,
+          promoteQueuedActivationTail: (target, promoteOpts) =>
+            typeof promote === 'function' ? promote(target, promoteOpts) : false,
+          forkWorker,
+          observeAutoWorktreeReaction: (target, sourceMessageId, turnId) =>
+            observeAutoWorktreeOpeningReaction(target, sourceMessageId, turnId, sessionStillActive),
+          markInitialUserTurnPending,
+          publishAttentionPatch,
+        });
+        if (outcome.kind === 'aborted' || outcome.kind === 'retry_pending') {
+          return { kind: 'not_started' as const };
+        }
+        if (outcome.kind === 'promoted_tail' && outcome.forkAccepted) {
+          initialUserTurnAccepted = true;
+        }
+        return {
+          kind: 'cancelled' as const,
+          cancelledTurnId: outcome.cancelledTurnId,
+          promotedForked: outcome.kind === 'promoted_tail' && outcome.forkAccepted,
+        };
+      };
+
+      if (shouldSettleCancelledOpeningInCommit(ds, hadOpeningAtStart, openingTurnIdAtStart)) {
+        return finishCancelledOpening(openingTurnIdAtStart);
+      }
+
       if (!topicStart) {
         applyDirectory();
         sessionStore.updateSession(ds.session);
       }
-      const selfBot = getBot(ds.larkAppId);
-      const botCfg = selfBot.config;
-      const effectiveCliId = sessionCliId(ds);
 
       // Keep pendingRepo=true across this await. New topic messages therefore
       // remain buffered on this same session instead of racing a worker-null
@@ -1336,7 +1451,11 @@ export async function commitRepoSelection(
       if (!sessionStillActive() || ds.session.sessionId !== commitGenSessionId ||
           !ds.pendingRepo || (ds.worker && !ds.worker.killed)) {
         logger.warn(`[${tag(ds)}] Session changed while preparing the pending-CLI prompt (${commitGenSessionId} → ${ds.session.sessionId}, active=${sessionStillActive()}, pending=${!!ds.pendingRepo}, worker=${!!ds.worker}) — aborting this fork`);
-        return;
+        return { kind: 'not_started' as const };
+      }
+      const postBotsTurnId = pendingOpeningTurnId(ds) ?? openingTurnIdAtStart;
+      if (shouldSettleCancelledOpeningInCommit(ds, hasBufferedPendingOpening(ds), postBotsTurnId)) {
+        return finishCancelledOpening(postBotsTurnId);
       }
 
       const pendingPrompt = ds.pendingPrompt ?? '';
@@ -1412,8 +1531,26 @@ export async function commitRepoSelection(
       // (or resurrect a /close'd session).
       if (!sessionStillActive() || ds.session.sessionId !== commitGenSessionId) {
         logger.warn(`[${tag(ds)}] Session replaced or closed while preparing the pending-CLI prompt (${commitGenSessionId} → ${ds.session.sessionId}, active=${sessionStillActive()}) — aborting this fork`);
-        return false;
+        return { kind: 'not_started' as const };
       }
+      // Keep the reservation and every buffered opening field intact through
+      // forkWorker's synchronous pre-accept/write-ahead phase. If it throws,
+      // the user can retry this exact selection without losing the first turn.
+      const pendingTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+      if (!emptyStart && pendingTurnId) await prepareTurn?.(ds, pendingTurnId);
+      if (!sessionStillActive() || ds.session.sessionId !== commitGenSessionId
+        || !ds.pendingRepo || (ds.worker && !ds.worker.killed)) {
+        logger.warn(`[${tag(ds)}] Session changed while preparing pending-CLI turn identity (${commitGenSessionId} → ${ds.session.sessionId}) — aborting this fork`);
+        return { kind: 'not_started' as const };
+      }
+      const postPrepareTurnId = ds.pendingRawTurnId ?? pendingTurnId;
+      if (!emptyStart && isPendingOpeningCancelled(ds, postPrepareTurnId)) {
+        return finishCancelledOpening(postPrepareTurnId);
+      }
+      if (!topicStartStillValid()) {
+        return { kind: 'not_started' as const };
+      }
+      const priorPendingFollowUpInput = ds.pendingFollowUpInput;
       if (pendingRawInput && hasBufferedInput && wrappedInput) {
         ds.pendingFollowUpInput = buildPendingRawFollowUp(
           ds, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
@@ -1421,11 +1558,6 @@ export async function commitRepoSelection(
       }
       if (pendingRawInput) rememberLastCliInput(ds, pendingRawInput, pendingRawInput, ds.pendingRawTurnId ?? ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
       else if (hasBufferedInput && wrappedInput) rememberLastCliInput(ds, pendingPrompt, wrappedInput, ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId);
-      // Keep the reservation and every buffered opening field intact through
-      // forkWorker's synchronous pre-accept/write-ahead phase. If it throws,
-      // the user can retry this exact selection without losing the first turn.
-      const pendingTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
-      if (!emptyStart && pendingTurnId) await prepareTurn?.(ds, pendingTurnId);
       // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
       // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
       if (!emptyStart && !pendingRawInput && pendingTurnId) {
@@ -1445,13 +1577,11 @@ export async function commitRepoSelection(
         ? forkWorker(ds, openingInput, opening, observeAutoWorktreeOpeningReaction(ds, sourceMessageId, opening.turnId, sessionStillActive))
         : forkWorker(ds, openingInput, opening)) !== false;
       if (!topicStart) {
-        if (!launch()) return false;
+        if (!launch()) {
+          ds.pendingFollowUpInput = priorPendingFollowUpInput;
+          return { kind: 'not_started' as const };
+        }
       } else {
-        if (!sessionStillActive() || !ds.pendingRepo || ds.session.sessionId !== commitGenSessionId
-          || !isActiveRepoCard(ds, cardMessageId) || !topicStartCanConfirm(ds, operatorOpenId)
-          || !topicStart.modelStillAllowed()
-          || (!pinWorkingDir && resolvePath(getSessionWorkingDir(ds)) !== dirPath)
-          || !validateWorkingDir(dirPath, locTarget).ok) return false;
         const prior = {
           runtimeDir: ds.workingDir, workingDir: ds.session.workingDir,
           workingDirSource: ds.session.workingDirSource,
@@ -1471,9 +1601,10 @@ export async function commitRepoSelection(
           sessionStore.updateSession(ds.session, writeOptions);
           saved = true;
           accepted = launch();
-          if (!accepted) return false;
+          if (!accepted) return { kind: 'not_started' as const };
         } finally {
           if (!accepted) {
+            ds.pendingFollowUpInput = priorPendingFollowUpInput;
             ds.workingDir = prior.runtimeDir;
             ds.session.workingDir = prior.workingDir;
             ds.session.workingDirSource = prior.workingDirSource;
@@ -1515,9 +1646,30 @@ export async function commitRepoSelection(
       ds.pendingCodexAppFollowUpContexts = undefined;
       ds.pendingCodexAppFollowUpGateAccepted = undefined;
       ds.pendingTurnId = undefined;
-      return true;
+      return { kind: 'started' as const };
       });
-      if (!started) return false;
+      if (started.kind === 'cancelled') {
+        const cardToWithdraw = cardMessageId ?? ds.repoCardMessageId;
+        markRepoCardConsumed(ds, cardToWithdraw);
+        ds.repoCardMessageId = undefined;
+        ds.workingDirRecovery = undefined;
+        if (started.cancelledTurnId) {
+          try {
+            const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+            await settleTurnReplyPreparationStage(
+              ds,
+              started.cancelledTurnId,
+              rootId,
+              t('cmd.stop.stopped', undefined, locTarget),
+              { phase: 'cancelled', existingOnly: true },
+            );
+          } catch { /* best-effort card settle */ }
+        }
+        deferRepoCardWithdraw(larkAppId, cardToWithdraw);
+        logger.info(`[${tag(ds)}] Pending opening cancelled before CLI start${started.promotedForked ? '; promoted queued follow-up' : ' (session kept idle)'}`);
+        return started.promotedForked === true;
+      }
+      if (started.kind !== 'started') return false;
       // Invalidate synchronously at the successful commit boundary. Card
       // withdrawal and confirmation are best effort and may await/fail;
       // neither may leave a replayable mutation capability behind.
@@ -1827,11 +1979,18 @@ export async function runAutoWorktreeCommit(deps: {
   const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
     notify(scrubForAudience(message, ...literalPaths));
   const preparationTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
-  const publishPreparationStage = async (stage: 'worktree_preparing' | 'session_starting'): Promise<boolean> => {
-    if (!preparationTurnId) return false;
+  // Display-only: if this auto-worktree was restored after a daemon restart
+  // following Stop, capture the cancelled opening's card turnId solely to
+  // terminalize its existing preparation card as `cancelled` (`existingOnly`).
+  const cancelledPreparationCardTurnId = persistedCancelledCardTurnId(ds.session);
+  const publishPreparationStage = async (
+    stage: 'worktree_preparing' | 'session_starting',
+    targetTurnId: string | undefined = preparationTurnId,
+  ): Promise<boolean> => {
+    if (!targetTurnId) return false;
     try {
       const { updateTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
-      return await updateTurnReplyPreparationStage(ds, preparationTurnId, stage, anchor);
+      return await updateTurnReplyPreparationStage(ds, targetTurnId, stage, anchor);
     } catch {
       return false; // preparation visuals never block session startup
     }
@@ -1859,6 +2018,22 @@ export async function runAutoWorktreeCommit(deps: {
   // Hoisted so the fail-closed catch can terminalize the stage card it created.
   let worktreeStageVisible = false;
   try {
+    if (!preparationTurnId && cancelledPreparationCardTurnId) {
+      // This is an old display card, not the worktree/execution owner. Let the
+      // restored worktree and any successor proceed while its PATCH retries.
+      void (async () => {
+        try {
+          const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+          await settleTurnReplyPreparationStage(
+            ds,
+            cancelledPreparationCardTurnId,
+            anchor,
+            t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+            { phase: 'cancelled', existingOnly: true },
+          );
+        } catch { /* best-effort card settle */ }
+      })();
+    }
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
     // The worktree stage is the unified-card replacement for the ordinary
     // "creating worktree" notice, so the explicit notify=false opt-out must
@@ -1914,7 +2089,10 @@ export async function runAutoWorktreeCommit(deps: {
       logger.info(`[${tag(ds)}] auto-worktree completion ignored — pendingRepo already consumed (session taken over)`);
       return;
     }
-    await publishPreparationStage('session_starting');
+    const currentOpeningTurnId = pendingOpeningTurnId(ds);
+    if (currentOpeningTurnId && hasBufferedPendingOpening(ds) && !isPendingOpeningCancelled(ds, currentOpeningTurnId)) {
+      await publishPreparationStage('session_starting', currentOpeningTurnId);
+    }
     // Commit even on fallback (wt.dir === baseDir) — the session must still start.
     // commitRepoSelection has its own /close + generation guards and, for a
     // pendingRepo session, folds any messages buffered during creation (pendingPrompt
@@ -1965,37 +2143,68 @@ export async function runAutoWorktreeCommit(deps: {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed ignored — pendingRepo already consumed (session taken over): ${e.reason}`);
         return;
       }
+      // If a pre-admission stop mark arrived just before worktree creation
+      // rejected, commit it first so cancelledOnly reflects the user's stop.
+      if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed && isPendingOpeningCancelled(ds, preparationTurnId)) {
+        commitPendingOpeningCancellation(ds, preparationTurnId ? { expectedTurnId: preparationTurnId } : undefined);
+      }
+      const restoredCancelledAutoWorktree = !preparationTurnId
+        && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+        && (ds.session.cancelledActivationTurnIds?.length ?? 0) > 0;
+      const cancelledPreparation = isPendingOpeningCancelled(ds, preparationTurnId)
+        || restoredCancelledAutoWorktree;
+      const hasRecoverableFailClosedWork = (): boolean => hasBufferedPendingOpening(ds)
+        || ds.session.queuedActivationPending === true
+        || hasPendingQueuedActivationTail(ds.session);
+      const cancelledOnly = cancelledPreparation && !hasRecoverableFailClosedWork();
+      const locale = localeForBot(larkAppId);
+      const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
+      const cause = e.cause ?? 'sandbox';
+      const errorSummary = e.stderrSummary || e.reason;
+      const failureMessage = cause === 'bot_config'
+        ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
+        : cause === 'unknown'
+          ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
+          : redactPaths
+            ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
+            : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
       logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
-      try {
-        const locale = localeForBot(larkAppId);
-        const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
-        const cause = e.cause ?? 'sandbox';
-        const errorSummary = e.stderrSummary || e.reason;
-        const message = cause === 'bot_config'
-          ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
-          : cause === 'unknown'
-            ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
-            : redactPaths
-              ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
-              : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
-        // If the preparing card was published, terminalize THAT card with the
-        // refusal (one message) instead of leaving it stuck on "preparing" and
-        // posting a second text notice. Fall back to the text notice when no
-        // card is visible or the terminal PATCH fails.
-        let cardSettled = false;
-        if (worktreeStageVisible && preparationTurnId) {
-          try {
-            const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
-            const safeMessage = scrubForAudience(message, baseDir, ...attachedWorktreePaths(e));
-            cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage, {
-              owns: () => ds.pendingRepo === true,
-            });
-          } catch { cardSettled = false; }
-        }
-        if (!cardSettled && ds.pendingRepo) {
-          await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
-        }
-      } catch { /* notices are best-effort — never mask the refusal */ }
+      const failClosedCancelledCardTurnId = (worktreeStageVisible && preparationTurnId)
+        ? preparationTurnId
+        : cancelledPreparationCardTurnId;
+      if (cancelledPreparation && failClosedCancelledCardTurnId) {
+        try {
+          const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+          await settleTurnReplyPreparationStage(
+            ds,
+            failClosedCancelledCardTurnId,
+            anchor,
+            t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+            { phase: 'cancelled', existingOnly: true },
+          );
+        } catch { /* best-effort card settle */ }
+      }
+      if (!cancelledOnly) {
+        try {
+          // If the preparing card was published, terminalize THAT card with the
+          // refusal (one message) instead of leaving it stuck on "preparing" and
+          // posting a second text notice. Fall back to the text notice when no
+          // card is visible or the terminal PATCH fails.
+          let cardSettled = false;
+          if (worktreeStageVisible && preparationTurnId && !isPendingOpeningCancelled(ds, preparationTurnId)) {
+            try {
+              const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+              const safeMessage = scrubForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
+              cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage, {
+                owns: () => ds.pendingRepo === true,
+              });
+            } catch { cardSettled = false; }
+          }
+          if (!cardSettled && ds.pendingRepo) {
+            await notifyForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
+          }
+        } catch { /* notices are best-effort — never mask the refusal */ }
+      }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)
       // can consume pendingRepo WHILE the network notice is in flight and start
@@ -2008,8 +2217,24 @@ export async function runAutoWorktreeCommit(deps: {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed cleanup skipped — pendingRepo consumed during notice (session taken over): ${e.reason}`);
         return;
       }
+      if ((isPendingOpeningCancelled(ds, preparationTurnId) || restoredCancelledAutoWorktree)
+        && hasRecoverableFailClosedWork()) {
+        // A replacement, promoted journal, or queued successor exists (either
+        // before the refusal or arriving while settling M1's card). Never close
+        // that newer durable work with M1's cleanup, and always show the user
+        // how to recover with /repo since no picker card exists.
+        try {
+          if (cancelledOnly) {
+            await notifyForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
+          }
+          await notifyForAudience(t('daemon.choose_repo_no_card', undefined, locale));
+        } catch { /* notices are best-effort */ }
+        if (!ds.pendingRepo) return;
+        if (hasRecoverableFailClosedWork()) return;
+      }
       ds.pendingRepo = false;
       ds.pendingRepoCommitInFlight = false;
+      transferPendingOpeningStopReceipt(ds);
       const key = activeSessionKey(ds);
       if (activeSessions.get(key) === ds) activeSessions.delete(key);
       try { sessionStore.closeSession(ds.session.sessionId); } catch { /* already closed */ }
@@ -2019,15 +2244,71 @@ export async function runAutoWorktreeCommit(deps: {
       );
       return;
     }
+    if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed && isPendingOpeningCancelled(ds, preparationTurnId)) {
+      commitPendingOpeningCancellation(ds, preparationTurnId ? { expectedTurnId: preparationTurnId } : undefined);
+    }
+    const restoredCancelledAutoWorktree = !preparationTurnId
+      && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+      && (ds.session.cancelledActivationTurnIds?.length ?? 0) > 0;
+    const cancelledPreparation = isPendingOpeningCancelled(ds, preparationTurnId)
+      || restoredCancelledAutoWorktree;
+    const hasRecoverableWork = (): boolean => hasBufferedPendingOpening(ds)
+      || ds.session.queuedActivationPending === true
+      || hasPendingQueuedActivationTail(ds.session);
+    const cancelledOnly = cancelledPreparation && !hasRecoverableWork();
     // No recovery fork here: forking with an empty prompt would DROP the buffered
     // first turn (pendingPrompt lives only in-memory, not the message queue). Leave
     // the session pending and give the user explicit command-based recovery even
     // when the forced /tw flow never had a repo picker card.
     const error = e instanceof Error ? e.message : String(e);
     logger.error(`[${tag(ds)}] auto-worktree commit failed (session recoverable on next message): ${error}`);
+    const genericCancelledCardTurnId = (worktreeStageVisible && preparationTurnId)
+      ? preparationTurnId
+      : cancelledPreparationCardTurnId;
+    if (cancelledOnly && ds.pendingRepo) {
+      if (genericCancelledCardTurnId) {
+        try {
+          const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+          await settleTurnReplyPreparationStage(
+            ds,
+            genericCancelledCardTurnId,
+            anchor,
+            t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+            { phase: 'cancelled', existingOnly: true },
+          );
+        } catch { /* best-effort card settle */ }
+      }
+      if (!ds.pendingRepo) return;
+      if (hasRecoverableWork()) {
+        // A replacement opening or follow-up arrived while settling the old card.
+        // Leave pendingRepo intact and surface the worktree error cleanly.
+      } else {
+        ds.pendingRepo = false;
+        ds.pendingRepoCommitInFlight = false;
+        transferPendingOpeningStopReceipt(ds);
+        if (force) {
+          const key = activeSessionKey(ds);
+          if (activeSessions.get(key) === ds) activeSessions.delete(key);
+          try { sessionStore.closeSession(ds.session.sessionId); } catch { /* already closed */ }
+          publishClosedSessionPatch(
+            ds.session.sessionId,
+            ds.session.closedAt ? Date.parse(ds.session.closedAt) : undefined,
+          );
+        } else {
+          ds.initialStartPending = false;
+          ds.session.queued = false;
+          recordCancelledPreparationTurn(ds.session, genericCancelledCardTurnId);
+          ds.session.pendingRepoSetup = undefined;
+          markInitialUserTurnPending(ds);
+          try { sessionStore.updateSession(ds.session); } catch { /* best-effort */ }
+          publishAttentionPatch(ds);
+        }
+        return;
+      }
+    }
     const failureNotice = t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId));
     let preparationSettled = false;
-    if (worktreeStageVisible && preparationTurnId) {
+    if (worktreeStageVisible && preparationTurnId && !isPendingOpeningCancelled(ds, preparationTurnId)) {
       try {
         // Forced /tw and commit failures use the SAME visible preparation card.
         // The session remains recoverable, so close the stale stage as ambiguous
@@ -2041,10 +2322,22 @@ export async function runAutoWorktreeCommit(deps: {
           { phase: 'ambiguous', owns: () => ds.pendingRepo === true },
         );
       } catch { preparationSettled = false; }
+    } else if (cancelledPreparation && !cancelledOnly && genericCancelledCardTurnId && ds.pendingRepo) {
+      try {
+        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+        await settleTurnReplyPreparationStage(
+          ds,
+          genericCancelledCardTurnId,
+          anchor,
+          t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+          { phase: 'cancelled', existingOnly: true },
+        );
+      } catch { /* best-effort card settle */ }
     }
-    if (force && ds.pendingRepo) {
-      // 显式 worktree（`/tw` 或头部 `/repo wt`）失败 fail closed：会话停在 pendingRepo，而这条
-      // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
+    if ((force || (cancelledPreparation && hasRecoverableWork())) && ds.pendingRepo) {
+      // 显式 worktree（`/tw` 或头部 `/repo wt`）失败，或默认 auto-worktree 在原开场取消后仍保留了
+      // 替代/排队请求：会话停在 pendingRepo，而这条路径从没发过选仓卡，所以把错误与下一步说清楚
+      // ——在话题内发 `/repo …` 选仓即可，消息已暂存。
       // （不提示「重发 /tw」：thread 入口不识别生命周期别名，那样发会被当普通输入暂存。）
       try {
         // Same known-path list as the fail-closed branch: baseDir (which may
@@ -2414,16 +2707,48 @@ export function noteCardStopBeforeAdmission(
         : activeSessions.get(rootId))
     : undefined;
   const activeSwitch = ds?.quotaFallbackChainSwitch;
-  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+  const hasActiveSwitch = !!ds && !!activeSwitch && !activeSwitch.committed && !activeSwitch.cancelled;
+  const hasPendingPreStart = !!ds
+    && actionType === 'stop_turn'
+    && ds.pendingRepo === true
+    && (ds.worktreeCreating === true || ds.pendingRepoCommitInFlight === true)
+    && (!ds.worker || ds.worker.killed);
+  if (!ds || (!hasActiveSwitch && !hasPendingPreStart)) return false;
 
   const operatorOpenId = data?.operator?.open_id;
   const effectiveAppId = larkAppId ?? ds.larkAppId;
   if (!canOperate(effectiveAppId, ds.chatId, operatorOpenId)) return false;
   if (!validateCardCliBinding(ds, value)) return false;
   if (isSessionTransferring(ds)) return false;
-  if (!ds.worker || ds.worker.killed) return false;
   const cliId = sessionCliId(ds);
   if (ds.session.pendingForkSession && cliId === 'antigravity') return false;
+
+  if (hasPendingPreStart) {
+    const cardMessageId = data?.context?.open_message_id ?? data?.open_message_id;
+    const replyKey = typeof value.reply_card_turn_id === 'string'
+      ? replyCardKey(ds, value.reply_card_turn_id,
+          typeof value.reply_card_attempt === 'number' ? value.reply_card_attempt : undefined)
+      : undefined;
+    if (!replyKey) return false;
+    const record = new TurnReplyCardStore(config.session.dataDir).read(replyKey);
+    if (!record || record.messageId !== cardMessageId || replyCardIsTerminal(record) || record.finalDelivered) {
+      return false;
+    }
+    const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+      || cliId === 'remote-runner';
+    return markPendingOpeningStopBeforeAdmission(ds, {
+      effectiveCliId: cliId,
+      isRemoteRunner,
+      isRemoteCli: isRemoteCliId(cliId),
+      isRemoteBackend: isRemoteBackendSession(ds),
+      isSessionTransferring: false,
+      turnId: replyKey.turnId,
+      requireExactTurnId: true,
+      cancelledByCardInput: input && typeof input === 'object' ? input : undefined,
+    });
+  }
+
+  if (!ds.worker || ds.worker.killed) return false;
 
   if (actionType === 'stop_turn') {
     if (cliId !== 'codex-app' && ds.initConfig?.codexRpcInput === true) return false;
@@ -7132,13 +7457,69 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (sessionCliId(ds) !== 'codex-app' && ds.initConfig?.codexRpcInput === true) {
         return { toast: { type: 'warning', content: t('card.action.stop_unsupported', undefined, locDs) } };
       }
-      if (!ds.worker || ds.worker.killed) {
-        return { toast: { type: 'warning', content: t('card.action.stop_no_worker', undefined, locDs) } };
-      }
       const replyKey = typeof value.reply_card_turn_id === 'string' ? replyCardKey(ds, value.reply_card_turn_id,
         typeof value.reply_card_attempt === 'number' ? value.reply_card_attempt : undefined) : undefined;
-      const record = replyKey && new TurnReplyCardStore(config.session.dataDir).read(replyKey);
       const staleTurn = () => ({ toast: { type: 'warning', content: t('cmd.stop.app_stale_turn', undefined, locDs) } });
+      const settleCancelledPreparationCard = async (turnId: string | undefined): Promise<void> => {
+        if (!turnId) return;
+        try {
+          const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+          await settleTurnReplyPreparationStage(
+            ds,
+            turnId,
+            sessionAnchorId(ds),
+            t('cmd.stop.stopped', undefined, locDs),
+            { phase: 'cancelled', existingOnly: true },
+          );
+        } catch { /* best-effort card settle */ }
+      };
+      const preCancelledOpening = consumePreAdmissionCardStop(ds, input);
+      if (preCancelledOpening.matched) {
+        if (!preCancelledOpening.committed) {
+          if (!ds.pendingRepo || (ds.worker && !ds.worker.killed)) {
+            return staleTurn();
+          }
+          const res = commitPendingOpeningCancellation(
+            ds,
+            preCancelledOpening.turnId ? { expectedTurnId: preCancelledOpening.turnId } : undefined,
+          );
+          if (!res.cancelled) {
+            return { toast: { type: 'warning', content: t('cmd.stop.unknown', undefined, locDs) } };
+          }
+        }
+        await settleCancelledPreparationCard(preCancelledOpening.turnId ?? replyKey?.turnId);
+        return { toast: { type: 'success', content: t('cmd.stop.stopped', undefined, locDs) } };
+      }
+      if (!ds.worker || ds.worker.killed) {
+        const effectiveCliId = sessionCliId(ds);
+        const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+          || effectiveCliId === 'remote-runner';
+        if (replyKey && ds.pendingRepo && (ds.worktreeCreating || ds.pendingRepoCommitInFlight)) {
+          const record = new TurnReplyCardStore(config.session.dataDir).read(replyKey);
+          if (!record || record.messageId !== cardMessageId || replyCardIsTerminal(record) || record.finalDelivered) {
+            return staleTurn();
+          }
+          if (isPendingOpeningStopEligible(ds, {
+            effectiveCliId,
+            isRemoteRunner,
+            isRemoteCli: isRemoteCliId(effectiveCliId),
+            isRemoteBackend: isRemoteBackendSession(ds),
+            isSessionTransferring: false,
+            turnId: replyKey.turnId,
+            requireExactTurnId: true,
+          })) {
+            const res = commitPendingOpeningCancellation(ds, { expectedTurnId: replyKey.turnId });
+            if (!res.cancelled) {
+              return { toast: { type: 'warning', content: t('cmd.stop.unknown', undefined, locDs) } };
+            }
+            await settleCancelledPreparationCard(replyKey.turnId);
+            return { toast: { type: 'success', content: t('cmd.stop.stopped', undefined, locDs) } };
+          }
+          return staleTurn();
+        }
+        return { toast: { type: 'warning', content: t('card.action.stop_no_worker', undefined, locDs) } };
+      }
+      const record = replyKey && new TurnReplyCardStore(config.session.dataDir).read(replyKey);
       if (replyKey && (!record || record.messageId !== cardMessageId || replyCardIsTerminal(record) || record.finalDelivered)) {
         return staleTurn();
       }
