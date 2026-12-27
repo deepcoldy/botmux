@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { addPreviewImages, buildPreviewCard, derivePreviewCardPostUuid, parsePreviewActions, parsePreviewCardArgs } from '../src/features/preview-card/card.js';
 import { notifySessionClose, runPreviewHook } from '../src/features/preview-card/lifecycle-hook.js';
-import { createPreviewCardUpsert, previewCardPath, readPreviewCard, resolvePreviewAction, upsertPreviewCard } from '../src/features/preview-card/store.js';
+import {
+  createPreviewCardUpsert,
+  isPreviewCardUpdateExpiredError,
+  previewCardPath,
+  readPreviewCard,
+  resolvePreviewAction,
+  upsertPreviewCard,
+} from '../src/features/preview-card/store.js';
+import { LARK_CODE_MESSAGE_UPDATE_EXPIRED, LarkApiError } from '../src/im/lark/lark-errors.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'preview-card-')); });
@@ -176,6 +184,98 @@ describe('preview card', () => {
     expect(readPreviewCard(path)?.messageId).toBe('om_3');
     // Exactly three real provider cards across the whole sequence.
     expect(seq).toBe(3);
+  });
+
+  it('rolls over preview card automatically when PATCH fails with MessageUpdateExpiredError or Lark 230031', async () => {
+    const path = previewCardPath(dir, 'app', 'session', 'expired-window');
+    class ExpiredError extends Error {
+      constructor(id: string) {
+        super(`Message ${id} can no longer be updated`);
+        this.name = 'MessageUpdateExpiredError';
+      }
+    }
+    class TransientError extends Error {
+      constructor() {
+        super('temporary 503');
+        this.name = 'TransientError';
+      }
+    }
+
+    const byUuid = new Map<string, string>();
+    const seenUuids: string[] = [];
+    const patchedIds: string[] = [];
+    let seq = 0;
+    const post = vi.fn(async (uuid: string) => {
+      seenUuids.push(uuid);
+      let id = byUuid.get(uuid);
+      if (!id) { id = `om_prev_${++seq}`; byUuid.set(uuid, id); }
+      return id;
+    });
+
+    let nextPatchFailure: (() => unknown) | undefined;
+    const patch = vi.fn(async (id: string) => {
+      patchedIds.push(id);
+      if (nextPatchFailure) {
+        const err = nextPatchFailure();
+        nextPatchFailure = undefined;
+        throw err;
+      }
+    });
+
+    // Even when a caller's predicate only checks a custom class (or omits it),
+    // createPreviewCardUpsert still rolls over on MessageUpdateExpiredError and 230031.
+    const callbacks = createPreviewCardUpsert(path, {
+      post,
+      patch,
+      isTerminalPatchError: () => false,
+    });
+    const run = () => upsertPreviewCard(path, actions, callbacks.create, callbacks.patch, callbacks.options);
+
+    expect(await run()).toBe('om_prev_1');
+    expect(isPreviewCardUpdateExpiredError(new ExpiredError('om_prev_1'))).toBe(true);
+    expect(isPreviewCardUpdateExpiredError({ response: { data: { code: LARK_CODE_MESSAGE_UPDATE_EXPIRED } } })).toBe(true);
+    expect(isPreviewCardUpdateExpiredError(new TransientError())).toBe(false);
+
+    // Transient error propagates and keeps om_prev_1 pinned.
+    nextPatchFailure = () => new TransientError();
+    await expect(run()).rejects.toBeInstanceOf(TransientError);
+    expect(readPreviewCard(path)?.messageId).toBe('om_prev_1');
+    expect(seq).toBe(1);
+
+    // 1st expiry via MessageUpdateExpiredError -> posts om_prev_2 with fresh uuid.
+    nextPatchFailure = () => new ExpiredError('om_prev_1');
+    expect(await run()).toBe('om_prev_2');
+    expect(readPreviewCard(path)?.messageId).toBe('om_prev_2');
+    expect(seenUuids[1]).toBe(derivePreviewCardPostUuid(path, 'om_prev_1'));
+    expect(seenUuids[1]).not.toBe(seenUuids[0]);
+
+    // Subsequent update PATCHes om_prev_2 and routes buttons only for om_prev_2.
+    expect(await run()).toBe('om_prev_2');
+    expect(patchedIds.at(-1)).toBe('om_prev_2');
+    const actionPayload = { key: 'android', kind: 'preview_rerun', target: 'android' };
+    expect(resolvePreviewAction(path, 'om_prev_2', actionPayload)).toEqual(actions[0]);
+    expect(resolvePreviewAction(path, 'om_prev_1', actionPayload)).toBeUndefined();
+
+    // 2nd expiry via raw LarkApiError(230031) -> posts om_prev_3 with distinct uuid.
+    nextPatchFailure = () => new LarkApiError('Failed to update message: expired (code: 230031)', LARK_CODE_MESSAGE_UPDATE_EXPIRED);
+    expect(await run()).toBe('om_prev_3');
+    expect(readPreviewCard(path)?.messageId).toBe('om_prev_3');
+    expect(new Set(seenUuids).size).toBe(3);
+
+    // Direct upsertPreviewCard without opts also defaults to rolling over on 230031.
+    const directPath = previewCardPath(dir, 'app', 'session', 'expired-default-opts');
+    let directSeq = 0;
+    const directCreate = vi.fn(async () => `om_direct_${++directSeq}`);
+    await upsertPreviewCard(directPath, actions, directCreate, vi.fn(async () => {}));
+    const rolled = await upsertPreviewCard(
+      directPath,
+      actions,
+      directCreate,
+      vi.fn(async () => { throw { response: { data: { code: LARK_CODE_MESSAGE_UPDATE_EXPIRED } } }; }),
+    );
+    expect(rolled).toBe('om_direct_2');
+    expect(directCreate).toHaveBeenLastCalledWith('om_direct_1');
+    expect(readPreviewCard(directPath)?.messageId).toBe('om_direct_2');
   });
 
   it('renders Markdown, ordered images in a panel and a declarative callback', () => {

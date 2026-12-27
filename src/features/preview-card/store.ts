@@ -1,9 +1,30 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import {
+  LARK_CODE_MESSAGE_UPDATE_EXPIRED,
+  LARK_CODE_MESSAGE_WITHDRAWN,
+  extractLarkBusinessCode,
+} from '../../im/lark/lark-errors.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock } from '../../utils/file-lock.js';
 import { derivePreviewCardPostUuid, parsePreviewActions, type PreviewAction } from './card.js';
+
+export function isPreviewCardUpdateExpiredError(error: unknown): boolean {
+  const name = error && typeof error === 'object' ? (error as { name?: unknown }).name : undefined;
+  return name === 'MessageUpdateExpiredError'
+    || extractLarkBusinessCode(error) === LARK_CODE_MESSAGE_UPDATE_EXPIRED;
+}
+
+export function isPreviewCardWithdrawnError(error: unknown): boolean {
+  const name = error && typeof error === 'object' ? (error as { name?: unknown }).name : undefined;
+  return name === 'MessageWithdrawnError'
+    || extractLarkBusinessCode(error) === LARK_CODE_MESSAGE_WITHDRAWN;
+}
+
+export function isTerminalPreviewCardPatchError(error: unknown): boolean {
+  return isPreviewCardWithdrawnError(error) || isPreviewCardUpdateExpiredError(error);
+}
 
 export function previewCardPath(dir: string, app: string, session: string, key: string) {
   const digest = createHash('sha256').update(JSON.stringify([app, session, key])).digest('hex');
@@ -45,7 +66,8 @@ export async function upsertPreviewCard(path: string, actions: PreviewAction[],
         // drop the dead id and re-create below. Anything else (rate limit,
         // network) propagates so a retry hits the same stored message instead
         // of posting a duplicate.
-        if (!opts.isTerminalPatchError?.(error)) throw error;
+        const isTerminal = opts.isTerminalPatchError ?? isTerminalPreviewCardPatchError;
+        if (!isTerminal(error)) throw error;
         replacedMessageId = messageId;
         messageId = undefined;
       }
@@ -62,7 +84,7 @@ export interface PreviewCardUpsertWiring {
   post: (uuid: string) => Promise<string>;
   /** PATCHes an already-posted card in place. */
   patch: (messageId: string) => Promise<void>;
-  isTerminalPatchError: (error: unknown) => boolean;
+  isTerminalPatchError?: (error: unknown) => boolean;
 }
 
 export interface PreviewCardUpsertCallbacks {
@@ -84,7 +106,11 @@ export function createPreviewCardUpsert(cardPath: string, wiring: PreviewCardUps
     create: (replacedMessageId?: string) =>
       wiring.post(derivePreviewCardPostUuid(cardPath, replacedMessageId)),
     patch: wiring.patch,
-    options: { isTerminalPatchError: wiring.isTerminalPatchError },
+    options: {
+      isTerminalPatchError: wiring.isTerminalPatchError
+        ? error => wiring.isTerminalPatchError!(error) || isPreviewCardUpdateExpiredError(error)
+        : isTerminalPreviewCardPatchError,
+    },
   };
 }
 
