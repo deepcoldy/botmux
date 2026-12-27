@@ -6,7 +6,7 @@
  * definitions and mutable run state.  This prevents a sandbox that can update
  * its own projection from manufacturing, re-enabling or replaying authority.
  */
-import { mkdirSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { ScheduledTask } from '../types.js';
@@ -285,12 +285,101 @@ function migrateRuntimeRootTransitions(db: DatabaseSyncLike): void {
 }
 
 
+const SQLITE_COMPANION_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
+
+function lstatIfExists(targetPath: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function assertNotSymlinkFile(filePath: string): ReturnType<typeof lstatSync> | undefined {
+  const stat = lstatIfExists(filePath);
+  if (!stat) return undefined;
+  if (stat.isSymbolicLink()) throw new Error('schedule_authority_symlink_forbidden');
+  if (!stat.isFile()) throw new Error('schedule_authority_invalid_path');
+  return stat;
+}
+
+function prepareAuthorityDirectoryAndPaths(dbPath: string): void {
+  const dir = dirname(dbPath);
+  const existingDir = lstatIfExists(dir);
+  if (existingDir) {
+    if (existingDir.isSymbolicLink()) throw new Error('schedule_authority_symlink_forbidden');
+    if (!existingDir.isDirectory()) throw new Error('schedule_authority_invalid_path');
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const verifiedDir = lstatSync(dir);
+  if (verifiedDir.isSymbolicLink()) throw new Error('schedule_authority_symlink_forbidden');
+  if (!verifiedDir.isDirectory()) throw new Error('schedule_authority_invalid_path');
+  chmodSync(dir, 0o700);
+  for (const suffix of SQLITE_COMPANION_SUFFIXES) {
+    assertNotSymlinkFile(`${dbPath}${suffix}`);
+  }
+}
+
+function tightenAuthorityDatabasePermissions(dbPath: string): void {
+  for (const suffix of SQLITE_COMPANION_SUFFIXES) {
+    const candidate = `${dbPath}${suffix}`;
+    if (assertNotSymlinkFile(candidate)) {
+      chmodSync(candidate, 0o600);
+    }
+  }
+}
+
+function validateRunScopes(runScopes: unknown): TriggerUserAuthTool[] {
+  if (!Array.isArray(runScopes)
+    || runScopes.some(scope => scope !== 'bytedcli')
+    || new Set(runScopes).size !== runScopes.length) {
+    throw new Error('schedule_authority_run_scopes_unsupported');
+  }
+  return runScopes as TriggerUserAuthTool[];
+}
+
+function parseBackgroundExecution(raw: unknown): BackgroundExecutionRegistration {
+  if (typeof raw !== 'string') throw new Error('background_registration_corrupt');
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); }
+  catch { throw new Error('background_registration_corrupt'); }
+  const job = parsed as Partial<BackgroundExecutionRegistration> | null;
+  if (!job || typeof job !== 'object'
+    || typeof job.id !== 'string' || !job.id
+    || typeof job.appId !== 'string' || !job.appId
+    || typeof job.sessionId !== 'string' || !job.sessionId
+    || typeof job.taskId !== 'string' || !job.taskId
+    || typeof job.bootId !== 'string' || !job.bootId
+    || !job.root || typeof job.root !== 'object'
+    || !Number.isSafeInteger(job.root.pid) || job.root.pid <= 1
+    || typeof job.root.procStart !== 'string' || !job.root.procStart
+    || typeof job.expiresAt !== 'number' || !Number.isFinite(job.expiresAt)) {
+    throw new Error('background_registration_corrupt');
+  }
+  return job as BackgroundExecutionRegistration;
+}
+
+function cleanupBackgroundJobHomes(ids: readonly string[]): void {
+  for (const id of ids) {
+    try {
+      cleanupBackgroundJobHome(id);
+    } catch {
+      // Best-effort cleanup after durable DB commit; never abort remaining homes or mask the commit.
+    }
+  }
+}
+
 export class ScheduleAuthorityStore {
   private constructor(private readonly db: DatabaseSyncLike) {}
 
   static open(dataDir: string): ScheduleAuthorityStore {
+    if (typeof dataDir !== 'string' || !dataDir.trim()) {
+      throw new Error('schedule_authority_invalid_path');
+    }
     const path = scheduleAuthorityDbPath(dataDir);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    prepareAuthorityDirectoryAndPaths(path);
     const db = openDatabaseSyncOrThrow(path);
     try {
       db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
@@ -360,6 +449,7 @@ export class ScheduleAuthorityStore {
         );
       `);
       db.exec('COMMIT;');
+      tightenAuthorityDatabasePermissions(path);
       return new ScheduleAuthorityStore(db);
     } catch (error) {
       try { db.exec('ROLLBACK;'); } catch { /* no transaction or already rolled back */ }
@@ -443,14 +533,10 @@ export class ScheduleAuthorityStore {
     `).get(appId, taskId) as Record<string, unknown> | undefined;
     if (!row) return;
     if (row.schema_version !== 1) throw new Error('schedule_authority_schema_mismatch');
-    let runScopes: unknown;
-    try { runScopes = JSON.parse(String(row.run_scopes_json)); }
+    let parsedRunScopes: unknown;
+    try { parsedRunScopes = JSON.parse(String(row.run_scopes_json)); }
     catch { throw new Error('schedule_authority_run_scopes_corrupt'); }
-    if (!Array.isArray(runScopes)
-      || runScopes.some(scope => scope !== 'bytedcli')
-      || new Set(runScopes).size !== runScopes.length) {
-      throw new Error('schedule_authority_run_scopes_unsupported');
-    }
+    const runScopes = validateRunScopes(parsedRunScopes);
     if (row.self_manage !== 0 && row.self_manage !== 1) {
       throw new Error('schedule_authority_self_manage_corrupt');
     }
@@ -571,12 +657,12 @@ export class ScheduleAuthorityStore {
         retired = this.backgroundJobIds(appId, taskId);
       }
       this.db.exec('COMMIT;');
-      retired.forEach(cleanupBackgroundJobHome);
-      return this.personalRunAuthorization(appId, taskId)!;
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch { /* no transaction after commit */ }
       throw error;
     }
+    cleanupBackgroundJobHomes(retired);
+    return this.personalRunAuthorization(appId, taskId)!;
   }
 
   private invalidatePersonalRunAuthorization(appId: string, taskId: string): void {
@@ -609,19 +695,20 @@ export class ScheduleAuthorityStore {
       this.db.prepare('UPDATE schedule_background_executions SET revoked=1 WHERE app_id=? AND task_id=?').run(appId, taskId);
       retired = this.backgroundJobIds(appId, taskId);
       this.db.exec('COMMIT;');
-      retired.forEach(cleanupBackgroundJobHome);
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch { /* no transaction after commit */ }
       throw error;
     }
+    cleanupBackgroundJobHomes(retired);
   }
 
   createDirect(task: ScheduledTask, turn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
     personalRunActor?: SchedulePersonalRunActor): ScheduledTask {
     const appId = task.larkAppId;
-    if (typeof appId !== 'string' || !appId) {
+    if (typeof appId !== 'string' || !appId.trim()) {
       throw new Error('schedule_authority_app_required');
     }
+    parseTask(JSON.stringify(task), appId);
     if (turn && (typeof turn.turnId !== 'string' || !turn.turnId
       || !Number.isSafeInteger(turn.maxTasksPerTurn) || turn.maxTasksPerTurn < 1)) {
       throw new Error('schedule_authority_invalid_task_limit');
@@ -642,7 +729,7 @@ export class ScheduleAuthorityStore {
       this.db.exec('BEGIN IMMEDIATE;');
       const existing = this.getRecord(appId, task.id);
       if (existing) {
-        if (existing.state === 'revoked') throw new Error('schedule_task_id_conflict');
+        if (existing.kind !== 'direct' || existing.state === 'revoked') throw new Error('schedule_task_id_conflict');
         if (taskHash(existing.task) !== taskHash(task)) throw new Error('schedule_task_id_conflict');
         this.db.exec('COMMIT;');
         return existing.task;
@@ -723,15 +810,36 @@ export class ScheduleAuthorityStore {
     targetGeneration: number;
     maxTasksPerTurn: number;
   }): CommitDelegatedScheduleResult {
+    if (typeof input.appId !== 'string' || !input.appId.trim()) {
+      throw new Error('schedule_authority_app_required');
+    }
+    if (typeof input.grantId !== 'string' || !input.grantId.trim()
+      || typeof input.requestHash !== 'string' || !input.requestHash.trim()
+      || !input.control || typeof input.control !== 'object'
+      || typeof input.control.openId !== 'string' || !input.control.openId
+      || typeof input.control.unionId !== 'string' || !input.control.unionId) {
+      throw new Error('schedule_authority_invalid_delegation');
+    }
     if (!Number.isSafeInteger(input.maxTasksPerTurn) || input.maxTasksPerTurn < 1) {
       throw new Error('schedule_authority_invalid_task_limit');
     }
+    const validatedTask = parseTask(JSON.stringify(input.task), input.appId);
+    normalizeScheduleResultDelivery(validatedTask.resultDelivery);
+    const runScopes = validateRunScopes(input.control.runScopes ?? []);
     const now = new Date().toISOString();
     // Delegated tasks are published straight into the authority DB; register
     // the references for the whole transaction like createDirect.
     const releaseDelegated = reserveManagedDirectories(input.task);
     try {
       this.db.exec('BEGIN IMMEDIATE;');
+      const foreignGrant = this.db.prepare(`
+        SELECT 1 AS present FROM schedule_authority_tasks
+        WHERE grant_id = ? AND app_id != ? LIMIT 1
+      `).get(input.grantId, input.appId);
+      if (foreignGrant) {
+        this.db.exec('ROLLBACK;');
+        return { ok: false, error: 'grant_conflict' };
+      }
       const prior = this.db.prepare(`
         SELECT app_id, task_id, request_hash, task_json FROM schedule_authority_tasks
         WHERE grant_id = ? AND request_hash = ?
@@ -741,7 +849,7 @@ export class ScheduleAuthorityStore {
           this.db.exec('ROLLBACK;');
           return { ok: false, error: 'grant_conflict' };
         }
-        const task = parseTask(prior.task_json);
+        const task = parseTask(prior.task_json, input.appId);
         this.db.exec('COMMIT;');
         return { ok: true, task, replay: true };
       }
@@ -765,12 +873,12 @@ export class ScheduleAuthorityStore {
            control_open_id, control_union_id, credential_open_id, run_scopes_json, self_manage, grant_id,
            request_hash, source_message_id, source_session_id, target_turn_id,
            target_generation, created_at, updated_at)
-        VALUES (1, ?, ?, 'delegated', 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (1, ?, ?, 'delegated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        input.appId, input.task.id, JSON.stringify(input.task), taskHash(input.task),
+        input.appId, input.task.id, stateFor(validatedTask), JSON.stringify(input.task), taskHash(input.task),
         input.control.openId, input.control.unionId,
         input.control.credentialOpenId ?? input.control.openId,
-        JSON.stringify(input.control.runScopes ?? []), input.control.selfManage === true ? 1 : 0,
+        JSON.stringify(runScopes), input.control.selfManage === true ? 1 : 0,
         input.grantId, input.requestHash,
         input.sourceMessageId, input.sourceSessionId, input.targetTurnId,
         input.targetGeneration, now, now,
@@ -796,6 +904,7 @@ export class ScheduleAuthorityStore {
     this.db.exec('BEGIN IMMEDIATE;');
     let retired: string[] = [];
     let releaseEdit: (() => void) | undefined;
+    let updatedTask: ScheduledTask | undefined;
     try {
       const record = this.getRecord(appId, taskId);
       if (!record || record.state === 'revoked') {
@@ -809,6 +918,10 @@ export class ScheduleAuthorityStore {
       if (!next) {
         this.db.exec('COMMIT;');
         return record.task;
+      }
+      parseTask(JSON.stringify(next), appId);
+      if (next.id !== taskId) {
+        throw new Error('schedule_task_id_conflict');
       }
       if (JSON.stringify(next.resultDelivery) !== JSON.stringify(record.task.resultDelivery)) {
         normalizeScheduleResultDelivery(next.resultDelivery);
@@ -918,14 +1031,15 @@ export class ScheduleAuthorityStore {
           .run(appId, taskId);
       }
       this.db.exec('COMMIT;');
-      retired.forEach(cleanupBackgroundJobHome);
-      return next;
+      updatedTask = next;
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
       throw error;
     } finally {
       releaseEdit?.();
     }
+    cleanupBackgroundJobHomes(retired);
+    return updatedTask;
   }
 
   private readRuntimeRootTransition(appId: string, taskId: string): ScheduleRuntimeRootTransition | undefined {
@@ -1017,8 +1131,11 @@ export class ScheduleAuthorityStore {
   }
 
   revoke(appId: string, taskId: string, expectedFingerprint?: string): boolean {
-    // Job reads join the authority row, so this atomic tombstone also retires jobs.
+    // Atomically tombstone the authority row and mark its background leases
+    // revoked so revoked tasks cannot continue consuming the per-session quota.
     this.db.exec('BEGIN IMMEDIATE;');
+    let retired: string[] = [];
+    let changed = false;
     try {
       if (expectedFingerprint !== undefined) {
         const current = this.getRecord(appId, taskId);
@@ -1028,18 +1145,22 @@ export class ScheduleAuthorityStore {
         UPDATE schedule_authority_tasks SET state = 'revoked', updated_at = ?
         WHERE app_id = ? AND task_id = ? AND state != 'revoked'
       `).run(new Date().toISOString(), appId, taskId);
-      if (Number(result.changes) > 0) {
+      changed = Number(result.changes) > 0;
+      if (changed) {
         this.invalidatePersonalRunAuthorization(appId, taskId);
         this.db.prepare('DELETE FROM schedule_runtime_root_transitions WHERE app_id = ? AND task_id = ?')
           .run(appId, taskId);
+        this.db.prepare('UPDATE schedule_background_executions SET revoked = 1 WHERE app_id = ? AND task_id = ?')
+          .run(appId, taskId);
+        retired = this.backgroundJobIds(appId, taskId);
       }
       this.db.exec('COMMIT;');
-      if (Number(result.changes) > 0) this.backgroundJobIds(appId, taskId).forEach(cleanupBackgroundJobHome);
-      return Number(result.changes) > 0;
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
       throw error;
     }
+    cleanupBackgroundJobHomes(retired);
+    return changed;
   }
 
   private backgroundJobIds(appId: string, taskId: string): string[] {
@@ -1056,21 +1177,26 @@ export class ScheduleAuthorityStore {
         || (record.state !== 'active' && !(record.state === 'completed' && isAutoCompletedSchedule(record.task))
           && !(record.state === 'paused' && isManualScheduledTurn(record.task, job.turnId)))
         || backgroundAuthorityKey(record.task) !== job.authorityKey) throw new Error('background_authority_changed');
-      // A root is registered once; retrying an uncertain registration must not
-      // extend its expiry or redirect it to another session/principal.
-      const rows = this.db.prepare(`SELECT id, registration_json, revoked FROM schedule_background_executions
-        WHERE app_id = ? AND session_id = ?`).all(job.appId, job.sessionId) as Array<{
-          id: string; registration_json: string; revoked: number;
+      // A root is registered once globally across sessions and apps; retrying
+      // an uncertain registration must not extend its expiry or redirect it to
+      // another session/principal.
+      const rows = this.db.prepare(`SELECT id, app_id, session_id, registration_json, revoked
+        FROM schedule_background_executions`).all() as Array<{
+          id: string; app_id: string; session_id: string; registration_json: string; revoked: number;
         }>;
       let active = 0;
+      const nowMs = Date.now();
       for (const row of rows) {
-        const old = JSON.parse(row.registration_json) as BackgroundExecutionRegistration;
+        const old = parseBackgroundExecution(row.registration_json);
         // Keep a live root's tombstone even after revoke/expiry: it may not
-        // grant itself a new lease by replaying registration in the old turn.
+        // grant itself a new lease by replaying registration in any session or app.
         if (!backgroundPeerBelongsToJob({ ...old, expiresAt: Number.POSITIVE_INFINITY }, old.root)) {
           this.db.prepare('DELETE FROM schedule_background_executions WHERE id = ?').run(row.id);
           retired.push(row.id);
           continue;
+        }
+        if (row.id === job.id) {
+          throw new Error('background_registration_conflict');
         }
         if (old.bootId === job.bootId && old.root.pid === job.root.pid && old.root.procStart === job.root.procStart) {
           throw new Error('background_registration_conflict');
@@ -1079,18 +1205,25 @@ export class ScheduleAuthorityStore {
           || backgroundPeerBelongsToJob({ ...job, expiresAt: Number.POSITIVE_INFINITY }, old.root)) {
           throw new Error('background_registration_conflict');
         }
-        if (old.expiresAt <= Date.now()) {
-          this.db.prepare('UPDATE schedule_background_executions SET revoked = 1 WHERE id = ?').run(row.id);
-          retired.push(row.id);
-        } else if (!row.revoked) active++;
+        if (old.expiresAt <= nowMs) {
+          if (!row.revoked) {
+            this.db.prepare('UPDATE schedule_background_executions SET revoked = 1 WHERE id = ?').run(row.id);
+            retired.push(row.id);
+          }
+        } else if (!row.revoked && row.app_id === job.appId && row.session_id === job.sessionId) {
+          active++;
+        }
       }
       if (active >= 64) throw new Error('background_registration_conflict');
       this.db.prepare(`INSERT INTO schedule_background_executions
         (id, app_id, session_id, task_id, registration_json) VALUES (?, ?, ?, ?, ?)`)
         .run(job.id, job.appId, job.sessionId, job.taskId, JSON.stringify(job));
       this.db.exec('COMMIT;');
-      retired.forEach(cleanupBackgroundJobHome);
-    } catch (error) { this.db.exec('ROLLBACK;'); throw error; }
+    } catch (error) {
+      try { this.db.exec('ROLLBACK;'); } catch { /* no-op */ }
+      throw error;
+    }
+    cleanupBackgroundJobHomes(retired);
   }
 
   backgroundExecutions(appId: string, sessionId: string): BackgroundExecutionRegistration[] {
@@ -1101,8 +1234,9 @@ export class ScheduleAuthorityStore {
       }>;
     const active: BackgroundExecutionRegistration[] = [];
     for (const row of rows) {
-      const job = JSON.parse(row.registration_json) as BackgroundExecutionRegistration;
-      if (row.revoked || !row.state || row.state === 'revoked'
+      if (row.revoked) continue;
+      const job = parseBackgroundExecution(row.registration_json);
+      if (!row.state || row.state === 'revoked'
         || !backgroundPeerBelongsToJob(job, job.root)) {
         this.revokeBackgroundExecution(row.id);
       } else active.push(job);
@@ -1112,7 +1246,7 @@ export class ScheduleAuthorityStore {
 
   revokeBackgroundExecution(id: string): void {
     this.db.prepare('UPDATE schedule_background_executions SET revoked = 1 WHERE id = ?').run(id);
-    cleanupBackgroundJobHome(id);
+    cleanupBackgroundJobHomes([id]);
   }
 
   getClaimCard(appId: string, taskId: string): ScheduleClaimCardRecord | undefined {
@@ -1160,22 +1294,24 @@ export class ScheduleAuthorityStore {
   rollbackUnpublishedDirectCreate(appId: string, taskId: string): boolean {
     this.db.exec('BEGIN IMMEDIATE;');
     let retired: string[] = [];
+    let changed = false;
     try {
       const result = this.db.prepare(`
         DELETE FROM schedule_authority_tasks
         WHERE app_id = ? AND task_id = ? AND kind = 'direct' AND grant_id IS NULL
       `).run(appId, taskId);
-      if (Number(result.changes) > 0) {
+      changed = Number(result.changes) > 0;
+      if (changed) {
         this.db.prepare('DELETE FROM schedule_personal_run_authorizations WHERE app_id=? AND task_id=?').run(appId, taskId);
         this.db.prepare('UPDATE schedule_background_executions SET revoked=1 WHERE app_id=? AND task_id=?').run(appId, taskId);
         retired = this.backgroundJobIds(appId, taskId);
       }
       this.db.exec('COMMIT;');
-      retired.forEach(cleanupBackgroundJobHome);
-      return Number(result.changes) > 0;
     } catch (error) {
       try { this.db.exec('ROLLBACK;'); } catch { /* committed */ }
       throw error;
     }
+    cleanupBackgroundJobHomes(retired);
+    return changed;
   }
 }
