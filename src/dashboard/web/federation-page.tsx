@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
+import { startVisibilityAwarePolling } from './visibility-poll.js';
 
 export interface FederationIdentityStatus { teamId: string; teamName: string; hubDeploymentId?: string; hubIdentityConflict: boolean }
 export function FederationIdentityList({ memberships }: { memberships: FederationIdentityStatus[] }) {
@@ -27,8 +28,11 @@ function FederationPage() {
         if (!controller.signal.aborted) { setMemberships(body.memberships); setError(''); }
       } catch { if (!controller.signal.aborted) setError(tr('federation.loadError')); }
     };
-    void load(); const timer = setInterval(() => { void load(); }, 15_000);
-    return () => { controller.abort(); clearInterval(timer); };
+    const stopPolling = startVisibilityAwarePolling(load, 15_000, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
+    return () => { controller.abort(); stopPolling(); };
   }, [tr]);
   return <>{error && <p role="alert">{error}</p>}<FederationIdentityList memberships={memberships} /></>;
 }

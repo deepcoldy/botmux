@@ -1,6 +1,7 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { constants as fsConstants, readFileSync, existsSync } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, delimiter, isAbsolute } from 'node:path';
+import { join, delimiter, isAbsolute, relative, resolve, sep } from 'node:path';
 import { execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -13,6 +14,7 @@ import type {
 import { logger } from '../../utils/logger.js';
 import { escapeXmlTagLikeTokens } from '../../utils/xml.js';
 import { detectImageFormat } from '../../core/attachment-image-format.js';
+import { attachmentsRoot, hostAttachmentsRoot } from '../../core/attachment-path.js';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import type { RiffHostBinding } from '../../services/riff-host-tools.js';
 import { RIFF_HOST_UNREACHABLE_HINT } from '../../services/riff-host-hint.js';
@@ -221,6 +223,45 @@ export interface RiffBackendConfig {
    */
   followUpHotTimeoutMs?: number;
   followUpColdTimeoutMs?: number;
+  /**
+   * Optional allowlist of absolute root directories from which `<attachments>`
+   * files may be read and uploaded to Riff. When omitted, defaults strictly to
+   * `[attachmentsRoot(), hostAttachmentsRoot()]` from `core/attachment-path.ts`
+   * so forged or out-of-root host paths cannot be exfiltrated.
+   */
+  allowedAttachmentRoots?: readonly string[];
+  /** Optional per-file byte limit for `<attachments>` uploads (default: 20 MiB). */
+  maxAttachmentBytes?: number;
+  /** Optional per-turn total byte limit across all `<attachments>` (default: 50 MiB). */
+  maxAttachmentTotalBytes?: number;
+  /** Optional per-turn attachment count limit (default: 20). */
+  maxAttachmentsPerTurn?: number;
+}
+
+/** Default attachment upload guardrails for RiffBackend (DoS & exfil bounds). */
+export const RIFF_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const RIFF_MAX_ATTACHMENT_TOTAL_BYTES = 50 * 1024 * 1024;
+export const RIFF_MAX_ATTACHMENTS_PER_TURN = 20;
+
+function unescapeXmlAttr(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function parseXmlTagAttr(attrs: string, name: string): string | undefined {
+  const re = new RegExp(`(?:^|\\s)${name}="([^"]*)"`);
+  const match = re.exec(attrs);
+  return match ? unescapeXmlAttr(match[1]!) : undefined;
+}
+
+function isPathInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  if (!rel || isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !rel.startsWith('..\\');
 }
 
 /** Valid riff service base URL: non-empty http(s). Shared by the worker's
@@ -1108,6 +1149,15 @@ export class RiffBackend implements SessionBackend {
   /** True when currentAccessUrl is the sandbox directAccessUrl (never downgrade it). */
   private accessUrlIsDirect = false;
   private abortController: AbortController | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelReconnectWait: (() => void) | null = null;
+  private destroyDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelDestroyDeadline: (() => void) | null = null;
+  private reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelReconcileRetryWait: (() => void) | null = null;
+  private maxAttachmentBytes = RIFF_MAX_ATTACHMENT_BYTES;
+  private maxAttachmentTotalBytes = RIFF_MAX_ATTACHMENT_TOTAL_BYTES;
+  private maxAttachmentsPerTurn = RIFF_MAX_ATTACHMENTS_PER_TURN;
   private killed = false;
   /** /close teardown in progress — new writes are rejected and an in-flight
    *  create/follow-up must cancel its late task instead of streaming it. */
@@ -1234,6 +1284,9 @@ export class RiffBackend implements SessionBackend {
     const pos = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
     if (pos(config.followUpHotTimeoutMs)) this.followUpHotTimeoutMs = config.followUpHotTimeoutMs;
     if (pos(config.followUpColdTimeoutMs)) this.followUpColdTimeoutMs = config.followUpColdTimeoutMs;
+    if (pos(config.maxAttachmentBytes)) this.maxAttachmentBytes = Math.floor(config.maxAttachmentBytes);
+    if (pos(config.maxAttachmentTotalBytes)) this.maxAttachmentTotalBytes = Math.floor(config.maxAttachmentTotalBytes);
+    if (pos(config.maxAttachmentsPerTurn)) this.maxAttachmentsPerTurn = Math.floor(config.maxAttachmentsPerTurn);
   }
 
   /** Called when the riff sandbox accessUrl becomes available or changes. */
@@ -1448,6 +1501,93 @@ export class RiffBackend implements SessionBackend {
     this.exitCb = cb;
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const cancel = this.cancelReconnectWait;
+    this.cancelReconnectWait = null;
+    cancel?.();
+  }
+
+  private waitReconnectDelay(delayMs: number): Promise<boolean> {
+    this.clearReconnectTimer();
+    return new Promise<boolean>((resolveDelay) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (completed: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (this.cancelReconnectWait === cancel) this.cancelReconnectWait = null;
+        if (timer !== null && this.reconnectTimer === timer) this.reconnectTimer = null;
+        resolveDelay(completed);
+      };
+      const cancel = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        finish(false);
+      };
+      timer = setTimeout(() => finish(true), delayMs);
+      this.reconnectTimer = timer;
+      this.cancelReconnectWait = cancel;
+    });
+  }
+
+  private clearDestroyDeadlineTimer(): void {
+    if (this.destroyDeadlineTimer !== null) {
+      clearTimeout(this.destroyDeadlineTimer);
+      this.destroyDeadlineTimer = null;
+    }
+    const cancel = this.cancelDestroyDeadline;
+    this.cancelDestroyDeadline = null;
+    cancel?.();
+  }
+
+  private clearReconcileRetryTimer(): void {
+    if (this.reconcileRetryTimer !== null) {
+      clearTimeout(this.reconcileRetryTimer);
+      this.reconcileRetryTimer = null;
+    }
+    const cancel = this.cancelReconcileRetryWait;
+    this.cancelReconcileRetryWait = null;
+    cancel?.();
+  }
+
+  private waitReconcileRetryDelay(delayMs: number): Promise<boolean> {
+    this.clearReconcileRetryTimer();
+    return new Promise<boolean>((resolveDelay) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (completed: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (this.cancelReconcileRetryWait === cancel) this.cancelReconcileRetryWait = null;
+        if (timer !== null && this.reconcileRetryTimer === timer) this.reconcileRetryTimer = null;
+        resolveDelay(completed);
+      };
+      const cancel = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        finish(false);
+      };
+      timer = setTimeout(() => finish(true), delayMs);
+      this.reconcileRetryTimer = timer;
+      this.cancelReconcileRetryWait = cancel;
+    });
+  }
+
+  private stopActiveStream(): void {
+    this.clearReconnectTimer();
+    const controller = this.abortController;
+    this.abortController = null;
+    controller?.abort();
+  }
+
   kill(): void {
     if (this.killed) return;
     this.killed = true;
@@ -1457,7 +1597,9 @@ export class RiffBackend implements SessionBackend {
     // resumes the follow-up lineage after restart. Cancelling belongs to the
     // explicit /close path (destroySession).
     logger.info('[riff] kill requested (stream detach — remote task keeps running)');
-    this.abortController?.abort();
+    this.stopActiveStream();
+    this.clearReconcileRetryTimer();
+    this.clearDestroyDeadlineTimer();
     this.exitCb?.(0, null);
   }
 
@@ -1490,6 +1632,8 @@ export class RiffBackend implements SessionBackend {
     this.closeFailureTaskId = null;
     this.closeFailureError = null;
     this.closeLateTaskHandled = false;
+    this.stopActiveStream();
+    this.clearReconcileRetryTimer();
     // 预算层级（单调覆盖，无内层 race——writeChain 本身有界）：
     //   create/follow-up fetch 10s + late cancel 4s×2 = chain 最坏 18s
     //   own cancel 4s×2 = 8s（与 late 情形互斥：closing 分支不登记 current）
@@ -1635,16 +1779,45 @@ export class RiffBackend implements SessionBackend {
         ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
       };
     })();
-    this.destroyInFlight = Promise.race([
-      teardown,
-      new Promise<SessionDestroyResult>(resolve => setTimeout(() => resolve({
+    const deadlinePromise = new Promise<SessionDestroyResult>((resolveDeadline) => {
+      this.clearDestroyDeadlineTimer();
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (result: SessionDestroyResult): void => {
+        if (settled) return;
+        settled = true;
+        if (this.cancelDestroyDeadline === cancel) this.cancelDestroyDeadline = null;
+        if (timer !== null && this.destroyDeadlineTimer === timer) this.destroyDeadlineTimer = null;
+        resolveDeadline(result);
+      };
+      const cancel = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        finish({
+          ok: false,
+          ...(this.closeFailureTaskId || this.currentTaskId
+            ? { taskId: this.closeFailureTaskId ?? this.currentTaskId! }
+            : {}),
+          error: this.killed ? 'backend_killed' : 'close_aborted',
+        });
+      };
+      timer = setTimeout(() => finish({
         ok: false,
         ...(this.closeFailureTaskId || this.currentTaskId
           ? { taskId: this.closeFailureTaskId ?? this.currentTaskId! }
           : {}),
         error: 'close_timeout',
-      }), this.destroyDeadlineMs)),
+      }), this.destroyDeadlineMs);
+      this.destroyDeadlineTimer = timer;
+      this.cancelDestroyDeadline = cancel;
+    });
+    this.destroyInFlight = Promise.race([
+      teardown,
+      deadlinePromise,
     ]).then(async (result) => {
+      this.clearDestroyDeadlineTimer();
       // Promise.race and the teardown continuation each add a microtask
       // boundary. Revalidate the generation immediately before publishing the
       // prepared bit so a concurrent abort can never be overwritten.
@@ -1664,6 +1837,7 @@ export class RiffBackend implements SessionBackend {
       }
       return result;
     }).finally(() => {
+      this.clearDestroyDeadlineTimer();
       this.destroyInFlight = null;
     });
     return this.destroyInFlight;
@@ -1672,6 +1846,10 @@ export class RiffBackend implements SessionBackend {
   async abortDestroySession(): Promise<void> {
     if (this.killed) return;
     if (this.abortInFlight) return this.abortInFlight;
+    // A successful prepare means the current task was already cancelled and the
+    // close is only rolled back because the durable commit failed — do not reopen
+    // the stream to a task that is gone. Capture before clearing closePrepared.
+    const prepared = this.closePrepared;
     this.closeAttempt = null;
     this.closePrepared = false;
     const pendingCancel = this.cancelInFlight;
@@ -1680,8 +1858,11 @@ export class RiffBackend implements SessionBackend {
       // issued. Reopening admission before that request settles lets a new
       // follow-up race a late successful cancellation of its parent. Keep the
       // backend fenced until the exact cancellation attempt reaches terminal.
+      let cancelSucceeded = false;
       if (pendingCancel) {
-        try { await pendingCancel; } catch { /* cancel helper returns boolean */ }
+        try {
+          cancelSucceeded = await pendingCancel;
+        } catch { /* cancel helper returns boolean */ }
       }
       if (this.killed || this.closeAttempt !== null || this.closePrepared) return;
       this.closing = false;
@@ -1689,6 +1870,20 @@ export class RiffBackend implements SessionBackend {
       this.closeFailureError = null;
       this.closeLateTaskHandled = false;
       logger.info('[riff] explicit close aborted; write admission restored');
+      // destroySession aborts the live SSE stream when close starts. When the
+      // close is rolled back and cancellation did not conclusively succeed,
+      // reconnect the current task so its events keep flowing until the next
+      // turn instead of staying silent after the failed close.
+      if (
+        !prepared
+        && !cancelSucceeded
+        && !this.shutdownDetaching
+        && this.currentTaskId
+        && !this.taskDone
+      ) {
+        this.reconnectAttempts = 0;
+        void this.streamTask(this.currentTaskId);
+      }
     })().finally(() => {
       this.abortInFlight = null;
     });
@@ -1701,6 +1896,9 @@ export class RiffBackend implements SessionBackend {
     this.closePrepared = false;
     this.closeAttempt = null;
     this.closing = true;
+    this.stopActiveStream();
+    this.clearReconcileRetryTimer();
+    this.clearDestroyDeadlineTimer();
   }
 
   async prepareShutdownDetach(): Promise<SessionShutdownDetachResult> {
@@ -1721,7 +1919,8 @@ export class RiffBackend implements SessionBackend {
     // Existing SSE delivery is presentation-only. Stop it now, but do not
     // cancel the remote task. Any create/follow-up already accepted before the
     // fence remains in writeChain and is allowed to materialize below.
-    this.abortController?.abort();
+    this.stopActiveStream();
+    this.clearReconcileRetryTimer();
 
     const drain = (async (): Promise<SessionShutdownDetachResult> => {
       try { await this.writeChain; }
@@ -1945,22 +2144,44 @@ export class RiffBackend implements SessionBackend {
 
   private extractAttachments(content: string): { text: string; attachments: RiffAttachment[] } {
     const attachments: RiffAttachment[] = [];
-    const attachRegex = /<attachments[^>]*>([\s\S]*?)<\/attachments>/g;
-    let match: RegExpExecArray | null;
-    let text = content;
+    const scanSegment = (segment: string): string => {
+      if (!segment.includes('<attachments')) return segment;
+      const attachRegex = /<attachments\b[^>]*>([\s\S]*?)<\/attachments>/g;
+      return segment.replace(attachRegex, (_fullMatch, block: string) => {
+        const tagRegex = /<(image|file)\b([^>]*?)\/?>/g;
+        let m: RegExpExecArray | null;
+        while ((m = tagRegex.exec(block)) !== null) {
+          const type = m[1] as 'image' | 'file';
+          const attrs = m[2]!;
+          const rawPath = parseXmlTagAttr(attrs, 'path')?.trim();
+          if (!rawPath) continue;
+          const explicitName = parseXmlTagAttr(attrs, 'name');
+          const name = explicitName && explicitName.length > 0 ? explicitName : this.basename(rawPath);
+          attachments.push({ path: rawPath, name, type });
+        }
+        return '';
+      });
+    };
 
-    while ((match = attachRegex.exec(content)) !== null) {
-      const block = match[1]!;
-      const imgRegex = /<image\s+[^>]*path="([^"]+)"[^>]*\/>/g;
-      const fileRegex = /<file\s+[^>]*path="([^"]+)"(?:\s+name="([^"]*)")?[^>]*\/>/g;
-      let m: RegExpExecArray | null;
-      while ((m = imgRegex.exec(block)) !== null) {
-        attachments.push({ path: m[1]!, name: this.basename(m[1]!), type: 'image' });
-      }
-      while ((m = fileRegex.exec(block)) !== null) {
-        attachments.push({ path: m[1]!, name: m[2] ?? this.basename(m[1]!), type: 'file' });
-      }
-      text = text.replace(match[0]!, '').trim();
+    // Isolate `<user_message>...</user_message>` before scanning so Feishu chat
+    // prose cannot spoof `<attachments><file path="..."/></attachments>` blocks.
+    // The greedy match spans from the first `<user_message>` to the last
+    // `</user_message>` (matching onlyloops-acp.ts), neutralizing nested
+    // closing-tag breakout attempts; an unclosed `<user_message>` fails closed
+    // to the end of the prompt.
+    const userMessageMatch = /<user_message\b[^>]*>[\s\S]*<\/user_message>/.exec(content)
+      ?? /<user_message\b[^>]*>[\s\S]*$/.exec(content);
+
+    let text: string;
+    if (userMessageMatch) {
+      const start = userMessageMatch.index;
+      const end = start + userMessageMatch[0].length;
+      const prefix = scanSegment(content.slice(0, start));
+      const userSection = content.slice(start, end);
+      const suffix = scanSegment(content.slice(end));
+      text = `${prefix}${userSection}${suffix}`.trim();
+    } else {
+      text = scanSegment(content).trim();
     }
 
     return { text, attachments };
@@ -2271,7 +2492,8 @@ export class RiffBackend implements SessionBackend {
         return true;
       }
       if (attempt < this.reconcileMaxAttempts) {
-        await new Promise((r) => setTimeout(r, this.reconcileRetryDelayMs));
+        const waited = await this.waitReconcileRetryDelay(this.reconcileRetryDelayMs);
+        if (!waited) return false;
       }
     }
     return false;
@@ -2437,17 +2659,43 @@ export class RiffBackend implements SessionBackend {
     const headers: Record<string, string> = {};
     let body: BodyInit;
     if (attachments.length > 0) {
-      const form = new FormData();
-      form.append('payload', JSON.stringify(payload));
+      const maxAttachments = this.maxAttachmentsPerTurn;
+      const maxTotalBytes = this.maxAttachmentTotalBytes;
+      const maxFileBytes = this.maxAttachmentBytes;
+      const attachedFiles: Array<{ blob: Blob; name: string }> = [];
+      let totalAttachmentBytes = 0;
+
       for (const att of attachments) {
+        if (attachedFiles.length >= maxAttachments) {
+          logger.warn(`[riff] skipping attachment ${att.path}: exceeds per-turn count limit (${maxAttachments})`);
+          continue;
+        }
+        const remainingBytes = maxTotalBytes - totalAttachmentBytes;
+        const perFileCap = Math.min(maxFileBytes, remainingBytes);
         try {
-          const fileData = await this.readFileAsBlob(att.path);
-          form.append('attachments', fileData, att.name);
+          const fileData = await this.readFileAsBlob(att.path, perFileCap);
+          if (totalAttachmentBytes + fileData.size > maxTotalBytes) {
+            logger.warn(`[riff] skipping attachment ${att.path}: exceeds per-turn total byte limit (${maxTotalBytes})`);
+            continue;
+          }
+          totalAttachmentBytes += fileData.size;
+          attachedFiles.push({ blob: fileData, name: att.name });
         } catch (err) {
           logger.warn(`[riff] failed to read attachment ${att.path}: ${err}`);
         }
       }
-      body = form;
+
+      if (attachedFiles.length > 0) {
+        const form = new FormData();
+        form.append('payload', JSON.stringify(payload));
+        for (const file of attachedFiles) {
+          form.append('attachments', file.blob, file.name);
+        }
+        body = form;
+      } else {
+        headers['Content-Type'] = 'application/json';
+        body = JSON.stringify(payload);
+      }
     } else {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(payload);
@@ -2509,13 +2757,98 @@ export class RiffBackend implements SessionBackend {
     return result.data.id;
   }
 
-  private async readFileAsBlob(path: string): Promise<Blob> {
-    const { readFile } = await import('node:fs/promises');
-    const buf = await readFile(path);
-    // Riff validates the multipart media type; synthetic filenames may have
-    // missing or incorrect extensions, so identify images from their bytes.
-    const type = detectImageFormat(buf)?.mimeType ?? 'application/octet-stream';
-    return new Blob([buf], { type });
+  private async resolveCanonicalAllowedAttachmentRoots(): Promise<string[]> {
+    const configured = this.config.allowedAttachmentRoots;
+    const rawRoots = configured !== undefined
+      ? configured
+      : [attachmentsRoot(), hostAttachmentsRoot()];
+    const resolved: string[] = [];
+    for (const raw of rawRoots) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || !isAbsolute(trimmed) || trimmed.includes('\0')) continue;
+      try {
+        resolved.push(await realpath(resolve(trimmed)));
+      } catch {
+        // Root does not exist on disk yet — no existing realpath can reside inside it.
+      }
+    }
+    return [...new Set(resolved)];
+  }
+
+  private async readFileAsBlob(filePath: string, maxBytes: number = this.maxAttachmentBytes): Promise<Blob> {
+    if (typeof filePath !== 'string' || !filePath || filePath.includes('\0') || !isAbsolute(filePath)) {
+      throw new Error('attachment rejected: path must be a valid absolute path');
+    }
+    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+      throw new Error('attachment rejected: invalid byte limit');
+    }
+
+    const allowedRoots = await this.resolveCanonicalAllowedAttachmentRoots();
+    if (allowedRoots.length === 0) {
+      throw new Error('attachment rejected: no existing allowed attachment roots');
+    }
+
+    // Check lstat before opening so directories, FIFOs, sockets, and device
+    // nodes (e.g. /dev/zero) are rejected without opening or blocking.
+    const linkStat = await lstat(filePath);
+    if (!linkStat.isSymbolicLink() && !linkStat.isFile()) {
+      throw new Error('attachment rejected: path is not a regular file');
+    }
+
+    const realFilePath = await realpath(filePath);
+    if (!allowedRoots.some((root) => isPathInsideRoot(root, realFilePath))) {
+      throw new Error('attachment rejected: resolved path is outside allowed attachment roots');
+    }
+
+    // Re-verify the resolved target before open() so a symlink pointing to a
+    // FIFO or device inside an allowed root cannot block open().
+    const targetStat = await lstat(realFilePath);
+    if (!targetStat.isFile()) {
+      throw new Error('attachment rejected: resolved target is not a regular file');
+    }
+    if (targetStat.size > maxBytes) {
+      throw new Error(`attachment rejected: file size ${targetStat.size} exceeds limit ${maxBytes} bytes`);
+    }
+
+    const openFlags = fsConstants.O_RDONLY
+      | (fsConstants.O_NOFOLLOW ?? 0)
+      | (fsConstants.O_NONBLOCK ?? 0);
+    const fh = await open(realFilePath, openFlags);
+    try {
+      const fdStat = await fh.stat();
+      if (!fdStat.isFile()) {
+        throw new Error('attachment rejected: opened handle is not a regular file');
+      }
+      if (fdStat.size > maxBytes) {
+        throw new Error(`attachment rejected: file size ${fdStat.size} exceeds limit ${maxBytes} bytes`);
+      }
+
+      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      let totalRead = 0;
+      const chunkSize = Math.min(64 * 1024, Math.max(1, maxBytes + 1));
+      const scratch = Buffer.allocUnsafe(chunkSize);
+      while (true) {
+        const { bytesRead } = await fh.read(scratch, 0, scratch.length, null);
+        if (bytesRead === 0) break;
+        totalRead += bytesRead;
+        if (totalRead > maxBytes) {
+          throw new Error(`attachment rejected: file exceeded byte limit ${maxBytes} while reading`);
+        }
+        const copy = new Uint8Array(bytesRead);
+        copy.set(scratch.subarray(0, bytesRead));
+        chunks.push(copy);
+      }
+      const head = chunks.length === 1
+        ? Buffer.from(chunks[0]!.buffer, chunks[0]!.byteOffset, chunks[0]!.byteLength)
+        : Buffer.concat(chunks, totalRead);
+      // Riff validates the multipart media type; synthetic filenames may have
+      // missing or incorrect extensions, so identify images from their bytes.
+      const type = detectImageFormat(head)?.mimeType ?? 'application/octet-stream';
+      return new Blob(chunks, { type });
+    } finally {
+      await fh.close();
+    }
   }
 
   /**
@@ -2600,20 +2933,45 @@ export class RiffBackend implements SessionBackend {
   }
 
   private async streamTask(taskId: string): Promise<void> {
-    const url = `${this.config.baseUrl}/api2/task-stream?id=${encodeURIComponent(taskId)}`;
-    const headers: Record<string, string> = {};
-    const jwt = await this.getJwt();
-    if (jwt) headers['x-jwt-token'] = jwt;
-    this.applyExtraHeaders(headers);
+    if (this.killed || this.closing || this.shutdownDetaching) return;
+    if (taskId !== this.currentTaskId || this.completedTaskIds.has(taskId)) return;
 
-    this.abortController = new AbortController();
+    // Abort any prior stream and cancel any scheduled reconnect before starting
+    // a new stream so old SSE connections and backoff timers cannot leak or race.
+    this.clearReconnectTimer();
+    const prevController = this.abortController;
+    const controller = new AbortController();
+    this.abortController = controller;
+    prevController?.abort();
+
     // Per-connection lifetime clock (see field doc): null until this connection
     // is confirmed established below. Reset PER streamTask invocation so a fetch
     // that never connects can't inherit the previous connection's start time.
     this.connectionStartedAtMs = null;
 
+    let shouldReconnect = false;
+    let reconnectDelay = 0;
+
     try {
-      const resp = await fetch(url, { headers, signal: this.abortController.signal });
+      const url = `${this.config.baseUrl}/api2/task-stream?id=${encodeURIComponent(taskId)}`;
+      const headers: Record<string, string> = {};
+      const jwt = await this.getJwt();
+      if (
+        controller.signal.aborted
+        || this.abortController !== controller
+        || this.killed
+        || this.closing
+        || this.shutdownDetaching
+        || taskId !== this.currentTaskId
+        || this.completedTaskIds.has(taskId)
+      ) {
+        return;
+      }
+      if (jwt) headers['x-jwt-token'] = jwt;
+      this.applyExtraHeaders(headers);
+
+      const resp = await fetch(url, { headers, signal: controller.signal });
+      if (controller.signal.aborted || this.abortController !== controller) return;
       if (!resp.ok || !resp.body) {
         throw new Error(`SSE HTTP ${resp.status}`);
       }
@@ -2631,24 +2989,35 @@ export class RiffBackend implements SessionBackend {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      const onAbort = (): void => {
+        void reader.cancel().catch(() => { /* ignore reader cancel failure on abort */ });
+      };
+      controller.signal.addEventListener('abort', onAbort, { once: true });
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        // SSE 允许 CRLF 行结束（常见于代理）——先归一化，否则 \r\n\r\n 永远
-        // 切不出事件块，整条流会在 EOF 后被误判成「无 done」。跨 chunk 撕裂的
-        // \r\n 也安全：残留的尾部 \r 会留在 buffer 里等下一个 chunk 拼上。
-        buffer = buffer.replace(/\r\n/g, '\n');
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted || this.abortController !== controller) break;
+          buffer += decoder.decode(value, { stream: true });
+          // SSE 允许 CRLF 行结束（常见于代理）——先归一化，否则 \r\n\r\n 永远
+          // 切不出事件块，整条流会在 EOF 后被误判成「无 done」。跨 chunk 撕裂的
+          // \r\n 也安全：残留的尾部 \r 会留在 buffer 里等下一个 chunk 拼上。
+          buffer = buffer.replace(/\r\n/g, '\n');
 
-        // Standard SSE: events separated by blank line (\n\n)
-        const events = buffer.split('\n\n');
-        buffer = events.pop() ?? '';
+          // Standard SSE: events separated by blank line (\n\n)
+          const events = buffer.split('\n\n');
+          buffer = events.pop() ?? '';
 
-        for (const eventBlock of events) {
-          this.handleSseEvent(eventBlock, taskId);
+          for (const eventBlock of events) {
+            this.handleSseEvent(eventBlock, taskId);
+          }
         }
+      } finally {
+        controller.signal.removeEventListener('abort', onAbort);
       }
+
+      if (controller.signal.aborted || this.abortController !== controller) return;
+
       // EOF 尾部：最后一个事件块后面可能没有空行分隔（decoder 也可能还压着
       // 末尾字节）——冲洗并把完整的残块按事件处理，否则收尾的 done 会被丢掉。
       buffer += decoder.decode();
@@ -2659,15 +3028,16 @@ export class RiffBackend implements SessionBackend {
       // gracefully while the task is still running. Silently returning here
       // would leave the session busy FOREVER (nothing else fires onTaskDone),
       // so route it through the same reconnect/exhausted path as a hard break.
-      if (!this.killed && taskId === this.currentTaskId && !this.completedTaskIds.has(taskId)) {
+      if (!this.killed && !this.closing && !this.shutdownDetaching && taskId === this.currentTaskId && !this.completedTaskIds.has(taskId)) {
         throw new Error('SSE stream ended without done event');
       }
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if ((err as Error).name === 'AbortError' || controller.signal.aborted || this.abortController !== controller) return;
       // Stale stream: a follow-up already replaced this task (or its done was
       // processed) — its stream dying is expected; never reconnect or surface
       // an error for it, that belongs to the current task's stream only.
       if (taskId !== this.currentTaskId || this.completedTaskIds.has(taskId)) return;
+      if (this.killed || this.closing || this.shutdownDetaching) return;
       logger.warn(`[riff] SSE stream error: ${err}`);
 
       // Core fix: an upstream proxy caps each task-stream connection at a fixed
@@ -2687,22 +3057,40 @@ export class RiffBackend implements SessionBackend {
       if (connLivedMs >= this.reconnectHealthyConnMs) this.reconnectAttempts = 0;
 
       // Attempt reconnect if task is still running
-      if (!this.killed && !this.taskDone && this.reconnectAttempts < this.maxReconnectAttempts) {
+      if (!this.killed && !this.closing && !this.shutdownDetaching && !this.taskDone && this.reconnectAttempts < this.maxReconnectAttempts) {
         this.reconnectAttempts++;
         // Exponential backoff with a cap: 1s,2s,4s,8s,16s,30s(cap). Linear 1s/2s/3s
         // was negligible against a ~180s connection lifetime anyway; the cap keeps
         // a truly-unreachable gateway from stalling teardown for minutes.
-        const delay = Math.min(this.reconnectMaxDelayMs, this.reconnectBaseDelayMs * 2 ** (this.reconnectAttempts - 1));
-        logger.info(`[riff] SSE reconnect attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts} in ${delay}ms`);
+        reconnectDelay = Math.min(this.reconnectMaxDelayMs, this.reconnectBaseDelayMs * 2 ** (this.reconnectAttempts - 1));
+        logger.info(`[riff] SSE reconnect attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts} in ${reconnectDelay}ms`);
         this.emitLine(`[riff] 连接中断，正在重连 (${this.reconnectAttempts}/${this.maxReconnectAttempts})`, 'warn');
-        await new Promise((r) => setTimeout(r, delay));
-        // Re-check after the delay: a follow-up may have replaced the task
-        // while we slept — reconnecting the stale stream would resurrect it.
-        if (this.killed || taskId !== this.currentTaskId || this.completedTaskIds.has(taskId)) return;
-        this.streamTask(taskId);
-      } else if (!this.killed && !this.taskDone) {
+        shouldReconnect = true;
+      } else if (!this.killed && !this.closing && !this.shutdownDetaching && !this.taskDone) {
         this.emitError(`SSE 连接中断，重连失败`);
       }
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
+    }
+
+    if (shouldReconnect) {
+      const waited = await this.waitReconnectDelay(reconnectDelay);
+      // Re-check after the delay: a follow-up/close/kill may have happened
+      // while we slept — reconnecting the stale stream would resurrect it.
+      if (
+        !waited
+        || controller.signal.aborted
+        || this.killed
+        || this.closing
+        || this.shutdownDetaching
+        || taskId !== this.currentTaskId
+        || this.completedTaskIds.has(taskId)
+      ) {
+        return;
+      }
+      void this.streamTask(taskId);
     }
   }
 
