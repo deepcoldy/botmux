@@ -32,7 +32,7 @@ import {
   lstatSync,
   openSync,
   promises as fsp,
-  readFileSync,
+  readSync,
   readdirSync,
   unlinkSync,
   writeFileSync,
@@ -59,6 +59,8 @@ const MIN_STALE_AGE_MS = 100;
 // writer's freshly-created file, but do reclaim an invalid holder after a more
 // conservative grace period so crash recovery cannot deadlock forever.
 const MIN_INVALID_HOLDER_STALE_AGE_MS = 1_000;
+const MAX_LOCK_HOLDER_BYTES = 4096;
+const OPEN_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
 const STALE_CLAIM_PREFIX = '.botmux-stale-claim-';
 
 /** Interruptible retry sleep built on the GLOBAL timer. Fake-timer harnesses
@@ -91,8 +93,18 @@ const STALE_CLAIM_OWNER_CANDIDATE_SUFFIX = '.candidate-';
 export interface FileLockTestHooks {
   afterPinnedHolderFirstStat?: (path: string) => void | Promise<void>;
   afterPinnedHolderFirstStatSync?: (path: string) => void;
+  afterObservedLockFirstStat?: (lockPath: string) => void | Promise<void>;
+  afterObservedLockFirstStatSync?: (lockPath: string) => void;
+  beforeLockHolderWrite?: (lockPath: string) => void;
+  beforeLockHolderWriteSync?: (lockPath: string) => void;
+  beforeStaleClaimLink?: (lockPath: string, claimPath: string) => void | Promise<void>;
+  beforeStaleClaimLinkSync?: (lockPath: string, claimPath: string) => void;
+  beforeStaleClaimLstat?: (claimPath: string) => void | Promise<void>;
+  beforeStaleClaimLstatSync?: (claimPath: string) => void;
   beforeStaleClaimOwnerPublish?: (ownerPath: string) => void | Promise<void>;
   beforeStaleClaimOwnerPublishSync?: (ownerPath: string) => void;
+  beforeStaleClaimOwnershipClean?: (claimPath: string, ownerPath: string) => void | Promise<void>;
+  beforeStaleClaimOwnershipCleanSync?: (claimPath: string, ownerPath: string) => void;
   beforeStalePublicLockUnlink?: (lockPath: string) => void | Promise<void>;
   beforeStalePublicLockUnlinkSync?: (lockPath: string) => void;
 }
@@ -140,9 +152,13 @@ function writeChildLockHolder(fd: number, pid: number): void {
   const parent = parseLockHolder(currentLockHolderPayload());
   const procStart = readProcessStartIdentity(pid);
   const payload = Buffer.from(JSON.stringify({ pid, procStart, bootId: selfBootId, parent }));
-  const written = writeSync(fd, payload, 0, payload.length, 0);
-  if (written !== payload.length) throw new Error('Unable to publish lock delegate');
-  ftruncateSync(fd, written);
+  let offset = 0;
+  while (offset < payload.length) {
+    const written = writeSync(fd, payload, offset, payload.length - offset, offset);
+    if (written <= 0) throw new Error('Unable to publish lock delegate');
+    offset += written;
+  }
+  ftruncateSync(fd, offset);
 }
 
 function parseLockHolder(raw: string): LockHolder | undefined {
@@ -298,14 +314,119 @@ function staleClaimOwnerCandidatePath(ownerPath: string): string {
   return `${ownerPath}${STALE_CLAIM_OWNER_CANDIDATE_SUFFIX}${process.pid}-${randomUUID()}`;
 }
 
-function isStaleClaimOwnerCandidate(claimPath: string, name: string): boolean {
+interface ParsedStaleClaimCandidate {
+  epoch: number;
+  pid: number;
+}
+
+const STALE_CLAIM_OWNER_CANDIDATE_RE = new RegExp(
+  `^(\\d{${STALE_CLAIM_OWNER_WIDTH}})\\${STALE_CLAIM_OWNER_CANDIDATE_SUFFIX}` +
+  '(\\d+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+);
+
+function parseStaleClaimOwnerCandidate(
+  claimPath: string,
+  name: string,
+): ParsedStaleClaimCandidate | undefined {
   const prefix = `${basename(claimPath)}${STALE_CLAIM_OWNER_SUFFIX}`;
-  if (!name.startsWith(prefix)) return false;
+  if (!name.startsWith(prefix)) return undefined;
   const suffix = name.slice(prefix.length);
-  return new RegExp(
-    `^\\d{${STALE_CLAIM_OWNER_WIDTH}}\\${STALE_CLAIM_OWNER_CANDIDATE_SUFFIX}` +
-    '\\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
-  ).test(suffix);
+  const match = STALE_CLAIM_OWNER_CANDIDATE_RE.exec(suffix);
+  if (!match) return undefined;
+  const epoch = Number(match[1]);
+  const pid = Number(match[2]);
+  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(pid)) return undefined;
+  return { epoch, pid };
+}
+
+function isCandidatePidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  if (pid === process.pid) return true;
+  if (isLinuxZombie(pid)) return false;
+  return pidIsSignalable(pid);
+}
+
+async function listStaleClaimOwnerEpochs(claimPath: string): Promise<number[]> {
+  return (await fsp.readdir(dirname(claimPath)))
+    .map(name => parseStaleClaimOwnerEpoch(claimPath, name))
+    .filter((epoch): epoch is number => epoch !== undefined)
+    .sort((left, right) => left - right);
+}
+
+function listStaleClaimOwnerEpochsSync(claimPath: string): number[] {
+  return readdirSync(dirname(claimPath))
+    .map(name => parseStaleClaimOwnerEpoch(claimPath, name))
+    .filter((epoch): epoch is number => epoch !== undefined)
+    .sort((left, right) => left - right);
+}
+
+async function isPathMissing(path: string): Promise<boolean> {
+  try {
+    await fsp.lstat(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+function isPathMissingSync(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+function nonRegularFileError(): Error {
+  return new Error('file-lock target is not a regular file');
+}
+
+interface BoundedReadResult {
+  oversized: boolean;
+  text: string | undefined;
+}
+
+async function readBoundedRegularHandle(
+  handle: import('node:fs/promises').FileHandle,
+  expectedSize: number,
+): Promise<BoundedReadResult> {
+  if (expectedSize > MAX_LOCK_HOLDER_BYTES) {
+    return { oversized: true, text: undefined };
+  }
+  const limit = MAX_LOCK_HOLDER_BYTES + 1;
+  const buf = Buffer.allocUnsafe(limit);
+  let total = 0;
+  while (total < limit) {
+    const { bytesRead } = await handle.read(buf, total, limit - total, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  if (total > MAX_LOCK_HOLDER_BYTES) {
+    return { oversized: true, text: undefined };
+  }
+  return { oversized: false, text: buf.toString('utf8', 0, total) };
+}
+
+function readBoundedRegularFd(
+  fd: number,
+  expectedSize: number,
+): BoundedReadResult {
+  if (expectedSize > MAX_LOCK_HOLDER_BYTES) {
+    return { oversized: true, text: undefined };
+  }
+  const limit = MAX_LOCK_HOLDER_BYTES + 1;
+  const buf = Buffer.allocUnsafe(limit);
+  let total = 0;
+  while (total < limit) {
+    const bytesRead = readSync(fd, buf, total, limit - total, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  if (total > MAX_LOCK_HOLDER_BYTES) {
+    return { oversized: true, text: undefined };
+  }
+  return { oversized: false, text: buf.toString('utf8', 0, total) };
 }
 
 interface PinnedHolderObservation {
@@ -358,13 +479,14 @@ function pinnedHolderIntegrityError(): Error {
 }
 
 async function readPinnedHolder(path: string): Promise<PinnedHolderObservation | undefined> {
-  const handle = await fsp.open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await fsp.open(path, OPEN_READ_FLAGS);
   try {
     const before = await handle.stat();
+    if (!before.isFile()) throw nonRegularFileError();
     if (fileLockTestHooks?.afterPinnedHolderFirstStat) {
       await fileLockTestHooks.afterPinnedHolderFirstStat(path);
     }
-    const raw = await handle.readFile('utf8');
+    const readResult = await readBoundedRegularHandle(handle, before.size);
     const after = await handle.stat();
     const pinnedState = pinnedHolderMetadataState(before, after);
     if (pinnedState === 'transient') return undefined;
@@ -382,18 +504,25 @@ async function readPinnedHolder(path: string): Promise<PinnedHolderObservation |
     const pathnameState = pinnedHolderMetadataState(after, current);
     if (pathnameState === 'transient') return undefined;
     if (pathnameState === 'untrusted') throw pinnedHolderIntegrityError();
-    return { holder: parseLockHolder(raw), ageMs: Date.now() - current.mtimeMs, stats: current };
+    return {
+      holder: readResult.oversized || readResult.text === undefined
+        ? undefined
+        : parseLockHolder(readResult.text),
+      ageMs: Date.now() - current.mtimeMs,
+      stats: current,
+    };
   } finally {
     await handle.close();
   }
 }
 
 function readPinnedHolderSync(path: string): PinnedHolderObservation | undefined {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, OPEN_READ_FLAGS);
   try {
     const before = fstatSync(fd);
+    if (!before.isFile()) throw nonRegularFileError();
     fileLockTestHooks?.afterPinnedHolderFirstStatSync?.(path);
-    const raw = readFileSync(fd, 'utf8');
+    const readResult = readBoundedRegularFd(fd, before.size);
     const after = fstatSync(fd);
     const pinnedState = pinnedHolderMetadataState(before, after);
     if (pinnedState === 'transient') return undefined;
@@ -411,7 +540,13 @@ function readPinnedHolderSync(path: string): PinnedHolderObservation | undefined
     const pathnameState = pinnedHolderMetadataState(after, current);
     if (pathnameState === 'transient') return undefined;
     if (pathnameState === 'untrusted') throw pinnedHolderIntegrityError();
-    return { holder: parseLockHolder(raw), ageMs: Date.now() - current.mtimeMs, stats: current };
+    return {
+      holder: readResult.oversized || readResult.text === undefined
+        ? undefined
+        : parseLockHolder(readResult.text),
+      ageMs: Date.now() - current.mtimeMs,
+      stats: current,
+    };
   } finally {
     closeSync(fd);
   }
@@ -454,6 +589,7 @@ function unlinkUnchangedPinnedPathSync(
 }
 
 interface StaleClaimOwnership {
+  epoch: number;
   ownerPath: string;
   candidatePath: string;
   owned: import('node:fs').Stats;
@@ -476,10 +612,7 @@ async function tryAcquireStaleClaimOwnership(
     throw new Error('file-lock stale-claim is not a regular file');
   }
 
-  const ownerEpochs = (await fsp.readdir(dirname(claimPath)))
-    .map(name => parseStaleClaimOwnerEpoch(claimPath, name))
-    .filter((epoch): epoch is number => epoch !== undefined)
-    .sort((left, right) => left - right);
+  const ownerEpochs = await listStaleClaimOwnerEpochs(claimPath);
 
   let nextEpoch = 0;
   const latestEpoch = ownerEpochs.at(-1);
@@ -533,9 +666,9 @@ async function tryAcquireStaleClaimOwnership(
     }
   };
   try {
-    writeFileSync(handle.fd, currentLockHolderPayload());
     owned = await handle.stat();
     if (!owned.isFile()) throw new Error('file-lock stale-claim owner candidate is not a regular file');
+    writeFileSync(handle.fd, currentLockHolderPayload());
 
     const currentClaimBeforePublish = await fsp.lstat(claimPath);
     if (!sameInode(currentClaimBeforePublish, claim)) {
@@ -555,7 +688,12 @@ async function tryAcquireStaleClaimOwnership(
       await abandonCandidate();
       return undefined;
     }
-    return { ownerPath, candidatePath, owned, handle };
+    const epochsAfterPublish = await listStaleClaimOwnerEpochs(claimPath);
+    if (epochsAfterPublish.at(-1) !== nextEpoch) {
+      await abandonCandidate();
+      return undefined;
+    }
+    return { epoch: nextEpoch, ownerPath, candidatePath, owned, handle };
   } catch (error) {
     await abandonCandidate();
     if ((error as NodeJS.ErrnoException).code === 'EEXIST' ||
@@ -565,6 +703,7 @@ async function tryAcquireStaleClaimOwnership(
 }
 
 interface StaleClaimOwnershipSync {
+  epoch: number;
   ownerPath: string;
   candidatePath: string;
   owned: import('node:fs').Stats;
@@ -587,10 +726,7 @@ function tryAcquireStaleClaimOwnershipSync(
     throw new Error('file-lock stale-claim is not a regular file');
   }
 
-  const ownerEpochs = readdirSync(dirname(claimPath))
-    .map(name => parseStaleClaimOwnerEpoch(claimPath, name))
-    .filter((epoch): epoch is number => epoch !== undefined)
-    .sort((left, right) => left - right);
+  const ownerEpochs = listStaleClaimOwnerEpochsSync(claimPath);
 
   let nextEpoch = 0;
   const latestEpoch = ownerEpochs.at(-1);
@@ -642,9 +778,9 @@ function tryAcquireStaleClaimOwnershipSync(
     }
   };
   try {
-    writeFileSync(fd, currentLockHolderPayload());
     owned = fstatSync(fd);
     if (!owned.isFile()) throw new Error('file-lock stale-claim owner candidate is not a regular file');
+    writeFileSync(fd, currentLockHolderPayload());
 
     const currentClaimBeforePublish = lstatSync(claimPath);
     if (!sameInode(currentClaimBeforePublish, claim)) {
@@ -660,7 +796,12 @@ function tryAcquireStaleClaimOwnershipSync(
       abandonCandidate();
       return undefined;
     }
-    return { ownerPath, candidatePath, owned, fd };
+    const epochsAfterPublish = listStaleClaimOwnerEpochsSync(claimPath);
+    if (epochsAfterPublish.at(-1) !== nextEpoch) {
+      abandonCandidate();
+      return undefined;
+    }
+    return { epoch: nextEpoch, ownerPath, candidatePath, owned, fd };
   } catch (error) {
     abandonCandidate();
     if ((error as NodeJS.ErrnoException).code === 'EEXIST' ||
@@ -669,20 +810,88 @@ function tryAcquireStaleClaimOwnershipSync(
   }
 }
 
+async function verifyActiveStaleClaimOwnership(
+  claimPath: string,
+  ownership: StaleClaimOwnership,
+): Promise<boolean> {
+  let currentOwner: import('node:fs').Stats;
+  try {
+    currentOwner = await fsp.lstat(ownership.ownerPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!currentOwner.isFile() || currentOwner.isSymbolicLink() ||
+      !sameInode(currentOwner, ownership.owned)) {
+    return false;
+  }
+  const epochs = await listStaleClaimOwnerEpochs(claimPath);
+  return epochs.at(-1) === ownership.epoch;
+}
+
+function verifyActiveStaleClaimOwnershipSync(
+  claimPath: string,
+  ownership: StaleClaimOwnershipSync,
+): boolean {
+  let currentOwner: import('node:fs').Stats;
+  try {
+    currentOwner = lstatSync(ownership.ownerPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!currentOwner.isFile() || currentOwner.isSymbolicLink() ||
+      !sameInode(currentOwner, ownership.owned)) {
+    return false;
+  }
+  const epochs = listStaleClaimOwnerEpochsSync(claimPath);
+  return epochs.at(-1) === ownership.epoch;
+}
+
 async function cleanStaleClaimOwnership(claimPath: string, ownership: StaleClaimOwnership): Promise<void> {
   try { await ownership.handle.close(); } catch { /* tolerate */ }
   try { await releaseOwnedLock(ownership.ownerPath, ownership.owned); } catch { /* tolerate */ }
   try { await releaseOwnedLock(ownership.candidatePath, ownership.owned); } catch { /* tolerate */ }
-  // Older dead epochs are no longer security-relevant after the claim itself
-  // is gone. Clean them best-effort; a loser that was already in flight may
-  // leave another harmless orphan owner/candidate file behind.
+  if (fileLockTestHooks?.beforeStaleClaimOwnershipClean) {
+    await fileLockTestHooks.beforeStaleClaimOwnershipClean(claimPath, ownership.ownerPath);
+  }
+  // Never touch historical owner/candidate files if a concurrent breaker has
+  // already recreated `claimPath` for the same generation. Even when the claim
+  // is absent, only remove strictly older dead epochs and dead/expired
+  // candidates by exact inode so an active breaker's lease can never be deleted.
+  if (!(await isPathMissing(claimPath))) return;
   try {
-    const names = await fsp.readdir(dirname(claimPath));
-    await Promise.all(names.filter(name =>
-      parseStaleClaimOwnerEpoch(claimPath, name) !== undefined ||
-      isStaleClaimOwnerCandidate(claimPath, name)).map(async name => {
-      try { await fsp.unlink(join(dirname(claimPath), name)); } catch { /* tolerate */ }
-    }));
+    const dir = dirname(claimPath);
+    const names = await fsp.readdir(dir);
+    for (const name of names) {
+      if (!(await isPathMissing(claimPath))) return;
+      const entryPath = join(dir, name);
+      const epoch = parseStaleClaimOwnerEpoch(claimPath, name);
+      if (epoch !== undefined) {
+        if (epoch >= ownership.epoch) continue;
+        try {
+          const observed = await readPinnedHolder(entryPath);
+          if (!observed) continue;
+          const stale = observed.holder
+            ? !(await isHolderAlive(observed.holder))
+            : observed.ageMs >= MIN_INVALID_HOLDER_STALE_AGE_MS;
+          if (!stale || !(await isPathMissing(claimPath))) continue;
+          await releaseOwnedLock(entryPath, observed.stats);
+        } catch { /* tolerate */ }
+        continue;
+      }
+      const candidate = parseStaleClaimOwnerCandidate(claimPath, name);
+      if (!candidate) continue;
+      try {
+        const observed = await readPinnedHolder(entryPath);
+        if (!observed) continue;
+        const stale = observed.holder
+          ? !(await isHolderAlive(observed.holder))
+          : (!isCandidatePidAlive(candidate.pid) || observed.ageMs >= MIN_INVALID_HOLDER_STALE_AGE_MS);
+        if (!stale || !(await isPathMissing(claimPath))) continue;
+        await releaseOwnedLock(entryPath, observed.stats);
+      } catch { /* tolerate */ }
+    }
   } catch { /* tolerate */ }
 }
 
@@ -690,11 +899,38 @@ function cleanStaleClaimOwnershipSync(claimPath: string, ownership: StaleClaimOw
   try { closeSync(ownership.fd); } catch { /* tolerate */ }
   try { releaseOwnedLockSync(ownership.ownerPath, ownership.owned); } catch { /* tolerate */ }
   try { releaseOwnedLockSync(ownership.candidatePath, ownership.owned); } catch { /* tolerate */ }
+  fileLockTestHooks?.beforeStaleClaimOwnershipCleanSync?.(claimPath, ownership.ownerPath);
+  if (!isPathMissingSync(claimPath)) return;
   try {
-    for (const name of readdirSync(dirname(claimPath))) {
-      if (parseStaleClaimOwnerEpoch(claimPath, name) === undefined &&
-          !isStaleClaimOwnerCandidate(claimPath, name)) continue;
-      try { unlinkSync(join(dirname(claimPath), name)); } catch { /* tolerate */ }
+    const dir = dirname(claimPath);
+    for (const name of readdirSync(dir)) {
+      if (!isPathMissingSync(claimPath)) return;
+      const entryPath = join(dir, name);
+      const epoch = parseStaleClaimOwnerEpoch(claimPath, name);
+      if (epoch !== undefined) {
+        if (epoch >= ownership.epoch) continue;
+        try {
+          const observed = readPinnedHolderSync(entryPath);
+          if (!observed) continue;
+          const stale = observed.holder
+            ? !isHolderAliveSync(observed.holder)
+            : observed.ageMs >= MIN_INVALID_HOLDER_STALE_AGE_MS;
+          if (!stale || !isPathMissingSync(claimPath)) continue;
+          releaseOwnedLockSync(entryPath, observed.stats);
+        } catch { /* tolerate */ }
+        continue;
+      }
+      const candidate = parseStaleClaimOwnerCandidate(claimPath, name);
+      if (!candidate) continue;
+      try {
+        const observed = readPinnedHolderSync(entryPath);
+        if (!observed) continue;
+        const stale = observed.holder
+          ? !isHolderAliveSync(observed.holder)
+          : (!isCandidatePidAlive(candidate.pid) || observed.ageMs >= MIN_INVALID_HOLDER_STALE_AGE_MS);
+        if (!stale || !isPathMissingSync(claimPath)) continue;
+        releaseOwnedLockSync(entryPath, observed.stats);
+      } catch { /* tolerate */ }
     }
   } catch { /* tolerate */ }
 }
@@ -710,14 +946,32 @@ async function resumeStaleBreak(
   if (!ownership) return false;
   let claimRemoved = false;
   try {
-    const claim = await fsp.lstat(claimPath);
+    if (fileLockTestHooks?.beforeStaleClaimLstat) {
+      await fileLockTestHooks.beforeStaleClaimLstat(claimPath);
+    }
+    let claim: import('node:fs').Stats;
+    try {
+      claim = await fsp.lstat(claimPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        // Another breaker already completed and removed the claim.
+        claimRemoved = true;
+        return false;
+      }
+      throw error;
+    }
+    if (!claim.isFile() || claim.isSymbolicLink()) {
+      throw new Error('file-lock stale-claim is not a regular file');
+    }
     if (!sameInode(claim, observed)) {
       // The public stale inode may have been released and replaced after our
       // observation but before link(2). In that case link(2) pinned the newer
       // inode under the older generation name. Remove only that pinned claim;
       // never touch the public path, which may now be a live holder.
-      await releaseOwnedLock(claimPath, claim);
-      claimRemoved = true;
+      if (await verifyActiveStaleClaimOwnership(claimPath, ownership)) {
+        await releaseOwnedLock(claimPath, claim);
+        claimRemoved = true;
+      }
       return false;
     }
 
@@ -726,14 +980,24 @@ async function resumeStaleBreak(
     try {
       current = await readPinnedHolder(lockPath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (await verifyActiveStaleClaimOwnership(claimPath, ownership)) {
+          try {
+            await releaseOwnedLock(claimPath, claim);
+            claimRemoved = true;
+          } catch { /* preserve original error */ }
+        }
+        throw error;
+      }
       publicPathMissing = true;
     }
     if (!current && !publicPathMissing) {
       // The pinned inode or its pathname changed during validation. Withdraw
       // this generation and retry from a fresh public-path observation.
-      await releaseOwnedLock(claimPath, claim);
-      claimRemoved = true;
+      if (await verifyActiveStaleClaimOwnership(claimPath, ownership)) {
+        await releaseOwnedLock(claimPath, claim);
+        claimRemoved = true;
+      }
       return false;
     }
     if (current && sameInode(current.stats, observed)) {
@@ -745,18 +1009,25 @@ async function resumeStaleBreak(
       if (!stillBreakable) {
         // A once-empty holder may have finished publishing a live identity
         // while the claim was being elected. Withdraw the claim, never steal.
-        await releaseOwnedLock(claimPath, claim);
-        claimRemoved = true;
+        if (await verifyActiveStaleClaimOwnership(claimPath, ownership)) {
+          await releaseOwnedLock(claimPath, claim);
+          claimRemoved = true;
+        }
         return false;
       }
       if (fileLockTestHooks?.beforeStalePublicLockUnlink) {
         await fileLockTestHooks.beforeStalePublicLockUnlink(lockPath);
       }
+      if (!(await verifyActiveStaleClaimOwnership(claimPath, ownership))) {
+        return false;
+      }
       if (!(await unlinkUnchangedPinnedPath(lockPath, current.stats))) {
         // A late holder publication or pathname replacement won the race.
         // The pinned bytes are no longer authority to remove the public name.
-        await releaseOwnedLock(claimPath, claim);
-        claimRemoved = true;
+        if (await verifyActiveStaleClaimOwnership(claimPath, ownership)) {
+          await releaseOwnedLock(claimPath, claim);
+          claimRemoved = true;
+        }
         return false;
       }
       logger.warn(
@@ -767,6 +1038,9 @@ async function resumeStaleBreak(
     // If the public path is absent or names a newer inode, a previous owner
     // completed the destructive step and crashed before cleanup. Removing the
     // generation-scoped claim is the replay operation.
+    if (!(await verifyActiveStaleClaimOwnership(claimPath, ownership))) {
+      return false;
+    }
     await releaseOwnedLock(claimPath, claim);
     claimRemoved = true;
     return true;
@@ -797,10 +1071,25 @@ function resumeStaleBreakSync(
   if (!ownership) return false;
   let claimRemoved = false;
   try {
-    const claim = lstatSync(claimPath);
+    fileLockTestHooks?.beforeStaleClaimLstatSync?.(claimPath);
+    let claim: import('node:fs').Stats;
+    try {
+      claim = lstatSync(claimPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        claimRemoved = true;
+        return false;
+      }
+      throw error;
+    }
+    if (!claim.isFile() || claim.isSymbolicLink()) {
+      throw new Error('file-lock stale-claim is not a regular file');
+    }
     if (!sameInode(claim, observed)) {
-      releaseOwnedLockSync(claimPath, claim);
-      claimRemoved = true;
+      if (verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+        releaseOwnedLockSync(claimPath, claim);
+        claimRemoved = true;
+      }
       return false;
     }
 
@@ -809,12 +1098,22 @@ function resumeStaleBreakSync(
     try {
       current = readPinnedHolderSync(lockPath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        if (verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+          try {
+            releaseOwnedLockSync(claimPath, claim);
+            claimRemoved = true;
+          } catch { /* preserve original error */ }
+        }
+        throw error;
+      }
       publicPathMissing = true;
     }
     if (!current && !publicPathMissing) {
-      releaseOwnedLockSync(claimPath, claim);
-      claimRemoved = true;
+      if (verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+        releaseOwnedLockSync(claimPath, claim);
+        claimRemoved = true;
+      }
       return false;
     }
     if (current && sameInode(current.stats, observed)) {
@@ -824,20 +1123,30 @@ function resumeStaleBreakSync(
       const stillBreakable = current.ageMs >= staleAge &&
         (!current.holder || !isHolderAliveSync(current.holder));
       if (!stillBreakable) {
-        releaseOwnedLockSync(claimPath, claim);
-        claimRemoved = true;
+        if (verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+          releaseOwnedLockSync(claimPath, claim);
+          claimRemoved = true;
+        }
         return false;
       }
       fileLockTestHooks?.beforeStalePublicLockUnlinkSync?.(lockPath);
+      if (!verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+        return false;
+      }
       if (!unlinkUnchangedPinnedPathSync(lockPath, current.stats)) {
-        releaseOwnedLockSync(claimPath, claim);
-        claimRemoved = true;
+        if (verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+          releaseOwnedLockSync(claimPath, claim);
+          claimRemoved = true;
+        }
         return false;
       }
       logger.warn(
         `[file-lock] broke stale lock at ${lockPath} ` +
         `(${current.holder ? `dead/reused pid ${current.holder.pid}` : 'empty/invalid holder'}, age ${current.ageMs}ms)`,
       );
+    }
+    if (!verifyActiveStaleClaimOwnershipSync(claimPath, ownership)) {
+      return false;
     }
     releaseOwnedLockSync(claimPath, claim);
     claimRemoved = true;
@@ -894,6 +1203,30 @@ export interface FileLockOptions {
   minStaleAgeMs?: number;
 }
 
+async function unlinkIfSameInode(
+  path: string,
+  expected: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+): Promise<void> {
+  try {
+    const current = await fsp.lstat(path);
+    if (sameInode(current, expected)) {
+      await fsp.unlink(path);
+    }
+  } catch { /* tolerate ENOENT / races */ }
+}
+
+function unlinkIfSameInodeSync(
+  path: string,
+  expected: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+): void {
+  try {
+    const current = lstatSync(path);
+    if (sameInode(current, expected)) {
+      unlinkSync(path);
+    }
+  } catch { /* tolerate ENOENT / races */ }
+}
+
 export async function withFileLock<T>(
   targetPath: string,
   fn: (lease: FileLockLease) => Promise<T>,
@@ -903,6 +1236,20 @@ export async function withFileLock<T>(
   const minStaleAgeMs = opts.minStaleAgeMs ?? MIN_STALE_AGE_MS;
   const lockPath = targetPath + '.lock';
   const start = Date.now();
+  let transientRetries = 0;
+  let staleBreaks = 0;
+  const retryTransient = async (holderPid: number | undefined, ageMs: number): Promise<void> => {
+    transientRetries++;
+    const elapsedMs = Date.now() - start;
+    if (elapsedMs >= maxWaitMs) {
+      throw new FileLockTimeoutError(lockPath, holderPid, ageMs);
+    }
+    if (transientRetries >= 2) {
+      const remainingMs = maxWaitMs - elapsedMs;
+      const backoffMs = Math.min(remainingMs, Math.min(RETRY_BASE_MS, transientRetries * 2));
+      await sleepForLockRetry(backoffMs, opts.signal);
+    }
+  };
   // Resolve the (potentially ps-backed on non-Linux) birth identity before
   // publishing an empty O_EXCL inode. The cached payload makes open→write a
   // tiny synchronous step rather than a seconds-long stale-break window.
@@ -918,10 +1265,13 @@ export async function withFileLock<T>(
     if (fh) {
       let owned: import('node:fs').Stats | undefined;
       try {
+        // Pin the inode before writing so a write failure (ENOSPC/EIO) always
+        // cleans up the newly created empty/partial lock file.
+        owned = fstatSync(fh.fd);
+        fileLockTestHooks?.beforeLockHolderWrite?.(lockPath);
         // Synchronous fd write avoids yielding with a publicly-visible empty
         // lock between O_EXCL creation and holder publication.
         writeFileSync(fh.fd, holderPayload);
-        owned = fstatSync(fh.fd);
       } catch (writeErr) {
         try { await fh.close(); } catch { /* tolerate */ }
         if (owned) {
@@ -929,10 +1279,17 @@ export async function withFileLock<T>(
         }
         throw writeErr;
       }
+      let released = false;
       try {
         opts.signal?.throwIfAborted();
-        return await fn({ lendToChild: pid => writeChildLockHolder(fh.fd, pid) });
+        return await fn({
+          lendToChild: pid => {
+            if (released) throw new Error('Cannot lend released file lock');
+            writeChildLockHolder(fh.fd, pid);
+          },
+        });
       } finally {
+        released = true;
         try { if (owned) await releaseOwnedLock(lockPath, owned); } catch { /* tolerate */ }
         try { await fh.close(); } catch { /* tolerate */ }
       }
@@ -942,27 +1299,42 @@ export async function withFileLock<T>(
     // reach this branch, even when user code happens to use the same code.
     let holder: LockHolder | undefined;
     let lockAgeMs = Infinity;
-    let observed: import('node:fs').Stats;
+    let observed: import('node:fs').Stats | undefined;
+    let transientReadFailure = false;
     try {
-      const observedHandle = await fsp.open(
-        lockPath,
-        constants.O_RDONLY | constants.O_NOFOLLOW,
-      );
+      const observedHandle = await fsp.open(lockPath, OPEN_READ_FLAGS);
       try {
         const before = await observedHandle.stat();
-        const raw = await observedHandle.readFile('utf8');
+        if (!before.isFile()) throw nonRegularFileError();
+        if (fileLockTestHooks?.afterObservedLockFirstStat) {
+          await fileLockTestHooks.afterObservedLockFirstStat(lockPath);
+        }
+        const readResult = await readBoundedRegularHandle(observedHandle, before.size);
         const after = await observedHandle.stat();
-        if (!before.isFile() || !sameInode(before, after) || before.size !== after.size ||
-            before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) continue;
-        observed = after;
-        holder = parseLockHolder(raw);
-        lockAgeMs = Date.now() - after.mtimeMs;
+        if (!after.isFile()) throw nonRegularFileError();
+        if (!sameInode(before, after) || before.size !== after.size ||
+            before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+          transientReadFailure = true;
+        } else {
+          observed = after;
+          holder = readResult.oversized || readResult.text === undefined
+            ? undefined
+            : parseLockHolder(readResult.text);
+          lockAgeMs = Date.now() - after.mtimeMs;
+        }
       } finally {
         await observedHandle.close();
       }
     } catch (re: any) {
-      if (re.code === 'ENOENT') continue; // released between EEXIST and read
-      throw re;
+      if (re.code === 'ENOENT') {
+        transientReadFailure = true; // released between EEXIST and read
+      } else {
+        throw re;
+      }
+    }
+    if (transientReadFailure || !observed) {
+      await retryTransient(holder?.pid, lockAgeMs);
+      continue;
     }
 
     const staleAge = holder
@@ -972,14 +1344,56 @@ export async function withFileLock<T>(
       (!holder || !(await isHolderAlive(holder)));
     if (breakable) {
       opts.signal?.throwIfAborted();
+      let preLink: import('node:fs').Stats;
+      try {
+        preLink = await fsp.lstat(lockPath);
+      } catch (preLinkErr: any) {
+        if (preLinkErr.code === 'ENOENT') {
+          await retryTransient(holder?.pid, lockAgeMs);
+          continue;
+        }
+        throw preLinkErr;
+      }
+      if (!preLink.isFile() || preLink.isSymbolicLink()) {
+        throw nonRegularFileError();
+      }
+      if (!sameInode(preLink, observed)) {
+        await retryTransient(holder?.pid, lockAgeMs);
+        continue;
+      }
+
       const stalePath = staleClaimPathFor(lockPath, observed);
+      if (fileLockTestHooks?.beforeStaleClaimLink) {
+        await fileLockTestHooks.beforeStaleClaimLink(lockPath, stalePath);
+      }
       let claimWasCreated = false;
       try {
         await fsp.link(lockPath, stalePath);
         claimWasCreated = true;
       } catch (claimErr: any) {
-        if (claimErr.code === 'ENOENT') continue;
+        if (claimErr.code === 'ENOENT') {
+          await retryTransient(holder?.pid, lockAgeMs);
+          continue;
+        }
         if (claimErr.code !== 'EEXIST') throw claimErr;
+      }
+      if (claimWasCreated) {
+        let linkedClaim: import('node:fs').Stats | undefined;
+        try {
+          linkedClaim = await fsp.lstat(stalePath);
+        } catch (postLinkErr: any) {
+          if (postLinkErr.code !== 'ENOENT') throw postLinkErr;
+        }
+        if (!linkedClaim) {
+          await retryTransient(holder?.pid, lockAgeMs);
+          continue;
+        }
+        if (!linkedClaim.isFile() || linkedClaim.isSymbolicLink() ||
+            !sameInode(linkedClaim, observed)) {
+          await unlinkIfSameInode(stalePath, linkedClaim);
+          await retryTransient(holder?.pid, lockAgeMs);
+          continue;
+        }
       }
       if (await resumeStaleBreak(
         lockPath,
@@ -988,14 +1402,30 @@ export async function withFileLock<T>(
         claimWasCreated,
         minStaleAgeMs,
       )) {
+        staleBreaks++;
+        const elapsedMs = Date.now() - start;
+        if (elapsedMs >= maxWaitMs && (maxWaitMs > 0 || staleBreaks > 1)) {
+          throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
+        }
+        if (staleBreaks > 1 && maxWaitMs > 0) {
+          const remainingMs = maxWaitMs - elapsedMs;
+          const backoffMs = Math.min(remainingMs, Math.min(RETRY_BASE_MS, staleBreaks * 2));
+          await sleepForLockRetry(backoffMs, opts.signal);
+        }
         continue;
       }
     }
 
-    if (Date.now() - start > maxWaitMs) {
+    const elapsedMs = Date.now() - start;
+    if (elapsedMs >= maxWaitMs) {
       throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
     }
-    await sleepForLockRetry(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS, opts.signal);
+    transientRetries = 0;
+    const remainingMs = maxWaitMs - elapsedMs;
+    await sleepForLockRetry(
+      Math.min(remainingMs, RETRY_BASE_MS + Math.random() * RETRY_BASE_MS),
+      opts.signal,
+    );
   }
 }
 
@@ -1015,6 +1445,20 @@ export function acquireFileLockSync(
   const minStaleAgeMs = opts.minStaleAgeMs ?? MIN_STALE_AGE_MS;
   const lockPath = targetPath + '.lock';
   const start = Date.now();
+  let transientRetries = 0;
+  let staleBreaks = 0;
+  const retryTransientSync = (holderPid: number | undefined, ageMs: number): void => {
+    transientRetries++;
+    const elapsedMs = Date.now() - start;
+    if (elapsedMs >= maxWaitMs) {
+      throw new FileLockTimeoutError(lockPath, holderPid, ageMs);
+    }
+    if (transientRetries >= 2) {
+      const remainingMs = maxWaitMs - elapsedMs;
+      const backoffMs = Math.min(remainingMs, Math.min(RETRY_BASE_MS, transientRetries * 2));
+      sleepSync(backoffMs);
+    }
+  };
   const holderPayload = currentLockHolderPayload();
   while (true) {
     let fd: number | null = null;
@@ -1027,8 +1471,9 @@ export function acquireFileLockSync(
       const ownedFd = fd;
       let owned: import('node:fs').Stats | undefined;
       try {
-        writeFileSync(ownedFd, holderPayload);
         owned = fstatSync(ownedFd);
+        fileLockTestHooks?.beforeLockHolderWriteSync?.(lockPath);
+        writeFileSync(ownedFd, holderPayload);
       } catch (writeError) {
         try { closeSync(ownedFd); } catch { /* tolerate */ }
         if (owned) {
@@ -1049,24 +1494,40 @@ export function acquireFileLockSync(
 
     let holder: LockHolder | undefined;
     let lockAgeMs = Infinity;
-    let observed: import('node:fs').Stats;
+    let observed: import('node:fs').Stats | undefined;
+    let transientReadFailure = false;
     try {
-      const observedFd = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const observedFd = openSync(lockPath, OPEN_READ_FLAGS);
       try {
         const before = fstatSync(observedFd);
-        const raw = readFileSync(observedFd, 'utf-8');
+        if (!before.isFile()) throw nonRegularFileError();
+        fileLockTestHooks?.afterObservedLockFirstStatSync?.(lockPath);
+        const readResult = readBoundedRegularFd(observedFd, before.size);
         const after = fstatSync(observedFd);
-        if (!before.isFile() || !sameInode(before, after) || before.size !== after.size ||
-            before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) continue;
-        observed = after;
-        holder = parseLockHolder(raw);
-        lockAgeMs = Date.now() - after.mtimeMs;
+        if (!after.isFile()) throw nonRegularFileError();
+        if (!sameInode(before, after) || before.size !== after.size ||
+            before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+          transientReadFailure = true;
+        } else {
+          observed = after;
+          holder = readResult.oversized || readResult.text === undefined
+            ? undefined
+            : parseLockHolder(readResult.text);
+          lockAgeMs = Date.now() - after.mtimeMs;
+        }
       } finally {
         closeSync(observedFd);
       }
     } catch (re: any) {
-      if (re.code === 'ENOENT') continue;
-      throw re;
+      if (re.code === 'ENOENT') {
+        transientReadFailure = true;
+      } else {
+        throw re;
+      }
+    }
+    if (transientReadFailure || !observed) {
+      retryTransientSync(holder?.pid, lockAgeMs);
+      continue;
     }
 
     const staleAge = holder
@@ -1075,14 +1536,54 @@ export function acquireFileLockSync(
     const breakable = lockAgeMs >= staleAge &&
       (!holder || !isHolderAliveSync(holder));
     if (breakable) {
+      let preLink: import('node:fs').Stats;
+      try {
+        preLink = lstatSync(lockPath);
+      } catch (preLinkErr: any) {
+        if (preLinkErr.code === 'ENOENT') {
+          retryTransientSync(holder?.pid, lockAgeMs);
+          continue;
+        }
+        throw preLinkErr;
+      }
+      if (!preLink.isFile() || preLink.isSymbolicLink()) {
+        throw nonRegularFileError();
+      }
+      if (!sameInode(preLink, observed)) {
+        retryTransientSync(holder?.pid, lockAgeMs);
+        continue;
+      }
+
       const stalePath = staleClaimPathFor(lockPath, observed);
+      fileLockTestHooks?.beforeStaleClaimLinkSync?.(lockPath, stalePath);
       let claimWasCreated = false;
       try {
         linkSync(lockPath, stalePath);
         claimWasCreated = true;
       } catch (claimErr: any) {
-        if (claimErr.code === 'ENOENT') continue;
+        if (claimErr.code === 'ENOENT') {
+          retryTransientSync(holder?.pid, lockAgeMs);
+          continue;
+        }
         if (claimErr.code !== 'EEXIST') throw claimErr;
+      }
+      if (claimWasCreated) {
+        let linkedClaim: import('node:fs').Stats | undefined;
+        try {
+          linkedClaim = lstatSync(stalePath);
+        } catch (postLinkErr: any) {
+          if (postLinkErr.code !== 'ENOENT') throw postLinkErr;
+        }
+        if (!linkedClaim) {
+          retryTransientSync(holder?.pid, lockAgeMs);
+          continue;
+        }
+        if (!linkedClaim.isFile() || linkedClaim.isSymbolicLink() ||
+            !sameInode(linkedClaim, observed)) {
+          unlinkIfSameInodeSync(stalePath, linkedClaim);
+          retryTransientSync(holder?.pid, lockAgeMs);
+          continue;
+        }
       }
       if (resumeStaleBreakSync(
         lockPath,
@@ -1091,14 +1592,27 @@ export function acquireFileLockSync(
         claimWasCreated,
         minStaleAgeMs,
       )) {
+        staleBreaks++;
+        const elapsedMs = Date.now() - start;
+        if (elapsedMs >= maxWaitMs && (maxWaitMs > 0 || staleBreaks > 1)) {
+          throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
+        }
+        if (staleBreaks > 1 && maxWaitMs > 0) {
+          const remainingMs = maxWaitMs - elapsedMs;
+          const backoffMs = Math.min(remainingMs, Math.min(RETRY_BASE_MS, staleBreaks * 2));
+          sleepSync(backoffMs);
+        }
         continue;
       }
     }
 
-    if (Date.now() - start >= maxWaitMs) {
+    const elapsedMs = Date.now() - start;
+    if (elapsedMs >= maxWaitMs) {
       throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
     }
-    sleepSync(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS);
+    transientRetries = 0;
+    const remainingMs = maxWaitMs - elapsedMs;
+    sleepSync(Math.min(remainingMs, RETRY_BASE_MS + Math.random() * RETRY_BASE_MS));
   }
 }
 
