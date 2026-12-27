@@ -64593,7 +64593,7 @@ window.addEventListener('message',function(_ev){
 // reset can move either scrollbar without a gesture, even by a whole screen.
 var _followHost=document.getElementById('terminal');
 var _viewport=term.element.querySelector('.xterm-viewport');
-var _following=true,_gridFollowing=true,_followFrame=0,_dragging=false,_restoringHistory=false;
+var _following=true,_gridFollowing=true,_followFrame=0,_dragging=false,_restoringHistory=false,_userScrollPending=false;
 function _historyRow(value){
   return Number.isSafeInteger(value)&&value>=0?value:0;
 }
@@ -64623,16 +64623,50 @@ function _settleBottom(){
 }
 // A remote TUI consumes alternate-screen gestures. Only the outer fixed
 // canvas can scroll locally there, so leave normal history intent alone.
+function _recheckReaderIntent(normal){
+  // xterm's scroll event schedules its native viewport sync in another frame.
+  // Recheck one frame later so a wheel round-trip back to the bottom resumes.
+  requestAnimationFrame(function(){
+    requestAnimationFrame(function(){
+      if(_dragging||_restoringHistory)return;
+      _gridFollowing=!fixedSize||_atEnd(_followHost);
+      var b=term.buffer.active;
+      if(normal&&b.type!=='alternate'&&b.viewportY===b.baseY&&_atEnd(_viewport)){
+        _following=true;
+        _userScrollPending=false;
+      }
+    });
+  });
+}
 function _readerScroll(){
   if(_restoringHistory||_invalidRowHeight())return;
   var normal=term.buffer.active.type!=='alternate';
   if(normal)_following=false;
   _gridFollowing=false;
-  requestAnimationFrame(function(){
-    if(_dragging||_restoringHistory)return;
-    _gridFollowing=!fixedSize||_atEnd(_followHost);
-    var b=term.buffer.active;
-    if(normal&&b.type!=='alternate'&&b.viewportY===b.baseY&&_atEnd(_viewport))_following=true;
+  _userScrollPending=true;
+  _recheckReaderIntent(normal);
+}
+if(typeof term.onScroll==='function'){
+  term.onScroll(function(){
+    // Native wheel scrolling updates the buffer after the event that scheduled
+    // our first check. Reconcile once xterm has synced its viewport.
+    if(_userScrollPending&&!_restoringHistory)_recheckReaderIntent(term.buffer.active.type!=='alternate');
+  });
+}
+if(typeof term.onSelectionChange==='function'){
+  term.onSelectionChange(function(){
+    if(_restoringHistory)return;
+    var hasSelection=false;
+    try{hasSelection=!!term.getSelection();}catch(_e){}
+    if(hasSelection){
+      // SelectionService auto-scrolls while dragging past a terminal edge and
+      // does not emit wheel/touch/key events. Keep the reader's history anchor.
+      _following=false;
+      _gridFollowing=false;
+      _userScrollPending=false;
+    }else{
+      _recheckReaderIntent(term.buffer.active.type!=='alternate');
+    }
   });
 }
 _followHost.addEventListener('wheel',function(e){
@@ -65044,6 +65078,14 @@ if(typeof ResizeObserver!=='undefined'){
     var _hh=data.match(/^\x1b\]1989;history;([0-9]+)\x07/);
     if(_hh){
       var _ha=_historyRow(+_hh[1]),_hy;
+      var _pasteMode=!!(term.modes&&term.modes.bracketedPasteMode);
+      _userScrollPending=false;
+      // The DOM may already be at the bottom while an async follow recheck is
+      // still queued. Reconcile before this replacement snapshot.
+      if(_ha===0&&term.buffer.active.type!=='alternate'
+        &&term.buffer.active.viewportY===term.buffer.active.baseY&&_atEnd(_viewport)){
+        _following=true;
+      }
       data=data.slice(_hh[0].length);
       // A tmux external resize can also rebase a live alternate screen.
       // Its capture already clears that screen. Reset would erase normal history.
@@ -65051,6 +65093,9 @@ if(typeof ResizeObserver!=='undefined'){
         term.write(data,_settleBottom);
         return;
       }
+      // RIS resets DECSET 2004. The server mode seed does not report it yet;
+      // restore the live client mode so multi-line paste keeps its markers.
+      if(_pasteMode)data+='\x1b[?2004h';
       // Queue the anchor read and reset behind all earlier writes. A gesture
       // before this barrier sees real rows, one during reset sees no history.
       term.write('',function(){

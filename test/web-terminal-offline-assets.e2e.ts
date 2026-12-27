@@ -354,6 +354,159 @@ setInterval(() => {}, 1_000);
     await page.close();
   }, 30_000);
 
+  it('preserves bracketed paste mode across a history replacement', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as {
+        term: import('@xterm/xterm').Terminal;
+        ws_: WebSocket;
+        pasteData: string[];
+      };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      const history = Array.from({ length: 100 }, (_, i) => `N${i}`).join('\r\n');
+      w.term.onData(data => w.pasteData.push(data));
+      send('\x1b[?2004h');
+      await flush();
+      w.pasteData = [];
+      w.term.paste('one\ntwo');
+      await wait(100);
+      const before = { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] };
+      send('\x1b]1989;history;0\x07' + history);
+      await flush();
+      w.pasteData = [];
+      w.term.paste('one\ntwo');
+      await wait(100);
+      return { before, after: { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] } };
+    });
+    expect(result.before.mode).toBe(true);
+    expect(result.before.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    expect(result.after.mode).toBe(true);
+    expect(result.after.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    await page.close();
+  }, 30_000);
+
+  it('resumes following after a read-only wheel round trip and snapshot', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?viewToken=${encodeURIComponent(ready.viewToken ?? '')}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      const history = (prefix: string, count: number) =>
+        '\x1b]1989;history;0\x07' + Array.from({ length: count }, (_, i) => `${prefix}${i}`).join('\r\n');
+      const viewport = document.querySelector<HTMLElement>('.xterm-viewport')!;
+      const gap = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+      const wheel = (deltaY: number) =>
+        document.getElementById('terminal')!.dispatchEvent(new WheelEvent('wheel', { deltaY, cancelable: true }));
+      send('\x1b]1989;follower;80;10\x07');
+      await wait(200);
+      send(history('A', 100));
+      await flush();
+      wheel(-120);
+      await wait(150);
+      wheel(120);
+      await wait(300);
+      const returned = { y: w.term.buffer.active.viewportY, base: w.term.buffer.active.baseY, gap: gap() };
+      send('\r\nLIVE-AFTER-WHEEL');
+      await flush();
+      await wait(100);
+      const live = {
+        y: w.term.buffer.active.viewportY,
+        base: w.term.buffer.active.baseY,
+        gap: gap(),
+      };
+      send(history('B', 110));
+      await flush();
+      await wait(200);
+      return {
+        returned,
+        live,
+        snapshot: {
+          y: w.term.buffer.active.viewportY,
+          base: w.term.buffer.active.baseY,
+          line: w.term.buffer.active.getLine(w.term.buffer.active.viewportY)?.translateToString(true),
+          gap: gap(),
+        },
+      };
+    });
+    expect(result.returned.y).toBe(90);
+    expect(result.returned.gap).toBeLessThanOrEqual(1);
+    expect(result.live).toEqual({ y: 91, base: 91, gap: 0 });
+    expect(result.snapshot).toMatchObject({ y: 100, base: 100, line: 'B100', gap: 0 });
+    await page.close();
+  }, 30_000);
+
+  it('keeps selection-driven history position when live output arrives', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const cdp = await page.context().newCDPSession(page);
+    const selected = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      send('\x1b]1989;follower;80;10\x07');
+      await wait(200);
+      send('\x1b]1989;history;0\x07' + Array.from({ length: 100 }, (_, i) => `S${i}`).join('\r\n'));
+      await flush();
+      return {
+        rect: (() => { const r = document.querySelector('.xterm-screen')!.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })(),
+        y: w.term.buffer.active.viewportY,
+        base: w.term.buffer.active.baseY,
+      };
+    });
+    const x = selected.rect.x + selected.rect.width / 2;
+    const startY = selected.rect.y + selected.rect.height - 60;
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y: startY, button: 'none' });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y: startY, button: 'left', buttons: 1, clickCount: 1 });
+    for (let y = startY; y > selected.rect.y - 250; y -= 20) {
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 });
+      await page.waitForTimeout(20);
+    }
+    await page.waitForTimeout(500);
+    const dragged = await page.evaluate(() => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal };
+      return { y: w.term.buffer.active.viewportY, base: w.term.buffer.active.baseY, selection: w.term.getSelection() };
+    });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y: selected.rect.y - 250, button: 'left', buttons: 0, clickCount: 1 });
+    await page.evaluate(() => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket };
+      w.ws_.onmessage!(new MessageEvent('message', { data: '\r\nLIVE-ONE' }));
+      return new Promise<void>(resolve => w.term.write('', () => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    });
+    await page.waitForTimeout(300);
+    const afterLive = await page.evaluate(() => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal };
+      return { y: w.term.buffer.active.viewportY, base: w.term.buffer.active.baseY };
+    });
+    expect(dragged.selection.length).toBeGreaterThan(0);
+    expect(dragged.y).toBeLessThan(dragged.base);
+    expect(afterLive.y).toBe(dragged.y);
+    await page.close();
+  }, 30_000);
+
   it.each([
     ['只读链接', () => `/?viewToken=${encodeURIComponent(ready.viewToken ?? '')}`],
     ['操作链接', () => `/?token=${encodeURIComponent(ready.token)}`],

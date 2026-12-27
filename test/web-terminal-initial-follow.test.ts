@@ -64,7 +64,16 @@ function boot(fixedSize = false, pipe = true) {
   `)(...Object.values(scope));
   return {
     root, viewport, win, active,
-    frame() { frames.splice(0).forEach(fn => fn()); },
+    frame() {
+      let batch = frames.splice(0);
+      let guard = 0;
+      // Reader recheck waits for xterm's own next animation-frame sync.
+      while (batch.length && guard < 20) {
+        for (const fn of batch) fn();
+        batch = frames.splice(0);
+        guard += 1;
+      }
+    },
     finish() { writes.splice(0).forEach(done => done()); },
     send(data = 'output') { socket().onmessage({ data }); },
     reconnect() { socket().onclose({ code: 1006 }); socket().onopen(); },
