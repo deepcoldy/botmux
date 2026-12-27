@@ -17,6 +17,7 @@ import {
 } from '../src/core/decision-board/interactive-card.js';
 import type { BoardItem, BoardState } from '../src/core/decision-board/model.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
+import { findCardFormNameIssue } from '../src/core/card-callback-policy.js';
 
 const NOW = Date.parse('2026-12-27T12:00:00Z');
 function ui(patch: Partial<TaskBoardUiState> = {}): TaskBoardUiState {
@@ -218,6 +219,70 @@ describe('interactive task board rendering', () => {
     for (const button of buttons(card).filter(button => button.behaviors?.[0]?.value?.kind === 'close')) expect(button.confirm).toBeTruthy();
     expect(callbacks(card, 'close_toggle')).toHaveLength(1);
     expect(buttons(card).some(button => button.behaviors?.[0]?.value?.kind === 'task_done' && button.behaviors[0].value.cascade)).toBe(true);
+  });
+
+  it('names every control inside each form so Feishu accepts submission (error 200530)', () => {
+    const optionEntry = entry(1, 'decide', { options: [{ key: 'A', label: 'Go' }] });
+    const closeWithChildren = detailFor(entry(1, 'active'), {
+      children: [{ seq: 2, title: 'Child', state: 'active' }],
+    });
+    const closeOnly = detailFor(entry(3, 'active'), { children: [] });
+    const variants: Array<[string, any]> = [
+      ['search form', input([entry(1)], { ui: ui({ showSearch: true, query: 'x' }) })],
+      ['decision item form', input([optionEntry], {
+        detail: detailFor(optionEntry), ui: ui({ selectedSeq: 1 }),
+      })],
+      ['close form with cascade', input([entry(1)], {
+        detail: closeWithChildren, ui: ui({ selectedSeq: 1, showCloseForm: true }),
+      })],
+      ['close form without children', input([entry(3)], {
+        detail: closeOnly, ui: ui({ selectedSeq: 3, showCloseForm: true }),
+      })],
+    ];
+    for (const [label, builtInput] of variants) {
+      const card = buildInteractiveTaskBoardCard(builtInput);
+      expect(findCardFormNameIssue(card), label).toBeNull();
+    }
+
+    // Exact, stable, card-unique identifiers for every form button.
+    const searchCard = buildInteractiveTaskBoardCard(input([entry(1)], { ui: ui({ showSearch: true }) }));
+    expect(nodes(searchCard).find(n => n.tag === 'form' && n.name === 'board_task_search_form')).toBeTruthy();
+    expect(buttons(searchCard).map(b => b.name)).toContain('board_task_search_submit');
+
+    const itemCard = buildInteractiveTaskBoardCard(input([optionEntry], {
+      detail: detailFor(optionEntry), ui: ui({ selectedSeq: 1 }),
+    }));
+    expect(buttons(itemCard).map(b => b.name)).toEqual(expect.arrayContaining([
+      'board_task_item_submit_1',
+    ]));
+
+    const closeCard = buildInteractiveTaskBoardCard(input([entry(1)], {
+      detail: closeWithChildren, ui: ui({ selectedSeq: 1, showCloseForm: true }),
+    }));
+    expect(buttons(closeCard).map(b => b.name)).toEqual(expect.arrayContaining([
+      'board_task_close_only_1',
+      'board_task_close_cascade_1',
+      'board_task_close_cancel_1',
+    ]));
+
+    const singleCloseCard = buildInteractiveTaskBoardCard(input([entry(3)], {
+      detail: closeOnly, ui: ui({ selectedSeq: 3, showCloseForm: true }),
+    }));
+    const closeNames = buttons(singleCloseCard).map(b => b.name);
+    expect(closeNames).toContain('board_task_close_only_3');
+    expect(closeNames).toContain('board_task_close_cancel_3');
+    expect(closeNames).not.toContain('board_task_close_cascade_3');
+
+    // The item and close forms coexist on one detail card: names must not collide.
+    const bothFormsCard = buildInteractiveTaskBoardCard(input([optionEntry], {
+      detail: detailFor(optionEntry, {
+        children: [{ seq: 2, title: 'Child', state: 'active' }],
+      }),
+      ui: ui({ selectedSeq: 1, showCloseForm: true }),
+    }));
+    expect(findCardFormNameIssue(bothFormsCard)).toBeNull();
+    const formNames = nodes(bothFormsCard).filter(n => n.tag === 'form').map(n => n.name);
+    expect(new Set(formNames).size).toBe(formNames.length);
   });
 
   it('renders English controls, forms, empty state and native-capability fallback', () => {
