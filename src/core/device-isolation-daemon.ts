@@ -837,6 +837,7 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
   }
 
   if (!session.workerPresent) {
+    const aliveIdentities: ProcessIdentity[] = [];
     for (const [identity, readStart] of [
       [session.worker, dependencies.processStart],
       [session.attestation?.cli, dependencies.attestedProcessStart],
@@ -850,10 +851,7 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
       }
       const state = processIdentityGone(identity, readStart);
       if (state === 'alive') {
-        return {
-          ...blockerEntry(session, backendType, 'unattested_worker'),
-          ...(persistent ? { persistent } : {}),
-        };
+        aliveIdentities.push(identity);
       }
       if (state === 'unknown') {
         return {
@@ -863,6 +861,12 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
       }
     }
     if (!persistent || persistent.probe === 'missing') {
+      if (aliveIdentities.length > 0) {
+        return {
+          ...blockerEntry(session, backendType, 'unattested_worker'),
+          ...(persistent ? { persistent } : {}),
+        };
+      }
       return {
         sessionId: session.sessionId,
         backendType,
@@ -877,7 +881,9 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
     // after its worker/viewer is gone. Keep it in the teardown inventory so
     // activation closes only that agent and verifies its disappearance; never
     // mistake a missing derived bmx-* host for quiescence while the real agent
-    // is still running inside a shared host session.
+    // is still running inside a shared host session. An attested CLI can still
+    // be alive after worker exit, so carry its identity into the same teardown
+    // and escalation path instead of blocking before the exact agent is killed.
     if (
       persistent.target.backendType === 'herdr'
       && persistent.target.agentName
@@ -887,6 +893,11 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
         backendType,
         disposition: 'owned_local',
         credentialIsolated: false,
+        ...(session.worker ? { worker: session.worker } : {}),
+        ...(session.attestation?.cli ? { cli: session.attestation.cli } : {}),
+        ...(session.workerGeneration !== undefined
+          ? { workerGeneration: session.workerGeneration }
+          : {}),
         persistent,
       };
     }

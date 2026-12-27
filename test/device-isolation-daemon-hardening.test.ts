@@ -1103,6 +1103,143 @@ describe('device-isolation daemon hardening: teardown resilience & backend consi
     expect(committed).toEqual({ status: 409, body: { ok: false, error: 'unsafe_local_process' } });
   });
 
+  it('keeps exact worker-less Herdr agent teardown reachable and escalates its alive CLI', async () => {
+    const marker = pendingMarker();
+    const target: PersistentBackendTarget = {
+      backendType: 'herdr',
+      sessionName: 'shared-host',
+      agentName: 'owned-agent',
+    };
+    let now = NOW;
+    let agentExists = true;
+    let cliAlive = true;
+    const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const session: DeviceIsolationRuntimeSession = {
+      sessionId: 'herdr-workerless-cli',
+      adopted: false,
+      frozenBackend: 'herdr',
+      persistentBackendTarget: target,
+      workerPresent: false,
+      workerGeneration: 9,
+      attestation: {
+        backendType: 'herdr',
+        credentialIsolated: false,
+        cli: { pid: 63002, procStart: 'herdr-cli-start' },
+        workerGeneration: 9,
+      },
+    };
+
+    setDeviceIsolationDaemonDependenciesForTest({
+      now: () => now,
+      dataDir: () => '/tmp/botmux-hardening-data',
+      listSessions: () => [session],
+      processStart: pid => {
+        if (pid === process.pid) return 'daemon-start';
+        return pid === 63002 && cliAlive ? 'herdr-cli-start' : undefined;
+      },
+      processExists: pid => pid === 63002 && cliAlive,
+      probePersistent: () => (agentExists ? 'exists' : 'missing'),
+      killPersistent: () => { agentExists = false; },
+      closeWorker: () => { throw new Error('worker-less session must not close a worker'); },
+      signalProcess: (pid, signal) => {
+        signals.push({ pid, signal });
+        if (pid === 63002 && signal === 'SIGTERM') cliAlive = false;
+      },
+      readMarker: () => marker,
+      sleep: async ms => { now += ms; },
+    });
+
+    const prepared = prepareDeviceIsolationActivation({ activationVersion: 1, nonce: NONCE_A });
+    expect(prepared.status).toBe(200);
+    expect(prepared.body.inventory).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sessionId: 'herdr-workerless-cli',
+        disposition: 'owned_local',
+        cli: { pid: 63002, procStart: 'herdr-cli-start' },
+      }),
+    ]));
+
+    const committed = await commitDeviceIsolationActivation({
+      activationVersion: 1,
+      nonce: NONCE_A,
+      leaseId: prepared.body.leaseId as string,
+      markerSha256: digest(marker),
+    });
+
+    expect(committed).toMatchObject({ status: 200, body: { phase: 'committed' } });
+    expect(agentExists).toBe(false);
+    expect(cliAlive).toBe(false);
+    expect(signals).toEqual(expect.arrayContaining([
+      { pid: 63002, signal: 'SIGTERM' },
+    ]));
+  });
+
+  it('does not commit worker-less Herdr teardown when its attested CLI survives escalation', async () => {
+    const marker = pendingMarker();
+    const target: PersistentBackendTarget = {
+      backendType: 'herdr',
+      sessionName: 'shared-host',
+      agentName: 'owned-agent',
+    };
+    let now = NOW;
+    let agentExists = true;
+    const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const session: DeviceIsolationRuntimeSession = {
+      sessionId: 'herdr-workerless-cli-survivor',
+      adopted: false,
+      frozenBackend: 'herdr',
+      persistentBackendTarget: target,
+      workerPresent: false,
+      attestation: {
+        backendType: 'herdr',
+        credentialIsolated: false,
+        cli: { pid: 63003, procStart: 'herdr-cli-start' },
+        workerGeneration: 9,
+      },
+    };
+
+    setDeviceIsolationDaemonDependenciesForTest({
+      now: () => now,
+      dataDir: () => '/tmp/botmux-hardening-data',
+      listSessions: () => [session],
+      processStart: pid => (pid === process.pid
+        ? 'daemon-start'
+        : pid === 63003 ? 'herdr-cli-start' : undefined),
+      processExists: pid => pid === 63003,
+      probePersistent: () => (agentExists ? 'exists' : 'missing'),
+      killPersistent: () => { agentExists = false; },
+      closeWorker: () => { throw new Error('worker-less session must not close a worker'); },
+      signalProcess: (pid, signal) => { signals.push({ pid, signal }); },
+      readMarker: () => marker,
+      sleep: async ms => { now += ms; },
+    });
+
+    const prepared = prepareDeviceIsolationActivation({ activationVersion: 1, nonce: NONCE_A });
+    expect(prepared.status).toBe(200);
+
+    const committed = await commitDeviceIsolationActivation({
+      activationVersion: 1,
+      nonce: NONCE_A,
+      leaseId: prepared.body.leaseId as string,
+      markerSha256: digest(marker),
+    });
+
+    expect(committed).toEqual({ status: 503, body: { ok: false, error: 'teardown_unverified' } });
+    expect(agentExists).toBe(false);
+    expect(signals).toEqual(expect.arrayContaining([
+      { pid: 63003, signal: 'SIGTERM' },
+      { pid: 63003, signal: 'SIGKILL' },
+    ]));
+
+    const aborted = releaseDeviceIsolationActivation({
+      activationVersion: 1,
+      nonce: NONCE_A,
+      leaseId: prepared.body.leaseId as string,
+      abort: true,
+    });
+    expect(aborted).toMatchObject({ status: 200, body: { ok: true, aborted: true } });
+  });
+
   it('blocks backend metadata inconsistencies including riff with local resources or mismatched persistent target', () => {
     setDeviceIsolationDaemonDependenciesForTest({
       listSessions: () => [
@@ -1174,6 +1311,35 @@ describe('device-isolation daemon hardening: teardown resilience & backend consi
       { sessionId: 'riff-with-cli', blocker: 'backend_inconsistent' },
       { sessionId: 'riff-with-persistent', blocker: 'backend_inconsistent' },
       { sessionId: 'zmx-with-herdr-target', blocker: 'backend_inconsistent' },
+    ]);
+  });
+
+  it('preserves a bare riff cliPid through the runtime projection and blocks it', () => {
+    const runtime = toDeviceIsolationRuntimeSession({
+      larkAppId: 'cli_hardening',
+      worker: { pid: 59002, exitCode: null, signalCode: null },
+      workerGeneration: 1,
+      localProcessAttestation: {
+        backendType: 'riff',
+        credentialIsolated: false,
+        cliPid: 59003,
+        workerGeneration: 1,
+      },
+      session: { sessionId: 'riff-projected-bare-cli', backendType: 'riff' },
+    } as unknown as DaemonSession);
+
+    expect(runtime.attestation?.cliPid).toBe(59003);
+
+    setDeviceIsolationDaemonDependenciesForTest({
+      listSessions: () => [runtime],
+      processStart: () => undefined,
+      attestedProcessStart: () => undefined,
+      processExists: () => false,
+    });
+
+    const inventory = buildDeviceIsolationInventory();
+    expect(inventory.blockers).toEqual([
+      { sessionId: 'riff-projected-bare-cli', blocker: 'backend_inconsistent' },
     ]);
   });
 });
