@@ -1208,7 +1208,7 @@ import { parseObserveTailLines } from './services/observe-terminal-tail.js';
 import { processStuckWarningTuiKeys, shouldRearmStuckDetector } from './utils/stuck-key-guard.js';
 import { sendTuiKeySequence, submitTuiTextInput } from './utils/tui-input-delivery.js';
 import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven, type TransientSnapshot } from './utils/transient-snapshot.js';
-import { chooseWebTerminalSeed } from './utils/web-terminal-seed.js';
+import { chooseWebTerminalSeed, wrapFullHistorySeed } from './utils/web-terminal-seed.js';
 import {
   mergeHerdrWebSnapshot,
   renderHerdrWebHistory,
@@ -63793,10 +63793,11 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
               canCapture: isPipeMode && isObserveBackend(backend),
               capture: () => {
                 const frame = (backend as ObserveBackend).captureCurrentScreen();
-                // tmux pipe captures include the entire normal history. Alternate
-                // screen captures must leave the reader's normal buffer intact.
-                return backend instanceof TmuxPipeBackend && frame && !frame.startsWith('\x1b[?1049h')
-                  ? `\x1b]1989;history;0\x07${frame}` : frame;
+                // tmux pipe and hc mirrors capture the complete normal history.
+                // Replace it on reconnect instead of appending the same screen.
+                const fullHistoryCapture = backend instanceof TmuxPipeBackend
+                  || backend instanceof HcBackend;
+                return fullHistoryCapture ? wrapFullHistorySeed(frame) : frame;
               },
               scrollback,
               onError: log,
