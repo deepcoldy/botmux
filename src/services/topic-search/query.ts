@@ -103,9 +103,24 @@ function missingHitSession(hit: Pick<TopicDocument, 'kind' | 'session_id'>, sess
   return (hit.kind === 'reply' || hit.kind === 'final')
     && (hit.session_id === null || !sessions.ids.has(hit.session_id));
 }
-function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionIndex, bots: readonly BotDisplay[], hitNotes: HitNotes,
-  documents: readonly TopicDocument[], preferredTag?: { tag: string; exact: boolean },
-  relatedSessionIds?: ReadonlySet<string>): TopicSummary {
+interface ResolvedTopicSessions {
+  anchor: string;
+  sessions: Session[];
+  relatedSessions: Session[];
+  displaySessions: Session[];
+  representative: Session | undefined;
+  closed: boolean;
+}
+interface SummaryProbes {
+  earliestInboundByAnchor: Map<string, string>;
+  anchorsWithReplies: Set<string>;
+}
+function resolveTopicSessions(
+  anchor: string,
+  sessionIndex: SessionIndex,
+  documents: readonly TopicDocument[],
+  relatedSessionIds?: ReadonlySet<string>,
+): ResolvedTopicSessions {
   const sessions = sessionIndex.byAnchor.get(anchor) ?? [];
   const physicalIds = new Set(sessions.map(session => session.sessionId));
   const relatedIds = relatedSessionIds ?? new Set(documents.flatMap(doc => doc.related_session_ids ?? []));
@@ -114,16 +129,57 @@ function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionInde
     .sort((a,b) => (timeMs(b.lastMessageAt ?? b.createdAt) ?? 0)-(timeMs(a.lastMessageAt ?? a.createdAt) ?? 0) || a.sessionId.localeCompare(b.sessionId));
   const displaySessions = sessions.length ? sessions : relatedSessions;
   const representative = displaySessions[0];
+  const closed = displaySessions.length > 0 && displaySessions.every(session => session.status === 'closed');
+  return { anchor, sessions, relatedSessions, displaySessions, representative, closed };
+}
+function loadSummaryProbes(db: DatabaseSyncLike, resolvedList: readonly ResolvedTopicSessions[]): SummaryProbes {
+  const earliestInboundByAnchor = new Map<string, string>();
+  const anchorsWithReplies = new Set<string>();
+  const needEarliest: string[] = [];
+  const needReplyCheck: string[] = [];
+  for (const item of resolvedList) {
+    if (!item.representative) needEarliest.push(item.anchor);
+    if (item.closed) needReplyCheck.push(item.anchor);
+  }
+  if (needEarliest.length) {
+    const earliestRowSchema = z.object({ anchor: z.string(), text: z.string().nullable() });
+    const rows = db.prepare(`SELECT j.value AS anchor,
+      (SELECT d.text FROM docs d WHERE d.anchor=j.value AND d.kind='inbound' ORDER BY d.time_ms,d.id LIMIT 1) AS text
+      FROM json_each(?) j`).all(JSON.stringify(needEarliest));
+    for (const raw of rows) {
+      const row = earliestRowSchema.parse(raw);
+      if (row.text !== null) earliestInboundByAnchor.set(row.anchor, row.text);
+    }
+  }
+  if (needReplyCheck.length) {
+    const replyRowSchema = z.object({ anchor: z.string() });
+    const rows = db.prepare(`SELECT j.value AS anchor FROM json_each(?) j
+      WHERE EXISTS (SELECT 1 FROM docs d WHERE d.anchor=j.value AND d.kind IN ('reply','final'))
+         OR EXISTS (SELECT 1 FROM docs d WHERE d.anchor=j.value AND d.kind='group' AND d.sender_type IN ('bot','app'))`)
+      .all(JSON.stringify(needReplyCheck));
+    for (const raw of rows) {
+      anchorsWithReplies.add(replyRowSchema.parse(raw).anchor);
+    }
+  }
+  return { earliestInboundByAnchor, anchorsWithReplies };
+}
+function summary(
+  resolved: ResolvedTopicSessions,
+  bots: readonly BotDisplay[],
+  hitNotes: HitNotes,
+  probes: SummaryProbes,
+  preferredTag?: { tag: string; exact: boolean },
+): TopicSummary {
+  const { anchor, sessions, relatedSessions, displaySessions, representative, closed } = resolved;
   const scope = representative?.scope ?? (anchor.startsWith('oc_') ? 'chat' : 'thread');
   const chatId = representative?.chatId ?? (scope === 'chat' ? anchor : null);
   const bot = bots.find(item => item.larkAppId === representative?.larkAppId);
   const threadId = representative?.larkThreadId;
-  const earliest = representative ? undefined : db.prepare("SELECT text FROM docs WHERE anchor=? AND kind='inbound' ORDER BY time_ms,id LIMIT 1").get(anchor);
-  const title = representative?.title || (earliest ? z.object({ text: z.string() }).parse(earliest).text : anchor);
+  const earliestText = representative ? undefined : probes.earliestInboundByAnchor.get(anchor);
+  const title = representative?.title || (earliestText !== undefined ? earliestText : anchor);
   const notes: string[] = [];
   if (!displaySessions.length || hitNotes.metaMissing) notes.push('meta_missing');
-  const closed = displaySessions.length > 0 && displaySessions.every(session => session.status === 'closed');
-  if (closed && !db.prepare("SELECT 1 FROM docs WHERE anchor=? AND (kind IN ('reply','final') OR (kind='group' AND sender_type IN ('bot','app'))) LIMIT 1").get(anchor)) {
+  if (closed && !probes.anchorsWithReplies.has(anchor)) {
     notes.push('replies_removed_on_close');
   }
   if (hitNotes.replyTruncated) notes.push('reply_truncated');
@@ -168,8 +224,12 @@ export interface TopicSearchOptions {
 export function resolveTagAnchors(db: DatabaseSyncLike, tag: string, exactTag = false,
   visibleSessionIds?: ReadonlySet<string>, liveSessions: readonly Session[] = []): Set<string> {
   if (visibleSessionIds?.size === 0) return new Set();
-  const params: unknown[] = [tag];
-  let sql = `SELECT DISTINCT anchor,session_id FROM topic_tags WHERE ${exactTag ? 'tag_path' : 'tag_prefix'}=?`;
+  // Every tag_path is also stored as its own tag_prefix, so constraining
+  // tag_prefix first lets exactTag use ix_topic_tags_prefix instead of scanning.
+  const params: unknown[] = exactTag ? [tag, tag] : [tag];
+  let sql = exactTag
+    ? 'SELECT DISTINCT anchor,session_id FROM topic_tags WHERE tag_prefix=? AND tag_path=?'
+    : 'SELECT DISTINCT anchor,session_id FROM topic_tags WHERE tag_prefix=?';
   if (visibleSessionIds) {
     sql += ' AND session_id IN (SELECT value FROM json_each(?))';
     params.push(JSON.stringify([...visibleSessionIds]));
@@ -406,11 +466,14 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       if (group) group.push(doc); else fullByAnchor.set(doc.anchor, [doc]);
     }
     const relatedByAnchor = collectDocumentRelatedSessionIds(db, fullDocs);
-    const results: TopicResult[] = selected.map(({ anchor }) => {
+    const resolvedTopics = selected.map(({ anchor }) =>
+      resolveTopicSessions(anchor, sessions, fullByAnchor.get(anchor) ?? [], relatedByAnchor.get(anchor) ?? new Set()));
+    const probes = loadSummaryProbes(db, resolvedTopics);
+    const preferredTag = request.tag ? { tag: request.tag, exact: request.exactTag } : undefined;
+    const results: TopicResult[] = resolvedTopics.map(resolved => {
+      const { anchor } = resolved;
       const info = hitInfo.get(anchor) ?? { count: 0, notes: { metaMissing: false, replyTruncated: false }, ids: [] };
-      const topic = summary(db,anchor,sessions,bots,info.notes,fullByAnchor.get(anchor) ?? [],
-        request.tag ? { tag: request.tag, exact: request.exactTag } : undefined,
-        relatedByAnchor.get(anchor) ?? new Set());
+      const topic = summary(resolved, bots, info.notes, probes, preferredTag);
       const byId = new Map((fullByAnchor.get(anchor) ?? []).map(doc => [doc.id, doc]));
       const hits = info.ids.map(id => byId.get(id)!).filter(Boolean);
       return { ...topic,hits: { count: info.count,items: hits.map(doc => ({
@@ -438,7 +501,7 @@ export function showTopic(dataDir: string, target: string, limit = 200, provided
   const db = openTopicIndex(dataDir,{ readOnly: true });
   try {
     const direct = db.prepare('SELECT anchor FROM docs WHERE anchor=? LIMIT 1').get(target);
-    const found = direct ?? db.prepare('SELECT anchor FROM docs WHERE message_id=? ORDER BY anchor LIMIT 1').get(target);
+    const found = direct ?? db.prepare('SELECT anchor FROM docs WHERE message_id=? AND message_id IS NOT NULL ORDER BY anchor LIMIT 1').get(target);
     if (!found) return undefined;
     const anchor = z.object({ anchor: z.string() }).parse(found).anchor;
     const rows = hydrateDocumentRelations(db, db.prepare(`SELECT * FROM docs WHERE anchor=? ORDER BY time_ms,
@@ -449,7 +512,9 @@ export function showTopic(dataDir: string, target: string, limit = 200, provided
       metaMissing: rows.some(doc => missingHitSession(doc, sessions)),
       replyTruncated: rows.some(doc => doc.kind === 'reply' && doc.text.endsWith('…')),
     };
-    return { topic: summary(db,anchor,sessions,configuredBots(providedBots),notes,rows),
+    const resolved = resolveTopicSessions(anchor, sessions, rows);
+    const probes = loadSummaryProbes(db, [resolved]);
+    return { topic: summary(resolved, configuredBots(providedBots), notes, probes),
       documents: rows.slice(0,limit),truncated: rows.length > limit };
   } finally { db.close(); }
 }

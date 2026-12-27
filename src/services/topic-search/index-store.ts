@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { z } from 'zod';
-import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../sqlite-compat.js';
+import { openDatabaseSyncOrThrow, type DatabaseSyncLike, type StatementLike } from '../sqlite-compat.js';
 import type { Session } from '../../types.js';
 import { enumerateSources, readJsonlPage, readTopicSession, readTopicSessions, sessionQueueAnchor,
   sourceRevision, type SourceFile, type SourceKind, type SourceRevision, type SourceStatus } from './sources.js';
@@ -14,7 +14,7 @@ import { entrySchema, docSchema, finalEntry, groupEntry, inboundEntry, kindPrior
   type Entry, type TopicDocument, type AnchorLookup } from './documents.js';
 
 const APPLICATION_ID = 0x42545331;
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const TABLES = ['sync_meta', 'sources', 'gc_chat_state', 'gc_pending', 'entries', 'source_sessions', 'docs', 'recalled',
   'session_tags', 'topic_tags',
   'docs_fts', 'docs_fts_data', 'docs_fts_idx', 'docs_fts_docsize', 'docs_fts_config',
@@ -88,6 +88,33 @@ function migrateV6ToV7(db: DatabaseSyncLike): void {
   db.exec('PRAGMA user_version=7');
 }
 
+const V8_INDEXES = `
+CREATE INDEX IF NOT EXISTS ix_docs_message_id ON docs(message_id,anchor) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_docs_time_ms ON docs(time_ms DESC,id);
+CREATE INDEX IF NOT EXISTS ix_docs_anchor_kind_time ON docs(anchor,kind,sender_type,time_ms,id);
+CREATE INDEX IF NOT EXISTS ix_entries_group_chat_id ON entries(source_path,json_extract(source_key,'$[0]'),id) WHERE kind='group';
+CREATE INDEX IF NOT EXISTS ix_entries_reanchor ON entries(anchor_explicit,kind,session_id,anchor) WHERE kind IN ('reply','final') AND session_id IS NOT NULL AND anchor_explicit=0;`;
+
+function migrateV7ToV8(db: DatabaseSyncLike): void {
+  db.exec(V8_INDEXES);
+  db.exec('PRAGMA user_version=8');
+}
+
+const preparedStatementCache = new WeakMap<DatabaseSyncLike, Map<string, StatementLike>>();
+function prepareCached(db: DatabaseSyncLike, sql: string): StatementLike {
+  let cache = preparedStatementCache.get(db);
+  if (!cache) {
+    cache = new Map();
+    preparedStatementCache.set(db, cache);
+  }
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+
 /** Canonical tag paths use trimmed, whitespace-normalized segments. Invalid
  * persisted values are ignored rather than broadening a visibility query. */
 export function normalizeTopicTagPath(path: unknown): string | undefined {
@@ -122,6 +149,7 @@ CREATE INDEX ix_source_sessions_session ON source_sessions(session_id,source_pat
 CREATE TABLE docs(id INTEGER PRIMARY KEY,anchor TEXT NOT NULL,dedup_key TEXT NOT NULL,kind TEXT NOT NULL,sources TEXT NOT NULL,
  message_id TEXT,session_id TEXT,lark_app_id TEXT,sender_type TEXT,sender_id TEXT,sender_name TEXT,time_ms INTEGER,text TEXT NOT NULL,UNIQUE(anchor,dedup_key)) STRICT;
 CREATE INDEX ix_docs_dedup ON docs(dedup_key);
+${V8_INDEXES}
 CREATE TABLE recalled(source_path TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(source_path,message_id)) STRICT;
 CREATE INDEX ix_recalled_message ON recalled(message_id);
 CREATE TABLE session_tags(source_path TEXT NOT NULL,session_id TEXT NOT NULL,anchor TEXT NOT NULL,tag_path TEXT NOT NULL,tag_prefix TEXT NOT NULL,
@@ -257,11 +285,16 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
     indexTransaction(db, () => {
       validateIdentity(db);
       const currentVersion = version(db);
-      if (currentVersion === 5) {
-        migratedLegacyRelations = migrateV5ToV6(db);
-      }
-      if (currentVersion === 5 || currentVersion === 6) {
-        migrateV6ToV7(db);
+      if (currentVersion >= 5 && currentVersion < SCHEMA_VERSION) {
+        if (currentVersion === 5) {
+          migratedLegacyRelations = migrateV5ToV6(db);
+        }
+        if (currentVersion <= 6) {
+          migrateV6ToV7(db);
+        }
+        if (currentVersion <= 7) {
+          migrateV7ToV8(db);
+        }
       } else if (currentVersion !== SCHEMA_VERSION) {
         db.exec(DROP_SHORT_WRITE_GUARDS);
         db.exec('DROP TABLE IF EXISTS docs_fts');
@@ -287,13 +320,14 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
         try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay); } catch { /* Retry even if synchronous sleep is unavailable. */ }
       }
     }
-    db.exec('PRAGMA synchronous=FULL');
+    // Derived search index in WAL mode: NORMAL stays corruption-safe without per-transaction fsync amplification.
+    db.exec('PRAGMA synchronous=NORMAL');
     return db;
   } catch (error) { db.close(); throw error; }
 }
 
 function storedSource(db: DatabaseSyncLike, path: string): StoredSource | undefined {
-  const row = db.prepare('SELECT * FROM sources WHERE path=?').get(path);
+  const row = prepareCached(db, 'SELECT * FROM sources WHERE path=?').get(path);
   return row ? sourceSchema.parse(row) : undefined;
 }
 export function sameRevision(stored: StoredSource | undefined, current: SourceRevision): boolean {
@@ -307,7 +341,7 @@ function replaced(stored: StoredSource | undefined, current: SourceRevision): bo
 function saveSource(db: DatabaseSyncLike, source: SourceFile, revision: SourceRevision, progress: {
   offset?: number; seq?: number; updatedAt?: number; fingerprint?: string | null; complete: boolean;
 }): void {
-  db.prepare(`INSERT INTO sources(path,kind,dev,ino,size,mtime_ms,wal_size,wal_mtime_ms,offset,cursor_seq,cursor_updated_at,cursor_fingerprint)
+  prepareCached(db, `INSERT INTO sources(path,kind,dev,ino,size,mtime_ms,wal_size,wal_mtime_ms,offset,cursor_seq,cursor_updated_at,cursor_fingerprint)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET kind=excluded.kind,dev=excluded.dev,ino=excluded.ino,
     size=excluded.size,mtime_ms=excluded.mtime_ms,wal_size=excluded.wal_size,wal_mtime_ms=excluded.wal_mtime_ms,
     offset=excluded.offset,cursor_seq=excluded.cursor_seq,cursor_updated_at=excluded.cursor_updated_at,cursor_fingerprint=excluded.cursor_fingerprint`)
@@ -317,17 +351,17 @@ function saveSource(db: DatabaseSyncLike, source: SourceFile, revision: SourceRe
 }
 
 function touchEntry(db: DatabaseSyncLike, sourcePath: string, sourceKey: string, touched: Set<string>): void {
-  const old = db.prepare('SELECT dedup_key FROM entries WHERE source_path=? AND source_key=?').get(sourcePath, sourceKey);
+  const old = prepareCached(db, 'SELECT dedup_key FROM entries WHERE source_path=? AND source_key=?').get(sourcePath, sourceKey);
   if (old) touched.add(z.object({ dedup_key: z.string() }).parse(old).dedup_key);
 }
 function removeEntry(db: DatabaseSyncLike, sourcePath: string, sourceKey: string, touched: Set<string>): void {
   touchEntry(db, sourcePath, sourceKey, touched);
-  db.prepare('DELETE FROM entries WHERE source_path=? AND source_key=?').run(sourcePath, sourceKey);
+  prepareCached(db, 'DELETE FROM entries WHERE source_path=? AND source_key=?').run(sourcePath, sourceKey);
 }
 function putEntry(db: DatabaseSyncLike, entry: Entry, touched: Set<string>): void {
   touchEntry(db, entry.source_path, entry.source_key, touched);
   touched.add(entry.dedup_key);
-  db.prepare(`INSERT INTO entries(source_path,source_key,kind,anchor,dedup_key,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,anchor_explicit)
+  prepareCached(db, `INSERT INTO entries(source_path,source_key,kind,anchor,dedup_key,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text,anchor_explicit)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path,source_key) DO UPDATE SET kind=excluded.kind,anchor=excluded.anchor,
     dedup_key=excluded.dedup_key,message_id=excluded.message_id,session_id=excluded.session_id,lark_app_id=excluded.lark_app_id,
     sender_type=excluded.sender_type,sender_id=excluded.sender_id,sender_name=excluded.sender_name,time_ms=excluded.time_ms,text=excluded.text,
@@ -336,40 +370,40 @@ function putEntry(db: DatabaseSyncLike, entry: Entry, touched: Set<string>): voi
       entry.lark_app_id,entry.sender_type,entry.sender_id,entry.sender_name,entry.time_ms,entry.text,entry.anchor_explicit);
 }
 function removeSource(db: DatabaseSyncLike, path: string, touched: Set<string>): void {
-  for (const raw of db.prepare('SELECT dedup_key FROM entries WHERE source_path=? UNION SELECT message_id AS dedup_key FROM recalled WHERE source_path=?').all(path,path)) {
+  for (const raw of prepareCached(db, 'SELECT dedup_key FROM entries WHERE source_path=? UNION SELECT message_id AS dedup_key FROM recalled WHERE source_path=?').all(path,path)) {
     touched.add(z.object({ dedup_key: z.string() }).parse(raw).dedup_key);
   }
-  for (const table of ['entries','source_sessions','gc_chat_state','gc_pending','recalled','session_tags','topic_tags']) db.prepare(`DELETE FROM ${table} WHERE source_path=?`).run(path);
-  db.prepare('DELETE FROM sources WHERE path=?').run(path);
+  for (const table of ['entries','source_sessions','gc_chat_state','gc_pending','recalled','session_tags','topic_tags']) prepareCached(db, `DELETE FROM ${table} WHERE source_path=?`).run(path);
+  prepareCached(db, 'DELETE FROM sources WHERE path=?').run(path);
 }
 function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): void {
   if (!touched.size) return;
   const keys = JSON.stringify([...touched]);
   const existing = new Map<string, TopicDocument[]>();
-  for (const raw of db.prepare('SELECT * FROM docs WHERE dedup_key IN (SELECT value FROM json_each(?))').all(keys)) {
+  for (const raw of prepareCached(db, 'SELECT * FROM docs WHERE dedup_key IN (SELECT value FROM json_each(?))').all(keys)) {
     const doc = docSchema.parse(raw);
     const group = existing.get(doc.dedup_key);
     if (group) group.push(doc); else existing.set(doc.dedup_key,[doc]);
   }
   const groups = new Map<string,Entry[]>();
-  for (const raw of db.prepare('SELECT * FROM entries WHERE dedup_key IN (SELECT value FROM json_each(?)) ORDER BY source_path,source_key').all(keys)) {
+  for (const raw of prepareCached(db, 'SELECT * FROM entries WHERE dedup_key IN (SELECT value FROM json_each(?)) ORDER BY source_path,source_key').all(keys)) {
     const entry = entrySchema.parse(raw);
     const group = groups.get(entry.dedup_key);
     if (group) group.push(entry); else groups.set(entry.dedup_key,[entry]);
   }
-  const isRecalled = db.prepare('SELECT 1 FROM recalled WHERE message_id=? LIMIT 1');
-  const deleteFts = db.prepare("INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)");
-  const deleteShort = db.prepare("DELETE FROM docs_short WHERE rowid=?");
-  const insertShort = db.prepare('INSERT INTO docs_short(rowid,tokens) VALUES(?,?)');
-  const deleteDoc = db.prepare('DELETE FROM docs WHERE id=?');
-  const updateDoc = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
+  const isRecalled = prepareCached(db, 'SELECT 1 FROM recalled WHERE message_id=? LIMIT 1');
+  const deleteFts = prepareCached(db, "INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)");
+  const deleteShort = prepareCached(db, "DELETE FROM docs_short WHERE rowid=?");
+  const insertShort = prepareCached(db, 'INSERT INTO docs_short(rowid,tokens) VALUES(?,?)');
+  const deleteDoc = prepareCached(db, 'DELETE FROM docs WHERE id=?');
+  const updateDoc = prepareCached(db, `UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
     sender_type=?,sender_id=?,sender_name=?,time_ms=? WHERE id=?`);
-  const updateDocWithText = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
+  const updateDocWithText = prepareCached(db, `UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
     sender_type=?,sender_id=?,sender_name=?,time_ms=?,text=? WHERE id=?`);
-  const nextDocId = db.prepare('SELECT COALESCE(MAX(id),0)+1 AS id FROM docs');
-  const insertDoc = db.prepare(`INSERT INTO docs(id,anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text)
+  const nextDocId = prepareCached(db, 'SELECT COALESCE(MAX(id),0)+1 AS id FROM docs');
+  const insertDoc = prepareCached(db, `INSERT INTO docs(id,anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-  const insertFts = db.prepare('INSERT INTO docs_fts(rowid,text) VALUES(?,?)');
+  const insertFts = prepareCached(db, 'INSERT INTO docs_fts(rowid,text) VALUES(?,?)');
   const deleteDocument = (doc: TopicDocument): void => {
     deleteFts.run(doc.id,doc.text);
     deleteShort.run(doc.id);
@@ -542,19 +576,21 @@ export interface SyncResult {
 }
 
 function applyGroupChanges(db: DatabaseSyncLike, source: SourceFile, changes: readonly GroupChange[], touched: Set<string>): void {
+  const upsertPending = prepareCached(db, `INSERT INTO gc_pending(source_path,seq,reason,anchor) VALUES(?,?,?,?)
+    ON CONFLICT(source_path,seq) DO UPDATE SET reason=excluded.reason,anchor=excluded.anchor
+    WHERE gc_pending.reason<>excluded.reason OR gc_pending.anchor IS NOT excluded.anchor`);
+  const deletePending = prepareCached(db, 'DELETE FROM gc_pending WHERE source_path=? AND seq=?');
+  const insertRecalled = prepareCached(db, 'INSERT OR IGNORE INTO recalled(source_path,message_id) VALUES(?,?)');
   for (const change of changes) {
     const value = change.value;
     const key = JSON.stringify([value.chatId,value.messageId]);
     if (change.kind === 'pending') {
       removeEntry(db,source.relativePath,key,touched);
-      db.prepare(`INSERT INTO gc_pending(source_path,seq,reason,anchor) VALUES(?,?,?,?)
-        ON CONFLICT(source_path,seq) DO UPDATE SET reason=excluded.reason,anchor=excluded.anchor
-        WHERE gc_pending.reason<>excluded.reason OR gc_pending.anchor IS NOT excluded.anchor`)
-        .run(source.relativePath,value.seq,change.reason,value.anchor);
+      upsertPending.run(source.relativePath,value.seq,change.reason,value.anchor);
     } else {
-      db.prepare('DELETE FROM gc_pending WHERE source_path=? AND seq=?').run(source.relativePath,value.seq);
+      deletePending.run(source.relativePath,value.seq);
       if (change.kind === 'recall') {
-        db.prepare('INSERT OR IGNORE INTO recalled(source_path,message_id) VALUES(?,?)').run(source.relativePath,value.messageId);
+        insertRecalled.run(source.relativePath,value.messageId);
         touched.add(value.messageId);
         removeEntry(db,source.relativePath,key,touched);
       } else putEntry(db,groupEntry(source,value),touched);
@@ -563,7 +599,7 @@ function applyGroupChanges(db: DatabaseSyncLike, source: SourceFile, changes: re
 }
 
 function syncTitles(db: DatabaseSyncLike, source: SourceFile, sessions: readonly Session[], touched: Set<string>): void {
-  const previous = new Map(db.prepare("SELECT * FROM entries WHERE source_path=? AND kind='title'").all(source.relativePath)
+  const previous = new Map(prepareCached(db, "SELECT * FROM entries WHERE source_path=? AND kind='title'").all(source.relativePath)
     .map(raw => { const entry = entrySchema.parse(raw); return [entry.source_key,entry] as const; }));
   for (const session of sessions) {
     if (!session.title?.trim()) continue;
@@ -576,19 +612,20 @@ function syncTitles(db: DatabaseSyncLike, source: SourceFile, sessions: readonly
 }
 
 function syncSessionTags(db: DatabaseSyncLike, source: SourceFile, sessions: readonly Session[]): void {
-  const previous = new Map(db.prepare("SELECT session_id,anchor,tag_path,seq FROM session_tags WHERE source_path=? AND tag_path=tag_prefix")
+  const previous = new Map(prepareCached(db, "SELECT session_id,anchor,tag_path,seq FROM session_tags WHERE source_path=? AND tag_path=tag_prefix")
     .all(source.relativePath).map(raw => {
       const row = z.object({ session_id: z.string(), anchor: z.string(), tag_path: z.string(), seq: z.number() }).parse(raw);
       return [row.session_id, row] as const;
     }));
+  const deleteSessionTag = prepareCached(db, 'DELETE FROM session_tags WHERE source_path=? AND session_id=?');
+  const deleteTopicTag = prepareCached(db, 'DELETE FROM topic_tags WHERE source_path=? AND session_id=?');
   const remove = (sessionId: string): void => {
-    for (const table of ['session_tags', 'topic_tags']) {
-      db.prepare(`DELETE FROM ${table} WHERE source_path=? AND session_id=?`).run(source.relativePath, sessionId);
-    }
+    deleteSessionTag.run(source.relativePath, sessionId);
+    deleteTopicTag.run(source.relativePath, sessionId);
   };
-  const insert = db.prepare(`INSERT INTO session_tags(source_path,session_id,anchor,tag_path,tag_prefix,seq) VALUES(?,?,?,?,?,?)
+  const insert = prepareCached(db, `INSERT INTO session_tags(source_path,session_id,anchor,tag_path,tag_prefix,seq) VALUES(?,?,?,?,?,?)
     ON CONFLICT(source_path,session_id,tag_prefix) DO UPDATE SET anchor=excluded.anchor,tag_path=excluded.tag_path,seq=excluded.seq`);
-  const project = db.prepare(`INSERT INTO topic_tags(source_path,session_id,anchor,tag_path,tag_prefix,seq) VALUES(?,?,?,?,?,?)
+  const project = prepareCached(db, `INSERT INTO topic_tags(source_path,session_id,anchor,tag_path,tag_prefix,seq) VALUES(?,?,?,?,?,?)
     ON CONFLICT(source_path,session_id,tag_prefix) DO UPDATE SET anchor=excluded.anchor,tag_path=excluded.tag_path,seq=excluded.seq`);
   for (const session of sessions) {
     const tagPath = normalizeTopicTagPath(session.sessionTag?.selection?.path);
@@ -611,7 +648,7 @@ function syncSessionTags(db: DatabaseSyncLike, source: SourceFile, sessions: rea
 function reanchorEntries(db: DatabaseSyncLike, sessions: ReadonlyMap<string,Session | undefined>): void {
   const touched = new Set<string>();
   const changes = new Map<string,string>();
-  for (const raw of db.prepare("SELECT DISTINCT session_id,anchor FROM entries WHERE kind IN ('reply','final') AND session_id IS NOT NULL AND anchor_explicit=0").all()) {
+  for (const raw of prepareCached(db, "SELECT DISTINCT session_id,anchor FROM entries WHERE kind IN ('reply','final') AND session_id IS NOT NULL AND anchor_explicit=0").all()) {
     const { session_id: id,anchor: previous } = z.object({ session_id: z.string(),anchor: z.string() }).parse(raw);
     const session = sessions.get(id);
     if (!session) continue;
@@ -619,9 +656,10 @@ function reanchorEntries(db: DatabaseSyncLike, sessions: ReadonlyMap<string,Sess
     if (anchor !== previous) changes.set(id,anchor);
   }
   if (!changes.size) return;
+  const updateAnchor = prepareCached(db, `UPDATE entries SET anchor=? WHERE session_id=? AND kind IN ('reply','final')
+    AND session_id IS NOT NULL AND anchor_explicit=0 AND anchor<>? RETURNING dedup_key`);
   for (const [id,anchor] of changes) {
-    for (const row of db.prepare(`UPDATE entries SET anchor=? WHERE session_id=? AND kind IN ('reply','final') AND anchor_explicit=0
-      AND anchor<>? RETURNING dedup_key`).all(anchor,id,anchor)) touched.add(z.object({ dedup_key: z.string() }).parse(row).dedup_key);
+    for (const row of updateAnchor.all(anchor,id,anchor)) touched.add(z.object({ dedup_key: z.string() }).parse(row).dedup_key);
   }
   mergeDocuments(db,touched);
 }
@@ -633,51 +671,76 @@ function syncSourceSessionsForPath(
 ): void {
   const desired = new Set(sessions.map(session => session.sessionId));
   const existing = new Set(
-    db.prepare('SELECT session_id FROM source_sessions WHERE source_path=?')
+    prepareCached(db, 'SELECT session_id FROM source_sessions WHERE source_path=?')
       .all(sourcePath)
       .map(raw => z.object({ session_id: z.string() }).parse(raw).session_id),
   );
-  const insert = db.prepare('INSERT OR IGNORE INTO source_sessions(source_path,session_id) VALUES(?,?)');
+  const insert = prepareCached(db, 'INSERT OR IGNORE INTO source_sessions(source_path,session_id) VALUES(?,?)');
   for (const id of desired) {
     if (!existing.has(id)) insert.run(sourcePath, id);
   }
   if (allowDelete) {
-    const remove = db.prepare('DELETE FROM source_sessions WHERE source_path=? AND session_id=?');
+    const remove = prepareCached(db, 'DELETE FROM source_sessions WHERE source_path=? AND session_id=?');
     for (const id of existing) {
       if (!desired.has(id)) remove.run(sourcePath, id);
     }
   }
 }
-function hasInboundAppMismatch(db: DatabaseSyncLike, sourcePath: string, appId: string | null): boolean {
-  if (appId === null) {
-    return !!db.prepare("SELECT 1 FROM entries WHERE kind='inbound' AND source_path=? AND lark_app_id IS NOT NULL LIMIT 1")
-      .get(sourcePath);
-  }
-  return !!db.prepare("SELECT 1 FROM entries WHERE kind='inbound' AND source_path=? AND (lark_app_id IS NULL OR lark_app_id<? OR lark_app_id>?) LIMIT 1")
-    .get(sourcePath, appId, appId);
-}
 function refreshInboundRelations(db: DatabaseSyncLike, lookupAnchor: AnchorLookup, unreadableAppIds: readonly string[]): void {
   // source_sessions may span apps. Freeze the whole refresh whenever any
   // store is unreadable so a healthy app cannot erase an unreadable app's IDs.
   if (unreadableAppIds.length) return;
-  const queuePaths = db.prepare("SELECT path FROM sources WHERE kind='queue'").all()
+  const queuePaths = prepareCached(db, "SELECT path FROM sources WHERE kind='queue'").all()
     .map(raw => z.object({ path: z.string() }).parse(raw).path);
   const queuePathSet = new Set(queuePaths);
-  for (const raw of db.prepare('SELECT DISTINCT source_path FROM source_sessions').all()) {
-    const sourcePath = z.object({ source_path: z.string() }).parse(raw).source_path;
-    if (!queuePathSet.has(sourcePath)) db.prepare('DELETE FROM source_sessions WHERE source_path=?').run(sourcePath);
+
+  const existingSessionsByPath = new Map<string, Set<string>>();
+  const sourceSessionRowSchema = z.object({ source_path: z.string(), session_id: z.string() });
+  for (const raw of prepareCached(db, 'SELECT source_path,session_id FROM source_sessions').all()) {
+    const row = sourceSessionRowSchema.parse(raw);
+    let set = existingSessionsByPath.get(row.source_path);
+    if (!set) { set = new Set(); existingSessionsByPath.set(row.source_path, set); }
+    set.add(row.session_id);
   }
+  const deleteSourcePath = prepareCached(db, 'DELETE FROM source_sessions WHERE source_path=?');
+  for (const sourcePath of existingSessionsByPath.keys()) {
+    if (!queuePathSet.has(sourcePath)) deleteSourcePath.run(sourcePath);
+  }
+
+  const inboundAppsByPath = new Map<string, Set<string | null>>();
+  const inboundAppRowSchema = z.object({ source_path: z.string(), lark_app_id: z.string().nullable() });
+  for (const raw of prepareCached(db,
+    "SELECT DISTINCT source_path,lark_app_id FROM entries INDEXED BY ix_entries_inbound_app WHERE kind='inbound'").all()) {
+    const row = inboundAppRowSchema.parse(raw);
+    let set = inboundAppsByPath.get(row.source_path);
+    if (!set) { set = new Set(); inboundAppsByPath.set(row.source_path, set); }
+    set.add(row.lark_app_id);
+  }
+
   const touched = new Set<string>();
-  const updateApp = db.prepare("UPDATE entries SET lark_app_id=? WHERE kind='inbound' AND source_path=? AND lark_app_id IS NOT ? RETURNING dedup_key");
+  const insertSession = prepareCached(db, 'INSERT OR IGNORE INTO source_sessions(source_path,session_id) VALUES(?,?)');
+  const deleteSession = prepareCached(db, 'DELETE FROM source_sessions WHERE source_path=? AND session_id=?');
+  const updateApp = prepareCached(db, "UPDATE entries SET lark_app_id=? WHERE kind='inbound' AND source_path=? AND lark_app_id IS NOT ? RETURNING dedup_key");
+  const dedupKeySchema = z.object({ dedup_key: z.string() });
   for (const sourcePath of queuePaths) {
     if (!sourcePath.startsWith('queues/') || !sourcePath.endsWith('.jsonl')) continue;
     const anchor = sourcePath.slice('queues/'.length,-'.jsonl'.length);
     const sessions = lookupAnchor(anchor);
-    syncSourceSessionsForPath(db, sourcePath, sessions, true);
+    const existing = existingSessionsByPath.get(sourcePath);
+    const desired = new Set(sessions.map(session => session.sessionId));
+    for (const id of desired) {
+      if (!existing?.has(id)) insertSession.run(sourcePath, id);
+    }
+    if (existing) {
+      for (const id of existing) {
+        if (!desired.has(id)) deleteSession.run(sourcePath, id);
+      }
+    }
     const appId = sessions[0]?.larkAppId ?? null;
-    if (!hasInboundAppMismatch(db, sourcePath, appId)) continue;
+    const existingApps = inboundAppsByPath.get(sourcePath);
+    if (!existingApps || (existingApps.size === 1 && existingApps.has(appId))) continue;
     for (const raw of updateApp.all(appId, sourcePath, appId)) {
-      touched.add(z.object({ dedup_key: z.string() }).parse(raw).dedup_key);
+      touched.add(dedupKeySchema.parse(raw).dedup_key);
     }
   }
   mergeDocuments(db,touched);
@@ -914,7 +977,7 @@ async function finishGroupSync(db: DatabaseSyncLike, source: SourceFile, revisio
   let afterPending = -1;
   while (!stop()) {
     const count = indexTransaction(db, () => {
-      const rows = db.prepare(`SELECT seq FROM gc_pending WHERE source_path=? AND seq>?
+      const rows = prepareCached(db, `SELECT seq FROM gc_pending WHERE source_path=? AND seq>?
         AND (reason='unverified_card' OR (? AND reason='no_session')) ORDER BY seq LIMIT 2000`).all(source.relativePath,afterPending,sessionsChanged ? 1 : 0)
         .map(raw => z.object({ seq: z.number() }).parse(raw).seq);
       if (!rows.length) return 0;
@@ -922,7 +985,8 @@ async function finishGroupSync(db: DatabaseSyncLike, source: SourceFile, revisio
       if (page.status !== 'ready' && page.status !== 'empty') { discardUnavailable(page.status); return 0; }
       const touched = new Set<string>();
       const returned = new Set(page.changes.map(change => change.value.seq));
-      for (const seq of rows) if (!returned.has(seq)) db.prepare('DELETE FROM gc_pending WHERE source_path=? AND seq=?').run(source.relativePath,seq);
+      const deletePending = prepareCached(db, 'DELETE FROM gc_pending WHERE source_path=? AND seq=?');
+      for (const seq of rows) if (!returned.has(seq)) deletePending.run(source.relativePath,seq);
       applyGroupChanges(db,source,page.changes,touched); mergeDocuments(db,touched);
       result.malformedLines += page.malformedLines;
       afterPending = rows[rows.length-1];
@@ -937,12 +1001,12 @@ async function finishGroupSync(db: DatabaseSyncLike, source: SourceFile, revisio
     indexTransaction(db, () => discardUnavailable(heads.status)); return;
   }
   for (const chat of heads.chats) {
-    const old = db.prepare('SELECT pruned_count FROM gc_chat_state WHERE source_path=? AND chat_id=?').get(source.relativePath,chat.chatId);
+    const old = prepareCached(db, 'SELECT pruned_count FROM gc_chat_state WHERE source_path=? AND chat_id=?').get(source.relativePath,chat.chatId);
     if (old && z.object({ pruned_count: z.number() }).parse(old).pruned_count === chat.prunedCount) continue;
     let afterId = 0;
     while (!stop()) {
       const count = indexTransaction(db, () => {
-        const rows = db.prepare(`SELECT id,source_key,message_id FROM entries WHERE source_path=? AND kind='group'
+        const rows = prepareCached(db, `SELECT id,source_key,message_id FROM entries WHERE source_path=? AND kind='group'
           AND json_extract(source_key,'$[0]')=? AND id>? ORDER BY id LIMIT 2000`).all(source.relativePath,chat.chatId,afterId)
           .map(raw => z.object({ id: z.number(), source_key: z.string(), message_id: z.string() }).parse(raw));
         if (!rows.length) return 0;
@@ -957,7 +1021,7 @@ async function finishGroupSync(db: DatabaseSyncLike, source: SourceFile, revisio
       await setImmediate();
     }
     if (stop() || unavailable) return;
-    indexTransaction(db, () => db.prepare(`INSERT INTO gc_chat_state(source_path,chat_id,pruned_count) VALUES(?,?,?)
+    indexTransaction(db, () => prepareCached(db, `INSERT INTO gc_chat_state(source_path,chat_id,pruned_count) VALUES(?,?,?)
       ON CONFLICT(source_path,chat_id) DO UPDATE SET pruned_count=excluded.pruned_count`).run(source.relativePath,chat.chatId,chat.prunedCount));
   }
   indexTransaction(db, () => {

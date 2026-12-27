@@ -716,7 +716,7 @@ describe('short-word index and v6 migration', () => {
     const noRead = vi.spyOn(sourceReaders, 'enumerateSources');
     const upgraded = openTopicIndex(dataDir);
     try {
-      expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
+      expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 8 });
       expect(upgraded.prepare('SELECT rowid FROM docs_short WHERE docs_short MATCH ?').all('wai')).toHaveLength(1);
       expect(noRead).not.toHaveBeenCalled();
     } finally { upgraded.close(); }

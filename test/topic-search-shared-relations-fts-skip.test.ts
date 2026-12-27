@@ -229,7 +229,7 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     // Automatic in-place migration on writable open — no syncTopicIndex required.
     const migrated = openTopicIndex(dataDir);
     try {
-      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
+      expect(migrated.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 8 });
       const entryCols = migrated.prepare('PRAGMA table_info(entries)').all()
         .map(raw => z.object({ name: z.string() }).parse(raw).name);
       const docCols = migrated.prepare('PRAGMA table_info(docs)').all()
@@ -251,7 +251,7 @@ describe('topic search shared session relations and FTS skip (#4873)', () => {
     // Second open is idempotent.
     const reopened = openTopicIndex(dataDir);
     try {
-      expect(reopened.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
+      expect(reopened.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 8 });
     } finally {
       reopened.close();
     }
