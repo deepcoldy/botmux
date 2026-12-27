@@ -7220,7 +7220,12 @@ const server = createServer(async (req, res) => {
           manager: 'unknown',
         });
       }
-      if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      // Re-check after the awaited version lookup above: an async update can
+      // reserve an operation in that window. Check-and-set is synchronous, so
+      // no reservation can interleave before the lock wait starts.
+      if (updateInFlight || updateOperations.isRunning) {
+        return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      }
       updateInFlight = true;
 
       let acquired = false;
@@ -7400,6 +7405,16 @@ const server = createServer(async (req, res) => {
       try {
         await withFileLock(globalInstallUpdateLockTarget(), async () => {
           acquired = true;
+          // Re-check inside the lock: the entry guard runs before the request
+          // body is read, and a slow body can let an async update reserve the
+          // operation in between. Claiming the lease here would make that update
+          // fail with restart_in_flight without installing. Both checks and the
+          // lease claim below run synchronously in this callback, so the
+          // reservation cannot interleave.
+          if (updateInFlight || updateOperations.isRunning) {
+            jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+            return;
+          }
           if (pendingBinaryRestart) {
             try {
               const verifiedVersion = verifyBinaryRestartTarget(pendingBinaryRestart);
