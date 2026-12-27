@@ -388,6 +388,7 @@ These commands only read state; they change nothing.
 | `botmux goal run <goal>` | Run one goal headless from the command line; `--json` prints the result | [Workflow](/en/workflow) |
 | `botmux create-group --bot <name> [--bot ...]` | Create a Lark group with one or more bots | [Multi-bot](/en/multi-bot) |
 | `botmux board ...` | Decision board (steward bot sessions only) | [Decision Board](/en/decision-board) |
+| `botmux steward snapshot\|digest [--view ...] [--all-machines] [--include-pr] [--json]` | Read-only, 0-Token task completion snapshot; `steward sessions` / `session-messages` expose the same allowlisted session reads | [Decision Board](/en/decision-board) |
 | `botmux owner-board boards\|list\|show\|decide --bot <appId>` | Let other local tools read a steward's decision board and submit decisions for you (JSON) | [Decision Board](/en/decision-board) |
 | `botmux whiteboard ...` | Local project whiteboard | [Whiteboard](/en/whiteboard) |
 
