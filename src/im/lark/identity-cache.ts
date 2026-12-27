@@ -26,7 +26,20 @@ import { getBotClient } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { logger } from '../../utils/logger.js';
 import { larkGet, getMessageDetail, getLarkErrorCode } from './client.js';
-import { LARK_CODE_APP_SCOPE_MISSING, classifyContactErrorCode } from './lark-errors.js';
+import {
+  LARK_CODE_APP_SCOPE_MISSING,
+  classifyContactErrorCode,
+  structuredLarkCode,
+} from './lark-errors.js';
+import {
+  clearContactNoAuthority,
+  isContactNoAuthorityCached,
+  isContactNoAuthorityCode,
+  recordContactNoAuthority,
+  resetContactAuthorityNegativeCache,
+} from './contact-authority-cache.js';
+
+export { resetContactAuthorityNegativeCache };
 
 export type IdentityType = 'user' | 'bot' | 'app' | 'unknown';
 
@@ -215,6 +228,7 @@ async function ensureContactProfile(larkAppId: string, openId: string): Promise<
   if (cached?.contactResolvedAt) return;
   if (cached?.type === 'bot' || cached?.type === 'app') return undefined;
   if (scopeUnavailable.has(larkAppId)) return;
+  if (isContactNoAuthorityCached(larkAppId, 'open_id', openId)) return;
 
   const key = `${larkAppId}:${openId}`;
   let pending = inflight.get(key);
@@ -258,6 +272,7 @@ async function fetchUserProfile(larkAppId: string, openId: string): Promise<void
       user_id_type: 'open_id',
     });
     if (res?.code === 0) {
+      clearContactNoAuthority(larkAppId, 'open_id', openId);
       const rawName: unknown = res.data?.user?.name;
       const rawEmail: unknown = res.data?.user?.email;
       const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;
@@ -286,10 +301,38 @@ async function fetchUserProfile(larkAppId: string, openId: string): Promise<void
       }
       return;
     }
+    if (isContactNoAuthorityCode(res?.code)) {
+      if (!getIdentity(larkAppId, openId)?.contactResolvedAt
+        && recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(
+          `[identity] [${larkAppId}] contact.user.get(${openId.substring(0, 12)}) 无通讯录可见权限 (code=41050)，已负缓存 1h 并将降级解析`,
+        );
+      }
+      return;
+    }
     logger.debug(
       `[identity] contact.user.get(${openId.substring(0, 12)}) code=${res?.code} msg=${res?.msg ?? ''}`,
     );
   } catch (err: any) {
+    const code = structuredLarkCode(err);
+    if (code === LARK_CODE_APP_SCOPE_MISSING) {
+      if (!scopeUnavailable.has(larkAppId)) {
+        scopeUnavailable.add(larkAppId);
+        logger.warn(
+          `[identity] [${larkAppId}] contact:user.base:readonly 未开通，sender name 解析将降级到 open_id (code=99991672)`,
+        );
+      }
+      return;
+    }
+    if (isContactNoAuthorityCode(code)) {
+      if (!getIdentity(larkAppId, openId)?.contactResolvedAt
+        && recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(
+          `[identity] [${larkAppId}] contact.user.get(${openId.substring(0, 12)}) 无通讯录可见权限 (code=41050)，已负缓存 1h 并将降级解析`,
+        );
+      }
+      return;
+    }
     logger.debug(
       `[identity] contact.user.get(${openId.substring(0, 12)}) failed: ${err?.message ?? err}`,
     );
@@ -373,6 +416,7 @@ export async function resolveVerifiedUserIdentity(
     });
     const user = res?.code === 0 ? res?.data?.user : undefined;
     if (!user) return undefined;
+    clearContactNoAuthority(larkAppId, 'open_id', openId);
     const rawName: unknown = user.name;
     const rawEmail: unknown = user.enterprise_email ?? user.email;
     const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;

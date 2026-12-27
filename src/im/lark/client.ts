@@ -57,6 +57,13 @@ import {
   classifyContactErrorCode,
   type DefinitiveContactErrorCode,
 } from './lark-errors.js';
+import {
+  clearContactNoAuthority,
+  isContactNoAuthorityCached,
+  isContactNoAuthorityCode,
+  isContactNoAuthorityError,
+  recordContactNoAuthority,
+} from './contact-authority-cache.js';
 import { getVisibleThreadMessage, rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import type { ChatContext } from '../../types.js';
 import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, ResourceTooLargeError, type ResourceStream } from './resource-range-download.js';
@@ -1267,19 +1274,34 @@ export async function resolveUnionIdFromOpenId(
   openId: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
+  if (!openId) return null;
+  if (isContactNoAuthorityCached(larkAppId, 'open_id', openId)) return null;
   const c = getBotClient(larkAppId);
   try {
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
       user_id_type: 'open_id',
     }, signal ? { signal } : undefined);
     if (res?.code !== 0) {
-      logger.debug(`[union_id] resolve failed for ${openId.substring(0, 12)}: code=${res?.code} msg=${res?.msg ?? ''}`);
+      if (isContactNoAuthorityCode(res?.code)) {
+        if (recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+          logger.debug(`[union_id] [${larkAppId}] ${openId.substring(0, 12)} 无通讯录可见权限 (code=41050)，已负缓存 1h`);
+        }
+      } else {
+        logger.debug(`[union_id] resolve failed for ${openId.substring(0, 12)}: code=${res?.code} msg=${res?.msg ?? ''}`);
+      }
       return null;
     }
+    clearContactNoAuthority(larkAppId, 'open_id', openId);
     const unionId: string | undefined = res?.data?.user?.union_id;
     return unionId ?? null;
   } catch (err) {
-    logger.debug(`[union_id] resolve threw for ${openId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    if (isContactNoAuthorityError(err)) {
+      if (recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(`[union_id] [${larkAppId}] ${openId.substring(0, 12)} 无通讯录可见权限 (code=41050)，已负缓存 1h`);
+      }
+    } else {
+      logger.debug(`[union_id] resolve threw for ${openId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    }
     return null;
   }
 }
@@ -1374,6 +1396,9 @@ export async function getUserProfileStrict(
   const key = `${larkAppId}:${idType}:${userId}`;
   const hit = useCache ? userProfileCache.get(key) : undefined;
   if (hit !== undefined) return typeof hit === 'string' ? { status: hit } : { status: 'ok', profile: hit };
+  if (useCache && isContactNoAuthorityCached(larkAppId, idType, userId)) {
+    return { status: 'not_visible' };
+  }
   let out: UserProfileLookup;
   try {
     const c = getBotClient(larkAppId);
@@ -1382,6 +1407,7 @@ export async function getUserProfileStrict(
     }, requestOptions);
     const u = res?.code === 0 ? res?.data?.user : null;
     if (u?.name) {
+      clearContactNoAuthority(larkAppId, idType, userId);
       out = {
         status: 'ok',
         profile: {
@@ -1394,6 +1420,9 @@ export async function getUserProfileStrict(
       };
     } else {
       const miss = res?.code === 0 ? 'not_visible' : classifyContactErrorCode(res?.code);
+      if (isContactNoAuthorityCode(res?.code) && useCache) {
+        recordContactNoAuthority(larkAppId, idType, userId);
+      }
       if (miss) out = { status: miss };
       else {
         logger.debug(`[user-profile] lookup transient code for ${userId.substring(0, 12)}: ${res?.code} ${res?.msg ?? ''}`);
@@ -1402,7 +1431,11 @@ export async function getUserProfileStrict(
     }
   } catch (err) {
     // 非 2xx 走这里（Axios throw）——先提业务码再定性，别把跨应用当瞬时错误。
-    const miss = classifyContactErrorCode(getLarkErrorCode(err));
+    const code = getLarkErrorCode(err);
+    const miss = classifyContactErrorCode(code);
+    if (isContactNoAuthorityCode(code) && useCache) {
+      recordContactNoAuthority(larkAppId, idType, userId);
+    }
     if (miss) out = { status: miss };
     else {
       logger.debug(`[user-profile] lookup threw for ${userId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
@@ -1447,14 +1480,31 @@ export async function getUserProfile(
  *     错误码（user-not-found 才判 bot），属后续增强。
  */
 export async function isHumanOpenId(larkAppId: string, openId: string): Promise<boolean> {
+  if (!openId) return false;
+  if (isContactNoAuthorityCached(larkAppId, 'open_id', openId)) return false;
   const c = getBotClient(larkAppId);
   try {
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
       user_id_type: 'open_id',
     });
-    return res?.code === 0 && !!res?.data?.user;
+    if (res?.code === 0 && !!res?.data?.user) {
+      clearContactNoAuthority(larkAppId, 'open_id', openId);
+      return true;
+    }
+    if (isContactNoAuthorityCode(res?.code)) {
+      if (recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(`[isHuman] [${larkAppId}] ${openId.substring(0, 12)} 无通讯录可见权限 (code=41050)，已负缓存 1h`);
+      }
+    }
+    return false;
   } catch (err) {
-    logger.debug(`[isHuman] lookup threw for ${openId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    if (isContactNoAuthorityError(err)) {
+      if (recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(`[isHuman] [${larkAppId}] ${openId.substring(0, 12)} 无通讯录可见权限 (code=41050)，已负缓存 1h`);
+      }
+    } else {
+      logger.debug(`[isHuman] lookup threw for ${openId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    }
     return false;
   }
 }
@@ -4032,20 +4082,32 @@ export async function resolveAllowedUsersWithMap(
  */
 export async function resolveUserUnionId(larkAppId: string, openId: string): Promise<{ unionId?: string; name?: string }> {
   if (!openId) return {};
+  if (isContactNoAuthorityCached(larkAppId, 'open_id', openId)) return {};
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, { user_id_type: 'open_id' });
     if (res.code === 0 && res.data?.user) {
+      clearContactNoAuthority(larkAppId, 'open_id', openId);
       return { unionId: res.data.user.union_id ?? undefined, name: res.data.user.name ?? undefined };
     }
     if (res.code === LARK_CODE_CROSS_APP_OPEN_ID) {
       logger.warn(`resolveUserUnionId [${larkAppId}]: open_id ${openId} 属于其他应用（cross app）。` +
         `请在 allowedUsers 中改用邮箱或 union_id（on_ 前缀）代替 open_id。`);
+    } else if (isContactNoAuthorityCode(res.code)) {
+      if (recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(`resolveUserUnionId [${larkAppId}]: ${openId.substring(0, 12)} 无通讯录可见权限 (code=41050)，已负缓存 1h`);
+      }
     } else {
       logger.debug(`resolveUserUnionId non-zero code: ${res.code} ${res.msg}`);
     }
   } catch (err: any) {
-    logger.debug(`resolveUserUnionId failed: ${err?.message ?? err}`);
+    if (isContactNoAuthorityError(err)) {
+      if (recordContactNoAuthority(larkAppId, 'open_id', openId)) {
+        logger.debug(`resolveUserUnionId [${larkAppId}]: ${openId.substring(0, 12)} 无通讯录可见权限 (code=41050)，已负缓存 1h`);
+      }
+    } else {
+      logger.debug(`resolveUserUnionId failed: ${err?.message ?? err}`);
+    }
   }
   return {};
 }
