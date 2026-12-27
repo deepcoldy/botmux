@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { readdirSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
@@ -42,6 +42,74 @@ const DEFAULT_REFRESH_MS = 15_000;
 
 export type RegistryListener = (online: DaemonInfo[]) => void;
 
+export interface RosterSummary {
+  signature: string;
+  digest: string;
+}
+
+type DigestHasher = (input: string) => string;
+
+function defaultRosterHash(input: string): string {
+  return createHash('sha256').update(input).digest('hex').slice(0, 16);
+}
+
+interface SnapshotSummaryEntry {
+  summary: RosterSummary;
+  items: readonly DaemonInfo[];
+}
+
+/**
+ * Per-snapshot `{ signature, digest }` cache populated by `DaemonRegistry`
+ * when emitting `online` snapshots (`refresh()` / `list()`). Validated against
+ * the snapshot's original item references so mutating a returned array never
+ * serves a stale summary, while N SSE listeners and repeated helper calls on
+ * the same snapshot share one precomputed result without re-sorting or hashing.
+ */
+const snapshotSummaryCache = new WeakMap<readonly DaemonInfo[], SnapshotSummaryEntry>();
+
+function getCachedSnapshotSummary(online: readonly DaemonInfo[]): RosterSummary | undefined {
+  const entry = snapshotSummaryCache.get(online);
+  if (!entry) return undefined;
+  const expected = entry.items;
+  if (online.length !== expected.length) return undefined;
+  for (let i = 0; i < expected.length; i++) {
+    if (online[i] !== expected[i]) return undefined;
+  }
+  return entry.summary;
+}
+
+function attachSnapshotSummary(
+  online: readonly DaemonInfo[],
+  summary: RosterSummary,
+  expectedItems: readonly DaemonInfo[],
+): void {
+  snapshotSummaryCache.set(online, { summary, items: expectedItems });
+}
+
+function computeRosterSignature(online: readonly DaemonInfo[]): string {
+  return [...online]
+    .map(d => `${d.larkAppId}:${d.botName ?? ''}:${d.cliId ?? ''}:${d.botIndex}`)
+    .sort()
+    .join('|');
+}
+
+function computeRosterSummary(
+  online: readonly DaemonInfo[],
+  hash: DigestHasher = defaultRosterHash,
+): RosterSummary {
+  const signature = computeRosterSignature(online);
+  const generations = [...online]
+    .map(d => `${d.larkAppId}:${d.bootInstanceId ?? ''}:${d.pid}:${d.startedAt}`)
+    .sort()
+    .join('|');
+  const digest = hash(`${signature}\n${generations}`);
+  return { signature, digest };
+}
+
+function resolveRosterSummary(online: readonly DaemonInfo[]): RosterSummary {
+  return getCachedSnapshotSummary(online) ?? computeRosterSummary(online);
+}
+
 /**
  * Stable roster fingerprint used to tell a real roster change (bot added /
  * removed / renamed / re-indexed) apart from the 15s no-op poll and the 30s
@@ -50,10 +118,7 @@ export type RegistryListener = (online: DaemonInfo[]) => void;
  * `/events` bots.changed emitter would fire every poll. Order-independent.
  */
 export function botsRosterSignature(online: DaemonInfo[]): string {
-  return [...online]
-    .map(d => `${d.larkAppId}:${d.botName ?? ''}:${d.cliId ?? ''}:${d.botIndex}`)
-    .sort()
-    .join('|');
+  return getCachedSnapshotSummary(online)?.signature ?? computeRosterSignature(online);
 }
 
 /**
@@ -66,14 +131,7 @@ export function botsRosterSignature(online: DaemonInfo[]): string {
  * 只发摘要不发明文：这一帧每条连接都会收到，没必要把名册本身多送一遍。
  */
 export function botsRosterDigest(online: DaemonInfo[]): string {
-  const generations = [...online]
-    .map(d => `${d.larkAppId}:${d.bootInstanceId ?? ''}:${d.pid}:${d.startedAt}`)
-    .sort()
-    .join('|');
-  return createHash('sha256')
-    .update(`${botsRosterSignature(online)}\n${generations}`)
-    .digest('hex')
-    .slice(0, 16);
+  return resolveRosterSummary(online).digest;
 }
 
 /** `/events` 上关于 Bot 名册的一帧。 */
@@ -96,23 +154,40 @@ export function trackRosterFrames(online: DaemonInfo[]): {
   connect: RosterFrame;
   next(online: DaemonInfo[]): RosterFrame | null;
 } {
-  let signature = botsRosterSignature(online);
-  let digest = botsRosterDigest(online);
+  let { signature, digest } = resolveRosterSummary(online);
   return {
     connect: { event: 'bots.roster', body: { digest, phase: 'connect' } },
     next(current) {
-      const nextSignature = botsRosterSignature(current);
-      const nextDigest = botsRosterDigest(current);
-      if (nextSignature !== signature) {
-        signature = nextSignature;
-        digest = nextDigest;
+      const nextSummary = resolveRosterSummary(current);
+      if (nextSummary.signature !== signature) {
+        signature = nextSummary.signature;
+        digest = nextSummary.digest;
         return { event: 'bots.changed', body: { signature, digest } };
       }
-      if (nextDigest === digest) return null;
-      digest = nextDigest;
+      if (nextSummary.digest === digest) return null;
+      digest = nextSummary.digest;
       return { event: 'bots.roster', body: { digest, phase: 'live' } };
     },
   };
+}
+
+export interface DescriptorFileStat {
+  dev: number | bigint;
+  ino: number | bigint;
+  size: number | bigint;
+  mtimeMs: number | bigint;
+  ctimeMs: number | bigint;
+  mtimeNs?: bigint;
+  ctimeNs?: bigint;
+  mode?: number | bigint;
+  isFile?: () => boolean;
+}
+
+export interface DaemonRegistryIo {
+  readdirSync?: (dir: string) => string[];
+  statSync?: (path: string) => DescriptorFileStat;
+  readFileSync?: (path: string, encoding: 'utf8') => string;
+  hash?: DigestHasher;
 }
 
 export interface DaemonRegistryOptions {
@@ -133,9 +208,90 @@ export interface DaemonRegistryOptions {
    * that process. One refresh per quiet window sees the same final state.
    */
   watchDebounceMs?: number;
+  /** Optional filesystem & hash hooks for deterministic testing. */
+  io?: DaemonRegistryIo;
 }
 
 const DEFAULT_WATCH_DEBOUNCE_MS = 250;
+
+interface CachedDescriptorFile {
+  statKey: string;
+  daemonInfo: DaemonInfo;
+}
+
+interface CachedRosterEntry {
+  botName: string;
+  cliId: string;
+  botIndex: number;
+  bootInstanceId: string;
+  pid: number;
+  startedAt: number;
+}
+
+interface CachedRosterState {
+  entries: Map<string, CachedRosterEntry>;
+  items: readonly DaemonInfo[];
+  summary: RosterSummary;
+}
+
+function defaultStatFile(path: string): DescriptorFileStat {
+  return statSync(path, { bigint: true });
+}
+
+function buildStatKey(stat: DescriptorFileStat): string {
+  const mtime = stat.mtimeNs ?? stat.mtimeMs;
+  const ctime = stat.ctimeNs ?? stat.ctimeMs;
+  return `${stat.dev}:${stat.ino}:${stat.size}:${mtime}:${ctime}:${stat.mode ?? ''}`;
+}
+
+function parseDescriptor(raw: string): DaemonInfo | undefined {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return undefined;
+  }
+  const d = parsed as DaemonInfo;
+  if (typeof d.larkAppId !== 'string' || !d.larkAppId) {
+    return undefined;
+  }
+  d.larkConnection = parseLarkConnectionHealth(d.larkConnection);
+  if (typeof d.sessionStoreProtocol !== 'string' || !d.sessionStoreProtocol) {
+    delete d.sessionStoreProtocol;
+  }
+  if (typeof d.botmuxVersion !== 'string' || !d.botmuxVersion) {
+    delete d.botmuxVersion;
+  }
+  return d;
+}
+
+function isSameDaemonRefList(a: readonly DaemonInfo[], b: readonly DaemonInfo[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function matchesRosterEntries(
+  online: readonly DaemonInfo[],
+  entries: ReadonlyMap<string, CachedRosterEntry>,
+): boolean {
+  if (online.length !== entries.size) return false;
+  for (const d of online) {
+    const prev = entries.get(d.larkAppId);
+    if (!prev) return false;
+    if (
+      prev.botName !== (d.botName ?? '')
+      || prev.cliId !== (d.cliId ?? '')
+      || !Object.is(prev.botIndex, d.botIndex)
+      || prev.bootInstanceId !== (d.bootInstanceId ?? '')
+      || !Object.is(prev.pid, d.pid)
+      || !Object.is(prev.startedAt, d.startedAt)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Watches the dashboard-daemons descriptor directory and exposes the
@@ -143,16 +299,26 @@ const DEFAULT_WATCH_DEBOUNCE_MS = 250;
  */
 export class DaemonRegistry {
   private items = new Map<string, DaemonInfo>();
+  private fileCache = new Map<string, CachedDescriptorFile>();
+  private rosterCache?: CachedRosterState;
   private listeners = new Set<RegistryListener>();
   private watcher?: FSWatcher;
   private poller?: ReturnType<typeof setInterval>;
   private pendingWatchRefresh?: ReturnType<typeof setTimeout>;
   private refreshIntervalMs: number;
   private watchDebounceMs: number;
+  private readDir: (dir: string) => string[];
+  private statFile: (path: string) => DescriptorFileStat;
+  private readFile: (path: string, encoding: 'utf8') => string;
+  private hashRoster: DigestHasher;
 
   constructor(private dir: string, options: DaemonRegistryOptions = {}) {
     this.refreshIntervalMs = options.refreshIntervalMs ?? DEFAULT_REFRESH_MS;
     this.watchDebounceMs = options.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
+    this.readDir = options.io?.readdirSync ?? (d => readdirSync(d));
+    this.statFile = options.io?.statSync ?? defaultStatFile;
+    this.readFile = options.io?.readFileSync ?? ((p, enc) => readFileSync(p, enc));
+    this.hashRoster = options.io?.hash ?? defaultRosterHash;
   }
 
   async start(): Promise<void> {
@@ -195,7 +361,12 @@ export class DaemonRegistry {
 
   list(): DaemonInfo[] {
     const now = Date.now();
-    return [...this.items.values()].filter(d => now - d.lastHeartbeat <= STALE_MS);
+    const online: DaemonInfo[] = [];
+    for (const d of this.items.values()) {
+      if (now - d.lastHeartbeat <= STALE_MS) online.push(d);
+    }
+    this.syncRosterCache(online);
+    return online;
   }
 
   getByAppId(id: string): DaemonInfo | undefined {
@@ -209,33 +380,73 @@ export class DaemonRegistry {
     return () => this.listeners.delete(fn);
   }
 
+  private syncRosterCache(online: DaemonInfo[]): void {
+    const cached = this.rosterCache;
+    if (cached && isSameDaemonRefList(online, cached.items)) {
+      attachSnapshotSummary(online, cached.summary, cached.items);
+      return;
+    }
+    if (cached && matchesRosterEntries(online, cached.entries)) {
+      const items = online.slice();
+      cached.items = items;
+      attachSnapshotSummary(online, cached.summary, items);
+      return;
+    }
+    const summary = computeRosterSummary(online, this.hashRoster);
+    const items = online.slice();
+    const entries = new Map<string, CachedRosterEntry>();
+    for (const d of online) {
+      entries.set(d.larkAppId, {
+        botName: d.botName ?? '',
+        cliId: d.cliId ?? '',
+        botIndex: d.botIndex,
+        bootInstanceId: d.bootInstanceId ?? '',
+        pid: d.pid,
+        startedAt: d.startedAt,
+      });
+    }
+    this.rosterCache = { entries, items, summary };
+    attachSnapshotSummary(online, summary, items);
+  }
+
   private refresh(): void {
     let names: string[] = [];
-    try { names = readdirSync(this.dir); } catch { return; }
+    try { names = this.readDir(this.dir); } catch { return; }
     const next = new Map<string, DaemonInfo>();
+    const nextFileCache = new Map<string, CachedDescriptorFile>();
     const now = Date.now();
     for (const n of names) {
       if (!n.endsWith('.json')) continue;
+      const fullPath = join(this.dir, n);
       try {
-        const d = JSON.parse(readFileSync(join(this.dir, n), 'utf8')) as DaemonInfo;
-        d.larkConnection = parseLarkConnectionHealth(d.larkConnection);
-        if (typeof d.sessionStoreProtocol !== 'string' || !d.sessionStoreProtocol) {
-          delete d.sessionStoreProtocol;
+        const stat = this.statFile(fullPath);
+        if (typeof stat.isFile === 'function' && !stat.isFile()) {
+          continue;
         }
-        if (typeof d.botmuxVersion !== 'string' || !d.botmuxVersion) {
-          delete d.botmuxVersion;
+        const statKey = buildStatKey(stat);
+        const cached = this.fileCache.get(n);
+        let d: DaemonInfo | undefined;
+        if (cached && cached.statKey === statKey) {
+          d = cached.daemonInfo;
+        } else {
+          d = parseDescriptor(this.readFile(fullPath, 'utf8'));
+          if (!d) continue;
         }
+        nextFileCache.set(n, { statKey, daemonInfo: d });
         const previous = this.items.get(d.larkAppId);
-        if (previous && isDaemonDescriptorFresh(previous, now)
+        if (previous && previous !== d
+          && isDaemonDescriptorFresh(previous, now)
           && isDaemonDescriptorOlder(d, previous)) {
           next.set(d.larkAppId, previous);
           continue;
         }
         next.set(d.larkAppId, d);
       } catch {
-        // Skip malformed / partially-written files
+        // Skip unreadable / malformed / partially-written files; omitting from
+        // nextFileCache evicts any previously cached entry for this filename.
       }
     }
+    this.fileCache = nextFileCache;
     this.items = next;
     const online = this.list();
     for (const fn of this.listeners) {
