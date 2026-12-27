@@ -40,10 +40,6 @@ import { DASHBOARD_H5_ENV_PREFIX, PEER_FORWARD_ENV_PREFIX } from './child-env.js
  *  - BOTMUX_SCHEDULE_TIMEZONE → utils/timezone scheduleTimeZone(). The settings
  *    payload advertises `effectiveScheduleTimeZone`; dropping the env override
  *    here would make the UI report a zone the daemons do not fire in.
- *  - FEISHU_USER_ACCESS_TOKEN → utils/user-token resolveUserToken(), used by
- *    dashboard/feed-groups.ts. A credential, kept for the same reason as the H5
- *    APP_SECRET below: the dashboard is a real consumer. Not a licence to add
- *    other credentials — a key belongs here only with a named consumer.
  *  - BOTMUX_DASHBOARD_DEV_RELOAD → dashboard.ts dev-reload switch.
  *  - BOTMUX_TMUX_SOCKET → dashboard/host-terminal.ts: which tmux server holds
  *    the botmux-managed `bmx-*` sessions it lists and attaches (tmux-socket.ts).
@@ -51,6 +47,11 @@ import { DASHBOARD_H5_ENV_PREFIX, PEER_FORWARD_ENV_PREFIX } from './child-env.js
  *    version/rollback lookups, binary self-update download) on hosts without direct
  *    internet. These are forwarded to CLI children by design elsewhere
  *    (PROXY_ENV_KEYS), so allowing them adds no new exposure.
+ *
+ * `FEISHU_USER_ACCESS_TOKEN` is deliberately ABSENT: `utils/user-token.ts`
+ * retired that global env override so per-user OAuth isolation cannot be
+ * bypassed, leaving zero dashboard consumers — keeping it here would only hand
+ * a leaked operator user token to dashboard-forked install/plugin children.
  */
 export const DASHBOARD_ENV_ALLOWLIST = [
   ...DAEMON_ENV_KEYS,
@@ -58,7 +59,6 @@ export const DASHBOARD_ENV_ALLOWLIST = [
   'CLI_ID',
   'BACKEND_TYPE',
   'BOTMUX_SCHEDULE_TIMEZONE',
-  'FEISHU_USER_ACCESS_TOKEN',
   'BOTMUX_DASHBOARD_DEV_RELOAD',
   'BOTMUX_TMUX_SOCKET',
   'BOTMUX_DURABLE_SESSION_GC_ENABLED',

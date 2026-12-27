@@ -420,6 +420,45 @@ export function stripCompanionStartupEnv(env: NodeJS.ProcessEnv): void {
   for (const key of COMPANION_STARTUP_ENV_KEYS) delete env[key];
 }
 
+/**
+ * Dynamic linker / preload injection env keys that must never cross into
+ * spawned CLI children or external members. On macOS, SIP strips `DYLD_*` from
+ * platform binaries, but user-installed runtimes (bun, node, python, git, CLI
+ * agents) honor inherited `DYLD_*` variables verbatim, turning any leaked
+ * preload/library path into arbitrary code execution inside the child.
+ *
+ * Belt and braces (matching DASHBOARD_H5_ENV_*):
+ *  - these exact names sit in REDACTED_CHILD_ENV_KEYS so the tmux pane wrapper
+ *    `unset`s them before exec and `tmuxEnv()` strips them from client env;
+ *  - {@link stripDynamicLoaderEnv} additionally sweeps every `DYLD_*` prefix
+ *    key inside `redactChildEnv()` and `scrubExternalMemberEnv()`.
+ *
+ * `LD_LIBRARY_PATH` is intentionally excluded from the general child list
+ * (custom Linux hosts/sandboxes may legitimately need it), while strict
+ * ByteCloud containment (`scrubBytedcliBrokerEnv`) continues to strip all
+ * `LD_*` and `DYLD_*` loader overrides.
+ */
+export const DYLD_ENV_PREFIX = 'DYLD_';
+
+export const DYNAMIC_LOADER_INJECTION_ENV_KEYS = [
+  'LD_PRELOAD',
+  'LD_AUDIT',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'DYLD_FALLBACK_LIBRARY_PATH',
+  'DYLD_FALLBACK_FRAMEWORK_PATH',
+  'DYLD_FORCE_FLAT_NAMESPACE',
+] as const;
+
+/** Delete dynamic-linker preload/injection env keys (`LD_PRELOAD`, `LD_AUDIT`, and all `DYLD_*`) in place. */
+export function stripDynamicLoaderEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of DYNAMIC_LOADER_INJECTION_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith(DYLD_ENV_PREFIX)) delete env[key];
+  }
+}
+
 export const REDACTED_CHILD_ENV_KEYS = [
   // Host-only API routing may contain private CONNECT proxy credentials.
   'BOTMUX_BYTEDCLI_API_PROXY_ROUTES',
@@ -439,12 +478,23 @@ export const REDACTED_CHILD_ENV_KEYS = [
   'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'LARK_APP_ID',
   'LARK_APP_SECRET',
+  // Feishu/Lark user & tenant bearer tokens: must never bleed across process
+  // boundaries from a daemon/worker/dashboard into spawned CLI children or
+  // shared tmux server global env. Governed lark-cli wrappers and proxies
+  // inject per-call credentials explicitly only at execution time.
+  'FEISHU_USER_ACCESS_TOKEN',
+  'LARKSUITE_CLI_USER_ACCESS_TOKEN',
+  'LARKSUITE_CLI_TENANT_ACCESS_TOKEN',
   'GITHUB_TOKEN',
   'GH_TOKEN',
   'ONCALL_SERVICE_SECRET',
   'ONCALL_IDENTITY_APP_ID',
   'ONCALL_IDENTITY_APP_SECRET',
   'ONCALL_IDENTITY_BRAND',
+  // Dynamic linker preload/injection overrides (Linux LD_PRELOAD/LD_AUDIT and
+  // macOS DYLD_* family) — listed by exact name so the tmux pane wrapper unsets
+  // them too; redactChildEnv() additionally sweeps the entire DYLD_ prefix.
+  ...DYNAMIC_LOADER_INJECTION_ENV_KEYS,
   // node:child_process.fork() injects these into the worker so Node can attach
   // its IPC channel on startup. They belong to that exact parent/worker edge.
   // Forwarding them to an ordinary child (notably a Python Remote Runner which
@@ -1071,6 +1121,13 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'BOTMUX_MCP_GATEWAY_SOCKET',
   'BOTMUX_MCP_GATEWAY_REQUIRED',
   'BOTMUX_MCP_GATEWAY_INSTALL_ENTRY',
+  // Per-launch AtomCode ACP dynamic MCP config JSON (may carry HTTP Bearer
+  // tokens/headers); synthesized by the worker per spawn, never ambient config.
+  'BOTMUX_ATOMCODE_MCP_SERVERS_JSON',
+  // Per-launch runtime binding id that proves which CLI runtime is signalling.
+  'BOTMUX_RUNTIME_BINDING_ID',
+  // Per-session tag selection snapshot JSON (applySessionTagPathEnv).
+  'BOTMUX_SESSION_TAG_PATH',
   'BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES',
   // Owning daemon's per-boot IPC port; the daemon self-sets the real value at
   // boot (daemon.ts), so an inherited copy is always a stale foreign port.
@@ -1108,7 +1165,12 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // One-shot per-session artifacts and launch values.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   'BOTMUX_PI_RESUME_FALLBACK_THINKING',
+  // Per-session appended system prompt text/file synthesized by the worker/adapter.
+  'BOTMUX_APPEND_SYSTEM_PROMPT',
+  'BOTMUX_APPEND_SYSTEM_PROMPT_FILE',
   'BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP',
+  // Per-session Codex/tmux/hc instance binding id (reattach & orphan-reaper correlation).
+  'BOTMUX_CODEX_INSTANCE_BINDING',
   // Ready-gate hook command, sessionReadyHookCommand() per session.
   'BOTMUX_READY_COMMAND',
   // Turn-idle report command, turnIdleHookCommand() per session. Same contract
@@ -1423,7 +1485,9 @@ export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   for (const key of [
     'BYTEDCLI_USER_CLOUD_JWT', 'BYTEDCLI_USER_CODE_JWT', 'BYTEDCLI_USER_CB_OAUTH_AT',
     'AIME_USER_CLOUD_JWT', 'AIME_USER_CODE_JWT',
+    'FEISHU_USER_ACCESS_TOKEN',
     'LARKSUITE_CLI_USER_ACCESS_TOKEN',
+    'LARKSUITE_CLI_TENANT_ACCESS_TOKEN',
   ]) delete env[key];
 }
 
@@ -1624,6 +1688,9 @@ export function redactChildEnv(
   // daemon-boot / detached-restart strip so the two layers cannot drift.
   stripDashboardH5Env(env);
   stripPeerForwardEnv(env);
+  // Belt-and-braces sweep for dynamic linker preload/injection env vars: named
+  // keys above are already deleted, and this also catches every DYLD_* variant.
+  stripDynamicLoaderEnv(env);
   return env;
 }
 
@@ -1673,6 +1740,7 @@ export function scrubExternalMemberEnv(env: NodeJS.ProcessEnv): void {
   scrubWorkflowWorkerEnv(env);
   stripDashboardH5Env(env);
   stripPeerForwardEnv(env);
+  stripDynamicLoaderEnv(env);
   scrubInvokerTerminalEnv(env);
   scrubSessionTurnMarkerEnv(env);
   // String literal, not an import: this module is deliberately dependency-free
@@ -1689,7 +1757,8 @@ export function scrubBytedcliBrokerEnv(env: NodeJS.ProcessEnv, preserveManagedGi
   for (const key of Object.keys(env)) {
     if ((!preserveManagedGit && /^(GIT_ASKPASS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/.test(key))
       || /^(BYTEDCLI_|BYTECLOUD_|CODEBASE_|BITSCLI_|BITS_|AIME_|AILY_|BOTMUX_IDENTITY_CLOUD_JWT_|BOTMUX_MEEGO_)/i.test(key)
-      || ['BOTMUX_AS', 'NODE_OPTIONS', 'NODE_PATH', 'BUN_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
+      || /^(?:DYLD_|LD_)/.test(key)
+      || ['BOTMUX_AS', 'NODE_OPTIONS', 'NODE_PATH', 'BUN_OPTIONS', 'GLIBC_TUNABLES',
         'CLOUD_JWT', 'CODE_JWT', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_CONFIG_PARAMETERS',
         'BOTS_CONFIG', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'MEEGO_HOME', 'MEEGO_TOKEN'].includes(key)) delete env[key];
   }

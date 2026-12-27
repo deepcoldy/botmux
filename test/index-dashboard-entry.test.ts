@@ -135,6 +135,7 @@ describe('loadDashboardEnvFile() — allowlisted .env load', () => {
     'BOTMUX_DASHBOARD_FEISHU_H5_APP_SECRET=h5-app-secret',
     'LARK_APP_ID=cli_legacy',
     'LARK_APP_SECRET=legacy-bot-secret',
+    'FEISHU_USER_ACCESS_TOKEN=u-deprecated-global-token',
     'GITHUB_TOKEN=ghp_leaked',
     'GH_TOKEN=gho_leaked',
     'BOTMUX_WORKTREE_SLUG_AI_API_KEY=sk-worktree',
@@ -167,7 +168,7 @@ describe('loadDashboardEnvFile() — allowlisted .env load', () => {
     const env: NodeJS.ProcessEnv = {};
     loadDashboardEnvFile(envFile(FULL_ENV), env);
     for (const key of [
-      'LARK_APP_ID', 'LARK_APP_SECRET', 'GITHUB_TOKEN', 'GH_TOKEN',
+      'LARK_APP_ID', 'LARK_APP_SECRET', 'FEISHU_USER_ACCESS_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN',
       'BOTMUX_WORKTREE_SLUG_AI_API_KEY', 'MIDSCENE_MODEL_API_KEY',
       'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'PROD_DB_PASSWORD',
       'AWS_SECRET_ACCESS_KEY',
@@ -176,9 +177,18 @@ describe('loadDashboardEnvFile() — allowlisted .env load', () => {
     }
     // No secret VALUE reached the process under any name either.
     const values = Object.values(env);
-    for (const secret of ['legacy-bot-secret', 'ghp_leaked', 'sk-worktree', 'hunter2', 'aws-secret']) {
+    for (const secret of ['legacy-bot-secret', 'u-deprecated-global-token', 'ghp_leaked', 'sk-worktree', 'hunter2', 'aws-secret']) {
       expect(values).not.toContain(secret);
     }
+  });
+
+  it('does not allowlist or load the retired global FEISHU_USER_ACCESS_TOKEN', () => {
+    expect(DASHBOARD_ENV_ALLOWLIST).not.toContain('FEISHU_USER_ACCESS_TOKEN');
+    expect(isDashboardEnvKey('FEISHU_USER_ACCESS_TOKEN')).toBe(false);
+    const env: NodeJS.ProcessEnv = {};
+    loadDashboardEnvFile(envFile('FEISHU_USER_ACCESS_TOKEN=u-retired-secret\nBOTMUX_DASHBOARD_PORT=7999'), env);
+    expect('FEISHU_USER_ACCESS_TOKEN' in env).toBe(false);
+    expect(env.BOTMUX_DASHBOARD_PORT).toBe('7999');
   });
 
   it('admits nothing beyond the allowlist, whatever the file contains', () => {

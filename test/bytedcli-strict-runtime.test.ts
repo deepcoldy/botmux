@@ -102,6 +102,9 @@ it('removes caller credential and config overrides while retaining unrelated mod
   const env = { BYTEDCLI_USER_CLOUD_JWT: 'cloud', BYTEDCLI_USER_CODE_JWT: 'code', AILY_WORKSPACE_DIR: '/workspace',
     AIME_USER_CLOUD_JWT: 'cloud', BOTMUX_AS: 'actor', NODE_OPTIONS: 'loader', GIT_ASKPASS: '/caller',
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '/credential-command',
+    LD_PRELOAD: '/tmp/evil.so', LD_LIBRARY_PATH: '/tmp/lib', LD_AUDIT: '/tmp/audit.so', GLIBC_TUNABLES: 'glibc.malloc.check=1',
+    DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib', DYLD_LIBRARY_PATH: '/tmp/dylibs',
+    DYLD_FRAMEWORK_PATH: '/tmp/fw', DYLD_FORCE_FLAT_NAMESPACE: '1', DYLD_FALLBACK_LIBRARY_PATH: '/tmp/fb',
     LARKSUITE_CLI_USER_ACCESS_TOKEN: 'lark', ANTHROPIC_AUTH_TOKEN: 'model', PATH: '/bin' };
   scrubBytedcliBrokerEnv(env);
   expect(env).toEqual({ LARKSUITE_CLI_USER_ACCESS_TOKEN: 'lark', ANTHROPIC_AUTH_TOKEN: 'model', PATH: '/bin' });

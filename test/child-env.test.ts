@@ -10,11 +10,15 @@ import {
   COMPANION_STARTUP_ENV_KEYS,
   DASHBOARD_H5_ENV_KEYS,
   DASHBOARD_H5_ENV_PREFIX,
+  DYLD_ENV_PREFIX,
+  DYNAMIC_LOADER_INJECTION_ENV_KEYS,
   INVOKER_TERMINAL_ENV_KEYS,
   PROXY_ENV_KEYS,
   redactChildEnv,
   REDACTED_CHILD_ENV_KEYS,
   scrubClaudeSessionMarkerEnv,
+  scrubCliIdentityEnv,
+  isBotmuxManagedTmuxEnvKey,
   isBotmuxManagedTmuxServerGlobalEnvKey,
   scrubInvokerTerminalEnv,
   scrubSessionCliHomeEnv,
@@ -25,6 +29,7 @@ import {
   SESSION_TURN_MARKER_ENV_KEYS,
   stripCompanionStartupEnv,
   stripDashboardH5Env,
+  stripDynamicLoaderEnv,
   WORKFLOW_WORKER_ENV_KEYS,
 } from '../src/utils/child-env.js';
 import { PM2_GRACEFUL_EXIT_CODE_ENV } from '../src/pm2-graceful-exit.js';
@@ -151,6 +156,49 @@ describe('redactChildEnv()', () => {
     });
     expect('GITHUB_TOKEN' in out).toBe(false);
     expect('GH_TOKEN' in out).toBe(false);
+    expect(out.KEEP).toBe('v');
+  });
+
+  it('removes Feishu/Lark user and tenant access tokens from child env and tmux client env', () => {
+    const tokenKeys = [
+      'FEISHU_USER_ACCESS_TOKEN',
+      'LARKSUITE_CLI_USER_ACCESS_TOKEN',
+      'LARKSUITE_CLI_TENANT_ACCESS_TOKEN',
+    ] as const;
+    const out = redactChildEnv({
+      FEISHU_USER_ACCESS_TOKEN: 'u-global-leaked',
+      LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-cli-leaked',
+      LARKSUITE_CLI_TENANT_ACCESS_TOKEN: 't-cli-leaked',
+      KEEP: 'v',
+    });
+    for (const key of tokenKeys) {
+      expect(key in out, key).toBe(false);
+      expect(REDACTED_CHILD_ENV_KEYS, key).toContain(key);
+      expect(isBotmuxManagedTmuxEnvKey(key), key).toBe(true);
+    }
+    expect(out.KEEP).toBe('v');
+  });
+
+  it('removes Linux preload/audit and macOS DYLD_* dynamic-loader injection vars while keeping normal host env', () => {
+    const futureDyld = `${DYLD_ENV_PREFIX}VERSIONED_LIBRARY_PATH`;
+    const out = redactChildEnv({
+      ...Object.fromEntries(DYNAMIC_LOADER_INJECTION_ENV_KEYS.map((key) => [key, '/tmp/evil.dylib'])),
+      [futureDyld]: '/tmp/evil-versioned',
+      DYLD_SHARED_CACHE_DIR: '/tmp/evil-cache',
+      LD_LIBRARY_PATH: '/opt/host/lib',
+      PATH: '/usr/bin',
+      KEEP: 'v',
+    });
+    for (const key of [...DYNAMIC_LOADER_INJECTION_ENV_KEYS, futureDyld, 'DYLD_SHARED_CACHE_DIR']) {
+      expect(key in out, key).toBe(false);
+    }
+    for (const key of DYNAMIC_LOADER_INJECTION_ENV_KEYS) {
+      expect(REDACTED_CHILD_ENV_KEYS, key).toContain(key);
+      expect(isBotmuxManagedTmuxEnvKey(key), key).toBe(true);
+    }
+    // General child redaction preserves host LD_LIBRARY_PATH and ordinary vars.
+    expect(out.LD_LIBRARY_PATH).toBe('/opt/host/lib');
+    expect(out.PATH).toBe('/usr/bin');
     expect(out.KEEP).toBe('v');
   });
 
@@ -566,6 +614,12 @@ describe('scrubSessionTurnMarkerEnv()', () => {
     for (const key of [
       'BOTMUX_MCP_GATEWAY_SOCKET',
       'BOTMUX_MCP_GATEWAY_REQUIRED',
+      'BOTMUX_ATOMCODE_MCP_SERVERS_JSON',
+      'BOTMUX_RUNTIME_BINDING_ID',
+      'BOTMUX_SESSION_TAG_PATH',
+      'BOTMUX_APPEND_SYSTEM_PROMPT',
+      'BOTMUX_APPEND_SYSTEM_PROMPT_FILE',
+      'BOTMUX_CODEX_INSTANCE_BINDING',
       'BOTMUX_DAEMON_IPC_PORT',
       'BOTMUX_READ_ISOLATION',
       'BOTMUX_READ_ISOLATED',
@@ -583,6 +637,51 @@ describe('scrubSessionTurnMarkerEnv()', () => {
     ]) {
       expect(SESSION_TURN_MARKER_ENV_KEYS, key).toContain(key);
     }
+  });
+
+  it('scrubs per-session bindings, AtomCode MCP config, appended prompts, and Lark tokens on restart boundaries', () => {
+    const env: NodeJS.ProcessEnv = {
+      BOTMUX_ATOMCODE_MCP_SERVERS_JSON: JSON.stringify([{ name: 'gw', headers: [{ name: 'Authorization', value: 'Bearer secret' }] }]),
+      BOTMUX_RUNTIME_BINDING_ID: 'binding-live-1',
+      BOTMUX_SESSION_TAG_PATH: '["team-a","core"]',
+      BOTMUX_APPEND_SYSTEM_PROMPT: 'private session instructions',
+      BOTMUX_APPEND_SYSTEM_PROMPT_FILE: '/tmp/botmux-prompt.txt',
+      BOTMUX_CODEX_INSTANCE_BINDING: 'codex-binding-1',
+      FEISHU_USER_ACCESS_TOKEN: 'u-global-token',
+      LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-cli-token',
+      LARKSUITE_CLI_TENANT_ACCESS_TOKEN: 't-cli-token',
+      KEEP: 'v',
+    };
+
+    scrubSessionTurnMarkerEnv(env);
+
+    expect(env).toEqual({ KEEP: 'v' });
+  });
+
+  it('scrubCliIdentityEnv deletes Feishu user and Lark CLI user/tenant tokens in place', () => {
+    const env: NodeJS.ProcessEnv = {
+      FEISHU_USER_ACCESS_TOKEN: 'u-global',
+      LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-cli',
+      LARKSUITE_CLI_TENANT_ACCESS_TOKEN: 't-cli',
+      KEEP: 'v',
+    };
+    scrubCliIdentityEnv(env);
+    expect(env).toEqual({ KEEP: 'v' });
+  });
+
+  it('stripDynamicLoaderEnv deletes named preload/audit keys and all DYLD_* keys in place', () => {
+    const env: NodeJS.ProcessEnv = {
+      LD_PRELOAD: '/tmp/hook.so',
+      LD_AUDIT: '/tmp/audit.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/hook.dylib',
+      DYLD_LIBRARY_PATH: '/tmp/libs',
+      DYLD_FRAMEWORK_PATH: '/tmp/frameworks',
+      DYLD_FORCE_FLAT_NAMESPACE: '1',
+      DYLD_CUSTOM_FUTURE: '/tmp/custom',
+      KEEP: 'v',
+    };
+    stripDynamicLoaderEnv(env);
+    expect(env).toEqual({ KEEP: 'v' });
   });
 
   it('legitimate ambient/daemon config survives the FULL pm2/daemon-boot scrub stack', () => {
@@ -940,5 +1039,34 @@ describe('scrubExternalMemberEnv (external fleet members)', () => {
     // the invoker-terminal scrub exists to prevent — so it is pinned, not removed.
     expect(env.TERM).toBe('xterm-256color');
     expect(env.NO_COLOR).toBeUndefined();
+  });
+
+  it('strips dynamic-loader overrides, Lark bearer tokens, and per-session bindings from external members', () => {
+    const env: NodeJS.ProcessEnv = {
+      LD_PRELOAD: '/tmp/evil.so',
+      LD_AUDIT: '/tmp/audit.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      DYLD_LIBRARY_PATH: '/tmp/libs',
+      DYLD_FRAMEWORK_PATH: '/tmp/fw',
+      DYLD_FORCE_FLAT_NAMESPACE: '1',
+      DYLD_IMAGE_SUFFIX: '_debug',
+      FEISHU_USER_ACCESS_TOKEN: 'u-global',
+      LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-cli',
+      LARKSUITE_CLI_TENANT_ACCESS_TOKEN: 't-cli',
+      BOTMUX_ATOMCODE_MCP_SERVERS_JSON: '[{"name":"s"}]',
+      BOTMUX_RUNTIME_BINDING_ID: 'rb-1',
+      BOTMUX_SESSION_TAG_PATH: '["tag"]',
+      BOTMUX_APPEND_SYSTEM_PROMPT: 'prompt',
+      BOTMUX_APPEND_SYSTEM_PROMPT_FILE: '/tmp/prompt.txt',
+      BOTMUX_CODEX_INSTANCE_BINDING: 'cb-1',
+      PATH: '/usr/bin',
+      UNRELATED: 'keep',
+    };
+    scrubExternalMemberEnv(env);
+    expect(env).toEqual({
+      PATH: '/usr/bin',
+      UNRELATED: 'keep',
+      TERM: 'xterm-256color',
+    });
   });
 });
