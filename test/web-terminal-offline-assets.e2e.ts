@@ -546,6 +546,55 @@ setInterval(() => {}, 1_000);
     await page.close();
   }, 30_000);
 
+  it('parses combined mode parameters and application RIS before snapshots', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket; pasteData: string[] };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const history = '\x1b]1989;history;0\x07' + Array.from({ length: 20 }, (_, i) => `N${i}`).join('\r\n');
+      const paste = async () => {
+        w.pasteData = [];
+        w.term.paste('one\ntwo');
+        await new Promise(resolve => setTimeout(resolve, 100));
+        return { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] };
+      };
+      w.term.onData(data => w.pasteData.push(data));
+      send('\x1b[?1000;2004h');
+      await flush();
+      send(history);
+      await flush();
+      const combinedSet = await paste();
+      send('\x1b[?2004;1000l');
+      await flush();
+      send(history);
+      await flush();
+      const combinedReset = await paste();
+      send('\x1b[?2004h');
+      await flush();
+      send('\x1bc');
+      await flush();
+      send(history);
+      await flush();
+      const applicationRis = await paste();
+      return { combinedSet, combinedReset, applicationRis };
+    });
+    expect(result.combinedSet.mode).toBe(true);
+    expect(result.combinedSet.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    expect(result.combinedReset.mode).toBe(false);
+    expect(result.combinedReset.bytes).toEqual(['one\rtwo']);
+    expect(result.applicationRis.mode).toBe(false);
+    expect(result.applicationRis.bytes).toEqual(['one\rtwo']);
+    await page.close();
+  }, 30_000);
+
   it('history replacement resets buffer mode, presentation state and selection', async () => {
     const page = await browser!.newPage();
     await page.addInitScript(() => {
