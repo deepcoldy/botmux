@@ -43,7 +43,7 @@ import {
 } from '../setup/tmux-recommended.js';
 import { resolveLinuxListeningTmuxExecutable } from '../setup/tmux-live-server-path.js';
 import type { TmuxUpgradeExecution, TmuxUpgradePlan } from '../setup/tmux-upgrade-plan.js';
-import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
+import { isValidTmuxSocketName, tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import {
   OPEN_TMUX_UPGRADE_PHASES,
@@ -213,6 +213,20 @@ function str(v: unknown): string | undefined {
 function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
+function posInt(v: unknown, min = 1): number | undefined {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= 0x7fffffff ? v : undefined;
+}
+function parseDedicatedSocketName(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const trimmed = v.trim();
+  if (!trimmed || trimmed === 'default' || !isValidTmuxSocketName(trimmed)) return undefined;
+  return trimmed;
+}
+function requireDedicatedSocketName(socketName: string, action: 'kill' | 'touch'): string {
+  const dedicated = parseDedicatedSocketName(socketName);
+  if (!dedicated) throw new Error(`refusing to ${action} the default or invalid tmux server`);
+  return dedicated;
+}
 
 /** Defensive read: anything malformed degrades to "no state" field by field. */
 export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
@@ -224,15 +238,17 @@ export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
   const out: TmuxUpgradeStore = {};
   if (str(raw.notifiedKey)) out.notifiedKey = raw.notifiedKey;
   const c = raw.card;
+  const rawCardSocket = c?.model?.socketName;
+  const cardSocketName = rawCardSocket === null ? null : parseDedicatedSocketName(rawCardSocket);
   if (c && typeof c === 'object' && str(c.larkAppId) && str(c.recipientOpenId) && str(c.messageId) && str(c.nonce)
     && c.model && typeof c.model === 'object' && PHASES.has(c.model.phase)
-    && (typeof c.model.socketName === 'string' || c.model.socketName === null)) {
+    && cardSocketName !== undefined) {
     out.card = {
       larkAppId: c.larkAppId,
       recipientOpenId: c.recipientOpenId,
       messageId: c.messageId,
       nonce: c.nonce,
-      model: c.model as TmuxUpgradeCardModel,
+      model: { ...(c.model as TmuxUpgradeCardModel), socketName: cardSocketName },
       updatedAt: num(c.updatedAt) ?? 0,
       ...(c.dirty === true ? { dirty: true } : {}),
       ...(num(c.dirtyFailures) !== undefined ? { dirtyFailures: c.dirtyFailures } : {}),
@@ -241,8 +257,9 @@ export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
   if (num(raw.notifyFailedAt) !== undefined) out.notifyFailedAt = raw.notifyFailedAt;
   if (str(raw.notifyFailedKey)) out.notifyFailedKey = raw.notifyFailedKey;
   const idle = raw.idleSwitch;
-  if (idle && typeof idle === 'object' && num(idle.requestedAt) !== undefined && str(idle.requestedBy) && str(idle.socketName)) {
-    out.idleSwitch = { requestedAt: idle.requestedAt, requestedBy: idle.requestedBy, socketName: idle.socketName };
+  const idleSocketName = idle && typeof idle === 'object' ? parseDedicatedSocketName(idle.socketName) : undefined;
+  if (idle && typeof idle === 'object' && num(idle.requestedAt) !== undefined && str(idle.requestedBy) && idleSocketName) {
+    out.idleSwitch = { requestedAt: idle.requestedAt, requestedBy: idle.requestedBy, socketName: idleSocketName };
   }
   // An armed operation is valid only together with its exact persisted card.
   // Missing legacy fields therefore fail closed rather than inheriting consent.
@@ -250,18 +267,21 @@ export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
     delete out.idleSwitch;
   }
   const job = raw.job;
+  const jobPid = job && typeof job === 'object' ? posInt(job.pid, 1) : undefined;
   if (job && typeof job === 'object' && (job.kind === 'upgrade' || job.kind === 'switch')
-    && num(job.pid) !== undefined && num(job.startedAt) !== undefined) {
+    && jobPid !== undefined && num(job.startedAt) !== undefined) {
+    const installerPid = posInt(job.installerPid, 2);
+    const installerStart = str(job.installerStart);
+    const hasInstaller = installerPid !== undefined && installerStart !== undefined;
     out.job = {
       kind: job.kind,
-      pid: job.pid,
+      pid: jobPid,
       startedAt: job.startedAt,
       ...(str(job.pidStart) ? { pidStart: job.pidStart } : {}),
       ...(num(job.timeoutRequestedAt) !== undefined ? { timeoutRequestedAt: job.timeoutRequestedAt } : {}),
       ...(num(job.killRequestedAt) !== undefined ? { killRequestedAt: job.killRequestedAt } : {}),
       ...(num(job.recoveryFailedAt) !== undefined ? { recoveryFailedAt: job.recoveryFailedAt } : {}),
-      ...(num(job.installerPid) !== undefined ? { installerPid: job.installerPid } : {}),
-      ...(str(job.installerStart) ? { installerStart: job.installerStart } : {}),
+      ...(hasInstaller ? { installerPid, installerStart } : {}),
     };
   }
   return out;
@@ -437,6 +457,10 @@ export class TmuxUpgradeAdvisor {
   private read(): TmuxUpgradeStore { return readTmuxUpgradeStoreFrom(this.deps.dataDir); }
   private write(store: TmuxUpgradeStore): void { writeTmuxUpgradeStoreTo(this.deps.dataDir, store); }
 
+  private dedicatedSocketName(): string | undefined {
+    return parseDedicatedSocketName(this.deps.socketName());
+  }
+
   private baseModel(facts: TmuxFacts | undefined, phase: TmuxUpgradePhase, locale: Locale): TmuxUpgradeCardModel {
     const effectiveClient = phase === 'done'
       && facts?.serverRunning
@@ -450,7 +474,7 @@ export class TmuxUpgradeAdvisor {
       why: this.rec.why[locale] ?? this.rec.why.zh,
       client: effectiveClient,
       server: facts?.server ?? null,
-      socketName: this.deps.socketName() ?? null,
+      socketName: this.dedicatedSocketName() ?? null,
       ...(facts && !facts.serverUnknown ? { serverSessions: facts.sessions } : {}),
     };
   }
@@ -469,9 +493,12 @@ export class TmuxUpgradeAdvisor {
    *  alive, or the installer it started (which survives a daemon restart). */
   private jobAlive(job: TmuxUpgradeJobRef | undefined): boolean {
     if (!job) return false;
-    if (this.alive(job.installerPid, job.installerStart)) return true;
+    if (posInt(job.installerPid, 2) !== undefined && !!job.installerStart
+      && this.alive(job.installerPid, job.installerStart)) {
+      return true;
+    }
     if (job.pid === process.pid) return this.jobRunning;
-    return this.alive(job.pid, job.pidStart);
+    return posInt(job.pid, 1) !== undefined && this.alive(job.pid, job.pidStart);
   }
 
   private ownCard(store: TmuxUpgradeStore): TmuxUpgradeCardRef | undefined {
@@ -479,7 +506,7 @@ export class TmuxUpgradeAdvisor {
     return card
       && card.larkAppId === this.deps.larkAppId
       && card.recipientOpenId === this.deps.ownerOpenId()
-      && card.model.socketName === (this.deps.socketName() ?? null)
+      && card.model.socketName === (this.dedicatedSocketName() ?? null)
       ? card
       : undefined;
   }
@@ -488,7 +515,7 @@ export class TmuxUpgradeAdvisor {
     return tmuxNoticeKey(phase, facts, this.rec.version, {
       larkAppId: this.deps.larkAppId,
       recipientOpenId: this.deps.ownerOpenId(),
-      socketName: this.deps.socketName(),
+      socketName: this.dedicatedSocketName(),
     });
   }
 
@@ -497,8 +524,8 @@ export class TmuxUpgradeAdvisor {
    * must actually disappear before the normal stale-job path can release it. */
   private recoverRemoteInstaller(store: TmuxUpgradeStore): TmuxUpgradeStore {
     const job = store.job;
-    const installerPid = job?.installerPid;
-    if (!job || job.kind !== 'upgrade' || this.jobRunning || !installerPid || installerPid <= 1
+    const installerPid = posInt(job?.installerPid, 2);
+    if (!job || job.kind !== 'upgrade' || this.jobRunning || installerPid === undefined
       || !job.installerStart || installerPid === process.pid) return store;
     const installerAlive = () => this.alive(installerPid, job.installerStart);
     // The daemon's liveness proves nothing about the installer. In particular,
@@ -655,7 +682,7 @@ export class TmuxUpgradeAdvisor {
       }
       return;
     }
-    const socketName = this.deps.socketName();
+    const socketName = this.dedicatedSocketName();
     const facts = await this.deps.probeFacts(socketName);
     const phase = deriveTmuxFactPhase(facts, this.rec);
     let dry: TmuxFanOutResult | undefined;
@@ -943,19 +970,35 @@ export class TmuxUpgradeAdvisor {
         if (phase !== 'pending_switch' && phase !== 'awaiting_idle' && phase !== 'switch_failed') {
           return toast('warning', 'tmux_upgrade.toast.stale');
         }
-        const socketName = this.deps.socketName();
+        const socketName = this.dedicatedSocketName();
         if (socketName === undefined) return toast('warning', 'tmux_upgrade.toast.unavailable');
         // The confirmation dialog is static between ticks. Re-read the target
-        // before claiming a destructive job; if the facts changed, return a
-        // fresh pending card and make the owner confirm that card instead.
+        // before claiming a destructive job; fail closed when the server cannot
+        // be probed, settle straight to done when already switched, and refresh
+        // the card whenever the pending-switch facts drifted.
         let freshFacts: TmuxFacts;
         try {
           freshFacts = await this.deps.probeFacts(socketName);
         } catch {
           return toast('warning', 'tmux_upgrade.toast.unavailable');
         }
-        if (deriveTmuxFactPhase(freshFacts, this.rec) === 'pending_switch'
-          && (freshFacts.sessions !== card.model.serverSessions
+        const freshPhase = deriveTmuxFactPhase(freshFacts, this.rec);
+        if (freshPhase === null) {
+          return toast('warning', 'tmux_upgrade.toast.unavailable');
+        }
+        if (freshPhase === 'done') {
+          const doneModel = this.baseModel(freshFacts, 'done', locale);
+          this.write({
+            ...store,
+            idleSwitch: undefined,
+            notifiedKey: this.noticeKey('done', freshFacts),
+            card: { ...card, model: doneModel, updatedAt: now, dirty: undefined, dirtyFailures: undefined },
+          });
+          return respond(doneModel);
+        }
+        if (freshPhase === 'pending_switch'
+          && (card.model.serverSessions === undefined
+            || freshFacts.sessions !== card.model.serverSessions
             || freshFacts.client !== card.model.client
             || freshFacts.server !== card.model.server)) {
           const refreshed = this.baseModel(freshFacts, 'pending_switch', locale);
@@ -982,7 +1025,7 @@ export class TmuxUpgradeAdvisor {
       }
       case TMUX_UPGRADE_ACTION_SWITCH_IDLE: {
         if (phase !== 'pending_switch' && phase !== 'switch_failed') return toast('warning', 'tmux_upgrade.toast.stale');
-        const socketName = this.deps.socketName();
+        const socketName = this.dedicatedSocketName();
         if (socketName === undefined) return toast('warning', 'tmux_upgrade.toast.unavailable');
         const model: TmuxUpgradeCardModel = {
           ...card.model, phase: 'awaiting_idle', error: undefined, interruptedByRestart: undefined,
@@ -1064,11 +1107,17 @@ export class TmuxUpgradeAdvisor {
 
   /** Remember the installer so a restarted daemon knows it is still running. */
   private recordInstaller(pid: number): void {
-    const installerStart = this.deps.processStart(pid);
+    const validPid = posInt(pid, 2);
+    const installerStart = validPid !== undefined ? this.deps.processStart(validPid) : undefined;
     void this.serial(async () => {
       const store = this.read();
       if (store.job?.pid !== process.pid) return;
-      this.write({ ...store, job: { ...store.job, installerPid: pid, ...(installerStart ? { installerStart } : {}) } });
+      if (validPid !== undefined && installerStart) {
+        this.write({ ...store, job: { ...store.job, installerPid: validPid, installerStart } });
+      } else {
+        const { installerPid: _oldPid, installerStart: _oldStart, ...restJob } = store.job;
+        this.write({ ...store, job: restJob });
+      }
     }).catch(err => this.deps.log(`installer pid not recorded: ${err instanceof Error ? err.message : String(err)}`));
   }
 
@@ -1081,7 +1130,7 @@ export class TmuxUpgradeAdvisor {
     let plan: TmuxUpgradePlan | undefined;
     let final: TmuxUpgradeCardModel;
     try {
-      const socketName = this.deps.socketName();
+      const socketName = this.dedicatedSocketName();
       facts = await this.deps.probeFacts(socketName);
       model = { ...this.baseModel(facts, 'upgrading', locale), log };
       const prePhase = deriveTmuxFactPhase(facts, this.rec);
@@ -1171,7 +1220,9 @@ export class TmuxUpgradeAdvisor {
     let final: TmuxUpgradeCardModel;
     let patch: Partial<TmuxUpgradeStore> = disarm;
     try {
-      facts = await this.deps.probeFacts(socketName);
+      const dedicatedSocket = parseDedicatedSocketName(socketName);
+      if (!dedicatedSocket) throw new Error('refusing to switch the default or invalid tmux server');
+      facts = await this.deps.probeFacts(dedicatedSocket);
       const phase = deriveTmuxFactPhase(facts, this.rec);
       if (phase === 'needs_upgrade') {
         final = {
@@ -1311,13 +1362,23 @@ function execTmux(args: string[], mode: 'client' | 'socket' = 'socket'): Promise
   return execTmuxWithBinary('tmux', args, mode);
 }
 
+export function resolveLiveSocketPath(
+  root: string,
+  uid: number,
+  socketName: string | undefined,
+): string | null {
+  if (socketName !== undefined && !isValidTmuxSocketName(socketName)) return null;
+  return tmuxSocketPathIn(root, uid, socketName);
+}
+
 function resolveLiveSocketServerBinary(socketName: string | undefined): string | null {
   if (process.env.BOTMUX_TMUX_FENCE_LOG || process.env.BOTMUX_FENCED_RUN === '1') return null;
   if (process.platform !== 'linux' || typeof process.getuid !== 'function') return null;
   const uid = process.getuid();
   const root = resolveTmuxSocketRoot(process.env);
+  const socketPath = resolveLiveSocketPath(root, uid, socketName);
+  if (!socketPath) return null;
   const tmuxUidDir = join(root, `tmux-${uid}`);
-  const socketPath = tmuxSocketPathIn(root, uid, socketName);
   return resolveLinuxListeningTmuxExecutable(socketPath, tmuxUidDir, uid)?.exe ?? null;
 }
 
@@ -1392,11 +1453,11 @@ export async function probeTmuxFacts(socketName: string | undefined, io: ProbeTm
 }
 
 export async function killTmuxServer(socketName: string): Promise<void> {
-  if (!socketName) throw new Error('refusing to kill the default tmux server');
-  let r = await execTmux(['-L', socketName, 'kill-server']);
+  const dedicated = requireDedicatedSocketName(socketName, 'kill');
+  let r = await execTmux(['-L', dedicated, 'kill-server']);
   if (!r.ok && !r.timedOut && isTmuxProtocolMismatchError(r.stderr)) {
-    const serverBin = resolveLiveSocketServerBinary(socketName);
-    if (serverBin) r = await execTmuxWithBinary(serverBin, ['-L', socketName, 'kill-server']);
+    const serverBin = resolveLiveSocketServerBinary(dedicated);
+    if (serverBin) r = await execTmuxWithBinary(serverBin, ['-L', dedicated, 'kill-server']);
   }
   // "no server running" after a race is fine; the caller re-probes either way.
   if (!r.ok && r.timedOut) throw new Error('tmux kill-server timed out');
@@ -1405,11 +1466,11 @@ export async function killTmuxServer(socketName: string): Promise<void> {
 /** Make an EMPTY server exit on its own (`exit-empty` is checked by tmux's
  *  single-threaded loop, so a session created meanwhile keeps it alive). */
 export async function retireEmptyTmuxServer(socketName: string): Promise<void> {
-  if (!socketName) throw new Error('refusing to touch the default tmux server');
-  let r = await execTmux(['-L', socketName, 'set-option', '-s', 'exit-empty', 'on']);
+  const dedicated = requireDedicatedSocketName(socketName, 'touch');
+  let r = await execTmux(['-L', dedicated, 'set-option', '-s', 'exit-empty', 'on']);
   if (!r.ok && !r.timedOut && isTmuxProtocolMismatchError(r.stderr)) {
-    const serverBin = resolveLiveSocketServerBinary(socketName);
-    if (serverBin) r = await execTmuxWithBinary(serverBin, ['-L', socketName, 'set-option', '-s', 'exit-empty', 'on']);
+    const serverBin = resolveLiveSocketServerBinary(dedicated);
+    if (serverBin) r = await execTmuxWithBinary(serverBin, ['-L', dedicated, 'set-option', '-s', 'exit-empty', 'on']);
   }
   if (!r.ok && r.timedOut) throw new Error('tmux set-option timed out');
 }
