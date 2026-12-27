@@ -4405,9 +4405,9 @@ export type WorkerToDaemonBase =
        *  value you positively know), so new members stay backward-safe for
        *  older daemons.
        *  - 'nothing_to_send': the worker's bridge gate deliberately suppressed
-       *    this turn as genuine silence (the model terminated with a bare
-       *    nothing-to-send sentinel and no `botmux send`). It is the ONLY signal
-       *    that lets a durable/async caller settle the turn as
+       *    this turn as genuine silence (a bare sentinel, or an Antigravity
+       *    wrapped sentinel recognized by its adapter, with no visible prose or
+       *    `botmux send`). It is the ONLY signal that lets a durable/async caller settle the turn as
        *    completed-with-empty-output.
        *  - 'boundary_unobserved': the claude transcript bridge popped a real
        *    (non-local) turn at a screen-idle boundary WITHOUT observing any

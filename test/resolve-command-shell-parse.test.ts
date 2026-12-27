@@ -1,14 +1,19 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
+  createMinimaxAdapter,
+  createCliAdapterSync,
   macOSBundledCodexCandidates,
   resolveCommand,
   resolveCommandAsync,
+  resolveCommandEntry,
+  resolveCommandReal,
 } from '../src/adapters/cli/registry.js';
 import { shellPathProbes } from '../src/desktop/host/shell-path-probes.js';
+import { createOnlyLoopsAdapter } from '../src/adapters/cli/onlyloops.js';
 
 describe('shellPathProbes ladder', () => {
   it('defaults to zsh, interactive flavor first', () => {
@@ -61,12 +66,13 @@ describe('resolveCommand shell output parsing', () => {
     else process.env.SHELL = savedShell;
   });
 
-  function useFakeShell(script: string): void {
+  function useFakeShell(script: string): string {
     savedShell = process.env.SHELL;
     const shellPath = join(dir, `fake-shell-${Math.random().toString(36).slice(2)}`);
     writeFileSync(shellPath, script);
     chmodSync(shellPath, 0o755);
     process.env.SHELL = shellPath;
+    return shellPath;
   }
 
   function useSystemShell(): void {
@@ -119,6 +125,263 @@ describe('resolveCommand shell output parsing', () => {
     const command = `botmux-test-missing$(touch ${marker})`;
     expect(resolveCommand(command)).toBe(command);
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('keeps relative PATH launches at the eventual spawn cwd while inspecting there', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-spawn-cwd-'));
+    const daemon = join(root, 'daemon');
+    const project = join(root, 'project');
+    const cmd = 'botmux-spawn-cwd-codex';
+    for (const [cwd, output] of [[daemon, 'daemon'], [project, 'project']]) {
+      mkdirSync(join(cwd, 'vendor', 'bin'), { recursive: true });
+      writeFileSync(join(cwd, 'vendor', 'bin', cmd), `#!/bin/sh\necho ${output}\n`, { mode: 0o755 });
+    }
+    const shell = useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(daemon);
+      process.env.PATH = 'vendor/bin:/usr/bin:/bin';
+      expect(resolveCommand(cmd)).toBe(cmd);
+      expect((await resolveCommandAsync(cmd, { env: { SHELL: shell, PATH: process.env.PATH } })).resolved).toBe(cmd);
+      const entry = resolveCommandEntry(cmd);
+      expect(entry).toBe(cmd);
+      expect(execFileSync(entry, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      expect(execFileSync(entry, { cwd: daemon, env: process.env, encoding: 'utf8' }).trim()).toBe('daemon');
+
+      const real = resolveCommandReal(cmd, { cwd: project });
+      expect(real).toBe(realpathSync(join(project, 'vendor', 'bin', cmd)));
+      expect(execFileSync(real, { encoding: 'utf8' }).trim()).toBe('project');
+
+      const minimax = createMinimaxAdapter(cmd);
+      const minimaxArgs = minimax.buildArgs({ sessionId: 's', resume: false, workingDir: project });
+      const minimaxEntry = minimaxArgs[minimaxArgs.indexOf('--mcode-bin') + 1]!;
+      expect(minimaxEntry).toBe(cmd);
+      expect(execFileSync(minimaxEntry, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      const minimaxGrant = minimax.sandboxExtraExecPaths?.()[0];
+      expect(minimaxGrant).toBe(real);
+      expect(execFileSync(minimaxGrant!, { encoding: 'utf8' }).trim()).toBe('project');
+
+      const onlyloops = createOnlyLoopsAdapter(cmd);
+      const onlyloopsArgs = onlyloops.buildArgs({ sessionId: 's', resume: false, workingDir: project });
+      const onlyloopsEntry = onlyloopsArgs[onlyloopsArgs.indexOf('--onlyloops-bin') + 1]!;
+      expect(onlyloopsEntry).toBe(cmd);
+      expect(execFileSync(onlyloopsEntry, { cwd: project, env: process.env, encoding: 'utf8' }).trim()).toBe('project');
+      const onlyloopsGrant = onlyloops.sandboxExtraExecPaths?.()[0];
+      expect(onlyloopsGrant).toBe(real);
+      expect(execFileSync(onlyloopsGrant!, { encoding: 'utf8' }).trim()).toBe('project');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes session cwd through the Seed factory while preserving the bare launch', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-seed-factory-cwd-'));
+    const daemon = join(root, 'daemon');
+    const project = join(root, 'project');
+    for (const [cwd, output] of [[daemon, 'daemon-seed'], [project, 'project-seed']]) {
+      const pkg = join(cwd, 'pkg');
+      mkdirSync(join(pkg, 'dist'), { recursive: true });
+      writeFileSync(join(pkg, 'dist', 'cli.js'), `#!/bin/sh\necho ${output}\n`, { mode: 0o755 });
+      symlinkSync(join(pkg, 'dist', 'cli.js'), join(cwd, 'seed'));
+    }
+    useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(daemon);
+      process.env.PATH = '.';
+      const adapter = createCliAdapterSync('seed', undefined, {
+        inspection: { cwd: project, env: { PATH: '.' } },
+      });
+      expect(adapter.resolvedBin).toBe('seed');
+      expect(adapter.claudeDataDir).toBe(join(project, 'pkg', '.claude-runtime'));
+      expect(execFileSync(adapter.resolvedBin!, {
+        cwd: project, env: { ...process.env, PATH: '.' }, encoding: 'utf8',
+      }).trim()).toBe('project-seed');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the effective bot PATH for runner inspection and sandbox grants', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-inspection-env-'));
+    const daemon = join(root, 'daemon');
+    const project = join(root, 'project');
+    const botBin = join(root, 'bot-bin');
+    const cmd = 'botmux-inspection-env-target';
+    for (const [dir, output] of [[daemon, 'daemon'], [project, 'project'], [botBin, 'bot']]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, cmd), `#!/bin/sh\necho ${output}\n`, { mode: 0o755 });
+    }
+    useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(daemon);
+      process.env.PATH = '.';
+      for (const [factory, flag] of [[createMinimaxAdapter, '--mcode-bin'], [createOnlyLoopsAdapter, '--onlyloops-bin']] as const) {
+        const adapter = factory(cmd);
+        const args = adapter.buildArgs({ sessionId: 's', resume: false, workingDir: project, env: { PATH: botBin } });
+        const entry = args[args.indexOf(flag) + 1]!;
+        expect(entry).toBe(cmd);
+        expect(execFileSync(entry, { cwd: project, env: { ...process.env, PATH: botBin }, encoding: 'utf8' }).trim()).toBe('bot');
+        const grant = adapter.sandboxExtraExecPaths?.()[0];
+        expect(grant).toBe(realpathSync(join(botBin, cmd)));
+        expect(execFileSync(grant!, { encoding: 'utf8' }).trim()).toBe('bot');
+      }
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['.', ':', 'bin', '-', '+0'])('inspects PATH entry %s without shell directory changes', async pathEntry => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-inspection-path-'));
+    const cwd = join(root, 'cwd');
+    const bin = pathEntry === '.' || pathEntry === ':' ? cwd : join(cwd, pathEntry);
+    const cmd = 'botmux-inspection-target';
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(join(root, 'cdpath', 'bin'), { recursive: true });
+    const tool = join(bin, cmd);
+    writeFileSync(tool, '#!/bin/sh\necho actual\n', { mode: 0o755 });
+    writeFileSync(join(root, 'cdpath', 'bin', cmd), '#!/bin/sh\necho cdpath-decoy\n', { mode: 0o755 });
+    const shell = useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    const prevCdPath = process.env.CDPATH;
+    try {
+      process.chdir(cwd);
+      process.env.PATH = pathEntry;
+      process.env.CDPATH = join(root, 'cdpath');
+      expect(resolveCommand(cmd)).toBe(cmd);
+      expect((await resolveCommandAsync(cmd, {
+        env: { SHELL: shell, PATH: pathEntry, CDPATH: process.env.CDPATH },
+      })).resolved).toBe(cmd);
+      expect(resolveCommandEntry(cmd)).toBe(cmd);
+      const real = resolveCommandReal(cmd, { cwd });
+      expect(real).toBe(realpathSync(tool));
+      expect(execFileSync(real, { encoding: 'utf8' }).trim()).toBe('actual');
+      const launched = execFileSync('/bin/sh', ['-c', 'found=$(command -v -- "$1") || exit; case "$found" in /*) exec "$found" ;; *) exec "./$found" ;; esac', 'sh', cmd], {
+        cwd, env: process.env, encoding: 'utf8',
+      }).trim();
+      expect(launched).toBe('actual');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevCdPath === undefined) delete process.env.CDPATH;
+      else process.env.CDPATH = prevCdPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not import a probe shell cwd change into launch resolution', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-probe-cd-launch-'));
+    const initial = join(root, 'initial');
+    const shellCwd = join(root, 'shell-cwd');
+    const cmd = 'botmux-probe-cd-target';
+    mkdirSync(initial, { recursive: true });
+    mkdirSync(join(shellCwd, 'bin'), { recursive: true });
+    writeFileSync(join(shellCwd, 'bin', cmd), '#!/bin/sh\necho shell-cwd\n', { mode: 0o755 });
+    const shell = useFakeShell(`#!/bin/sh\ncd '${shellCwd}'\ncommand -v -- "$4"\n`);
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(initial);
+      process.env.PATH = 'bin:/usr/bin:/bin';
+      expect(resolveCommand(cmd)).toBe(cmd);
+      expect((await resolveCommandAsync(cmd, { env: { SHELL: shell, PATH: process.env.PATH } })).resolved).toBe(cmd);
+      expect(resolveCommandEntry(cmd)).toBe(cmd);
+      const real = resolveCommandReal(cmd, { cwd: shellCwd });
+      expect(real).toBe(realpathSync(join(shellCwd, 'bin', cmd)));
+      expect(execFileSync(cmd, { cwd: shellCwd, env: process.env, encoding: 'utf8' }).trim()).toBe('shell-cwd');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps launch entries bare while Real and MiniMax inspection follow symlink dotdot physically', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-inspection-symlink-'));
+    const actualBin = join(root, 'bin');
+    const cwd = join(root, 'cwd');
+    mkdirSync(actualBin, { recursive: true });
+    mkdirSync(join(root, 'actual'), { recursive: true });
+    mkdirSync(join(cwd, 'bin'), { recursive: true });
+    const cmd = 'botmux-inspection-e2e';
+    writeFileSync(join(actualBin, cmd), '#!/bin/sh\necho actual-os-target\n', { mode: 0o755 });
+    writeFileSync(join(cwd, 'bin', cmd), '#!/bin/sh\necho lexical-target\n', { mode: 0o755 });
+    symlinkSync(join(root, 'actual'), join(cwd, 'link'));
+    const shell = useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(cwd);
+      process.env.PATH = 'link/../bin';
+      const expected = realpathSync(join(actualBin, cmd));
+      expect(resolveCommand(cmd)).toBe(cmd);
+      expect((await resolveCommandAsync(cmd, { env: { SHELL: shell, PATH: process.env.PATH } })).resolved).toBe(cmd);
+      const entry = resolveCommandEntry(cmd);
+      expect(entry).toBe(cmd);
+      expect(execFileSync(entry, { cwd, env: process.env, encoding: 'utf8' }).trim()).toBe('actual-os-target');
+
+      const real = resolveCommandReal(cmd, { cwd });
+      expect(real).toBe(expected);
+      expect(execFileSync(real, { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+      expect(resolveCommandReal(`link/../bin/${cmd}`, { cwd })).toBe(expected);
+
+      const minimax = createMinimaxAdapter(cmd);
+      const minimaxArgs = minimax.buildArgs({ sessionId: 's', resume: false, workingDir: cwd });
+      const minimaxEntry = minimaxArgs[minimaxArgs.indexOf('--mcode-bin') + 1]!;
+      expect(minimaxEntry).toBe(cmd);
+      expect(execFileSync(minimaxEntry, { cwd, env: process.env, encoding: 'utf8' }).trim()).toBe('actual-os-target');
+      const minimaxGrant = minimax.sandboxExtraExecPaths?.()[0];
+      expect(minimaxGrant).toBe(expected);
+      expect(execFileSync(minimaxGrant!, { encoding: 'utf8' }).trim()).toBe('actual-os-target');
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores alias description text containing a path separator', () => {
+    const cmd = 'botmux-test-alias-prose';
+    useFakeShell(`#!/bin/sh\necho "alias ${cmd}='/opt/fake/bin/${cmd} --flag'"\nexit 0\n`);
+    expect(resolveCommand(cmd)).toBe(cmd);
+  });
+
+  it('does not realpath an unresolved bare command against process.cwd()', () => {
+    useFakeShell('#!/bin/sh\nexit 127\n');
+    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-real-cwd-'));
+    const pathDir = mkdtempSync(join(tmpdir(), 'botmux-empty-path-'));
+    const cmd = 'botmux-test-missing-bin';
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      writeFileSync(join(cwdDir, cmd), 'local decoy', { mode: 0o755 });
+      process.chdir(cwdDir);
+      process.env.PATH = pathDir;
+      expect(resolveCommandReal(cmd)).toBe(cmd);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(cwdDir, { recursive: true, force: true });
+      rmSync(pathDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -183,6 +446,17 @@ describe('asynchronous shell discovery', () => {
       env: { HOME: dir, SHELL: shell, PATH: '/usr/bin:/bin' },
     })).toEqual({ resolved: './vendorCodex', inconclusive: false });
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('ignores alias description text containing a path separator', async () => {
+    const { dir } = fixture();
+    const cmd = 'botmux-test-async-alias-prose';
+    const shell = join(dir, 'alias-shell');
+    writeFileSync(shell, `#!/bin/sh\necho "alias ${cmd}='/opt/fake/bin/${cmd} --flag'"\nexit 0\n`);
+    chmodSync(shell, 0o755);
+    await expect(resolveCommandAsync(cmd, {
+      env: { HOME: dir, SHELL: shell, PATH: '/usr/bin:/bin' },
+    })).resolves.toEqual({ resolved: cmd, inconclusive: false });
   });
 
   it('keeps a timed-out shell inconclusive and releases the event loop', async () => {
