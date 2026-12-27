@@ -17,6 +17,8 @@ import {
 
 export type CodexNotifierDisposition = 'accepted' | 'duplicate';
 export const CODEX_NOTIFIER_WORKER_STALE_MS = 90_000;
+const MAX_BATCH_ATTEMPTS = 50;
+const RETRY_RESERVE_WHEN_FRESH_FULL = 10;
 
 export interface CodexNotifierWorkerState {
   schemaVersion: 1;
@@ -124,6 +126,7 @@ export interface CodexNotifierOutboxWorkerOptions {
   emit: (item: CodexNotifierOutboxItem) => Promise<CodexNotifierDisposition>;
   runProducer?: (signal: AbortSignal) => Promise<void>;
   signal?: AbortSignal;
+  isLeaseHeld?: () => boolean;
   now?: () => number;
   logger?: Pick<Console, 'error'>;
   readConfig?: () => ResolvedCodexNotifierConfig;
@@ -187,23 +190,70 @@ export class CodexNotifierOutboxWorker {
     this.lastStateWriteAt = this.now();
   }
 
+  private hasLease(): boolean {
+    return this.options.isLeaseHeld ? this.options.isLeaseHeld() : true;
+  }
+
   async processOnce(): Promise<{ accepted: number; duplicate: number; failed: number; deferred: number }> {
     const summary = { accepted: 0, duplicate: 0, failed: 0, deferred: 0 };
+    if (!this.hasLease()) {
+      return summary;
+    }
     if (!this.readConfig().enabled) {
-      this.writeState();
+      if (this.hasLease()) this.writeState();
       return summary;
     }
     const batchStartedAt = this.now();
+    const files = listCodexNotifierOutbox(this.options.dataDir);
+    const activeNames = new Set<string>();
+    const fresh: typeof files = [];
+    const dueRetries: Array<{ file: (typeof files)[number]; attempts: number; nextAt: number }> = [];
+    for (const file of files) {
+      activeNames.add(file.name);
+      const retry = this.retry.get(file.name);
+      if (!retry) {
+        fresh.push(file);
+      } else if (retry.nextAt > batchStartedAt) {
+        summary.deferred += 1;
+      } else {
+        dueRetries.push({ file, attempts: retry.attempts, nextAt: retry.nextAt });
+      }
+    }
+    for (const name of this.retry.keys()) {
+      if (!activeNames.has(name)) this.retry.delete(name);
+    }
+
+    // 优先处理首次未尝试事件，避免大批持续失败的旧重试事件占满批次或时间预算饿死新事件；
+    // 当新事件同样塞满批次时，为已到期重试保留少量穿插配额，并按重试次数与到期时间公平排序。
+    dueRetries.sort(
+      (a, b) => a.attempts - b.attempts
+        || a.nextAt - b.nextAt
+        || a.file.mtimeMs - b.file.mtimeMs
+        || a.file.name.localeCompare(b.file.name),
+    );
+    const batchQueue: typeof files = [];
+    if (dueRetries.length === 0) {
+      batchQueue.push(...fresh);
+    } else {
+      const retryReserve = Math.min(dueRetries.length, RETRY_RESERVE_WHEN_FRESH_FULL);
+      const freshHeadLimit = Math.max(0, MAX_BATCH_ATTEMPTS - retryReserve);
+      batchQueue.push(
+        ...fresh.slice(0, freshHeadLimit),
+        ...dueRetries.map(entry => entry.file),
+        ...fresh.slice(freshHeadLimit),
+      );
+    }
+
     let attempted = 0;
-    for (const file of listCodexNotifierOutbox(this.options.dataDir)) {
-      if (this.options.signal?.aborted) break;
+    for (const file of batchQueue) {
+      if (this.options.signal?.aborted || !this.hasLease()) break;
       const retry = this.retry.get(file.name);
       if (retry && retry.nextAt > this.now()) {
         summary.deferred += 1;
         continue;
       }
       if (
-        attempted >= 50
+        attempted >= MAX_BATCH_ATTEMPTS
         || (attempted > 0 && this.now() - batchStartedAt >= this.maxBatchMs)
       ) {
         break;
@@ -213,6 +263,7 @@ export class CodexNotifierOutboxWorker {
       try {
         item = readCodexNotifierOutboxItem(file.path);
       } catch (error) {
+        if (!this.hasLease()) break;
         const quarantined = quarantineCodexNotifierOutboxItem(
           this.options.dataDir,
           file.path,
@@ -231,6 +282,7 @@ export class CodexNotifierOutboxWorker {
         this.logger.error(`[codex-notifier] 损坏的 outbox 已隔离: ${file.name}`);
         continue;
       }
+      if (this.options.signal?.aborted || !this.hasLease()) break;
       try {
         const disposition = await this.options.emit(item);
         removeCodexNotifierOutboxItem(file.path);
@@ -255,7 +307,9 @@ export class CodexNotifierOutboxWorker {
         this.logger.error(`[codex-notifier] 事件投递失败，将在 ${retryMs}ms 后重试: ${this.lastError.message}`);
       }
     }
-    this.writeState(summary.accepted + summary.duplicate + summary.failed > 0);
+    if (this.hasLease()) {
+      this.writeState(summary.accepted + summary.duplicate + summary.failed > 0);
+    }
     return summary;
   }
 
@@ -273,13 +327,14 @@ export class CodexNotifierOutboxWorker {
     }
 
     try {
-      while (!this.options.signal?.aborted) {
+      while (!this.options.signal?.aborted && this.hasLease()) {
         try {
           await this.processOnce();
         } catch (error) {
           this.logger.error(`[codex-notifier] worker 循环失败: ${errorMessage(error)}`);
-          this.writeState(true);
+          if (this.hasLease()) this.writeState(true);
         }
+        if (!this.hasLease()) break;
         await delay(this.pollIntervalMs, this.options.signal);
       }
     } finally {
@@ -288,7 +343,7 @@ export class CodexNotifierOutboxWorker {
         this.options.signal?.removeEventListener('abort', stopProducer);
         await producer;
       }
-      this.writeState(true);
+      if (this.hasLease()) this.writeState(true);
     }
   }
 }
@@ -325,7 +380,11 @@ export async function runCodexNotifierWorkerSupervisor(
 
     reportedUnavailable = false;
     try {
-      await new CodexNotifierOutboxWorker(options).run();
+      await new CodexNotifierOutboxWorker({
+        ...options,
+        isLeaseHeld: () => (lease.isHeld ? lease.isHeld() : true)
+          && (options.isLeaseHeld ? options.isLeaseHeld() : true),
+      }).run();
     } catch (error) {
       options.logger?.error(`[codex-notifier] worker stopped unexpectedly: ${errorMessage(error)}`);
     } finally {

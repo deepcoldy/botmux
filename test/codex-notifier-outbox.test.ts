@@ -327,6 +327,192 @@ describe('Codex notifier outbox worker', () => {
     expect(listCodexNotifierOutbox(dataDir)).toHaveLength(50);
   });
 
+  it('prioritizes fresh events ahead of due failing retries so retries never starve new arrivals', async () => {
+    const dataDir = newDataDir();
+    const oldIds = new Set<string>();
+    const baseMtime = new Date('2026-07-22T08:00:00.000Z');
+    for (let index = 0; index < 55; index += 1) {
+      const event = completionEvent(`old-retry-${index}`);
+      oldIds.add(event.eventId);
+      const path = enqueueCodexNotifierEvent(dataDir, 'cli_target', event);
+      const ts = new Date(baseMtime.getTime() + index * 10);
+      utimesSync(path, ts, ts);
+    }
+
+    let now = Date.parse('2026-07-22T08:01:00.000Z');
+    const deliveredFresh: string[] = [];
+    const emit = vi.fn(async (item) => {
+      if (oldIds.has(item.event.eventId)) {
+        throw new Error('target daemon persistently unreachable');
+      }
+      deliveredFresh.push(item.event.eventId);
+      return 'accepted' as const;
+    });
+    const worker = new CodexNotifierOutboxWorker({
+      dataDir,
+      emit,
+      now: () => now,
+      logger: { error: vi.fn() },
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', notifyWhen: 'locked_only' }),
+    });
+
+    // 先让全部 55 个旧事件至少失败一次进入重试队列。
+    expect(await worker.processOnce()).toMatchObject({ failed: 50, accepted: 0 });
+    expect(await worker.processOnce()).toMatchObject({ failed: 5, deferred: 50, accepted: 0 });
+
+    // 推进时钟让 55 个旧重试全部到期，随后新入队 3 个时间戳更新的首次事件。
+    now += 10_000;
+    const freshIds: string[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      const event = completionEvent(`fresh-arrival-${index}`);
+      freshIds.push(event.eventId);
+      const path = enqueueCodexNotifierEvent(dataDir, 'cli_target', event);
+      const ts = new Date(baseMtime.getTime() + 60_000 + index * 10);
+      utimesSync(path, ts, ts);
+    }
+
+    const summary = await worker.processOnce();
+    expect(summary.accepted).toBe(3);
+    expect(summary.failed).toBe(47);
+    expect(deliveredFresh).toEqual(freshIds);
+    expect(listCodexNotifierOutbox(dataDir)).toHaveLength(55);
+  });
+
+  it('delivers fresh arrivals before slow due retries exhaust the batch time budget', async () => {
+    const dataDir = newDataDir();
+    const slowIds = new Set<string>();
+    const baseMtime = new Date('2026-07-22T08:00:00.000Z');
+    for (let index = 0; index < 3; index += 1) {
+      const event = completionEvent(`slow-retry-${index}`);
+      slowIds.add(event.eventId);
+      const path = enqueueCodexNotifierEvent(dataDir, 'cli_target', event);
+      const ts = new Date(baseMtime.getTime() + index * 10);
+      utimesSync(path, ts, ts);
+    }
+
+    let now = Date.parse('2026-07-22T08:01:00.000Z');
+    const emit = vi.fn(async (item) => {
+      if (slowIds.has(item.event.eventId)) {
+        now += 15_000;
+        throw new Error('slow daemon timeout');
+      }
+      now += 100;
+      return 'accepted' as const;
+    });
+    const worker = new CodexNotifierOutboxWorker({
+      dataDir,
+      emit,
+      now: () => now,
+      maxBatchMs: 25_000,
+      logger: { error: vi.fn() },
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', notifyWhen: 'locked_only' }),
+    });
+
+    // 第一轮前 2 个慢旧事件失败并耗尽 25s 预算（此时第 1 个已到期、第 2 个仍在退避），
+    // 第二轮把第 3 个也打入重试，使 3 个慢旧事件全部处于重试队列中。
+    expect(await worker.processOnce()).toMatchObject({ failed: 2, accepted: 0 });
+    expect(await worker.processOnce()).toMatchObject({ failed: 2, deferred: 1, accepted: 0 });
+
+    // 推进时钟让 3 个慢旧事件全部到期，再写入 2 个新事件。
+    now += 60_000;
+    const freshIds: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const event = completionEvent(`fast-fresh-${index}`);
+      freshIds.push(event.eventId);
+      const path = enqueueCodexNotifierEvent(dataDir, 'cli_target', event);
+      const ts = new Date(baseMtime.getTime() + 120_000 + index * 10);
+      utimesSync(path, ts, ts);
+    }
+
+    const emitCallsBefore = emit.mock.calls.length;
+    const summary = await worker.processOnce();
+    expect(summary.accepted).toBe(2);
+    expect(emit.mock.calls.slice(emitCallsBefore, emitCallsBefore + 2).map(call => call[0].event.eventId))
+      .toEqual(freshIds);
+    expect(listCodexNotifierOutbox(dataDir)).toHaveLength(3);
+  });
+
+  it('interleaves due retries when fresh arrivals alone fill the 50-item batch cap', async () => {
+    const dataDir = newDataDir();
+    const baseMtime = new Date('2026-07-22T08:00:00.000Z');
+    const retryEvent = completionEvent('interleaved-retry');
+    const retryPath = enqueueCodexNotifierEvent(dataDir, 'cli_target', retryEvent);
+    utimesSync(retryPath, baseMtime, baseMtime);
+
+    let now = Date.parse('2026-07-22T08:01:00.000Z');
+    let retryShouldFail = true;
+    const delivered: string[] = [];
+    const emit = vi.fn(async (item) => {
+      if (item.event.eventId === retryEvent.eventId && retryShouldFail) {
+        throw new Error('temporary failure');
+      }
+      delivered.push(item.event.eventId);
+      return 'accepted' as const;
+    });
+    const worker = new CodexNotifierOutboxWorker({
+      dataDir,
+      emit,
+      now: () => now,
+      logger: { error: vi.fn() },
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', notifyWhen: 'locked_only' }),
+    });
+
+    expect(await worker.processOnce()).toMatchObject({ failed: 1, accepted: 0 });
+
+    now += 5_000;
+    retryShouldFail = false;
+    for (let index = 0; index < 55; index += 1) {
+      const path = enqueueCodexNotifierEvent(dataDir, 'cli_target', completionEvent(`burst-fresh-${index}`));
+      const ts = new Date(baseMtime.getTime() + 10_000 + index * 10);
+      utimesSync(path, ts, ts);
+    }
+
+    const summary = await worker.processOnce();
+    expect(summary.accepted).toBe(50);
+    expect(delivered).toContain(retryEvent.eventId);
+  });
+
+  it('stops emitting immediately when the worker lease is lost mid-batch', async () => {
+    const dataDir = newDataDir();
+    const lease = acquireCodexNotifierWorkerLease(dataDir);
+    expect(lease.acquired).toBe(true);
+    expect(lease.isHeld()).toBe(true);
+
+    for (let index = 0; index < 3; index += 1) {
+      enqueueCodexNotifierEvent(dataDir, 'cli_target', completionEvent(`fence-${index}`));
+    }
+
+    const emittedIds: string[] = [];
+    const emit = vi.fn(async (item) => {
+      emittedIds.push(item.event.eventId);
+      if (emittedIds.length === 1) {
+        // 模拟另一进程接管了 worker.lock，导致当前 lease 失效。
+        writeFileSync(lease.path, `${JSON.stringify({
+          pid: process.pid,
+          token: 'new-owner-token',
+          createdAt: new Date().toISOString(),
+        })}\n`);
+      }
+      return 'accepted' as const;
+    });
+    const worker = new CodexNotifierOutboxWorker({
+      dataDir,
+      emit,
+      isLeaseHeld: () => lease.isHeld(),
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', notifyWhen: 'locked_only' }),
+    });
+
+    const summary = await worker.processOnce();
+    expect(summary).toEqual({ accepted: 1, duplicate: 0, failed: 0, deferred: 0 });
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(listCodexNotifierOutbox(dataDir)).toHaveLength(2);
+    expect(lease.isHeld()).toBe(false);
+    // 失锁后不得覆盖新主的锁文件，也不得写入 worker-state。
+    lease.release();
+    expect(JSON.parse(readFileSync(lease.path, 'utf8')).token).toBe('new-owner-token');
+    expect(existsSync(join(dataDir, 'codex-notifier', 'worker-state.json'))).toBe(false);
+  });
+
   it('ends a failing batch within its time budget so heartbeat can refresh', async () => {
     const dataDir = newDataDir();
     for (let index = 0; index < 5; index += 1) {
@@ -379,12 +565,163 @@ describe('Codex notifier worker lease', () => {
     const second = acquireCodexNotifierWorkerLease(dataDir);
 
     expect(first.acquired).toBe(true);
+    expect(first.isHeld()).toBe(true);
+    expect(statSync(first.path).mode & 0o777).toBe(0o600);
     expect(second.acquired).toBe(false);
+    expect(second.isHeld()).toBe(false);
+    // 原子硬链接发布后不残留临时文件。
+    expect(readdirSync(join(dataDir, 'codex-notifier'))).toEqual(['worker.lock']);
+
     first.release();
+    expect(first.isHeld()).toBe(false);
+    expect(readdirSync(join(dataDir, 'codex-notifier'))).toEqual([]);
 
     const third = acquireCodexNotifierWorkerLease(dataDir);
     expect(third.acquired).toBe(true);
+    expect(third.isHeld()).toBe(true);
     third.release();
+  });
+
+  it('falls back safely when the filesystem does not support hard links', () => {
+    const dataDir = newDataDir();
+    const unsupportedLink = () => {
+      const error = new Error('operation not supported') as NodeJS.ErrnoException;
+      error.code = 'EOPNOTSUPP';
+      throw error;
+    };
+
+    const first = acquireCodexNotifierWorkerLease(dataDir, process.pid, {
+      linkFile: unsupportedLink,
+    });
+    const second = acquireCodexNotifierWorkerLease(dataDir, process.pid, {
+      linkFile: unsupportedLink,
+    });
+
+    expect(first.acquired).toBe(true);
+    expect(first.isHeld()).toBe(true);
+    expect(statSync(first.path).mode & 0o777).toBe(0o600);
+    expect(second.acquired).toBe(false);
+    expect(readdirSync(join(dataDir, 'codex-notifier'))).toEqual(['worker.lock']);
+
+    first.release();
+    expect(existsSync(first.path)).toBe(false);
+  });
+
+  it('prevents split-brain when two contenders race to reclaim the same dead-PID lock', () => {
+    const dataDir = newDataDir();
+    const rootDir = join(dataDir, 'codex-notifier');
+    const lockPath = join(rootDir, 'worker.lock');
+    mkdirSync(rootDir, { recursive: true });
+    writeFileSync(lockPath, `${JSON.stringify({
+      pid: 999_999,
+      token: 'stale-dead-token',
+      createdAt: '2026-07-22T08:00:00.000Z',
+    })}\n`);
+
+    const alivePids = new Set<number>([1001, 1002]);
+    const isProcessAlive = (pid: number) => alivePids.has(pid);
+
+    let winner: ReturnType<typeof acquireCodexNotifierWorkerLease> | undefined;
+    let winnerToken = '';
+
+    // 竞争者 A 观察到死锁后、进入回收临界区前，竞争者 B 抢先完成回收并发布活锁。
+    const loser = acquireCodexNotifierWorkerLease(dataDir, 1001, {
+      isProcessAlive,
+      onBeforeReclaimLock: () => {
+        winner = acquireCodexNotifierWorkerLease(dataDir, 1002, { isProcessAlive });
+        winnerToken = JSON.parse(readFileSync(lockPath, 'utf8')).token;
+      },
+    });
+
+    expect(winner?.acquired).toBe(true);
+    expect(loser.acquired).toBe(false);
+    expect(loser.isHeld()).toBe(false);
+    expect(winner?.isHeld()).toBe(true);
+    // 败者绝不会误删胜者刚发布的活锁，且不留回收哨兵。
+    expect(existsSync(lockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath, 'utf8'))).toMatchObject({
+      pid: 1002,
+      token: winnerToken,
+    });
+    expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
+
+    loser.release();
+    expect(winner?.isHeld()).toBe(true);
+    winner?.release();
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it('respects a live or freshly initializing reclaim sentinel and recovers a dead sentinel', () => {
+    const dataDir = newDataDir();
+    const rootDir = join(dataDir, 'codex-notifier');
+    const lockPath = join(rootDir, 'worker.lock');
+    const sentinelPath = `${lockPath}.reclaim`;
+    mkdirSync(rootDir, { recursive: true });
+    writeFileSync(lockPath, `${JSON.stringify({
+      pid: 999_999,
+      token: 'stale-lock',
+      createdAt: '2026-07-22T08:00:00.000Z',
+    })}\n`);
+
+    const alivePids = new Set<number>([2001, 2002]);
+    const isProcessAlive = (pid: number) => alivePids.has(pid);
+
+    // 1. 新鲜 0 字节哨兵（宽限期内）：绝不删除哨兵与目标锁。
+    writeFileSync(sentinelPath, '');
+    expect(acquireCodexNotifierWorkerLease(dataDir, 2001, { isProcessAlive }).acquired).toBe(false);
+    expect(existsSync(sentinelPath)).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+
+    // 2. 活 PID 哨兵：另一进程正在回收中，不能越权回收。
+    writeFileSync(sentinelPath, `${JSON.stringify({
+      pid: 2002,
+      token: 'live-sentinel',
+      createdAt: new Date().toISOString(),
+    })}\n`);
+    expect(acquireCodexNotifierWorkerLease(dataDir, 2001, { isProcessAlive }).acquired).toBe(false);
+    expect(JSON.parse(readFileSync(sentinelPath, 'utf8')).token).toBe('live-sentinel');
+
+    // 3. 死 PID 哨兵：安全清理死哨兵并完成死锁回收。
+    writeFileSync(sentinelPath, `${JSON.stringify({
+      pid: 888_888,
+      token: 'dead-sentinel',
+      createdAt: '2026-07-22T08:00:00.000Z',
+    })}\n`);
+    const reclaimed = acquireCodexNotifierWorkerLease(dataDir, 2001, { isProcessAlive });
+    expect(reclaimed.acquired).toBe(true);
+    expect(reclaimed.isHeld()).toBe(true);
+    expect(existsSync(sentinelPath)).toBe(false);
+    reclaimed.release();
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  it('does not delete another owner lock when release() is called after ownership changed', () => {
+    const dataDir = newDataDir();
+    const alivePids = new Set<number>([3001, 3002]);
+    const isProcessAlive = (pid: number) => alivePids.has(pid);
+
+    const first = acquireCodexNotifierWorkerLease(dataDir, 3001, { isProcessAlive });
+    expect(first.acquired).toBe(true);
+
+    // 模拟 3001 停顿后被判死，3002 回收并成为新锁持有者。
+    alivePids.delete(3001);
+    const second = acquireCodexNotifierWorkerLease(dataDir, 3002, { isProcessAlive });
+    expect(second.acquired).toBe(true);
+    expect(second.isHeld()).toBe(true);
+    expect(first.isHeld()).toBe(false);
+    const secondToken = JSON.parse(readFileSync(second.path, 'utf8')).token;
+
+    // 3001 苏醒后调用 release() 绝不能删除 3002 的锁。
+    first.release();
+    expect(existsSync(second.path)).toBe(true);
+    expect(second.isHeld()).toBe(true);
+    expect(JSON.parse(readFileSync(second.path, 'utf8'))).toMatchObject({
+      pid: 3002,
+      token: secondToken,
+    });
+
+    second.release();
+    expect(existsSync(second.path)).toBe(false);
   });
 
   it('does not reclaim a fresh lock while its first writer is still initializing it', () => {
@@ -478,10 +815,20 @@ describe('Codex notifier worker lease', () => {
     const controller = new AbortController();
     const release = vi.fn();
     const acquireLease = vi.fn()
-      .mockReturnValueOnce({ acquired: false, path: '/tmp/worker.lock', release: vi.fn() })
+      .mockReturnValueOnce({
+        acquired: false,
+        path: '/tmp/worker.lock',
+        isHeld: () => false,
+        release: vi.fn(),
+      })
       .mockImplementationOnce(() => {
         setTimeout(() => controller.abort(), 5);
-        return { acquired: true, path: '/tmp/worker.lock', release };
+        return {
+          acquired: true,
+          path: '/tmp/worker.lock',
+          isHeld: () => true,
+          release,
+        };
       });
     const unavailable = vi.fn();
 
@@ -499,6 +846,54 @@ describe('Codex notifier worker lease', () => {
     expect(acquireLease).toHaveBeenCalledTimes(2);
     expect(unavailable).toHaveBeenCalledOnce();
     expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('aborts the active supervisor worker and retries acquisition when its lease is stolen', async () => {
+    const dataDir = newDataDir();
+    const controller = new AbortController();
+    for (let index = 0; index < 3; index += 1) {
+      enqueueCodexNotifierEvent(dataDir, 'cli_target', completionEvent(`sup-fence-${index}`));
+    }
+
+    let firstLeaseHeld = true;
+    const firstRelease = vi.fn();
+    const secondRelease = vi.fn();
+    const acquireLease = vi.fn()
+      .mockReturnValueOnce({
+        acquired: true,
+        path: join(dataDir, 'codex-notifier', 'worker.lock'),
+        isHeld: () => firstLeaseHeld,
+        release: firstRelease,
+      })
+      .mockImplementationOnce(() => {
+        controller.abort();
+        return {
+          acquired: false,
+          path: join(dataDir, 'codex-notifier', 'worker.lock'),
+          isHeld: () => false,
+          release: secondRelease,
+        };
+      });
+
+    const emit = vi.fn(async () => {
+      firstLeaseHeld = false;
+      return 'accepted' as const;
+    });
+
+    await runCodexNotifierWorkerSupervisor({
+      dataDir,
+      signal: controller.signal,
+      emit,
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', notifyWhen: 'locked_only' }),
+      acquireLease,
+      leaseRetryMs: 1,
+      pollIntervalMs: 1,
+    });
+
+    expect(emit).toHaveBeenCalledTimes(1);
+    expect(firstRelease).toHaveBeenCalledOnce();
+    expect(acquireLease).toHaveBeenCalledTimes(2);
+    expect(listCodexNotifierOutbox(dataDir)).toHaveLength(2);
   });
 });
 
