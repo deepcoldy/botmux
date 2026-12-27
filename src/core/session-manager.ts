@@ -57,6 +57,12 @@ import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import {
+  armUsageLimitAfterRegistration,
+  disarmUsageLimitRetryTimer,
+  type UsageLimitRehydrationContext,
+  type UsageLimitRehydrationDeps,
+} from './usage-limit-rehydration.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -574,6 +580,22 @@ function hydrateSessionUsageLimitFields(session: Session): Pick<
     ...(session.antigravityQuotaCursor !== undefined
       ? { antigravityQuotaCursor: session.antigravityQuotaCursor }
       : {}),
+  };
+}
+
+function usageLimitRehydrationDeps(
+  context: UsageLimitRehydrationContext,
+): UsageLimitRehydrationDeps {
+  return {
+    context,
+    // Keep live ESM bindings behind thunks so partial test mocks of
+    // worker-pool.js that omit scheduleUsageLimitPersistenceRetry are only
+    // touched when an already-due usage limit actually fails persistence.
+    restoreUsageLimitRuntimeState: (target) => restoreUsageLimitRuntimeState(target),
+    scheduleUsageLimitPersistenceRetry: (target) => scheduleUsageLimitPersistenceRetry(target),
+    onDeferredPersist: (ctx, sessionId, error) => {
+      logger.warn(`[${ctx}] Usage-limit persistence deferred for ${sessionId}: ${String(error)}`);
+    },
   };
 }
 
@@ -5520,7 +5542,6 @@ async function restoreActiveSessionsBeforeCapacityReady(
         };
         const anchor = sessionAnchorId(ds);
         messageQueue.ensureQueue(anchor);
-        if (ds.usageLimit) restoreUsageLimitRuntimeState(ds);
         // Same-key collision guard: if a prior iteration already set an entry
         // at this key (legitimately possible if disk holds two active sessions
         // resolving to the same chat-scope key — e.g. a leaked scratch +
@@ -5550,6 +5571,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           logger.warn(`[${session.sessionId.substring(0, 8)}] restore collision lost to unsettled session ${registration.keptSessionId.substring(0, 8)}`);
           continue;
         }
+        armUsageLimitAfterRegistration(ds, usageLimitRehydrationDeps('adopt-restore'));
         restoredByThisInvocation.push(ds);
         announceSessionRow(ds, bulkDashboardRowOptions);
         forkAdoptWorker(ds, { restoredFromMetadata: true });
@@ -5985,7 +6007,6 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // guard keys on.
     if (quarantinedActivationTailPromotion) ds.quarantinedActivationTailPromotion = true;
     messageQueue.ensureQueue(anchor);
-    if (ds.usageLimit) restoreUsageLimitRuntimeState(ds);
     // Same-key collision guard — see adopt-branch comment above.
     const registration = await setActiveSessionSafe(activeSessions, activeSessionKey(ds), ds);
     if (runtimeWinnerFor(session.sessionId, ds)) {
@@ -6039,6 +6060,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       }
       continue;
     }
+    armUsageLimitAfterRegistration(ds, usageLimitRehydrationDeps('restore'));
     restoredByThisInvocation.push(ds);
     announceSessionRow(ds, bulkDashboardRowOptions);
     if (isPromotedActivationAwaitingTopicStartConfirmation(session)) {
@@ -6783,7 +6805,6 @@ export async function takeOverDurableActiveRemoteSession(
       suppressRecoveryCard: true,
     };
     messageQueue.ensureQueue(expectedAnchor);
-    if (ds.usageLimit) restoreUsageLimitRuntimeState(ds);
     if (!setActiveSessionIfActive(activeSessions, key, ds)
         || activeSessions.get(key) !== ds) {
       return {
@@ -6813,6 +6834,7 @@ export async function takeOverDurableActiveRemoteSession(
     }
     if (!started || admission !== 'accepted' || !ds.worker || ds.worker.killed) {
       options?.failureBudget?.budget.recordFailure(options.failureBudget.sessionKey);
+      disarmUsageLimitRetryTimer(ds);
       if (activeSessions.get(key) === ds) activeSessions.delete(key);
       persisted.restoreQuarantinedAt = new Date().toISOString();
       try { sessionStore.updateSession(persisted); } catch { /* retry remains fail-closed */ }
@@ -6822,6 +6844,7 @@ export async function takeOverDurableActiveRemoteSession(
         detail: `worker admission ${admission ?? 'not_reported'}`,
       };
     }
+    armUsageLimitAfterRegistration(ds, usageLimitRehydrationDeps('remote-takeover'));
     announceSessionRow(ds);
     logger.info(
       `[${expectedSessionId.substring(0, 8)}] Took over active canonical Remote Runner Session `
@@ -7111,8 +7134,7 @@ export async function resumeSession(
       }
       const closed = sessionStore.getOwnedSession(sessionId);
       if (!closed || closed.status !== 'closed') return false;
-      clearTimeout(ds.usageLimitRetryTimer);
-      ds.usageLimitRetryTimer = undefined;
+      disarmUsageLimitRetryTimer(ds);
       Object.assign(ds.session, closed);
       for (const [registeredKey, candidate] of activeSessions) {
         if (candidate === ds) activeSessions.delete(registeredKey);
@@ -7163,16 +7185,7 @@ export async function resumeSession(
   }
   // Registration and any remote rebuild admission must succeed before a timer
   // can write to this session or refresh its card.
-  if (ds.usageLimit) {
-    try {
-      restoreUsageLimitRuntimeState(ds);
-    } catch (error) {
-      // An already-due limit writes immediately. The session is active even
-      // if SQLite is temporarily unavailable; retry under its current owner.
-      scheduleUsageLimitPersistenceRetry(ds);
-      logger.warn(`[resume] Usage-limit persistence deferred for ${sessionId}: ${String(error)}`);
-    }
-  }
+  armUsageLimitAfterRegistration(ds, usageLimitRehydrationDeps('resume'));
   logger.info(`Resumed session ${sessionId.substring(0, 8)} (scope: ${scope}, anchor: ${anchor.substring(0, 12)})`);
   // A session group's resident is its chat-scope session. Closing no longer
   // auto-resumes, so any recovery path (close card, /resume, /adopt <id>, CLI)
