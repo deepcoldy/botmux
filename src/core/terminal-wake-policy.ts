@@ -11,7 +11,8 @@
  * Authenticate first, then decide from the result:
  *   • authenticated — a write link, or a Dashboard / platform login (including a
  *     platform visitor signed in through SSO who is only allowed to watch):
- *     wake exactly as before;
+ *     may explicitly wake a deliberately suspended session from the status
+ *     page. Browsers can reload a discarded tab as well as reconnect its socket;
  *   • read-link — a bare read-only capability (a card link, or the platform's
  *     anonymous read-only visitor): wake an ordinary worker-less session as
  *     before (e.g. one restored after a daemon restart), but never a session
@@ -46,15 +47,17 @@ import {
 const TERMINAL_CONTROL_GRANT_HEADER = 'x-botmux-terminal-control';
 
 export type TerminalWakeCredential = 'authenticated' | 'read-link' | 'view-grant' | 'none';
-export type TerminalWakeDecision = 'wake' | 'suspended' | 'deny';
+export type TerminalWakeIntent = 'page' | 'upgrade' | 'explicit-wake' | 'other';
+export type TerminalWakeDecision = 'wake' | 'suspended' | 'wake-form' | 'deny' | 'not-found';
 
 export interface TerminalWakeRequest {
+  intent: TerminalWakeIntent;
   capability: { viewToken?: string; token?: string };
   /** Request headers keyed by lower-cased name. */
   headers: Record<string, string | string[] | undefined>;
 }
 
-export interface TerminalWakeCredentialInput extends TerminalWakeRequest {
+export interface TerminalWakeCredentialInput extends Pick<TerminalWakeRequest, 'capability' | 'headers'> {
   secret: string;
   sessionId: string;
   session: { terminalCardEpoch?: string } | undefined;
@@ -130,9 +133,30 @@ export function terminalSessionSuspended(ds: {
   return !!ds && ds.session.suspendedColdResume === true && (!ds.worker || ds.worker.killed === true);
 }
 
-export function decideTerminalWake(credential: TerminalWakeCredential, suspended: boolean): TerminalWakeDecision {
-  if (credential === 'authenticated') return 'wake';
-  if (credential === 'read-link') return suspended ? 'suspended' : 'wake';
-  if (credential === 'view-grant') return suspended ? 'suspended' : 'deny';
-  return 'deny';
+export function decideTerminalWake(
+  credential: TerminalWakeCredential,
+  suspended: boolean,
+  intent: TerminalWakeIntent,
+): TerminalWakeDecision {
+  if (intent === 'explicit-wake') return credential === 'authenticated' ? 'wake' : 'deny';
+  if (credential === 'none') return 'deny';
+  if (suspended) {
+    if (intent === 'other') return 'deny';
+    return intent === 'page' && credential === 'authenticated' ? 'wake-form' : 'suspended';
+  }
+  return credential === 'view-grant' ? 'deny' : 'wake';
+}
+
+export function authorizeTerminalWake(
+  input: TerminalWakeCredentialInput & { intent: TerminalWakeIntent },
+  suspended: boolean,
+): TerminalWakeDecision {
+  // Deletion can race a click on an open form. Verify credentials independent
+  // of the row (login, write link, signed proof) to return 404 to its holder.
+  // An absent row can produce only a status response, never a worker allocation.
+  if (input.intent === 'explicit-wake' && !input.session) {
+    const credential = classifyTerminalWakeCredential({ ...input, session: {} });
+    return credential === 'authenticated' ? 'not-found' : 'deny';
+  }
+  return decideTerminalWake(classifyTerminalWakeCredential(input), suspended, input.intent);
 }

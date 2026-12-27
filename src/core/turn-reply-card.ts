@@ -672,10 +672,16 @@ export async function settleTurnReplyPreparationStage(
   turnId: string | undefined,
   anchor: string,
   notice: string,
-  options: { phase?: 'failed' | 'ambiguous'; owns?: () => boolean } = {},
+  options: { phase?: 'failed' | 'ambiguous' | 'cancelled'; owns?: () => boolean; existingOnly?: boolean } = {},
 ): Promise<boolean> {
   if (!turnId || !notice.trim()) return false;
   try {
+    if (options.existingOnly) {
+      const store = new TurnReplyCardStore(config.session.dataDir);
+      const existing = store.read(replyCardKey(ds, turnId, replyCardDispatchAttempt(ds, turnId)))
+        ?? store.read(replyCardKey(ds, turnId));
+      if (!existing?.messageId && !existing?.pendingCreate) return false;
+    }
     const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
     const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite, sendOpts) => {
       if (replyAnchor.startsWith('om_')) {

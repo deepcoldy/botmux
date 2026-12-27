@@ -26,12 +26,6 @@ export class ManagedSkillApiError extends Error {
     this.upstream = Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
   }
 }
-/** Routing hint conveys zero execution authority and is emitted by the frozen
- * strict wrapper even if the daemon is temporarily unavailable. */
-export function hasManagedSkillApi(run: typeof spawnSync = spawnSync): boolean {
-  const result = run('bytedcli', ['--botmux-skill-api-contract'], { encoding: 'utf8', timeout: 5000, maxBuffer: 16384, stdio: ['ignore', 'pipe', 'ignore'] });
-  return result.status === 0 && String(result.stdout).trim() === 'botmux.skill-api.v1';
-}
 export function callManagedSkillApi(operationId: string, request: unknown, run: typeof spawnSync = spawnSync): unknown {
   const body=JSON.stringify(request);
   if(Buffer.byteLength(body)>2*1024*1024)throw new Error('Managed request exceeds 2 MiB input limit');

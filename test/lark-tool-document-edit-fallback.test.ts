@@ -15,6 +15,7 @@
  * Each case owns its own temp dir/server/port so the file is safe under runners
  * that execute cases concurrently.
  */
+import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -98,9 +99,10 @@ async function setup(mode: DaemonMode): Promise<Harness> {
   writeFileSync(fakeCli, FAKE_CLI, { mode: 0o755 });
   chmodSync(fakeCli, 0o755);
   const bindingPath = join(root, 'binding.json');
+  const accessKey = randomBytes(32).toString('hex');
   writeFileSync(bindingPath, JSON.stringify({
     version: 2, sessionId: 'edit-fallback-sess', appId: 'cli_probe', brand: 'feishu', defaultAs: 'user',
-    accessKey: 'a'.repeat(64), realBinary: fakeCli, configDir, dataDir,
+    accessKey, realBinary: fakeCli, configDir, dataDir,
   }), { mode: 0o600 });
   chmodSync(bindingPath, 0o600);
 
@@ -111,6 +113,11 @@ async function setup(mode: DaemonMode): Promise<Harness> {
     req.on('end', () => {
       let parsed: any = {};
       try { parsed = JSON.parse(body || '{}'); } catch { /* ignore */ }
+      if (req.headers['x-botmux-lark-session'] !== accessKey) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'foreign_fixture_request' }));
+        return;
+      }
       if (parsed.ownerDocumentEditOnly === true) {
         requests.push('editOnly');
         res.setHeader('content-type', 'application/json');

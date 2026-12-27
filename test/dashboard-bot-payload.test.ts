@@ -172,6 +172,14 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, { replyCardShowTools: 'false' as unknown as boolean }).replyCardShowTools).toBe(true);
   });
 
+  it('keeps topicStartConfirm off unless explicitly enabled and preserves it in offline recovery', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).topicStartConfirm).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { topicStartConfirm: true }).topicStartConfirm).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { topicStartConfirm: 'true' }).topicStartConfirm).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({ topicStartConfirm: true }).topicStartConfirm).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({}).topicStartConfirm).toBeUndefined();
+  });
+
   it('keeps every editable Bot Defaults field in the aggregated /api/bots row', () => {
     const row = botDefaultsPayload(
       {
@@ -199,7 +207,7 @@ describe('dashboard bot payload helpers', () => {
       'cotEnabled', 'cotShowThinking', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
       'autoStartOnGroupJoin', 'autoStartOnGroupJoinPrompt', 'autoStartOnGroupJoinSeed', 'autoStartOnGroupJoinSeedDefault',
       'groupJoinCommandEnabled', 'groupJoinCommand',
-      'autoStartOnNewTopic',
+      'autoStartOnNewTopic', 'topicStartConfirm',
       'summaryRange', 'summaryMemory', 'summaryMemoryPath',
       'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode',
       'substituteMode', 'feedback', 'replyStyle', 'askOptionLayout',

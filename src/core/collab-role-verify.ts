@@ -17,7 +17,6 @@ import {
   type StrictRoleRead,
 } from './role-resolver.js';
 import {
-  readCollabGate,
   patchCollabGate,
 } from '../services/collab-gate-store.js';
 import type { CollabGateFile } from '../services/collab-group-config.js';
@@ -200,8 +199,4 @@ export function markGateRoleReady(dataDir: string, chatId: string, appId: string
     participants[appId] = { ...(participants[appId] ?? { roleReady: false, kickoffState: 'pending', acceptingUserTasks: false }), roleReady: true };
     return { ...gate, participants };
   });
-}
-
-export function gateReadyFor(dataDir: string, chatId: string): CollabGateFile | undefined {
-  return readCollabGate(dataDir, chatId);
 }

@@ -40,12 +40,37 @@ describe('Claude gateway migration on daemon setup', () => {
     }
   });
 
-  it('cleans the default Claude file even after switching to Relay', () => {
+  it('cleans the default Claude file after switching to Relay and skips the empty Relay gateway', () => {
     const path = join(home, '.claude.json');
     writeFileSync(path, original);
     vi.stubEnv('RELAY_CONFIG_DIR', profile);
     ensureCliEnv('relay', '/bin/relay');
     expect(JSON.parse(readFileSync(path, 'utf8')).mcpServers).toEqual({ keep });
+    // No MCP plugin is installed, so the lazy sync must not create Relay's
+    // global gateway entry (Claude Code injects its own via session flags).
+    expect(existsSync(state)).toBe(false);
+  });
+
+  it('installs the Relay global gateway once an MCP plugin is registered', () => {
+    vi.stubEnv('RELAY_CONFIG_DIR', profile);
+    const registryPath = join(home, '.botmux', 'plugins-registry.json');
+    mkdirSync(join(home, '.botmux'), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        demo: {
+          id: 'demo',
+          packageName: '@botmux-ai/plugin-demo',
+          version: '0.1.0',
+          source: { type: 'local', spec: '.' },
+          manifest: { schemaVersion: 1, id: 'demo' },
+          contributions: { mcp: { name: 'demo', transport: 'stdio', privateRef: 'private/mcp.json' } },
+          installedAt: '2026-07-12T00:00:00.000Z',
+          updatedAt: '2026-07-12T00:00:00.000Z',
+        },
+      },
+    }));
+    ensureCliEnv('relay', '/bin/relay');
     expect(JSON.parse(readFileSync(state, 'utf8')).mcpServers.botmux.args).toEqual(['mcp', 'serve']);
   });
 

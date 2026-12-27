@@ -139,8 +139,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.workingDirField'],
-    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp'],
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.topicStartConfirm', 'botDefaults.workingDirField'],
+    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp', 'botDefaults.topicStartConfirmHelp'],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -553,6 +553,18 @@ export function isOncallAutomationField(key: string | null | undefined): boolean
 
 /** 不支持 Oncall 工作台的形态下，迁移区块的旧宿主区块 id。 */
 export const ONCALL_AUTOMATION_FALLBACK_SECTION_ID = 'working-dir';
+
+/**
+ * 字段从旧区块移到新宿主区块后的显式旧深链迁移（书签 / 旧卡片）：
+ * `section=<旧区块>&field=<已迁移字段>` 直接改投新区块，避免落到已不含该字段的区块且无法高亮。
+ * `field` 用于把 help 别名键归一到可高亮的规范字段键（解析器只登记 fieldKeys）。
+ */
+export const LEGACY_FIELD_SECTION_REDIRECTS: Readonly<Record<string, Readonly<Record<string, { section: string; field?: string }>>>> = {
+  'oncall-auto-start': {
+    'botDefaults.topicStartConfirm': { section: 'working-dir' },
+    'botDefaults.topicStartConfirmHelp': { section: 'working-dir', field: 'botDefaults.topicStartConfirm' },
+  },
+};
 
 /**
  * `#/bot-defaults?bot=<appId>&tab=<分类>&section=<区块>&field=<配置项>` 深链；都不给就是 Bot 配置页本身。
@@ -1029,6 +1041,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   groupJoinCommandEnabled?: boolean;
   groupJoinCommand?: string;
   autoStartOnNewTopic?: boolean;
+  topicStartConfirm?: boolean;
   chatManagerEnabled?: boolean;
   chatManagerSharedTopic?: boolean;
   autoStartExcludedChats?: string[];
@@ -1116,7 +1129,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
       || text(bot.defaultOncall?.workingDir)
       || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false
-      || bot.defaultWorkingDirAutoWorktreeFailClosed === true],
+      || bot.defaultWorkingDirAutoWorktreeFailClosed === true
+      || bot.topicStartConfirm === true],
     [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
     [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length

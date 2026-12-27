@@ -483,6 +483,13 @@ export interface DaemonSession {
     rebuild?: { repo: string; branch: string };
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
+  /** In-memory cancellation state for a pending pre-worker opening request
+   *  stopped during `worktreeCreating` / `pendingRepoCommitInFlight`. */
+  pendingOpeningStop?: import('./pending-opening-stop.js').PendingOpeningStopState;
+  /** Per-stop pre-admission receipts preserved across clearing `pendingOpeningStop`
+   *  when the commit settles or takeover clears pendingRepo before blocked stop
+   *  handlers acquire admission. */
+  pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt[];
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** First admission time of the pending opening/coalesced follow-up batch.
    *  In-memory only; restored legacy buffers without a stamp report null oldest. */
@@ -1867,32 +1874,6 @@ export function isActiveRepoCard(ds: DaemonSession, cardMessageId: string | unde
   if (!cardMessageId) return false;
   if (isRepoCardConsumed(ds, cardMessageId)) return false;
   return ds.repoCardMessageId === cardMessageId;
-}
-
-/**
- * Atomically claim the session's current repo-select card for this action.
- * Succeeds only when `cardMessageId` is the live `ds.repoCardMessageId` (or
- * `cardMessageId` is omitted and a current card exists — text path withdrawing
- * the open card). On success: clears `repoCardMessageId` and marks consumed
- * BEFORE any killWorker / network await so concurrent callbacks cannot
- * double-switch. Returns the claimed id, or undefined if the action must not
- * proceed as a card-driven selection.
- */
-export function claimCurrentRepoCard(ds: DaemonSession, cardMessageId: string | undefined): string | undefined {
-  const current = ds.repoCardMessageId;
-  if (!current) {
-    // No live card — reject any card id (restart / already claimed). Text path
-    // with no cardMessageId also gets undefined (caller proceeds without card).
-    return undefined;
-  }
-  if (cardMessageId && cardMessageId !== current) return undefined;
-  if (isRepoCardConsumed(ds, current)) {
-    ds.repoCardMessageId = undefined;
-    return undefined;
-  }
-  ds.repoCardMessageId = undefined;
-  markRepoCardConsumed(ds, current);
-  return current;
 }
 
 /** Resolve the visible delivery anchor for an active session — chatId for

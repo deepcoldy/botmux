@@ -489,7 +489,13 @@ import { groupContextSharingStatus, type GroupContextSharingStatus } from '../se
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
-import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
+import { replyToDocComment, chunkCommentText, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction } from '../im/lark/doc-comment.js';
+import {
+  LEGACY_DOC_COMMENT_REACTION_TYPE,
+  planDocCommentCompletionReaction,
+  resolveDocCommentReactionConfigForApp,
+  resolvePendingDocCommentReactionType,
+} from './doc-comment-reaction.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { managedTmuxCandidateSockets, preferredManagedTmuxSocket, tmuxServerLabel } from '../adapters/backend/tmux-socket.js';
@@ -1788,7 +1794,7 @@ import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsa
 import { isClaudeFamilyCliId, isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability, hasStructuredBridgeTurnTerminal } from '../services/turn-terminal-capability.js';
-import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
+import { removeOwnedClaudeGateway, syncGatewayEntry } from './plugins/mcp/gateway-installer.js';
 import { readPeerCrossRef } from '../services/peer-cross-ref-store.js';
 import { readBotsInfoJson } from '../services/bots-info-cache.js';
 import { applyInlineMentions } from '../im/lark/inline-mentions.js';
@@ -1840,8 +1846,8 @@ import {
   type TurnTerminalCarrier,
 } from './types.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
-import { retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
-import { retainQueuedActivationRawInput } from './pending-repo-journal.js';
+import { hasRecoverableActivationHead, retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
+import { recordCancelledPreparationTurn, persistedCancelledCardTurnId, retainQueuedActivationRawInput } from './pending-repo-journal.js';
 import { failedTurnRewindInFlight, mergeFailedTurnInput, planFailedTurnRewind, turnAnswersInChat } from './failed-turn-rewind.js';
 import { startupExitHint } from './cli-startup-failure.js';
 import { decideAutoRestart, type RestartCounter } from './restart-policy.js';
@@ -12784,7 +12790,7 @@ export function ensureCliEnv(cliId: CliId, cliPathOverride?: string, opts?: CliA
   if (adapter.mcpGateway?.delivery === 'session-flag' && adapter.mcpGateway.configPath !== defaultStatePath) {
     cleanupClaudeGatewayOnce(adapter.mcpGateway.configPath);
   }
-  const report = ensureGatewayEntry(adapter);
+  const report = syncGatewayEntry(adapter);
   if (report.warning) logger.warn(`[mcp-gateway] ${cliId}: ${report.warning}`);
 }
 
@@ -18874,6 +18880,26 @@ function hasInstallChangeSuspendGuard(ds: DaemonSession, reason: string): boolea
     : hasProtectedSessionMutationOwnership(ds);
 }
 
+export function replacementStartReadiness(
+  ds: DaemonSession,
+  promotedJournalRecovery = false,
+  includeCancelledTail = true,
+): { hasParked: boolean; hasPromotedJournal: boolean } {
+  if (ds.initialStartClaimToken !== undefined) return { hasParked: false, hasPromotedJournal: false };
+  const hasParked = (ds.session.queuedActivationTail ?? []).some(entry =>
+    entry.ownerRuntime === 'new'
+    && (includeCancelledTail || !ds.session.cancelledActivationTurnIds?.includes(entry.turnId)));
+  const hasPromotedJournal = promotedJournalRecovery
+    && ds.session.queuedActivationPending === true
+    && ds.session.queuedActivationInput !== undefined
+    && !ds.activationCancellationPending
+    && hasRecoverableActivationHead(ds.session);
+  // Worker-exit promotion sets initialStartPending without a claim token. It is
+  // the journal we are explicitly recovering, not a competing start.
+  if (ds.initialStartPending && !hasPromotedJournal) return { hasParked: false, hasPromotedJournal: false };
+  return { hasParked, hasPromotedJournal };
+}
+
 export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stillOwned?: (operationId?: string) => boolean,
   expectedOperationId?: string, observeNewPrimarySuspend?: (confirmation: Promise<boolean>) => void): boolean {
   const continuingController = primarySuspendApplying.has(ds) || expectedOperationId ? controllerForSession(ds) : undefined;
@@ -18986,8 +19012,18 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // no longer report a result. Same as killWorker / retireWorkerProcessOnly.
   restartCoordinator.cancelSession(ds.session.sessionId);
   ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
+  // Install reclaim may hand off only an uncancelled tail already owned by the
+  // replacement runtime. A promoted journal still belongs to the old generation
+  // and is rejected by the guard above; its post-reclaim recovery is not part
+  // of this IPC decision.
+  const replacement = reason === CLI_INSTALL_CHANGED_SUSPEND && callbacks?.onInstallChangeReclaimed
+    && ds.session.status === 'active'
+    ? replacementStartReadiness(ds, false, false)
+    : undefined;
+  const willReplace = reason === 'prompt_injection_update'
+    || Boolean(replacement?.hasParked);
   try {
-    w.send({ type: 'suspend' } as DaemonToWorker);
+    w.send({ type: 'suspend', ...(willReplace ? { willReplace: true } : {}) } satisfies DaemonToWorker);
   } catch {
     try { w.kill('SIGTERM'); } catch { /* already gone */ }
   }
@@ -19979,7 +20015,7 @@ function rejectDocCommentTurnBeforeAdmission(ds: DaemonSession, turnId: string, 
     } catch (err: any) {
       logger.error(`[doc-comment] failed to report rejected turn ${turnId.substring(0, 16)}: ${err?.message ?? err}`);
     }
-    const reactionType = docTurn.reactionType ?? (docTurn.replyId ? 'Typing' : undefined);
+    const reactionType = resolvePendingDocCommentReactionType(docTurn);
     if (reactionType && docTurn.replyId) {
       try {
         await removeCommentReaction(ds.larkAppId, file, docTurn.commentId, docTurn.replyId, reactionType,
@@ -20000,7 +20036,7 @@ function collectDocCommentReactionTargets(
     // Old persisted targets may contain only replyId because update_reaction
     // succeeded with its documented empty response. Such pending targets still
     // own the legacy Typing indicator and must be cleaned during close.
-    const reactionType = target.reactionType ?? (target.replyId ? 'Typing' : undefined);
+    const reactionType = resolvePendingDocCommentReactionType(target);
     if (!target.replyId || !reactionType) return;
     const key = `${target.fileToken}\0${target.commentId}\0${target.replyId}\0${reactionType}\0${target.reactionIdentity ?? ''}`;
     unique.set(key, target);
@@ -21040,18 +21076,19 @@ async function closeSessionBody(
   const cleanupAppId = ds?.larkAppId ?? stored?.larkAppId;
   if (cleanupAppId) {
     for (const target of docReactionTargets) {
+      const reactionType = resolvePendingDocCommentReactionType(target) ?? LEGACY_DOC_COMMENT_REACTION_TYPE;
       try {
         await removeCommentReaction(
           cleanupAppId,
           { fileToken: target.fileToken, fileType: target.fileType },
           target.commentId,
           target.replyId!,
-          target.reactionType ?? 'Typing',
+          reactionType,
           { identity: target.reactionIdentity },
         );
       } catch (err: any) {
         logger.debug(
-          `[doc-comment] close cleanup could not remove reaction ${target.reactionType ?? 'Typing'}: ${err?.message ?? err}`,
+          `[doc-comment] close cleanup could not remove reaction ${reactionType}: ${err?.message ?? err}`,
         );
       }
     }
@@ -26050,6 +26087,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
   | 'pendingRepoSetup'
+  | 'cancelledPreparationTurnIds'
 >;
 
 function snapshotQueuedActivationJournal(session: Session): QueuedActivationJournalSnapshot {
@@ -26068,6 +26106,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     pendingRepoSetup: session.pendingRepoSetup
       ? structuredClone(session.pendingRepoSetup)
       : undefined,
+    cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
+      ? [...session.cancelledPreparationTurnIds]
+      : undefined,
   };
 }
 
@@ -26079,6 +26120,7 @@ function restoreQueuedActivationJournal(
 }
 
 function clearQueuedActivationJournal(session: Session): void {
+  recordCancelledPreparationTurn(session, persistedCancelledCardTurnId(session));
   session.queuedActivationPending = undefined;
   session.queuedActivationToken = undefined;
   session.queuedActivationInput = undefined;
@@ -28332,6 +28374,40 @@ function pruneCancelledQueuedActivationTail(ds: DaemonSession): void {
   }
 }
 
+function orderedQueuedActivationTail(ds: DaemonSession) {
+  const cancelledTurnIds = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  return [...(ds.session.queuedActivationTail ?? [])]
+    .filter(entry => !cancelledTurnIds.has(entry.turnId))
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+}
+
+function nextQueuedActivationTailHead(ds: DaemonSession) {
+  return orderedQueuedActivationTail(ds)[0];
+}
+
+function canAdmitQueuedActivationTailHead(
+  ds: DaemonSession,
+  head: NonNullable<DaemonSession['session']['queuedActivationTail']>[number],
+): boolean {
+  // A reclaim queued for this generation means the entry was handed to the
+  // replacement runtime. Never prepare or promote it onto the CLI being retired.
+  if (head.ownerRuntime === 'new' && installReclaimPendingForCurrentGeneration(ds)) return false;
+  // owner 可能在 tail 落盘后、ACK promotion 前改变。必须在任何身份准备或
+  // journal 移动之前拒绝，不能让旧 principal 的材料发布到新主人的会话。
+  return assistantLiveInputAdmission(ds, head.turnId, { context: 'queued activation promotion' });
+}
+
+/** Identity-preparation preflight for the exact head that
+ * promoteQueuedActivationTail will re-check before its atomic write. */
+export function canPrepareQueuedActivationTailTurn(ds: DaemonSession, turnId: string): boolean {
+  if (ds.session.status !== 'active') return false;
+  if (!retryCancelledActivationPersistence(ds)) return false;
+  if (ds.session.queuedActivationPending) return false;
+  const head = nextQueuedActivationTailHead(ds);
+  if (!head || head.turnId !== turnId) return false;
+  return canAdmitQueuedActivationTailHead(ds, head);
+}
+
 /** Promote the oldest durable activation successor into a fresh tokened
  * journal and (for Codex App) its single accepted-ledger owner in one store
  * update, then hand it to the current worker. The tail is never shifted merely
@@ -28349,25 +28425,18 @@ export function promoteQueuedActivationTail(
   }
   if (opts.send !== false
     && (!ds.worker || ds.worker.killed)) return false;
-  const ordered = [...(ds.session.queuedActivationTail ?? [])]
-    .filter(entry => !cancelledTurnIds.has(entry.turnId))
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const ordered = orderedQueuedActivationTail(ds);
   const head = ordered[0];
   if (!head) {
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  // A reclaim queued for this generation means the entry was handed to the
-  // replacement runtime. Never promote it onto the CLI being retired: the old
-  // process would otherwise accept work that must run on the new binary.
-  if (head.ownerRuntime === 'new' && installReclaimPendingForCurrentGeneration(ds)) return false;
-  // owner 可能在 tail 落盘后、ACK promotion 前改变。必须在移动 journal 之前拒绝，
-  // 否则旧会话会把新主人的输入推进成自己的下一个持久化回合。
-  if (!assistantLiveInputAdmission(ds, head.turnId, { context: 'queued activation promotion' })) return false;
+  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
     ...entry,
+    ...(entry.openingSource ? { openingSource: structuredClone(entry.openingSource) } : {}),
     cliInput: {
       ...entry.cliInput,
       ...(entry.cliInput.codexAppInput
@@ -28753,6 +28822,7 @@ export function admitQueuedActivationTail(
     id: fifoReservation.id,
     order: fifoReservation.order,
     ...entry,
+    ...(entry.openingSource ? { openingSource: structuredClone(entry.openingSource) } : {}),
     enqueuedAt: typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
       ? entry.enqueuedAt
       : Date.now(),
@@ -49340,17 +49410,36 @@ function deliverFinalOutput(
         // reaction must never retry and duplicate the document comment.
         consumeDocCommentTurn(ds, msg.turnId);
         ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
-        const reactionType = docTurn.reactionType ?? (docTurn.replyId ? 'Typing' : undefined);
-        if (reactionType && docTurn.replyId) {
-          try {
-            await removeCommentReaction(ds.larkAppId,
-              { fileToken: docTurn.fileToken, fileType: docTurn.fileType },
-              docTurn.commentId, docTurn.replyId, reactionType,
-              { identity: docTurn.reactionIdentity });
-          } catch (err: any) {
-            logger.debug(
-              `[doc-comment] failed to remove completed reaction ${reactionType}: ${err?.message ?? err}`,
-            );
+        if (docTurn.replyId) {
+          const reactionConfig = resolveDocCommentReactionConfigForApp(
+            ds.larkAppId,
+            { forceSilent: isSilentMessageListenerSession(ds.session) },
+          );
+          const reactionPlan = planDocCommentCompletionReaction(docTurn, reactionConfig);
+          const docFile = { fileToken: docTurn.fileToken, fileType: docTurn.fileType };
+          if (reactionPlan.removeType) {
+            try {
+              await removeCommentReaction(ds.larkAppId,
+                docFile,
+                docTurn.commentId, docTurn.replyId, reactionPlan.removeType,
+                { identity: docTurn.reactionIdentity });
+            } catch (err: any) {
+              logger.debug(
+                `[doc-comment] failed to remove completed reaction ${reactionPlan.removeType}: ${err?.message ?? err}`,
+              );
+            }
+          }
+          if (reactionPlan.addDoneType) {
+            try {
+              await addCommentReactionChecked(ds.larkAppId,
+                docFile,
+                docTurn.commentId, docTurn.replyId, reactionPlan.addDoneType,
+                { tenantOnly: true });
+            } catch (err: any) {
+              logger.debug(
+                `[doc-comment] failed to add done reaction ${reactionPlan.addDoneType}: ${err?.message ?? err}`,
+              );
+            }
           }
         }
         logger.info(`[${t}] doc-comment final_output → posted ${chunks.length} comment(s) on file=${docTurn.fileToken.slice(0, 12)} (turn ${msg.turnId.substring(0, 8)})`);

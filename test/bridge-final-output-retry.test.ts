@@ -63,6 +63,7 @@ const uploadReplyFile = vi.fn(async (_appId: string, _file: { name: string; byte
 const uploadImageMock = vi.fn(async (_appId: string, _image: string | Buffer) => 'img_v3_uploaded_preview');
 const addReactionMock = vi.fn(async () => 'reaction_id');
 const replyToDocCommentMock = vi.fn(async () => {});
+const addCommentReactionCheckedMock = vi.fn(async () => ({ ok: true, identity: 'tenant' as const }));
 const removeCommentReactionMock = vi.fn(async () => {});
 const updateSessionMock = vi.fn();
 const resolveAllowedUsersWithMapMock = vi.fn(async (_appId: string, entries: string[]) => ({
@@ -93,6 +94,7 @@ vi.mock('../src/im/lark/doc-comment.js', () => ({
   replyToDocComment: (...args: any[]) => replyToDocCommentMock(...args),
   chunkCommentText: vi.fn((content: string) => [content]),
   unsubscribeDocFile: vi.fn(async () => {}),
+  addCommentReactionChecked: (...args: any[]) => addCommentReactionCheckedMock(...args),
   removeCommentReaction: (...args: any[]) => removeCommentReactionMock(...args),
 }));
 
@@ -7629,6 +7631,14 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     expect(ds.session.docCommentTargets).toBeUndefined();
     expect(removeCommentReactionMock).toHaveBeenCalledTimes(1);
+    expect(addCommentReactionCheckedMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'DONE',
+      { tenantOnly: true },
+    );
     expect(ds.lastBridgeEmittedUuid).toBe(SCOPED_DEDUPE_KEY);
   });
 
@@ -7668,6 +7678,140 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       'Typing',
       { identity: undefined },
     );
+    expect(addCommentReactionCheckedMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'DONE',
+      { tenantOnly: true },
+    );
+  });
+
+  it('cleans an attempted reaction whose admission result was unknown', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+
+    const ds = makeDs();
+    ds.scope = 'chat';
+    ds.chatId = 'doc:doc-token';
+    ds.session.scope = 'chat';
+    ds.session.chatId = 'doc:doc-token';
+    ds.session.docCommentTargets = {
+      'turn-1': {
+        fileToken: 'doc-token',
+        fileType: 'docx',
+        commentId: 'comment-1',
+        turnId: 'turn-1',
+        replyId: 'reply-1',
+        reactionType: 'Typing',
+      },
+    };
+
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(removeCommentReactionMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'Typing',
+      { identity: undefined },
+    );
+    expect(addCommentReactionCheckedMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'DONE',
+      { tenantOnly: true },
+    );
+  });
+
+  it('follows custom doneReactionEmoji and silentTurnReactions on doc-comment final_output', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const { getBot } = await import('../src/bot-registry.js');
+    const defaultBotImpl = vi.mocked(getBot).getMockImplementation();
+    try {
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', doneReactionEmoji: 'THANKS' },
+        botName: 'TestBot',
+        botOpenId: 'ou_bot',
+      } as any));
+
+      const ds = makeDs();
+      ds.session.docCommentTargets = {
+        'turn-1': {
+          fileToken: 'doc-token',
+          fileType: 'docx',
+          commentId: 'comment-1',
+          turnId: 'turn-1',
+          replyId: 'reply-1',
+          reactionType: 'GoGoGo',
+          reactionIdentity: 'tenant',
+        },
+      };
+
+      const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+      __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(removeCommentReactionMock).toHaveBeenCalledWith(
+        ds.larkAppId,
+        { fileToken: 'doc-token', fileType: 'docx' },
+        'comment-1',
+        'reply-1',
+        'GoGoGo',
+        { identity: 'tenant' },
+      );
+      expect(addCommentReactionCheckedMock).toHaveBeenCalledWith(
+        ds.larkAppId,
+        { fileToken: 'doc-token', fileType: 'docx' },
+        'comment-1',
+        'reply-1',
+        'THANKS',
+        { tenantOnly: true },
+      );
+
+      removeCommentReactionMock.mockClear();
+      addCommentReactionCheckedMock.mockClear();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', silentTurnReactions: true },
+        botName: 'TestBot',
+        botOpenId: 'ou_bot',
+      } as any));
+      const silentDs = makeDs();
+      silentDs.session.docCommentTargets = {
+        'turn-1': {
+          fileToken: 'doc-token',
+          fileType: 'docx',
+          commentId: 'comment-1',
+          turnId: 'turn-1',
+          replyId: 'reply-1',
+          reactionType: '',
+        },
+      };
+      __testOnly_deliverFinalOutput(silentDs, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(removeCommentReactionMock).not.toHaveBeenCalled();
+      expect(addCommentReactionCheckedMock).not.toHaveBeenCalled();
+    } finally {
+      if (defaultBotImpl) vi.mocked(getBot).mockImplementation(defaultBotImpl);
+    }
   });
 
   it('consumes doc-comment turn state after posting even when reaction cleanup fails', async () => {
@@ -7702,6 +7846,14 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(ds.docCommentTurns).toBeUndefined();
     expect(ds.session.docCommentTargets).toBeUndefined();
     expect(updateSessionMock).toHaveBeenCalledWith(ds.session);
+    expect(addCommentReactionCheckedMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'DONE',
+      { tenantOnly: true },
+    );
     expect(ds.lastBridgeEmittedUuid).toBe(SCOPED_DEDUPE_KEY);
   });
 
@@ -8926,6 +9078,7 @@ describe('Worker turn_input_rejected for document-comment turns', () => {
     expect(removeCommentReactionMock).toHaveBeenCalledWith(
       'app_test', { fileToken: 'doc-token', fileType: 'docx' }, 'comment-1', 'reply-b', 'Typing', { identity: 'tenant' },
     );
+    expect(addCommentReactionCheckedMock).not.toHaveBeenCalled();
     expect(sessionReply).not.toHaveBeenCalled();
     // 被拒评论的回复落点已消费，仍在执行的那一轮的落点原样保留。
     expect([...(ds.docCommentTurns?.keys() ?? [])]).toEqual(['reply-a']);

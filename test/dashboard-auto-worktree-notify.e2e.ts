@@ -56,7 +56,7 @@ describe('automatic worktree notices in the Dashboard', () => {
       expect(await notice.isChecked()).toBe(false);
       await page.locator('[data-action="save-working-dir"]').click();
       await page.waitForFunction(() => document.querySelector('[data-action="save-working-dir"]')?.hasAttribute('disabled') === false);
-      expect(writes).toEqual([{ mode: 'default', workingDir: '/workspace/project', autoWorktree: true, autoWorktreeNotify: false }]);
+      expect(writes).toEqual([{ mode: 'default', workingDir: '/workspace/project', autoWorktree: true, autoWorktreeNotify: false, autoWorktreeFailClosed: false }]);
       const geometry = await row.evaluate(element => {
         const box = element.getBoundingClientRect();
         return { right: box.right, left: box.left, overflow: element.scrollWidth - element.clientWidth };

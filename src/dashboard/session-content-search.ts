@@ -14,6 +14,20 @@ export interface ContentSearchResult<T> {
   contentMatches: ContentMatch[];
   contentSearch: 'ok' | 'not_allowed' | 'too_short' | 'unavailable';
 }
+
+/** Keep snippet rows aligned with the sessions selected by Top-N projection. */
+export function selectContentMatchesForSessions<T extends { sessionId: string }>(
+  matches: readonly ContentMatch[],
+  sessions: readonly T[],
+): ContentMatch[] {
+  const byId = new Map(matches.map(match => [match.sessionId, match]));
+  const selected: ContentMatch[] = [];
+  for (const session of sessions) {
+    const match = byId.get(session.sessionId);
+    if (match) selected.push(match);
+  }
+  return selected;
+}
 interface ContentSearchDependencies {
   search(request: Parameters<typeof searchTopics>[1], options: TopicSearchOptions): ReturnType<typeof searchTopics> | Promise<ReturnType<typeof searchTopics>>;
   now(): number;

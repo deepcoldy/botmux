@@ -131,7 +131,7 @@ import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicit
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
-import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
+import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
@@ -434,6 +434,13 @@ import {
   canStopCancelQuotaFallbackSwitch,
   cancelQuotaFallbackChainSwitch,
 } from './core/quota-fallback-switch-cancel.js';
+import {
+  clearPendingOpeningStopOnReplacement,
+  hasPendingQueuedActivationTail,
+  canMarkPendingOpeningStopBeforeAdmission,
+  markPendingOpeningStopBeforeAdmission,
+  transferPendingOpeningStopReceipt,
+} from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
 import { isSilentScheduledTurn } from './core/silent-schedule-turns.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
@@ -689,8 +696,7 @@ import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } f
 import { startTerminalProxy, type TerminalProxyHandle } from './core/terminal-proxy.js';
 import { authorizeTerminalStatusPage } from './core/terminal-write-auth.js';
 import {
-  classifyTerminalWakeCredential,
-  decideTerminalWake,
+  authorizeTerminalWake,
   terminalSessionSuspended,
 } from './core/terminal-wake-policy.js';
 import { isCodexAppCliId, type CliId } from './adapters/cli/types.js';
@@ -855,6 +861,10 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   chatId: string;
   privateChat: boolean;
   anchor: string;
+  /** Triggering message/topic anchors forwarded to the admin availability notice. */
+  messageId?: string;
+  rootMessageId?: string;
+  threadId?: string;
   /** Live human listener runs reach resource preparation before their session
    * exists, so the routing context must supply silence independently. */
   silentMessageListener: boolean;
@@ -869,6 +879,9 @@ async function offerDaemonResourceDownloadAuthorization(input: {
       chatId: input.chatId,
       privateChat: input.privateChat,
       kind: input.kind,
+      ...(input.messageId ? { messageId: input.messageId } : {}),
+      ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       replyText: text => sessionReply(input.anchor, text, 'text', input.appId),
       replyCard: (card, beforeWrite) => sessionReply(
         input.anchor, card, 'interactive', input.appId, undefined, { beforeWrite },
@@ -892,6 +905,7 @@ async function tryDispatchSuperAgentInbound(
     messageId: string;
     rootId?: string;
     parentId?: string;
+    threadId?: string;
     text: string;
     senderOpenId?: string;
     resources?: MessageResource[];
@@ -928,6 +942,9 @@ async function tryDispatchSuperAgentInbound(
               chatId: input.chatId,
               privateChat: input.chatType === 'p2p',
               anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
+              messageId: input.messageId,
+              ...(input.rootId ? { rootMessageId: input.rootId } : {}),
+              ...(input.threadId ? { threadId: input.threadId } : {}),
               silentMessageListener: ctx.messageListener?.replyMode === 'none',
               kind: 'attachment',
               isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -1120,7 +1137,7 @@ import {
 } from './core/owner-read-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
-import { noteSessionPrincipal, sessionPrincipalOpenId } from './core/session-principal.js';
+import { noteSessionPrincipal, sessionPrincipalOpenId, startSessionPrincipal } from './core/session-principal.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
 import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
 import { registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
@@ -1634,6 +1651,7 @@ import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdent
 import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
+import { resolveDocCommentReactionConfigForApp } from './core/doc-comment-reaction.js';
 import { decideDocCommentEdit, normalizeDocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
@@ -6138,6 +6156,7 @@ const ownerActorIdentityRestores = new WeakMap<DaemonSession, Map<string, { key:
  *  Owner and runAs turns are prepared on every live origin, not only the
  *  session's first: nothing publishes them before dispatch. */
 async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+  const principalPrepared = startSessionPrincipal(ds, turnId);
   // daemon 重启后原生定时轮也需重建控制人证明，但不发布个人凭据。
   if (parseScheduledTurnId(turnId) && configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
     await prepareScheduledTurnCliIdentity(ds, turnId, true);
@@ -6155,28 +6174,49 @@ async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
     ? ds.managedTurnOrigin : undefined;
   const botOwnerAttested = hasConfiguredBotOwnerAttestation(origin?.trustedCaller);
+  // A missing prepared result is not proof that this turn never published: after a daemon restart
+  // (or bounded-cache eviction) another opening message may already have supplied the session's
+  // publication baseline. Where the old credential-restore gates would have suppressed a replay,
+  // reconstruct only the principal under the current origin; preserve those publication semantics
+  // in both models instead of rewriting a single snapshot or another turn's proven baseline.
+  // A callerless result is cached too, so only a real miss bypasses the ordinary replay gates.
+  const principalOnly = !principalPrepared && !isPersonActorTurnId(turnId) && !botOwnerAttested
+    && (ds.lastPublishedIdentityModel !== undefined || identityStorageModelForDaemonSession(ds) !== 'proven');
   if ((ds.lastPublishedIdentityModel !== undefined && !isPersonActorTurnId(turnId)
-    && !botOwnerAttested) || !triggerUserAuthEnabledFor(ds)
+    && !botOwnerAttested && principalPrepared) || !triggerUserAuthEnabledFor(ds)
     // runAs has no pre-dispatch publication on either model, so its live origin
     // must also prepare file-backed identity. Other turns without a bot-owner
-    // attestation keep the old proven-only restore rule; owner-actor behavior
-    // is unchanged here.
-    || (!isRunAsTurnId(turnId) && !botOwnerAttested && identityStorageModelForDaemonSession(ds) !== 'proven')
+    // attestation keep the old proven-only restore rule once their principal is known.
+    || (!isRunAsTurnId(turnId) && !botOwnerAttested && principalPrepared
+      && identityStorageModelForDaemonSession(ds) !== 'proven')
     // Owner and runAs turns are synthetic but carry a daemon-resolved human sender. Other
     // external triggers stay excluded; publication rechecks the turn's policy.
     || !(parseScheduledTurnId(turnId) || isHumanInboundTurnId(turnId) || isPersonActorTurnId(turnId))
     || !identityDecisionTurnIsLive(ds, turnId)) return;
-  const replay = prepareTurnCliIdentity(ds, turnId);
+  const replay = principalOnly
+    ? parseScheduledTurnId(turnId)
+      ? prepareScheduledTurnCliIdentity(ds, turnId, false, true)
+      : refreshTurnCliIdentity(ds, turnId, true)
+    : prepareTurnCliIdentity(ds, turnId);
   if (replay) await trackTurnIdentityPublication(config.session.dataDir, ds.session.sessionId, replay);
 }
 
-async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string, reauthorizeTalkerOnly = false): Promise<void> {
+async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string, reauthorizeTalkerOnly = false, principalOnly = false): Promise<void> {
   const principalWorkerGeneration = ds.workerGeneration;
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
-  if (!reauthorizeTalkerOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) return;
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId) throw new Error('invalid scheduled turn');
   const authority = scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId);
+  if (!reauthorizeTalkerOnly && !principalOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) {
+    // Delegated schedule actors are exact-turn authority, not a durable session principal.
+    // Cache that empty result so a later origin does not replay the delegation just to rebuild it.
+    noteSessionPrincipal(ds, undefined, undefined, turnId);
+    return;
+  }
+  if (principalOnly && authority?.kind === 'delegated') {
+    noteSessionPrincipal(ds, undefined, undefined, turnId);
+    return;
+  }
   // With trigger-user auth off, ordinary tasks keep their historical no-op;
   // only talker tasks need the independent post-wait admission fence.
   if (reauthorizeTalkerOnly && !isTalkerScheduledTask(authority?.task)) return;
@@ -6232,13 +6272,19 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
     noteSessionPrincipal(ds, identity.openId, () => {
       if (ds.workerGeneration !== principalWorkerGeneration) return false;
+      const origin = ds.managedTurnOrigin;
+      if (origin?.turnId === turnId || origin?.identityTurnId === turnId) return true;
+      // A different live origin wins even when it has no caller: this turn may run later,
+      // but its asynchronously resolved principal must not overwrite the turn running now.
+      if (origin?.turnId || origin?.identityTurnId) return false;
+      // currentTurnId can still name the opening message when this scheduled turn is restored.
       if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
       if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
-      const origin = ds.managedTurnOrigin;
-      return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
-    });
-    noteScheduledIdentityRestored(ds, task, turnId, identity);
+      return !origin?.callerOpenId;
+    }, turnId);
+    if (!principalOnly) noteScheduledIdentityRestored(ds, task, turnId, identity);
   }
+  if (principalOnly) return;
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
@@ -6435,7 +6481,7 @@ async function prepareDelegatedScheduledTurnIdentity(
   return true;
 }
 
-async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, principalOnly = false): Promise<void> {
   const principalWorkerGeneration = ds.workerGeneration;
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
@@ -6684,14 +6730,14 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
       || ds.managedTurnOrigin.dispatchAttempt !== ownerOrigin.dispatchAttempt)) return false;
     return true;
   } : undefined;
-  const storageModel = identityModelForPublication(ds);
-  // Ownership token for the baseline this invocation just wrote. A newer turn
-  // publishing before this stale fence settles bumps the token, so the clears
-  // below must not erase that newer baseline.
-  const publicationToken = ds.lastPublishedIdentityToken ?? 0;
-  if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
-    delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
-  }
+  // The task-authorization downgrade is model-dependent. Principal-only
+  // reconstruction performs no publication, so read the current model without
+  // recording a baseline; a real publish records it via the recorder below.
+  const downgradeTaskAuthorizedDelegation = (model: string): void => {
+    if (delegatedIdentity?.taskAuthorized && model !== 'proven') {
+      delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
+    }
+  };
   const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
     && !preparingListener?.caller.botOwner
     ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
@@ -6709,6 +6755,35 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation
     ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true)
       && (listenerPreparationValidation?.() ?? true) : undefined;
+  const recordPreparedPrincipal = () => {
+    noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
+      if (ds.workerGeneration !== principalWorkerGeneration) return false;
+      const origin = ds.managedTurnOrigin;
+      if (origin?.turnId === turnId || origin?.identityTurnId === turnId) return true;
+      // A callerless notification/scheduled origin is still a newer execution. Defer this
+      // result to its own origin instead of letting a late completion overwrite that execution.
+      if (origin?.turnId || origin?.identityTurnId) return false;
+      // currentTurnId still names the turn before when a message is prepared; it is recorded once the worker reports it.
+      if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+      if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
+      // A notification turn without a caller does not erase the latest human principal.
+      return !origin?.callerOpenId;
+    }, turnId);
+  };
+  if (principalOnly) {
+    // The single snapshot (or another turn's proven publication) already exists. Only reconstruct
+    // the resolved principal, with the same authority and origin fences as a real publication.
+    downgradeTaskAuthorizedDelegation(identityStorageModelForDaemonSession(ds));
+    if (publicationValidation && !publicationValidation()) return;
+    recordPreparedPrincipal();
+    return;
+  }
+  const storageModel = identityModelForPublication(ds);
+  // Ownership token for the baseline this invocation just wrote. A newer turn
+  // publishing before this stale fence settles bumps the token, so the clears
+  // below must not erase that newer baseline.
+  const publicationToken = ds.lastPublishedIdentityToken ?? 0;
+  downgradeTaskAuthorizedDelegation(storageModel);
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
@@ -6742,14 +6817,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
       // Persist the fallback only after every publication fence succeeded. The
       // core rolls back this call's snapshots/pins if this write throws, while
       // stillCurrent prevents an older completion from replacing a newer turn.
-      noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
-        if (ds.workerGeneration !== principalWorkerGeneration) return false;
-        if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
-        if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
-        const origin = ds.managedTurnOrigin;
-        // A notification turn without a caller does not erase the latest human principal.
-        return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
-      });
+      recordPreparedPrincipal();
     },
   });
   // Post-publication fence rechecks, baseline ownership and durable-principal
@@ -10403,6 +10471,10 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRepo = false;
   ds.pendingRepoCommitInFlight = false;
   ds.worktreeCreating = false;
+  // Preserve pre-admission stop receipts targeting the retired pre-start
+  // opening so waking /stop or stop_turn handlers settle as stale/no-op
+  // instead of falling through to interrupt the newly adopted live worker.
+  transferPendingOpeningStopReceipt(ds);
   ds.repoCardMessageId = undefined;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
@@ -27757,16 +27829,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
   if (traexReplacementStartInFlight.has(sessionId)) return;
   if (findActiveBySessionId(sessionId) !== ds) return;
   if (ds.worker && !ds.worker.killed) return;
-  if (ds.initialStartClaimToken !== undefined) return;
-  const hasParked = (ds.session.queuedActivationTail ?? [])
-    .some(entry => entry.ownerRuntime === 'new');
-  const hasPromotedJournal = promotedJournalRecovery && ds.session.queuedActivationPending === true
-    && ds.session.queuedActivationInput !== undefined
-    && !ds.activationCancellationPending
-    && hasRecoverableActivationHead(ds.session);
-  // Worker-exit promotion sets initialStartPending without a claim token. It is
-  // the journal we are explicitly recovering, not a competing start.
-  if (ds.initialStartPending && !hasPromotedJournal) return;
+  const { hasParked, hasPromotedJournal } = replacementStartReadiness(ds, promotedJournalRecovery);
   if (!hasParked && !hasPromotedJournal) return;
 
   const token = randomUUID();
@@ -31032,6 +31095,8 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
 }
 
 function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  // Read the persisted marker rather than the current bot toggle: sessions staged
+  // before an upgrade or opt-out must remain reopenable and completable.
   return ds.session.pendingRepoSetup?.requiresConfirmation === true
     && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
 }
@@ -31773,7 +31838,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -32383,7 +32448,12 @@ function noteInboundStopBeforeAdmission(
   const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
   const ds = activeSessions.get(sessionKey(anchor, ctx.larkAppId));
   const activeSwitch = ds?.quotaFallbackChainSwitch;
-  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+  const hasActiveSwitch = !!ds && !!activeSwitch && !activeSwitch.committed && !activeSwitch.cancelled;
+  const hasPendingPreStart = !!ds
+    && ds.pendingRepo === true
+    && (ds.worktreeCreating === true || ds.pendingRepoCommitInFlight === true)
+    && (!ds.worker || ds.worker.killed);
+  if (!ds || (!hasActiveSwitch && !hasPendingPreStart)) return false;
   try {
     const parsed = (replay ?? prepared)?.parsed ?? parseEventMessage(data, createImgNumberer()).parsed;
     const cmdContent = stripLeadingMentions(parsed.content.trim(), parsed.mentions);
@@ -32393,13 +32463,16 @@ function noteInboundStopBeforeAdmission(
     const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
     const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
       || effectiveCliId === 'remote-runner';
-    if (!canStopCancelQuotaFallbackSwitch(ds, {
+    const stopEligibility = {
       effectiveCliId,
       isRemoteRunner,
       isRemoteCli: isRemoteCliId(effectiveCliId),
       isRemoteBackend: isRemoteBackendSession(ds),
       isSessionTransferring: isSessionTransferring(ds),
-    })) {
+    };
+    const canCancelSwitch = hasActiveSwitch && canStopCancelQuotaFallbackSwitch(ds, stopEligibility);
+    const canCancelPreStart = hasPendingPreStart && canMarkPendingOpeningStopBeforeAdmission(ds, stopEligibility);
+    if (!canCancelSwitch && !canCancelPreStart) {
       return false;
     }
 
@@ -32467,6 +32540,12 @@ function noteInboundStopBeforeAdmission(
       queuePositionImpl: () => 0,
     });
     if (collabGate.kind !== 'open' && collabGate.kind !== 'not-collab') return false;
+    if (canCancelPreStart) {
+      return markPendingOpeningStopBeforeAdmission(ds, {
+        ...stopEligibility,
+        cancelledByMessageId: parsed.messageId ?? ctx.messageId,
+      });
+    }
     return cancelQuotaFallbackChainSwitch(ds, {
       worker: ds.worker!,
       cancelledByMessageId: parsed.messageId ?? ctx.messageId,
@@ -33086,6 +33165,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     chatId,
     privateChat: chatType === 'p2p',
     anchor,
+    messageId,
+    rootMessageId: data?.message?.root_id || undefined,
+    threadId: data?.message?.thread_id || undefined,
     silentMessageListener: messageListener?.replyMode === 'none',
     kind: 'audio',
     isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -33450,6 +33532,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  // 本次入场只解析一次开关：bare /t 前置判定与 durable staging 必须用同一个值，
+  // 否则入场 await 期间开关被改写会出现「过了确认闸、staging 却不留确认标记」，
+  // 最终在无仓库分支空启 CLI。
+  const topicStartConfirmEnabled = botCfg.topicStartConfirm === true;
   if (substituteTrigger) {
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
@@ -33560,6 +33646,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       messageId,
       rootId: parsed.rootId,
       parentId: parsed.parentId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: content,
       senderOpenId,
       resources,
@@ -33597,6 +33684,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       chatId,
       privateChat: chatType === 'p2p',
       anchor,
+      messageId: parsed.messageId || messageId,
+      ...(parsed.rootId ? { rootMessageId: parsed.rootId } : {}),
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       silentMessageListener: messageListener?.replyMode === 'none',
       kind: 'attachment',
       isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -33786,7 +33876,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
   if (bareTopicWithoutRepositories && forceTopic) {
-    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    const canConfirm = topicStartConfirmEnabled && scope === 'thread' && !!ownerOpenIdForSession;
     if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
       cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
     }
@@ -34032,7 +34122,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && topicStartConfirmEnabled ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -36081,6 +36171,9 @@ async function handleThreadReplyAdmittedInner(
     chatId: ctxChatId,
     privateChat: ctxChatType === 'p2p',
     anchor,
+    messageId: ctx.messageId,
+    rootMessageId: data?.message?.root_id || undefined,
+    threadId: data?.message?.thread_id || undefined,
     silentMessageListener: ctx.messageListener?.replyMode === 'none',
     kind: 'audio',
     isCurrent: threadInboundAuthorizationCurrent,
@@ -37108,6 +37201,7 @@ async function handleThreadReplyAdmittedInner(
       messageId: parsed.messageId,
       rootId: parsed.rootId,
       parentId: parsed.parentId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: parsed.content,
       senderOpenId: quotaSenderOpenId,
       resources,
@@ -37368,6 +37462,9 @@ async function handleThreadReplyAdmittedInner(
         chatId: ctxChatId ?? data?.message?.chat_id ?? '',
         privateChat: (ctxChatType ?? data?.message?.chat_type) === 'p2p',
         anchor,
+        messageId: parsed.messageId,
+        ...(parsed.rootId ? { rootMessageId: parsed.rootId } : {}),
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
         silentMessageListener: ctx.messageListener?.replyMode === 'none',
         kind: 'attachment',
         isCurrent: threadInboundAuthorizationCurrent,
@@ -37660,11 +37757,16 @@ async function handleThreadReplyAdmittedInner(
     if (ds.pendingRepo) {
       const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
         || (ds.pendingAttachments?.length ?? 0) > 0
-        || !!ds.pendingRawInput;
-      ds.session.queued = true;
+        || !!ds.pendingRawInput
+        || ds.session.queuedActivationPending === true
+        || hasPendingQueuedActivationTail(ds.session);
+      if (!ds.session.queuedActivationPending) ds.session.queued = true;
       if (!hasOpening) {
-        // A bare /repo placeholder has no N yet. This inbound becomes the
-        // durable opening instead of an impossible successor to an empty ACK.
+        // A bare /repo placeholder (or a worktree-preparing session whose opening
+        // was cancelled with no queued tail) has no N yet. This inbound becomes
+        // the durable opening instead of an impossible successor to an empty ACK.
+        const existingSetup = ds.session.pendingRepoSetup ?? ds.pendingOpeningStop?.setupMeta;
+        clearPendingOpeningStopOnReplacement(ds);
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
@@ -37686,15 +37788,16 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingCodexAppSteerable = steerPolicy.codexAppSteerable;
         ds.pendingCodexAppReceiveSteer = steerPolicy.codexAppReceiveSteer;
         ds.pendingCodexAppSubstituteKey = steerPolicy.codexAppSubstituteKey;
-        const existingSetup = ds.session.pendingRepoSetup;
         stagePendingRepoSetup(ds, {
           mode: existingSetup?.mode ?? 'picker',
+          ...(existingSetup?.requiresConfirmation ? { requiresConfirmation: true as const } : {}),
           ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
           ...(existingSetup?.force !== undefined ? { force: existingSetup.force } : {}),
           ...(existingSetup?.worktreePath ? { worktreePath: existingSetup.worktreePath } : {}),
           ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
           ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
           ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
+          ...(existingSetup?.linkRefMode ? { linkRefMode: existingSetup.linkRefMode } : {}),
           turnId: parsed.messageId,
         });
       } else {
@@ -37729,9 +37832,11 @@ async function handleThreadReplyAdmittedInner(
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(traexRpcContext ? { traexRpcContext } : {}),
         });
-        ds.session.queuedPrompt ??= ds.pendingPrompt;
-        ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
-        ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+        if (!ds.session.queuedActivationPending) {
+          ds.session.queuedPrompt ??= ds.pendingPrompt;
+          ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
+          ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+        }
         // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
         Object.assign(exactFollowUp, steerPolicy);
         if (turnTrustedCaller) exactFollowUp.trustedCaller = turnTrustedCaller;
@@ -37742,6 +37847,19 @@ async function handleThreadReplyAdmittedInner(
           cliInput: exactFollowUp,
           turnId: parsed.messageId,
           explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
+          openingSource: {
+            ...(attachments.length > 0 ? { attachments } : {}),
+            ...(parsed.mentions?.length ? { mentions: parsed.mentions } : {}),
+            ...(followUpSender ? { sender: followUpSender } : {}),
+            ...(substituteTrigger ? { substituteTrigger } : {}),
+            ...(ctx.acceptedInput ? { acceptedInput: ctx.acceptedInput } : {}),
+            ...(parsed.content !== undefined ? { codexAppText: parsed.content } : {}),
+            ...(codexAppApplicationContext ? { codexAppApplicationContext } : {}),
+            ...(codexAppMessageContext ? { codexAppMessageContext } : {}),
+            linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
+            ...(ds.soloSession !== undefined ? { solo: ds.soloSession } : {}),
+            ...(traexRpcContext ? { traexRpcContextEnabled: true } : {}),
+          },
         });
         if (!admitted) {
           markIngressAdmitted(ctx);
@@ -38095,7 +38213,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
-        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+        ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });
@@ -40441,7 +40559,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         );
       } catch (reactionErr) {
         logger.debug(
-          `[doc-comment] failed to remove Typing after aborted delivery ` +
+          `[doc-comment] failed to remove ${reactionType} after aborted delivery ` +
           `file=${sub.fileToken.slice(0, 12)} turn=${turnId.slice(0, 12)}: ` +
           `${reactionErr instanceof Error ? reactionErr.message : String(reactionErr)}`,
         );
@@ -40509,15 +40627,27 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
 
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
 
-      // 给用户的回复加 "Typing" reaction，让评论者知道 bot 正在处理。
+      // 若开启 silentTurnReactions，不发起添加并显式记录 reactionType = ''。
+      // 已发起的添加即使响应超时/结果未知也可能已落地，因此保留实际表情类型，
+      // 完成、中止和关闭时按身份幂等清理，避免误判为未添加而残留。
       if (userReplyId) {
-        const reaction = await addCommentReactionChecked(larkAppId,
-          { fileToken: sub.fileToken, fileType: sub.fileType },
-          commentId, userReplyId, 'Typing');
-        if (reaction.ok) {
-          reactionId = reaction.reactionId;
-          reactionType = 'Typing';
-          reactionIdentity = reaction.identity;
+        const { silent: silentDocReactions, receivedEmoji } = resolveDocCommentReactionConfigForApp(
+          larkAppId,
+          { forceSilent: isSilentMessageListenerSession(ds.session) },
+        );
+        if (silentDocReactions) {
+          reactionType = '';
+        } else {
+          reactionType = receivedEmoji;
+          const reaction = await addCommentReactionChecked(larkAppId,
+            { fileToken: sub.fileToken, fileType: sub.fileType },
+            commentId, userReplyId, receivedEmoji);
+          if (reaction.ok) {
+            reactionId = reaction.reactionId;
+            // 若 tenant 尝试结果未知且 user 回退成功，tenant 表情也可能已落地；
+            // 留空身份让清理同时尝试 tenant/user，避免只删 user 而残留 tenant。
+            reactionIdentity = reaction.identityUncertain ? undefined : reaction.identity;
+          }
         }
       }
       ensureCurrentRoutingGeneration(generation, 'comment:reaction');
@@ -43777,30 +43907,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       },
       // Quiet-restart leaves sessions registered but worker-less until messaged.
       // Wake the worker on terminal access so links open without a manual ping.
+      withWakeAdmission: (sessionId, wake) => {
+        const owner = findActiveBySessionId(sessionId);
+        return owner ? withBotTurnAdmission(owner.larkAppId, wake) : wake();
+      },
       ensureWorkerPort: async (sessionId) => {
-        let owner: DaemonSession | undefined;
-        for (const ds of activeSessions.values()) {
-          if (ds.session.sessionId === sessionId) {
-            owner = ds;
-            break;
-          }
-        }
-        if (!owner) return undefined;
-        return withBotTurnAdmission(owner.larkAppId, () => {
-          // The gate may have held this request behind a mutation/close. Resolve
-          // the canonical record again before a lazy fork; never wake a stale ds
-          // captured before the wait.
-          for (const current of activeSessions.values()) {
-            if (current.session.sessionId === sessionId) {
-              return ensureTerminalWorkerPort(current);
-            }
-          }
-          return undefined;
-        });
+        const current = findActiveBySessionId(sessionId);
+        return current && ensureTerminalWorkerPort(current);
       },
       resolveSessionState: (sessionId) => {
         for (const ds of activeSessions.values()) {
           if (ds.session.sessionId !== sessionId) continue;
+          if (ds.session.status === 'closed') return 'closed';
           return sessionSupportsWebTerminal(ds) ? 'starting' : 'unavailable';
         }
         const stored = sessionStore.getOwnedSession(sessionId);
@@ -43830,26 +43948,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           capability,
         });
       },
-      // #2004: authenticate before the lazy wake above. A suspended session is
-      // only woken for a write link or a Dashboard / platform login; a bare
-      // read-only link gets the suspended page, an invalid one no wake at all.
       authorizeWake: (sessionId, request) => {
-        let live: DaemonSession | undefined;
-        for (const ds of activeSessions.values()) {
-          if (ds.session.sessionId === sessionId) {
-            live = ds;
-            break;
-          }
-        }
-        const credential = classifyTerminalWakeCredential({
+        const live = findActiveBySessionId(sessionId);
+        return authorizeTerminalWake({
           ...request,
           secret: terminalCapabilitySecret,
           sessionId,
           session: live?.session ?? sessionStore.getOwnedSession(sessionId),
           live,
           getDashboardToken: () => loadPersistedToken(join(homedir(), '.botmux', '.dashboard-token')),
-        });
-        return decideTerminalWake(credential, terminalSessionSuspended(live));
+        }, terminalSessionSuspended(live));
       },
     });
     // Only mark the proxy live after a successful bind — buildTerminalUrl then

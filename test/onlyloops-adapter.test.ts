@@ -11,7 +11,7 @@ import { hasAppRunnerOscControlChannel, hasTurnTerminalCapability } from '../src
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { GROUP_CONTEXT_NATIVE_INPUT_PROOF_KINDS } from '../src/services/group-context-delivery-store.js';
 import { backendCliCompatibilityError } from '../src/adapters/backend/capabilities.js';
-import { ensureGatewayEntry, inspectGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
+import { ensureGatewayEntry, inspectGatewayEntry, syncGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 import { isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../src/services/codex-reasoning-effort.js';
 import { cliSupportsSessionModelAction } from '../src/core/passthrough-commands.js';
 import { supportsTranscriptReplyDelivery } from '../src/services/structured-bridge-clis.js';
@@ -270,6 +270,19 @@ describe('OnlyLoops CLI adapter', () => {
     expect(args2).toContain(customConfig);
     expect(args2).toContain('--mcp-oauth-tokens');
     expect(args2).toContain(oauthFile);
+    expect(adapter.mcpGateway?.configPath).toBe(customConfig);
+    expect(syncGatewayEntry(adapter, { required: true }).state).toBe('installed');
+    expect(syncGatewayEntry(adapter).state).toBe('removed');
+
+    // A first launch must pin the relocated path even before the worker creates it.
+    const freshHome = makeTempDir('botmux-onlyloops-fresh-');
+    const fresh = adapter.buildArgs({
+      sessionId: 'S-mcp-3', resume: false, mcpGatewayActive: true,
+      baseEnv: { ONLYLOOPS_MCP_CONFIG: customConfig }, envUnset: ['ONLYLOOPS_MCP_CONFIG'],
+      env: { ONLYLOOPS_HOME: freshHome },
+    });
+    expect(fresh).toContain(join(freshHome, 'mcp.json'));
+    expect(adapter.mcpGateway?.configPath).toBe(join(freshHome, 'mcp.json'));
   });
 
   it('forwards valid --reasoning-effort (low|medium|high) and omits unsupported levels', () => {

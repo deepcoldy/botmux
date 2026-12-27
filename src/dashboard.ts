@@ -4,12 +4,23 @@ import { WecomDashboard } from './dashboard/wecom/index.js';
 import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import {
+  compactSessionRows,
+  filterSessionRows,
+  parseSessionListQuery,
+  selectTopSessions,
+  type SessionListQuery,
+} from './dashboard/session-compact.js';
+import {
   acceptsPackedSessionPage,
   packSessionRows,
   projectSessionRowsForList,
 } from './dashboard/session-list-transport.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
-import { createSessionContentSearch } from './dashboard/session-content-search.js';
+import {
+  createSessionContentSearch,
+  selectContentMatchesForSessions,
+  type ContentMatch,
+} from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
@@ -6348,17 +6359,33 @@ const server = createServer(async (req, res) => {
         ...(dingtalkLegacyMigration !== 'absent' ? { dingtalkLegacyMigration } : {}),
       };
       const rows=merged.sessions;
-      let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
+      // Opt-in compact projection / status-bot filtering / activity-ranked
+      // limit. Absent parameters leave `rows` and every downstream step on
+      // the legacy path unchanged.
+      let sessionListQuery: SessionListQuery;
+      type SessionListPage = ReturnType<typeof selectSessionPage<(typeof rows)[number]>> & {
+        contentMatches?: ContentMatch[];
+      };
+      let page: SessionListPage;
       try {
-        page = selectSessionPage(rows, url.searchParams, {
+        sessionListQuery = parseSessionListQuery(url.searchParams);
+        if (sessionListQuery.limit !== null && url.searchParams.get('cursor') !== null) {
+          throw new Error('limit_cursor_incompatible');
+        }
+        const scopedRows = filterSessionRows(rows, sessionListQuery);
+        page = selectSessionPage(scopedRows, url.searchParams, {
           includePrivateTitles: sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench',
           searchText: row => [
             typeof row.larkAppId === 'string' ? nameOf(row.larkAppId) : undefined,
             typeof row.chatId === 'string' ? groupPresentation.get(row.chatId)?.name : undefined,
           ],
+          // Top-N ranking must see the complete matching closed set, not the
+          // legacy 50-row keyset page. Explicit cursors are rejected above so
+          // the two ordering contracts cannot silently skip rows.
+          closedPageSize: sessionListQuery.limit === null ? undefined : Number.POSITIVE_INFINITY,
         });
         if (url.searchParams.get('view') === 'content') {
-          page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, rows);
+          page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, scopedRows);
         }
       } catch (error) { return jsonRes(res, 400, {ok:false,error:error instanceof Error ? error.message : 'invalid_session_page'}); }
       const larkRows = page.sessions.filter(row=>row.provider!=='wecom') as ReturnType<typeof aggregator.getSessions>;
@@ -6384,7 +6411,21 @@ const server = createServer(async (req, res) => {
         && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
         ? currentTitleMode() : undefined;
       const view = url.searchParams.get('view');
-      const listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      let listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      let sessionTotal: number | undefined;
+      let sessionTruncated: boolean | undefined;
+      if (sessionListQuery.limit !== null) {
+        const top = selectTopSessions(listRows, sessionListQuery.limit);
+        listRows = top.sessions;
+        sessionTotal = top.total;
+        sessionTruncated = top.truncated;
+      }
+      const selectedContentMatches = sessionListQuery.limit !== null && page.contentMatches
+        ? selectContentMatchesForSessions(page.contentMatches, listRows)
+        : undefined;
+      if (sessionListQuery.compact) {
+        listRows = compactSessionRows(listRows, sessionBoardAudience) as typeof listRows;
+      }
       const packed = acceptsPackedSessionPage(req.headers.accept) && (view === 'board' || view === 'closed')
         ? packSessionRows(listRows)
         : undefined;
@@ -6393,6 +6434,8 @@ const server = createServer(async (req, res) => {
         ...page,
         ...providerFields,
         sessionTitleMode,
+        ...(sessionTotal !== undefined ? { total: sessionTotal, truncated: sessionTruncated } : {}),
+        ...(selectedContentMatches ? { contentMatches: selectedContentMatches } : {}),
         ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
         sessions: packed ? packed.sessions : listRows,
       });
