@@ -452,7 +452,7 @@ describe('qoder-runner hardening — local image containment and frame.images bo
     expect(stderr).toContain('symlink refused');
   }, HEAVY_TEST_TIMEOUT_MS);
 
-  it('tightens default roots under BOTMUX_READ_ISOLATION=1 + BOTMUX_SESSION_DIR by excluding global tmpdir', async () => {
+  it('includes the injected SESSION_DATA_DIR attachment root and excludes global tmpdir under BOTMUX_READ_ISOLATION=1', async () => {
     const fixture = createFakeAcpFixture();
     const cwdDir = makeTempDir('botmux-qh-iso-cwd-');
     const addDir = makeTempDir('botmux-qh-iso-add-');
@@ -475,7 +475,9 @@ describe('qoder-runner hardening — local image containment and frame.images bo
       env: {
         QODER_HARDEN_LOG: fixture.log,
         BOTMUX_READ_ISOLATION: '1',
-        BOTMUX_SESSION_DIR: sessionDir,
+        SESSION_DATA_DIR: sessionDir,
+        BOTMUX_SESSION_DIR: '',
+        BOTMUX_QODER_ALLOWED_IMAGE_ROOTS: '',
       },
     });
     await waitFor(() => runner.getStdout().includes('›'), 15_000, 'ready prompt');
@@ -502,6 +504,53 @@ describe('qoder-runner hardening — local image containment and frame.images bo
       { type: 'image', mimeType: 'image/png', data: VALID_PNG.toString('base64') },
     ]);
     expect(runner.getStderr()).toContain('[qoder-vision] WARN skipping leak.png: path outside allowed image roots');
+  }, HEAVY_TEST_TIMEOUT_MS);
+
+  it('accepts Lark attachment images under the injected SESSION_DATA_DIR without any BOTMUX_* root override', async () => {
+    const fixture = createFakeAcpFixture();
+    // Give the runner a private TMPDIR distinct from the data root so the
+    // attachment path is genuinely outside tmpdir() (as in production, where
+    // SESSION_DATA_DIR is ~/.botmux/data rather than the OS temp directory).
+    const runnerTmp = makeTempDir('botmux-qh-data-tmp-');
+    const cwdDir = makeTempDir('botmux-qh-data-cwd-');
+    const dataDir = makeTempDir('botmux-qh-data-root-');
+    const attachmentDir = join(dataDir, 'host-attachments', 'cli_app', 'om_message');
+    mkdirSync(attachmentDir, { recursive: true });
+    const attachmentImage = join(attachmentDir, 'photo.png');
+    writeFileSync(attachmentImage, VALID_PNG);
+
+    const runner = spawnRunner({
+      executable: fixture.executable,
+      cwd: cwdDir,
+      env: {
+        QODER_HARDEN_LOG: fixture.log,
+        TMPDIR: runnerTmp,
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_DIR: '',
+        BOTMUX_QODER_ALLOWED_IMAGE_ROOTS: '',
+      },
+    });
+    await waitFor(() => runner.getStdout().includes('›'), 15_000, 'ready prompt');
+
+    runner.sendFrame({
+      type: 'message',
+      content: 'attachment turn',
+      localImages: [attachmentImage],
+      replyTurnId: 'turn-data-dir',
+    });
+
+    await waitFor(
+      () => parseOsc777Markers(runner.getStdout()).some(m => m.kind === 'final' && m.payload.turnId === 'turn-data-dir'),
+      15_000,
+      'data dir final',
+    );
+
+    const prompts = readJsonl(fixture.log).filter(e => e.type === 'rpc' && e.msg.method === 'session/prompt');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].msg.params.prompt).toEqual([
+      { type: 'text', text: 'attachment turn' },
+      { type: 'image', mimeType: 'image/png', data: VALID_PNG.toString('base64') },
+    ]);
   }, HEAVY_TEST_TIMEOUT_MS);
 
   it('rejects malformed, oversized, excess-count, disallowed-MIME, and unsafe-URI frame.images while accepting safe bounded images', async () => {

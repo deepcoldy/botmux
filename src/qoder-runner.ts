@@ -1367,7 +1367,12 @@ function resolveAllowedLocalImageRoots(): string[] {
 
   addRoot(cwd);
   for (const dir of addDirs) addRoot(dir);
-  const sessionDir = process.env.BOTMUX_SESSION_DIR?.trim();
+  // botmux injects SESSION_DATA_DIR into the worker/pane; downloaded Lark
+  // attachments live under `<SESSION_DATA_DIR>/attachments` and
+  // `<SESSION_DATA_DIR>/host-attachments`. BOTMUX_SESSION_DIR is an explicit
+  // operator override for a custom session root.
+  const sessionDir = process.env.BOTMUX_SESSION_DIR?.trim()
+    || process.env.SESSION_DATA_DIR?.trim();
   if (sessionDir) addRoot(sessionDir);
 
   const rawSandbox = process.env.BOTMUX_SANDBOX?.trim().toLowerCase();
