@@ -1049,6 +1049,9 @@ export interface Session {
    * 一并清空。 */
   queuedCodexAppText?: string;
   queuedCodexAppMessageContext?: string;
+  /** Sanitized Feishu policy refusals (`234009`/`234038`) staged alongside a
+   *  queued opening so daemon restarts preserve structured refusal facts. */
+  queuedAttachmentRefusals?: import('./im/lark/lark-errors.js').ResourceDownloadRefusal[];
   /** Dashboard 粘贴图片对应的本地附件。只在 queued 会话激活前持久化；路径位于
    * 当前 bot 自己的 attachments/<appId>/ bucket，可被 read-isolation 安全放行。 */
   queuedAttachments?: LarkAttachment[];
@@ -2005,6 +2008,7 @@ export interface CrossPrincipalInterruptionMessage {
   replyRootId?: string;
   inThread?: boolean;
   attachments?: LarkAttachment[];
+  attachmentRefusals?: import('./im/lark/lark-errors.js').ResourceDownloadRefusal[];
   mentions?: LarkMention[];
   /** Opening post directly addressed this bot in its inline at nodes.
    *  Kept separate from mentions so independent-child prompt rendering is unchanged. */
@@ -2175,6 +2179,9 @@ export interface SessionCliLaunchSnapshotV1 {
 export interface LarkAttachment {
   resourceKey?: string; // Stable provider key, independent of a normalized filename.
   mimeType?: string;    // Detected from downloaded image bytes.
+  /** Original 1-based ordinal within its type across the message's resources
+   *  (matching `[图片 N]` / `[文件 N]` / `[视频 N]` and `ResourceDownloadRefusal.index`). */
+  index?: number;
   type: 'image' | 'file' | 'video';
   path: string;       // 本地文件绝对路径
   name: string;       // 文件名
@@ -2980,6 +2987,7 @@ export type AcceptedCommandInput = Pick<CliTurnPayload, 'content' | 'trustedCall
  *  mentions, sender attribution, or transport context. */
 export interface QueuedActivationOpeningSource {
   attachments?: LarkAttachment[];
+  attachmentRefusals?: import('./im/lark/lark-errors.js').ResourceDownloadRefusal[];
   mentions?: LarkMention[];
   sender?: { openId: string; type: 'user' | 'bot'; name?: string };
   substituteTrigger?: SubstituteTrigger;
@@ -3052,6 +3060,7 @@ export interface PendingRepoSetup {
   codexAppApplicationContext?: string;
   codexAppMessageContext?: string;
   attachments?: LarkAttachment[];
+  attachmentRefusals?: import('./im/lark/lark-errors.js').ResourceDownloadRefusal[];
   mentions?: LarkMention[];
   inlineMention?: true;
   substituteTrigger?: SubstituteTrigger;

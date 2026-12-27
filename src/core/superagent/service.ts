@@ -375,7 +375,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       dmOpen: _dmOpen,
       ...persistedMessage
     } = message;
-    return JSON.stringify({ message: persistedMessage, resolvedAttachments });
+    // Strip transient post-claim callbacks so startup/stale recovery retains the
+    // refusal/attachment block without ever re-sending a duplicate chat notice.
+    const persistedAttachments = resolvedAttachments
+      ? {
+          count: resolvedAttachments.count,
+          block: resolvedAttachments.block,
+          ...(resolvedAttachments.summary ? { summary: resolvedAttachments.summary } : {}),
+        }
+      : undefined;
+    return JSON.stringify({ message: persistedMessage, resolvedAttachments: persistedAttachments });
   }
 
   function parseInboundRecovery(raw: string): SuperAgentInboundMessage | undefined {
@@ -430,7 +439,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!message.resolveAttachments) return undefined;
     try {
       const resolved = await message.resolveAttachments();
-      if (!resolved || resolved.count <= 0 || !resolved.block.trim()) return undefined;
+      if (!resolved || !resolved.block.trim()) return undefined;
       return resolved;
     } catch (err) {
       log('warn', `resolveAttachments for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -721,6 +730,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       if (!convergeClaim.claimed) {
         return { handled: true, outcome: 'duplicate', event: convergeClaim.existing };
       }
+      if (!convergeClaim.reclaimed && resolvedAttachments?.onClaimed) {
+        try {
+          await resolvedAttachments.onClaimed();
+        } catch (err) {
+          log('warn', `post-claim attachment hook for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       const convergedPrompt = formatConvergedRouterPrompt({
         sourceChatId: message.chatId,
         sourceChatType: message.chatType,
@@ -806,6 +822,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     });
     if (!claim.claimed) {
       return { handled: true, outcome: 'duplicate', event: claim.existing };
+    }
+    if (!claim.reclaimed && resolvedAttachments?.onClaimed) {
+      try {
+        await resolvedAttachments.onClaimed();
+      } catch (err) {
+        log('warn', `post-claim attachment hook for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
 
     const previouslyDelivered = new Set(claim.event.deliveredTicketIds ?? []);

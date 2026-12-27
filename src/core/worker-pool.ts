@@ -26074,6 +26074,7 @@ type QueuedWorkerForkSnapshot = {
   queuedPrompt: Session['queuedPrompt'];
   queuedCodexAppText: Session['queuedCodexAppText'];
   queuedCodexAppMessageContext: Session['queuedCodexAppMessageContext'];
+  queuedAttachmentRefusals: Session['queuedAttachmentRefusals'];
   queuedActivationPending: Session['queuedActivationPending'];
   queuedActivationToken: Session['queuedActivationToken'];
   queuedActivationInput: Session['queuedActivationInput'];
@@ -26098,6 +26099,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedPrompt'
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
+  | 'queuedAttachmentRefusals'
   | 'pendingRepoSetup'
   | 'cancelledPreparationTurnIds'
 >;
@@ -26115,6 +26117,7 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     queuedPrompt: session.queuedPrompt,
     queuedCodexAppText: session.queuedCodexAppText,
     queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
+    queuedAttachmentRefusals: session.queuedAttachmentRefusals,
     pendingRepoSetup: session.pendingRepoSetup
       ? structuredClone(session.pendingRepoSetup)
       : undefined,
@@ -26144,6 +26147,7 @@ function clearQueuedActivationJournal(session: Session): void {
   session.queuedPrompt = undefined;
   session.queuedCodexAppText = undefined;
   session.queuedCodexAppMessageContext = undefined;
+  session.queuedAttachmentRefusals = undefined;
   session.pendingRepoSetup = undefined;
 }
 
@@ -31773,6 +31777,7 @@ function forkWorkerPrepared(
         queuedPrompt: ds.session.queuedPrompt,
         queuedCodexAppText: ds.session.queuedCodexAppText,
         queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
+        queuedAttachmentRefusals: ds.session.queuedAttachmentRefusals,
         queuedActivationPending: ds.session.queuedActivationPending,
         queuedActivationToken: ds.session.queuedActivationToken,
         queuedActivationInput: ds.session.queuedActivationInput,

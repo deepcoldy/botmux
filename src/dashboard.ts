@@ -656,6 +656,7 @@ import {
   parseAutostartWrite,
 } from './dashboard/autostart-api.js';
 import { scrubWorkflowWorkerEnv } from './utils/child-env.js';
+import { DashboardUpdateOperations, validUpdateOperationId, type DashboardUpdateResponse } from './dashboard/update-operations.js';
 
 // The dashboard is an independent long-lived PM2 app and can be resurrected
 // from a stale dump.pm2 without passing through cli.ts pm2Env(). Its start/stop
@@ -3067,6 +3068,7 @@ const daemonProxyDeps: DaemonProxyDeps = {
  *  Cross-process serialization against the maintenance auto-update (a different
  *  process) is handled separately by the shared file lock in the run route. */
 let updateInFlight = false;
+const updateOperations = new DashboardUpdateOperations({ isBusy: () => updateInFlight });
 // The dashboard process survives while pnpm swaps its versioned realpath. Keep
 // the successful plan (including its stable package root) so follow-up status,
 // update, and restart requests do not reuse the removed old runtime realpath.
@@ -3103,7 +3105,7 @@ function restoreSourceReleaseInstall(): void {
   }
 }
 // Live progress of a standalone-binary download running in THIS dashboard
-// process (the ~174MB asset makes the run request long-lived). Surfaced via
+// process (the asset download makes the update task long-lived). Surfaced via
 // /api/update/status for the UI poller; undefined outside a binary swap.
 let binaryUpdateProgress: {
   version: string;
@@ -6713,6 +6715,14 @@ const server = createServer(async (req, res) => {
     // are on PUBLIC_READ_PATHS, so decideDashboardAuth already 401s an
     // unauthenticated caller (in both normal and public-read mode). The explicit
     // `authed` guards on the two mutations are defense-in-depth for host actions.
+    if (req.method === 'GET' && url.pathname.startsWith('/api/update/operations/')) {
+      if (!legacyAuthed) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
+      const id = url.pathname.slice('/api/update/operations/'.length);
+      if (!validUpdateOperationId(id)) return jsonRes(res, 400, { ok: false, error: 'invalid_update_operation' });
+      const result = updateOperations.get(id);
+      return jsonRes(res, result.status, result.body);
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/update/status') {
       const current = currentInstalledVersion();
       // Display/classification only — deliberately NOT a plan root. It feeds
@@ -6821,7 +6831,7 @@ const server = createServer(async (req, res) => {
         // the same file lock but does not flip this flag. The UI treats a 409
         // plus `updateInFlight === false` as a cross-process update with unknown
         // progress rather than declaring success.
-        updateInFlight,
+        updateInFlight: updateInFlight || updateOperations.isRunning,
         ...(binaryUpdateProgress ? { binaryUpdate: binaryUpdateProgress } : {}),
       });
     }
@@ -6847,7 +6857,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/update/local-dev/preview') {
       if (!legacyAuthed) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
       if (!isLocalDevInstall()) return jsonRes(res, 400, { ok: false, error: 'not_a_worktree' });
-      if (updateInFlight || hasActiveRestartLease()) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      if (updateInFlight || updateOperations.isRunning || hasActiveRestartLease()) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
       updateInFlight = true;
       try {
         const preview = await withFileLock(globalInstallUpdateLockTarget(), async () => {
@@ -6886,256 +6896,268 @@ const server = createServer(async (req, res) => {
           }
         } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       }
-      restoreSourceReleaseInstall();
-      if (isLocalDevInstall() && pendingBinaryRestart) return jsonRes(res, 409, { ok: false, error: 'source_release_restart_required' });
-      if (sourceReleaseVersion) {
-        if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-        updateInFlight = true;
-        let acquired = false;
-        let blockedByRestart = false;
-        let oldVersion = '';
-        let source: string | undefined;
-        let blockedBySourceRelease = false;
-        let installed: Awaited<ReturnType<SourceReleaseInstall['install']>> | undefined;
-        try {
-          const latest = await cachedLatestVersion(false);
-          if (!latest.value) return jsonRes(res, 503, { ok: false, error: 'version_lookup_failed' });
-          if (latest.value !== sourceReleaseVersion) return jsonRes(res, 409, { ok: false, error: 'source_release_version_changed' });
-          oldVersion = currentInstalledVersion();
-          await withFileLock(globalInstallUpdateLockTarget(), async () => {
-            acquired = true;
-            if (hasActiveRestartLease()) { blockedByRestart = true; return; }
-            restoreSourceReleaseInstall();
-            if (pendingBinaryRestart) { blockedBySourceRelease = true; return; }
-            installed = await sourceReleaseInstall.install(sourceReleaseVersion!, botmuxInstallRoot(), async (target, beforeSwap) => {
-              const result = await applyStandaloneUpdate(sourceReleaseVersion!, {
-                currentVersion: oldVersion, target, updateTarget: parseUpdateTarget(sourceReleaseVersion!)!,
+      const executeUpdate = async (): Promise<DashboardUpdateResponse> => {
+        const reply = (status: number, body: Record<string, unknown>): DashboardUpdateResponse => ({ status, body });
+        restoreSourceReleaseInstall();
+        if (isLocalDevInstall() && pendingBinaryRestart) return reply(409, { ok: false, error: 'source_release_restart_required' });
+        if (sourceReleaseVersion) {
+          if (updateInFlight) return reply(409, { ok: false, error: 'update_in_flight' });
+          updateInFlight = true;
+          let acquired = false;
+          let blockedByRestart = false;
+          let oldVersion = '';
+          let source: string | undefined;
+          let blockedBySourceRelease = false;
+          let installed: Awaited<ReturnType<SourceReleaseInstall['install']>> | undefined;
+          try {
+            const latest = await cachedLatestVersion(false);
+            if (!latest.value) return reply(503, { ok: false, error: 'version_lookup_failed' });
+            if (latest.value !== sourceReleaseVersion) return reply(409, { ok: false, error: 'source_release_version_changed' });
+            oldVersion = currentInstalledVersion();
+            await withFileLock(globalInstallUpdateLockTarget(), async () => {
+              acquired = true;
+              if (hasActiveRestartLease()) { blockedByRestart = true; return; }
+              restoreSourceReleaseInstall();
+              if (pendingBinaryRestart) { blockedBySourceRelease = true; return; }
+              installed = await sourceReleaseInstall.install(sourceReleaseVersion!, botmuxInstallRoot(), async (target, beforeSwap) => {
+                const result = await applyStandaloneUpdate(sourceReleaseVersion!, {
+                  currentVersion: oldVersion, target, updateTarget: parseUpdateTarget(sourceReleaseVersion!)!,
+                }, {
+                  onProgress: progress => {
+                    if (progress.phase === 'swap') beforeSwap();
+                    binaryUpdateProgress = { version: sourceReleaseVersion!, ...progress };
+                  },
+                });
+                if (result.skipped) throw new Error('source release installation was skipped');
+                source = result.source;
+              });
+              pendingLocalDevRestart = undefined;
+              pendingBinaryRestart = installed.state === 'completed' ? undefined : { target: installed.target, version: installed.version };
+              if (installed.state === 'completed') sourceReleaseBackup = undefined;
+            }, { maxWaitMs: 2_000 });
+          } catch (error) {
+            if (!acquired && error instanceof FileLockTimeoutError) return reply(409, { ok: false, error: 'update_in_flight' });
+            const code = (error as { code?: unknown }).code;
+            return reply(typeof code === 'string' && code.startsWith('source_release_') ? 409 : 500, {
+              ok: false, error: typeof code === 'string' ? code : 'install_failed',
+              detail: error instanceof Error ? error.message : String(error),
+            });
+          } finally {
+            updateInFlight = false;
+            binaryUpdateProgress = undefined;
+          }
+          if (blockedByRestart) return reply(409, { ok: false, error: 'restart_in_flight' });
+          if (blockedBySourceRelease) return reply(409, { ok: false, error: 'source_release_restart_required' });
+          return reply(200, {
+            ok: true, oldVersion, newVersion: sourceReleaseVersion, source,
+            changed: installed?.state !== 'completed', restartRequired: installed?.state !== 'completed',
+            manager: 'binary', sourceReleaseInstalled: true,
+            ...(installed?.state === 'completed' ? { sourceReleaseCompleted: true } : {}),
+            backupLauncher: installed?.backupLauncher,
+          });
+        }
+        // 本地 checkout：走 git pull --ff-only + bun run build（与 CLI cmdUpgradeLocalDev
+        // 共用 local-dev-update 逻辑），而不是全局包管理器安装。重启仍走下方
+        // /api/update/restart 的 lease/intent 路径。
+        if (isLocalDevInstall() && !pendingBinaryRestart) {
+          const node = checkNode();
+          if (!node.ok) return reply(400, { ok: false, error: 'node_too_old', node });
+          if (updateInFlight) return reply(409, { ok: false, error: 'update_in_flight' });
+          updateInFlight = true;
+          let acquired = false;
+          let blockedByRestart = false;
+          let result: Awaited<ReturnType<typeof runLocalDevUpdate>> | undefined;
+          let blockedBySourceRelease = false;
+          try {
+            await withFileLock(globalInstallUpdateLockTarget(), async () => {
+              acquired = true;
+              if (hasActiveRestartLease()) { blockedByRestart = true; return; }
+              restoreSourceReleaseInstall();
+              if (pendingBinaryRestart) { blockedBySourceRelease = true; return; }
+              pendingLocalDevRestart = undefined;
+              result = await runLocalDevUpdate(forceToken);
+            }, { maxWaitMs: 2_000 });
+          } catch (e) {
+            if (!acquired && e instanceof FileLockTimeoutError) return reply(409, { ok: false, error: 'update_in_flight' });
+            const code = (e as { code?: string }).code;
+            const backupRef = (e as { backupRef?: string }).backupRef;
+            const backupStash = (e as { backupStash?: string }).backupStash;
+            if (typeof code === 'string' && code.startsWith('local_update_')) {
+              return reply(409, { ok: false, error: code, backupRef });
+            }
+            if (code === 'dirty_worktree') {
+              return reply(409, {
+                ok: false, error: 'dirty_worktree',
+                detail: (e as { status?: string }).status ?? '',
+                dir: (e as { dir?: string }).dir ?? '',
+              });
+            }
+            if (code === 'not_a_worktree') {
+              return reply(400, { ok: false, error: 'not_a_worktree', dir: (e as { dir?: string }).dir ?? '' });
+            }
+            return reply(500, { ok: false, error: 'install_failed', detail: e instanceof Error ? e.message : String(e), backupRef, backupStash });
+          } finally {
+            updateInFlight = false;
+          }
+          if (blockedByRestart) return reply(409, { ok: false, error: 'restart_in_flight' });
+          if (blockedBySourceRelease) return reply(409, { ok: false, error: 'source_release_restart_required' });
+          // Pin THIS build's checkout + HEAD so the follow-up restart applies it,
+          // even if the wrapper is re-pointed by a concurrent `use:here` before the
+          // user confirms the restart. Consumed (and re-verified) in /api/update/restart.
+          if (result) pendingLocalDevRestart = { dir: result.dir, head: result.head };
+          return reply(200, {
+            ok: true,
+            // Versions of the checkout we actually updated (may differ from the
+            // running process's install root when wrapper→B, dashboard runs A).
+            oldVersion: result?.oldVersion ?? '',
+            newVersion: result?.newVersion ?? '',
+            // changed = HEAD advanced (or version string changed) — for display.
+            changed: result?.changed === true || result?.oldVersion !== result?.newVersion,
+            // A successful build regenerates dist/, so a restart is ALWAYS needed
+            // to apply it — independent of whether HEAD moved (the checkout may
+            // have been pulled already and only needed a build).
+            restartRequired: true,
+            localDev: true,
+            backupRef: result?.backupRef,
+          });
+        }
+        // 编译版独立二进制（install.sh 形态）：没有包管理器拥有这个文件，改为下载
+        // 对应平台的 release 资产、校验 SHA-256 后原子替换自身。npm 子包形态不走
+        // 这里 —— 那棵树归 npm 所有，交回 npm 更新（见 binary-self-update.ts 头部）。
+        const runStrategy = pendingBinaryRestart
+          ? { kind: 'self-replace' as const, target: pendingBinaryRestart.target }
+          : currentUpdateStrategy(botmuxInstallRoot());
+        if (runStrategy.kind === 'self-replace' || runStrategy.kind === 'install-release') {
+          if (runStrategy.kind === 'install-release' && releaseAssetName() === null) {
+            return reply(400, { ok: false, error: 'release_asset_unavailable' });
+          }
+          if (updateInFlight) return reply(409, { ok: false, error: 'update_in_flight' });
+          updateInFlight = true;
+          let acquired = false;
+          let blockedByRestart = false;
+          let oldVersion = '';
+          let newVersion = '';
+          let skipped: string | undefined;
+          let source: string | undefined;
+          try {
+            const latest = await cachedLatestVersion(false);
+            if (!latest.value) {
+              return reply(503, { ok: false, error: 'version_lookup_failed' });
+            }
+            oldVersion = currentInstalledVersion();
+            newVersion = latest.value;
+            await withFileLock(globalInstallUpdateLockTarget(), async () => {
+              acquired = true;
+              if (hasActiveRestartLease()) { blockedByRestart = true; return; }
+              const result = await applyStandaloneUpdate(newVersion, {
+                currentVersion: oldVersion, target: runStrategy.target,
               }, {
-                onProgress: progress => {
-                  if (progress.phase === 'swap') beforeSwap();
-                  binaryUpdateProgress = { version: sourceReleaseVersion!, ...progress };
+                onProgress: (progress) => {
+                  binaryUpdateProgress = { version: newVersion, ...progress };
                 },
               });
-              if (result.skipped) throw new Error('source release installation was skipped');
+              if (result.skipped) { skipped = result.reason; return; }
               source = result.source;
-            });
-            pendingLocalDevRestart = undefined;
-            pendingBinaryRestart = installed.state === 'completed' ? undefined : { target: installed.target, version: installed.version };
-            if (installed.state === 'completed') sourceReleaseBackup = undefined;
-          }, { maxWaitMs: 2_000 });
-        } catch (error) {
-          if (!acquired && error instanceof FileLockTimeoutError) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-          const code = (error as { code?: unknown }).code;
-          return jsonRes(res, typeof code === 'string' && code.startsWith('source_release_') ? 409 : 500, {
-            ok: false, error: typeof code === 'string' ? code : 'install_failed',
-            detail: error instanceof Error ? error.message : String(error),
+              pendingBinaryRestart = { target: runStrategy.target, version: newVersion };
+            }, { maxWaitMs: 2_000 });
+          } catch (e) {
+            if (!acquired && e instanceof FileLockTimeoutError) return reply(409, { ok: false, error: 'update_in_flight' });
+            return reply(500, { ok: false, error: 'install_failed', detail: e instanceof Error ? e.message : String(e) });
+          } finally {
+            updateInFlight = false;
+            binaryUpdateProgress = undefined;
+          }
+          if (blockedByRestart) return reply(409, { ok: false, error: 'restart_in_flight' });
+          if (skipped) return reply(200, {
+            ok: true, oldVersion, newVersion: oldVersion, resolvedVersion: newVersion,
+            changed: false, restartRequired: false, skipped, manager: 'binary',
           });
-        } finally {
-          updateInFlight = false;
-          binaryUpdateProgress = undefined;
+          return reply(200, {
+            ok: true,
+            oldVersion,
+            newVersion,
+            source,
+            // The swapped binary is on disk but THIS process still runs (and reports)
+            // the old baked version, so `changed` cannot be derived by re-reading —
+            // it is the version comparison that decided to update at all.
+            changed: newVersion !== oldVersion,
+            restartRequired: true,
+            manager: 'binary',
+          });
         }
-        if (blockedByRestart) return jsonRes(res, 409, { ok: false, error: 'restart_in_flight' });
-        if (blockedBySourceRelease) return jsonRes(res, 409, { ok: false, error: 'source_release_restart_required' });
-        return jsonRes(res, 200, {
-          ok: true, oldVersion, newVersion: sourceReleaseVersion, source,
-          changed: installed?.state !== 'completed', restartRequired: installed?.state !== 'completed',
-          manager: 'binary', sourceReleaseInstalled: true,
-          ...(installed?.state === 'completed' ? { sourceReleaseCompleted: true } : {}),
-          backupLauncher: installed?.backupLauncher,
-        });
-      }
-      // 本地 checkout：走 git pull --ff-only + bun run build（与 CLI cmdUpgradeLocalDev
-      // 共用 local-dev-update 逻辑），而不是全局包管理器安装。重启仍走下方
-      // /api/update/restart 的 lease/intent 路径。
-      if (isLocalDevInstall() && !pendingBinaryRestart) {
+        let installPlan: GlobalInstallPlan;
+        try {
+          // ⚠️ NOT `botmuxInstallRoot()`: for a compiled binary that is "/" and the
+          // resolve below throws, which is the very defect this PR fixes. The
+          // strategy resolved above already carries the right root (the sibling main
+          // package for an npm/pnpm/Bun subpackage; the running install root under
+          // Node). `lastSuccessfulUpdatePlan` still wins so a pnpm update keeps using
+          // the stable symlink it resolved last time.
+          const packageRoot = lastSuccessfulUpdatePlan?.activePackageRoot
+            ?? (runStrategy.kind === 'package-manager' ? runStrategy.packageRoot : botmuxInstallRoot());
+          installPlan = resolveGlobalInstallPlan(packageRoot);
+        } catch (error) {
+          if (error instanceof UnsupportedGlobalInstallError) {
+            return reply(400, {
+              ok: false,
+              error: 'unsupported_install_method',
+              manager: error.manager,
+            });
+          }
+          throw error;
+        }
         const node = checkNode();
-        if (!node.ok) return jsonRes(res, 400, { ok: false, error: 'node_too_old', node });
-        if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+        if (!node.ok) return reply(400, { ok: false, error: 'node_too_old', node });
+        if (updateInFlight) return reply(409, { ok: false, error: 'update_in_flight' });
         updateInFlight = true;
-        let acquired = false;
-        let blockedByRestart = false;
-        let result: Awaited<ReturnType<typeof runLocalDevUpdate>> | undefined;
-        let blockedBySourceRelease = false;
-        try {
-          await withFileLock(globalInstallUpdateLockTarget(), async () => {
-            acquired = true;
-            if (hasActiveRestartLease()) { blockedByRestart = true; return; }
-            restoreSourceReleaseInstall();
-            if (pendingBinaryRestart) { blockedBySourceRelease = true; return; }
-            pendingLocalDevRestart = undefined;
-            result = await runLocalDevUpdate(forceToken);
-          }, { maxWaitMs: 2_000 });
-        } catch (e) {
-          if (!acquired && e instanceof FileLockTimeoutError) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-          const code = (e as { code?: string }).code;
-          const backupRef = (e as { backupRef?: string }).backupRef;
-          const backupStash = (e as { backupStash?: string }).backupStash;
-          if (typeof code === 'string' && code.startsWith('local_update_')) {
-            return jsonRes(res, 409, { ok: false, error: code, backupRef });
-          }
-          if (code === 'dirty_worktree') {
-            return jsonRes(res, 409, {
-              ok: false, error: 'dirty_worktree',
-              detail: (e as { status?: string }).status ?? '',
-              dir: (e as { dir?: string }).dir ?? '',
-            });
-          }
-          if (code === 'not_a_worktree') {
-            return jsonRes(res, 400, { ok: false, error: 'not_a_worktree', dir: (e as { dir?: string }).dir ?? '' });
-          }
-          return jsonRes(res, 500, { ok: false, error: 'install_failed', detail: e instanceof Error ? e.message : String(e), backupRef, backupStash });
-        } finally {
-          updateInFlight = false;
-        }
-        if (blockedByRestart) return jsonRes(res, 409, { ok: false, error: 'restart_in_flight' });
-        if (blockedBySourceRelease) return jsonRes(res, 409, { ok: false, error: 'source_release_restart_required' });
-        // Pin THIS build's checkout + HEAD so the follow-up restart applies it,
-        // even if the wrapper is re-pointed by a concurrent `use:here` before the
-        // user confirms the restart. Consumed (and re-verified) in /api/update/restart.
-        if (result) pendingLocalDevRestart = { dir: result.dir, head: result.head };
-        return jsonRes(res, 200, {
-          ok: true,
-          // Versions of the checkout we actually updated (may differ from the
-          // running process's install root when wrapper→B, dashboard runs A).
-          oldVersion: result?.oldVersion ?? '',
-          newVersion: result?.newVersion ?? '',
-          // changed = HEAD advanced (or version string changed) — for display.
-          changed: result?.changed === true || result?.oldVersion !== result?.newVersion,
-          // A successful build regenerates dist/, so a restart is ALWAYS needed
-          // to apply it — independent of whether HEAD moved (the checkout may
-          // have been pulled already and only needed a build).
-          restartRequired: true,
-          localDev: true,
-          backupRef: result?.backupRef,
-        });
-      }
-      // 编译版独立二进制（install.sh 形态）：没有包管理器拥有这个文件，改为下载
-      // 对应平台的 release 资产、校验 SHA-256 后原子替换自身。npm 子包形态不走
-      // 这里 —— 那棵树归 npm 所有，交回 npm 更新（见 binary-self-update.ts 头部）。
-      const runStrategy = pendingBinaryRestart
-        ? { kind: 'self-replace' as const, target: pendingBinaryRestart.target }
-        : currentUpdateStrategy(botmuxInstallRoot());
-      if (runStrategy.kind === 'self-replace' || runStrategy.kind === 'install-release') {
-        if (runStrategy.kind === 'install-release' && releaseAssetName() === null) {
-          return jsonRes(res, 400, { ok: false, error: 'release_asset_unavailable' });
-        }
-        if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-        updateInFlight = true;
-        let acquired = false;
-        let blockedByRestart = false;
         let oldVersion = '';
-        let newVersion = '';
-        let skipped: string | undefined;
-        let source: string | undefined;
+        // Acquire the shared cross-process lock so a scheduled maintenance
+        // auto-update (running in the bot-0 daemon) can't update the same global
+        // install concurrently. `acquired` distinguishes "lock held by
+        // maintenance" (409) from "the package manager failed" (500). Short wait:
+        // don't block the request on a full in-progress install — report busy fast.
+        let acquired = false;
+        let blockedByRestart = false;
         try {
-          const latest = await cachedLatestVersion(false);
-          if (!latest.value) {
-            return jsonRes(res, 503, { ok: false, error: 'version_lookup_failed' });
-          }
-          oldVersion = currentInstalledVersion();
-          newVersion = latest.value;
           await withFileLock(globalInstallUpdateLockTarget(), async () => {
             acquired = true;
-            if (hasActiveRestartLease()) { blockedByRestart = true; return; }
-            const result = await applyStandaloneUpdate(newVersion, {
-              currentVersion: oldVersion, target: runStrategy.target,
-            }, {
-              onProgress: (progress) => {
-                binaryUpdateProgress = { version: newVersion, ...progress };
-              },
-            });
-            if (result.skipped) { skipped = result.reason; return; }
-            source = result.source;
-            pendingBinaryRestart = { target: runStrategy.target, version: newVersion };
+            if (hasActiveRestartLease()) {
+              blockedByRestart = true;
+              return;
+            }
+            oldVersion = botmuxVersionAt(installPlan.activePackageRoot);
+            await runGlobalInstall(installPlan);
           }, { maxWaitMs: 2_000 });
         } catch (e) {
-          if (!acquired && e instanceof FileLockTimeoutError) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-          return jsonRes(res, 500, { ok: false, error: 'install_failed', detail: e instanceof Error ? e.message : String(e) });
+          if (!acquired && e instanceof FileLockTimeoutError) return reply(409, { ok: false, error: 'update_in_flight' });
+          return reply(500, { ok: false, error: 'install_failed', detail: e instanceof Error ? e.message : String(e) });
         } finally {
           updateInFlight = false;
-          binaryUpdateProgress = undefined;
         }
-        if (blockedByRestart) return jsonRes(res, 409, { ok: false, error: 'restart_in_flight' });
-        if (skipped) return jsonRes(res, 200, {
-          ok: true, oldVersion, newVersion: oldVersion, resolvedVersion: newVersion,
-          changed: false, restartRequired: false, skipped, manager: 'binary',
-        });
-        return jsonRes(res, 200, {
+        if (blockedByRestart) return reply(409, { ok: false, error: 'restart_in_flight' });
+        // Read the DISK, not `botmuxVersionAt`: for a compiled binary the baked
+        // version takes priority and would report this process's OLD version even
+        // though npm just rewrote package.json (measured) — making `changed` always
+        // false and the "restart to apply" prompt never appear.
+        const newVersion = diskVersionAt(installPlan.activePackageRoot);
+        lastSuccessfulUpdatePlan = installPlan;
+        return reply(200, {
           ok: true,
           oldVersion,
           newVersion,
-          source,
-          // The swapped binary is on disk but THIS process still runs (and reports)
-          // the old baked version, so `changed` cannot be derived by re-reading —
-          // it is the version comparison that decided to update at all.
           changed: newVersion !== oldVersion,
-          restartRequired: true,
-          manager: 'binary',
+          manager: installPlan.manager,
         });
+      };
+      if (url.searchParams.get('async') === '1') {
+        const id = url.searchParams.get('operationId') ?? '';
+        if (!validUpdateOperationId(id)) return jsonRes(res, 400, { ok: false, error: 'invalid_update_operation' });
+        const result = updateOperations.start(id, JSON.stringify({ forceToken, sourceReleaseVersion }), executeUpdate);
+        return jsonRes(res, result.status, result.body);
       }
-      let installPlan: GlobalInstallPlan;
-      try {
-        // ⚠️ NOT `botmuxInstallRoot()`: for a compiled binary that is "/" and the
-        // resolve below throws, which is the very defect this PR fixes. The
-        // strategy resolved above already carries the right root (the sibling main
-        // package for an npm/pnpm/Bun subpackage; the running install root under
-        // Node). `lastSuccessfulUpdatePlan` still wins so a pnpm update keeps using
-        // the stable symlink it resolved last time.
-        const packageRoot = lastSuccessfulUpdatePlan?.activePackageRoot
-          ?? (runStrategy.kind === 'package-manager' ? runStrategy.packageRoot : botmuxInstallRoot());
-        installPlan = resolveGlobalInstallPlan(packageRoot);
-      } catch (error) {
-        if (error instanceof UnsupportedGlobalInstallError) {
-          return jsonRes(res, 400, {
-            ok: false,
-            error: 'unsupported_install_method',
-            manager: error.manager,
-          });
-        }
-        throw error;
-      }
-      const node = checkNode();
-      if (!node.ok) return jsonRes(res, 400, { ok: false, error: 'node_too_old', node });
-      if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-      updateInFlight = true;
-      let oldVersion = '';
-      // Acquire the shared cross-process lock so a scheduled maintenance
-      // auto-update (running in the bot-0 daemon) can't update the same global
-      // install concurrently. `acquired` distinguishes "lock held by
-      // maintenance" (409) from "the package manager failed" (500). Short wait:
-      // don't block the request on a full in-progress install — report busy fast.
-      let acquired = false;
-      let blockedByRestart = false;
-      try {
-        await withFileLock(globalInstallUpdateLockTarget(), async () => {
-          acquired = true;
-          if (hasActiveRestartLease()) {
-            blockedByRestart = true;
-            return;
-          }
-          oldVersion = botmuxVersionAt(installPlan.activePackageRoot);
-          await runGlobalInstall(installPlan);
-        }, { maxWaitMs: 2_000 });
-      } catch (e) {
-        if (!acquired && e instanceof FileLockTimeoutError) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
-        return jsonRes(res, 500, { ok: false, error: 'install_failed', detail: e instanceof Error ? e.message : String(e) });
-      } finally {
-        updateInFlight = false;
-      }
-      if (blockedByRestart) return jsonRes(res, 409, { ok: false, error: 'restart_in_flight' });
-      // Read the DISK, not `botmuxVersionAt`: for a compiled binary the baked
-      // version takes priority and would report this process's OLD version even
-      // though npm just rewrote package.json (measured) — making `changed` always
-      // false and the "restart to apply" prompt never appear.
-      const newVersion = diskVersionAt(installPlan.activePackageRoot);
-      lastSuccessfulUpdatePlan = installPlan;
-      return jsonRes(res, 200, {
-        ok: true,
-        oldVersion,
-        newVersion,
-        changed: newVersion !== oldVersion,
-        manager: installPlan.manager,
-      });
+      if (updateOperations.isRunning) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      const result = await executeUpdate();
+      return jsonRes(res, result.status, result.body);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/update/rollback') {
@@ -7158,6 +7180,7 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_json' });
       }
 
+      if (updateOperations.isRunning) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
       const rollback = await cachedRollbackVersions(currentInstalledVersion());
       if (!rollback.ok) return jsonRes(res, 503, { ok: false, error: 'versions_unavailable' });
       if (!rollback.versions.some(entry => entry.version === targetVersion)) {
@@ -7197,7 +7220,12 @@ const server = createServer(async (req, res) => {
           manager: 'unknown',
         });
       }
-      if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      // Re-check after the awaited version lookup above: an async update can
+      // reserve an operation in that window. Check-and-set is synchronous, so
+      // no reservation can interleave before the lock wait starts.
+      if (updateInFlight || updateOperations.isRunning) {
+        return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      }
       updateInFlight = true;
 
       let acquired = false;
@@ -7333,7 +7361,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/update/restart') {
       // owner-only：重启会打断 owner 正在跑的所有会话。
       if (!legacyAuthed) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
-      if (updateInFlight) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+      if (updateInFlight || updateOperations.isRunning) return jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
       restoreSourceReleaseInstall();
       // (pm2 shutdown-capability preflight removed with the fleet pm2→supervisor
       // migration: the supervisor has no "bootstrap-shutdown-protocol" policy to
@@ -7377,6 +7405,16 @@ const server = createServer(async (req, res) => {
       try {
         await withFileLock(globalInstallUpdateLockTarget(), async () => {
           acquired = true;
+          // Re-check inside the lock: the entry guard runs before the request
+          // body is read, and a slow body can let an async update reserve the
+          // operation in between. Claiming the lease here would make that update
+          // fail with restart_in_flight without installing. Both checks and the
+          // lease claim below run synchronously in this callback, so the
+          // reservation cannot interleave.
+          if (updateInFlight || updateOperations.isRunning) {
+            jsonRes(res, 409, { ok: false, error: 'update_in_flight' });
+            return;
+          }
           if (pendingBinaryRestart) {
             try {
               const verifiedVersion = verifyBinaryRestartTarget(pendingBinaryRestart);
@@ -8773,6 +8811,32 @@ const server = createServer(async (req, res) => {
       }
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(historyBody);
+      return;
+    }
+
+    // Card 2.0 水合与 @ 提及候选：和 /history 相同的 owner-only / 本地历史边界。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/(history\/cards|members)$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const route = m[2];
+      if (!localSessionHistoryAllowed(aggregator.getSession(sid)?.chatId as string | undefined, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(
+        owner,
+        `/api/sessions/${encodeURIComponent(sid)}/${route}${url.search ?? ''}`,
+        { method: 'GET' },
+      );
+      const routeBody = await upstream.text();
+      // The aggregator row can be stale while the owning daemon resolves a
+      // private schedule session. Apply the same post-response boundary as
+      // /history so the pre-check cannot be bypassed by a missing/stale chatId.
+      if (!localHistoryResponsePermitted(routeBody, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(routeBody);
       return;
     }
 

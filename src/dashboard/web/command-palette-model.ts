@@ -2,6 +2,8 @@
 // 快捷键判定。不碰 DOM / React / store——数据源（command-palette-sources）和
 // 组件（command-palette）都从这里取规则，单测直接覆盖。
 
+import { bestQuerySpan, parseQueryTerms } from '../../services/topic-search/query-terms.js';
+
 export type PaletteKind = 'session' | 'skill' | 'agent' | 'setting' | 'bot' | 'page' | 'action';
 export type PaletteScope = 'all' | 'session' | 'skill' | 'agent' | 'setting';
 export type PaletteTone = 'need' | 'work' | 'idle' | 'closed' | 'current';
@@ -135,7 +137,7 @@ const ASCII_PRINTABLE_RE = /^[\x20-\x7e]+$/;
 export function excerptMatchRanges(text: string, query: string): TextRange[] {
   const lower = text.toLowerCase();
   const ranges: TextRange[] = [];
-  for (const token of tokenizeQuery(query)) {
+  for (const token of parseQueryTerms(query).map(term => term.toLowerCase())) {
     let start = lower.indexOf(token);
     while (start >= 0) {
       ranges.push({ start, end: start + token.length });
@@ -145,13 +147,11 @@ export function excerptMatchRanges(text: string, query: string): TextRange[] {
   return mergeRanges(ranges);
 }
 
-/** Keep the earliest literal hit visible at the start of a single-line excerpt. */
+/** Keep the densest literal cluster in the visible prefix. */
 export function focusExcerpt(excerpt: string, query: string): string {
-  const first = excerptMatchRanges(excerpt, query)[0];
-  if (!first) return excerpt;
-  const before = Array.from(excerpt.slice(0, first.start)).length;
-  if (before <= 20) return excerpt;
-  const focused = Array.from(excerpt).slice(before - 20).join('').replace(/^…+/, '');
+  const span = bestQuerySpan(excerpt, parseQueryTerms(query));
+  if (!span || span.start <= 20) return excerpt;
+  const focused = Array.from(excerpt).slice(span.start - 20).join('').replace(/^…+/, '');
   return `…${focused}`;
 }
 

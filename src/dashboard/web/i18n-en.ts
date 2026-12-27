@@ -3565,6 +3565,8 @@ export const en: Record<keyof typeof zh, string> = {
   'update.confirmRestart': 'A restart is required to apply the new version. Restart now? (Sessions cold-resume; the dashboard briefly disconnects and reconnects.)',
   'update.alreadyLatestRun': 'Already on the latest version ({version}); nothing to update.',
   'update.updateFailed': 'Update failed: {detail}',
+  'update.resultUnknown': 'The update result is not confirmed yet. Refresh the status and check the installed version before taking another action.',
+  'update.installedRestartFailed': '{version} is installed, but the restart did not complete: {detail}. Check the running status before restarting.',
   'update.noRestartHint': 'Update installed. Restart later (botmux restart) to apply the new version.',
   'update.confirmPlainRestart': 'Restart botmux? Sessions cold-resume; the dashboard briefly disconnects and reconnects.',
   'update.restarting': 'Restarting botmux, waiting to reconnect…',

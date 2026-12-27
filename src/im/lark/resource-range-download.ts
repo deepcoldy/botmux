@@ -34,15 +34,23 @@ export interface ResourceRangeDownloadOptions {
   maxBytes?: number;
 }
 
+function parseFiniteErrorCode(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return undefined;
+}
+
 /** SDK stream errors carry JSON in response.data, not response.data.code.
  * Read only a bounded error body; never serialize the SDK request/credentials. */
 export async function getResourceErrorCode(error: any): Promise<number | undefined> {
   const data = error?.response?.data;
-  const code = Number(data?.code ?? error?.code);
-  if (Number.isFinite(code)) return code;
+  const directCode = parseFiniteErrorCode(data?.code ?? error?.code);
+  if (directCode !== undefined) return directCode;
   let body = '';
-  if (typeof data === 'string' || Buffer.isBuffer(data)) {
-    body = data.toString().slice(0, 32 * 1024);
+  if (typeof data === 'string') {
+    body = data.slice(0, 32 * 1024);
+  } else if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+    body = Buffer.from(data.buffer, data.byteOffset, Math.min(data.byteLength, 32 * 1024)).toString('utf8');
   } else if (data && typeof data[Symbol.asyncIterator] === 'function') {
     const timer = setTimeout(() => data.destroy?.(), 5_000);
     timer.unref();
@@ -57,8 +65,7 @@ export async function getResourceErrorCode(error: any): Promise<number | undefin
     finally { clearTimeout(timer); data.destroy?.(); }
   }
   try {
-    const parsedCode = Number(JSON.parse(body).code);
-    return Number.isFinite(parsedCode) ? parsedCode : undefined;
+    return parseFiniteErrorCode(JSON.parse(body)?.code);
   } catch { return undefined; }
 }
 

@@ -51,7 +51,7 @@ describe('Dashboard content search', () => {
       expect(rows[0]).not.toHaveProperty('snippet');
       const options = f.search.mock.calls[0][1];
       expect([...options.visibleSessionIds!]).toEqual(['s1','s2','s3']);
-      expect(options).toMatchObject({ candidateLimit: 5000,busyTimeoutMs: 250 });
+      expect(options).toMatchObject({ busyTimeoutMs: 250 });
       expect(options).not.toHaveProperty('sessions');
       expect(options).not.toHaveProperty('anchors');
     },
@@ -111,6 +111,17 @@ describe('Dashboard content search', () => {
     }
     expect(f.search).not.toHaveBeenCalled();
     expect((await f.run('风 险', 'management', [])).contentSearch).toBe('ok');
+  });
+
+  it('does not count quote syntax toward the minimum query length', async () => {
+    const f = fixture();
+    for (const query of ['"a"', '"风"', '""', '" "']) {
+      expect(await f.run(query, 'management', [])).toEqual({ sessions: [], contentMatches: [], contentSearch: 'too_short' });
+    }
+    expect(f.search).not.toHaveBeenCalled();
+    expect((await f.run('"claude code"', 'management', [])).contentSearch).toBe('ok');
+    expect(f.search).toHaveBeenCalledTimes(1);
+    expect(f.search.mock.calls[0][0].query).toBe('"claude code"');
   });
 
   it('accepts an empty query result and ignores topics with no current matching session', async () => {

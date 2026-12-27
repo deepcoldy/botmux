@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { hydrateDocumentRelations, openTopicIndex, syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
+import { cjkToken, hydrateDocumentRelations, isIndexedCjkTerm, openTopicIndex, syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
 import { searchTopics, showTopic } from '../src/services/topic-search/query.js';
 import { docSchema } from '../src/services/topic-search/documents.js';
 import { createSession, init, updateSession } from '../src/services/session-store.js';
@@ -16,7 +16,8 @@ import { _resetGroupContextStoreForTest, groupContextDbPath, markGroupContextMes
 import { OutputDeliveryJournal, type OutputDeliveryRecord } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import * as sqliteCompat from '../src/services/sqlite-compat.js';
+import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 let dataDir: string;
 let journal: OutputDeliveryJournal | undefined;
@@ -536,13 +537,15 @@ describe('topic index synchronization and merge', () => {
   });
 
   it('suppresses recalled messages across sources and restores remaining sources when the recall source disappears', async () => {
-    session(); jsonl('queues/om_root.jsonl',[inbound('om_message','withdrawn')]); group('withdrawn');
+    session(); jsonl('queues/om_root.jsonl',[inbound('om_message','withdrawn 风险 AI')]); group('withdrawn 风险 AI');
     await syncTopicIndex(dataDir); markGroupContextMessageDeleted(app,'oc_chat','om_message');
     await syncTopicIndex(dataDir);
     expect(searchTopics(dataDir,{ query: 'withdrawn' }).results).toEqual([]);
+    expect(searchTopics(dataDir,{ query: 'AI 风险' }).results).toEqual([]);
     _resetGroupContextStoreForTest(); rmSync(groupContextDbPath(app));
     await syncTopicIndex(dataDir);
     expect(searchTopics(dataDir,{ query: 'withdrawn' }).results).toHaveLength(1);
+    expect(searchTopics(dataDir,{ query: 'AI 风险' }).results).toHaveLength(1);
   });
 
   it('updates edits, verifies cards in place, admits newly created topics, and reconciles retention', async () => {
@@ -585,7 +588,7 @@ describe('topic index synchronization and merge', () => {
   });
 
   it('supports rebuild without unlinking the database and stops only between committed pages', async () => {
-    jsonl('queues/om_root.jsonl',Array.from({ length: 2200 },(_,i) => inbound(`om_${i}`,'large'.repeat(100))));
+    jsonl('queues/om_root.jsonl',Array.from({ length: 2200 },(_,i) => inbound(`om_${i}`,'large风险 AI'.repeat(50))));
     let calls = 0;
     const stopped = await syncTopicIndex(dataDir,{ shouldStop: () => ++calls > 6 });
     expect(stopped.stopped).toBe(true);
@@ -595,7 +598,189 @@ describe('topic index synchronization and merge', () => {
     await syncTopicIndex(dataDir,{ rebuild: true });
     expect(statSync(topicIndexPath(dataDir)).ino).toBe(inode);
     expect(documents()).toHaveLength(2200);
+    expect(searchTopics(dataDir, { query: '风险 AI' }).results[0].hits.count).toBe(2200);
   });
+});
+
+describe('short-word index and v6 migration', () => {
+  it('matches LIKE for seeded random CJK text and boundary Unicode', async () => {
+    const alphabet = Array.from('风险话题搜索々漢字ｶﾅカナひらがな한글𠀀𠮷🙂，。 !Aa_9\u0000');
+    let state = 0x51473;
+    const random = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state; };
+    const texts = ['prefix\u0000风险', '风险\u0000搜索', ...Array.from({ length: 500 }, () => Array.from({ length: 40 }, () => alphabet[random() % alphabet.length]).join(''))];
+    jsonl('queues/om_random.jsonl', texts.map((text, i) => inbound(`om_random_${i}`, text)));
+    await syncTopicIndex(dataDir);
+    const db = openTopicIndex(dataDir, { readOnly: true });
+    try {
+      const terms = new Set(alphabet.filter(isIndexedCjkTerm));
+      for (const text of texts.slice(0, 100)) {
+        const points = Array.from(text);
+        for (let i = 0; i + 1 < points.length; i++) {
+          const pair = points[i] + points[i + 1];
+          if (isIndexedCjkTerm(pair)) terms.add(pair);
+        }
+      }
+      const indexed = db.prepare('SELECT rowid AS id FROM docs_short WHERE docs_short MATCH ? ORDER BY rowid');
+      const like = db.prepare("SELECT id FROM docs WHERE text LIKE ? ESCAPE '\\' ORDER BY id");
+      for (const term of terms) {
+        const match = cjkToken(term) + (Array.from(term).length === 1 ? '*' : '');
+        expect(indexed.all(match), term).toEqual(like.all(`%${term}%`));
+      }
+    } finally { db.close(); }
+  });
+
+  it('indexes independent short ASCII words exactly at ASCII word boundaries', async () => {
+    const pieces = ['AI', 'ai', 'V6', 'PR', 'A', '0', 'main', 'OpenAI', '_AI_', 'aix', '用AI做', '🙂AI🙂', 'ＡＩ'];
+    let state = 911;
+    const random = () => { state = (Math.imul(state, 1103515245) + 12345) >>> 0; return state; };
+    const texts = Array.from({ length: 400 }, () => Array.from({ length: 12 }, () => pieces[random() % pieces.length]).join([' ', '-', '_', '中'][random() % 4]));
+    jsonl('queues/om_words.jsonl', texts.map((text, i) => inbound(`om_word_${i}`, text)));
+    await syncTopicIndex(dataDir);
+    const db = openTopicIndex(dataDir, { readOnly: true });
+    try {
+      const rows = z.array(z.object({ id: z.number(), text: z.string() })).parse(db.prepare('SELECT id,text FROM docs ORDER BY id').all());
+      const indexed = db.prepare('SELECT rowid AS id FROM docs_short WHERE docs_short MATCH ? ORDER BY rowid');
+      for (const term of ['ai', 'v6', 'pr', 'a', '0']) {
+        const pattern = new RegExp(`(^|[^A-Za-z0-9_])${term}(?![A-Za-z0-9_])`, 'i');
+        expect(indexed.all('w' + term), term).toEqual(rows.filter(row => pattern.test(row.text)).map(row => ({ id: row.id })));
+      }
+    } finally { db.close(); }
+  });
+
+  it('does not index ASCII words after the NUL byte that stops LIKE matching', async () => {
+    jsonl('queues/om_nul.jsonl', [
+      inbound('om_after_nul', 'zzz\u0000AI'),
+      inbound('om_before_nul', 'AI\u0000zzz'),
+    ]);
+    await syncTopicIndex(dataDir);
+    const db = openTopicIndex(dataDir, { readOnly: true });
+    try {
+      const ids = z.array(z.object({ id: z.number(), message_id: z.string() }))
+        .parse(db.prepare('SELECT id,message_id FROM docs ORDER BY id').all());
+      const wai = db.prepare('SELECT rowid AS id FROM docs_short WHERE docs_short MATCH ? ORDER BY rowid').all('wai');
+      const before = ids.find(row => row.message_id === 'om_before_nul')!;
+      expect(wai.map(row => row.id)).toEqual([before.id]);
+    } finally { db.close(); }
+    expect(searchTopics(dataDir, { query: 'AI' }).results.flatMap(result => result.hits.items.map(hit => hit.messageId))).toEqual(['om_before_nul']);
+  });
+
+  it('removes originally indexed tokens by rowid after tokenizer changes, including edits and deletes', async () => {
+    const path = jsonl('queues/om_short.jsonl', [inbound('om_short', '旧词 AI')]);
+    await syncTopicIndex(dataDir);
+    const seed = openTopicIndex(dataDir);
+    const row = z.object({ id: z.number() }).parse(seed.prepare('SELECT id FROM docs WHERE message_id=?').get('om_short'));
+    seed.prepare('DELETE FROM docs_short WHERE rowid=?').run(row.id);
+    seed.prepare('INSERT INTO docs_short(rowid,tokens) VALUES(?,?)').run(row.id, 'wzz');
+    seed.close();
+    writeFileSync(path, JSON.stringify(inbound('om_short', '新版 V6 新词')) + '\n');
+    await syncTopicIndex(dataDir);
+    const check = openTopicIndex(dataDir);
+    expect(check.prepare('SELECT rowid FROM docs_short WHERE docs_short MATCH ?').all('wzz')).toEqual([]);
+    expect(check.prepare('SELECT rowid FROM docs_short WHERE docs_short MATCH ?').all('wv6')).toHaveLength(1);
+    check.prepare('DELETE FROM docs_short WHERE rowid=?').run(row.id);
+    check.prepare('INSERT INTO docs_short(rowid,tokens) VALUES(?,?)').run(row.id, 'wxy');
+    check.close();
+    rmSync(path);
+    await syncTopicIndex(dataDir);
+    const final = openTopicIndex(dataDir, { readOnly: true });
+    try { expect(final.prepare('SELECT rowid FROM docs_short WHERE docs_short MATCH ?').all('wxy')).toEqual([]); }
+    finally { final.close(); }
+  });
+
+  it('rolls back a failed v6 upgrade and retries without reading source files', async () => {
+    jsonl('queues/om_migrate.jsonl', [inbound('om_a', '风险 AI'), inbound('om_b', '搜索 V6')]);
+    await syncTopicIndex(dataDir);
+    const old = openTopicIndex(dataDir);
+    old.exec('DROP TRIGGER IF EXISTS topic_docs_short_insert; DROP TRIGGER IF EXISTS topic_docs_short_update; DROP TRIGGER IF EXISTS topic_docs_short_delete; DROP TABLE docs_short; PRAGMA user_version=6');
+    old.close();
+    const original = sqliteCompat.openDatabaseSyncOrThrow;
+    const spy = vi.spyOn(sqliteCompat, 'openDatabaseSyncOrThrow').mockImplementation((path, options) => {
+      const db = original(path, options);
+      if (path !== topicIndexPath(dataDir) || options?.readOnly) return db;
+      return { ...db, exec: sql => db.exec(sql), close: () => db.close(), prepare: sql => {
+        const stmt = db.prepare(sql);
+        if (!sql.startsWith('INSERT INTO docs_short(')) return stmt;
+        let count = 0;
+        return { get: (...args: unknown[]) => stmt.get(...args), all: (...args: unknown[]) => stmt.all(...args),
+          run: (...args: unknown[]) => { if (++count === 2) throw new Error('injected_migration_failure'); return stmt.run(...args); } };
+      } };
+    });
+    expect(() => openTopicIndex(dataDir)).toThrow('injected_migration_failure');
+    spy.mockRestore();
+    const failed = original(topicIndexPath(dataDir), { readOnly: true });
+    try {
+      expect(failed.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 });
+      expect(failed.prepare("SELECT name FROM sqlite_master WHERE name='docs_short'").get()).toBeUndefined();
+      expect(failed.prepare('SELECT COUNT(*) AS n FROM docs').get()).toMatchObject({ n: 2 });
+    } finally { failed.close(); }
+    const noRead = vi.spyOn(sourceReaders, 'enumerateSources');
+    const upgraded = openTopicIndex(dataDir);
+    try {
+      expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 7 });
+      expect(upgraded.prepare('SELECT rowid FROM docs_short WHERE docs_short MATCH ?').all('wai')).toHaveLength(1);
+      expect(noRead).not.toHaveBeenCalled();
+    } finally { upgraded.close(); }
+  });
+
+  it('rejects stale v6 document writes after another connection upgrades to v7', async () => {
+    jsonl('queues/om_stale.jsonl', [inbound('om_existing', '原文 风险 AI')]);
+    await syncTopicIndex(dataDir);
+    const old = openTopicIndex(dataDir);
+    old.exec('DROP TRIGGER IF EXISTS topic_docs_short_insert; DROP TRIGGER IF EXISTS topic_docs_short_update; DROP TRIGGER IF EXISTS topic_docs_short_delete; DROP TABLE docs_short; PRAGMA user_version=6');
+    old.close();
+    // The old connection and prepared statements exist before the upgrade.
+    const stale = openDatabaseSyncOrThrow(topicIndexPath(dataDir));
+    const insert = stale.prepare("INSERT INTO docs(anchor,dedup_key,kind,sources,text) VALUES('om_stale','stale','inbound','[]','新增 风险 AI')");
+    const update = stale.prepare("UPDATE docs SET text='修改 风险 AI' WHERE message_id='om_existing'");
+    const remove = stale.prepare("DELETE FROM docs WHERE message_id='om_existing'");
+    const upgraded = openTopicIndex(dataDir);
+    upgraded.close();
+    try {
+      for (const statement of [insert, update, remove]) {
+        stale.exec('BEGIN IMMEDIATE');
+        try { expect(() => statement.run()).toThrow('topic_index_stale_writer'); }
+        finally { stale.exec('ROLLBACK'); }
+      }
+    } finally { stale.close(); }
+    expect(searchTopics(dataDir, { query: '风险' }).results).toHaveLength(1);
+  });
+
+  it('recovers v6 after a process is killed during the actual migration', async () => {
+    jsonl('queues/om_crash.jsonl', [inbound('om_a', '风险 AI'), inbound('om_b', '搜索 V6')]);
+    await syncTopicIndex(dataDir);
+    const old = openTopicIndex(dataDir);
+    old.exec('DROP TRIGGER IF EXISTS topic_docs_short_insert; DROP TRIGGER IF EXISTS topic_docs_short_update; DROP TRIGGER IF EXISTS topic_docs_short_delete; DROP TABLE docs_short; PRAGMA user_version=6');
+    old.close();
+    const child = spawnSyncTsEvalWithRepoImports(`
+      const moduleName = typeof Bun === 'undefined' ? 'node:sqlite' : 'bun:sqlite';
+      const mod = await import(moduleName);
+      const DB = mod.DatabaseSync ?? mod.Database;
+      const original = DB.prototype.prepare;
+      DB.prototype.prepare = function(sql, ...args) {
+        const stmt = original.call(this, sql, ...args);
+        if (!sql.startsWith('INSERT INTO docs_short(')) return stmt;
+        return new Proxy(stmt, { get(target, property) {
+          if (property === 'run') return (...params) => {
+            target.run(...params); process.kill(process.pid, 'SIGKILL');
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        } });
+      };
+      const { openTopicIndex } = await import('./src/services/topic-search/index-store.js');
+      openTopicIndex(${JSON.stringify(dataDir)});
+    `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dataDir }, encoding: 'utf8', timeout: 20000 });
+    expect(child.signal, String(child.stderr)).toBe('SIGKILL');
+    const interrupted = openDatabaseSyncOrThrow(topicIndexPath(dataDir), { readOnly: true });
+    try {
+      expect(interrupted.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 });
+      expect(interrupted.prepare("SELECT name FROM sqlite_master WHERE name='docs_short'").get()).toBeUndefined();
+      expect(interrupted.prepare('SELECT COUNT(*) AS n FROM docs').get()).toMatchObject({ n: 2 });
+    } finally { interrupted.close(); }
+    const upgraded = openTopicIndex(dataDir);
+    try { expect(upgraded.prepare('SELECT rowid FROM docs_short WHERE docs_short MATCH ?').all('wai')).toHaveLength(1); }
+    finally { upgraded.close(); }
+  }, 30000);
 });
 
 describe('topic index ownership and concurrent writers', () => {

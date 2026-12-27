@@ -34,6 +34,9 @@ export interface SuperAgentResolvedAttachments {
   block: string;
   /** 人类可读的附件摘要（如 `图片、report.pdf`）。 */
   summary?: string;
+  /** 仅在 `claimRoutingEvent` 首次认领成功后触发的延迟通知钩子（绝不写入 `recoveryPayload`），
+   *  用于避免并发重复收取同一条消息或失败恢复重放时重复向群聊发提示。 */
+  onClaimed?: () => Promise<void>;
 }
 
 export interface SuperAgentInboundMessage {
