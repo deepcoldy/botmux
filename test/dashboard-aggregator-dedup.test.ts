@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { Aggregator, subscribeDaemon } from '../src/dashboard/aggregator.js';
-import { reconcileDaemonSnapshot } from '../src/dashboard/daemon-reconcile.js';
+import { reconcileDaemonSchedules, reconcileDaemonSessions, reconcileDaemonSnapshot } from '../src/dashboard/daemon-reconcile.js';
+import { previewTeardownForDaemonEvent } from '../src/dashboard/preview-contract.js';
+import { createDurableTerminalRoutePublisher } from '../src/services/durable-terminal-route.js';
 
 const daemon = { larkAppId: 'appA', ipcPort: 19999, botName: 'A' } as any;
 
@@ -161,44 +163,97 @@ describe('Aggregator session.spawned dedup', () => {
 });
 
 describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
-  it('skips redundant onConnected reconcile and suppresses duplicate session.spawned on initial connect after attachDaemon hydrate', async () => {
+  it('skips only the redundant sessions fetch and reconciles initial schedule create/update/delete', async () => {
     const agg = new Aggregator();
     // Simulate attachDaemon step 1 pre-subscribe hydration.
     agg.hydrateSessions('appA', [
       { sessionId: 's1', larkAppId: 'appA', status: 'idle', workingDir: '/repo/a' },
       { sessionId: 's2', larkAppId: 'appA', status: 'working', workingDir: '/repo/b' },
     ]);
-    agg.hydrateSchedules('appA', [{ id: 't1', larkAppId: 'appA' }]);
+    agg.hydrateSchedules('appA', [
+      { id: 'deleted-in-window', name: 'stale' },
+      { id: 'updated-in-window', name: 'old name' },
+    ]);
 
     const emitted: any[] = [];
     agg.on(e => emitted.push(e));
 
-    let reconcileCalls = 0;
+    let fullReconciles = 0;
+    let scheduleReconciles = 0;
+    const latestSchedules = [
+      { id: 'created-in-window', name: 'new row' },
+      { id: 'updated-in-window', name: 'new name' },
+    ];
     const abort = subscribeDaemon(
       daemon,
       agg,
       () => {},
       () => Promise.resolve(openSSE([
-        // Daemon replays existing unchanged sessions on SSE connect...
+        // Sessions have replay; schedules deliberately do not.
         spawnedFrame({ sessionId: 's1', status: 'idle', workingDir: '/repo/a' }),
         spawnedFrame({ sessionId: 's2', status: 'working', workingDir: '/repo/b' }),
-        // ...plus one genuinely new session and one status transition.
         spawnedFrame({ sessionId: 's3', status: 'starting', workingDir: '/repo/c' }),
         spawnedFrame({ sessionId: 's2', status: 'idle', workingDir: '/repo/b' }),
       ])),
-      () => { reconcileCalls++; },
+      async (signal, context) => {
+        if (context.skipSessionFetch) {
+          scheduleReconciles++;
+          await reconcileDaemonSchedules(daemon, agg, signal, async () => ({ schedules: latestSchedules }));
+          return;
+        }
+        fullReconciles++;
+        await reconcileDaemonSnapshot(daemon, agg, signal, async () => ({ sessions: [], schedules: latestSchedules }));
+      },
     );
 
     await new Promise(r => setTimeout(r, 80));
     abort();
 
-    expect(reconcileCalls).toBe(0);
+    expect(fullReconciles).toBe(0);
+    expect(scheduleReconciles).toBe(1);
+    expect(agg.getSchedules().map(s => ({ id: s.id, name: s.name })).sort((a, b) => a.id.localeCompare(b.id))).toEqual(latestSchedules);
     expect(emitted).toHaveLength(2);
     expect(emitted.map(e => [e.type, e.body.session.sessionId, e.body.session.status])).toEqual([
       ['session.spawned', 's3', 'starting'],
       ['session.spawned', 's2', 'idle'],
     ]);
     expect(agg.getSessions()).toHaveLength(3);
+  });
+
+  it('retains the schedules barrier when a session-only primary refresh supplies the initial marker', async () => {
+    const agg = new Aggregator();
+    agg.hydrateSchedules('appA', [{ id: 'stale', name: 'old' }]);
+    // This refresh never fetches schedules. It must not authorize skipping the
+    // initial schedules barrier, even though it is a valid sessions pre-hydrate.
+    await reconcileDaemonSessions(daemon, agg, new AbortController().signal, async () => ({
+      sessions: [{ sessionId: 's1', status: 'idle' }],
+    }));
+
+    let fullReconciles = 0;
+    let scheduleReconciles = 0;
+    const abort = subscribeDaemon(
+      daemon,
+      agg,
+      () => {},
+      () => Promise.resolve(openSSE([spawnedFrame({ sessionId: 's1', status: 'idle' })])),
+      async (signal, context) => {
+        if (context.skipSessionFetch) {
+          scheduleReconciles++;
+          await reconcileDaemonSchedules(daemon, agg, signal, async () => ({
+            schedules: [{ id: 'fresh', name: 'new' }],
+          }));
+          return;
+        }
+        fullReconciles++;
+      },
+    );
+
+    await new Promise(r => setTimeout(r, 80));
+    abort();
+
+    expect(fullReconciles).toBe(0);
+    expect(scheduleReconciles).toBe(1);
+    expect(agg.getSchedules().map(s => s.id)).toEqual(['fresh']);
   });
 
   it('runs onConnected reconcile on initial connect when pre-subscribe hydrate did not happen, and broadcasts newly hydrated rows once', async () => {
@@ -277,7 +332,8 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
     agg.on(e => emitted.push(e));
 
     let fetchCalls = 0;
-    let reconcileCalls = 0;
+    let fullReconciles = 0;
+    let scheduleReconciles = 0;
     const abort = subscribeDaemon(
       daemon,
       agg,
@@ -300,9 +356,14 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
           spawnedFrame({ sessionId: 's4', status: 'working' }),
         ]));
       },
-      signal => {
-        reconcileCalls++;
-        return reconcileDaemonSnapshot(daemon, agg, signal, async () => ({
+      async (signal, context) => {
+        if (context.skipSessionFetch) {
+          scheduleReconciles++;
+          await reconcileDaemonSchedules(daemon, agg, signal, async () => ({ schedules: [] }));
+          return;
+        }
+        fullReconciles++;
+        await reconcileDaemonSnapshot(daemon, agg, signal, async () => ({
           sessions: [
             { sessionId: 's1', status: 'idle' },
             { sessionId: 's2', status: 'idle' },
@@ -319,7 +380,8 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
     abort();
 
     expect(fetchCalls).toBe(2);
-    expect(reconcileCalls).toBe(1);
+    expect(fullReconciles).toBe(1);
+    expect(scheduleReconciles).toBe(1);
     expect(agg.getSchedules().map(s => s.id)).toEqual(['sched-offline']);
     expect(agg.getSession('s2')?.status).toBe('idle');
     expect(agg.getSession('s3')?.status).toBe('closed');
@@ -341,7 +403,7 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
     ]);
 
     // Generation 1 attaches after successful hydrate.
-    let gen1Reconciles = 0;
+    const gen1Barriers: boolean[] = [];
     const abort1 = subscribeDaemon(
       daemon,
       agg,
@@ -350,25 +412,27 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
         spawnedFrame({ sessionId: 's1', status: 'idle' }),
         spawnedFrame({ sessionId: 's2', status: 'working' }),
       ])),
-      () => { gen1Reconciles++; },
+      (_signal, context) => { gen1Barriers.push(context.skipSessionFetch); },
     );
     await new Promise(r => setTimeout(r, 50));
-    expect(gen1Reconciles).toBe(0);
+    expect(gen1Barriers).toEqual([true]);
     abort1();
 
     // Generation 2: daemon restarted, pre-subscribe hydrate FAILED (no hydrateSessions call).
     // Must NOT reuse stale hydration state; onConnected must run on attempt 0.
     let gen2Reconciles = 0;
+    const gen2Barriers: boolean[] = [];
     const abort2 = subscribeDaemon(
       daemon,
       agg,
       () => {},
       () => Promise.resolve(openSSE([spawnedFrame({ sessionId: 's1', status: 'idle' })])),
-      () => { gen2Reconciles++; },
+      (_signal, context) => { gen2Reconciles++; gen2Barriers.push(context.skipSessionFetch); },
     );
     await new Promise(r => setTimeout(r, 50));
     abort2();
     expect(gen2Reconciles).toBe(1);
+    expect(gen2Barriers).toEqual([false]);
 
     // Generation 3: daemon restarted, pre-subscribe hydrate SUCCEEDED with s1 unchanged, s2 idle, s5 new.
     const emitted: any[] = [];
@@ -379,6 +443,7 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
       { sessionId: 's5', larkAppId: 'appA', status: 'working' },
     ]);
     let gen3Reconciles = 0;
+    const gen3Barriers: boolean[] = [];
     const abort3 = subscribeDaemon(
       daemon,
       agg,
@@ -388,15 +453,155 @@ describe('subscribeDaemon initial reconcile & broadcast dedup', () => {
         spawnedFrame({ sessionId: 's2', status: 'idle' }),
         spawnedFrame({ sessionId: 's5', status: 'working' }),
       ])),
-      () => { gen3Reconciles++; },
+      (_signal, context) => { gen3Reconciles++; gen3Barriers.push(context.skipSessionFetch); },
     );
     await new Promise(r => setTimeout(r, 80));
     abort3();
 
-    expect(gen3Reconciles).toBe(0);
+    expect(gen3Reconciles).toBe(1);
+    expect(gen3Barriers).toEqual([true]);
     expect(emitted.map(e => [e.body.session.sessionId, e.body.session.status])).toEqual([
       ['s2', 'idle'],
       ['s5', 'working'],
     ]);
+  });
+});
+
+describe('hydration observers across deduped replay', () => {
+  async function replayRowUntilHeartbeat(agg: Aggregator, row: Record<string, unknown>): Promise<void> {
+    let heartbeat!: () => void;
+    const sawHeartbeat = new Promise<void>(resolve => { heartbeat = resolve; });
+    const off = agg.on(event => { if (event.type === 'heartbeat') heartbeat(); });
+    const abort = subscribeDaemon(
+      daemon,
+      agg,
+      () => {},
+      () => Promise.resolve(openSSE([
+        spawnedFrame(row),
+        'event: heartbeat\ndata: {}\n\n',
+      ])),
+    );
+    try {
+      await Promise.race([
+        sawHeartbeat,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('heartbeat timeout')), 2_000)),
+      ]);
+    } finally {
+      off();
+      abort();
+    }
+  }
+
+  const targetA = {
+    host: '127.0.0.1',
+    port: 3210,
+    registeredAt: '2026-12-27T00:00:00.000Z',
+    workerGeneration: 1,
+    owner: { pid: 123, procStart: '456', inode: '789' },
+  };
+  const targetB = { ...targetA, port: 3211, registeredAt: '2026-12-27T00:00:01.000Z' };
+  const previewRow = {
+    sessionId: 's1',
+    larkAppId: 'appA',
+    status: 'idle',
+    workingDir: '/repo',
+    backendType: 'tmux',
+    previewTarget: targetA,
+  };
+
+  it.each([
+    { name: 'target disappears', nextTarget: null },
+    { name: 'target changes', nextTarget: targetB },
+  ])('seeds preview fingerprints on hydration and tears down once when $name on reattach', async ({ nextTarget }) => {
+    const agg = new Aggregator();
+    const fingerprints = new Map<string, string>();
+    const teardowns: string[] = [];
+    const handlePreviewEvent = (event: { type: string; body: unknown }) => {
+      const sessionId = previewTeardownForDaemonEvent(event, fingerprints);
+      if (sessionId) teardowns.push(sessionId);
+    };
+    agg.onSessionHydrated(rows => {
+      for (const row of rows) {
+        handlePreviewEvent({ type: 'session.spawned', body: { session: row } });
+      }
+    });
+    agg.on(handlePreviewEvent);
+
+    // The snapshot itself seeds the old target. The unchanged first replay is
+    // deduped, but must no longer leave the consumer without a baseline.
+    agg.hydrateSessions('appA', [previewRow]);
+    expect(fingerprints.has('s1')).toBe(true);
+    await replayRowUntilHeartbeat(agg, previewRow);
+    expect(teardowns).toEqual([]);
+
+    // Reattach observes the lost/changed target during hydration and closes the
+    // old stream immediately. The pending replay must not tear down twice.
+    agg.hydrateSessions('appA', [{ ...previewRow, previewTarget: nextTarget }]);
+    expect(teardowns).toEqual(['s1']);
+    await replayRowUntilHeartbeat(agg, { ...previewRow, previewTarget: nextTarget });
+    expect(teardowns).toEqual(['s1']);
+  });
+
+  it('publishes restored live routes on hydration and trails rows observed during an in-flight publish', async () => {
+    const agg = new Aggregator();
+    const published: string[] = [];
+    let releaseFirst!: () => void;
+    const firstPublishBlocked = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let firstStarted = false;
+    const publisher = createDurableTerminalRoutePublisher({
+      registry: {
+        async publish(route: any) {
+          if (route.sessionId === 's1' && !firstStarted) {
+            firstStarted = true;
+            await firstPublishBlocked;
+          }
+          published.push(route.sessionId);
+          return { kind: 'published', route, record: {} } as any;
+        },
+      },
+      listRows: () => agg.getSessions(),
+      ownerInstanceId: 'dashboard-a',
+      host: '127.0.0.1',
+      port: 8080,
+      now: () => 0,
+    });
+    agg.onSessionHydrated(() => { void publisher.schedule(); });
+    agg.on(event => {
+      if (event.type === 'session.spawned' || event.type === 'session.update') {
+        void publisher.schedule();
+      }
+    });
+
+    const liveRow = {
+      sessionId: 's1',
+      larkAppId: 'appA',
+      status: 'idle',
+      workingDir: '/repo',
+      backendType: 'tmux',
+      botAvatarUrl: 'avatar',
+      repoName: 'repo',
+      gitBranch: 'main',
+      workspace: { normalized: true },
+      webPort: 4100,
+      proxyPort: 5100,
+    };
+    agg.hydrateSessions('appA', [liveRow]);
+    expect(firstStarted).toBe(true);
+    // A second restore batch arrives while the first route write is blocked.
+    // It must trigger a trailing pass rather than being dropped until heartbeat.
+    agg.hydrateSessions('appA', [{
+      ...liveRow,
+      sessionId: 's2',
+      webPort: 4101,
+      proxyPort: 5101,
+    }]);
+    releaseFirst();
+    await publisher.schedule();
+    expect(published).toEqual(['s1', 's2']);
+
+    await replayRowUntilHeartbeat(agg, liveRow);
+    await replayRowUntilHeartbeat(agg, { ...liveRow, sessionId: 's2' });
+    await publisher.schedule();
+    expect(published).toEqual(['s1', 's2']);
   });
 });

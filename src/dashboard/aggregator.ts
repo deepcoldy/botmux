@@ -86,6 +86,9 @@ export class Aggregator {
   private sessions = new Map<string, Row>();
   private schedules = new Map<string, Sched>();
   private listeners = new Set<(e: DashboardEvent & { larkAppId: string }) => void>();
+  /** Internal observers of authoritative snapshot rows. Unlike public events,
+   * these also fire for unchanged rows so consumers can seed per-row state. */
+  private sessionHydrationListeners = new Set<(rows: readonly Row[], larkAppId: string) => void>();
   /** Monotonic observation clock shared by snapshot request starts and live
    *  writes. Each row stores the sequence of the newest observation applied to
    *  it, so responses can be ordered by request start rather than completion. */
@@ -95,8 +98,8 @@ export class Aggregator {
   private activeSubscriptions = new Map<string, number>();
   /** Daemons that have ever had an SSE subscription opened on this Aggregator. */
   private everSubscribed = new Set<string>();
-  /** Daemons with an unconsumed pre-subscribe initial hydrate snapshot. */
-  private pendingInitialHydrations = new Set<string>();
+  /** Daemons with an unconsumed pre-subscribe initial sessions hydrate marker. */
+  private pendingInitialSessionHydrations = new Set<string>();
   /** Sessions created or modified by a live/re-attach hydrateSessions call
    *  whose next SSE `session.spawned` replay must still be broadcast once to
    *  notify listeners (browsers, preview teardown, presentation). */
@@ -107,7 +110,7 @@ export class Aggregator {
   beginSubscription(larkAppId: string): boolean {
     this.activeSubscriptions.set(larkAppId, (this.activeSubscriptions.get(larkAppId) ?? 0) + 1);
     this.everSubscribed.add(larkAppId);
-    return this.pendingInitialHydrations.delete(larkAppId);
+    return this.pendingInitialSessionHydrations.delete(larkAppId);
   }
 
   /** @internal Mark a daemon subscription ended. */
@@ -217,8 +220,9 @@ export class Aggregator {
     const isLiveSubscription = (this.activeSubscriptions.get(larkAppId) ?? 0) > 0;
     const notifyChangedRows = isLiveSubscription || this.everSubscribed.has(larkAppId);
     if (!isLiveSubscription) {
-      this.pendingInitialHydrations.add(larkAppId);
+      this.pendingInitialSessionHydrations.add(larkAppId);
     }
+    const observedRows: Row[] = [];
     for (const r of rows) {
       if ((this.rowObservations.get(r.sessionId) ?? 0) > snapshotSeq) continue;
       const prev = this.sessions.get(r.sessionId);
@@ -231,6 +235,12 @@ export class Aggregator {
         }
       }
       this.rowObservations.set(r.sessionId, snapshotSeq);
+      observedRows.push(changed ? next : prev!);
+    }
+    if (observedRows.length > 0) {
+      for (const fn of this.sessionHydrationListeners) {
+        try { fn(observedRows, larkAppId); } catch { /* observer failures do not block hydration */ }
+      }
     }
   }
   /**
@@ -303,10 +313,26 @@ export class Aggregator {
     return this.schedules.has(id);
   }
 
+  /** Observe each accepted snapshot batch after freshness arbitration, including
+   * unchanged rows. This is an internal side-channel for per-row consumer state
+   * (for example preview fingerprints and terminal-route publication); it does
+   * not rebroadcast hydrated rows to the dashboard's public event listeners. */
+  onSessionHydrated(fn: (rows: readonly Row[], larkAppId: string) => void): () => void {
+    this.sessionHydrationListeners.add(fn);
+    return () => this.sessionHydrationListeners.delete(fn);
+  }
+
   on(fn: (e: DashboardEvent & { larkAppId: string }) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+}
+
+export interface DaemonConnectedContext {
+  /** The initial sessions snapshot was hydrated before subscribing, so the
+   * caller may skip that duplicate fetch. Schedules have no SSE replay and MUST
+   * still be reconciled on this connection. */
+  readonly skipSessionFetch: boolean;
 }
 
 /**
@@ -314,17 +340,16 @@ export class Aggregator {
  * Auto-reconnects on error OR clean EOF with 1s backoff. Returns an abort
  * function.
  *
- * `onConnected` runs BEFORE any frame is read on reconnects (`attempt > 0`),
- * and on the initial connection (`attempt === 0`) whenever the aggregator does
- * not already hold a pre-subscribe initial snapshot for this daemon. When the
- * caller already hydrated an initial snapshot before subscribing (e.g.
- * `attachDaemon` step 1), the initial connection skips the redundant
- * `onConnected` snapshot fetch and lets the SSE stream's own replay/live
- * frames proceed directly. While `onConnected` runs, incoming frames stay
- * queued in the stream; once it resolves, reading begins and the queued frames
- * are applied in order, so a slow snapshot response can never clobber state
- * that a faster SSE event already delivered, and reconnects recover events
- * missed while the stream was down.
+ * `onConnected` runs after EVERY successful stream establishment and BEFORE
+ * any frame is read. On the initial connection after a pre-subscribe sessions
+ * hydrate, `context.skipSessionFetch` is true so the caller can skip only the
+ * redundant sessions fetch while still installing a fresh schedules barrier.
+ * On retries, reconnects, or when no initial sessions hydrate exists, it is
+ * false and the caller installs the full snapshot. While `onConnected` runs,
+ * incoming frames stay queued in the stream; once it resolves, reading begins
+ * and the queued frames are applied in order, so a slow snapshot response can
+ * never clobber state that a faster SSE event already delivered, and reconnects
+ * recover events missed while the stream was down.
  *
  * The signal is also the generation arbitration: if this subscription is
  * aborted (daemon offline, superseded by a newer generation) while the
@@ -340,12 +365,12 @@ export function subscribeDaemon(
   agg: Aggregator,
   onError: (e: Error) => void,
   fetchImpl: typeof fetch = loopbackFetchImpl,
-  onConnected?: (signal: AbortSignal) => Promise<void> | void,
+  onConnected?: (signal: AbortSignal, context: DaemonConnectedContext) => Promise<void> | void,
 ): () => void {
   const ctrl = new AbortController();
   const url = `http://127.0.0.1:${d.ipcPort}/api/events`;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  const hasInitialSnapshot = agg.beginSubscription(d.larkAppId);
+  const hasInitialSessionSnapshot = agg.beginSubscription(d.larkAppId);
 
   // Clear the reconnect backoff immediately on abort so the loop exits
   // without waiting the full second.
@@ -369,13 +394,14 @@ export function subscribeDaemon(
         const res = await fetchImpl(url, { signal: ctrl.signal });
         if (!res.ok || !res.body) throw new Error(`bad status ${res.status}`);
 
-        // Snapshot barrier: install the caller's authoritative snapshot
-        // before any frame is applied. Skip on the initial connection when an
-        // initial snapshot was already hydrated before subscribeDaemon; always
-        // run on reconnects (attempt > 0) or when no initial snapshot exists.
-        if (onConnected && (attempt > 0 || !hasInitialSnapshot)) {
+        // Snapshot barrier: install authoritative state before any frame is
+        // applied. A pre-hydrated initial connection can skip only sessions;
+        // schedules still need their barrier because SSE never replays them.
+        if (onConnected) {
           try {
-            await onConnected(ctrl.signal);
+            await onConnected(ctrl.signal, {
+              skipSessionFetch: attempt === 0 && hasInitialSessionSnapshot,
+            });
           } catch (e) {
             onError(e instanceof Error ? e : new Error(String(e)));
           }
