@@ -6400,6 +6400,31 @@ function sendTerminalTurnStarted(turn: {
     ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}) });
 }
 
+/** Tracker turn captured when a bridge turn is marked or locally started.
+ *  A late predecessor answer must not clear a successor's active limit. */
+const bridgeTurnUsageSeq = new WeakMap<object, number>();
+
+function rememberBridgeTurnUsageSeq(turn: object): void {
+  if (!bridgeTurnUsageSeq.has(turn)) bridgeTurnUsageSeq.set(turn, usageLimitTracker.currentTurn());
+}
+
+function noteBridgeTurnCompleted(
+  turn: { turnId: string; dispatchAttempt?: number },
+  outcome: 'answered' | 'failed',
+): void {
+  const seq = bridgeTurnUsageSeq.get(turn);
+  if (seq !== undefined) {
+    usageLimitTracker.noteTurnCompleted(outcome, seq);
+    return;
+  }
+  // Restored/local turns may predate the in-memory WeakMap. Exact current
+  // capture identity is sufficient; an unrelated predecessor gets no recovery
+  // authority over the current active limit.
+  if (turn.turnId === currentBotmuxTurnId && turn.dispatchAttempt === currentBotmuxDispatchAttempt) {
+    usageLimitTracker.noteTurnCompleted(outcome, usageLimitTracker.currentTurn());
+  }
+}
+
 function notifyTerminalTurnStarted(
   turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }
     & Partial<Pick<
@@ -6407,6 +6432,7 @@ function notifyTerminalTurnStarted(
       'wakeNonTerminalMonitor' | 'isLocal' | 'userUuid' | 'isScheduled' | 'isBackgroundWake' | 'backgroundWakeUnrouted' | 'terminalOutcome' | 'directSubmitLive'
     >>,
 ): void {
+  rememberBridgeTurnUsageSeq(turn);
   if (turn.isLocal && !turn.isScheduled && !turn.isBackgroundWake && !turn.backgroundWakeUnrouted
     && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-')
     && typeof directSubmitBindingTracker !== 'undefined') {
@@ -18556,11 +18582,31 @@ function cancelScheduledAdmissionRetry(item?: PendingCliInput): void {
   scheduledAdmissionRetry = undefined;
 }
 
+function automaticScheduleQuotaIsActive(item: PendingCliInput): boolean {
+  if (!automaticScheduledInputTask(item)) return false;
+  const turnSeq = usageLimitTracker.currentTurn();
+  // Extracted legacy scopes may only implement the historical query. The real
+  // tracker always provides the active query; recovery paths must not fall back
+  // to treating a detected-then-answered limit as still blocking.
+  return typeof usageLimitTracker.limitActiveThisTurn === 'function'
+    ? usageLimitTracker.limitActiveThisTurn(turnSeq)
+    : usageLimitTracker.detectedThisTurn(turnSeq);
+}
+
 function holdAutomaticScheduleForQuota(item: PendingCliInput): boolean {
-  if (!automaticScheduledInputTask(item) || !usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) return false;
-  // Keep the backlog held, but let a new Codex tick after the failed turn try on its own schedule.
+  const currentTurnSeq = usageLimitTracker.currentTurn();
+  const failedTurnId = lastTurnFailureSurfacedTurnId;
+  const activeTurnId = currentBotmuxTurnId;
+  if (!automaticScheduleQuotaIsActive(item)) return false;
+  // Keep the backlog held, but let a new Codex tick after this same failed
+  // logical/tracker turn try on its own schedule. A later human turn may hit a
+  // new limit before its terminal: T0's timestamp must not exempt a tick then.
+  // Retirement may clear capture identity without opening another tracker turn;
+  // that undefined identity still belongs to the recorded failed turn.
+  const sameFailedTurn = failedTurnId !== undefined && lastTurnFailureSurfacedTurnSeq === currentTurnSeq
+    && (activeTurnId === undefined || activeTurnId === failedTurnId);
   const freshCodexTick = lastInitConfig?.cliId === 'codex' && item.scheduledRun?.trigger === 'scheduler'
-    && item.turnId !== currentBotmuxTurnId && item.enqueuedAt !== undefined
+    && sameFailedTurn && item.turnId !== failedTurnId && item.enqueuedAt !== undefined
     && lastTurnFailureSurfacedAtMs !== undefined && item.enqueuedAt > lastTurnFailureSurfacedAtMs;
   return !freshCodexTick;
 }
@@ -18852,9 +18898,13 @@ async function runScheduledCliInputWrite<T>(
     const held = scheduledAdmissionWasStopped(item) ? 'reject'
       : scheduledAdmissionWasLiteralInvalidated(item) ? 'retain'
       : scheduledCliInputWriteHold(item, isCurrent, requireQueueOwner) ?? decision;
-    if (held !== 'allow') {
-      settleScheduledCliInputHold(item, held, onHold);
-      throw new Error(`scheduled_input_${held}`);
+    // This is the last async admission before prepare()/write(). Preserve STOP
+    // and other authoritative outcomes, but never use a pre-await allow after
+    // another logical/tracker turn has closed the quota fence.
+    const fenced = held === 'allow' && holdAutomaticScheduleForQuota(item) ? 'retain' : held;
+    if (fenced !== 'allow') {
+      settleScheduledCliInputHold(item, fenced, onHold);
+      throw new Error(`scheduled_input_${fenced}`);
     }
     cancelScheduledAdmissionRetry(item);
   }
@@ -25038,6 +25088,8 @@ function bridgeMarkPendingTurn(
     ...(extraExactContents ? { extraExactContents } : {}),
     ...(dispatchAttempt === undefined ? { nativeAttributionScope: bridgeNativeAttributionScope() } : {}),
   });
+  const marked = bridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
+  if (marked) rememberBridgeTurnUsageSeq(marked);
   // Journal the mark so a worker/daemon restart mid-turn can restore it
   // (bridgeAbsorbBaseline). Excluded:
   //   - adopt mode: its baseline absorbs the whole transcript with different
@@ -25338,7 +25390,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       && foldBackgroundUpdatesEnabled() && !monitorNeedsInput && !monitorHasExplicitReplies) {
       suppressedMonitorWakes.add(turn);
       if (!turn.rateLimited && turn.assistantUuids.length > 0) {
-        usageLimitTracker.noteTurnCompleted('answered');
+        noteBridgeTurnCompleted(turn, 'answered');
       }
       log(`Bridge final suppressed for turn ${turn.turnId.substring(0, 8)} (non-terminal Monitor mid-stream wake)`);
       continue;
@@ -25597,7 +25649,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       // no failure terminal at all (no terminalStatus field), so reaching a ready
       // turn here already means completed. The claude family's limits arrive via
       // maybeEmitStructuredRateLimit → noteStructuredLimit, which revokes this.
-      usageLimitTracker.noteTurnCompleted('answered');
+      noteBridgeTurnCompleted(turn, 'answered');
       const reason = turn.isScheduled ? 'scheduled turn already sent / silent'
         : forwardBackgroundWake ? 'background wake already sent / silent' : 'local-typed';
       log(`Bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (${reason})`);
@@ -25668,7 +25720,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         // limit that parked it — mirror the daemon's final_output self-heal
         // (worker-pool clears ds.usageLimit there) by dropping the tracker's
         // re-emit latch so the next classify() does not re-pin the card.
-        usageLimitTracker.noteTurnCompleted('answered');
+        noteBridgeTurnCompleted(turn, 'answered');
         const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
         send({
           type: 'final_output',
@@ -25686,7 +25738,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       // Headless local turn — see formatHeadlessLocalTurnContent for context.
       const headlessContent = formatHeadlessLocalTurnContent(postText);
       if (!headlessContent) continue;
-      usageLimitTracker.noteTurnCompleted('answered');
+      noteBridgeTurnCompleted(turn, 'answered');
       const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
       send({
         type: 'final_output',
@@ -25726,7 +25778,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         }
       }
     };
-    usageLimitTracker.noteTurnCompleted('answered');
+    noteBridgeTurnCompleted(turn, 'answered');
     const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId };
     if (workerFinalOutputHandoff && handoffTurnIds.has(turn.turnId) && !turn.isLocal && turn.dispatchAttempt === undefined
       && !isLateRecovery
@@ -26063,6 +26115,8 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           message: t('worker.local_turn_failed', { cliName: cliName(), errorCode: notice.errorCode }),
         });
         lastTurnFailureSurfacedAtMs = Date.now();
+        lastTurnFailureSurfacedTurnId = turn.turnId;
+        lastTurnFailureSurfacedTurnSeq = usageLimitTracker.currentTurn();
         continue;
       }
       deferredTerminalTurnStarts.delete(turn);
@@ -31335,12 +31389,11 @@ function codexBridgeMarkPendingTurn(
     submittedMessage,
     cursorInputMarker,
   );
-  if (markWallTimeMs !== undefined) {
-    const marked = codexBridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
-    if (marked) {
-      piTurnMarkWallTimeMs?.set(marked, markWallTimeMs);
-      piTurnMarkTimeMs?.set(marked, markTimeMs);
-    }
+  const marked = codexBridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
+  if (marked) rememberBridgeTurnUsageSeq(marked);
+  if (markWallTimeMs !== undefined && marked) {
+    piTurnMarkWallTimeMs?.set(marked, markWallTimeMs);
+    piTurnMarkTimeMs?.set(marked, markTimeMs);
   }
   if (typeof cliHeldInputWriteGenerations === 'object' && cliHeldInputWriteGenerations !== null) {
     const markedTurns = codexBridgeQueue.peek();
@@ -32870,7 +32923,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
     }
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
-      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      noteBridgeTurnCompleted(turn, turnOutcome);
     }
     if (!content || foldedHostFinalMarkers.length > 0 || (fallbackKind === 'empty_completed' && requiresReply)) continue;
     if (!durableAnswer && shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
@@ -32918,7 +32971,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
       }
       log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
-      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      noteBridgeTurnCompleted(turn, turnOutcome);
       continue;
     }
     if (turn.isLocal && !turn.isScheduled && !zeroPromptTerminalSync()) {
@@ -32930,7 +32983,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       if (!fields) continue;
       // Harvested answer → drop the structured-limit re-emit latch (mirrors
       // the daemon's final_output self-heal; see emitReadyTurns).
-      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      noteBridgeTurnCompleted(turn, turnOutcome);
       const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
       send({
         type: 'final_output',
@@ -32947,7 +33000,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       });
       continue;
     }
-    usageLimitTracker.noteTurnCompleted(turnOutcome);
+    noteBridgeTurnCompleted(turn, turnOutcome);
     const merged = mergedGatewayTurns.get(turn);
     const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
     send({
@@ -34905,6 +34958,10 @@ async function writeAdoptMessage(
       discardUnwrittenScheduledInput(item);
       return 'admission-rejected';
     }
+    // Host admission may await while another turn opens and hits a fresh
+    // limit. An authoritative reject above still settles; an allowed write
+    // must recheck the quota/turn fence before acquiring turn ownership.
+    if (decision === 'allow' && holdAutomaticScheduleForQuota(item)) return 'stale-before-write';
     if (decision !== 'allow') {
       scheduleScheduledAdmissionRetry(item);
       return 'stale-before-write';
@@ -45840,10 +45897,10 @@ function promotePendingHumanInterruption(): boolean {
   if (durableTurnInFlight || directRpcTurnBlocksTypeAhead()) return false;
   const queue = lastInitConfig?.adoptMode && pendingAdoptMessages.length > 0 ? pendingAdoptMessages : pendingMessages;
   const head = queue[0] ?? {};
-  if (isPromptReady && holdAutomaticScheduleForQuota(head)) {
-    // The quota-blocked CLI is idle, so this remains a serial queue selection,
-    // not type-ahead. It applies equally to adopt and idle remote backends; their
-    // busy-transport exclusions must not suppress an in-memory reorder.
+  if (isPromptReady && automaticScheduleQuotaIsActive(head)) {
+    // Even a fresh Codex tick that may attempt its own write must not swallow
+    // the owner's live interruption behind that attempt. Admission freshness
+    // and human queue promotion are deliberately separate decisions.
     return promoteInteractiveInputPastQuotaSchedules(queue, input =>
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
   }
@@ -46983,6 +47040,13 @@ async function flushPending(): Promise<void> {
           itemsDroppedInThisFlush++;
           keepPromptReadyAfterHold();
           continue;
+        }
+        // A later turn can fail while host admission is pending. Preserve an
+        // authoritative reject above, but never turn its stale allow into a
+        // write after the new turn's quota fence has closed.
+        if (decision === 'allow' && holdAutomaticScheduleForQuota(scheduledHead)) {
+          keepPromptReadyAfterHold();
+          break;
         }
         if (decision !== 'allow') {
           scheduleScheduledAdmissionRetry(scheduledHead);
@@ -50651,6 +50715,8 @@ function handleClaudeStopFailure(
         message: t('worker.claude_stop_failure_unsettled', { cliName: cliName(), errorCode }),
       });
       lastTurnFailureSurfacedAtMs = Date.now();
+      lastTurnFailureSurfacedTurnId = replyTurnId ?? currentBotmuxTurnId;
+      lastTurnFailureSurfacedTurnSeq = usageLimitTracker.currentTurn();
     },
     log,
   }, opts);
@@ -66380,8 +66446,12 @@ if(isTouch){(function(){
 type TurnTerminalStatus = Extract<WorkerToDaemon, { type: 'turn_terminal' }>['status'];
 const emittedTurnTerminals = new TurnTerminalDeduper();
 /** When a failed/ambiguous terminal or failure notice last went out: lets a
- *  Claude StopFailure report tell whether anything surfaced its failure. */
+ *  Claude StopFailure report tell whether anything surfaced its failure. The
+ *  logical and tracker identities fence Codex's next-tick exception to that
+ *  exact failed turn, never to a later turn whose terminal is still pending. */
 let lastTurnFailureSurfacedAtMs: number | undefined;
+let lastTurnFailureSurfacedTurnId: string | undefined;
+let lastTurnFailureSurfacedTurnSeq: number | undefined;
 /** Opens at each turn's literal CLI write, closes at its terminal. See
  *  turn-execution-clock.ts for why queueing time is deliberately excluded. */
 const turnExecutionClock = new TurnExecutionClock();
@@ -66934,7 +67004,11 @@ function emitTurnTerminal(
       dispatchAttempt,
     });
   }
-  if (status !== 'completed') lastTurnFailureSurfacedAtMs = Date.now();
+  if (status !== 'completed') {
+    lastTurnFailureSurfacedAtMs = Date.now();
+    lastTurnFailureSurfacedTurnId = turnId;
+    lastTurnFailureSurfacedTurnSeq = usageLimitTracker.currentTurn();
+  }
   traexAutoModelController?.endTurn(turnId);
   const timing = retryTerminal ? undefined : turnExecutionClock.settle(turnId, dispatchAttempt, completedAtMs);
   const hasOtherQueuedTypeAhead = typeof queuedTypeAheadTurns !== 'undefined'
