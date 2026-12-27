@@ -24,10 +24,9 @@
  * last drain (trajectory is always >= assignment in write activity). Per-file
  * byte frontiers live in the drainer state.
  */
-import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
+import { constants, fstatSync, lstatSync, openSync, closeSync, readdirSync, readSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readJsonlWindow } from './jsonl-cursor.js';
 import { logger } from '../utils/logger.js';
 import type { CodexBridgeEvent, CodexCotEntry } from './codex-transcript.js';
 import { doubaoSessionRoots, doubaoContentWithCaptureId } from '../adapters/cli/doubao.js';
@@ -43,6 +42,284 @@ import type { DoubaoExportJournalCall, DoubaoExportJournalState } from './bridge
 const SESSION_ID_RE = /^\d{10,24}$/;
 const ASSIGNMENT_FILE = 'assignment.md';
 const TRAJECTORY_FILE = 'trajectory.jsonl';
+
+const DOUBAO_HEAD_PROBE_BYTES = 64 * 1024;
+const DOUBAO_SCAN_CHUNK_BYTES = 64 * 1024;
+const DOUBAO_DRAIN_MAX_WINDOW_BYTES = 8 * 1024 * 1024;
+const DOUBAO_MAX_LINE_BYTES = DOUBAO_EXPORT_MAX_ROW_BYTES;
+const DOUBAO_RECEIPT_MAX_SCAN_BYTES = 16 * 1024 * 1024;
+const DOUBAO_EXPORT_MAX_FILE_BYTES = 128 * 1024 * 1024;
+const DOUBAO_EXPORT_MAX_PREAMBLE_BYTES = DOUBAO_EXPORT_MAX_ROW_BYTES;
+const DOUBAO_OVERSIZED_SKIP_MAX_BYTES = 64 * 1024 * 1024;
+
+const OPEN_NOFOLLOW_FLAGS = constants.O_RDONLY
+  | (constants.O_NONBLOCK ?? 0)
+  | (constants.O_NOFOLLOW ?? 0);
+
+function fileIdentity(stat: Stats): string {
+  return `${stat.dev}:${stat.ino}`;
+}
+
+function lstatRegularFile(path: string): Stats | undefined {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() ? stat : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function lstatDirectory(path: string): Stats | undefined {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() ? stat : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type OpenRegularFileResult =
+  | { ok: true; fd: number; stat: Stats }
+  | { ok: false; missing: boolean; error: unknown };
+
+function openRegularFileNoFollowDetailed(path: string): OpenRegularFileResult {
+  try {
+    if (constants.O_NOFOLLOW === undefined && lstatSync(path).isSymbolicLink()) {
+      return { ok: false, missing: false, error: new Error('symlink rejected') };
+    }
+    const fd = openSync(path, OPEN_NOFOLLOW_FLAGS);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) {
+        closeSync(fd);
+        return { ok: false, missing: false, error: new Error('not a regular file') };
+      }
+      return { ok: true, fd, stat };
+    } catch (error) {
+      closeSync(fd);
+      return { ok: false, missing: false, error };
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { ok: false, missing: code === 'ENOENT' || code === 'ENOTDIR', error };
+  }
+}
+
+function openRegularFileNoFollow(path: string): { fd: number; stat: Stats } | undefined {
+  const opened = openRegularFileNoFollowDetailed(path);
+  return opened.ok ? { fd: opened.fd, stat: opened.stat } : undefined;
+}
+
+function readExactAt(fd: number, target: Buffer, fileOffset: number): boolean {
+  let total = 0;
+  while (total < target.length) {
+    const bytesRead = readSync(fd, target, total, target.length - total, fileOffset + total);
+    if (bytesRead <= 0) return false;
+    total += bytesRead;
+  }
+  return true;
+}
+
+function readHeadBounded(path: string, maxBytes = DOUBAO_HEAD_PROBE_BYTES): string | undefined {
+  const opened = openRegularFileNoFollow(path);
+  if (!opened) return undefined;
+  const { fd, stat } = opened;
+  try {
+    const toRead = Math.min(stat.size, maxBytes);
+    if (toRead <= 0) return '';
+    const buf = Buffer.alloc(toRead);
+    let total = 0;
+    while (total < toRead) {
+      const bytesRead = readSync(fd, buf, total, toRead - total, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    return buf.subarray(0, total).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+interface RawLineScanOptions {
+  startOffset: number;
+  fileSize: number;
+  maxWindowBytes: number;
+  maxLineBytes: number;
+  canStopAtWindowLimit?: () => boolean;
+  skipFirstLine?: boolean;
+  includeTrailingPartial?: boolean;
+  onLine: (line: string, lineStart: number, lineEnd: number) => void;
+  onOversizedLine?: (lineStart: number, lineEnd: number, rawBytes: number) => void;
+}
+
+interface RawLineScanResult {
+  newOffset: number;
+  pendingTail: string;
+  truncatedByWindow: boolean;
+  skippedFirstLine: boolean;
+  hadOversizedLine: boolean;
+  oversizedTruncatedMidLine: boolean;
+}
+
+/** Stream complete lines directly from an open regular-file descriptor using
+ *  raw `0x0a` byte positions. Offsets never derive from re-encoding decoded
+ *  UTF-8, so malformed bytes cannot drift the frontier or trigger replay loops.
+ *  Oversized lines drop their payload buffer immediately and advance raw byte
+ *  offsets in constant memory. */
+function scanRawLinesFromFd(fd: number, opts: RawLineScanOptions): RawLineScanResult {
+  let readCursor = opts.startOffset;
+  let lineStart = opts.startOffset;
+  let lastCompleteEnd = opts.startOffset;
+  let bytesScanned = 0;
+  let lineChunks: Buffer[] = [];
+  let lineBytes = 0;
+  let lineOversized = false;
+  let skippingFirst = opts.skipFirstLine === true;
+  let skippedFirstLine = false;
+  let hadOversizedLine = false;
+  let oversizedTruncatedMidLine = false;
+  let truncatedByWindow = false;
+  let completedLines = 0;
+  const chunkSize = Math.min(DOUBAO_SCAN_CHUNK_BYTES, Math.max(1, opts.fileSize - opts.startOffset));
+  const chunkBuf = Buffer.alloc(chunkSize);
+
+  while (readCursor < opts.fileSize) {
+    if (bytesScanned >= opts.maxWindowBytes) {
+      if (!lineOversized && (opts.canStopAtWindowLimit ? opts.canStopAtWindowLimit() : completedLines > 0)) {
+        truncatedByWindow = true;
+        break;
+      }
+      if (lineOversized && bytesScanned >= DOUBAO_OVERSIZED_SKIP_MAX_BYTES) {
+        hadOversizedLine = true;
+        oversizedTruncatedMidLine = true;
+        lastCompleteEnd = readCursor;
+        truncatedByWindow = readCursor < opts.fileSize;
+        break;
+      }
+    }
+    const remainingFile = opts.fileSize - readCursor;
+    let toRead = Math.min(chunkBuf.length, remainingFile);
+    if (bytesScanned < opts.maxWindowBytes) {
+      toRead = Math.min(toRead, opts.maxWindowBytes - bytesScanned);
+    }
+    const bytesRead = readSync(fd, chunkBuf, 0, toRead, readCursor);
+    if (bytesRead <= 0) break;
+    readCursor += bytesRead;
+    bytesScanned += bytesRead;
+
+    const chunk = chunkBuf.subarray(0, bytesRead);
+    let pos = 0;
+    while (pos < bytesRead) {
+      const nl = chunk.indexOf(0x0a, pos);
+      if (nl < 0) {
+        const partLen = bytesRead - pos;
+        if (!skippingFirst && !lineOversized) {
+          if (lineBytes + partLen > opts.maxLineBytes) {
+            lineOversized = true;
+            hadOversizedLine = true;
+            lineChunks = [];
+          } else if (partLen > 0) {
+            lineChunks.push(Buffer.from(chunk.subarray(pos, bytesRead)));
+          }
+        }
+        lineBytes += partLen;
+        break;
+      }
+      const partLen = nl - pos;
+      const rawLineBytes = lineBytes + partLen;
+      const lineEnd = lineStart + rawLineBytes + 1;
+      if (skippingFirst) {
+        skippingFirst = false;
+        skippedFirstLine = true;
+      } else if (lineOversized || rawLineBytes > opts.maxLineBytes) {
+        hadOversizedLine = true;
+        opts.onOversizedLine?.(lineStart, lineEnd, rawLineBytes);
+      } else {
+        let text: string;
+        if (lineChunks.length === 0) {
+          text = partLen === 0 ? '' : chunk.toString('utf8', pos, nl);
+        } else {
+          if (partLen > 0) lineChunks.push(Buffer.from(chunk.subarray(pos, nl)));
+          text = Buffer.concat(lineChunks, rawLineBytes).toString('utf8');
+        }
+        opts.onLine(text, lineStart, lineEnd);
+      }
+      completedLines++;
+      lastCompleteEnd = lineEnd;
+      lineStart = lineEnd;
+      lineChunks = [];
+      lineBytes = 0;
+      lineOversized = false;
+      pos = nl + 1;
+    }
+  }
+
+  if (oversizedTruncatedMidLine) {
+    return {
+      newOffset: lastCompleteEnd,
+      pendingTail: '',
+      truncatedByWindow,
+      skippedFirstLine,
+      hadOversizedLine: true,
+      oversizedTruncatedMidLine: true,
+    };
+  }
+  if (truncatedByWindow) {
+    return {
+      newOffset: lastCompleteEnd,
+      pendingTail: '',
+      truncatedByWindow: true,
+      skippedFirstLine,
+      hadOversizedLine,
+      oversizedTruncatedMidLine: false,
+    };
+  }
+  if (lineBytes > 0) {
+    if (lineOversized) {
+      opts.onOversizedLine?.(lineStart, readCursor, lineBytes);
+      return {
+        newOffset: readCursor,
+        pendingTail: '',
+        truncatedByWindow: false,
+        skippedFirstLine,
+        hadOversizedLine: true,
+        oversizedTruncatedMidLine: true,
+      };
+    }
+    const tailText = lineChunks.length === 0
+      ? ''
+      : (lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks, lineBytes)).toString('utf8');
+    if (opts.includeTrailingPartial && !skippingFirst) {
+      opts.onLine(tailText, lineStart, lineStart + lineBytes);
+      return {
+        newOffset: lastCompleteEnd,
+        pendingTail: tailText,
+        truncatedByWindow: false,
+        skippedFirstLine,
+        hadOversizedLine,
+        oversizedTruncatedMidLine: false,
+      };
+    }
+    return {
+      newOffset: lastCompleteEnd,
+      pendingTail: tailText,
+      truncatedByWindow: false,
+      skippedFirstLine,
+      hadOversizedLine,
+      oversizedTruncatedMidLine: false,
+    };
+  }
+  return {
+    newOffset: lastCompleteEnd,
+    pendingTail: '',
+    truncatedByWindow: false,
+    skippedFirstLine,
+    hadOversizedLine,
+    oversizedTruncatedMidLine: false,
+  };
+}
 
 // The native interaction.ask dialog can leave an apparently idle composer
 // visible for 120s. Allow for delivery of the result, but don't hold an
@@ -141,16 +418,19 @@ class DoubaoToolState {
  *  once, without consuming the new tail or retrying until the writer stops. */
 function scanQuestionWindow(path: string, from: number, frontier: number, initial: Stats,
   onLine: (line: string, offset: number) => void): boolean {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(frontier)
+    || from < 0 || frontier <= from || frontier - from > 1024 * 1024 + 1) return false;
   const unchangedOrGrown = (before: Stats, after: Stats) => before.dev === after.dev && before.ino === after.ino
     && (after.size > before.size || (after.size === before.size
       && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs));
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const openedFile = openRegularFileNoFollow(path);
+  if (!openedFile) return false;
+  const { fd, stat: opened } = openedFile;
   try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || !unchangedOrGrown(initial, opened)) return false;
+    if (!unchangedOrGrown(initial, opened)) return false;
     const readWindow = () => {
       const bytes = Buffer.alloc(frontier - from);
-      return readSync(fd, bytes, 0, bytes.length, from) === bytes.length ? bytes : undefined;
+      return readExactAt(fd, bytes, from) ? bytes : undefined;
     };
     const bytes = readWindow();
     if (!bytes || bytes.at(-1) !== 0x0a) return false;
@@ -160,10 +440,12 @@ function scanQuestionWindow(path: string, from: number, frontier: number, initia
       onLine(bytes.toString('utf8', cursor, end), from + cursor);
       cursor = end + 1;
     }
-    const after = statSync(path);
-    if (!unchangedOrGrown(opened, after)) return false;
+    const after = lstatRegularFile(path);
+    if (!after || !unchangedOrGrown(opened, after)) return false;
     if (after.size === initial.size) return true;
-    return readWindow()?.equals(bytes) === true && unchangedOrGrown(after, statSync(path));
+    const reread = readWindow();
+    const finalStat = reread?.equals(bytes) === true ? lstatRegularFile(path) : undefined;
+    return finalStat !== undefined && unchangedOrGrown(after, finalStat);
   } finally { closeSync(fd); }
 }
 
@@ -231,8 +513,11 @@ export class DoubaoTurnTools {
     if (this.states.has(turn) || !Number.isSafeInteger(mark) || !Number.isSafeInteger(frontier)
       || mark < 0 || mark >= frontier) return;
     try {
-      const stat = statSync(path);
-      const checkpointTime = journalPath ? statSync(journalPath).mtimeMs : stat.mtimeMs;
+      const stat = lstatRegularFile(path);
+      if (!stat) return;
+      const journalStat = journalPath ? lstatRegularFile(journalPath) : undefined;
+      if (journalPath && !journalStat) return;
+      const checkpointTime = journalStat ? journalStat.mtimeMs : stat.mtimeMs;
       const lastWrite = Math.min(stat.mtimeMs, checkpointTime);
       if (stat.size < frontier || Math.floor(lastWrite) > Date.now()) return;
       const deadline = lastWrite + DOUBAO_QUESTION_HOLD_MS;
@@ -303,6 +588,13 @@ export interface DoubaoBridgeDrainState {
   assignmentOffset: number;
   /** Byte frontier in trajectory.jsonl. */
   trajectoryOffset: number;
+  /** Device/inode identity of assignment.md (`dev:ino`). Attached
+   *  non-enumerably on returned state objects so structural equality checks on
+   *  legacy snapshots remain compatible while direct state handoff and explicit
+   *  inputs detect same-size/larger atomic file replacements. */
+  assignmentFileIdentity?: string;
+  /** Device/inode identity of trajectory.jsonl (`dev:ino`). */
+  trajectoryFileIdentity?: string;
   /** A resume baseline retained an unfinished historical row. Its completion
    *  belongs to history too, even if it lands alongside the next live prompt. */
   skipTrajectoryTail?: true;
@@ -358,25 +650,26 @@ export function doubaoSystemDirForSession(
   if (!SESSION_ID_RE.test(sessionId)) return undefined;
   const candidates: string[] = [];
   for (const root of roots) {
-    const agentsDir = join(root, sessionId, 'agents');
+    const sessionDir = join(root, sessionId);
+    if (!lstatDirectory(sessionDir)) continue;
+    const agentsDir = join(sessionDir, 'agents');
+    if (!lstatDirectory(agentsDir)) continue;
     let agents: string[];
     try { agents = readdirSync(agentsDir); } catch { continue; }
     for (const agent of agents) {
-      const systemDir = join(agentsDir, agent, 'system');
-      try {
-        if (!statSync(systemDir).isDirectory()) continue;
-        if (!existsSync(join(systemDir, TRAJECTORY_FILE))) continue;
-      } catch { continue; }
+      const agentDir = join(agentsDir, agent);
+      if (!lstatDirectory(agentDir)) continue;
+      const systemDir = join(agentDir, 'system');
+      if (!lstatDirectory(systemDir)) continue;
+      if (!lstatRegularFile(join(systemDir, TRAJECTORY_FILE))) continue;
       candidates.push(systemDir);
     }
   }
   if (candidates.length === 0) return undefined;
   if (candidates.length === 1) return candidates[0];
   for (const dir of candidates) {
-    try {
-      const assignment = readFileSync(join(dir, ASSIGNMENT_FILE), 'utf8');
-      if (/^- Role:\s*main\s*$/m.test(assignment)) return dir;
-    } catch { /* keep scanning */ }
+    const head = readHeadBounded(join(dir, ASSIGNMENT_FILE), DOUBAO_HEAD_PROBE_BYTES);
+    if (head && /^- Role:\s*main\s*$/m.test(head)) return dir;
   }
   return candidates.sort((a, b) => {
     const ma = safeMtimeMs(join(b, TRAJECTORY_FILE)) - safeMtimeMs(join(a, TRAJECTORY_FILE));
@@ -385,7 +678,7 @@ export function doubaoSystemDirForSession(
 }
 
 function safeMtimeMs(path: string): number {
-  try { return statSync(path).mtimeMs; } catch { return 0; }
+  return lstatRegularFile(path)?.mtimeMs ?? 0;
 }
 
 /** Trajectory path used by `bridgeSpec.locate.bySessionId`. */
@@ -405,19 +698,25 @@ export function doubaoAssignmentPathForSession(
   if (!SESSION_ID_RE.test(sessionId)) return undefined;
   const candidates: string[] = [];
   for (const root of roots) {
-    const agentsDir = join(root, sessionId, 'agents');
+    const sessionDir = join(root, sessionId);
+    if (!lstatDirectory(sessionDir)) continue;
+    const agentsDir = join(sessionDir, 'agents');
+    if (!lstatDirectory(agentsDir)) continue;
     let agents: string[];
     try { agents = readdirSync(agentsDir); } catch { continue; }
     for (const agent of agents) {
-      const assignment = join(agentsDir, agent, 'system', ASSIGNMENT_FILE);
-      if (existsSync(assignment)) candidates.push(assignment);
+      const agentDir = join(agentsDir, agent);
+      if (!lstatDirectory(agentDir)) continue;
+      const systemDir = join(agentDir, 'system');
+      if (!lstatDirectory(systemDir)) continue;
+      const assignment = join(systemDir, ASSIGNMENT_FILE);
+      if (lstatRegularFile(assignment)) candidates.push(assignment);
     }
   }
   if (candidates.length <= 1) return candidates[0];
   for (const assignment of candidates) {
-    try {
-      if (/^- Role:\s*main\s*$/m.test(readFileSync(assignment, 'utf8'))) return assignment;
-    } catch { /* keep scanning */ }
+    const head = readHeadBounded(assignment, DOUBAO_HEAD_PROBE_BYTES);
+    if (head && /^- Role:\s*main\s*$/m.test(head)) return assignment;
   }
   return candidates.sort((a, b) => safeMtimeMs(b) - safeMtimeMs(a))[0];
 }
@@ -425,7 +724,10 @@ export function doubaoAssignmentPathForSession(
 /** Byte size of a native log, 0 when it does not exist yet (Doubao creates it
  *  lazily), undefined when it cannot be read and is no baseline. */
 export function doubaoLogSize(path: string): number | undefined {
-  try { return statSync(path).size; } catch (error) {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() ? stat.size : undefined;
+  } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === 'ENOENT' || code === 'ENOTDIR' ? 0 : undefined;
   }
@@ -438,20 +740,26 @@ export function doubaoLogSize(path: string): number | undefined {
  *  Only bytes past the pre-write size count — an older identical request in
  *  history is never mistaken for this one. */
 export function doubaoAssignmentHasInputSince(path: string, fromOffset: number, content: string): boolean {
+  if (!Number.isSafeInteger(fromOffset) || fromOffset < 0) return false;
   const wanted = content.replace(/\s+/g, ' ').trim();
   if (!wanted) return false;
+  const opened = openRegularFileNoFollow(path);
+  if (!opened) return false;
+  const { fd, stat } = opened;
   try {
-    const size = statSync(path).size;
     // A rewritten (shorter) log has no stable frontier. Historical sections
     // cannot prove this submit: fail closed instead of replaying old content.
-    if (size < fromOffset) return false;
-    const start = fromOffset;
-    if (size <= start) return false;
-    const window = readJsonlWindow(path, start, size);
-    return parseAssignmentSections(path, window.completeText + window.pendingTail, start)
-      .some(section => !section.incomplete
-        && section.event?.text.replace(/\s+/g, ' ').trim() === wanted);
+    if (stat.size <= fromOffset) return false;
+    if (stat.size - fromOffset > DOUBAO_RECEIPT_MAX_SCAN_BYTES) return false;
+    const parsed = parseAssignmentFromFd(fd, path, fromOffset, stat.size, {
+      maxWindowBytes: DOUBAO_RECEIPT_MAX_SCAN_BYTES,
+      maxLineBytes: DOUBAO_MAX_LINE_BYTES,
+      includeTrailingPartial: true,
+    });
+    return parsed.sections.some(section => !section.incomplete
+      && section.event?.text.replace(/\s+/g, ' ').trim() === wanted);
   } catch { return false; }
+  finally { closeSync(fd); }
 }
 
 /** Account-level artifact workspace selected by an exact, unique bound
@@ -460,9 +768,7 @@ export function doubaoAssignmentHasInputSince(path: string, fromOffset: number, 
 export function doubaoWorkspaceForSession(sessionId: string | undefined,
   sessionRoots: readonly string[] = doubaoSessionRoots()): string | undefined {
   if (!sessionId || !SESSION_ID_RE.test(sessionId)) return;
-  const roots = sessionRoots.filter(root => {
-    try { return statSync(join(root, sessionId)).isDirectory(); } catch { return false; }
-  });
+  const roots = sessionRoots.filter(root => lstatDirectory(join(root, sessionId)) !== undefined);
   return roots.length === 1 ? dirname(roots[0]!) : undefined;
 }
 
@@ -484,66 +790,123 @@ interface ParsedAssignmentSection {
   incomplete: boolean;
 }
 
-/** Split a complete (newline-terminated) assignment.md slice into turn bodies.
- *  Returns every section with the byte range it occupies. A body is only
- *  COMPLETE once the following heading is seen, a non-empty body line is
- *  present, or — for the last section — its prompt bytes exist; a bare heading
- *  at the window end is reported `incomplete` so the caller holds the offset at
- *  its start and re-parses the whole section once the body lands. */
-function parseAssignmentSections(
+interface ParsedAssignmentScan {
+  sections: ParsedAssignmentSection[];
+  windowEnd: number;
+  pendingTail: string;
+  truncatedByWindow: boolean;
+  hadOversizedLine: boolean;
+}
+
+/** Stream assignment.md turn sections directly from an open regular-file
+ *  descriptor using exact raw byte offsets. A bare heading at EOF is marked
+ *  `incomplete`; when a large backlog stops at `maxWindowBytes`, the final
+ *  in-progress section is parked at its heading start for the next drain so
+ *  multi-line prompts are never truncated mid-body. */
+function parseAssignmentFromFd(
+  fd: number,
   path: string,
-  completeText: string,
   startOffset: number,
-): ParsedAssignmentSection[] {
+  fileSize: number,
+  opts: {
+    maxWindowBytes: number;
+    maxLineBytes: number;
+    includeTrailingPartial?: boolean;
+  },
+): ParsedAssignmentScan {
   const sections: ParsedAssignmentSection[] = [];
-  let current: { start: number; headingTs: string; bodyLines: string[] } | undefined;
+  let current: { start: number; headingTs: string; bodyLines: string[]; bodyBytes: number; oversized: boolean } | undefined;
+  let completedSections = 0;
 
   const flush = (end: number): void => {
     if (!current) return;
-    const text = current.bodyLines.join('').replace(/\n+$/, '');
-    sections.push({
-      start: current.start,
-      end,
-      event: text.trim()
-        ? {
-          uuid: `${path}:${current.start}`,
-          timestampMs: parseHeadingTimestamp(current.headingTs),
-          kind: 'user',
-          text,
-        }
-        : null,
-      incomplete: false,
-    });
+    if (!current.oversized) {
+      const text = current.bodyLines.join('').replace(/\n+$/, '');
+      sections.push({
+        start: current.start,
+        end,
+        event: text.trim()
+          ? {
+            uuid: `${path}:${current.start}`,
+            timestampMs: parseHeadingTimestamp(current.headingTs),
+            kind: 'user',
+            text,
+          }
+          : null,
+        incomplete: false,
+      });
+    }
+    completedSections++;
     current = undefined;
   };
 
-  let byteCursor = startOffset;
-  for (const rawLine of completeText.split('\n')) {
-    // split('\n') drops the terminating '\n'; reconstruct the line WITH it for
-    // byte-accurate offsets.
-    const line = `${rawLine}\n`;
-    const lineStart = byteCursor;
-    byteCursor += Buffer.byteLength(line, 'utf8');
-    const m = SECTION_HEADING_RE.exec(rawLine);
-    if (m) {
-      flush(lineStart);
-      current = { start: lineStart, headingTs: m[1]!, bodyLines: [] };
-      continue;
+  const scan = scanRawLinesFromFd(fd, {
+    startOffset,
+    fileSize,
+    maxWindowBytes: opts.maxWindowBytes,
+    maxLineBytes: opts.maxLineBytes,
+    includeTrailingPartial: opts.includeTrailingPartial,
+    canStopAtWindowLimit: () => completedSections > 0 || !current || current.oversized,
+    onLine: (rawLine, lineStart, lineEnd) => {
+      const m = SECTION_HEADING_RE.exec(rawLine);
+      if (m) {
+        flush(lineStart);
+        current = { start: lineStart, headingTs: m[1]!, bodyLines: [], bodyBytes: 0, oversized: false };
+        return;
+      }
+      if (!current || current.oversized) return;
+      current.bodyBytes += lineEnd - lineStart;
+      if (current.bodyBytes > opts.maxLineBytes) {
+        current.oversized = true;
+        current.bodyLines = [];
+        logger.warn(`[doubao-transcript] skipping oversized assignment section at ${path}:${current.start}`);
+        return;
+      }
+      current.bodyLines.push(`${rawLine}\n`);
+    },
+    onOversizedLine: (lineStart, _lineEnd, rawBytes) => {
+      logger.warn(`[doubao-transcript] skipping oversized assignment line (${rawBytes} bytes) at ${path}:${lineStart}`);
+      if (current) {
+        current.oversized = true;
+        current.bodyLines = [];
+      }
+    },
+  });
+
+  if (scan.truncatedByWindow) {
+    if (current && !current.oversized) {
+      return {
+        sections,
+        windowEnd: current.start,
+        pendingTail: '',
+        truncatedByWindow: true,
+        hadOversizedLine: scan.hadOversizedLine,
+      };
     }
-    if (current) current.bodyLines.push(line);
+    return {
+      sections,
+      windowEnd: scan.newOffset,
+      pendingTail: '',
+      truncatedByWindow: true,
+      hadOversizedLine: scan.hadOversizedLine,
+    };
   }
-  if (current) {
-    // doubao appends prompt body after the heading. A heading whose only
-    // following bytes are blank lines at EOF is the torn half of a split
-    // write: hold at the heading start and re-parse after the body lands.
+
+  if (current && !current.oversized) {
     const bodyText = current.bodyLines.join('');
     if (bodyText.trim() === '') {
-      sections.push({ start: current.start, end: byteCursor, event: null, incomplete: true });
+      sections.push({ start: current.start, end: scan.newOffset, event: null, incomplete: true });
     } else {
-      flush(byteCursor);
+      flush(scan.newOffset);
     }
   }
-  return sections;
+  return {
+    sections,
+    windowEnd: scan.newOffset,
+    pendingTail: scan.pendingTail,
+    truncatedByWindow: false,
+    hadOversizedLine: scan.hadOversizedLine,
+  };
 }
 
 /** Corroborate a live process marker against an exact previously attributed
@@ -553,31 +916,37 @@ export function doubaoLiveUser(path: string,
   proof?: { uuid: string; hash: string; timestampMs: number }): (CodexBridgeEvent & { assignmentOffset: number }) | undefined {
   if (!proof || typeof proof.uuid !== 'string' || !/^[a-f0-9]{64}$/.test(proof.hash) || !Number.isFinite(proof.timestampMs)) return;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
+  // The proof UUID is the exact heading byte offset. Seek there instead of
+  // rejecting the whole long-lived session at an aggregate-size threshold;
+  // only the claimed latest section needs to be read and validated.
+  const prefix = `${assignment}:`;
+  if (!proof.uuid.startsWith(prefix)) return;
+  const rawOffset = proof.uuid.slice(prefix.length);
+  if (!/^\d+$/.test(rawOffset)) return;
+  const offset = Number(rawOffset);
+  if (!Number.isSafeInteger(offset) || offset < 0) return;
+  const opened = openRegularFileNoFollow(assignment);
+  if (!opened) return;
+  const { fd, stat } = opened;
   try {
-    // The proof UUID is the exact heading byte offset. Seek there instead of
-    // rejecting the whole long-lived session at an aggregate-size threshold;
-    // only the claimed latest section needs to be read and validated.
-    const prefix = `${assignment}:`;
-    if (!proof.uuid.startsWith(prefix)) return;
-    const rawOffset = proof.uuid.slice(prefix.length);
-    if (!/^\d+$/.test(rawOffset)) return;
-    const offset = Number(rawOffset);
-    const size = statSync(assignment).size;
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size
-      || size - offset > DOUBAO_EXPORT_MAX_ROW_BYTES) return;
-    const window = readJsonlWindow(assignment, offset, size);
-    if (window.pendingTail) return;
-    const sections = parseAssignmentSections(assignment, window.completeText, offset);
-    const latest = sections.at(-1);
+    if (offset >= stat.size || stat.size - offset > DOUBAO_EXPORT_MAX_ROW_BYTES) return;
+    const parsed = parseAssignmentFromFd(fd, assignment, offset, stat.size, {
+      maxWindowBytes: DOUBAO_EXPORT_MAX_ROW_BYTES,
+      maxLineBytes: DOUBAO_EXPORT_MAX_ROW_BYTES,
+    });
+    if (parsed.pendingTail || parsed.truncatedByWindow || parsed.hadOversizedLine
+      || parsed.windowEnd !== stat.size) return;
+    const latest = parsed.sections.at(-1);
     // An exact previously attributed native record also covers opening/solo
     // prompts, which intentionally have no message_location envelope. Reject
     // any successor section or malformed/trailing bytes around the target.
-    return sections.length === 1 && latest?.event && !latest.incomplete
+    return parsed.sections.length === 1 && latest?.event && !latest.incomplete
       && latest.event.uuid === proof.uuid
       && latest.event.timestampMs === proof.timestampMs
       && createHash('sha256').update(latest.event.text).digest('hex') === proof.hash
-      ? { ...latest.event, assignmentOffset: window.newOffset } : undefined;
+      ? { ...latest.event, assignmentOffset: parsed.windowEnd } : undefined;
   } catch { return; }
+  finally { closeSync(fd); }
 }
 
 export interface DoubaoExportFrontier {
@@ -613,10 +982,11 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
   const inputHash = !turn.isLocal && turn.submittedInputText
     ? wholeInputHash(turn.submittedInputText) : markHash;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
-  let fd: number | undefined;
+  const opened = openRegularFileNoFollow(assignment);
+  if (!opened) return;
+  const { fd, stat } = opened;
   try {
-    fd = openSync(assignment, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    if (!fstatSync(fd).isFile()) return;
+    if (stat.size > DOUBAO_EXPORT_MAX_FILE_BYTES) return;
     const assignmentHash = createHash('sha256');
     const history = new DoubaoQueryHistory();
     const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -624,6 +994,8 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
     let target: { index: number; text: string; timestampMs: number } | undefined;
     let invalid = false;
     let byteCursor = 0;
+    let totalBytesRead = 0;
+    let preambleBytes = 0;
     let sawBytes = false;
     let lastByte = -1;
 
@@ -651,7 +1023,11 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
         current = { start: lineStart, headingTs: m[1]!, bodyLines: [], bodyBytes: 0 };
         return;
       }
-      if (!current) return;
+      if (!current) {
+        preambleBytes += bytes.length + 1;
+        if (preambleBytes > DOUBAO_EXPORT_MAX_PREAMBLE_BYTES) throw new Error('doubao_assignment_preamble_too_large');
+        return;
+      }
       current.bodyBytes += bytes.length + 1;
       if (current.bodyBytes > DOUBAO_EXPORT_MAX_ROW_BYTES) throw new Error('doubao_assignment_row_too_large');
       current.bodyLines.push(`${rawLine}\n`);
@@ -659,10 +1035,12 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
 
     let pending: Buffer[] = [];
     let pendingBytes = 0;
-    const buf = Buffer.alloc(64 * 1024);
+    const buf = Buffer.alloc(DOUBAO_SCAN_CHUNK_BYTES);
     for (;;) {
       const bytesRead = readSync(fd, buf, 0, buf.length, null);
       if (bytesRead === 0) break;
+      totalBytesRead += bytesRead;
+      if (totalBytesRead > DOUBAO_EXPORT_MAX_FILE_BYTES) throw new Error('doubao_assignment_file_too_large');
       const chunk = buf.subarray(0, bytesRead);
       sawBytes = true;
       lastByte = chunk.at(-1)!;
@@ -713,7 +1091,7 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
       assignmentHash: assignmentHash.digest('hex'),
     };
   } catch { return; }
-  finally { if (fd !== undefined) closeSync(fd); }
+  finally { closeSync(fd); }
 }
 
 export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unknown): string | undefined {
@@ -1116,19 +1494,76 @@ function userRowOpens(row: string, request: string): boolean {
   return !!request && (row === request || row.includes(request));
 }
 
-function parseTrajectoryWindow(path: string, completeText: string, startOffset: number): ParsedTrajectoryEvent[] {
-  const out: ParsedTrajectoryEvent[] = [];
-  let lineStart = startOffset;
-  for (const rawLine of completeText.split('\n')) {
-    const line = `${rawLine}\n`;
-    const start = lineStart;
-    lineStart += Buffer.byteLength(line, 'utf8');
-    if (rawLine.length === 0) continue;
-    const parsed = parseTrajectoryLine(path, rawLine, start);
-    if (parsed && 'userRow' in parsed) out.push({ userRow: parsed.userRow, start });
-    else if (parsed) out.push({ event: parsed, start });
+function sanitiseNonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+interface SanitisedDrainState {
+  exportOnly: boolean;
+  assignmentOffset: number;
+  trajectoryOffset: number;
+  assignmentFileIdentity?: string;
+  trajectoryFileIdentity?: string;
+  skipTrajectoryTail: boolean;
+  parkedUserRow?: NonNullable<DoubaoBridgeDrainState['parkedUserRow']>;
+  userRowsMatch: boolean;
+  sectionRowWait?: NonNullable<DoubaoBridgeDrainState['sectionRowWait']>;
+  startedRequests: string[];
+}
+
+function sanitiseDrainState(raw: unknown, nowMs: number): SanitisedDrainState {
+  const prev = raw && typeof raw === 'object' ? raw as Partial<DoubaoBridgeDrainState> : undefined;
+  const assignmentOffset = sanitiseNonNegInt(prev?.assignmentOffset);
+  const trajectoryOffset = sanitiseNonNegInt(prev?.trajectoryOffset);
+  const assignmentFileIdentity = typeof prev?.assignmentFileIdentity === 'string' && prev.assignmentFileIdentity.length > 0
+    ? prev.assignmentFileIdentity : undefined;
+  const trajectoryFileIdentity = typeof prev?.trajectoryFileIdentity === 'string' && prev.trajectoryFileIdentity.length > 0
+    ? prev.trajectoryFileIdentity : undefined;
+  const startedRequests = Array.isArray(prev?.startedRequests)
+    ? prev.startedRequests.filter((item): item is string => typeof item === 'string' && item.length > 0)
+      .slice(-STARTED_REQUESTS_KEPT)
+    : [];
+
+  let parkedUserRow: NonNullable<DoubaoBridgeDrainState['parkedUserRow']> | undefined;
+  const rawParked = prev?.parkedUserRow;
+  if (rawParked && typeof rawParked === 'object'
+    && typeof rawParked.offset === 'number' && Number.isSafeInteger(rawParked.offset) && rawParked.offset >= 0
+    && typeof rawParked.sinceMs === 'number' && Number.isFinite(rawParked.sinceMs)) {
+    const sinceMs = rawParked.sinceMs > nowMs ? nowMs : rawParked.sinceMs;
+    const turnId = typeof rawParked.turnId === 'string' && rawParked.turnId.length > 0 ? rawParked.turnId : undefined;
+    const dispatchAttempt = typeof rawParked.dispatchAttempt === 'number'
+      && Number.isSafeInteger(rawParked.dispatchAttempt) && rawParked.dispatchAttempt >= 0
+      ? rawParked.dispatchAttempt : undefined;
+    parkedUserRow = {
+      offset: rawParked.offset,
+      sinceMs,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    };
   }
-  return out;
+
+  let sectionRowWait: NonNullable<DoubaoBridgeDrainState['sectionRowWait']> | undefined;
+  const rawWait = prev?.sectionRowWait;
+  if (rawWait && typeof rawWait === 'object'
+    && typeof rawWait.assignmentOffset === 'number'
+    && Number.isSafeInteger(rawWait.assignmentOffset) && rawWait.assignmentOffset >= 0
+    && typeof rawWait.sinceMs === 'number' && Number.isFinite(rawWait.sinceMs)) {
+    const sinceMs = rawWait.sinceMs > nowMs ? nowMs : rawWait.sinceMs;
+    sectionRowWait = { assignmentOffset: rawWait.assignmentOffset, sinceMs };
+  }
+
+  return {
+    exportOnly: prev?.exportOnly === true,
+    assignmentOffset,
+    trajectoryOffset,
+    assignmentFileIdentity,
+    trajectoryFileIdentity,
+    skipTrajectoryTail: prev?.skipTrajectoryTail === true,
+    parkedUserRow,
+    userRowsMatch: prev?.userRowsMatch === true,
+    sectionRowWait,
+    startedRequests,
+  };
 }
 
 function parseTrajectoryLine(path: string, line: string, lineStart: number): CodexBridgeEvent | { userRow: string } | null {
@@ -1234,26 +1669,55 @@ export function drainDoubaoTranscript(
 ): DoubaoDrainResult {
   const systemDir = dirname(path);
   const assignmentPath = join(systemDir, ASSIGNMENT_FILE);
-  const prevState = (ctx.state as DoubaoBridgeDrainState | undefined)
-    ?? { assignmentOffset: 0, trajectoryOffset: 0 };
-  const openTurns = Math.max(0, Math.trunc(ctx.openTurns ?? 0));
+  const nowMs = typeof ctx.nowMs === 'number' && Number.isFinite(ctx.nowMs) ? ctx.nowMs : Date.now();
+  const safeFromOffset = sanitiseNonNegInt(fromOffset);
+  const prevState = sanitiseDrainState(ctx.state, nowMs);
+  const openTurns = Number.isFinite(ctx.openTurns) ? Math.max(0, Math.trunc(ctx.openTurns!)) : 0;
 
   // ── assignment.md: user turns ────────────────────────────────────────────
-  let assignmentOffset = prevState.assignmentOffset ?? 0;
-  let parsedSections: ParsedAssignmentSection[] = [];
+  let assignmentOffset = prevState.assignmentOffset;
   let assignmentWindowEnd = assignmentOffset;
-  try {
-    if (existsSync(assignmentPath)) {
-      const size = statSync(assignmentPath).size;
-      if (size < assignmentOffset) assignmentOffset = 0;
-      if (size > assignmentOffset) {
-        const window = readJsonlWindow(assignmentPath, assignmentOffset, size);
-        parsedSections = parseAssignmentSections(assignmentPath, window.completeText, assignmentOffset);
-        assignmentWindowEnd = window.newOffset;
+  let assignmentFileIdentity = prevState.assignmentFileIdentity;
+  let assignmentReset = false;
+  let assignmentTruncatedByWindow = false;
+  let parsedSections: ParsedAssignmentSection[] = [];
+  const assignmentOpen = openRegularFileNoFollowDetailed(assignmentPath);
+  if (assignmentOpen.ok) {
+    const { fd, stat } = assignmentOpen;
+    try {
+      const currentIdentity = fileIdentity(stat);
+      const identityChanged = assignmentFileIdentity !== undefined && assignmentFileIdentity !== currentIdentity;
+      if (identityChanged || stat.size < assignmentOffset) {
+        assignmentOffset = 0;
+        assignmentWindowEnd = 0;
+        assignmentReset = true;
       }
+      assignmentFileIdentity = currentIdentity;
+      if (stat.size > assignmentOffset) {
+        const parsed = parseAssignmentFromFd(fd, assignmentPath, assignmentOffset, stat.size, {
+          maxWindowBytes: DOUBAO_DRAIN_MAX_WINDOW_BYTES,
+          maxLineBytes: DOUBAO_MAX_LINE_BYTES,
+        });
+        parsedSections = parsed.sections;
+        assignmentWindowEnd = parsed.windowEnd;
+        assignmentTruncatedByWindow = parsed.truncatedByWindow;
+      } else {
+        assignmentWindowEnd = assignmentOffset;
+      }
+    } catch (err) {
+      logger.warn(`[doubao-transcript] assignment drain failed for ${assignmentPath}: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      closeSync(fd);
     }
-  } catch (err) {
-    logger.warn(`[doubao-transcript] assignment drain failed for ${assignmentPath}: ${err instanceof Error ? err.message : String(err)}`);
+  } else if (assignmentOpen.missing) {
+    if (assignmentOffset > 0 || assignmentFileIdentity !== undefined) {
+      assignmentOffset = 0;
+      assignmentWindowEnd = 0;
+      assignmentFileIdentity = undefined;
+      assignmentReset = true;
+    }
+  } else {
+    logger.warn(`[doubao-transcript] assignment drain failed for ${assignmentPath}: ${assignmentOpen.error instanceof Error ? assignmentOpen.error.message : String(assignmentOpen.error)}`);
   }
 
   // A trailing heading with no body is a torn split write: park the frontier
@@ -1265,42 +1729,80 @@ export function drainDoubaoTranscript(
   const userSections = completeSections.filter(s => s.event !== null);
 
   // ── trajectory.jsonl: ordered execution progress and final answers ───────
-  let trajectoryOffset = prevState.trajectoryOffset ?? 0;
-  let skipTrajectoryTail = prevState.skipTrajectoryTail === true;
+  let trajectoryOffset = prevState.trajectoryOffset;
+  let trajectoryFileIdentity = prevState.trajectoryFileIdentity;
+  let skipTrajectoryTail = prevState.skipTrajectoryTail;
+  let trajectoryReset = false;
   let pendingTail = '';
-  let trajectoryEvents: ParsedTrajectoryEvent[] = [];
-  try {
-    if (existsSync(path)) {
-      const size = statSync(path).size;
-      if (size < trajectoryOffset) {
+  const trajectoryEvents: ParsedTrajectoryEvent[] = [];
+  const trajectoryOpen = openRegularFileNoFollowDetailed(path);
+  if (trajectoryOpen.ok) {
+    const { fd, stat } = trajectoryOpen;
+    try {
+      const currentIdentity = fileIdentity(stat);
+      const identityChanged = trajectoryFileIdentity !== undefined && trajectoryFileIdentity !== currentIdentity;
+      if (identityChanged || stat.size < trajectoryOffset) {
         trajectoryOffset = 0;
         skipTrajectoryTail = false;
+        trajectoryReset = true;
       }
-      if (size > trajectoryOffset) {
-        const window = readJsonlWindow(path, trajectoryOffset, size);
-        let start = trajectoryOffset;
-        let text = window.completeText;
-        if (skipTrajectoryTail && text) {
-          const end = text.indexOf('\n') + 1;
-          start += Buffer.byteLength(text.slice(0, end), 'utf8');
-          text = text.slice(end);
-          skipTrajectoryTail = false;
-        }
-        trajectoryEvents = parseTrajectoryWindow(path, text, start)
-          .filter(row => !prevState.exportOnly || row.event?.kind !== 'assistant_final');
-        trajectoryOffset = window.newOffset;
-        pendingTail = window.pendingTail;
+      trajectoryFileIdentity = currentIdentity;
+      if (stat.size > trajectoryOffset) {
+        const scan = scanRawLinesFromFd(fd, {
+          startOffset: trajectoryOffset,
+          fileSize: stat.size,
+          maxWindowBytes: DOUBAO_DRAIN_MAX_WINDOW_BYTES,
+          maxLineBytes: DOUBAO_MAX_LINE_BYTES,
+          skipFirstLine: skipTrajectoryTail,
+          onLine: (rawLine, lineStart) => {
+            if (rawLine.length === 0) return;
+            const parsed = parseTrajectoryLine(path, rawLine, lineStart);
+            if (!parsed) return;
+            if ('userRow' in parsed) {
+              trajectoryEvents.push({ userRow: parsed.userRow, start: lineStart });
+              return;
+            }
+            if (!prevState.exportOnly || parsed.kind !== 'assistant_final') {
+              trajectoryEvents.push({ event: parsed, start: lineStart });
+            }
+          },
+          onOversizedLine: (lineStart, _lineEnd, rawBytes) => {
+            logger.warn(`[doubao-transcript] skipping oversized trajectory line (${rawBytes} bytes) at ${path}:${lineStart}`);
+          },
+        });
+        if (scan.skippedFirstLine) skipTrajectoryTail = false;
+        if (scan.oversizedTruncatedMidLine) skipTrajectoryTail = true;
+        trajectoryOffset = scan.newOffset;
+        pendingTail = scan.pendingTail;
       }
+    } catch (err) {
+      logger.warn(`[doubao-transcript] trajectory drain failed for ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      closeSync(fd);
     }
-  } catch (err) {
-    logger.warn(`[doubao-transcript] trajectory drain failed for ${path}: ${err instanceof Error ? err.message : String(err)}`);
+  } else if (trajectoryOpen.missing) {
+    if (trajectoryOffset > 0 || trajectoryFileIdentity !== undefined) {
+      trajectoryOffset = 0;
+      trajectoryFileIdentity = undefined;
+      skipTrajectoryTail = false;
+      trajectoryReset = true;
+    }
+  } else {
+    logger.warn(`[doubao-transcript] trajectory drain failed for ${path}: ${trajectoryOpen.error instanceof Error ? trajectoryOpen.error.message : String(trajectoryOpen.error)}`);
   }
+
+  // Drop cross-generation association state when either native log truncated,
+  // vanished, or was replaced by a new inode so old offsets/turnIds/digests
+  // cannot poison the new generation.
+  const anyReset = assignmentReset || trajectoryReset;
+  const prevParkedUserRow = trajectoryReset ? undefined : prevState.parkedUserRow;
+  const prevSectionRowWait = assignmentReset ? undefined : prevState.sectionRowWait;
+  const prevUserRowsMatch = anyReset ? false : prevState.userRowsMatch;
 
   // ── pair the two streams against queue-owned open turns ──────────────────
   const events: CodexBridgeEvent[] = [];
-  const nowMs = ctx.nowMs ?? Date.now();
   const sectionText = (section: ParsedAssignmentSection) => normaliseRequestText(section.event!.text);
-  const startedRequests = [...(prevState.startedRequests ?? [])];
+  const startedRequests = anyReset ? [] : [...prevState.startedRequests];
   const noteStarted = (section: ParsedAssignmentSection) => {
     startedRequests.push(requestDigest(sectionText(section)));
     if (startedRequests.length > STARTED_REQUESTS_KEPT) startedRequests.shift();
@@ -1334,8 +1836,8 @@ export function drainDoubaoTranscript(
     for (const [text, rows] of rowsByText) {
       const sectionCount = texts.filter(candidate => candidate === text).length;
       const firstSection = orderedSections.find(section => sectionText(section) === text)!;
-      const hasParkedRow = rows.some(index => trajectoryEvents[index]!.start === prevState.parkedUserRow?.offset);
-      const ambiguousOldRow = prevState.userRowsMatch === true
+      const hasParkedRow = rows.some(index => trajectoryEvents[index]!.start === prevParkedUserRow?.offset);
+      const ambiguousOldRow = prevUserRowsMatch
         && startedRequests.includes(requestDigest(text))
         && rows.length === 1 && sectionCount === 1 && !hasParkedRow;
       if (ambiguousOldRow) ambiguousOldRowAt.set(firstSection.start, rows[0]!);
@@ -1356,7 +1858,7 @@ export function drainDoubaoTranscript(
   // restore native occurrence order before emitting to the FIFO attribution
   // queue. Partial mappings stay in file order and use the bounded wait below.
   const parkedSection = mappedRows.findIndex(index => index !== undefined
-    && trajectoryEvents[index]!.start === prevState.parkedUserRow?.offset);
+    && trajectoryEvents[index]!.start === prevParkedUserRow?.offset);
   if (parkedSection > 0 && mappedRows.every(index => index !== undefined)) {
     const order = [parkedSection, ...orderedSections.map((_, index) => index).filter(index => index !== parkedSection)];
     orderedSections = order.map(index => orderedSections[index]!);
@@ -1368,7 +1870,7 @@ export function drainDoubaoTranscript(
     sectionRowAt.push(at);
   }
 
-  const userRowsMatch = prevState.userRowsMatch === true || sectionRowAt.length > 0;
+  const userRowsMatch = prevUserRowsMatch || sectionRowAt.length > 0;
   let parkedUserRow: DoubaoBridgeDrainState['parkedUserRow'];
   let sectionRowWait: DoubaoBridgeDrainState['sectionRowWait'];
   let holdSectionsFrom: number | undefined;
@@ -1376,8 +1878,8 @@ export function drainDoubaoTranscript(
     if (!userRowsMatch || sectionRowAt[sectionIndex] !== undefined) return false;
     const section = orderedSections[sectionIndex]!;
     const waitKey = section.start;
-    const previous = prevState.sectionRowWait?.assignmentOffset === waitKey
-      ? prevState.sectionRowWait : undefined;
+    const previous = prevSectionRowWait?.assignmentOffset === waitKey
+      ? prevSectionRowWait : undefined;
     const sinceMs = previous?.sinceMs ?? nowMs;
     if (nowMs - sinceMs > SECTION_ROW_WAIT_MS) return false;
     sectionRowWait = { assignmentOffset: waitKey, sinceMs };
@@ -1412,7 +1914,7 @@ export function drainDoubaoTranscript(
         nextUser++;
         continue;
       }
-      const alreadyParked = prevState.parkedUserRow?.offset === start;
+      const alreadyParked = prevParkedUserRow?.offset === start;
       const completeOwner = ctx.nativeInputOwner?.(userRow, true);
       const fingerprintOwner = ctx.nativeInputOwner?.(userRow, false);
       const completeOwned = completeOwner !== undefined || ctx.ownsNativeInput?.(userRow) === true;
@@ -1420,15 +1922,15 @@ export function drainDoubaoTranscript(
         && !startedRequests.includes(requestDigest(userRow));
       if (!hasOwner && (alreadyParked || nextUser >= orderedSections.length)
         && (completeOwned || fingerprintOwned)) {
-        const sinceMs = alreadyParked ? prevState.parkedUserRow!.sinceMs : nowMs;
+        const sinceMs = alreadyParked ? prevParkedUserRow!.sinceMs : nowMs;
         if (nowMs - sinceMs <= PARKED_USER_ROW_MAX_MS) {
           // The native row is already known to be the queue's next request.
           // Later sections for successors do not let us skip its answer.
           const owner = completeOwner ?? (fingerprintOwned ? fingerprintOwner : undefined)
-            ?? (alreadyParked && prevState.parkedUserRow?.turnId ? {
-              turnId: prevState.parkedUserRow.turnId,
-              ...(prevState.parkedUserRow.dispatchAttempt !== undefined
-                ? { dispatchAttempt: prevState.parkedUserRow.dispatchAttempt } : {}),
+            ?? (alreadyParked && prevParkedUserRow?.turnId ? {
+              turnId: prevParkedUserRow.turnId,
+              ...(prevParkedUserRow.dispatchAttempt !== undefined
+                ? { dispatchAttempt: prevParkedUserRow.dispatchAttempt } : {}),
             } : undefined);
           parkedUserRow = { offset: start, sinceMs, ...(owner ?? {}) };
           trajectoryOffset = start;
@@ -1451,9 +1953,9 @@ export function drainDoubaoTranscript(
       hasOwner = true;
     }
     if (!hasOwner) {
-      if (trailingIncomplete) {
-        // The input heading already exists but its body has not flushed yet.
-        // Re-read this segment once the fingerprint can establish its owner.
+      if (trailingIncomplete || assignmentTruncatedByWindow) {
+        // The input heading exists or more assignment bytes remain past this
+        // window cap. Pause trajectory here so the next drain can pair them.
         trajectoryOffset = start;
         break;
       }
@@ -1484,22 +1986,42 @@ export function drainDoubaoTranscript(
   else if (trailingIncomplete) assignmentOffset = trailingIncomplete.start;
   else assignmentOffset = assignmentWindowEnd;
 
+  const nextState: DoubaoBridgeDrainState = {
+    ...(prevState.exportOnly ? { exportOnly: true } : {}),
+    assignmentOffset,
+    trajectoryOffset,
+    ...(skipTrajectoryTail ? { skipTrajectoryTail: true } : {}),
+    ...(parkedUserRow ? { parkedUserRow } : {}),
+    ...(userRowsMatch ? { userRowsMatch: true } : {}),
+    ...(sectionRowWait ? { sectionRowWait } : {}),
+    ...(startedRequests.length > 0 ? { startedRequests } : {}),
+  };
+  if (assignmentFileIdentity !== undefined) {
+    Object.defineProperty(nextState, 'assignmentFileIdentity', {
+      value: assignmentFileIdentity,
+      enumerable: false,
+      configurable: true,
+      writable: false,
+    });
+  }
+  if (trajectoryFileIdentity !== undefined) {
+    Object.defineProperty(nextState, 'trajectoryFileIdentity', {
+      value: trajectoryFileIdentity,
+      enumerable: false,
+      configurable: true,
+      writable: false,
+    });
+  }
+
   return {
     events,
     // The shared cursor must advance whenever EITHER file grows. Trajectory
     // activity dominates, but a user-only append (turn just submitted) must not
-    // be re-drained on the next tick either; take the max of the two frontiers.
-    newOffset: Math.max(trajectoryOffset, fromOffset),
+    // be re-drained on the next tick either; take the max of the two frontiers
+    // unless a trajectory reset (truncation/inode replacement) established a
+    // brand-new lower frontier.
+    newOffset: trajectoryReset ? trajectoryOffset : Math.max(trajectoryOffset, safeFromOffset),
     pendingTail,
-    state: {
-      ...(prevState.exportOnly ? { exportOnly: true } : {}),
-      assignmentOffset,
-      trajectoryOffset,
-      ...(skipTrajectoryTail ? { skipTrajectoryTail: true } : {}),
-      ...(parkedUserRow ? { parkedUserRow } : {}),
-      ...(userRowsMatch ? { userRowsMatch: true } : {}),
-      ...(sectionRowWait ? { sectionRowWait } : {}),
-      ...(startedRequests.length > 0 ? { startedRequests } : {}),
-    },
+    state: nextState,
   };
 }
