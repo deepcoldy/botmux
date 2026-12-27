@@ -18,6 +18,7 @@ import { readFleetState, mutateFleetState } from '../src/core/fleet-state-store.
 import { resolveTopicIndexSpec, waitFleetOnline } from '../src/core/fleet-runtime.js';
 import { sessionTempDir } from '../src/core/session-temp.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { waitForFileContent, waitForJson } from './helpers/wait-for-json.js';
 import { pathToFileURL } from 'node:url';
 import { readTopicStatus } from '../src/services/topic-search/status.js';
 
@@ -1449,8 +1450,8 @@ setInterval(() => {}, 1000);
     expect(pidAlive(proc.pid)).toBe(true);
     killLater(proc.pid);
     // It really executed OUR command (not a botmux entry module).
-    expect(await waitFor(() => existsSync(marker))).toBe(true);
-    expect(readFileSync(marker, 'utf-8').trim()).toBe(String(proc.pid));
+    const markerBody = await waitForFileContent(marker, { timeoutMs: 5_000, intervalMs: 50 });
+    expect(markerBody.trim()).toBe(String(proc.pid));
     await sup.stopAll();
   });
 
@@ -1515,9 +1516,8 @@ setInterval(() => {}, 1000);
       statePath, distDir: fakeDist(root, STAY), daemonEnv: poisoned, cwd: root, log: () => {},
     });
     sup.start([svc]);
-    await waitFor(() => existsSync(dump));
+    const seen = await waitForJson<Record<string, string>>(dump, { timeoutMs: 5_000, intervalMs: 50 });
     killLater(readFleetState(statePath)?.procs[0]?.pid);
-    const seen = JSON.parse(readFileSync(dump, 'utf-8')) as Record<string, string>;
 
     for (const key of [
       'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'BOTMUX_WORKFLOW',
@@ -1595,9 +1595,8 @@ setInterval(() => {}, 1000);
       statePath, distDir: fakeDist(root, DUMPER), daemonEnv: base, cwd: root, log: () => {},
     });
     sup.start([{ name: 'botmux-0', appId: 'cli_a', botIndex: 0 }]);
-    await waitFor(() => existsSync(dump));
+    const seen = await waitForJson<Record<string, string>>(dump, { timeoutMs: 5_000, intervalMs: 50 });
     killLater(readFleetState(statePath)?.procs[0]?.pid);
-    const seen = JSON.parse(readFileSync(dump, 'utf-8')) as Record<string, string>;
     // Passed through untouched — NOT scrubbed. If this ever starts failing, the
     // external scrub has leaked onto our own members.
     expect(seen.CODEX_HOME).toBe('/bot/home');
@@ -1653,9 +1652,9 @@ setInterval(() => {}, 1000);
       statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {},
     });
     sup.start([svc]);
-    await waitFor(() => existsSync(dump));
+    const seenCwd = await waitForFileContent(dump, { timeoutMs: 5_000, intervalMs: 50 });
     killLater(readFleetState(statePath)?.procs[0]?.pid);
-    expect(readFileSync(dump, 'utf-8').trim()).toBe(realpathSync(workdir));
+    expect(seenCwd.trim()).toBe(realpathSync(workdir));
     await sup.stopAll();
   });
 

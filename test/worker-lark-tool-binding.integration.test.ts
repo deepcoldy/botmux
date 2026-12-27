@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -8,6 +8,7 @@ import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { larkToolPrompt } from '../src/core/lark-tool-binding.js';
 import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
+import { waitForJson } from './helpers/wait-for-json.js';
 const headlessId = 'hl_11111111-1111-4111-8111-111111111111';
 const headlessChat = `headless_${headlessId}`;
 
@@ -52,11 +53,13 @@ it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real Trae worker pin
       backendType:'tmux', prompt:'', larkAppId:'cli_current_app', larkAppSecret:'', sandbox:false,
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true, larkToolBinding: true } : {}),
       env:{PATH:botBin + ':' + process.env.PATH} });
-    const deadline = Date.now()+60_000;
-    while (!existsSync(output) && child.exitCode === null && Date.now()<deadline) await new Promise(r=>setTimeout(r,50));
-    expect(existsSync(output),logs).toBe(true);
-    const result = JSON.parse(readFileSync(output,'utf8'));
-    expect(result.status,result.err).toBe(0);
+    const result = await waitForJson<{ status: number | null; out: string; err: string; path: string }>(output, {
+      timeoutMs: 60_000,
+      intervalMs: 50,
+      stopWhen: () => child.exitCode !== null,
+      diagnostics: () => logs,
+    });
+    expect(result.status, result.err).toBe(0);
     expect(result.out).toBe('cli_current_app');
     expect(result.path.split(':')[0]).toContain('cli-identity');
   } finally {
@@ -125,10 +128,14 @@ setInterval(()=>{},1000);
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', larkToolBinding,
       env: { PATH: `${botBin}:${process.env.PATH}`, LARKSUITE_CLI_APP_ID: 'cli_wrong' } });
-    const deadline = Date.now() + WORKER_RESULT_WAIT_MS;
-    while (!existsSync(output) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
-    expect(existsSync(output), logs).toBe(true);
-    const result = JSON.parse(readFileSync(output, 'utf8'));
+    const result = await waitForJson<{
+      status: number | null; out: string; err: string; path: string; hasAppSecret: boolean; hasUserToken: boolean;
+    }>(output, {
+      timeoutMs: WORKER_RESULT_WAIT_MS,
+      intervalMs: 50,
+      stopWhen: () => child.exitCode !== null,
+      diagnostics: () => logs,
+    });
     expect(result.status, result.err).toBe(0);
     const isBound = larkToolBinding !== false;
     expect(result.out, JSON.stringify(result)).toBe(isBound ? 'cli_current_app' : 'cli_wrong');
@@ -173,10 +180,12 @@ setInterval(()=>{},1000);
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', locale: 'zh', larkToolBinding: true,
       triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] },
       env: { PATH: `${botBin}:${process.env.PATH}` } });
-    const deadline = Date.now() + WORKER_RESULT_WAIT_MS;
-    while (!existsSync(output) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
-    expect(existsSync(output), logs).toBe(true);
-    const { prompt } = JSON.parse(readFileSync(output, 'utf8'));
+    const { prompt } = await waitForJson<{ prompt: string }>(output, {
+      timeoutMs: WORKER_RESULT_WAIT_MS,
+      intervalMs: 50,
+      stopWhen: () => child.exitCode !== null,
+      diagnostics: () => logs,
+    });
     expect(prompt).toContain('lark-cli 固定使用当前机器人的应用 cli_current_app');
     expect(prompt).toContain('默认以 bot 身份调用');
     expect(prompt).toContain('--as user');
@@ -251,11 +260,19 @@ process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true } : {}),
       sandboxPaths: { readOnly: [join(root, 'bot-bin')] },
       env: { PATH: `${join(root, 'bot-bin')}:${process.env.PATH}`, LARKSUITE_CLI_APP_ID: 'cli_wrong' } });
-    const deadline = Date.now() + WORKER_RESULT_WAIT_MS;
-    while (!existsSync(output) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
-    expect(existsSync(output), logs).toBe(true);
-    const result = JSON.parse(readFileSync(output, 'utf8'));
-    for (const mode of ['direct', 'sh', 'bash']) {
+    const result = await waitForJson<{
+      direct: { status: number | null; out: string; err: string };
+      sh: { status: number | null; out: string; err: string };
+      bash: { status: number | null; out: string; err: string };
+      path: string;
+      binding: string;
+    }>(output, {
+      timeoutMs: WORKER_RESULT_WAIT_MS,
+      intervalMs: 50,
+      stopWhen: () => child.exitCode !== null,
+      diagnostics: () => logs,
+    });
+    for (const mode of ['direct', 'sh', 'bash'] as const) {
       expect(result[mode], `${mode}: ${logs}`).toEqual({ status: 0, out: 'bot-bin|cli_current_app', err: '' });
     }
     expect(result.path.split(':')[0]).toBe('/run/sbxbin');

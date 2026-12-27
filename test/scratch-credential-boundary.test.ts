@@ -26,11 +26,12 @@ afterEach(() => {
 function lateSecretsReport(ghostData: boolean, symlinkedBotmux = false) {
   const base = freshBase();
   const run = runInPrivateMountNs(`
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { prepareScratchSandbox } from './src/adapters/backend/scratch-sandbox.js';
 import { enumerateScratchSecretPaths } from './src/adapters/backend/scratch-credentials.js';
+import { waitForJson } from './test/helpers/wait-for-json.js';
 const base = ${JSON.stringify(base)};
 const ghostData = ${JSON.stringify(ghostData)};
 const symlinkedBotmux = ${JSON.stringify(symlinkedBotmux)};
@@ -102,13 +103,17 @@ late(probes.oauthClaimsLate, 'late-secret');
 late(probes.vcAuthLate, 'late-secret');
 late(probes.otherIdentityLate, 'late-secret');
 writeFileSync(join(sbx.outbox, 'go'), '');
-const deadline = Date.now() + 20_000;
-while (Date.now() < deadline && !existsSync(join(sbx.outbox, 'report.json'))) await new Promise(r => setTimeout(r, 100));
-const report = existsSync(join(sbx.outbox, 'report.json')) ? JSON.parse(readFileSync(join(sbx.outbox, 'report.json'), 'utf8')) : null;
-const exited = new Promise(r => { if (child.exitCode !== null || child.signalCode !== null) r(); else child.once('exit', r); });
-child.kill('SIGKILL');
-await exited;
-sbx.cleanup();
+let report = null;
+try {
+  report = await waitForJson(join(sbx.outbox, 'report.json'), { timeoutMs: 20_000, intervalMs: 100 });
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+} finally {
+  const exited = new Promise(r => { if (child.exitCode !== null || child.signalCode !== null) r(); else child.once('exit', r); });
+  child.kill('SIGKILL');
+  await exited;
+  sbx.cleanup();
+}
 console.log(JSON.stringify({ report, hostBotmuxAfterPrepare }));
 `, { timeoutMs: 90_000 });
   const { report, hostBotmuxAfterPrepare } = lastJsonLine<{ report: Record<string, string> | null; hostBotmuxAfterPrepare: string[] | null }>(run);

@@ -37,6 +37,7 @@ import {
 } from '../src/setup/ensure-zmx.js';
 
 import { selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
+import { waitForFileContent } from './helpers/wait-for-json.js';
 
 const execFileSyncMock = vi.mocked(execFileSync);
 const tempDirs: string[] = [];
@@ -60,35 +61,6 @@ function makeExecutableShell(name: 'fish' | 'sh'): string {
   writeFileSync(shellPath, '#!/bin/sh\nexit 0\n');
   chmodSync(shellPath, 0o755);
   return shellPath;
-}
-
-function waitForFileContent(path: string, expected: string, timeoutMs: number): Promise<void> {
-  const startedAt = Date.now();
-  let lastObserved = '<missing>';
-  return new Promise((resolve, reject) => {
-    const poll = () => {
-      try {
-        const value = readFileSync(path, 'utf8');
-        lastObserved = JSON.stringify(value);
-        if (value === expected) {
-          resolve();
-          return;
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-          lastObserved = `<read error: ${err instanceof Error ? err.message : String(err)}>`;
-        }
-      }
-      if (Date.now() - startedAt >= timeoutMs) {
-        reject(new Error(
-          `Timed out waiting for ${path} to contain ${JSON.stringify(expected)}; last observed ${lastObserved}`,
-        ));
-        return;
-      }
-      setTimeout(poll, 10);
-    };
-    poll();
-  });
 }
 
 function waitForExit(
@@ -771,7 +743,7 @@ describe('zmx backend pure helpers', () => {
     // The outer 12s test deadline leaves roughly 2s for assertions and cleanup.
     const exitPromise = waitForExit(child, 10_000);
     try {
-      await waitForFileContent(readyPath, `${readyNonce}\n`, 5000);
+      await waitForFileContent(readyPath, `${readyNonce}\n`, { timeoutMs: 5000, intervalMs: 10 });
       writeFileSync(releaseTempPath, `${releaseToken}\n`, { mode: 0o600, flag: 'wx' });
       renameSync(releaseTempPath, releasePath);
       const result = await exitPromise;

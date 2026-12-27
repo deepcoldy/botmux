@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSyncTsEvalWithRepoImports, tsRunnerPrefix, tsEvalArgs } from './helpers/ts-runner.js';
+import { waitForJson } from './helpers/wait-for-json.js';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -299,10 +300,10 @@ describe('runGroupJoinCommand', () => {
       runGroupJoinCommand(`${process.execPath} ${script} ${output}`, {
         larkAppId: 'cli_app', chatId: 'oc_join', operatorOpenId: 'ou_op',
       });
-      const deadline = Date.now() + 10_000;
-      while (!existsSync(output) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
-      await new Promise(r => setTimeout(r, 50));
-      const got = JSON.parse(readFileSync(output, 'utf-8'));
+      const got = await waitForJson<{
+        input: Record<string, unknown>;
+        env: Record<string, string | undefined>;
+      }>(output, { timeoutMs: 10_000, intervalMs: 50 });
       expect(got.input).toMatchObject({ event: 'chat.bot_added', larkAppId: 'cli_app', chatId: 'oc_join', operatorOpenId: 'ou_op' });
       expect(got.env).toMatchObject({
         BOTMUX_HOOK_EVENT: 'chat.bot_added',

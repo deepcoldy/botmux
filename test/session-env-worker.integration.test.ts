@@ -14,31 +14,13 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { spawnBunScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
+import { waitForJson } from './helpers/wait-for-json.js';
 
 const hasTmux = process.platform === 'linux' && spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0;
 const backends = [
   ...(hasTmux ? ['tmux'] : []),
   ...(process.env.BOTMUX_HC_TEST_BIN ? ['hc'] : []),
 ] as const;
-
-// The fake CLI writes the report with writeFileSync: truncate-create makes the
-// path exist before the bytes land. Waiting on existsSync() and then parsing
-// synchronously hits that empty window under the tmux backend (JSON Parse
-// error: Unexpected EOF). Poll until the content is a complete JSON object —
-// same race and same fix as strict-env-worker.integration.test.ts (#2386).
-async function waitForJsonReport(path: string, timeoutMs: number): Promise<Record<string, unknown> | null> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const body = readFileSync(path, 'utf8');
-      if (body.length > 0) return JSON.parse(body) as Record<string, unknown>;
-    } catch {
-      // Not created yet / empty truncate window / partially written JSON — keep polling.
-    }
-    if (Date.now() >= deadline) return null;
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-}
 
 describe('session env overlay reaches the CLI through a real worker', () => {
   // Drive one real worker against the fake CLI. reportDelayMs > 0 makes the fake
@@ -111,8 +93,12 @@ setTimeout(() => {}, 30000);
         envFingerprint: 'fp-session-env-test',
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none',
       });
-      const seen = await waitForJsonReport(report, 25_000);
-      if (!seen) throw new Error(`fake CLI did not publish its report; worker=${JSON.stringify({ pid: worker.pid, connected: worker.connected, exitCode: worker.exitCode, signalCode: worker.signalCode })}\n${diagnostics}`);
+      const seen = await waitForJson<Record<string, unknown>>(report, {
+        timeoutMs: 25_000,
+        intervalMs: 50,
+        stopWhen: () => worker.exitCode !== null || worker.signalCode !== null,
+        diagnostics: () => `worker=${JSON.stringify({ pid: worker.pid, connected: worker.connected, exitCode: worker.exitCode, signalCode: worker.signalCode })}\n${diagnostics}`,
+      });
       expect(seen.HOST_KEPT, diagnostics).toBe('kept');
       expect(seen.SET_BY_LAYER).toBe('layer-value');
       expect(seen.LEAKED_HOST_TOKEN).toBeNull();
