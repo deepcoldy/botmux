@@ -922,4 +922,45 @@ describe('TurnSendLedger hardening: round-3 state-overlap boundaries', () => {
       expect(path).toBeDefined();
     });
   });
+
+  it('read() returns undefined when the record vanishes between existence check and read', async () => {
+    await withLedger(async (ledger) => {
+      const key = { ...baseKey, turnId: SETTLE_TURN };
+      await ledger.execute(key, 'final', 'body', async () => 'om_old');
+      const spy = vi.spyOn(ledger as unknown as {
+        existingPath: (k: typeof key) => string | undefined;
+      }, 'existingPath').mockImplementationOnce(function (this: TurnSendLedger, k) {
+        rmSync(this.recordPath(k), { force: true });
+        return this.recordPath(k);
+      });
+      try {
+        expect(ledger.read(key)).toBeUndefined();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  it('normal settle reports silent (not unknown failure) when the receipt vanishes in an ENOENT race', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      const key = { ...baseKey, turnId: SETTLE_TURN };
+      await ledger.execute(key, 'final', 'body', async () => 'om_old');
+      const session = {
+        sessionId: baseKey.sessionId, larkAppId: baseKey.larkAppId, chatId: 'oc_execution',
+        scheduledRun: { taskId: 'abcdef12', runId: 'run', turnId: SETTLE_TURN },
+      } as never;
+      const spy = vi.spyOn(TurnSendLedger.prototype as unknown as {
+        existingPath: (k: typeof key) => string | undefined;
+      }, 'existingPath').mockImplementationOnce(function (this: TurnSendLedger, k) {
+        rmSync(this.recordPath(k), { force: true });
+        return this.recordPath(k);
+      });
+      try {
+        const result = settleScheduledSend(dataDir, session, SETTLE_TURN);
+        expect(result.state).toBe('silent');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
 });
