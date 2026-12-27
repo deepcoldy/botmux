@@ -13,7 +13,12 @@ class Socket extends EventEmitter {
   ack(index = this.sent.length - 1, errcode = 0) { this.receive({headers:this.sent[index].headers,errcode}); }
 }
 const transports: WecomTransport[] = [];
-afterEach(async () => { for (const transport of transports.splice(0)) await transport.stop(); vi.useRealTimers(); });
+const originalFetch = globalThis.fetch;
+afterEach(async () => {
+  globalThis.fetch = originalFetch;
+  for (const transport of transports.splice(0)) await transport.stop();
+  vi.useRealTimers();
+});
 /**
  * Attach a rejection handler now and assert after the triggering event. Bun's
  * `expect(promise).rejects` waits for the promise where it is called, so creating
@@ -190,5 +195,416 @@ describe('WeCom native transport', () => {
     await expect(started).rejects.toThrow('authentication rejected');
     expect(terminal).toHaveBeenCalledExactlyOnceWith('authentication_failed');
     await expect(transport.replyStream('r',{id:'s',content:'界'.repeat(7000),finish:true})).rejects.toThrow('20480');
+  });
+
+  describe('topic access token singleflight & safe auth retry', () => {
+    const jsonResponse = (payload: unknown) => ({ json: async () => payload }) as unknown as Response;
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    };
+
+    it('merges concurrent cold-start topicAccessToken calls into a single get_token request', async () => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      const tokenGate = deferred<Response>();
+      let tokenCalls = 0;
+      const usedTokens: string[] = [];
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          return tokenGate.promise;
+        }
+        usedTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return jsonResponse({ errcode: 0, post_id: `p-${usedTokens.length}` });
+      }) as typeof fetch;
+
+      const calls = [1, 2, 3, 4, 5].map(i => transport.topicRequest('send_reply', { n: i }));
+      // Yield a microtask so all concurrent callers reach topicAccessToken before resolving get_token.
+      await Promise.resolve();
+      expect(tokenCalls).toBe(1);
+
+      tokenGate.resolve(jsonResponse({ access_token: 'tok-sf-1', expires_in: 7200 }));
+      const results = await Promise.all(calls);
+
+      expect(tokenCalls).toBe(1);
+      expect(usedTokens).toEqual(['tok-sf-1', 'tok-sf-1', 'tok-sf-1', 'tok-sf-1', 'tok-sf-1']);
+      expect(results).toHaveLength(5);
+    });
+
+    it('clears inflight token promise after failure so subsequent calls can recover', async () => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      const firstGate = deferred<Response>();
+      let tokenCalls = 0;
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          if (tokenCalls === 1) return firstGate.promise;
+          return jsonResponse({ access_token: 'tok-recovered', expires_in: 7200 });
+        }
+        return jsonResponse({ errcode: 0, token: new URL(url).searchParams.get('access_token') });
+      }) as typeof fetch;
+
+      const p1 = transport.topicRequest('send_reply', { n: 1 }).catch(e => e);
+      const p2 = transport.topicRequest('send_reply', { n: 2 }).catch(e => e);
+      await Promise.resolve();
+      expect(tokenCalls).toBe(1);
+
+      firstGate.resolve(jsonResponse({ errcode: 40013, errmsg: 'bad bot' }));
+      expect(await p1).toBeInstanceOf(Error);
+      expect(await p2).toBeInstanceOf(Error);
+
+      const ok = await transport.topicRequest<{ errcode: number; token: string }>('send_reply', { n: 3 });
+      expect(tokenCalls).toBe(2);
+      expect(ok).toEqual({ errcode: 0, token: 'tok-recovered' });
+    });
+
+    it('stop clears cached topicToken and prevents stale inflight token from repopulating cache', async () => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      const staleGate = deferred<Response>();
+      let tokenCalls = 0;
+      const usedTokens: string[] = [];
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          if (tokenCalls === 1) return staleGate.promise;
+          return jsonResponse({ access_token: `tok-${tokenCalls}`, expires_in: 7200 });
+        }
+        usedTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return jsonResponse({ errcode: 0 });
+      }) as typeof fetch;
+
+      // Start an inflight get_token, then stop() before it resolves.
+      const beforeStop = transport.topicRequest('send_reply', { phase: 'before' });
+      await Promise.resolve();
+      expect(tokenCalls).toBe(1);
+      await transport.stop();
+
+      // Even after the stale inflight resolves, cache must stay clean so next call fetches a fresh token.
+      staleGate.resolve(jsonResponse({ access_token: 'tok-stale', expires_in: 7200 }));
+      await beforeStop;
+
+      await transport.topicRequest('send_reply', { phase: 'after' });
+      expect(tokenCalls).toBe(2);
+      expect(usedTokens).toEqual(['tok-stale', 'tok-2']);
+
+      // Cached token must also be cleared on stop().
+      await transport.stop();
+      await transport.topicRequest('send_reply', { phase: 'after-second-stop' });
+      expect(tokenCalls).toBe(3);
+      expect(usedTokens.at(-1)).toBe('tok-3');
+    });
+
+    it.each([40014, 42001, 40001])('invalidates stale token and retries once on explicit auth rejection %i', async errcode => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      let tokenCalls = 0;
+      const topicTokens: string[] = [];
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          return jsonResponse({ access_token: `tok-${tokenCalls}`, expires_in: 7200 });
+        }
+        const tok = new URL(url).searchParams.get('access_token') ?? '';
+        topicTokens.push(tok);
+        if (tok === 'tok-1') return jsonResponse({ errcode, errmsg: 'token invalid or expired' });
+        return jsonResponse({ errcode: 0, post_id: 'post-ok' });
+      }) as typeof fetch;
+
+      const postId = await transport.sendTopicPost('topic-1', 'hello');
+      expect(postId).toBe('post-ok');
+      expect(tokenCalls).toBe(2);
+      expect(topicTokens).toEqual(['tok-1', 'tok-2']);
+
+      // Subsequent request reuses the refreshed cached token without extra get_token call.
+      await transport.sendTopicPost('topic-1', 'second');
+      expect(tokenCalls).toBe(2);
+      expect(topicTokens).toEqual(['tok-1', 'tok-2', 'tok-2']);
+    });
+
+    it('retries auth rejection at most once even if the refreshed token is also rejected', async () => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      let tokenCalls = 0;
+      let topicCalls = 0;
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          return jsonResponse({ access_token: `tok-${tokenCalls}`, expires_in: 7200 });
+        }
+        topicCalls += 1;
+        return jsonResponse({ errcode: 40014, errmsg: 'still invalid' });
+      }) as typeof fetch;
+
+      const res = await transport.topicRequest<{ errcode?: number }>('send_post', { topic_id: 't', content: 'x' });
+      expect(res.errcode).toBe(40014);
+      expect(tokenCalls).toBe(2);
+      expect(topicCalls).toBe(2);
+    });
+
+    it('does not evict a newly refreshed token when a concurrent request with the old token fails later', async () => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      let tokenCalls = 0;
+      const req1Gate = deferred<Response>();
+      const req2Gate = deferred<Response>();
+      const bothSent = deferred<void>();
+      const topicTokens: string[] = [];
+
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          return jsonResponse({ access_token: `tok-${tokenCalls}`, expires_in: 7200 });
+        }
+        const tok = new URL(url).searchParams.get('access_token') ?? '';
+        topicTokens.push(tok);
+        if (topicTokens.length === 2) bothSent.resolve();
+        const body = JSON.parse(String(init?.body ?? '{}')) as { req?: number };
+        if (tok === 'tok-1') {
+          return body.req === 1 ? req1Gate.promise : req2Gate.promise;
+        }
+        return jsonResponse({ errcode: 0, req: body.req });
+      }) as typeof fetch;
+
+      // Both concurrent calls obtain tok-1 via singleflight.
+      const r1 = transport.topicRequest('send_reply', { req: 1 });
+      const r2 = transport.topicRequest('send_reply', { req: 2 });
+      await bothSent.promise;
+      expect(tokenCalls).toBe(1);
+      expect(topicTokens).toEqual(['tok-1', 'tok-1']);
+
+      // r1 receives 42001 first, invalidates tok-1, refreshes to tok-2, and succeeds.
+      req1Gate.resolve(jsonResponse({ errcode: 42001, errmsg: 'expired' }));
+      expect(await r1).toEqual({ errcode: 0, req: 1 });
+      expect(tokenCalls).toBe(2);
+
+      // r2 receives 42001 later with stale tok-1; it must NOT clear tok-2 or call get_token again.
+      req2Gate.resolve(jsonResponse({ errcode: 42001, errmsg: 'expired' }));
+      expect(await r2).toEqual({ errcode: 0, req: 2 });
+      expect(tokenCalls).toBe(2);
+      expect(topicTokens).toEqual(['tok-1', 'tok-1', 'tok-2', 'tok-2']);
+    });
+
+    it('never retries non-auth rejections or uncertain delivery failures (network, non-JSON, timeout)', async () => {
+      const transport = new WecomTransport({ botId: 'bot', secret: 'secret' });
+      transports.push(transport);
+      let tokenCalls = 0;
+      let topicCalls = 0;
+      let mode: 'business' | 'network' | 'non-json' | 'timeout' = 'business';
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/aibot/get_token')) {
+          tokenCalls += 1;
+          return jsonResponse({ access_token: 'tok-stable', expires_in: 7200 });
+        }
+        topicCalls += 1;
+        if (mode === 'business') return jsonResponse({ errcode: 45009, errmsg: 'rate limited' });
+        if (mode === 'network') throw new Error('ECONNRESET');
+        if (mode === 'non-json') return { json: async () => { throw new SyntaxError('bad json'); } } as unknown as Response;
+        const abortErr = new Error('aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }) as typeof fetch;
+
+      const biz = await transport.topicRequest<{ errcode?: number }>('send_post', { topic_id: 't', content: 'a' });
+      expect(biz.errcode).toBe(45009);
+      expect(topicCalls).toBe(1);
+      expect(tokenCalls).toBe(1);
+
+      mode = 'network';
+      const netErr = await transport.sendTopicPost('t', 'b').catch(e => e);
+      expect(netErr).toBeInstanceOf(WecomDeliveryUncertainError);
+      expect(topicCalls).toBe(2);
+      expect(tokenCalls).toBe(1);
+
+      mode = 'non-json';
+      const jsonErr = await transport.sendTopicPost('t', 'c').catch(e => e);
+      expect(jsonErr).toBeInstanceOf(WecomDeliveryUncertainError);
+      expect(topicCalls).toBe(3);
+      expect(tokenCalls).toBe(1);
+
+      mode = 'timeout';
+      const timeoutErr = await transport.sendTopicPost('t', 'd').catch(e => e);
+      expect(timeoutErr).toBeInstanceOf(WecomDeliveryUncertainError);
+      expect(topicCalls).toBe(4);
+      expect(tokenCalls).toBe(1);
+    });
+  });
+
+  describe('stale socket callback isolation & heartbeat send error protection', () => {
+    it('ignores delayed send error callback from a previous socket after reconnect', async () => {
+      vi.useFakeTimers();
+      let delayedSendCb: ((error?: Error) => void) | undefined;
+      const sockets: Socket[] = [];
+      const onError = vi.fn();
+
+      const transport = new WecomTransport({
+        botId: 'bot',
+        secret: 'secret',
+        onError,
+        ackTimeoutMs: 200,
+        heartbeatMs: 1000,
+        reconnectMs: 10,
+        socketFactory: () => {
+          const socket = new Socket();
+          if (sockets.length === 0) {
+            const origSend = socket.send.bind(socket);
+            socket.send = (data: string, cb?: (error?: Error) => void) => {
+              const parsed = JSON.parse(data);
+              if (parsed.cmd === 'aibot_send_msg') {
+                socket.sent.push(parsed);
+                delayedSendCb = cb;
+                return;
+              }
+              origSend(data, cb);
+            };
+          }
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
+      transports.push(transport);
+
+      const started = transport.start();
+      sockets[0].emit('open');
+      sockets[0].ack();
+      await started;
+
+      // Queue a send on socket[0] whose send callback is delayed.
+      const oldSend = transport.send('group', 'old-msg').catch(e => e);
+      expect(delayedSendCb).toBeTypeOf('function');
+
+      // socket[0] drops and reconnects to socket[1].
+      sockets[0].close();
+      expect(await oldSend).toBeInstanceOf(WecomDeliveryUncertainError);
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sockets).toHaveLength(2);
+      sockets[1].emit('open');
+      sockets[1].ack();
+
+      // Enqueue a fresh send on the newly authenticated socket[1].
+      const newSend = transport.send('group', 'new-msg');
+      expect(sockets[1].sent).toHaveLength(2);
+
+      // Now the stale socket[0] fires its delayed send error callback.
+      delayedSendCb!(new Error('stale socket EPIPE'));
+
+      // The new socket's queued request must survive and resolve cleanly on ACK.
+      sockets[1].ack();
+      await expect(newSend).resolves.toBeUndefined();
+    });
+
+    it('ignores synchronous send throw after socket has already been replaced or closed', async () => {
+      vi.useFakeTimers();
+      const sockets: Socket[] = [];
+      const transport = new WecomTransport({
+        botId: 'bot',
+        secret: 'secret',
+        ackTimeoutMs: 200,
+        heartbeatMs: 1000,
+        reconnectMs: 10,
+        socketFactory: () => {
+          const socket = new Socket();
+          if (sockets.length === 0) {
+            const origSend = socket.send.bind(socket);
+            socket.send = (data: string, cb?: (error?: Error) => void) => {
+              const parsed = JSON.parse(data);
+              if (parsed.cmd === 'aibot_send_msg') {
+                // Close triggers failAll and clears this.socket before throwing.
+                socket.close();
+                throw new Error('socket closed mid-send');
+              }
+              origSend(data, cb);
+            };
+          }
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+      });
+      transports.push(transport);
+
+      const started = transport.start();
+      sockets[0].emit('open');
+      sockets[0].ack();
+      await started;
+
+      const failed = await transport.send('group', 'boom').catch(e => e);
+      expect(failed).toBeInstanceOf(WecomDeliveryUncertainError);
+
+      await vi.advanceTimersByTimeAsync(10);
+      sockets[1].emit('open');
+      sockets[1].ack();
+      const next = transport.send('group', 'after-recover');
+      sockets[1].ack();
+      await expect(next).resolves.toBeUndefined();
+    });
+
+    it.each(['sync-throw', 'async-callback'] as const)(
+      'catches heartbeat ping send failure (%s) without crashing and triggers reconnect',
+      async failureMode => {
+        vi.useFakeTimers();
+        const sockets: Socket[] = [];
+        const onError = vi.fn();
+
+        const transport = new WecomTransport({
+          botId: 'bot',
+          secret: 'secret',
+          onError,
+          ackTimeoutMs: 200,
+          heartbeatMs: 100,
+          reconnectMs: 10,
+          socketFactory: () => {
+            const socket = new Socket();
+            if (sockets.length === 0) {
+              const origSend = socket.send.bind(socket);
+              socket.send = (data: string, cb?: (error?: Error) => void) => {
+                const parsed = JSON.parse(data);
+                if (parsed.cmd === 'ping') {
+                  if (failureMode === 'sync-throw') {
+                    throw new Error('ping sync write failed');
+                  }
+                  cb?.(new Error('ping async write failed'));
+                  return;
+                }
+                origSend(data, cb);
+              };
+            }
+            sockets.push(socket);
+            return socket as unknown as WebSocket;
+          },
+        });
+        transports.push(transport);
+
+        const started = transport.start();
+        sockets[0].emit('open');
+        sockets[0].ack();
+        await started;
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({
+          message: failureMode === 'sync-throw' ? 'ping sync write failed' : 'ping async write failed',
+        }));
+
+        await vi.advanceTimersByTimeAsync(10);
+        expect(sockets).toHaveLength(2);
+      },
+    );
   });
 });

@@ -31,6 +31,10 @@ export class WecomTopicPostRejectedError extends Error {
  *  stalled 连接会长期占住同帖串行链甚至整个 bridge lane；10s 对企微 API 足够。 */
 const WECOM_TOPIC_HTTP_TIMEOUT_MS = 10_000;
 
+/** 企微明确的前置鉴权拒绝码（网关前置鉴权即驳回，确定零写入）：
+ *  40001 不合法凭证、40014 不合法 access_token、42001 access_token 过期。 */
+const WECOM_TOPIC_TOKEN_REJECTED_ERRCODES = new Set([40001, 40014, 42001]);
+
 /** 带超时的 JSON POST。网络中断/超时/非 JSON 都按「结果不确定」抛出
  *  WecomDeliveryUncertainError：写操作可能已被服务端接受，调用方不得据此盲目重试。 */
 async function topicFetchJson(
@@ -117,6 +121,8 @@ export class WecomTransport {
     this.stopped = true;
     this.connectionState('disconnected');
     this.clearTimers();
+    this.topicToken = undefined;
+    this.topicTokenInflight = undefined;
     this.failAll(new Error('WeCom transport stopped'));
     this.startReject?.(new Error('WeCom transport stopped before authentication'));
     this.startResolve = undefined; this.startReject = undefined;
@@ -175,9 +181,20 @@ export class WecomTransport {
         this.connectionState('connected');
         this.startResolve?.(); this.startResolve = undefined; this.startReject = undefined;
         this.heartbeat = setInterval(() => {
+          if (this.socket !== socket || this.stopped) return;
           if (this.missedPongs.size >= 2) { socket.terminate(); return; }
           const pingId = `ping_${randomUUID()}`; this.missedPongs.add(pingId);
-          socket.send(JSON.stringify({cmd:'ping', headers:{req_id:pingId}}));
+          try {
+            socket.send(JSON.stringify({cmd:'ping', headers:{req_id:pingId}}), error => {
+              if (!error || this.socket !== socket || this.stopped) return;
+              this.error(error);
+              socket.terminate();
+            });
+          } catch (error) {
+            if (this.socket !== socket || this.stopped) return;
+            this.error(error);
+            socket.terminate();
+          }
         }, this.options.heartbeatMs ?? 30000);
         return;
       }
@@ -267,16 +284,25 @@ export class WecomTransport {
   }
   private dispatch(id: string): void {
     const job = this.queues.get(id)?.[0];
-    if (!job) return;
+    const socket = this.socket;
+    if (!job || !socket || this.stopped) return;
     job.timer = setTimeout(() => {
+      if (this.socket !== socket || this.stopped) return;
       // ACKs carry no sequence number. After timeout the whole queue must fail:
       // a late ACK cannot safely be attributed to a later update with the same req_id.
       const queue = this.queues.get(id); this.queues.delete(id);
       this.expiredReplyIds.add(id);
       for (const pending of queue ?? []) pending.reject(new WecomDeliveryUncertainError('WeCom reply acknowledgement timed out'));
     }, this.options.ackTimeoutMs ?? 10000);
-    try { this.socket!.send(JSON.stringify(job.frame), error => { if (error) { this.failAll(error); } }); }
-    catch (error) { this.failAll(error instanceof Error ? error : new Error(String(error))); }
+    try {
+      socket.send(JSON.stringify(job.frame), error => {
+        if (this.socket !== socket || this.stopped) return;
+        if (error) { this.failAll(error); }
+      });
+    } catch (error) {
+      if (this.socket !== socket || this.stopped) return;
+      this.failAll(error instanceof Error ? error : new Error(String(error)));
+    }
   }
   reply(message: WecomInboundMessage, text: string, options: {streamId?: string; finish?: boolean} = {}): Promise<void> {
     if (message.replyContext.topic) return this.replyToTopic(message.replyContext.topic, text);
@@ -344,32 +370,65 @@ export class WecomTransport {
     }
   }
   private topicToken?: {token: string; expiresAt: number};
+  private topicTokenInflight?: Promise<string>;
   /** Authenticated `aibot/topic/*` call; shared with the channel event handler. */
   async topicRequest<T = {errcode?: number; errmsg?: string}>(path: string, body: Record<string, unknown>): Promise<T> {
     const token = await this.topicAccessToken();
-    return topicFetchJson(
+    const data = await topicFetchJson(
       `https://qyapi.weixin.qq.com/cgi-bin/aibot/topic/${path}?access_token=${encodeURIComponent(token)}`,
       body,
-    ) as Promise<T>;
-  }
-  private async topicAccessToken(): Promise<string> {
-    if (this.topicToken && Date.now() < this.topicToken.expiresAt) return this.topicToken.token;
-    const time = Math.floor(Date.now() / 1000);
-    const nonce = randomBytes(8).toString('hex');
-    const signature = createHash('sha256')
-      .update(`${this.options.secret}${this.options.botId}${time}${nonce}`)
-      .digest('hex');
-    const data = await topicFetchJson('https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token', {
-      bot_id: this.options.botId, time, nonce, signature,
-    }, { uncertain: false }) as {access_token?: string; expires_in?: number; errcode?: number; errmsg?: string};
-    if (!data.access_token) {
-      throw new Error(`WeCom topic token rejected (${data.errcode ?? '?'}): ${data.errmsg ?? ''}`);
+    ) as {errcode?: number; errmsg?: string};
+    if (typeof data.errcode === 'number' && WECOM_TOPIC_TOKEN_REJECTED_ERRCODES.has(data.errcode)) {
+      if (this.topicToken?.token === token) {
+        this.topicToken = undefined;
+      }
+      const refreshedToken = await this.topicAccessToken();
+      const retried = await topicFetchJson(
+        `https://qyapi.weixin.qq.com/cgi-bin/aibot/topic/${path}?access_token=${encodeURIComponent(refreshedToken)}`,
+        body,
+      ) as {errcode?: number; errmsg?: string};
+      if (typeof retried.errcode === 'number' && WECOM_TOPIC_TOKEN_REJECTED_ERRCODES.has(retried.errcode)) {
+        if (this.topicToken?.token === refreshedToken) {
+          this.topicToken = undefined;
+        }
+      }
+      return retried as T;
     }
-    this.topicToken = {
-      token: data.access_token,
-      expiresAt: Date.now() + ((data.expires_in ?? 7200) - 60) * 1000,
+    return data as T;
+  }
+  private topicAccessToken(): Promise<string> {
+    if (this.topicToken && Date.now() < this.topicToken.expiresAt) {
+      return Promise.resolve(this.topicToken.token);
+    }
+    if (this.topicTokenInflight) return this.topicTokenInflight;
+    let inflight: Promise<string> | undefined;
+    const run = async (): Promise<string> => {
+      const time = Math.floor(Date.now() / 1000);
+      const nonce = randomBytes(8).toString('hex');
+      const signature = createHash('sha256')
+        .update(`${this.options.secret}${this.options.botId}${time}${nonce}`)
+        .digest('hex');
+      const data = await topicFetchJson('https://qyapi.weixin.qq.com/cgi-bin/aibot/get_token', {
+        bot_id: this.options.botId, time, nonce, signature,
+      }, { uncertain: false }) as {access_token?: string; expires_in?: number; errcode?: number; errmsg?: string};
+      if (!data.access_token) {
+        throw new Error(`WeCom topic token rejected (${data.errcode ?? '?'}): ${data.errmsg ?? ''}`);
+      }
+      if (this.topicTokenInflight === inflight) {
+        this.topicToken = {
+          token: data.access_token,
+          expiresAt: Date.now() + ((data.expires_in ?? 7200) - 60) * 1000,
+        };
+      }
+      return data.access_token;
     };
-    return this.topicToken.token;
+    inflight = run().finally(() => {
+      if (this.topicTokenInflight === inflight) {
+        this.topicTokenInflight = undefined;
+      }
+    });
+    this.topicTokenInflight = inflight;
+    return inflight;
   }
   replyStream(requestId: string, stream: {id: string; content: string; finish: boolean}): Promise<void> {
     if (Buffer.byteLength(stream.content, 'utf8') > 20480) return Promise.reject(new Error('WeCom stream content exceeds 20480 UTF-8 bytes'));
