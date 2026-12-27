@@ -13,6 +13,8 @@ import { loadAllSessionsSnapshot } from './session-store.js';
 import { applySessionCommandAsHost } from './session-command-host.js';
 import { SESSION_ROW_MISSING_APP_ID, formatStoreHoldMessage, formatUnmigratedMessage } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
+import { CREDENTIAL_TOKEN_PATTERNS, redactJwtRuns } from '../core/credential-shapes.js';
+import { maskCredentialShapes } from '../core/stuck-page-catalog.js';
 
 export type WhiteboardScope = 'chat' | 'project' | 'custom';
 
@@ -49,12 +51,25 @@ export interface EnsureWhiteboardInput extends WhiteboardBindingInput {
 export interface WhiteboardSummary extends WhiteboardMeta {
   path: string;
   preview: string;
+  searchText: string;
   logCount: number;
+}
+
+export interface WhiteboardLogEntry {
+  kind: string;
+  at: string;
+  actor?: string;
+  to?: string;
+  content?: string;
 }
 
 const INDEX_VERSION = 1 as const;
 const DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const LOG_ARCHIVE_COUNT = 3;
+const DEFAULT_LOG_READ_LIMIT = 100;
+const MAX_LOG_READ_LIMIT = 500;
+const DEFAULT_SEARCH_TEXT_MAX_CHARS = 32_768;
+const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
 function positiveEnvInt(name: string, fallback: number): number {
   const n = Number(process.env[name]);
@@ -312,7 +327,45 @@ function touchWhiteboard(id: string): WhiteboardMeta {
   });
 }
 
-export function listWhiteboards(): WhiteboardSummary[] {
+function redactWhiteboardText(text: string): string {
+  let out = redactJwtRuns(text.replace(PRIVATE_KEY_BLOCK_RE, '[REDACTED]'));
+  for (const pattern of CREDENTIAL_TOKEN_PATTERNS) {
+    pattern.lastIndex = 0;
+    out = out.replace(pattern, '[REDACTED]');
+  }
+  return maskCredentialShapes(out);
+}
+
+function buildWhiteboardSearchText(redactedBoard: string, maxChars = DEFAULT_SEARCH_TEXT_MAX_CHARS): string {
+  return redactedBoard.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+}
+
+function normalizeLogReadLimit(limit?: number): number {
+  if (limit === undefined || typeof limit !== 'number' || Number.isNaN(limit)) return DEFAULT_LOG_READ_LIMIT;
+  if (limit <= 0) return 0;
+  if (!Number.isFinite(limit)) return MAX_LOG_READ_LIMIT;
+  return Math.min(Math.floor(limit), MAX_LOG_READ_LIMIT);
+}
+
+function parseWhiteboardLogLine(line: string): WhiteboardLogEntry | null {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.kind !== 'string' || !record.kind.trim()) return null;
+    return {
+      kind: record.kind,
+      at: typeof record.at === 'string' ? record.at : '',
+      ...(typeof record.actor === 'string' ? { actor: record.actor } : {}),
+      ...(typeof record.to === 'string' ? { to: record.to } : {}),
+      ...(typeof record.content === 'string' ? { content: record.content } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function listWhiteboards(opts?: { query?: string }): WhiteboardSummary[] {
   const index = readIndex();
   const ids = new Set([...Object.keys(index.boards)]);
   const root = whiteboardsRoot();
@@ -321,15 +374,44 @@ export function listWhiteboards(): WhiteboardSummary[] {
       if (entry.isDirectory() && entry.name !== '.index.lock') ids.add(entry.name);
     }
   } catch { /* ignore */ }
+  const query = opts?.query?.trim().toLowerCase() ?? '';
   const out: WhiteboardSummary[] = [];
   for (const id of ids) {
     const meta = syncMetaFromDisk(id, index.boards[id]);
     if (!meta) continue;
     const board = readWhiteboard(id, { allowDisabled: true, missingAsEmpty: true });
+    const redacted = redactWhiteboardText(board);
+    const preview = redacted.trim().slice(0, 500);
+    const searchText = buildWhiteboardSearchText(redacted);
+    if (query) {
+      const haystack = [
+        meta.title,
+        meta.id,
+        meta.scope,
+        meta.workingDir,
+        meta.chatId,
+        meta.createdFromSessionId,
+        searchText,
+      ].filter(Boolean).join('\n').toLowerCase();
+      if (!haystack.includes(query)) continue;
+    }
     const logCount = readLogLines(id).length;
-    out.push({ ...meta, path: whiteboardBoardPath(id), preview: board.trim().slice(0, 500), logCount });
+    out.push({ ...meta, path: whiteboardBoardPath(id), preview, searchText, logCount });
   }
   return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function readWhiteboardLogs(id: string, limit?: number): WhiteboardLogEntry[] {
+  const clean = safeId(id);
+  const maxEntries = normalizeLogReadLimit(limit);
+  if (maxEntries === 0) return [];
+  const lines = readLogLines(clean);
+  const entries: WhiteboardLogEntry[] = [];
+  for (let i = lines.length - 1; i >= 0 && entries.length < maxEntries; i--) {
+    const entry = parseWhiteboardLogLine(lines[i]!);
+    if (entry) entries.push(entry);
+  }
+  return entries;
 }
 
 export function readWhiteboard(id: string, opts?: { allowDisabled?: boolean; missingAsEmpty?: boolean }): string {
@@ -367,8 +449,13 @@ function readLogLines(id: string): string[] {
   return files
     .sort((a, b) => order(a) - order(b))
     .flatMap(file => {
-      try { return readFileSync(join(dir, file), 'utf-8').split('\n').filter(Boolean); }
-      catch { return []; }
+      try {
+        return readFileSync(join(dir, file), 'utf-8')
+          .split(/\r?\n/)
+          .filter(line => line.trim().length > 0);
+      } catch {
+        return [];
+      }
     });
 }
 

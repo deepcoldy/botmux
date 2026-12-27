@@ -5,6 +5,13 @@ import { previewMarkdownHtml } from './preview-markdown.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useDashboardLocale, useT } from './react-hooks.js';
 import { toast } from './toast.js';
+import {
+  buildWhiteboardSessionHref,
+  findWhiteboardRowSnippet,
+  getWhiteboardLocalCopy,
+  splitHighlightSegments,
+  type WhiteboardLocalCopy,
+} from './whiteboards-helpers.js';
 
 export interface WhiteboardRow {
   id: string;
@@ -13,9 +20,11 @@ export interface WhiteboardRow {
   larkAppId?: string;
   chatId?: string;
   workingDir?: string;
+  createdFromSessionId?: string;
   updatedAt: string;
   path: string;
   preview: string;
+  searchText?: string;
   logCount: number;
 }
 
@@ -29,7 +38,7 @@ export type WhiteboardTranslator = (key: string, params?: Record<string, string 
 type BoardViewMode = 'preview' | 'raw';
 
 interface GroupRow { chatId?: string; name?: string }
-interface SelectedBoard { id: string; content: string; row?: WhiteboardRow }
+interface SelectedBoard { id: string; content: string; row?: WhiteboardRow; createdFromSessionId?: string }
 type GroupNameMap = Map<string, string>;
 
 const FILTER_ALL = '__all__';
@@ -62,6 +71,7 @@ export function filterWhiteboards(
   names: GroupNameMap,
   filters: WhiteboardFilterOptions,
   localLabel: string,
+  loadedContents?: ReadonlyMap<string, string>,
 ): WhiteboardRow[] {
   const query = (filters.query ?? '').trim().toLowerCase();
   const scope = filters.scope && filters.scope !== FILTER_ALL ? filters.scope : '';
@@ -78,7 +88,10 @@ export function filterWhiteboards(
       row.scope,
       row.workingDir,
       row.chatId,
+      row.createdFromSessionId,
       row.preview,
+      row.searchText,
+      loadedContents?.get(row.id),
       gLabel,
     ].filter(Boolean).join('\n').toLowerCase();
     return haystack.includes(query);
@@ -116,7 +129,13 @@ async function loadSelectedBoard(id: string, rows: WhiteboardRow[]): Promise<Sel
   if (!sr.ok || typeof sb?.content !== 'string' || (sb.id != null && sb.id !== id)) {
     throw new Error('whiteboard_unavailable');
   }
-  return { id, content: sb.content, row: rows.find(r => r.id === id) };
+  const row = rows.find(r => r.id === id);
+  const createdFromSessionId = typeof sb?.createdFromSessionId === 'string' && sb.createdFromSessionId.trim()
+    ? sb.createdFromSessionId.trim()
+    : typeof sb?.meta?.createdFromSessionId === 'string' && sb.meta.createdFromSessionId.trim()
+      ? sb.meta.createdFromSessionId.trim()
+      : row?.createdFromSessionId;
+  return { id, content: sb.content, row, createdFromSessionId };
 }
 
 async function loadGroupNames(res: Response | null): Promise<GroupNameMap> {
@@ -133,11 +152,17 @@ async function loadGroupNames(res: Response | null): Promise<GroupNameMap> {
 function BoardItem(props: {
   row: WhiteboardRow;
   active: boolean;
+  searchQuery: string;
+  loadedContent?: string;
+  copy: WhiteboardLocalCopy;
   tr: WhiteboardTranslator;
   onSelect(id: string): void;
 }) {
-  const { row: r, tr } = props;
+  const { row: r, tr, copy } = props;
   const title = r.title || r.id;
+  const snippet = props.searchQuery.trim()
+    ? findWhiteboardRowSnippet(r, props.searchQuery, props.loadedContent)
+    : null;
   return (
     <a
       className={`wb-item${props.active ? ' active' : ''}`}
@@ -156,6 +181,38 @@ function BoardItem(props: {
           <span className="wb-id-text" title={r.id}>{r.id}</span>
         </div>
       </div>
+      {snippet ? (
+        <div
+          data-wb-match-snippet
+          style={{
+            fontSize: '11px',
+            lineHeight: 1.4,
+            color: 'var(--muted)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <span style={{ fontWeight: 650, marginRight: '4px' }}>{copy.bodyMatchLabel}:</span>
+          {splitHighlightSegments(snippet, props.searchQuery).map((seg, idx) => (
+            seg.match ? (
+              <mark
+                key={idx}
+                style={{
+                  background: 'color-mix(in srgb, var(--accent) 20%, transparent)',
+                  color: 'inherit',
+                  borderRadius: '3px',
+                  padding: '0 2px',
+                }}
+              >
+                {seg.text}
+              </mark>
+            ) : (
+              <span key={idx}>{seg.text}</span>
+            )
+          ))}
+        </div>
+      ) : null}
       <div className="wb-item-foot">
         <div className="wb-item-meta">
           <span>{formatWhiteboardRelTime(r.updatedAt, tr)}</span>
@@ -182,11 +239,12 @@ function Detail(props: {
   selected?: SelectedBoard;
   groupNames: GroupNameMap;
   viewMode: BoardViewMode;
+  copy: WhiteboardLocalCopy;
   tr: WhiteboardTranslator;
   onViewMode(mode: BoardViewMode): void;
   onDelete(): void;
 }) {
-  const { selected, tr, viewMode } = props;
+  const { selected, tr, viewMode, copy } = props;
   const renderedHtml = useMemo(
     () => (selected?.content ? previewMarkdownHtml(selected.content) : ''),
     [selected?.content],
@@ -201,6 +259,8 @@ function Detail(props: {
     : localLabel;
   const selectedTitle = selectedRow?.title || selected.id;
   const hasContent = selected.content.length > 0;
+  const sourceSessionId = (selected.createdFromSessionId ?? selectedRow?.createdFromSessionId ?? '').trim();
+  const sourceSessionHref = buildWhiteboardSessionHref(sourceSessionId);
 
   async function handleCopy(anchor: HTMLButtonElement): Promise<void> {
     if (!selected?.content) return;
@@ -228,6 +288,31 @@ function Detail(props: {
           value={selectedRow?.updatedAt ? formatWhiteboardRelTime(selectedRow.updatedAt, tr) : '-'}
         />
         <MetaCard label={tr('whiteboard.metaWorkingDir')} value={selectedRow?.workingDir ?? '-'} />
+        {sourceSessionHref ? (
+          <div className="wb-meta-card" title={sourceSessionId} style={{ gridColumn: '1 / -1' }}>
+            <span>{copy.sourceSession}</span>
+            <a
+              data-wb-session-link
+              href={sourceSessionHref}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                minWidth: 0,
+                color: 'var(--accent-strong, var(--accent))',
+                fontSize: '12.5px',
+                fontWeight: 680,
+                textDecoration: 'none',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <span>{copy.openSession}</span>
+              <code style={{ fontFamily: 'var(--mono)', fontSize: '11.5px', opacity: 0.85 }}>{sourceSessionId}</code>
+            </a>
+          </div>
+        ) : null}
       </div>
       <details className="wb-admin-info">
         <summary>{tr('whiteboard.adminInfo')}</summary>
@@ -324,15 +409,20 @@ export function WhiteboardsPage() {
   const tr = useT();
   // tr 是模块级稳定函数，切换语言后引用不变；memo 必须显式依赖 locale 才会重算文案。
   const locale = useDashboardLocale();
+  const copy = useMemo(() => getWhiteboardLocalCopy(locale), [locale]);
   const mountedRef = useRef(false);
+  const loadSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
   const [enabled, setEnabled] = useState(false);
   const [rows, setRows] = useState<WhiteboardRow[]>([]);
   const [groupNames, setGroupNames] = useState<GroupNameMap>(() => new Map());
+  const [loadedContents, setLoadedContents] = useState<Map<string, string>>(() => new Map());
   const [selected, setSelected] = useState<SelectedBoard | undefined>();
   const [selection, setSelection] = useState<{ id: string; loading: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SelectedBoard | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -362,8 +452,14 @@ export function WhiteboardsPage() {
   }, [rows, groupNames, localGroupLabel, tr]);
 
   const filteredRows = useMemo(
-    () => filterWhiteboards(rows, groupNames, { query: searchQuery, scope: scopeFilter, group: groupFilter }, localGroupLabel),
-    [rows, groupNames, searchQuery, scopeFilter, groupFilter, localGroupLabel],
+    () => filterWhiteboards(
+      rows,
+      groupNames,
+      { query: searchQuery, scope: scopeFilter, group: groupFilter },
+      localGroupLabel,
+      loadedContents,
+    ),
+    [rows, groupNames, searchQuery, scopeFilter, groupFilter, localGroupLabel, loadedContents],
   );
 
   const groups = useMemo(
@@ -379,56 +475,110 @@ export function WhiteboardsPage() {
     setGroupFilter(FILTER_ALL);
   }
 
-  useEffect(() => {
-    mountedRef.current = true;
-    const initialSelectedId = selectedIdFromHash();
+  function rememberLoadedContent(id: string, content: string): void {
+    setLoadedContents(prev => {
+      if (prev.get(id) === content) return prev;
+      const next = new Map(prev);
+      next.set(id, content);
+      return next;
+    });
+  }
 
-    async function load(): Promise<void> {
-      setLoading(true);
-      try {
-        const [whiteboardsRes, groupsRes] = await Promise.all([
-          fetch('/api/whiteboards'),
-          fetch('/api/groups').catch(() => null),
-        ]);
-        const body = await whiteboardsRes.json().catch(() => ({}));
-        if (!whiteboardsRes.ok) throw new Error(body?.error ?? `HTTP ${whiteboardsRes.status}`);
-        const nextGroupNames = await loadGroupNames(groupsRes);
-        const nextRows: WhiteboardRow[] = Array.isArray(body.whiteboards) ? body.whiteboards : [];
-        if (!mountedRef.current) return;
-        setEnabled(body.enabled === true);
-        setRows(nextRows);
-        setGroupNames(nextGroupNames);
-        if (initialSelectedId) void selectBoard(initialSelectedId, nextRows);
-        setError(null);
-      } catch (err) {
-        if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (mountedRef.current) setLoading(false);
-      }
-    }
-
-    void load();
-    return () => {
-      mountedRef.current = false;
-      selectionSeqRef.current += 1;
-    };
-  }, []);
-
-  async function selectBoard(id: string, knownRows = rows): Promise<void> {
+  async function selectBoard(id: string, knownRows = rows, opts?: { preserveCurrent?: boolean }): Promise<void> {
     const seq = ++selectionSeqRef.current;
-    setSelected(undefined);
-    setSelection({ id, loading: true });
-    window.history.replaceState(null, '', `#/whiteboards/${encodeURIComponent(id)}`);
+    if (!opts?.preserveCurrent) {
+      setSelected(undefined);
+      setSelection({ id, loading: true });
+      window.history.replaceState(null, '', `#/whiteboards/${encodeURIComponent(id)}`);
+    }
     try {
       const next = await loadSelectedBoard(id, knownRows);
       if (mountedRef.current && selectionSeqRef.current === seq) {
         setSelected(next);
         setSelection(null);
+        rememberLoadedContent(id, next.content);
       }
     } catch {
-      if (mountedRef.current && selectionSeqRef.current === seq) setSelection({ id, loading: false });
+      if (mountedRef.current && selectionSeqRef.current === seq) {
+        if (opts?.preserveCurrent) throw new Error('whiteboard_unavailable');
+        setSelection({ id, loading: false });
+      }
     }
   }
+
+  async function loadBoards(opts?: { initial?: boolean; targetSelectedId?: string }): Promise<void> {
+    const seq = ++loadSeqRef.current;
+    const isInitial = opts?.initial === true;
+    if (isInitial) {
+      setLoading(true);
+    } else {
+      setRefreshing(true);
+      setRefreshError(null);
+    }
+    try {
+      const [whiteboardsRes, groupsRes] = await Promise.all([
+        fetch('/api/whiteboards'),
+        fetch('/api/groups').catch(() => null),
+      ]);
+      const body = await whiteboardsRes.json().catch(() => ({}));
+      if (!whiteboardsRes.ok) throw new Error(body?.error ?? `HTTP ${whiteboardsRes.status}`);
+      const nextGroupNames = await loadGroupNames(groupsRes);
+      const nextRows: WhiteboardRow[] = Array.isArray(body.whiteboards) ? body.whiteboards : [];
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      setEnabled(body.enabled === true);
+      setRows(nextRows);
+      setGroupNames(nextGroupNames);
+      setError(null);
+      setRefreshError(null);
+      const activeId = opts?.targetSelectedId ?? selection?.id ?? selected?.id;
+      if (activeId) {
+        if (isInitial) {
+          void selectBoard(activeId, nextRows);
+        } else if (nextRows.some(r => r.id === activeId)) {
+          try {
+            await selectBoard(activeId, nextRows, { preserveCurrent: Boolean(selected && selected.id === activeId) });
+          } catch (detailErr) {
+            if (mountedRef.current && loadSeqRef.current === seq) {
+              const detailMsg = detailErr instanceof Error ? detailErr.message : String(detailErr);
+              const errText = copy.refreshFailed(detailMsg);
+              setRefreshError(errText);
+              toast(errText, { kind: 'error' });
+            }
+          }
+        } else {
+          setSelected(undefined);
+          setSelection(null);
+          window.history.replaceState(null, '', '#/whiteboards');
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isInitial || error !== null) {
+        setError(msg);
+      } else {
+        const errText = copy.refreshFailed(msg);
+        setRefreshError(errText);
+        toast(errText, { kind: 'error' });
+      }
+    } finally {
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        if (isInitial) setLoading(false);
+        else setRefreshing(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const initialSelectedId = selectedIdFromHash();
+    void loadBoards({ initial: true, targetSelectedId: initialSelectedId });
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      selectionSeqRef.current += 1;
+    };
+  }, []);
 
   async function deleteBoard(): Promise<void> {
     if (!deleteTarget) return;
@@ -439,6 +589,12 @@ export function WhiteboardsPage() {
       if (!r.ok || body.ok === false) throw new Error(body?.error ?? `HTTP ${r.status}`);
       if (!mountedRef.current) return;
       setRows(cur => cur.filter(r => r.id !== deleteTarget.id));
+      setLoadedContents(prev => {
+        if (!prev.has(deleteTarget.id)) return prev;
+        const next = new Map(prev);
+        next.delete(deleteTarget.id);
+        return next;
+      });
       if (selected?.id === deleteTarget.id) {
         setSelected(undefined);
         window.history.replaceState(null, '', '#/whiteboards');
@@ -472,7 +628,20 @@ export function WhiteboardsPage() {
     return (
       <section className="page whiteboards-page">
         {heading()}
-        <p className="hint-warn">{tr('whiteboard.loadFailed', { error })}</p>
+        <div style={{ display: 'grid', gap: '10px', justifyItems: 'start' }}>
+          <p className="hint-warn">{tr('whiteboard.loadFailed', { error })}</p>
+          <button
+            type="button"
+            className="wb-copy-btn"
+            data-wb-refresh
+            disabled={refreshing}
+            aria-busy={refreshing}
+            aria-label={copy.refreshAria}
+            onClick={() => void loadBoards({ initial: true, targetSelectedId: selectedIdFromHash() })}
+          >
+            {refreshing ? copy.refreshing : copy.refresh}
+          </button>
+        </div>
       </section>
     );
   }
@@ -492,54 +661,107 @@ export function WhiteboardsPage() {
       <div className="wb-split">
         <section className="overview-block wb-list-block">
           <div className="wb-list-panel">
-            {rows.length > 0 ? (
-              <div className="wb-list-filters">
-                <input
-                  type="search"
-                  className="wb-search-input"
-                  data-wb-search
-                  value={searchQuery}
-                  placeholder={tr('whiteboard.searchPlaceholder')}
-                  aria-label={tr('whiteboard.searchAria')}
-                  onChange={ev => setSearchQuery(ev.currentTarget.value)}
-                />
-                <div className="wb-filter-row">
-                  <DropdownMenu<string>
-                    className="wb-filter-dropdown"
-                    ariaLabel={tr('whiteboard.filterScopeAria')}
-                    label={scopeOptions.find(o => o.value === scopeFilter)?.label ?? tr('whiteboard.allScopes')}
-                    value={scopeFilter}
-                    options={scopeOptions}
-                    onChange={setScopeFilter}
-                  />
-                  <DropdownMenu<string>
-                    className="wb-filter-dropdown"
-                    ariaLabel={tr('whiteboard.filterGroupAria')}
-                    label={groupOptions.find(o => o.value === groupFilter)?.label ?? tr('whiteboard.allGroups')}
-                    value={groupFilter}
-                    options={groupOptions}
-                    onChange={setGroupFilter}
-                    searchable
-                    searchPlaceholder={tr('whiteboard.searchGroupPlaceholder')}
-                  />
-                </div>
-                {hasActiveFilter ? (
-                  <div className="wb-filter-meta">
-                    <span>{tr('whiteboard.filterSummary', { shown: filteredRows.length, total: rows.length })}</span>
-                    <button type="button" className="wb-filter-reset" data-wb-reset-filters onClick={resetFilters}>
-                      {tr('whiteboard.resetFilters')}
-                    </button>
-                  </div>
-                ) : null}
+            <div className="wb-list-filters">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                }}
+              >
+                <span
+                  data-wb-result-count
+                  style={{ color: 'var(--muted)', fontSize: '11.5px', fontWeight: 600 }}
+                >
+                  {hasActiveFilter
+                    ? copy.filteredCount(filteredRows.length, rows.length)
+                    : copy.listCount(rows.length)}
+                </span>
+                <button
+                  type="button"
+                  className="wb-filter-reset"
+                  data-wb-refresh
+                  disabled={refreshing}
+                  aria-busy={refreshing}
+                  aria-label={copy.refreshAria}
+                  onClick={() => void loadBoards()}
+                >
+                  {refreshing ? copy.refreshing : copy.refresh}
+                </button>
               </div>
-            ) : null}
+              {refreshError ? (
+                <p className="hint-warn" data-wb-refresh-error role="alert">
+                  {refreshError}
+                </p>
+              ) : null}
+              {rows.length > 0 ? (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                    <input
+                      type="search"
+                      className="wb-search-input"
+                      data-wb-search
+                      value={searchQuery}
+                      placeholder={copy.searchPlaceholder}
+                      aria-label={tr('whiteboard.searchAria')}
+                      style={{ flex: '1 1 auto' }}
+                      onChange={ev => setSearchQuery(ev.currentTarget.value)}
+                      onKeyDown={ev => {
+                        if (ev.key === 'Escape' && searchQuery) setSearchQuery('');
+                      }}
+                    />
+                    {searchQuery.length > 0 ? (
+                      <button
+                        type="button"
+                        className="wb-filter-reset"
+                        data-wb-search-clear
+                        aria-label={copy.clearSearch}
+                        title={copy.clearSearch}
+                        onClick={() => setSearchQuery('')}
+                      >
+                        ×
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="wb-filter-row">
+                    <DropdownMenu<string>
+                      className="wb-filter-dropdown"
+                      ariaLabel={tr('whiteboard.filterScopeAria')}
+                      label={scopeOptions.find(o => o.value === scopeFilter)?.label ?? tr('whiteboard.allScopes')}
+                      value={scopeFilter}
+                      options={scopeOptions}
+                      onChange={setScopeFilter}
+                    />
+                    <DropdownMenu<string>
+                      className="wb-filter-dropdown"
+                      ariaLabel={tr('whiteboard.filterGroupAria')}
+                      label={groupOptions.find(o => o.value === groupFilter)?.label ?? tr('whiteboard.allGroups')}
+                      value={groupFilter}
+                      options={groupOptions}
+                      onChange={setGroupFilter}
+                      searchable
+                      searchPlaceholder={tr('whiteboard.searchGroupPlaceholder')}
+                    />
+                  </div>
+                  {hasActiveFilter ? (
+                    <div className="wb-filter-meta">
+                      <span>{tr('whiteboard.filterSummary', { shown: filteredRows.length, total: rows.length })}</span>
+                      <button type="button" className="wb-filter-reset" data-wb-reset-filters onClick={resetFilters}>
+                        {copy.clearFilters}
+                      </button>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
             {rows.length === 0 ? (
               <p className="empty wb-empty">{tr('whiteboard.emptyList')}</p>
             ) : groups.length === 0 ? (
-              <div className="wb-empty-filtered">
-                <p className="empty wb-empty">{tr('whiteboard.filterEmpty')}</p>
-                <button type="button" className="wb-filter-reset" onClick={resetFilters}>
-                  {tr('whiteboard.resetFilters')}
+              <div className="wb-empty-filtered" data-wb-empty-filtered>
+                <p className="empty wb-empty">{copy.filterEmptyHint}</p>
+                <button type="button" className="wb-filter-reset" data-wb-empty-reset onClick={resetFilters}>
+                  {copy.clearFilters}
                 </button>
               </div>
             ) : groups.map(g => (
@@ -556,6 +778,9 @@ export function WhiteboardsPage() {
                       key={r.id}
                       row={r}
                       active={(selection?.id ?? selected?.id) === r.id}
+                      searchQuery={searchQuery}
+                      loadedContent={loadedContents.get(r.id)}
+                      copy={copy}
                       tr={tr}
                       onSelect={id => void selectBoard(id)}
                     />
@@ -577,6 +802,7 @@ export function WhiteboardsPage() {
                 selected={selected}
                 groupNames={groupNames}
                 viewMode={viewMode}
+                copy={copy}
                 tr={tr}
                 onViewMode={setViewMode}
                 onDelete={() => { if (selected) setDeleteTarget(selected); }}
