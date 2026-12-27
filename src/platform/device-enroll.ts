@@ -305,8 +305,8 @@ function retryAfterMs(response: DeviceHttpResponse): number {
   return 2_000;
 }
 
-function abortError(): DeviceProtocolError {
-  return new DeviceProtocolError('设备注册已取消', 'aborted');
+function abortError(message = '设备注册已取消'): DeviceProtocolError {
+  return new DeviceProtocolError(message, 'aborted');
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -939,10 +939,54 @@ export async function clearStoredDeviceCredentials(
  * converge in one hop; a small bound blocks theoretical refresh ping-pong. */
 const MAX_FOREIGN_JOURNAL_DEPTH = 2;
 
+async function withDeviceFileLock<T>(
+  filePath: string,
+  fn: () => Promise<T>,
+  options: { maxWaitMs: number; signal?: AbortSignal },
+): Promise<T> {
+  if (options.signal?.aborted) {
+    throw abortError('设备续期已取消');
+  }
+  let entered = false;
+  try {
+    return await withFileLock(
+      filePath,
+      async () => {
+        if (options.signal?.aborted) {
+          throw abortError('设备续期已取消');
+        }
+        entered = true;
+        return await fn();
+      },
+      {
+        maxWaitMs: options.maxWaitMs,
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+    );
+  } catch (error) {
+    if (!entered && options.signal?.aborted) {
+      throw abortError('设备续期已取消');
+    }
+    throw error;
+  }
+}
+
+function matchesOriginalCredential(
+  latest: DeviceCredentials | null,
+  original: DeviceCredentials,
+): latest is DeviceCredentials {
+  return latest !== null
+    && latest.refreshToken === original.refreshToken
+    && latest.issuer === original.issuer;
+}
+
 export async function refreshStoredDeviceCredentials(
   options: StoredDeviceRefreshOptions = {},
   foreignJournalDepth = 0,
 ): Promise<DeviceCredentials> {
+  if (options.signal?.aborted) {
+    throw abortError('设备续期已取消');
+  }
   const pathOptions: DeviceCredentialPathOptions = {
     ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
     ...(options.filePath !== undefined ? { filePath: options.filePath } : {}),
@@ -952,7 +996,7 @@ export async function refreshStoredDeviceCredentials(
     throw new DeviceCredentialError('本机没有 desktop device 凭证，请先注册', 'invalid_file');
   }
   const filePath = deviceCredentialsPath(pathOptions);
-  const outcome = await withFileLock(filePath, async (): Promise<
+  const outcome = await withDeviceFileLock(filePath, async (): Promise<
     | { kind: 'credentials'; value: DeviceCredentials }
     | {
         kind: 'conflict';
@@ -978,6 +1022,17 @@ export async function refreshStoredDeviceCredentials(
       );
     }
 
+    if (options.signal?.aborted) {
+      throw abortError('设备续期已取消');
+    }
+
+    const client = (options.createClient ?? ((issuer: string) => new DeviceEnrollmentClient(issuer)))(
+      current.issuer,
+    );
+    if (normalizeDeviceIssuer(client.issuer) !== current.issuer) {
+      throw new DeviceCredentialError('设备续期客户端 issuer 与已固定平台不一致', 'issuer_mismatch');
+    }
+
     const requestId = current.pendingRefreshRequestId
       ?? (options.requestIdFactory ?? generateRefreshRequestId)();
     if (!/^[a-zA-Z0-9._:-]{16,128}$/.test(requestId)) {
@@ -994,6 +1049,11 @@ export async function refreshStoredDeviceCredentials(
         'invalid_file',
       );
     }
+
+    if (options.signal?.aborted) {
+      throw abortError('设备续期已取消');
+    }
+
     if (!current.pendingRefreshRequestId) {
       writeDeviceCredentials({
         issuer: current.issuer,
@@ -1009,12 +1069,6 @@ export async function refreshStoredDeviceCredentials(
       });
     }
 
-    const client = (options.createClient ?? ((issuer: string) => new DeviceEnrollmentClient(issuer)))(
-      current.issuer,
-    );
-    if (normalizeDeviceIssuer(client.issuer) !== current.issuer) {
-      throw new DeviceCredentialError('设备续期客户端 issuer 与已固定平台不一致', 'issuer_mismatch');
-    }
     try {
       const rotated = await refreshWithBoundedReplay(client, current, requestId, startedAt, options);
       return {
@@ -1037,7 +1091,7 @@ export async function refreshStoredDeviceCredentials(
       }
       throw error;
     }
-  }, { maxWaitMs: 45_000 });
+  }, { maxWaitMs: 45_000, signal: options.signal });
 
   if (outcome.kind === 'credentials') return outcome.value;
 
@@ -1046,42 +1100,55 @@ export async function refreshStoredDeviceCredentials(
   // send the losing old refresh again: after the server replay window that
   // would become replay_expired and revoke the device.
   await (options.sleep ?? defaultSleep)(250, options.signal);
-  const reread = await withFileLock(filePath, async (): Promise<
+  const reread = await withDeviceFileLock(filePath, async (): Promise<
     | { kind: 'credentials'; value: DeviceCredentials }
     | { kind: 'foreign_journal' }
+    | { kind: 'journal_depth_exceeded' }
+    | { kind: 'cleared' }
     | { kind: 'blocked'; error: DeviceProtocolError }
   > => {
     const latest = readDeviceCredentials(pathOptions);
-    if (
-      latest
-      && (latest.refreshToken !== outcome.original.refreshToken
-        || latest.issuer !== outcome.original.issuer)
-    ) {
+    if (!latest) {
+      return { kind: 'cleared' };
+    }
+    if (!matchesOriginalCredential(latest, outcome.original)) {
       return { kind: 'credentials', value: latest };
     }
     if (
-      latest?.pendingRefreshRequestId
+      latest.pendingRefreshRequestId
       && latest.pendingRefreshRequestId !== outcome.requestId
     ) {
+      if (foreignJournalDepth >= MAX_FOREIGN_JOURNAL_DEPTH) {
+        // Prevent endless multi-process journal thrash from replaying forever
+        // inside the same lock after verifying the on-disk credential still
+        // belongs to the original token and issuer.
+        if (matchesOriginalCredential(latest, outcome.original) && !latest.refreshRecoveryRequired) {
+          writeRefreshRecoveryRequired(latest, pathOptions, options.now);
+        }
+        return { kind: 'journal_depth_exceeded' };
+      }
       // A newer local process durably journaled the server-winning key but
       // crashed before publishing the response. The normal refresh path will
       // replay exactly that journal once and converge on the same token bytes.
       return { kind: 'foreign_journal' };
     }
-    if (latest) writeRefreshRecoveryRequired(latest, pathOptions, options.now);
-    return { kind: 'blocked', error: outcome.error };
-  }, { maxWaitMs: 15_000 });
-  if (reread.kind === 'credentials') return reread.value;
-  if (reread.kind === 'foreign_journal') {
-    if (foreignJournalDepth >= MAX_FOREIGN_JOURNAL_DEPTH) {
-      // Prevent endless multi-process journal thrash from replaying forever.
-      const latest = readDeviceCredentials(pathOptions);
-      if (latest) writeRefreshRecoveryRequired(latest, pathOptions, options.now);
-      throw new DeviceProtocolError(
-        `设备续期 journal 切换超过 ${MAX_FOREIGN_JOURNAL_DEPTH} 次仍未收敛；已停止自动续期，请重新注册`,
-        'invalid_response',
-      );
+    if (matchesOriginalCredential(latest, outcome.original) && !latest.refreshRecoveryRequired) {
+      writeRefreshRecoveryRequired(latest, pathOptions, options.now);
     }
+    return { kind: 'blocked', error: outcome.error };
+  }, { maxWaitMs: 15_000, signal: options.signal });
+
+  if (reread.kind === 'credentials') return reread.value;
+  if (reread.kind === 'cleared') {
+    throw new DeviceCredentialError('本机设备凭证已被移除', 'invalid_file');
+  }
+  if (reread.kind === 'journal_depth_exceeded') {
+    throw new DeviceProtocolError(
+      `设备续期 journal 切换超过 ${MAX_FOREIGN_JOURNAL_DEPTH} 次仍未收敛；已停止自动续期，请重新注册`,
+      'invalid_response',
+    );
+  }
+  if (reread.kind === 'foreign_journal') {
     return await refreshStoredDeviceCredentials(options, foreignJournalDepth + 1);
   }
   throw new DeviceProtocolError(

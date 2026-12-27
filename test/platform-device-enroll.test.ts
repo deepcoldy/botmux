@@ -2,7 +2,17 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readDeviceCredentials, writeDeviceCredentials } from '../src/platform/device.js';
+import {
+  DeviceCredentialError,
+  deviceCredentialsPath,
+  readDeviceCredentials,
+  writeDeviceCredentials,
+} from '../src/platform/device.js';
+import {
+  FileLockTimeoutError,
+  withFileLock,
+  withFileLockSync,
+} from '../src/utils/file-lock.js';
 import {
   DeviceEnrollmentClient,
   DeviceProtocolError,
@@ -525,5 +535,441 @@ describe('desktop device enrollment protocol client', () => {
     await expect(expiredClient.waitForEnrollment({
       grantId: 'g', pollSecret: 'p', expiresAt: 1_800_000_010_000,
     })).rejects.toMatchObject({ code: 'enrollment_expired' });
+  });
+
+  it('does not persist a pending refresh journal when aborted before refresh and still refreshes after 50s', async () => {
+    const homeDir = tempHome();
+    let now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir, now: () => new Date(now) });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const createClient = vi.fn();
+    let caught: unknown;
+    try {
+      await refreshStoredDeviceCredentials({
+        homeDir,
+        now: () => new Date(now),
+        signal: preAborted.signal,
+        requestIdFactory: () => '00000000-0000-4000-8000-0000000000a1',
+        createClient,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(DeviceProtocolError);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect(createClient).not.toHaveBeenCalled();
+
+    const afterPreAbort = readDeviceCredentials({ homeDir });
+    expect(afterPreAbort).toMatchObject({ accessToken: 'a1', refreshToken: 'r1' });
+    expect(afterPreAbort?.pendingRefreshRequestId).toBeUndefined();
+    expect(afterPreAbort?.pendingRefreshStartedAt).toBeUndefined();
+    expect(afterPreAbort?.refreshRecoveryRequired).toBeUndefined();
+
+    // Advance well past the 50s safe replay window; a healthy device must still refresh.
+    now += 60_000;
+    const refresh = vi.fn(async () => ({
+      accessToken: 'a2',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r2',
+      deviceExp: 1_900_000_000_000,
+    }));
+    const rotated = await refreshStoredDeviceCredentials({
+      homeDir,
+      now: () => new Date(now),
+      requestIdFactory: () => '00000000-0000-4000-8000-0000000000a2',
+      createClient: issuer => ({ issuer, refresh }),
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(rotated).toMatchObject({ accessToken: 'a2', refreshToken: 'r2' });
+    expect(rotated.pendingRefreshRequestId).toBeUndefined();
+    expect(rotated.refreshRecoveryRequired).toBeUndefined();
+  });
+
+  it('aborts while waiting for the device lock without leaving a phantom journal', async () => {
+    const homeDir = tempHome();
+    let now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir, now: () => new Date(now) });
+
+    const filePath = deviceCredentialsPath({ homeDir });
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>(resolve => { releaseLock = resolve; });
+    let lockHeld!: () => void;
+    const lockReady = new Promise<void>(resolve => { lockHeld = resolve; });
+
+    const holder = withFileLock(filePath, async () => {
+      lockHeld();
+      await lockGate;
+    });
+    await lockReady;
+
+    const controller = new AbortController();
+    const createClient = vi.fn();
+    const waiting = refreshStoredDeviceCredentials({
+      homeDir,
+      now: () => new Date(now),
+      signal: controller.signal,
+      requestIdFactory: () => '00000000-0000-4000-8000-0000000000a3',
+      createClient,
+    });
+    setTimeout(() => controller.abort(), 30);
+
+    let caught: unknown;
+    try {
+      await waiting;
+    } catch (error) {
+      caught = error;
+    }
+    releaseLock();
+    await holder;
+
+    expect(caught).toBeInstanceOf(DeviceProtocolError);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect(createClient).not.toHaveBeenCalled();
+    const stored = readDeviceCredentials({ homeDir });
+    expect(stored?.pendingRefreshRequestId).toBeUndefined();
+    expect(stored?.pendingRefreshStartedAt).toBeUndefined();
+
+    // Advance past 50s and verify the next refresh succeeds cleanly.
+    now += 60_000;
+    const refresh = vi.fn(async () => ({
+      accessToken: 'a2',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r2',
+      deviceExp: 1_900_000_000_000,
+    }));
+    const rotated = await refreshStoredDeviceCredentials({
+      homeDir,
+      now: () => new Date(now),
+      requestIdFactory: () => '00000000-0000-4000-8000-0000000000a4',
+      createClient: issuer => ({ issuer, refresh }),
+    });
+    expect(rotated).toMatchObject({ accessToken: 'a2', refreshToken: 'r2' });
+  });
+
+  it('does not persist a pending refresh journal on issuer_mismatch and still refreshes after 50s', async () => {
+    const homeDir = tempHome();
+    let now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir, now: () => new Date(now) });
+
+    const wrongRefresh = vi.fn();
+    let caught: unknown;
+    try {
+      await refreshStoredDeviceCredentials({
+        homeDir,
+        now: () => new Date(now),
+        requestIdFactory: () => '00000000-0000-4000-8000-0000000000b1',
+        createClient: () => ({
+          issuer: 'https://wrong-platform.example.test',
+          refresh: wrongRefresh,
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(DeviceCredentialError);
+    expect(caught).toMatchObject({ code: 'issuer_mismatch' });
+    expect(wrongRefresh).not.toHaveBeenCalled();
+
+    const afterMismatch = readDeviceCredentials({ homeDir });
+    expect(afterMismatch).toMatchObject({ accessToken: 'a1', refreshToken: 'r1' });
+    expect(afterMismatch?.pendingRefreshRequestId).toBeUndefined();
+    expect(afterMismatch?.pendingRefreshStartedAt).toBeUndefined();
+    expect(afterMismatch?.refreshRecoveryRequired).toBeUndefined();
+
+    // Advance past 50s; a misconfigured client must not have left a phantom journal that bricks refresh.
+    now += 60_000;
+    const refresh = vi.fn(async () => ({
+      accessToken: 'a2',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r2',
+      deviceExp: 1_900_000_000_000,
+    }));
+    const rotated = await refreshStoredDeviceCredentials({
+      homeDir,
+      now: () => new Date(now),
+      requestIdFactory: () => '00000000-0000-4000-8000-0000000000b2',
+      createClient: issuer => ({ issuer, refresh }),
+    });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(rotated).toMatchObject({ accessToken: 'a2', refreshToken: 'r2' });
+    expect(rotated.pendingRefreshRequestId).toBeUndefined();
+    expect(rotated.refreshRecoveryRequired).toBeUndefined();
+  });
+
+  it('does not overwrite a concurrent winner credential on 409 conflict', async () => {
+    const homeDir = tempHome();
+    const now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir, now: () => new Date(now) });
+
+    const filePath = deviceCredentialsPath({ homeDir });
+    const refresh = vi.fn(async () => {
+      throw new DeviceProtocolError('conflict', 'request_rejected', 409, 'refresh_in_progress');
+    });
+
+    let winnerDone!: Promise<void>;
+    const result = await refreshStoredDeviceCredentials({
+      homeDir,
+      now: () => new Date(now),
+      requestIdFactory: () => '00000000-0000-4000-8000-0000000000c1',
+      sleep: async () => {
+        // Hold the device lock first so the 409 reread must wait for the
+        // concurrent winner to finish publishing its new credentials.
+        let lockAcquired!: () => void;
+        const ready = new Promise<void>(resolve => { lockAcquired = resolve; });
+        winnerDone = withFileLock(filePath, async () => {
+          lockAcquired();
+          await new Promise(resolve => setTimeout(resolve, 40));
+          writeDeviceCredentials({
+            issuer: 'https://platform.example.test',
+            accessToken: 'winner-access',
+            accessExpiresAt: now + 700_000,
+            refreshToken: 'winner-refresh',
+            deviceExp: 1_900_000_000_000,
+          }, { homeDir, now: () => new Date(now + 100) });
+        });
+        await ready;
+      },
+      createClient: issuer => ({ issuer, refresh }),
+    });
+    await winnerDone;
+
+    expect(result).toMatchObject({ accessToken: 'winner-access', refreshToken: 'winner-refresh' });
+    expect(result.refreshRecoveryRequired).toBeUndefined();
+    const stored = readDeviceCredentials({ homeDir });
+    expect(stored).toMatchObject({ accessToken: 'winner-access', refreshToken: 'winner-refresh' });
+    expect(stored?.refreshRecoveryRequired).toBeUndefined();
+  });
+
+  it('does not revive credentials cleared during a 409 conflict recovery window', async () => {
+    const homeDir = tempHome();
+    const now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir, now: () => new Date(now) });
+
+    const refresh = vi.fn(async () => {
+      throw new DeviceProtocolError('conflict', 'request_rejected', 409, 'refresh_in_progress');
+    });
+
+    let caught: unknown;
+    try {
+      await refreshStoredDeviceCredentials({
+        homeDir,
+        now: () => new Date(now),
+        requestIdFactory: () => '00000000-0000-4000-8000-0000000000c2',
+        sleep: async () => {
+          await clearStoredDeviceCredentials({ homeDir });
+        },
+        createClient: issuer => ({ issuer, refresh }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(DeviceCredentialError);
+    expect(caught).toMatchObject({ code: 'invalid_file' });
+    expect(readDeviceCredentials({ homeDir })).toBeNull();
+  });
+
+  it('holds the device lock when marking refreshRecoveryRequired at foreign-journal depth cap', async () => {
+    const homeDir = tempHome();
+    const now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir, now: () => new Date(now) });
+
+    const filePath = deviceCredentialsPath({ homeDir });
+    let requestSeq = 0;
+    let sleepCount = 0;
+    let lockHeldDuringFinalRecoveryWrite = false;
+
+    const refresh = vi.fn(async () => {
+      const foreignId = `00000000-0000-4000-8000-0000000000d${requestSeq}`;
+      requestSeq += 1;
+      const current = readDeviceCredentials({ homeDir });
+      if (current) {
+        writeDeviceCredentials({
+          issuer: current.issuer,
+          accessToken: current.accessToken,
+          accessExpiresAt: current.accessExpiresAt,
+          refreshToken: current.refreshToken,
+          deviceExp: current.deviceExp,
+          pendingRefreshRequestId: foreignId,
+          pendingRefreshStartedAt: now,
+        }, { homeDir, now: () => new Date(now) });
+      }
+      throw new DeviceProtocolError('conflict', 'request_rejected', 409, 'refresh_in_progress');
+    });
+
+    await expect(refreshStoredDeviceCredentials({
+      homeDir,
+      now: () => {
+        // After the 3rd 409 sleep (depth === MAX_FOREIGN_JOURNAL_DEPTH), the
+        // recovery write invokes options.now() to stamp savedAt; prove the
+        // device file lock is held at that exact write point.
+        if (sleepCount === 3) {
+          try {
+            withFileLockSync(filePath, () => {}, { maxWaitMs: 0 });
+            lockHeldDuringFinalRecoveryWrite = false;
+          } catch (error) {
+            if (error instanceof FileLockTimeoutError) {
+              lockHeldDuringFinalRecoveryWrite = true;
+            } else {
+              throw error;
+            }
+          }
+        }
+        return new Date(now);
+      },
+      requestIdFactory: () => `00000000-0000-4000-8000-0000000000e${requestSeq}`,
+      sleep: async () => { sleepCount += 1; },
+      createClient: issuer => ({ issuer, refresh }),
+    })).rejects.toThrow(/journal 切换超过/);
+
+    expect(lockHeldDuringFinalRecoveryWrite).toBe(true);
+    expect(readDeviceCredentials({ homeDir })).toMatchObject({ refreshRecoveryRequired: true });
+  });
+
+  it('does not overwrite a winner or revive cleared credentials when reaching foreign-journal depth cap', async () => {
+    // Case 1: Concurrent winner rotates credentials during the final 409 sleep.
+    const winnerHome = tempHome();
+    const now = 1_800_000_000_000;
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir: winnerHome, now: () => new Date(now) });
+
+    let seq1 = 0;
+    let sleep1 = 0;
+    const refresh1 = vi.fn(async () => {
+      const foreignId = `00000000-0000-4000-8000-0000000001f${seq1}`;
+      seq1 += 1;
+      const current = readDeviceCredentials({ homeDir: winnerHome });
+      if (current) {
+        writeDeviceCredentials({
+          issuer: current.issuer,
+          accessToken: current.accessToken,
+          accessExpiresAt: current.accessExpiresAt,
+          refreshToken: current.refreshToken,
+          deviceExp: current.deviceExp,
+          pendingRefreshRequestId: foreignId,
+          pendingRefreshStartedAt: now,
+        }, { homeDir: winnerHome, now: () => new Date(now) });
+      }
+      throw new DeviceProtocolError('conflict', 'request_rejected', 409, 'refresh_in_progress');
+    });
+
+    const winnerResult = await refreshStoredDeviceCredentials({
+      homeDir: winnerHome,
+      now: () => new Date(now),
+      requestIdFactory: () => `00000000-0000-4000-8000-0000000001a${seq1}`,
+      sleep: async () => {
+        sleep1 += 1;
+        if (sleep1 === 3) {
+          await withFileLock(deviceCredentialsPath({ homeDir: winnerHome }), async () => {
+            writeDeviceCredentials({
+              issuer: 'https://platform.example.test',
+              accessToken: 'winner-access-final',
+              accessExpiresAt: now + 700_000,
+              refreshToken: 'winner-refresh-final',
+              deviceExp: 1_900_000_000_000,
+            }, { homeDir: winnerHome, now: () => new Date(now + 200) });
+          });
+        }
+      },
+      createClient: issuer => ({ issuer, refresh: refresh1 }),
+    });
+    expect(winnerResult).toMatchObject({
+      accessToken: 'winner-access-final',
+      refreshToken: 'winner-refresh-final',
+    });
+    expect(readDeviceCredentials({ homeDir: winnerHome })?.refreshRecoveryRequired).toBeUndefined();
+
+    // Case 2: Concurrent logout clears credentials during the final 409 sleep.
+    const clearedHome = tempHome();
+    writeDeviceCredentials({
+      issuer: 'https://platform.example.test',
+      accessToken: 'a1',
+      accessExpiresAt: now + 600_000,
+      refreshToken: 'r1',
+      deviceExp: 1_900_000_000_000,
+    }, { homeDir: clearedHome, now: () => new Date(now) });
+
+    let seq2 = 0;
+    let sleep2 = 0;
+    const refresh2 = vi.fn(async () => {
+      const foreignId = `00000000-0000-4000-8000-0000000002f${seq2}`;
+      seq2 += 1;
+      const current = readDeviceCredentials({ homeDir: clearedHome });
+      if (current) {
+        writeDeviceCredentials({
+          issuer: current.issuer,
+          accessToken: current.accessToken,
+          accessExpiresAt: current.accessExpiresAt,
+          refreshToken: current.refreshToken,
+          deviceExp: current.deviceExp,
+          pendingRefreshRequestId: foreignId,
+          pendingRefreshStartedAt: now,
+        }, { homeDir: clearedHome, now: () => new Date(now) });
+      }
+      throw new DeviceProtocolError('conflict', 'request_rejected', 409, 'refresh_in_progress');
+    });
+
+    let caughtCleared: unknown;
+    try {
+      await refreshStoredDeviceCredentials({
+        homeDir: clearedHome,
+        now: () => new Date(now),
+        requestIdFactory: () => `00000000-0000-4000-8000-0000000002a${seq2}`,
+        sleep: async () => {
+          sleep2 += 1;
+          if (sleep2 === 3) {
+            await clearStoredDeviceCredentials({ homeDir: clearedHome });
+          }
+        },
+        createClient: issuer => ({ issuer, refresh: refresh2 }),
+      });
+    } catch (error) {
+      caughtCleared = error;
+    }
+    expect(caughtCleared).toBeInstanceOf(DeviceCredentialError);
+    expect(caughtCleared).toMatchObject({ code: 'invalid_file' });
+    expect(readDeviceCredentials({ homeDir: clearedHome })).toBeNull();
   });
 });
