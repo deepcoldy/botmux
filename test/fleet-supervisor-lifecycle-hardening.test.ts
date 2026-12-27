@@ -320,6 +320,89 @@ describe('FleetSupervisor restart timers, generation atomicity, and start() guar
     expect(current.generation).toBe(oldGeneration + 1);
   });
 
+  it('converges definition changes during full start while same-definition start repairs the row', async () => {
+    const root = tmp();
+    const marker = join(root, 'full-start-definition.log');
+    const v1 = externalSpec('full-start-definition', stayScript(marker, 'v1'), { configHash: 'h1' });
+    const v2 = externalSpec('full-start-definition', stayScript(marker, 'v2'), { configHash: 'h2' });
+    const { sup, statePath } = createSupervisor(root);
+    sup.start([v1]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const oldPid = readFleetState(statePath)!.procs[0].pid;
+    const makeStale = () => mutateFleetState(statePath, cur => {
+      const row = cur.procs.find(p => p.name === v1.name)!;
+      row.status = 'stopped';
+      row.pid = 0;
+      return cur;
+    });
+
+    makeStale();
+    expect(sup.start([v1])).toBe(true);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'online', pid: oldPid, configHash: 'h1' });
+    expect(readLines(marker)).toEqual(['v1']);
+
+    makeStale();
+    expect(sup.start([v2])).toBe(true);
+    expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['v1', 'v2']);
+    expect(await waitFor(() => !pidAlive(oldPid))).toBe(true);
+    const current = readFleetState(statePath)!.procs[0];
+    expect(current).toMatchObject({ status: 'online', configHash: 'h2' });
+    expect(current.pid).not.toBe(oldPid);
+  });
+
+  it('converges a changed definition in a deferred stagger slot', async () => {
+    const root = tmp();
+    const marker = join(root, 'stagger-definition.log');
+    const old = externalSpec('stagger-definition', stayScript(marker, 'v1'), { configHash: 'h1' });
+    const updated = externalSpec('stagger-definition', stayScript(marker, 'v2'), { configHash: 'h2' });
+    const { sup, statePath } = createSupervisor(root);
+    sup.start([old]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const oldPid = readFleetState(statePath)!.procs[0].pid;
+    mutateFleetState(statePath, cur => {
+      const row = cur.procs.find(p => p.name === old.name)!;
+      row.status = 'stopped';
+      row.pid = 0;
+      return cur;
+    });
+    const first = externalSpec('stagger-first', 'process.on(\'SIGTERM\', () => process.exit(0)); setInterval(() => {}, 1000);');
+    const fillers = Array.from({ length: 7 }, (_, i) => externalSpec(
+      `stagger-fill-${i}`, 'process.on(\'SIGTERM\', () => process.exit(0)); setInterval(() => {}, 1000);',
+    ));
+
+    expect(sup.start([first, updated, ...fillers])).toBe(true);
+
+    expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['v1', 'v2']);
+    expect(await waitFor(() => !pidAlive(oldPid))).toBe(true);
+    const current = readFleetState(statePath)!.procs.find(p => p.name === old.name)!;
+    expect(current).toMatchObject({ status: 'online', configHash: 'h2' });
+    expect(current.pid).not.toBe(oldPid);
+  });
+
+  it('does not resurrect a changed definition when an operator stops during convergence', async () => {
+    const root = tmp();
+    const marker = join(root, 'convergence-stop.log');
+    const v1 = externalSpec('convergence-stop', stayScript(marker, 'v1'), { configHash: 'h1' });
+    const v2 = externalSpec('convergence-stop', stayScript(marker, 'v2'), { configHash: 'h2' });
+    const { sup, statePath } = createSupervisor(root);
+    sup.start([v1]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    mutateFleetState(statePath, cur => {
+      const row = cur.procs.find(p => p.name === v1.name)!;
+      row.status = 'stopped';
+      row.pid = 0;
+      return cur;
+    });
+    expect(sup.start([v2])).toBe(true);
+    await sup.stopOneBot(v1.name);
+    await delay(150);
+
+    expect(readLines(marker)).toEqual(['v1']);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'stopped', pid: 0 });
+  });
+
   it('returns false from start() after stopAll() without reclaiming supervisorPid or mutating state', async () => {
     const root = tmp();
     const marker = join(root, 'after-stop.log');
@@ -452,7 +535,7 @@ describe('FleetSupervisor automatic spawn failure containment', () => {
       pidExists: pid => pid === orphanPid || fleetProcessIdentityRuntime.pidExists(pid),
     };
     const { sup, statePath } = createSupervisor(root, {
-      policy: { maxRestarts: 2, restartDelayMs: 40, restartCooldownMs: 1_000 },
+      policy: { maxRestarts: 2, restartDelayMs: 40, restartCooldownMs: 1_000, resetAfterMs: 100 },
       processIdentityRuntime: runtime,
     });
     sup.start([]);
@@ -461,7 +544,9 @@ describe('FleetSupervisor automatic spawn failure containment', () => {
       const spec = externalSpec('orphan-sync-failure', 'setInterval(() => {}, 1000);');
       const malformed = externalSpec(spec.name, '', { command: 'bad\0command' });
       mutateFleetState(statePath, cur => {
-        cur.procs.push(freshProc(spec.name, '', orphanPid, new Date().toISOString()));
+        const row = freshProc(spec.name, '', orphanPid, new Date().toISOString());
+        row.startedAt = new Date(Date.now() - 1_000).toISOString();
+        cur.procs.push(row);
         return cur;
       });
       const internal = sup as unknown as {
@@ -493,6 +578,61 @@ describe('FleetSupervisor automatic spawn failure containment', () => {
       expect(vi.getTimerCount()).toBe(1);
       vi.advanceTimersByTime(1);
       expect(readFleetState(statePath)!.procs[0].restarts).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+      await sup.stopAll();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not reset an external policy streak from the previous incarnation stable time', async () => {
+    const root = tmp();
+    const orphanPid = 888_004;
+    const runtime: FleetProcessIdentityRuntime = {
+      ...fleetProcessIdentityRuntime,
+      pidExists: pid => pid === orphanPid || fleetProcessIdentityRuntime.pidExists(pid),
+    };
+    const { sup, statePath } = createSupervisor(root, { processIdentityRuntime: runtime });
+    sup.start([]);
+    vi.useFakeTimers();
+    try {
+      const baseTime = Date.now();
+      const restartPolicy: ExternalRestartPolicy = {
+        noRestartExitCodes: [], initialDelayMs: 40, maxDelayMs: 100, stableRunMs: 50,
+      };
+      const spec = externalSpec('policy-stable-sync-failure', 'setInterval(() => {}, 1000);', { restartPolicy });
+      const malformed = externalSpec(spec.name, '', { command: 'bad\0command', restartPolicy });
+      mutateFleetState(statePath, cur => {
+        const row = freshProc(spec.name, '', orphanPid, new Date(baseTime - 1_000).toISOString());
+        row.restarts = 1;
+        cur.procs.push(row);
+        return cur;
+      });
+      const internal = sup as unknown as {
+        orphanStops: Map<string, Promise<void>>;
+        knownSpecs: Map<string, FleetBotSpec>;
+        policySpawnedAt: Map<string, number>;
+      };
+      internal.policySpawnedAt.set(spec.name, baseTime - 1_000);
+      internal.orphanStops.set(spec.name, new Promise<void>(() => {}));
+      expect(sup.startOneBot(spec)).toBe('deferred');
+      internal.orphanStops.delete(spec.name);
+      internal.knownSpecs.set(spec.name, malformed);
+      mutateFleetState(statePath, cur => {
+        const row = cur.procs.find(p => p.name === spec.name)!;
+        row.status = 'launching';
+        row.pid = 0;
+        return cur;
+      });
+
+      vi.advanceTimersByTime(100);
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(2);
+      expect(internal.policySpawnedAt.has(spec.name)).toBe(false);
+      vi.advanceTimersByTime(80);
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(3);
+      vi.advanceTimersByTime(100);
+      expect(readFleetState(statePath)!.procs[0].restarts).toBe(4);
       expect(vi.getTimerCount()).toBe(1);
       await sup.stopAll();
       expect(vi.getTimerCount()).toBe(0);
@@ -995,6 +1135,40 @@ describe('FleetSupervisor command queue boundary guards', () => {
     expect(readFleetCommands(commandPath)).toEqual([]);
     expect(await waitFor(() => readLines(marker).includes('good'))).toBe(true);
     expect(readFleetState(statePath)?.procs.find((p) => p.name === goodSpec.name)?.status).toBe('online');
+  });
+
+  it('converges a legacy start-bot rename and reindex through the resolved old process name', async () => {
+    const root = tmp();
+    const marker = join(root, 'daemon-indices.log');
+    const old = { name: 'botmux-0', appId: 'cli_rename', botIndex: 0 };
+    const renamed = { name: 'botmux-1', appId: 'cli_rename', botIndex: 1 };
+    const { sup, statePath, commandPath } = createSupervisor(root);
+    writeFileSync(join(root, 'dist', 'index-daemon.js'), `
+require('node:fs').appendFileSync(${JSON.stringify(marker)}, String(process.env.BOTMUX_BOT_INDEX) + '\\n');
+process.on('SIGTERM', () => process.exit(0));
+setInterval(() => {}, 1000);
+`);
+    sup.start([old]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const oldPid = readFleetState(statePath)!.procs.find(p => p.name === old.name)!.pid;
+    enqueueFleetCommand(commandPath, {
+      id: 'start-bot-rename-reindex', op: 'start-bot', name: renamed.name,
+      appId: renamed.appId, botIndex: renamed.botIndex, at: new Date().toISOString(),
+      startCommandId: 'fresh-rename-reindex',
+    });
+
+    await sup.drainCommands(readFleetCommands(commandPath));
+
+    expect(readFleetCommands(commandPath)).toEqual([]);
+    expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['0', '1']);
+    expect(await waitFor(() => !pidAlive(oldPid))).toBe(true);
+    expect(readFleetState(statePath)!.procs.find(p => p.name === old.name)).toMatchObject({ status: 'stopped', pid: 0 });
+    const current = readFleetState(statePath)!.procs.find(p => p.name === renamed.name)!;
+    expect(current).toMatchObject({
+      status: 'online', appId: renamed.appId, startCommandId: 'fresh-rename-reindex',
+    });
+    expect(current.pid).not.toBe(oldPid);
   });
 
   it('preserves supervisor_stopping for member ops during shutdown while leaving start-bot/stop-bot unacknowledged on disk', async () => {

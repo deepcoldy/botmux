@@ -315,6 +315,8 @@ export class FleetSupervisor {
   private readonly liveGeneration = new Map<string, number>();
   /** Exact definition admitted for each live generation; knownSpecs may be newer. */
   private readonly activeSpecSignatures = new Map<string, string>();
+  /** Latest start intent per name; invalidates async stop-then-start convergence. */
+  private readonly startIntents = new Map<string, symbol>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Pending staggered cold starts from start(); cleared on spawn or stopAll. */
   private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -376,6 +378,12 @@ export class FleetSupervisor {
 
   private get commandPath(): string {
     return this.opts.commandPath ?? join(dirname(this.opts.statePath), 'fleet-commands.json');
+  }
+
+  private renewStartIntent(name: string): symbol {
+    const intent = Symbol(name);
+    this.startIntents.set(name, intent);
+    return intent;
   }
 
   private clearRestartTimer(name: string): void {
@@ -492,6 +500,9 @@ export class FleetSupervisor {
       }
     }
     const specByName = claim.specByName;
+    // A full start supersedes every older async definition-convergence callback,
+    // including members removed from this spec set.
+    for (const name of this.startIntents.keys()) this.renewStartIntent(name);
     // Remember the spec set so queued start-bot/stop-bot can resolve name→spec.
     this.knownSpecs.clear();
     for (const b of specByName.values()) this.knownSpecs.set(b.name, b);
@@ -676,12 +687,12 @@ export class FleetSupervisor {
       toStart.forEach((name, index) => {
         const spec = specByName.get(name);
         if (!spec) return;
-        if (index === 0) { this.startOneBot(spec); return; }
+        if (index === 0) { this.convergeStartOneBot(spec); return; }
         const timer = setTimeout(() => {
           this.startStaggerTimers.delete(name);
           // A SIGHUP reconcile may have refreshed this member's definition while
           // the slot waited; spawn the current known spec, not the boot snapshot.
-          this.startOneBot(this.knownSpecs.get(name) ?? spec);
+          this.convergeStartOneBot(this.knownSpecs.get(name) ?? spec);
         }, index * START_STAGGER_MS);
         this.startStaggerTimers.set(name, timer);
       });
@@ -689,7 +700,7 @@ export class FleetSupervisor {
     }
     for (const name of toStart) {
       const spec = specByName.get(name);
-      if (spec) this.startOneBot(spec);
+      if (spec) this.convergeStartOneBot(spec);
     }
     return true;
   }
@@ -967,6 +978,7 @@ export class FleetSupervisor {
       this.log(`start-bot ${spec.name}: name belongs to another active App ID`);
       return 'deferred';
     }
+    this.renewStartIntent(spec.name);
     this.knownSpecs.set(spec.name, spec);
     this.explicitStop.delete(spec.name);
     // Cancel any pending crash-restart timer FIRST (mirrors stopOneBot). A bot
@@ -988,6 +1000,36 @@ export class FleetSupervisor {
     if (pendingStagger) { clearTimeout(pendingStagger); this.startStaggerTimers.delete(spec.name); }
     const result = this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
     return result === 'already-running' ? 'already-online' : result;
+  }
+
+  /** Synchronous callers cannot await stop-then-start. Keep the requested spec,
+   * but serialize replacement through the resolved live name and invalidate the
+   * continuation whenever a newer start/stop/full-start intent intervenes. */
+  private convergeStartOneBot(spec: FleetBotSpec, startCommandId?: string): void {
+    const known = this.knownSpecs.get(spec.name);
+    const requested = known?.appId === spec.appId ? known : spec;
+    const resolved = this.resolveDaemonSpec(requested);
+    let started: StartOneBotResult;
+    try {
+      started = this.startOneBot(resolved, startCommandId);
+    } catch (error) {
+      this.handleAutomaticSpawnFailure(resolved, error, startCommandId);
+      return;
+    }
+    if (started !== 'definition-mismatch') return;
+    const intent = this.startIntents.get(resolved.name);
+    const continueStart = () => {
+      if (this.stopping || this.startIntents.get(resolved.name) !== intent) return;
+      this.convergeStartOneBot(requested, startCommandId);
+    };
+    void this.stopOneBot(resolved.name, undefined, /* preserveStartIntent */ true).then(
+      continueStart,
+      error => {
+        if (this.stopping || this.startIntents.get(resolved.name) !== intent) return;
+        this.log(`start ${resolved.name}: old generation did not stop; retrying convergence: ${error instanceof Error ? error.message : String(error)}`);
+        this.scheduleRestartTimer(resolved.name, 1_000, continueStart);
+      },
+    );
   }
 
   /** Replace one external definition only after its previous child has exited.
@@ -1031,7 +1073,7 @@ export class FleetSupervisor {
    *  Cancels a pending restart, marks it explicit-stop so the ensuing SIGTERM exit
    *  is not treated as a crash, then SIGTERM→(kill_timeout)→SIGKILL. Resolves when
    *  the child is gone. A no-op (marks stopped in state) if nothing is live. */
-  async stopOneBot(name: string, expectedAppId?: string): Promise<void> {
+  async stopOneBot(name: string, expectedAppId?: string, preserveStartIntent = false): Promise<void> {
     if (expectedAppId) {
       const proc = readFleetState(this.opts.statePath)?.procs.find(p => p.name === name);
       const known = this.knownSpecs.get(name);
@@ -1085,6 +1127,7 @@ export class FleetSupervisor {
         return;
       }
     }
+    if (!preserveStartIntent) this.renewStartIntent(name);
     this.clearRestartTimer(name);
     // A cold start still waiting for its stagger slot is exactly the "nothing
     // live yet" case below: without this cancel it would spawn after the stop.
@@ -1211,11 +1254,7 @@ export class FleetSupervisor {
           };
         }
         try {
-          const started = this.startOneBot(spec, cmd.startCommandId);
-          if (started === 'definition-mismatch') {
-            await this.stopOneBot(spec.name);
-            this.startOneBot(spec, cmd.startCommandId);
-          }
+          this.convergeStartOneBot(spec, cmd.startCommandId);
         } catch (error) {
           this.log(`start-bot ${spec.name} failed: ${error instanceof Error ? error.message : error}`);
         }
@@ -1798,10 +1837,10 @@ export class FleetSupervisor {
       return;
     }
     if (spec.external?.restartPolicy) {
-      this.onPolicyMemberExit(spec, spec.external.restartPolicy, exit, current?.restarts ?? 0, startCommandId);
+      this.onPolicyMemberExit(spec, spec.external.restartPolicy, exit, current?.restarts ?? 0, startCommandId, 0);
       return;
     }
-    this.scheduleCrashRestart(spec, exit, startCommandId, current);
+    this.scheduleCrashRestart(spec, exit, startCommandId, current, 0);
   }
 
   private onChildExit(spec: FleetBotSpec, generation: number, exit: ChildExit): void {
@@ -1844,6 +1883,7 @@ export class FleetSupervisor {
     exit: ChildExit,
     startCommandId?: string,
     current: FleetProcState | undefined = readFleetState(this.opts.statePath)?.procs.find(p => p.name === spec.name),
+    uptimeMs = current?.startedAt ? Date.now() - Date.parse(current.startedAt) : 0,
   ): void {
     // The 90 sentinel is honoured ONLY for stops this supervisor itself
     // requested — the two guards above (stopping / explicitStop) are the sole
@@ -1860,7 +1900,6 @@ export class FleetSupervisor {
     const unsolicited = exit.code === FLEET_GRACEFUL_EXIT_CODE && exit.signal === null;
     // Graceful ('stop') was already consumed by the stopping / explicitStop
     // guards above this point. Unexpected exits always retain a retry timer.
-    const uptimeMs = current?.startedAt ? Date.now() - Date.parse(current.startedAt) : 0;
     const decision = decideCrashExit({ restarts: current?.restarts ?? 0 }, this.policy, uptimeMs);
     // restart: record the bump, then respawn after the backoff.
     mutateFleetState(this.opts.statePath, (cur) => {
@@ -1904,10 +1943,14 @@ export class FleetSupervisor {
     exit: ChildExit,
     restarts: number,
     startCommandId?: string,
+    ranMs?: number,
   ): void {
     const spawnedAt = this.policySpawnedAt.get(spec.name);
-    const ranMs = spawnedAt === undefined ? 0 : this.now() - spawnedAt;
-    const decision = decideExternalPolicyExit({ restarts, ranMs }, exit, policy);
+    const effectiveRanMs = ranMs ?? (spawnedAt === undefined ? 0 : this.now() - spawnedAt);
+    // A new incarnation overwrites this on spawn. No later admission failure may
+    // inherit the just-exited generation's stable run and reset its own streak.
+    this.policySpawnedAt.delete(spec.name);
+    const decision = decideExternalPolicyExit({ restarts, ranMs: effectiveRanMs }, exit, policy);
     if (decision.action === 'park') {
       this.log(`${spec.name} exited with no-restart code ${exit.code}; parking errored`);
       this.markStopped(spec.name, exit, 'errored');
