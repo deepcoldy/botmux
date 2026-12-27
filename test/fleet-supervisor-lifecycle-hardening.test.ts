@@ -631,6 +631,38 @@ describe('FleetSupervisor stop-window deferred starts', () => {
   it('does not double-spawn a queued start behind an ordinary stop with default autorestart', async () => {
     await assertStopWindowStart('direct', 'default', true);
   });
+
+  it('invalidates a deferred start when a newer stop supersedes it before the old generation exits', async () => {
+    const root = tmp();
+    const marker = join(root, 'deferred-stop-superseded.log');
+    const termSignal = join(root, 'term.signal');
+    const releaseFile = join(root, 'release');
+    const spec = externalSpec('deferred-stop-superseded', heldTermScript(marker, 'v1', termSignal, releaseFile), {
+      autorestart: false, killTimeoutMs: 10_000,
+    });
+    const { sup, statePath } = createSupervisor(root);
+    sup.start([spec]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const firstStop = sup.stopOneBot(spec.name);
+    expect(await waitFor(() => existsSync(termSignal))).toBe(true);
+    expect(sup.startOneBot(spec)).toBe('deferred');
+    // The newer stop shares the same owned flight but supersedes the queued start.
+    const newerStop = sup.stopOneBot(spec.name);
+    writeFileSync(releaseFile, 'go');
+    await Promise.all([firstStop, newerStop]);
+    await delay(150);
+
+    expect(readLines(marker)).toEqual(['v1']);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'stopped', pid: 0 });
+    const internal = sup as unknown as {
+      children: Map<string, ChildProcess>;
+      deferredStarts: Map<string, unknown>;
+      restartTimers: Map<string, unknown>;
+    };
+    expect(internal.children.size).toBe(0);
+    expect(internal.deferredStarts.size).toBe(0);
+    expect(internal.restartTimers.size).toBe(0);
+  });
 });
 
 describe('FleetSupervisor automatic spawn failure containment', () => {
