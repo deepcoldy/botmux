@@ -772,29 +772,34 @@ describe('setCodexAppThreadName', () => {
   });
 
   it('still propagates a non-timeout read error when it lands in the final-budget window', async () => {
-    // 尾窗降级只认「自己这条 read 的客户端预算超时」：短预算（60ms ≥ floor）
-    // 下第一次迭代就拿满整段预算（exhaustsBudget=true），但服务器立即回的
-    // -32600 非「thread not loaded」错误必须照常穿透，不能因为处在尾窗就被
-    // 当成预算耗尽吞掉。守卫把谓词放宽成「尾窗任何错误都降级」的变异。
+    // 首次 thread/read 的超时取全部剩余预算（60ms）。冻结客户端时钟，
+    // 让服务端的 -32600 先到。否则高负载下会先超时、写入兜底标题，
+    // 再从写后校验读到同一个错误（#6214）。
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-thread-final-window-error-'));
     tempDirs.push(dir);
     const logPath = join(dir, 'requests.jsonl');
 
-    await expect(setCodexAppThreadName({
-      threadId: 'thread-final-window-error',
-      name: '[BotMux·Lark] 不应写入',
-      codexBin: FAKE_CODEX,
-      cwd: dir,
-      env: {
-        ...process.env,
-        FAKE_CODEX_LOG: logPath,
-        FAKE_CODEX_BEHAVIOR: 'thread-read-error',
-      },
-      waitBudgetMs: 60,
-      timeoutMs: 20_000,
-      initializeTimeoutMs: 2_000,
-      waitForExistingPreview: true,
-    })).rejects.toThrow('thread unavailable: thread-final-window-error');
+    // 用真实时间限制等待，防止假服务不响应时挂起。
+    const signal = AbortSignal.timeout(5_000);
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      await expect(setCodexAppThreadName({
+        threadId: 'thread-final-window-error',
+        name: '[BotMux·Lark] 不应写入',
+        codexBin: FAKE_CODEX,
+        cwd: dir,
+        env: {
+          ...process.env,
+          FAKE_CODEX_LOG: logPath,
+          FAKE_CODEX_BEHAVIOR: 'thread-read-error',
+        },
+        waitBudgetMs: 60,
+        waitForExistingPreview: true,
+        signal,
+      })).rejects.toThrow('thread unavailable: thread-final-window-error');
+    } finally {
+      vi.useRealTimers();
+    }
 
     const methods = readFileSync(logPath, 'utf8')
       .trim()
