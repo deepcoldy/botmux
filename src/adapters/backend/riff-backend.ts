@@ -1846,6 +1846,10 @@ export class RiffBackend implements SessionBackend {
   async abortDestroySession(): Promise<void> {
     if (this.killed) return;
     if (this.abortInFlight) return this.abortInFlight;
+    // A successful prepare means the current task was already cancelled and the
+    // close is only rolled back because the durable commit failed — do not reopen
+    // the stream to a task that is gone. Capture before clearing closePrepared.
+    const prepared = this.closePrepared;
     this.closeAttempt = null;
     this.closePrepared = false;
     const pendingCancel = this.cancelInFlight;
@@ -1854,8 +1858,11 @@ export class RiffBackend implements SessionBackend {
       // issued. Reopening admission before that request settles lets a new
       // follow-up race a late successful cancellation of its parent. Keep the
       // backend fenced until the exact cancellation attempt reaches terminal.
+      let cancelSucceeded = false;
       if (pendingCancel) {
-        try { await pendingCancel; } catch { /* cancel helper returns boolean */ }
+        try {
+          cancelSucceeded = await pendingCancel;
+        } catch { /* cancel helper returns boolean */ }
       }
       if (this.killed || this.closeAttempt !== null || this.closePrepared) return;
       this.closing = false;
@@ -1863,6 +1870,20 @@ export class RiffBackend implements SessionBackend {
       this.closeFailureError = null;
       this.closeLateTaskHandled = false;
       logger.info('[riff] explicit close aborted; write admission restored');
+      // destroySession aborts the live SSE stream when close starts. When the
+      // close is rolled back and cancellation did not conclusively succeed,
+      // reconnect the current task so its events keep flowing until the next
+      // turn instead of staying silent after the failed close.
+      if (
+        !prepared
+        && !cancelSucceeded
+        && !this.shutdownDetaching
+        && this.currentTaskId
+        && !this.taskDone
+      ) {
+        this.reconnectAttempts = 0;
+        void this.streamTask(this.currentTaskId);
+      }
     })().finally(() => {
       this.abortInFlight = null;
     });

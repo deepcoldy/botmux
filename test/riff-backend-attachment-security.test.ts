@@ -502,6 +502,60 @@ describe('RiffBackend attachment security & SSE/timer cleanup', () => {
       expect(calls.filter((c) => c.url.includes('/api2/task-stream'))).toHaveLength(0);
     });
 
+    it('restarts the SSE stream after a failed destroySession restores write admission', async () => {
+      let streamHits = 0;
+      fetchMock.mockImplementation(async (url: string | URL) => {
+        const u = String(url);
+        if (u.includes('/api2/task-stream')) {
+          streamHits++;
+          return pendingSseResponse();
+        }
+        if (u.includes('/api/task-execute')) return taskResponse('task-1');
+        if (u.includes('/api/task-cancel')) return new Response('cancel failed', { status: 500 });
+        return Response.json({ success: true, data: {} });
+      });
+
+      const be = makeBackend();
+      await writeAndDrain(be, 'hello');
+      await flush();
+      expect(streamHits).toBe(1);
+
+      const result = await be.destroySession();
+      expect(result.ok).toBe(false);
+      expect((be as any).closing).toBe(false);
+
+      await flush();
+      await flush();
+      expect(streamHits).toBe(2);
+    });
+
+    it('does not reconnect to a task whose close prepare succeeded and was only aborted for commit rollback', async () => {
+      let streamHits = 0;
+      fetchMock.mockImplementation(async (url: string | URL) => {
+        const u = String(url);
+        if (u.includes('/api2/task-stream')) {
+          streamHits++;
+          return pendingSseResponse();
+        }
+        if (u.includes('/api/task-execute')) return taskResponse('task-1');
+        if (u.includes('/api/task-cancel')) return Response.json({ success: true, data: {} });
+        return Response.json({ success: true, data: {} });
+      });
+
+      const be = makeBackend();
+      await writeAndDrain(be, 'hello');
+      await flush();
+      expect(streamHits).toBe(1);
+
+      const result = await be.destroySession();
+      expect(result).toEqual({ ok: true, taskId: 'task-1' });
+
+      await be.abortDestroySession();
+      await flush();
+      await flush();
+      expect(streamHits).toBe(1);
+    });
+
     it('clears pending SSE reconnect timer on prepareShutdownDetach()', async () => {
       const timers = trackTimers();
       try {
