@@ -64594,6 +64594,15 @@ window.addEventListener('message',function(_ev){
 var _followHost=document.getElementById('terminal');
 var _viewport=term.element.querySelector('.xterm-viewport');
 var _following=true,_gridFollowing=true,_followFrame=0,_dragging=false,_restoringHistory=false,_userScrollPending=false;
+var _bracketedPasteMode=!!(term.modes&&term.modes.bracketedPasteMode),_modeScanTail='';
+function _trackBracketedPasteMode(data){
+  // Track incoming mode changes immediately: a snapshot can be queued behind
+  // a large backlog, while xterm applies those modes only when it parses them.
+  var combined=_modeScanTail+data,m;
+  var re=/\\x1b\\[\\?2004([hl])/g;
+  while((m=re.exec(combined)))_bracketedPasteMode=m[1]==='h';
+  _modeScanTail=combined.slice(-16);
+}
 function _historyRow(value){
   return Number.isSafeInteger(value)&&value>=0?value:0;
 }
@@ -65076,6 +65085,7 @@ if(typeof ResizeObserver!=='undefined'){
     if(typeof e.data==='string'&&_wbQuickReply(e.data))return;
     _wbRecordOutput(e.data);
     var data=typeof e.data==='string'?e.data:new TextDecoder().decode(e.data);
+    _trackBracketedPasteMode(data);
     // Snapshot-aware Herdr history replaces the buffer instead of appending a
     // mostly-overlapping full screen. Preserve the reader's anchor when older
     // rows were prepended; otherwise preserve their current position/follow.
@@ -65103,11 +65113,13 @@ if(typeof ResizeObserver!=='undefined'){
         _restoringHistory=true;
         if(_ha>0)_following=false;
       });
-      // CSI 3J clears scrollback, 2J clears the viewport, r resets the scroll
-      // region and H homes the cursor. All are parsed with the snapshot in one
-      // chunk; modes are left untouched for backlog-delayed mode changes.
-      var clearData='\\x1b[r\\x1b[3J\\x1b[2J\\x1b[H'+data;
-      term.write(clearData,function(){
+      // RIS gives a full presentation baseline (buffer mode, attributes,
+      // charset and selection). Restore the mode tracked from queued input.
+      try{
+        if(term.hasSelection&&term.hasSelection())term.clearSelection();
+      }catch(_e){}
+      var resetData='\\x18\\x1bc'+data+( _bracketedPasteMode?'\x1b[?2004h':'');
+      term.write(resetData,function(){
         if(!_following)term.scrollToLine(Math.min(_historyRow(term.buffer.normal.baseY),_hy+_ha));
         // xterm can retain a stale row height until the next paint. Use the
         // same synchronous refresh as resize before native scroll runs.

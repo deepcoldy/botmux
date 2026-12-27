@@ -529,10 +529,74 @@ setInterval(() => {}, 1_000);
       w.term.onData(data => w.pasteData.push(data));
       w.term.paste('one\ntwo');
       await new Promise(resolve => setTimeout(resolve, 100));
-      return { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] };
+      const first = { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] };
+      send('\x1b[?2004l');
+      await flush();
+      send('\x1b]1989;history;0\x07' + history);
+      await flush();
+      w.pasteData = [];
+      w.term.paste('one\ntwo');
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return { first, second: { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] } };
     });
-    expect(result.mode).toBe(true);
-    expect(result.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    expect(result.first.mode).toBe(true);
+    expect(result.first.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    expect(result.second.mode).toBe(false);
+    expect(result.second.bytes).toEqual(['one\rtwo']);
+    await page.close();
+  }, 30_000);
+
+  it('history replacement resets buffer mode, presentation state and selection', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const history = (text: string) => '\x1b]1989;history;0\x07' + text;
+      send('\x1b[?1049h\x1b[H\x1b[2JALT-SCREEN');
+      await flush();
+      send(history('NEW-NORMAL'));
+      await flush();
+      const normal = {
+        type: w.term.buffer.active.type,
+        text: w.term.buffer.active.getLine(0)?.translateToString(true),
+      };
+      send('\x1b[?1003h\x1b[?1006h\x1b[?1h\x1b=\x1b[8m\x1b(0q');
+      await flush();
+      send(history('q x normal'));
+      await flush();
+      const line = w.term.buffer.active.getLine(0);
+      const presentation = {
+        mouse: w.term.modes.mouseTrackingMode,
+        appCursor: w.term.modes.applicationCursorKeysMode,
+        keypad: w.term.modes.applicationKeypadMode,
+        invisible: line?.getCell(0)?.isInvisible() ?? -1,
+        text: line?.translateToString(true),
+      };
+      w.term.select(0, 0, 3);
+      const selectedBefore = { has: w.term.hasSelection(), text: w.term.getSelection() };
+      send(history('NEW0\r\nNEW1'));
+      await flush();
+      const selectionAfter = { has: w.term.hasSelection(), text: w.term.getSelection() };
+      return { normal, presentation, selectedBefore, selectionAfter };
+    });
+    expect(result.normal).toEqual({ type: 'normal', text: 'NEW-NORMAL' });
+    expect(result.presentation.mouse).toBe('none');
+    expect(result.presentation.appCursor).toBe(false);
+    expect(result.presentation.keypad).toBe(false);
+    expect(result.presentation.invisible).toBe(0);
+    expect(result.presentation.text).toBe('q x normal');
+    expect(result.selectedBefore.has).toBe(true);
+    expect(result.selectedBefore.text).toContain('q x');
+    expect(result.selectionAfter.has).toBe(false);
+    expect(result.selectionAfter.text).toBe('');
     await page.close();
   }, 30_000);
 
