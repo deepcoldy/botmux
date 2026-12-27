@@ -39,6 +39,9 @@ export const DURABLE_SESSION_GC_STOP_DRAIN_MS = 5_000;
 const MAX_CAPACITY_SAMPLES = 12;
 const MIN_GROWTH_WINDOW_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_NODE_TIMER_MS = 2_147_483_647;
+const MAX_SWEEP_PAGES_UPPER_BOUND = 10_000;
+const MAX_SWEEP_DELETES_UPPER_BOUND = 100_000;
 
 /**
  * Builds the cluster-lease owner identity for one Dashboard boot.
@@ -173,6 +176,52 @@ function safeNonNegativeInt(value: unknown): number | undefined {
   return value;
 }
 
+function assertFiniteNonNegative(name: string, value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`${name} must be a finite non-negative number`);
+  }
+  return value;
+}
+
+function assertFinitePositive(name: string, value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new RangeError(`${name} must be a finite positive number`);
+  }
+  return value;
+}
+
+function assertUnitRatio(name: string, value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new RangeError(`${name} must be a finite number between 0 and 1`);
+  }
+  return value;
+}
+
+function clampFiniteInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
+}
+
+function isRetentionEligible(
+  anchorTimestamp: number | undefined,
+  retentionMs: number,
+  now: number,
+): boolean {
+  if (anchorTimestamp === undefined) return false;
+  if (!Number.isSafeInteger(anchorTimestamp) || anchorTimestamp < 0) return false;
+  if (!Number.isFinite(now) || now < 0) return false;
+  if (!Number.isFinite(retentionMs) || retentionMs < 0) return false;
+  return now - anchorTimestamp >= retentionMs;
+}
+
 function parseBoundedIntEnv(
   env: NodeJS.ProcessEnv,
   name: string,
@@ -260,11 +309,38 @@ export function evaluateDurableSessionCapacity(
   totalRows: number,
   policy?: Partial<Pick<DurableSessionRetentionPolicy, 'capacityLimit' | 'warningRatio' | 'criticalRatio'>>,
 ): DurableSessionCapacitySnapshot {
-  const limit = Math.max(1, Math.floor(policy?.capacityLimit ?? DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT));
-  const warningRatio = policy?.warningRatio ?? DURABLE_SESSION_CAPACITY_WARNING_RATIO;
-  const criticalRatio = policy?.criticalRatio ?? DURABLE_SESSION_CAPACITY_CRITICAL_RATIO;
+  const rawLimit = policy?.capacityLimit;
+  const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit >= 1
+    ? Math.floor(rawLimit)
+    : DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT;
+
+  const rawWarning = policy?.warningRatio;
+  const rawCritical = policy?.criticalRatio;
+  let warningRatio = typeof rawWarning === 'number' && Number.isFinite(rawWarning) && rawWarning >= 0 && rawWarning <= 1
+    ? rawWarning
+    : DURABLE_SESSION_CAPACITY_WARNING_RATIO;
+  const criticalRatio = typeof rawCritical === 'number' && Number.isFinite(rawCritical) && rawCritical >= 0 && rawCritical <= 1
+    ? rawCritical
+    : DURABLE_SESSION_CAPACITY_CRITICAL_RATIO;
+  if (warningRatio > criticalRatio) {
+    warningRatio = criticalRatio;
+  }
+
+  // Fail closed on non-finite row counts (NaN / ±Infinity): we cannot prove capacity is safe.
+  if (typeof totalRows !== 'number' || !Number.isFinite(totalRows)) {
+    return {
+      totalRows: limit,
+      limit,
+      utilizationRatio: 1,
+      warningRatio,
+      criticalRatio,
+      alertLevel: 'critical',
+    };
+  }
+
   const safeRows = Math.max(0, Math.floor(totalRows));
-  const utilizationRatio = Number((safeRows / limit).toFixed(4));
+  const rawRatio = safeRows / limit;
+  const utilizationRatio = Number.isFinite(rawRatio) ? Number(rawRatio.toFixed(4)) : 1;
   const alertLevel: DurableSessionCapacityAlertLevel =
     utilizationRatio >= criticalRatio
       ? 'critical'
@@ -287,6 +363,12 @@ export function computeGrowthRowsPerHour(
   if (samples.length < 2) return undefined;
   const first = samples[0]!;
   const last = samples[samples.length - 1]!;
+  if (
+    !Number.isFinite(first.at) || !Number.isFinite(last.at)
+    || !Number.isFinite(first.totalRows) || !Number.isFinite(last.totalRows)
+  ) {
+    return undefined;
+  }
   const elapsedMs = last.at - first.at;
   if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_GROWTH_WINDOW_MS) return undefined;
   const rate = ((last.totalRows - first.totalRows) * 3_600_000) / elapsedMs;
@@ -302,13 +384,16 @@ export function computeGrowthRowsPerHour(
  *   so recently mutated/audited closed rows are never pruned early.
  * - Residual shadow envelopes and quarantined/corrupt rows NEVER trust payload
  *   timestamps; they rely solely on the store row's authoritative `updatedAt`.
+ * - Missing or non-safe-integer `updatedAt`, non-finite/negative `now`, or
+ *   invalid retention windows fail closed (`eligible: false`).
  */
 export function classifyDurableSessionForRetention(
   record: DurableSessionRecord,
   now: number,
   policy: Pick<DurableSessionRetentionPolicy, 'closedRetentionMs' | 'shadowRetentionMs' | 'corruptRetentionMs'>,
 ): DurableSessionClassification {
-  const rowUpdatedAt = safeNonNegativeInt(record.updatedAt) ?? 0;
+  const validUpdatedAt = safeNonNegativeInt(record.updatedAt);
+  const fallbackAnchor = validUpdatedAt ?? 0;
   const raw = record.value && typeof record.value === 'object' && !Array.isArray(record.value)
     ? record.value as Record<string, unknown>
     : undefined;
@@ -316,24 +401,24 @@ export function classifyDurableSessionForRetention(
   if (!raw) {
     return {
       category: 'quarantined',
-      eligible: rowUpdatedAt + policy.corruptRetentionMs <= now,
-      anchorTimestamp: rowUpdatedAt,
+      eligible: isRetentionEligible(validUpdatedAt, policy.corruptRetentionMs, now),
+      anchorTimestamp: fallbackAnchor,
     };
   }
 
   if (raw.type === 'botmux.session.shadow') {
     return {
       category: 'residual_shadow',
-      eligible: rowUpdatedAt + policy.shadowRetentionMs <= now,
-      anchorTimestamp: rowUpdatedAt,
+      eligible: isRetentionEligible(validUpdatedAt, policy.shadowRetentionMs, now),
+      anchorTimestamp: fallbackAnchor,
     };
   }
 
   if (raw.type !== 'botmux.session.primary') {
     return {
       category: 'quarantined',
-      eligible: rowUpdatedAt + policy.corruptRetentionMs <= now,
-      anchorTimestamp: rowUpdatedAt,
+      eligible: isRetentionEligible(validUpdatedAt, policy.corruptRetentionMs, now),
+      anchorTimestamp: fallbackAnchor,
     };
   }
 
@@ -343,8 +428,8 @@ export function classifyDurableSessionForRetention(
   } catch {
     return {
       category: 'quarantined',
-      eligible: rowUpdatedAt + policy.corruptRetentionMs <= now,
-      anchorTimestamp: rowUpdatedAt,
+      eligible: isRetentionEligible(validUpdatedAt, policy.corruptRetentionMs, now),
+      anchorTimestamp: fallbackAnchor,
     };
   }
 
@@ -352,8 +437,8 @@ export function classifyDurableSessionForRetention(
   if (!larkAppId || (session.status !== 'active' && session.status !== 'closed')) {
     return {
       category: 'quarantined',
-      eligible: rowUpdatedAt + policy.corruptRetentionMs <= now,
-      anchorTimestamp: rowUpdatedAt,
+      eligible: isRetentionEligible(validUpdatedAt, policy.corruptRetentionMs, now),
+      anchorTimestamp: fallbackAnchor,
     };
   }
 
@@ -361,7 +446,7 @@ export function classifyDurableSessionForRetention(
     return {
       category: 'active',
       eligible: false,
-      anchorTimestamp: rowUpdatedAt,
+      anchorTimestamp: fallbackAnchor,
     };
   }
 
@@ -369,13 +454,24 @@ export function classifyDurableSessionForRetention(
   if (typeof session.closedAt === 'string' && session.closedAt.trim()) {
     const parsed = Date.parse(session.closedAt);
     if (Number.isFinite(parsed) && parsed >= 0) {
-      closedAtMs = Math.floor(parsed);
+      const floored = Math.floor(parsed);
+      if (Number.isSafeInteger(floored)) {
+        closedAtMs = floored;
+      }
     }
   }
-  const anchorTimestamp = closedAtMs !== undefined ? Math.max(closedAtMs, rowUpdatedAt) : rowUpdatedAt;
+  if (validUpdatedAt === undefined) {
+    return {
+      category: 'closed',
+      eligible: false,
+      anchorTimestamp: closedAtMs ?? 0,
+      ...(closedAtMs !== undefined ? { closedAt: closedAtMs } : {}),
+    };
+  }
+  const anchorTimestamp = closedAtMs !== undefined ? Math.max(closedAtMs, validUpdatedAt) : validUpdatedAt;
   return {
     category: 'closed',
-    eligible: anchorTimestamp + policy.closedRetentionMs <= now,
+    eligible: isRetentionEligible(anchorTimestamp, policy.closedRetentionMs, now),
     anchorTimestamp,
     ...(closedAtMs !== undefined ? { closedAt: closedAtMs } : {}),
   };
@@ -400,9 +496,16 @@ function parseCheckpointState(value: unknown): DurableSessionGcCheckpointState |
       const obj = item as Record<string, unknown>;
       const at = safeNonNegativeInt(obj.at);
       const totalRows = safeNonNegativeInt(obj.totalRows);
-      if (at !== undefined && totalRows !== undefined) {
-        samples.push({ at, totalRows });
+      if (at === undefined || totalRows === undefined) continue;
+      const prev = samples[samples.length - 1];
+      if (prev) {
+        if (at < prev.at) continue;
+        if (at === prev.at) {
+          samples[samples.length - 1] = { at, totalRows };
+          continue;
+        }
       }
+      samples.push({ at, totalRows });
     }
   }
   const lastSweep = parseLastSweep(raw.lastSweep);
@@ -507,12 +610,24 @@ function appendCapacitySample(
   sample: DurableSessionCapacitySample,
 ): DurableSessionCapacitySample[] {
   const next = [...existing];
-  const last = next[next.length - 1];
-  if (last && sample.at - last.at < MIN_GROWTH_WINDOW_MS) {
-    next[next.length - 1] = sample;
-  } else {
-    next.push(sample);
+  const at = safeNonNegativeInt(sample.at);
+  const totalRows = safeNonNegativeInt(sample.totalRows);
+  if (at === undefined || totalRows === undefined) {
+    return next.slice(-MAX_CAPACITY_SAMPLES);
   }
+  const normalized: DurableSessionCapacitySample = { at, totalRows };
+  const last = next[next.length - 1];
+  if (last) {
+    if (normalized.at < last.at) {
+      // Never let a regressive timestamp overwrite or disorder the sample series.
+      return next.slice(-MAX_CAPACITY_SAMPLES);
+    }
+    if (normalized.at - last.at < MIN_GROWTH_WINDOW_MS) {
+      next[next.length - 1] = normalized;
+      return next.slice(-MAX_CAPACITY_SAMPLES);
+    }
+  }
+  next.push(normalized);
   return next.slice(-MAX_CAPACITY_SAMPLES);
 }
 
@@ -551,24 +666,68 @@ export function createDurableSessionRetentionGc(
     throw new Error('ownerId must be bounded non-empty text');
   }
   const fallbackNow = input.now ?? Date.now;
-  const leaseDurationMs = input.leaseDurationMs ?? DURABLE_SESSION_GC_LEASE_DURATION_DEFAULT_MS;
-  const keyLeaseDurationMs = input.keyLeaseDurationMs ?? DURABLE_SESSION_GC_KEY_LEASE_DURATION_DEFAULT_MS;
+  const leaseDurationMs = assertFinitePositive(
+    'leaseDurationMs',
+    input.leaseDurationMs ?? DURABLE_SESSION_GC_LEASE_DURATION_DEFAULT_MS,
+  );
+  const keyLeaseDurationMs = assertFinitePositive(
+    'keyLeaseDurationMs',
+    input.keyLeaseDurationMs ?? DURABLE_SESSION_GC_KEY_LEASE_DURATION_DEFAULT_MS,
+  );
+  const closedRetentionMs = assertFiniteNonNegative(
+    'closedRetentionMs',
+    input.closedRetentionMs ?? DURABLE_SESSION_CLOSED_RETENTION_DEFAULT_MS,
+  );
+  const shadowRetentionMs = assertFiniteNonNegative(
+    'shadowRetentionMs',
+    input.shadowRetentionMs ?? DURABLE_SESSION_SHADOW_RETENTION_DEFAULT_MS,
+  );
+  const corruptRetentionMs = assertFiniteNonNegative(
+    'corruptRetentionMs',
+    input.corruptRetentionMs ?? DURABLE_SESSION_CORRUPT_RETENTION_DEFAULT_MS,
+  );
+  const capacityLimit = assertFinitePositive(
+    'capacityLimit',
+    input.capacityLimit ?? DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT,
+  );
+  if (capacityLimit < 1) {
+    throw new RangeError('capacityLimit must be at least 1');
+  }
+  const warningRatio = assertUnitRatio(
+    'warningRatio',
+    input.warningRatio ?? DURABLE_SESSION_CAPACITY_WARNING_RATIO,
+  );
+  const criticalRatio = assertUnitRatio(
+    'criticalRatio',
+    input.criticalRatio ?? DURABLE_SESSION_CAPACITY_CRITICAL_RATIO,
+  );
+  if (warningRatio > criticalRatio) {
+    throw new RangeError('warningRatio must not exceed criticalRatio');
+  }
   const policy: DurableSessionRetentionPolicy = {
-    closedRetentionMs: input.closedRetentionMs ?? DURABLE_SESSION_CLOSED_RETENTION_DEFAULT_MS,
-    shadowRetentionMs: input.shadowRetentionMs ?? DURABLE_SESSION_SHADOW_RETENTION_DEFAULT_MS,
-    corruptRetentionMs: input.corruptRetentionMs ?? DURABLE_SESSION_CORRUPT_RETENTION_DEFAULT_MS,
-    capacityLimit: input.capacityLimit ?? DURABLE_SESSION_CAPACITY_DEFAULT_LIMIT,
-    warningRatio: input.warningRatio ?? DURABLE_SESSION_CAPACITY_WARNING_RATIO,
-    criticalRatio: input.criticalRatio ?? DURABLE_SESSION_CAPACITY_CRITICAL_RATIO,
+    closedRetentionMs,
+    shadowRetentionMs,
+    corruptRetentionMs,
+    capacityLimit: Math.floor(capacityLimit),
+    warningRatio,
+    criticalRatio,
   };
+
+  function safeFallbackNow(): number {
+    const raw = fallbackNow();
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      return Math.floor(raw);
+    }
+    return 0;
+  }
 
   async function authoritativeNow(): Promise<number> {
     const storeTime = await readStoreClock();
     if (storeTime !== undefined) return storeTime;
     // Fall back to local/injected clock only for non-destructive timing such as
-    // lease renewal telemetry. Retention eligibility is gated on store time in
-    // sweepOnce() so an ahead local clock can never cause an early delete.
-    return Math.floor(fallbackNow());
+    // dry-run previews. Real sweeps gate retention eligibility and persisted
+    // timestamps on the authoritative store clock.
+    return safeFallbackNow();
   }
 
   /**
@@ -592,14 +751,35 @@ export function createDurableSessionRetentionGc(
     options?: DurableSessionRetentionSweepOptions,
   ): Promise<DurableSessionRetentionSweepResult> {
     const dryRun = options?.dryRun === true;
-    const baseMaxDeletes = Math.max(1, options?.maxDeletesPerPass ?? DURABLE_SESSION_GC_MAX_DELETES_DEFAULT);
+    const baseMaxDeletes = clampFiniteInt(
+      options?.maxDeletesPerPass,
+      DURABLE_SESSION_GC_MAX_DELETES_DEFAULT,
+      1,
+      MAX_SWEEP_DELETES_UPPER_BOUND,
+    );
     const highWaterMaxDeletes = Math.max(
       baseMaxDeletes,
-      options?.highWaterMaxDeletesPerPass ?? DURABLE_SESSION_GC_HIGH_WATER_MAX_DELETES_DEFAULT,
+      clampFiniteInt(
+        options?.highWaterMaxDeletesPerPass,
+        DURABLE_SESSION_GC_HIGH_WATER_MAX_DELETES_DEFAULT,
+        1,
+        MAX_SWEEP_DELETES_UPPER_BOUND,
+      ),
     );
-    const pageLimit = Math.min(1_000, Math.max(1, options?.pageLimit ?? DURABLE_SESSION_GC_PAGE_LIMIT_DEFAULT));
-    const maxPages = Math.max(1, options?.maxPages ?? DURABLE_SESSION_GC_MAX_PAGES_DEFAULT);
-    const observedAt = await authoritativeNow();
+    const pageLimit = clampFiniteInt(
+      options?.pageLimit,
+      DURABLE_SESSION_GC_PAGE_LIMIT_DEFAULT,
+      1,
+      1_000,
+    );
+    const maxPages = clampFiniteInt(
+      options?.maxPages,
+      DURABLE_SESSION_GC_MAX_PAGES_DEFAULT,
+      1,
+      MAX_SWEEP_PAGES_UPPER_BOUND,
+    );
+    const observedStoreClock = await readStoreClock();
+    const observedAt = observedStoreClock ?? safeFallbackNow();
 
     const listSessions = input.store.listSessions?.bind(input.store);
     const deleteSession = input.store.deleteSession?.bind(input.store);
@@ -629,7 +809,7 @@ export function createDurableSessionRetentionGc(
     // Dry-run is non-destructive and may preview with the local/injected clock.
     const hasClockMethod = typeof input.store.readStoreTime === 'function';
     const storeClock = await readStoreClock();
-    const decisionNow = storeClock ?? Math.floor(fallbackNow());
+    const decisionNow = storeClock ?? safeFallbackNow();
     if (!dryRun && storeClock === undefined) {
       // Permanent capability gap (no readStoreTime at all): this store cannot time
       // retention authoritatively, so report the GC as unsupported rather than as
@@ -673,18 +853,23 @@ export function createDurableSessionRetentionGc(
       };
     }
 
+    const effectiveObservedAt = dryRun ? observedAt : (observedStoreClock ?? decisionNow);
+
     const acquired = await input.store.acquireSessionLease({
       sessionKey: DURABLE_SESSION_GC_LEASE_KEY,
       ownerId,
       leaseDurationMs,
     });
     if (acquired.kind !== 'acquired') {
+      const occupiedCompletedAt = dryRun
+        ? await authoritativeNow()
+        : Math.max(effectiveObservedAt, decisionNow, (await readStoreClock()) ?? decisionNow);
       return {
         supported: true,
         skippedReason: 'occupied',
         dryRun,
-        observedAt,
-        completedAt: await authoritativeNow(),
+        observedAt: effectiveObservedAt,
+        completedAt: occupiedCompletedAt,
         scannedRows: 0,
         eligibleRows: 0,
         deleted: 0,
@@ -752,7 +937,9 @@ export function createDurableSessionRetentionGc(
       // (including a far tail in a very large table) is eventually reached. An
       // artificial time-based wrap here would reset progress before the tail and
       // leave rows beyond the advancing window permanently unreachable.
-      const startCursor = existingState?.afterSessionKey ?? null;
+      // Dry-run previews always start from the beginning and never consume or
+      // mutate the real GC's persisted cursor.
+      const startCursor = dryRun ? null : (existingState?.afterSessionKey ?? null);
       const startedFromBeginning = startCursor === null;
 
       // Raise delete budget when the previous full observation crossed warning
@@ -782,19 +969,65 @@ export function createDurableSessionRetentionGc(
         });
         if (
           listed.nextSessionKey !== undefined
-          && cursor !== undefined
-          && Buffer.compare(Buffer.from(listed.nextSessionKey), Buffer.from(cursor)) <= 0
+          && (
+            typeof listed.nextSessionKey !== 'string'
+            || listed.nextSessionKey.length === 0
+            || (cursor !== undefined && Buffer.compare(Buffer.from(listed.nextSessionKey), Buffer.from(cursor)) <= 0)
+          )
         ) {
-          input.onWarn?.(`durable session GC cursor stalled at "${listed.nextSessionKey}"`);
+          input.onWarn?.(`durable session GC cursor stalled at "${String(listed.nextSessionKey)}"`);
           errors += 1;
           abortedReason = 'max_pages';
           break;
         }
 
-        for (const row of listed.records) {
+        const rawRecords = Array.isArray(listed.records) ? listed.records : [];
+        let pageTruncated = false;
+        let pageRecords = rawRecords;
+        if (rawRecords.length > pageLimit) {
+          pageTruncated = true;
+          pageRecords = rawRecords.slice(0, pageLimit);
+          errors += 1;
+          input.onWarn?.(
+            `durable session GC page exceeded pageLimit (${rawRecords.length} > ${pageLimit}); truncating page`,
+          );
+        }
+
+        for (const row of pageRecords) {
           if (!(await ensureClusterLeaseValid())) {
             abortedReason = 'lease_lost';
             break;
+          }
+
+          if (typeof row?.sessionKey !== 'string' || row.sessionKey.length === 0) {
+            errors += 1;
+            input.onWarn?.('durable session GC encountered record with invalid sessionKey; skipping');
+            continue;
+          }
+          if (
+            lastVisitedKey !== null
+            && Buffer.compare(Buffer.from(row.sessionKey), Buffer.from(lastVisitedKey)) <= 0
+          ) {
+            errors += 1;
+            input.onWarn?.(
+              `durable session GC encountered non-monotonic sessionKey "${row.sessionKey}" after "${lastVisitedKey}"; skipping`,
+            );
+            continue;
+          }
+
+          // Hard isolation guard: never acquire, read, or delete the GC's own
+          // cluster lease/checkpoint key as a per-session row. Acquiring and
+          // releasing it with the same ownerId would release our active cluster
+          // lease mid-sweep and break single-leader fencing.
+          if (
+            row.sessionKey === DURABLE_SESSION_GC_LEASE_KEY
+            || row.sessionKey === DURABLE_SESSION_GC_STATE_KEY
+          ) {
+            scannedRows += 1;
+            lastVisitedKey = row.sessionKey;
+            errors += 1;
+            input.onWarn?.(`durable session GC refusing to process reserved cluster key "${row.sessionKey}"`);
+            continue;
           }
 
           // If scanning from the start crosses high-water capacity, expand budget dynamically.
@@ -816,8 +1049,12 @@ export function createDurableSessionRetentionGc(
           scannedRows += 1;
           lastVisitedKey = row.sessionKey;
 
-          if (oldestRowUpdatedAt === undefined || row.updatedAt < oldestRowUpdatedAt) {
-            oldestRowUpdatedAt = row.updatedAt;
+          const validRowUpdatedAt = safeNonNegativeInt(row.updatedAt);
+          if (
+            validRowUpdatedAt !== undefined
+            && (oldestRowUpdatedAt === undefined || validRowUpdatedAt < oldestRowUpdatedAt)
+          ) {
+            oldestRowUpdatedAt = validRowUpdatedAt;
           }
           if (
             initialClass.category === 'closed'
@@ -897,9 +1134,30 @@ export function createDurableSessionRetentionGc(
         }
 
         if (abortedReason) break;
+        if (pageTruncated) {
+          abortedReason = 'max_pages';
+          break;
+        }
         if (!listed.nextSessionKey) {
           wrapped = true;
           break;
+        }
+        if (
+          lastVisitedKey !== null
+          && Buffer.compare(Buffer.from(listed.nextSessionKey), Buffer.from(lastVisitedKey)) < 0
+        ) {
+          input.onWarn?.(
+            `durable session GC nextSessionKey "${listed.nextSessionKey}" regressed behind "${lastVisitedKey}"`,
+          );
+          errors += 1;
+          abortedReason = 'max_pages';
+          break;
+        }
+        if (
+          lastVisitedKey === null
+          || Buffer.compare(Buffer.from(listed.nextSessionKey), Buffer.from(lastVisitedKey)) > 0
+        ) {
+          lastVisitedKey = listed.nextSessionKey;
         }
         cursor = listed.nextSessionKey;
         if (page + 1 === maxPages) {
@@ -907,7 +1165,9 @@ export function createDurableSessionRetentionGc(
         }
       }
 
-      const completedAt = await authoritativeNow();
+      const completedAt = dryRun
+        ? Math.max(effectiveObservedAt, decisionNow, await authoritativeNow())
+        : Math.max(effectiveObservedAt, decisionNow, (await readStoreClock()) ?? decisionNow);
       const fullScanCompleted = startedFromBeginning && wrapped && !abortedReason;
       const remainingRowsAfterFullScan = fullScanCompleted ? Math.max(0, scannedRows - deleted) : undefined;
       const capacity = remainingRowsAfterFullScan !== undefined
@@ -929,10 +1189,11 @@ export function createDurableSessionRetentionGc(
       const growthRowsPerHour = computeGrowthRowsPerHour(updatedSamples);
 
       // Persist checkpoint cursor & telemetry using the active cluster lease (fenced!).
-      if (abortedReason !== 'lease_lost' && await ensureClusterLeaseValid()) {
+      // Dry-run previews are strictly read-only and never overwrite checkpoint state.
+      if (!dryRun && abortedReason !== 'lease_lost' && await ensureClusterLeaseValid()) {
         const nextCursor = wrapped ? null : lastVisitedKey;
         const lastSweep: DurableSessionGcLastSweepSummary = {
-          observedAt,
+          observedAt: effectiveObservedAt,
           completedAt,
           dryRun,
           scannedRows,
@@ -980,7 +1241,7 @@ export function createDurableSessionRetentionGc(
       return {
         supported: true,
         dryRun,
-        observedAt,
+        observedAt: effectiveObservedAt,
         completedAt,
         scannedRows,
         eligibleRows,
@@ -1018,24 +1279,51 @@ export function startDurableSessionRetentionRuntime(
   },
 ): DurableSessionRetentionRuntime {
   const gc = createDurableSessionRetentionGc(input);
-  const intervalMs = Math.max(1_000, input.intervalMs ?? DURABLE_SESSION_GC_INTERVAL_DEFAULT_MS);
-  const initialDelayMs = Math.max(0, input.initialDelayMs ?? DURABLE_SESSION_GC_INITIAL_DELAY_DEFAULT_MS);
-  const stopDrainMs = Math.max(100, input.stopDrainMs ?? DURABLE_SESSION_GC_STOP_DRAIN_MS);
+  const intervalMs = clampFiniteInt(
+    input.intervalMs,
+    DURABLE_SESSION_GC_INTERVAL_DEFAULT_MS,
+    1_000,
+    MAX_NODE_TIMER_MS,
+  );
+  const initialDelayMs = clampFiniteInt(
+    input.initialDelayMs,
+    DURABLE_SESSION_GC_INITIAL_DELAY_DEFAULT_MS,
+    0,
+    MAX_NODE_TIMER_MS,
+  );
+  const stopDrainMs = clampFiniteInt(
+    input.stopDrainMs,
+    DURABLE_SESSION_GC_STOP_DRAIN_MS,
+    100,
+    MAX_NODE_TIMER_MS,
+  );
 
   let stopped = false;
   let initialTimer: ReturnType<typeof setTimeout> | undefined;
   let intervalTimer: ReturnType<typeof setInterval> | undefined;
-  let inFlight: Promise<DurableSessionRetentionSweepResult> | undefined;
+  let inFlight: { promise: Promise<DurableSessionRetentionSweepResult>; dryRun: boolean } | undefined;
 
   async function runNow(
     options?: DurableSessionRetentionSweepOptions,
   ): Promise<DurableSessionRetentionSweepResult> {
-    if (inFlight) return inFlight;
-    const promise = gc.sweepOnce(options).finally(() => {
-      if (inFlight === promise) inFlight = undefined;
-    });
-    inFlight = promise;
-    return promise;
+    const requestedDryRun = options?.dryRun === true;
+    while (true) {
+      if (stopped) {
+        throw new Error('durable session retention runtime is stopped');
+      }
+      if (inFlight) {
+        if (inFlight.dryRun === requestedDryRun) {
+          return inFlight.promise;
+        }
+        await inFlight.promise.catch(() => undefined);
+        continue;
+      }
+      const promise = gc.sweepOnce(options).finally(() => {
+        if (inFlight?.promise === promise) inFlight = undefined;
+      });
+      inFlight = { promise, dryRun: requestedDryRun };
+      return promise;
+    }
   }
 
   initialTimer = setTimeout(() => {
@@ -1069,7 +1357,7 @@ export function startDurableSessionRetentionRuntime(
       if (inFlight) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
-          inFlight.catch(() => undefined),
+          inFlight.promise.catch(() => undefined),
           new Promise<void>(resolve => {
             timer = setTimeout(resolve, stopDrainMs);
             timer.unref?.();
