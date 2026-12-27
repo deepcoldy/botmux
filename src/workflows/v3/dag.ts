@@ -15,6 +15,7 @@
 import { collectV3HostBindingRefs, V3HostBindingError } from './host-bindings.js';
 import {
   normalizeArtifactOutputs,
+  V3_ARTIFACT_OUTPUT_KEY_RE,
   type V3ArtifactOutputs,
 } from './artifact-contract-declarations.js';
 
@@ -233,7 +234,7 @@ export interface V3LoopOutput {
 
 export interface V3Node {
   /** Unique within the DAG; also used as a runDir path segment, so it is
-   *  constrained to `[A-Za-z0-9._-]`. */
+   *  constrained to `V3_DAG_SEGMENT_RE` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`). */
   id: string;
   type: V3NodeType;
   /** Required + non-empty for `goal` nodes; the single-sentence objective. */
@@ -389,8 +390,11 @@ export class DagValidationError extends Error {
   }
 }
 
-/** Node ids and runId double as filesystem path segments under the runDir. */
-export const V3_DAG_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+/** Node ids and runId double as filesystem path segments under the runDir.
+ *  Require an alphanumeric first char and cap length at 128 so `.`, `..`,
+ *  dotfiles, leading dashes/underscores, and oversized ids are rejected and
+ *  stay strictly aligned with ops-projection's RUN_ID_RE / WAIT_ID_RE. */
+export const V3_DAG_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SEGMENT_RE = V3_DAG_SEGMENT_RE;
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -1200,6 +1204,18 @@ function normLoopFields(
   if (n.placement !== undefined) {
     problems.push(`${where}.placement is not supported — a loop's body nodes always run in node topics`);
   }
+  if (n.revisitTo !== undefined) {
+    problems.push(`${where}.revisitTo is not supported — cross-node revisit is only allowed on top-level goal nodes`);
+  }
+  if (n.outputs !== undefined) {
+    problems.push(`${where}.outputs is not supported — declare outputs on body nodes and project them via output`);
+  }
+  if (n.executor !== undefined) {
+    problems.push(`${where}.executor is not supported — executor is only valid on host nodes`);
+  }
+  if (n.input !== undefined) {
+    problems.push(`${where}.input is not supported — use inputs on loop nodes; input is only valid on host nodes`);
+  }
 
   let maxIterations: number | undefined;
   if (typeof n.maxIterations !== 'number' || !Number.isInteger(n.maxIterations) || n.maxIterations < 1) {
@@ -1256,6 +1272,15 @@ function normLoopFields(
       // A body re-runs every round (and may be revisited): its rounds belong
       // in one node topic, never in the main topic (design §5.2).
       problems.push(`${where}.body node "${bid}".placement is not supported — loop body nodes always run in node topics`);
+    }
+    if (b.revisitTo !== undefined) {
+      problems.push(`${where}.body node "${bid}".revisitTo is not supported inside a loop body — loop rework uses iterations, not cross-node revisit`);
+    }
+    if (b.executor !== undefined) {
+      problems.push(`${where}.body node "${bid}".executor is not supported — executor is only valid on host nodes`);
+    }
+    if (b.input !== undefined) {
+      problems.push(`${where}.body node "${bid}".input is not supported — use inputs on goal nodes; input is only valid on host nodes`);
     }
     // No whenSink: conditional edges are rejected inside a body (first cut).
     const bdepends = normDepends(b.depends, `${where}.body node "${bid}"`, problems);
@@ -1591,8 +1616,8 @@ function normInputs(v: unknown, id: string, problems: string[], schemaVersion: 1
         out.push({ from: inp.from });
         continue;
       }
-      if (typeof inp.output !== 'string' || !SEGMENT_RE.test(inp.output)) {
-        problems.push(`node "${id}".inputs[${j}].output must be a stable key matching ${SEGMENT_RE}`);
+      if (typeof inp.output !== 'string' || !V3_ARTIFACT_OUTPUT_KEY_RE.test(inp.output)) {
+        problems.push(`node "${id}".inputs[${j}].output must be a stable key matching ${V3_ARTIFACT_OUTPUT_KEY_RE}`);
         continue;
       }
       out.push({ from: inp.from, output: inp.output });

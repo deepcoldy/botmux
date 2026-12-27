@@ -188,8 +188,8 @@ describe('Gate-2 approve-dag records initiator and confirmation', () => {
   });
 
   it('long ids the DAG/spec allow (loop `<loop>.<body>`, sketch ids) are still approved in bot mode', async () => {
-    const loop = 'L'.repeat(130);
-    const body = 'b'.repeat(130);
+    const loop = 'L'.repeat(128);
+    const body = 'b'.repeat(128);
     const sketch = 's'.repeat(300);
     const sketchOf = (sketchId: string, extra: Record<string, unknown> = {}) => ({
       sketchId, goal: sketchId, input_needs: [], expected_outputs: ['r.md'], acceptance: 'ok', risk_gate: false, unknowns: [], ...extra,

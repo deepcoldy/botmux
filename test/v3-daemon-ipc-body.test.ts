@@ -49,18 +49,25 @@ describe('parseWorkflowDaemonMutationBody', () => {
       ok: true,
       body: { mutation: 'grant', value: { loopId: 'loop-2' } },
     });
-    const longButDagValidId = 'node'.repeat(80);
+    const maxDagValidId = 'node'.repeat(32);
     expect(parseWorkflowDaemonMutationBody(
       'retry',
-      JSON.stringify({ nodeId: longButDagValidId }),
+      JSON.stringify({ nodeId: maxDagValidId }),
     )).toEqual({
       ok: true,
-      body: { mutation: 'retry', value: { nodeId: longButDagValidId } },
+      body: { mutation: 'retry', value: { nodeId: maxDagValidId } },
     });
     for (const [mutation, bodyRaw, error] of [
+      ['retry', '{"nodeId":"."}', 'bad_node_id'],
+      ['retry', '{"nodeId":".."}', 'bad_node_id'],
+      ['retry', '{"nodeId":".hidden"}', 'bad_node_id'],
+      ['retry', '{"nodeId":"-flag"}', 'bad_node_id'],
+      ['retry', '{"nodeId":"_gate"}', 'bad_node_id'],
+      ['retry', JSON.stringify({ nodeId: `${maxDagValidId}x` }), 'bad_node_id'],
       ['retry', '{"nodeId":"../node"}', 'bad_node_id'],
       ['retry', '{"nodeId":"node with spaces"}', 'bad_node_id'],
       ['retry', '{"nodeId":1}', 'bad_node_id'],
+      ['grant', '{"loopId":".."}', 'bad_loop_id'],
       ['grant', '{"loopId":"loop/slash"}', 'bad_loop_id'],
       ['grant', '{"loopId":false}', 'bad_loop_id'],
     ] as const) {
