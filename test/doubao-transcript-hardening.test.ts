@@ -409,6 +409,7 @@ describe('doubao-transcript bounded I/O and OOM protection', () => {
     expect(first.state.assignmentOffset).toBeGreaterThan(0);
     expect(first.state.assignmentOffset).toBeLessThan(assignmentSize);
 
+    appendFileSync(trajectory, `${JSON.stringify({ role: 'user', content: 'after huge line' })}\n`);
     const second = drainDoubaoTranscript(trajectory, first.newOffset, { state: first.state });
     expect(second.events.filter(e => e.kind === 'user').map(e => e.text)).toEqual(['after huge line']);
     expect(second.state.assignmentOffset).toBe(assignmentSize);
@@ -421,6 +422,7 @@ describe('doubao-transcript bounded I/O and OOM protection', () => {
 
     writeFileSync(assignment, `## [${TS1}] 需求\n`);
     for (let i = 0; i < 17; i++) appendFileSync(assignment, giantChunk);
+    const reanchorStart = statSync(assignment).size + 1;
     appendFileSync(assignment, `\n${heading(TS2, 'PROMPT_B')}`);
     writeFileSync(trajectory,
       `${JSON.stringify({ role: 'assistant', content: 'ANSWER_A' })}\n`
@@ -429,7 +431,7 @@ describe('doubao-transcript bounded I/O and OOM protection', () => {
     const first = drainDoubaoTranscript(trajectory, 0, { openTurns: 0 });
     expect(first.events.filter(event => event.kind === 'user' || event.kind === 'assistant_final')).toEqual([]);
     expect(first.state.pairingBlocked).toBe(true);
-    expect(first.state.assignmentOffset).toBe(statSync(assignment).size);
+    expect(first.state.assignmentOffset).toBe(reanchorStart);
     expect(first.state.trajectoryOffset).toBe(statSync(trajectory).size);
 
     // A later exact native request row is positive occurrence evidence. It can

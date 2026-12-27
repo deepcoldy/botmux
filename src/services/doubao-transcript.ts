@@ -1907,7 +1907,7 @@ export function drainDoubaoTranscript(
       const rows = rowsByText.get(texts[i]!);
       const k = nextOfText.get(texts[i]!) ?? 0;
       const at = rows?.[k];
-      if (at === undefined) break;
+      if (at === undefined) continue;
       mappedRows[i] = at;
       nextOfText.set(texts[i]!, k + 1);
     }
@@ -1930,7 +1930,7 @@ export function drainDoubaoTranscript(
     sectionRowAt.push(at);
   }
 
-  const userRowsMatch = prevUserRowsMatch || sectionRowAt.length > 0;
+  let userRowsMatch = prevUserRowsMatch || sectionRowAt.length > 0;
   let parkedUserRow: DoubaoBridgeDrainState['parkedUserRow'];
   let sectionRowWait: DoubaoBridgeDrainState['sectionRowWait'];
   let holdSectionsFrom: number | undefined;
@@ -1972,10 +1972,26 @@ export function drainDoubaoTranscript(
     }
     if (pairingBlocked && userRow === undefined) continue;
     if (userRow !== undefined) {
-      if (pairingBlocked && nextUser < orderedSections.length && sectionRowAt[nextUser] === index
-        && orderedSections[nextUser]!.start > assignmentPairingBarrier) {
-        pairingBlocked = false;
-        assignmentPairingBarrier = -1;
+      if (pairingBlocked) {
+        // While blocked, a later exact row may re-anchor a section beyond an
+        // unmatched prefix. Drop only those unproven prefix sections and rebuild
+        // the remaining monotonic map before admitting the anchored turn.
+        const reanchorIndex = orderedSections.findIndex((section, sectionIndex) =>
+          sectionIndex >= nextUser && section.start > assignmentPairingBarrier
+          && mappedRows[sectionIndex] === index);
+        if (reanchorIndex >= 0) {
+          orderedSections = orderedSections.slice(reanchorIndex);
+          mappedRows = mappedRows.slice(reanchorIndex);
+          sectionRowAt.length = 0;
+          for (const at of mappedRows) {
+            if (at === undefined || (sectionRowAt.length > 0 && at <= sectionRowAt.at(-1)!)) break;
+            sectionRowAt.push(at);
+          }
+          nextUser = 0;
+          pairingBlocked = false;
+          assignmentPairingBarrier = -1;
+          userRowsMatch = true;
+        }
       }
       if (!pairingBlocked && nextUser < orderedSections.length && sectionRowAt[nextUser] === index) {
         // A new request starts here; whatever ran before it is over.
