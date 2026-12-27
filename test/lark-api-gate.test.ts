@@ -22,6 +22,7 @@ vi.mock('../src/utils/logger.js', () => ({
 import {
   LarkCircuitOpenError,
   __testOnly_resetLarkGate,
+  computeBackoffMs,
   computeLarkProgressRateLimitBackoffMs,
   executeWithLarkGate,
   isLarkRateLimitError,
@@ -160,6 +161,107 @@ describe('executeWithLarkGate — token bucket', () => {
       vi.useRealTimers();
     }
   });
+
+  it('assigns monotonic non-overlapping slots to concurrent waiters without thundering herd', async () => {
+    process.env.BOTMUX_LARK_QPS = '5';
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const execTimes: number[] = [];
+      const fn = vi.fn(async () => {
+        execTimes.push(Date.now() - start);
+        return 'ok';
+      });
+      // Exhaust burst (5 tokens at t=0).
+      for (let i = 0; i < 5; i++) {
+        await executeWithLarkGate('app-slots', 'op', fn);
+      }
+      logMocks.warn.mockClear();
+
+      // Launch 6 concurrent requests beyond burst → should reserve 200, 400, 600, 800, 1000, 1200ms.
+      const pending = Array.from({ length: 6 }, () => executeWithLarkGate('app-slots', 'op', fn));
+      await vi.advanceTimersByTimeAsync(1200);
+      await Promise.all(pending);
+
+      expect(execTimes.slice(5)).toEqual([200, 400, 600, 800, 1000, 1200]);
+      // Each waiter sleeps and warns exactly once (6 warnings, not O(N^2) = 21).
+      const waitWarnings = logMocks.warn.mock.calls
+        .map(args => String(args[0]))
+        .filter(msg => msg.includes('rate-limit wait'));
+      expect(waitWarnings).toEqual([
+        '[lark-gate] app-slots rate-limit wait 200ms op=op',
+        '[lark-gate] app-slots rate-limit wait 400ms op=op',
+        '[lark-gate] app-slots rate-limit wait 600ms op=op',
+        '[lark-gate] app-slots rate-limit wait 800ms op=op',
+        '[lark-gate] app-slots rate-limit wait 1000ms op=op',
+        '[lark-gate] app-slots rate-limit wait 1200ms op=op',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the reserved token slot when a queued caller is aborted before execution', async () => {
+    process.env.BOTMUX_LARK_QPS = '1';
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const fn = vi.fn(async () => Date.now() - start);
+      // Exhaust burst at t=0.
+      expect(await executeWithLarkGate('app-abort-slot', 'op', fn)).toBe(0);
+
+      // Caller B reserves the t=1000ms slot, then aborts at t=100ms.
+      const ac = new AbortController();
+      const aborted = executeWithLarkGate('app-abort-slot', 'op', fn, { signal: ac.signal });
+      const abortedExpectation = expect(aborted).rejects.toThrow('lark-gate operation aborted');
+      await vi.advanceTimersByTimeAsync(100);
+      ac.abort();
+      await abortedExpectation;
+
+      // Caller C arrives at t=100ms and should execute at t=1000ms (not t=2000ms).
+      const next = executeWithLarkGate('app-abort-slot', 'op', fn);
+      await vi.advanceTimersByTimeAsync(900);
+      await expect(next).resolves.toBe(1000);
+      expect(fn).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('updates bucket qps/burst dynamically while preserving current token balance semantics', async () => {
+    process.env.BOTMUX_LARK_QPS = '10';
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const fn = vi.fn(async () => Date.now() - start);
+      // 1. Scale down: consume 1 from burst=10 (9 left), then drop QPS/burst to 2.
+      //    Balance caps at new capacity (2): next 2 pass at t=0, 3rd waits 500ms.
+      expect(await executeWithLarkGate('app-dyn-down', 'op', fn)).toBe(0);
+      process.env.BOTMUX_LARK_QPS = '2';
+      expect(await executeWithLarkGate('app-dyn-down', 'op', fn)).toBe(0);
+      expect(await executeWithLarkGate('app-dyn-down', 'op', fn)).toBe(0);
+      const third = executeWithLarkGate('app-dyn-down', 'op', fn);
+      await vi.advanceTimersByTimeAsync(499);
+      await expect(Promise.race([third, Promise.resolve('waiting')])).resolves.toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(third).resolves.toBe(500);
+
+      // 2. Scale up: exhaust burst=1 (0 left), then raise QPS to 5.
+      //    Balance stays at 0 (no instant burst refill), but next request waits 200ms instead of 1000ms.
+      process.env.BOTMUX_LARK_QPS = '1';
+      const upStart = Date.now();
+      const fnUp = vi.fn(async () => Date.now() - upStart);
+      expect(await executeWithLarkGate('app-dyn-up', 'op', fnUp)).toBe(0);
+      process.env.BOTMUX_LARK_QPS = '5';
+      const faster = executeWithLarkGate('app-dyn-up', 'op', fnUp);
+      await vi.advanceTimersByTimeAsync(199);
+      await expect(Promise.race([faster, Promise.resolve('waiting')])).resolves.toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(faster).resolves.toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // ─── Retry / backoff ──────────────────────────────────────────────────────────
@@ -174,12 +276,18 @@ describe('executeWithLarkGate — retry', () => {
       const p = executeWithLarkGate('app-retry', 'op', fn);
       await vi.advanceTimersByTimeAsync(0);
       expect(fn).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1000); // backoff 500ms
+      await vi.advanceTimersByTimeAsync(1000); // jittered backoff in [400ms, 500ms]
       await expect(p).resolves.toBe('ok');
       expect(fn).toHaveBeenCalledTimes(2);
-      expect(logMocks.warn).toHaveBeenCalledWith(
-        expect.stringContaining('[lark-gate] app-retry retry 1/3 op=op backoff=500ms'),
-      );
+      const retryWarn = logMocks.warn.mock.calls
+        .map(args => String(args[0]))
+        .find(msg => msg.includes('[lark-gate] app-retry retry 1/3 op=op backoff='));
+      expect(retryWarn).toBeDefined();
+      const match = retryWarn!.match(/backoff=(\d+)ms/);
+      expect(match).not.toBeNull();
+      const backoffMs = Number(match![1]);
+      expect(backoffMs).toBeGreaterThanOrEqual(400);
+      expect(backoffMs).toBeLessThanOrEqual(500);
     } finally {
       vi.useRealTimers();
     }
@@ -341,6 +449,56 @@ describe('executeWithLarkGate — retry', () => {
   });
 });
 
+// ─── Backoff jitter ───────────────────────────────────────────────────────────
+
+describe('computeBackoffMs — bounded 20% jitter', () => {
+  const cfg = resolveLarkGateConfig({} as NodeJS.ProcessEnv);
+
+  it('applies bounded [0.8x, 1.0x] jitter around exponential base via injectable rng', () => {
+    const err = axiosError(429);
+    // attempt 0 → base 500ms → [400, 500]
+    expect(computeBackoffMs(cfg, 0, err, () => 0)).toBe(400);
+    expect(computeBackoffMs(cfg, 0, err, () => 0.5)).toBe(450);
+    expect(computeBackoffMs(cfg, 0, err, () => 1)).toBe(500);
+    // attempt 1 → base 1000ms → [800, 1000]
+    expect(computeBackoffMs(cfg, 1, err, () => 0)).toBe(800);
+    expect(computeBackoffMs(cfg, 1, err, () => 0.5)).toBe(900);
+    expect(computeBackoffMs(cfg, 1, err, () => 1)).toBe(1000);
+  });
+
+  it('clamps jittered backoff within [0, retryMaxMs] and handles out-of-range rng values', () => {
+    const err = axiosError(500);
+    // High attempt saturates at retryMaxMs (8000): downward jitter applies, upper bound never exceeds 8000.
+    expect(computeBackoffMs(cfg, 10, err, () => 0)).toBe(6400);
+    expect(computeBackoffMs(cfg, 10, err, () => 0.5)).toBe(7200);
+    expect(computeBackoffMs(cfg, 10, err, () => 1)).toBe(8000);
+    // Out-of-range / NaN rng samples are safely clamped.
+    expect(computeBackoffMs(cfg, 0, err, () => -5)).toBe(400);
+    expect(computeBackoffMs(cfg, 0, err, () => 99)).toBe(500);
+    expect(computeBackoffMs(cfg, 0, err, () => Number.NaN)).toBe(500);
+    // Zero base never goes negative.
+    expect(computeBackoffMs({ ...cfg, retryBaseMs: 0 }, 0, err, () => 0)).toBe(0);
+  });
+
+  it('honours Retry-After / x-ogw-ratelimit-reset headers and caps at 4 * retryMaxMs', () => {
+    expect(computeBackoffMs(cfg, 0, axiosError(429, { headers: { 'retry-after': '2' } }), () => 1)).toBe(2000);
+    expect(computeBackoffMs(cfg, 0, axiosError(429, { headers: { 'retry-after': '120' } }), () => 1)).toBe(cfg.retryMaxMs * 4);
+    // When jittered exponential base exceeds a short Retry-After, the jittered base wins.
+    expect(computeBackoffMs(cfg, 2, axiosError(429, { headers: { 'retry-after': '1' } }), () => 0)).toBe(1600);
+    expect(computeBackoffMs(cfg, 2, axiosError(429, { headers: { 'retry-after': '1' } }), () => 1)).toBe(2000);
+  });
+
+  it('uses Math.random by default to stay within bounds and spread retries', () => {
+    const err = axiosError(429);
+    const samples = Array.from({ length: 64 }, () => computeBackoffMs(cfg, 0, err));
+    for (const ms of samples) {
+      expect(ms).toBeGreaterThanOrEqual(400);
+      expect(ms).toBeLessThanOrEqual(500);
+    }
+    expect(new Set(samples).size).toBeGreaterThan(1);
+  });
+});
+
 // ─── Circuit breaker ──────────────────────────────────────────────────────────
 
 describe('executeWithLarkGate — circuit breaker', () => {
@@ -399,6 +557,128 @@ describe('executeWithLarkGate — circuit breaker', () => {
     // Re-opened → fast-fail again.
     await expect(executeWithLarkGate('app-c3', 'op', failFn)).rejects.toBeInstanceOf(LarkCircuitOpenError);
     expect(failFn).toHaveBeenCalledTimes(4); // 3 initial + 1 probe
+  });
+
+  it('allows only a single in-flight probe during half-open and fast-fails concurrent callers', async () => {
+    const failFn = vi.fn().mockRejectedValue(axiosError(500));
+    for (let i = 0; i < 3; i++) {
+      await expect(executeWithLarkGate('app-halfopen-singleflight', 'op', failFn)).rejects.toThrow('status code 500');
+    }
+    // Cooldown expires → circuit is eligible for half-open probing.
+    await vi.advanceTimersByTimeAsync(1000);
+
+    let releaseProbe!: (value: string) => void;
+    const probeFn = vi.fn(() => new Promise<string>(resolve => { releaseProbe = resolve; }));
+    const probePromise = executeWithLarkGate('app-halfopen-singleflight', 'op', probeFn);
+
+    // Concurrent requests arriving while the single probe is still in-flight must fast-fail.
+    const bystanderFn = vi.fn().mockResolvedValue('should-not-run');
+    const bystanders = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        executeWithLarkGate('app-halfopen-singleflight', 'op', bystanderFn).catch((e: unknown) => e),
+      ),
+    );
+    for (const err of bystanders) {
+      expect(err).toBeInstanceOf(LarkCircuitOpenError);
+    }
+    expect(probeFn).toHaveBeenCalledTimes(1);
+    expect(bystanderFn).not.toHaveBeenCalled();
+
+    // Once the probe succeeds, the circuit closes and concurrent traffic flows normally.
+    releaseProbe('probe-ok');
+    await expect(probePromise).resolves.toBe('probe-ok');
+    const afterRecovery = await Promise.all([
+      executeWithLarkGate('app-halfopen-singleflight', 'op', bystanderFn),
+      executeWithLarkGate('app-halfopen-singleflight', 'op', bystanderFn),
+    ]);
+    expect(afterRecovery).toEqual(['should-not-run', 'should-not-run']);
+    expect(bystanderFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('resets probeInFlight after a failed half-open probe so the next cooldown window can recover', async () => {
+    const failFn = vi.fn().mockRejectedValue(axiosError(500));
+    for (let i = 0; i < 3; i++) {
+      await expect(executeWithLarkGate('app-halfopen-retry-window', 'op', failFn)).rejects.toThrow('status code 500');
+    }
+    // 1st probe window: probe fails and re-opens the circuit.
+    await vi.advanceTimersByTimeAsync(1000);
+    let rejectProbe!: (err: Error) => void;
+    const failingProbe = vi.fn(() => new Promise<string>((_resolve, reject) => { rejectProbe = reject; }));
+    const p1 = executeWithLarkGate('app-halfopen-retry-window', 'op', failingProbe);
+    const p1Expect = expect(p1).rejects.toThrow('status code 503');
+    // Concurrent caller blocked while probe is in-flight.
+    await expect(
+      executeWithLarkGate('app-halfopen-retry-window', 'op', vi.fn()),
+    ).rejects.toBeInstanceOf(LarkCircuitOpenError);
+    rejectProbe(axiosError(503));
+    await p1Expect;
+
+    // Still open immediately after failure.
+    await expect(
+      executeWithLarkGate('app-halfopen-retry-window', 'op', vi.fn()),
+    ).rejects.toBeInstanceOf(LarkCircuitOpenError);
+
+    // 2nd probe window: probeInFlight was cleanly reset, so a new probe succeeds and closes the circuit.
+    await vi.advanceTimersByTimeAsync(1000);
+    const okFn = vi.fn().mockResolvedValue('recovered');
+    await expect(executeWithLarkGate('app-halfopen-retry-window', 'op', okFn)).resolves.toBe('recovered');
+    expect(okFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases probeInFlight in finally when the probe aborts in token wait or fails with a deterministic 400', async () => {
+    process.env.BOTMUX_LARK_QPS = '1';
+    const failFn = vi.fn().mockRejectedValue(axiosError(500));
+    for (let i = 0; i < 3; i++) {
+      await expect(executeWithLarkGate('app-halfopen-cleanup', 'op', failFn)).rejects.toThrow('status code 500');
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    // Circuit is open; consume the refilled burst on another wait? No, advance 1000ms so cooldown expires,
+    // first check deterministic 400 cleanup during half-open.
+    const badReqFn = vi.fn().mockRejectedValue(axiosError(400));
+    await expect(executeWithLarkGate('app-halfopen-cleanup', 'op', badReqFn)).rejects.toThrow('status code 400');
+
+    // Because 400 did not re-open and probeInFlight was reset in finally, next request can claim the probe.
+    // Force token wait by immediately issuing a probe that aborts during acquireToken.
+    const ac = new AbortController();
+    const abortedProbe = executeWithLarkGate('app-halfopen-cleanup', 'op', vi.fn(), { signal: ac.signal });
+    const abortedExpect = expect(abortedProbe).rejects.toThrow('lark-gate operation aborted');
+    // While waiting in acquireToken, probeInFlight is held → concurrent caller fast-fails.
+    await expect(
+      executeWithLarkGate('app-halfopen-cleanup', 'op', vi.fn()),
+    ).rejects.toBeInstanceOf(LarkCircuitOpenError);
+    ac.abort();
+    await abortedExpect;
+
+    // After abort released probeInFlight and the unused token, a subsequent healthy request probes and closes.
+    await vi.advanceTimersByTimeAsync(1000);
+    const okFn = vi.fn().mockResolvedValue('closed-after-cleanup');
+    await expect(executeWithLarkGate('app-halfopen-cleanup', 'op', okFn)).resolves.toBe('closed-after-cleanup');
+    expect(okFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps probeInFlight held across internal retries of the single probe without locking itself out', async () => {
+    const failFn = vi.fn().mockRejectedValue(axiosError(500));
+    for (let i = 0; i < 3; i++) {
+      await expect(executeWithLarkGate('app-halfopen-self-retry', 'op', failFn)).rejects.toThrow('status code 500');
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const probeFn = vi.fn()
+      .mockRejectedValueOnce(axiosError(500))
+      .mockResolvedValueOnce('recovered-on-retry');
+    const probePromise = executeWithLarkGate('app-halfopen-self-retry', 'op', probeFn, { retryMaxAttempts: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probeFn).toHaveBeenCalledTimes(1);
+
+    // During the probe's retry backoff sleep, concurrent callers still fast-fail.
+    await expect(
+      executeWithLarkGate('app-halfopen-self-retry', 'op', vi.fn()),
+    ).rejects.toBeInstanceOf(LarkCircuitOpenError);
+
+    // Probe completes its own retry and closes the circuit.
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(probePromise).resolves.toBe('recovered-on-retry');
+    expect(probeFn).toHaveBeenCalledTimes(2);
   });
 
   // 熔断器只对瞬态错误（429/5xx/网络）计数。确定性错误重试无意义，也不该

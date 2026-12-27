@@ -7,13 +7,15 @@
  * 语义：gate 内部重试后仍失败则抛原始错误，调用方无感知。
  *
  * 三层机制（均以 larkAppId 为 key，多 bot 互不影响）：
- *   1. Token bucket —— 默认 15 QPS / burst 15，把多会话并发写平滑到 app 配额内；
+ *   1. Token bucket —— 默认 15 QPS / burst 15，采用单调时间槽预约平滑多会话并发写
+ *      （消除多协程同刻唤醒争抢的惊群效应），且支持运行时按 env 动态更新 QPS/burst；
  *      等待 >100ms 打 warn 日志（带 larkAppId + op），让限流可见。
- *   2. 429/瞬时错误指数退避重试 —— 默认最多 3 次（500ms 起，上限 8s），尊重
+ *   2. 429/瞬时错误指数退避重试 —— 默认最多 3 次（500ms 起，上限 8s，带 20% 有界
+ *      随机抖动 [0.8x, 1.0x] 避免多 bot 共振且不突破指数阶梯上界），尊重
  *      Retry-After / x-ogw-ratelimit-reset 头（取 max，cap 到 32s）。
  *   3. 熔断器 —— 30s 窗口内连续 5 次失败跳闸，跳闸期间所有写快速失败
- *      （LarkCircuitOpenError）；30s 后半开探测一次，成功即恢复（info 日志），
- *      失败则重新跳闸。
+ *      （LarkCircuitOpenError）；30s 后进入半开单飞探测（仅放行 1 个探测请求，
+ *      其余并发请求继续快速失败），成功即恢复（info 日志），失败则重新跳闸。
  *
  * 与 ask-card.ts 的关系：ask-card 的 classifyAskDispatchError + broker backoff
  * 是业务层重试（gate 失败之后），本模块是 HTTP 层重试（错误到达调用方之前）。
@@ -127,25 +129,44 @@ export class LarkCircuitOpenError extends Error {
 
 // ─── Token bucket ─────────────────────────────────────────────────────────────
 
+const TOKEN_EPSILON = 1e-9;
+
 class TokenBucket {
   private tokens: number;
   private lastRefillMs: number;
   constructor(
-    private readonly capacity: number,
-    private readonly refillRatePerSec: number,
+    private capacity: number,
+    private refillRatePerSec: number,
+    now = Date.now(),
   ) {
     this.tokens = capacity;
-    this.lastRefillMs = Date.now();
+    this.lastRefillMs = now;
   }
-  /** 距下一个令牌可用的等待 ms；0 = 现在就有。 */
-  waitTimeMs(now: number): number {
+  /** 动态同步新的容量与速率：先按旧速率结算截至 now 的余额，再截断不超过新容量。 */
+  configure(capacity: number, refillRatePerSec: number, now: number): void {
+    if (this.capacity === capacity && this.refillRatePerSec === refillRatePerSec) return;
     this.refill(now);
-    if (this.tokens >= 1) return 0;
-    return Math.ceil(((1 - this.tokens) / this.refillRatePerSec) * 1000);
+    this.capacity = capacity;
+    this.refillRatePerSec = refillRatePerSec;
+    if (this.tokens > this.capacity) {
+      this.tokens = this.capacity;
+    }
   }
-  consume(now: number): void {
+  /**
+   * 原子预约一个令牌并返回需要等待的 ms（0 = 立即放行）。
+   * 余额允许为负以表示未来时间槽预约，确保并发请求获得单调递增的独立时间槽，
+   * 避免多协程同刻醒来循环争抢（thundering herd）。
+   */
+  reserveWaitMs(now: number): number {
     this.refill(now);
     this.tokens -= 1;
+    if (this.tokens >= -TOKEN_EPSILON) return 0;
+    return Math.ceil((-this.tokens / this.refillRatePerSec) * 1000);
+  }
+  /** 预约者在等待期间被 AbortSignal 取消时归还未使用的令牌，避免无效占位。 */
+  releaseUnused(now: number): void {
+    this.refill(now);
+    this.tokens = Math.min(this.capacity, this.tokens + 1);
   }
   private refill(now: number): void {
     const elapsedSec = (now - this.lastRefillMs) / 1000;
@@ -163,10 +184,18 @@ interface CircuitState {
   consecutiveFailures: number;
   windowStartMs: number;
   openedAtMs: number;
+  /** 半开状态下是否已有单飞探测请求在途，避免冷却期满瞬间并发打穿限流。 */
+  probeInFlight: boolean;
 }
 
 function newCircuit(now: number): CircuitState {
-  return { status: 'closed', consecutiveFailures: 0, windowStartMs: now, openedAtMs: 0 };
+  return {
+    status: 'closed',
+    consecutiveFailures: 0,
+    windowStartMs: now,
+    openedAtMs: 0,
+    probeInFlight: false,
+  };
 }
 
 // ─── 模块级 per-app 状态 ──────────────────────────────────────────────────────
@@ -174,11 +203,13 @@ function newCircuit(now: number): CircuitState {
 const buckets = new Map<string, TokenBucket>();
 const circuits = new Map<string, CircuitState>();
 
-function getBucket(larkAppId: string, cfg: LarkGateConfig): TokenBucket {
+function getBucket(larkAppId: string, cfg: LarkGateConfig, now = Date.now()): TokenBucket {
   let bucket = buckets.get(larkAppId);
   if (!bucket) {
-    bucket = new TokenBucket(cfg.burst, cfg.qps);
+    bucket = new TokenBucket(cfg.burst, cfg.qps, now);
     buckets.set(larkAppId, bucket);
+  } else {
+    bucket.configure(cfg.burst, cfg.qps, now);
   }
   return bucket;
 }
@@ -302,11 +333,34 @@ export function larkRetryAfterMs(err: unknown): number | undefined {
   return waitMs || undefined;
 }
 
-function computeBackoffMs(cfg: LarkGateConfig, attempt: number, err: unknown): number {
-  const base = Math.min(cfg.retryBaseMs * 2 ** attempt, cfg.retryMaxMs);
+const BACKOFF_JITTER_RATIO = 0.2;
+
+/**
+ * 计算指数退避等待时长（ms）：
+ *   - 指数基数按 [1 - 20%, 100%]（即 [0.8x, 1.0x]）做有界随机抖动（不低于 0、
+ *     不超过当前指数阶梯与 cfg.retryMaxMs 上限），消除多 bot 重试共振同时不突破
+ *     既有 500ms 首阶梯等待契约；
+ *   - 若响应携带 Retry-After / x-ogw-ratelimit-reset 头，取 max 后 cap 至 4 * retryMaxMs。
+ * 可注入 rng（返回 [0, 1]）便于确定性测试，默认使用 Math.random。
+ */
+export function computeBackoffMs(
+  cfg: LarkGateConfig,
+  attempt: number,
+  err: unknown,
+  rng: () => number = Math.random,
+): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const rawBase = Math.min(cfg.retryBaseMs * 2 ** safeAttempt, cfg.retryMaxMs);
+  const sample = rng();
+  const clampedRng = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 1;
+  const jitterFactor = 1 - BACKOFF_JITTER_RATIO + clampedRng * BACKOFF_JITTER_RATIO;
+  const jitteredBase = Math.min(
+    cfg.retryMaxMs,
+    Math.max(0, Math.round(rawBase * jitterFactor)),
+  );
   const headerMs = larkRetryAfterMs(err);
-  if (headerMs === undefined) return base;
-  return Math.min(Math.max(base, headerMs), cfg.retryMaxMs * 4);
+  if (headerMs === undefined) return jitteredBase;
+  return Math.min(Math.max(jitteredBase, headerMs), cfg.retryMaxMs * 4);
 }
 
 // ─── 等待 / 中止 ───────────────────────────────────────────────────────────────
@@ -346,21 +400,25 @@ async function acquireToken(
   cfg: LarkGateConfig,
   signal?: AbortSignal,
 ): Promise<void> {
-  const bucket = getBucket(larkAppId, cfg);
-  for (;;) {
-    if (signal?.aborted) throw gateAbortError(signal);
-    const now = Date.now();
-    const waitMs = bucket.waitTimeMs(now);
-    if (waitMs === 0) {
-      bucket.consume(now);
-      return;
-    }
-    // 限流等待可见：>100ms 的等待打 warn（带 larkAppId + op），让多会话
-    // 卡片更新风暴在日志里可观测，而不是静默排队。
-    if (waitMs > 100) {
-      logger.warn(`[lark-gate] ${larkAppId} rate-limit wait ${waitMs}ms op=${op}`);
-    }
+  if (signal?.aborted) throw gateAbortError(signal);
+  const now = Date.now();
+  const bucket = getBucket(larkAppId, cfg, now);
+  const waitMs = bucket.reserveWaitMs(now);
+  if (waitMs === 0) return;
+  // 限流等待可见：>100ms 的等待打 warn（带 larkAppId + op），让多会话
+  // 卡片更新风暴在日志里可观测，而不是静默排队。
+  if (waitMs > 100) {
+    logger.warn(`[lark-gate] ${larkAppId} rate-limit wait ${waitMs}ms op=${op}`);
+  }
+  try {
     await sleep(waitMs, signal);
+  } catch (err) {
+    bucket.releaseUnused(Date.now());
+    throw err;
+  }
+  if (signal?.aborted) {
+    bucket.releaseUnused(Date.now());
+    throw gateAbortError(signal);
   }
 }
 
@@ -375,6 +433,7 @@ function recordFailure(
     // 探测请求失败 → 立即重新跳闸，探测时钟重置。
     circuit.status = 'open';
     circuit.openedAtMs = now;
+    circuit.probeInFlight = false;
     circuit.consecutiveFailures += 1;
     logger.warn(`[lark-gate] ${larkAppId} circuit OPEN after ${circuit.consecutiveFailures} failures op=${op}`);
     return;
@@ -450,55 +509,73 @@ export async function executeWithLarkGate<T>(
     attachPriorAttemptErrors(err, priorAttemptErrors);
     throw err;
   };
-  for (;;) {
-    if (signal?.aborted) throwWithHistory(gateAbortError(signal));
-    const now = Date.now();
-    const circuit = getCircuit(larkAppId);
-    if (circuit.status === 'open') {
-      if (now - circuit.openedAtMs < cfg.circuitProbeIntervalMs) {
-        throwWithHistory(new LarkCircuitOpenError(larkAppId, circuit.openedAtMs));
-      }
-      circuit.status = 'half-open';
-    }
-    try {
-      await acquireToken(larkAppId, op, cfg, signal);
-    } catch (tokenErr) {
-      throwWithHistory(tokenErr);
-    }
-    // acquireToken 的 await 会让出事件循环——调用方的 abort() 可能在这期间
-    // 到达。此处必须复查：已 aborted 的 signal 上后注册的监听不会触发，
-    // 不提前抛出会让 fn 内的请求永远挂起。
-    if (signal?.aborted) throwWithHistory(gateAbortError(signal));
-    try {
-      const result = await fn();
-      circuit.consecutiveFailures = 0;
-      if (circuit.status === 'half-open') {
-        circuit.status = 'closed';
-        logger.info(`[lark-gate] ${larkAppId} circuit closed (recovered) op=${op}`);
-      }
-      return result;
-    } catch (err) {
-      const retryable = isRetryableLarkError(err);
-      const effectiveMaxAttempts = isLarkRateLimitError(err) && maxRateLimitRetries !== undefined
-        ? Math.min(retryMaxAttempts, maxRateLimitRetries)
-        : retryMaxAttempts;
-      if (retryable && !options?.singleAttempt && attempt < effectiveMaxAttempts) {
-        priorAttemptErrors.push(err);
-        const backoffMs = computeBackoffMs(cfg, attempt, err);
-        attempt += 1;
-        logger.warn(`[lark-gate] ${larkAppId} retry ${attempt}/${effectiveMaxAttempts} op=${op} backoff=${backoffMs}ms`);
-        if (signal?.aborted) throwWithHistory(gateAbortError(signal));
-        try {
-          await sleep(backoffMs, signal);
-        } catch (sleepErr) {
-          throwWithHistory(sleepErr);
+  let probeCircuit: CircuitState | undefined;
+  try {
+    for (;;) {
+      if (signal?.aborted) throwWithHistory(gateAbortError(signal));
+      const now = Date.now();
+      const circuit = getCircuit(larkAppId);
+      if (circuit.status === 'open') {
+        if (now - circuit.openedAtMs < cfg.circuitProbeIntervalMs) {
+          throwWithHistory(new LarkCircuitOpenError(larkAppId, circuit.openedAtMs));
         }
-        continue;
+        circuit.status = 'half-open';
+        circuit.probeInFlight = true;
+        probeCircuit = circuit;
+      } else if (circuit.status === 'half-open') {
+        if (probeCircuit !== circuit) {
+          if (circuit.probeInFlight) {
+            throwWithHistory(new LarkCircuitOpenError(larkAppId, circuit.openedAtMs));
+          }
+          circuit.probeInFlight = true;
+          probeCircuit = circuit;
+        }
       }
-      // 熔断器只对瞬态错误（429/5xx/网络）计数：确定性错误（密钥错误、参数
-      // 错误）重试无意义，也不该影响电路——否则调用方注入的失败会误跳闸。
-      if (retryable) recordFailure(circuit, larkAppId, op, cfg, Date.now());
-      throwWithHistory(err);
+      try {
+        await acquireToken(larkAppId, op, cfg, signal);
+      } catch (tokenErr) {
+        throwWithHistory(tokenErr);
+      }
+      // acquireToken 的 await 会让出事件循环——调用方的 abort() 可能在这期间
+      // 到达。此处必须复查：已 aborted 的 signal 上后注册的监听不会触发，
+      // 不提前抛出会让 fn 内的请求永远挂起。
+      if (signal?.aborted) throwWithHistory(gateAbortError(signal));
+      try {
+        const result = await fn();
+        circuit.consecutiveFailures = 0;
+        if (circuit.status === 'half-open') {
+          circuit.status = 'closed';
+          circuit.probeInFlight = false;
+          logger.info(`[lark-gate] ${larkAppId} circuit closed (recovered) op=${op}`);
+        }
+        return result;
+      } catch (err) {
+        const retryable = isRetryableLarkError(err);
+        const effectiveMaxAttempts = isLarkRateLimitError(err) && maxRateLimitRetries !== undefined
+          ? Math.min(retryMaxAttempts, maxRateLimitRetries)
+          : retryMaxAttempts;
+        if (retryable && !options?.singleAttempt && attempt < effectiveMaxAttempts) {
+          priorAttemptErrors.push(err);
+          const backoffMs = computeBackoffMs(cfg, attempt, err);
+          attempt += 1;
+          logger.warn(`[lark-gate] ${larkAppId} retry ${attempt}/${effectiveMaxAttempts} op=${op} backoff=${backoffMs}ms`);
+          if (signal?.aborted) throwWithHistory(gateAbortError(signal));
+          try {
+            await sleep(backoffMs, signal);
+          } catch (sleepErr) {
+            throwWithHistory(sleepErr);
+          }
+          continue;
+        }
+        // 熔断器只对瞬态错误（429/5xx/网络）计数：确定性错误（密钥错误、参数
+        // 错误）重试无意义，也不该影响电路——否则调用方注入的失败会误跳闸。
+        if (retryable) recordFailure(circuit, larkAppId, op, cfg, Date.now());
+        throwWithHistory(err);
+      }
+    }
+  } finally {
+    if (probeCircuit) {
+      probeCircuit.probeInFlight = false;
     }
   }
 }
