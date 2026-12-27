@@ -32578,6 +32578,9 @@ function personalBridgeSenderForTurn(ctx: RoutingContext): ResolvedSender | unde
     type: 'user',
     ...(sender?.name ? { name: sender.name } : {}),
   };
+}
+
+/**
  * 低优队列挂起判定（11-19）：handleNewTopic（chat 维新会话）与
  * handleThreadReply（无线程会话→auto-create 兜底，派单 kickoff 的实际路径）
  * 共用。派单 kickoff 是 bot→bot 的 thread @mention，只堵 handleNewTopic

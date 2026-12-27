@@ -68884,6 +68884,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         unavailableReason: msg.unavailableReason,
         ...(msg.readContextKey !== undefined ? { readContextKey: msg.readContextKey } : {}),
       });
+        break;
+    }
     case 'worker_watchdog_probe': {
       if (!Number.isSafeInteger(msg.sequence) || msg.sequence < 0) break;
       let evidence: WorkerWatchdogEvidence | undefined;
