@@ -133,13 +133,53 @@ describe('desktop dashboard URL selection', () => {
   it.each([
     'http://[::ffff:127.0.0.1]:7891/?t=mapped-loopback',
     'http://[::ffff:7f00:1]:7891/?t=mapped-hex-loopback',
-  ])('classifies %s before the platform URL', (url) => {
-    const selected = selectDesktopDashboardUrl([
+    'http://[::ffff:127.1.2.3]:7891/?t=mapped-loopback-other',
+  ])('ranks %s in the loopback tier ahead of private/CGNAT and platform URLs', (url) => {
+    const ordered = selectDesktopDashboardUrls([
       'https://platform.example.test/',
+      'http://100.64.10.20:7891/?t=tailscale',
+      'http://10.92.89.226:7891/?t=lan',
+      'http://169.254.10.20:7891/?t=link-local',
       url,
     ].join('\n'));
 
-    expect(selected).toBe(url);
+    expect(ordered).toEqual([
+      url,
+      'http://100.64.10.20:7891/?t=tailscale',
+      'http://10.92.89.226:7891/?t=lan',
+      'http://169.254.10.20:7891/?t=link-local',
+      'https://platform.example.test/',
+    ]);
+  });
+
+  it('keeps output order between IPv4-mapped loopback and native loopback addresses', () => {
+    const ordered = selectDesktopDashboardUrls([
+      'http://100.64.10.20:7891/?t=tailscale',
+      'http://[::ffff:127.0.0.1]:7891/?t=mapped-loopback',
+      'http://127.0.0.1:7891/?t=native-ipv4',
+      'http://[::1]:7891/?t=native-ipv6',
+    ].join('\n'));
+
+    expect(ordered).toEqual([
+      'http://[::ffff:127.0.0.1]:7891/?t=mapped-loopback',
+      'http://127.0.0.1:7891/?t=native-ipv4',
+      'http://[::1]:7891/?t=native-ipv6',
+      'http://100.64.10.20:7891/?t=tailscale',
+    ]);
+  });
+
+  it('does not promote public IPv4-mapped IPv6 literals to loopback or local tier', () => {
+    const ordered = selectDesktopDashboardUrls([
+      'https://platform.example.test/',
+      'http://[::ffff:8.8.8.8]:7891/?t=mapped-public',
+      'http://100.64.10.20:7891/?t=tailscale',
+    ].join('\n'));
+
+    expect(ordered).toEqual([
+      'http://100.64.10.20:7891/?t=tailscale',
+      'https://platform.example.test/',
+      'http://[::ffff:8.8.8.8]:7891/?t=mapped-public',
+    ]);
   });
 
   it('keeps output order within one tier and deduplicates identical URLs', () => {
@@ -356,6 +396,9 @@ describe('native desktop dashboard discovery', () => {
       expect(result).toMatchObject({ ok: false, reason: 'unauthorized' });
       if (result.ok) throw new Error('expected failure');
       expect(result.message).toContain(String(status));
+      expect(result.message).toContain('不共享外部浏览器的登录态');
+      expect(result.message).toContain('仅适用于在浏览器中打开控制台');
+      expect(result.message).not.toContain('或在浏览器完成该平台的登录');
       expect(result.message).not.toContain('未提供 Desktop 兼容协议');
       expect(result.message).not.toContain('请升级或切换全局 botmux CLI');
       expect(runtime.dashboard).not.toHaveBeenCalled();
