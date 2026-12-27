@@ -150,6 +150,9 @@ export const IDLE_AUTO_COMPACT_IN_FLIGHT_STALE_MS = 60 * 60_000;
 /** Shares the `auto-compact:` prefix so the worker's safe-composer refusal is
  *  settled like the threshold auto-compact's (see auto-compact.ts). */
 export const IDLE_AUTO_COMPACT_TURN_PREFIX = 'auto-compact:idle:';
+/** Monotonic per-process counter so compacts dispatched in the same
+ *  millisecond/tick never collide on turnId. */
+let idleAutoCompactTurnSeq = 0;
 /** Attempts per idle stretch when the worker keeps refusing for a reason that
  *  may pass. Sweeps run a minute apart and the window is at least the minutes
  *  between the configured idle time and the cache's hour, so this many tries
@@ -637,11 +640,16 @@ export function noteIdleAutoCompactScreenStatus(
     // threshold gate. Do not otherwise update disabled stretch bookkeeping.
     if (!setting) return false;
     const finished = liveInFlight(setting, now);
-    if (finished && hasBusyBeforeSettled(ds, finished) && !hasCompleted(ds, finished)) {
-      finished.idleBeforeSettled = idle;
-      return true;
+    if (finished) {
+      if (hasCompleted(ds, finished)) {
+        return settleCompletedIdleCompact(ds, setting, finished, finished.idleBeforeSettled ?? idle);
+      }
+      if (hasBusyBeforeSettled(ds, finished)) {
+        finished.idleBeforeSettled = idle;
+        return true;
+      }
+      return false;
     }
-    if (finished) return settleCompletedIdleCompact(ds, setting, finished, finished.idleBeforeSettled ?? idle);
     if (setting.inFlight) { delete setting.inFlight; return true; }
     return false;
   }
@@ -658,15 +666,23 @@ export function noteIdleAutoCompactScreenStatus(
     changed = true;
   }
   const finished = liveInFlight(setting!, now);
-  if (finished && hasBusyBeforeSettled(ds, finished) && !hasCompleted(ds, finished)) {
-    // A busy → idle edge alone cannot distinguish our compact from the user's
-    // turn. Keep the claim settled against THIS stretch, but wait for the real
-    // terminal before announcing success. A safe-composer refusal will instead
-    // cancel silently; completed settles here or in noteIdleAutoCompactTurnEnded.
-    finished.idleBeforeSettled = idle;
-    return true;
+  if (finished) {
+    if (hasCompleted(ds, finished)) {
+      return settleCompletedIdleCompact(ds, setting!, finished, finished.idleBeforeSettled ?? idle);
+    }
+    if (hasBusyBeforeSettled(ds, finished)) {
+      // A busy → idle edge alone cannot distinguish our compact from the user's
+      // turn. Keep the claim settled against THIS stretch, but wait for the real
+      // terminal before announcing success. A safe-composer refusal will instead
+      // cancel silently; completed settles here or in noteIdleAutoCompactTurnEnded.
+      finished.idleBeforeSettled = idle;
+      return true;
+    }
+    // A non-busy idle transition (keep-alive, local command repaint, or
+    // non-busy → idle) without a completed terminal must never settle the
+    // compact as done: keep the in-flight claim for its real terminal/refusal.
+    return changed;
   }
-  if (finished) return settleCompletedIdleCompact(ds, setting!, finished, finished.idleBeforeSettled ?? idle);
   // A stale marker (or one a different turn already ended) is just dropped.
   if (setting!.inFlight) { delete setting!.inFlight; changed = true; }
   return changed;
@@ -1200,6 +1216,63 @@ export interface IdleAutoCompactSweepDeps {
   minContextTokens?: number;
 }
 
+interface IdleAutoCompactSweepSnapshot {
+  hasSetting: boolean;
+  inFlight: IdleAutoCompactSetting['inFlight'];
+  retry: IdleAutoCompactSetting['retry'];
+  idleSince: IdleAutoCompactSetting['idleSince'];
+  handledIdleSince: IdleAutoCompactSetting['handledIdleSince'];
+  warmSince: DaemonSession['idleAutoCompactWarmSince'];
+  busyBeforeSettledTurnId: DaemonSession['idleAutoCompactBusyBeforeSettledTurnId'];
+  dispatchedTurnId: DaemonSession['idleAutoCompactDispatchedTurnId'];
+  pendingNotice: DaemonSession['idleAutoCompactPendingNotice'];
+}
+
+function captureIdleAutoCompactSweepSnapshot(
+  ds: IdleAutoCompactSessionState,
+): IdleAutoCompactSweepSnapshot {
+  const setting = ds.session.idleAutoCompact;
+  return {
+    hasSetting: setting !== undefined,
+    inFlight: setting?.inFlight ? { ...setting.inFlight } : undefined,
+    retry: setting?.retry ? { ...setting.retry } : undefined,
+    idleSince: setting?.idleSince,
+    handledIdleSince: setting?.handledIdleSince,
+    warmSince: ds.idleAutoCompactWarmSince,
+    busyBeforeSettledTurnId: ds.idleAutoCompactBusyBeforeSettledTurnId,
+    dispatchedTurnId: ds.idleAutoCompactDispatchedTurnId,
+    pendingNotice: ds.idleAutoCompactPendingNotice ? { ...ds.idleAutoCompactPendingNotice } : undefined,
+  };
+}
+
+function restoreIdleAutoCompactSweepSnapshot(
+  ds: IdleAutoCompactSessionState,
+  snapshot: IdleAutoCompactSweepSnapshot,
+): void {
+  // Always read through ds.session so both failure modes work: a store that
+  // replaced the nested setting object on rollback, and one (like loadForWrite)
+  // that threw without reverting the live row.
+  const setting = ds.session.idleAutoCompact;
+  if (snapshot.hasSetting && setting) {
+    if (snapshot.inFlight !== undefined) setting.inFlight = { ...snapshot.inFlight };
+    else delete setting.inFlight;
+    if (snapshot.retry !== undefined) setting.retry = { ...snapshot.retry };
+    else delete setting.retry;
+    if (snapshot.idleSince !== undefined) setting.idleSince = snapshot.idleSince;
+    else delete setting.idleSince;
+    if (snapshot.handledIdleSince !== undefined) setting.handledIdleSince = snapshot.handledIdleSince;
+    else delete setting.handledIdleSince;
+  }
+  if (snapshot.warmSince !== undefined) ds.idleAutoCompactWarmSince = snapshot.warmSince;
+  else delete ds.idleAutoCompactWarmSince;
+  if (snapshot.busyBeforeSettledTurnId !== undefined) ds.idleAutoCompactBusyBeforeSettledTurnId = snapshot.busyBeforeSettledTurnId;
+  else delete ds.idleAutoCompactBusyBeforeSettledTurnId;
+  if (snapshot.dispatchedTurnId !== undefined) ds.idleAutoCompactDispatchedTurnId = snapshot.dispatchedTurnId;
+  else delete ds.idleAutoCompactDispatchedTurnId;
+  if (snapshot.pendingNotice !== undefined) ds.idleAutoCompactPendingNotice = { ...snapshot.pendingNotice };
+  else delete ds.idleAutoCompactPendingNotice;
+}
+
 /** One sweep over a bot's live sessions. Returns how many compacts were sent. */
 export function runIdleAutoCompactSweep(
   sessions: Iterable<DaemonSession>,
@@ -1251,8 +1324,13 @@ export function runIdleAutoCompactSweep(
             // through the same stretch-aware settlement as a witnessed compact:
             // no success is claimed, and a direct user's newer stretch is not
             // consumed. Without one, the old stretch folds silently as handled.
+            const snapshot = captureIdleAutoCompactSweepSnapshot(ds);
             settleCompletedIdleCompact(ds, current()!, unsettled, unsettled.idleBeforeSettled);
-            try { deps.persist(ds); } catch { /* the next sweep reconciles again */ }
+            try { deps.persist(ds); }
+            catch (error) {
+              restoreIdleAutoCompactSweepSnapshot(ds, snapshot);
+              deps.log(`[idle-compact] ${id} could not reconcile the inherited claim: ${error instanceof Error ? error.message : String(error)}`);
+            }
           }
           continue;
         }
@@ -1260,9 +1338,11 @@ export function runIdleAutoCompactSweep(
           debugOnChange(ds, `settling:${unsettled.turnId}`, () => `[idle-compact] ${id} waiting: /compact ${unsettled.turnId} completed, waiting for its idle edge`, deps.debug);
           continue;
         }
+        const snapshot = captureIdleAutoCompactSweepSnapshot(ds);
         settleCompletedIdleCompact(ds, current()!, unsettled, idle);
         try { deps.persist(ds); }
         catch (error) {
+          restoreIdleAutoCompactSweepSnapshot(ds, snapshot);
           deps.log(`[idle-compact] ${id} could not reconcile the completed claim: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
@@ -1292,8 +1372,13 @@ export function runIdleAutoCompactSweep(
       // daemon restart continues it instead of seeing an unexplained stretch.
       const live = stretchStart(ds);
       if (live !== undefined && current()!.idleSince === undefined) {
+        const snapshot = captureIdleAutoCompactSweepSnapshot(ds);
         current()!.idleSince = live;
-        deps.persist(ds);
+        try { deps.persist(ds); }
+        catch (error) {
+          restoreIdleAutoCompactSweepSnapshot(ds, snapshot);
+          throw error;
+        }
       }
       // Read on every sweep, not only when due: the end of a wait must be seen.
       const blockers = deps.blockers(ds);
@@ -1337,10 +1422,15 @@ export function runIdleAutoCompactSweep(
         if (cold.retry?.stretch === decision.stretch) {
           // The window closed while a refused compact was waiting to be tried
           // again: the topic hears why it never ran, and the stretch is over.
+          const snapshot = captureIdleAutoCompactSweepSnapshot(ds);
           const retry = cold.retry;
           cold.handledIdleSince = decision.stretch;
           delete cold.retry;
-          deps.persist(ds);
+          try { deps.persist(ds); }
+          catch (error) {
+            restoreIdleAutoCompactSweepSnapshot(ds, snapshot);
+            throw error;
+          }
           const notice: IdleAutoCompactNotice = { kind: 'refused', idleMinutes, reason: retry.reason, attempts: retry.attempts };
           deps.notify(ds, notice);
           deps.log(`[idle-compact] ${id} idle ${idleMinutes}m is past the cache window before a retry; outcome: ${describeOutcome(notice)}`);
@@ -1355,8 +1445,13 @@ export function runIdleAutoCompactSweep(
         continue;
       }
       if (decision.action === 'skip_small') {
+        const snapshot = captureIdleAutoCompactSweepSnapshot(ds);
         current()!.handledIdleSince = decision.stretch;
-        deps.persist(ds);
+        try { deps.persist(ds); }
+        catch (error) {
+          restoreIdleAutoCompactSweepSnapshot(ds, snapshot);
+          throw error;
+        }
         deps.notify(ds, { kind: 'skipped_small', idleMinutes, tokens: decision.tokens, minTokens });
         deps.log(`[idle-compact] ${id} context ${decision.tokens} < ${minTokens} tokens; skipped`);
         continue;
@@ -1364,11 +1459,14 @@ export function runIdleAutoCompactSweep(
       // Claim the stretch before dispatch: a crash between here and the send
       // loses one compact rather than ever sending two.
       const previousHandled = current()!.handledIdleSince;
-      const turnId = `${IDLE_AUTO_COMPACT_TURN_PREFIX}${now.toString(36)}`;
+      const previousIdleSince = current()!.idleSince;
+      const turnId = `${IDLE_AUTO_COMPACT_TURN_PREFIX}${now.toString(36)}-${(++idleAutoCompactTurnSeq).toString(36)}`;
       const claim = current()!;
       const attempt = (claim.retry?.stretch === decision.stretch ? claim.retry.attempts : 0) + 1;
       ds.idleAutoCompactCompletedTurnId = undefined;
       ds.idleAutoCompactBusyBeforeSettledTurnId = undefined;
+      ds.idleAutoCompactLocalTurn = undefined;
+      ds.idleAutoCompactDirectInputTurnId = undefined;
       claim.handledIdleSince = decision.stretch;
       claim.idleSince = decision.stretch;
       claim.inFlight = {
@@ -1383,6 +1481,8 @@ export function runIdleAutoCompactSweep(
         if (release.inFlight?.turnId === turnId) delete release.inFlight;
         if (previousHandled === undefined) delete release.handledIdleSince;
         else release.handledIdleSince = previousHandled;
+        if (previousIdleSince === undefined) delete release.idleSince;
+        else release.idleSince = previousIdleSince;
         if (ds.idleAutoCompactDispatchedTurnId === turnId) delete ds.idleAutoCompactDispatchedTurnId;
       };
       try {
