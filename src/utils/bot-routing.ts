@@ -9,31 +9,7 @@
  * `oncallChats` includes the outbound chat — that's the deployment intent.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-
-const DEFAULT_BOTS_JSON = join(homedir(), '.botmux', 'bots.json');
-
-export function loadOncallChatsByApp(botsJsonPath?: string): Map<string, Set<string>> {
-  const map = new Map<string, Set<string>>();
-  const path = botsJsonPath
-    ?? (process.env.BOTS_CONFIG ? resolve(process.env.BOTS_CONFIG) : DEFAULT_BOTS_JSON);
-  try {
-    if (!existsSync(path)) return map;
-    const parsed = JSON.parse(readFileSync(path, 'utf-8'));
-    if (!Array.isArray(parsed)) return map;
-    for (const cfg of parsed) {
-      if (!cfg?.larkAppId || !Array.isArray(cfg.oncallChats)) continue;
-      const chats = new Set<string>();
-      for (const c of cfg.oncallChats) {
-        if (typeof c?.chatId === 'string') chats.add(c.chatId);
-      }
-      if (chats.size > 0) map.set(cfg.larkAppId, chats);
-    }
-  } catch { /* */ }
-  return map;
-}
 
 export type BotMentionEntry = {
   larkAppId: string;

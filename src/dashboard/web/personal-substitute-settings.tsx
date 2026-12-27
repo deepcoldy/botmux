@@ -245,6 +245,20 @@ function normalizedTargets(targets: SubstituteTarget[]): SubstituteTarget[] {
 /** Build the complete known config. Null targets and blank command overrides
  * are intentional wire values: the settings writer removes those persisted
  * fields after merging, so omission would incorrectly retain the old value. */
+function activeHoursForSave(
+  hours: NonNullable<PersonalSubstituteSettingsValue['activeHours']>,
+): NonNullable<PersonalSubstituteSaveConfig['activeHours']> {
+  return {
+    enabled: hours.enabled,
+    start: hours.start,
+    end: hours.end,
+    ...(hours.weekendAllDay !== undefined ? { weekendAllDay: hours.weekendAllDay } : {}),
+    ...(hours.additional?.length ? {
+      additional: hours.additional.map(({ start, end }) => ({ start, end })),
+    } : {}),
+  };
+}
+
 export function personalSubstituteConfigForSave(
   value: PersonalSubstituteSettingsValue,
   ownerPresencePauseMinutes = value.ownerPresencePauseMinutes,
@@ -254,7 +268,7 @@ export function personalSubstituteConfigForSave(
     transport: value.transport,
     targetBotAppId: value.targetBotAppId,
     enableGroup: value.enableGroup,
-    ...(value.activeHours && { activeHours: value.activeHours }),
+    ...(value.activeHours && { activeHours: activeHoursForSave(value.activeHours) }),
     enableDm: value.enableDm,
     chatScope: value.chatScope,
     chats: normalizedList(value.chats),
@@ -706,7 +720,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
   const ranges = [{ start: hours.start, end: hours.end }, ...(hours.additional ?? [])];
   const setRanges = ([first, ...additional]: typeof ranges) => {
-    if (first) patch({ activeHours: { enabled: hours.enabled, ...first, ...(additional.length ? { additional } : {}) } });
+    if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
   const validation = invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
@@ -1420,6 +1434,9 @@ export function PersonalSubstituteSettingsEditor(props: {
           <ToggleRow title={tr('settings.personalHours')} checked={hours.enabled} disabled={controlsDisabled}
             dataAction="personal-substitute-hours" onChange={enabled => patch({ activeHours: { ...hours, enabled } })} />
           {(hours.enabled || invalidHours) && <>
+            <ToggleRow title={tr('settings.personalWeekendAllDay')} checked={hours.weekendAllDay === true}
+              disabled={controlsDisabled} dataAction="personal-substitute-weekend-all-day"
+              onChange={weekendAllDay => patch({ activeHours: { ...hours, weekendAllDay } })} />
             {ranges.map((range, index) => (
               <div className="personal-substitute-policy-grid" key={index}>
                 {(['start', 'end'] as const).map(key => (

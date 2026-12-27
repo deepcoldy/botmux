@@ -18,6 +18,10 @@ export interface SessionPageOptions<T> {
   /** Names resolved outside the row (current bot name, group name) that the
    *  browser shows next to a session, so a keyword search can find them too. */
   searchText?: (row: T) => ReadonlyArray<unknown>;
+  /** Override the normal 50-row closed keyset page. The opt-in activity-ranked
+   *  `limit` path selects from the complete matching set and therefore passes
+   *  Infinity; it must reject an explicit cursor itself. */
+  closedPageSize?: number;
 }
 
 const CLOSED_PAGE_SIZE = 50;
@@ -108,7 +112,8 @@ export function selectSessionPage<T extends SessionListRow>(
     && (tokens.length === 0 || matchesTokens(sessionSearchText(row, options.searchText?.(row) ?? [], options.includePrivateTitles), tokens)))
     .sort((a, b) => compareKeys(closedKey(a), closedKey(b)));
   const remaining = cursor ? closed.filter(row => compareKeys(closedKey(row), cursor) > 0) : closed;
-  const page = remaining.slice(0, CLOSED_PAGE_SIZE);
+  const closedPageSize = options.closedPageSize ?? CLOSED_PAGE_SIZE;
+  const page = remaining.slice(0, closedPageSize);
   const last = page.at(-1);
   return {
     sessions: view === 'board' ? [...rows.filter(row => row.status !== 'closed'), ...page] : page,

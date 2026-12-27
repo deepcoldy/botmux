@@ -11,6 +11,7 @@ import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import { SESSIONS_PACKED_ACCEPT, unpackSessionPageResponse } from '../src/dashboard/session-list-transport.js';
+import { COMPACT_SESSION_FIELDS } from '../src/dashboard/session-compact.js';
 
 type Row = { sessionId: string; status: string; [key: string]: unknown };
 
@@ -158,10 +159,101 @@ describe('Dashboard session list route', () => {
       previewUserFullText: 'full user', replyTargets: [{ id: 'reply-target' }],
     });
 
+    // Opt-in compact projection + activity-ranked limit.
+    const compactLimited = await list('?compact=1&limit=3');
+    expect(compactLimited.status).toBe(200);
+    expect(compactLimited.body).toMatchObject({ total: 61, truncated: true });
+    expect(compactLimited.body.sessions).toHaveLength(3);
+    expect(compactLimited.body.sessions.map((row: Row) => row.sessionId)).toEqual([
+      'live-1', 'closed-59', 'closed-58',
+    ]);
+    for (const row of compactLimited.body.sessions as Row[]) {
+      expect(Object.keys(row).every(key => (COMPACT_SESSION_FIELDS as readonly string[]).includes(key))).toBe(true);
+      for (const key of ['replyTargets', 'turnReplyContexts', 'codexAppDispatchLedger',
+        'previewUserFullText', 'previewBotFullText', 'tokenUsage']) {
+        expect(row).not.toHaveProperty(key);
+      }
+    }
+
+    // compact without limit keeps every row but still drops heavy fields and
+    // does not invent truncation metadata.
+    const compactAll = await list('?compact=1');
+    expect(compactAll.body.sessions).toHaveLength(61);
+    expect(compactAll.body).not.toHaveProperty('total');
+    expect(compactAll.body).not.toHaveProperty('truncated');
+    expect(compactAll.body.sessions.find((row: Row) => row.sessionId === 'live-1'))
+      .not.toHaveProperty('replyTargets');
+
+    // Invalid limits are ignored (legacy full response); over-cap values clamp.
+    const invalidLimit = await list('?limit=abc');
+    expect(invalidLimit.body.sessions).toHaveLength(61);
+    expect(invalidLimit.body).not.toHaveProperty('total');
+    const clampedLimit = await list('?limit=500');
+    expect(clampedLimit.body).toMatchObject({ total: 61, truncated: false });
+    expect(clampedLimit.body.sessions).toHaveLength(61);
+
+    // Status / botAppId filters compose with the ranked limit.
+    const closedLimited = await list('?status=closed&limit=2');
+    expect(closedLimited.body).toMatchObject({ total: 60, truncated: true });
+    expect(closedLimited.body.sessions.map((row: Row) => row.sessionId))
+      .toEqual(['closed-59', 'closed-58']);
+
+    // Limit mode ranks the complete closed set instead of truncating the legacy
+    // 50-row keyset page, and does not emit a cursor that could skip rows.
+    const closedViewLimited = await list('?view=closed&limit=2');
+    expect(closedViewLimited.status).toBe(200);
+    expect(closedViewLimited.body).toMatchObject({
+      total: 60, truncated: true, closedTotal: 60, closedCursor: null,
+    });
+    expect(closedViewLimited.body.sessions.map((row: Row) => row.sessionId))
+      .toEqual(['closed-59', 'closed-58']);
+    const closedViewAll = await list('?view=closed&limit=500');
+    expect(closedViewAll.body).toMatchObject({
+      total: 60, truncated: false, closedTotal: 60, closedCursor: null,
+    });
+    expect(closedViewAll.body.sessions).toHaveLength(60);
+    const closedPage = await list('?view=closed');
+    expect(closedPage.body.closedCursor).toEqual(expect.any(String));
+    const cursorWithLimit = await list(
+      `?view=closed&limit=2&cursor=${encodeURIComponent(closedPage.body.closedCursor)}`,
+    );
+    expect(cursorWithLimit.status).toBe(400);
+    expect(cursorWithLimit.body).toMatchObject({ error: 'limit_cursor_incompatible' });
+    const boardViewLimited = await list('?view=board&limit=3');
+    expect(boardViewLimited.body).toMatchObject({
+      total: 61, truncated: true, closedTotal: 60, closedCursor: null,
+    });
+    expect(boardViewLimited.body.sessions.map((row: Row) => row.sessionId))
+      .toEqual(['live-1', 'closed-59', 'closed-58']);
+
+    const workingAlias = await list('?status=working');
+    expect(workingAlias.body.sessions.map((row: Row) => row.sessionId)).toEqual(['live-1']);
+    const inheritedStatus = await list('?status=constructor');
+    expect(inheritedStatus.status).toBe(200);
+    expect(inheritedStatus.body.sessions).toEqual([]);
+    const oversizedStatuses = Array.from({ length: 65 }, (_, index) => `s${index}`).join(',');
+    const rejectedFilter = await list(`?status=${oversizedStatuses}`);
+    expect(rejectedFilter.status).toBe(400);
+    expect(rejectedFilter.body).toMatchObject({ error: 'invalid_session_filter' });
+    const renamedOnly = await list('?botAppId=cli-list-renamed');
+    expect(renamedOnly.body.sessions).toHaveLength(1);
+    expect(renamedOnly.body.sessions[0]).toMatchObject({ sessionId: 'closed-renamed' });
+    const filteredCompact = await list('?status=closed&botAppId=cli-list-plain&compact=1');
+    expect(filteredCompact.body.sessions).toHaveLength(59);
+    expect(filteredCompact.body).not.toHaveProperty('total');
+    expect(filteredCompact.body.sessions.every((row: Row) => row.status === 'closed')).toBe(true);
+
     const withTaskStatus = await list('?include=taskStatus');
     expect(withTaskStatus.status).toBe(200);
     expect(withTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1')?.taskStatus)
       .toMatchObject({ kind: 'working' });
+    const compactWithTaskStatus = await list('?include=taskStatus&compact=1');
+    expect(compactWithTaskStatus.status).toBe(200);
+    expect(compactWithTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1')?.taskStatus)
+      .toMatchObject({ kind: 'working' });
+    const compactWithoutTaskStatus = await list('?compact=1');
+    expect(compactWithoutTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1'))
+      .not.toHaveProperty('taskStatus');
 
     // A new client learns the saved mode from the board without reading
     // management settings. Older list clients keep the original wire shape.

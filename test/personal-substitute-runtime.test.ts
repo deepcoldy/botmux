@@ -342,6 +342,23 @@ describe('daily personal auto-reply window (Beijing time)', () => {
     expect(check('11:00:00', { ...activeHours, enabled: false })).toBe(true);
   });
 
+  it('adds Beijing weekends without bypassing mention, pause, or scene rules', () => {
+    const hours = { enabled: true, start: '12:00', end: '14:00', weekendAllDay: true };
+    const current = mode({ activeHours: hours, enableDm: false });
+    const check = (utc: string) => gate({ now: Date.parse(utc), mode: current }).ok;
+    expect(check('2026-12-25T15:59:59Z')).toBe(false);
+    expect(check('2026-12-25T16:00:00Z')).toBe(true);
+    expect(check('2026-12-27T15:59:59Z')).toBe(true);
+    expect(check('2026-12-27T16:00:00Z')).toBe(false);
+    expect(check('2026-12-28T04:00:00Z')).toBe(true);
+    const sat = { now: Date.parse('2026-12-26T07:00:00Z'), mode: current };
+    expect(gate(sat).ok).toBe(true);
+    expect(gate({ ...sat, targetMentioned: false }).reason).toBe('mention_required');
+    expect(gate({ ...sat, manualPaused: true }).ok).toBe(false);
+    expect(gate({ ...sat, chatType: 'p2p' }).ok).toBe(false);
+    expect(gate({ ...sat, mode: mode({ activeHours: { ...hours, weekendAllDay: false } }) }).ok).toBe(false);
+  });
+
   it('unions daytime and overnight windows without opening gaps', () => {
     const current = mode({ activeHours: { enabled: true, start: '12:00', end: '14:00',
       additional: [{ start: '18:00', end: '19:00' }, { start: '22:00', end: '10:30' }] } });

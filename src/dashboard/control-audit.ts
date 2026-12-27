@@ -277,8 +277,3 @@ export function appendControlAudit(record: ControlAuditRecord): void {
     // an operator-controlled path/identifier. Runtime remains available.
   }
 }
-
-/** Test seam; production code should use the default append-only file sink. */
-export function setDefaultControlAuditSinkForTest(sink: ControlAuditSink | undefined): void {
-  defaultSink = sink;
-}

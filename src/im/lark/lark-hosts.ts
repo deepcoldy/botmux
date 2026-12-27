@@ -68,11 +68,6 @@ function forgivingOpenApiOverride(raw: unknown, source: string): string | undefi
   }
 }
 
-/** Test cleanup for warning de-duplication; no configuration state is changed. */
-export function __testOnly_resetOpenApiBaseUrlWarnings(): void {
-  warnedInvalidOpenApiValues.clear();
-}
-
 /**
  * Pure host projection, safe for browser bundles. `openApiBaseUrl` is an
  * explicit per-call override; Node-only env/config/platform layering lives in

@@ -94,20 +94,6 @@ export function attemptTerminalLogPath(
   return join(runsDir, runId, 'attempts', activityId, attemptId, 'terminal.log');
 }
 
-/**
- * Resolve the on-disk raw `pty.log` path for a given attempt sidecar.
- * Same validation contract as `attemptTerminalLogPath` — callers MUST
- * pre-validate ids and re-check `isPathInsideDir` after joining.
- */
-export function attemptPtyLogPath(
-  runsDir: string,
-  runId: string,
-  activityId: string,
-  attemptId: string,
-): string {
-  return join(runsDir, runId, 'attempts', activityId, attemptId, 'pty.log');
-}
-
 // ─── list ──────────────────────────────────────────────────────────────────
 
 export type RunRow = {

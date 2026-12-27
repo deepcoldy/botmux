@@ -901,7 +901,7 @@ const CUSTOM_HEADING: Record<Locale, string> = { zh: '## owner 的自定义规�
 export interface StewardGuideOptions {
   /** 当前 bot 已启用、声明 Lark send 能力且有 MCP 入口的用户桥插件。 */
   ownerSendMcpPluginIds?: readonly string[];
-  /** 平台应用支持 send_as_user，且当前 owner 已完成用户级授权；仅在没有用户桥时使用。 */
+  /** 平台应用支持 send_as_user，且当前 owner 已完成用户级授权；可与用户桥插件并存。 */
   ownerSendPlatformSupported?: boolean;
 }
 
@@ -914,40 +914,64 @@ const OWNER_SEND_DEFAULT_RULE: Record<Locale, string> = {
 
 function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | undefined, options: StewardGuideOptions): string {
   const pluginIds = [...new Set(options.ownerSendMcpPluginIds ?? [])].sort((a, b) => a.localeCompare(b));
-  const platformOwnerSend = pluginIds.length === 0 && options.ownerSendPlatformSupported === true;
-  const ownerSendAvailable = cfg?.enabled === true && (pluginIds.length > 0 || platformOwnerSend);
+  const hasBridge = pluginIds.length > 0;
+  const platformOwnerSend = options.ownerSendPlatformSupported === true;
+  const ownerSendAvailable = cfg?.enabled === true && (hasBridge || platformOwnerSend);
   // A signature is only an attribute of an actually available owner-send lane.
   // It must never manufacture bridge guidance for a disabled/non-Steward bot or
   // for a platform whose application/user authorization is absent.
   if (!ownerSendAvailable) return text;
   const signature = normalizeOwnerSendSignature(cfg?.ownerSendSignature ?? '');
   const plugins = pluginIds.map(id => `\`${id}\``).join(locale === 'en' ? ', ' : '、');
-  const bridgeRule = pluginIds.length
+  const directReplyRule = locale === 'en'
+    ? hasBridge
+      ? platformOwnerSend
+        ? '- Direct replies to the owner in the steward chat remain ordinary bot replies; do not route them through send-as-owner or a user bridge.'
+        : '- Direct replies to the owner in the steward chat remain ordinary bot replies; do not route them through a user bridge.'
+      : '- Direct replies to the owner in the steward chat remain ordinary bot replies.'
+    : hasBridge
+      ? platformOwnerSend
+        ? '- 在管家群里直接回复 owner 仍然是普通 bot 回复，不要改走 send-as-owner 或用户桥。'
+        : '- 在管家群里直接回复 owner 仍然是普通 bot 回复，不要改走用户桥。'
+      : '- 在管家群里直接回复 owner 仍然是普通 bot 回复。';
+  const platformSendDetails = locale === 'en'
+    ? 'Use `--reply-to <om_...>` for a quoted reply and add `--thread` for a thread reply. Mention people with `--mention <union_id|user_id:name>` (tenant user_id is stable across apps; union_id is stable within one developer), or any same-tenant Feishu app bot in the chat—not only botmux bots—with `--mention "bot:<exact bot display name>"`. Missing or duplicate bot names fail closed. Bot mentions require top-level `--chat-id` sending and cannot be combined with `--reply-to`. Reuse `--client-request-id` when retrying an uncertain send. Never use `botmux send` as a substitute for owner identity.'
+    : '引用回复加 `--reply-to <om_...>`，话题内回复再加 `--thread`。显式 @ 真人用 `--mention <union_id|user_id:名字>`（user_id 在同租户跨应用稳定，union_id 在同一开发商内稳定）；@ 群内任意同租户飞书应用机器人（不限于 botmux 机器人）用 `--mention "bot:<完整机器人显示名>"`，找不到或重名都会拒绝发送。Bot 提及仅支持带 `--chat-id` 的顶层发消息，不能与 `--reply-to` 同用。发送结果不确定的重试必须沿用同一个 `--client-request-id`。不要用 `botmux send` 代替 owner 身份。';
+  const platformRule = platformOwnerSend
     ? locale === 'en'
-      ? `- Direct replies to the owner in the steward chat remain ordinary bot replies; do not route them through a user bridge.
-- To post to another chat or thread as the owner, use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\`). botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
-      : `- 在管家群里直接回复 owner 仍然是普通 bot 回复，不要改走用户桥。
-- 要以 owner 身份发往其他群或话题时，直接使用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`）。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
-    : platformOwnerSend
-      ? locale === 'en'
-        ? `- Direct replies to the owner in the steward chat remain ordinary bot replies.
-- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. Use \`--reply-to <om_...>\` for a quoted reply and add \`--thread\` for a thread reply. Mention people with \`--mention <union_id|user_id:name>\` (tenant user_id is stable across apps; union_id is stable within one developer), or any same-tenant Feishu app bot in the chat—not only botmux bots—with \`--mention "bot:<exact bot display name>"\`. Missing or duplicate bot names fail closed. Bot mentions require top-level \`--chat-id\` sending and cannot be combined with \`--reply-to\`. Reuse \`--client-request-id\` when retrying an uncertain send. Never use \`botmux send\` as a substitute for owner identity.`
-        : `- 在管家群里直接回复 owner 仍然是普通 bot 回复。
-- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；引用回复加 \`--reply-to <om_...>\`，话题内回复再加 \`--thread\`。显式 @ 真人用 \`--mention <union_id|user_id:名字>\`（user_id 在同租户跨应用稳定，union_id 在同一开发商内稳定）；@ 群内任意同租户飞书应用机器人（不限于 botmux 机器人）用 \`--mention "bot:<完整机器人显示名>"\`，找不到或重名都会拒绝发送。Bot 提及仅支持带 \`--chat-id\` 的顶层发消息，不能与 \`--reply-to\` 同用。发送结果不确定的重试必须沿用同一个 \`--client-request-id\`。不要用 \`botmux send\` 代替 owner 身份。`
-      : '';
+      ? hasBridge
+        ? `- To post text as the owner to another chat or thread, prefer \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\` when the request is text-only and the CLI can express it. The native lane accepts text only and returns \`attachments_unsupported\` for images (\`image\`) or files (\`file\`). ${platformSendDetails}`
+        : `- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. ${platformSendDetails}`
+      : hasBridge
+        ? `- 要以 owner 身份发往其他群或话题，且请求是 CLI 可表达的纯文本时，优先用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`。原生通道只接受文本，图片（\`image\`）或文件（\`file\`）会返回 \`attachments_unsupported\`。${platformSendDetails}`
+        : `- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；${platformSendDetails}`
+    : '';
+  const bridgeRule = hasBridge
+    ? locale === 'en'
+      ? platformOwnerSend
+        ? `- For images (\`image\`) or files (\`file\`), use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\` with an \`attachments\` array) when that tool supports attachments. Use the same bridge as fallback only when \`botmux steward send-as-owner\` cannot express the target or is unavailable. botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
+        : `- To post to another chat or thread as the owner, use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\`). botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
+      : platformOwnerSend
+        ? `- 图片（\`image\`）或文件（\`file\`）等附件，用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`，通过 \`attachments\` 参数发送；以该工具实际支持的附件能力为准）。仅当 \`botmux steward send-as-owner\` 无法表达目标或不可用时，再把同一用户桥作为兜底。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
+        : `- 要以 owner 身份发往其他群或话题时，直接使用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`）。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
+    : '';
   const readRule = platformOwnerSend
     ? locale === 'en'
       ? '- Read session state across local bots with `botmux steward sessions --json`, then read recent messages with `botmux steward session-messages --session-id <sid> --limit 50 --json`. Use `sessions --all-machines` or `--machine <id>` for the bound platform\'s same-owner machine aggregate, and `session-messages --machine <id>` for a remote session. These reads are redacted and bounded.'
       : '- 用 `botmux steward sessions --json` 读取本机各 Bot 的会话状态，再用 `botmux steward session-messages --session-id <会话> --limit 50 --json` 读近期消息；跨同 owner 机器用 `sessions --all-machines` 或 `--machine <id>`，读远端消息用 `session-messages --machine <id>`。这些接口只读、脱敏且有单页上限。'
     : '';
   const signatureRule = signature
-    ? platformOwnerSend
-      ? locale === 'en'
-        ? `- \`ownerSendSignature\` is configured as ${JSON.stringify(signature)}. botmux appends it exactly once to \`botmux steward send-as-owner\` text. Supply only the body and do not repeat the signature yourself; steward-chat bot replies and \`botmux send\` are never signed.`
-        : `- 当前 \`ownerSendSignature\` 配置为 ${JSON.stringify(signature)}：\`botmux steward send-as-owner\` 会自动追加一次该签名。调用时只写正文，不要手动重复签名；管家群 bot 回复和 \`botmux send\` 不追加。`
-      : locale === 'en'
-        ? `- \`ownerSendSignature\` is configured as ${JSON.stringify(signature)}. botmux appends it exactly once to text sent through an enabled Lark user-bridge \`send_message\` tool. Supply only the body and do not repeat the signature yourself; steward-chat bot replies and \`botmux send\` are never signed.`
-        : `- 当前 \`ownerSendSignature\` 配置为 ${JSON.stringify(signature)}：经已启用的 Lark 用户桥 \`send_message\` 发送文本时，botmux 会自动追加一次该签名。调用时只写正文，不要手动重复签名；管家群 bot 回复和 \`botmux send\` 不追加。`
+    ? locale === 'en'
+      ? platformOwnerSend && hasBridge
+        ? `- \`ownerSendSignature\` is configured as ${JSON.stringify(signature)}. botmux appends it exactly once to owner text sent through either \`botmux steward send-as-owner\` or an enabled Lark user-bridge \`send_message\` tool. Supply only the body and do not repeat the signature yourself; steward-chat bot replies and \`botmux send\` are never signed.`
+        : platformOwnerSend
+          ? `- \`ownerSendSignature\` is configured as ${JSON.stringify(signature)}. botmux appends it exactly once to \`botmux steward send-as-owner\` text. Supply only the body and do not repeat the signature yourself; steward-chat bot replies and \`botmux send\` are never signed.`
+          : `- \`ownerSendSignature\` is configured as ${JSON.stringify(signature)}. botmux appends it exactly once to text sent through an enabled Lark user-bridge \`send_message\` tool. Supply only the body and do not repeat the signature yourself; steward-chat bot replies and \`botmux send\` are never signed.`
+      : platformOwnerSend && hasBridge
+        ? `- 当前 \`ownerSendSignature\` 配置为 ${JSON.stringify(signature)}：无论经 \`botmux steward send-as-owner\` 还是已启用的 Lark 用户桥 \`send_message\` 工具发送，botmux 都会自动追加一次该签名。调用时只写正文，不要手动重复签名；管家群 bot 回复和 \`botmux send\` 不追加。`
+        : platformOwnerSend
+          ? `- 当前 \`ownerSendSignature\` 配置为 ${JSON.stringify(signature)}：\`botmux steward send-as-owner\` 会自动追加一次该签名。调用时只写正文，不要手动重复签名；管家群 bot 回复和 \`botmux send\` 不追加。`
+          : `- 当前 \`ownerSendSignature\` 配置为 ${JSON.stringify(signature)}：经已启用的 Lark 用户桥 \`send_message\` 发送文本时，botmux 会自动追加一次该签名。调用时只写正文，不要手动重复签名；管家群 bot 回复和 \`botmux send\` 不追加。`
     : '';
   const anchor = OWNER_SEND_DEFAULT_RULE[locale];
   if (text.includes(anchor)) {
@@ -958,7 +982,7 @@ function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | u
         : `- 明确需要 bot 身份时，再用你自己的 bot 身份到相关群发消息推进：\`botmux send --chat-id <群> --top-level --mention <open_id:名字> "…"\`。
   一条消息只 @ 一个 bot，@ 放在句首；对方正在工作就先不发，记进历史，下次再发；短时间内催过、对方没有新进展的，不重复催。`
       : anchor;
-    const replacement = [bridgeRule, readRule, botRule, signatureRule].filter(Boolean).join('\n');
+    const replacement = [directReplyRule, platformRule, readRule, bridgeRule, botRule, signatureRule].filter(Boolean).join('\n');
     // Replacement callbacks keep literal $&, $' and $` in user signatures intact.
     return text.replace(anchor, () => replacement);
   }
@@ -967,10 +991,12 @@ function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | u
   const before = locale === 'en' ? '## Asking the owner to decide' : '## 要 owner 拍板';
   const at = text.indexOf(before);
   if (at < 0) return text;
-  const heading = platformOwnerSend
-    ? locale === 'en' ? '## Central-platform steward tools' : '## 中心化平台管家能力'
-    : locale === 'en' ? '## Owner user-bridge messages' : '## 用户桥发消息';
-  const section = `${heading}\n${[bridgeRule, readRule, signatureRule].filter(Boolean).join('\n')}\n\n`;
+  const heading = platformOwnerSend && hasBridge
+    ? locale === 'en' ? '## Central-platform steward tools and user-bridge messages' : '## 中心化平台管家能力与用户桥消息'
+    : platformOwnerSend
+      ? locale === 'en' ? '## Central-platform steward tools' : '## 中心化平台管家能力'
+      : locale === 'en' ? '## Owner user-bridge messages' : '## 用户桥发消息';
+  const section = `${heading}\n${[directReplyRule, platformRule, readRule, bridgeRule, signatureRule].filter(Boolean).join('\n')}\n\n`;
   return text.slice(0, at) + section + text.slice(at);
 }
 
