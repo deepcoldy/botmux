@@ -1287,6 +1287,296 @@ describe('unconfirmed-submit grace hardening — attribution, I/O fence, screen 
     await new Promise((resolve) => setTimeout(resolve, Math.round(10_000 * SCALE) + 150));
     expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
   });
+
+  describe('truncated history fail-closed in isSessionBusy & reattach downgrade reconciliation', () => {
+    const HISTORY_DISPLAY_BYTES = 8_192;
+
+    function truncatedDisplay(content: string): string {
+      return `${Buffer.from(content, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES).toString('utf8')}…`;
+    }
+
+    function appendPrivateHistory(stateDir: string, display: string, conversationId?: string): void {
+      mkdirSync(stateDir, { recursive: true });
+      appendFileSync(
+        join(stateDir, 'history.jsonl'),
+        `{"display":${encodeDisplay(display)},"timestamp":${Date.now()},"workspace":"/x"${conversationId ? `,"conversationId":"${conversationId}"` : ''}}\n`,
+      );
+    }
+
+    function privateLogsDir(stateDir: string, cid: string): string {
+      return join(stateDir, 'brain', cid, '.system_generated', 'logs');
+    }
+
+    function appendPrivateTranscript(
+      stateDir: string,
+      cid: string,
+      name: 'transcript.jsonl' | 'transcript_full.jsonl',
+      line: string,
+    ): void {
+      const dir = privateLogsDir(stateDir, cid);
+      mkdirSync(dir, { recursive: true });
+      appendFileSync(join(dir, name), `${line}\n`);
+    }
+
+    function nativeLogPath(sessionId: string): string {
+      return join(home, '.gemini', 'antigravity-cli', 'botmux', `${encodeURIComponent(sessionId)}.log`);
+    }
+
+    it('isSessionBusy fails closed on truncated private-history match and keeps pendingUnconfirmedSubmit until own USER_INPUT lands', async () => {
+      const stateDir = mkdtempSync(join(home, 'agy-trunc-busy-'));
+      writeFileSync(join(stateDir, 'history.jsonl'), '');
+      const cid = 'eeeeeeee-0000-4000-8000-000000000001';
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', userInputRecord('previous turn'));
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', plannerDone);
+
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId: 'f05-truncated-busy',
+        resume: true,
+        resumeSessionId: cid,
+        reattach: false,
+        cliVersion: '1.5.23',
+        antigravityStateName: 'antigravity-cli/botmux-terminal/f05-truncated-busy',
+        antigravityStateDir: stateDir,
+      });
+
+      const sharedPrefix = `<botmux_routing>shared group context</botmux_routing>\n${'共享长前缀上下文内容'.repeat(350)}`;
+      const promptA = `${sharedPrefix}\n消息A独立尾部内容-ALPHA`;
+      const promptB = `${sharedPrefix}\n消息B独立尾部内容-BETA`;
+      expect(Buffer.byteLength(promptA, 'utf8')).toBeGreaterThan(HISTORY_DISPLAY_BYTES);
+      expect(truncatedDisplay(promptA)).toBe(truncatedDisplay(promptB));
+
+      const fake = makePty();
+      fake.pty.submitBracketedPaste = () => true;
+      const resA = await selected.writeInput(fake.pty, promptA);
+      expect(resA?.submitted).toBe(false);
+      expect(typeof resA?.recheck).toBe('function');
+
+      // Another distinct long prompt B in the same conversation lands as a
+      // truncated history line AND finishes its own turn in the transcript.
+      // Because historyDeltaContains returns 'truncated' (not 'exact'),
+      // isSessionBusy must NOT clear pendingUnconfirmedSubmit or release busy.
+      appendPrivateHistory(stateDir, truncatedDisplay(promptB), cid);
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', userInputRecord(promptB));
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', plannerDone);
+
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+      // Repeated probe must still stay busy (pendingUnconfirmedSubmit intact) and recheck stays false.
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+      expect(resA!.recheck!()).toBe(false);
+
+      // Once A's own full-text USER_INPUT is written and its turn completes,
+      // the submitLedger.tryClaim path attributes A and releases busy cleanly.
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', userInputRecord(promptA));
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', plannerDone);
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+      expect(resA!.recheck!()).toMatchObject({ submitted: true, cliSessionId: cid, ownershipProven: true });
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+    });
+
+    it('isSessionBusy still confirms pendingUnconfirmedSubmit normally when private history returns an exact match', async () => {
+      const stateDir = mkdtempSync(join(home, 'agy-exact-busy-'));
+      writeFileSync(join(stateDir, 'history.jsonl'), '');
+      const cid = 'eeeeeeee-0000-4000-8000-000000000002';
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', userInputRecord('previous turn'));
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', plannerDone);
+
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId: 'f05-exact-busy',
+        resume: true,
+        resumeSessionId: cid,
+        reattach: false,
+        cliVersion: '1.5.23',
+        antigravityStateName: 'antigravity-cli/botmux-terminal/f05-exact-busy',
+        antigravityStateDir: stateDir,
+      });
+
+      const fake = makePty();
+      fake.pty.submitBracketedPaste = () => true;
+      const content = 'short exact private history submit';
+      const result = await selected.writeInput(fake.pty, content);
+      expect(result?.submitted).toBe(false);
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+
+      // Exact full display lands in private history and the turn completes.
+      appendPrivateHistory(stateDir, content, cid);
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', userInputRecord('completed turn'));
+      appendPrivateTranscript(stateDir, cid, 'transcript_full.jsonl', plannerDone);
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+      expect(result!.recheck!()).toMatchObject({ submitted: true, cliSessionId: cid });
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+    });
+
+    it('applySpawnOutcome clears stale predecessor fragmentFenceWriteId when a predicted reattach downgrades to a fresh spawn', async () => {
+      resetHistory();
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      // Generation 1 (legacy 1.5.3): a rejected Enter arms fragmentFenceWriteId.
+      selected.buildArgs({
+        sessionId: 'f05-fence-downgrade',
+        resume: false,
+        reattach: false,
+        cliVersion: '1.5.3',
+      });
+      const failing = makePty({ enterThrows: true });
+      expect(await selected.writeInput(failing.pty, 'stuck fragment')).toEqual({ submitted: false });
+
+      // Without a fresh captureViewportAsync, a follow-up in the same generation is fenced.
+      const blocked = makePty();
+      expect(await selected.writeInput(blocked.pty, 'blocked in old gen')).toEqual({
+        submitted: false,
+        failureReason: 'antigravity_composer_holds_partial_input',
+      });
+
+      // Generation 2 predicts reattach (preserving the fence in buildArgs), then
+      // the backend reports an actual fresh spawn (reattach: false).
+      selected.buildArgs({
+        sessionId: 'f05-fence-downgrade',
+        resume: false,
+        reattach: true,
+        cliVersion: '1.5.18',
+        reattachCliVersion: '1.5.3',
+      });
+      selected.applySpawnOutcome?.({
+        reattach: false,
+        cliVersion: '1.5.18',
+        reattachCliVersion: '1.5.3',
+      });
+
+      const pasted: string[] = [];
+      const freshPty = makePty();
+      freshPty.pty.submitBracketedPaste = (text: string) => {
+        pasted.push(text);
+        appendHistory(text);
+        return true;
+      };
+      const firstFresh = await selected.writeInput(freshPty.pty, 'clean cold start message');
+      expect((firstFresh as { failureReason?: string } | undefined)?.failureReason).toBeUndefined();
+      expect(pasted).toEqual(['clean cold start message']);
+    });
+
+    it('applySpawnOutcome preserves fragmentFenceWriteId when a predicted reattach actually reattaches', async () => {
+      resetHistory();
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId: 'f05-fence-true-reattach',
+        resume: false,
+        reattach: false,
+        cliVersion: '1.5.3',
+      });
+      const failing = makePty({ enterThrows: true });
+      expect(await selected.writeInput(failing.pty, 'stuck fragment')).toEqual({ submitted: false });
+
+      selected.buildArgs({
+        sessionId: 'f05-fence-true-reattach',
+        resume: false,
+        reattach: true,
+        cliVersion: '1.5.18',
+        reattachCliVersion: '1.5.3',
+      });
+      selected.applySpawnOutcome?.({
+        reattach: true,
+        cliVersion: '1.5.18',
+        reattachCliVersion: '1.5.3',
+      });
+
+      const next = makePty();
+      expect(await selected.writeInput(next.pty, 'must stay fenced')).toEqual({
+        submitted: false,
+        failureReason: 'antigravity_composer_holds_partial_input',
+      });
+    });
+
+    it('applySpawnOutcome reconciles native log cursor and awaitNativeStreamLog when a fresh reattach downgrades to cold spawn', () => {
+      const sessionId = 'f05-log-downgrade';
+      const oldCid = 'eeeeeeee-0000-4000-8000-000000000011';
+      const newCid = 'eeeeeeee-0000-4000-8000-000000000012';
+      const logFile = nativeLogPath(sessionId);
+      mkdirSync(join(logFile, '..'), { recursive: true });
+      writeFileSync(logFile, `Streaming conversation ${oldCid}\n`);
+
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId,
+        resume: false,
+        reattach: true,
+        cliVersion: '1.5.18',
+      });
+      // Downgrade to cold spawn: stale predecessor stream in the log file must
+      // not be adopted as the new process's active conversation.
+      selected.applySpawnOutcome?.({
+        reattach: false,
+        cliVersion: '1.5.18',
+      });
+      expect(selected.resolveActiveSessionId?.({ cliPid: undefined, cliCwd: undefined })).toBeUndefined();
+
+      // Once the fresh process streams its own conversation, the re-anchored log picks it up.
+      appendFileSync(logFile, `Streaming conversation ${newCid}\n`);
+      expect(selected.resolveActiveSessionId?.({ cliPid: undefined, cliCwd: undefined })).toBe(newCid);
+    });
+
+    it('applySpawnOutcome preserves a new conversation written between buildArgs and downgrade reconciliation', () => {
+      const sessionId = 'f05-log-downgrade-early-write';
+      const oldCid = 'eeeeeeee-0000-4000-8000-000000000013';
+      const newCid = 'eeeeeeee-0000-4000-8000-000000000014';
+      const logFile = nativeLogPath(sessionId);
+      mkdirSync(join(logFile, '..'), { recursive: true });
+      writeFileSync(logFile, `Streaming conversation ${oldCid}\n`);
+
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId,
+        resume: false,
+        reattach: true,
+        cliVersion: '1.5.18',
+      });
+      // Fresh process writes its stream line right after spawn, before applySpawnOutcome runs.
+      appendFileSync(logFile, `Streaming conversation ${newCid}\n`);
+      selected.applySpawnOutcome?.({
+        reattach: false,
+        cliVersion: '1.5.18',
+      });
+      expect(selected.resolveActiveSessionId?.({ cliPid: undefined, cliCwd: undefined })).toBe(newCid);
+    });
+
+    it('applySpawnOutcome reconciles coldResumeTail on resumed reattach downgrade vs true reattach', () => {
+      const cid = 'eeeeeeee-0000-4000-8000-000000000020';
+      writeTranscript(cid, 'transcript_full.jsonl', [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: 'old work' }),
+        JSON.stringify({ step_index: 2, type: 'RUN_COMMAND', status: 'RUNNING', content: 'stuck tool' }),
+      ]);
+
+      // Downgraded cold resume: an idle composer dismisses the dead predecessor's unfinished step.
+      const downgraded = createAntigravityAdapter('/usr/local/bin/agy');
+      downgraded.buildArgs({
+        sessionId: 'f05-cold-tail-downgrade',
+        resume: true,
+        resumeSessionId: cid,
+        reattach: true,
+        cliVersion: '1.5.18',
+      });
+      downgraded.applySpawnOutcome?.({
+        reattach: false,
+        cliVersion: '1.5.18',
+      });
+      expect(downgraded.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+
+      // True reattach: the live process may still be executing that step between tool calls.
+      const reattached = createAntigravityAdapter('/usr/local/bin/agy');
+      reattached.buildArgs({
+        sessionId: 'f05-cold-tail-reattach',
+        resume: true,
+        resumeSessionId: cid,
+        reattach: true,
+        cliVersion: '1.5.18',
+      });
+      reattached.applySpawnOutcome?.({
+        reattach: true,
+        cliVersion: '1.5.18',
+      });
+      expect(reattached.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+    });
+  });
 });
 
 });

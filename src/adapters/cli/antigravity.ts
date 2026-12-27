@@ -1481,6 +1481,18 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // Only a newly launched --conversation process can inherit unfinished work
   // from a dead predecessor. A reattached process can still be doing that work.
   let coldResumeTail: { conversationId: string; step: string } | undefined;
+  // Launch intent captured in buildArgs() so applySpawnOutcome() can reconcile
+  // reattach-dependent state when a backend downgrades a predicted reattach to
+  // a fresh cold spawn (or vice versa).
+  let launchIntent: {
+    predictedReattach: boolean;
+    resume: boolean;
+    resumeSessionId?: string;
+    /** Pre-spawn EOF-anchored log cursor created when buildArgs() predicted
+     *  reattach so a downgrade skips stale predecessor log lines without
+     *  missing anything the fresh process writes before applySpawnOutcome(). */
+    coldSessionLog?: AntigravitySessionLog;
+  } | undefined;
   // Claims each USER_INPUT for at most one submit (see antigravity-submit-ledger).
   let submitLedger = new AntigravitySubmitLedger();
   const stateBrainDir = (): string | undefined => (stateDir ? join(stateDir, 'brain') : undefined);
@@ -1594,7 +1606,17 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       if (!sharedServerAttached && antigravityStateName && !reattach) {
         args.push('--app_data_dir', antigravityStateName);
       }
-      sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !reattach });
+      const predictedReattach = Boolean(reattach);
+      sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !predictedReattach });
+      const coldSessionLog = predictedReattach
+        ? new AntigravitySessionLog(sessionId, undefined, { startAtEnd: true })
+        : undefined;
+      launchIntent = {
+        predictedReattach,
+        resume: Boolean(resume),
+        resumeSessionId,
+        coldSessionLog,
+      };
       args.push('--log-file', sessionLog.path);
       // Resume: only when we have agy's own conversation UUID. We never
       // map botmux's sessionId here because agy generates its own id at
@@ -1658,18 +1680,49 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
 
-    /** Re-derive launch-dependent capabilities from the backend's ACTUAL spawn
-     *  outcome. buildArgs() decides bracketed paste from the predicted reattach
-     *  flag and the persisted launch version, but a backend can downgrade a
-     *  predicted reattach to a fresh spawn (e.g. Zellij's session probe finds
-     *  the session gone and starts a new one): the new process then runs the
-     *  on-disk cliVersion, which may predate the persisted pane version. The
+    /** Re-derive launch-dependent capabilities and reattach assumptions from
+     *  the backend's ACTUAL spawn outcome. buildArgs() decides from the
+     *  predicted reattach flag and persisted launch version, but a backend can
+     *  downgrade a predicted reattach to a fresh spawn (e.g. Zellij's session
+     *  probe finds the session gone and starts a new one): the new process then
+     *  runs the on-disk cliVersion with an empty composer, no surviving stream
+     *  from the dead predecessor, and fresh cold-resume tail semantics. The
      *  worker calls this immediately after it knows `isReattach`, before any
-     *  input is written, so the paste contract matches the live process. */
+     *  input is written. */
     applySpawnOutcome({ reattach, cliVersion, reattachCliVersion }) {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
       reattachPasteProofVersion = reattach && !reattachCliVersion ? cliVersion : undefined;
+      if (!reattach) {
+        // A fresh process starts with an empty composer: clear any fragment
+        // fence carried over from the dead predecessor when buildArgs()
+        // predicted reattach.
+        fragmentFenceWriteId = undefined;
+      }
+      if (!launchIntent) return;
+      const downgradedToFresh = launchIntent.predictedReattach && !reattach;
+      const upgradedToReattach = !launchIntent.predictedReattach && reattach;
+      const { resume, resumeSessionId, coldSessionLog } = launchIntent;
+      launchIntent = {
+        predictedReattach: reattach,
+        resume,
+        resumeSessionId,
+        coldSessionLog: undefined,
+      };
+      if (downgradedToFresh) {
+        awaitNativeStreamLog = !(resume && resumeSessionId);
+        if (coldSessionLog) sessionLog = coldSessionLog;
+        coldResumeTail = undefined;
+        if (resume && resumeSessionId) {
+          const observation = antigravityConversationBusyStep(resumeSessionId, stateBrainDir());
+          if (observation?.step !== undefined && !observation.ambiguous) {
+            coldResumeTail = { conversationId: resumeSessionId, step: observation.step };
+          }
+        }
+      } else if (upgradedToReattach) {
+        awaitNativeStreamLog = false;
+        coldResumeTail = undefined;
+      }
     },
 
     resolveActiveSessionId: activeSessionId,
@@ -2160,7 +2213,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       };
       if (pendingUnconfirmedSubmit) {
         const pending = pendingUnconfirmedSubmit;
-        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker, { conversationId: effectiveCid, allowTruncatedHead: !!stateDir })) {
+        // Align with recheck()'s fail-closed contract: an 8 KiB truncated head
+        // in pane-private history is not a unique fingerprint and must not
+        // clear pendingUnconfirmedSubmit or promote busy grace without this
+        // submit's own full-text USER_INPUT ledger claim below.
+        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker, { conversationId: effectiveCid, allowTruncatedHead: !!stateDir }) === 'exact') {
           pendingUnconfirmedSubmit = undefined;
           if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
             confirmedSubmitSeq = pending.seq;
