@@ -11,7 +11,7 @@
  * and never initiates installation. A separate owner card action can opt in.
  */
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { redactChildEnv } from '../utils/child-env.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import { withExclusiveFileLockAsync } from '../utils/file-flock.js';
@@ -29,7 +29,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { isCanonicalStableVersion, parseVersion } from './update-check.js';
 import {
   cliUpdateIsNewer, cursorSameReleaseDay, fetchNativeCliLatest, updateCliId, validCliUpdateVersion,
@@ -337,12 +337,20 @@ export function readCliRuntimeUpdateStoreFrom(dataDir: string): CliRuntimeUpdate
   }
 }
 
+function atomicWritePrivateFile(targetPath: string, content: string): void {
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const tmp = `${targetPath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 });
+  try {
+    renameSync(tmp, targetPath);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* best effort */ }
+    throw error;
+  }
+}
+
 export function writeCliRuntimeUpdateStoreTo(dataDir: string, store: CliRuntimeUpdateStore): void {
-  const path = cliRuntimeUpdateStorePathIn(dataDir);
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
-  renameSync(tmp, path);
+  atomicWritePrivateFile(cliRuntimeUpdateStorePathIn(dataDir), JSON.stringify(store, null, 2) + '\n');
 }
 
 export function listCliRuntimeUpdateEntries(dataDir: string): CliRuntimeUpdateEntry[] {
@@ -369,11 +377,14 @@ function versionFromText(raw: unknown): string | null {
   return match && parseVersion(match[0]) ? match[0] : null;
 }
 
-/** Doctor uses status labels when it cannot identify an update command. */
+/** Doctor uses status labels when it cannot identify an update command.
+ * Reject multiline/NUL values so a crafted doctor output or corrupted store
+ * cannot break out of a single-line card or Dashboard command slot. */
 function normalizeUpdateCommand(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const command = value.trim();
-  if (!command || /^(?:manual(?: or unknown)?|standalone installer|unknown|unavailable|unsupported|none|n\/a)$/i.test(command)) return null;
+  if (!command || /[\r\n\u2028\u2029\0]/.test(command)) return null;
+  if (/^(?:manual(?: or unknown)?|standalone installer|unknown|unavailable|unsupported|none|n\/a)$/i.test(command)) return null;
   return command;
 }
 
@@ -410,23 +421,199 @@ function doctorUpdateDetails(raw: string): {
   };
 }
 
+const NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org';
+const MAX_REGISTRY_REDIRECTS = 3;
+const MAX_REGISTRY_RESPONSE_BYTES = 512 * 1024;
+const NPM_REGISTRY_TIMEOUT_MS = 8_000;
+const MAX_PACKAGE_MANIFEST_BYTES = 1024 * 1024;
+
+export interface FetchBoundedJsonOptions {
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  maxBytes?: number;
+  maxRedirects?: number;
+  allowedOrigin?: string;
+}
+
+function readResponseHeader(headers: unknown, name: string): string | null {
+  if (!headers) return null;
+  if (typeof (headers as Headers).get === 'function') {
+    return (headers as Headers).get(name);
+  }
+  if (typeof headers === 'object') {
+    const lower = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+      if (key.toLowerCase() === lower && typeof value === 'string') return value;
+    }
+  }
+  return null;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function assertAllowedHttpsOrigin(parsed: URL, allowedOrigin: string): void {
+  if (parsed.protocol !== 'https:' || parsed.origin !== allowedOrigin || parsed.username || parsed.password) {
+    throw new Error('Blocked request outside allowed HTTPS origin');
+  }
+}
+
+export async function fetchBoundedJson(
+  url: string,
+  opts: FetchBoundedJsonOptions = {},
+): Promise<unknown> {
+  const allowedOrigin = opts.allowedOrigin ?? NPM_REGISTRY_ORIGIN;
+  const maxBytes = opts.maxBytes ?? MAX_REGISTRY_RESPONSE_BYTES;
+  const maxRedirects = opts.maxRedirects ?? MAX_REGISTRY_REDIRECTS;
+  const timeoutMs = opts.timeoutMs ?? NPM_REGISTRY_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs);
+
+  let currentUrl = new URL(url);
+  assertAllowedHttpsOrigin(currentUrl, allowedOrigin);
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const response = await fetch(currentUrl.toString(), {
+      headers: opts.headers,
+      redirect: 'manual',
+      signal,
+    });
+
+    if (isRedirectStatus(response.status)) {
+      await response.body?.cancel?.().catch(() => {});
+      if (hop >= maxRedirects) {
+        throw new Error('Too many redirects');
+      }
+      const location = readResponseHeader(response.headers, 'location');
+      if (!location) {
+        throw new Error('Redirect missing Location header');
+      }
+      const nextUrl = new URL(location, currentUrl);
+      assertAllowedHttpsOrigin(nextUrl, allowedOrigin);
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`Unexpected HTTP status ${response.status}`);
+    }
+
+    const contentLengthHeader = readResponseHeader(response.headers, 'content-length');
+    if (contentLengthHeader !== null) {
+      const trimmed = contentLengthHeader.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const declaredBytes = Number(trimmed);
+        if (!Number.isSafeInteger(declaredBytes) || declaredBytes > maxBytes) {
+          await response.body?.cancel?.().catch(() => {});
+          throw new Error('Response Content-Length exceeds size limit');
+        }
+      }
+    }
+
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = value instanceof Uint8Array
+            ? value
+            : typeof value === 'string'
+              ? Buffer.from(value, 'utf8')
+              : new Uint8Array(value);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error('Response body exceeds size limit');
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        reader.releaseLock?.();
+      }
+      return JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf8'));
+    }
+
+    if (typeof response.arrayBuffer === 'function') {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new Error('Response body exceeds size limit');
+      }
+      return JSON.parse(buf.toString('utf8'));
+    }
+
+    if (typeof response.text === 'function') {
+      const rawText = await response.text();
+      if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+        throw new Error('Response body exceeds size limit');
+      }
+      return JSON.parse(rawText);
+    }
+
+    if (typeof response.json === 'function') {
+      const parsed = await response.json();
+      const serialized = JSON.stringify(parsed);
+      if (typeof serialized === 'string' && Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+        throw new Error('Response body exceeds size limit');
+      }
+      return parsed;
+    }
+
+    throw new Error('Response body is unreadable');
+  }
+
+  throw new Error('Too many redirects');
+}
+
 async function fetchLatestNpmVersion(packageName: string): Promise<string | null> {
+  if (!isValidNpmPackageName(packageName)) return null;
   try {
     const encoded = encodeURIComponent(packageName);
-    const response = await fetch(`https://registry.npmjs.org/${encoded}/latest`, {
+    const body = await fetchBoundedJson(`${NPM_REGISTRY_ORIGIN}/${encoded}/latest`, {
       headers: { Accept: 'application/json', 'User-Agent': 'botmux' },
-      signal: AbortSignal.timeout(8_000),
+      allowedOrigin: NPM_REGISTRY_ORIGIN,
+      maxBytes: MAX_REGISTRY_RESPONSE_BYTES,
+      maxRedirects: MAX_REGISTRY_REDIRECTS,
+      timeoutMs: NPM_REGISTRY_TIMEOUT_MS,
     });
-    if (!response.ok) return null;
-    const body = await response.json() as { version?: unknown };
-    return typeof body.version === 'string' && parseVersion(body.version) ? body.version : null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const version = (body as { version?: unknown }).version;
+    return typeof version === 'string' && parseVersion(version) ? version : null;
   } catch {
     return null;
   }
 }
 
 function sameFile(left: string, right: string): boolean {
-  try { return realpathSync(left) === realpathSync(right); } catch { return resolve(left) === resolve(right); }
+  try {
+    return realpathSync(left) === realpathSync(right);
+  } catch {
+    return false;
+  }
+}
+
+function isPathStrictlyInside(candidate: string, baseDir: string): boolean {
+  const rel = relative(baseDir, candidate);
+  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function resolveContainedManifestBin(dir: string, realDir: string, mapped: string): string | null {
+  if (!mapped || !mapped.trim() || mapped.includes('\0') || isAbsolute(mapped)) return null;
+  const lexicalCandidate = resolve(dir, mapped);
+  if (!isPathStrictlyInside(lexicalCandidate, dir)) return null;
+  const lexicalRealCandidate = resolve(realDir, mapped);
+  if (!isPathStrictlyInside(lexicalRealCandidate, realDir)) return null;
+  let realCandidate: string;
+  try {
+    realCandidate = realpathSync(lexicalCandidate);
+  } catch {
+    return null;
+  }
+  if (!isPathStrictlyInside(realCandidate, realDir)) return null;
+  return realCandidate;
 }
 
 /** Resolve an executable back to the npm package that actually owns its bin
@@ -448,8 +635,15 @@ export function resolveNpmPackageForExecutable(binPath: string): NpmPackageProve
   const matches: NpmPackageProvenance[] = [];
   for (let depth = 0; depth < 16 && dir !== root; depth++, dir = dirname(dir)) {
     const manifestPath = join(dir, 'package.json');
-    if (!existsSync(manifestPath)) continue;
+    let manifestStat;
     try {
+      manifestStat = statSync(manifestPath);
+    } catch {
+      continue;
+    }
+    if (!manifestStat.isFile() || manifestStat.size > MAX_PACKAGE_MANIFEST_BYTES) continue;
+    try {
+      const realDir = realpathSync(dir);
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
       const packageName = typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : '';
       if (!packageName || !isValidNpmPackageName(packageName)) continue;
@@ -462,9 +656,13 @@ export function resolveNpmPackageForExecutable(binPath: string): NpmPackageProve
           if (typeof value === 'string') mappings.push([name, value]);
         }
       }
-      const exact = mappings.find(([name, mapped]) => name === commandName && sameFile(join(dir, mapped), realBin));
-      const any = mappings.find(([, mapped]) => sameFile(join(dir, mapped), realBin));
-      if (exact || any) matches.push({ packageName, packageRoot: dir });
+      const matchesBin = (mapped: string): boolean => {
+        const contained = resolveContainedManifestBin(dir, realDir, mapped);
+        return contained !== null && sameFile(contained, realBin);
+      };
+      const exact = mappings.find(([name, mapped]) => name === commandName && matchesBin(mapped));
+      const any = mappings.find(([, mapped]) => matchesBin(mapped));
+      if (exact || any) matches.push({ packageName, packageRoot: realDir });
     } catch {
       // Keep walking: a malformed/unrelated parent manifest is not provenance.
     }
@@ -1098,12 +1296,12 @@ export async function runCliRuntimeUpdateAudit(deps: CliRuntimeUpdateAuditDeps):
 }
 
 function inlineCode(value: string): string {
-  return value.replace(/`/g, "'");
+  return value.replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/`/g, "'");
 }
 
 /** Escape runtime-controlled text before interpolating it into Lark Markdown. */
 function escapeLarkMarkdown(value: string): string {
-  return value.replace(/[*_~`\[\]\\<>]/g, (char) => `\\${char}`);
+  return value.replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/[*_~`\[\]\\<>]/g, (char) => `\\${char}`);
 }
 
 export const CLI_RUNTIME_UPGRADE_ACTION = 'cli_runtime_upgrade_run';
@@ -1176,8 +1374,11 @@ let monitorTimer: NodeJS.Timeout | undefined;
 let initialTimer: NodeJS.Timeout | undefined;
 let reconcileTimer: NodeJS.Timeout | undefined;
 let monitorInFlight = false;
+let monitorGeneration = 0;
+let pendingNextTick: (() => void) | undefined;
 let upgradeHandler: ReturnType<typeof createCliRuntimeUpgradeHandler> | undefined;
-const refreshAfterUpgrade = new Set<string>();
+const refreshAfterUpgrade = new Map<string, number>();
+let refreshSeq = 0;
 
 function resolveCliRuntimeInstallPlan(
   target: CliRuntimeUpdateTarget,
@@ -1257,13 +1458,30 @@ export function cliRuntimeUpgradeJobPathIn(dataDir: string, nonce: string): stri
   return join(upgradeJobsDir(dataDir), `${nonce}.json`);
 }
 
+function timingSafeEqualString(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left, 'utf8');
+  const rightBuf = Buffer.from(right, 'utf8');
+  if (leftBuf.length !== rightBuf.length) return false;
+  return timingSafeEqual(leftBuf, rightBuf);
+}
+
+function clearStoredUpgradeCard(dataDir: string, entry: CliRuntimeUpdateEntry, nonce: string): void {
+  const store = readCliRuntimeUpdateStoreFrom(dataDir);
+  const key = entryKey(entry);
+  let changed = false;
+  for (const [storeKey, item] of Object.entries(store.entries)) {
+    if ((storeKey === key || entryKey(item) === key)
+      && typeof item.upgradeCard?.nonce === 'string'
+      && timingSafeEqualString(item.upgradeCard.nonce, nonce)) {
+      delete item.upgradeCard;
+      changed = true;
+    }
+  }
+  if (changed) writeCliRuntimeUpdateStoreTo(dataDir, store);
+}
+
 function writeUpgradeJob(dataDir: string, nonce: string, entry: CliRuntimeUpdateEntry, binPath: string): void {
-  const dir = upgradeJobsDir(dataDir);
-  mkdirSync(dir, { recursive: true });
-  const path = cliRuntimeUpgradeJobPathIn(dataDir, nonce);
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ entry, binPath }), { mode: 0o600 });
-  renameSync(tmp, path);
+  atomicWritePrivateFile(cliRuntimeUpgradeJobPathIn(dataDir, nonce), JSON.stringify({ entry, binPath }));
 }
 
 function clearUpgradeJob(dataDir: string, nonce: string): void {
@@ -1363,7 +1581,8 @@ async function reconcileOneUpgradeJob(
   }
   const entry = validEntry(raw.entry)?.entry;
   const binding = entry?.upgradeCard;
-  if (!entry?.latest || !binding || binding.appId !== primaryLarkAppId
+  if (!entry?.latest || !binding || basename(file) !== `${binding.nonce}.json`
+    || binding.appId !== primaryLarkAppId
     || binding.ownerOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(binding.ownerOpenId)
     || typeof raw.binPath !== 'string' || !isAbsolute(raw.binPath)) {
     try { unlinkSync(file); } catch { /* best effort */ }
@@ -1381,13 +1600,18 @@ async function reconcileOneUpgradeJob(
       installedVersion: installed ?? undefined,
       locale, dashboardUrl: wiring.dashboardUrl?.(),
     };
+    let cardGone = false;
     try {
       await cardUpgrade.updateCard(binding.messageId, buildCliRuntimeUpdateCard(entry, { ...opts, nonce: binding.nonce }));
     } catch (error) {
       if (!cardUpgrade.isCardGone?.(error)) throw error;
+      cardGone = true;
       await wiring.sendCard(binding.ownerOpenId, buildCliRuntimeUpdateCard(entry, opts));
     }
     clearUpgradeJob(dataDir, nonce);
+    if (status === 'done' || status === 'stale' || cardGone) {
+      clearStoredUpgradeCard(dataDir, entry, nonce);
+    }
     return { status, nonce, messageId: binding.messageId, entry };
   });
   // The installer flock was busy: another installer is still writing, so
@@ -1417,11 +1641,13 @@ export function createCliRuntimeUpgradeHandler(
     if (upgrading) return reject('running');
     const store = readCliRuntimeUpdateStoreFrom(wiring.dataDir);
     const matchesCard = (item: CliRuntimeUpdateEntry) => item.updateAvailable
-      && item.upgradeCard?.nonce === nonce && item.upgradeCard.messageId === messageId
+      && typeof item.upgradeCard?.nonce === 'string'
+      && timingSafeEqualString(item.upgradeCard.nonce, nonce)
+      && item.upgradeCard.messageId === messageId
       && item.upgradeCard.appId === click.larkAppId && item.upgradeCard.ownerOpenId === operatorOpenId;
     const entry = Object.values(store.entries).find(matchesCard);
     if (!entry?.latest || !entry.current) return reject('stale');
-    const findTarget = async () => (await wiring.targets()).find(target =>
+    const findTarget = async () => dedupeTargets(await wiring.targets()).find(target =>
       targetKey(target) === entryKey(entry)
       && updateSourceFingerprint(target.provider, target.packageName) === entry.sourceFingerprint);
     upgrading = true;
@@ -1438,23 +1664,34 @@ export function createCliRuntimeUpgradeHandler(
       }
     };
     const afterAck = async () => {
+      let terminalPainted = false;
       try {
         const target = await findTarget();
         const plan = target && entry.latest && resolveCliRuntimeInstallPlan(target, entry.latest);
-        if (!plan || !target) return await paint('stale');
-        const stillCurrent = async () => {
+        if (!plan || !target) {
+          if (await paint('stale')) terminalPainted = true;
+          return;
+        }
+        const checkAuthorizationAndPlan = async (): Promise<boolean> => {
+          if (operatorOpenId !== wiring.ownerOpenId() || !cardUpgrade.isAdmin(operatorOpenId)) return false;
           const liveTarget = await findTarget();
-          const livePlan = liveTarget && resolveCliRuntimeInstallPlan(liveTarget, plan.version);
+          if (!liveTarget || !await cliRuntimeUpdateEnabled(liveTarget, wiring.builtinCodexUpdateSource)) return false;
+          const livePlan = resolveCliRuntimeInstallPlan(liveTarget, plan.version);
           if (!livePlan || livePlan.kind !== plan.kind || livePlan.binPath !== plan.binPath
             || (livePlan.kind === 'npm' && (plan.kind !== 'npm'
-              || livePlan.prefix !== plan.prefix || livePlan.packageName !== plan.packageName))
-            || await readVersion(plan.binPath) !== entry.current
-            || !await cliRuntimeUpdateEnabled(target, wiring.builtinCodexUpdateSource)) return false;
+              || livePlan.prefix !== plan.prefix || livePlan.packageName !== plan.packageName))) return false;
           const liveEntry = Object.values(readCliRuntimeUpdateStoreFrom(wiring.dataDir).entries)
             .find(item => entryKey(item) === entryKey(entry));
-          return !!liveEntry && matchesCard(liveEntry)
-            && operatorOpenId === wiring.ownerOpenId() && cardUpgrade.isAdmin(operatorOpenId);
+          return !!liveEntry && matchesCard(liveEntry);
         };
+        const stillCurrent = async (): Promise<boolean> => {
+          if (!await checkAuthorizationAndPlan()) return false;
+          return await readVersion(plan.binPath) === entry.current;
+        };
+        if (!await checkAuthorizationAndPlan()) {
+          if (await paint('stale')) terminalPainted = true;
+          return;
+        }
         // Recover THIS card's own previous attempt only. Reconcile is scoped by
         // nonce so another CLI's journal can never be mistaken for this click.
         // A green/stale terminal card is final; a failed recovery means the
@@ -1462,29 +1699,60 @@ export function createCliRuntimeUpgradeHandler(
         const outcomes = await reconcileCliRuntimeUpgrade(wiring, locale, readVersion, nonce);
         const recovered = outcomes.find((o) => o.nonce === nonce && o.messageId === messageId);
         if (recovered?.status === 'done' || recovered?.status === 'stale') {
+          terminalPainted = true;
           deps.refresh?.(recovered.entry);
           return;
         }
         await withFileLock(globalInstallUpdateLockTargetIn(wiring.dataDir), async lease => {
-          if (!await stillCurrent()) {
-            // The baseline moved: distinguish an already-reached target (a
-            // prior successful install whose card patch failed) from a real
-            // drift to another version. The former is a verified success.
-            const installed = await readVersion(plan.binPath);
-            const verdict = classifyInstalledVersion(plan.cliId, installed, plan.version);
+          if (!await checkAuthorizationAndPlan()) {
+            if (await paint('stale')) terminalPainted = true;
+            return;
+          }
+          // Probe the installer flock before reading version or touching the
+          // recovery journal/card: an orphaned installer from a restarted
+          // daemon may still hold this lock while writing to the live prefix.
+          // Use 100ms (matching reconcileOneUpgradeJob) so macOS perl fallback
+          // never maps 0 to alarm(0) (which disables the alarm).
+          const installerProbe = await withExclusiveFileLockAsync(
+            installerLockPath(wiring.dataDir),
+            100,
+            async () => true,
+          );
+          if (!installerProbe.acquired) {
+            wiring.log?.(`CLI installer lock busy for ${entry.runtimeId}; leaving card to the active installer`);
+            return;
+          }
+          const liveVersion = await readVersion(plan.binPath);
+          if (liveVersion !== entry.current) {
+            // Authorization and plan are valid; only the baseline moved.
+            // Distinguish an already-reached target (verified success) from
+            // a real drift to another version.
+            const verdict = classifyInstalledVersion(plan.cliId, liveVersion, plan.version);
             if (verdict === 'done') {
-              if (await paint('done', installed ?? undefined)) clearUpgradeJob(wiring.dataDir, nonce);
+              if (await paint('done', liveVersion ?? undefined)) {
+                terminalPainted = true;
+                clearUpgradeJob(wiring.dataDir, nonce);
+                clearStoredUpgradeCard(wiring.dataDir, entry, nonce);
+              }
               deps.refresh?.(entry);
               return;
             }
             if (verdict === 'same-day') {
               // Cursor landed on another same-day build: not a failure; the
               // advertised hash is stale and a forced re-probe refreshes it.
-              if (await paint('stale', installed ?? undefined)) clearUpgradeJob(wiring.dataDir, nonce);
+              if (await paint('stale', liveVersion ?? undefined)) {
+                terminalPainted = true;
+                clearUpgradeJob(wiring.dataDir, nonce);
+                clearStoredUpgradeCard(wiring.dataDir, entry, nonce);
+              }
               deps.refresh?.(entry);
               return;
             }
-            return paint('stale');
+            if (await paint('stale')) {
+              terminalPainted = true;
+              clearStoredUpgradeCard(wiring.dataDir, entry, nonce);
+            }
+            return;
           }
           writeUpgradeJob(wiring.dataDir, nonce, entry, plan.binPath);
           await paint('running');
@@ -1492,23 +1760,33 @@ export function createCliRuntimeUpgradeHandler(
           let installed: string | null = null;
           try {
             const ok = await (deps.install ?? installCliRuntime)(plan, stillCurrent, installerLockPath(wiring.dataDir), lease);
-            installed = await readVersion(plan.binPath);
-            const verdict = classifyInstalledVersion(plan.cliId, installed, plan.version);
-            if (verdict === 'done') {
-              status = 'done';
-              deps.refresh?.(entry);
-            } else if (verdict === 'same-day') {
-              // Official updater succeeded but installed a different
-              // same-release-day Cursor hash: do not report failed/retry.
+            if (!ok && !await checkAuthorizationAndPlan()) {
               status = 'stale';
-              deps.refresh?.(entry);
-            } else if (!ok) {
-              status = 'stale';
+            } else {
+              installed = await readVersion(plan.binPath);
+              const verdict = classifyInstalledVersion(plan.cliId, installed, plan.version);
+              if (verdict === 'done') {
+                status = 'done';
+                deps.refresh?.(entry);
+              } else if (verdict === 'same-day') {
+                // Official updater succeeded but installed a different
+                // same-release-day Cursor hash: do not report failed/retry.
+                status = 'stale';
+                deps.refresh?.(entry);
+              } else if (!ok) {
+                status = 'stale';
+              }
             }
           } catch {
             wiring.log?.(`CLI installer failed for ${entry.runtimeId}`);
           }
-          if (await paint(status, installed ?? undefined)) clearUpgradeJob(wiring.dataDir, nonce);
+          if (await paint(status, installed ?? undefined)) {
+            terminalPainted = true;
+            clearUpgradeJob(wiring.dataDir, nonce);
+            if (status === 'done' || status === 'stale') {
+              clearStoredUpgradeCard(wiring.dataDir, entry, nonce);
+            }
+          }
         });
       } catch (error) {
         // Another process owns the shared install lock (e.g. a second daemon
@@ -1518,7 +1796,7 @@ export function createCliRuntimeUpgradeHandler(
           wiring.log?.(`CLI upgrade lock busy for ${entry.runtimeId}; leaving card to the active installer`);
         } else {
           wiring.log?.(`CLI upgrade failed for ${entry.runtimeId}`);
-          await paint('failed');
+          if (!terminalPainted) await paint('failed');
         }
       } finally {
         upgrading = false;
@@ -1536,25 +1814,27 @@ export function handleCliRuntimeUpgradeClick(click: CliRuntimeUpgradeClick, loca
 /** Start the host monitor. Call only in the primary daemon. */
 export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiring): void {
   if (monitorTimer || initialTimer) return;
+  const generation = ++monitorGeneration;
   const log = wiring.log ?? (() => {});
-  if (wiring.cardUpgrade) {
-    upgradeHandler = createCliRuntimeUpgradeHandler(wiring, {
-      refresh: entry => {
-        refreshAfterUpgrade.add(entryKey(entry));
-        void tick();
-      },
-    });
-  }
   const tick = async () => {
-    if (monitorInFlight) return;
+    if (generation !== monitorGeneration) return;
+    if (monitorInFlight) {
+      pendingNextTick = () => {
+        if (generation === monitorGeneration) void tick();
+      };
+      return;
+    }
     monitorInFlight = true;
-    const forceProbes = new Set(refreshAfterUpgrade);
-    refreshAfterUpgrade.clear();
+    const claimedRefresh = new Map(refreshAfterUpgrade);
+    const startRefreshSeq = refreshSeq;
+    const forceProbes = new Set(claimedRefresh.keys());
+    let auditSucceeded = false;
     try {
       // A reconcile that repainted a terminal card means the launcher changed
       // outside the audit's TTL window; force a fresh probe this pass so the
       // persisted version and Dashboard badge converge immediately.
       const recovered = await reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId));
+      if (generation !== monitorGeneration) return;
       for (const outcome of recovered) forceProbes.add(entryKey(outcome.entry));
       await runCliRuntimeUpdateAudit({
         now: () => Date.now(),
@@ -1572,12 +1852,38 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
         },
         log,
       });
+      auditSucceeded = true;
+      if (generation === monitorGeneration) {
+        for (const [key, seq] of claimedRefresh) {
+          if (refreshAfterUpgrade.get(key) === seq) {
+            refreshAfterUpgrade.delete(key);
+          }
+        }
+      }
     } catch (error) {
       log(`audit failed: ${error instanceof Error ? error.message : error}`);
     } finally {
       monitorInFlight = false;
+      const next = pendingNextTick;
+      pendingNextTick = undefined;
+      if (generation === monitorGeneration) {
+        if ((auditSucceeded && refreshAfterUpgrade.size > 0) || refreshSeq > startRefreshSeq) {
+          void tick();
+        }
+      } else if (next) {
+        next();
+      }
     }
   };
+  if (wiring.cardUpgrade) {
+    upgradeHandler = createCliRuntimeUpgradeHandler(wiring, {
+      refresh: entry => {
+        if (generation !== monitorGeneration) return;
+        refreshAfterUpgrade.set(entryKey(entry), ++refreshSeq);
+        void tick();
+      },
+    });
+  }
   initialTimer = setTimeout(() => {
     initialTimer = undefined;
     void tick();
@@ -1587,12 +1893,13 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
   monitorTimer.unref?.();
   if (wiring.cardUpgrade) {
     reconcileTimer = setInterval(() => {
+      if (generation !== monitorGeneration) return;
       void reconcileCliRuntimeUpgrade(wiring, localeForBot(wiring.primaryLarkAppId))
         .then((outcomes) => {
-          if (!outcomes.length) return;
+          if (generation !== monitorGeneration || !outcomes.length) return;
           // A terminal repaint means the launcher changed: force a probe so
           // the store/Dashboard converge instead of waiting out the 24h TTL.
-          for (const outcome of outcomes) refreshAfterUpgrade.add(entryKey(outcome.entry));
+          for (const outcome of outcomes) refreshAfterUpgrade.set(entryKey(outcome.entry), ++refreshSeq);
           void tick();
         })
         .catch(() => {});
@@ -1603,13 +1910,14 @@ export function startCliRuntimeUpdateMonitor(wiring: CliRuntimeUpdateMonitorWiri
 }
 
 export function stopCliRuntimeUpdateMonitor(): void {
+  monitorGeneration += 1;
   if (initialTimer) clearTimeout(initialTimer);
   if (reconcileTimer) clearInterval(reconcileTimer);
   reconcileTimer = undefined;
   if (monitorTimer) clearInterval(monitorTimer);
   initialTimer = undefined;
   monitorTimer = undefined;
-  monitorInFlight = false;
+  pendingNextTick = undefined;
   upgradeHandler = undefined;
   refreshAfterUpgrade.clear();
 }
