@@ -1,5 +1,5 @@
-import { mkdirSync, chmodSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, chmodSync, statSync, openSync, closeSync, constants } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { openDatabaseSyncOrThrow, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
 import { withChatSessionCreationFenceSync, withChatSessionCreationTransactionSync } from './chat-deletion-guard.js';
@@ -41,6 +41,28 @@ export interface SessionContractSnapshot {
   tables: Record<string, Array<Record<string, unknown>>>;
 }
 const snapshotTables = ['entities', 'events', 'runtime_bindings', 'runtime_producers', 'deferred_events', 'observation_watermarks'] as const;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function tightenMode(path: string, mode: number, ignoreMissing = false): void {
+  try {
+    chmodSync(path, mode);
+  } catch (error) {
+    if (ignoreMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+}
+function statDatabaseIdentity(filename: string): { device: bigint; inode: bigint } | undefined {
+  try {
+    const identity = statSync(filename, { bigint: true });
+    return { device: identity.dev, inode: identity.ino };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
 function sessionKey(ref: ContractSessionRef): string {
   if (!isOutputJournalAppId(ref.appId) || !ref.sessionId || /[\0\r\n]/.test(ref.sessionId)) throw new Error('invalid_contract_session');
   return JSON.stringify([ref.appId, ref.sessionId]);
@@ -101,12 +123,17 @@ export function isContractOnlyDatabase(db: DatabaseSyncLike): boolean {
  * Historic entities remain separate from the current runtime selection. */
 export class SessionContractStore {
   readonly filename: string;
+  private readonly dataDir: string;
   private connection: DatabaseSyncLike;
   private readonly ownedDatabase: DatabaseSyncLike;
   private databaseIdentity?: { device: bigint; inode: bigint };
   private closed = false;
   private readonly epochFloors = new Map<string, number>();
   private readonly writesSincePrune = new Map<string, number>();
+  private pendingTransaction?: {
+    epochFloors: Map<string, number>;
+    writesSincePrune: Map<string, number>;
+  };
   private get db(): DatabaseSyncLike {
     if (this.closed) throw new Error('session_contract_store_closed');
     if (this.connection === this.ownedDatabase && this.databaseIdentity && !this.isCurrentDatabase()) {
@@ -116,16 +143,55 @@ export class SessionContractStore {
   }
   private set db(value: DatabaseSyncLike) { this.connection = value; }
   private transactionDepth = 0;
-  constructor(private readonly dataDir: string, readonly appId: string) {
+  constructor(dataDir: string, readonly appId: string) {
     sessionKey({ appId, sessionId: 'check' });
-    const dir = join(dataDir, 'session-stores', appId); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this.dataDir = resolve(dataDir);
+    const dir = join(this.dataDir, 'session-stores', appId);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    tightenMode(dir, 0o700);
     this.filename = join(dir, 'sessions.db');
-    this.connection = this.ownedDatabase = openDatabaseSyncOrThrow(this.filename);
-    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-    this.db.exec(contractSchema);
-    chmodSync(this.filename, 0o600);
-    const identity = statSync(this.filename, { bigint: true });
-    this.databaseIdentity = { device: identity.dev, inode: identity.ino };
+    const opened = this.openVerifiedDatabase();
+    this.connection = this.ownedDatabase = opened.db;
+    this.databaseIdentity = opened.identity;
+  }
+  private openVerifiedDatabase(): { db: DatabaseSyncLike; identity: { device: bigint; inode: bigint } } {
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let before = statDatabaseIdentity(this.filename);
+      if (!before) {
+        const fd = openSync(this.filename, constants.O_CREAT | constants.O_RDWR, 0o600);
+        try {
+          before = statDatabaseIdentity(this.filename);
+        } finally {
+          closeSync(fd);
+        }
+        if (!before) continue;
+      }
+      const db = openDatabaseSyncOrThrow(this.filename);
+      let after: { device: bigint; inode: bigint } | undefined;
+      try {
+        db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+        db.exec(contractSchema);
+        tightenMode(this.filename, 0o600);
+        tightenMode(`${this.filename}-wal`, 0o600, true);
+        tightenMode(`${this.filename}-shm`, 0o600, true);
+        after = statDatabaseIdentity(this.filename);
+      } catch (error) {
+        try { db.close(); } catch { /* preserve initialization error */ }
+        const current = statDatabaseIdentity(this.filename);
+        const replaced = !current || current.device !== before.device || current.inode !== before.inode;
+        if (replaced || (error as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (attempt + 1 < maxAttempts) continue;
+          throw new Error('session_contract_database_replaced');
+        }
+        throw error;
+      }
+      if (after && before.device === after.device && before.inode === after.inode) {
+        return { db, identity: after };
+      }
+      try { db.close(); } catch { /* retry against replacement */ }
+    }
+    throw new Error('session_contract_database_replaced');
   }
   isCurrentDatabase(): boolean {
     if (this.closed || !this.databaseIdentity) return false;
@@ -136,29 +202,47 @@ export class SessionContractStore {
   }
   close(): void { if (!this.closed) { this.closed = true; this.ownedDatabase.close(); } }
   knownEpochFloors(): ReadonlyMap<string, number> { return new Map(this.epochFloors); }
+  private epochFloor(key: string): number {
+    if (this.connection !== this.ownedDatabase) return 0;
+    return Math.max(this.epochFloors.get(key) ?? 0, this.pendingTransaction?.epochFloors.get(key) ?? 0);
+  }
   private rememberEpoch(ref: ContractSessionRef, epoch: number): void {
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('invalid_contract_epoch');
     const key = sessionKey(ref);
-    this.epochFloors.set(key, Math.max(epoch, this.epochFloors.get(key) ?? 0));
+    if (this.connection !== this.ownedDatabase) return;
+    const target = this.pendingTransaction?.epochFloors ?? this.epochFloors;
+    target.set(key, Math.max(epoch, this.epochFloor(key)));
   }
   retainEpochFloors(floors: ReadonlyMap<string, number>): void {
     // Carry allocator knowledge only, never an old worker, binding or attempt.
-    for (const [key, epoch] of floors) {
-      const [appId, sessionId] = JSON.parse(key) as [string, string];
-      if (appId !== this.appId) throw new Error('contract_app_mismatch');
-      const ref = { appId, sessionId }; this.rememberEpoch(ref, epoch);
-      const state = this.read(ref);
-      const floor = this.epochFloors.get(key)!;
-      if (state && state.runtimeEpoch < floor) this.apply(ref, { type: 'runtime_epoch_floor', epoch: floor });
-    }
+    this.transaction(() => {
+      for (const [key, epoch] of floors) {
+        const [appId, sessionId] = JSON.parse(key) as [string, string];
+        if (appId !== this.appId) throw new Error('contract_app_mismatch');
+        const ref = { appId, sessionId }; this.rememberEpoch(ref, epoch);
+        const state = this.read(ref);
+        const floor = Math.max(epoch, this.epochFloor(key));
+        if (state && state.runtimeEpoch < floor) this.apply(ref, { type: 'runtime_epoch_floor', epoch: floor });
+      }
+    });
   }
   /** Borrow the owned Session transaction so row, event, revision and intent
    * commit together. The callback is synchronous and never crosses an await. */
   usingDatabase<T>(db: DatabaseSyncLike, work: () => T): T {
-    const previous = this.db; this.db = db; this.transactionDepth++;
+    const previous = this.db;
+    const previousDepth = this.transactionDepth;
+    const previousPending = this.pendingTransaction;
+    this.db = db;
+    this.transactionDepth = sqliteTransactionIsOpen(db) ? 1 : 0;
+    this.pendingTransaction = undefined;
     // A borrowed Session connection may have been recreated. Schema creation
     // participates in the caller's transaction and is retried after rollback.
-    try { this.db.exec(contractSchema); return work(); } finally { this.transactionDepth--; this.db = previous; }
+    try { this.db.exec(contractSchema); return work(); }
+    finally {
+      this.pendingTransaction = previousPending;
+      this.transactionDepth = previousDepth;
+      this.db = previous;
+    }
   }
   atomic<T>(work: () => T): T { return this.transaction(work); }
   snapshot(ref: ContractSessionRef): SessionContractSnapshot {
@@ -170,21 +254,49 @@ export class SessionContractStore {
     });
   }
   restore(snapshot: SessionContractSnapshot): void {
-    const ref = snapshot.session.ref; const key = sessionKey(ref);
-    if (snapshot.version !== 2 || ref.appId !== this.appId) throw new Error('invalid_contract_checkpoint');
+    if (!isPlainObject(snapshot) || snapshot.version !== 2
+      || !isPlainObject(snapshot.session) || !isPlainObject(snapshot.session.ref)
+      || !isPlainObject(snapshot.tables)) {
+      throw new Error('invalid_contract_checkpoint');
+    }
+    const session = snapshot.session as unknown as SessionContract;
+    const ref = session.ref;
+    if (typeof ref.appId !== 'string' || typeof ref.sessionId !== 'string') {
+      throw new Error('invalid_contract_checkpoint');
+    }
+    const key = sessionKey(ref);
+    if (ref.appId !== this.appId
+      || !Number.isSafeInteger(session.revision) || session.revision < 0
+      || !Number.isSafeInteger(session.runtimeEpoch) || session.runtimeEpoch < 0) {
+      throw new Error('invalid_contract_checkpoint');
+    }
+    const validatedRows = new Map<typeof snapshotTables[number], Array<{ columns: string[]; values: unknown[] }>>();
+    for (const table of snapshotTables) {
+      if (!Object.prototype.hasOwnProperty.call(snapshot.tables, table) || !Array.isArray(snapshot.tables[table])) {
+        throw new Error('invalid_contract_checkpoint');
+      }
+      const rows: Array<{ columns: string[]; values: unknown[] }> = [];
+      for (const row of snapshot.tables[table] as unknown[]) {
+        if (!isPlainObject(row)) throw new Error('invalid_contract_checkpoint');
+        const columns = Object.keys(row);
+        if (columns.length === 0) throw new Error('invalid_contract_checkpoint');
+        if (row.session_key !== key) throw new Error('contract_checkpoint_scope_mismatch');
+        if (columns.some(column => !/^[a-z_]+$/.test(column))) throw new Error('invalid_checkpoint_column');
+        rows.push({ columns, values: columns.map(column => row[column]) });
+      }
+      validatedRows.set(table, rows);
+    }
     this.transaction(() => {
-      const allocatedEpoch = Math.max(this.read(ref)?.runtimeEpoch ?? 0, this.epochFloors.get(key) ?? 0);
+      const allocatedEpoch = Math.max(this.read(ref)?.runtimeEpoch ?? 0, this.epochFloor(key));
       for (const table of snapshotTables) {
         this.db.prepare(`DELETE FROM ${table} WHERE session_key=?`).run(key);
-        for (const row of snapshot.tables[table] ?? []) {
-          if (row.session_key !== key) throw new Error('contract_checkpoint_scope_mismatch');
-          const columns = Object.keys(row);
-          if (columns.some(column => !/^[a-z_]+$/.test(column))) throw new Error('invalid_checkpoint_column');
-          this.db.prepare(`INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`).run(...columns.map(column => row[column] as string));
+        for (const { columns, values } of validatedRows.get(table)!) {
+          this.db.prepare(`INSERT INTO ${table}(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`).run(...values);
         }
       }
-      const restored = { ...snapshot.session, runtimeEpoch: Math.max(allocatedEpoch, snapshot.session.runtimeEpoch) };
+      const restored: SessionContract = { ...session, runtimeEpoch: Math.max(allocatedEpoch, session.runtimeEpoch) };
       this.db.prepare('INSERT INTO contracts VALUES(?,?,?) ON CONFLICT(session_key) DO UPDATE SET revision=excluded.revision,value=excluded.value').run(key, restored.revision, JSON.stringify(restored));
+      this.projectSession(ref, restored);
       this.rememberEpoch(ref, restored.runtimeEpoch);
     });
   }
@@ -201,11 +313,35 @@ export class SessionContractStore {
   private transaction<T>(work: () => T): T {
     if (this.transactionDepth) return work();
     return withChatSessionCreationTransactionSync(() => {
-      this.db.exec('BEGIN IMMEDIATE');
+      const conn = this.db;
+      const owned = conn === this.ownedDatabase;
+      conn.exec('BEGIN IMMEDIATE');
       this.transactionDepth++;
-      try { const result = work(); this.db.exec('COMMIT'); return result; }
-      catch (error) { this.db.exec('ROLLBACK'); throw error; }
-      finally { this.transactionDepth--; }
+      const pending = owned
+        ? { epochFloors: new Map<string, number>(), writesSincePrune: new Map<string, number>() }
+        : undefined;
+      if (pending) this.pendingTransaction = pending;
+      try {
+        const result = work();
+        conn.exec('COMMIT');
+        if (pending) {
+          for (const [key, epoch] of pending.epochFloors) {
+            this.epochFloors.set(key, Math.max(epoch, this.epochFloors.get(key) ?? 0));
+          }
+          for (const [key, writes] of pending.writesSincePrune) {
+            this.writesSincePrune.set(key, writes);
+          }
+        }
+        return result;
+      } catch (error) {
+        if (sqliteTransactionIsOpen(conn)) {
+          try { conn.exec('ROLLBACK'); } catch { /* preserve original error */ }
+        }
+        throw error;
+      } finally {
+        if (pending) this.pendingTransaction = undefined;
+        this.transactionDepth--;
+      }
     });
   }
   read(ref: ContractSessionRef): SessionContract | undefined {
@@ -218,7 +354,7 @@ export class SessionContractStore {
     if (ref.appId !== this.appId) throw new Error('contract_app_mismatch');
     return this.transaction(() => {
       const current = this.read(ref); if (current) return current;
-      const state: SessionContract = { ref, revision: 0, lifecycle: legacy?.closed ? 'closed' : legacy?.suspended ? 'suspended' : 'active', workerOnline: false, runtimeEpoch: this.epochFloors.get(sessionKey(ref)) ?? 0, readinessSequence: legacy?.readinessSequence ?? 0 };
+      const state: SessionContract = { ref, revision: 0, lifecycle: legacy?.closed ? 'closed' : legacy?.suspended ? 'suspended' : 'active', workerOnline: false, runtimeEpoch: this.epochFloor(sessionKey(ref)), readinessSequence: legacy?.readinessSequence ?? 0 };
       this.db.prepare('INSERT INTO contracts(session_key,revision,value) VALUES(?,?,?)').run(sessionKey(ref), 0, JSON.stringify(state)); return state;
     });
   }
@@ -409,7 +545,9 @@ export class SessionContractStore {
     const changed = result.decision === 'applied' || result.decision === 'historical';
     if (changed) {
       result.session.revision = session.revision + 1;
-      this.db.prepare('UPDATE contracts SET revision=?,value=? WHERE session_key=? AND revision=?').run(result.session.revision, JSON.stringify(result.session), sessionKey(ref), session.revision);
+      const updated = this.db.prepare('UPDATE contracts SET revision=?,value=? WHERE session_key=? AND revision=?')
+        .run(result.session.revision, JSON.stringify(result.session), sessionKey(ref), session.revision);
+      if (Number(updated.changes) !== 1) throw new SessionContractConflict(session.revision);
       if (result.runtime) this.saveEntity(ref, 'runtime', result.runtime.ref.runtimeId, result.runtime.phase, result.runtime);
       if (result.execution) this.saveEntity(ref, 'execution', result.execution.ref.executionId, result.execution.phase, result.execution);
       if (result.retiredOperation) this.saveEntity(ref, 'operation', result.retiredOperation.operationId, result.retiredOperation.phase, result.retiredOperation);
@@ -423,9 +561,14 @@ export class SessionContractStore {
     if (!changed && (event.type === 'runtime_busy' || event.type === 'runtime_ready')) return result;
     this.db.prepare('INSERT INTO events(session_key,event_id,type,decision,value,revision) VALUES(?,?,?,?,?,?)').run(sessionKey(ref), eventId, event.type, result.decision, eventRecord(event, json), result.session.revision);
     this.rememberEpoch(ref, result.session.runtimeEpoch);
-    const writes = (this.writesSincePrune.get(sessionKey(ref)) ?? 0) + 1;
-    this.writesSincePrune.set(sessionKey(ref), writes % retention.interval);
-    if (writes >= retention.interval) this.prune(ref);
+    if (this.connection === this.ownedDatabase) {
+      const key = sessionKey(ref);
+      const currentWrites = this.pendingTransaction?.writesSincePrune.get(key) ?? this.writesSincePrune.get(key) ?? 0;
+      const writes = currentWrites + 1;
+      const target = this.pendingTransaction?.writesSincePrune ?? this.writesSincePrune;
+      target.set(key, writes % retention.interval);
+      if (writes >= retention.interval) this.prune(ref);
+    }
     return result;
   }
   /** Bounded history: recent dedup records, recent settled attempts and their
@@ -454,7 +597,10 @@ export class SessionContractStore {
     });
   }
   bindWorker(ref: ContractSessionRef, worker: WorkerRef): SessionContract {
-    this.ensure(ref); return this.apply(ref, { type: 'worker_bound', worker }).session;
+    return this.transaction(() => {
+      this.ensure(ref);
+      return this.apply(ref, { type: 'worker_bound', worker }).session;
+    });
   }
   acceptObservation(ref: ContractSessionRef, worker: WorkerRef, runtime: RuntimeRef, sequence: number): boolean {
     return this.transaction(() => {
@@ -535,15 +681,17 @@ export class SessionContractStore {
   /** A launcher/native-id enrichment keeps the physical CLI. Preserve an
    * unconsumed permit without granting it to a different native conversation. */
   inheritExecutionContinuation(ref: ContractSessionRef, fromBindingId: string, bindingId: string, worker: WorkerRef): void {
-    const plan = this.entity<PlannedExecutionContinuation>(ref, 'execution_continuation', fromBindingId);
-    const target = this.binding(ref, bindingId);
-    if (!plan || plan.status === 'rejected' || !target || !sameWorker(plan.worker, worker)
-      || this.entity(ref, 'execution_continuation', bindingId)) return;
-    const execution = this.execution(ref, plan.execution.executionId);
-    if (plan.status === 'approved' && (plan.consumed || execution?.phase !== 'accepted')) return;
-    const rejected = target.identity?.nativeSessionId !== plan.nativeSessionId || !!execution?.terminal || !!execution?.cancelRequested;
-    this.saveExecutionContinuation(ref, bindingId, {
-      ...plan, ...(plan.status === 'planned' ? { target: target.ref } : {}), status: rejected ? 'rejected' : plan.status,
+    this.transaction(() => {
+      const plan = this.entity<PlannedExecutionContinuation>(ref, 'execution_continuation', fromBindingId);
+      const target = this.binding(ref, bindingId);
+      if (!plan || plan.status === 'rejected' || !target || !sameWorker(plan.worker, worker)
+        || this.entity(ref, 'execution_continuation', bindingId)) return;
+      const execution = this.execution(ref, plan.execution.executionId);
+      if (plan.status === 'approved' && (plan.consumed || execution?.phase !== 'accepted')) return;
+      const rejected = target.identity?.nativeSessionId !== plan.nativeSessionId || !!execution?.terminal || !!execution?.cancelRequested;
+      this.saveExecutionContinuation(ref, bindingId, {
+        ...plan, ...(plan.status === 'planned' ? { target: target.ref } : {}), status: rejected ? 'rejected' : plan.status,
+      });
     });
   }
   rejectExecutionContinuation(ref: ContractSessionRef, bindingId: string): void {
@@ -597,11 +745,13 @@ export class SessionContractStore {
     return !!receipt && sameExecution(receipt.execution, execution) && receipt.errorCode === errorCode;
   }
   confirmContinuationFailureDelivery(ref: ContractSessionRef, execution: ExecutionRef, errorCode: string): void {
-    const current = this.execution(ref, execution.executionId);
-    if (!sameExecution(current?.ref, execution) || current?.terminal?.status !== 'failed' || current.terminal.errorCode !== errorCode) {
-      throw new Error('execution_continuation_failure_unproven');
-    }
-    this.saveVersionedEntity(ref, 'continuation_failure_delivery', execution.executionId, 'delivered', { execution, errorCode });
+    this.transaction(() => {
+      const current = this.execution(ref, execution.executionId);
+      if (!sameExecution(current?.ref, execution) || current?.terminal?.status !== 'failed' || current.terminal.errorCode !== errorCode) {
+        throw new Error('execution_continuation_failure_unproven');
+      }
+      this.saveVersionedEntity(ref, 'continuation_failure_delivery', execution.executionId, 'delivered', { execution, errorCode });
+    });
   }
   executionContinuation(ref: ContractSessionRef, bindingId: string): RuntimeExecutionContinuationResult | undefined {
     const plan = this.entity<PlannedExecutionContinuation>(ref, 'execution_continuation', bindingId);
@@ -616,7 +766,7 @@ export class SessionContractStore {
       const bound = bindingId ? this.binding(ref, bindingId) : undefined;
       if (bound) return bound.ref;
       const state = this.read(ref); if (!state) throw new Error('contract_session_missing');
-      const epoch = Math.max(state.runtimeEpoch, this.epochFloors.get(sessionKey(ref)) ?? 0) + 1;
+      const epoch = Math.max(state.runtimeEpoch, this.epochFloor(sessionKey(ref))) + 1;
       const runtime: RuntimeContract = { ref: { runtimeId: randomUUID(), epoch }, worker, phase: 'starting', promptReady: false, promptReadySequence: 0 };
       const result = this.applyInside(ref, { type: 'runtime_reserved', runtime }, randomUUID(), state.revision);
       if (result.decision !== 'applied') throw new Error('runtime_reservation_failed');
@@ -803,8 +953,9 @@ export class SessionContractStore {
         'authorized', { worker, execution, runtime: source.ref });
       // Observer grants are part of the revision-gated primary snapshot.
       const updated = { ...state, revision: state.revision + 1 };
-      this.db.prepare('UPDATE contracts SET revision=?,value=? WHERE session_key=? AND revision=?')
+      const changed = this.db.prepare('UPDATE contracts SET revision=?,value=? WHERE session_key=? AND revision=?')
         .run(updated.revision, JSON.stringify(updated), sessionKey(ref), state.revision);
+      if (Number(changed.changes) !== 1) throw new SessionContractConflict(state.revision);
       this.projectSession(ref, updated);
       return true;
     });
@@ -1011,19 +1162,22 @@ export class SessionContractStore {
     });
   }
   markUnresolvedExecutions(ref: ContractSessionRef, runtime: RuntimeRef): void {
-    for (const execution of this.executions(ref).filter(e => sameRuntime(e.runtime, runtime) && !terminalPhase(e.phase))) {
-      this.apply(ref, { type: 'execution_terminal', execution: execution.ref, runtime, status: 'reconciling', evidence: 'observer_loss' });
-    }
+    this.transaction(() => {
+      for (const execution of this.executions(ref).filter(e => sameRuntime(e.runtime, runtime) && !terminalPhase(e.phase))) {
+        this.apply(ref, { type: 'execution_terminal', execution: execution.ref, runtime, status: 'reconciling', evidence: 'observer_loss' });
+      }
+    });
   }
 }
 const stores = new Map<string, SessionContractStore>();
 export function sessionContractStore(dataDir: string, appId: string): SessionContractStore {
-  const key = `${dataDir}:${appId}`;
+  const normalizedDataDir = resolve(dataDir);
+  const key = `${normalizedDataDir}:${appId}`;
   const previous = stores.get(key);
   if (previous?.isCurrentDatabase()) return previous;
   const floors = previous?.knownEpochFloors();
   previous?.close();
-  const store = new SessionContractStore(dataDir, appId);
+  const store = new SessionContractStore(normalizedDataDir, appId);
   try {
     if (floors) store.retainEpochFloors(floors);
   } catch (error) {
