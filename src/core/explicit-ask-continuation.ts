@@ -90,6 +90,21 @@ export interface ExplicitAskRetirement extends ExplicitAskControl {
 /** Consumed receipts only answer late reconnects of the same invocation. */
 const CONSUMED_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Thrown when an explicit Ask reconnects with the same requestId but different
+ *  invocation arguments (including explicit `--into` topic target). */
+export class ExplicitAskIdentityConflictError extends Error {
+  readonly code = 'identity_conflict';
+  constructor(message = 'explicit ask invocation identity conflict') {
+    super(message);
+    this.name = 'ExplicitAskIdentityConflictError';
+  }
+}
+
+export function isExplicitAskIdentityConflictError(error: unknown): error is ExplicitAskIdentityConflictError {
+  return error instanceof ExplicitAskIdentityConflictError
+    || (error instanceof Error && error.message === 'explicit ask invocation identity conflict');
+}
+
 function orderedJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(orderedJson);
   if (value && typeof value === 'object') return Object.fromEntries(
@@ -349,12 +364,12 @@ export function createExplicitAskContinuation(deps: {
     const key = keyFor(input);
     const original = read(key);
     if (original && !sameExplicitInvocation(original.input, input)) {
-      return Promise.reject(new Error('explicit ask invocation identity conflict'));
+      return Promise.reject(new ExplicitAskIdentityConflictError());
     }
     if (original?.result) return Promise.resolve(original.result);
     const joined = running.get(key);
     if (joined) {
-      if (original && presentation?.cardRootMessageId) {
+      if (original && !original.input.cardRootMessageId && presentation?.cardRootMessageId) {
         deps.hydrateCardRoot?.(original.input, presentation.cardRootMessageId);
       }
       return joined;
@@ -369,9 +384,10 @@ export function createExplicitAskContinuation(deps: {
     }
     if (!original) write(key, { version: explicitReceiptVersionForInput(input), input, ...(origin ? { origin } : {}) });
     const frozenInput = original?.input ?? input;
+    const effectiveCardRoot = frozenInput.cardRootMessageId ?? presentation?.cardRootMessageId;
     const registerInput = original
-      ? (presentation?.cardRootMessageId ? { ...frozenInput, cardRootMessageId: presentation.cardRootMessageId } : frozenInput)
-      : { ...frozenInput, ...presentation };
+      ? (effectiveCardRoot ? { ...frozenInput, cardRootMessageId: effectiveCardRoot } : frozenInput)
+      : { ...frozenInput, ...presentation, ...(effectiveCardRoot ? { cardRootMessageId: effectiveCardRoot } : {}) };
     const promise = deps.register(registerInput).then(result => {
       const receipt = read(key)!;
       write(key, withCard({ ...receipt, result: receipt.result ?? result, settledAt: receipt.settledAt ?? now() }));
@@ -397,6 +413,10 @@ export function createExplicitAskContinuation(deps: {
   ): Promise<ExplicitAskRegistration> {
     if (!deps.snapshot) {
       throw new Error('explicit Ask card delivery acknowledgement unavailable: no snapshot reader');
+    }
+    const existing = read(keyFor(input));
+    if (existing && !sameExplicitInvocation(existing.input, input)) {
+      throw new ExplicitAskIdentityConflictError();
     }
     const snapshot = deps.snapshot;
     const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
@@ -528,7 +548,7 @@ export function createExplicitAskContinuation(deps: {
             // Restore only existing, still-bound sessions. Never create a session
             // or revive a closed business task to recover an interaction.
             if (deps.canResume(receipt) && !running.has(key)) {
-              const cardRoot = deps.resolveCardRoot?.(receipt);
+              const cardRoot = receipt.input.cardRootMessageId ?? deps.resolveCardRoot?.(receipt);
               void wait(receipt.input, undefined, cardRoot ? { cardRootMessageId: cardRoot } : undefined).catch(deps.onError);
             }
             continue;
@@ -561,7 +581,15 @@ export function createExplicitAskContinuation(deps: {
     const { nativeGatewayOrigin: _claimedOrigin, ...claimed } = input;
     return sameExplicitInvocation(recorded, claimed) ? receipt.result : undefined;
   }
-  return { wait, registerPending, acknowledge, sweep, describe, inspect, retire, recordedResult };
+  /** Whether a durable receipt already exists for this exact invocation identity
+   *  (including explicit `--into` cardRootMessageId). Reconnects matching an
+   *  already-admitted receipt can bypass re-querying Lark message metadata. */
+  function hasMatchingReceipt(input: CreateAskInput & { requestId: string }): boolean {
+    const receipt = read(keyFor(input));
+    if (!receipt) return false;
+    return sameExplicitInvocation(receipt.input, input);
+  }
+  return { wait, registerPending, acknowledge, sweep, describe, inspect, retire, recordedResult, hasMatchingReceipt };
 }
 
 /** Whether the live session still owns an explicit Ask's routing binding. The

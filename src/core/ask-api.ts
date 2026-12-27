@@ -53,6 +53,9 @@ export interface AskApiBody extends AskCardShell {
   /** Return after durable registration and card delivery instead of
    *  waiting for the answer. Explicit invocations only. */
   noWait?: boolean;
+  /** Explicit `botmux ask --into <om_xxx>`: target topic root message_id inside
+   *  the current group chat. Daemon verifies same-chat ownership before delivery. */
+  intoRootMessageId?: string;
 }
 
 export type AskApiBodyError =
@@ -91,7 +94,8 @@ export type AskApiBodyError =
   | 'bad_template'
   | 'bad_bodyMarkdown'
   | 'bad_layout'
-  | 'bad_timeoutDefaultKey';
+  | 'bad_timeoutDefaultKey'
+  | 'bad_intoRootMessageId';
 
 /** Validate the request body. Returns either the parsed body or an error code
  *  ready to be sent back as `{ ok: false, error }` with HTTP 400.
@@ -160,6 +164,18 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
 
   if (r.noWait !== undefined && (typeof r.noWait !== 'boolean' || (r.noWait && originKind !== 'explicit')
     || (r.noWait && r.acknowledge === true))) return { error: 'bad_noWait' };
+
+  let intoRootMessageId: string | undefined;
+  if (r.intoRootMessageId !== undefined) {
+    if (
+      originKind !== 'explicit'
+      || typeof r.intoRootMessageId !== 'string'
+      || !/^om_[A-Za-z0-9_-]{1,128}$/.test(r.intoRootMessageId)
+    ) {
+      return { error: 'bad_intoRootMessageId' };
+    }
+    intoRootMessageId = r.intoRootMessageId;
+  }
 
   if (r.asyncFailure !== undefined && (!isCodexAsyncAskOrigin(originKind)
     || (r.asyncFailure !== 'limit' && r.asyncFailure !== 'invalid_questions'))) return { error: 'bad_asyncUserInput' };
@@ -242,6 +258,7 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
     ...(mentionedOpenId !== undefined ? { mentionedOpenId } : {}),
     ...(r.acknowledge !== undefined ? { acknowledge: r.acknowledge as boolean } : {}),
     ...(r.noWait !== undefined ? { noWait: r.noWait as boolean } : {}),
+    ...(intoRootMessageId !== undefined ? { intoRootMessageId } : {}),
     ...(asyncUserInput ? { asyncUserInput } : {}),
     ...(r.asyncFailure ? { asyncFailure: r.asyncFailure as 'limit' | 'invalid_questions' } : {}),
   };

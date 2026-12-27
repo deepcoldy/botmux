@@ -10557,6 +10557,8 @@ const ASK_HELP_BODY = [
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
   '                                       否则只丢掉 @，卡片照发',
+  '  ask buttons --into <om_xxx>          将独立确认卡发送到本群指定话题（仅同群有效，daemon 校验归属）；',
+  '                                       文字作答也限定在该话题内结算，且 --into 纳入 --request-id 调用身份',
   '  ask buttons [--multi] --options "a,b" "<问题>"',
   '                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key',
   '                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）',
@@ -24587,7 +24589,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel,
+  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskInto, parseAskRequestId, parseAskAnswererLabel,
     parseAskTitle, parseAskTemplate, parseAskBodyMarkdown, parseAskLayout, parseAskTimeoutDefault, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
@@ -24626,6 +24628,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   let questions;
   let timeoutMs;
   let mentionedOpenId;
+  let intoRootMessageId;
   let answererLabel;
   let requestId;
   let title;
@@ -24648,6 +24651,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     title = parseAskTitle(shellValue('--title', 'title_invalid'));
     template = parseAskTemplate(shellValue('--template', 'template_invalid'));
     layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
+    if (rest.filter(arg => arg === '--into' || arg.startsWith('--into=')).length > 1) {
+      throw new AskArgsError('into_invalid', '--into 只能指定一个话题根消息 ID');
+    }
+    intoRootMessageId = parseAskInto(shellValue('--into', 'into_invalid'));
     const bodyFile = shellValue('--body-file', 'body_invalid');
     const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
     if (layout === 'row' && (multiSelect || hasQuestionsFile)) {
@@ -24778,6 +24785,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     // `botmux ask --mention <open_id>`：daemon 确认对方是本应用通讯录里的真人后，在卡片
     // 问题前注入真实 <at> 让对方收到通知；确认不了就只丢掉 @（at 到 bot 会让整卡 100290）。
     ...(mentionedOpenId ? { mentionedOpenId } : {}),
+    // `botmux ask --into <om_xxx>`：显式把独立确认卡发进本群指定话题（daemon 校验同群归属）。
+    ...(intoRootMessageId ? { intoRootMessageId } : {}),
   };
 
   const protectAskWait = () => {

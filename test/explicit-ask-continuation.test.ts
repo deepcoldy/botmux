@@ -1210,4 +1210,123 @@ describe('explicit Ask no-wait registration', () => {
       }
     });
   });
+
+  describe('explicit --into cardRootMessageId identity, pending conflict and restart recovery', () => {
+    it('treats explicit cardRootMessageId as part of invocation identity across wait, registerPending and acknowledge', async () => {
+      const fixture = setup();
+      const store = createAskPersistStore(join(fixture.deps.dir, 'broker'));
+      let deliveredCard: PendingAsk | undefined;
+      setAskPersistStore(store);
+      setCanTalkChecker(() => true);
+      setCardDispatcher({ send: async ask => { deliveredCard = ask; return { messageId: 'om_card_into' }; } });
+
+      const intoInput = { ...input, requestId: 'req-into-explicit', cardRootMessageId: 'om_topic_a' };
+      const manager = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: registerHostAsk,
+        snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff,
+        cardAckPollMs: 5,
+      });
+
+      const pending = await manager.registerPending(intoInput);
+      expect(pending).toMatchObject({ status: 'pending', requestId: 'req-into-explicit', cardMessageId: 'om_card_into' });
+      expect(deliveredCard?.cardRootMessageId).toBe('om_topic_a');
+
+      // 尚在 pending 态：同 --into 幂等重连返回同一 pending，改 --into 或去掉 --into 必须立刻抛 identity conflict
+      await expect(manager.registerPending(intoInput)).resolves.toMatchObject({ status: 'pending', cardMessageId: 'om_card_into' });
+      await expect(manager.registerPending({ ...intoInput, cardRootMessageId: 'om_topic_b' })).rejects.toThrow('identity conflict');
+      await expect(manager.registerPending({ ...input, requestId: 'req-into-explicit' })).rejects.toThrow('identity conflict');
+      await expect(manager.wait({ ...intoInput, cardRootMessageId: 'om_topic_b' })).rejects.toThrow('identity conflict');
+
+      // 并发重连时即便携带不同的 presentation.cardRootMessageId，也绝不覆写已冻结的显式话题根
+      const joined = manager.wait(intoInput, undefined, { cardRootMessageId: 'om_turn_other' });
+      expect(getAskSnapshot(deliveredCard!.askId)?.cardRootMessageId).toBe('om_topic_a');
+
+      expect(tryResolveAsk({ askId: deliveredCard!.askId, nonce: deliveredCard!.nonce, selected: 'yes', by: 'human' })).toBe('accepted');
+      await expect(joined).resolves.toEqual(answer);
+
+      // 终态后：同 --into 可复用并确认；变更 --into 在 wait/registerPending/acknowledge 均拒绝
+      await expect(manager.wait(intoInput)).resolves.toEqual(answer);
+      await expect(manager.registerPending({ ...intoInput, cardRootMessageId: 'om_topic_b' })).rejects.toThrow('identity conflict');
+      expect(manager.acknowledge({ ...intoInput, cardRootMessageId: 'om_topic_b' })).toBeUndefined();
+      expect(manager.acknowledge(intoInput)).toEqual(answer);
+    });
+
+    it('preserves explicit cardRootMessageId across restart before card delivery and ignores conflicting resolveCardRoot', async () => {
+      const fixture = setup();
+      const store = createAskPersistStore(join(fixture.deps.dir, 'broker'));
+      const sentCards: PendingAsk[] = [];
+      let allowDeliver = false;
+      const wire = () => {
+        setAskPersistStore(store);
+        setCanTalkChecker(() => true);
+        setCardDispatcher({
+          send: async ask => {
+            sentCards.push(ask);
+            if (!allowDeliver) return new Promise(() => {});
+            return { messageId: 'om_card_after_restart' };
+          },
+        });
+      };
+      wire();
+
+      const intoInput = { ...input, requestId: 'req-into-restart', cardRootMessageId: 'om_topic_explicit' };
+      const beforeRestart = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: registerHostAsk,
+        snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff,
+      });
+      void beforeRestart.wait(intoInput);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(1));
+      expect(sentCards[0]!.cardRootMessageId).toBe('om_topic_explicit');
+      expect(store.list()[0]?.cardMessageId).toBeUndefined();
+
+      // 模拟发卡尚未确认就崩溃重启，且重启后动态 resolveCardRoot 指向别的话题
+      _resetForTest();
+      allowDeliver = true;
+      wire();
+      restorePersistedAsks(Date.now(), 'app');
+
+      const afterRestart = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: registerHostAsk,
+        snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff,
+        resolveCardRoot: () => 'om_wrong_turn_topic',
+      });
+      await afterRestart.sweep();
+      await vi.waitFor(() => expect(sentCards).toHaveLength(2));
+      expect(sentCards[1]!.cardRootMessageId).toBe('om_topic_explicit');
+
+      const restoredCard = sentCards[1]!;
+      expect(tryResolveAsk({ askId: restoredCard.askId, nonce: restoredCard.nonce, selected: 'yes', by: 'human' })).toBe('accepted');
+      await vi.waitFor(() => expect(readExplicitAskReceipt(fixture.deps.dir, intoInput)?.result).toEqual(answer));
+      fixture.tick();
+      await afterRestart.sweep();
+      expect(fixture.dispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('never lets presentation.cardRootMessageId override an explicit cardRootMessageId on first wait or reconnect', async () => {
+      const fixture = setup();
+      const receivedCardRoots: Array<string | undefined> = [];
+      let failFirst = true;
+      const manager = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: async (regInput) => {
+          receivedCardRoots.push(regInput.cardRootMessageId);
+          if (failFirst) {
+            failFirst = false;
+            throw new Error('transient disconnect');
+          }
+          return answer;
+        },
+      });
+      const intoInput = { ...input, requestId: 'req-into-pres', cardRootMessageId: 'om_topic_explicit' };
+      await expect(manager.wait(intoInput, undefined, { cardRootMessageId: 'om_wrong_first' })).rejects.toThrow('transient disconnect');
+      await expect(manager.wait(intoInput, undefined, { cardRootMessageId: 'om_wrong_reconnect' })).resolves.toEqual(answer);
+      expect(receivedCardRoots).toEqual(['om_topic_explicit', 'om_topic_explicit']);
+    });
+  });
 });

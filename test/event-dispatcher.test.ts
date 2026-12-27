@@ -15347,6 +15347,74 @@ describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默�
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
+  it('显式 --into 到未建 alias 的同群话题：chat-scope 活跃会话按 askTextReplyOnly 放行作答，不抢租约', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat',
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue(null);
+    pendingAskLookup.fn = args => args.messageRootId === ASK_ROOT
+      ? [{ askId: 'ask-into-1', larkAppId: MY_APP_ID, chatId: ASK_CHAT, rootMessageId: null, cardRootMessageId: ASK_ROOT }]
+      : [];
+    topicLeaseRootActivity.value = 'active';
+    const event = topicReply({ text: '直接选方案 B', messageId: 'om_unat_into_no_alias' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it.each(['never', 'ambient'] as const)('显式 --into 到未建 alias 的同群话题（mentionMode=%s 不 @）：折叠到待答卡会话，不穿透进 handleNewTopic', async regularGroupMentionMode => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode, regularGroupReplyMode: 'chat',
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue(null);
+    pendingAskLookup.fn = args => args.messageRootId === ASK_ROOT
+      ? [{ askId: 'ask-into-relax', larkAppId: MY_APP_ID, chatId: ASK_CHAT, rootMessageId: null, cardRootMessageId: ASK_ROOT }]
+      : [];
+    topicLeaseRootActivity.value = 'active';
+    const event = topicReply({ text: '批准执行', messageId: `om_unat_into_${regularGroupMentionMode}` });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('显式 --into 到无独立会话话题且用户在话题内 @本bot 作答：折叠到原待答卡会话，不误建新会话', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat-topic',
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue(null);
+    pendingAskLookup.fn = args => args.messageRootId === ASK_ROOT
+      ? [{ askId: 'ask-into-at', larkAppId: MY_APP_ID, chatId: ASK_CHAT, rootMessageId: null, cardRootMessageId: ASK_ROOT }]
+      : [];
+    const event = topicReply({ text: '@_user_1 批准执行', messageId: 'om_at_into_topic' });
+    event.message.mentions = [{ key: '@_user_1', id: { open_id: MY_OPEN_ID }, name: 'Bot' }];
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
   it('机器人发送的不 @ 话题回复不走作答放行', async () => {
     // 发送人真人判断（sender_type === 'user'）：机器人消息在群聊闸之前的 bot 分支
     // 已按「没 @ 本 bot 就忽略」处理，到不了这条放行，此用例只钉住最终行为。
