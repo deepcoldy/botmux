@@ -325,9 +325,10 @@ describe.skipIf(process.platform !== 'linux')('stale sparse-checkout workspace r
     expect(result.status, result.stderr).toBe(0);
   });
 
-  it('treats index inspection failure as best-effort before checkout recovery', () => {
+  it('treats index inspection failures as best-effort before checkout recovery', () => {
     for (const { jobId, command } of healCommands()) {
       const { root, repo, env } = makeGitRepo();
+      contaminate(repo, env);
       writeFileSync(join(repo, '.git', 'index'), 'corrupt-index');
 
       const script = join(root, 'heal-sparse.sh');

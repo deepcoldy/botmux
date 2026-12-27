@@ -127,7 +127,7 @@ jobs:
             if [ "${entry:0:1}" = S ]; then
               git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
             fi
-          done
+          done || true
           git checkout-index --force --all 2>/dev/null || true
 
       - uses: actions/checkout@v6
@@ -380,7 +380,7 @@ jobs:
             if [ "${entry:0:1}" = S ]; then
               git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
             fi
-          done
+          done || true
           git checkout-index --force --all 2>/dev/null || true
 
       - uses: actions/checkout@v6
@@ -702,7 +702,7 @@ jobs:
             if [ "${entry:0:1}" = S ]; then
               git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
             fi
-          done
+          done || true
           git checkout-index --force --all 2>/dev/null || true
 
       - uses: actions/checkout@v6
@@ -1031,7 +1031,7 @@ jobs:
             if [ "${entry:0:1}" = S ]; then
               git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
             fi
-          done
+          done || true
           git checkout-index --force --all 2>/dev/null || true
 
       - uses: actions/checkout@v6
@@ -1131,7 +1131,7 @@ jobs:
             if [ "${entry:0:1}" = S ]; then
               git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
             fi
-          done
+          done || true
           git checkout-index --force --all 2>/dev/null || true
 
       - uses: actions/checkout@v6
@@ -1319,7 +1319,7 @@ jobs:
             if [ "${entry:0:1}" = S ]; then
               git update-index --no-skip-worktree -- "${entry:2}" 2>/dev/null || true
             fi
-          done
+          done || true
           git checkout-index --force --all 2>/dev/null || true
 
       - uses: actions/checkout@v6
