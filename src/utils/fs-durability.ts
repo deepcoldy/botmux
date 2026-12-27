@@ -8,6 +8,7 @@
  */
 import {
   closeSync,
+  constants,
   fsyncSync,
   fstatSync,
   lstatSync,
@@ -58,18 +59,34 @@ export function fsyncDirectorySyncPortable(directoryPath: string): void {
   }
 }
 
-/** Strictly fsync one regular file. Symlinks/devices are never accepted. */
+/** Strictly fsync one regular file. Symlinks, FIFOs, directories, and devices are never accepted. */
 export function fsyncRegularFileSync(filePath: string): void {
   const pathStat = lstatSync(filePath);
   if (!pathStat.isFile()) {
     throw new Error(`durability target must be a regular file: ${filePath}`);
   }
 
-  const fd = openSync(filePath, 'r');
+  // O_NOFOLLOW prevents a lstat->open symlink swap; O_NONBLOCK prevents
+  // blocking forever if the path is swapped to a writerless FIFO.
+  let fd: number;
   try {
-    // Re-check the opened inode so a concurrently replaced path cannot turn a
-    // file durability request into fsync of a directory/device.
-    if (!fstatSync(fd).isFile()) {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (err) {
+    const code = errnoCode(err);
+    if (code === 'ELOOP' || code === 'EPERM' || code === 'EISDIR' || code === 'ENOTDIR') {
+      throw new Error(`durability target must remain a regular file (${code}): ${filePath}`);
+    }
+    throw err;
+  }
+  try {
+    // Re-check the opened inode (type + dev/ino) so a concurrently replaced
+    // path cannot turn a file durability request into fsync of a different
+    // file, symlink target, FIFO, directory, or device.
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile() || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
       throw new Error(`durability target must remain a regular file: ${filePath}`);
     }
     fsyncSync(fd);

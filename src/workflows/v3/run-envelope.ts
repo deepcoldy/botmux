@@ -23,7 +23,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -46,6 +46,11 @@ export const V3_RUN_ENGINE = 'workflow-v3' as const;
 
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+const MAX_ENVELOPE_BYTES = 4 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES = 32 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+const MAX_CANONICALIZE_DEPTH = 128;
 
 export type Sha256Digest = `sha256:${string}`;
 
@@ -207,6 +212,14 @@ const runInitiatorSchema = z.object({
 const flowConfirmationSchema = z.object({
   confirmedByOpenId: openIdSchema.optional(),
   confirmedAt: timestampSchema,
+  flowSummary: V3FlowSummarySchema,
+  flowSummarySha256: sha256Schema,
+}).strict();
+
+const snapshotDraftConfirmationSchema = z.object({
+  confirmedByOpenId: openIdSchema,
+  confirmedAt: timestampSchema,
+  flowConfirmedAt: timestampSchema.optional(),
   flowSummary: V3FlowSummarySchema,
   flowSummarySha256: sha256Schema,
 }).strict();
@@ -684,8 +697,151 @@ export type ReadRunEnvelopeResult =
  * error — including ENOENT from a removal race — is `invalid`: the path
  * changed mid-read, and missing-only legacy fallbacks must not engage.
  */
-export function readRunEnvelope(runDir: string, expectedRunId: string = basename(runDir)): ReadRunEnvelopeResult {
-  const path = join(runDir, V3_RUN_ENVELOPE_FILE);
+class BoundedReadSizeError extends Error {
+  constructor(
+    public readonly label: string,
+    public readonly maxBytes: number,
+    public readonly actualBytes?: number,
+  ) {
+    super(
+      actualBytes !== undefined
+        ? `${label} exceeds maximum allowed size of ${maxBytes} bytes (got ${actualBytes} bytes)`
+        : `${label} exceeds maximum allowed size of ${maxBytes} bytes`,
+    );
+    this.name = 'BoundedReadSizeError';
+  }
+}
+
+class CanonicalizeDepthError extends Error {
+  constructor(maxDepth: number) {
+    super(`value exceeds maximum canonicalization nesting depth of ${maxDepth}`);
+    this.name = 'CanonicalizeDepthError';
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function stripTrailingSeparators(dirPath: string): string {
+  if (dirPath.length === 0) return dirPath;
+  let end = dirPath.length;
+  while (end > 1 && (dirPath[end - 1] === '/' || (process.platform === 'win32' && dirPath[end - 1] === '\\'))) {
+    if (process.platform === 'win32' && end === 3 && dirPath[1] === ':') break;
+    end--;
+  }
+  return dirPath.slice(0, end);
+}
+
+type RunDirInspection =
+  | { kind: 'ok'; normalizedPath: string; dev: number; ino: number }
+  | { kind: 'missing'; normalizedPath: string }
+  | { kind: 'invalid'; normalizedPath: string; reason: string };
+
+/**
+ * Inspect only the final component of `runDir` via `lstatSync` (after stripping
+ * trailing path separators so POSIX does not follow a symlinked directory).
+ * Checking only the final component preserves compatibility with legitimate
+ * ancestor symlinks such as `/var -> /private/var` on macOS while blocking
+ * direct `runDir` symlink traversal and dangling-symlink legacy fallbacks.
+ */
+function inspectRunDir(runDir: string): RunDirInspection {
+  if (runDir.length === 0 || runDir.includes('\0')) {
+    return {
+      kind: 'invalid',
+      normalizedPath: runDir,
+      reason: 'run directory path must be a non-empty path without NUL bytes',
+    };
+  }
+  const normalizedPath = stripTrailingSeparators(runDir);
+  let st;
+  try {
+    st = lstatSync(normalizedPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return { kind: 'missing', normalizedPath };
+    }
+    return {
+      kind: 'invalid',
+      normalizedPath,
+      reason: `run directory cannot be inspected (${code ?? (err instanceof Error ? err.message : String(err))})`,
+    };
+  }
+  if (st.isSymbolicLink()) {
+    return {
+      kind: 'invalid',
+      normalizedPath,
+      reason: 'run directory must not be a symbolic link',
+    };
+  }
+  if (!st.isDirectory()) {
+    return {
+      kind: 'invalid',
+      normalizedPath,
+      reason: 'run directory must be a real directory',
+    };
+  }
+  return { kind: 'ok', normalizedPath, dev: st.dev, ino: st.ino };
+}
+
+function readBoundedRegularFd(
+  fd: number,
+  st: { size: number },
+  maxBytes: number,
+  label: string,
+): Buffer {
+  // Zero-allocation fast fail for oversized or sparse files.
+  if (st.size > maxBytes) {
+    throw new BoundedReadSizeError(label, maxBytes, st.size);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const scratch = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, maxBytes + 1));
+  for (;;) {
+    const remaining = maxBytes - total;
+    const toRead = Math.min(scratch.length, remaining + 1);
+    const bytesRead = readSync(fd, scratch, 0, toRead, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw new BoundedReadSizeError(label, maxBytes);
+    }
+    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+}
+
+function assertMaxNestingDepth(value: unknown, maxDepth: number, depth = 0): void {
+  if (value === null || typeof value !== 'object') return;
+  if (depth >= maxDepth) {
+    throw new CanonicalizeDepthError(maxDepth);
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertMaxNestingDepth(item, maxDepth, depth + 1);
+    }
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    assertMaxNestingDepth(obj[key], maxDepth, depth + 1);
+  }
+}
+
+export function readRunEnvelope(runDir: string, expectedRunId: string = basename(stripTrailingSeparators(runDir))): ReadRunEnvelopeResult {
+  const dirCheck = inspectRunDir(runDir);
+  const path = dirCheck.kind === 'invalid' && runDir.includes('\0')
+    ? `${runDir}/${V3_RUN_ENVELOPE_FILE}`
+    : join(dirCheck.normalizedPath, V3_RUN_ENVELOPE_FILE);
+  if (dirCheck.kind === 'missing') {
+    return { kind: 'missing', path };
+  }
+  if (dirCheck.kind === 'invalid') {
+    return { kind: 'invalid', path, problems: [dirCheck.reason] };
+  }
   // Boundary 1: the initial lstat is the only place a true "file was never
   // there" can be told apart from "path mutated while we were reading".
   // It also must run before any open — open(O_RDONLY) on a FIFO with no
@@ -732,8 +888,23 @@ export function readRunEnvelope(runDir: string, expectedRunId: string = basename
         problems: ['run.json must be a regular file'],
       };
     }
-    bytes = readFileSync(fd);
+    const dirAfter = inspectRunDir(runDir);
+    if (dirAfter.kind !== 'ok' || dirAfter.dev !== dirCheck.dev || dirAfter.ino !== dirCheck.ino) {
+      return {
+        kind: 'invalid',
+        path,
+        problems: ['run directory changed during read'],
+      };
+    }
+    bytes = readBoundedRegularFd(fd, st, MAX_ENVELOPE_BYTES, V3_RUN_ENVELOPE_FILE);
   } catch (err) {
+    if (err instanceof BoundedReadSizeError) {
+      return {
+        kind: 'invalid',
+        path,
+        problems: [err.message],
+      };
+    }
     const code = (err as NodeJS.ErrnoException).code;
     // ELOOP (Linux O_NOFOLLOW on symlink), EPERM (some NOFOLLOW platforms),
     // EISDIR, and a raced ENOENT all mean "the observed path stopped being a
@@ -787,14 +958,37 @@ function artifactPath(runDir: string, path: V3RunArtifactPath): string {
 }
 
 function readRegularArtifact(runDir: string, path: V3RunArtifactPath): Buffer {
-  const absolutePath = artifactPath(runDir, path);
+  const dirCheck = inspectRunDir(runDir);
+  if (dirCheck.kind === 'missing') {
+    throw new RunEnvelopeIntegrityError(
+      'artifact_missing',
+      `v3 run artifact ${path} is missing: run directory does not exist`,
+      path,
+    );
+  }
+  if (dirCheck.kind === 'invalid') {
+    throw new RunEnvelopeIntegrityError(
+      'artifact_not_regular_file',
+      `v3 run artifact ${path} cannot be read: ${dirCheck.reason}`,
+      path,
+    );
+  }
+  const absolutePath = artifactPath(dirCheck.normalizedPath, path);
   let stat;
   try {
     stat = lstatSync(absolutePath);
   } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new RunEnvelopeIntegrityError(
+        'artifact_missing',
+        `v3 run artifact ${path} is missing: ${err instanceof Error ? err.message : String(err)}`,
+        path,
+      );
+    }
     throw new RunEnvelopeIntegrityError(
-      'artifact_missing',
-      `v3 run artifact ${path} is missing: ${err instanceof Error ? err.message : String(err)}`,
+      'artifact_not_regular_file',
+      `v3 run artifact ${path} cannot be accessed as a regular file (${code ?? String(err)})`,
       path,
     );
   }
@@ -824,9 +1018,20 @@ function readRegularArtifact(runDir: string, path: V3RunArtifactPath): Buffer {
         path,
       );
     }
-    return readFileSync(fd);
+    const dirAfter = inspectRunDir(runDir);
+    if (dirAfter.kind !== 'ok' || dirAfter.dev !== dirCheck.dev || dirAfter.ino !== dirCheck.ino) {
+      throw new RunEnvelopeIntegrityError(
+        'artifact_not_regular_file',
+        `v3 run artifact ${path} cannot be trusted because run directory changed during read`,
+        path,
+      );
+    }
+    return readBoundedRegularFd(fd, st, MAX_ARTIFACT_BYTES, `v3 run artifact ${path}`);
   } catch (err) {
     if (err instanceof RunEnvelopeIntegrityError) throw err;
+    if (err instanceof BoundedReadSizeError) {
+      throw new RunEnvelopeIntegrityError('artifact_invalid_content', err.message, path);
+    }
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
       throw new RunEnvelopeIntegrityError(
@@ -910,7 +1115,7 @@ export function loadAuthorizedV3Run(
   runDir: string,
   options: LoadAuthorizedV3RunOptions = {},
 ): LoadedAuthorizedV3Run {
-  const expectedRunId = options.expectedRunId ?? basename(runDir);
+  const expectedRunId = options.expectedRunId ?? basename(stripTrailingSeparators(runDir));
   const read = readRunEnvelope(runDir, expectedRunId);
   if (read.kind === 'missing') {
     throw new RunEnvelopeIntegrityError('envelope_missing', `v3 run envelope is missing at ${read.path}`);
@@ -1003,26 +1208,94 @@ export function loadAuthorizedV3Run(
   }
 
   if (envelope.source.kind === 'saved_definition') {
-    if (!definitionSnapshot || typeof definitionSnapshot !== 'object' || Array.isArray(definitionSnapshot)) {
+    if (!isPlainObject(definitionSnapshot)) {
       throw new RunEnvelopeIntegrityError(
         'artifact_invalid_content',
         'definition.snapshot.json must be an object for a saved-definition run',
         'definition.snapshot.json',
       );
     }
-    const snapshot = definitionSnapshot as Record<string, unknown>;
+    try {
+      assertMaxNestingDepth(definitionSnapshot, MAX_CANONICALIZE_DEPTH);
+    } catch (err) {
+      throw new RunEnvelopeIntegrityError(
+        'artifact_invalid_content',
+        `definition.snapshot.json failed validation: ${err instanceof Error ? err.message : String(err)}`,
+        'definition.snapshot.json',
+      );
+    }
+    const snapshot = definitionSnapshot;
+    const rawDefinition = snapshot.definition;
+    if (rawDefinition !== undefined && !isPlainObject(rawDefinition)) {
+      throw new RunEnvelopeIntegrityError(
+        'artifact_invalid_content',
+        'definition.snapshot.json definition must be an object when present',
+        'definition.snapshot.json',
+      );
+    }
+    const rawProvenance = rawDefinition?.provenance;
+    if (rawProvenance !== undefined && !isPlainObject(rawProvenance)) {
+      throw new RunEnvelopeIntegrityError(
+        'artifact_invalid_content',
+        'definition.snapshot.json provenance must be an object when present',
+        'definition.snapshot.json',
+      );
+    }
     // The recorded confirmation is exactly the one the version carries, and
     // a version that carries one never runs without it.
-    const provenance = (snapshot.definition as { provenance?: { kind?: unknown; confirmation?: Record<string, unknown> } } | undefined)?.provenance;
-    const saved = provenance?.kind === 'dashboard_draft' ? provenance.confirmation : undefined;
+    let expected: V3FlowConfirmation | undefined;
+    if (rawProvenance !== undefined) {
+      if (rawProvenance.kind !== 'dashboard_run' && rawProvenance.kind !== 'dashboard_draft') {
+        throw new RunEnvelopeIntegrityError(
+          'artifact_invalid_content',
+          'definition.snapshot.json provenance.kind must be dashboard_run or dashboard_draft',
+          'definition.snapshot.json',
+        );
+      }
+      if (rawProvenance.kind === 'dashboard_draft') {
+        const rawConfirmation = rawProvenance.confirmation;
+        if (!isPlainObject(rawConfirmation)) {
+          throw new RunEnvelopeIntegrityError(
+            'artifact_invalid_content',
+            'definition.snapshot.json dashboard_draft provenance must carry a confirmation object',
+            'definition.snapshot.json',
+          );
+        }
+        const parsedConfirmation = snapshotDraftConfirmationSchema.safeParse(rawConfirmation);
+        if (!parsedConfirmation.success) {
+          throw new RunEnvelopeIntegrityError(
+            'artifact_invalid_content',
+            `definition.snapshot.json dashboard_draft confirmation is invalid: ${zodProblems(parsedConfirmation.error).join('; ')}`,
+            'definition.snapshot.json',
+          );
+        }
+        if (v3FlowSummarySha256(parsedConfirmation.data.flowSummary) !== parsedConfirmation.data.flowSummarySha256) {
+          throw new RunEnvelopeIntegrityError(
+            'artifact_invalid_content',
+            'definition.snapshot.json dashboard_draft confirmation flowSummarySha256 does not match flowSummary',
+            'definition.snapshot.json',
+          );
+        }
+        expected = {
+          confirmedByOpenId: parsedConfirmation.data.confirmedByOpenId,
+          confirmedAt: parsedConfirmation.data.confirmedAt,
+          flowSummary: parsedConfirmation.data.flowSummary,
+          flowSummarySha256: parsedConfirmation.data.flowSummarySha256,
+        };
+      }
+    }
     const recorded = (envelope.authorization as { flowConfirmation?: V3FlowConfirmation }).flowConfirmation;
-    const expected = saved ? {
-      confirmedByOpenId: saved.confirmedByOpenId,
-      confirmedAt: saved.confirmedAt,
-      flowSummary: saved.flowSummary,
-      flowSummarySha256: saved.flowSummarySha256,
-    } : undefined;
-    if (JSON.stringify(canonicalize(expected)) !== JSON.stringify(canonicalize(recorded))) {
+    let matchesConfirmation: boolean;
+    try {
+      matchesConfirmation = JSON.stringify(canonicalize(expected)) === JSON.stringify(canonicalize(recorded));
+    } catch (err) {
+      throw new RunEnvelopeIntegrityError(
+        'artifact_invalid_content',
+        `definition.snapshot.json confirmation comparison failed: ${err instanceof Error ? err.message : String(err)}`,
+        'definition.snapshot.json',
+      );
+    }
+    if (!matchesConfirmation) {
       throw new RunEnvelopeIntegrityError(
         'artifact_invalid_content',
         'run.json flowConfirmation does not match the confirmation of its definition snapshot',
@@ -1045,13 +1318,24 @@ export function loadAuthorizedV3Run(
   return { envelope, dag, spec, botSnapshots, resolvedParams, definitionSnapshot, goalRequest, bytes };
 }
 
-function canonicalize(value: unknown): unknown {
+function canonicalize(value: unknown, depth = 0): unknown {
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(canonicalize);
+  if (depth >= MAX_CANONICALIZE_DEPTH) {
+    throw new CanonicalizeDepthError(MAX_CANONICALIZE_DEPTH);
+  }
+  if (Array.isArray(value)) return value.map((item) => canonicalize(item, depth + 1));
   const source = value as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
+  // Use a null-prototype object + defineProperty so an own "__proto__" key
+  // from JSON.parse stays a normal enumerable data property instead of
+  // invoking Object.prototype.__proto__ setter and silently dropping the key.
+  const out = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(source).filter((k) => source[k] !== undefined).sort()) {
-    out[key] = canonicalize(source[key]);
+    Object.defineProperty(out, key, {
+      value: canonicalize(source[key], depth + 1),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }
@@ -1066,13 +1350,19 @@ export interface PublishRunEnvelopeResult {
   envelope: V3RunEnvelope;
 }
 
-function fsyncEnvelopeArtifacts(runDir: string, envelope: V3RunEnvelope): void {
+function fsyncEnvelopeArtifacts(
+  runDir: string,
+  envelope: V3RunEnvelope,
+  opts?: { includeEnvelope?: boolean },
+): void {
   const refs = Object.values(envelope.artifacts) as Array<V3ArtifactRef | undefined>;
-  fsyncFilesAndDirectorySync(
-    runDir,
-    refs.filter((ref): ref is V3ArtifactRef => ref !== undefined)
-      .map((ref) => join(runDir, ref.path)),
-  );
+  const files = refs
+    .filter((ref): ref is V3ArtifactRef => ref !== undefined)
+    .map((ref) => join(runDir, ref.path));
+  if (opts?.includeEnvelope) {
+    files.push(join(runDir, V3_RUN_ENVELOPE_FILE));
+  }
+  fsyncFilesAndDirectorySync(runDir, files);
 }
 
 /**
@@ -1085,18 +1375,37 @@ function fsyncEnvelopeArtifacts(runDir: string, envelope: V3RunEnvelope): void {
  * a crash cannot retain the authorization while losing its DAG/spec/snapshot.
  */
 export function publishRunEnvelopeOnce(runDir: string, raw: V3RunEnvelope): PublishRunEnvelopeResult {
-  const expectedRunId = basename(runDir);
+  if (runDir.length === 0 || runDir.includes('\0')) {
+    throw new RunEnvelopeConflictError(
+      'cannot publish run.json: run directory path must be a non-empty path without NUL bytes',
+    );
+  }
+  const normalizedRunDir = stripTrailingSeparators(runDir);
+  const expectedRunId = basename(normalizedRunDir);
   const envelope = validateRunEnvelope(raw, expectedRunId);
-  mkdirSync(runDir, { recursive: true });
-  const path = join(runDir, V3_RUN_ENVELOPE_FILE);
 
-  const existingBefore = readRunEnvelope(runDir, expectedRunId);
+  const dirBefore = inspectRunDir(runDir);
+  if (dirBefore.kind === 'invalid') {
+    throw new RunEnvelopeConflictError(`cannot publish run.json: ${dirBefore.reason} (${runDir})`);
+  }
+  if (dirBefore.kind === 'missing') {
+    mkdirSync(normalizedRunDir, { recursive: true });
+    const dirAfterMkdir = inspectRunDir(runDir);
+    if (dirAfterMkdir.kind !== 'ok') {
+      throw new RunEnvelopeConflictError(
+        `cannot publish run.json: ${dirAfterMkdir.kind === 'invalid' ? dirAfterMkdir.reason : 'run directory disappeared after creation'} (${runDir})`,
+      );
+    }
+  }
+  const path = join(normalizedRunDir, V3_RUN_ENVELOPE_FILE);
+
+  const existingBefore = readRunEnvelope(normalizedRunDir, expectedRunId);
   if (existingBefore.kind === 'ok') {
     if (serializeRunEnvelope(existingBefore.envelope) === serializeRunEnvelope(envelope)) {
       // Besides validating an idempotent retry, this heals a process that
-      // crashed after link(2) but before syncing the directory entry, and
-      // upgrades envelopes published before artifact fsync was introduced.
-      fsyncEnvelopeArtifacts(runDir, existingBefore.envelope);
+      // crashed after link(2) but before syncing run.json / the directory entry,
+      // and upgrades envelopes published before artifact fsync was introduced.
+      fsyncEnvelopeArtifacts(normalizedRunDir, existingBefore.envelope, { includeEnvelope: true });
       return { created: false, path, envelope: existingBefore.envelope };
     }
     throw new RunEnvelopeConflictError(`run.json already exists with different content at ${path}`);
@@ -1110,12 +1419,16 @@ export function publishRunEnvelopeOnce(runDir: string, raw: V3RunEnvelope): Publ
   // The authorization marker must never become durable before the exact bytes
   // it authorizes. atomicWrite's rename gives atomic visibility, while these
   // fsyncs provide the separate crash-durability guarantee.
-  fsyncEnvelopeArtifacts(runDir, envelope);
+  fsyncEnvelopeArtifacts(normalizedRunDir, envelope);
 
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   let fd: number | undefined;
   try {
-    fd = openSync(tmp, 'wx', 0o600);
+    fd = openSync(
+      tmp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
     writeFileSync(fd, serializeRunEnvelope(envelope), 'utf-8');
     fchmodSync(fd, 0o600);
     fsyncSync(fd);
@@ -1125,18 +1438,24 @@ export function publishRunEnvelopeOnce(runDir: string, raw: V3RunEnvelope): Publ
       linkSync(tmp, path);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      const raced = readRunEnvelope(runDir, expectedRunId);
+      const raced = readRunEnvelope(normalizedRunDir, expectedRunId);
       if (raced.kind === 'ok' && serializeRunEnvelope(raced.envelope) === serializeRunEnvelope(envelope)) {
-        fsyncDirectorySyncPortable(runDir);
+        // Ensure full crash durability (all artifacts, winning run.json, and
+        // runDir entry) before reporting idempotent success to the caller.
+        fsyncEnvelopeArtifacts(normalizedRunDir, raced.envelope, { includeEnvelope: true });
         return { created: false, path, envelope: raced.envelope };
       }
-      const detail = raced.kind === 'invalid' ? `: ${raced.problems.join('; ')}` : '';
+      const detail = raced.kind === 'invalid'
+        ? `: ${raced.problems.join('; ')}`
+        : raced.kind === 'missing'
+          ? ': run.json disappeared during concurrent publication'
+          : '';
       throw new RunEnvelopeConflictError(`run.json was concurrently published with different content at ${path}${detail}`);
     }
     // Persist the newly-created directory entry as well as the file inode.
     // Without this, a crash can lose run.json after Gate-2 has advanced even
     // though the file itself was fsync'd.
-    fsyncDirectorySyncPortable(runDir);
+    fsyncDirectorySyncPortable(normalizedRunDir);
     return { created: true, path, envelope };
   } finally {
     if (fd !== undefined) {
