@@ -62,6 +62,10 @@ const MAX_MODEL_OUTPUT_BYTES = 512 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_SCRATCH_MAX_AGE_MS = 60 * 60 * 1000;
+const DEFAULT_KILL_GRACE_MS = 2_000;
+const DEFAULT_QUIESCENCE_POLL_MS = 25;
+const DEFAULT_MAX_QUIESCENCE_ATTEMPTS = 400;
+const DEFAULT_RECOVERY_TERMINATE_ATTEMPTS = 80;
 const DEFAULT_MANAGED_POLICY_ROOT = '/etc/claude-code';
 const FIELD_REF_RE = /^field-[0-9]{3,6}$/;
 const MODEL_PROCESS_FILE = '.model-process.json';
@@ -118,6 +122,8 @@ export interface RunV3DistillationModelInput {
    * allowlist is forwarded; Botmux/Lark/session variables are never inherited. */
   providerEnv?: Readonly<Record<string, string>>;
   timeoutMs?: number;
+  /** Optional cancellation signal for aborting setup or an in-flight model run. */
+  signal?: AbortSignal;
 }
 
 export interface V3DistillationStructuredInvocation {
@@ -128,6 +134,22 @@ export interface V3DistillationStructuredInvocation {
   stdin: string;
   timeoutMs: number;
   maxOutputBytes: number;
+  signal?: AbortSignal;
+}
+
+export interface V3DistillationSubprocessTestSeam {
+  readProcessStartIdentity?: (pid: number) => string | undefined;
+  readLinuxBootIdentity?: () => string | undefined;
+  procEntryExists?: (pid: number) => boolean;
+  discoverNamespaceInit?: (
+    monitorPid: number,
+    monitorProcStart: string,
+    shouldAbort: () => boolean,
+  ) => Promise<{ pid: number; procStart: string } | undefined>;
+  killProcess?: (pid: number, signal: NodeJS.Signals) => void;
+  killGraceMs?: number;
+  quiescencePollMs?: number;
+  maxQuiescenceAttempts?: number;
 }
 
 export interface V3DistillationRunnerDeps {
@@ -138,12 +160,51 @@ export interface V3DistillationRunnerDeps {
   scratchParent?: string;
   platform?: NodeJS.Platform;
   removeScratch?: (path: string) => Promise<void>;
+  /** Test-only chmod seam for setup-phase failure classification tests. */
+  chmodScratch?: (path: string, mode: number) => Promise<void>;
   /** Test seam for Linux endpoint-managed Claude policy discovery. */
   managedPolicyRoot?: string;
   /** Test-only frozen Linux `/etc` view. */
   etcSnapshot?: readonly string[];
   /** Test-only bwrap seam. Production always invokes the stock `bwrap`. */
   sandboxBin?: string;
+  /** Test-only Linux process/timing seam for real subprocess lifecycle tests. */
+  subprocessSeam?: V3DistillationSubprocessTestSeam;
+}
+
+interface ProcessProbeOps {
+  readProcessStartIdentity: (pid: number) => string | undefined;
+  procEntryExists: (pid: number) => boolean;
+}
+
+const DEFAULT_PROCESS_PROBE_OPS: ProcessProbeOps = {
+  readProcessStartIdentity,
+  procEntryExists: (pid: number) => existsSync(`/proc/${pid}`),
+};
+
+/**
+ * Conservative (fail-closed) liveness check for a recorded PID + start identity.
+ * Treats a process as potentially alive when its start identity matches OR when
+ * `/proc/<pid>` exists but its start identity cannot be read (e.g. transient
+ * `/proc` read failure or `hidepid`), preventing premature cleanup or signalling.
+ */
+function isRecordedProcessPotentiallyAlive(
+  pid: number | undefined,
+  expectedStart: string | undefined,
+  ops: ProcessProbeOps = DEFAULT_PROCESS_PROBE_OPS,
+): boolean {
+  if (pid === undefined || expectedStart === undefined) return false;
+  const liveIdentity = ops.readProcessStartIdentity(pid);
+  if (liveIdentity === expectedStart) return true;
+  return liveIdentity === undefined && ops.procEntryExists(pid);
+}
+
+function isRecordedProcessAbsentOrReused(
+  pid: number | undefined,
+  expectedStart: string | undefined,
+  ops: ProcessProbeOps = DEFAULT_PROCESS_PROBE_OPS,
+): boolean {
+  return !isRecordedProcessPotentiallyAlive(pid, expectedStart, ops);
 }
 
 /** Best-effort startup recovery for scratch left by a daemon/process crash. */
@@ -153,6 +214,20 @@ export async function sweepAbandonedV3DistillationScratch(input: {
   maxAgeMs?: number;
   /** Test-only platform seam for host-independent cleanup cases. */
   platform?: NodeJS.Platform;
+  /** Test-only process identity probe seam. */
+  readProcessStartIdentity?: (pid: number) => string | undefined;
+  /** Test-only Linux boot identity seam. */
+  readLinuxBootIdentity?: () => string | undefined;
+  /** Test-only `/proc/<pid>` existence seam. */
+  procEntryExists?: (pid: number) => boolean;
+  /** Test-only process signalling seam. */
+  killProcess?: (pid: number, signal: NodeJS.Signals) => void;
+  /** Test-only directory removal seam. */
+  removeDir?: (path: string) => Promise<void>;
+  /** Test-only quiescence poll interval seam. */
+  quiescencePollMs?: number;
+  /** Test-only recovery termination retry limit seam. */
+  maxTerminateAttempts?: number;
 } = {}): Promise<number> {
   if ((input.platform ?? process.platform) !== 'linux') return 0;
   const parent = await realpath(
@@ -160,11 +235,43 @@ export async function sweepAbandonedV3DistillationScratch(input: {
   );
   const nowMs = input.nowMs ?? Date.now();
   const maxAgeMs = input.maxAgeMs ?? DEFAULT_SCRATCH_MAX_AGE_MS;
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
+    throw new V3DistillationRunnerError('INVALID_MODEL_INPUT');
+  }
   if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < DEFAULT_TIMEOUT_MS * 2) {
     throw new V3DistillationRunnerError('INVALID_MODEL_INPUT');
   }
+  const probeOps: ProcessProbeOps = {
+    readProcessStartIdentity: input.readProcessStartIdentity ?? readProcessStartIdentity,
+    procEntryExists: input.procEntryExists ?? DEFAULT_PROCESS_PROBE_OPS.procEntryExists,
+  };
+  const readBootId = input.readLinuxBootIdentity ?? readLinuxBootIdentity;
+  const killProcess = input.killProcess ?? ((pid: number, signal: NodeJS.Signals) => {
+    process.kill(pid, signal);
+  });
+  const removeDir = input.removeDir ?? (async (target: string) => {
+    await rm(target, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
+  });
+  const tryRemoveAbandonedDir = async (target: string): Promise<boolean> => {
+    try {
+      await removeDir(target);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      logger.warn(
+        `[v3-distillation] failed to remove abandoned scratch directory${typeof code === 'string' && code ? ` (${code})` : ''}`,
+      );
+      return false;
+    }
+  };
+  const terminationOpts = {
+    probeOps,
+    killProcess,
+    pollMs: input.quiescencePollMs ?? DEFAULT_QUIESCENCE_POLL_MS,
+    maxAttempts: input.maxTerminateAttempts ?? DEFAULT_RECOVERY_TERMINATE_ATTEMPTS,
+  };
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-  const bootId = readLinuxBootIdentity();
+  const bootId = readBootId();
   let removed = 0;
   for (const name of await readdir(parent)) {
     if (!name.startsWith(SCRATCH_PREFIX) || !/^botmux-v3-distill-[A-Za-z0-9_-]+$/.test(name)) continue;
@@ -187,15 +294,13 @@ export async function sweepAbandonedV3DistillationScratch(input: {
           // No process survives a Linux reboot. A boot mismatch is stronger
           // absence proof than a reusable numeric PID/start-tick pair, so the
           // scratch can be removed without signalling any current process.
-          await rm(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
-          removed++;
+          if (await tryRemoveAbandonedDir(path)) removed++;
           continue;
         }
       }
-      if (readProcessStartIdentity(marker.ownerPid) === marker.ownerProcStart) continue;
-      if (!(await terminateRecordedModelProcessGroup(marker, bootId))) continue;
-      await rm(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
-      removed++;
+      if (isRecordedProcessPotentiallyAlive(marker.ownerPid, marker.ownerProcStart, probeOps)) continue;
+      if (!(await terminateRecordedModelProcessGroup(marker, bootId, terminationOpts))) continue;
+      if (await tryRemoveAbandonedDir(path)) removed++;
       continue;
     }
     // Process marker missing: inspect the pre-spawn preparing marker. A live
@@ -212,19 +317,16 @@ export async function sweepAbandonedV3DistillationScratch(input: {
         bootId &&
         preparing.bootId !== bootId
       ) {
-        await rm(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
-        removed++;
+        if (await tryRemoveAbandonedDir(path)) removed++;
         continue;
       }
-      if (readProcessStartIdentity(preparing.ownerPid) === preparing.ownerProcStart) continue;
+      if (isRecordedProcessPotentiallyAlive(preparing.ownerPid, preparing.ownerProcStart, probeOps)) continue;
       if (nowMs - info.mtimeMs < maxAgeMs) continue;
-      await rm(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
-      removed++;
+      if (await tryRemoveAbandonedDir(path)) removed++;
       continue;
     }
     if (nowMs - info.mtimeMs < maxAgeMs) continue;
-    await rm(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 });
-    removed++;
+    if (await tryRemoveAbandonedDir(path)) removed++;
   }
   return removed;
 }
@@ -244,37 +346,49 @@ export async function sweepAbandonedV3DistillationScratch(input: {
 async function terminateRecordedModelProcessGroup(
   marker: ModelProcessMarker,
   currentBootId: string | undefined,
+  opts: {
+    probeOps: ProcessProbeOps;
+    killProcess: (pid: number, signal: NodeJS.Signals) => void;
+    pollMs: number;
+    maxAttempts: number;
+  } = {
+    probeOps: DEFAULT_PROCESS_PROBE_OPS,
+    killProcess: (pid, signal) => { process.kill(pid, signal); },
+    pollMs: DEFAULT_QUIESCENCE_POLL_MS,
+    maxAttempts: DEFAULT_RECOVERY_TERMINATE_ATTEMPTS,
+  },
 ): Promise<boolean> {
   // Legacy markers have no reboot identity. Even an exact PID/start-tick match
   // may be a post-reboot collision, so recovery never signals from v1 evidence.
   if (marker.schemaVersion === 1) return false;
   if (!currentBootId) return false;
   if (marker.bootId !== currentBootId) return true;
-  const monitorIdentity = readProcessStartIdentity(marker.pid);
+  const { probeOps, killProcess, pollMs, maxAttempts } = opts;
+  const monitorIdentity = probeOps.readProcessStartIdentity(marker.pid);
   if (marker.isolation !== 'bwrap-pid-namespace') {
     throw new V3DistillationRunnerError('SCRATCH_CLEANUP_FAILED');
   }
-  if (monitorIdentity === undefined && existsSync(`/proc/${marker.pid}`)) {
+  if (monitorIdentity === undefined && probeOps.procEntryExists(marker.pid)) {
     // Present but unreadable/unclassifiable is not proof of absence.
     return false;
   }
-  const namespaceIdentity = readProcessStartIdentity(marker.namespacePid);
-  if (namespaceIdentity === undefined && existsSync(`/proc/${marker.namespacePid}`)) return false;
+  const namespaceIdentity = probeOps.readProcessStartIdentity(marker.namespacePid);
+  if (namespaceIdentity === undefined && probeOps.procEntryExists(marker.namespacePid)) return false;
   if (monitorIdentity === marker.procStart) {
-    try { process.kill(marker.pid, 'SIGKILL'); } catch (error) {
+    try { killProcess(marker.pid, 'SIGKILL'); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
     }
   }
   if (namespaceIdentity === marker.namespaceProcStart) {
-    try { process.kill(marker.namespacePid, 'SIGKILL'); } catch (error) {
+    try { killProcess(marker.namespacePid, 'SIGKILL'); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
     }
   }
-  for (let attempt = 0; attempt < 80; attempt++) {
-    const monitorGone = readProcessStartIdentity(marker.pid) !== marker.procStart;
-    const namespaceGone = readProcessStartIdentity(marker.namespacePid) !== marker.namespaceProcStart;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const monitorGone = isRecordedProcessAbsentOrReused(marker.pid, marker.procStart, probeOps);
+    const namespaceGone = isRecordedProcessAbsentOrReused(marker.namespacePid, marker.namespaceProcStart, probeOps);
     if (monitorGone && namespaceGone) return true;
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, pollMs));
   }
   return false;
 }
@@ -421,15 +535,19 @@ export async function runV3DistillationModel(
     : [...deps.etcSnapshot];
   const modelInput = normalizeModelFields(input.fields);
   const timeoutMs = normalizeTimeout(input.timeoutMs);
+  if (input.signal?.aborted) {
+    throw new V3DistillationRunnerError('MODEL_FAILED');
+  }
   let scratchDir: string | undefined;
   let output: string | undefined;
   let failure: unknown;
+  let inSetupPhase = true;
   try {
     const parent = await realpath(
       deps.scratchParent ?? ensureV3DistillationScratchRoot(),
     );
     scratchDir = await mkdtemp(join(parent, SCRATCH_PREFIX));
-    await chmod(scratchDir, 0o700);
+    await (deps.chmodScratch ?? chmod)(scratchDir, 0o700);
     // Never instantiate the normal adapter here: its convenience resolver may
     // launch a login/interactive shell and source ambient rc files before the
     // classifier boundary exists. PATH scanning is shell-free; bot-level path
@@ -451,13 +569,22 @@ export async function runV3DistillationModel(
       managedPolicyRootExists,
       etcSnapshot,
       sandboxBin,
+      signal: input.signal,
     });
-    output = await (deps.invokeStructuredModel ?? invokeStructuredModel)(invocation);
+    inSetupPhase = false;
+    if (input.signal?.aborted) {
+      throw new V3DistillationRunnerError('MODEL_FAILED');
+    }
+    output = await (
+      deps.invokeStructuredModel ?? ((inv) => invokeStructuredModel(inv, deps.subprocessSeam))
+    )(invocation);
   } catch (error) {
-    failure = normalizeRunnerFailure(error, scratchDir === undefined);
+    failure = normalizeRunnerFailure(error, inSetupPhase);
   }
 
-  if (scratchDir !== undefined) {
+  const preserveScratchForRecovery =
+    failure instanceof V3DistillationRunnerError && failure.code === 'SCRATCH_CLEANUP_FAILED';
+  if (scratchDir !== undefined && !preserveScratchForRecovery) {
     try {
       await (deps.removeScratch ?? removeScratchDirectory)(scratchDir);
     } catch {
@@ -609,6 +736,7 @@ function buildStructuredInvocation(input: {
   managedPolicyRootExists: boolean;
   etcSnapshot: string[];
   sandboxBin: string;
+  signal?: AbortSignal;
 }): V3DistillationStructuredInvocation {
   const claudeArgs = [
     '--print',
@@ -645,6 +773,7 @@ function buildStructuredInvocation(input: {
     stdin: buildV3DistillationModelPrompt(input.modelInput),
     timeoutMs: input.timeoutMs,
     maxOutputBytes: MAX_MODEL_OUTPUT_BYTES,
+    ...(input.signal ? { signal: input.signal } : {}),
   };
 }
 
@@ -950,13 +1079,32 @@ function literalOccurrenceCount(text: string, literal: string): number {
   return count;
 }
 
-async function invokeStructuredModel(input: V3DistillationStructuredInvocation): Promise<string> {
+async function invokeStructuredModel(
+  input: V3DistillationStructuredInvocation,
+  seam?: V3DistillationSubprocessTestSeam,
+): Promise<string> {
   return new Promise<string>((resolvePromise, rejectPromise) => {
+    if (input.signal?.aborted) {
+      rejectPromise(new V3DistillationRunnerError('MODEL_FAILED'));
+      return;
+    }
+    const probeOps: ProcessProbeOps = {
+      readProcessStartIdentity: seam?.readProcessStartIdentity ?? readProcessStartIdentity,
+      procEntryExists: seam?.procEntryExists ?? DEFAULT_PROCESS_PROBE_OPS.procEntryExists,
+    };
+    const readBootId = seam?.readLinuxBootIdentity ?? readLinuxBootIdentity;
+    const killProcess = seam?.killProcess ?? ((pid: number, signal: NodeJS.Signals) => {
+      process.kill(pid, signal);
+    });
+    const killGraceMs = seam?.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+    const quiescencePollMs = seam?.quiescencePollMs ?? DEFAULT_QUIESCENCE_POLL_MS;
+    const maxQuiescenceAttempts = seam?.maxQuiescenceAttempts ?? DEFAULT_MAX_QUIESCENCE_ATTEMPTS;
+
     const markerPath = join(input.cwd, MODEL_PROCESS_FILE);
     const preparingPath = join(input.cwd, MODEL_PREPARING_FILE);
     const gatePath = join(input.cwd, MODEL_GATE_FILE);
-    const ownerProcStart = readProcessStartIdentity(process.pid);
-    const bootId = readLinuxBootIdentity();
+    const ownerProcStart = probeOps.readProcessStartIdentity(process.pid);
+    const bootId = readBootId();
     if (!ownerProcStart || !bootId) {
       rejectPromise(new V3DistillationRunnerError('MODEL_FAILED'));
       return;
@@ -985,84 +1133,154 @@ async function invokeStructuredModel(input: V3DistillationStructuredInvocation):
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let failed = false;
+    let killEscalated = false;
     let killTimer: NodeJS.Timeout | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let quiescenceTimer: NodeJS.Timeout | undefined;
+    let quiescenceAttempts = 0;
     let closeCode: number | null | undefined;
+    let spawnErrored = false;
     let settled = false;
     let childProcStart: string | undefined;
     let namespacePid: number | undefined;
     let namespaceProcStart: string | undefined;
     let setupFinished = false;
+    const onAbort = (): void => {
+      fail();
+    };
+    if (input.signal) {
+      input.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const cleanupTimersAndListeners = (): void => {
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = undefined; }
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      if (quiescenceTimer) { clearTimeout(quiescenceTimer); quiescenceTimer = undefined; }
+      if (input.signal) {
+        input.signal.removeEventListener('abort', onAbort);
+      }
+    };
     const clearMarker = (): void => {
       try { unlinkSync(markerPath); } catch { /* absent/already cleaned */ }
       try { unlinkSync(preparingPath); } catch { /* absent/already cleaned */ }
       try { unlinkSync(gatePath); } catch { /* absent/already cleaned */ }
     };
-    const exactAlive = (pid: number | undefined, procStart: string | undefined): boolean =>
-      pid !== undefined && procStart !== undefined && readProcessStartIdentity(pid) === procStart;
-    const isolationAlive = (): boolean => {
-      return exactAlive(child.pid, childProcStart) || exactAlive(namespacePid, namespaceProcStart);
-    };
-    const signalExact = (pid: number | undefined, procStart: string | undefined, signal: NodeJS.Signals): void => {
-      if (!exactAlive(pid, procStart)) return;
-      try { process.kill(pid!, signal); } catch { /* close/reuse is rechecked on the next poll */ }
+    const processClosed = (): boolean => closeCode !== undefined || spawnErrored;
+    const isExactIdentityConfirmed = (
+      pid: number | undefined,
+      procStart: string | undefined,
+    ): boolean =>
+      pid !== undefined &&
+      procStart !== undefined &&
+      probeOps.readProcessStartIdentity(pid) === procStart;
+    const isolationAlive = (): boolean =>
+      isRecordedProcessPotentiallyAlive(child.pid, childProcStart, probeOps) ||
+      isRecordedProcessPotentiallyAlive(namespacePid, namespaceProcStart, probeOps);
+    const signalExact = (
+      pid: number | undefined,
+      procStart: string | undefined,
+      signal: NodeJS.Signals,
+    ): void => {
+      if (!isExactIdentityConfirmed(pid, procStart)) return;
+      try { killProcess(pid!, signal); } catch { /* close/reuse is rechecked on the next poll */ }
     };
     const settleAfterCloseAndQuiescence = (): void => {
-      if (settled || !setupFinished || closeCode === undefined || isolationAlive()) return;
+      if (settled || !setupFinished || !processClosed() || isolationAlive()) return;
       settled = true;
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
-      if (quiescenceTimer) clearTimeout(quiescenceTimer);
+      cleanupTimersAndListeners();
       clearMarker();
-      if (failed || closeCode !== 0 || stdoutBytes > input.maxOutputBytes) {
+      if (failed || spawnErrored || closeCode !== 0 || stdoutBytes > input.maxOutputBytes) {
         rejectPromise(new V3DistillationRunnerError('MODEL_FAILED'));
         return;
       }
       resolvePromise(Buffer.concat(stdout).toString('utf8'));
     };
     const pollProcessGroupQuiescence = (): void => {
-      if (settled) return;
-      if (!isolationAlive()) {
-        settleAfterCloseAndQuiescence();
-        return;
+      if (settled || quiescenceTimer !== undefined) return;
+      const step = (): void => {
+        quiescenceTimer = undefined;
+        if (settled) return;
+        if (!isolationAlive()) {
+          settleAfterCloseAndQuiescence();
+          return;
+        }
+        if (quiescenceAttempts >= maxQuiescenceAttempts) {
+          // Bounded quiescence timeout: keep ownership markers intact and
+          // signal SCRATCH_CLEANUP_FAILED so the outer runner preserves scratch
+          // for later recovery rather than deleting an active workspace.
+          settled = true;
+          cleanupTimersAndListeners();
+          rejectPromise(new V3DistillationRunnerError('SCRATCH_CLEANUP_FAILED'));
+          return;
+        }
+        quiescenceAttempts++;
+        signalExact(child.pid, childProcStart, 'SIGKILL');
+        signalExact(namespacePid, namespaceProcStart, 'SIGKILL');
+        quiescenceTimer = setTimeout(step, quiescencePollMs);
+        quiescenceTimer.unref();
+      };
+      step();
+    };
+    const terminateProcessForFailure = (
+      pid: number | undefined,
+      procStart: string | undefined,
+    ): void => {
+      if (killEscalated) {
+        signalExact(pid, procStart, 'SIGKILL');
+        pollProcessGroupQuiescence();
+      } else {
+        signalExact(pid, procStart, 'SIGTERM');
       }
-      signalExact(child.pid, childProcStart, 'SIGKILL');
-      signalExact(namespacePid, namespaceProcStart, 'SIGKILL');
-      quiescenceTimer = setTimeout(pollProcessGroupQuiescence, 25);
-      quiescenceTimer.unref();
     };
     const fail = (): void => {
       if (failed) return;
       failed = true;
+      stdout.length = 0;
+      try { child.stdin.destroy(); } catch { /* already destroyed */ }
+      try { child.stdout.destroy(); } catch { /* already destroyed */ }
+      try { child.stderr.destroy(); } catch { /* already destroyed */ }
       signalExact(child.pid, childProcStart, 'SIGTERM');
       signalExact(namespacePid, namespaceProcStart, 'SIGTERM');
       if (!childProcStart) {
         try { child.kill('SIGTERM'); } catch { /* closed */ }
       }
-      killTimer = setTimeout(() => {
-        signalExact(child.pid, childProcStart, 'SIGKILL');
-        signalExact(namespacePid, namespaceProcStart, 'SIGKILL');
-        pollProcessGroupQuiescence();
-      }, 2_000);
-      killTimer.unref();
+      if (!settled && !processClosed()) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          killEscalated = true;
+          signalExact(child.pid, childProcStart, 'SIGKILL');
+          signalExact(namespacePid, namespaceProcStart, 'SIGKILL');
+          pollProcessGroupQuiescence();
+        }, killGraceMs);
+        killTimer.unref();
+      }
       settleAfterCloseAndQuiescence();
     };
     // Install every lifecycle/drain handler immediately after spawn. In
     // particular, ENOENT/EACCES produces child.pid===undefined followed by an
     // `error` event; leaving that event temporarily unhandled can terminate the
-    // daemon. All post-spawn setup failures settle only after `close`, so the
-    // caller cannot remove scratch while the pinned namespace init is live.
+    // daemon. All post-spawn setup failures settle only after `close` (or a
+    // pid-less spawn error), so the caller cannot remove scratch while the
+    // pinned namespace init is live.
     child.stdout.on('data', (chunk: Buffer) => {
+      if (failed) return;
       stdoutBytes += chunk.length;
       if (stdoutBytes > input.maxOutputBytes) { fail(); return; }
       stdout.push(Buffer.from(chunk));
     });
+    child.stdout.on('error', () => fail());
     child.stderr.on('data', (chunk: Buffer) => {
+      if (failed) return;
       stderrBytes += chunk.length;
       if (stderrBytes > MAX_STDERR_BYTES) fail();
     });
-    child.once('error', () => fail());
+    child.stderr.on('error', () => fail());
+    child.once('error', () => {
+      if (child.pid === undefined) {
+        spawnErrored = true;
+      }
+      fail();
+      settleAfterCloseAndQuiescence();
+    });
     child.once('close', (code) => {
       closeCode = code;
       if (code !== 0) fail();
@@ -1071,14 +1289,42 @@ async function invokeStructuredModel(input: V3DistillationStructuredInvocation):
     });
     child.stdin.on('error', fail);
 
+    const shouldAbortSetup = (): boolean => failed || Boolean(input.signal?.aborted);
     void (async () => {
       try {
-        childProcStart = child.pid ? readProcessStartIdentity(child.pid) : undefined;
+        if (shouldAbortSetup()) {
+          fail();
+          return;
+        }
+        childProcStart = child.pid ? probeOps.readProcessStartIdentity(child.pid) : undefined;
         if (!child.pid || !childProcStart) throw new Error('missing-monitor');
-        const namespace = await discoverBwrapNamespaceInit(child.pid, childProcStart);
-        if (!namespace) throw new Error('missing-namespace-init');
+        if (shouldAbortSetup()) {
+          fail();
+          terminateProcessForFailure(child.pid, childProcStart);
+          return;
+        }
+        const namespace = seam?.discoverNamespaceInit
+          ? await seam.discoverNamespaceInit(child.pid, childProcStart, shouldAbortSetup)
+          : await discoverBwrapNamespaceInit(
+              child.pid,
+              childProcStart,
+              shouldAbortSetup,
+              input.signal,
+              probeOps,
+            );
+        if (!namespace) {
+          fail();
+          terminateProcessForFailure(child.pid, childProcStart);
+          return;
+        }
         namespacePid = namespace.pid;
         namespaceProcStart = namespace.procStart;
+        if (shouldAbortSetup()) {
+          fail();
+          terminateProcessForFailure(child.pid, childProcStart);
+          terminateProcessForFailure(namespacePid, namespaceProcStart);
+          return;
+        }
         writeFileSync(markerPath, `${JSON.stringify({
           schemaVersion: 2,
           isolation: 'bwrap-pid-namespace',
@@ -1093,53 +1339,91 @@ async function invokeStructuredModel(input: V3DistillationStructuredInvocation):
         fsyncRegularFileSync(markerPath);
         unlinkSync(preparingPath);
         fsyncDirectorySyncPortable(input.cwd);
+        if (shouldAbortSetup()) {
+          fail();
+          terminateProcessForFailure(child.pid, childProcStart);
+          terminateProcessForFailure(namespacePid, namespaceProcStart);
+          return;
+        }
         writeFileSync(gatePath, 'go\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         fsyncRegularFileSync(gatePath);
+        if (shouldAbortSetup()) {
+          fail();
+          terminateProcessForFailure(child.pid, childProcStart);
+          terminateProcessForFailure(namespacePid, namespaceProcStart);
+          return;
+        }
         timeoutTimer = setTimeout(fail, input.timeoutMs);
+        timeoutTimer.unref();
         child.stdin.end(input.stdin);
       } catch {
         fail();
       } finally {
         setupFinished = true;
-        if (closeCode !== undefined && isolationAlive()) pollProcessGroupQuiescence();
+        if (processClosed() && isolationAlive()) pollProcessGroupQuiescence();
         settleAfterCloseAndQuiescence();
       }
     })();
   });
 }
 
+function sleepAbortable(
+  ms: number,
+  shouldAbort: () => boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (shouldAbort() || signal?.aborted) return Promise.resolve();
+  return new Promise((resolvePromise) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolvePromise();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref();
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
 async function discoverBwrapNamespaceInit(
   monitorPid: number,
   monitorProcStart: string,
+  shouldAbort: () => boolean = () => false,
+  signal?: AbortSignal,
+  probeOps: ProcessProbeOps = DEFAULT_PROCESS_PROBE_OPS,
 ): Promise<{ pid: number; procStart: string } | undefined> {
   for (let attempt = 0; attempt < 200; attempt++) {
-    if (readProcessStartIdentity(monitorPid) !== monitorProcStart) return undefined;
-    const queue = [monitorPid];
-    const seen = new Set<number>();
-    while (queue.length > 0) {
-      const pid = queue.shift()!;
-      if (seen.has(pid)) continue;
-      seen.add(pid);
-      let children: number[] = [];
-      try {
-        children = readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8')
-          .trim().split(/\s+/).filter(Boolean).map(Number)
-          .filter((value) => Number.isSafeInteger(value) && value > 1);
-      } catch { /* process changed; retry from the pinned monitor */ }
-      for (const childPid of children) {
-        queue.push(childPid);
+    if (shouldAbort()) return undefined;
+    if (isRecordedProcessAbsentOrReused(monitorPid, monitorProcStart, probeOps)) return undefined;
+    if (probeOps.readProcessStartIdentity(monitorPid) === monitorProcStart) {
+      const queue = [monitorPid];
+      const seen = new Set<number>();
+      while (queue.length > 0) {
+        if (shouldAbort()) return undefined;
+        const pid = queue.shift()!;
+        if (seen.has(pid)) continue;
+        seen.add(pid);
+        let children: number[] = [];
         try {
-          const status = readFileSync(`/proc/${childPid}/status`, 'utf8');
-          const nspid = status.match(/^NSpid:\s+(.+)$/m)?.[1]
-            ?.trim().split(/\s+/).map(Number);
-          if (nspid && nspid.length >= 2 && nspid[nspid.length - 1] === 1) {
-            const procStart = readProcessStartIdentity(childPid);
-            if (procStart) return { pid: childPid, procStart };
-          }
-        } catch { /* raced child exit */ }
+          children = readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8')
+            .trim().split(/\s+/).filter(Boolean).map(Number)
+            .filter((value) => Number.isSafeInteger(value) && value > 1);
+        } catch { /* process changed; retry from the pinned monitor */ }
+        for (const childPid of children) {
+          queue.push(childPid);
+          try {
+            const status = readFileSync(`/proc/${childPid}/status`, 'utf8');
+            const nspid = status.match(/^NSpid:\s+(.+)$/m)?.[1]
+              ?.trim().split(/\s+/).map(Number);
+            if (nspid && nspid.length >= 2 && nspid[nspid.length - 1] === 1) {
+              const procStart = probeOps.readProcessStartIdentity(childPid);
+              if (procStart) return { pid: childPid, procStart };
+            }
+          } catch { /* raced child exit */ }
+        }
       }
     }
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+    await sleepAbortable(10, shouldAbort, signal);
   }
   return undefined;
 }
