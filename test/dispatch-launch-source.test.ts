@@ -217,4 +217,39 @@ describe('dispatch launch source coordinator', () => {
     coordinator.create(prepareRequest);
     await expect(coordinator.query(dispatchId)).rejects.toThrow('target operation identity mismatch');
   });
+
+  it('requires source app credential for new-topic workingDir overrides and allows target-defaults via dispatchTopicDefaultsProtocol', async () => {
+    const store = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-repo-')), ownerLarkAppId: 'cli_source',
+    });
+    const repoRequest: DispatchLaunchPrepareRequestV1 = {
+      ...prepareRequest,
+      dispatchId: `dl_${'6'.repeat(32)}`,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Task', brief: 'Brief', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+        workingDir: '/workspace/custom-repo',
+      }),
+      requestedOverride: null,
+    };
+    const withoutCred = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store,
+      targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchTopicDefaultsProtocol: 'v1' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async () => ({ ok: true, status: 200, bodyRaw: '{}' }),
+    });
+    expect(() => withoutCred.create(repoRequest)).toThrow('requires the source app credential');
+
+    const withCred = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store,
+      sourceCredential: { larkAppId: 'cli_source', secret: 'source-secret' },
+      targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchTopicDefaultsProtocol: 'v1' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async () => ({ ok: true, status: 200, bodyRaw: '{}' }),
+    });
+    expect(withCred.create(repoRequest)).toMatchObject({
+      state: 'created',
+      requestedOverride: null,
+      kickoff: { payload: { workingDir: '/workspace/custom-repo' } },
+    });
+  });
 });

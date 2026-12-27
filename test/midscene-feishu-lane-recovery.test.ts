@@ -48,7 +48,7 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
     ...helpers,
     checkPrerequisites: () => {},
     createBrowser: async () => {
-      const browser: any = { once: () => {}, close: async () => {} };
+      const browser: any = { once: () => {}, close: vi.fn(async () => {}) };
       fake.browsers.push(browser);
       return browser;
     },
@@ -88,6 +88,7 @@ describe('Feishu lane recovery after a failed navigation', () => {
     // The failed first attempt must have retired its lane; the second open builds
     // a fresh browser/context rather than reusing the poisoned one.
     expect(fake.browsers).toHaveLength(2);
+    expect(fake.browsers[0].close).toHaveBeenCalledOnce();
     expect(fake.contexts).toHaveLength(2);
     expect(second.context).not.toBe(fake.contexts[0]);
   });
@@ -119,6 +120,7 @@ describe('Feishu lane recovery after a failed navigation', () => {
 
     const second = await openFeishuSession(undefined, { laneKey: 'lane-discarded' });
     expect(fake.browsers).toHaveLength(2);
+    expect(fake.browsers[0].close).toHaveBeenCalledOnce();
     expect(fake.contexts).toHaveLength(2);
     expect(second.context).not.toBe(fake.contexts[0]);
   });
@@ -137,6 +139,7 @@ describe('Feishu lane recovery after a failed navigation', () => {
 
     const second = await openFeishuSession(undefined, { laneKey: 'lane-closed-race' });
     expect(fake.browsers).toHaveLength(2);
+    expect(fake.browsers[0].close).toHaveBeenCalledOnce();
     expect(fake.contexts).toHaveLength(2);
     expect(second.context).not.toBe(fake.contexts[0]);
   });

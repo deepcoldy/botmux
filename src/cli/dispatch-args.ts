@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path';
+
 /** Strict, side-effect-free argv parsing for `botmux dispatch`. */
 
 export interface DispatchArgs {
@@ -39,6 +41,41 @@ export interface DispatchArgs {
  * from the legacy --bot text command and the standby/new-topic paths. */
 export function topicDispatchDirectory(args: DispatchArgs): string | undefined {
   return args.startIn ?? (args.into && args.botApps.length > 0 && !args.standby ? args.repo : undefined);
+}
+
+/** Whether a dispatch targets a new topic with `--repo` via authenticated IPC
+ *  for a single local `--bot-app` (with or without `--model`/`--reasoning-effort`). */
+export function isNewTopicRepoDispatch(args: DispatchArgs): boolean {
+  return Boolean(
+    args.repo !== undefined
+    && !args.into
+    && topicDispatchDirectory(args) === undefined
+    && !args.standby
+    && !args.sharedThread
+    && args.botApps.length === 1
+    && args.bots.length === 0,
+  );
+}
+
+/** Fail-closed flag compatibility check for new-topic `--repo` IPC launches,
+ *  mirroring `topicStart` so options not carried by the launch request are
+ *  rejected before any side effects. Returns `null` when valid. */
+export function validateNewTopicRepoDispatchArgs(args: DispatchArgs): string | null {
+  if (!isNewTopicRepoDispatch(args)) return null;
+  if (!isAbsolute(args.repo!)) {
+    return '--repo 覆盖目标 Bot 工作目录时需要绝对路径。';
+  }
+  if (args.steer
+      || args.sessionMode !== undefined
+      || args.resultDelivery !== undefined
+      || (args.delegates?.length ?? 0) > 0
+      || (args.noDelegates?.length ?? 0) > 0
+      || args.taskId !== undefined
+      || args.taskUrl !== undefined
+      || args.kind !== undefined) {
+    return '新建话题 --repo 覆盖工作目录暂不支持与 --steer、--session-mode、--result-delivery、--delegate/--no-delegate、--task-id/--task-url/--kind 混用。';
+  }
+  return null;
 }
 
 export function dispatchRelayTimeoutMs(args: DispatchArgs): number {
