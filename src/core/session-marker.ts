@@ -1,5 +1,15 @@
 import { isOpenCodeService, matchesOpenCodeService } from './opencode2-service-origin.js';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readManagedOriginCapability } from './managed-origin-capability.js';
@@ -140,6 +150,174 @@ function readParentPid(pid: number): number | undefined {
   return undefined;
 }
 
+const MAX_MARKER_FILE_BYTES = 256 * 1024;
+const LEGACY_SESSION_ID_MAX_LEN = 256;
+const MAX_SANITIZE_DEPTH = 6;
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DISALLOWED_LEGACY_SESSION_IDS = new Set(['null', 'true', 'false', 'undefined', 'NaN']);
+
+type MarkersDirState =
+  | { status: 'valid'; path: string }
+  | { status: 'missing'; path: string }
+  | { status: 'unsafe'; path: string; reason: string };
+
+type SafeMarkerReadResult =
+  | { status: 'ok'; content: string }
+  | { status: 'missing' }
+  | { status: 'unsafe'; reason: string }
+  | { status: 'error'; message: string };
+
+function isValidMarkerPid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1;
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function ownProp(obj: object, key: string): unknown {
+  return hasOwn(obj, key) ? (obj as Record<string, unknown>)[key] : undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeJsonValue(value: unknown, depth: number): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth >= MAX_SANITIZE_DEPTH) return undefined;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const sanitized = sanitizeJsonValue(item, depth + 1);
+      if (sanitized !== undefined) out.push(sanitized);
+    }
+    return out;
+  }
+  if (!isPlainRecord(value)) return undefined;
+  return sanitizePlainObjectInternal(value, depth + 1);
+}
+
+function sanitizePlainObjectInternal(
+  obj: Record<string, unknown>,
+  depth: number,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(obj)) {
+    if (DANGEROUS_OBJECT_KEYS.has(key)) continue;
+    if (!hasOwn(obj, key)) continue;
+    const val = sanitizeJsonValue(obj[key], depth);
+    if (val !== undefined) {
+      Object.defineProperty(out, key, {
+        value: val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+function sanitizePlainObject(
+  value: unknown,
+  maxDepth: number = MAX_SANITIZE_DEPTH,
+): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const startDepth = Math.max(0, MAX_SANITIZE_DEPTH - maxDepth);
+  return sanitizePlainObjectInternal(value, startDepth);
+}
+
+function isValidLegacySessionId(text: string): boolean {
+  if (!text || text.length > LEGACY_SESSION_ID_MAX_LEN) return false;
+  if (/[\x00-\x20\x7f]/.test(text)) return false;
+  const first = text[0];
+  if (first === '[' || first === ']' || first === '}' || first === '"' || first === "'") return false;
+  if (DISALLOWED_LEGACY_SESSION_IDS.has(text)) return false;
+  return true;
+}
+
+function inspectMarkersDir(dataDir: string): MarkersDirState {
+  const markersDir = join(dataDir, '.botmux-cli-pids');
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(markersDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { status: 'missing', path: markersDir };
+    return { status: 'unsafe', path: markersDir, reason: code || 'lstat_failed' };
+  }
+  if (st.isSymbolicLink()) {
+    return { status: 'unsafe', path: markersDir, reason: 'symlink' };
+  }
+  if (!st.isDirectory()) {
+    return { status: 'unsafe', path: markersDir, reason: 'not_directory' };
+  }
+  return { status: 'valid', path: markersDir };
+}
+
+function readMarkerFileSafely(
+  markerPath: string,
+  maxBytes: number = MAX_MARKER_FILE_BYTES,
+): SafeMarkerReadResult {
+  if (process.platform === 'win32') {
+    try {
+      const lst = lstatSync(markerPath);
+      if (lst.isSymbolicLink()) return { status: 'unsafe', reason: 'symlink' };
+      if (!lst.isFile()) return { status: 'unsafe', reason: 'not_regular_file' };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return { status: 'missing' };
+      return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  const openFlags = fsConstants.O_RDONLY
+    | (process.platform === 'win32'
+      ? 0
+      : (fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0)));
+  let fd: number;
+  try {
+    fd = openSync(markerPath, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (code === 'ELOOP' || code === 'EMLINK') return { status: 'unsafe', reason: 'symlink' };
+    if (code === 'EISDIR' || code === 'ENOTDIR') return { status: 'unsafe', reason: 'not_regular_file' };
+    return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { status: 'unsafe', reason: 'not_regular_file' };
+    if (st.size > maxBytes) return { status: 'unsafe', reason: 'file_too_large' };
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let bufSize = Math.min(maxBytes + 1, Math.max(st.size + 1, 4096));
+    while (true) {
+      const remainingAllowance = (maxBytes + 1) - totalBytes;
+      const toRead = Math.min(bufSize, remainingAllowance);
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        return { status: 'unsafe', reason: 'file_too_large' };
+      }
+      chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      bufSize = Math.min(64 * 1024, (maxBytes + 1) - totalBytes);
+    }
+    const content = chunks.length === 0
+      ? ''
+      : (chunks.length === 1 ? chunks[0]!.toString('utf-8') : Buffer.concat(chunks, totalBytes).toString('utf-8'));
+    return { status: 'ok', content };
+  } catch (err) {
+    return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+  } finally {
+    try { closeSync(fd); } catch { /* best effort */ }
+  }
+}
+
 function parseDispatchAttempt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value
@@ -154,19 +332,23 @@ export function parseAbsorbedHostBinding(
   raw: Record<string, unknown> | null | undefined,
   turnId: string,
 ): { absorbedIntoTurnId: string; absorbedIntoDispatchAttempt?: number } | undefined {
-  if (!raw || raw.inputConsumed !== true) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (ownProp(raw, 'inputConsumed') !== true) return undefined;
   if (!isValidMarkerIdentityTurnId(turnId)) return undefined;
-  if (!isValidMarkerIdentityTurnId(raw.absorbedIntoTurnId)) return undefined;
-  if (raw.absorbedIntoTurnId === turnId) return undefined;
-  if ('dispatchAttempt' in raw && raw.dispatchAttempt !== undefined && raw.dispatchAttempt !== null
-    && parseDispatchAttempt(raw.dispatchAttempt) === undefined) {
+  const absorbedIntoTurnId = ownProp(raw, 'absorbedIntoTurnId');
+  if (!isValidMarkerIdentityTurnId(absorbedIntoTurnId)) return undefined;
+  if (absorbedIntoTurnId === turnId) return undefined;
+  const rawDispatchAttempt = ownProp(raw, 'dispatchAttempt');
+  if (hasOwn(raw, 'dispatchAttempt') && rawDispatchAttempt !== undefined && rawDispatchAttempt !== null
+    && parseDispatchAttempt(rawDispatchAttempt) === undefined) {
     return undefined;
   }
-  const hasAttemptField = 'absorbedIntoDispatchAttempt' in raw && raw.absorbedIntoDispatchAttempt !== undefined;
-  const hostAttempt = parseDispatchAttempt(raw.absorbedIntoDispatchAttempt);
+  const rawHostAttempt = ownProp(raw, 'absorbedIntoDispatchAttempt');
+  const hasAttemptField = hasOwn(raw, 'absorbedIntoDispatchAttempt') && rawHostAttempt !== undefined;
+  const hostAttempt = hasAttemptField ? parseDispatchAttempt(rawHostAttempt) : undefined;
   if (hasAttemptField && hostAttempt === undefined) return undefined;
   return {
-    absorbedIntoTurnId: raw.absorbedIntoTurnId,
+    absorbedIntoTurnId,
     ...(hostAttempt !== undefined ? { absorbedIntoDispatchAttempt: hostAttempt } : {}),
   };
 }
@@ -178,20 +360,24 @@ export function parseSettledAbsorbedTurns(value: unknown): SettledAbsorbedTurn[]
   for (const item of value) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    if (!isValidMarkerIdentityTurnId(rec.turnId) || !isValidMarkerIdentityTurnId(rec.hostTurnId)) continue;
-    if (rec.turnId === rec.hostTurnId) continue;
-    const hasAttempt = 'dispatchAttempt' in rec && rec.dispatchAttempt !== undefined;
-    const attempt = parseDispatchAttempt(rec.dispatchAttempt);
+    const turnId = ownProp(rec, 'turnId');
+    const hostTurnId = ownProp(rec, 'hostTurnId');
+    if (!isValidMarkerIdentityTurnId(turnId) || !isValidMarkerIdentityTurnId(hostTurnId)) continue;
+    if (turnId === hostTurnId) continue;
+    const rawAttempt = ownProp(rec, 'dispatchAttempt');
+    const hasAttempt = hasOwn(rec, 'dispatchAttempt') && rawAttempt !== undefined;
+    const attempt = hasAttempt ? parseDispatchAttempt(rawAttempt) : undefined;
     if (hasAttempt && attempt === undefined) continue;
-    const hasHostAttempt = 'hostDispatchAttempt' in rec && rec.hostDispatchAttempt !== undefined;
-    const hostAttempt = parseDispatchAttempt(rec.hostDispatchAttempt);
+    const rawHostAttempt = ownProp(rec, 'hostDispatchAttempt');
+    const hasHostAttempt = hasOwn(rec, 'hostDispatchAttempt') && rawHostAttempt !== undefined;
+    const hostAttempt = hasHostAttempt ? parseDispatchAttempt(rawHostAttempt) : undefined;
     if (hasHostAttempt && hostAttempt === undefined) continue;
-    const key = `${rec.turnId}\0${attempt ?? ''}`;
+    const key = `${turnId}\0${attempt ?? ''}`;
     deduped.delete(key);
     deduped.set(key, {
-      turnId: rec.turnId,
+      turnId,
       ...(attempt !== undefined ? { dispatchAttempt: attempt } : {}),
-      hostTurnId: rec.hostTurnId,
+      hostTurnId,
       ...(hostAttempt !== undefined ? { hostDispatchAttempt: hostAttempt } : {}),
     });
   }
@@ -214,24 +400,28 @@ function mergeSettledAbsorbedTurns(
 function parseAntigravityReconcileHint(value: unknown): AntigravityReconcileHint | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const hint = value as Record<string, unknown>;
-  if (typeof hint.textSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(hint.textSha256)) return undefined;
-  const sampledTranscriptPath = typeof hint.sampledTranscriptPath === 'string'
-    && hint.sampledTranscriptPath.length > 0 && hint.sampledTranscriptPath.length <= 4096
-    ? hint.sampledTranscriptPath : undefined;
-  const minByteOffset = typeof hint.minByteOffset === 'number'
-    && Number.isSafeInteger(hint.minByteOffset) && hint.minByteOffset >= 0
-    ? hint.minByteOffset : undefined;
-  const skipPriorMatches = typeof hint.skipPriorMatches === 'number'
-    && Number.isSafeInteger(hint.skipPriorMatches) && hint.skipPriorMatches >= 0
-    ? hint.skipPriorMatches : undefined;
+  const rawTextSha256 = ownProp(hint, 'textSha256');
+  if (typeof rawTextSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(rawTextSha256)) return undefined;
+  const rawTranscriptPath = ownProp(hint, 'sampledTranscriptPath');
+  const sampledTranscriptPath = typeof rawTranscriptPath === 'string'
+    && rawTranscriptPath.length > 0 && rawTranscriptPath.length <= 4096
+    ? rawTranscriptPath : undefined;
+  const rawMinByteOffset = ownProp(hint, 'minByteOffset');
+  const minByteOffset = typeof rawMinByteOffset === 'number'
+    && Number.isSafeInteger(rawMinByteOffset) && rawMinByteOffset >= 0
+    ? rawMinByteOffset : undefined;
+  const rawSkipPriorMatches = ownProp(hint, 'skipPriorMatches');
+  const skipPriorMatches = typeof rawSkipPriorMatches === 'number'
+    && Number.isSafeInteger(rawSkipPriorMatches) && rawSkipPriorMatches >= 0
+    ? rawSkipPriorMatches : undefined;
   // Optional fields are atomic with the hash: dropping an invalid offset but
   // retaining the hash would re-open matching from byte zero and could assign
   // an older identical USER_INPUT to a different scheduled turn.
-  if ('sampledTranscriptPath' in hint && sampledTranscriptPath === undefined) return undefined;
-  if ('minByteOffset' in hint && minByteOffset === undefined) return undefined;
-  if ('skipPriorMatches' in hint && skipPriorMatches === undefined) return undefined;
+  if (hasOwn(hint, 'sampledTranscriptPath') && sampledTranscriptPath === undefined) return undefined;
+  if (hasOwn(hint, 'minByteOffset') && minByteOffset === undefined) return undefined;
+  if (hasOwn(hint, 'skipPriorMatches') && skipPriorMatches === undefined) return undefined;
   return {
-    textSha256: hint.textSha256,
+    textSha256: rawTextSha256,
     ...(sampledTranscriptPath ? { sampledTranscriptPath } : {}),
     ...(minByteOffset !== undefined ? { minByteOffset } : {}),
     ...(skipPriorMatches !== undefined && skipPriorMatches > 0 ? { skipPriorMatches } : {}),
@@ -240,86 +430,89 @@ function parseAntigravityReconcileHint(value: unknown): AntigravityReconcileHint
 
 function parseIdentityBoundSessionMarker(raw: string): IdentityBoundSessionMarker {
   const text = raw.trim();
-  if (!text.startsWith('{')) return { sessionId: text };
+  if (!text.startsWith('{')) {
+    return isValidLegacySessionId(text) ? { sessionId: text } : { sessionId: '' };
+  }
   try {
-    const parsed = JSON.parse(text) as {
-      sessionId?: unknown;
-      turnId?: unknown;
-      identityTurnId?: unknown;
-      dispatchAttempt?: unknown;
-      linkRefMode?: unknown;
-      trustedCaller?: unknown;
-      trustedController?: unknown;
-      procStart?: unknown;
-      queuedTurnId?: unknown;
-      queuedTurns?: unknown;
-      settledAbsorbedTurns?: unknown;
-      steerPromotedTurn?: unknown;
-      promotedAbsorbedTurn?: unknown;
-      promotedFromTurnId?: unknown;
-      promotedFromDispatchAttempt?: unknown;
-      capability?: unknown;
-      antigravityReconcileHint?: unknown;
-    };
-    const dispatchAttempt = parseDispatchAttempt(parsed.dispatchAttempt);
-    const linkRefMode = parsed.linkRefMode === 'observe' || parsed.linkRefMode === 'enabled'
-      ? parsed.linkRefMode
+    const parsedRaw = JSON.parse(text) as unknown;
+    if (!isPlainRecord(parsedRaw)) return { sessionId: '' };
+    const parsed = parsedRaw;
+    const rawSessionId = ownProp(parsed, 'sessionId');
+    const rawTurnId = ownProp(parsed, 'turnId');
+    const turnId = isValidMarkerIdentityTurnId(rawTurnId) ? rawTurnId : undefined;
+    const rawIdentityTurnId = ownProp(parsed, 'identityTurnId');
+    const dispatchAttempt = parseDispatchAttempt(ownProp(parsed, 'dispatchAttempt'));
+    const rawLinkRefMode = ownProp(parsed, 'linkRefMode');
+    const linkRefMode = rawLinkRefMode === 'observe' || rawLinkRefMode === 'enabled'
+      ? rawLinkRefMode
       : undefined;
-    const queuedTurns = Array.isArray(parsed.queuedTurns)
-      ? parsed.queuedTurns
-          .filter((t: any) => typeof t?.turnId === 'string' && t.turnId)
-          .map((t: any) => {
-            const turnId = String(t.turnId);
-            const attempt = parseDispatchAttempt(t.dispatchAttempt);
-            const reconcileHint = parseAntigravityReconcileHint(t.antigravityReconcileHint);
-            const absorbed = parseAbsorbedHostBinding(t, turnId);
+    const rawQueuedTurns = ownProp(parsed, 'queuedTurns');
+    const queuedTurns = Array.isArray(rawQueuedTurns)
+      ? rawQueuedTurns
+          .filter((t): t is Record<string, unknown> => isPlainRecord(t) && isValidMarkerIdentityTurnId(ownProp(t, 'turnId')))
+          .map((t) => {
+            const itemTurnId = ownProp(t, 'turnId') as string;
+            const attempt = parseDispatchAttempt(ownProp(t, 'dispatchAttempt'));
+            const reconcileHint = parseAntigravityReconcileHint(ownProp(t, 'antigravityReconcileHint'));
+            const absorbed = parseAbsorbedHostBinding(t, itemTurnId);
+            const rawItemLinkRefMode = ownProp(t, 'linkRefMode');
+            const itemLinkRefMode: Exclude<LinkRefMode, 'disabled'> | undefined =
+              rawItemLinkRefMode === 'observe' || rawItemLinkRefMode === 'enabled'
+                ? rawItemLinkRefMode
+                : undefined;
+            const itemTrustedCaller = sanitizePlainObject(ownProp(t, 'trustedCaller'));
+            const itemTrustedController = sanitizePlainObject(ownProp(t, 'trustedController'));
             return {
-              turnId,
-              ...(t.inputConsumed === true ? { inputConsumed: true as const } : {}),
+              turnId: itemTurnId,
+              ...(ownProp(t, 'inputConsumed') === true ? { inputConsumed: true as const } : {}),
               ...(absorbed ?? {}),
               ...(attempt !== undefined ? { dispatchAttempt: attempt } : {}),
-              ...(t.linkRefMode === 'observe' || t.linkRefMode === 'enabled'
-                ? { linkRefMode: t.linkRefMode }
-                : {}),
-              ...(t.trustedCaller && typeof t.trustedCaller === 'object' ? { trustedCaller: t.trustedCaller } : {}),
-              ...(t.trustedController && typeof t.trustedController === 'object' ? { trustedController: t.trustedController } : {}),
+              ...(itemLinkRefMode ? { linkRefMode: itemLinkRefMode } : {}),
+              ...(itemTrustedCaller ? { trustedCaller: itemTrustedCaller as unknown as TrustedCaller } : {}),
+              ...(itemTrustedController ? { trustedController: itemTrustedController as unknown as TrustedCaller } : {}),
               ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
             };
           })
       : undefined;
-    const settledAbsorbedTurns = parseSettledAbsorbedTurns(parsed.settledAbsorbedTurns);
-    const queuedTurnId = typeof parsed.queuedTurnId === 'string' && parsed.queuedTurnId
-      ? parsed.queuedTurnId
+    const settledAbsorbedTurns = parseSettledAbsorbedTurns(ownProp(parsed, 'settledAbsorbedTurns'));
+    const rawQueuedTurnId = ownProp(parsed, 'queuedTurnId');
+    const queuedTurnId = isValidMarkerIdentityTurnId(rawQueuedTurnId)
+      ? rawQueuedTurnId
       : (queuedTurns && queuedTurns.length > 0 ? queuedTurns[0].turnId : undefined);
-    const reconcileHint = parseAntigravityReconcileHint(parsed.antigravityReconcileHint);
-    const promotedFromTurnId = typeof parsed.promotedFromTurnId === 'string'
-      && isValidMarkerIdentityTurnId(parsed.promotedFromTurnId)
-      ? parsed.promotedFromTurnId
+    const reconcileHint = parseAntigravityReconcileHint(ownProp(parsed, 'antigravityReconcileHint'));
+    const rawPromotedFromTurnId = ownProp(parsed, 'promotedFromTurnId');
+    const promotedFromTurnId = isValidMarkerIdentityTurnId(rawPromotedFromTurnId)
+      ? rawPromotedFromTurnId
       : undefined;
-    const promotedFromDispatchAttempt = parseDispatchAttempt(parsed.promotedFromDispatchAttempt);
-    const promotedAbsorbed = parsed.promotedAbsorbedTurn === true && promotedFromTurnId
-      && promotedFromTurnId !== parsed.turnId;
+    const promotedFromDispatchAttempt = parseDispatchAttempt(ownProp(parsed, 'promotedFromDispatchAttempt'));
+    const promotedAbsorbed = ownProp(parsed, 'promotedAbsorbedTurn') === true
+      && !!promotedFromTurnId
+      && promotedFromTurnId !== turnId;
+    const trustedCaller = sanitizePlainObject(ownProp(parsed, 'trustedCaller'));
+    const trustedController = sanitizePlainObject(ownProp(parsed, 'trustedController'));
+    const rawProcStart = ownProp(parsed, 'procStart');
+    const rawCapability = ownProp(parsed, 'capability');
     return {
-      sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : '',
-      ...(typeof parsed.turnId === 'string' && parsed.turnId ? { turnId: parsed.turnId } : {}),
-      ...(isValidMarkerIdentityTurnId(parsed.identityTurnId)
-        ? { identityTurnId: parsed.identityTurnId }
+      sessionId: typeof rawSessionId === 'string' ? rawSessionId : '',
+      ...(turnId ? { turnId } : {}),
+      ...(isValidMarkerIdentityTurnId(rawIdentityTurnId)
+        ? { identityTurnId: rawIdentityTurnId }
         : {}),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(linkRefMode ? { linkRefMode } : {}),
-      ...(parsed.trustedCaller && typeof parsed.trustedCaller === 'object' ? { trustedCaller: parsed.trustedCaller } : {}),
-      ...(parsed.trustedController && typeof parsed.trustedController === 'object' ? { trustedController: parsed.trustedController } : {}),
-      ...(typeof parsed.procStart === 'string' ? { procStart: parsed.procStart } : {}),
+      ...(trustedCaller ? { trustedCaller: trustedCaller as unknown as TrustedCaller } : {}),
+      ...(trustedController ? { trustedController: trustedController as unknown as TrustedCaller } : {}),
+      ...(typeof rawProcStart === 'string' ? { procStart: rawProcStart } : {}),
       ...(queuedTurnId ? { queuedTurnId } : {}),
       ...(queuedTurns && queuedTurns.length > 0 ? { queuedTurns } : {}),
       ...(settledAbsorbedTurns && settledAbsorbedTurns.length > 0 ? { settledAbsorbedTurns } : {}),
-      ...(parsed.steerPromotedTurn === true ? { steerPromotedTurn: true } : {}),
-      ...(promotedFromTurnId && promotedFromTurnId !== parsed.turnId ? {
+      ...(ownProp(parsed, 'steerPromotedTurn') === true ? { steerPromotedTurn: true } : {}),
+      ...(promotedFromTurnId && promotedFromTurnId !== turnId ? {
         promotedFromTurnId,
         ...(promotedFromDispatchAttempt !== undefined ? { promotedFromDispatchAttempt } : {}),
       } : {}),
       ...(promotedAbsorbed ? { promotedAbsorbedTurn: true as const } : {}),
-      ...(typeof parsed.capability === 'string' ? { capability: parsed.capability } : {}),
+      ...(typeof rawCapability === 'string' ? { capability: rawCapability } : {}),
       ...(reconcileHint ? { antigravityReconcileHint: reconcileHint } : {}),
     };
   } catch {
@@ -353,21 +546,31 @@ export function findAuthenticatedAncestorSessionContext(
   dataDir: string,
   startPid: number = process.ppid,
 ): AuthenticatedAncestorSessionContext | null {
-  const markersDir = join(dataDir, '.botmux-cli-pids');
-  if (!existsSync(markersDir)) return null;
+  const dirState = inspectMarkersDir(dataDir);
+  if (dirState.status === 'missing') return null;
+  if (dirState.status === 'unsafe') {
+    throw new SessionMarkerAuthenticationError(
+      `CLI process marker 目录不安全（${dirState.reason}），拒绝授权`,
+    );
+  }
+  if (!isValidMarkerPid(startPid)) return null;
 
   let pid = startPid;
-  for (let depth = 0; depth < 8 && pid > 1; depth++) {
-    const markerPath = join(markersDir, String(pid));
-    if (existsSync(markerPath)) {
-      let marker: IdentityBoundSessionMarker;
-      try {
-        marker = parseIdentityBoundSessionMarker(readFileSync(markerPath, 'utf-8'));
-      } catch (err) {
-        throw new SessionMarkerAuthenticationError(
-          `无法读取 CLI process marker ${markerPath}：${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+  for (let depth = 0; depth < 8 && isValidMarkerPid(pid); depth++) {
+    const markerPath = join(dirState.path, String(pid));
+    const readResult = readMarkerFileSafely(markerPath);
+    if (readResult.status === 'unsafe') {
+      throw new SessionMarkerAuthenticationError(
+        `CLI process marker ${markerPath} 不安全（${readResult.reason}），拒绝授权`,
+      );
+    }
+    if (readResult.status === 'error') {
+      throw new SessionMarkerAuthenticationError(
+        `无法读取 CLI process marker ${markerPath}：${readResult.message}`,
+      );
+    }
+    if (readResult.status === 'ok') {
+      const marker = parseIdentityBoundSessionMarker(readResult.content);
       if (!marker.sessionId || !marker.procStart) {
         throw new SessionMarkerAuthenticationError(
           '后台进程信息不完整，暂时不能执行变更。请运行 botmux restart 后重试。',
@@ -493,20 +696,28 @@ export function findAncestorSessionMarkerContext(
   startPid: number = process.ppid,
   envSessionId?: string,
 ): AncestorSessionMarkerContext | null {
-  const markersDir = join(dataDir, '.botmux-cli-pids');
-  if (!existsSync(markersDir)) return null;
+  const dirState = inspectMarkersDir(dataDir);
+  if (dirState.status === 'missing') return null;
+  if (dirState.status === 'unsafe') {
+    logger.warn(`[session-marker] refusing unsafe markers dir (${dirState.reason})`);
+    return null;
+  }
+  if (!isValidMarkerPid(startPid)) return null;
 
   let pid = startPid;
-  for (let depth = 0; depth < 8 && pid > 1; depth++) {
-    const markerPath = join(markersDir, String(pid));
-    if (existsSync(markerPath)) {
-      let marker: IdentityBoundSessionMarker;
-      try { marker = parseIdentityBoundSessionMarker(readFileSync(markerPath, 'utf-8')); }
-      catch { return { sessionId: '' }; }
+  for (let depth = 0; depth < 8 && isValidMarkerPid(pid); depth++) {
+    const markerPath = join(dirState.path, String(pid));
+    const readResult = readMarkerFileSafely(markerPath);
+    if (readResult.status === 'ok') {
+      const marker = parseIdentityBoundSessionMarker(readResult.content);
       if (marker.sessionId && isTrustworthyAncestorMarker(pid, marker, envSessionId)) {
         return projectAncestorSessionMarkerContext(pid, marker);
       }
       // Marker present but not ours: keep climbing (see doc comment above).
+    } else if (readResult.status === 'unsafe' || readResult.status === 'error') {
+      logger.warn(
+        `[session-marker] skipping unreadable or unsafe ancestor marker pid=${pid} (${readResult.status === 'unsafe' ? readResult.reason : readResult.message})`,
+      );
     }
     const parent = readParentPid(pid);
     if (!parent) {
@@ -624,105 +835,197 @@ export function advanceAncestorSessionTurn(
   consumedTurnId?: string,
   opts?: AdvanceAncestorSessionTurnOptions,
 ): AdvanceAncestorSessionTurnResult {
-  const markersDir = join(dataDir, '.botmux-cli-pids');
-  const markerPath = join(markersDir, String(markerPid));
+  if (!isValidMarkerPid(markerPid)) {
+    logger.warn(`[session-marker] refusing to advance turn for invalid markerPid=${String(markerPid)}`);
+    opts?.beforeTransition?.();
+    return { advanced: false };
+  }
+  const dirState = inspectMarkersDir(dataDir);
+  if (dirState.status === 'missing') {
+    opts?.beforeTransition?.();
+    return { advanced: false };
+  }
+  if (dirState.status === 'unsafe') {
+    logger.warn(`[session-marker] refusing to advance turn in unsafe markers dir (${dirState.reason})`);
+    opts?.beforeTransition?.();
+    return { advanced: false };
+  }
+  const markerPath = join(dirState.path, String(markerPid));
   // Without a marker callback the old early return avoids touching the lock.
   // A final-delivery callback must still run when the PID file disappeared.
-  if (!existsSync(markerPath) && !opts?.beforeTransition) return { advanced: false };
-  return withFileLockSync(markerPath, () => {
-    opts?.beforeTransition?.();
-    if (!existsSync(markerPath)) return { advanced: false };
+  if (!opts?.beforeTransition) {
     try {
-      const raw = readFileSync(markerPath, 'utf-8');
-      const marker = parseIdentityBoundSessionMarker(raw);
-      if (!marker.sessionId) return { advanced: false };
-      if (consumedTurnId && marker.turnId && marker.turnId !== consumedTurnId) {
-        return { advanced: false, turnId: marker.turnId };
+      const st = lstatSync(markerPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        logger.warn(`[session-marker] refusing to advance unsafe marker pid=${markerPid}`);
+        return { advanced: false };
       }
-      if (opts?.consumedDispatchAttempt !== undefined
-        && marker.dispatchAttempt !== opts.consumedDispatchAttempt) {
-        return { advanced: false, turnId: marker.turnId };
-      }
-      let rawObj: Record<string, unknown> | undefined;
-      if (raw.trim().startsWith('{')) {
-        try { rawObj = JSON.parse(raw) as Record<string, unknown>; } catch { /* handled by parseIdentityBoundSessionMarker */ }
-      }
-      const rootAttemptCorrupted = !!rawObj
-        && 'dispatchAttempt' in rawObj
-        && rawObj.dispatchAttempt !== undefined
-        && rawObj.dispatchAttempt !== null
-        && parseDispatchAttempt(rawObj.dispatchAttempt) === undefined;
-      // A malformed root tuple cannot authorize either half of the transition:
-      // settling would consume follow-ups for an unknown host, while promoting
-      // would fabricate a successor from that same corrupt host identity.
-      if (rootAttemptCorrupted) return { advanced: false, turnId: marker.turnId };
-      const initialQueuedCount = marker.queuedTurns?.length ?? (marker.queuedTurnId ? 1 : 0);
-      if (initialQueuedCount === 0) {
-        return { advanced: false, turnId: marker.turnId };
-      }
-      const { settled, remaining: queuedTurns } = selectAbsorbedTurnsToSettle(
-        marker,
-        consumedTurnId,
-        opts?.canSettleAbsorbed,
-      );
-      const mergedSettled = mergeSettledAbsorbedTurns(marker.settledAbsorbedTurns, settled);
-      if (queuedTurns.length === 0) {
-        if (settled.length === 0) return { advanced: false, turnId: marker.turnId };
-        // Preserve every host-turn field on disk verbatim (capability,
-        // identityTurnId, callerOpenId, backgroundHeld, etc.) when staying on
-        // the host turn.
-        const preservedHost = rawObj ? { ...rawObj } : (JSON.parse(raw) as Record<string, unknown>);
-        delete preservedHost.queuedTurnId;
-        delete preservedHost.queuedTurns;
-        if (mergedSettled && mergedSettled.length > 0) {
-          preservedHost.settledAbsorbedTurns = mergedSettled;
-        }
-        atomicWriteFileSync(markerPath, JSON.stringify(preservedHost), { mode: 0o600, followTargetSymlink: false });
-        return {
-          advanced: false,
-          turnId: marker.turnId,
-          settledAbsorbedTurnIds: settled.map(s => s.turnId),
-        };
-      }
-      const nextTurn = queuedTurns.shift()!;
-      const nextQueuedTurnId = queuedTurns[0]?.turnId;
-      const promotedAbsorbed = nextTurn.inputConsumed === true
-        && nextTurn.absorbedIntoTurnId === marker.turnId
-        && nextTurn.absorbedIntoDispatchAttempt === marker.dispatchAttempt;
-      const preservePreviousHostReplay = promotedAbsorbed || nextTurn.inputConsumed !== true;
-      const updatedPayload: Record<string, unknown> = {
-        sessionId: marker.sessionId,
-        turnId: nextTurn.turnId,
-        steerPromotedTurn: true,
-        // Ordinary promotion retains the previous host only while the successor
-        // has not consumed new input, so a lost sender result can be recovered.
-        // Absorbed promotions keep their existing lineage for exact replay, but
-        // never use it to suppress the successor's own identical final.
-        ...(preservePreviousHostReplay && isValidMarkerIdentityTurnId(marker.turnId) ? {
-          promotedFromTurnId: marker.turnId,
-          ...(marker.dispatchAttempt !== undefined ? { promotedFromDispatchAttempt: marker.dispatchAttempt } : {}),
-        } : {}),
-        ...(promotedAbsorbed ? { promotedAbsorbedTurn: true } : {}),
-        ...(nextTurn.dispatchAttempt !== undefined ? { dispatchAttempt: nextTurn.dispatchAttempt } : {}),
-        ...(nextTurn.linkRefMode ? { linkRefMode: nextTurn.linkRefMode } : {}),
-        ...(nextTurn.trustedCaller ? { trustedCaller: nextTurn.trustedCaller } : {}),
-        ...(nextTurn.trustedController ? { trustedController: nextTurn.trustedController } : {}),
-        ...(nextTurn.antigravityReconcileHint ? { antigravityReconcileHint: nextTurn.antigravityReconcileHint } : {}),
-        ...(marker.procStart ? { procStart: marker.procStart } : {}),
-        ...(nextQueuedTurnId ? { queuedTurnId: nextQueuedTurnId } : {}),
-        ...(queuedTurns.length > 0 ? { queuedTurns } : {}),
-        ...(mergedSettled && mergedSettled.length > 0 ? { settledAbsorbedTurns: mergedSettled } : {}),
-      };
-      atomicWriteFileSync(markerPath, JSON.stringify(updatedPayload), { mode: 0o600, followTargetSymlink: false });
-      return {
-        advanced: true,
-        turnId: nextTurn.turnId,
-        ...(settled.length > 0 ? { settledAbsorbedTurnIds: settled.map(s => s.turnId) } : {}),
-      };
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { advanced: false };
+      logger.warn(`[session-marker] failed to inspect marker pid=${markerPid}: ${err instanceof Error ? err.message : String(err)}`);
       return { advanced: false };
     }
-  });
+  }
+  let beforeTransitionRan = false;
+  try {
+    return withFileLockSync(markerPath, () => {
+      beforeTransitionRan = true;
+      opts?.beforeTransition?.();
+      try {
+        const lockedDirState = inspectMarkersDir(dataDir);
+        if (lockedDirState.status !== 'valid') {
+          if (lockedDirState.status === 'unsafe') {
+            logger.warn(`[session-marker] refusing to advance turn in unsafe markers dir (${lockedDirState.reason})`);
+          }
+          return { advanced: false };
+        }
+        const readResult = readMarkerFileSafely(markerPath);
+        if (readResult.status === 'missing') return { advanced: false };
+        if (readResult.status !== 'ok') {
+          logger.warn(
+            `[session-marker] refusing to advance unreadable or unsafe marker pid=${markerPid} (${readResult.status === 'unsafe' ? readResult.reason : readResult.message})`,
+          );
+          return { advanced: false };
+        }
+        const raw = readResult.content;
+        const marker = parseIdentityBoundSessionMarker(raw);
+        if (!marker.sessionId) return { advanced: false };
+        if (consumedTurnId && marker.turnId !== consumedTurnId) {
+          return { advanced: false, ...(marker.turnId ? { turnId: marker.turnId } : {}) };
+        }
+        if (opts?.consumedDispatchAttempt !== undefined
+          && marker.dispatchAttempt !== opts.consumedDispatchAttempt) {
+          return { advanced: false, ...(marker.turnId ? { turnId: marker.turnId } : {}) };
+        }
+        let rawObj: Record<string, unknown> | undefined;
+        if (raw.trim().startsWith('{')) {
+          try {
+            const parsed = JSON.parse(raw) as unknown;
+            if (isPlainRecord(parsed)) rawObj = parsed;
+          } catch { /* handled by parseIdentityBoundSessionMarker */ }
+        }
+        const rawRootAttempt = rawObj ? ownProp(rawObj, 'dispatchAttempt') : undefined;
+        const rootAttemptCorrupted = !!rawObj
+          && hasOwn(rawObj, 'dispatchAttempt')
+          && rawRootAttempt !== undefined
+          && rawRootAttempt !== null
+          && parseDispatchAttempt(rawRootAttempt) === undefined;
+        // A malformed root tuple cannot authorize either half of the transition:
+        // settling would consume follow-ups for an unknown host, while promoting
+        // would fabricate a successor from that same corrupt host identity.
+        if (rootAttemptCorrupted) {
+          return { advanced: false, ...(marker.turnId ? { turnId: marker.turnId } : {}) };
+        }
+        const initialQueuedCount = marker.queuedTurns?.length ?? (marker.queuedTurnId ? 1 : 0);
+        if (initialQueuedCount === 0) {
+          return { advanced: false, ...(marker.turnId ? { turnId: marker.turnId } : {}) };
+        }
+        const { settled, remaining: queuedTurns } = selectAbsorbedTurnsToSettle(
+          marker,
+          consumedTurnId,
+          opts?.canSettleAbsorbed,
+        );
+        const mergedSettled = mergeSettledAbsorbedTurns(marker.settledAbsorbedTurns, settled);
+        const assertMarkersDirStillSafe = (): void => {
+          const currentDirState = inspectMarkersDir(dataDir);
+          if (currentDirState.status !== 'valid') {
+            throw new Error(
+              `unsafe markers dir before rename (${currentDirState.status === 'unsafe' ? currentDirState.reason : 'missing'})`,
+            );
+          }
+          try {
+            const targetStat = lstatSync(markerPath);
+            if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+              throw new Error('unsafe marker target before rename');
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+          }
+        };
+        if (queuedTurns.length === 0) {
+          if (settled.length === 0) {
+            return { advanced: false, ...(marker.turnId ? { turnId: marker.turnId } : {}) };
+          }
+          // Preserve every safe host-turn field on disk verbatim (capability,
+          // identityTurnId, callerOpenId, backgroundHeld, etc.) when staying on
+          // the host turn, while stripping prototype-pollution keys.
+          const preservedHost = rawObj ? sanitizePlainObject(rawObj) : undefined;
+          if (!preservedHost) {
+            logger.warn(`[session-marker] refusing to persist non-object host marker for pid=${markerPid}`);
+            return { advanced: false, ...(marker.turnId ? { turnId: marker.turnId } : {}) };
+          }
+          delete preservedHost.queuedTurnId;
+          delete preservedHost.queuedTurns;
+          if (hasOwn(preservedHost, 'trustedCaller') && !isPlainRecord(preservedHost.trustedCaller)) {
+            delete preservedHost.trustedCaller;
+          }
+          if (hasOwn(preservedHost, 'trustedController') && !isPlainRecord(preservedHost.trustedController)) {
+            delete preservedHost.trustedController;
+          }
+          if (mergedSettled && mergedSettled.length > 0) {
+            preservedHost.settledAbsorbedTurns = mergedSettled;
+          }
+          atomicWriteFileSync(markerPath, JSON.stringify(preservedHost), {
+            mode: 0o600,
+            followTargetSymlink: false,
+            preRename: assertMarkersDirStillSafe,
+          });
+          return {
+            advanced: false,
+            ...(marker.turnId ? { turnId: marker.turnId } : {}),
+            settledAbsorbedTurnIds: settled.map(s => s.turnId),
+          };
+        }
+        const nextTurn = queuedTurns.shift()!;
+        const nextQueuedTurnId = queuedTurns[0]?.turnId;
+        const promotedAbsorbed = nextTurn.inputConsumed === true
+          && nextTurn.absorbedIntoTurnId === marker.turnId
+          && nextTurn.absorbedIntoDispatchAttempt === marker.dispatchAttempt;
+        const preservePreviousHostReplay = promotedAbsorbed || nextTurn.inputConsumed !== true;
+        const updatedPayload: Record<string, unknown> = {
+          sessionId: marker.sessionId,
+          turnId: nextTurn.turnId,
+          steerPromotedTurn: true,
+          // Ordinary promotion retains the previous host only while the successor
+          // has not consumed new input, so a lost sender result can be recovered.
+          // Absorbed promotions keep their existing lineage for exact replay, but
+          // never use it to suppress the successor's own identical final.
+          ...(preservePreviousHostReplay && isValidMarkerIdentityTurnId(marker.turnId) ? {
+            promotedFromTurnId: marker.turnId,
+            ...(marker.dispatchAttempt !== undefined ? { promotedFromDispatchAttempt: marker.dispatchAttempt } : {}),
+          } : {}),
+          ...(promotedAbsorbed ? { promotedAbsorbedTurn: true } : {}),
+          ...(nextTurn.dispatchAttempt !== undefined ? { dispatchAttempt: nextTurn.dispatchAttempt } : {}),
+          ...(nextTurn.linkRefMode ? { linkRefMode: nextTurn.linkRefMode } : {}),
+          ...(nextTurn.trustedCaller ? { trustedCaller: nextTurn.trustedCaller } : {}),
+          ...(nextTurn.trustedController ? { trustedController: nextTurn.trustedController } : {}),
+          ...(nextTurn.antigravityReconcileHint ? { antigravityReconcileHint: nextTurn.antigravityReconcileHint } : {}),
+          ...(marker.procStart ? { procStart: marker.procStart } : {}),
+          ...(nextQueuedTurnId ? { queuedTurnId: nextQueuedTurnId } : {}),
+          ...(queuedTurns.length > 0 ? { queuedTurns } : {}),
+          ...(mergedSettled && mergedSettled.length > 0 ? { settledAbsorbedTurns: mergedSettled } : {}),
+        };
+        atomicWriteFileSync(markerPath, JSON.stringify(updatedPayload), {
+          mode: 0o600,
+          followTargetSymlink: false,
+          preRename: assertMarkersDirStillSafe,
+        });
+        return {
+          advanced: true,
+          turnId: nextTurn.turnId,
+          ...(settled.length > 0 ? { settledAbsorbedTurnIds: settled.map(s => s.turnId) } : {}),
+        };
+      } catch (err) {
+        logger.warn(`[session-marker] failed to advance turn for pid=${markerPid}: ${err instanceof Error ? err.message : String(err)}`);
+        return { advanced: false };
+      }
+    });
+  } catch (err) {
+    if (beforeTransitionRan) throw err;
+    logger.warn(`[session-marker] failed to acquire marker lock for pid=${markerPid}: ${err instanceof Error ? err.message : String(err)}`);
+    opts?.beforeTransition?.();
+    return { advanced: false };
+  }
 }
 
 /**
@@ -804,11 +1107,15 @@ function findLiveSessionMarkerContextBySessionId(
   dataDir: string,
   sessionId: string,
 ): AncestorSessionMarkerContext | null {
-  const markersDir = join(dataDir, '.botmux-cli-pids');
-  if (!existsSync(markersDir)) return null;
+  const dirState = inspectMarkersDir(dataDir);
+  if (dirState.status === 'missing') return null;
+  if (dirState.status === 'unsafe') {
+    logger.warn(`[session-marker] refusing unsafe markers dir (${dirState.reason})`);
+    return null;
+  }
   let entries: string[];
   try {
-    entries = readdirSync(markersDir);
+    entries = readdirSync(dirState.path);
   } catch {
     return null;
   }
@@ -816,13 +1123,16 @@ function findLiveSessionMarkerContextBySessionId(
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
-    if (!Number.isSafeInteger(pid) || pid <= 1) continue;
-    let marker: IdentityBoundSessionMarker;
-    try {
-      marker = parseIdentityBoundSessionMarker(readFileSync(join(markersDir, entry), 'utf-8'));
-    } catch {
+    if (!isValidMarkerPid(pid)) continue;
+    const readResult = readMarkerFileSafely(join(dirState.path, entry));
+    if (readResult.status === 'missing') continue;
+    if (readResult.status !== 'ok') {
+      logger.warn(
+        `[session-marker] skipping unreadable or unsafe live marker pid=${pid} (${readResult.status === 'unsafe' ? readResult.reason : readResult.message})`,
+      );
       continue;
     }
+    const marker = parseIdentityBoundSessionMarker(readResult.content);
     if (marker.sessionId !== sessionId || !marker.procStart) continue;
     if (isLiveSessionMarkerProcessZombie(pid)) continue;
     const liveStart = readProcessStartIdentity(pid);
