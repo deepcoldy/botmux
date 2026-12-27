@@ -624,7 +624,7 @@ export function MonitoringPage({
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
   const [refreshIntervalMs, setRefreshIntervalMs] = useState<MonitoringRefreshIntervalMs>(() => readMonitoringRefreshInterval());
-  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const [refreshBusy, setRefreshBusy] = useState(false);
   const [backgroundPaused, setBackgroundPaused] = useState<boolean>(() => (
     typeof document !== 'undefined' && document.visibilityState === 'hidden'
   ));
@@ -645,7 +645,10 @@ export function MonitoringPage({
   const pollInFlightRef = useRef(false);
   const cognitionInFlightRef = useRef(false);
   const cognitionAbortRef = useRef<AbortController | null>(null);
-  const hasInitialLoadedRef = useRef(initialCurrent !== null && initialHistory !== null);
+  // Always perform the mount load: initial* props only seed first paint and do
+  // not include replicas/cluster/cognition, so skipping it would regress the
+  // replica panel (same as the pre-interval-control polling effect).
+  const hasInitialLoadedRef = useRef(false);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadReplicas = useCallback(async (): Promise<ReplicaPoolApiSnapshot | null> => {
@@ -753,18 +756,16 @@ export function MonitoringPage({
     }
   }, [loadClusterOverview, loadReplicas]);
 
-  const triggerRefresh = useCallback((options?: { manual?: boolean }) => {
+  const triggerRefresh = useCallback(() => {
     void loadCognition();
+    // A poll/auto load already in flight owns the next refresh; the button is
+    // disabled via refreshBusy, so a manual click can never be silently dropped.
     if (pollInFlightRef.current) return;
     pollInFlightRef.current = true;
-    if (options?.manual) {
-      setManualRefreshing(true);
-    }
+    if (!disposedRef.current) setRefreshBusy(true);
     void loadSnapshot().finally(() => {
       pollInFlightRef.current = false;
-      if (!disposedRef.current && options?.manual) {
-        setManualRefreshing(false);
-      }
+      if (!disposedRef.current) setRefreshBusy(false);
     });
   }, [loadCognition, loadSnapshot]);
 
@@ -938,10 +939,10 @@ export function MonitoringPage({
             ))}
           </div>
           <RefreshIconButton
-            label={manualRefreshing ? tr('monitoring.controls.refreshing') : tr('monitoring.controls.refreshNow')}
-            busy={manualRefreshing}
-            disabled={manualRefreshing}
-            onClick={() => triggerRefresh({ manual: true })}
+            label={refreshBusy ? tr('monitoring.controls.refreshing') : tr('monitoring.controls.refreshNow')}
+            busy={refreshBusy}
+            disabled={refreshBusy}
+            onClick={() => triggerRefresh()}
           />
           <button
             type="button"

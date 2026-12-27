@@ -309,6 +309,49 @@ describe('monitoring diagnostic summary & redaction', () => {
     // PEM private key blocks.
     const pem = sanitizeDiagnosticText('-----BEGIN RSA PRIVATE KEY-----\nMIIabcdef1234567890\n-----END RSA PRIVATE KEY-----');
     expect(pem).not.toContain('MIIabcdef1234567890');
+    // camelCase / snake_case compound secret keys (whole identifier matched).
+    for (const raw of [
+      'secretKey=abcdefghijklmnop',
+      'secret_key=abcdefghijklmnop',
+      'secretAccessKey=abcdefghijklmnop',
+      'access_key=AKIA1234567890',
+      '{"secretAccessKey":"abcdefghijklmnop"}',
+    ]) {
+      expect(sanitizeDiagnosticText(raw), raw).not.toContain('abcdefghijklmnop');
+    }
+    expect(sanitizeDiagnosticText('access_key=AKIA1234567890')).not.toContain('AKIA1234567890');
+  });
+
+  it('redacts compound secret keys inside session titles in the full summary', () => {
+    const { current, history } = makeRichSnapshot();
+    current.sessions = [{
+      sessionId: 'sess_secret_keys',
+      larkAppId: 'cli_a1b2c3d4e5f6',
+      botName: 'OpsAlpha',
+      title: 'config secretAccessKey=AKIASECRET1234567890 secret_key=topsecretvalue',
+      status: 'working',
+      current: { cpu1mPct: 1, rssBytes: 1024, rssGrowth5mBytes: 0 },
+    }];
+    const summary = buildMonitoringDiagnosticSummary(current, history, { locale: 'en', generatedAt: 1_760_000_005_000 });
+    expect(summary).not.toContain('AKIASECRET1234567890');
+    expect(summary).not.toContain('topsecretvalue');
+    expect(summary).toContain('[REDACTED]');
+  });
+
+  it('recomputes sample age at export time so a paused snapshot is reported stale', () => {
+    const { current, history } = makeRichSnapshot();
+    current.sampledAt = 1_000_000;
+    current.runtime = {
+      ...current.runtime,
+      sampleHealth: { status: 'fresh', sampledAt: 1_000_000, ageMs: 4_000, intervalMs: 5_000 },
+    };
+    const summary = buildMonitoringDiagnosticSummary(current, history, {
+      locale: 'en',
+      generatedAt: 3_601_000,
+    });
+    expect(summary).toContain('Sample: stale');
+    expect(summary).toContain('age 43m');
+    expect(summary).not.toContain('fresh (age 4s)');
   });
 
   it('builds a redacted structured Markdown diagnostic report in Chinese and English', () => {
@@ -530,6 +573,45 @@ describe('monitoring bot, session, and connection filters', () => {
 
     expect(filterLarkConnections(larkConnections, { issuesOnly: true }).map(r => r.larkAppId)).toEqual(['app-ws-bad']);
     expect(filterLarkConnections(larkConnections, { query: 'disabled' }).map(r => r.larkAppId)).toEqual(['app-api-only']);
+  });
+
+  it('classifies session attention via runtime buckets, not Top-N bookkeeping', () => {
+    const base = {
+      sessionId: 's', larkAppId: 'a', botName: 'b',
+      current: { cpu1mPct: 1, rssBytes: 0, rssGrowth5mBytes: 0 },
+    } as const;
+    // Top-N selection markers alone must not make an idle session look active.
+    expect(isSessionAttentionNeeded({ ...base, status: 'idle', tracked: true, rankReasons: ['rss'] })).toBe(false);
+    expect(isSessionAttentionNeeded({ ...base, status: 'dormant', tracked: false, rankReasons: [] })).toBe(false);
+    // Active/queued/stalled/analyzing runtime statuses count as active pressure.
+    for (const status of ['working', 'analyzing', 'active', 'stalled', 'starting', 'queued']) {
+      expect(isSessionAttentionNeeded({ ...base, status }), status).toBe(true);
+    }
+    // Human waiting is driven by agentAttention or a waiting* status.
+    expect(isSessionAttentionNeeded({ ...base, status: 'idle', agentAttention: { kind: 'approval', reason: 'r', at: 1 } })).toBe(true);
+    expect(isSessionAttentionNeeded({ ...base, status: 'waiting_approval' })).toBe(true);
+    // Unrecognized status is treated as unknown attention.
+    expect(isSessionAttentionNeeded({ ...base, status: 'future-state' })).toBe(true);
+  });
+
+  it('treats an undefined health field from old daemons as unknown but explicit null as API-only', () => {
+    const rows: LarkConnectionRow[] = [
+      { larkAppId: 'app-old', botName: 'OldDaemon', larkConnection: undefined },
+      { larkAppId: 'app-api-only', botName: 'ApiOnly', larkConnection: null },
+      { larkAppId: 'app-ok', botName: 'Ok', larkConnection: { state: 'connected', since: 1, attempts: 1, lastInboundAt: 2 } },
+    ];
+    expect(isLarkConnectionUnhealthy(rows[0])).toBe(true);
+    expect(isLarkConnectionUnhealthy(rows[1])).toBe(false);
+    expect(filterLarkConnections(rows, { issuesOnly: true }).map(r => r.larkAppId)).toEqual(['app-old']);
+
+    const summary = buildMonitoringDiagnosticSummary(
+      { supported: true, larkConnections: rows, bots: [], sessions: [] },
+      null,
+      { locale: 'en', generatedAt: 1_760_000_000_000 },
+    );
+    expect(summary).toContain('Total 3 · connected 1 · alerts 1');
+    expect(summary).toContain('OldDaemon');
+    expect(summary).toContain('state=unknown (health absent)');
   });
 });
 
@@ -954,6 +1036,63 @@ describe('MonitoringPage controls & interactions', () => {
       await Promise.resolve();
     });
     expect(renderer.root.findByProps({ className: 'ui-refresh-button' }).props.disabled).toBe(false);
+    act(() => renderer.unmount());
+  });
+
+  it('disables manual refresh while an automatic poll is in flight and recovers afterwards', async () => {
+    installMinimalBrowserStubs();
+    const { current, history } = makeRichSnapshot();
+
+    let resolveCurrent!: (value: unknown) => void;
+    let fetchCalls = 0;
+    (globalThis as any).fetch = vi.fn((url: string) => {
+      if (url === '/api/resources/current') {
+        fetchCalls += 1;
+        return new Promise(resolve => {
+          resolveCurrent = resolve;
+        });
+      }
+      if (url.startsWith('/api/resources/history')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => history });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    const renderer = render(
+      React.createElement(MonitoringPage, {
+        initialCurrent: current,
+        initialHistory: history,
+        poll: true,
+      }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Mount poll is still pending: the button must show busy and be disabled,
+    // and even a programmatic click cannot start a second load.
+    const busyBtn = renderer.root.findByProps({ className: 'ui-refresh-button is-loading' });
+    expect(busyBtn.props.disabled).toBe(true);
+    act(() => {
+      busyBtn.props.onClick();
+    });
+    expect(fetchCalls).toBe(1);
+
+    await act(async () => {
+      resolveCurrent({ ok: true, status: 200, json: async () => current });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const idleBtn = renderer.root.findByProps({ className: 'ui-refresh-button' });
+    expect(idleBtn.props.disabled).toBe(false);
+
+    await act(async () => {
+      idleBtn.props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchCalls).toBe(2);
     act(() => renderer.unmount());
   });
 });

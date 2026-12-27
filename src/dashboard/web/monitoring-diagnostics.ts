@@ -1,4 +1,5 @@
 import type { LarkConnectionHealth } from '../../im/lark/transport/connection-health.js';
+import { sessionRuntimeBucket } from '../../core/resource-monitor/runtime.js';
 import type { DashboardLocale } from './i18n.js';
 
 export type ResourceCurrent = {
@@ -95,6 +96,7 @@ export type ResourceSession = {
   tracked?: boolean;
   rankReasons?: string[];
   confidence?: string;
+  agentAttention?: { kind: string; reason: string; at: number };
   current?: {
     cpuPct?: number;
     cpu1mPct?: number;
@@ -184,7 +186,12 @@ export function writeMonitoringRefreshInterval(
 }
 
 export function isLarkConnectionUnhealthy(row: LarkConnectionRow): boolean {
-  return row.larkConnection != null && row.larkConnection.state !== 'connected';
+  // Explicit null = API-only bot that never opens a Lark WS (not an anomaly).
+  // undefined = field absent/invalid from an older daemon: unknown health,
+  // which must still be surfaced as attention rather than treated as healthy.
+  if (row.larkConnection === null) return false;
+  if (row.larkConnection === undefined) return true;
+  return row.larkConnection.state !== 'connected';
 }
 
 export function isBotAttentionNeeded(
@@ -202,15 +209,16 @@ export function isBotAttentionNeeded(
   return false;
 }
 
-const ATTENTION_SESSION_STATUSES = new Set(['working', 'waiting', 'starting', 'unknown']);
-
+// Reuse the daemon's runtime bucket classification so the dashboard filter
+// matches the status counts shown in the summary (working/starting/waiting).
+// `tracked`/`rankReasons` are Top-N resource selection bookkeeping, not
+// anomaly or activity signals, so they intentionally do not count here.
 export function isSessionAttentionNeeded(session: ResourceSession): boolean {
-  const status = (session.status ?? '').toLowerCase();
-  if (status && ATTENTION_SESSION_STATUSES.has(status)) return true;
-  if (session.tracked) return true;
-  if ((session.rankReasons?.length ?? 0) > 0) return true;
-  const cpu = Number(session.current?.cpu1mPct ?? session.current?.cpuPct ?? 0);
-  if (cpu >= HIGH_CPU_THRESHOLD_PCT) return true;
+  const bucket = sessionRuntimeBucket(session);
+  if (bucket === 'working' || bucket === 'starting' || bucket === 'waiting' || bucket === 'unknown') {
+    return true;
+  }
+  if (Number(session.current?.cpu1mPct ?? session.current?.cpuPct ?? 0) >= HIGH_CPU_THRESHOLD_PCT) return true;
   if (Number(session.current?.rssBytes ?? 0) >= HIGH_RSS_THRESHOLD_BYTES) return true;
   if (Number(session.current?.rssGrowth5mBytes ?? 0) >= HIGH_RSS_GROWTH_5M_THRESHOLD_BYTES) return true;
   return false;
@@ -272,8 +280,12 @@ export function filterLarkConnections(
 
 const REDACTED = '[REDACTED]';
 
-const SECRET_KEYS =
-  'access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|app[_-]?secret|client[_-]?secret|secret|password|passwd|cookie|set-cookie|authorization|token';
+// Any identifier containing a sensitive stem is matched whole, so camelCase
+// and underscore glue both work (secretKey, secret_key, secretAccessKey,
+// DB_PASSWORD, access_key, ...).
+const SECRET_STEMS =
+  'access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|access[_-]?key|app[_-]?secret|client[_-]?secret|secret|password|passwd|cookie|set-cookie|authorization|token';
+const SECRET_IDENTIFIER = `[A-Za-z0-9_.-]*(?:${SECRET_STEMS})[A-Za-z0-9_.-]*`;
 
 // A quoted value may contain spaces; an unquoted run stops at common delimiters.
 const SECRET_VALUE = '(?:"[^"]*"|\'[^\']*\'|[^\\s,;\'"`]+)';
@@ -297,13 +309,13 @@ export function sanitizeDiagnosticText(raw: string | undefined, maxLength = 80):
     // underscores (DB_PASSWORD=..., MY_SECRET=...) or quoted JSON keys
     // ({"token": "..."}). An optional quote may sit before/after the key.
     .replace(
-      new RegExp(`(["']?)(?:(${SECRET_KEYS}))(["']?)\\s*([:=])\\s*${SECRET_VALUE}`, 'gi'),
+      new RegExp(`(["']?)(${SECRET_IDENTIFIER})(["']?)\\s*([:=])\\s*${SECRET_VALUE}`, 'gi'),
       (_match, openQuote: string, key: string, closeQuote: string, sep: string) =>
         `${openQuote}${key}${closeQuote}${sep}${sep === ':' ? ' ' : ''}${REDACTED}`,
     )
     // CLI flags with a whitespace value (--token abc123, --api-key ...)
     .replace(
-      new RegExp(`(^|[\\s"'])(--?(?:${SECRET_KEYS}))\\s+${SECRET_VALUE}`, 'gi'),
+      new RegExp(`(^|[\\s"'])(--?${SECRET_IDENTIFIER})\\s+${SECRET_VALUE}`, 'gi'),
       (_match, lead: string, flag: string) => `${lead}${flag} ${REDACTED}`,
     )
     // Common token prefixes (OpenAI/Anthropic/GitHub classic+fine-grained/Slack/Feishu)
@@ -402,11 +414,22 @@ export function buildMonitoringDiagnosticSummary(
   const supported = current.supported !== false;
   const cpuReady = current.cpuReady !== false;
   const sampleHealth = current.runtime?.sampleHealth;
-  const sampleStatus = sampleHealth?.status ?? 'unknown';
   const sampledAt = current.sampledAt ?? sampleHealth?.sampledAt;
+  const intervalMs = sampleHealth?.intervalMs ?? current.intervalMs;
+  // Recompute age at export time: a paused page keeps the last snapshot, so
+  // the server-provided ageMs/status would otherwise stay frozen as "fresh".
+  const staleMs = Math.max(Number(intervalMs) > 0 ? Number(intervalMs) * 3 : 0, 30_000);
+  const hasSampleTime = Number.isFinite(Number(sampledAt)) && Number(sampledAt) > 0;
+  const computedAgeMs = hasSampleTime
+    ? Math.max(0, generatedAt - Number(sampledAt))
+    : (Number.isFinite(Number(sampleHealth?.ageMs)) ? Number(sampleHealth!.ageMs) : undefined);
+  let sampleStatus: string;
+  if (!supported) sampleStatus = 'unsupported';
+  else if (computedAgeMs != null) sampleStatus = computedAgeMs > staleMs ? 'stale' : 'fresh';
+  else sampleStatus = sampleHealth?.status ?? 'unknown';
 
   lines.push(
-    `- ${isZh ? '采样状态' : 'Sample'}: ${sampleStatus} (${isZh ? '数据年龄' : 'age'} ${fmtDuration(sampleHealth?.ageMs)}, ${isZh ? '采样于' : 'sampled'} ${fmtIso(sampledAt)})`,
+    `- ${isZh ? '采样状态' : 'Sample'}: ${sampleStatus} (${isZh ? '数据年龄' : 'age'} ${fmtDuration(computedAgeMs)}, ${isZh ? '采样于' : 'sampled'} ${fmtIso(sampledAt)})`,
   );
 
   // 1. Host & Botmux resources
@@ -483,10 +506,18 @@ export function buildMonitoringDiagnosticSummary(
       `- ${isZh ? '总计' : 'Total'} ${connections.length} · connected ${connected} · ${isZh ? '异常' : 'alerts'} ${unhealthy.length}`,
     );
     for (const row of unhealthy.slice(0, 10)) {
-      const ws = row.larkConnection!;
+      const displayName = sanitizeDiagnosticText(row.botName || row.larkAppId, 36);
+      const appId = maskIdentifier(row.larkAppId);
+      const ws = row.larkConnection;
+      if (!ws) {
+        // Old daemon omitted the health field (undefined), distinct from an
+        // explicit null API-only connection which is filtered out above.
+        lines.push(`  - ${displayName} (${appId}): state=unknown (health absent), attempts=-`);
+        continue;
+      }
       const inboundAge = ws.lastInboundAt != null ? fmtDuration(Math.max(0, generatedAt - ws.lastInboundAt)) : '-';
       lines.push(
-        `  - ${sanitizeDiagnosticText(row.botName || row.larkAppId, 36)} (${maskIdentifier(row.larkAppId)}): state=${ws.state}, attempts=${ws.attempts}, lastInboundAge=${inboundAge}`,
+        `  - ${displayName} (${appId}): state=${ws.state}, attempts=${ws.attempts}, lastInboundAge=${inboundAge}`,
       );
     }
   }
