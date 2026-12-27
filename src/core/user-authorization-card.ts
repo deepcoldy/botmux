@@ -115,6 +115,69 @@ function scopeLabel(scope: string, locale: Locale | undefined): string {
   return en ? 'Access the corresponding Lark capability' : '使用对应的飞书能力';
 }
 
+const MAX_CALLBACK_URL_LENGTH = 4096;
+
+function parseRedirectUri(authUrl: string): URL | null {
+  try {
+    const parsedAuthUrl = new URL(authUrl);
+    const rawRedirect = parsedAuthUrl.searchParams.get('redirect_uri');
+    if (!rawRedirect) return null;
+    return new URL(rawRedirect);
+  } catch {
+    return null;
+  }
+}
+
+function parseLoopbackRedirectUri(authUrl: string): URL | null {
+  const redirect = parseRedirectUri(authUrl);
+  if (!redirect) return null;
+  if (redirect.protocol !== 'http:' || redirect.hostname !== '127.0.0.1' || !redirect.port) return null;
+  if (redirect.username || redirect.password) return null;
+  return redirect;
+}
+
+function isLoopbackAuthorization(authorization: UserAuthorizationRequest): boolean {
+  return authorization.flow === 'authorization_code' && parseLoopbackRedirectUri(authorization.authUrl) !== null;
+}
+
+type CallbackUrlValidationResult =
+  | { ok: true; url: string }
+  | { ok: false; reason: string };
+
+function validateSubmittedCallbackUrl(
+  pasted: unknown,
+  expectedState: string,
+  authorization: UserAuthorizationRequest,
+): CallbackUrlValidationResult {
+  if (typeof pasted !== 'string') return { ok: false, reason: 'callback_url_invalid' };
+  const trimmed = pasted.trim();
+  if (!trimmed || trimmed.length > MAX_CALLBACK_URL_LENGTH || !isCallbackUrl(trimmed)) {
+    return { ok: false, reason: 'callback_url_invalid' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'callback_url_invalid' };
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    return { ok: false, reason: 'callback_url_invalid' };
+  }
+  const states = parsed.searchParams.getAll('state');
+  const codes = parsed.searchParams.getAll('code');
+  if (states.length !== 1 || codes.length !== 1 || !codes[0]?.trim()) {
+    return { ok: false, reason: 'callback_params_invalid' };
+  }
+  if (states[0] !== expectedState) {
+    return { ok: false, reason: 'callback_state_mismatch' };
+  }
+  const expectedLoopback = parseLoopbackRedirectUri(authorization.authUrl);
+  if (expectedLoopback && (parsed.origin !== expectedLoopback.origin || parsed.pathname !== expectedLoopback.pathname)) {
+    return { ok: false, reason: 'callback_origin_mismatch' };
+  }
+  return { ok: true, url: trimmed };
+}
+
 export function buildUserAuthorizationCard(input: {
   appId: string;
   botName: string;
@@ -134,8 +197,7 @@ export function buildUserAuthorizationCard(input: {
   const en = input.locale === 'en';
   const L = TEXT[en ? 'en' : 'zh'];
   const state = input.authorization.state ?? '';
-  const redirectUri = new URL(input.authorization.authUrl).searchParams.get('redirect_uri') ?? '';
-  const loopback = input.authorization.flow === 'authorization_code' && redirectUri.startsWith('http://127.0.0.1:');
+  const loopback = isLoopbackAuthorization(input.authorization);
   const terminal = input.terminal;
   const elements: unknown[] = [
     { tag: 'markdown', content: `${L.purpose(input.botName)}\n\n**${L.scopes}：**\n${input.authorization.scopes.map(scope => `- ${scopeLabel(scope, input.locale)}\n  \`${scope}\``).join('\n')}` },
@@ -202,7 +264,10 @@ interface CardRecord {
   recoveryHandler?: UserAuthorizationCardRecoveryHandler;
   continuationStatus?: 'pending' | 'done';
   restarting?: Promise<boolean>;
+  submitting?: Promise<unknown>;
+  loopbacking?: Promise<void>;
   terminal?: Terminal;
+  settledAt?: number;
   error?: string;
   timer?: ReturnType<typeof setTimeout>;
   polling?: boolean;
@@ -215,7 +280,37 @@ const recoveredRecords = new Map<string, Promise<CardRecord>>();
 const recoveryCompletions = new Map<string, Promise<void>>();
 const RECOVERY_COMPLETION_RETRY_BASE_MS = 1_000;
 const RECOVERY_COMPLETION_MAX_ATTEMPTS = 5;
+const MAX_TERMINAL_CARD_RECORDS = 500;
+const TERMINAL_SUCCESS_TTL_MS = 10 * 60 * 1_000;
+const TERMINAL_RETRYABLE_TTL_MS = 24 * 60 * 60 * 1_000;
 let resetGeneration = 0;
+
+function pruneTerminalCards(now = Date.now(), preserve?: CardRecord): void {
+  const terminalEntries: Array<[string, CardRecord]> = [];
+  for (const [key, entry] of cards.entries()) {
+    if (!entry.terminal || entry === preserve || entry.restarting || entry.submitting || entry.loopbacking) continue;
+    const ttl = entry.terminal.kind === 'success' ? TERMINAL_SUCCESS_TTL_MS : TERMINAL_RETRYABLE_TTL_MS;
+    if (entry.settledAt !== undefined && now - entry.settledAt >= ttl) {
+      cards.delete(key);
+      continue;
+    }
+    terminalEntries.push([key, entry]);
+  }
+  const cap = preserve?.terminal ? Math.max(0, MAX_TERMINAL_CARD_RECORDS - 1) : MAX_TERMINAL_CARD_RECORDS;
+  if (terminalEntries.length <= cap) return;
+  terminalEntries.sort(([, a], [, b]) => {
+    const aSuccess = a.terminal?.kind === 'success' ? 0 : 1;
+    const bSuccess = b.terminal?.kind === 'success' ? 0 : 1;
+    if (aSuccess !== bSuccess) return aSuccess - bSuccess;
+    return (a.settledAt ?? 0) - (b.settledAt ?? 0);
+  });
+  let excess = terminalEntries.length - cap;
+  for (const [key] of terminalEntries) {
+    if (excess <= 0) break;
+    cards.delete(key);
+    excess -= 1;
+  }
+}
 
 function recoveryBinding(record: CardRecord, status: 'active' | 'success' = 'active'): UserAuthorizationCardRecoveryBinding | null {
   if (!record.recoveryId || !record.recovery || !record.authorization.state) return null;
@@ -244,6 +339,7 @@ function recoveryBinding(record: CardRecord, status: 'active' | 'success' = 'act
 }
 
 function persistRecovery(record: CardRecord, status: 'active' | 'success' = 'active'): void {
+  if (!record.messageId) return;
   const binding = recoveryBinding(record, status);
   if (!binding) return;
   try { writeUserAuthorizationCardRecovery(binding); }
@@ -320,9 +416,22 @@ function cardJson(record: CardRecord): string {
 async function patchRecord(record: CardRecord): Promise<void> {
   if (record.disposed || !record.messageId) return;
   if (record.delivery === 'ephemeral' && record.chatId) {
-    await deleteEphemeralCard(record.appId, record.messageId);
-    if (record.disposed) return;
-    record.messageId = await sendEphemeralCard(record.appId, record.chatId, record.openId, cardJson(record));
+    const expectedAuthorization = record.authorization;
+    const previousMessageId = record.messageId;
+    await deleteEphemeralCard(record.appId, previousMessageId);
+    if (record.authorization === expectedAuthorization && record.messageId === previousMessageId) {
+      record.messageId = '';
+    }
+    if (record.disposed || record.authorization !== expectedAuthorization) return;
+    const nextMessageId = await sendEphemeralCard(record.appId, record.chatId, record.openId, cardJson(record));
+    if (record.disposed || record.authorization !== expectedAuthorization) {
+      if (nextMessageId) {
+        try { await deleteEphemeralCard(record.appId, nextMessageId); }
+        catch (error) { logger.warn(`[user-oauth-card] orphan ephemeral cleanup failed: ${redactForLog(error)}`); }
+      }
+      return;
+    }
+    record.messageId = nextMessageId;
   } else if (record.delivery === 'dm' || record.delivery === 'inline') {
     await updateMessage(record.appId, record.messageId, cardJson(record));
   }
@@ -350,7 +459,12 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
   // active-membership in finally.
   const settledAuthorization = record.authorization;
   record.terminal = terminal;
+  record.settledAt = Date.now();
   record.error = undefined;
+  if (terminal.kind === 'success') {
+    record.restart = undefined;
+    record.isCurrent = undefined;
+  }
   stop(record);
   // Keep the record in activeRecords until the terminal patch finishes. A
   // stateless card is absent from `cards`, so deleting it before the patch
@@ -370,7 +484,10 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
       void runRecoveryCompletion(completedBinding, record.recoveryHandler, record);
     }
   } finally {
-    if (record.authorization === settledAuthorization) activeRecords.delete(record);
+    if (record.authorization === settledAuthorization) {
+      activeRecords.delete(record);
+      pruneTerminalCards(Date.now(), record);
+    }
   }
 }
 
@@ -555,6 +672,7 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
     if (input.authorization.state) cards.set(input.authorization.state, record);
     if (deliveredCard) persistRecovery(record);
     schedule(record);
+    pruneTerminalCards(Date.now(), record);
   }
   return { delivery, ...(record.messageId ? { messageId: record.messageId } : {}) };
 }
@@ -578,15 +696,20 @@ function denied(record?: CardRecord) {
 /** Business fields allowed on the authorization card callback value. */
 const CARD_ACTION_VALUE_KEYS = ['action', 'state', 'card_nonce', 'card_id'] as const;
 
-type ActionValueGate = 'ok' | 'unexpected_value_key' | 'invalid_marker_value';
+type ActionValueGate =
+  | 'ok'
+  | 'unexpected_value_key'
+  | 'invalid_marker_value'
+  | 'invalid_field_value'
+  | 'invalid_nonce';
 
 /**
  * Strict callback-value gate. The egress marker `__bm_cb` is the only extra
  * key botmux itself adds: it is accepted solely with the genuine stamp value
  * (`1` / Feishu-stringified `'1'`, or absent). Every other unknown key
- * (scopes/open_id/app_id/…) or a non-canonical marker value is rejected.
- * Self-contained: a non-plain-object / array / null payload is rejected even
- * though the production dispatcher normalizes those away before this point.
+ * (scopes/open_id/app_id/…), malformed field type, or mismatched `card_nonce`
+ * is rejected. Self-contained: a non-plain-object / array / null payload is
+ * rejected even though the production dispatcher normalizes those away first.
  */
 function checkActionValue(value: unknown): ActionValueGate {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'unexpected_value_key';
@@ -598,6 +721,22 @@ function checkActionValue(value: unknown): ActionValueGate {
       continue;
     }
     return 'unexpected_value_key';
+  }
+  if (typeof record.action !== 'string' || !record.action.trim() || record.action !== record.action.trim()) {
+    return 'invalid_field_value';
+  }
+  if (typeof record.state !== 'string' || !record.state.trim() || record.state !== record.state.trim()) {
+    return 'invalid_field_value';
+  }
+  if (Object.prototype.hasOwnProperty.call(record, 'card_id')) {
+    if (typeof record.card_id !== 'string' || !record.card_id.trim() || record.card_id !== record.card_id.trim()) {
+      return 'invalid_field_value';
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(record, 'card_nonce')) {
+    if (typeof record.card_nonce !== 'string' || record.card_nonce !== `${record.action}:${record.state}`) {
+      return 'invalid_nonce';
+    }
   }
   return 'ok';
 }
@@ -618,16 +757,55 @@ function owns(record: CardRecord | undefined, appId: string, openId: string | un
 function rebind(record: CardRecord, authorization: UserAuthorizationRequest, rebindSessionRequest = true): void {
   if (record.disposed) return;
   const previous = record.authorization.state;
-  stop(record);
+  // Rebind sessionAuthRequests before stopping the active watcher or mutating
+  // `cards`/`record` so a throw leaves the existing authorization intact.
   if (previous && rebindSessionRequest) sessionAuthRequests.rebindAuthorizationState(previous, authorization);
+  stop(record);
   if (previous) cards.delete(previous);
   record.authorization = authorization;
   record.expiresAt = Date.now() + authorization.expiresIn * 1_000;
   record.terminal = undefined;
+  record.settledAt = undefined;
   record.error = undefined;
+  record.submitting = undefined;
   if (authorization.state) cards.set(authorization.state, record);
   persistRecovery(record);
   schedule(record);
+  pruneTerminalCards(Date.now(), record);
+}
+
+async function loopbackRecord(record: CardRecord, expectedState: string): Promise<void> {
+  const previous = record.authorization;
+  const issue = async (): Promise<void> => {
+    if (record.disposed || record.terminal || record.error || record.authorization !== previous) {
+      throw new Error('authorization generation changed');
+    }
+    if (record.recoveryId) {
+      if (!recoveryMatchesRecord(readUserAuthorizationCardRecovery(record.recoveryId), record)) {
+        throw new Error('authorization card recovery generation changed');
+      }
+      if (record.isCurrent?.() === false) {
+        throw new Error('authorization origin changed');
+      }
+    }
+    const replacement = reissueAuthorizationCodeWithLoopback(expectedState, record.isCurrent);
+    if (record.disposed || record.authorization !== previous) {
+      throw new Error('authorization generation changed');
+    }
+    if (!replacement.state || replacement.state === expectedState) {
+      throw new Error('authorization request has invalid state');
+    }
+    rebind(record, replacement);
+  };
+  const pending = record.recoveryId
+    ? withUserAuthorizationCardRecoveryLock(record.recoveryId, issue)
+    : issue();
+  record.loopbacking = pending;
+  try {
+    await pending;
+  } finally {
+    if (record.loopbacking === pending) record.loopbacking = undefined;
+  }
 }
 
 function restartRecord(record: CardRecord): Promise<boolean> {
@@ -657,7 +835,7 @@ function restartRecord(record: CardRecord): Promise<boolean> {
     if (record.recoveryId && record.isCurrent?.() === false) throw new Error('authorization origin changed');
     const replacement = await record.restart!(previous, record.delivery);
     if (record.disposed) throw new Error('authorization card disposed');
-    if (!replacement.state) throw new Error('authorization request has no state');
+    if (!replacement.state || replacement.state === previous.state) throw new Error('authorization request has no state');
     if (record.authorization !== previous) throw new Error('authorization generation changed');
     // IPC restart installs a fresh tracker itself: the previous request may
     // already have reached TTL and disappeared. Loopback, by contrast,
@@ -743,6 +921,7 @@ function recoverRecord(input: { cardId: string; state: string; appId: string; op
     const record = recordFromRecovery(binding, authorization, handler, binding.expiresAt);
     cards.set(binding.state, record);
     schedule(record);
+    pruneTerminalCards(Date.now(), record);
     return record;
   });
   recoveredRecords.set(input.cardId, pending);
@@ -773,6 +952,7 @@ export function restoreUserAuthorizationCards(): number {
       const record = recordFromRecovery(binding, authorization, handler, binding.expiresAt);
       cards.set(binding.state, record);
       schedule(record);
+      pruneTerminalCards(Date.now(), record);
       restored += 1;
     } catch {
       // A stale owner/policy or an unreadable grant remains denied. Other bots'
@@ -821,13 +1001,24 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
   }
   const L = TEXT[current.locale === 'en' ? 'en' : 'zh'];
   if (action === USER_OAUTH_LOOPBACK_ACTION) {
+    if (current.error) {
+      logActionDenied(larkAppId, action, 'card_in_error_state');
+      return denied(current);
+    }
+    if (current.restarting || current.submitting || current.loopbacking) {
+      logActionDenied(larkAppId, action, 'action_in_flight');
+      return denied(current);
+    }
     if (current.authorization.flow !== 'authorization_code') {
       logActionDenied(larkAppId, action, 'loopback_flow_mismatch');
       return denied(current);
     }
+    if (isLoopbackAuthorization(current.authorization)) {
+      logActionDenied(larkAppId, action, 'already_loopback');
+      return denied(current);
+    }
     try {
-      const replacement = reissueAuthorizationCodeWithLoopback(state, current.isCurrent);
-      rebind(current, replacement);
+      await loopbackRecord(current, state);
       return { toast: { type: 'success', content: L.switched }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
     } catch (error) {
       logActionDenied(larkAppId, action, `loopback_failed:${redactForLog(error)}`);
@@ -835,6 +1026,10 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
     }
   }
   if (action === USER_OAUTH_RESTART_ACTION) {
+    if (current.loopbacking) {
+      logActionDenied(larkAppId, action, 'action_in_flight');
+      return denied(current);
+    }
     if (!current.restart) {
       logActionDenied(larkAppId, action, 'restart_unavailable');
       return denied(current);
@@ -847,38 +1042,83 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
       return denied(current);
     }
   }
-  const pasted = data.action?.form_value?.[USER_OAUTH_CALLBACK_FIELD];
-  if (typeof pasted !== 'string' || !isCallbackUrl(pasted)) {
-    logActionDenied(larkAppId, action, 'callback_url_invalid');
-    return { toast: { type: 'error', content: L.invalid } };
-  }
-  let pastedState = '';
-  try { pastedState = new URL(pasted.trim()).searchParams.get('state') ?? ''; } catch { /* rejected below */ }
-  if (pastedState !== state) {
-    logActionDenied(larkAppId, action, 'callback_state_mismatch');
-    return { toast: { type: 'error', content: L.invalid } };
-  }
-  const result = await consumeBoundBotOAuthCallback(pasted.trim(), current.appId, handleCallbackUrlDetailed);
-  // Reset landed during the callback exchange: do not run the extra poll (its
-  // mock implementation can reconfigure shared mocks) or settle the dead card.
-  if (current.disposed) {
-    logActionDenied(larkAppId, action, 'card_disposed');
+  if (current.error) {
+    logActionDenied(larkAppId, action, 'card_in_error_state');
     return denied(current);
   }
-  if (!result || !result.message.startsWith('✅')) {
-    logActionDenied(larkAppId, action, 'callback_exchange_rejected');
-    current.error = result?.message ?? L.invalid;
-    return { toast: { type: 'error', content: current.error }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
+  if (current.restarting || current.loopbacking || current.submitting) {
+    logActionDenied(larkAppId, action, current.submitting ? 'submit_in_flight' : 'action_in_flight');
+    return denied(current);
   }
-  const polled = await current.authorization.poll();
-  if (polled.status === 'ready') {
-    await settle(current, { kind: 'success', ...(result.warning ? { detail: result.warning } : {}) }, false);
-  } else if (polled.status === 'failed') {
-    await settle(current, terminalFor(polled), false);
-  } else {
-    await settle(current, { kind: 'failed', detail: L.mismatch }, false);
+  if (current.authorization.flow !== 'authorization_code') {
+    logActionDenied(larkAppId, action, 'submit_flow_mismatch');
+    return denied(current);
   }
-  return { toast: { type: 'success', content: L.submitted }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
+  const validatedUrl = validateSubmittedCallbackUrl(
+    data.action?.form_value?.[USER_OAUTH_CALLBACK_FIELD],
+    state,
+    current.authorization,
+  );
+  if (!validatedUrl.ok) {
+    logActionDenied(larkAppId, action, validatedUrl.reason);
+    return { toast: { type: 'error', content: L.invalid } };
+  }
+  const submittedAuth = current.authorization;
+  const liveTerminal = (): Terminal | undefined => current.terminal;
+  const runSubmit = async (): Promise<any> => {
+    const result = await consumeBoundBotOAuthCallback(validatedUrl.url, current.appId, handleCallbackUrlDetailed);
+    // Reset, rebind, or terminal convergence landed during the callback exchange:
+    // never overwrite a newer generation or an already-settled terminal card.
+    if (current.disposed || current.authorization !== submittedAuth) {
+      logActionDenied(larkAppId, action, current.disposed ? 'card_disposed' : 'authorization_generation_changed');
+      return denied(current);
+    }
+    const terminalAfterExchange = liveTerminal();
+    if (terminalAfterExchange) {
+      if (terminalAfterExchange.kind === 'success') {
+        return { toast: { type: 'success', content: L.submitted }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
+      }
+      logActionDenied(larkAppId, action, 'terminal_action_denied');
+      return denied(current);
+    }
+    if (!result || !result.message.startsWith('✅')) {
+      logActionDenied(larkAppId, action, 'callback_exchange_rejected');
+      current.error = result?.message ?? L.invalid;
+      return { toast: { type: 'error', content: current.error }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
+    }
+    const polled = await submittedAuth.poll();
+    if (current.disposed || current.authorization !== submittedAuth) {
+      logActionDenied(larkAppId, action, current.disposed ? 'card_disposed' : 'authorization_generation_changed');
+      return denied(current);
+    }
+    const terminalAfterPoll = liveTerminal();
+    if (terminalAfterPoll) {
+      if (terminalAfterPoll.kind === 'success') {
+        return { toast: { type: 'success', content: L.submitted }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
+      }
+      logActionDenied(larkAppId, action, 'terminal_action_denied');
+      return denied(current);
+    }
+    if (polled.status === 'ready') {
+      await settle(current, { kind: 'success', ...(result.warning ? { detail: result.warning } : {}) }, false);
+    } else if (polled.status === 'failed') {
+      await settle(current, terminalFor(polled), false);
+    } else {
+      await settle(current, { kind: 'failed', detail: L.mismatch }, false);
+    }
+    if (current.disposed || current.authorization !== submittedAuth) {
+      logActionDenied(larkAppId, action, current.disposed ? 'card_disposed' : 'authorization_generation_changed');
+      return denied(current);
+    }
+    return { toast: { type: 'success', content: L.submitted }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
+  };
+  const pending = runSubmit();
+  current.submitting = pending;
+  try {
+    return await pending;
+  } finally {
+    if (current.submitting === pending) current.submitting = undefined;
+  }
 }
 
 /** Test isolation only: stop every card watcher and discard message bindings. */
