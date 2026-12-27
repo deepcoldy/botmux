@@ -97,7 +97,7 @@ describe('screen capacity no-op: real SQLite authority and interleavings', () =>
     meter.begin('projection-repair'); expect(observe(f, 'working', 1)).toBe(false); const sql = meter.end();
     expect(durableRow(f.a).executionCapacity).toEqual(f.a.executionCapacity);
     expect(durableRow(f.a).executionCapacity.reason).toBeUndefined(); expect(record(f.a)).toEqual(old);
-    expect(sql.counts.fullSessionScans).toBe(1); expect(sql.counts.sessionUpdates).toBe(1);
+    expect(sql.counts.fullSessionScans).toBe(0); expect(sql.counts.sessionUpdates).toBe(1);
     evidence('projection-repair', sql);
   });
   it('terminal invalidates a prior zero-background observation; subsequent same-status and idle frames preserve FIFO and pending-input gate', () => {
@@ -180,7 +180,7 @@ describe('screen capacity no-op: real SQLite authority and interleavings', () =>
     expect(() => transact()).toThrow(/screen-batch-fault/); expect(snapshot()).toEqual(before);
     expect(f.a.executionCapacity).toEqual(cachedA); expect(f.b.executionCapacity).toEqual(cachedB);
     native.exec('DROP TRIGGER screen_batch_fault'); meter.begin('batch-retry'); expect(transact()?.request.turnId).toBe('older'); const sql = meter.end();
-    expect(sql.counts.begins).toBe(1); expect(sql.counts.fullSessionScans).toBe(1); expect(sql.counts.capacityUpserts).toBeGreaterThanOrEqual(1);
+    expect(sql.counts.begins).toBe(1); expect(sql.counts.fullSessionScans).toBe(0); expect(sql.counts.capacityUpserts).toBeGreaterThanOrEqual(1);
     expect(record(f.a).token).toBeUndefined(); expect(record(f.a).history).toHaveLength(1); expect(record(f.b).token).toBeTruthy(); expect(record(f.c).pending).toHaveLength(1); evidence('batch-retry', sql);
   });
   it('no-op observations still reject displaced receiver occupancy and invalid CAS revision', () => {

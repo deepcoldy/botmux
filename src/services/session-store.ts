@@ -4500,18 +4500,201 @@ let executionCapacityBatch: {
   botId: string; state: ExecutionCapacityState; rows: Map<string, Session>;
 } | undefined;
 
+const capacityRecordSessionsStmtByDb = new WeakMap<DatabaseSyncLike, SqliteStatementLike>();
+
+function selectCapacityRecordSessions(db: DatabaseSyncLike): Array<{ session_id: string; row: string }> {
+  let stmt = capacityRecordSessionsStmtByDb.get(db);
+  if (!stmt) {
+    stmt = db.prepare(
+      'SELECT s.session_id, s.row FROM execution_capacity_records r CROSS JOIN sessions s ON s.session_id = r.session_id',
+    );
+    capacityRecordSessionsStmtByDb.set(db, stmt);
+  }
+  return stmt.all() as Array<{ session_id: string; row: string }>;
+}
+
+/**
+ * Lazy point-lookup `Map<string, Session>` backed by the owning SQLite store
+ * inside a `mutateExecutionCapacity` write transaction.
+ *
+ * - Point operations (`get`, `has`, `set`, `delete`) resolve only the requested
+ *   key via `selectRow.get(key)` and never scan unrelated historical sessions.
+ * - Full-map operations (`keys`, `values`, `entries`, `forEach`,
+ *   `[Symbol.iterator]`, `size`) lazily hydrate the remaining rows once so the
+ *   complete `Map` contract remains compatible while preserving already-loaded,
+ *   modified, or deleted entries.
+ * - `collectChangedRows()` inspects only materialized entries without forcing
+ *   full-table hydration.
+ */
+class LazySessionStoreMap extends Map<string, Session> {
+  private readonly store: OwnSqliteStore;
+  private readonly loadedKeys = new Set<string>();
+  private readonly before = new Map<string, string | undefined>();
+  private readonly beforeCaptured = new Set<string>();
+  private readonly dirtyKeys = new Set<string>();
+  private readonly deletedKeys = new Set<string>();
+  private hydratedAll = false;
+  private dbFullyScanned = false;
+
+  constructor(store: OwnSqliteStore) {
+    super();
+    this.store = store;
+  }
+
+  /** Seed an already-fetched row (or known absence) from the same transaction
+   *  so subsequent point lookups avoid a duplicate SQLite read. */
+  seedLoaded(key: string, row: Session | undefined): void {
+    if (this.loadedKeys.has(key)) return;
+    this.loadedKeys.add(key);
+    this.beforeCaptured.add(key);
+    if (row) {
+      this.before.set(key, JSON.stringify(row.executionCapacity));
+      super.set(key, row);
+    } else {
+      this.before.set(key, undefined);
+    }
+  }
+
+  private ensureLoaded(key: string): void {
+    if (this.hydratedAll || this.loadedKeys.has(key)) return;
+    const hit = this.store.selectRow.get(key) as { row: string } | undefined;
+    // A corrupt row must fail closed, not disappear from a capacity decision.
+    const row = hit ? parseSessionRow(hit.row) : undefined;
+    this.loadedKeys.add(key);
+    if (!this.beforeCaptured.has(key)) {
+      this.beforeCaptured.add(key);
+      this.before.set(key, row ? JSON.stringify(row.executionCapacity) : undefined);
+    }
+    if (row && !this.deletedKeys.has(key)) {
+      super.set(key, row);
+    }
+  }
+
+  private captureBeforeIfNeeded(key: string): void {
+    if (this.beforeCaptured.has(key)) return;
+    if (this.dbFullyScanned) {
+      this.beforeCaptured.add(key);
+      this.before.set(key, undefined);
+      return;
+    }
+    const hit = this.store.selectRow.get(key) as { row: string } | undefined;
+    const row = hit ? parseSessionRow(hit.row) : undefined;
+    this.beforeCaptured.add(key);
+    this.before.set(key, row ? JSON.stringify(row.executionCapacity) : undefined);
+  }
+
+  private hydrateAll(): void {
+    if (this.hydratedAll) return;
+    const allEntries = this.store.selectAll.all() as { session_id: string; row: string }[];
+    for (const entry of allEntries) {
+      const id = entry.session_id;
+      if (this.loadedKeys.has(id)) continue;
+      // A corrupt row must fail closed, not disappear from a capacity count.
+      const row = parseSessionRow(entry.row);
+      this.loadedKeys.add(id);
+      if (!this.beforeCaptured.has(id)) {
+        this.beforeCaptured.add(id);
+        this.before.set(id, JSON.stringify(row.executionCapacity));
+      }
+      if (!this.deletedKeys.has(id)) {
+        super.set(id, row);
+      }
+    }
+    this.hydratedAll = true;
+    this.dbFullyScanned = true;
+  }
+
+  override get(key: string): Session | undefined {
+    this.ensureLoaded(key);
+    return super.get(key);
+  }
+
+  override has(key: string): boolean {
+    this.ensureLoaded(key);
+    return super.has(key);
+  }
+
+  override set(key: string, value: Session): this {
+    this.captureBeforeIfNeeded(key);
+    this.loadedKeys.add(key);
+    this.deletedKeys.delete(key);
+    this.dirtyKeys.add(key);
+    return super.set(key, value);
+  }
+
+  override delete(key: string): boolean {
+    this.ensureLoaded(key);
+    this.deletedKeys.add(key);
+    this.dirtyKeys.delete(key);
+    return super.delete(key);
+  }
+
+  override clear(): void {
+    this.hydratedAll = true;
+    this.dirtyKeys.clear();
+    super.clear();
+  }
+
+  override get size(): number {
+    this.hydrateAll();
+    return super.size;
+  }
+
+  override keys(): MapIterator<string> {
+    this.hydrateAll();
+    return super.keys();
+  }
+
+  override values(): MapIterator<Session> {
+    this.hydrateAll();
+    return super.values();
+  }
+
+  override entries(): MapIterator<[string, Session]> {
+    this.hydrateAll();
+    return super.entries();
+  }
+
+  override [Symbol.iterator](): MapIterator<[string, Session]> {
+    this.hydrateAll();
+    return super[Symbol.iterator]();
+  }
+
+  override forEach(
+    callbackfn: (value: Session, key: string, map: Map<string, Session>) => void,
+    thisArg?: unknown,
+  ): void {
+    this.hydrateAll();
+    super.forEach(callbackfn, thisArg);
+  }
+
+  /** Collect only materialized rows whose `executionCapacity` projection changed,
+   *  without forcing `hydrateAll()`. */
+  collectChangedRows(): Array<[string, Session]> {
+    const changed: Array<[string, Session]> = [];
+    for (const [id, row] of super.entries()) {
+      if (this.deletedKeys.has(id)) continue;
+      if (JSON.stringify(row.executionCapacity) !== this.before.get(id)) {
+        changed.push([id, row]);
+      }
+    }
+    return changed;
+  }
+}
+
 /** One Bot tick shares one fresh ledger/session snapshot and one commit.
  * The callback must contain decisions only, never asynchronous or external I/O. */
 export function runExecutionCapacityHousekeeping<T>(botId: string, decide: () => T): T {
   if (executionCapacityBatch) throw new Error('nested execution capacity housekeeping');
-  return mutateExecutionCapacity(botId, (state, rows) => {
+  return mutateExecutionCapacityInternal(botId, (state, rows) => {
     executionCapacityBatch = { botId, state, rows };
     try { return decide(); } finally { executionCapacityBatch = undefined; }
-  });
+  }, undefined, { preloadCapacityRecords: true });
 }
 
-/** A single per-Bot durable authority; SELECT all participating rows, decision,
- * queue order and reservation publication happen under one BEGIN IMMEDIATE.
+/** A single per-Bot durable authority; participating rows are loaded lazily on
+ * demand under one BEGIN IMMEDIATE so decision, queue order and reservation
+ * publication remain atomic without deserializing unrelated historical sessions.
  * No process-cache count or asynchronous fork can race this reservation. */
 export function mutateExecutionCapacity<T>(
   botId: string,
@@ -4523,6 +4706,19 @@ export function mutateExecutionCapacity<T>(
      * occupancy-checked transaction. Never use a cached screen tuple here. */
     matches(state: Readonly<ExecutionCapacityState>, row: Readonly<Session>): boolean;
   },
+): T {
+  return mutateExecutionCapacityInternal(botId, mutate, unchanged);
+}
+
+function mutateExecutionCapacityInternal<T>(
+  botId: string,
+  mutate: (state: ExecutionCapacityState, fresh: Map<string, Session>) => T,
+  unchanged?: {
+    sessionId: string;
+    result: T;
+    matches(state: Readonly<ExecutionCapacityState>, row: Readonly<Session>): boolean;
+  },
+  options?: { preloadCapacityRecords?: boolean },
 ): T {
   if (executionCapacityBatch) {
     if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
@@ -4546,10 +4742,12 @@ export function mutateExecutionCapacity<T>(
       const revision = record.revision ?? 0;
       if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid execution capacity CAS revision');
     }
+    let preloadedUnchanged: { sessionId: string; row: Session | undefined } | undefined;
     if (unchanged) {
-      const entry = store.db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(unchanged.sessionId) as { row: string } | undefined;
+      const entry = store.selectRow.get(unchanged.sessionId) as { row: string } | undefined;
       const row = entry ? parseSessionRow(entry.row) : undefined;
       if (row?.sessionId === unchanged.sessionId && unchanged.matches(state, row)) return unchanged.result;
+      preloadedUnchanged = { sessionId: unchanged.sessionId, row };
     }
     const recordBefore = new Map(Object.entries(state.records).map(([id, record]) => [
       id,
@@ -4559,13 +4757,21 @@ export function mutateExecutionCapacity<T>(
         revision: record.revision ?? 0,
       },
     ] as const));
-    const rows = new Map<string, Session>();
-    const before = new Map<string, string>();
-    for (const entry of store.selectAll.all() as { session_id: string; row: string }[]) {
-      // A corrupt row must fail closed, not disappear from a capacity count.
-      const row = parseSessionRow(entry.row);
-      rows.set(entry.session_id, row);
-      before.set(entry.session_id, JSON.stringify(row.executionCapacity));
+    const rows = new LazySessionStoreMap(store);
+    if (preloadedUnchanged) {
+      rows.seedLoaded(preloadedUnchanged.sessionId, preloadedUnchanged.row);
+    }
+    if (options?.preloadCapacityRecords) {
+      const recordIds = Object.keys(state.records);
+      if (recordIds.length > 0) {
+        for (const entry of selectCapacityRecordSessions(store.db)) {
+          // A corrupt row must fail closed, not disappear from a capacity count.
+          rows.seedLoaded(entry.session_id, parseSessionRow(entry.row));
+        }
+        for (const id of recordIds) {
+          rows.seedLoaded(id, undefined);
+        }
+      }
     }
     const outcome = mutate(state, rows);
     const dirtyRecords = new Map<string, { record: ExecutionCapacityRecord; recordJson: string; historyChanged: boolean }>();
@@ -4588,7 +4794,7 @@ export function mutateExecutionCapacity<T>(
     }
     // Validate the complete transaction result before either ledger or Session projections commit.
     validateExecutionCapacityState(state, botId);
-    for (const [id, row] of rows) if (JSON.stringify(row.executionCapacity) !== before.get(id)) {
+    for (const [id, row] of rows.collectChangedRows()) {
       persistRow(row, { executionCapacityWrite: true });
       changed.set(id, row);
     }

@@ -158,7 +158,7 @@ describe('shared wake and subject lifecycle', () => {
     await vi.advanceTimersByTimeAsync(0); const frame = meter.end();
     snapshot('IC-COST-COALESCE', { frame });
     expect(frame.counts.begins).toBe(1); expect(frame.counts.commits).toBe(1);
-    expect(frame.counts.fullSessionScans).toBe(1); expect(frame.counts.fullSessionRows).toBe(35);
+    expect(frame.counts.fullSessionScans).toBe(0); expect(frame.counts.fullSessionRows).toBe(0);
     expect(frame.counts.capacityUpserts).toBe(0); expect(external.spawn).toHaveBeenCalledTimes(1);
   });
   it('IC-COST-ABORT-CLEANUP: abort commits native cancellation and unregisters every subject before the next timer', async () => {
