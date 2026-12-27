@@ -2424,6 +2424,7 @@ export const en: Record<keyof typeof zh, string> = {
   'groups.chatPolicyCleared': 'Group overrides cleared; inheriting bot defaults',
   'groups.chatPolicyClear': 'Clear group overrides (inherit all)',
   'groups.chatPolicySessionGroupBlocked': 'Session groups (DM-backed groups) cannot configure group free-talk policies; they keep strict DM owner isolation.',
+  'groups.chatPolicyWouldOpenBot': 'Cannot clear or revert the last free-talk rule: this bot has no allowedUsers admin or other restriction anchor, so clearing it would open admin operations to everyone. Add at least one admin to allowedUsers first.',
   'groups.chatPolicyLegacyWholeChatNote': 'Note: this chat is also in legacy allowedChatGroups (kept read-only, not modified by this setting).',
   'groups.chatPolicyOncallNote': 'Note: this chat has an Oncall binding; existing Oncall talk admission remains active.',
   'groups.chatPolicyBreakerNote': 'Independent anti-runaway circuit breaker (BotLoopBreaker): {breaker}. Controls this receiving bot only; independently deployed peer bots follow their own policies.',

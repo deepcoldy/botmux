@@ -2428,6 +2428,7 @@ export const zh = {
   'groups.chatPolicyCleared': '已清除本群覆盖，恢复继承 Bot 默认',
   'groups.chatPolicyClear': '清除本群覆盖（全部继承）',
   'groups.chatPolicySessionGroupBlocked': '会话群（私聊转群）不支持设置群内自由对话策略，沿用私聊主人隔离规则。',
+  'groups.chatPolicyWouldOpenBot': '不能清除或关闭最后一条自由对话规则：当前 Bot 未配置管理员名单（allowedUsers）或其他访问限制锚点，清空后会导致管理权限对所有人开放。请先在 allowedUsers 中配置至少一位管理员。',
   'groups.chatPolicyLegacyWholeChatNote': '说明：本群同时在旧版「整群授权（allowedChatGroups）」名单中（只读保留，未被覆盖）。',
   'groups.chatPolicyOncallNote': '说明：本群已绑定 Oncall，原有 Oncall 对话放行仍独立生效。',
   'groups.chatPolicyBreakerNote': '防失控硬熔断（BotLoopBreaker）独立生效：{breaker}；本设置仅控制当前接收 Bot，独立部署的对端机器人由其自身配置决定。',

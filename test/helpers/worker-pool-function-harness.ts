@@ -43,6 +43,7 @@ import {
   recordBotRoundEffectiveReplyIfTracked,
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../../src/services/bot-round-guard.js';
+import { evaluateBotTalk } from '../../src/im/lark/event-dispatcher.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
@@ -180,6 +181,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   }
   if (key === 'releaseBotRoundAdmittedTurn') {
     return scope[key] ??= loadWorkerPoolFunction('releaseBotRoundAdmittedTurn', scope);
+  }
+  if (key === 'evaluateBotTalk') {
+    return scope[key] ?? evaluateBotTalk;
   }
   // PR #5546 owner-identity final delivery: sliced deliverFinalOutput erases the
   // module imports, so wire the real decision/transport/error bindings. Fixtures

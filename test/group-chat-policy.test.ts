@@ -43,7 +43,9 @@ import {
 } from '../src/bot-registry.js';
 import { checkAllowedChatGroupsConfig } from '../src/services/allowed-chat-groups.js';
 import { logger } from '../src/utils/logger.js';
-import { coerceConfigValue, findConfigField } from '../src/services/bot-config-store.js';
+import { applyConfigField, coerceConfigValue, findConfigField } from '../src/services/bot-config-store.js';
+import { addGlobalGrant, removeGlobalGrant } from '../src/services/grant-store.js';
+import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import {
   getBotGroupChatPolicy,
   getChatGroupChatPolicyState,
@@ -420,5 +422,100 @@ describe('group-chat-policy-store persistence & hot updates', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('Supp 1 (review 6520951393): refuses clearing or reverting the last free-talk anchor across bot default, per-chat override, /config applyConfigField, and concurrent global grant removal', async () => {
+    // Seed a restricted bot whose ONLY restriction anchor is groupChatPolicy / chatGroupChatPolicies
+    // (empty allowedUsers, allowedChatGroups, ownerOpenId, p2pOpen, globalGrants).
+    const anchorBots = [
+      {
+        name: 'AnchorBotDefault',
+        larkAppId: 'cli_anchor_bot',
+        larkAppSecret: 'sec_1',
+        cliId: 'claude-code',
+        groupChatPolicy: { humans: 'open', bots: 'restricted' },
+      },
+      {
+        name: 'AnchorChatOnly',
+        larkAppId: 'cli_anchor_chat',
+        larkAppSecret: 'sec_2',
+        cliId: 'claude-code',
+        chatGroupChatPolicies: { oc_only: { bots: 'open' } },
+      },
+      {
+        name: 'AnchorTwo',
+        larkAppId: 'cli_anchor_two',
+        larkAppSecret: 'sec_3',
+        cliId: 'claude-code',
+        groupChatPolicy: { humans: 'open' },
+        chatGroupChatPolicies: { oc_extra: { bots: 'open' } },
+      },
+      {
+        name: 'AnchorConcurrent',
+        larkAppId: 'cli_anchor_conc',
+        larkAppSecret: 'sec_4',
+        cliId: 'claude-code',
+        groupChatPolicy: { humans: 'open' },
+      },
+    ];
+    writeFileSync(botsPath, JSON.stringify(anchorBots, null, 2));
+    for (const b of loadBotConfigs()) {
+      registerBot(b);
+      const st = getBot(b.larkAppId);
+      st.config = b;
+      st.resolvedAllowedUsers = [...(b.allowedUsers ?? [])];
+    }
+
+    // Before any edit, strangers CANNOT operate any of these bots!
+    expect(canOperate('cli_anchor_bot', 'ou_stranger')).toBe(false);
+    expect(canOperate('cli_anchor_chat', 'ou_stranger')).toBe(false);
+    expect(canOperate('cli_anchor_two', 'ou_stranger')).toBe(false);
+    expect(canOperate('cli_anchor_conc', 'ou_stranger')).toBe(false);
+
+    // 1) Bot-level default: clear AND revert open -> restricted MUST fail closed (409 would_open_bot)
+    expect(await updateBotGroupChatPolicy('cli_anchor_bot', { clear: true }))
+      .toEqual({ ok: false, reason: 'would_open_bot', status: 409 });
+    expect(await updateBotGroupChatPolicy('cli_anchor_bot', { humans: 'restricted' }))
+      .toEqual({ ok: false, reason: 'would_open_bot', status: 409 });
+    expect(canOperate('cli_anchor_bot', 'ou_stranger')).toBe(false);
+    expect(getBotGroupChatPolicy('cli_anchor_bot')).toMatchObject({ humans: 'open' });
+
+    // 2) `/config groupChatPolicy unset` and replacing with restricted via applyConfigField MUST ALSO fail closed!
+    const spec = findConfigField('groupChatPolicy');
+    expect(spec).toBeDefined();
+    expect(await applyConfigField('cli_anchor_bot', spec!, null)).toEqual({ ok: false, reason: 'would_open_bot' });
+    expect(await applyConfigField('cli_anchor_bot', spec!, { humans: 'restricted', bots: 'restricted' }))
+      .toEqual({ ok: false, reason: 'would_open_bot' });
+    expect(canOperate('cli_anchor_bot', 'ou_stranger')).toBe(false);
+
+    // 3) Per-chat override: clear AND revert bots -> restricted / null MUST fail closed (409 would_open_bot)
+    expect(await updateChatGroupChatPolicy('cli_anchor_chat', 'oc_only', { clear: true }))
+      .toEqual({ ok: false, reason: 'would_open_bot', status: 409 });
+    expect(await updateChatGroupChatPolicy('cli_anchor_chat', 'oc_only', { bots: 'restricted' }))
+      .toEqual({ ok: false, reason: 'would_open_bot', status: 409 });
+    expect(await updateChatGroupChatPolicy('cli_anchor_chat', 'oc_only', { bots: null }))
+      .toEqual({ ok: false, reason: 'would_open_bot', status: 409 });
+    expect(canOperate('cli_anchor_chat', 'ou_stranger')).toBe(false);
+    const savedOnDisk = JSON.parse(readFileSync(botsPath, 'utf8'));
+    expect(savedOnDisk[0].groupChatPolicy).toMatchObject({ humans: 'open' });
+    expect(savedOnDisk[1].chatGroupChatPolicies).toEqual({ oc_only: { bots: 'open' } });
+
+    // 4) Two anchors: clearing ONE succeeds, then clearing the LAST remaining one fails closed!
+    expect((await updateChatGroupChatPolicy('cli_anchor_two', 'oc_extra', { clear: true })).ok).toBe(true);
+    expect(canOperate('cli_anchor_two', 'ou_stranger')).toBe(false);
+    expect(await updateBotGroupChatPolicy('cli_anchor_two', { clear: true }))
+      .toEqual({ ok: false, reason: 'would_open_bot', status: 409 });
+    expect(canOperate('cli_anchor_two', 'ou_stranger')).toBe(false);
+
+    // 5) Concurrent removeGlobalGrant + updateBotGroupChatPolicy({ clear: true }) MUST NEVER leave bot all-open!
+    expect((await addGlobalGrant('cli_anchor_conc', 'ou_global_1')).ok).toBe(true);
+    const [rGrant, rPolicy] = await Promise.all([
+      removeGlobalGrant('cli_anchor_conc', 'ou_global_1'),
+      updateBotGroupChatPolicy('cli_anchor_conc', { clear: true }),
+    ]);
+    // Exactly one succeeds and the second sees it would remove the final anchor and fails closed!
+    expect(Number(rGrant.ok) + Number(rPolicy.ok)).toBe(1);
+    expect(canOperate('cli_anchor_conc', 'ou_stranger')).toBe(false);
+    expect(botHasConfiguredAllowlist(getBot('cli_anchor_conc'))).toBe(true);
   });
 });

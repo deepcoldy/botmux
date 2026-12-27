@@ -14,7 +14,7 @@ import * as Lark from '@larksuiteoapi/node-sdk';
 import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getLarkConnectionHealth } from './transport/connection-health.js';
@@ -35,7 +35,12 @@ import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
-import { getBotRoundGuardStore, releaseBotRoundAdmittedTurnIfTracked } from '../../services/bot-round-guard.js';
+import {
+  BOT_ROUND_GUARD_DB_FILENAME,
+  getBotRoundGuardStore,
+  releaseBotRoundAdmittedTurnIfTracked,
+  type BotRoundTurnLiveness,
+} from '../../services/bot-round-guard.js';
 import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
 import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
@@ -4435,8 +4440,110 @@ function resolveBotRoundPeerName(larkAppId: string, chatId: string, senderOpenId
   return undefined;
 }
 
-function botRoundPeerKeyForSender(senderOpenId?: string, senderAppId?: string): string {
-  return senderOpenId ?? senderAppId ?? 'unknown';
+function resolveVerifiedSiblingAppIdByUnion(
+  larkAppId: string,
+  senderUnionId?: string,
+  dataDir: string = config.session.dataDir,
+): string | undefined {
+  const cleanUnion = (senderUnionId ?? '').trim();
+  if (!cleanUnion) return undefined;
+  const siblingIds = new Set<string>();
+  try {
+    for (const cfg of loadBotConfigsCached()) {
+      const id = (cfg.larkAppId ?? '').trim();
+      if (id && id !== larkAppId && cfg.apiOnly !== true && !isBotEntryDisabled(cfg)) {
+        siblingIds.add(id);
+      }
+    }
+  } catch { /* config file optional in isolated unit tests */ }
+  for (const bot of getAllBots()) {
+    const id = (bot.config.larkAppId ?? '').trim();
+    if (id && id !== larkAppId && bot.config.apiOnly !== true && !isBotEntryDisabled(bot.config)) {
+      siblingIds.add(id);
+    }
+  }
+  let match: string | undefined;
+  for (const id of siblingIds) {
+    if (getBotUnionId(dataDir, id) !== cleanUnion) continue;
+    if (match) return undefined; // ambiguous
+    match = id;
+  }
+  return match;
+}
+
+export interface ResolvedBotRoundPeerIdentity {
+  peerKey: string;
+  legacyPeerKey?: string;
+}
+
+/**
+ * Resolve a stable, canonical round-governance peer key for an inbound bot
+ * sender so `open_id` and `app_id`-only events from the SAME bot share one
+ * round bucket under strictly trusted evidence:
+ *  - Feishu-stamped `senderAppId` (`cli_*`) on the event, OR
+ *  - Auth-grade unique `senderUnionId` match against `bot-union-ids.json`, OR
+ *  - Previously persisted receiver-scoped trusted `(larkAppId, senderOpenId) <-> senderAppId`
+ *    link in SQLite (recorded ONLY when both IDs appeared together on a trusted
+ *    event without any conflicting link).
+ *
+ * NEVER relies on display names, NEVER merges unknown or conflicting senders,
+ * and stays strictly isolated per receiving bot `larkAppId`.
+ */
+export function resolveBotRoundPeerIdentity(input: {
+  larkAppId: string;
+  senderOpenId?: string;
+  senderAppId?: string;
+  senderUnionId?: string;
+  dataDir?: string;
+  persistLink?: boolean;
+}): ResolvedBotRoundPeerIdentity {
+  const dataDir = input.dataDir ?? config.session.dataDir;
+  const cleanOpen = (input.senderOpenId ?? '').trim();
+  const cleanApp = (input.senderAppId ?? '').trim();
+  const cleanUnion = (input.senderUnionId ?? '').trim();
+  const validOpen = cleanOpen.startsWith('ou_') ? cleanOpen : '';
+  const validApp = cleanApp.startsWith('cli_') && cleanApp !== input.larkAppId ? cleanApp : '';
+  const unionApp = resolveVerifiedSiblingAppIdByUnion(input.larkAppId, cleanUnion, dataDir);
+  const dbExists = existsSync(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME));
+  const openStoreIfNeeded = () => (input.persistLink || dbExists ? getBotRoundGuardStore(dataDir) : undefined);
+
+  // Conflict check: Feishu-stamped app_id contradicts verified sibling union_id -> fail closed, do not merge!
+  if (validApp && unionApp && validApp !== unionApp) {
+    return { peerKey: validOpen || validApp || 'unknown' };
+  }
+
+  const authoritativeApp = validApp || unionApp || '';
+  if (authoritativeApp) {
+    if (validOpen) {
+      const store = openStoreIfNeeded();
+      if (store) {
+        const linked = store.recordTrustedPeerLink(input.larkAppId, validOpen, authoritativeApp, cleanUnion || undefined);
+        if (!linked) {
+          // Conflicting prior link on this receiver -> refuse to merge!
+          return { peerKey: validOpen };
+        }
+      }
+      return { peerKey: authoritativeApp, legacyPeerKey: validOpen };
+    }
+    // app_id-only (or union-only) event: check if a unique non-conflicted legacy open_id exists on this receiver.
+    const store = openStoreIfNeeded();
+    const legacyOpen = store?.lookupTrustedPeerOpenId(input.larkAppId, authoritativeApp, cleanUnion || undefined);
+    return {
+      peerKey: authoritativeApp,
+      ...(legacyOpen ? { legacyPeerKey: legacyOpen } : {}),
+    };
+  }
+
+  if (validOpen) {
+    const store = openStoreIfNeeded();
+    const linkedApp = store?.lookupTrustedPeerAppId(input.larkAppId, validOpen, cleanUnion || undefined);
+    if (linkedApp) {
+      return { peerKey: linkedApp, legacyPeerKey: validOpen };
+    }
+    return { peerKey: validOpen };
+  }
+
+  return { peerKey: cleanOpen || cleanApp || 'unknown' };
 }
 
 /**
@@ -4569,6 +4676,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
   chatType: ChatKind;
   rootId: string | undefined;
   peerKey: string;
+  legacyPeerKey?: string;
   peerAppId?: string;
   peerName?: string;
   messageId: string;
@@ -4576,7 +4684,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
   primary: boolean;
   replyInThread: boolean;
   ownerId?: string;
-  isTurnActive?: (triggerMessageId: string) => boolean;
+  isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   onOutcome?: (outcome: BotRoundGuardOutcome) => void;
 }): Promise<boolean> {
   if (input.chatType !== 'group' || !input.chatId || getSessionGroup(input.chatId)) {
@@ -4584,7 +4692,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
     return true;
   }
   const policy = resolveGroupChatPolicy(getBot(input.larkAppId).config, input.chatId).botRounds.effective;
-  if (policy.mode === 'unlimited') {
+  if (policy.mode === 'unlimited' && !existsSync(join(config.session.dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
     input.onOutcome?.({ kind: 'allowed', reason: 'unlimited' });
     return true;
   }
@@ -4598,6 +4706,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
       chatId: input.chatId,
       rootId: input.rootId,
       peerKey: input.peerKey,
+      legacyPeerKey: input.legacyPeerKey,
       peerAppId: input.peerAppId,
       peerName: input.peerName,
       messageId: input.messageId,
@@ -4638,23 +4747,37 @@ export async function admitBotRoundGuardIfNeeded(input: {
       `[bot-round:${input.larkAppId}] paused topic=${result.topicKey.substring(0, 12)} `
       + `after ${result.completedRounds}/${result.budgetRounds} rounds msg=${input.messageId.substring(0, 12)}`,
     );
+    const effectivePeerKey = result.peerKey;
+    const pauseFence = {
+      pauseSeq: result.pauseSeq,
+      ownerId: result.pauseNoticeOwner,
+      token: result.pauseNoticeToken,
+    };
     if (result.sendPauseNotice) {
       if (input.data?.__durableRecovery?.ingressGap === true) {
-        store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
+        store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, pauseFence);
       } else {
         const notice = buildBotRoundPauseNoticeText({
           peerName: result.peerName ?? input.peerName,
-          peerKey: input.peerKey,
+          peerKey: effectivePeerKey,
           limit: result.budgetRounds,
           locale: localeForBot(input.larkAppId),
         });
-        const uuid = `bot-round-pause:${input.larkAppId}:${input.chatId}:${result.topicKey}:${input.peerKey}:${result.pauseSeq}`;
+        const uuid = `bot-round-pause:${input.larkAppId}:${input.chatId}:${result.topicKey}:${effectivePeerKey}:${result.pauseSeq}`;
         try {
-          await replyMessage(input.larkAppId, result.targetMessageId, notice, 'text', result.replyInThread, uuid);
-          store.markPauseNoticeSent(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
+          const receiptId = await replyMessage(input.larkAppId, result.targetMessageId, notice, 'text', result.replyInThread, uuid);
+          if (typeof receiptId === 'string' && receiptId.trim().length > 0) {
+            store.markPauseNoticeSent(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, pauseFence);
+          } else {
+            store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, pauseFence);
+            if (input.primary) {
+              input.onOutcome?.({ kind: 'retry', reason: 'bot_round_pause_notice_missing_receipt' });
+              return false;
+            }
+          }
         } catch (err) {
           logger.warn(`[bot-round:${input.larkAppId}] pause notice failed: ${err}`);
-          store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
+          store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, pauseFence);
           if (input.primary) {
             input.onOutcome?.({ kind: 'retry', reason: 'bot_round_pause_notice_send_failed' });
             return false;
@@ -4675,9 +4798,10 @@ export async function admitBotRoundGuardIfNeeded(input: {
   }
 
   // decision === 'confirm_new'
+  const effectivePeerKey = result.peerKey;
   // Only historical non-primary ingress-gap backfill skips emitting new confirm cards.
   if (input.data?.__durableRecovery?.ingressGap === true) {
-    store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce);
     input.onOutcome?.({ kind: 'held', reason: 'bot_round_ingress_gap_suppressed' });
     return false;
   }
@@ -4693,7 +4817,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
     appId: input.larkAppId,
     chatId: input.chatId,
     topicKey: result.topicKey,
-    peerKey: input.peerKey,
+    peerKey: effectivePeerKey,
     peerName: result.peerName ?? input.peerName,
     nonce: result.nonce,
     completedRounds: result.completedRounds,
@@ -4706,18 +4830,18 @@ export async function admitBotRoundGuardIfNeeded(input: {
   try {
     const cardMsgId = await replyMessage(input.larkAppId, result.targetMessageId, cardJson, 'interactive', result.replyInThread, uuid);
     if (cardMsgId) {
-      store.attachPendingCardMessageId(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce, cardMsgId);
+      store.attachPendingCardMessageId(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce, cardMsgId);
       input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_confirmation' });
       return false;
     }
-    store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce);
     if (input.primary) {
       input.onOutcome?.({ kind: 'retry', reason: 'bot_round_confirm_card_missing_receipt' });
       return false;
     }
   } catch (err) {
     logger.warn(`[bot-round:${input.larkAppId}] confirm card send failed (retained pending for recovery): ${err}`);
-    store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce);
     if (input.primary) {
       input.onOutcome?.({ kind: 'retry', reason: 'bot_round_confirm_card_send_failed' });
       return false;
@@ -7639,8 +7763,8 @@ export interface EventHandlers {
     data: any,
     input: { larkAppId: string; messageId: string },
   ) => Promise<void>;
-  /** Live check whether a previously admitted bot-round turn is still actively running in this daemon. */
-  isBotRoundTurnActive?: (appId: string, triggerMessageId: string) => boolean;
+  /** Live check whether a previously admitted bot-round turn is active, confirmed terminated, or unknown/preprocessing. */
+  isBotRoundTurnActive?: (appId: string, triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   /** Triggered when an admitted bot-round turn releases without admission/reply while burst triggers are deferred. */
   onBotRoundBucketReleased?: (input: {
     appId: string;
@@ -10077,12 +10201,20 @@ export function createLarkEventDispatcherRuntime(
               let roundGuardChecked = false;
               if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
                 roundGuardChecked = true;
+                const seedPeerIdentity = resolveBotRoundPeerIdentity({
+                  larkAppId,
+                  senderOpenId,
+                  senderAppId: sender.sender_id?.app_id,
+                  senderUnionId,
+                  persistLink: resolveGroupChatPolicy(getBot(larkAppId).config, chatId).botRounds.effective.mode !== 'unlimited',
+                });
                 const roundAdmitted = await admitBotRoundGuardIfNeeded({
                   larkAppId,
                   chatId,
                   chatType,
                   rootId: seedAnchor,
-                  peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+                  peerKey: seedPeerIdentity.peerKey,
+                  legacyPeerKey: seedPeerIdentity.legacyPeerKey,
                   peerAppId: resolveBotRoundPeerAppId(larkAppId, senderOpenId, sender.sender_id?.app_id, senderUnionId),
                   peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
                   messageId,
@@ -10136,6 +10268,9 @@ export function createLarkEventDispatcherRuntime(
               }
               try {
                 await dispatchHumanMessage(seedPayload);
+                if (roundGuardChecked && seedCtx.ingressAdmission?.admitted === false) {
+                  releaseBotRoundAdmittedTurnAndDrain(messageId);
+                }
               } catch (err) {
                 if (roundGuardChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
                 if (awaitBotDispatch) throw err;
@@ -10223,12 +10358,20 @@ export function createLarkEventDispatcherRuntime(
           let crossRoundChecked = false;
           if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
             crossRoundChecked = true;
+            const crossPeerIdentity = resolveBotRoundPeerIdentity({
+              larkAppId,
+              senderOpenId,
+              senderAppId: sender.sender_id?.app_id,
+              senderUnionId,
+              persistLink: resolveGroupChatPolicy(getBot(larkAppId).config, chatId).botRounds.effective.mode !== 'unlimited',
+            });
             const roundAdmitted = await admitBotRoundGuardIfNeeded({
               larkAppId,
               chatId,
               chatType,
               rootId: botTopicReply?.rootMessageId ?? botCrossChatFollowUp.followedRootMessageId,
-              peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+              peerKey: crossPeerIdentity.peerKey,
+              legacyPeerKey: crossPeerIdentity.legacyPeerKey,
               peerAppId: resolveBotRoundPeerAppId(larkAppId, senderOpenId, sender.sender_id?.app_id, senderUnionId),
               peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
               messageId,
@@ -10272,6 +10415,9 @@ export function createLarkEventDispatcherRuntime(
           const runCrossChatDispatch = async () => {
             try {
               await handlers.handleThreadReply(data, routedCtx);
+              if (crossRoundChecked && routedCtx.ingressAdmission?.admitted === false) {
+                releaseBotRoundAdmittedTurnAndDrain(messageId);
+              }
             } catch (err) {
               if (crossRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
               throw err;
@@ -10400,12 +10546,20 @@ export function createLarkEventDispatcherRuntime(
           directRoundChecked = true;
           const threadReplyRoot = larkThreadReply(message)?.rootMessageId;
           const roundRootId = ctx.scope === 'thread' ? ctx.anchor : (replyRootId ?? threadReplyRoot);
+          const directPeerIdentity = resolveBotRoundPeerIdentity({
+            larkAppId,
+            senderOpenId,
+            senderAppId: sender.sender_id?.app_id,
+            senderUnionId,
+            persistLink: resolveGroupChatPolicy(getBot(larkAppId).config, chatId).botRounds.effective.mode !== 'unlimited',
+          });
           const roundAdmitted = await admitBotRoundGuardIfNeeded({
             larkAppId,
             chatId,
             chatType,
             rootId: roundRootId,
-            peerKey: botRoundPeerKeyForSender(senderOpenId, sender.sender_id?.app_id),
+            peerKey: directPeerIdentity.peerKey,
+            legacyPeerKey: directPeerIdentity.legacyPeerKey,
             peerAppId: resolveBotRoundPeerAppId(larkAppId, senderOpenId, sender.sender_id?.app_id, senderUnionId),
             peerName: resolveBotRoundPeerName(larkAppId, chatId, senderOpenId, sender.sender_id?.app_id),
             messageId,
@@ -10430,7 +10584,7 @@ export function createLarkEventDispatcherRuntime(
         // A substitute handoff must not be preempted by the recovered ask root,
         // mirroring the human-path gate below.
         const botRootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
-        const routedCtx = {
+        const routedCtx: RoutingContext = {
           ...ctx,
           ...(botRootlessRecoveryCarries ? {
             recoveredThreadRootId: rootlessTopicRecovery!.messageRootId,
@@ -10469,6 +10623,9 @@ export function createLarkEventDispatcherRuntime(
           }
           try {
             await handlers.handleThreadReply(data, routedCtx);
+            if (directRoundChecked && routedCtx.ingressAdmission?.admitted === false) {
+              releaseBotRoundAdmittedTurnAndDrain(messageId);
+            }
           } catch (err) {
             if (directRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
             throw err;

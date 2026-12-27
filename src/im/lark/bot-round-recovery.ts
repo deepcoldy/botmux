@@ -18,6 +18,7 @@ import {
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundGuardStore,
+  type BotRoundTurnLiveness,
   type PairHumanResetRecord,
   type PendingOutboundNotification,
 } from '../../services/bot-round-guard.js';
@@ -26,6 +27,98 @@ import { logger } from '../../utils/logger.js';
 import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
 import { replyMessage } from './client.js';
 import { evaluateBotTalk } from './event-dispatcher.js';
+
+export interface BotRoundSessionProbeTarget {
+  larkAppId: string;
+  worker: unknown | null;
+  currentTurnId?: string;
+  pendingTurnId?: string;
+  replyCardRunningTurnId?: string;
+  managedTurnOrigin?: { turnId?: string; identityTurnId?: string };
+  remoteFollowUpQueued?: { turnId?: string };
+  busySinceAt?: number;
+  pendingWaitPromises?: Map<string, unknown>;
+  session: {
+    status?: string;
+    turnReplyContexts?: Record<string, { sourceMessageId?: string }>;
+    lastFailedTurn?: { turnId?: string };
+    lastTurn?: { turnId?: string; outcome?: string };
+  };
+}
+
+/**
+ * Tri-state runtime liveness probe for an admitted bot-round turn.
+ *
+ * - `'active'`: the trigger is currently executing or explicitly queued on a
+ *   live session runtime (used both for live protection and for adopting
+ *   surviving restored worker sessions after a daemon restart).
+ * - `'terminated'`: POSITIVE terminal failure/cancellation/closed evidence
+ *   exists for this exact trigger and it is no longer running.
+ * - `'unknown'`: trigger is not yet visible in `activeSessions` (e.g., slow
+ *   attachment download, lock wait, cold start, or preprocessing before
+ *   `currentTurnId`/`pendingTurnId` registration). For a live owning daemon,
+ *   `'unknown'` NEVER triggers premature budget release!
+ */
+export function probeBotRoundTurnLiveness(
+  sessions: Iterable<BotRoundSessionProbeTarget>,
+  appId: string,
+  triggerMessageId: string,
+): BotRoundTurnLiveness {
+  let sawTerminated = false;
+  for (const ds of sessions) {
+    if (ds.larkAppId !== appId) continue;
+    const activeIds = new Set<string>();
+    if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
+    if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
+    if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
+    if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
+    if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
+    if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
+    if (ds.pendingWaitPromises) {
+      for (const k of ds.pendingWaitPromises.keys()) activeIds.add(k);
+    }
+
+    const contexts = ds.session.turnReplyContexts;
+    const matchesTrigger = (candidateTurnId: string | undefined): boolean => {
+      if (!candidateTurnId) return false;
+      if (candidateTurnId === triggerMessageId) return true;
+      return contexts?.[candidateTurnId]?.sourceMessageId === triggerMessageId;
+    };
+
+    const hasLiveRuntime = ds.worker !== null
+      || Boolean(ds.pendingTurnId)
+      || Boolean(ds.remoteFollowUpQueued)
+      || Boolean(ds.busySinceAt);
+    if (hasLiveRuntime) {
+      for (const tid of activeIds) {
+        if (matchesTrigger(tid)) return 'active';
+      }
+    }
+
+    // Positive terminal-without-reply evidence (never inferred from mere absence!).
+    if (matchesTrigger(ds.session.lastFailedTurn?.turnId)) {
+      sawTerminated = true;
+    } else if (
+      matchesTrigger(ds.session.lastTurn?.turnId)
+      && (
+        ds.session.lastTurn?.outcome === 'failed'
+        || ds.session.lastTurn?.outcome === 'cancelled'
+        || ds.session.lastTurn?.outcome === 'aborted'
+        || ds.session.lastTurn?.outcome === 'unobserved'
+      )
+    ) {
+      sawTerminated = true;
+    } else if (ds.session.status === 'closed' && contexts) {
+      for (const [tid, ctx] of Object.entries(contexts)) {
+        if (tid === triggerMessageId || ctx?.sourceMessageId === triggerMessageId) {
+          sawTerminated = true;
+          break;
+        }
+      }
+    }
+  }
+  return sawTerminated ? 'terminated' : 'unknown';
+}
 
 export interface EvaluateApprovedBotRoundRowDeps {
   dataDir: string;
@@ -352,13 +445,17 @@ export async function deliverBotRoundOutboundNotification(
     locale: localeForBot(deps.appId),
   });
   const uuid = `bot-round-pause:${deps.appId}:${n.chatId}:${n.topicKey}:${n.peerKey}:${n.pauseSeq}`;
+  const fence = { pauseSeq: n.pauseSeq, ownerId: n.ownerId, token: n.pauseNoticeToken };
   try {
-    await sendReply(deps.appId, n.targetMessageId, notice, 'text', n.replyInThread, uuid);
-    deps.store.markPauseNoticeSent(deps.appId, n.chatId, n.topicKey, n.peerKey);
-    return true;
+    const receiptId = await sendReply(deps.appId, n.targetMessageId, notice, 'text', n.replyInThread, uuid);
+    if (typeof receiptId === 'string' && receiptId.trim().length > 0) {
+      return deps.store.markPauseNoticeSent(deps.appId, n.chatId, n.topicKey, n.peerKey, fence);
+    }
+    deps.store.rollbackPauseNotice(deps.appId, n.chatId, n.topicKey, n.peerKey, fence);
+    return false;
   } catch (err) {
     logger.warn(`[bot-round:${deps.appId}] pause notice send failed (kept pending for recovery): ${err}`);
-    deps.store.rollbackPauseNotice(deps.appId, n.chatId, n.topicKey, n.peerKey);
+    deps.store.rollbackPauseNotice(deps.appId, n.chatId, n.topicKey, n.peerKey, fence);
     return false;
   }
 }
@@ -378,7 +475,7 @@ export interface DrainDeferredBotRoundInFlightInput {
   reply?: typeof replyMessage;
   now?: number;
   ownerId?: string;
-  isTurnActive?: (triggerMessageId: string) => boolean;
+  isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
 }
 
@@ -448,7 +545,7 @@ export interface RecoverPendingBotRoundStateOnStartupInput {
   reply?: typeof replyMessage;
   now?: number;
   ownerId?: string;
-  isTurnActive?: (triggerMessageId: string) => boolean;
+  isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
 }
 

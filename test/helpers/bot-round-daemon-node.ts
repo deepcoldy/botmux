@@ -28,6 +28,7 @@ import {
   admitBotRoundGuardIfNeeded,
   createLarkEventDispatcherRuntime,
   resolveBotRoundPeerAppId,
+  resolveBotRoundPeerIdentity,
 } from '../../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../../src/im/lark/card-handler.js';
 import {
@@ -135,6 +136,8 @@ async function main(): Promise<void> {
   let throwHandleThreadReplyCount = Number(process.env.BOT_ROUND_THROW_HANDLE_COUNT ?? '0') || 0;
   let slowReplayMs = Number(process.env.BOT_ROUND_SLOW_REPLAY_MS ?? '0') || 0;
   const heldInFlightMessageIds = new Set<string>();
+  const slowPreprocessHoldIds = new Set<string>();
+  const earlyReturnNoAdmitIds = new Set<string>();
   const activeHeldTurns = new Set<string>();
   const primaryOutcomes: Array<{ eventId: string; result: unknown }> = [];
 
@@ -280,6 +283,11 @@ async function main(): Promise<void> {
   const botEventHandlers: any = {
     handleNewTopic: async (data: any, ctx: any) => {
       const messageId = String(ctx?.messageId ?? data?.message?.message_id ?? '');
+      if (earlyReturnNoAdmitIds.has(messageId)) {
+        earlyReturnNoAdmitIds.delete(messageId);
+        if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: false };
+        return;
+      }
       if (ctx?.ingressAdmission) ctx.ingressAdmission.admitted = true;
       processedDeliveries.push({
         kind: 'new_topic',
@@ -289,6 +297,11 @@ async function main(): Promise<void> {
         pid: process.pid,
       });
       if (data?.sender?.sender_type === 'app') {
+        if (slowPreprocessHoldIds.has(messageId)) {
+          // Intentionally hold BEFORE activeHeldTurns registration so isBotRoundTurnActive returns 'unknown'
+          // (mirrors slow media download / lock wait / preprocessing before turnId registration).
+          return;
+        }
         if (heldInFlightMessageIds.has(messageId)) {
           activeHeldTurns.add(messageId);
           return;
@@ -318,6 +331,11 @@ async function main(): Promise<void> {
         throw new Error('simulated_handle_thread_reply_error');
       }
       const messageId = String(ctx?.messageId ?? data?.message?.message_id ?? '');
+      if (earlyReturnNoAdmitIds.has(messageId)) {
+        earlyReturnNoAdmitIds.delete(messageId);
+        if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: false };
+        return;
+      }
       if (ctx?.ingressAdmission) ctx.ingressAdmission.admitted = true;
       processedDeliveries.push({
         kind: 'thread_reply',
@@ -327,6 +345,10 @@ async function main(): Promise<void> {
         pid: process.pid,
       });
       if (data?.sender?.sender_type === 'app') {
+        if (slowPreprocessHoldIds.has(messageId)) {
+          // Hold in slow preprocessing BEFORE activeHeldTurns registration -> isBotRoundTurnActive returns 'unknown'.
+          return;
+        }
         if (heldInFlightMessageIds.has(messageId)) {
           activeHeldTurns.add(messageId);
           return;
@@ -366,7 +388,9 @@ async function main(): Promise<void> {
       scope: ctx?.scope ?? 'thread',
       status: 'active',
     }),
-    isBotRoundTurnActive: (_targetAppId: string, triggerMessageId: string) => activeHeldTurns.has(triggerMessageId),
+    isBotRoundTurnActive: (_targetAppId: string, triggerMessageId: string) => (
+      activeHeldTurns.has(triggerMessageId) ? 'active' : 'unknown'
+    ),
     onBotRoundBucketReleased: async ({ appId: bAppId, chatId, topicKey, peerKey }: any) => {
       await drainDeferredBotRoundInFlight({
         appId: bAppId,
@@ -461,12 +485,21 @@ async function main(): Promise<void> {
             heldInFlightMessageIds.clear();
             for (const id of raw.holdInFlightIds) heldInFlightMessageIds.add(String(id));
           }
+          if (Array.isArray(raw.slowPreprocessHoldIds)) {
+            slowPreprocessHoldIds.clear();
+            for (const id of raw.slowPreprocessHoldIds) slowPreprocessHoldIds.add(String(id));
+          }
+          if (Array.isArray(raw.earlyReturnNoAdmitIds)) {
+            earlyReturnNoAdmitIds.clear();
+            for (const id of raw.earlyReturnNoAdmitIds) earlyReturnNoAdmitIds.add(String(id));
+          }
           reply({ ok: true });
           break;
         }
         case 'complete_held_turn': {
           const messageId = String(raw.messageId ?? '');
           heldInFlightMessageIds.delete(messageId);
+          slowPreprocessHoldIds.delete(messageId);
           activeHeldTurns.delete(messageId);
           const rec = getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
             appId,
@@ -552,6 +585,13 @@ async function main(): Promise<void> {
           break;
         }
         case 'inbound_bot_trigger': {
+          const peerIdentity = resolveBotRoundPeerIdentity({
+            larkAppId: appId,
+            senderOpenId: raw.senderOpenId,
+            senderAppId: raw.senderAppId,
+            senderUnionId: raw.senderUnionId,
+            persistLink: true,
+          });
           const peerAppId = resolveBotRoundPeerAppId(
             appId,
             raw.senderOpenId,
@@ -563,7 +603,8 @@ async function main(): Promise<void> {
             chatId: raw.chatId,
             chatType: 'group',
             rootId: raw.rootId,
-            peerKey: raw.senderOpenId ?? raw.senderAppId ?? 'unknown',
+            peerKey: peerIdentity.peerKey,
+            legacyPeerKey: peerIdentity.legacyPeerKey,
             peerAppId,
             peerName: raw.peerName,
             messageId: raw.messageId,
@@ -571,7 +612,7 @@ async function main(): Promise<void> {
             primary: false,
             replyInThread: raw.replyInThread !== false,
           });
-          reply({ ok: true, admitted, peerAppId: peerAppId ?? null });
+          reply({ ok: true, admitted, peerAppId: peerAppId ?? null, peerKey: peerIdentity.peerKey });
           break;
         }
         case 'record_reply': {

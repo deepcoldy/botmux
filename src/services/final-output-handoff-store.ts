@@ -12,6 +12,9 @@ export interface StoredFinalOutput extends FinalOutputSnapshot {
   state: FinalHandoffState;
   target: FrozenSessionReplyTarget;
   actorOpenId: string;
+  actorIsBot?: boolean;
+  actorAppId?: string;
+  actorUnionId?: string;
   chatId?: string;
   chatType?: 'group' | 'p2p';
   createdAt: number;
@@ -68,7 +71,14 @@ export class FinalOutputHandoffStore {
     if (record.appId !== this.appId || record.intentId !== id) throw new Error('corrupt_final_output_record');
     return { ...record, state: row.state, claim: row.claim ?? undefined, leaseUntil: row.lease_until };
   }
-  rememberOrigin(sessionId: string, turnId: string, target: FrozenSessionReplyTarget, actorOpenId: string, now = Date.now(), channel: { chatId?: string; chatType?: 'group' | 'p2p' } = {}): void {
+  rememberOrigin(
+    sessionId: string,
+    turnId: string,
+    target: FrozenSessionReplyTarget,
+    actorOpenId: string,
+    now = Date.now(),
+    channel: { chatId?: string; chatType?: 'group' | 'p2p'; actorIsBot?: boolean; actorAppId?: string; actorUnionId?: string } = {},
+  ): void {
     if (!actorOpenId.startsWith('ou_') || !turnId.startsWith('om_')) throw new Error('final_output_origin_invalid');
     const value = JSON.stringify({ target, actorOpenId, ...channel });
     this.transaction(() => {
@@ -78,7 +88,15 @@ export class FinalOutputHandoffStore {
       this.db.prepare('DELETE FROM final_output_origins WHERE created_at<?').run(now - 30 * 24 * 60 * 60_000);
     });
   }
-  readOrigin(sessionId: string, turnId: string): { target: FrozenSessionReplyTarget; actorOpenId: string; chatId?: string; chatType?: 'group' | 'p2p' } | undefined {
+  readOrigin(sessionId: string, turnId: string): {
+    target: FrozenSessionReplyTarget;
+    actorOpenId: string;
+    actorIsBot?: boolean;
+    actorAppId?: string;
+    actorUnionId?: string;
+    chatId?: string;
+    chatType?: 'group' | 'p2p';
+  } | undefined {
     const row = this.db.prepare('SELECT value FROM final_output_origins WHERE session_id=? AND turn_id=?').get(sessionId, turnId) as { value: string } | undefined;
     return row ? JSON.parse(row.value) : undefined;
   }
@@ -92,7 +110,13 @@ export class FinalOutputHandoffStore {
       .get(sessionId) as { id: string } | undefined;
     return row ? this.read(row.id) : undefined;
   }
-  accept(snapshot: FinalOutputSnapshot, target: FrozenSessionReplyTarget, actorOpenId: string, now = Date.now(), channel: { chatId?: string; chatType?: 'group' | 'p2p' } = {}): StoredFinalOutput {
+  accept(
+    snapshot: FinalOutputSnapshot,
+    target: FrozenSessionReplyTarget,
+    actorOpenId: string,
+    now = Date.now(),
+    channel: { chatId?: string; chatType?: 'group' | 'p2p'; actorIsBot?: boolean; actorAppId?: string; actorUnionId?: string } = {},
+  ): StoredFinalOutput {
     const verified = validateFinalOutputSnapshot(this.appId, snapshot);
     if (!actorOpenId.startsWith('ou_')) throw new Error('final_output_actor_unproven');
     return this.transaction(() => {

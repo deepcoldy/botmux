@@ -764,7 +764,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -780,15 +780,30 @@ export function beginReplyTargetTurn(
   const exactContexts = { ...(ds.session.turnReplyContexts ?? {}) };
   // Re-insertion keeps the newest turn at the end for deterministic bounding.
   delete exactContexts[turnId];
+  const resolvedRequesterIsBot = opts?.senderIsBot !== undefined
+    ? opts.senderIsBot
+    : opts?.senderOpenId
+      ? (opts.participants?.some(p => p.openId === opts.senderOpenId)
+          ? opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot
+          : ds.session.quoteTargetSenderOpenId === opts.senderOpenId && ds.session.quoteTargetSenderIsBot !== undefined
+            ? ds.session.quoteTargetSenderIsBot
+            : (opts?.senderAppId ? true : undefined))
+      : (opts?.senderAppId ? true : undefined);
+  const freezeRequesterIdentity = Boolean(
+    (opts?.senderOpenId || (resolvedRequesterIsBot === true && opts?.senderAppId))
+    && (!opts?.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
+      || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew),
+  );
   exactContexts[turnId] = {
     target: exactTarget,
-    ...(opts?.senderOpenId && (!opts.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
-      || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
-      ? { requesterOpenId: opts.senderOpenId,
-          ...(opts.participants?.some(p => p.openId === opts.senderOpenId)
-            ? { requesterIsBot: opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot }
-            : ds.session.quoteTargetSenderOpenId === opts.senderOpenId && ds.session.quoteTargetSenderIsBot !== undefined
-              ? { requesterIsBot: ds.session.quoteTargetSenderIsBot } : {}) } : {}),
+    ...(freezeRequesterIdentity
+      ? {
+          ...(opts?.senderOpenId ? { requesterOpenId: opts.senderOpenId } : {}),
+          ...(resolvedRequesterIsBot !== undefined ? { requesterIsBot: resolvedRequesterIsBot } : {}),
+          ...(resolvedRequesterIsBot === true && opts?.senderAppId ? { requesterAppId: opts.senderAppId } : {}),
+          ...(resolvedRequesterIsBot === true && opts?.senderUnionId ? { requesterUnionId: opts.senderUnionId } : {}),
+        }
+      : {}),
     ...(opts?.sourceMessageId && /^om_[a-zA-Z0-9_-]+$/.test(opts.sourceMessageId)
       ? { sourceMessageId: opts.sourceMessageId } : {}),
     ...(!opts?.synthetic && ds.session.quoteTargetId && !opts?.crossChatOrigin ? { quoteTargetId: ds.session.quoteTargetId } : {}),
@@ -1042,6 +1057,8 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
           crossChatOrigin: context.crossChatOrigin,
           requesterOpenId: context.requesterOpenId,
           requesterIsBot: context.requesterIsBot,
+          ...(context.requesterAppId ? { requesterAppId: context.requesterAppId } : {}),
+          ...(context.requesterUnionId ? { requesterUnionId: context.requesterUnionId } : {}),
           sourceMessageId: context.sourceMessageId,
         } : {}),
         // `inThread` is deliberately NOT carried over: it describes the shape of

@@ -9,6 +9,7 @@ import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { strictNormalizeBotGroupChatPolicy } from '../core/group-chat-policy.js';
+import { replaceBotGroupChatPolicy } from './group-chat-policy-store.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
 import { buildQoderModelChoiceLabels } from './qoder-model-catalog.js';
 import {
@@ -812,6 +813,14 @@ async function applyConfigFieldInternal(
   const oldText = spec.kind === 'cli'
     ? selectionKeyForBot(bot.config.cliId, bot.config.wrapperCli, bot.config.cliLaunchMode)
     : formatFieldValue(spec, (bot.config as any)[spec.configKey], bot.config);
+
+  if (spec.configKey === 'groupChatPolicy') {
+    const res = await replaceBotGroupChatPolicy(larkAppId, value);
+    if (!res.ok) return { ok: false, reason: res.reason };
+    const newText = formatFieldValue(spec, bot.config.groupChatPolicy, bot.config);
+    logger.info(`[config:${larkAppId}] set ${spec.key}: ${oldText} -> ${newText}`);
+    return { ok: true, oldText, newText, effect: spec.effect };
+  }
 
   // 空数组（stringList 全被过滤）等价清除，bots.json 保持干净。
   // replyDelivery 的 send / transcript 都显式落盘；缺省按 CLI（doubao=transcript，

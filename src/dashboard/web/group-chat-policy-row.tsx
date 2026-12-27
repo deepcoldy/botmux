@@ -114,6 +114,7 @@ export function GroupChatPolicyRow(props: Props) {
       const raw = error instanceof Error ? error.message : String(error);
       const known: Record<string, string> = {
         session_group_not_configurable: tr('groups.chatPolicySessionGroupBlocked'),
+        would_open_bot: tr('groups.chatPolicyWouldOpenBot'),
         invalid_bot_rounds_max: tr('botDefaults.groupChatPolicyInvalidRounds', {
           min: BOT_ROUND_MIN_MAX_ROUNDS,
           max: BOT_ROUND_MAX_MAX_ROUNDS,

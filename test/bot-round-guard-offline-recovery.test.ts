@@ -1320,4 +1320,69 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     expect(stB2After.processedDeliveries.filter((d: any) => d.messageId === 'om_hr_tgt_after_reset')).toHaveLength(1);
     expect(stB2After.bucket?.completedRounds).toBe(1);
   }, 60_000);
+
+  it('Primary (two-process slow preprocessing & early non-admitted return): live owner A1 keeps M1 slot reserved before turnId registration across second live process A2, emits confirm card once M1 completes, and releases cleanly on early non-admitted return', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    const procA1 = await spawnA();
+    const procA2 = await spawnA({ skipDescriptor: true });
+
+    const chat = 'oc_prim_2p';
+    const topicSlow = 'om_t_slow_2p';
+    const topicEarly = 'om_t_early_2p';
+
+    // 1) A1 holds M1 in slow preprocessing BEFORE turnId registration (isBotRoundTurnActive returns 'unknown')
+    await procA1.rpc('set_faults', { slowPreprocessHoldIds: ['om_slow_m1'] });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topicSlow, messageId: 'om_slow_m1', settleMs: 60,
+    });
+    const stA1Mid = await procA1.rpc('get_state', { chatId: chat, rootId: topicSlow, peerKey: 'cli_rec_b' });
+    expect(stA1Mid.processedDeliveries.map((d: any) => d.messageId)).toEqual(['om_slow_m1']);
+    expect(stA1Mid.bucket?.completedRounds).toBe(0);
+
+    // Backdate admitted_at by >30s (past BOT_ROUND_DISPATCH_GRACE_MS) while A1 is STILL alive!
+    const db = openDatabaseSyncOrThrow(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME));
+    try {
+      db.prepare('UPDATE bot_round_admitted_turns SET admitted_at = ? WHERE app_id = ? AND trigger_message_id = ?')
+        .run(Date.now() - 45_000, 'cli_rec_a', 'om_slow_m1');
+    } finally {
+      db.close();
+    }
+
+    // Second live OS process A2 receives M2 -> MUST NOT preempt live A1 or dispatch M2!
+    await procA2.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topicSlow, messageId: 'om_slow_m2', settleMs: 80,
+    });
+    const stA2Mid = await procA2.rpc('get_state', { chatId: chat, rootId: topicSlow, peerKey: 'cli_rec_b' });
+    expect(stA2Mid.processedDeliveries).toHaveLength(0);
+
+    // Once M1 finishes on A1 -> completedRounds=1 and Confirm Card emits holding M2 (never auto-dispatched!)
+    await procA1.rpc('complete_held_turn', { messageId: 'om_slow_m1' });
+    await waitFor(() => Promise.resolve(feishuReplies.length), n => n >= 1);
+    const stA1After = await procA1.rpc('get_state', { chatId: chat, rootId: topicSlow, peerKey: 'cli_rec_b' });
+    expect(stA1After.bucket?.completedRounds).toBe(1);
+    expect(stA1After.processedDeliveries.map((d: any) => d.messageId)).toEqual(['om_slow_m1']);
+    expect(stA2Mid.processedDeliveries).toHaveLength(0);
+    expect(queryHeldRows(dataDir, 'cli_rec_a')).toEqual([
+      expect.objectContaining({ message_id: 'om_slow_m2', approved: 0 }),
+    ]);
+
+    // 2) Separate topic: early non-admitted return (`admitted = false`) releases slot cleanly with completedRounds=0 so M2 runs once!
+    await procA1.rpc('set_faults', { earlyReturnNoAdmitIds: ['om_early_m1'] });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topicEarly, messageId: 'om_early_m1', settleMs: 60,
+    });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topicEarly, messageId: 'om_early_m2', settleMs: 80,
+    });
+    const stEarly = await procA1.rpc('get_state', { chatId: chat, rootId: topicEarly, peerKey: 'cli_rec_b' });
+    expect(stEarly.processedDeliveries.filter((d: any) => d.messageId === 'om_early_m2')).toHaveLength(1);
+    expect(stEarly.bucket?.completedRounds).toBe(1);
+  }, 60_000);
 });

@@ -32,6 +32,12 @@ import {
 } from '../src/im/lark/event-dispatcher.js';
 import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
 import { evaluatePrivateOncallAccess } from '../src/services/oncall-private-access.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
+import { OutputDeliveryTerminalError } from '../src/services/output-delivery-coordinator.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import type { OutputSink } from '../src/services/output-delivery-journal.js';
+import type { DaemonSession } from '../src/core/types.js';
 
 function registerConfiguredBot(overrides: Partial<BotConfig> = {}): void {
   const cfg: BotConfig = {
@@ -295,5 +301,239 @@ describe('group free-talk permission gates, precedence & security boundaries', (
     );
     expect(failRes).toEqual({ allowed: false, reason: 'membership' });
     expect(lookupFail).toHaveBeenCalledTimes(1);
+  });
+
+  it('Supp 2 (review 6520951393): frozen IM final delivery and handoff origin consistently enforce bot vs human policy with zero identity mixing', () => {
+    registerConfiguredBot({
+      larkAppId: 'cli_g_frozen_bopen',
+      allowedUsers: ['ou_admin_a'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open' },
+    });
+    registerConfiguredBot({
+      larkAppId: 'cli_g_frozen_hopen',
+      allowedUsers: ['ou_admin_a'],
+      groupChatPolicy: { humans: 'open', bots: 'restricted' },
+    });
+
+    const assertFrozenImDeliveryAllowed = loadWorkerPoolFunction<(ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>) => void>(
+      'assertFrozenImDeliveryAllowed',
+      { evaluateTalk, evaluateBotTalk, OutputDeliveryTerminalError },
+    );
+
+    const makeSession = (appId: string, chatId: string, chatType: 'group' | 'p2p' = 'group'): DaemonSession => ({
+      larkAppId: appId,
+      chatId,
+      chatType,
+      scope: 'chat',
+      session: { sessionId: `sess_${appId}`, status: 'active', turnReplyContexts: {}, replyTargets: {} },
+    } as unknown as DaemonSession);
+
+    const checkDelivery = (ds: DaemonSession, context: Extract<OutputSink, { kind: 'im' }>['context']) => {
+      try {
+        assertFrozenImDeliveryAllowed(ds, {
+          kind: 'im',
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          privateReply: false,
+          context,
+        });
+        return { ok: true as const };
+      } catch (err) {
+        return {
+          ok: false as const,
+          terminal: err instanceof OutputDeliveryTerminalError,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    // 1) bots='open' + humans='restricted': external bot trigger freezes requesterIsBot + requesterAppId -> ALLOWED!
+    const dsBotOpen = makeSession('cli_g_frozen_bopen', 'oc_grp_f1', 'group');
+    beginReplyTargetTurn(dsBotOpen, undefined, 'om_turn_bot_1', undefined, {
+      senderOpenId: 'ou_ext_bot_1',
+      senderIsBot: true,
+      senderAppId: 'cli_ext_bot_1',
+      senderUnionId: 'on_ext_bot_1',
+    });
+    const botFrozen = dsBotOpen.session.turnReplyContexts!['om_turn_bot_1']!;
+    expect(botFrozen).toMatchObject({
+      requesterOpenId: 'ou_ext_bot_1',
+      requesterIsBot: true,
+      requesterAppId: 'cli_ext_bot_1',
+      requesterUnionId: 'on_ext_bot_1',
+    });
+    expect(checkDelivery(dsBotOpen, botFrozen)).toEqual({ ok: true });
+
+    // App-id-only bot sender (no open_id) under bots='open' -> ALLOWED!
+    beginReplyTargetTurn(dsBotOpen, undefined, 'om_turn_bot_apponly', undefined, {
+      senderAppId: 'cli_ext_bot_only',
+    });
+    const appOnlyBot = dsBotOpen.session.turnReplyContexts!['om_turn_bot_apponly']!;
+    expect(appOnlyBot).toMatchObject({
+      requesterIsBot: true,
+      requesterAppId: 'cli_ext_bot_only',
+    });
+    expect(checkDelivery(dsBotOpen, appOnlyBot)).toEqual({ ok: true });
+
+    // Zero identity mixing: unauthorized human quoting a bot under bots='open' + humans='restricted' -> DENIED!
+    expect(checkDelivery(dsBotOpen, {
+      target: { mode: 'quote', rootMessageId: 'om_q1', chatId: 'oc_grp_f1' },
+      sourceMessageId: 'om_turn_h_q_b',
+      requesterOpenId: 'ou_stranger_h',
+      requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_ext_bot_1',
+      replyTargetSenderIsBot: true,
+    })).toEqual({ ok: false, terminal: false, message: 'output_permission_pending' });
+
+    // Missing bot identity (requesterIsBot=true with neither openId nor appId) -> DENIED!
+    expect(checkDelivery(dsBotOpen, {
+      target: { mode: 'plain', chatId: 'oc_grp_f1' },
+      sourceMessageId: 'om_turn_missing_id',
+      requesterIsBot: true,
+    })).toEqual({ ok: false, terminal: false, message: 'output_permission_pending' });
+
+    // p2p chatType for bot -> DENIED even under bots='open'!
+    const dsBotP2p = makeSession('cli_g_frozen_bopen', 'oc_p2p_1', 'p2p');
+    expect(checkDelivery(dsBotP2p, {
+      target: { mode: 'plain', chatId: 'oc_p2p_1' },
+      sourceMessageId: 'om_turn_p2p',
+      requesterOpenId: 'ou_ext_bot_1',
+      requesterIsBot: true,
+      requesterAppId: 'cli_ext_bot_1',
+    })).toEqual({ ok: false, terminal: false, message: 'output_permission_pending' });
+
+    // 2) Reverse config: humans='open' + bots='restricted':
+    //    - ordinary human -> ALLOWED
+    //    - external bot (even quoting a human!) -> DENIED
+    const dsHumanOpen = makeSession('cli_g_frozen_hopen', 'oc_grp_f2', 'group');
+    expect(checkDelivery(dsHumanOpen, {
+      target: { mode: 'plain', chatId: 'oc_grp_f2' },
+      sourceMessageId: 'om_turn_h_open',
+      requesterOpenId: 'ou_ordinary_human',
+      requesterIsBot: false,
+    })).toEqual({ ok: true });
+    expect(checkDelivery(dsHumanOpen, {
+      target: { mode: 'quote', rootMessageId: 'om_qh', chatId: 'oc_grp_f2' },
+      sourceMessageId: 'om_turn_b_q_h',
+      requesterOpenId: 'ou_ext_bot_1',
+      requesterIsBot: true,
+      requesterAppId: 'cli_ext_bot_1',
+      replyTargetSenderOpenId: 'ou_ordinary_human',
+      replyTargetSenderIsBot: false,
+    })).toEqual({ ok: false, terminal: false, message: 'output_permission_pending' });
+
+    // 3) Revoking bots policy mid-turn -> DENIED (`output_permission_pending`)
+    getBot('cli_g_frozen_bopen').config.groupChatPolicy = { humans: 'restricted', bots: 'restricted' };
+    expect(checkDelivery(dsBotOpen, botFrozen)).toEqual({
+      ok: false, terminal: false, message: 'output_permission_pending',
+    });
+
+    // 4) Adding bot to blockedUsers -> TERMINAL `output_permission_revoked` (even if bots='open'!)
+    getBot('cli_g_frozen_bopen').config.groupChatPolicy = { humans: 'restricted', bots: 'open' };
+    getBot('cli_g_frozen_bopen').config.blockedUsers = ['ou_ext_bot_1'];
+    getBot('cli_g_frozen_bopen').resolvedBlockedUsers = ['ou_ext_bot_1'];
+    expect(checkDelivery(dsBotOpen, botFrozen)).toEqual({
+      ok: false, terminal: true, message: 'output_permission_revoked',
+    });
+
+    // 5) FinalOutputHandoffStore persists actorIsBot / actorAppId / actorUnionId cleanly,
+    //    AND real `finalOutputHandoffHost.available` enforces the exact same bot vs human gates!
+    const handoffStore = new FinalOutputHandoffStore(tempDir, 'cli_g_frozen_bopen');
+    try {
+      handoffStore.rememberOrigin(
+        'sess_cli_g_frozen_bopen',
+        'om_turn_bot_1',
+        { mode: 'thread', rootMessageId: 'om_root_1', chatId: 'oc_grp_f1' },
+        'ou_ext_bot_1',
+        Date.now(),
+        {
+          chatId: 'oc_grp_f1',
+          chatType: 'group',
+          actorIsBot: true,
+          actorAppId: 'cli_ext_bot_1',
+          actorUnionId: 'on_ext_bot_1',
+        },
+      );
+      expect(handoffStore.readOrigin('sess_cli_g_frozen_bopen', 'om_turn_bot_1')).toMatchObject({
+        actorOpenId: 'ou_ext_bot_1',
+        actorIsBot: true,
+        actorAppId: 'cli_ext_bot_1',
+        actorUnionId: 'on_ext_bot_1',
+        chatId: 'oc_grp_f1',
+        chatType: 'group',
+      });
+    } finally {
+      handoffStore.close();
+    }
+
+    // Exercise the real production `finalOutputHandoffHost.available` gate on all combinations!
+    const activeById = new Map<string, DaemonSession>([
+      [dsBotOpen.session.sessionId, dsBotOpen],
+      [dsHumanOpen.session.sessionId, dsHumanOpen],
+      [dsBotP2p.session.sessionId, dsBotP2p],
+    ]);
+    class SpyHandoffHost {
+      constructor(public store: FinalOutputHandoffStore, public deps: { available: (rec: any) => string }) {}
+    }
+    const hostsMap = new Map<string, SpyHandoffHost>();
+    const makeHost = loadWorkerPoolFunction<(appId: string) => SpyHandoffHost>('finalOutputHandoffHost', {
+      config: { session: { dataDir: tempDir } },
+      finalOutputHandoffHosts: hostsMap,
+      FinalOutputHandoffStore,
+      FinalOutputHandoffHost: SpyHandoffHost,
+      findActiveBySessionId: (sid: string) => activeById.get(sid),
+      sessionStore: { getSession: () => undefined },
+      evaluateBotTalk,
+      canTalk,
+      getBot,
+      isSessionTransferring: () => false,
+    });
+    const hostBotOpen = makeHost('cli_g_frozen_bopen');
+    const hostHumanOpen = makeHost('cli_g_frozen_hopen');
+    try {
+      // Unblock bot & keep bots='open', humans='restricted'
+      getBot('cli_g_frozen_bopen').config.blockedUsers = [];
+      getBot('cli_g_frozen_bopen').resolvedBlockedUsers = [];
+      getBot('cli_g_frozen_bopen').config.groupChatPolicy = { humans: 'restricted', bots: 'open' };
+      expect(hostBotOpen.deps.available({
+        output: { sessionId: dsBotOpen.session.sessionId },
+        chatId: 'oc_grp_f1', chatType: 'group',
+        actorOpenId: 'ou_ext_bot_1', actorIsBot: true, actorAppId: 'cli_ext_bot_1',
+      })).toBe('ready');
+      // Human actor under bots='open', humans='restricted' -> 'cancelled'
+      expect(hostBotOpen.deps.available({
+        output: { sessionId: dsBotOpen.session.sessionId },
+        chatId: 'oc_grp_f1', chatType: 'group',
+        actorOpenId: 'ou_stranger_h', actorIsBot: false,
+      })).toBe('cancelled');
+      // p2p chatType for bot -> 'cancelled'
+      expect(hostBotOpen.deps.available({
+        output: { sessionId: dsBotP2p.session.sessionId },
+        chatId: 'oc_p2p_1', chatType: 'p2p',
+        actorOpenId: 'ou_ext_bot_1', actorIsBot: true, actorAppId: 'cli_ext_bot_1',
+      })).toBe('cancelled');
+      // Reverse: humans='open', bots='restricted' -> bot 'cancelled', human 'ready'
+      expect(hostHumanOpen.deps.available({
+        output: { sessionId: dsHumanOpen.session.sessionId },
+        chatId: 'oc_grp_f2', chatType: 'group',
+        actorOpenId: 'ou_ext_bot_1', actorIsBot: true, actorAppId: 'cli_ext_bot_1',
+      })).toBe('cancelled');
+      expect(hostHumanOpen.deps.available({
+        output: { sessionId: dsHumanOpen.session.sessionId },
+        chatId: 'oc_grp_f2', chatType: 'group',
+        actorOpenId: 'ou_ordinary_human', actorIsBot: false,
+      })).toBe('ready');
+      // Blocked bot -> 'cancelled' even under bots='open'
+      getBot('cli_g_frozen_bopen').config.blockedUsers = ['ou_ext_bot_1'];
+      getBot('cli_g_frozen_bopen').resolvedBlockedUsers = ['ou_ext_bot_1'];
+      expect(hostBotOpen.deps.available({
+        output: { sessionId: dsBotOpen.session.sessionId },
+        chatId: 'oc_grp_f1', chatType: 'group',
+        actorOpenId: 'ou_ext_bot_1', actorIsBot: true, actorAppId: 'cli_ext_bot_1',
+      })).toBe('cancelled');
+    } finally {
+      hostBotOpen.store.close();
+      hostHumanOpen.store.close();
+    }
   });
 });

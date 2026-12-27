@@ -111,6 +111,13 @@ export function botRoundTopicKey(chatId: string, rootId: string | undefined | nu
 
 export type PendingCardDeliveryState = 'none' | 'pending' | 'sending' | 'sent' | 'coalesced';
 export type PauseNoticeDeliveryState = 'none' | 'pending' | 'sending' | 'sent';
+export type BotRoundTurnLiveness = 'active' | 'terminated' | 'unknown';
+
+function normalizeTurnLiveness(value: boolean | BotRoundTurnLiveness | undefined): BotRoundTurnLiveness {
+  if (value === true || value === 'active') return 'active';
+  if (value === 'terminated') return 'terminated';
+  return 'unknown';
+}
 
 export interface BotRoundBucketSnapshot {
   appId: string;
@@ -126,6 +133,7 @@ export interface BotRoundBucketSnapshot {
   pauseNoticeSent: boolean;
   pauseNoticeState: PauseNoticeDeliveryState;
   pauseNoticeOwner: string | null;
+  pauseNoticeToken: string | null;
   pauseNoticeClaimedAt: number | null;
   pauseNoticeTargetMessageId: string | null;
   pauseNoticeReplyInThread: boolean;
@@ -169,6 +177,7 @@ export type EvaluateInboundBotTriggerResult =
   | {
       decision: 'confirm_new';
       topicKey: string;
+      peerKey: string;
       nonce: string;
       targetMessageId: string;
       replyInThread: boolean;
@@ -183,6 +192,7 @@ export type EvaluateInboundBotTriggerResult =
   | {
       decision: 'confirm_held';
       topicKey: string;
+      peerKey: string;
       nonce: string;
       completedRounds: number;
       budgetRounds: number;
@@ -193,10 +203,13 @@ export type EvaluateInboundBotTriggerResult =
   | {
       decision: 'pause';
       topicKey: string;
+      peerKey: string;
       completedRounds: number;
       budgetRounds: number;
       sendPauseNotice: boolean;
       pauseSeq: number;
+      pauseNoticeOwner?: string;
+      pauseNoticeToken?: string;
       targetMessageId: string;
       replyInThread: boolean;
       peerName?: string;
@@ -295,7 +308,7 @@ export type ResolveBotRoundConfirmResult =
     }
   | {
       ok: false;
-      reason: 'not_found' | 'nonce_mismatch' | 'card_mismatch' | 'expired' | 'policy_changed';
+      reason: 'not_found' | 'nonce_mismatch' | 'card_not_bound' | 'card_mismatch' | 'expired' | 'policy_changed';
     };
 
 export interface RecordEffectiveReplyResult {
@@ -343,6 +356,8 @@ export type PromoteDeferredInFlightResult =
       peerName?: string;
       limit: number;
       pauseSeq: number;
+      ownerId: string;
+      pauseNoticeToken: string;
     };
 
 export type PendingOutboundNotification =
@@ -370,7 +385,15 @@ export type PendingOutboundNotification =
       peerName?: string;
       limit: number;
       pauseSeq: number;
+      ownerId: string;
+      pauseNoticeToken: string;
     };
+
+export interface PauseNoticeFence {
+  pauseSeq?: number;
+  ownerId?: string;
+  token?: string;
+}
 
 interface BucketRow {
   app_id: unknown;
@@ -385,6 +408,7 @@ interface BucketRow {
   pause_notice_sent: unknown;
   pause_notice_state?: unknown;
   pause_notice_owner?: unknown;
+  pause_notice_token?: unknown;
   pause_notice_claimed_at?: unknown;
   pause_notice_target_msg_id?: unknown;
   pause_notice_reply_in_thread?: unknown;
@@ -443,6 +467,7 @@ function rowToBucket(row: BucketRow): BotRoundBucketSnapshot {
     pauseNoticeSent: pauseNoticeState === 'sent' || Number(row.pause_notice_sent) === 1,
     pauseNoticeState,
     pauseNoticeOwner: row.pause_notice_owner == null ? null : String(row.pause_notice_owner),
+    pauseNoticeToken: row.pause_notice_token == null ? null : String(row.pause_notice_token),
     pauseNoticeClaimedAt: row.pause_notice_claimed_at == null ? null : Number(row.pause_notice_claimed_at),
     pauseNoticeTargetMessageId: row.pause_notice_target_msg_id == null ? null : String(row.pause_notice_target_msg_id),
     pauseNoticeReplyInThread: row.pause_notice_reply_in_thread == null ? true : Number(row.pause_notice_reply_in_thread) !== 0,
@@ -534,6 +559,18 @@ export class BotRoundGuardStore {
         CREATE INDEX IF NOT EXISTS idx_bot_round_pair_resets_target
           ON bot_round_pair_human_resets (target_app_id, chat_id, topic_key);
 
+        CREATE TABLE IF NOT EXISTS bot_round_peer_links (
+          app_id TEXT NOT NULL,
+          sender_open_id TEXT NOT NULL,
+          sender_app_id TEXT NOT NULL,
+          sender_union_id TEXT,
+          conflict INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (app_id, sender_open_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_bot_round_peer_links_app
+          ON bot_round_peer_links (app_id, sender_app_id);
+
         CREATE TABLE IF NOT EXISTS bot_round_buckets (
           app_id TEXT NOT NULL,
           chat_id TEXT NOT NULL,
@@ -547,6 +584,7 @@ export class BotRoundGuardStore {
           pause_notice_sent INTEGER NOT NULL DEFAULT 0,
           pause_notice_state TEXT NOT NULL DEFAULT 'none',
           pause_notice_owner TEXT,
+          pause_notice_token TEXT,
           pause_notice_claimed_at INTEGER,
           pause_notice_target_msg_id TEXT,
           pause_notice_reply_in_thread INTEGER NOT NULL DEFAULT 1,
@@ -645,6 +683,7 @@ export class BotRoundGuardStore {
         'ALTER TABLE bot_round_buckets ADD COLUMN pending_card_reply_in_thread INTEGER NOT NULL DEFAULT 1;',
         "ALTER TABLE bot_round_buckets ADD COLUMN pause_notice_state TEXT NOT NULL DEFAULT 'none';",
         'ALTER TABLE bot_round_buckets ADD COLUMN pause_notice_owner TEXT;',
+        'ALTER TABLE bot_round_buckets ADD COLUMN pause_notice_token TEXT;',
         'ALTER TABLE bot_round_buckets ADD COLUMN pause_notice_claimed_at INTEGER;',
         'ALTER TABLE bot_round_buckets ADD COLUMN pause_notice_target_msg_id TEXT;',
         'ALTER TABLE bot_round_buckets ADD COLUMN pause_notice_reply_in_thread INTEGER NOT NULL DEFAULT 1;',
@@ -865,7 +904,7 @@ export class BotRoundGuardStore {
         app_id, chat_id, topic_key, peer_key, peer_app_id,
         completed_rounds, budget_rounds,
         exempt_until_human, stopped_until_human,
-        pause_notice_sent, pause_notice_state, pause_notice_owner, pause_notice_claimed_at,
+        pause_notice_sent, pause_notice_state, pause_notice_owner, pause_notice_token, pause_notice_claimed_at,
         pause_notice_target_msg_id, pause_notice_reply_in_thread, pause_notice_peer_name,
         pause_notice_limit, pause_seq,
         pending_nonce, pending_card_message_id, pending_created_at,
@@ -877,7 +916,7 @@ export class BotRoundGuardStore {
         ?, ?, ?, ?, ?,
         ?, ?,
         ?, ?,
-        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?,
         ?, ?, ?,
@@ -895,6 +934,7 @@ export class BotRoundGuardStore {
         pause_notice_sent = excluded.pause_notice_sent,
         pause_notice_state = excluded.pause_notice_state,
         pause_notice_owner = excluded.pause_notice_owner,
+        pause_notice_token = excluded.pause_notice_token,
         pause_notice_claimed_at = excluded.pause_notice_claimed_at,
         pause_notice_target_msg_id = excluded.pause_notice_target_msg_id,
         pause_notice_reply_in_thread = excluded.pause_notice_reply_in_thread,
@@ -928,6 +968,7 @@ export class BotRoundGuardStore {
       bucket.pauseNoticeSent ? 1 : 0,
       bucket.pauseNoticeState,
       bucket.pauseNoticeOwner,
+      bucket.pauseNoticeToken,
       bucket.pauseNoticeClaimedAt,
       bucket.pauseNoticeTargetMessageId,
       bucket.pauseNoticeReplyInThread ? 1 : 0,
@@ -965,6 +1006,7 @@ export class BotRoundGuardStore {
       pauseNoticeSent: false,
       pauseNoticeState: 'none',
       pauseNoticeOwner: null,
+      pauseNoticeToken: null,
       pauseNoticeClaimedAt: null,
       pauseNoticeTargetMessageId: null,
       pauseNoticeReplyInThread: true,
@@ -1014,6 +1056,7 @@ export class BotRoundGuardStore {
     bucket.pauseNoticeSent = false;
     bucket.pauseNoticeState = 'none';
     bucket.pauseNoticeOwner = null;
+    bucket.pauseNoticeToken = null;
     bucket.pauseNoticeClaimedAt = null;
     bucket.pauseNoticeTargetMessageId = null;
     bucket.pauseNoticeReplyInThread = true;
@@ -1051,7 +1094,7 @@ export class BotRoundGuardStore {
     peerKey: string,
     bucket: BotRoundBucketSnapshot,
     now: number,
-    opts?: OwnerLivenessOptions & { isTurnActive?: (triggerMessageId: string) => boolean },
+    opts?: OwnerLivenessOptions & { isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness },
   ): number {
     const rows = this.stmt(`
       SELECT trigger_message_id, admitted_at, admitted_seq, owner_id
@@ -1071,17 +1114,17 @@ export class BotRoundGuardStore {
       const admittedSeq = Number(row.admitted_seq) || 0;
       const rowOwnerId = typeof row.owner_id === 'string' && row.owner_id ? row.owner_id : null;
       const staleReset = isBeforeHumanReset(admittedSeq, admittedAt, bucket);
-      const turnActive = opts?.isTurnActive ? opts.isTurnActive(triggerId) : undefined;
+      const turnState = normalizeTurnLiveness(opts?.isTurnActive ? opts.isTurnActive(triggerId) : undefined);
       const ownerDead = this.isOwnerProvablyDead(rowOwnerId, opts);
       // Release ONLY when:
       //  1) retired by human reset, OR
-      //  2) live session probe explicitly proves the turn is no longer active
-      //     (past the short dispatch-registration grace window, or owner dead), OR
-      //  3) owning process is provably dead AND no restored session owns the turn.
-      // Never blindly release an active long-running turn purely on wall-clock!
-      const confirmedTerminated = turnActive === false
-        && (now - admittedAt >= BOT_ROUND_DISPATCH_GRACE_MS || ownerDead);
-      const deadOwnerWithoutLiveTurn = ownerDead && turnActive !== true;
+      //  2) runtime probe provides POSITIVE terminal-without-reply evidence (`'terminated'`), OR
+      //  3) owning process is provably dead AND no surviving restored session owns the turn.
+      // Never treat mere absence from `activeSessions` (`false` / `'unknown'`) during
+      // slow downloads, cold starts, queueing, or preprocessing as turn termination
+      // while the owning daemon is still alive!
+      const confirmedTerminated = turnState === 'terminated';
+      const deadOwnerWithoutLiveTurn = ownerDead && turnState !== 'active';
       if (staleReset || confirmedTerminated || deadOwnerWithoutLiveTurn) {
         this.stmt(`
           UPDATE bot_round_admitted_turns
@@ -1093,6 +1136,260 @@ export class BotRoundGuardStore {
       active += 1;
     }
     return active;
+  }
+
+  /**
+   * Record a receiver-scoped trusted identity link between a Feishu-stamped
+   * `(senderOpenId, senderAppId)` pair (and optional `senderUnionId`) observed
+   * on the same inbound event or verified via `bot-union-ids.json`.
+   *
+   * Strict conflict guard: if `senderOpenId` was previously linked to a different
+   * `senderAppId`, OR `senderAppId` was previously linked to a different
+   * `senderOpenId` on this same receiver `appId`, OR `senderUnionId` contradicts
+   * a recorded union_id, marks the link conflicted and returns `false` so
+   * ambiguous or conflicting identities are NEVER merged.
+   */
+  recordTrustedPeerLink(
+    appId: string,
+    senderOpenId: string,
+    senderAppId: string,
+    senderUnionId?: string,
+    now = Date.now(),
+  ): boolean {
+    const a = safeToken(appId, '');
+    const openId = safeToken(senderOpenId, '');
+    const peerApp = safeToken(senderAppId, '');
+    const unionId = typeof senderUnionId === 'string' && senderUnionId.trim() ? senderUnionId.trim() : null;
+    if (!a || !openId.startsWith('ou_') || !peerApp.startsWith('cli_') || peerApp === a) {
+      return false;
+    }
+    return this.withWriteTransaction(() => {
+      const byOpen = this.stmt(
+        'SELECT sender_app_id, sender_union_id, conflict FROM bot_round_peer_links WHERE app_id = ? AND sender_open_id = ?',
+      ).get(a, openId) as { sender_app_id?: unknown; sender_union_id?: unknown; conflict?: unknown } | undefined;
+      const byAppRows = this.stmt(
+        'SELECT sender_open_id, sender_union_id, conflict FROM bot_round_peer_links WHERE app_id = ? AND sender_app_id = ?',
+      ).all(a, peerApp) as Array<{ sender_open_id?: unknown; sender_union_id?: unknown; conflict?: unknown }>;
+
+      const existingConflict = Number(byOpen?.conflict ?? 0) === 1
+        || byAppRows.some(r => Number(r.conflict ?? 0) === 1);
+      const openAppMismatch = Boolean(byOpen && String(byOpen.sender_app_id) !== peerApp);
+      const appOpenMismatch = byAppRows.some(r => String(r.sender_open_id) !== openId);
+      const existingUnion = typeof byOpen?.sender_union_id === 'string' && byOpen.sender_union_id
+        ? byOpen.sender_union_id
+        : (byAppRows.find(r => typeof r.sender_union_id === 'string' && r.sender_union_id)?.sender_union_id as string | undefined) ?? null;
+      const unionMismatch = Boolean(unionId && existingUnion && unionId !== existingUnion);
+
+      if (existingConflict || openAppMismatch || appOpenMismatch || unionMismatch) {
+        if (byOpen) {
+          this.stmt('UPDATE bot_round_peer_links SET conflict = 1, updated_at = ? WHERE app_id = ? AND sender_open_id = ?')
+            .run(now, a, openId);
+        }
+        if (byAppRows.length > 0) {
+          this.stmt('UPDATE bot_round_peer_links SET conflict = 1, updated_at = ? WHERE app_id = ? AND sender_app_id = ?')
+            .run(now, a, peerApp);
+        }
+        return false;
+      }
+
+      const nextUnion = unionId ?? existingUnion;
+      this.stmt(`
+        INSERT INTO bot_round_peer_links (app_id, sender_open_id, sender_app_id, sender_union_id, conflict, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?)
+        ON CONFLICT (app_id, sender_open_id) DO UPDATE SET
+          sender_app_id = excluded.sender_app_id,
+          sender_union_id = COALESCE(excluded.sender_union_id, bot_round_peer_links.sender_union_id),
+          updated_at = excluded.updated_at
+      `).run(a, openId, peerApp, nextUnion, now);
+      return true;
+    });
+  }
+
+  /**
+   * Look up a unique, non-conflicted trusted `sender_app_id` previously bound
+   * to `(appId, senderOpenId)`. Returns `undefined` when unknown, conflicted,
+   * or contradicting `senderUnionId`.
+   */
+  lookupTrustedPeerAppId(
+    appId: string,
+    senderOpenId: string,
+    senderUnionId?: string,
+  ): string | undefined {
+    const a = safeToken(appId, '');
+    const openId = safeToken(senderOpenId, '');
+    if (!a || !openId.startsWith('ou_')) return undefined;
+    const row = this.stmt(
+      'SELECT sender_app_id, sender_union_id, conflict FROM bot_round_peer_links WHERE app_id = ? AND sender_open_id = ?',
+    ).get(a, openId) as { sender_app_id?: unknown; sender_union_id?: unknown; conflict?: unknown } | undefined;
+    if (!row || Number(row.conflict ?? 0) === 1) return undefined;
+    const peerApp = typeof row.sender_app_id === 'string' ? row.sender_app_id : '';
+    if (!peerApp) return undefined;
+    const cleanUnion = typeof senderUnionId === 'string' && senderUnionId.trim() ? senderUnionId.trim() : null;
+    const recordedUnion = typeof row.sender_union_id === 'string' && row.sender_union_id ? row.sender_union_id : null;
+    if (cleanUnion && recordedUnion && cleanUnion !== recordedUnion) return undefined;
+    const siblings = this.stmt(
+      'SELECT sender_open_id, conflict FROM bot_round_peer_links WHERE app_id = ? AND sender_app_id = ?',
+    ).all(a, peerApp) as Array<{ sender_open_id?: unknown; conflict?: unknown }>;
+    if (siblings.length !== 1 || Number(siblings[0]?.conflict ?? 0) === 1 || String(siblings[0]?.sender_open_id) !== openId) {
+      return undefined;
+    }
+    return peerApp;
+  }
+
+  /**
+   * Look up the unique, non-conflicted trusted `sender_open_id` previously bound
+   * to `(appId, senderAppId)`. Used to protect pre-existing legacy `open_id`
+   * buckets when an `app_id`-only event arrives in the same `(appId, chatId, topicKey)`.
+   */
+  lookupTrustedPeerOpenId(
+    appId: string,
+    senderAppId: string,
+    senderUnionId?: string,
+  ): string | undefined {
+    const a = safeToken(appId, '');
+    const peerApp = safeToken(senderAppId, '');
+    if (!a || !peerApp.startsWith('cli_')) return undefined;
+    const rows = this.stmt(
+      'SELECT sender_open_id, sender_union_id, conflict FROM bot_round_peer_links WHERE app_id = ? AND sender_app_id = ?',
+    ).all(a, peerApp) as Array<{ sender_open_id?: unknown; sender_union_id?: unknown; conflict?: unknown }>;
+    if (rows.length !== 1) return undefined;
+    const row = rows[0]!;
+    if (Number(row.conflict ?? 0) === 1) return undefined;
+    const cleanUnion = typeof senderUnionId === 'string' && senderUnionId.trim() ? senderUnionId.trim() : null;
+    const recordedUnion = typeof row.sender_union_id === 'string' && row.sender_union_id ? row.sender_union_id : null;
+    if (cleanUnion && recordedUnion && cleanUnion !== recordedUnion) return undefined;
+    const openId = typeof row.sender_open_id === 'string' ? row.sender_open_id : '';
+    return openId.startsWith('ou_') ? openId : undefined;
+  }
+
+  /**
+   * Re-key or safely coalesce a pre-existing legacy bucket (`legacyPeerKey`) into
+   * the canonical `peerKey` inside the exact same `(appId, chatId, topicKey)`
+   * when both provably belong to the same sender bot and carry no conflicting
+   * `peerAppId`. If the legacy bucket holds an active sent confirm card whose
+   * Feishu button payload is still bound to `legacyPeerKey`, keeps using
+   * `legacyPeerKey` so that live card remains actionable without breaking.
+   */
+  private resolveOrMigrateLegacyBucket(
+    appId: string,
+    chatId: string,
+    topicKey: string,
+    canonicalPeerKey: string,
+    legacyPeerKey: string | undefined,
+    resolvedPeerAppId: string | null,
+    now: number,
+  ): { effectivePeerKey: string; bucket: BotRoundBucketSnapshot } {
+    const cleanLegacy = legacyPeerKey ? safeToken(legacyPeerKey, '') : '';
+    const canonical = this.readBucket(appId, chatId, topicKey, canonicalPeerKey);
+    if (!cleanLegacy || cleanLegacy === canonicalPeerKey) {
+      return {
+        effectivePeerKey: canonicalPeerKey,
+        bucket: canonical ?? this.emptyBucket(appId, chatId, topicKey, canonicalPeerKey, now),
+      };
+    }
+    const legacy = this.readBucket(appId, chatId, topicKey, cleanLegacy);
+    if (!legacy) {
+      return {
+        effectivePeerKey: canonicalPeerKey,
+        bucket: canonical ?? this.emptyBucket(appId, chatId, topicKey, canonicalPeerKey, now),
+      };
+    }
+    // Never merge buckets with contradicting peerAppIds!
+    if (legacy.peerAppId && resolvedPeerAppId && legacy.peerAppId !== resolvedPeerAppId) {
+      return {
+        effectivePeerKey: canonicalPeerKey,
+        bucket: canonical ?? this.emptyBucket(appId, chatId, topicKey, canonicalPeerKey, now),
+      };
+    }
+    // If legacy bucket already has an active pending confirm card whose Feishu
+    // callback payload carries `peer_key = cleanLegacy`, keep using `cleanLegacy`
+    // while that card is active so the human click still resolves cleanly.
+    if (legacy.pendingNonce !== null) {
+      return { effectivePeerKey: cleanLegacy, bucket: legacy };
+    }
+
+    const migrateQueuedNonce = (oldNonce: string, newNonce: string): void => {
+      const rows = this.stmt(
+        'SELECT * FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? ORDER BY seq ASC',
+      ).all(appId, oldNonce) as Array<Record<string, unknown>>;
+      if (rows.length === 0) return;
+      const maxRow = this.stmt(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_round_held_messages WHERE app_id = ? AND nonce = ?',
+      ).get(appId, newNonce) as { max_seq?: unknown } | undefined;
+      let seq = Number(maxRow?.max_seq ?? 0);
+      for (const r of rows) {
+        const msgId = String(r.message_id ?? '');
+        const exists = this.stmt(
+          'SELECT 1 FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?',
+        ).get(appId, newNonce, msgId);
+        if (!exists) {
+          seq += 1;
+          this.stmt(`
+            INSERT INTO bot_round_held_messages (
+              app_id, nonce, message_id, seq, chat_id, topic_key, peer_key, payload_json,
+              held_at, held_seq, wait_kind, reply_in_thread, peer_name,
+              approved, approved_at, approved_by_union_id, approved_action,
+              peer_prior_budget, peer_prior_exempt, is_local_approval,
+              claim_token, claimed_at, claim_owner
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            appId, newNonce, msgId, seq, chatId, topicKey, canonicalPeerKey, r.payload_json,
+            r.held_at, r.held_seq, r.wait_kind, r.reply_in_thread, r.peer_name,
+            r.approved, r.approved_at, r.approved_by_union_id, r.approved_action,
+            r.peer_prior_budget, r.peer_prior_exempt, r.is_local_approval,
+            r.claim_token, r.claimed_at, r.claim_owner,
+          );
+        }
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
+          .run(appId, oldNonce, msgId);
+      }
+    };
+
+    // Re-point admitted turns, completed turns, and held messages in THIS (appId, chatId, topicKey) ONLY!
+    this.stmt(`
+      UPDATE bot_round_admitted_turns
+      SET peer_key = ?
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(canonicalPeerKey, appId, chatId, topicKey, cleanLegacy);
+    this.stmt(`
+      UPDATE bot_round_completed_turns
+      SET peer_key = ?
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(canonicalPeerKey, appId, chatId, topicKey, cleanLegacy);
+    migrateQueuedNonce(deferredInFlightNonce(topicKey, cleanLegacy), deferredInFlightNonce(topicKey, canonicalPeerKey));
+    migrateQueuedNonce(confirmOverflowNonce(topicKey, cleanLegacy), confirmOverflowNonce(topicKey, canonicalPeerKey));
+    this.stmt(`
+      UPDATE bot_round_held_messages
+      SET peer_key = ?
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(canonicalPeerKey, appId, chatId, topicKey, cleanLegacy);
+
+    const merged: BotRoundBucketSnapshot = canonical
+      ? {
+          ...canonical,
+          peerAppId: canonical.peerAppId ?? legacy.peerAppId ?? resolvedPeerAppId,
+          completedRounds: canonical.completedRounds + legacy.completedRounds,
+          budgetRounds: canonical.budgetRounds !== null && legacy.budgetRounds !== null
+            ? Math.min(canonical.budgetRounds, legacy.budgetRounds)
+            : (canonical.budgetRounds ?? legacy.budgetRounds),
+          exemptUntilHuman: canonical.exemptUntilHuman || legacy.exemptUntilHuman,
+          stoppedUntilHuman: canonical.stoppedUntilHuman || legacy.stoppedUntilHuman,
+          pauseSeq: Math.max(canonical.pauseSeq, legacy.pauseSeq),
+          humanResetAt: Math.max(canonical.humanResetAt, legacy.humanResetAt),
+          humanResetSeq: Math.max(canonical.humanResetSeq, legacy.humanResetSeq),
+          updatedAt: now,
+        }
+      : {
+          ...legacy,
+          peerKey: canonicalPeerKey,
+          peerAppId: legacy.peerAppId ?? resolvedPeerAppId,
+          updatedAt: now,
+        };
+    this.upsertBucket(merged);
+    this.stmt(
+      'DELETE FROM bot_round_buckets WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?',
+    ).run(appId, chatId, topicKey, cleanLegacy);
+    return { effectivePeerKey: canonicalPeerKey, bucket: merged };
   }
 
   private holdMessageForNonce(
@@ -1419,6 +1716,8 @@ export class BotRoundGuardStore {
     chatId: string;
     rootId: string | undefined;
     peerKey: string;
+    /** Optional legacy `open_id` peerKey proven to belong to the same bot as `peerKey` on this receiver. */
+    legacyPeerKey?: string;
     /** Optional resolved local sibling Lark app_id for `peerKey` (scopes co-hosted coalescing & sync to this exact pair). */
     peerAppId?: string;
     peerName?: string;
@@ -1427,20 +1726,33 @@ export class BotRoundGuardStore {
     payload?: unknown;
     replyInThread?: boolean;
     ownerId?: string;
-    isTurnActive?: (triggerMessageId: string) => boolean;
+    isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
     isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
     now?: number;
   }): EvaluateInboundBotTriggerResult {
     const appId = safeToken(input.appId);
     const chatId = safeToken(input.chatId);
     const topicKey = botRoundTopicKey(chatId, input.rootId);
-    const peerKey = safeToken(input.peerKey);
+    const canonicalPeerKey = safeToken(input.peerKey);
     const messageId = safeToken(input.messageId);
     const ownerId = input.ownerId ?? DEFAULT_PROCESS_OWNER_ID;
     const replyInThread = input.replyInThread !== false;
     const now = input.now ?? Date.now();
 
     if (input.policy.mode === 'unlimited') {
+      // Explicit human Stop MUST still be honored even after switching to `unlimited`
+      // until a qualified human speaks in this topic and resets the bucket!
+      const existing = this.readBucket(appId, chatId, topicKey, canonicalPeerKey)
+        ?? (input.legacyPeerKey
+          ? this.readBucket(appId, chatId, topicKey, safeToken(input.legacyPeerKey))
+          : undefined);
+      if (existing?.stoppedUntilHuman) {
+        return {
+          decision: 'drop_stopped',
+          topicKey,
+          completedRounds: existing.completedRounds,
+        };
+      }
       return {
         decision: 'allow',
         reason: 'unlimited',
@@ -1454,10 +1766,18 @@ export class BotRoundGuardStore {
       this.maybePruneHistory(now);
       this.registerOwner(ownerId, now);
 
-      const bucket = this.readBucket(appId, chatId, topicKey, peerKey)
-        ?? this.emptyBucket(appId, chatId, topicKey, peerKey, now);
       const explicitPeerAppId = input.peerAppId ? safeToken(input.peerAppId, '') : '';
-      const inferredPeerAppId = !explicitPeerAppId && peerKey.startsWith('cli_') ? peerKey : '';
+      const inferredPeerAppId = !explicitPeerAppId && canonicalPeerKey.startsWith('cli_') ? canonicalPeerKey : '';
+      const provisionalPeerAppId = (explicitPeerAppId || inferredPeerAppId || null);
+      const { effectivePeerKey: peerKey, bucket } = this.resolveOrMigrateLegacyBucket(
+        appId,
+        chatId,
+        topicKey,
+        canonicalPeerKey,
+        input.legacyPeerKey,
+        provisionalPeerAppId && provisionalPeerAppId !== appId ? provisionalPeerAppId : null,
+        now,
+      );
       const resolvedPeerAppId = explicitPeerAppId || inferredPeerAppId || bucket.peerAppId || null;
       if (resolvedPeerAppId && resolvedPeerAppId !== appId) {
         bucket.peerAppId = resolvedPeerAppId;
@@ -1499,9 +1819,11 @@ export class BotRoundGuardStore {
         if (input.policy.mode === 'pause' && bucket.pauseNoticeState !== 'sent' && !pauseOwnerAlive) {
           const effectiveBudget = bucket.budgetRounds ?? input.policy.maxRounds;
           if (bucket.pauseSeq <= 0) bucket.pauseSeq = this.nextTxSeq();
+          const pauseNoticeToken = randomUUID();
           bucket.pauseNoticeSent = false;
           bucket.pauseNoticeState = 'sending';
           bucket.pauseNoticeOwner = ownerId;
+          bucket.pauseNoticeToken = pauseNoticeToken;
           bucket.pauseNoticeClaimedAt = now;
           bucket.pauseNoticeTargetMessageId = bucket.pauseNoticeTargetMessageId ?? messageId;
           bucket.pauseNoticeReplyInThread = replyInThread;
@@ -1512,10 +1834,13 @@ export class BotRoundGuardStore {
           return {
             decision: 'pause',
             topicKey,
+            peerKey,
             completedRounds: bucket.completedRounds,
             budgetRounds: effectiveBudget,
             sendPauseNotice: true,
             pauseSeq: bucket.pauseSeq,
+            pauseNoticeOwner: ownerId,
+            pauseNoticeToken,
             targetMessageId: bucket.pauseNoticeTargetMessageId,
             replyInThread: bucket.pauseNoticeReplyInThread,
             peerName: bucket.pauseNoticePeerName ?? undefined,
@@ -1615,13 +1940,18 @@ export class BotRoundGuardStore {
         this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce IN (?, ?) AND approved = 0')
           .run(appId, deferredInFlightNonce(topicKey, peerKey), confirmOverflowNonce(topicKey, peerKey));
         const sendPauseNotice = bucket.pauseNoticeState !== 'sent';
-        const pauseSeq = bucket.pauseSeq > 0 ? bucket.pauseSeq : this.nextTxSeq();
+        // Every NEW pause cycle (transitioning stoppedUntilHuman false -> true)
+        // MUST allocate a fresh monotonic pauseSeq so its Feishu idempotency UUID
+        // never collides with an earlier cycle and stale callbacks cannot cross cycles!
+        const pauseSeq = this.nextTxSeq();
+        const pauseNoticeToken = sendPauseNotice ? randomUUID() : undefined;
         bucket.stoppedUntilHuman = true;
         bucket.pauseSeq = pauseSeq;
         if (sendPauseNotice) {
           bucket.pauseNoticeSent = false;
           bucket.pauseNoticeState = 'sending';
           bucket.pauseNoticeOwner = ownerId;
+          bucket.pauseNoticeToken = pauseNoticeToken ?? null;
           bucket.pauseNoticeClaimedAt = now;
           bucket.pauseNoticeTargetMessageId = messageId;
           bucket.pauseNoticeReplyInThread = replyInThread;
@@ -1633,10 +1963,12 @@ export class BotRoundGuardStore {
         return {
           decision: 'pause',
           topicKey,
+          peerKey,
           completedRounds: bucket.completedRounds,
           budgetRounds: effectiveBudget,
           sendPauseNotice,
           pauseSeq,
+          ...(sendPauseNotice ? { pauseNoticeOwner: ownerId, pauseNoticeToken } : {}),
           targetMessageId: bucket.pauseNoticeTargetMessageId ?? messageId,
           replyInThread: bucket.pauseNoticeReplyInThread,
           peerName: bucket.pauseNoticePeerName ?? undefined,
@@ -1670,6 +2002,7 @@ export class BotRoundGuardStore {
           return {
             decision: 'confirm_new',
             topicKey,
+            peerKey,
             nonce: bucket.pendingNonce,
             targetMessageId,
             replyInThread: bucket.pendingCardReplyInThread,
@@ -1701,6 +2034,7 @@ export class BotRoundGuardStore {
             return {
               decision: 'confirm_held',
               topicKey,
+              peerKey,
               nonce: bucket.pendingNonce,
               completedRounds: bucket.completedRounds,
               budgetRounds: effectiveBudget,
@@ -1720,6 +2054,7 @@ export class BotRoundGuardStore {
           return {
             decision: 'confirm_new',
             topicKey,
+            peerKey,
             nonce: bucket.pendingNonce,
             targetMessageId,
             replyInThread: bucket.pendingCardReplyInThread,
@@ -1737,6 +2072,7 @@ export class BotRoundGuardStore {
         return {
           decision: 'confirm_held',
           topicKey,
+          peerKey,
           nonce: bucket.pendingNonce,
           completedRounds: bucket.completedRounds,
           budgetRounds: effectiveBudget,
@@ -1775,6 +2111,7 @@ export class BotRoundGuardStore {
       return {
         decision: 'confirm_new',
         topicKey,
+        peerKey,
         nonce,
         targetMessageId,
         replyInThread: targetReplyInThread,
@@ -1855,17 +2192,34 @@ export class BotRoundGuardStore {
     });
   }
 
-  /** Confirm that the single pause notice for this pause cycle was accepted by Feishu. */
-  markPauseNoticeSent(appId: string, chatId: string, topicKey: string, peerKey: string): boolean {
+  /**
+   * Confirm that the single pause notice for this exact pause cycle & attempt
+   * was accepted by Feishu with a real message receipt. Fenced by
+   * `pauseNoticeState === 'sending'` plus optional `(pauseSeq, ownerId, token)`
+   * so late completions from an earlier pause cycle or superseded send attempt
+   * can NEVER mark a newer cycle `'sent'`.
+   */
+  markPauseNoticeSent(
+    appId: string,
+    chatId: string,
+    topicKey: string,
+    peerKey: string,
+    fence?: PauseNoticeFence,
+  ): boolean {
     return this.withWriteTransaction(() => {
       const a = safeToken(appId);
       const c = safeToken(chatId);
       const p = safeToken(peerKey);
       const bucket = this.readBucket(a, c, topicKey, p);
       if (!bucket || !bucket.stoppedUntilHuman) return false;
+      if (bucket.pauseNoticeState !== 'sending') return false;
+      if (fence?.pauseSeq !== undefined && bucket.pauseSeq !== fence.pauseSeq) return false;
+      if (fence?.ownerId !== undefined && bucket.pauseNoticeOwner !== fence.ownerId) return false;
+      if (fence?.token !== undefined && bucket.pauseNoticeToken !== fence.token) return false;
       bucket.pauseNoticeSent = true;
       bucket.pauseNoticeState = 'sent';
       bucket.pauseNoticeOwner = null;
+      bucket.pauseNoticeToken = null;
       bucket.pauseNoticeClaimedAt = null;
       this.upsertBucket(bucket);
       return true;
@@ -1874,22 +2228,35 @@ export class BotRoundGuardStore {
 
   /**
    * Release pause-notice sending ownership when delivery was skipped (e.g.
-   * ingress-gap backfill) or transiently failed, while keeping
-   * `stoppedUntilHuman = true` so the bot stays paused and delivers the notice
-   * once on retry, restart recovery, or next live trigger.
+   * ingress-gap backfill) or transiently failed / returned no receipt, while
+   * keeping `stoppedUntilHuman = true` so the bot stays paused and delivers the
+   * notice once on retry, restart recovery, or next live trigger.
+   *
+   * Fenced by `pauseNoticeState === 'sending'` plus optional `(pauseSeq, ownerId, token)`
+   * so late errors from an earlier pause cycle or superseded send attempt can
+   * NEVER overwrite or roll back a newer pause cycle!
    */
-  rollbackPauseNotice(appId: string, chatId: string, topicKey: string, peerKey: string): boolean {
+  rollbackPauseNotice(
+    appId: string,
+    chatId: string,
+    topicKey: string,
+    peerKey: string,
+    fence?: PauseNoticeFence,
+  ): boolean {
     return this.withWriteTransaction(() => {
       const a = safeToken(appId);
       const c = safeToken(chatId);
       const p = safeToken(peerKey);
       const bucket = this.readBucket(a, c, topicKey, p);
       if (!bucket || !bucket.stoppedUntilHuman) return false;
-      if (bucket.pauseNoticeState === 'sent' && !bucket.pauseNoticeSent) return false;
-      if (bucket.pauseNoticeState === 'none') return false;
+      if (bucket.pauseNoticeState !== 'sending') return false;
+      if (fence?.pauseSeq !== undefined && bucket.pauseSeq !== fence.pauseSeq) return false;
+      if (fence?.ownerId !== undefined && bucket.pauseNoticeOwner !== fence.ownerId) return false;
+      if (fence?.token !== undefined && bucket.pauseNoticeToken !== fence.token) return false;
       bucket.pauseNoticeSent = false;
       bucket.pauseNoticeState = 'pending';
       bucket.pauseNoticeOwner = null;
+      bucket.pauseNoticeToken = null;
       bucket.pauseNoticeClaimedAt = null;
       this.upsertBucket(bucket);
       return true;
@@ -2013,9 +2380,11 @@ export class BotRoundGuardStore {
               );
             if (!ownedLive && bucket.pauseNoticeTargetMessageId) {
               if (bucket.pauseSeq <= 0) bucket.pauseSeq = this.nextTxSeq();
+              const pauseNoticeToken = randomUUID();
               bucket.pauseNoticeState = 'sending';
               bucket.pauseNoticeSent = false;
               bucket.pauseNoticeOwner = ownerId;
+              bucket.pauseNoticeToken = pauseNoticeToken;
               bucket.pauseNoticeClaimedAt = now;
               bucket.updatedAt = now;
               this.upsertBucket(bucket);
@@ -2029,6 +2398,8 @@ export class BotRoundGuardStore {
                 peerName: bucket.pauseNoticePeerName ?? undefined,
                 limit: bucket.pauseNoticeLimit ?? bucket.budgetRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS,
                 pauseSeq: bucket.pauseSeq,
+                ownerId,
+                pauseNoticeToken,
               });
             }
           }
@@ -2092,7 +2463,7 @@ export class BotRoundGuardStore {
     appId: string;
     ownerId?: string;
     now?: number;
-    isTurnActive?: (triggerMessageId: string) => boolean;
+    isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
     isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
   }): Array<{ chatId: string; topicKey: string; peerKey: string }> {
     const appId = safeToken(input.appId);
@@ -2109,9 +2480,9 @@ export class BotRoundGuardStore {
       for (const row of inFlightRows) {
         const triggerId = String(row.trigger_message_id ?? '');
         const rowOwnerId = typeof row.owner_id === 'string' && row.owner_id ? row.owner_id : null;
-        const turnActive = input.isTurnActive ? input.isTurnActive(triggerId) : undefined;
+        const turnState = normalizeTurnLiveness(input.isTurnActive ? input.isTurnActive(triggerId) : undefined);
         const ownerDead = this.isOwnerProvablyDead(rowOwnerId, input);
-        if (turnActive === true) {
+        if (turnState === 'active') {
           // Surviving worker turn (e.g., reattached after daemon restart) -> adopt, NEVER release!
           if (rowOwnerId !== ownerId && ownerDead) {
             this.stmt(`
@@ -2122,7 +2493,7 @@ export class BotRoundGuardStore {
           }
           continue;
         }
-        if (ownerDead) {
+        if (turnState === 'terminated' || ownerDead) {
           this.stmt(`
             UPDATE bot_round_admitted_turns
             SET state = 'released', settled_at = ?
@@ -2164,7 +2535,7 @@ export class BotRoundGuardStore {
     policy: ResolvedBotRoundPolicy;
     ownerId?: string;
     now?: number;
-    isTurnActive?: (triggerMessageId: string) => boolean;
+    isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
     isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
   }): PromoteDeferredInFlightResult {
     const appId = safeToken(input.appId);
@@ -2338,14 +2709,16 @@ export class BotRoundGuardStore {
         if (bucket.pendingNonce !== null) {
           this.clearPendingOnBucket(appId, bucket);
         }
-        const pauseSeq = bucket.pauseSeq > 0 ? bucket.pauseSeq : this.nextTxSeq();
+        const pauseSeq = this.nextTxSeq();
         const needsNotice = bucket.pauseNoticeState !== 'sent';
+        const pauseNoticeToken = needsNotice ? randomUUID() : undefined;
         bucket.stoppedUntilHuman = true;
         bucket.pauseSeq = pauseSeq;
         if (needsNotice) {
           bucket.pauseNoticeSent = false;
           bucket.pauseNoticeState = 'sending';
           bucket.pauseNoticeOwner = ownerId;
+          bucket.pauseNoticeToken = pauseNoticeToken ?? null;
           bucket.pauseNoticeClaimedAt = now;
           bucket.pauseNoticeTargetMessageId = first.messageId;
           bucket.pauseNoticeReplyInThread = first.replyInThread;
@@ -2365,6 +2738,8 @@ export class BotRoundGuardStore {
               peerName: first.peerName,
               limit: effectiveBudget,
               pauseSeq,
+              ownerId,
+              pauseNoticeToken: pauseNoticeToken!,
             }
           : { kind: 'none' };
       }
@@ -2769,12 +3144,16 @@ export class BotRoundGuardStore {
       if (bucket.pendingNonce !== input.nonce) {
         return { ok: false, reason: 'nonce_mismatch' };
       }
-      // Fail closed when a Feishu card message_id was recorded: a missing or
-      // mismatched callback message_id must never pass.
-      if (
-        bucket.pendingCardMessageId
-        && (!input.cardMessageId || bucket.pendingCardMessageId !== input.cardMessageId)
-      ) {
+      // Fail closed on card binding: BOTH a persisted sent card message_id AND
+      // a matching non-empty callback message_id are strictly required! Never
+      // settle while sending/pending/coalesced or when callback ID is missing,
+      // and never delete held rows so legitimate retry/delivery can proceed.
+      const persistedCardId = bucket.pendingCardMessageId?.trim() ?? '';
+      const callbackCardId = typeof input.cardMessageId === 'string' ? input.cardMessageId.trim() : '';
+      if (bucket.pendingCardState !== 'sent' || !persistedCardId) {
+        return { ok: false, reason: 'card_not_bound' };
+      }
+      if (!callbackCardId || persistedCardId !== callbackCardId) {
         return { ok: false, reason: 'card_mismatch' };
       }
       // Stricter `pause` rejects stale confirm cards; `unlimited` keeps them
@@ -2895,13 +3274,14 @@ export class BotRoundGuardStore {
             this.clearPauseNoticeFields(peerBucket);
             peerStep = BOT_ROUND_MAX_HELD_MESSAGES;
           } else {
-            if (peer.mode !== 'unlimited') {
-              peerBucket.stoppedUntilHuman = true;
-              peerBucket.pauseNoticeSent = true;
-              peerBucket.pauseNoticeState = 'sent';
-              peerBucket.pauseNoticeOwner = null;
-              peerBucket.pauseNoticeClaimedAt = null;
-            }
+            // Explicit Stop ALWAYS stops this topic until a qualified human
+            // speaks (even when policy was hot-switched to `unlimited`)!
+            peerBucket.stoppedUntilHuman = true;
+            peerBucket.pauseNoticeSent = true;
+            peerBucket.pauseNoticeState = 'sent';
+            peerBucket.pauseNoticeOwner = null;
+            peerBucket.pauseNoticeToken = null;
+            peerBucket.pauseNoticeClaimedAt = null;
           }
 
           if (hasPending && peerBucket.pendingNonce) {
@@ -3002,16 +3382,16 @@ export class BotRoundGuardStore {
       }
 
       // action === 'stop'
-      // Under `unlimited` mode, explicit Stop discards the unapproved held rows
-      // without setting `stoppedUntilHuman = true` so new triggers still follow
-      // the active `unlimited` policy!
-      if (input.currentPolicyMode !== 'unlimited') {
-        bucket.stoppedUntilHuman = true;
-        bucket.pauseNoticeSent = true;
-        bucket.pauseNoticeState = 'sent';
-        bucket.pauseNoticeOwner = null;
-        bucket.pauseNoticeClaimedAt = null;
-      }
+      // Explicit Stop ALWAYS stops automated bot-to-bot replies in this exact
+      // topic until a qualified human speaks (even after switching `confirm ->
+      // unlimited`), keeping the result card ("stopped until human speaks")
+      // 100% consistent with runtime enforcement.
+      bucket.stoppedUntilHuman = true;
+      bucket.pauseNoticeSent = true;
+      bucket.pauseNoticeState = 'sent';
+      bucket.pauseNoticeOwner = null;
+      bucket.pauseNoticeToken = null;
+      bucket.pauseNoticeClaimedAt = null;
       this.upsertBucket(bucket);
       syncCoHostedPeers();
       return {
@@ -3115,6 +3495,7 @@ export class BotRoundGuardStore {
           pause_notice_sent = 0,
           pause_notice_state = 'none',
           pause_notice_owner = NULL,
+          pause_notice_token = NULL,
           pause_notice_claimed_at = NULL,
           pause_notice_target_msg_id = NULL,
           pause_notice_reply_in_thread = 1,
@@ -3202,21 +3583,30 @@ export class BotRoundGuardStore {
     const a = safeToken(appId);
     const c = safeToken(chatId);
     const topicKey = botRoundTopicKey(c, rootId);
-    const row = this.stmt(`
-      SELECT COUNT(*) AS cnt FROM bot_round_held_messages
-      WHERE app_id = ? AND nonce = ? AND approved = 0 AND wait_kind = 'confirm_overflow'
-    `).get(a, confirmOverflowNonce(topicKey, safeToken(peerKey))) as { cnt?: unknown } | undefined;
-    return Number(row?.cnt ?? 0);
+    const p = safeToken(peerKey);
+    const queryCount = (key: string): number => {
+      const row = this.stmt(`
+        SELECT COUNT(*) AS cnt FROM bot_round_held_messages
+        WHERE app_id = ? AND nonce = ? AND approved = 0 AND wait_kind = 'confirm_overflow'
+      `).get(a, confirmOverflowNonce(topicKey, key)) as { cnt?: unknown } | undefined;
+      return Number(row?.cnt ?? 0);
+    };
+    const direct = queryCount(p);
+    if (direct > 0) return direct;
+    const alias = p.startsWith('ou_') ? this.lookupTrustedPeerAppId(a, p) : undefined;
+    return alias ? queryCount(alias) : 0;
   }
 
   /** Read-only snapshot for tests and diagnostics. */
   inspectBucket(appId: string, chatId: string, rootId: string | undefined, peerKey: string): BotRoundBucketSnapshot | undefined {
-    return this.readBucket(
-      safeToken(appId),
-      safeToken(chatId),
-      botRoundTopicKey(safeToken(chatId), rootId),
-      safeToken(peerKey),
-    );
+    const a = safeToken(appId);
+    const c = safeToken(chatId);
+    const topicKey = botRoundTopicKey(c, rootId);
+    const p = safeToken(peerKey);
+    const direct = this.readBucket(a, c, topicKey, p);
+    if (direct) return direct;
+    const alias = p.startsWith('ou_') ? this.lookupTrustedPeerAppId(a, p) : undefined;
+    return alias ? this.readBucket(a, c, topicKey, alias) : undefined;
   }
 
   /** Read-only held count for a nonce (tests/diagnostics). */
@@ -3231,11 +3621,19 @@ export class BotRoundGuardStore {
   countInFlightTurns(appId: string, chatId: string, rootId: string | undefined, peerKey: string): number {
     const a = safeToken(appId);
     const c = safeToken(chatId);
-    const row = this.stmt(`
-      SELECT COUNT(*) AS cnt FROM bot_round_admitted_turns
-      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND state = 'in_flight'
-    `).get(a, c, botRoundTopicKey(c, rootId), safeToken(peerKey)) as { cnt?: unknown } | undefined;
-    return Number(row?.cnt ?? 0);
+    const topicKey = botRoundTopicKey(c, rootId);
+    const p = safeToken(peerKey);
+    const queryCount = (key: string): number => {
+      const row = this.stmt(`
+        SELECT COUNT(*) AS cnt FROM bot_round_admitted_turns
+        WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND state = 'in_flight'
+      `).get(a, c, topicKey, key) as { cnt?: unknown } | undefined;
+      return Number(row?.cnt ?? 0);
+    };
+    const direct = queryCount(p);
+    if (direct > 0) return direct;
+    const alias = p.startsWith('ou_') ? this.lookupTrustedPeerAppId(a, p) : undefined;
+    return alias ? queryCount(alias) : 0;
   }
 }
 

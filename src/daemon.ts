@@ -79,6 +79,7 @@ import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUT
 import { sessionChatAuthority } from './core/session-chat-authority.js';
 import {
   drainDeferredBotRoundInFlight,
+  probeBotRoundTurnLiveness,
   recoverApprovedBotRoundHeldMessages,
   recoverPendingBotRoundStateOnStartup,
 } from './im/lark/bot-round-recovery.js';
@@ -34110,7 +34111,22 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Turn key is the reply anchor (== messageId outside session-group births) so
   // the per-turn reply context and currentReplyTarget.turnId line up with the
   // worker's turn id — current-turn provenance requires that equality.
-  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), {
+    quoteOnly: substituteReplyMode === 'quote',
+    substitute: !!substituteTrigger,
+    substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+    substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
+    senderOpenId,
+    ...(isForeignBotSender ? {
+      senderAppId: data?.sender?.sender_id?.app_id,
+      senderUnionId: data?.sender?.sender_id?.union_id,
+    } : {}),
+    participants: newTopicWindow.participants,
+    participantsIncomplete: newTopicWindow.incomplete,
+    inThread: !!parsed.threadId,
+    foldedRootId: ctx.foldedRootId,
+    sourceMessageId: parsed.messageId,
+  });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -37084,6 +37100,10 @@ async function handleThreadReplyAdmittedInner(
         quoteOnly: substituteReplyMode === 'quote',
         substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
         senderOpenId: callerOpenId,
+        ...(isForeignBot ? {
+          senderAppId: data?.sender?.sender_id?.app_id,
+          senderUnionId: data?.sender?.sender_id?.union_id,
+        } : {}),
         participants: window.participants,
         participantsIncomplete: window.incomplete,
         inThread: !!parsed.threadId,
@@ -37566,6 +37586,10 @@ async function handleThreadReplyAdmittedInner(
       quoteOnly: substituteReplyMode === 'quote',
       substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
       senderOpenId: callerOpenId,
+      ...(isForeignBot ? {
+        senderAppId: data?.sender?.sender_id?.app_id,
+        senderUnionId: data?.sender?.sender_id?.union_id,
+      } : {}),
       participants: existingWindow.participants,
       participantsIncomplete: existingWindow.incomplete,
       inThread: !!parsed.threadId,
@@ -38211,7 +38235,12 @@ async function handleThreadReplyAdmittedInner(
     beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), {
       ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
       quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
-      substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId: senderOId, participants: autoCreateWindow.participants,
+      substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId: senderOId,
+      ...(isForeignBot ? {
+        senderAppId: data?.sender?.sender_id?.app_id,
+        senderUnionId: data?.sender?.sender_id?.union_id,
+      } : {}),
+      participants: autoCreateWindow.participants,
       participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId,
     });
     sessionStore.updateSession(newDs.session);
@@ -43669,34 +43698,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     const handlers = botHandlers.get(appId);
     return Boolean(handlers?.resumeBotRoundMessage);
   };
-  const isBotRoundTurnActive = (appId: string, triggerMessageId: string): boolean => {
-    for (const ds of activeSessions.values()) {
-      if (ds.larkAppId !== appId) continue;
-      const hasLiveRuntime = ds.worker !== null
-        || Boolean(ds.pendingTurnId)
-        || Boolean(ds.remoteFollowUpQueued)
-        || Boolean(ds.busySinceAt);
-      if (!hasLiveRuntime) continue;
-      const activeIds = new Set<string>();
-      if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
-      if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
-      if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
-      if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
-      if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
-      if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
-      if (ds.pendingWaitPromises) {
-        for (const k of ds.pendingWaitPromises.keys()) activeIds.add(k);
-      }
-      if (activeIds.has(triggerMessageId)) return true;
-      const contexts = ds.session.turnReplyContexts;
-      if (contexts) {
-        for (const tid of activeIds) {
-          if (contexts[tid]?.sourceMessageId === triggerMessageId) return true;
-        }
-      }
-    }
-    return false;
-  };
+  const isBotRoundTurnActive = (appId: string, triggerMessageId: string) =>
+    probeBotRoundTurnLiveness(activeSessions.values(), appId, triggerMessageId);
   const replayBotRoundMessageForDaemon = (payload: unknown, meta: { larkAppId: string; messageId: string }) => {
     const handlers = botHandlers.get(meta.larkAppId);
     if (!handlers?.resumeBotRoundMessage) {

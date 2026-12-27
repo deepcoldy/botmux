@@ -101,9 +101,11 @@ export function GroupChatPolicyBotSection(props: {
       setStatus({ text: tr('botDefaults.groupChatPolicySaved'), ok: true });
     } catch (err) {
       rollback();
+      const rawErr = err instanceof Error ? err.message : String(err);
+      const displayErr = rawErr === 'would_open_bot' ? tr('groups.chatPolicyWouldOpenBot') : rawErr;
       setStatus({
         text: tr('botDefaults.groupChatPolicySaveFailed', {
-          error: err instanceof Error ? err.message : String(err),
+          error: displayErr,
         }),
         ok: false,
       });
@@ -128,9 +130,11 @@ export function GroupChatPolicyBotSection(props: {
       props.patchBot(props.bot.larkAppId, { groupChatPolicy: null });
       setStatus({ text: tr('botDefaults.groupChatPolicyCleared'), ok: true });
     } catch (err) {
+      const rawErr = err instanceof Error ? err.message : String(err);
+      const displayErr = rawErr === 'would_open_bot' ? tr('groups.chatPolicyWouldOpenBot') : rawErr;
       setStatus({
         text: tr('botDefaults.groupChatPolicySaveFailed', {
-          error: err instanceof Error ? err.message : String(err),
+          error: displayErr,
         }),
         ok: false,
       });

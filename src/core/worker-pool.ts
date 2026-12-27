@@ -120,7 +120,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
-import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
+import { canTalk, evaluateBotTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
@@ -2777,7 +2777,22 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
             && sessionCliId(ds, getBot(ds.larkAppId).config) === 'codex' ? { recoverEmptyReply: true } : {}) });
     }
     new TurnSendLedger(config.session.dataDir).enableHandoffFence({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId }, answerRequired);
-    if (global && turnId.startsWith('om_')) finalOutputHandoffHost(ds.larkAppId).store.rememberOrigin(ds.session.sessionId, turnId, context.target, context.requesterOpenId, Date.now(), { chatId: ds.chatId, chatType: ds.chatType });
+    if (global && turnId.startsWith('om_')) {
+      finalOutputHandoffHost(ds.larkAppId).store.rememberOrigin(
+        ds.session.sessionId,
+        turnId,
+        context.target,
+        context.requesterOpenId,
+        Date.now(),
+        {
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          ...(context.requesterIsBot !== undefined ? { actorIsBot: context.requesterIsBot } : {}),
+          ...(context.requesterIsBot === true && context.requesterAppId ? { actorAppId: context.requesterAppId } : {}),
+          ...(context.requesterIsBot === true && context.requesterUnionId ? { actorUnionId: context.requesterUnionId } : {}),
+        },
+      );
+    }
   });
   setTurnResultRuntime(createTurnResultRuntime({
     store: new PersistentTurnResultStore(config.session.dataDir),
@@ -2946,8 +2961,12 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
     available: record => {
       const ds = findActiveBySessionId(record.output.sessionId);
       if (!ds) return sessionStore.getSession(record.output.sessionId)?.status === 'closed' ? 'cancelled' : 'wait';
-      if (ds.larkAppId !== appId || ds.session.status === 'closed' || getBot(appId).config.apiOnly
-        || !canTalk(appId, record.chatId ?? ds.chatId, record.actorOpenId, undefined, undefined, record.chatType ?? ds.chatType)) return 'cancelled';
+      const chatId = record.chatId ?? ds.chatId;
+      const chatType = record.chatType ?? ds.chatType;
+      const talkAllowed = record.actorIsBot === true
+        ? (chatType !== 'p2p' && evaluateBotTalk(appId, chatId, record.actorOpenId, record.actorUnionId, record.actorAppId).allowed)
+        : canTalk(appId, chatId, record.actorOpenId, undefined, undefined, chatType);
+      if (ds.larkAppId !== appId || ds.session.status === 'closed' || getBot(appId).config.apiOnly || !talkAllowed) return 'cancelled';
       return isSessionTransferring(ds) ? 'wait' : 'ready';
     },
     deliver: (record, control) => {
@@ -3153,6 +3172,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
       },
       rejected: record => {
         if (record.reason === INTERNAL_BRIDGE_FINAL_REJECTION) removeProducerCopy(record);
+        releaseBotRoundAdmittedTurn(ds, record.output.turnId);
       },
       error: (error, terminal) => {
         if (terminal && sink.recoverEmptyReply) void reconcileImDeliveryTerminals(journal, session.sessionId, output.turnId, ds);
@@ -3289,9 +3309,34 @@ function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSi
   if (ds.chatId !== sink.chatId || ds.chatType !== sink.chatType || privateReplyEnabled(ds.session) !== !!sink.privateReply) {
     throw new OutputDeliveryTerminalError('output_original_channel_changed');
   }
-  const actor = sink.context.requesterOpenId ?? sink.context.replyTargetSenderOpenId;
-  if (!actor) return;
-  const talk = evaluateTalk(ds.larkAppId, sink.chatId, actor, undefined, undefined, sink.chatType);
+  const hasRequester = Boolean(sink.context.requesterOpenId || sink.context.requesterAppId);
+  const actorOpenId = hasRequester ? sink.context.requesterOpenId : sink.context.replyTargetSenderOpenId;
+  const actorAppId = hasRequester ? sink.context.requesterAppId : undefined;
+  const actorUnionId = hasRequester ? sink.context.requesterUnionId : undefined;
+  // Never borrow replyTargetSenderIsBot when an explicit requester identity is frozen
+  // (prevents a human quoting a bot from borrowing `bots: 'open'` or vice versa).
+  const actorIsBot = hasRequester
+    ? sink.context.requesterIsBot === true
+    : sink.context.replyTargetSenderIsBot === true;
+  if (!actorOpenId && !actorAppId) {
+    if (sink.context.requesterIsBot === true) {
+      throw new Error('output_permission_pending');
+    }
+    return;
+  }
+  if (actorIsBot) {
+    if (sink.chatType === 'p2p') {
+      throw new Error('output_permission_pending');
+    }
+    const talk = evaluateBotTalk(ds.larkAppId, sink.chatId, actorOpenId, actorUnionId, actorAppId);
+    if (talk.allowed) return;
+    if (talk.reason === 'blocked') throw new OutputDeliveryTerminalError('output_permission_revoked');
+    throw new Error('output_permission_pending');
+  }
+  if (!actorOpenId) {
+    throw new Error('output_permission_pending');
+  }
+  const talk = evaluateTalk(ds.larkAppId, sink.chatId, actorOpenId, undefined, undefined, sink.chatType);
   if (talk.allowed) return;
   if (talk.reason === 'blocked') throw new OutputDeliveryTerminalError('output_permission_revoked');
   throw new Error('output_permission_pending');
@@ -3329,15 +3374,36 @@ function acceptFinalOutputOffer(ds: DaemonSession, offer: FinalOutputOffer): voi
   const host = finalOutputHandoffHost(ds.larkAppId);
   const existing = host.store.read(snapshot.intentId);
   const origin = existing ?? host.store.readOrigin(ds.session.sessionId, snapshot.output.turnId);
-  const frozen = origin ? { target: origin.target, requesterOpenId: origin.actorOpenId } : ds.session.turnReplyContexts?.[snapshot.output.turnId];
+  const turnCtx = ds.session.turnReplyContexts?.[snapshot.output.turnId];
+  const frozen = origin ? { target: origin.target, requesterOpenId: origin.actorOpenId } : turnCtx;
   const actor = frozen?.requesterOpenId ?? ds.session.replyTargets?.[snapshot.output.turnId]?.senderOpenId;
   if (!frozen || !actor) throw new Error('final_output_handoff_origin_unproven');
+  // Preserve frozen bot identity ONLY for the exact same actor (never mix flags across actors).
+  const actorIsBot = origin
+    ? origin.actorIsBot
+    : (turnCtx?.requesterOpenId === actor
+        ? turnCtx.requesterIsBot
+        : (!turnCtx?.requesterOpenId && turnCtx?.replyTargetSenderOpenId === actor && turnCtx.replyTargetSenderIsBot === true
+            ? true
+            : undefined));
+  const actorAppId = origin
+    ? origin.actorAppId
+    : (turnCtx?.requesterOpenId === actor && turnCtx.requesterIsBot === true ? turnCtx.requesterAppId : undefined);
+  const actorUnionId = origin
+    ? origin.actorUnionId
+    : (turnCtx?.requesterOpenId === actor && turnCtx.requesterIsBot === true ? turnCtx.requesterUnionId : undefined);
   if (ds.initConfig?.finalOutputHandoff?.admitNew !== true && !existing
     && !readBridgeTurnJournal(join(config.session.dataDir, 'turn-marks', `${ds.session.sessionId}.json`))
       .some(entry => entry.pendingFinal?.intentId === snapshot.intentId && entry.pendingFinal.fingerprint === snapshot.fingerprint)) {
     throw new Error('final_output_handoff_not_admitted');
   }
-  host.store.accept(snapshot, frozen.target, actor, Date.now(), { chatId: origin?.chatId ?? ds.chatId, chatType: origin?.chatType ?? ds.chatType });
+  host.store.accept(snapshot, frozen.target, actor, Date.now(), {
+    chatId: origin?.chatId ?? ds.chatId,
+    chatType: origin?.chatType ?? ds.chatType,
+    ...(actorIsBot !== undefined ? { actorIsBot } : {}),
+    ...(actorIsBot === true && actorAppId ? { actorAppId } : {}),
+    ...(actorIsBot === true && actorUnionId ? { actorUnionId } : {}),
+  });
   // The row is already committed, so the worker may now retire its journal.
   ds.worker?.send({ type: 'final_output_accepted', intentId: snapshot.intentId, fingerprint: snapshot.fingerprint, token: offer.token } as DaemonToWorker);
   void host.run(snapshot.intentId).catch(error => logger.warn(`[final-handoff] recovery deferred: ${String(error)}`));
@@ -20903,6 +20969,9 @@ async function closeSessionBody(
     // those continuations from re-forking the closed session after its await.
     ds.session.status = 'closed';
     ds.session.closedAt ??= new Date().toISOString();
+    for (const activeTurnId of new Set([ds.currentTurnId, ds.pendingTurnId, ds.managedTurnOrigin?.turnId])) {
+      if (activeTurnId) releaseBotRoundAdmittedTurn(ds, activeTurnId);
+    }
     const joinTurnId = ds.groupJoinStatusCard?.turnId ?? ds.session.pendingGroupJoinStatusCard?.turnId;
     if (joinTurnId) void settleGroupJoinStatus(ds, joinTurnId, 'incomplete');
     for (const turnId of ds.pendingWaitPromises?.keys() ?? []) {
@@ -36596,6 +36665,7 @@ function setupWorkerHandlers(
           && msg.finalSendDelivered !== true
           && ownsLifecycleMutation()) {
           recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
+          releaseBotRoundAdmittedTurn(ds, msg.turnId);
         }
         // Terminal-like attempt-less supersession needs an EXACT tombstone for
         // late starts, not the legacy null wildcard that also fences numeric
@@ -44497,6 +44567,13 @@ function setupWorkerHandlers(
         if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
           && !refusalReplayBehindNewerTurn) {
           let delivered = false;
+          if (!answered && (
+            msg.status === 'failed'
+            || msg.status === 'cancelled'
+            || (msg.status === 'completed' && msg.outputDisposition === 'nothing_to_send')
+          )) {
+            releaseBotRoundAdmittedTurn(ds, msg.turnId);
+          }
           void recordTurnOutcome(ds, msg, {
             recoveryHandled,
             onClassified: outcome => { delivered = outcome === 'delivered'; },
