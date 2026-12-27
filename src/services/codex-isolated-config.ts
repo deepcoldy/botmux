@@ -8,10 +8,10 @@
  * explicit "re-sync from host" that backs the current copies up first. Changes only
  * matter for NEW sessions: a running Codex already read them.
  */
-import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, openSync, readSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { parse, stringify } from 'smol-toml';
 import { botHomePath, shouldRedirectCliData } from '../adapters/cli/read-isolation.js';
 import { botConfigSandboxMode } from '../adapters/cli/sandbox-mode.js';
@@ -49,7 +49,42 @@ interface AgentsSeedPendingMarker {
 }
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MAX_SEED_MARKER_BYTES = 16 * 1024;
+const MAX_CODEX_FILE_BYTES = 4 * 1024 * 1024;
 const MARKER_WRITE_ABORTED = Symbol('marker_write_aborted');
+const RESYNC_TARGET_NOT_REGULAR = Symbol('resync_target_not_regular');
+const READ_TOO_LARGE = Symbol('read_too_large');
+
+function assertSafeCodexFileName(file: string): string {
+  if (
+    typeof file !== 'string'
+    || file.length === 0
+    || file === '.'
+    || file === '..'
+    || file.includes('\0')
+    || file.includes('/')
+    || file.includes('\\')
+    || basename(file) !== file
+  ) {
+    throw new Error(`unsafe codex file name: ${file}`);
+  }
+  return file;
+}
+
+function readFdBounded(fd: number, maxBytes: number): Buffer | null {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+  const scratch = Buffer.allocUnsafe(chunkSize);
+  while (true) {
+    const bytesRead = readSync(fd, scratch, 0, chunkSize, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+}
 
 /**
  * Process-local reentrancy for the codex seed/resync lock. Production callers
@@ -65,6 +100,13 @@ const codexSeedLockHeld = new Set<string>();
 function withCodexSeedLock<T>(codexHome: string, fn: () => T, maxWaitMs = 30_000): T {
   const lockTarget = join(codexHome, CODEX_SEED_LOCK_TARGET);
   if (codexSeedLockHeld.has(lockTarget)) return fn();
+  // Reject bot-planted non-regular lock entries (FIFO/symlink/directory/socket)
+  // before entering withFileLockSync, whose blocking O_RDONLY open would hang on
+  // a FIFO. Do not reject nlink > 1 so file-lock stale-claim hardlinks work.
+  const existingLock = lstatSync(`${lockTarget}.lock`, { throwIfNoEntry: false });
+  if (existingLock && !existingLock.isFile()) {
+    throw new Error('per-bot Codex seed lock is not a regular file');
+  }
   return withFileLockSync(lockTarget, () => {
     codexSeedLockHeld.add(lockTarget);
     try {
@@ -112,9 +154,10 @@ type ReadMarkerResult =
   | { kind: 'corrupt' };
 
 function readPendingSeedMarker(markerPath: string): ReadMarkerResult {
-  const raw = readRegularFileNoFollow(markerPath);
+  const raw = readRegularFileNoFollow(markerPath, MAX_SEED_MARKER_BYTES);
   if (raw === null) return { kind: 'absent' };
   if (raw === 'not_regular') return { kind: 'non_regular' };
+  if (raw === 'too_large') return { kind: 'corrupt' };
   try {
     const parsed: unknown = JSON.parse(raw.toString('utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -194,15 +237,15 @@ function clearRegularSeedMarker(markerPath: string, expectedAttemptId?: string):
       if (live.kind !== 'valid' || live.marker.attemptId !== expectedAttemptId) return;
     }
     const st = lstatSync(markerPath);
-    if (!st.isFile()) return;
+    if (!st.isFile() || st.nlink > 1) return;
     unlinkSync(markerPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
 
-function fileMatchesMarkerState(current: Buffer | null | 'not_regular', state: SeedFileMarkerState): boolean {
-  if (current === 'not_regular') return false;
+function fileMatchesMarkerState(current: Buffer | null | 'not_regular' | 'too_large', state: SeedFileMarkerState): boolean {
+  if (current === 'not_regular' || current === 'too_large') return false;
   if (state.state === 'none') return current === null;
   if (state.state === 'staging') {
     return current === null || sha256Hex(current) === state.sha256;
@@ -236,6 +279,10 @@ export type SanitizeCodexConfigResult =
   | { ok: true; body: Buffer; strippedKeys: string[] }
   | { ok: false; error: 'host_config_invalid_toml' };
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function sanitizeHostCodexConfigForOncall(raw: Buffer): SanitizeCodexConfigResult {
   let parsed: unknown;
   try {
@@ -243,10 +290,13 @@ export function sanitizeHostCodexConfigForOncall(raw: Buffer): SanitizeCodexConf
   } catch {
     return { ok: false, error: 'host_config_invalid_toml' };
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!isPlainRecord(parsed)) {
     return { ok: false, error: 'host_config_invalid_toml' };
   }
-  const table: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+  const table: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(parsed)) {
+    table[key] = parsed[key];
+  }
   const strippedKeys: string[] = [];
   for (const key of ONCALL_STRIPPED_HOST_CODEX_CONFIG_KEYS) {
     if (Object.prototype.hasOwnProperty.call(table, key)) {
@@ -254,10 +304,48 @@ export function sanitizeHostCodexConfigForOncall(raw: Buffer): SanitizeCodexConf
       strippedKeys.push(key);
     }
   }
+  if (Object.prototype.hasOwnProperty.call(table, 'profiles') && isPlainRecord(table.profiles)) {
+    const rawProfiles = table.profiles;
+    let profilesChanged = false;
+    const profilesCopy: Record<string, unknown> = Object.create(null);
+    for (const profileName of Object.keys(rawProfiles)) {
+      const rawProfile = rawProfiles[profileName];
+      if (!isPlainRecord(rawProfile)) {
+        profilesCopy[profileName] = rawProfile;
+        continue;
+      }
+      const profileCopy: Record<string, unknown> = Object.create(null);
+      for (const key of Object.keys(rawProfile)) {
+        profileCopy[key] = rawProfile[key];
+      }
+      let profileStripped = false;
+      for (const key of ONCALL_STRIPPED_HOST_CODEX_CONFIG_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(profileCopy, key)) {
+          delete profileCopy[key];
+          strippedKeys.push(`profiles.${profileName}.${key}`);
+          profileStripped = true;
+        }
+      }
+      if (profileStripped) {
+        profilesChanged = true;
+        profilesCopy[profileName] = profileCopy;
+      } else {
+        profilesCopy[profileName] = rawProfile;
+      }
+    }
+    if (profilesChanged) {
+      table.profiles = profilesCopy;
+    }
+  }
   if (strippedKeys.length === 0) {
     return { ok: true, body: raw, strippedKeys };
   }
-  const serialized = stringify(table);
+  let serialized: string;
+  try {
+    serialized = stringify(table);
+  } catch {
+    return { ok: false, error: 'host_config_invalid_toml' };
+  }
   const text = serialized === '' || serialized.endsWith('\n') ? serialized : `${serialized}\n`;
   return { ok: true, body: Buffer.from(text, 'utf8'), strippedKeys };
 }
@@ -269,6 +357,7 @@ export function hostCodexConfigPath(home: string = homedir()): string {
 
 /** The host Codex global instructions an isolated bot is seeded from. */
 export function hostCodexAgentsPath(home: string = homedir(), file: string = CODEX_AGENTS_FILE): string {
+  assertSafeCodexFileName(file);
   return join(home, '.codex', file);
 }
 
@@ -284,6 +373,7 @@ export function isolatedCodexConfigPath(sessionDataDir: string, appId: string): 
 
 /** The per-bot AGENTS.md isolated Codex reads as its global instructions. */
 export function isolatedCodexAgentsPath(sessionDataDir: string, appId: string, file: string = CODEX_AGENTS_FILE): string {
+  assertSafeCodexFileName(file);
   return join(botHomeForSessionDataDir(sessionDataDir, appId), 'codex', file);
 }
 
@@ -563,7 +653,7 @@ function seedIsolatedCodexHomeLocked(
               // immediately before linkSync so a late edit during marker write
               // cannot be shadowed by the higher-precedence override.
               const current = readRegularFileNoFollow(baseTarget);
-              if (current === 'not_regular') return true;
+              if (current === 'not_regular' || current === 'too_large') return true;
               if (baseOwnedBySeed && baseSnapshot) {
                 if (current === null) {
                   if (!isFreshProvision) return true;
@@ -599,7 +689,7 @@ function seedIsolatedCodexHomeLocked(
           && (baseOutcome?.status === 'host_unreadable' || overrideOutcome?.status === 'host_unreadable');
         if (recoverableFailure) {
           writePendingSeedMarker(markerPath, currentMarker, currentMarker.attemptId);
-        } else if (barrierHit && !configExistsNow) {
+        } else if (!configExistsNow) {
           writePendingSeedMarker(
             markerPath,
             { version: 1, attemptId: currentMarker.attemptId, settled: true, base: { state: 'none' }, override: { state: 'none' } },
@@ -638,7 +728,7 @@ function seedIsolatedCodexAgents(
   // Non-blocking open + regular-file check: a host FIFO (e.g. a miscreated
   // AGENTS.override.md) must not block the synchronous cold-start provisioning
   // on a reader that never arrives. Mirrors the re-sync reader.
-  const host = withHostAgentsFile(hostPath, fd => readFileSync(fd));
+  const host = readHostAgentsFile(hostPath);
   if (host === null) return { status: 'host_absent' };
   if (host === 'host_agents_not_file') {
     log(`[codex-config] WARN host ${hostPath} is not a regular file; ${file} not seeded`);
@@ -678,14 +768,21 @@ function seedIsolatedCodexAgents(
 }
 
 /** The host file is the operator's own (often a dotfiles symlink): following it is fine. */
-function readHostFile(path: string): Buffer | null | 'not_file' {
+function readHostFile(path: string, maxBytes: number = MAX_CODEX_FILE_BYTES): Buffer | null | 'not_file' {
+  let fd: number | undefined;
   try {
-    return readFileSync(path);
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) return 'not_file';
+    const body = readFdBounded(fd, maxBytes);
+    return body === null ? 'not_file' : body;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;
-    if (code === 'EISDIR') return 'not_file';
+    if (code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') return 'not_file';
     throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -693,14 +790,21 @@ type HostAgentsError = 'host_agents_not_file' | 'host_agents_unreadable';
 
 /** Follow the operator's dotfile symlink, and inspect the very file we open.
  * The metadata request passes a callback that never reads its contents. */
-function withHostAgentsFile<T>(path: string, read: (fd: number) => T): T | null | HostAgentsError {
+function withHostAgentsFile<T>(
+  path: string,
+  read: (fd: number) => T,
+  maxBytes: number = MAX_CODEX_FILE_BYTES,
+): T | null | HostAgentsError {
   let fd: number | undefined;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
-    return fstatSync(fd).isFile() ? read(fd) : 'host_agents_not_file';
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return 'host_agents_not_file';
+    if (stat.size > maxBytes) return 'host_agents_unreadable';
+    return read(fd);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'EISDIR') return 'host_agents_not_file';
+    if (code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') return 'host_agents_not_file';
     if (code === 'ENOENT') {
       // A missing optional file permits a config-only sync; a broken dotfile
       // link represents instructions the operator expected us to be able to read.
@@ -711,6 +815,15 @@ function withHostAgentsFile<T>(path: string, read: (fd: number) => T): T | null 
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+function readHostAgentsFile(
+  path: string,
+  maxBytes: number = MAX_CODEX_FILE_BYTES,
+): Buffer | null | HostAgentsError {
+  const res = withHostAgentsFile(path, fd => readFdBounded(fd, maxBytes) ?? READ_TOO_LARGE, maxBytes);
+  if (res === READ_TOO_LARGE) return 'host_agents_unreadable';
+  return res;
 }
 
 export function hasReadableHostCodexAgents(path: string): boolean {
@@ -798,15 +911,18 @@ export type CodexConfigResyncResult =
     agentsOverrideBackupPath?: string | null;
   };
 
-/** Read a regular file without following a leaf symlink; null when absent.
+/** Read a private regular file without following a leaf symlink; null when absent.
  * O_NONBLOCK keeps a FIFO target from blocking the open: the subsequent
- * fstat rejects non-regular files and the caller reports target_not_regular. */
-function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
+ * fstat rejects non-regular files, hard links, and oversized files before reading. */
+function readRegularFileNoFollow(
+  path: string,
+  maxBytes: number = MAX_CODEX_FILE_BYTES,
+): Buffer | null | 'not_regular' | 'too_large' {
   let preStat: ReturnType<typeof lstatSync> | undefined;
   if (process.platform === 'win32') {
     try {
       preStat = lstatSync(path);
-      if (!preStat.isFile()) return 'not_regular';
+      if (!preStat.isFile() || preStat.nlink > 1) return 'not_regular';
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
@@ -821,16 +937,18 @@ function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;
-    if (code === 'ELOOP' || code === 'EISDIR') return 'not_regular';
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') return 'not_regular';
     throw error;
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile()) return 'not_regular';
+    if (!stat.isFile() || stat.nlink > 1) return 'not_regular';
     if (preStat && preStat.ino !== 0 && (stat.ino !== preStat.ino || stat.dev !== preStat.dev)) {
       return 'not_regular';
     }
-    return readFileSync(fd);
+    if (stat.size > maxBytes) return 'too_large';
+    const body = readFdBounded(fd, maxBytes);
+    return body === null ? 'too_large' : body;
   } finally {
     closeSync(fd);
   }
@@ -838,6 +956,7 @@ function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
 
 /** `config.toml.bak-<UTC timestamp>`, filesystem-safe (no `:`). */
 export function codexConfigBackupName(now: Date, file: string = CODEX_CONFIG_FILE): string {
+  assertSafeCodexFileName(file);
   return `${file}.bak-${now.toISOString().replace(/[:.]/g, '-')}`;
 }
 
@@ -870,20 +989,22 @@ export function resyncIsolatedCodexConfig(opts: {
     if (!sanitized.ok) return { ok: false, error: sanitized.error };
     configBody = sanitized.body;
   }
-  const hostAgents = withHostAgentsFile(opts.hostAgentsPath ?? hostCodexAgentsPath(), fd => readFileSync(fd));
+  const hostAgents = readHostAgentsFile(opts.hostAgentsPath ?? hostCodexAgentsPath());
   if (typeof hostAgents === 'string') return { ok: false, error: hostAgents };
-  if (opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null)) {
-    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null, hostAgentsOverrideExists: false };
-  }
   // AGENTS.override.md is a newly added sync target. A request that omits
   // expectedHostAgentsOverride comes from a legacy Dashboard whose confirmation
   // never listed the override file: keep the old behavior and do not read or
   // write it. An explicit boolean (including false) keeps the existence-change
   // guard, so `false` is never collapsed with "field absent".
   const overrideConfirmed = opts.expectedHostAgentsOverride !== undefined;
+  const hostOverridePath = opts.hostAgentsOverridePath ?? hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE);
+  if (opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null)) {
+    const hostAgentsOverrideExists = overrideConfirmed ? hasReadableHostCodexAgents(hostOverridePath) : false;
+    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null, hostAgentsOverrideExists };
+  }
   let hostOverride: Buffer | null = null;
   if (overrideConfirmed) {
-    const override = withHostAgentsFile(opts.hostAgentsOverridePath ?? hostCodexAgentsPath(undefined, CODEX_AGENTS_OVERRIDE_FILE), fd => readFileSync(fd));
+    const override = readHostAgentsFile(hostOverridePath);
     if (typeof override === 'string') return { ok: false, error: override };
     hostOverride = override;
     if (opts.expectedHostAgentsOverride !== (hostOverride !== null)) {
@@ -911,23 +1032,47 @@ function resyncIsolatedCodexConfigLocked(
 ): CodexConfigResyncResult {
   const target = join(codexHome, CODEX_CONFIG_FILE);
   const current = readRegularFileNoFollow(target);
-  if (current === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
+  if (current === 'not_regular' || current === 'too_large') return { ok: false, error: 'target_not_regular_file' };
   const agentsTarget = join(codexHome, CODEX_AGENTS_FILE);
   const agentsCurrent = Buffer.isBuffer(hostAgents) ? readRegularFileNoFollow(agentsTarget) : null;
-  if (agentsCurrent === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
+  if (agentsCurrent === 'not_regular' || agentsCurrent === 'too_large') return { ok: false, error: 'target_not_regular_file' };
   const overrideTarget = join(codexHome, CODEX_AGENTS_OVERRIDE_FILE);
   const overrideCurrent = Buffer.isBuffer(hostOverride) ? readRegularFileNoFollow(overrideTarget) : null;
-  if (overrideCurrent === 'not_regular') return { ok: false, error: 'target_not_regular_file' };
+  if (overrideCurrent === 'not_regular' || overrideCurrent === 'too_large') return { ok: false, error: 'target_not_regular_file' };
   const replace = (path: string, file: string, body: Buffer, existing: Buffer | null): string | null => {
     let backupPath: string | null = null;
     if (existing !== null) {
       backupPath = join(codexHome, codexConfigBackupName(now, file));
-      atomicWriteFileSync(backupPath, existing, { mode: 0o600, followTargetSymlink: false });
+      atomicWriteFileSync(backupPath, existing, {
+        mode: 0o600,
+        followTargetSymlink: false,
+        preRename: (targetPath) => {
+          const st = lstatSync(targetPath, { throwIfNoEntry: false });
+          if (st && (!st.isFile() || st.nlink > 1)) {
+            throw new Error(`resync backup path is not a regular file: ${targetPath}`);
+          }
+        },
+      });
     }
-    atomicWriteFileSync(path, body, { mode: 0o600, followTargetSymlink: false });
+    atomicWriteFileSync(path, body, {
+      mode: 0o600,
+      followTargetSymlink: false,
+      preRename: (targetPath) => {
+        const st = lstatSync(targetPath, { throwIfNoEntry: false });
+        if (st && (!st.isFile() || st.nlink > 1)) {
+          throw RESYNC_TARGET_NOT_REGULAR;
+        }
+      },
+    });
     return backupPath;
   };
-  const backupPath = replace(target, CODEX_CONFIG_FILE, configBody, current);
+  let backupPath: string | null;
+  try {
+    backupPath = replace(target, CODEX_CONFIG_FILE, configBody, current);
+  } catch (error) {
+    if (error === RESYNC_TARGET_NOT_REGULAR) return { ok: false, error: 'target_not_regular_file' };
+    throw error;
+  }
   // Track each instruction file's outcome so a failure on a later file still
   // reports the earlier files that already synced and their backup locations.
   let agentsBackupPath: string | null = null;
@@ -955,7 +1100,9 @@ function resyncIsolatedCodexConfigLocked(
   } catch (error) {
     return {
       ok: false, error: 'agents_resync_unconfirmed', backupPath,
-      message: error instanceof Error ? error.message : String(error),
+      message: error === RESYNC_TARGET_NOT_REGULAR
+        ? 'target is not a regular file'
+        : (error instanceof Error ? error.message : String(error)),
       failedFile,
       agentsPath: agentsSynced ? agentsTarget : null,
       agentsBackupPath: agentsSynced ? agentsBackupPath : null,
