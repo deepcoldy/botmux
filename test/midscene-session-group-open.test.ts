@@ -9,9 +9,10 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => ({
   openGroupChat: fake.openGroupChat,
 }));
 
-import { openSessionGroup } from './e2e-browser/feishu-chat-modes.e2e.js';
+import { openSessionGroup, SESSION_GROUP_CARD_WAIT_MS } from './e2e-browser/feishu-chat-modes.e2e.js';
 
 const GROUP_NAME = 'e2e-sg-1798360766493';
+const TITLE_HINT = '标题栏';
 
 function rig(click: ReturnType<typeof vi.fn>) {
   const locator = {
@@ -28,6 +29,19 @@ function rig(click: ReturnType<typeof vi.fn>) {
       })),
     },
     agent: { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) },
+  };
+}
+
+/** Controllable Date.now; advance manually or from action mocks. */
+function clock(start = 0) {
+  let now = start;
+  const spy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  return {
+    now: () => now,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    restore: () => spy.mockRestore(),
   };
 }
 
@@ -83,26 +97,6 @@ describe('session-group card opening', () => {
     expect(promptClick).not.toHaveBeenCalled();
   });
 
-  it('keeps polling when the card arrives after the first empty query', async () => {
-    const counts = [0, 1];
-    const click = vi.fn(async () => {});
-    const page = {
-      getByText: vi.fn(),
-      waitForTimeout: vi.fn(async () => {}),
-      getByRole: vi.fn(() => ({
-        count: vi.fn(async () => counts.shift() ?? 1),
-        nth: () => ({ click, isVisible: async () => true }),
-      })),
-    };
-    const agent = { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) };
-
-    await openSessionGroup({ page, agent } as any, GROUP_NAME);
-
-    expect(page.waitForTimeout).toHaveBeenCalled();
-    expect(click).toHaveBeenCalledOnce();
-    expect(agent.aiAct).not.toHaveBeenCalled();
-  });
-
   it('tries visible matches from the last one first (the newest card)', async () => {
     const firstClick = vi.fn(async () => {});
     const lastClick = vi.fn(async () => {});
@@ -123,14 +117,44 @@ describe('session-group card opening', () => {
     expect(firstClick).not.toHaveBeenCalled();
   });
 
-  it('keeps the vision fallback for the plain-text receipt when no group-name link exists', async () => {
-    let now = 0;
-    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  it('keeps polling the link role for a card that arrives after the render grace', async () => {
+    const t = clock();
+    const click = vi.fn(async () => {});
     const page = {
       getByText: vi.fn(),
-      waitForTimeout: vi.fn(async () => { now += 20_000; }),
+      waitForTimeout: vi.fn(async () => t.advance(3_000)),
       getByRole: vi.fn(() => ({
-        count: vi.fn(async () => 0),
+        count: vi.fn(async () => (t.now() >= 21_000 ? 1 : 0)),
+        nth: () => ({ click, isVisible: async () => true }),
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string, options?: { timeoutMs?: number }) => {
+        if (prompt.includes(TITLE_HINT)) return;
+        // Vision keeps misreading the card; the slice elapses and DOM re-polls.
+        t.advance(options?.timeoutMs ?? 10_000);
+        throw new Error('vision did not detect the card');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      expect(click).toHaveBeenCalledOnce();
+      expect(agent.aiAct).not.toHaveBeenCalled();
+      expect(fake.openGroupChat).not.toHaveBeenCalled();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('uses vision for the plain-text receipt when no group-name link exists', async () => {
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => {}),
+      getByRole: vi.fn(() => ({
+        count: async () => 0,
         nth: () => ({ click: vi.fn(), isVisible: async () => false }),
       })),
     };
@@ -139,44 +163,33 @@ describe('session-group card opening', () => {
       aiAct: vi.fn(async () => {}),
     };
 
-    try {
-      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+    await openSessionGroup({ page, agent } as any, GROUP_NAME);
 
-      // The link grace is spent, but the shared 90s budget still leaves time
-      // for the vision path, which handles the text receipt applink.
-      const cardWait = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes('专属群'));
-      expect(cardWait).toBeDefined();
-      const visionTimeoutMs = cardWait?.[1]?.timeoutMs ?? 0;
-      expect(visionTimeoutMs).toBeGreaterThan(0);
-      expect(visionTimeoutMs).toBeLessThan(90_000);
-      expect(agent.aiAct).toHaveBeenCalledOnce();
-      expect(fake.openGroupChat).not.toHaveBeenCalled();
-    } finally {
-      nowSpy.mockRestore();
-    }
+    const cardWait = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes('专属群'));
+    expect(cardWait).toBeDefined();
+    expect(agent.aiAct).toHaveBeenCalledOnce();
+    expect(fake.openGroupChat).not.toHaveBeenCalled();
   });
 
-  it('stops trying later candidates once the link window budget is spent', async () => {
-    let now = 0;
-    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const firstClick = vi.fn(async () => { now = 10_000; });
-    const secondClick = vi.fn(async () => { now = 11_000; });
-    const first = { click: firstClick, isVisible: async () => true };
-    const second = { click: secondClick, isVisible: async () => true };
+  it('gives title confirmation a real window after a late successful click', async () => {
+    const t = clock();
+    const titleTimeouts: number[] = [];
     const page = {
       getByText: vi.fn(),
-      waitForTimeout: vi.fn(async () => { now += 3_000; }),
+      waitForTimeout: vi.fn(async () => t.advance(3_000)),
       getByRole: vi.fn(() => ({
-        count: async () => 2,
-        nth: (index: number) => index === 0 ? second : first,
+        count: vi.fn(async () => (t.now() >= 19_000 ? 1 : 0)),
+        nth: () => ({ click: vi.fn(async () => {}), isVisible: async () => true }),
       })),
     };
     const agent = {
-      aiWaitFor: vi.fn(async (prompt: string) => {
-        if (prompt.includes('标题栏')) {
-          now = 20_001;
-          throw new Error('title did not switch');
+      aiWaitFor: vi.fn(async (prompt: string, options?: { timeoutMs?: number }) => {
+        if (prompt.includes(TITLE_HINT)) {
+          titleTimeouts.push(options?.timeoutMs ?? -1);
+          return;
         }
+        t.advance(options?.timeoutMs ?? 10_000);
+        throw new Error('vision misreads');
       }),
       aiAct: vi.fn(async () => {}),
     };
@@ -184,12 +197,63 @@ describe('session-group card opening', () => {
     try {
       await openSessionGroup({ page, agent } as any, GROUP_NAME);
 
-      expect(firstClick).toHaveBeenCalledWith({ timeout: 10_000 });
+      expect(titleTimeouts).toHaveLength(1);
+      // Not truncated to the few hundred ms left inside an arbitrary grace.
+      expect(titleTimeouts[0]).toBeGreaterThan(10_000);
+      expect(fake.openGroupChat).not.toHaveBeenCalled();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('caps candidate click and confirmation by the shared deadline and stops later candidates', async () => {
+    const t = clock();
+    const deadline = SESSION_GROUP_CARD_WAIT_MS;
+    const flipAt = deadline - 5_000;
+    let clickStart = 0;
+    let titleStart = 0;
+    const titleTimeouts: number[] = [];
+    const firstClick = vi.fn(async (_options?: { timeout: number }) => {
+      clickStart = t.now();
+      t.advance(1_000);
+    });
+    const secondClick = vi.fn(async () => {});
+    const first = { click: firstClick, isVisible: async () => true };
+    const second = { click: secondClick, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => t.advance(3_000)),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => (t.now() >= flipAt ? 2 : 0)),
+        nth: (index: number) => index === 0 ? second : first,
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string, options?: { timeoutMs?: number }) => {
+        if (prompt.includes(TITLE_HINT)) {
+          titleStart = t.now();
+          titleTimeouts.push(options?.timeoutMs ?? -1);
+          t.advance(deadline - t.now() + 1);
+          throw new Error('title did not switch');
+        }
+        // Vision slice elapses immediately-ish; the poll wait advances time.
+        throw new Error('vision misreads');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const clickCall = firstClick.mock.calls[0]?.[0] as { timeout: number } | undefined;
+      expect(clickCall?.timeout).toBeGreaterThan(0);
+      expect(clickCall?.timeout).toBeLessThanOrEqual(deadline - clickStart);
+      expect(titleTimeouts[0]).toBeGreaterThan(0);
+      expect(titleTimeouts[0]).toBeLessThanOrEqual(deadline - titleStart);
       expect(secondClick).not.toHaveBeenCalled();
-      // Vision also fails on the title, so the list/search recovery still runs.
       expect(fake.openGroupChat).toHaveBeenCalledOnce();
     } finally {
-      nowSpy.mockRestore();
+      t.restore();
     }
   });
 });

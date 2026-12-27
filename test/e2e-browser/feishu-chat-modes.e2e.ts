@@ -337,6 +337,9 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
   });
 }
 
+/** Total budget for opening the DM-born group: the original card-wait window. */
+export const SESSION_GROUP_CARD_WAIT_MS = 90_000;
+
 /**
  * Open the session group the DM just created. The bot quote-replies the DM
  * with a group card; a group created seconds ago is often not searchable yet,
@@ -345,58 +348,79 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
 export async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
   const opened = `右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`;
   const cardPrompt = `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`;
-  // The bot creates the group and posts the share_chat card asynchronously
-  // after Enter (typeChatMessage only waits 1s); in the live lane the receipt
-  // is sent ~1.5s after the DM reaches the server, so a short render grace
-  // catches a link that misses the first query. This grace spends the same 90s
-  // card-wait budget the vision path used; the vision path always remains for
-  // the plain-text receipt sent when share_chat is rejected (no group-name
-  // link), and every candidate click/confirmation is capped by the deadline.
-  const CARD_WAIT_MS = 90_000;
-  const LINK_GRACE_MS = 20_000;
-  const LINK_POLL_INTERVAL_MS = 3_000;
+  // The bot creates the group and posts the receipt asynchronously after Enter
+  // (typeChatMessage only waits 1s). Poll the real link role for the whole
+  // shared budget so a late card is still clicked; coordinate with the vision
+  // detector in bounded slices, which also covers the plain-text applink receipt
+  // sent when share_chat is rejected (that receipt has no group-name link).
+  // Every click/confirmation is capped by the same deadline.
   const CLICK_TIMEOUT_MS = 10_000;
   const TITLE_TIMEOUT_MS = 20_000;
-  const cardDeadline = Date.now() + CARD_WAIT_MS;
-  const linkDeadline = Math.min(cardDeadline, Date.now() + LINK_GRACE_MS);
+  const POLL_INTERVAL_MS = 3_000;
+  const VISION_SLICE_MS = 10_000;
+  const deadline = Date.now() + SESSION_GROUP_CARD_WAIT_MS;
   const links = page.getByRole('link', { name: groupName, exact: false });
-  let sawVisibleLink = false;
-  while (Date.now() < linkDeadline) {
+
+  const tryOpenViaLink = async (): Promise<'opened' | 'present-failed' | 'absent'> => {
     const linkCount = await links.count().catch(() => 0);
+    let sawVisibleLink = false;
     for (let i = linkCount - 1; i >= 0; i--) {
-      if (Date.now() >= linkDeadline) break;
+      if (Date.now() >= deadline) break;
       const link = links.nth(i);
       if (!(await link.isVisible().catch(() => false))) continue;
       sawVisibleLink = true;
-      const clickMs = Math.min(CLICK_TIMEOUT_MS, linkDeadline - Date.now());
+      const clickMs = Math.min(CLICK_TIMEOUT_MS, deadline - Date.now());
       if (clickMs <= 0) break;
       try {
         await link.click({ timeout: clickMs });
-        const confirmMs = Math.min(TITLE_TIMEOUT_MS, linkDeadline - Date.now());
-        if (confirmMs <= 0) throw new Error('link window expired before title confirmation');
+        const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+        if (confirmMs <= 0) return 'present-failed';
         await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
-        return;
+        return 'opened';
       } catch {
         // Try the previous visible link, then use the vision fallbacks below.
       }
     }
-    if (sawVisibleLink) break;
-    const remaining = linkDeadline - Date.now();
-    if (remaining <= 0) break;
-    await page.waitForTimeout(Math.min(LINK_POLL_INTERVAL_MS, remaining));
-  }
-  try {
-    const visionTimeoutMs = cardDeadline - Date.now();
-    if (visionTimeoutMs <= 0) {
-      throw new Error('card-wait budget exhausted before the vision fallback');
-    }
-    await agent.aiWaitFor(cardPrompt, { timeoutMs: visionTimeoutMs, checkIntervalMs: 5_000 });
+    return sawVisibleLink ? 'present-failed' : 'absent';
+  };
+
+  const clickViaVision = async (): Promise<void> => {
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
-    await agent.aiWaitFor(opened, {
-      timeoutMs: TITLE_TIMEOUT_MS,
-      checkIntervalMs: 3_000,
-    });
-    return;
+    const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+    if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
+    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+  };
+
+  const waitViaVision = async (timeoutMs: number): Promise<void> => {
+    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: 5_000 });
+  };
+
+  try {
+    while (Date.now() < deadline) {
+      const dom = await tryOpenViaLink();
+      if (dom === 'opened') return;
+      if (dom === 'present-failed') {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await waitViaVision(remaining);
+        await clickViaVision();
+        return;
+      }
+      // No group-name link yet. Give vision a bounded slice for the text
+      // receipt; a timeout means keep polling the DOM for a late card.
+      const remaining = deadline - Date.now();
+      const sliceMs = Math.min(VISION_SLICE_MS, remaining);
+      try {
+        await waitViaVision(sliceMs);
+      } catch {
+        const waitMs = Math.min(POLL_INTERVAL_MS, deadline - Date.now());
+        if (waitMs > 0) await page.waitForTimeout(waitMs).catch(() => undefined);
+        continue;
+      }
+      if ((await tryOpenViaLink()) === 'opened') return;
+      await clickViaVision();
+      return;
+    }
   } catch (error) {
     console.warn(`[chat-modes] Session group card did not open the group: ${(error as Error).message}`);
   }
