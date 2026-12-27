@@ -263,14 +263,17 @@ export class TurnSendLedger {
         { mode: 0o600, durable: true, followTargetSymlink: false });
       return;
     }
+    // An existing v1-im legacy marker or strong sidecar is authoritative; never
+    // create a contradictory v1 main file beside it or downgrade content.
+    if (this.requiresOriginalImReply(key)) return;
     // Downgrade-safe create: publish v1 only when no marker exists. The
     // create-only hard link is kernel-enforced, so concurrent callers never
-    // overwrite an existing v1-im marker without a blocking cross-process lock
+    // overwrite an existing marker without a blocking cross-process lock
     // (which would stall this daemon/worker event loop for its max wait).
     const created = atomicCreateFileSync(path, 'v1\n',
       { mode: 0o600, durable: true });
     if (!created) {
-      // An existing marker is preserved; validate it fails closed on a
+      // An existing v1 marker is preserved; validate it fails closed on a
       // symlink or non-regular file.
       this.handoffFenced(key);
     }
@@ -450,19 +453,7 @@ export class TurnSendLedger {
 
   requiresOriginalImReply(key: TurnSendLedgerKey): boolean {
     // Strong sidecar survives an old-version writer downgrading the legacy file.
-    const strongPath = this.originalImReplyFencePath(key);
-    let strongStat;
-    try {
-      strongStat = lstatSync(strongPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-    if (strongStat) {
-      if (strongStat.isSymbolicLink() || !strongStat.isFile()) {
-        throw new Error('Unsafe final handoff fence');
-      }
-      return true;
-    }
+    if (this.fencePathIsSafeFile(this.originalImReplyFencePath(key))) return true;
     if (!this.handoffFenced(key)) return false;
     try {
       return readFileSync(this.handoffFencePath(key), 'utf8') === 'v1-im\n';
@@ -507,7 +498,13 @@ export class TurnSendLedger {
   }
 
   handoffFenced(key: TurnSendLedgerKey): boolean {
-    const path = this.handoffFencePath(key);
+    // The strong .im sidecar is itself a fence even when the legacy main file
+    // is missing (crash window or old-version prune).
+    return this.fencePathIsSafeFile(this.handoffFencePath(key))
+      || this.fencePathIsSafeFile(this.originalImReplyFencePath(key));
+  }
+
+  private fencePathIsSafeFile(path: string): boolean {
     let stat;
     try { stat = lstatSync(path); }
     catch (error) {
@@ -1314,11 +1311,10 @@ export class TurnSendLedger {
         }
       }
       options.beforeDispatch?.();
-      // The strong .im sidecar can exist without the legacy main file (crash
-      // window or old-version prune); it must still checkpoint publication so a
-      // lost provider response is recoverable.
-      if (kind === 'final' && (publication || options.fenced
-        || this.handoffFenced(key) || this.requiresOriginalImReply(key))) {
+      // handoffFenced includes the strong .im sidecar, so a crash/old-prune
+      // state with only the sidecar still checkpoints publication and remains
+      // recoverable after a lost provider response.
+      if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
         record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now(),
           ...(options.scheduleResultEventAtMs === undefined

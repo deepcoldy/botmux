@@ -824,6 +824,8 @@ describe('TurnSendLedger hardening: round-3 state-overlap boundaries', () => {
       ledger.enableHandoffFence(key, true);
       // Crash/old-prune window: legacy main file gone, strong sidecar remains.
       rmSync(handoffFencePathFor(ledger, key), { force: true });
+      expect(ledger.handoffFenced(key)).toBe(true);
+      expect(ledger.requiresOriginalImReply(key)).toBe(true);
 
       let duringDispatch: unknown;
       await ledger.execute(key, 'final', 'body', async () => {

@@ -458,13 +458,17 @@ export function settleScheduledSend(
   // run without a bookable outcome). An ENOENT race (record unlinked between
   // existence check and read) simply means no receipt yet, not a failure.
   const readReceipt = (): { receipt?: TurnSendLedgerRecord; failure?: ScheduledSendSettlement } => {
+    let receipt: TurnSendLedgerRecord | undefined;
     try {
-      const receipt = ledger.read(key);
-      return { receipt: receipt && inFlight.ignoreReceipt?.(receipt) ? undefined : receipt };
+      receipt = ledger.read(key);
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return {};
       return { failure: unknown('scheduled send ledger record could not be verified') };
     }
+    // Apply the caller's ignore predicate outside the read boundary so a
+    // callback exception is not misattributed to an unverifiable ledger.
+    if (receipt && inFlight.ignoreReceipt?.(receipt)) receipt = undefined;
+    return { receipt };
   };
   const readPrivateReceipt = () => settlePrivateResultDelivery(
     dataDir, key, ledger, run.resultDelivery, unknown, inFlight.treatPartialAsUnknown,
