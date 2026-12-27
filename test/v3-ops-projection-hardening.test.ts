@@ -382,6 +382,81 @@ describe('v3 ops-projection hardening — 2. read-only redaction & field boundar
       expect(goodSessNode.webTerminal).toEqual({ sessionId: 'sess-good', webPort: 5123, status: 'live' });
     });
   });
+
+  it('redacts credentials behind quoted JSON keys and camelCase key names', () => {
+    withTempDir('v3-hardening-quoted-kv-', (root) => {
+      const runId = 'quotedkv-261201-0001';
+      const runDir = seedBasicRun(root, runId);
+      const dirtyCode = [
+        'config={"api_key":"topsecret999"}',
+        '"password": "hunter2secret"',
+        "{'token': 'singlequoteSecret'}",
+        'secretAccessKey=awssecretvalue',
+      ].join(' | ');
+
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId },
+        { ts: 2, type: 'nodeDispatched', nodeId: 'a', attemptId: 'a/001' },
+        {
+          ts: 3,
+          type: 'nodeFailed',
+          nodeId: 'a',
+          attemptId: 'a/001',
+          errorClass: 'workerError',
+          errorCode: dirtyCode,
+        },
+      ]);
+
+      const serialized = JSON.stringify(projectRun(runId, runDir));
+      for (const secret of ['topsecret999', 'hunter2secret', 'singlequoteSecret', 'awssecretvalue']) {
+        expect(serialized).not.toContain(secret);
+      }
+    });
+  });
+
+  it('drops an over-long sessionId from the projected webTerminal and still matches trimmed ids', () => {
+    withTempDir('v3-hardening-sesslen-', (root) => {
+      const runsDir = join(root, 'runs');
+      mkdirSync(runsDir, { recursive: true });
+      const runId = 'sesslen-261201-0001';
+      const runDir = seedBasicRun(runsDir, runId, [
+        { id: 'long', type: 'goal', goal: 'long', depends: [], inputs: [] },
+        { id: 'trimmed', type: 'goal', goal: 'trimmed', depends: [], inputs: [] },
+      ]);
+      const longId = `s${'x'.repeat(257)}`;
+
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId },
+        { ts: 2, type: 'nodeDispatched', nodeId: 'long', attemptId: 'long/001' },
+        {
+          ts: 3,
+          type: 'nodeSessionReady',
+          nodeId: 'long',
+          attemptId: 'long/001',
+          sessionInfo: { sessionId: longId, webPort: 5201, viewToken: 'vt-long' },
+        },
+        { ts: 4, type: 'nodeDispatched', nodeId: 'trimmed', attemptId: 'trimmed/001' },
+        {
+          ts: 5,
+          type: 'nodeSessionReady',
+          nodeId: 'trimmed',
+          attemptId: 'trimmed/001',
+          sessionInfo: { sessionId: '  sess-trim  ', webPort: 5202, viewToken: 'vt-trim' },
+        },
+      ]);
+
+      const view = projectRun(runId, runDir);
+      const longNode = view.nodes.find((n) => n.id === 'long')!;
+      expect(longNode.webTerminal).toBeUndefined();
+      const trimmedNode = view.nodes.find((n) => n.id === 'trimmed')!;
+      expect(trimmedNode.webTerminal?.sessionId).toBe('sess-trim');
+
+      // Trimmed event id still resolves through the live lookup; the over-long
+      // id is rejected by the lookup input bound.
+      expect(liveV3TerminalPortForSession(runsDir, 'sess-trim')).toBe(5202);
+      expect(liveV3TerminalPortForSession(runsDir, longId)).toBeUndefined();
+    });
+  });
 });
 
 describe('v3 ops-projection hardening — 3. bounded scans, size caps & per-run fault isolation', () => {

@@ -84,7 +84,7 @@ const REDACT_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const REDACT_SECRET_PREFIX_RE =
   /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
 const REDACT_KV_SECRET_RE =
-  /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|view[_-]?token|token|secret|password|passwd)\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"'`]+)/gi;
+  /\b["']?(?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|view[_-]?token|token|secret|password|passwd)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;"'`]+)/gi;
 const REDACT_UNIX_ABS_PATH_RE =
   /(?<![A-Za-z0-9.])\/(?:Users|home|root|var|tmp|etc|opt|private|srv|mnt)\/[^\s"'`<>]+/g;
 const REDACT_WIN_ABS_PATH_RE = /(?<![A-Za-z0-9])[A-Za-z]:\\[^\s"'`<>]+/g;
@@ -987,10 +987,14 @@ export function projectRun(runId: string, runDir: string, opts: ProjectRunOption
           // Pick only display-safe fields — never spread `viewToken` or arbitrary
           // properties into projection state.
           const info = e.sessionInfo;
-          const sessionId =
+          const rawSessionId =
             info && typeof info === 'object' && typeof info.sessionId === 'string'
               ? info.sessionId.trim()
               : '';
+          // Same ceiling as liveV3TerminalPortForSession's lookup input: an
+          // over-long id can never match a proxy lookup, so don't project it.
+          const sessionId =
+            rawSessionId.length <= MAX_SESSION_ID_LEN ? rawSessionId : '';
           const rawPort = info && typeof info === 'object' ? info.webPort : undefined;
           const webPort =
             typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65_535
@@ -1515,7 +1519,8 @@ export function liveV3TerminalPortForSession(
         if (
           !info ||
           typeof info !== 'object' ||
-          info.sessionId !== sessionId ||
+          typeof info.sessionId !== 'string' ||
+          info.sessionId.trim() !== sessionId ||
           typeof info.viewToken !== 'string' ||
           !info.viewToken
         ) continue;
