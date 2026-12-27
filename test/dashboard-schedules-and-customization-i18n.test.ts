@@ -611,4 +611,179 @@ describe('Customization catalog metadata localization (real API shape)', () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
+
+  it('guards customizationMetaText and all exported EN maps against Object.prototype keys', () => {
+    const protoKeys = [
+      '__proto__',
+      'constructor',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+      'isPrototypeOf',
+      'propertyIsEnumerable',
+      'toLocaleString',
+    ] as const;
+
+    // 1) Even when given a plain object literal with Object.prototype,
+    // customizationMetaText must reject inherited prototype keys and return zh.
+    const plainMap: Record<string, string> = { valid_key: 'Valid English' };
+    expect(customizationMetaText(plainMap, 'valid_key', '中文标签', 'en')).toBe('Valid English');
+    expect(customizationMetaText(plainMap, 'valid_key', '中文标签', 'zh')).toBe('中文标签');
+    expect(customizationMetaText(plainMap, 'missing_key', '中文标签', 'en')).toBe('中文标签');
+    for (const key of protoKeys) {
+      expect(customizationMetaText(plainMap, key, '中文回退', 'en')).toBe('中文回退');
+      expect(customizationMetaText(plainMap, key, '中文回退', 'zh')).toBe('中文回退');
+    }
+
+    // 2) Every exported CUSTOMIZATION_*_EN map is null-prototype so even direct
+    // bracket indexing on prototype keys yields undefined rather than a function/object.
+    const exportedMaps = [
+      CUSTOMIZATION_BLOCK_LABEL_EN,
+      CUSTOMIZATION_BLOCK_HINT_EN,
+      CUSTOMIZATION_FRAGMENT_LABEL_EN,
+      CUSTOMIZATION_GATE_NOTE_EN,
+      CUSTOMIZATION_CHANNEL_TITLE_EN,
+      CUSTOMIZATION_WECOM_STAGE_BLURB_EN,
+      CUSTOMIZATION_SKILL_DESCRIPTION_EN,
+    ];
+    for (const map of exportedMaps) {
+      expect(Object.getPrototypeOf(map)).toBeNull();
+      for (const key of protoKeys) {
+        expect(map[key]).toBeUndefined();
+        expect(customizationMetaText(map, key, '中文回退', 'en')).toBe('中文回退');
+      }
+    }
+  });
+
+  it('passes prototype-key stage ids through localizeStages without throwing', () => {
+    const trEn = createDashboardTranslator('en');
+    const weirdStages = [
+      { id: '__proto__' as any, label: '原始原型阶段', blurb: '原型说明' },
+      { id: 'constructor' as any, label: '原始构造阶段', blurb: '构造说明' },
+      { id: 'toString' as any, label: '原始字符串阶段', blurb: '字符串说明' },
+      { id: 'unknown_stage' as any, label: '未知阶段', blurb: '未知说明' },
+      { id: 'new' as const, label: '会话开始', blurb: '默认说明' },
+    ];
+
+    for (const scope of ['feishu', 'wecom'] as const) {
+      const result = localizeStages(weirdStages, trEn, 'en', scope);
+      expect(result.slice(0, 4)).toEqual(weirdStages.slice(0, 4));
+      expect(result[4]!.label).toBe('Session Start');
+      expect(result[4]!.blurb).not.toBe('默认说明');
+    }
+  });
+
+  it('handles prototype-key fragment keys safely during render and search in CustomizationPage', async () => {
+    setTestLocale('en');
+    const snapshot = {
+      enabled: true,
+      stages: PROMPT_STAGES.map(s => ({ id: s.id, label: s.label, blurb: s.blurb })),
+      blocks: [{ id: 'constructor', label: 'Fallback Block Label', hint: 'Fallback Block Hint' }],
+      fragments: [
+        {
+          key: 'constructor',
+          block: 'constructor',
+          stage: 'new',
+          label: 'Fallback Constructor Label',
+          kind: 'editable',
+          gateLabel: 'Fallback Constructor Gate',
+          locales: {
+            zh: { factory: 'PROTO-CONSTRUCTOR-BODY', override: null },
+            en: { factory: 'PROTO-CONSTRUCTOR-BODY', override: null },
+          },
+        },
+        {
+          key: 'toString',
+          block: 'constructor',
+          stage: 'new',
+          label: 'Fallback ToString Label',
+          kind: 'editable',
+          locales: {
+            zh: { factory: 'PROTO-TOSTRING-BODY', override: null },
+            en: { factory: 'PROTO-TOSTRING-BODY', override: null },
+          },
+        },
+        {
+          key: 'ai.routing.intro',
+          block: 'constructor',
+          stage: 'new',
+          label: '开场说明（标准 send 模式）',
+          kind: 'editable',
+          locales: {
+            zh: { factory: 'NORMAL-BODY', override: null },
+            en: { factory: 'NORMAL-BODY', override: null },
+          },
+        },
+      ],
+      skills: [],
+      history: [],
+    };
+    const preview = {
+      ok: true,
+      stage: 'new',
+      locale: 'en',
+      scenario: { cliId: 'claude-code', replyDelivery: 'send', chatMode: 'group-multi-bot', promptInjection: 'default' },
+      hookMode: false,
+      pathSummary: 'PATH',
+      activeKeys: ['constructor', 'toString', 'ai.routing.intro'],
+      inactiveReasons: {},
+      channels: [{
+        id: 'proto-channel',
+        label: 'valueOf',
+        channelKind: 'system-prompt',
+        text: 'PROTO-CONSTRUCTOR-BODY',
+        charCount: 22,
+        estTokens: 6,
+        fragmentKeys: ['constructor', 'toString', 'ai.routing.intro'],
+      }],
+    };
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const path = String(url);
+      if (path.includes('/api/customization/preview')) {
+        return new Response(JSON.stringify(preview), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (path.includes('/api/bots') || path.includes('/api/provider-roster')) {
+        return new Response(JSON.stringify({ bots: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as any;
+
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => { renderer = TestRenderer.create(createElement(CustomizationPage)); });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Fallback labels/hints/gate/channel title render verbatim without pulling Object.prototype values.
+      const initialText = collectText(renderer!.toJSON());
+      expect(initialText).toContain('Fallback Block Label');
+      expect(initialText).toContain('Fallback Block Hint');
+      expect(initialText).toContain('Fallback Constructor Label');
+      expect(initialText).toContain('Fallback Constructor Gate');
+      expect(initialText).toContain('Fallback ToString Label');
+      expect(initialText).toContain('Opening note (standard send mode)');
+      expect(initialText).not.toContain('function Object');
+      expect(initialText).not.toContain('function toString');
+
+      // Typing into search executes the search filter over prototype keys and normal EN labels.
+      const searchInput = renderer!.root.findAllByType('input').find(input => input.props.type === 'search')!;
+      await act(async () => { searchInput.props.onChange({ target: { value: 'standard send mode' } }); });
+      const enSearchText = collectText(renderer!.toJSON());
+      expect(enSearchText).toContain('Opening note (standard send mode)');
+      expect(enSearchText).not.toContain('Fallback Constructor Label');
+
+      await act(async () => { searchInput.props.onChange({ target: { value: 'PROTO-TOSTRING-BODY' } }); });
+      const protoSearchText = collectText(renderer!.toJSON());
+      expect(protoSearchText).toContain('Fallback ToString Label');
+      expect(protoSearchText).not.toContain('Fallback Constructor Label');
+    } finally {
+      await act(async () => { renderer?.unmount(); });
+      ui.setLocale(originalLocale);
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -99,10 +99,10 @@ const STAGE_I18N_KEYS: Record<StageId, { label: string; blurb: string }> = {
 export function localizeStages(stages: StageMeta[], tr: ReturnType<typeof useT>, uiLocale: string, scope: Scope): StageMeta[] {
   if (uiLocale !== 'en') return stages;
   return stages.map((s) => {
+    if (!Object.hasOwn(STAGE_I18N_KEYS, s.id)) return s;
     const keys = STAGE_I18N_KEYS[s.id];
-    if (!keys) return s;
     const blurb = scope === 'wecom'
-      ? (CUSTOMIZATION_WECOM_STAGE_BLURB_EN[s.id] ?? tr(keys.blurb))
+      ? customizationMetaText(CUSTOMIZATION_WECOM_STAGE_BLURB_EN, s.id, tr(keys.blurb), uiLocale)
       : tr(keys.blurb);
     return { ...s, label: tr(keys.label), blurb };
   });
@@ -866,7 +866,7 @@ function ScopedCustomization(props: {
     if (!q) return null;
     return (data?.fragments ?? []).filter(f => {
       const ls = f.locales[rowLocale(f, locale)] ?? { factory: '', override: null };
-      const enLabel = CUSTOMIZATION_FRAGMENT_LABEL_EN[f.key] ?? '';
+      const enLabel = customizationMetaText(CUSTOMIZATION_FRAGMENT_LABEL_EN, f.key, '', 'en');
       return f.label.toLowerCase().includes(q)
         || enLabel.toLowerCase().includes(q)
         || f.key.toLowerCase().includes(q)

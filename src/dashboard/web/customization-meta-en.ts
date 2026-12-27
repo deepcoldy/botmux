@@ -17,7 +17,14 @@
  * green: it asserts every current catalog id has an English entry.
  */
 
-export const CUSTOMIZATION_BLOCK_LABEL_EN: Record<string, string> = {
+/** Build a null-prototype lookup map so direct indexing on Object.prototype
+ *  keys (`__proto__`, `constructor`, `toString`, `valueOf`, etc.) never hits
+ *  inherited properties. */
+function nullProtoRecord(entries: Record<string, string>): Record<string, string> {
+  return Object.assign(Object.create(null) as Record<string, string>, entries);
+}
+
+export const CUSTOMIZATION_BLOCK_LABEL_EN: Record<string, string> = nullProtoRecord({
   routing_system: 'System prompt path · routing rules',
   routing_shell: 'Shell prompt path · prose version of the same rules',
   identity: '<identity> identity and multi-bot ownership',
@@ -39,9 +46,9 @@ export const CUSTOMIZATION_BLOCK_LABEL_EN: Record<string, string> = {
   wecom_mention: '<botmux_task> bot-to-bot @mentions',
   wecom_attachments: '<botmux_task> attachments',
   wecom_forwarded: '<botmux_task> forwarded group-chat record',
-};
+});
 
-export const CUSTOMIZATION_BLOCK_HINT_EN: Record<string, string> = {
+export const CUSTOMIZATION_BLOCK_HINT_EN: Record<string, string> = nullProtoRecord({
   routing_system: 'Injected on the first turn via --append-system-prompt for CLIs such as Claude Code / genius / grok (<botmux_routing>)',
   routing_shell: 'Injected with the first-turn prompt for CLIs without a system-prompt flag, such as codex / opencode',
   identity: "The bot's own name / open_id and the in-group collaboration ownership rules",
@@ -61,9 +68,9 @@ export const CUSTOMIZATION_BLOCK_HINT_EN: Record<string, string> = {
   wecom_mention: 'Only in group chats when a mentionable same-machine bot exists locally or the task was relayed by one; rendered in Chinese by design',
   wecom_attachments: 'Present only when the message has images or files, followed by the gateway-generated attachment list; rendered in Chinese by design',
   wecom_forwarded: 'Present only when a channel post contains merged-forward chat records; rendered in Chinese by design',
-};
+});
 
-export const CUSTOMIZATION_FRAGMENT_LABEL_EN: Record<string, string> = {
+export const CUSTOMIZATION_FRAGMENT_LABEL_EN: Record<string, string> = nullProtoRecord({
   'ai.routing.intro': 'Opening note (standard send mode)',
   'ai.routing.intro_transcript': 'Opening note (auto-forward final reply mode)',
   'ai.routing.usage_send': 'How to send',
@@ -154,9 +161,9 @@ export const CUSTOMIZATION_FRAGMENT_LABEL_EN: Record<string, string> = {
   'wecom.task.forwarded_chat': 'Channel and audience: forwarded group-chat record',
   'ai.native_gateway.ask_hint': 'Ask hint (native-channel gateway session)',
   'ai.followup.reminder_native_gateway': 'Per-turn system reminder (native gateway version)',
-};
+});
 
-export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = {
+export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = nullProtoRecord({
   'ai.routing.intro_transcript': 'Replaces the standard version above only when replyDelivery=transcript (auto-forward final reply)',
   'ai.routing.human_blocker': 'Injected only when the current session supports attention-send; serves as the full fallback under transcript when there is no native skill channel or botmux-send body is unavailable. The same key also applies to the Shell path',
   'ai.routing.human_blocker_transcript': 'Injected only when replyDelivery=transcript, attention-send is supported, and the botmux-send body is available; Doubao does not teach send',
@@ -219,13 +226,13 @@ export const CUSTOMIZATION_GATE_NOTE_EN: Record<string, string> = {
   'wecom.task.forwarded_chat': 'When a channel post contains merged-forward chat records; the body is wrapped in <forwarded_chat_record>',
   'ai.native_gateway.ask_hint': 'Only for the dedicated core of a native IM channel gateway and when the CLI does not take over asking via a hook: system-prompt CLIs get it in the system prompt, other CLIs in the first-turn prompt',
   'ai.followup.reminder_native_gateway': 'Only for the dedicated core of a native IM channel gateway: replaces the no-transport session reminder',
-};
+});
 
 /** English titles for the preview channels produced by
  *  `src/dashboard/customization-preview.ts`. Keyed by the canonical zh title
  *  because one stable channel id can carry variant titles (`system-prompt`
  *  differs by CLI, `opening-pty`/`followup-pty` differ by hookMode). */
-export const CUSTOMIZATION_CHANNEL_TITLE_EN: Record<string, string> = {
+export const CUSTOMIZATION_CHANNEL_TITLE_EN: Record<string, string> = nullProtoRecord({
   'botmux send · 成功后的终端提示': 'botmux send · terminal echo after success',
   '--append-system-prompt · 系统规则': '--append-system-prompt · system rules',
   'CLI 系统提示参数 · 系统规则': 'CLI system-prompt flag · system rules',
@@ -235,18 +242,18 @@ export const CUSTOMIZATION_CHANNEL_TITLE_EN: Record<string, string> = {
   'PTY · 用户原文与稳定上下文': 'PTY · user text and stable context',
   'PTY · 首轮完整内联输入': 'PTY · first-turn full inline input',
   'PTY · 本轮完整内联输入': 'PTY · this-turn full inline input',
-};
+});
 
 /** WeCom-specific stage blurbs (the stage labels are identical to Feishu). */
-export const CUSTOMIZATION_WECOM_STAGE_BLURB_EN: Record<string, string> = {
+export const CUSTOMIZATION_WECOM_STAGE_BLURB_EN: Record<string, string> = nullProtoRecord({
   new: 'First turn of a WeCom session: the note the gateway writes into <botmux_task>, plus the system prompt / first-turn fragments injected by the dedicated core.',
   followup: 'Each later message in a WeCom session: the per-turn note attached by the gateway, plus core-injected Per-Turn reminders, whiteboard, and more.',
-};
+});
 
 /** English display descriptions for the nine built-in skills. The canonical
  *  descriptions live in each SKILL.md frontmatter (Chinese) and are served via
  *  `frontmatterDescription`; the editable body is never translated here. */
-export const CUSTOMIZATION_SKILL_DESCRIPTION_EN: Record<string, string> = {
+export const CUSTOMIZATION_SKILL_DESCRIPTION_EN: Record<string, string> = nullProtoRecord({
   'botmux-chat-rename': 'Rename the current Feishu/Lark group during the conversation. Triggered when the user explicitly asks to rename the group, or when the AI judges the group goal/key phase has clearly changed and the name should sync. Only renames the group of the current session; the renaming bot must be in the group.',
   'botmux-session-rename': 'Rename the current task/botmux session when the user explicitly asks, or when the task enters a new phase and the existing title is no longer accurate. Changes the botmux/Dashboard session title, not the Feishu group or topic name.',
   'botmux-schedule': 'Create and manage scheduled reminders in the current Feishu/Lark topic (botmux schedule: add/list/pause/resume/remove). Handles “every day at X”, “weekly on <day>” (also “every Monday”), “monthly on the Nth”, “in N minutes/hours”, “tomorrow at X”, “remind me”, “recurring”, “reminder”, “crontab”. At due time the daemon resumes per the task’s execution location; regular reports default to group top-level; --until-done follow-ups created in the current topic keep the topic. For remote agents in the cloud use superpowers:schedule; for a loop in the current session use loop.',
@@ -256,15 +263,16 @@ export const CUSTOMIZATION_SKILL_DESCRIPTION_EN: Record<string, string> = {
   'botmux-bots': 'List collaborator bots (the roster). Defaults to bots in the current Feishu group (capability tags, team role, reliable @-ability); --scope team lists same-team opted-in agents across machines for expertise discovery; create-group --team and bots invite --bot can add them. Use when naming a collaborator, handing off, or when the user asks to “pull a group/bots in”.',
   'botmux-handoff': 'Hand the current task to another bot on the team for multi-bot relay. Triggered after you finish your part and another bot should take the next step, or the user says “give to X / let X take over / @bot continue / next step”. A single-goal handoff stays in the current topic by default (no new topic); use botmux-bots first to pick the target, then send the structured handoff.',
   'botmux-orchestrate': 'Long-running multi-bot project orchestration. Only when the task needs multiple bots dividing work + a persistent goal group/multi-topic coordination and progress board + a main bot summarizing and accepting (e.g. parallel coder/reviewer groups). For a bounded DAG that runs once and yields one deliverable use botmux-workflow; handing one next step to one bot must use botmux-handoff in the current topic. Also triggered by explicit botmux orchestrate / goal supervise / dispatch.',
-};
+});
 
 /** Return the English override for `id`, or `zh` when the UI is not English
- *  or no override exists. */
+ *  or no own-property override exists. */
 export function customizationMetaText(
   map: Record<string, string>,
   id: string,
   zh: string,
   locale: string,
 ): string {
-  return locale === 'en' ? (map[id] ?? zh) : zh;
+  if (locale !== 'en') return zh;
+  return Object.hasOwn(map, id) ? (map[id] ?? zh) : zh;
 }
