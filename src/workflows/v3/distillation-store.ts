@@ -12,10 +12,8 @@
  */
 
 import {
-  chmodSync,
   closeSync,
   constants,
-  existsSync,
   fchmodSync,
   fstatSync,
   fsyncSync,
@@ -23,11 +21,12 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   unlinkSync,
   writeFileSync,
+  type Stats,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
@@ -67,6 +66,7 @@ const SAFE_RUN_ID_RE = /^(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?(?:Z|[+-]\d{2}:\d{2})$/;
 const MAX_PRIVATE_JSON_BYTES = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES = 4 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
 
 export type V3DistillationStoreErrorCode =
   | 'INVALID_ARGUMENT'
@@ -298,6 +298,31 @@ function safeString(value: unknown, max = 512): value is string {
 
 function validIso(value: unknown): value is string {
   return safeString(value, 128) && ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function formatValidIso(now?: Date): string {
+  const date = now === undefined ? new Date() : now;
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) {
+    fail('INVALID_ARGUMENT');
+  }
+  let iso: string;
+  try {
+    iso = date.toISOString();
+  } catch {
+    fail('INVALID_ARGUMENT');
+  }
+  if (!validIso(iso)) fail('INVALID_ARGUMENT');
+  return iso;
+}
+
+function assertValidActorInput(input: ActOnV3DistillationProposalInput): void {
+  if (
+    !safeString(input.operatorOpenId) ||
+    !safeString(input.larkAppId) ||
+    !safeString(input.chatId)
+  ) {
+    fail('INVALID_ARGUMENT');
+  }
 }
 
 function withStoreLock<T>(targetPath: string, fn: () => T): T {
@@ -667,8 +692,17 @@ function indexPath(dataDir: string): string {
   return join(v3DistillationStoreRoot(dataDir), IDENTITY_INDEX_FILE);
 }
 
+function tryLstat(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    fail('STORE_CORRUPT');
+  }
+}
+
 function assertPrivateDirectory(path: string): void {
-  let stat;
+  let stat: Stats;
   try {
     stat = lstatSync(path);
   } catch {
@@ -678,22 +712,47 @@ function assertPrivateDirectory(path: string): void {
   if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o700) fail('STORE_CORRUPT');
 }
 
+function chmodPrivateDirectoryFd(path: string): void {
+  if (process.platform === 'win32') return;
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    );
+    const opened = fstatSync(fd);
+    if (!opened.isDirectory()) fail('STORE_CORRUPT');
+    fchmodSync(fd, 0o700);
+  } catch (error) {
+    if (error instanceof V3DistillationStoreError) throw error;
+    fail('STORE_CORRUPT');
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+}
+
 function ensurePrivateDirectory(path: string, recursive = false): void {
-  if (existsSync(path)) {
+  if (tryLstat(path) !== undefined) {
     assertPrivateDirectory(path);
     return;
   }
+  let created = false;
   try {
-    mkdirSync(path, { recursive, mode: 0o700 });
-    if (process.platform !== 'win32') chmodSync(path, 0o700);
-  } catch {
-    fail('STORE_CORRUPT');
+    const result = mkdirSync(path, { recursive, mode: 0o700 });
+    created = recursive ? result !== undefined : true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') fail('STORE_CORRUPT');
   }
+  if (created) chmodPrivateDirectoryFd(path);
   assertPrivateDirectory(path);
-  try {
-    fsyncDirectorySyncPortable(dirname(path));
-  } catch {
-    fail('STORE_CORRUPT');
+  if (created) {
+    try {
+      fsyncDirectorySyncPortable(dirname(path));
+    } catch {
+      fail('STORE_CORRUPT');
+    }
   }
 }
 
@@ -742,6 +801,24 @@ function assertPrivateRegularFile(path: string): void {
   if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o600) fail('STORE_CORRUPT');
 }
 
+function readFdBoundedSync(fd: number, maxBytes: number): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let offset = 0;
+  for (;;) {
+    const remaining = maxBytes - total;
+    const toRead = Math.min(READ_CHUNK_BYTES, remaining + 1);
+    const buf = Buffer.allocUnsafe(toRead);
+    const bytesRead = readSync(fd, buf, 0, toRead, offset);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) fail('STORE_CORRUPT');
+    chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+}
+
 function readPrivateJson(path: string, maxBytes = MAX_PRIVATE_JSON_BYTES): unknown {
   assertPrivateRegularFile(path);
   let fd: number | undefined;
@@ -751,12 +828,15 @@ function readPrivateJson(path: string, maxBytes = MAX_PRIVATE_JSON_BYTES): unkno
     const opened = fstatSync(fd);
     if (
       !opened.isFile() || before.dev !== opened.dev || before.ino !== opened.ino ||
-      opened.nlink !== 1 || opened.size > maxBytes
+      opened.nlink !== 1 ||
+      (process.platform !== 'win32' && (opened.mode & 0o777) !== 0o600) ||
+      opened.size > maxBytes
     ) fail('STORE_CORRUPT');
-    const bytes = readFileSync(fd);
+    const bytes = readFdBoundedSync(fd, maxBytes);
     const after = fstatSync(fd);
     if (
       after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size ||
+      bytes.byteLength !== opened.size || after.mode !== opened.mode ||
       after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs
     ) fail('STORE_CORRUPT');
     try {
@@ -804,11 +884,13 @@ function writeMutablePrivateJson(
 ): void {
   const bytes = `${canonicalJsonStringify(value)}\n`;
   if (Buffer.byteLength(bytes) > maxBytes) fail('INVALID_ARGUMENT');
-  if (existsSync(path)) assertPrivateRegularFile(path);
+  if (tryLstat(path) !== undefined) assertPrivateRegularFile(path);
   const { temp, fd } = writePrivateTemp(path, bytes);
+  let openFd: number | undefined = fd;
   let renamed = false;
   try {
-    closeSync(fd);
+    closeSync(openFd);
+    openFd = undefined;
     renameSync(temp, path);
     renamed = true;
     assertPrivateRegularFile(path);
@@ -817,8 +899,10 @@ function writeMutablePrivateJson(
     if (error instanceof V3DistillationStoreError) throw error;
     fail('STORE_CORRUPT');
   } finally {
+    if (openFd !== undefined) {
+      try { closeSync(openFd); } catch { /* best effort */ }
+    }
     if (!renamed) {
-      try { closeSync(fd); } catch { /* already closed */ }
       try { unlinkSync(temp); } catch { /* best effort */ }
     }
   }
@@ -827,7 +911,7 @@ function writeMutablePrivateJson(
 function writeImmutablePrivateJson(path: string, value: unknown): void {
   const bytes = `${canonicalJsonStringify(value)}\n`;
   if (Buffer.byteLength(bytes) > MAX_PRIVATE_JSON_BYTES) fail('INVALID_ARGUMENT');
-  if (existsSync(path)) {
+  if (tryLstat(path) !== undefined) {
     const existing = readPrivateJson(path);
     if (!sameCanonical(existing, value)) fail('CONTENT_CONFLICT');
     fsyncRegularFileSync(path);
@@ -835,12 +919,13 @@ function writeImmutablePrivateJson(path: string, value: unknown): void {
     return;
   }
   const { temp, fd } = writePrivateTemp(path, bytes);
-  let linked = false;
+  let openFd: number | undefined = fd;
+  let tempUnlinked = false;
   try {
-    closeSync(fd);
+    closeSync(openFd);
+    openFd = undefined;
     try {
       linkSync(temp, path);
-      linked = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       const existing = readPrivateJson(path);
@@ -852,6 +937,7 @@ function writeImmutablePrivateJson(path: string, value: unknown): void {
     // of the target publication on power loss.
     fsyncDirectorySyncPortable(dirname(path));
     unlinkSync(temp);
+    tempUnlinked = true;
     assertPrivateRegularFile(path);
     fsyncRegularFileSync(path);
     fsyncDirectorySyncPortable(dirname(path));
@@ -859,10 +945,10 @@ function writeImmutablePrivateJson(path: string, value: unknown): void {
     if (error instanceof V3DistillationStoreError) throw error;
     fail('STORE_CORRUPT');
   } finally {
-    if (linked && existsSync(temp)) {
-      try { unlinkSync(temp); } catch { /* best effort */ }
-    } else {
-      try { closeSync(fd); } catch { /* already closed */ }
+    if (openFd !== undefined) {
+      try { closeSync(openFd); } catch { /* best effort */ }
+    }
+    if (!tempUnlinked) {
       try { unlinkSync(temp); } catch { /* best effort */ }
     }
   }
@@ -870,7 +956,7 @@ function writeImmutablePrivateJson(path: string, value: unknown): void {
 
 function readIndex(dataDir: string): IdentityIndexV1 {
   const path = indexPath(dataDir);
-  if (!existsSync(path)) return emptyIndex();
+  if (tryLstat(path) === undefined) return emptyIndex();
   return parseIndex(readPrivateJson(path, MAX_INDEX_BYTES));
 }
 
@@ -880,12 +966,12 @@ function writeIndex(dataDir: string, index: IdentityIndexV1): void {
 
 function loadProposalUnlocked(dataDir: string, proposalId: string): LoadedV3DistillationProposal {
   const dir = v3DistillationProposalDir(dataDir, proposalId);
-  if (!existsSync(dir)) fail('PROPOSAL_NOT_FOUND');
+  if (tryLstat(dir) === undefined) fail('PROPOSAL_NOT_FOUND');
   assertPrivateDirectory(dir);
   const prepared = parsePrepared(readPrivateJson(preparedPath(dataDir, proposalId)));
   const state = parseState(readPrivateJson(statePath(dataDir, proposalId)), prepared);
   let proposal: V3DistillationProposalBodyV1 | undefined;
-  if (existsSync(proposalPath(dataDir, proposalId))) {
+  if (tryLstat(proposalPath(dataDir, proposalId)) !== undefined) {
     proposal = parseProposal(readPrivateJson(proposalPath(dataDir, proposalId)), prepared);
   }
   // Publishing spans two durable files. A crash may leave the immutable body
@@ -915,31 +1001,24 @@ function createOrRecoverPrepared(
   preparedAt: string,
 ): LoadedV3DistillationProposal {
   const dir = v3DistillationProposalDir(dataDir, prepared.proposalId);
-  if (!existsSync(dir)) {
-    try {
-      mkdirSync(dir, { mode: 0o700 });
-      if (process.platform !== 'win32') chmodSync(dir, 0o700);
-      fsyncDirectorySyncPortable(dirname(dir));
-    } catch {
-      fail('STORE_CORRUPT');
+  ensurePrivateDirectory(dir);
+  return withStoreLock(statePath(dataDir, prepared.proposalId), () => {
+    writeImmutablePrivateJson(preparedPath(dataDir, prepared.proposalId), prepared);
+    const path = statePath(dataDir, prepared.proposalId);
+    if (tryLstat(path) === undefined) {
+      writeMutablePrivateJson(path, {
+        schemaVersion: STATE_SCHEMA_VERSION,
+        proposalId: prepared.proposalId,
+        liveKey: prepared.liveKey,
+        state: 'prepared',
+        preparedAt,
+        updatedAt: preparedAt,
+      } satisfies V3DistillationProposalStateV1);
     }
-  }
-  assertPrivateDirectory(dir);
-  writeImmutablePrivateJson(preparedPath(dataDir, prepared.proposalId), prepared);
-  const path = statePath(dataDir, prepared.proposalId);
-  if (!existsSync(path)) {
-    writeMutablePrivateJson(path, {
-      schemaVersion: STATE_SCHEMA_VERSION,
-      proposalId: prepared.proposalId,
-      liveKey: prepared.liveKey,
-      state: 'prepared',
-      preparedAt,
-      updatedAt: preparedAt,
-    } satisfies V3DistillationProposalStateV1);
-  }
-  const loaded = loadProposalUnlocked(dataDir, prepared.proposalId);
-  if (!sameCanonical(loaded.prepared, prepared)) fail('CONTENT_CONFLICT');
-  return loaded;
+    const loaded = loadProposalUnlocked(dataDir, prepared.proposalId);
+    if (!sameCanonical(loaded.prepared, prepared)) fail('CONTENT_CONFLICT');
+    return loaded;
+  });
 }
 
 /**
@@ -992,22 +1071,46 @@ function withCurrentProposalLock<T>(
   fn: (loaded: LoadedV3DistillationProposal) => T,
 ): T {
   ensureStore(dataDir);
+  const dir = v3DistillationProposalDir(dataDir, proposalId);
   const identityTarget = indexPath(dataDir);
   return withStoreLock(identityTarget, () => {
-    const prepared = parsePrepared(readPrivateJson(preparedPath(dataDir, proposalId)));
     const index = readIndex(dataDir);
-    const entry = index.entries[prepared.liveKey];
+    for (const liveKey of Object.keys(index.entries).sort()) {
+      const candidate = index.entries[liveKey];
+      if (
+        candidate?.state === 'replacing' &&
+        (candidate.proposalId === proposalId || candidate.previousProposalId === proposalId)
+      ) {
+        recoverReplacingEntryUnlocked(dataDir, index, liveKey, candidate);
+        break;
+      }
+    }
+
+    if (tryLstat(dir) === undefined) fail('PROPOSAL_NOT_FOUND');
+    assertPrivateDirectory(dir);
+
+    if (Object.values(index.entries).some((entry) => entry.state === 'replacing')) {
+      const prepared = withStoreLock(statePath(dataDir, proposalId), () =>
+        parsePrepared(readPrivateJson(preparedPath(dataDir, proposalId))),
+      );
+      const liveEntry = index.entries[prepared.liveKey];
+      if (liveEntry?.state === 'replacing') {
+        recoverReplacingEntryUnlocked(dataDir, index, prepared.liveKey, liveEntry);
+      }
+    }
+
     return withStoreLock(statePath(dataDir, proposalId), () => {
       const loaded = loadProposalUnlocked(dataDir, proposalId);
+      const entry = index.entries[loaded.prepared.liveKey];
       if (!entry || entry.state !== 'active' || entry.proposalId !== proposalId) {
         return fnStaleIdempotentGuard(loaded, fn);
       }
       const result = fn(loaded);
       const after = loadProposalUnlocked(dataDir, proposalId);
       if (after.state.state === 'committed' || after.state.state === 'rejected') {
-        const current = index.entries[prepared.liveKey];
+        const current = index.entries[loaded.prepared.liveKey];
         if (current?.state === 'active' && current.proposalId === proposalId) {
-          delete index.entries[prepared.liveKey];
+          delete index.entries[loaded.prepared.liveKey];
           writeIndex(dataDir, index);
         }
       }
@@ -1056,8 +1159,7 @@ export function prepareProposal(
   } as const;
   const proposalId = proposalIdForPreparedContent(content);
   const prepared = parsePrepared({ ...content, proposalId });
-  const preparedAt = (input.now ?? new Date()).toISOString();
-  if (!validIso(preparedAt)) fail('INVALID_ARGUMENT');
+  const preparedAt = formatValidIso(input.now);
 
   const target = indexPath(dataDir);
   return withStoreLock(target, () => {
@@ -1077,7 +1179,12 @@ export function prepareProposal(
     }
 
     if (existingEntry?.proposalId === proposalId) {
-      const loaded = loadProposalUnlocked(dataDir, proposalId);
+      const existingDir = v3DistillationProposalDir(dataDir, proposalId);
+      if (tryLstat(existingDir) === undefined) fail('STORE_CORRUPT');
+      assertPrivateDirectory(existingDir);
+      const loaded = withStoreLock(statePath(dataDir, proposalId), () =>
+        loadProposalUnlocked(dataDir, proposalId),
+      );
       if (!sameCanonical(loaded.prepared, prepared)) fail('CONTENT_CONFLICT');
       return loaded;
     }
@@ -1088,17 +1195,26 @@ export function prepareProposal(
     // never reactivate A or supersede B.  The only legitimate adoption of an
     // already-created replacement is handled by the `replacing` recovery arm
     // above, where the index already names that exact proposal id.
-    if (existsSync(preparedPath(dataDir, proposalId))) {
-      withStoreLock(statePath(dataDir, proposalId), () => {
-        const stale = loadProposalUnlocked(dataDir, proposalId);
-        if (!sameCanonical(stale.prepared, prepared)) fail('CONTENT_CONFLICT');
-        fail('STALE_PROPOSAL');
-      });
+    const targetDir = v3DistillationProposalDir(dataDir, proposalId);
+    if (tryLstat(targetDir) !== undefined) {
+      assertPrivateDirectory(targetDir);
+      if (tryLstat(preparedPath(dataDir, proposalId)) !== undefined) {
+        withStoreLock(statePath(dataDir, proposalId), () => {
+          const stale = loadProposalUnlocked(dataDir, proposalId);
+          if (!sameCanonical(stale.prepared, prepared)) fail('CONTENT_CONFLICT');
+          fail('STALE_PROPOSAL');
+        });
+      }
     }
 
     let previousProposalId: string | undefined;
     if (existingEntry) {
-      const previous = loadProposalUnlocked(dataDir, existingEntry.proposalId);
+      const prevDir = v3DistillationProposalDir(dataDir, existingEntry.proposalId);
+      if (tryLstat(prevDir) === undefined) fail('STORE_CORRUPT');
+      assertPrivateDirectory(prevDir);
+      const previous = withStoreLock(statePath(dataDir, existingEntry.proposalId), () =>
+        loadProposalUnlocked(dataDir, existingEntry.proposalId),
+      );
       if (previous.prepared.requestKey === input.requestKey) {
         // The same inbound event must never allocate or supersede a second body.
         fail('CONTENT_CONFLICT');
@@ -1149,8 +1265,14 @@ export function publishProposal(
   proposalId: string,
   input: PublishV3DistillationProposalInput,
 ): LoadedV3DistillationProposal {
+  const now = formatValidIso(input.now);
+  let compiled: V3DistillationCompiledBodyV1;
+  try {
+    compiled = parseV3DistillationCompiledBody(input.compiled);
+  } catch {
+    fail('INVALID_ARGUMENT');
+  }
   return withCurrentProposalLock(dataDir, proposalId, (loaded) => {
-    const compiled = parseV3DistillationCompiledBody(input.compiled);
     if (
       compiled.compilerVersion !== loaded.prepared.compilerVersion ||
       compiled.baselineRevisionSha256 !== loaded.prepared.sourceIdentity.baselineRevisionSha256
@@ -1174,7 +1296,6 @@ export function publishProposal(
       if (!sameCanonical(loaded.proposal, body)) fail('CONTENT_CONFLICT');
       writeImmutablePrivateJson(proposalPath(dataDir, proposalId), body);
       if (loaded.state.state === 'prepared') {
-        const now = (input.now ?? new Date()).toISOString();
         writeState(dataDir, {
           ...loaded.state,
           state: 'proposed',
@@ -1188,7 +1309,6 @@ export function publishProposal(
     }
     if (loaded.state.state !== 'prepared') fail('STATE_CONFLICT');
     writeImmutablePrivateJson(proposalPath(dataDir, proposalId), body);
-    const now = (input.now ?? new Date()).toISOString();
     writeState(dataDir, {
       ...loaded.state,
       state: 'proposed',
@@ -1217,6 +1337,8 @@ export function acceptProposal(
   proposalId: string,
   input: ActOnV3DistillationProposalInput,
 ): LoadedV3DistillationProposal {
+  assertValidActorInput(input);
+  const now = formatValidIso(input.now);
   return withCurrentProposalLock(dataDir, proposalId, (loaded) => {
     assertProposalHash(loaded, input.proposalHash);
     if (loaded.state.state === 'accepted' || loaded.state.state === 'committing' || loaded.state.state === 'committed') {
@@ -1224,7 +1346,6 @@ export function acceptProposal(
       return loaded;
     }
     if (loaded.state.state !== 'proposed') fail('STATE_CONFLICT');
-    const now = (input.now ?? new Date()).toISOString();
     writeState(dataDir, {
       ...loaded.state,
       state: 'accepted',
@@ -1245,6 +1366,8 @@ export function rejectProposal(
   proposalId: string,
   input: ActOnV3DistillationProposalInput,
 ): LoadedV3DistillationProposal {
+  assertValidActorInput(input);
+  const now = formatValidIso(input.now);
   return withCurrentProposalLock(dataDir, proposalId, (loaded) => {
     assertProposalHash(loaded, input.proposalHash);
     if (loaded.state.state === 'rejected') {
@@ -1252,7 +1375,6 @@ export function rejectProposal(
       return loaded;
     }
     if (loaded.state.state !== 'proposed') fail('STATE_CONFLICT');
-    const now = (input.now ?? new Date()).toISOString();
     writeState(dataDir, {
       ...loaded.state,
       state: 'rejected',
@@ -1273,6 +1395,7 @@ export function beginCommit(
   proposalId: string,
   input: BeginV3DistillationCommitInput,
 ): LoadedV3DistillationProposal {
+  const now = formatValidIso(input.now);
   return withCurrentProposalLock(dataDir, proposalId, (loaded) => {
     assertProposalHash(loaded, input.proposalHash);
     if (!SAVED_WORKFLOW_ID_RE.test(input.workflowId) || !validIso(input.createdAt)) fail('INVALID_ARGUMENT');
@@ -1283,7 +1406,6 @@ export function beginCommit(
       return loaded;
     }
     if (loaded.state.state !== 'accepted') fail('STATE_CONFLICT');
-    const now = (input.now ?? new Date()).toISOString();
     writeState(dataDir, {
       ...loaded.state,
       state: 'committing',
@@ -1299,6 +1421,7 @@ export function markCommitted(
   proposalId: string,
   input: MarkV3DistillationCommittedInput,
 ): LoadedV3DistillationProposal {
+  const now = formatValidIso(input.now);
   return withCurrentProposalLock(dataDir, proposalId, (loaded) => {
     assertProposalHash(loaded, input.proposalHash);
     if (
@@ -1317,7 +1440,6 @@ export function markCommitted(
     if (loaded.state.state !== 'committing' || loaded.state.commit.workflowId !== input.workflowId) {
       fail('STATE_CONFLICT');
     }
-    const now = (input.now ?? new Date()).toISOString();
     writeState(dataDir, {
       ...loaded.state,
       state: 'committed',
@@ -1335,7 +1457,12 @@ export function markCommitted(
 
 export function loadProposal(dataDir: string, proposalId: string): LoadedV3DistillationProposal {
   ensureStore(dataDir);
-  return loadProposalUnlocked(dataDir, proposalId);
+  const dir = v3DistillationProposalDir(dataDir, proposalId);
+  if (tryLstat(dir) === undefined) fail('PROPOSAL_NOT_FOUND');
+  assertPrivateDirectory(dir);
+  return withStoreLock(statePath(dataDir, proposalId), () =>
+    loadProposalUnlocked(dataDir, proposalId),
+  );
 }
 
 /** Current active allocations only; used by daemon cold recovery. */
@@ -1357,10 +1484,24 @@ export function listActiveV3DistillationProposals(dataDir: string): LoadedV3Dist
       .map((entry) => entry.proposalId)
       .sort();
     if (new Set(ids).size !== ids.length) fail('STORE_CORRUPT');
-    return ids.map((proposalId) => {
-      const loaded = loadProposalUnlocked(dataDir, proposalId);
+    const active: LoadedV3DistillationProposal[] = [];
+    let indexDirty = false;
+    for (const proposalId of ids) {
+      const dir = v3DistillationProposalDir(dataDir, proposalId);
+      if (tryLstat(dir) === undefined) fail('STORE_CORRUPT');
+      assertPrivateDirectory(dir);
+      const loaded = withStoreLock(statePath(dataDir, proposalId), () =>
+        loadProposalUnlocked(dataDir, proposalId),
+      );
       if (index.entries[loaded.prepared.liveKey]?.proposalId !== proposalId) fail('STORE_CORRUPT');
-      return loaded;
-    });
+      if (loaded.state.state === 'committed' || loaded.state.state === 'rejected') {
+        delete index.entries[loaded.prepared.liveKey];
+        indexDirty = true;
+        continue;
+      }
+      active.push(loaded);
+    }
+    if (indexDirty) writeIndex(dataDir, index);
+    return active;
   });
 }
