@@ -12,11 +12,14 @@ import './helpers/require-fenced-data-dir.js';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  callbackOrigin,
   generateAuthUrl,
   handleCallbackUrl,
   handleCallbackUrlDetailed,
+  isCallbackUrl,
+  parseOAuthCallbackParams,
   tryHandleCallbackUrl,
 } from '../src/utils/user-token.js';
 
@@ -104,5 +107,108 @@ describe('malformed percent-encoding in OAuth callback params (#5537)', () => {
     expect(result!.matched).toBe(true);
     expect(result!.ok).toBe(false);
     expect(result!.message.startsWith('❌')).toBe(true);
+  });
+
+  it('keeps structured malformed-encoding failure when combined with #fragment and trailing whitespace', async () => {
+    const { state } = generateAuthUrl('cli_malformed_fragment_test', 'secret', 'feishu');
+    const file = pendingFile(state);
+    const badCode = await tryHandleCallbackUrl(
+      `  http://127.0.0.1/callback?code=%&state=${state}#_=_  \n`,
+      { expectedAppId: 'cli_malformed_fragment_test' },
+    );
+    expect(badCode).not.toBeNull();
+    expect(badCode!.matched).toBe(true);
+    expect(badCode!.ok).toBe(false);
+    expect(badCode!.message.startsWith('❌')).toBe(true);
+    expect(existsSync(file)).toBe(true);
+
+    const badState = await tryHandleCallbackUrl('http://127.0.0.1/callback?code=ok&state=%E0%A4%A#_=_  ');
+    expect(badState).not.toBeNull();
+    expect(badState!.matched).toBe(false);
+    expect(badState!.ok).toBe(false);
+    expect(badState!.message.startsWith('❌')).toBe(true);
+  });
+});
+
+describe('OAuth callback #fragment and trailing whitespace parsing', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('parseOAuthCallbackParams strips #fragment and surrounding whitespace without hiding query values', () => {
+    const withFragment = parseOAuthCallbackParams(
+      `  http://127.0.0.1:9768/callback?code=code%231&state=${VALID_STATE}#_=_  \r\n`,
+    );
+    expect(withFragment).toMatchObject({
+      code: 'code#1',
+      state: VALID_STATE,
+      codeMalformed: false,
+      stateMalformed: false,
+    });
+
+    const reversed = parseOAuthCallbackParams(
+      `http://127.0.0.1:9768/callback?state=${VALID_STATE}&code=clean_code#_=_`,
+    );
+    expect(reversed).toMatchObject({
+      code: 'clean_code',
+      state: VALID_STATE,
+      codeMalformed: false,
+      stateMalformed: false,
+    });
+
+    // Parameters placed inside the fragment must not leak into query parsing.
+    const stateInFragment = parseOAuthCallbackParams(
+      `http://127.0.0.1:9768/callback?code=clean_code#&state=${VALID_STATE}`,
+    );
+    expect(stateInFragment).toMatchObject({
+      code: 'clean_code',
+      rawState: null,
+      codeMalformed: false,
+      stateMalformed: false,
+    });
+  });
+
+  it.each([
+    ['#fragment after state', (state: string) => `http://127.0.0.1:9768/callback?code=pure_code&state=${state}#_=_`],
+    ['#fragment after code', (state: string) => `http://127.0.0.1:9768/callback?state=${state}&code=pure_code#_=_`],
+    ['surrounding whitespace + #fragment', (state: string) => `  http://127.0.0.1:9768/callback?code=pure_code&state=${state}#_=_  \n`],
+  ])('matches origin and exchanges unpolluted code/state for %s', async (_label, buildUrl) => {
+    const { state } = generateAuthUrl('cli_fragment_callback_test', 'secret', 'feishu', [], 'ou_fragment_user');
+    const url = buildUrl(state);
+    expect(isCallbackUrl(url)).toBe(true);
+    expect(callbackOrigin(url)).toBe('own');
+
+    let exchangedCode: string | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const target = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes('/oauth/token')) {
+        exchangedCode = JSON.parse(String(init?.body ?? '{}')).code;
+        return Response.json({
+          access_token: 'frag_at',
+          refresh_token: 'frag_rt',
+          token_type: 'Bearer',
+          expires_in: 7200,
+          refresh_token_expires_in: 604800,
+          scope: 'im:message:readonly offline_access',
+        });
+      }
+      return Response.json({ code: 0, data: { open_id: 'ou_fragment_user', name: 'Fragment User' } });
+    }));
+
+    const result = await tryHandleCallbackUrl(url, { expectedAppId: 'cli_fragment_callback_test' });
+    expect(result).not.toBeNull();
+    expect(result!.matched).toBe(true);
+    expect(result!.ok).toBe(true);
+    expect(result!.message.startsWith('✅')).toBe(true);
+    expect(exchangedCode).toBe('pure_code');
+  });
+
+  it('ignores state hidden inside #fragment across callbackOrigin, tryHandleCallbackUrl, and handleCallbackUrlDetailed', async () => {
+    const { state } = generateAuthUrl('cli_fragment_hidden_state', 'secret', 'feishu');
+    const url = `http://127.0.0.1:9768/callback?code=abc#&state=${state}`;
+    expect(callbackOrigin(url)).toBe('unknown');
+    await expect(tryHandleCallbackUrl(url, { expectedAppId: 'cli_fragment_hidden_state' })).resolves.toBeNull();
+    await expect(handleCallbackUrlDetailed(url, { expectedAppId: 'cli_fragment_hidden_state' })).resolves.toBeNull();
+    expect(existsSync(pendingFile(state))).toBe(true);
   });
 });

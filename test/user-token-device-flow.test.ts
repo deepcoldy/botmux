@@ -486,4 +486,22 @@ describe('user authorization device flow', () => {
       .rejects.toThrow('authorization_origin_changed');
     expect(readdirSync(tokenDir)).toEqual([]);
   });
+
+  it('rejects a device-flow token whose expires_in overflows ECMAScript Date bounds', async () => {
+    tokenBody.expires_in = 1e16;
+    const auth = await requestUserAuthorization(APP, 'secret', 'feishu', [], USER, () => current);
+    advance(5);
+    expect(await auth.poll()).toEqual({ status: 'failed', error: 'authorization_token_failed' });
+    expect(readdirSync(tokenDir)).toEqual([]);
+  });
+
+  it('falls back to empty refresh_expires_at when device-flow refresh_token_expires_in overflows Date bounds', async () => {
+    tokenBody.refresh_token_expires_in = 1e16;
+    const auth = await requestUserAuthorization(APP, 'secret', 'feishu', [], USER, () => current);
+    advance(5);
+    expect(await auth.poll()).toEqual({ status: 'ready', token: TOKEN });
+    const stored = JSON.parse(readFileSync(join(tokenDir, `user-token-${APP}-${USER}.json`), 'utf8'));
+    expect(stored.refresh_expires_at).toBe('');
+    expect(Number.isFinite(Date.parse(stored.expires_at))).toBe(true);
+  });
 });

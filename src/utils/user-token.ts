@@ -85,6 +85,13 @@ const BUFFER_MS = 60_000; // 60s safety margin before expiry
 // 这里 re-export 保持既有 `from '../utils/user-token.js'` 导入路径不变。
 export { isUsableOpenId };
 
+/** appId is concatenated into a filename next to the token. Same shape rule as open_id. */
+const APP_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+
+export function isUsableAppId(appId: string | undefined): appId is string {
+  return typeof appId === 'string' && APP_ID_RE.test(appId);
+}
+
 /**
  * Token 文件路径。
  *
@@ -94,15 +101,18 @@ export { isUsableOpenId };
  * 一台机器混挂 Feishu + Lark 多 bot 时，各自的 User Token 互不覆盖、互不串用。
  */
 function tokenPathForApp(appId: string, openId?: string): string {
+  if (!isUsableAppId(appId)) {
+    throw new Error('Invalid appId for user token path');
+  }
   return isUsableOpenId(openId)
     ? join(TOKEN_DIR, `user-token-${appId}-${openId}.json`)
     : join(TOKEN_DIR, `user-token-${appId}.json`);
 }
 
-/** appId is concatenated into a filename next to the token. Same shape rule as open_id. */
-const APP_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
-
 function userTokenEpochPath(appId: string, openId: string): string {
+  if (!isUsableAppId(appId) || !isUsableOpenId(openId)) {
+    throw new Error('Invalid appId or openId for user token epoch path');
+  }
   return join(TOKEN_DIR, `user-token-epoch-${appId}-${openId}`);
 }
 
@@ -130,7 +140,7 @@ function writeUserTokenEpochUnlocked(appId: string, openId: string, epoch: numbe
  * lands in between makes the two differ and the write is dropped.
  */
 function readUserTokenEpoch(appId: string, openId: string): number {
-  if (!isUsableOpenId(openId) || !APP_ID_RE.test(appId)) return 0;
+  if (!isUsableOpenId(openId) || !isUsableAppId(appId)) return 0;
   return readUserTokenEpochUnlocked(appId, openId);
 }
 
@@ -254,7 +264,7 @@ function savePendingLogin(pending: PendingLogin): void {
 function loadPendingLoginAtPath(path: string, state: string): PendingLogin | null {
   try {
     const pending = JSON.parse(readFileSync(path, 'utf8')) as PendingLogin;
-    if (pending.state !== state || Date.now() - pending.createdAt > 5 * 60_000) return null;
+    if (pending.state !== state || !isUsableAppId(pending.appId) || Date.now() - pending.createdAt > 5 * 60_000) return null;
     return pending;
   } catch {
     return null;
@@ -587,6 +597,22 @@ function replaceTokenForApp(
   }, { maxWaitMs: 30_000 });
 }
 
+const MAX_DATE_MS = 8.64e15;
+
+/**
+ * Compute an ISO-8601 expiry timestamp from a positive TTL in seconds.
+ * Rejects non-finite, non-positive, and Date-range-overflowing values so
+ * malformed provider responses can never throw `RangeError: Invalid time value`
+ * or persist an invalid expiry string.
+ */
+export function computeExpiryIso(nowMs: number, seconds: unknown): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null;
+  if (!Number.isFinite(nowMs)) return null;
+  const expiryMs = nowMs + seconds * 1_000;
+  if (!Number.isFinite(expiryMs) || Math.abs(expiryMs) > MAX_DATE_MS) return null;
+  return new Date(expiryMs).toISOString();
+}
+
 function isValid(isoDate: string): boolean {
   if (!isoDate) return false;
   return Date.now() + BUFFER_MS < new Date(isoDate).getTime();
@@ -625,6 +651,7 @@ function loadTokenForApp(
   openId?: string,
   allowUnattributed = false,
 ): { token: TokenStore; source: string } | null {
+  if (!isUsableAppId(appId)) return null;
   if (isUsableOpenId(openId)) {
     const perPerson = loadTokenFromPath(tokenPathForApp(appId, openId));
     if (perPerson && tokenMatches(perPerson, appId, brand) && perPerson.openId === openId) {
@@ -661,7 +688,7 @@ export function userTokenAuthState(
   brand: Brand = 'feishu',
   openId?: string,
 ): { state: 'authorized' | 'needs-login' | 'unknown'; expiresAt?: string; refreshExpiresAt?: string } {
-  if (!isUsableOpenId(openId)) return { state: 'unknown' };
+  if (!isUsableAppId(appId) || !isUsableOpenId(openId)) return { state: 'unknown' };
   try {
     const loaded = loadTokenForApp(appId, brand, openId);
     if (!loaded) return { state: 'needs-login' };
@@ -706,7 +733,7 @@ export function checkUserTokenScopes(
   requiredScopes: readonly string[],
 ): UserTokenScopeCheckResult {
   const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
-  if (!isUsableOpenId(openId)) {
+  if (!isUsableAppId(appId) || !isUsableOpenId(openId)) {
     return { state: 'unknown', grantedScopes: [], missingScopes: required };
   }
   try {
@@ -772,6 +799,7 @@ export function listAuthorizedUsers(
   brand: Brand = 'feishu',
 ): Array<{ openId: string; userName?: string; expiresAt: string; refreshExpiresAt: string }> {
   const out: Array<{ openId: string; userName?: string; expiresAt: string; refreshExpiresAt: string }> = [];
+  if (!isUsableAppId(appId)) return out;
   let names: string[];
   try { names = readdirSync(TOKEN_DIR); } catch { return out; }
   const prefix = `user-token-${appId}-`;
@@ -800,7 +828,7 @@ export function lookupAuthorizedUserName(
   openId: string,
   brand: Brand = 'feishu',
 ): string | undefined {
-  if (!isUsableOpenId(openId)) return undefined;
+  if (!isUsableAppId(appId) || !isUsableOpenId(openId)) return undefined;
   const token = loadTokenFromPath(tokenPathForApp(appId, openId));
   if (!token || !tokenMatches(token, appId, brand)) return undefined;
   return token.userName;
@@ -815,7 +843,7 @@ export function lookupAuthorizedUserName(
  * it is what makes the next write fail.
  */
 export function clearUserToken(appId: string, brand: Brand, openId: string): boolean {
-  if (!isUsableOpenId(openId) || !APP_ID_RE.test(appId)) return false;
+  if (!isUsableOpenId(openId) || !isUsableAppId(appId)) return false;
   const path = tokenPathForApp(appId, openId);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return withFileLockSync(path, () => {
@@ -835,7 +863,7 @@ export function clearUserToken(appId: string, brand: Brand, openId: string): boo
 export function revokeLegacyUserTokenForKnownOwner(
   appId: string, openId: string, cutoffMs: number, beforeRevoke?: () => void,
 ): boolean {
-  if (!isUsableOpenId(openId) || !APP_ID_RE.test(appId)) return false;
+  if (!isUsableOpenId(openId) || !isUsableAppId(appId)) return false;
   const path = tokenPathForApp(appId, openId);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return withFileLockSync(path, () => {
@@ -889,6 +917,7 @@ async function refreshToken(
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
 ): Promise<TokenStore | null> {
+  if (!isUsableAppId(appId)) return null;
   const authEpoch = isUsableOpenId(token.openId) ? readUserTokenEpoch(appId, token.openId) : undefined;
   // Configuration/transport absence is a deterministic hosted boundary error;
   // keep it outside the legacy network catch so it remains diagnosable.
@@ -937,17 +966,18 @@ async function refreshToken(
     signal?.throwIfAborted();
     if (data.error || !data.access_token) return null;
 
-    const now = new Date();
+    const nowMs = Date.now();
+    const expiresAt = computeExpiryIso(nowMs, data.expires_in);
+    if (!expiresAt) return null;
+    const refreshExpiresAt = computeExpiryIso(nowMs, data.refresh_token_expires_in) ?? token.refresh_expires_at;
     const updated: TokenStore = {
       access_token: data.access_token,
       // A hosted refresh response may omit offline credentials; retain the
       // existing refresh token instead of silently making the next expiry final.
       refresh_token: hostedTransport ? (data.refresh_token || token.refresh_token) : data.refresh_token,
       token_type: data.token_type,
-      expires_at: new Date(now.getTime() + data.expires_in * 1000).toISOString(),
-      refresh_expires_at: data.refresh_token_expires_in > 0
-        ? new Date(now.getTime() + data.refresh_token_expires_in * 1000).toISOString()
-        : token.refresh_expires_at,
+      expires_at: expiresAt,
+      refresh_expires_at: refreshExpiresAt,
       scope: data.scope || token.scope,
       ...(token.authorizationStartedAt !== undefined ? { authorizationStartedAt: token.authorizationStartedAt } : {}),
       ...(token.authorizationState ? { authorizationState: token.authorizationState } : {}),
@@ -1193,6 +1223,7 @@ export async function requestUserAuthorization(
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
 ): Promise<UserAuthorizationRequest> {
+  if (!isUsableAppId(appId)) throw new Error('Invalid appId for OAuth authorization');
   if (!isUsableOpenId(openId) || !isCurrent()) throw new Error('authorization_origin_changed');
   const authEpoch = readUserTokenEpoch(appId, openId);
   const authorizationStartedAt = Date.now();
@@ -1321,7 +1352,7 @@ export async function requestUserAuthorization(
         return { status: 'failed', error: 'expired_token' };
       }
       if (!tokenResponseOK || data.error || !data.access_token
-        || !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
+        || !computeExpiryIso(Date.now(), data.expires_in)) {
         return { status: 'failed', error: 'authorization_token_failed' };
       }
       const granted = new Set((data.scope ?? '').split(/\s+/));
@@ -1348,14 +1379,15 @@ export async function requestUserAuthorization(
       if (!isCurrent()) return { status: 'failed', error: 'authorization_origin_changed' };
       if (Date.now() >= expiresAt) return { status: 'failed', error: 'expired_token' };
       const now = Date.now();
+      const expiresAtIso = computeExpiryIso(now, data.expires_in);
+      if (!expiresAtIso) return { status: 'failed', error: 'authorization_token_failed' };
+      const refreshExpiresAtIso = computeExpiryIso(now, data.refresh_token_expires_in) ?? '';
       const replacement = replaceTokenForApp({
         access_token: data.access_token,
         refresh_token: data.refresh_token,
         token_type: data.token_type,
-        expires_at: new Date(now + data.expires_in * 1_000).toISOString(),
-        refresh_expires_at: data.refresh_token_expires_in > 0
-          ? new Date(now + data.refresh_token_expires_in * 1_000).toISOString()
-          : '',
+        expires_at: expiresAtIso,
+        refresh_expires_at: refreshExpiresAtIso,
         scope: data.scope,
         authorizationStartedAt,
         appId,
@@ -1453,6 +1485,9 @@ export function generateAuthUrl(
   clientAssertion?: LarkClientAssertionConfig,
   options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
 ): { authUrl: string; state: string; expiresAt?: number } {
+  if (!isUsableAppId(appId)) {
+    throw new Error('Invalid appId for OAuth authorization');
+  }
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
   if (hosted) requireHostedOAuthTransport(appId);
@@ -1617,6 +1652,7 @@ export async function requestAuthorizationCode(
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
 ): Promise<UserAuthorizationRequest> {
+  if (!isUsableAppId(appId)) throw new Error('Invalid appId for OAuth authorization');
   if (!isUsableOpenId(openId) || !isCurrent()) throw new Error('authorization_origin_changed');
   const { authUrl, state } = generateAuthUrl(
     appId, appSecret, brand, extraScopes, openId, openApiBaseUrl, clientAssertion,
@@ -1669,6 +1705,82 @@ export function reissueAuthorizationCodeWithLoopback(
 /** 回调参数百分号编码无法解码（如孤立的 `%`、截断的转义）时的统一用户提示。 */
 const INVALID_CALLBACK_ENCODING_MESSAGE = '❌ 授权失败：回调链接格式无效，请重新复制完整链接后重试';
 
+export interface ParsedOAuthCallbackParams {
+  url: URL;
+  rawCode: string | null;
+  rawState: string | null;
+  code?: string;
+  state?: string;
+  codeMalformed: boolean;
+  stateMalformed: boolean;
+}
+
+/**
+ * Parse OAuth callback query parameters using WHATWG URL boundaries so
+ * `#fragment` (e.g. `#_=_`) and surrounding whitespace never pollute `code`
+ * or `state`, while preserving strict percent-decoding failure signals for
+ * malformed escape sequences (e.g. `%`, `%E0%A4%A`).
+ */
+export function parseOAuthCallbackParams(input: string): ParsedOAuthCallbackParams | null {
+  if (typeof input !== 'string') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(input.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  let rawCode: string | null = null;
+  let rawState: string | null = null;
+  let seenCode = false;
+  let seenState = false;
+  const query = parsed.search.startsWith('?') ? parsed.search.slice(1) : '';
+  for (const part of query.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const key = eq >= 0 ? part.slice(0, eq) : part;
+    const value = eq >= 0 ? part.slice(eq + 1) : '';
+    if (key === 'code' && !seenCode) {
+      seenCode = true;
+      rawCode = value.length > 0 ? value : null;
+    } else if (key === 'state' && !seenState) {
+      seenState = true;
+      rawState = value.length > 0 ? value : null;
+    }
+  }
+
+  let code: string | undefined;
+  let codeMalformed = false;
+  if (rawCode !== null) {
+    try {
+      code = decodeURIComponent(rawCode);
+    } catch {
+      codeMalformed = true;
+    }
+  }
+
+  let state: string | undefined;
+  let stateMalformed = false;
+  if (rawState !== null) {
+    try {
+      state = decodeURIComponent(rawState);
+    } catch {
+      stateMalformed = true;
+    }
+  }
+
+  return {
+    url: parsed,
+    rawCode,
+    rawState,
+    ...(code !== undefined ? { code } : {}),
+    ...(state !== undefined ? { state } : {}),
+    codeMalformed,
+    stateMalformed,
+  };
+}
+
 /** Structured callback outcome for programmatic receivers (dashboard IPC).
  *  `matched=false` means the state belongs to another daemon process — the
  *  caller should try the next one rather than reporting failure. */
@@ -1689,17 +1801,14 @@ export async function tryHandleCallbackUrl(
   url: string,
   options?: { expectedAppId?: string },
 ): Promise<CallbackHandleResult | null> {
-  const hasCode = /[?&]code=([^&]+)/.test(url);
-  const stateMatch = /[?&]state=([^&]+)/.exec(url);
-  if (!hasCode || !stateMatch) return null;
-  let state: string;
-  try {
-    state = decodeURIComponent(stateMatch[1]);
-  } catch {
+  const parsed = parseOAuthCallbackParams(url);
+  if (!parsed || !parsed.rawCode || !parsed.rawState) return null;
+  if (parsed.stateMalformed || !parsed.state) {
     // 与 handleCallbackUrlDetailed 同一口径：畸形百分号编码不可能对应任何
     // pending state，返回结构化失败而不是让 URIError 冒泡成 IPC 500。
     return { matched: false, ok: false, message: INVALID_CALLBACK_ENCODING_MESSAGE };
   }
+  const state = parsed.state;
   // The persisted pending file is authoritative across processes. The auth
   // link may have been generated by another process / module instance, while a
   // local memory entry alone can be stale after a cross-process consumption.
@@ -1810,10 +1919,9 @@ async function fetchAuthorizedUser(
  * reporting an expired link.
  */
 export function callbackOrigin(url: string): 'own' | 'expired' | 'unknown' {
-  const stateMatch = url.match(/[?&]state=([^&]+)/);
-  if (!stateMatch) return 'unknown';
-  let state: string;
-  try { state = decodeURIComponent(stateMatch[1]); } catch { return 'unknown'; }
+  const parsed = parseOAuthCallbackParams(url);
+  if (!parsed || !parsed.rawState || parsed.stateMalformed || !parsed.state) return 'unknown';
+  const state = parsed.state;
   const path = pendingPath(state);
   const hadPendingFile = !!path && existsSync(path);
   if (readValidPendingLogin(state)) return 'own';
@@ -1865,18 +1973,12 @@ export async function handleCallbackUrlDetailed(
   options?: { expectedAppId?: string },
 ): Promise<{ message: string; warning?: string } | null> {
   // Match callback URL pattern
-  const match = url.match(/[?&]code=([^&]+)/);
-  const stateMatch = url.match(/[?&]state=([^&]+)/);
-  if (!match || !stateMatch) return null;
-
-  let code: string;
-  let state: string;
-  try {
-    code = decodeURIComponent(match[1]);
-    state = decodeURIComponent(stateMatch[1]);
-  } catch {
+  const parsed = parseOAuthCallbackParams(url);
+  if (!parsed || !parsed.rawCode || !parsed.rawState) return null;
+  if (parsed.codeMalformed || parsed.stateMalformed || !parsed.code || !parsed.state) {
     return { message: INVALID_CALLBACK_ENCODING_MESSAGE };
   }
+  const { code, state } = parsed;
 
   let pending = readValidPendingLogin(state);
   if (!pending) {
@@ -1966,7 +2068,12 @@ export async function handleCallbackUrlDetailed(
       return failed(`❌ 授权失败：${data.error_description || data.error || 'unknown error'}`, 'authorization_token_failed');
     }
 
-    const now = new Date();
+    const nowMs = Date.now();
+    const expiresAtIso = computeExpiryIso(nowMs, data.expires_in);
+    if (!expiresAtIso) {
+      return failed('❌ 授权失败：Token 有效期无效', 'authorization_token_failed');
+    }
+    const refreshExpiresAtIso = computeExpiryIso(nowMs, data.refresh_token_expires_in) ?? '';
     // 归属以「实际完成授权的那个人」为准，回读 user_info 得到。发起人 open_id 只作
     // 校验对照：不一致说明链接被转给了别人点，此时按真实授权人落盘并明确告知，绝不
     // 把 B 的凭证存到 A 名下。
@@ -1991,10 +2098,8 @@ export async function handleCallbackUrlDetailed(
       access_token: data.access_token,
       refresh_token: data.refresh_token,
       token_type: data.token_type,
-      expires_at: new Date(now.getTime() + data.expires_in * 1000).toISOString(),
-      refresh_expires_at: data.refresh_token_expires_in > 0
-        ? new Date(now.getTime() + data.refresh_token_expires_in * 1000).toISOString()
-        : '',
+      expires_at: expiresAtIso,
+      refresh_expires_at: refreshExpiresAtIso,
       scope: data.scope,
       authorizationStartedAt: pending.createdAt,
       authorizationState: pending.state,
@@ -2081,18 +2186,15 @@ export async function handleCallbackUrl(
  * Check if a message looks like an OAuth callback URL.
  */
 export function isCallbackUrl(text: string): boolean {
-  try {
-    const parsed = new URL(text.trim());
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.searchParams.get('code')) return false;
-    if (['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) return true;
-    // Non-loopback paste-back is deliberately narrower: exact /oauth/callback,
-    // both code and state, and an origin derived from trusted local config.
-    return parsed.pathname === '/oauth/callback'
-      && !!parsed.searchParams.get('state')
-      && configuredOAuthCallbackOrigins().has(parsed.origin);
-  } catch {
-    return false;
-  }
+  const parsed = parseOAuthCallbackParams(text);
+  if (!parsed || !parsed.rawCode) return false;
+  const { url } = parsed;
+  if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return true;
+  // Non-loopback paste-back is deliberately narrower: exact /oauth/callback,
+  // both code and state, and an origin derived from trusted local config.
+  return url.pathname === '/oauth/callback'
+    && !!parsed.rawState
+    && configuredOAuthCallbackOrigins().has(url.origin);
 }
 
 /**

@@ -329,6 +329,136 @@ describe('resolveUserToken — per-user isolation', () => {
     // composing a path outside ~/.botmux/data.
     expect(await resolveUserToken(APP, 'sec', 'feishu', '../../etc/passwd')).toBeNull();
   });
+
+  it('rejects traversal or dirty appId across token reads, auth initiation, and tampered pending files', async () => {
+    files.set(legacyPath, tokenFor({ access_token: 'TOK_LEGACY' }));
+    const mod = await fresh();
+    expect(mod.isUsableAppId('cli_a1b2c3-01')).toBe(true);
+    for (const badAppId of ['', '../escape', '../../etc/passwd', 'app/sub', 'app\\sub', 'cli.evil', 'a b', 'a'.repeat(121)]) {
+      expect(mod.isUsableAppId(badAppId)).toBe(false);
+      expect(await mod.resolveUserToken(badAppId, 'sec', 'feishu', ALICE)).toBeNull();
+      expect(await mod.resolveUserToken(badAppId, 'sec', 'feishu')).toBeNull();
+      expect(await mod.resolveUserTokenWithScopes(badAppId, 'sec', 'feishu', ALICE)).toBeNull();
+      expect(await mod.resolveOwnerUserToken(badAppId, 'sec', 'feishu', ALICE)).toBeNull();
+      expect(mod.userTokenAuthState(badAppId, 'feishu', ALICE)).toEqual({ state: 'unknown' });
+      expect(mod.checkUserTokenScopes(badAppId, 'feishu', ALICE, ['im:chat:read'])).toEqual({
+        state: 'unknown',
+        grantedScopes: [],
+        missingScopes: ['im:chat:read'],
+      });
+      expect(mod.listAuthorizedUsers(badAppId, 'feishu')).toEqual([]);
+      expect(mod.lookupAuthorizedUserName(badAppId, ALICE, 'feishu')).toBeUndefined();
+      expect(mod.getTokenStatus(badAppId, 'feishu', ALICE)).toContain('未登录');
+      expect(mod.getFeedGroupAuthStatus(badAppId, 'feishu', ALICE)).toEqual({ authorized: false });
+      expect(mod.clearUserToken(badAppId, 'feishu', ALICE)).toBe(false);
+      expect(mod.revokeLegacyUserTokenForKnownOwner(badAppId, ALICE, Date.now())).toBe(false);
+      expect(() => mod.generateAuthUrl(badAppId, 'sec', 'feishu', [], ALICE)).toThrow(/Invalid appId/);
+      await expect(mod.requestUserAuthorization(badAppId, 'sec', 'feishu', [], ALICE, () => true))
+        .rejects.toThrow(/Invalid appId/);
+      await expect(mod.requestAuthorizationCode(badAppId, 'sec', 'feishu', [], ALICE, () => true))
+        .rejects.toThrow(/Invalid appId/);
+    }
+
+    // Tampered pending file carrying a traversal appId must be rejected fail-closed.
+    const state = 'b'.repeat(64);
+    const tamperedPendingPath = join(DIR, 'oauth-pending', `${state}.json`);
+    files.set(tamperedPendingPath, JSON.stringify({
+      state,
+      redirectUri: 'http://127.0.0.1:9768/callback',
+      appId: '../../etc/passwd',
+      appSecret: 'sec',
+      brand: 'feishu',
+      openId: ALICE,
+      createdAt: Date.now(),
+    }));
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const detailed = await mod.handleCallbackUrlDetailed(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(detailed?.message.startsWith('❌')).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect([...files.keys()].some(p => p.includes('etc/passwd'))).toBe(false);
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['negative', -60],
+    ['zero', 0],
+    ['Date-range overflow', 1e16],
+  ])('fails refresh safely without overwriting the stored token when expires_in is %s', async (_label, badExpiresIn) => {
+    const path = perUserPath(APP, ALICE);
+    const original = tokenFor(
+      { access_token: 'OLD', appId: APP, brand: 'feishu', openId: ALICE },
+      -60_000,
+    );
+    files.set(path, original);
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        access_token: 'NEW',
+        refresh_token: 'RT2',
+        token_type: 'Bearer',
+        expires_in: badExpiresIn,
+        refresh_token_expires_in: 2_592_000,
+        scope: 's',
+      }),
+    })));
+
+    const { resolveUserToken } = await fresh();
+    await expect(resolveUserToken(APP, 'sec', 'feishu', ALICE)).resolves.toBeNull();
+    expect(files.get(path)).toBe(original);
+  });
+
+  it.each([
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['NaN', Number.NaN],
+    ['Date-range overflow', 1e16],
+  ])('retains the prior refresh_expires_at when refresh returns %s refresh_token_expires_in', async (_label, badRefreshExpiresIn) => {
+    const path = perUserPath(APP, ALICE);
+    const priorRefreshExpiry = new Date(Date.now() + 20 * 86_400_000).toISOString();
+    files.set(path, tokenFor(
+      {
+        access_token: 'OLD',
+        appId: APP,
+        brand: 'feishu',
+        openId: ALICE,
+        refresh_expires_at: priorRefreshExpiry,
+      },
+      -60_000,
+    ));
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        access_token: 'NEW',
+        refresh_token: 'RT2',
+        token_type: 'Bearer',
+        expires_in: 7200,
+        refresh_token_expires_in: badRefreshExpiresIn,
+        scope: 's',
+      }),
+    })));
+
+    const { resolveUserToken } = await fresh();
+    await expect(resolveUserToken(APP, 'sec', 'feishu', ALICE)).resolves.toBe('NEW');
+    const written = JSON.parse(files.get(path)!);
+    expect(written.refresh_expires_at).toBe(priorRefreshExpiry);
+    expect(Number.isFinite(Date.parse(written.expires_at))).toBe(true);
+  });
+
+  it('computeExpiryIso validates finite positive TTLs and ECMAScript Date bounds', async () => {
+    const { computeExpiryIso } = await fresh();
+    const base = Date.UTC(2026, 0, 1);
+    expect(computeExpiryIso(base, 3600)).toBe('2026-01-01T01:00:00.000Z');
+    expect(computeExpiryIso(0, 8.64e12)).toBe('+275760-09-13T00:00:00.000Z');
+    expect(computeExpiryIso(1, 8.64e12)).toBeNull();
+    expect(computeExpiryIso(base, 0)).toBeNull();
+    expect(computeExpiryIso(base, -10)).toBeNull();
+    expect(computeExpiryIso(base, Number.NaN)).toBeNull();
+    expect(computeExpiryIso(base, Number.POSITIVE_INFINITY)).toBeNull();
+    expect(computeExpiryIso(base, Number.MAX_VALUE)).toBeNull();
+    expect(computeExpiryIso(base, '3600')).toBeNull();
+    expect(computeExpiryIso(base, undefined)).toBeNull();
+  });
 });
 
 describe('listAuthorizedUsers', () => {
@@ -627,6 +757,66 @@ describe('handleCallbackUrl — attribution must be proven, never assumed', () =
     // And the person is told to retry rather than left believing they are done.
     expect(msg).toContain('无法确认');
     expect(msg).toContain('/login');
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['zero', 0],
+    ['negative', -10],
+    ['Date-range overflow', 1e16],
+  ])('rejects callback token response with invalid expires_in (%s) without saving', async (_label, badExpiresIn) => {
+    const mod = await fresh();
+    const { authUrl } = mod.generateAuthUrl(APP, 'sec', 'feishu', [], ALICE);
+    const state = new URL(authUrl).searchParams.get('state')!;
+    const userInfoSpy = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).includes('/oauth/token')) {
+        return {
+          ok: true,
+          json: async () => ({
+            access_token: 'AT',
+            refresh_token: 'RT',
+            token_type: 'Bearer',
+            expires_in: badExpiresIn,
+            refresh_token_expires_in: 604800,
+            scope: 's',
+          }),
+        };
+      }
+      userInfoSpy();
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: ALICE } }) };
+    }));
+
+    const detailed = await mod.handleCallbackUrlDetailed(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(detailed?.message.startsWith('❌')).toBe(true);
+    expect(userInfoSpy).not.toHaveBeenCalled();
+    expect([...files.keys()].filter(p => p.includes('user-token'))).toEqual([]);
+  });
+
+  it('saves callback token safely with empty refresh_expires_at when refresh_token_expires_in overflows', async () => {
+    const mod = await fresh();
+    const { authUrl } = mod.generateAuthUrl(APP, 'sec', 'feishu', [], ALICE);
+    const state = new URL(authUrl).searchParams.get('state')!;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('/oauth/token')
+      ? {
+        ok: true,
+        json: async () => ({
+          access_token: 'AT',
+          refresh_token: 'RT',
+          token_type: 'Bearer',
+          expires_in: 7200,
+          refresh_token_expires_in: 1e16,
+          scope: 'im:message:readonly offline_access',
+        }),
+      }
+      : { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: ALICE, name: '爱丽丝' } }) }));
+
+    const msg = await mod.handleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(msg).toContain('✅');
+    const saved = JSON.parse(files.get(perUserPath(APP, ALICE))!);
+    expect(saved.refresh_expires_at).toBe('');
+    expect(Number.isFinite(Date.parse(saved.expires_at))).toBe(true);
   });
 });
 
