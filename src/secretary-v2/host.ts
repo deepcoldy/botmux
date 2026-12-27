@@ -173,12 +173,45 @@ export interface SecretaryTurnFacts {
 // 只用于注入与范围预取；读返回、落盘、出站前一律实时重查（maxAge 0）。
 const ACCESS_TTL_MS = 10_000;
 const ACCESS_FAIL_TTL_MS = 10_000;
+const MAX_ACCESS_CACHE_ENTRIES = 2000;
+const MAX_TOPIC_CACHE_ENTRIES = 4000;
+const MAX_LEARNED_BOT_OPEN_IDS = 1000;
 const accessCache = new Map<string, { ok: boolean; at: number }>();
 const topicCache = new Map<string, { chatId: string | null; at: number }>();
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function deleteByPrefix<V>(map: Map<string, V>, prefix: string): void {
+  for (const key of [...map.keys()]) {
+    if (key.startsWith(prefix)) map.delete(key);
+  }
+}
 
 export function __resetSecretaryV2HostCachesForTest(): void {
   accessCache.clear();
   topicCache.clear();
+}
+
+export function __getSecretaryV2HostCacheStatsForTest(): {
+  accessCache: number;
+  topicCache: number;
+  inboundTurns: number;
+  learnedBotOpenIds: number;
+} {
+  return {
+    accessCache: accessCache.size,
+    topicCache: topicCache.size,
+    inboundTurns: inboundTurns.size,
+    learnedBotOpenIds: learnedBotOpenIds.size,
+  };
 }
 
 async function chatAccess(
@@ -191,7 +224,10 @@ async function chatAccess(
   const key = `${deps.appId}|${chatId}|${binding.ownerOpenId}`;
   const nowMs = Date.now();
   const hit = accessCache.get(key);
-  if (hit && nowMs - hit.at < Math.min(maxAgeMs, hit.ok ? ACCESS_TTL_MS : ACCESS_FAIL_TTL_MS)) return hit.ok;
+  if (hit && nowMs - hit.at < Math.min(maxAgeMs, hit.ok ? ACCESS_TTL_MS : ACCESS_FAIL_TTL_MS)) {
+    setBounded(accessCache, key, hit, MAX_ACCESS_CACHE_ENTRIES);
+    return hit.ok;
+  }
   let ok = false;
   try {
     ok = await deps.isBotInChat(chatId)
@@ -200,7 +236,7 @@ async function chatAccess(
   } catch {
     ok = false;
   }
-  accessCache.set(key, { ok, at: Date.now() });
+  setBounded(accessCache, key, { ok, at: Date.now() }, MAX_ACCESS_CACHE_ENTRIES);
   return ok;
 }
 
@@ -209,19 +245,28 @@ async function topicChat(deps: SecretaryV2HostDeps, topicId: string): Promise<st
   const key = `${deps.appId}|${topicId}`;
   const hit = topicCache.get(key);
   // 话题根的归属不会变：证实过的结果长期有效；没证实的短缓存后重试。
-  if (hit && (hit.chatId || Date.now() - hit.at < ACCESS_FAIL_TTL_MS)) return hit.chatId;
+  if (hit && (hit.chatId || Date.now() - hit.at < ACCESS_FAIL_TTL_MS)) {
+    setBounded(topicCache, key, hit, MAX_TOPIC_CACHE_ENTRIES);
+    return hit.chatId;
+  }
   let chatId: string | null = null;
   try {
     const detail = topicId.startsWith('om_') ? await deps.topicRoot(topicId) : null;
     chatId = detail?.chatId && detail.threadId && (!detail.rootId || detail.rootId === topicId) ? detail.chatId : null;
   } catch { chatId = null; }
-  topicCache.set(key, { chatId, at: Date.now() });
+  setBounded(topicCache, key, { chatId, at: Date.now() }, MAX_TOPIC_CACHE_ENTRIES);
   return chatId;
 }
 
 
 function cachedTopicInChat(deps: SecretaryV2HostDeps, chatId: string, topicId: string): boolean {
-  return topicCache.get(`${deps.appId}|${topicId}`)?.chatId === chatId;
+  const key = `${deps.appId}|${topicId}`;
+  const hit = topicCache.get(key);
+  if (hit?.chatId === chatId) {
+    setBounded(topicCache, key, hit, MAX_TOPIC_CACHE_ENTRIES);
+    return true;
+  }
+  return false;
 }
 
 function readGroupPolicy(deps: SecretaryV2HostDeps, chatId: string): GroupContextPolicySnapshot {
@@ -383,14 +428,7 @@ const MAX_INBOUND_RECORDS = 2000;
 const inboundTurns = new Map<string, SecretaryInboundRecord>();
 
 export function rememberSecretaryInbound(appId: string, turnId: string, record: SecretaryInboundRecord): void {
-  const key = `${appId}|${turnId}`;
-  inboundTurns.delete(key);
-  inboundTurns.set(key, { ...record });
-  while (inboundTurns.size > MAX_INBOUND_RECORDS) {
-    const oldest = inboundTurns.keys().next().value;
-    if (oldest === undefined) break;
-    inboundTurns.delete(oldest);
-  }
+  setBounded(inboundTurns, `${appId}|${turnId}`, { ...record }, MAX_INBOUND_RECORDS);
 }
 
 export function secretaryInboundFor(appId: string, turnId: string): SecretaryInboundRecord | undefined {
@@ -409,7 +447,7 @@ const learnedBotOpenIds = new Map<string, string>();
 
 function learnBotOpenId(secretaryAppId: string, botAppId: string, openId: string): void {
   if (!/^cli_[A-Za-z0-9]+$/.test(botAppId) || !/^ou_[A-Za-z0-9_]+$/.test(openId)) return;
-  learnedBotOpenIds.set(`${secretaryAppId}|${botAppId}`, openId);
+  setBounded(learnedBotOpenIds, `${secretaryAppId}|${botAppId}`, openId, MAX_LEARNED_BOT_OPEN_IDS);
 }
 
 /** 只有确属跨机的执行者才用签名事件学到的映射；本机执行者必须实时核验成功，否则返回 undefined（拒发）。 */
@@ -444,7 +482,7 @@ export async function secretaryBoardContextForTurn(
   facts: SecretaryTurnFacts,
   opts: { inject?: boolean } = {},
 ): Promise<string> {
-  if (!getBinding(deps.dataDir, deps.appId)) return '';
+  if (!liveBinding(deps)) return '';
   rememberSecretaryInbound(deps.appId, facts.turnId, {
     chatId: facts.chatId,
     ...(facts.topicId ? { topicId: facts.topicId } : {}),
@@ -472,9 +510,15 @@ export async function secretaryBoardContextForTurn(
     const deadline = setTimeout(() => controller.abort(), 1500);
     try {
       ensureInboxBaseline(storeCtx(deps, binding), binding.revision, deps.now?.().getTime());
+      const scanPromise = collectAuthorizedInboxGroups({
+        ctx: storeCtx(deps, binding),
+        binding,
+        state,
+        deps: makeInboxScanDeps(deps, binding),
+        signal: controller.signal,
+      }).catch(() => undefined);
       inbox = await Promise.race([
-        collectAuthorizedInboxGroups({ ctx: storeCtx(deps, binding), binding, state,
-          deps: makeInboxScanDeps(deps, binding), signal: controller.signal }),
+        scanPromise,
         new Promise<undefined>(resolve => controller.signal.addEventListener('abort', () => resolve(undefined), { once: true })),
       ]);
     } catch {
@@ -483,12 +527,24 @@ export async function secretaryBoardContextForTurn(
       clearTimeout(deadline);
     }
   }
-  const access = await prefetchScope(deps, binding, token, state, 0);
+  const access = await prefetchScope(
+    deps,
+    binding,
+    token,
+    state,
+    0,
+    inbox?.groups.map(group => group.chatId) ?? [],
+  );
   if (liveBinding(deps)?.revision !== binding.revision || (unified && deps.assistantMode)) return '';
   const inboxHint = inbox ? renderRootInboxHint(inbox.groups.filter(group => {
-    if (access.get(group.chatId) === false) return false;
+    if (access.get(group.chatId) !== true) return false;
+    const baseline = inbox.baselines.get(group.chatId);
+    if (!baseline) return false;
     const latest = readGroupPolicy(deps, group.chatId);
-    return latest.policy === group.policy && latest.generation === inbox.baselines.get(group.chatId)?.generation;
+    if (latest.policy === 'strict' || latest.policy !== group.policy || latest.generation !== baseline.generation) {
+      return false;
+    }
+    return true;
   })) : '';
   const board = renderPromptBoardInjection(token, state, hostSnapshot(deps, facts, access));
   if (!board) return '';
@@ -597,6 +653,10 @@ export async function syncSecretaryGroupTitles(
       // 有记录且状态未变时无需网络；无记录时仍要读当前群名，用已有前缀识别损坏前由本功能管理的群。
       if (!preliminary && record) continue;
       try {
+        if (!(await chatAccess(deps, currentBinding, node.chatId, 0))) {
+          skipped.push(node.chatId);
+          continue;
+        }
         const current = await deps.chatName(node.chatId);
         if (current === null) { skipped.push(node.chatId); continue; }
         // chatName 等待期间可能已有新任务回合落盘；改名前以最新 binding/state/record 重新决策。
@@ -609,6 +669,12 @@ export async function syncSecretaryGroupTitles(
         const latestRecord = loadGroupTitles(boardDir).groups[node.chatId];
         const label = desiredGroupTitleLabel(latestState, node.chatId, latestRecord, current);
         if (!label) continue;
+        if (!(await chatAccess(deps, latestBinding, node.chatId, 0))) {
+          skipped.push(node.chatId);
+          continue;
+        }
+        const postAccessBinding = liveBinding(deps);
+        if (!postAccessBinding || postAccessBinding.revision !== binding.revision) break;
         const next = withStatusPrefix(current, label);
         const result = next === current ? { ok: true as const } : await renameChat(node.chatId, next, current);
         if (result.ok) {
@@ -762,6 +828,9 @@ export function handleSecretaryBindingCommand(
       return '秘书已开启。这个私聊是总账的根节点。你的私聊文字和群、话题内直接 @ 我的文字共用会话，普通回复回原处，敏感草稿在私聊确认。关闭期间到期的提醒可能立即补发。';
     }
     disableBinding(deps.dataDir, { secretaryAppId: deps.appId, ownerUnionId: input.senderUnionId });
+    const appPrefix = `${deps.appId}|`;
+    deleteByPrefix(accessCache, appPrefix);
+    deleteByPrefix(inboundTurns, appPrefix);
     return '秘书已关闭。总账保留不删；/secretary on 可恢复。';
   } catch (error) {
     if (error instanceof SecretaryV2Error) {
@@ -1134,14 +1203,24 @@ export async function executeSecretaryV2Action(
       // 不能落到当前活跃批次。操作指纹与当前可见范围仍分别由内核和下方复核。
       if (action.requestId && run.state.recentRequests.some(r => r.turnId === turnId && r.requestId === action.requestId
         && r.resultRef === action.ref && r.resultCompletionId && r.resultWeek)) {
+        if (run.token.principalKind === 'executor_bot') {
+          err('secretary_unauthorized', 'executor bot cannot replay closed tasks');
+        }
+        await run.verifyTargets([]);
         const replayed = updateTaskInStore(run.ctx, {
-          ref: action.ref, actorKind: run.token.principalKind, by, ...fields, turnId, requestId: action.requestId,
+          ref: action.ref,
+          actorKind: run.token.principalKind,
+          by,
+          ...fields,
+          turnId,
+          requestId: action.requestId,
           expectedBindingRevision: run.token.bindingRevision,
+          expectedTaskBatchId: '__replay_closed_only__',
         });
-        const item = replayed.archivedItem;
+        const item = replayed.duplicate === true ? replayed.archivedItem : undefined;
         if (!item) err('secretary_task_not_found', `active task ${action.ref} not found`);
-        await run.freshAccess([item.chatId]);
-        if (filterVisibleArchiveItems(run.token, run.state, run.host(), [item]).length === 0) {
+        const host = await run.verifyTargets([item.chatId]);
+        if (filterVisibleArchiveItems(run.token, run.state, host, [item]).length === 0) {
           err('secretary_out_of_scope', `archived batch ${item.ref} is outside current scope`);
         }
         return { text: `（重复请求）${item.ref} [${item.task.status}]，已归档到 ${item.week}` };

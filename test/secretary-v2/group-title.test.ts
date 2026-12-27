@@ -38,6 +38,8 @@ function setup() {
   const deps = {
     dataDir,
     appId: APP,
+    isBotInChat: async () => true,
+    isUserInChat: async (_chatId: string, openId: string) => openId === OWNER_OPEN,
     canOperate: (openId: string) => openId === OWNER_OPEN,
     chatName: async (chatId: string) => names.get(chatId) ?? null,
     renameChat: async (chatId: string, newName: string, expectedOldName: string) => {
