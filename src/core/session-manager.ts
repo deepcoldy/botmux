@@ -47,7 +47,12 @@ import {
 } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
-import { ResourceDownloadRefusedError, type LarkResourceRefusalReason } from '../im/lark/lark-errors.js';
+import {
+  ResourceDownloadRefusedError,
+  cloneSanitizedAttachmentRefusals,
+  type LarkResourceRefusalReason,
+  type ResourceDownloadRefusal,
+} from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
@@ -897,16 +902,7 @@ export function getProjectScanDirs(ds?: DaemonSession): string[] {
 
 // ─── Attachment download ─────────────────────────────────────────────────────
 
-/** One inbound attachment refused by Feishu policy (`234009` external group or
- *  `234038` confidential/restricted mode). Deliberately omits original file
- *  names and keys so confidential metadata is never echoed into notices/logs. */
-export interface ResourceDownloadRefusal {
-  type: 'image' | 'file' | 'video';
-  /** 1-based ordinal within its type across the message's resources, matching `[图片 N]` / `[文件 N]` / `[视频 N]`. */
-  index: number;
-  reason: LarkResourceRefusalReason;
-  code: number;
-}
+export type { ResourceDownloadRefusal };
 
 export interface DownloadResourcesResult {
   attachments: LarkAttachment[];
@@ -5571,6 +5567,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
             queuedPrompt: session.queuedPrompt,
             queuedCodexAppText: session.queuedCodexAppText,
             queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
+            queuedAttachmentRefusals: session.queuedAttachmentRefusals,
             pendingRepoSetup: session.pendingRepoSetup,
             cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
               ? [...session.cancelledPreparationTurnIds]
@@ -5588,6 +5585,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           session.queuedPrompt = undefined;
           session.queuedCodexAppText = undefined;
           session.queuedCodexAppMessageContext = undefined;
+          session.queuedAttachmentRefusals = undefined;
           session.pendingRepoSetup = undefined;
           try {
             sessionStore.updateSession(session);
@@ -5637,6 +5635,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         pendingCodexAppText: session.queuedCodexAppText,
         pendingCodexAppMessageContext: session.queuedCodexAppMessageContext,
         pendingAttachments: session.queuedAttachments,
+        pendingAttachmentRefusals: cloneSanitizedAttachmentRefusals(session.queuedAttachmentRefusals),
         currentTurnTitle: session.currentTurnTitle ?? session.title,
       };
       restoreQueuedActivationRawInput(ds);
@@ -5758,6 +5757,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       session.queuedPrompt = undefined;
       session.queuedCodexAppText = undefined;
       session.queuedCodexAppMessageContext = undefined;
+      session.queuedAttachmentRefusals = undefined;
       const retainedTopicStartRetrySetup = session.pendingRepoSetup?.requiresConfirmation === true
         && session.pendingRepoSetup.prompt === ''
         && session.pendingRepoSetup.turnId === undefined;
@@ -5781,6 +5781,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       }
       ds.pendingPrompt = undefined;
       ds.pendingPromptEnqueuedAt = undefined;
+      ds.pendingAttachmentRefusals = undefined;
       ds.initialStartPending = false;
       sessionStore.updateSession(session);
       if (session.pendingRepoSetup?.requiresConfirmation && (session.queuedActivationTail?.length ?? 0) > 0) {
@@ -9630,6 +9631,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     ds.session.queuedCodexAppText = undefined;
     ds.session.queuedCodexAppMessageContext = undefined;
     ds.session.queuedAttachments = undefined;
+    ds.session.queuedAttachmentRefusals = undefined;
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
     ds.session.queuedActivationInput = undefined;
@@ -9670,6 +9672,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     ds.pendingCodexAppText ??= ds.session.queuedCodexAppText;
     ds.pendingCodexAppMessageContext ??= ds.session.queuedCodexAppMessageContext;
     ds.pendingAttachments ??= ds.session.queuedAttachments;
+    ds.pendingAttachmentRefusals ??= cloneSanitizedAttachmentRefusals(ds.session.queuedAttachmentRefusals);
     let outcome: 'forked' | 'pending_repo';
     try {
       const exactRetry = ds.session.queuedActivationInput;

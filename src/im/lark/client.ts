@@ -3137,15 +3137,25 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // A failed Range transfer must propagate, never turn into a /login prompt.
       if (errorCode === LARK_RESOURCE_SIZE_LIMIT_CODE) {
         const c = getBotClient(larkAppId);
-        await downloadResourceWithRange((start, end) => (c as any).request({
-          method: 'GET',
-          url: `/open-apis/im/v1/messages/${encodeURIComponent(resourceMessageId)}/resources/${encodeURIComponent(fileKey)}`,
-          params: { type: apiType },
-          headers: { Range: `bytes=${start}-${end}` },
-          responseType: 'stream',
-          timeout: 30_000,
-          signal: options?.signal,
-        }), savePath, guard, { maxBytes: options?.maxBytes });
+        try {
+          await downloadResourceWithRange((start, end) => (c as any).request({
+            method: 'GET',
+            url: `/open-apis/im/v1/messages/${encodeURIComponent(resourceMessageId)}/resources/${encodeURIComponent(fileKey)}`,
+            params: { type: apiType },
+            headers: { Range: `bytes=${start}-${end}` },
+            responseType: 'stream',
+            timeout: 30_000,
+            signal: options?.signal,
+          }), savePath, guard, { maxBytes: options?.maxBytes });
+        } catch (rangeErr) {
+          options?.signal?.throwIfAborted();
+          const rangeErrorCode = await getResourceErrorCode(rangeErr);
+          const rangeRefusalReason = classifyLarkResourceRefusalCode(rangeErrorCode);
+          if (rangeRefusalReason) {
+            throw new ResourceDownloadRefusedError(rangeRefusalReason, rangeErrorCode!, { cause: rangeErr });
+          }
+          throw rangeErr;
+        }
         if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }

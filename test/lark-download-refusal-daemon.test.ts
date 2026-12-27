@@ -47,6 +47,30 @@ const mocks = vi.hoisted(() => {
       sessions.set(session.sessionId as string, session);
       return session;
     }),
+    createSessionWithOwnedMutation: vi.fn((input: any, mutate: (fresh: Map<string, any>, draft: any) => unknown) => {
+      const draft: Record<string, unknown> = {
+        sessionId: `sess-refusal-${++seq}`,
+        chatId: input.chatId,
+        rootMessageId: input.rootMessageId,
+        title: input.title,
+        status: 'active' as const,
+        createdAt: new Date().toISOString(),
+        chatType: input.chatType,
+      };
+      const rows = new Map(input.ownedSessionIds.map((id: string) => [id, structuredClone(sessions.get(id))]));
+      const result = mutate(rows, draft);
+      for (const [id, session] of rows) sessions.set(id, session);
+      sessions.set(draft.sessionId as string, draft);
+      return { session: draft, result, rows };
+    }),
+    mutateOwnedSessionsAtomically: vi.fn((ids: string[], mutate: (fresh: Map<string, any>) => unknown) => {
+      const fresh = new Map(ids.map(id => [id, structuredClone(sessions.get(id))]));
+      const result = mutate(fresh);
+      for (const [id, session] of fresh) sessions.set(id, session);
+      return { result, rows: fresh };
+    }),
+    listThreadMessages: vi.fn(async () => [] as any[]),
+    listChatMessages: vi.fn(async () => [] as any[]),
     nextSessionPromptInjection: undefined as 'default' | 'none' | undefined,
     updateSession: vi.fn((session: any) => { sessions.set(session.sessionId, session); }),
     getSession: vi.fn((sessionId: string) => sessions.get(sessionId)),
@@ -84,6 +108,8 @@ vi.mock('../src/im/lark/client.js', async () => {
     addReaction: mocks.addReaction,
     getChatMode: mocks.getChatMode,
     getChatNameAndMode: mocks.getChatNameAndMode,
+    listThreadMessages: mocks.listThreadMessages,
+    listChatMessages: mocks.listChatMessages,
   };
 });
 
@@ -109,10 +135,12 @@ vi.mock('../src/services/session-store.js', async () => {
   return {
     ...actual,
     createSession: mocks.createSession,
+    createSessionWithOwnedMutation: mocks.createSessionWithOwnedMutation,
     updateSession: mocks.updateSession,
     getSession: mocks.getSession,
     getOwnedSession: mocks.getSession,
     listSessionsStrict: mocks.listSessionsStrict,
+    mutateOwnedSessionsAtomically: mocks.mutateOwnedSessionsAtomically,
     closeSession: mocks.closeSession,
   };
 });
@@ -147,6 +175,7 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 import { getBot, registerBot } from '../src/bot-registry.js';
 import {
   __testOnly_activeSessions as activeSessions,
+  __testOnly_driveCrossPrincipalInterruptions as driveCrossPrincipalInterruptions,
   __testOnly_handleNewTopic as handleNewTopic,
   __testOnly_handleThreadReply as handleThreadReply,
 } from '../src/daemon.js';
@@ -287,7 +316,7 @@ beforeEach(() => {
   mocks.offerResourceDownloadAuthorization.mockResolvedValue('delivered');
   mocks.resolveUserToken.mockResolvedValue(null);
   mocks.resolveUserTokenWithScopes.mockResolvedValue(null);
-  mocks.forkWorker.mockImplementation((ds: any, input: unknown) => {
+  mocks.forkWorker.mockImplementation((ds: any, input: unknown, opts?: any) => {
     const worker = new EventEmitter() as any;
     worker.killed = false;
     worker.send = vi.fn();
@@ -296,6 +325,9 @@ beforeEach(() => {
     worker.stdout = new EventEmitter();
     worker.stderr = new EventEmitter();
     ds.worker = worker;
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+    ds.session.workerGeneration = ds.workerGeneration;
+    opts?.onWorkerGenerationReserved?.(ds.workerGeneration);
     ds.session.backendType ??= 'tmux';
     try {
       const cfg = getBot(ds.larkAppId).config;
@@ -811,5 +843,327 @@ describe('daemon inbound download refusal (handleNewTopic & handleThreadReply)',
     } finally {
       service.close();
     }
+  });
+
+  it('cross-principal independent session preserves proposer sanitized refusals in legacy + Codex RPC structured opening, strictly isolated from owner and other principals', async () => {
+    const previousXpi = process.env.BOTMUX_XPI_ENABLED;
+    process.env.BOTMUX_XPI_ENABLED = 'true';
+    const PROPOSER_B = 'ou_proposer_b';
+    const PROPOSER_C = 'ou_proposer_c';
+    let topSeq = 0;
+    mocks.sendMessage.mockImplementation(async () => `om_xpi_child_root_${++topSeq}`);
+
+    await startFixtureBot((_req, res, { fileKey }) => {
+      if (fileKey === 'img_b_234009') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234009, msg: 'B_RAW_SECRET_EXTERNAL_BODY' }));
+        return;
+      }
+      if (fileKey === 'img_b_234038') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234038, msg: 'B_RAW_SECRET_CONFIDENTIAL_BODY' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'image/gif' });
+      res.end(PNG_BYTES);
+    }, 'zh', {
+      cliId: 'codex',
+      codexRpcInput: true,
+      codexAppCleanInput: true,
+      allowedUsers: [OWNER, PROPOSER_B, PROPOSER_C],
+    });
+    getBot(APP).resolvedAllowedUsers = [OWNER, PROPOSER_B, PROPOSER_C];
+
+    const version = parseCodexVersion('codex-cli 0.135.0')!;
+    const runIndependentCase = async (opts: {
+      rootId: string;
+      promptInjection: 'default' | 'none';
+      proposerImageKeys: string[];
+      proposerText: string;
+      simulateQueuedRestart?: boolean;
+    }) => {
+      mocks.nextSessionPromptInjection = opts.promptInjection;
+      forkedInputs.length = 0;
+      await handleNewTopic(
+        postEventWithImageAndSibling(opts.rootId, '主人A的正在执行任务', []),
+        ctxFor(opts.rootId),
+      );
+      expect(forkedInputs).toHaveLength(1);
+      const sourceDs = forkedInputs[0]!.ds;
+      sourceDs.session.cliId = 'codex';
+      sourceDs.session.backendType = 'hc';
+      sourceDs.session.promptInjection = opts.promptInjection;
+      sourceDs.workingDir = '/tmp';
+      sourceDs.session.workingDir = '/tmp';
+      // Pollute sourceDs with owner A's own refusal AND another principal C's queued XPI refusal/text.
+      // Neither may EVER leak into proposer B's independent child session!
+      sourceDs.pendingAttachmentRefusals = [{ type: 'file', index: 1, reason: 'restricted', code: 234038 }];
+      sourceDs.session.crossPrincipalInterruptions = [{
+        version: 1,
+        id: `xpi_other_${opts.rootId}`,
+        ownerTurnId: opts.rootId,
+        owner: { requestLarkAppId: APP, requestUserOpenId: OWNER, senderType: 'user' as const },
+        proposer: { requestLarkAppId: APP, requestUserOpenId: PROPOSER_C, senderType: 'user' as const },
+        phase: 'awaiting_classification',
+        messages: [{
+          turnId: `om_c_${opts.rootId}`,
+          text: 'PRINCIPAL_C_PRIVATE_SECRET_TEXT',
+          userPrompt: 'PRINCIPAL_C_PRIVATE_SECRET_TEXT',
+          createdAt: new Date().toISOString(),
+          attachmentRefusals: [{ type: 'video', index: 1, reason: 'restricted', code: 234038 }],
+        }],
+      }];
+      sourceDs.activeInteractiveTurn = {
+        turnId: opts.rootId,
+        caller: { requestLarkAppId: APP, requestUserOpenId: OWNER, senderType: 'user' as const },
+        userPrompt: '主人A的正在执行任务',
+        startedAt: Date.now(),
+      };
+      mocks.sessions.set(sourceDs.session.sessionId, sourceDs.session);
+
+      const bMsgId = `om_b_${opts.rootId}`;
+      const bEvent = postEventWithImageAndSibling(
+        bMsgId,
+        opts.proposerText,
+        opts.proposerImageKeys,
+        opts.rootId,
+      );
+      bEvent.sender = { sender_id: { open_id: PROPOSER_B }, sender_type: 'user' };
+      forkedInputs.length = 0;
+
+      await handleThreadReply(bEvent, ctxFor(bMsgId, opts.rootId));
+      // Proposer B selects independent session via the real choice reply path
+      const bChoiceId = `om_b_choice_${opts.rootId}`;
+      await handleThreadReply(
+        {
+          sender: { sender_id: { open_id: PROPOSER_B }, sender_type: 'user' },
+          message: {
+            message_id: bChoiceId,
+            root_id: opts.rootId,
+            chat_id: CHAT,
+            chat_type: 'group',
+            message_type: 'text',
+            content: JSON.stringify({ text: '另开任务' }),
+            create_time: String(Date.now()),
+          },
+        },
+        ctxFor(bChoiceId, opts.rootId),
+      );
+
+      // Shared non-git cwd with active owner turn enters `independent_queued`.
+      const bRecord = sourceDs.session.crossPrincipalInterruptions?.find((r: any) =>
+        r.proposer?.requestUserOpenId === PROPOSER_B);
+      expect(bRecord).toBeDefined();
+      expect(bRecord.phase).toBe('independent_queued');
+
+      if (opts.simulateQueuedRestart) {
+        // Simulate daemon restart while queued: clone persisted session row & clear volatile child buffers
+        sourceDs.session = structuredClone(sourceDs.session);
+        mocks.sessions.set(sourceDs.session.sessionId, sourceDs.session);
+        const existingChild = [...activeSessions.values()].find(
+          item => item.session.sessionId === bRecord.independentChildSessionId,
+        );
+        if (existingChild) {
+          existingChild.pendingPrompt = undefined;
+          existingChild.pendingCodexAppText = undefined;
+          existingChild.pendingAttachments = undefined;
+          existingChild.pendingAttachmentRefusals = undefined;
+        }
+      }
+
+      // Move principal C out of queue head or remove so driveCrossPrincipalInterruptions runs B's record
+      sourceDs.session.crossPrincipalInterruptions = sourceDs.session.crossPrincipalInterruptions
+        .filter((r: any) => r.proposer?.requestUserOpenId === PROPOSER_B);
+      // Owner A's turn finishes and releases the shared-cwd lease -> independent child launches!
+      sourceDs.activeInteractiveTurn = undefined;
+      sourceDs.session.xpiSharedCwdAdmissionLease = undefined;
+      mocks.sessions.set(sourceDs.session.sessionId, sourceDs.session);
+      await driveCrossPrincipalInterruptions(sourceDs);
+      expect(forkedInputs).toHaveLength(1);
+      const childPayload = forkedInputs[0]!.input;
+      const childTurn = buildCodexAppTurnStartParams({
+        threadId: `thr-${opts.rootId}`,
+        cwd: '/tmp',
+        legacyContent: String(childPayload?.content ?? ''),
+        codexAppInput: childPayload?.codexAppInput,
+        codexVersion: version,
+        pathExists: () => true,
+      });
+      return { childPayload, childTurn, childDs: forkedInputs[0]!.ds };
+    };
+
+    try {
+      // 1) Normal mode + queued restart: B has refused image #1 (234009) + valid image #2
+      const normal = await runIndependentCase({
+        rootId: 'om_xpi_normal_root',
+        promptInjection: 'default',
+        proposerImageKeys: ['img_b_234009', 'img_b_ok'],
+        proposerText: '主体B独立任务正文',
+        simulateQueuedRestart: true,
+      });
+      expect(String(normal.childPayload.content)).toContain('主体B独立任务正文');
+      expect(String(normal.childPayload.content)).toContain('<image n="1" reason="external_group" code="234009">');
+      expect(String(normal.childPayload.content)).toMatch(/<image n="2" path="[^"]+img_b_ok[^"]+"/);
+      expect(normal.childTurn.structured).toBe(true);
+      expect(normal.childTurn.params.input[0]).toMatchObject({ type: 'text', text: '主体B独立任务正文\n[图片 1]\n[图片 2]' });
+      const normalRefusal = normal.childTurn.params.additionalContext?.botmux_unavailable_attachments;
+      expect(normalRefusal?.kind).toBe('untrusted');
+      expect(normalRefusal?.value).toContain('<image n="1" reason="external_group" code="234009">');
+      expect(normal.childTurn.params.additionalContext?.botmux_attachments?.value).toMatch(/<image n="2" path="[^"]+img_b_ok[^"]+"/);
+      // Strict isolation: zero leak of owner A (234038 file), principal C (234038 video + secret text), or raw body/key
+      const normalSerialized = JSON.stringify({ content: normal.childPayload.content, params: normal.childTurn.params });
+      expect(normalSerialized).not.toContain('234038');
+      expect(normalSerialized).not.toContain('PRINCIPAL_C_PRIVATE_SECRET_TEXT');
+      expect(normalSerialized).not.toContain('B_RAW_SECRET_EXTERNAL_BODY');
+      expect(normalSerialized).not.toContain('img_b_234009');
+      expect(normal.childDs.pendingAttachmentRefusals).toBeUndefined();
+
+      // 2) Zero-injection mode: B has refused image #1 (234038) + valid image #2 -> zero extra instructions
+      const zero = await runIndependentCase({
+        rootId: 'om_xpi_zero_root',
+        promptInjection: 'none',
+        proposerImageKeys: ['img_b_234038', 'img_b_ok'],
+        proposerText: '主体B零注入独立任务',
+      });
+      expect(String(zero.childPayload.content)).toContain('主体B零注入独立任务');
+      expect(String(zero.childPayload.content)).toContain('[image 1:');
+      expect(String(zero.childPayload.content)).toContain('234038');
+      expect(String(zero.childPayload.content)).not.toContain('<unavailable_attachments');
+      expect(String(zero.childPayload.content)).not.toContain('hint=');
+      expect(zero.childTurn.structured).toBe(true);
+      expect(zero.childTurn.params.input[0]).toMatchObject({ type: 'text', text: '主体B零注入独立任务\n[图片 1]\n[图片 2]' });
+      const zeroRefusal = zero.childTurn.params.additionalContext?.botmux_unavailable_attachments;
+      expect(zeroRefusal?.kind).toBe('untrusted');
+      expect(zeroRefusal?.value).toContain('[image 1:');
+      expect(zeroRefusal?.value).toContain('234038');
+      expect(zeroRefusal?.value).not.toContain('<unavailable_attachments');
+      expect(zeroRefusal?.value).not.toContain('hint=');
+      expect(zeroRefusal?.value).not.toMatch(/\/login|粘贴|复制|截屏|重发/);
+      const zeroSerialized = JSON.stringify({ content: zero.childPayload.content, params: zero.childTurn.params });
+      expect(zeroSerialized).not.toContain('PRINCIPAL_C_PRIVATE_SECRET_TEXT');
+      expect(zeroSerialized).not.toContain('B_RAW_SECRET_CONFIDENTIAL_BODY');
+      expect(zeroSerialized).not.toContain('img_b_234038');
+
+      // 3) Strict isolation negative control: B has NO refused attachments while owner A & principal C DO
+      const cleanB = await runIndependentCase({
+        rootId: 'om_xpi_clean_b_root',
+        promptInjection: 'default',
+        proposerImageKeys: ['img_b_ok'],
+        proposerText: '主体B无拒绝附件任务',
+      });
+      expect(String(cleanB.childPayload.content)).not.toContain('<unavailable_attachments');
+      expect(String(cleanB.childPayload.content)).not.toContain('234038');
+      expect(String(cleanB.childPayload.content)).not.toContain('PRINCIPAL_C_PRIVATE_SECRET_TEXT');
+      expect(cleanB.childTurn.params.additionalContext?.botmux_unavailable_attachments).toBeUndefined();
+    } finally {
+      if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
+      else process.env.BOTMUX_XPI_ENABLED = previousXpi;
+    }
+  });
+
+  it('pendingRepo follower tail captures sanitized openingSource.attachmentRefusals without leaking keys or raw body', async () => {
+    await startFixtureBot((_req, res, { fileKey }) => {
+      if (fileKey === 'img_tail_234009') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234009, msg: 'TAIL_SECRET_RAW_BODY' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'image/gif' });
+      res.end(PNG_BYTES);
+    }, 'zh', {
+      cliId: 'codex',
+      codexRpcInput: true,
+      codexAppCleanInput: true,
+      defaultWorkingDir: undefined,
+    });
+    mocks.scanMultipleProjects.mockReturnValue([{ name: 'proj', path: '/tmp', type: 'repo', branch: 'main' }]);
+
+    const rootId = 'om_pending_tail_root';
+    await handleNewTopic(
+      postEventWithImageAndSibling(rootId, 'M1待选仓首轮', []),
+      ctxFor(rootId),
+    );
+    const ds = [...activeSessions.values()].find(s => s.session.rootMessageId === rootId)!;
+    expect(ds.pendingRepo).toBe(true);
+
+    const followId = 'om_pending_tail_m2';
+    await handleThreadReply(
+      postEventWithImageAndSibling(followId, 'M2排队跟进', ['img_tail_234009', 'img_tail_ok'], rootId),
+      ctxFor(followId, rootId),
+    );
+    const tailEntry = ds.session.queuedActivationTail?.find((e: any) => e.turnId === followId);
+    expect(tailEntry?.openingSource?.attachmentRefusals).toEqual([
+      { type: 'image', index: 1, reason: 'external_group', code: 234009 },
+    ]);
+    expect(JSON.stringify(tailEntry?.openingSource)).not.toContain('TAIL_SECRET_RAW_BODY');
+    expect(JSON.stringify(tailEntry?.openingSource)).not.toContain('img_tail_234009');
+  });
+
+  it('live worker rerouteEnvelope and worker-null queued refork preserve sanitized attachmentRefusals without leaking raw body or keys', async () => {
+    await startFixtureBot((_req, res, { fileKey }) => {
+      if (fileKey === 'img_reroute_234038') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234038, msg: 'REROUTE_RAW_SECRET_BODY' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'image/gif' });
+      res.end(PNG_BYTES);
+    }, 'zh', {
+      cliId: 'codex',
+      codexRpcInput: true,
+      codexAppCleanInput: true,
+    });
+
+    const version = parseCodexVersion('codex-cli 0.135.0')!;
+    const rootId = 'om_reroute_root';
+    await handleNewTopic(
+      postEventWithImageAndSibling(rootId, '初始化会话', []),
+      ctxFor(rootId),
+    );
+    const ds = [...activeSessions.values()].find(s => s.session.rootMessageId === rootId)!;
+    ds.session.cliId = 'codex';
+    ds.session.backendType = 'hc';
+
+    // 1) Live worker turn attaches sanitized attachmentRefusals to rerouteEnvelope
+    const replyId = 'om_reroute_reply';
+    await handleThreadReply(
+      postEventWithImageAndSibling(replyId, '热路径回复正文', ['img_reroute_234038', 'img_reroute_ok'], rootId),
+      ctxFor(replyId, rootId),
+    );
+    expect(sentInputs).toHaveLength(1);
+    expect(sentInputs[0]!.input.rerouteEnvelope?.attachmentRefusals).toEqual([
+      { type: 'image', index: 1, reason: 'restricted', code: 234038 },
+    ]);
+    expect(JSON.stringify(sentInputs[0]!.input.rerouteEnvelope)).not.toContain('REROUTE_RAW_SECRET_BODY');
+    expect(JSON.stringify(sentInputs[0]!.input.rerouteEnvelope)).not.toContain('img_reroute_234038');
+
+    // 2) Worker-null queued session refork preserves queuedAttachmentRefusals in actual Codex App structured turn
+    ds.worker = null;
+    ds.hasHistory = false;
+    ds.session.cliId = 'codex-app';
+    ds.session.queued = true;
+    ds.session.queuedPrompt = '排队任务正文\n[图片 1]';
+    ds.session.queuedCodexAppText = '排队任务正文\n[图片 1]';
+    ds.session.queuedAttachmentRefusals = [{ type: 'image', index: 1, reason: 'external_group', code: 234009 }];
+    ds.pendingAttachmentRefusals = undefined;
+    forkedInputs.length = 0;
+
+    const wakeId = 'om_queued_refork_wake';
+    await handleThreadReply(
+      postEventWithImageAndSibling(wakeId, '唤醒补充文字', [], rootId),
+      ctxFor(wakeId, rootId),
+    );
+    expect(forkedInputs).toHaveLength(1);
+    const wakeTurn = buildCodexAppTurnStartParams({
+      threadId: 'thr-queued-wake',
+      cwd: '/tmp',
+      legacyContent: String(forkedInputs[0]!.input?.content ?? ''),
+      codexAppInput: forkedInputs[0]!.input?.codexAppInput,
+      codexVersion: version,
+      pathExists: () => true,
+    });
+    expect(wakeTurn.structured).toBe(true);
+    expect(wakeTurn.params.additionalContext?.botmux_unavailable_attachments?.kind).toBe('untrusted');
+    expect(wakeTurn.params.additionalContext?.botmux_unavailable_attachments?.value).toContain('234009');
   });
 });

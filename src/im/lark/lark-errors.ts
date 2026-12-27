@@ -110,6 +110,41 @@ export function classifyLarkResourceRefusalCode(code: number | undefined): LarkR
   return undefined;
 }
 
+/** One inbound attachment refused by Feishu policy (`234009` external group or
+ *  `234038` confidential/restricted mode). Deliberately omits original file
+ *  names and keys so confidential metadata is never echoed into notices/logs
+ *  or persisted session records. */
+export interface ResourceDownloadRefusal {
+  type: 'image' | 'file' | 'video';
+  /** 1-based ordinal within its type across the message's resources, matching `[图片 N]` / `[文件 N]` / `[视频 N]`. */
+  index: number;
+  reason: LarkResourceRefusalReason;
+  code: number;
+}
+
+/** Defensive sanitizer/cloner used across durable persistence, restore, and
+ *  cross-principal boundaries so only verified `234009`/`234038` refusal facts
+ *  (never filenames, keys, or raw response bodies) can survive. */
+export function cloneSanitizedAttachmentRefusals(
+  refusals: readonly ResourceDownloadRefusal[] | undefined,
+): ResourceDownloadRefusal[] | undefined {
+  if (!refusals?.length) return undefined;
+  const sanitized: ResourceDownloadRefusal[] = [];
+  for (const item of refusals) {
+    if (!item || (item.type !== 'image' && item.type !== 'file' && item.type !== 'video')) continue;
+    const reason = classifyLarkResourceRefusalCode(item.code);
+    if (!reason || reason !== item.reason) continue;
+    if (!Number.isSafeInteger(item.index) || item.index < 1) continue;
+    sanitized.push({
+      type: item.type,
+      index: item.index,
+      reason,
+      code: item.code,
+    });
+  }
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
 /**
  * Thrown when Feishu deterministically refuses a message resource download due
  * to external-group (`234009`) or confidential/restricted-mode (`234038`) policy.

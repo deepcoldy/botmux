@@ -1142,6 +1142,7 @@ import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnc
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
 import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon, resolveMentionlessAnswerWithTopicLease } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
+import { cloneSanitizedAttachmentRefusals } from './im/lark/lark-errors.js';
 import {
   recoverCodexAppBtwQuotaReservations,
   reserveCodexAppBtwQuota,
@@ -10501,6 +10502,7 @@ function notifierAdoptWouldDropInput(ds: DaemonSession): boolean {
     (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingCodexAppText?.trim().length ?? 0) > 0
   );
   // Undelivered regardless of pendingRepo (awaiting prompt_ready on a forked worker).
@@ -30508,7 +30510,25 @@ async function prepareIndependentCrossPrincipalSession(
 
   const publicContext = await buildIndependentPublicContext(sourceDs);
   const taskText = record.messages.map(item => item.text).join('\n\n');
-  const taskPrompt = [publicContext, taskText].filter(Boolean).join('\n\n');
+  // Strictly isolated to the interrupting principal's own staged messages:
+  // never read sourceDs buffers, the active owner's refusals, or other queued records.
+  const proposerRefusals = cloneSanitizedAttachmentRefusals(
+    record.messages.flatMap(item => item.attachmentRefusals ?? []),
+  );
+  const childCliId = childDs.session.cliLaunchSnapshot?.cliId
+    ?? childDs.session.cliId
+    ?? getBot(childDs.larkAppId).config.cliId;
+  const childZeroInjection = zeroPromptInjectionForBot(
+    childDs.larkAppId,
+    childCliId,
+    sessionPromptInjection(childDs),
+  );
+  const childRefusalHint = proposerRefusals?.length
+    ? (childZeroInjection
+        ? formatZeroPromptAttachmentRefusals(proposerRefusals, localeForBot(childDs.larkAppId))
+        : formatAttachmentRefusalsHint(proposerRefusals, localeForBot(childDs.larkAppId)))
+    : '';
+  const taskPrompt = [publicContext, taskText, childRefusalHint].filter(Boolean).join('\n\n');
   const sender = {
     openId: proposerId,
     type: record.proposer.senderType === 'bot' ? 'bot' as const : 'user' as const,
@@ -30523,6 +30543,7 @@ async function prepareIndependentCrossPrincipalSession(
   childDs.pendingPromptEnqueuedAt = Date.now();
   childDs.pendingCodexAppText = taskText;
   childDs.pendingAttachments = record.messages.flatMap(item => item.attachments ?? []);
+  childDs.pendingAttachmentRefusals = proposerRefusals;
   childDs.pendingMentions = record.messages.flatMap(item => item.mentions ?? []);
   childDs.pendingInlineMention = record.messages.some(item => item.inlineMention === true) ? true : undefined;
   childDs.pendingSender = sender;
@@ -31031,6 +31052,7 @@ function hasBufferedOpeningInput(ds: DaemonSession): boolean {
   return (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingCodexAppFollowUps?.length ?? 0) > 0
     || ds.pendingChatContext !== undefined
     || ds.pendingGroupJoinContext !== undefined;
@@ -31060,6 +31082,7 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
   const hasBufferedInput =
     (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || (ds.pendingFollowUps?.length ?? 0) > 0;
   if (hasBufferedInput) {
     ensureSessionWhiteboard(ds);
@@ -37861,6 +37884,7 @@ async function handleThreadReplyAdmittedInner(
     if (ds.pendingRepo) {
       const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
         || (ds.pendingAttachments?.length ?? 0) > 0
+        || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
         || !!ds.pendingRawInput
         || ds.session.queuedActivationPending === true
         || hasPendingQueuedActivationTail(ds.session);
@@ -37942,6 +37966,7 @@ async function handleThreadReplyAdmittedInner(
           ds.session.queuedPrompt ??= ds.pendingPrompt;
           ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
           ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+          ds.session.queuedAttachmentRefusals ??= cloneSanitizedAttachmentRefusals(ds.pendingAttachmentRefusals);
         }
         // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
         Object.assign(exactFollowUp, steerPolicy);
@@ -37955,6 +37980,7 @@ async function handleThreadReplyAdmittedInner(
           explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
           openingSource: {
             ...(attachments.length > 0 ? { attachments } : {}),
+            ...(downloadRefusals?.length ? { attachmentRefusals: cloneSanitizedAttachmentRefusals(downloadRefusals) } : {}),
             ...(parsed.mentions?.length ? { mentions: parsed.mentions } : {}),
             ...(followUpSender ? { sender: followUpSender } : {}),
             ...(substituteTrigger ? { substituteTrigger } : {}),
@@ -38030,6 +38056,7 @@ async function handleThreadReplyAdmittedInner(
     if (!ds.pendingFollowUps) ds.pendingFollowUps = [];
     if ((ds.pendingPrompt?.trim().length ?? 0) === 0
       && (ds.pendingAttachments?.length ?? 0) === 0
+      && (ds.pendingAttachmentRefusals?.length ?? 0) === 0
       && ds.pendingCodexAppText === undefined
       && ds.pendingChatContext === undefined
       && ds.pendingGroupJoinContext === undefined
@@ -38487,6 +38514,7 @@ async function handleThreadReplyAdmittedInner(
         replyRootId,
         inThread: !!parsed.threadId,
         attachments: attachments.length > 0 ? attachments : undefined,
+        ...(downloadRefusals?.length ? { attachmentRefusals: cloneSanitizedAttachmentRefusals(downloadRefusals) } : {}),
         mentions: parsed.mentions,
         inlineMention: openingPostMention(parsed, larkAppId),
       },
@@ -38664,6 +38692,7 @@ async function handleThreadReplyAdmittedInner(
         replyRootId,
         inThread: !!parsed.threadId,
         attachments: attachments.length > 0 ? attachments : undefined,
+        ...(downloadRefusals?.length ? { attachmentRefusals: cloneSanitizedAttachmentRefusals(downloadRefusals) } : {}),
         mentions: parsed.mentions,
         inlineMention: openingPostMention(parsed, larkAppId),
       };
@@ -39145,6 +39174,17 @@ async function handleThreadReplyAdmittedInner(
         ? ds.session.queuedPrompt!
         : promptContent;
     const queuedCodexAppText = ds.session.queuedCodexAppText ?? ds.pendingCodexAppText;
+    const queuedAttachmentRefusals = cloneSanitizedAttachmentRefusals(
+      ds.session.queuedAttachmentRefusals ?? ds.pendingAttachmentRefusals,
+    );
+    const reforkAttachmentRefusals = queuedHasDurableTail
+      ? queuedAttachmentRefusals
+      : queuedDashboardTurn
+        ? cloneSanitizedAttachmentRefusals([
+            ...(queuedAttachmentRefusals ?? []),
+            ...(downloadRefusals ?? []),
+          ])
+        : downloadRefusals;
     const reforkCodexApp = mergeQueuedCodexAppTurn({
       queued: queuedDashboardTurn,
       queuedText: queuedCodexAppText,
@@ -39209,7 +39249,7 @@ async function handleThreadReplyAdmittedInner(
           solo: ds.soloSession,
           selfMention: { name: selfBot.botName, openId: selfBot.botOpenId },
           codexAppMessageContext: reforkCodexApp.messageContext,
-          ...(!queuedHasDurableTail && downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
+          ...(reforkAttachmentRefusals?.length ? { attachmentRefusals: reforkAttachmentRefusals } : {}),
           // #794 后续：worker-null refork 的 empty-start 首轮 opening 也走 hook 注入。
           // turnId 与下方 forkWorker 的权威 turnId 一致（非 queued 时 = parsed.messageId）；
           // queued dashboard 场景的 turnId 是合成的，权威流不同，保持 inline。
@@ -39239,7 +39279,7 @@ async function handleThreadReplyAdmittedInner(
         acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
         codexAppApplicationContext: queuedHasDurableTail ? undefined : codexAppApplicationContext,
         codexAppMessageContext: reforkCodexApp.messageContext,
-        ...(!queuedHasDurableTail && downloadRefusals?.length ? { attachmentRefusals: downloadRefusals } : {}),
+        ...(reforkAttachmentRefusals?.length ? { attachmentRefusals: reforkAttachmentRefusals } : {}),
         turnId: reforkTurnId,
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(!queuedHasDurableTail ? { messageLocation: buildTurnMessageLocation(ds) } : {}),

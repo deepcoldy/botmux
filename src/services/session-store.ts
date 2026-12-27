@@ -3830,6 +3830,7 @@ export function reactivateClosedSession(
   next.queuedPrompt = undefined;
   next.queuedCodexAppText = undefined;
   next.queuedCodexAppMessageContext = undefined;
+  next.queuedAttachmentRefusals = undefined;
   next.queuedActivationPending = undefined;
   next.queuedActivationToken = undefined;
   next.queuedActivationInput = undefined;
