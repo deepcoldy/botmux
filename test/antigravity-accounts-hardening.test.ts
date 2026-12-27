@@ -727,4 +727,104 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       expect(rec.restored).toBeUndefined();
     });
   });
+
+  describe('state write/read size symmetry and exact-byte rollback', () => {
+    const CAP = 1024 * 1024;
+
+    it('rejects an oversized pretty-printed state before replacing the compact readable file', () => {
+      mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+      // Compact JSON stays under the cap; the 2-space indent pretty write expands
+      // past it (roughly 1.4x), which used to brick the file for the reader.
+      const accounts = Array.from({ length: 6000 }, (_, i) => ({
+        id: `a${i}`,
+        email: `u${i}@example.com`,
+        enabled: true,
+        addedAt: '2026-12-20T12:00:00Z',
+        lastUsedAt: '2026-12-20T12:00:00Z',
+        authMethod: 'consumer',
+      }));
+      const compact = JSON.stringify({ version: 1, autoRotate: true, activeId: 'a0', accounts });
+      expect(Buffer.byteLength(compact)).toBeLessThan(CAP);
+      const statePath = join(vaultDir, 'state.json');
+      writeFileSync(statePath, compact, { mode: 0o600 });
+
+      expect(() => setAntigravityAutoRotate(false, storeOpts)).toThrow(/too_large|超出上限/);
+
+      // The previous state stays byte-identical and still parses.
+      expect(readFileSync(statePath, 'utf8')).toBe(compact);
+      expect(statSync(statePath).size).toBeLessThan(CAP);
+      const inspection = inspectAntigravityAccounts(storeOpts);
+      expect(inspection.stateError).toBeUndefined();
+    });
+
+    it('rollback restores the exact previous live bytes without re-stamping and keeps state consistent', async () => {
+      const result = await runNodeFaultScript<{
+        err: string;
+        activeId: string;
+        liveBytes: number;
+        liveExact: boolean;
+        liveReadable: boolean;
+      }>(root, `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import { join } from 'node:path';
+        const rootDir = ${JSON.stringify(root)};
+        const botmuxConfigDir = join(rootDir, 'botmux');
+        const homeDir = join(rootDir, 'home');
+        const cliDir = join(homeDir, '.gemini', 'antigravity-cli');
+        const livePath = join(cliDir, 'antigravity-oauth-token-unified');
+        fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+        const tok = (email, access) => JSON.stringify({ id_token_email: email, token: { access_token: access, refresh_token: 'r-' + email, expiry: '2026-12-20T14:00:00Z' } });
+        fs.writeFileSync(livePath, tok('a@example.com', 'A'), { mode: 0o600 });
+        const originalRename = fs.renameSync;
+        let armed = false;
+        fs.renameSync = function (from, to) {
+          if (armed && String(to).endsWith('state.json')) {
+            const e = new Error('injected state rename EIO'); e.code = 'EIO'; throw e;
+          }
+          return originalRename(from, to);
+        };
+        syncBuiltinESMExports();
+        const svc = await import(${JSON.stringify(SERVICE_IMPORT_URL)});
+        const opts = { botmuxConfigDir, homeDir, liveTokenPath: livePath, now: () => Date.parse('2026-12-20T12:00:00Z'), platform: 'linux', env: {} };
+        svc.saveAntigravityAccount('acc1', opts);
+        const bSource = join(rootDir, 'b.json');
+        fs.writeFileSync(bSource, tok('b@example.com', 'B'));
+        svc.saveAntigravityAccount('acc2', { ...opts, sourceTokenPath: bSource });
+
+        const cap = 1024 * 1024;
+        const shell = JSON.stringify({ id_token_email: 'a@example.com', token: { access_token: 'A', refresh_token: 'r-a@example.com', expiry: '2026-12-20T14:00:00Z' }, pad: '' });
+        const pad = 'x'.repeat(Math.max(0, cap - Buffer.byteLength(shell)));
+        const big = JSON.stringify({ id_token_email: 'a@example.com', token: { access_token: 'A', refresh_token: 'r-a@example.com', expiry: '2026-12-20T14:00:00Z' }, pad });
+        fs.writeFileSync(livePath, big, { mode: 0o600 });
+
+        let err = '';
+        armed = true;
+        try { svc.useAntigravityAccount('acc2', opts); }
+        catch (e) { err = (e && e.name ? e.name + ': ' : '') + (e instanceof Error ? e.message : String(e)); }
+
+        const state = JSON.parse(fs.readFileSync(join(botmuxConfigDir, 'antigravity-accounts', 'state.json'), 'utf8'));
+        const liveRaw = fs.readFileSync(livePath, 'utf8');
+        let liveReadable = true;
+        try { svc.inspectAntigravityAccounts(opts); } catch { liveReadable = false; }
+        console.log(JSON.stringify({
+          err,
+          activeId: state.activeId,
+          liveBytes: Buffer.byteLength(liveRaw),
+          liveExact: liveRaw === big,
+          liveReadable,
+        }));
+      `);
+
+      // The original state-write failure surfaces; rollback must succeed instead
+      // of throwing a nested AggregateError (which happened when re-stamping the
+      // cap-sized previous token).
+      expect(result.err).toMatch(/injected state rename EIO/);
+      expect(result.err).not.toMatch(/AggregateError|both failed|normalization/);
+      expect(result.activeId).toBe('acc1');
+      expect(result.liveBytes).toBe(CAP);
+      expect(result.liveExact).toBe(true);
+      expect(result.liveReadable).toBe(true);
+    });
+  });
 });

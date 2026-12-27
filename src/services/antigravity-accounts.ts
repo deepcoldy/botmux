@@ -592,9 +592,16 @@ function readStateUnlocked(statePath: string): AntigravityAccountStateV1 | undef
 }
 
 function writeStateLocked(paths: ResolvedPaths, state: AntigravityAccountStateV1): void {
+  const serialized = JSON.stringify(state, null, 2) + '\n';
+  // The reader enforces the same byte cap. Pretty-printing (2-space indent)
+  // can expand a compact-but-accepted state past the cap; reject BEFORE
+  // replacing the file so a failed write never leaves state.json unreadable.
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('Antigravity 账号托管状态文件体积超出上限（state.json too_large），未写入新状态');
+  }
   ensurePrivateDir(paths.vaultDir);
   try {
-    atomicWriteFileSync(paths.statePath, JSON.stringify(state, null, 2) + '\n', {
+    atomicWriteFileSync(paths.statePath, serialized, {
       mode: 0o600,
       durable: true,
       followTargetSymlink: false,
@@ -672,21 +679,13 @@ function assertLiveTokenTargetRegularOrMissing(targetPath: string): void {
   }
 }
 
-function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
-  const diskRaw = normalizeLiveTokenForSlot(paths, rawJson);
-  // The unified-slot stamp (and JSON re-serialization) can grow the bytes past
-  // the source/vault cap. Re-check the normalized payload BEFORE touching disk
-  // so a written live file is never immediately unreadable by the same
-  // no-follow, size-bounded reader that reconcile/inspect use.
-  if (Buffer.byteLength(diskRaw, 'utf8') > MAX_VAULT_FILE_BYTES) {
-    throw new Error('live antigravity oauth token exceeds maximum allowed size after slot normalization');
-  }
+function commitLiveTokenBytesLocked(paths: ResolvedPaths, content: string): string {
   ensurePrivateDir(dirname(paths.liveTokenPath), { strictVaultDir: false });
   // Never follow or replace a symlink or non-regular file at the live token path.
   assertLiveTokenTargetRegularOrMissing(paths.liveTokenPath);
   let committed = false;
   try {
-    atomicWriteFileSync(paths.liveTokenPath, diskRaw, {
+    atomicWriteFileSync(paths.liveTokenPath, content, {
       mode: 0o600,
       durable: true,
       followTargetSymlink: false,
@@ -698,21 +697,42 @@ function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
     // Continue only when read-your-writes proves the exact intended content;
     // otherwise keep the failure and never overwrite a racing credential.
     try {
-      if (readLiveTokenRawForRollback(paths) === diskRaw) committed = true;
+      if (readLiveTokenRawForRollback(paths) === content) committed = true;
     } catch { /* preserve the original write failure */ }
     if (!committed) throw err;
   }
-  if (committed) {
-    // The token is the authoritative committed credential. The selector flag
-    // is a best-effort publication marker: on the flag-selected path it already
-    // exists (no-op), and a failure here must not turn a durable token commit
-    // into a failed transaction that skips the state commit. The next reconcile
-    // retries the repair and the worker's force-file env covers the spawn.
-    try {
-      ensureUnifiedSessionFlagLocked(paths);
-    } catch { /* selector marker repair is retried by reconcile */ }
+  return content;
+}
+
+function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
+  const diskRaw = normalizeLiveTokenForSlot(paths, rawJson);
+  // The unified-slot stamp (and JSON re-serialization) can grow the bytes past
+  // the source/vault cap. Re-check the normalized payload BEFORE touching disk
+  // so a written live file is never immediately unreadable by the same
+  // no-follow, size-bounded reader that reconcile/inspect use.
+  if (Buffer.byteLength(diskRaw, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('live antigravity oauth token exceeds maximum allowed size after slot normalization');
   }
-  return diskRaw;
+  const committed = commitLiveTokenBytesLocked(paths, diskRaw);
+  // The token is the authoritative committed credential. The selector flag
+  // is a best-effort publication marker: on the flag-selected path it already
+  // exists (no-op), and a failure here must not turn a durable token commit
+  // into a failed transaction that skips the state commit. The next reconcile
+  // retries the repair and the worker's force-file env covers the spawn.
+  try {
+    ensureUnifiedSessionFlagLocked(paths);
+  } catch { /* selector marker repair is retried by reconcile */ }
+  return committed;
+}
+
+/** Restore the exact bytes read before a transaction, WITHOUT re-running slot
+ * normalization (the stamp could push a cap-sized previous file over the read
+ * limit and make rollback itself fail, leaving live/state split-brain). */
+function restoreLiveTokenRawLocked(paths: ResolvedPaths, previousRaw: string): void {
+  if (Buffer.byteLength(previousRaw, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('live antigravity oauth token exceeds maximum allowed size during rollback');
+  }
+  commitLiveTokenBytesLocked(paths, previousRaw);
 }
 
 function writeVaultTokenLocked(paths: ResolvedPaths, id: string, rawJson: string): void {
@@ -768,7 +788,7 @@ function rollbackLiveTokenIfUnchanged(
   const currentRaw = readLiveTokenRawForRollback(paths);
   if (currentRaw !== writtenRaw) return;
   if (previousRaw === undefined) unlinkSync(paths.liveTokenPath);
-  else writeLiveTokenLocked(paths, previousRaw);
+  else restoreLiveTokenRawLocked(paths, previousRaw);
 }
 
 /** Commit the live credential and state as one recoverable transaction. If the
