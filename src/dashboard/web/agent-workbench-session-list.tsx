@@ -1,5 +1,8 @@
 import type React from 'react';
 import {
+  memo,
+  useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -11,9 +14,7 @@ import {
 import {
   WORKBENCH_GROUP_DIMENSIONS,
   attentionSummary,
-  computeVirtualWindow,
   flattenWorkbenchGroups,
-  formatWorkbenchRelativeTime,
   groupWorkbenchSessionsForDimension,
   isWorkbenchGroupDimension,
   sessionActivityAt,
@@ -29,15 +30,23 @@ import {
   type WorkbenchSessionRow,
 } from './agent-workbench-model.js';
 import {
+  WORKBENCH_VIRTUAL_OVERSCAN_PX,
+  buildVirtualPositions,
+  computeVirtualRange,
+  formatWorkbenchRelativeTimeCached,
+  virtualRangeEqual,
+  type VirtualRange,
+} from './agent-workbench-virtual-window.js';
+import {
   loadWorkbenchCollapsedGroups,
   saveWorkbenchCollapsedGroups,
   type WorkbenchStorage,
 } from './agent-workbench-storage.js';
 import { buildChatAppLink } from './agent-workbench-chat.js';
 import { botDisplayName, chatDisplayTitle, nameMapsVersion, sessionRuntimeLabel, sessionTitleTooltip, subscribeNameMaps, t } from './ui.js';
-import { useDashboardLocale, useDashboardStore, useStoreSelector, useT } from './react-hooks.js';
+import { useDashboardLocale, useStoreSelector, useT } from './react-hooks.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
-import { contentMatchesForQuery, contentSearchForQuery, store } from './store.js';
+import { normalizeSessionSearchQuery, store } from './store.js';
 import { SessionContentSearchNotice } from './session-content-search-notice.js';
 
 /** 行操作按钮用短文字，不用图标——图标要靠猜，两个字直接说清楚做什么。 */
@@ -75,8 +84,9 @@ const GROUP_ICON: Record<WorkbenchSessionGroup, string> = {
   recent: '↺',
 };
 
-/** 没传 unreadIds 时用同一个空集合，memo 依赖才不会每次渲染都变。 */
+/** 没传 unreadIds 或无全文命中时共用空集合，memo 依赖才不会每次渲染都变。 */
 const NO_UNREAD: ReadonlySet<string> = new Set<string>();
+const EMPTY_CONTENT_IDS: ReadonlySet<string> = new Set<string>();
 
 /** 折叠状态是浏览器本地的一句偏好，列表自己读写（工作台和会话坞共用同一份）。
  *  没有 window（组件测试跑在 node 上）就当没存过，一切照常展开。 */
@@ -131,6 +141,263 @@ function FeishuChatAnchor(props: {
   );
 }
 
+interface WorkbenchGroupHeaderRowProps {
+  groupKey: string;
+  label: string;
+  count: number;
+  detail?: string;
+  collapsed: boolean;
+  icon: string;
+  className: string;
+  top: number;
+  height: number;
+  uiLocale: string;
+  tr: typeof t;
+  onToggleGroup: (groupKey: string) => void;
+}
+
+const WorkbenchGroupHeaderRow = memo(function WorkbenchGroupHeaderRow(
+  props: WorkbenchGroupHeaderRowProps,
+): React.JSX.Element {
+  const { groupKey, label, count, detail, collapsed, icon, className, top, height, tr, onToggleGroup } = props;
+  const style = useMemo(() => ({ top, height }), [top, height]);
+  return (
+    <button
+      type="button"
+      className={`${className} wb-session-group-toggle`}
+      style={style}
+      aria-expanded={!collapsed}
+      title={detail || (collapsed
+        ? tr('workbench.list.expandGroup', { label })
+        : tr('workbench.list.collapseGroup', { label }))}
+      onClick={() => onToggleGroup(groupKey)}
+    >
+      <span className="wb-session-group-caret" aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
+      <span aria-hidden="true">{icon}</span>
+      <strong>{label}</strong>
+      <span>{count}</span>
+    </button>
+  );
+});
+
+export interface WorkbenchSessionItemRowProps {
+  session: WorkbenchSessionRow;
+  group: WorkbenchSessionGroup;
+  top: number;
+  height: number;
+  selected: boolean;
+  unread: boolean;
+  stacked: boolean;
+  showWorkspace: boolean;
+  chatFollowNavigates: boolean;
+  hasOpenTerminal: boolean;
+  fixedTerminal: boolean;
+  terminalBusy: boolean;
+  hasLocate: boolean;
+  locatePending: boolean;
+  locateCoolingSeconds: number;
+  locateJustSent: boolean;
+  locateFailure: string | undefined;
+  timeLocale: string;
+  uiLocale: string;
+  now: number | undefined;
+  tr: typeof t;
+  onSelect: (sessionId: string) => void;
+  onOpenTerminal: (sessionId: string) => void;
+  onSeen: (sessionId: string) => void;
+  onStartLocate: (sessionId: string) => void;
+}
+
+export const WorkbenchSessionItemRow = memo(function WorkbenchSessionItemRow(
+  props: WorkbenchSessionItemRowProps,
+): React.JSX.Element {
+  const {
+    session,
+    group,
+    top,
+    height,
+    selected,
+    unread,
+    stacked,
+    showWorkspace,
+    chatFollowNavigates,
+    hasOpenTerminal,
+    fixedTerminal,
+    terminalBusy,
+    hasLocate,
+    locatePending,
+    locateCoolingSeconds,
+    locateJustSent,
+    locateFailure,
+    timeLocale,
+    now,
+    tr,
+    onSelect,
+    onOpenTerminal,
+    onSeen,
+    onStartLocate,
+  } = props;
+  const style = useMemo(() => ({ top, height }), [top, height]);
+  const title = workbenchSessionTitle(session);
+  const { chat, runtime, agent, details } = sessionSecondary(session);
+  const workspace = showWorkspace ? workbenchWorkspaceBucket(session, tr).label : '';
+  const identity = (
+    <>
+      {agent && <span className="wb-session-agent">{agent}</span>}
+      {runtime.text && <span className="wb-session-runtime" title={runtime.hint}>{runtime.text}</span>}
+    </>
+  );
+  const unreadReason = tr('workbench.session.unreadReason');
+  // attention 理由优先——它说的是「卡住了」，比「有新回复」重要得多。
+  const reason = attentionSummary(session, tr) ?? (unread ? unreadReason : null);
+  const statusText = group === 'needs-you'
+    ? tr('workbench.group.needsYou')
+    : group === 'active'
+      ? session.status
+      : tr('workbench.group.recent');
+  const chatHref = session.feishuChatLink
+    || (session.chatId ? buildChatAppLink(session.chatId) : null);
+  const kind = workbenchSessionKind(session);
+  const kindBadge = kind ? kindCopy(kind, tr) : null;
+  // 类型徽标保留单聊；话题操作只取决于会话范围，不取决于聊天类型。
+  const isThread = session.scope === 'thread';
+  const activityAt = sessionActivityAt(session);
+  const cooling = locateCoolingSeconds > 0;
+
+  const copy = (
+    <>
+      <span className="wb-session-title" title={sessionTitleTooltip(session, title)}>{title}</span>
+      <span className="wb-session-meta" title={details}>
+        {kind && kindBadge ? (
+          <span className={`wb-session-kind is-${kind}`} title={kindBadge.title}>
+            {kindBadge.label}
+          </span>
+        ) : null}
+        {reason && <span className="wb-session-reason" title={reason}>{reason}</span>}
+        {(chat || workspace) && (
+          <span className="wb-session-chat" title={workspace ? workbenchWorkspaceDetail(session, tr) : chat}>
+            {[workspace, chat].filter(Boolean).join(' · ')}
+          </span>
+        )}
+        {!stacked && identity}
+        {!chat && !workspace && !agent && !runtime.text && !reason && <span>{session.sessionId}</span>}
+        {unread ? <span className="wb-unread-dot" role="img" aria-label={unreadReason} /> : null}
+        <time dateTime={new Date(activityAt).toISOString()}>
+          {formatWorkbenchRelativeTimeCached(activityAt, now, timeLocale)}
+        </time>
+      </span>
+      {stacked && <span className="wb-session-meta wb-session-extra" title={details}>{identity}</span>}
+    </>
+  );
+
+  return (
+    <div
+      id={sessionOptionId(session.sessionId)}
+      className={`wb-session-row wb-session-row-${group}${selected ? ' is-selected' : ''}${unread ? ' is-unread' : ''}`}
+      role="option"
+      tabIndex={-1}
+      aria-selected={selected}
+      aria-label={`${title}. ${statusText}${reason ? `. ${reason}` : ''}`}
+      aria-description={details}
+      style={style}
+      onClick={() => onSelect(session.sessionId)}
+    >
+      <span className="wb-session-state-mark" aria-hidden="true">{GROUP_ICON[group]}</span>
+      {!chatFollowNavigates || !chatHref ? (
+        <span className="wb-session-copy">{copy}</span>
+      ) : (
+        <FeishuChatAnchor
+          className="wb-session-copy wb-session-copy-link"
+          href={chatHref}
+          ariaLabel={tr('workbench.row.selectAndOpenChatAria', { title })}
+          onActivate={() => onSelect(session.sessionId)}
+        >{copy}</FeishuChatAnchor>
+      )}
+      {hasOpenTerminal ? (
+        <span className="wb-session-row-actions">
+          {/* A real anchor, not a scripted open: handing the AppLink
+              to the browser lets the Feishu client claim it and place
+              the chat in its own panel, leaving this page untouched.
+              This is exactly how the Dashboard's own "open chat"
+              control has always worked. */}
+          {chatHref ? (
+            <FeishuChatAnchor
+              className="wb-session-row-action is-chat"
+              href={chatHref}
+              title={tr('workbench.row.openChatTitle')}
+              ariaLabel={tr('workbench.row.openChatAria', { title })}
+              // 去飞书看聊天就是看过了；但不动选中态——移动端选中会直接
+              // 钻进工作区，一次点击给两个目的地。
+              onActivate={() => onSeen(session.sessionId)}
+            >{tr('workbench.row.chat')}</FeishuChatAnchor>
+          ) : null}
+          {/* 原「定位」语义不变：让 bot 在原话题里 @ owner，用户通过
+              消息通知回到话题；写能力与 30 秒冷却也继续沿用。 */}
+          {isThread && hasLocate ? (() => {
+            const label = locatePending ? tr('workbench.row.locatingAria')
+              : locateFailure ? (cooling
+                ? tr('workbench.row.locateFailedRetry', { error: locateFailure, seconds: locateCoolingSeconds })
+                : tr('workbench.row.locateFailed', { error: locateFailure }))
+              : cooling ? tr('workbench.row.locateSentCooldown', { seconds: locateCoolingSeconds })
+              : tr('workbench.row.locateTitle');
+            return (
+              <button
+                type="button"
+                className={`wb-session-row-action is-locate${locateJustSent ? ' is-located' : ''}`}
+                title={label}
+                aria-label={`${label} — ${title}`}
+                disabled={locatePending || cooling}
+                onClick={event => {
+                  event.stopPropagation();
+                  onSeen(session.sessionId);
+                  onStartLocate(session.sessionId);
+                }}
+              >{locatePending ? tr('workbench.row.locating') : locateJustSent ? tr('workbench.row.located') : cooling && locateFailure ? tr('workbench.row.locateRetryLater') : tr('workbench.row.locate')}</button>
+            );
+          })() : null}
+          {/* 「跳转」是新增的只读入口，仅在服务端已经拿到原生 `omt_`
+              话题 id 时渲染；不能把 `om_` 路由锚点伪造成原话题链接。 */}
+          {isThread && session.feishuThreadLink ? (
+            <FeishuChatAnchor
+              className="wb-session-row-action is-jump"
+              href={session.feishuThreadLink}
+              title={tr('workbench.row.jumpTitle')}
+              ariaLabel={tr('workbench.row.jumpAria', { title })}
+              onActivate={() => onSeen(session.sessionId)}
+            >{tr('workbench.row.jump')}</FeishuChatAnchor>
+          ) : null}
+          {/* 行内只剩「终端」这一个终端入口（产品决策：接管统一走终端
+              面板标题栏的「接管输入」，那条链路是唯一知道自己真实模式
+              的地方；行内再摆一个接管捷径只是同一件事的第二条路）。 */}
+          {(() => {
+            // 恒可写身份点开就能输入，这里再写「只读」等于说反话；
+            // 普通身份的「终端」确实是只读打开（面板会把攥着的租约
+            // 还回去），照旧说清楚。
+            const label = fixedTerminal
+              ? tr('workbench.row.openWritableTerminalTitle')
+              : tr('workbench.row.openReadonlyTerminalTitle');
+            return (
+              <button
+                type="button"
+                className="wb-session-row-action is-terminal"
+                title={label}
+                aria-label={`${label} — ${title}`}
+                disabled={terminalBusy}
+                onClick={event => {
+                  // The row itself selects; without this the click would
+                  // also bubble and fire a redundant selection.
+                  event.stopPropagation();
+                  onOpenTerminal(session.sessionId);
+                }}
+              >{tr('workbench.row.terminal')}</button>
+            );
+          })()}
+        </span>
+      ) : null}
+    </div>
+  );
+});
+
 export interface WorkbenchSessionListProps {
   sessions: readonly WorkbenchSessionRow[];
   selectedSessionId: string | null;
@@ -177,14 +444,32 @@ export interface WorkbenchSessionListProps {
 }
 
 // Both views keep the original store rows untouched, including their searchable titles.
+// Reuse wrapped row references for unchanged store sessions so row-level React.memo stays hot.
 export function useWorkbenchRows(sessions: readonly WorkbenchSessionRow[]) {
   const titleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
   const names = useSyncExternalStore(subscribeNameMaps, nameMapsVersion, nameMapsVersion);
-  return useMemo(() => sessions.map(session => ({
-    ...session,
-    titleMode,
-    chatDisplayName: chatDisplayTitle(session) || undefined,
-  })), [sessions, titleMode, names]);
+  const cacheRef = useRef<{
+    titleMode: typeof titleMode;
+    names: number;
+    rows: WeakMap<WorkbenchSessionRow, WorkbenchSessionRow>;
+  } | null>(null);
+  return useMemo(() => {
+    if (!cacheRef.current || cacheRef.current.titleMode !== titleMode || cacheRef.current.names !== names) {
+      cacheRef.current = { titleMode, names, rows: new WeakMap() };
+    }
+    const rowCache = cacheRef.current.rows;
+    return sessions.map(session => {
+      const cached = rowCache.get(session);
+      if (cached) return cached;
+      const next: WorkbenchSessionRow = {
+        ...session,
+        titleMode,
+        chatDisplayName: chatDisplayTitle(session) || undefined,
+      };
+      rowCache.set(session, next);
+      return next;
+    });
+  }, [sessions, titleMode, names]);
 }
 
 function useListViewport(ref: React.RefObject<HTMLElement | null>, collapsed?: boolean) {
@@ -245,15 +530,28 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   const dashboardLocale = useDashboardLocale();
   const touchRows = useTouchRowMetrics();
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   // 首屏只带最近的已关闭会话：搜索时去服务端补查更早的已关闭会话（合进 store 后按本地规则过滤）。
   useClosedHistorySearch(query, undefined, 'workbench');
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const snapshot = useDashboardStore();
-  const contentUnavailable = contentSearchForQuery(snapshot.contentSearch, query, 'workbench')?.status === 'unavailable';
-  const contentIds = useMemo(() => new Set(contentMatchesForQuery(snapshot.contentSearch, query, 'workbench').keys()),
-    [snapshot.contentSearch, query]);
-  const [scrollTop, setScrollTop] = useState(0);
+  // 仅订阅工作台专属的全文搜索切片，屏蔽排程/在线状态/其他视图 SSE 触发整列重绘。
+  const workbenchContentSearch = useStoreSelector(snapshot => snapshot.contentSearch.get('workbench'));
+  const normalizedQuery = normalizeSessionSearchQuery(query);
+  const contentUnavailable = Boolean(
+    normalizedQuery
+    && workbenchContentSearch?.query === normalizedQuery
+    && workbenchContentSearch.status === 'unavailable',
+  );
+  const normalizedDeferredQuery = normalizeSessionSearchQuery(deferredQuery);
+  const deferredMatches = normalizedDeferredQuery && workbenchContentSearch?.query === normalizedDeferredQuery
+    ? workbenchContentSearch.matches
+    : undefined;
+  const contentIds = useMemo(
+    () => (deferredMatches && deferredMatches.size > 0 ? new Set(deferredMatches.keys()) : EMPTY_CONTENT_IDS),
+    [deferredMatches],
+  );
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const scrollTopRef = useRef(0);
   const lastScrolledSelectionRef = useRef<string | null>(props.linkedSessionId ? null : props.selectedSessionId);
   const { height: viewportHeight, stacked } = useListViewport(scrollerRef, props.collapsed);
   // 冷却状态挂在列表上而不是按钮上：行是虚拟滚动的，按钮滚出视口就卸载，
@@ -273,14 +571,39 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   // 直接进依赖会让 300+ 会话的列表每帧重排一次；量化到分钟就够用了。
   const bucketNow = Math.floor((props.now ?? Date.now()) / 60_000) * 60_000;
   const groups = useMemo(
-    () => groupWorkbenchSessionsForDimension(props.sessions, { query, dimension, unreadIds, now: bucketNow }, contentIds),
-    [bucketNow, dimension, props.sessions, query, unreadIds, contentIds, dashboardLocale],
+    () => groupWorkbenchSessionsForDimension(props.sessions, { query: deferredQuery, dimension, unreadIds, now: bucketNow }, contentIds),
+    [bucketNow, dimension, props.sessions, deferredQuery, unreadIds, contentIds, dashboardLocale],
   );
   const items = useMemo(() => flattenWorkbenchGroups(groups, collapsedGroups), [collapsedGroups, groups]);
-  const visible = useMemo(
-    () => computeVirtualWindow(items, scrollTop, viewportHeight, 240, touchRows, stacked),
-    [items, scrollTop, touchRows, viewportHeight, stacked],
+  const virtualLayout = useMemo(
+    () => buildVirtualPositions(items, touchRows, stacked),
+    [items, touchRows, stacked],
   );
+  const [, setWindowRange] = useState<VirtualRange>(() =>
+    computeVirtualRange(virtualLayout, 0, viewportHeight, WORKBENCH_VIRTUAL_OVERSCAN_PX),
+  );
+  const visibleRange = computeVirtualRange(
+    virtualLayout,
+    scrollTopRef.current,
+    viewportHeight,
+    WORKBENCH_VIRTUAL_OVERSCAN_PX,
+  );
+  const committedRangeRef = useRef<VirtualRange>(visibleRange);
+  useEffect(() => {
+    committedRangeRef.current = visibleRange;
+  });
+
+  const syncScrollTop = useCallback((
+    nextScrollTop: number,
+    layout: typeof virtualLayout,
+    height: number,
+  ) => {
+    scrollTopRef.current = nextScrollTop;
+    const nextRange = computeVirtualRange(layout, nextScrollTop, height, WORKBENCH_VIRTUAL_OVERSCAN_PX);
+    if (virtualRangeEqual(committedRangeRef.current, nextRange)) return;
+    setWindowRange(nextRange);
+  }, []);
+
   // 折叠掉的会话不在 items 里，j/k 于是自动跳过它们——这正是我们要的。
   const sessionItems = useMemo(
     () => items.filter((item): item is Extract<WorkbenchListItem, { kind: 'session' }> => item.kind === 'session'),
@@ -296,6 +619,31 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     () => groups.find(group => group.kind === 'needs-you')?.sessions.length ?? 0,
     [groups],
   );
+
+  // 稳定行级回调引用，防止父组件每次渲染新建内联回调击穿行级 React.memo。
+  const callbacksRef = useRef({
+    onSelect: props.onSelect,
+    onOpenTerminal: props.onOpenTerminal,
+    onSeen: props.onSeen,
+    onLocate: props.onLocate,
+    tr,
+  });
+  callbacksRef.current = {
+    onSelect: props.onSelect,
+    onOpenTerminal: props.onOpenTerminal,
+    onSeen: props.onSeen,
+    onLocate: props.onLocate,
+    tr,
+  };
+  const handleSelect = useCallback((sessionId: string) => {
+    callbacksRef.current.onSelect(sessionId);
+  }, []);
+  const handleOpenTerminal = useCallback((sessionId: string) => {
+    callbacksRef.current.onOpenTerminal?.(sessionId);
+  }, []);
+  const handleSeen = useCallback((sessionId: string) => {
+    callbacksRef.current.onSeen?.(sessionId);
+  }, []);
 
   // 列表滚动只在选中会话变化时发生一次，避免每次重渲染都把 scrollTop 拽回选中行、和用户滚动打架。
   // 默认选中保留列表顶部，深链初次载入和用户切换选中才滚动定位。
@@ -319,12 +667,13 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     const node = scrollerRef.current;
     if (index < 0 || !node?.clientHeight) return;
     lastScrolledSelectionRef.current = props.selectedSessionId;
-    const top = visible.positions[index] ?? 0;
-    const bottom = visible.positions[index + 1];
+    const top = virtualLayout.positions[index] ?? 0;
+    const bottom = virtualLayout.positions[index + 1];
     if (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight) return;
-    node.scrollTop = Math.max(0, top - Math.round(node.clientHeight / 3));
-    setScrollTop(node.scrollTop);
-  }, [collapsedGroups, groups, items, props.collapsed, props.linkedSessionId, props.selectedSessionId, touchRows, viewportHeight, visible.positions]);
+    const nextScrollTop = Math.max(0, top - Math.round(node.clientHeight / 3));
+    node.scrollTop = nextScrollTop;
+    syncScrollTop(nextScrollTop, virtualLayout, viewportHeight);
+  }, [collapsedGroups, groups, items, props.collapsed, props.linkedSessionId, props.selectedSessionId, syncScrollTop, touchRows, viewportHeight, virtualLayout]);
 
   // 冷却和成功态都是时间推导出来的，需要一个心跳把它们重绘掉。心跳只在真的有
   // 冷却时存在：过期条目在这里被剪掉，Map 空了 effect 自然清掉定时器。
@@ -341,9 +690,9 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     return () => clearInterval(timer);
   }, [locateAt]);
 
-  const onLocate = props.onLocate;
-  const startLocate = (sessionId: string) => {
-    if (!onLocate || locatePending.current.has(sessionId)) return;
+  const startLocate = useCallback((sessionId: string) => {
+    const locate = callbacksRef.current.onLocate;
+    if (!locate || locatePending.current.has(sessionId)) return;
     locatePending.current.add(sessionId);
     setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
     setLocateError(previous => {
@@ -352,14 +701,14 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
       next.delete(sessionId);
       return next;
     });
-    void onLocate(sessionId).then(
+    void locate(sessionId).then(
       () => {
         locatePending.current.delete(sessionId);
         setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
       },
       (error: unknown) => {
         locatePending.current.delete(sessionId);
-        setLocateError(previous => new Map(previous).set(sessionId, locateErrorText(error, tr)));
+        setLocateError(previous => new Map(previous).set(sessionId, locateErrorText(error, callbacksRef.current.tr)));
         const retryAfterMs = locateRetryAfterMs(error);
         setLocateAt(previous => {
           const next = new Map(previous);
@@ -369,13 +718,16 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
         });
       },
     );
-  };
+  }, []);
 
   /** 折叠/展开一个组，并立刻落盘——这是用户按一下就该记住的偏好，没必要攒批。 */
-  const toggleGroup = (groupKey: string) => {
-    const next = new Set(collapsedGroups);
+  const collapsedGroupsRef = useRef(collapsedGroups);
+  collapsedGroupsRef.current = collapsedGroups;
+  const toggleGroup = useCallback((groupKey: string) => {
+    const next = new Set(collapsedGroupsRef.current);
     // 新折叠的组加在末尾：数组按加入序存，封顶时先丢最早折叠的那些。
     if (!next.delete(groupKey)) next.add(groupKey);
+    collapsedGroupsRef.current = next;
     setCollapsedGroups(next);
     // A linked row can temporarily reveal a different group. Only persist the
     // group the user explicitly toggled.
@@ -384,7 +736,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     if (next.has(groupKey)) saved.add(groupKey);
     else saved.delete(groupKey);
     saveWorkbenchCollapsedGroups(storage, saved);
-  };
+  }, []);
 
   const moveSelection = (delta: -1 | 1) => {
     if (sessionItems.length === 0) return;
@@ -397,8 +749,8 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const changeQuery = (value: string) => {
     setQuery(value);
-    setScrollTop(0);
     if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
+    syncScrollTop(0, virtualLayout, viewportHeight);
   };
 
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -451,6 +803,14 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
       </aside>
     );
   }
+
+  const timeLocale = props.locale ?? (dashboardLocale === 'en' ? 'en' : 'zh-CN');
+  const showWorkspace = dimension === 'worktree';
+  const hasOpenTerminal = Boolean(props.onOpenTerminal);
+  const hasLocate = Boolean(props.onLocate);
+  const fixedTerminal = props.fixedTerminal === true;
+  const chatFollowNavigates = props.chatFollowNavigates === true;
+  const locateNow = locateAt.size > 0 ? Date.now() : 0;
 
   return (
     <aside className="wb-session-rail" aria-label={tr('workbench.list.aria')}>
@@ -526,204 +886,71 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
         tabIndex={0}
         aria-label={tr('workbench.list.listboxAria')}
         aria-activedescendant={props.selectedSessionId ? sessionOptionId(props.selectedSessionId) : undefined}
-        onScroll={event => setScrollTop(event.currentTarget.scrollTop)}
+        onScroll={event => syncScrollTop(event.currentTarget.scrollTop, virtualLayout, viewportHeight)}
         onKeyDown={onListKeyDown}
       >
-        <div className="wb-session-list-space" style={{ height: visible.totalHeight }}>
-          {items.slice(visible.start, visible.end).map((item, sliceIndex) => {
-            const index = visible.start + sliceIndex;
-            const style = { top: visible.positions[index], height: visible.positions[index + 1] - visible.positions[index] };
+        <div className="wb-session-list-space" style={{ height: virtualLayout.totalHeight }}>
+          {items.slice(visibleRange.start, visibleRange.end).map((item, sliceIndex) => {
+            const index = visibleRange.start + sliceIndex;
+            const top = virtualLayout.positions[index];
+            const height = virtualLayout.positions[index + 1] - top;
             if (item.kind === 'header') {
-              const groupCollapsed = item.collapsed === true;
               return (
-                <button
+                <WorkbenchGroupHeaderRow
                   key={item.key}
-                  type="button"
-                  className={`${headerClassName(item)} wb-session-group-toggle`}
-                  style={style}
-                  aria-expanded={!groupCollapsed}
-                  title={item.detail || (groupCollapsed
-                    ? tr('workbench.list.expandGroup', { label: item.label })
-                    : tr('workbench.list.collapseGroup', { label: item.label }))}
-                  onClick={() => toggleGroup(item.groupKey)}
-                >
-                  <span className="wb-session-group-caret" aria-hidden="true">{groupCollapsed ? '▸' : '▾'}</span>
-                  <span aria-hidden="true">{headerIcon(item)}</span>
-                  <strong>{item.label}</strong>
-                  <span>{item.count}</span>
-                </button>
+                  groupKey={item.groupKey}
+                  label={item.label}
+                  count={item.count}
+                  detail={item.detail}
+                  collapsed={item.collapsed === true}
+                  icon={headerIcon(item)}
+                  className={headerClassName(item)}
+                  top={top}
+                  height={height}
+                  uiLocale={dashboardLocale}
+                  tr={tr}
+                  onToggleGroup={toggleGroup}
+                />
               );
             }
             const session = item.session;
-            const title = workbenchSessionTitle(session);
-            const { chat, runtime, agent, details } = sessionSecondary(session);
-            const workspace = dimension === 'worktree' ? workbenchWorkspaceBucket(session, tr).label : '';
-            const identity = (
-              <>
-                {agent && <span className="wb-session-agent">{agent}</span>}
-                {runtime.text && <span className="wb-session-runtime" title={runtime.hint}>{runtime.text}</span>}
-              </>
-            );
-            const unread = unreadIds.has(session.sessionId);
-            const unreadReason = tr('workbench.session.unreadReason');
-            // attention 理由优先——它说的是「卡住了」，比「有新回复」重要得多。
-            const reason = attentionSummary(session, tr) ?? (unread ? unreadReason : null);
-            const selected = session.sessionId === props.selectedSessionId;
-            const statusText = item.group === 'needs-you'
-              ? tr('workbench.group.needsYou')
-              : item.group === 'active'
-                ? session.status
-                : tr('workbench.group.recent');
-            const openTerminal = props.onOpenTerminal;
-            const chatHref = session.feishuChatLink
-              || (session.chatId ? buildChatAppLink(session.chatId) : null);
-            const kind = workbenchSessionKind(session);
-            const kindBadge = kind ? kindCopy(kind, tr) : null;
-            // 类型徽标保留单聊；话题操作只取决于会话范围，不取决于聊天类型。
-            const isThread = session.scope === 'thread';
-            const timeLocale = props.locale ?? (dashboardLocale === 'en' ? 'en' : 'zh-CN');
+            const at = locateAt.size > 0 ? (locateAt.get(session.sessionId) ?? 0) : 0;
+            const elapsed = at > 0 ? locateNow - at : 0;
+            const cooling = at > 0 && elapsed < LOCATE_COOLDOWN_MS;
+            const locateFailure = locateError.size > 0 ? locateError.get(session.sessionId) : undefined;
+            const isLocatePending = locatePending.current.size > 0 && locatePending.current.has(session.sessionId);
+            const locateCoolingSeconds = cooling ? Math.ceil((LOCATE_COOLDOWN_MS - elapsed) / 1000) : 0;
+            const locateJustSent = !isLocatePending && cooling && !locateFailure && elapsed < LOCATE_SUCCESS_MS;
             return (
-                <div
-                  key={item.key}
-                  id={sessionOptionId(session.sessionId)}
-                  className={`wb-session-row wb-session-row-${item.group}${selected ? ' is-selected' : ''}${unread ? ' is-unread' : ''}`}
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={selected}
-                  aria-label={`${title}. ${statusText}${reason ? `. ${reason}` : ''}`}
-                  aria-description={details}
-                  style={style}
-                  onClick={() => props.onSelect(session.sessionId)}
-                >
-                  <span className="wb-session-state-mark" aria-hidden="true">{GROUP_ICON[item.group]}</span>
-                  {(() => {
-                    const copy = (
-                      <>
-                        <span className="wb-session-title" title={sessionTitleTooltip(session, title)}>{title}</span>
-                        <span className="wb-session-meta" title={details}>
-                          {kind && kindBadge ? (
-                            <span className={`wb-session-kind is-${kind}`} title={kindBadge.title}>
-                              {kindBadge.label}
-                            </span>
-                          ) : null}
-                          {reason && <span className="wb-session-reason" title={reason}>{reason}</span>}
-                          {(chat || workspace) && (
-                            <span className="wb-session-chat" title={workspace ? workbenchWorkspaceDetail(session, tr) : chat}>
-                              {[workspace, chat].filter(Boolean).join(' · ')}
-                            </span>
-                          )}
-                          {!stacked && identity}
-                          {!chat && !workspace && !agent && !runtime.text && !reason && <span>{session.sessionId}</span>}
-                          {unread ? <span className="wb-unread-dot" role="img" aria-label={unreadReason} /> : null}
-                          <time dateTime={new Date(sessionActivityAt(session)).toISOString()}>
-                            {formatWorkbenchRelativeTime(sessionActivityAt(session), props.now, timeLocale)}
-                          </time>
-                        </span>
-                        {stacked && <span className="wb-session-meta wb-session-extra" title={details}>{identity}</span>}
-                      </>
-                    );
-                    if (!props.chatFollowNavigates || !chatHref) {
-                      return <span className="wb-session-copy">{copy}</span>;
-                    }
-                    return (
-                      <FeishuChatAnchor
-                        className="wb-session-copy wb-session-copy-link"
-                        href={chatHref}
-                        ariaLabel={tr('workbench.row.selectAndOpenChatAria', { title })}
-                        onActivate={() => props.onSelect(session.sessionId)}
-                      >{copy}</FeishuChatAnchor>
-                    );
-                  })()}
-                  {openTerminal ? (
-                    <span className="wb-session-row-actions">
-                      {/* A real anchor, not a scripted open: handing the AppLink
-                          to the browser lets the Feishu client claim it and place
-                          the chat in its own panel, leaving this page untouched.
-                          This is exactly how the Dashboard's own "open chat"
-                          control has always worked. */}
-                      {chatHref ? (
-                        <FeishuChatAnchor
-                          className="wb-session-row-action is-chat"
-                          href={chatHref}
-                          title={tr('workbench.row.openChatTitle')}
-                          ariaLabel={tr('workbench.row.openChatAria', { title })}
-                          // 去飞书看聊天就是看过了；但不动选中态——移动端选中会直接
-                          // 钻进工作区，一次点击给两个目的地。
-                          onActivate={() => props.onSeen?.(session.sessionId)}
-                        >{tr('workbench.row.chat')}</FeishuChatAnchor>
-                      ) : null}
-                      {/* 原「定位」语义不变：让 bot 在原话题里 @ owner，用户通过
-                          消息通知回到话题；写能力与 30 秒冷却也继续沿用。 */}
-                      {isThread && onLocate ? (() => {
-                        const at = locateAt.get(session.sessionId) ?? 0;
-                        const elapsed = Date.now() - at;
-                        const cooling = at > 0 && elapsed < LOCATE_COOLDOWN_MS;
-                        const failure = locateError.get(session.sessionId);
-                        const pending = locatePending.current.has(session.sessionId);
-                        const located = !pending && cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
-                        const seconds = Math.ceil((LOCATE_COOLDOWN_MS - elapsed) / 1000);
-                        const label = pending ? tr('workbench.row.locatingAria')
-                          : failure ? (cooling
-                            ? tr('workbench.row.locateFailedRetry', { error: failure, seconds })
-                            : tr('workbench.row.locateFailed', { error: failure }))
-                          : cooling ? tr('workbench.row.locateSentCooldown', { seconds })
-                          : tr('workbench.row.locateTitle');
-                        return (
-                          <button
-                            type="button"
-                            className={`wb-session-row-action is-locate${located ? ' is-located' : ''}`}
-                            title={label}
-                            aria-label={`${label} — ${title}`}
-                            disabled={pending || cooling}
-                            onClick={event => {
-                              event.stopPropagation();
-                              props.onSeen?.(session.sessionId);
-                              startLocate(session.sessionId);
-                            }}
-                          >{pending ? tr('workbench.row.locating') : located ? tr('workbench.row.located') : cooling && failure ? tr('workbench.row.locateRetryLater') : tr('workbench.row.locate')}</button>
-                        );
-                      })() : null}
-                      {/* 「跳转」是新增的只读入口，仅在服务端已经拿到原生 `omt_`
-                          话题 id 时渲染；不能把 `om_` 路由锚点伪造成原话题链接。 */}
-                      {isThread && session.feishuThreadLink ? (
-                        <FeishuChatAnchor
-                          className="wb-session-row-action is-jump"
-                          href={session.feishuThreadLink}
-                          title={tr('workbench.row.jumpTitle')}
-                          ariaLabel={tr('workbench.row.jumpAria', { title })}
-                          onActivate={() => props.onSeen?.(session.sessionId)}
-                        >{tr('workbench.row.jump')}</FeishuChatAnchor>
-                      ) : null}
-                      {/* 行内只剩「终端」这一个终端入口（产品决策：接管统一走终端
-                          面板标题栏的「接管输入」，那条链路是唯一知道自己真实模式
-                          的地方；行内再摆一个接管捷径只是同一件事的第二条路）。 */}
-                      {(() => {
-                        // 恒可写身份点开就能输入，这里再写「只读」等于说反话；
-                        // 普通身份的「终端」确实是只读打开（面板会把攥着的租约
-                        // 还回去），照旧说清楚。
-                        const label = props.fixedTerminal
-                          ? tr('workbench.row.openWritableTerminalTitle')
-                          : tr('workbench.row.openReadonlyTerminalTitle');
-                        return (
-                          <button
-                            type="button"
-                            className="wb-session-row-action is-terminal"
-                            title={label}
-                            aria-label={`${label} — ${title}`}
-                            disabled={props.terminalBusySessionId === session.sessionId}
-                            onClick={event => {
-                              // The row itself selects; without this the click would
-                              // also bubble and fire a redundant selection.
-                              event.stopPropagation();
-                              openTerminal(session.sessionId);
-                            }}
-                          >{tr('workbench.row.terminal')}</button>
-                        );
-                      })()}
-                    </span>
-                  ) : null}
-                </div>
-              );
+              <WorkbenchSessionItemRow
+                key={item.key}
+                session={session}
+                group={item.group}
+                top={top}
+                height={height}
+                selected={session.sessionId === props.selectedSessionId}
+                unread={unreadIds.has(session.sessionId)}
+                stacked={stacked}
+                showWorkspace={showWorkspace}
+                chatFollowNavigates={chatFollowNavigates}
+                hasOpenTerminal={hasOpenTerminal}
+                fixedTerminal={fixedTerminal}
+                terminalBusy={props.terminalBusySessionId === session.sessionId}
+                hasLocate={hasLocate}
+                locatePending={isLocatePending}
+                locateCoolingSeconds={locateCoolingSeconds}
+                locateJustSent={locateJustSent}
+                locateFailure={locateFailure}
+                timeLocale={timeLocale}
+                uiLocale={dashboardLocale}
+                now={props.now}
+                tr={tr}
+                onSelect={handleSelect}
+                onOpenTerminal={handleOpenTerminal}
+                onSeen={handleSeen}
+                onStartLocate={startLocate}
+              />
+            );
           })}
         </div>
         {matchedCount === 0 ? <p className="wb-session-empty">{tr('workbench.list.empty')}</p> : null}
