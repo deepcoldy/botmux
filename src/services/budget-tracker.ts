@@ -98,8 +98,38 @@ function monthOf(now: Date): string {
   return now.toISOString().slice(0, 7);
 }
 
+function dayOf(now: Date): string {
+  return now.toISOString().slice(0, 10);
+}
+
+function ledgerFileNameForDay(day: string): string {
+  return `usage-${day}.jsonl`;
+}
+
 function freshState(month: string): BudgetState {
   return { month, spentCny: 0, alertedThresholds: [] };
+}
+
+function cloneState(state: BudgetState): BudgetState {
+  return {
+    month: state.month,
+    spentCny: state.spentCny,
+    alertedThresholds: [...state.alertedThresholds],
+    ...(state.untrackedSpendCny !== undefined ? { untrackedSpendCny: state.untrackedSpendCny } : {}),
+    ...(state.ledgerStamp !== undefined ? { ledgerStamp: state.ledgerStamp } : {}),
+  };
+}
+
+function statesEqual(a: BudgetState, b: BudgetState): boolean {
+  if (a.month !== b.month) return false;
+  if (a.spentCny !== b.spentCny) return false;
+  if (a.ledgerStamp !== b.ledgerStamp) return false;
+  if (a.untrackedSpendCny !== b.untrackedSpendCny) return false;
+  if (a.alertedThresholds.length !== b.alertedThresholds.length) return false;
+  for (let i = 0; i < a.alertedThresholds.length; i++) {
+    if (a.alertedThresholds[i] !== b.alertedThresholds[i]) return false;
+  }
+  return true;
 }
 
 function sanitizeAppId(larkAppId: string): string {
@@ -110,12 +140,36 @@ function statePath(dir: string, larkAppId: string): string {
   return join(dir, `budget-state-${sanitizeAppId(larkAppId)}.json`);
 }
 
+/** Historical (prior-day) ledger files are rarely mutated after UTC rollover;
+ *  cache their stat stamps briefly while ALWAYS stat'ing today's file (and any
+ *  explicit occurredAt file) live so external appends stay immediately visible. */
+const HISTORICAL_STAT_TTL_MS = 30_000;
+
 /** Hot-path cache: the admission gate and status reads must not re-parse the
- *  state file on every message. mtime guard picks up external changes
- *  (another daemon process, manual edits) on the next call. */
+ *  state file on every message. Every entry holds the exact on-disk state for
+ *  `stamp`; full stat identity guard picks up external changes (another daemon
+ *  process, atomic replacements, manual edits) on the next call. */
 interface CachedState {
-  mtimeMs: number;
+  stamp: string;
   state: BudgetState;
+}
+interface DirListingCacheEntry {
+  dirStamp: string;
+  scannedWallMs: number;
+  scannedNowMs: number;
+  usageFiles: string[];
+  byMonth: Map<string, string[]>;
+}
+interface LedgerFileStat {
+  name: string;
+  dev: number;
+  ino: number;
+  size: number;
+  stamp: string;
+}
+interface HistoricalFileStat extends LedgerFileStat {
+  checkedWallMs: number;
+  checkedNowMs: number;
 }
 const stateCache = new Map<string, CachedState>();
 const ledgerCache = new Map<string, {
@@ -124,10 +178,150 @@ const ledgerCache = new Map<string, {
   seen: Set<string>;
   spentCny: number;
 }>();
+const dirListingCache = new Map<string, DirListingCacheEntry>();
+const historicalStatCache = new Map<string, HistoricalFileStat>();
 
 export function _resetBudgetTrackerForTest(): void {
   stateCache.clear();
   ledgerCache.clear();
+  dirListingCache.clear();
+  historicalStatCache.clear();
+}
+
+function statIdentity(path: string): string | null {
+  try {
+    const st = statSync(path, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
+function monthFilesFromEntry(entry: DirListingCacheEntry, month: string): string[] {
+  let files = entry.byMonth.get(month);
+  if (!files) {
+    const prefix = `usage-${month}-`;
+    files = entry.usageFiles.filter((f) => f.startsWith(prefix));
+    entry.byMonth.set(month, files);
+  }
+  return files;
+}
+
+function pruneHistoricalCacheForDir(dir: string, liveFiles: Set<string>): void {
+  const dirPrefix = dir.endsWith('/') || dir.endsWith('\\') ? dir : `${dir}/`;
+  const altPrefix = join(dir, 'x').slice(0, -1);
+  for (const fullPath of historicalStatCache.keys()) {
+    const prefix = fullPath.startsWith(altPrefix)
+      ? altPrefix
+      : (fullPath.startsWith(dirPrefix) ? dirPrefix : null);
+    if (!prefix) continue;
+    const rel = fullPath.slice(prefix.length);
+    if (!rel.includes('/') && !rel.includes('\\') && !liveFiles.has(rel)) {
+      historicalStatCache.delete(fullPath);
+    }
+  }
+}
+
+/** Return sorted `usage-${month}-*.jsonl` filenames in `dir`, reusing the
+ *  cached directory listing while `dir`'s stat identity is unchanged and
+ *  within the soft refresh window. Active target files (today / occurredAt)
+ *  absent from the cached listing are probed directly so same-tick creations
+ *  on coarse-mtime filesystems are still discovered immediately. */
+function listMonthLedgerFiles(
+  dir: string,
+  month: string,
+  nowMs: number,
+  wallNowMs: number,
+  probeNames: readonly string[],
+  forceRescan = false,
+): { files: string[]; dirChanged: boolean } {
+  const dirStamp = statIdentity(dir);
+  if (dirStamp === null) {
+    dirListingCache.delete(dir);
+    return { files: [], dirChanged: false };
+  }
+
+  if (!forceRescan) {
+    const cached = dirListingCache.get(dir);
+    if (
+      cached
+      && cached.dirStamp === dirStamp
+      && (wallNowMs - cached.scannedWallMs) < HISTORICAL_STAT_TTL_MS
+      && Math.abs(nowMs - cached.scannedNowMs) < HISTORICAL_STAT_TTL_MS
+    ) {
+      const monthFiles = monthFilesFromEntry(cached, month);
+      let missingProbeAppeared = false;
+      for (const probeName of probeNames) {
+        if (!monthFiles.includes(probeName) && statIdentity(join(dir, probeName)) !== null) {
+          missingProbeAppeared = true;
+          break;
+        }
+      }
+      if (!missingProbeAppeared) {
+        return { files: monthFiles, dirChanged: false };
+      }
+    }
+  }
+
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    dirListingCache.delete(dir);
+    return { files: [], dirChanged: false };
+  }
+  const usageFiles = entries
+    .filter((f) => f.startsWith('usage-') && f.endsWith('.jsonl'))
+    .sort();
+  const entry: DirListingCacheEntry = {
+    dirStamp,
+    scannedWallMs: wallNowMs,
+    scannedNowMs: nowMs,
+    usageFiles,
+    byMonth: new Map(),
+  };
+  dirListingCache.set(dir, entry);
+  pruneHistoricalCacheForDir(dir, new Set(usageFiles));
+  return { files: monthFilesFromEntry(entry, month), dirChanged: true };
+}
+
+function statLedgerFile(
+  dir: string,
+  name: string,
+  isHistorical: boolean,
+  forceRefreshHistory: boolean,
+  nowMs: number,
+  wallNowMs: number,
+): LedgerFileStat {
+  const fullPath = join(dir, name);
+  if (isHistorical && !forceRefreshHistory) {
+    const cached = historicalStatCache.get(fullPath);
+    if (
+      cached
+      && (wallNowMs - cached.checkedWallMs) < HISTORICAL_STAT_TTL_MS
+      && Math.abs(nowMs - cached.checkedNowMs) < HISTORICAL_STAT_TTL_MS
+    ) {
+      return cached;
+    }
+  }
+  const st = statSync(fullPath);
+  const stat: LedgerFileStat = {
+    name,
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    stamp: `${name}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`,
+  };
+  if (isHistorical) {
+    historicalStatCache.set(fullPath, {
+      ...stat,
+      checkedWallMs: wallNowMs,
+      checkedNowMs: nowMs,
+    });
+  } else {
+    historicalStatCache.delete(fullPath);
+  }
+  return stat;
 }
 
 function normalizeState(parsed: unknown, month: string): BudgetState | null {
@@ -149,37 +343,76 @@ function normalizeState(parsed: unknown, month: string): BudgetState | null {
     ...(typeof p.ledgerStamp === 'string' ? { ledgerStamp: p.ledgerStamp } : {}) };
 }
 
-/** Replay current-month ledger rows, including writes missed by the sink. */
-function rebuildBudgetStateFromLedger(dir: string, larkAppId: string, month: string): BudgetState {
+interface RebuildOpts {
+  expectedStamp?: string;
+  forceRefreshHistory?: boolean;
+  occurredAt?: Date;
+}
+
+/** Replay current-month ledger rows, including writes missed by the sink.
+ *  Returns `null` when `opts.expectedStamp` is provided and matches the
+ *  current ledger stamp (fast-path: zero JSONL reads). */
+function rebuildBudgetStateFromLedger(
+  dir: string,
+  larkAppId: string,
+  month: string,
+  now: Date,
+  opts: RebuildOpts = {},
+): BudgetState | null {
   const state = freshState(month);
-  let files: string[];
-  try {
-    files = readdirSync(dir).filter((f) => f.startsWith(`usage-${month}-`) && f.endsWith('.jsonl'));
-  } catch {
-    return state;
-  }
-  files.sort();
-  const stats = files.map(name => {
-    const st = statSync(join(dir, name));
-    return {name, st, stamp: `${name}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`};
+  const nowMs = now.getTime();
+  const wallNowMs = Date.now();
+  const todayFile = ledgerFileNameForDay(dayOf(now));
+  const occurredFile = opts.occurredAt && monthOf(opts.occurredAt) === month
+    ? ledgerFileNameForDay(dayOf(opts.occurredAt))
+    : undefined;
+  const probeNames = occurredFile && occurredFile !== todayFile
+    ? [todayFile, occurredFile]
+    : [todayFile];
+
+  let listing = listMonthLedgerFiles(dir, month, nowMs, wallNowMs, probeNames, false);
+  if (!listing.files.length) return state;
+
+  let stats: LedgerFileStat[];
+  const statAll = (files: string[], refreshHistory: boolean): LedgerFileStat[] => files.map((name) => {
+    const isHistorical = name < todayFile && name !== occurredFile;
+    return statLedgerFile(dir, name, isHistorical, refreshHistory, nowMs, wallNowMs);
   });
-  if (!files.length) return state;
-  state.ledgerStamp = stats.map(f => f.stamp).join('|');
+
+  try {
+    stats = statAll(listing.files, Boolean(opts.forceRefreshHistory || listing.dirChanged));
+  } catch (err: any) {
+    if (!listing.dirChanged && err?.code === 'ENOENT') {
+      // A cached file disappeared before stat; invalidate and rescan once.
+      listing = listMonthLedgerFiles(dir, month, nowMs, wallNowMs, probeNames, true);
+      if (!listing.files.length) return state;
+      stats = statAll(listing.files, true);
+    } else {
+      throw err;
+    }
+  }
+
+  const computedStamp = stats.map((f) => f.stamp).join('|');
+  if (opts.expectedStamp !== undefined && computedStamp === opts.expectedStamp) {
+    return null;
+  }
+
+  state.ledgerStamp = computedStamp;
   const key = statePath(dir, larkAppId);
   let cached = ledgerCache.get(key);
-  const byName = new Map(stats.map(f => [f.name, f]));
+  const byName = new Map(stats.map((f) => [f.name, f]));
   if (!cached || cached.month !== month || [...cached.files].some(([name, prior]) => {
     const file = byName.get(name);
-    return !file || file.st.dev !== prior.dev || file.st.ino !== prior.ino
-      || (file.stamp !== prior.stamp && file.st.size <= prior.size);
+    return !file || file.dev !== prior.dev || file.ino !== prior.ino
+      || (file.stamp !== prior.stamp && file.size <= prior.size);
   })) {
-    cached = {month, files: new Map(), seen: new Set(), spentCny: 0};
+    cached = { month, files: new Map(), seen: new Set(), spentCny: 0 };
   }
   const ledger = cached;
-  for (const {name, st, stamp} of stats) {
+  for (const { name, dev, ino, size, stamp } of stats) {
     const prior = ledger.files.get(name);
     if (prior?.stamp === stamp) continue;
-    const scan = scanJsonlFromOffset(join(dir, name), prior?.offset ?? 0, {endOffset: st.size, onLine(line) {
+    const scan = scanJsonlFromOffset(join(dir, name), prior?.offset ?? 0, { endOffset: size, onLine(line) {
       if (!line.includes(larkAppId)) return;
       try {
         const rec = JSON.parse(line);
@@ -194,42 +427,80 @@ function rebuildBudgetStateFromLedger(dir: string, larkAppId: string, month: str
           ledger.spentCny += rec.costCny;
         }
       } catch { /* skip malformed lines */ }
-    }});
+    } });
     if (!scan) {
       ledgerCache.delete(key);
       throw new Error(`Could not read budget ledger ${name}`);
     }
-    ledger.files.set(name, {stamp, dev: st.dev, ino: st.ino, size: st.size, offset: scan.newOffset});
+    ledger.files.set(name, { stamp, dev, ino, size, offset: scan.newOffset });
   }
   ledgerCache.set(key, ledger);
   state.spentCny = ledger.spentCny;
   return state;
 }
 
-function reconcileLedger(dir: string, larkAppId: string, month: string, state: BudgetState): BudgetState {
-  const ledger = rebuildBudgetStateFromLedger(dir, larkAppId, month);
-  if (ledger.ledgerStamp !== undefined && ledger.ledgerStamp !== state.ledgerStamp) {
-    state = { ...state, spentCny: ledger.spentCny + (state.untrackedSpendCny ?? 0), ledgerStamp: ledger.ledgerStamp };
-    persistState(dir, larkAppId, state);
+interface ReconcileOpts {
+  deferPersist?: boolean;
+  forceRefreshHistory?: boolean;
+  occurredAt?: Date;
+}
+
+function reconcileLedger(
+  dir: string,
+  larkAppId: string,
+  month: string,
+  now: Date,
+  state: BudgetState,
+  opts: ReconcileOpts = {},
+): BudgetState {
+  const ledger = rebuildBudgetStateFromLedger(dir, larkAppId, month, now, {
+    expectedStamp: state.ledgerStamp,
+    forceRefreshHistory: opts.forceRefreshHistory,
+    occurredAt: opts.occurredAt,
+  });
+  if (ledger && ledger.ledgerStamp !== undefined && ledger.ledgerStamp !== state.ledgerStamp) {
+    state = {
+      ...cloneState(state),
+      spentCny: ledger.spentCny + (state.untrackedSpendCny ?? 0),
+      ledgerStamp: ledger.ledgerStamp,
+    };
+    if (!opts.deferPersist) {
+      persistState(dir, larkAppId, state);
+    }
   }
   return state;
 }
 
-function loadState(dir: string, larkAppId: string, month: string): BudgetState {
-  const path = statePath(dir, larkAppId);
-  let fileMtime: number | null = null;
-  try {
-    fileMtime = statSync(path).mtimeMs;
-  } catch {
-    fileMtime = null;
-  }
+interface LoadedState {
+  state: BudgetState;
+  /** Exact state currently persisted on disk for `month`, or `null` when no
+   *  matching current-month state file exists on disk yet. */
+  diskState: BudgetState | null;
+}
 
-  if (fileMtime !== null) {
+function loadStateInternal(
+  dir: string,
+  larkAppId: string,
+  month: string,
+  now: Date,
+  opts: { deferPersist?: boolean; occurredAt?: Date } = {},
+): LoadedState {
+  const path = statePath(dir, larkAppId);
+  const fileStamp = statIdentity(path);
+
+  if (fileStamp !== null) {
     const cached = stateCache.get(path);
-    if (cached && cached.mtimeMs === fileMtime) {
+    if (cached && cached.stamp === fileStamp) {
       // Cache hit — still apply lazy rollover on the way out.
-      return reconcileLedger(dir, larkAppId, month,
-        cached.state.month === month ? cached.state : freshState(month));
+      const sameMonth = cached.state.month === month;
+      const base = sameMonth ? cloneState(cached.state) : freshState(month);
+      const diskState = sameMonth ? cached.state : null;
+      const reconciled = reconcileLedger(dir, larkAppId, month, now, base, {
+        deferPersist: opts.deferPersist,
+        forceRefreshHistory: false,
+        occurredAt: opts.occurredAt,
+      });
+      return { state: reconciled, diskState };
     }
     // A corrupt or wrongly-shaped state file is quarantined rather than
     // treated as a zero-spend month: returning a fresh state here used to let
@@ -239,30 +510,60 @@ function loadState(dir: string, larkAppId: string, month: string): BudgetState {
       validate: (v): v is unknown => normalizeState(v, month) !== null,
       label: 'budget-tracker',
     });
-    const state = parsed === undefined ? null : normalizeState(parsed, month);
-    if (state) {
-      stateCache.set(path, { mtimeMs: fileMtime, state });
-      return reconcileLedger(dir, larkAppId, month, state);
+    const rawMonth = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).month
+      : undefined;
+    const persisted = typeof rawMonth === 'string' ? normalizeState(parsed, rawMonth) : null;
+    if (persisted) {
+      stateCache.set(path, { stamp: fileStamp, state: cloneState(persisted) });
+      const sameMonth = persisted.month === month;
+      const base = sameMonth ? cloneState(persisted) : freshState(month);
+      const diskState = sameMonth ? stateCache.get(path)!.state : null;
+      const reconciled = reconcileLedger(dir, larkAppId, month, now, base, {
+        deferPersist: opts.deferPersist,
+        forceRefreshHistory: true,
+        occurredAt: opts.occurredAt,
+      });
+      return { state: reconciled, diskState };
     }
   }
   // State file missing, externally deleted, or just quarantined: rebuild once
   // from the current month's ledger so a lost state file doesn't lose the
   // month's accumulated spend.
-  const rebuilt = rebuildBudgetStateFromLedger(dir, larkAppId, month);
-  if (rebuilt.spentCny > 0) persistState(dir, larkAppId, rebuilt);
-  return rebuilt;
+  const rebuilt = rebuildBudgetStateFromLedger(dir, larkAppId, month, now, {
+    forceRefreshHistory: true,
+    occurredAt: opts.occurredAt,
+  }) ?? freshState(month);
+  if (!opts.deferPersist && rebuilt.spentCny > 0) persistState(dir, larkAppId, rebuilt);
+  return { state: rebuilt, diskState: null };
+}
+
+function loadState(dir: string, larkAppId: string, month: string, now: Date): BudgetState {
+  return loadStateInternal(dir, larkAppId, month, now, { deferPersist: false }).state;
 }
 
 function persistState(dir: string, larkAppId: string, state: BudgetState): void {
   mkdirSync(dir, { recursive: true });
   const target = statePath(dir, larkAppId);
+  const cachedDir = dirListingCache.get(dir);
+  const preDirStamp = cachedDir ? statIdentity(dir) : null;
   // atomicWriteFileSync: temp+rename keeps a crash from truncating state, and
   // its unique tmp name keeps concurrent daemons from stomping each other's
   // (same scheme as the ledger's state-<appId>.json).
   atomicWriteFileSync(target, JSON.stringify(state), { followTargetSymlink: false });
-  try {
-    stateCache.set(target, { mtimeMs: statSync(target).mtimeMs, state });
-  } catch { /* mtime refresh is best-effort */ }
+  const postFileStamp = statIdentity(target);
+  if (postFileStamp !== null) {
+    stateCache.set(target, { stamp: postFileStamp, state: cloneState(state) });
+  } else {
+    stateCache.delete(target);
+  }
+  // Our own temp+rename bumps `dir` mtime/ctime without changing `usage-*.jsonl`
+  // entries; advance the cached dir stamp when nothing else touched `dir` before
+  // our write so subsequent calls do not trigger a redundant readdirSync.
+  if (cachedDir && preDirStamp !== null && cachedDir.dirStamp === preDirStamp) {
+    const postDirStamp = statIdentity(dir);
+    if (postDirStamp !== null) cachedDir.dirStamp = postDirStamp;
+  }
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
@@ -298,14 +599,17 @@ export function trackBudgetSpend(
   try {
     if (!larkAppId || typeof larkAppId !== 'string') return null;
     if (!Number.isFinite(costCny)) return null;
-    const { dir, month, budget } = resolveOpts(opts);
+    const { now, dir, month, budget } = resolveOpts(opts);
     // Late ledger entries belong to their event month, never to today's budget.
     if (opts?.occurredAt && monthOf(opts.occurredAt) !== month) return null;
 
-    const state = loadState(dir, larkAppId, month);
+    const { state, diskState } = loadStateInternal(dir, larkAppId, month, now, {
+      deferPersist: true,
+      occurredAt: opts?.occurredAt,
+    });
     state.month = month;
     // Ledger sinks run after append. Reconciliation already includes this ID.
-    if (!opts?.recordId) {
+    if (!opts?.recordId && costCny !== 0) {
       state.spentCny += costCny;
       state.untrackedSpendCny = (state.untrackedSpendCny ?? 0) + costCny;
     }
@@ -334,7 +638,9 @@ export function trackBudgetSpend(
       }
     }
 
-    persistState(dir, larkAppId, state);
+    if (!diskState || !statesEqual(state, diskState)) {
+      persistState(dir, larkAppId, state);
+    }
     return alert;
   } catch (err: any) {
     logger.warn(`budget-tracker: trackBudgetSpend failed for ${larkAppId}: ${err?.message ?? err}`);
@@ -348,8 +654,8 @@ export function trackBudgetSpend(
 export function getBudgetStatus(larkAppId: string, opts?: BudgetTrackerOpts): BudgetStatus | null {
   try {
     if (!larkAppId || typeof larkAppId !== 'string') return null;
-    const { dir, month, budget } = resolveOpts(opts);
-    const state = loadState(dir, larkAppId, month);
+    const { now, dir, month, budget } = resolveOpts(opts);
+    const state = loadState(dir, larkAppId, month, now);
     if (!budget && state.spentCny <= 0) return null;
 
     const status: BudgetStatus = {
@@ -381,8 +687,8 @@ export function isBudgetHardStopped(larkAppId: string, opts?: BudgetTrackerOpts)
     if (!larkAppId || typeof larkAppId !== 'string') return false;
     const budget = opts?.budget ?? null;
     if (!budget || budget.hardStop !== true || !(budget.monthlyCny > 0)) return false;
-    const { dir, month } = resolveOpts(opts);
-    const state = loadState(dir, larkAppId, month);
+    const { now, dir, month } = resolveOpts(opts);
+    const state = loadState(dir, larkAppId, month, now);
     if (state.month !== month) return false; // rolled over before we persisted
     return state.spentCny >= budget.monthlyCny;
   } catch {
