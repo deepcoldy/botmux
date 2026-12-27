@@ -30,6 +30,12 @@ export type ControlledWorkerMessage = { type: string; sessionContract?: WorkerCo
 const eventScope = new AsyncLocalStorage<SessionEventAdmission>();
 const controllers = new WeakMap<DaemonSession, SessionController>();
 
+class IngestRejectRollback extends Error {
+  constructor(readonly admission: Extract<SessionEventAdmission, { kind: 'reject' }>) {
+    super(admission.reason);
+  }
+}
+
 export { sessionContractsEnabled } from '../services/session-contract.js';
 
 /** Canonical state lives in the contract store. Old flags are a compatible
@@ -70,7 +76,11 @@ export class SessionController {
   /** Detach after the owner object is reused for another session. The
    * controller keeps serving reads for its own contract via the store, but
    * late IPC callbacks can no longer write through onto the replacement. */
-  detach(): void { this.detached = true; this.deferredRuntimeAssignments.clear(); }
+  detach(): void {
+    this.detached = true;
+    this.deferredRuntimeAssignments.clear();
+    this.appliedContinuationFailureEffects.clear();
+  }
   refresh(): void {
     if (!this.ownerMatchesRef()) return;
     const state = this.store.read(this.ref)!;
@@ -79,12 +89,28 @@ export class SessionController {
     this.ds.session.status = state.lifecycle === 'closed' ? 'closed' : 'active';
     if (state.lifecycle === 'closed') this.deferredRuntimeAssignments.clear();
     else if (state.lifecycle === 'active' && !state.activeOperationId) {
-      const pending = [...this.deferredRuntimeAssignments.values()];
+      const pending = [...this.deferredRuntimeAssignments.entries()];
       this.deferredRuntimeAssignments.clear();
-      for (const retry of pending) queueMicrotask(retry);
+      const scheduledWorker = state.worker;
+      for (const [bindingId, retry] of pending) {
+        queueMicrotask(() => {
+          if (!this.ownerMatchesRef() || this.abortedBindings.has(bindingId)) return;
+          const current = this.store.read(this.ref);
+          if (!current || current.lifecycle !== 'active' || current.activeOperationId) return;
+          if (scheduledWorker && !sameWorker(current.worker, scheduledWorker)) return;
+          const binding = this.store.binding(this.ref, bindingId);
+          if (binding && ['stopped', 'retiring'].includes(binding.phase)) return;
+          retry();
+        });
+      }
     }
   }
   deferRuntimeAssignment(bindingId: string, retry: () => void): void {
+    if (!this.ownerMatchesRef() || this.abortedBindings.has(bindingId)) return;
+    const state = this.store.read(this.ref);
+    if (!state || state.lifecycle === 'closed') return;
+    const binding = this.store.binding(this.ref, bindingId);
+    if (binding && ['stopped', 'retiring'].includes(binding.phase)) return;
     this.deferredRuntimeAssignments.set(bindingId, retry);
   }
   flushPrimary(): Promise<void> {
@@ -107,14 +133,20 @@ export class SessionController {
     this.primaryQueue = pending; return pending;
   }
   async deliverContinuationFailure(execution: ExecutionRef, errorCode: string, deliver: () => Promise<void>): Promise<void> {
-    const key = execution.executionId;
+    if (!this.ownerMatchesRef()) throw new Error('execution_continuation_failure_unproven');
+    const current = this.store.execution(this.ref, execution.executionId);
+    if (!sameExecution(current?.ref, execution) || current?.terminal?.status !== 'failed' || current.terminal.errorCode !== errorCode) {
+      throw new Error('execution_continuation_failure_unproven');
+    }
+    const key = `${execution.executionId}\0${errorCode}`;
     const existing = this.continuationFailureEffects.get(key);
     if (existing) return existing;
     const pending = (async () => {
       if (!this.store.continuationFailureDelivered(this.ref, execution, errorCode)) {
         if (!this.appliedContinuationFailureEffects.has(key)) {
+          if (!this.ownerMatchesRef()) throw new Error('execution_continuation_failure_unproven');
           await deliver();
-          this.appliedContinuationFailureEffects.add(key);
+          if (this.ownerMatchesRef()) this.appliedContinuationFailureEffects.add(key);
         }
         this.store.confirmContinuationFailureDelivery(this.ref, execution, errorCode);
         this.refresh();
@@ -129,7 +161,9 @@ export class SessionController {
   bindWorker(generation: number): SessionContractBootstrap {
     const previous = this.store.read(this.ref)?.worker;
     const worker = previous?.generation === generation ? previous : { workerId: randomUUID(), generation };
-    this.store.bindWorker(this.ref, worker); this.refresh(); return { version: 2, session: this.ref, worker, executionContinuations: true, executionContinuationFailures: true,
+    this.store.bindWorker(this.ref, worker);
+    if (!sameWorker(previous, worker)) this.deferredRuntimeAssignments.clear();
+    this.refresh(); return { version: 2, session: this.ref, worker, executionContinuations: true, executionContinuationFailures: true,
       executions: this.store.executions(this.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) };
   }
   private executionContinuationSupported(): boolean {
@@ -139,8 +173,14 @@ export class SessionController {
       && (TRAEX_CONTINUATION_BACKENDS as readonly string[]).includes(cfg.backendType);
   }
   reserveBinding(bindingId: string, worker: WorkerRef, continuation?: RuntimeExecutionContinuation): RuntimeRef {
+    if (this.abortedBindings.has(bindingId)) throw new Error('runtime_reservation_abandoned');
     const state = this.store.read(this.ref)!;
     if (!sameWorker(state.worker, worker)) throw new Error('stale_runtime_registration');
+    const existing = this.store.binding(this.ref, bindingId);
+    if (existing) {
+      if (!this.store.bindingProducer(this.ref, bindingId, worker)) throw new Error('runtime_binding_producer_mismatch');
+      if (!existing.identity && ['stopped', 'retiring'].includes(existing.phase)) throw new Error('runtime_reservation_abandoned');
+    }
     if (continuation && !this.executionContinuationSupported()) {
       throw new Error('execution_continuation_not_supported');
     }
@@ -277,9 +317,11 @@ export class SessionController {
     // Remember the worker's no-spawn evidence before a fallible durable write,
     // so an older reservation await cannot release a contradictory permit.
     this.abortedBindings.add(bindingId);
+    this.deferredRuntimeAssignments.delete(bindingId);
     this.store.atomic(() => {
       this.store.apply(this.ref, { type: 'runtime_lost', runtime: runtime.ref, confirmed: true, reason }, eventId);
       this.store.discardDeferred(this.ref, bindingId);
+      this.store.rejectExecutionContinuation(this.ref, bindingId);
     });
     this.refresh(); return true;
   }
@@ -293,7 +335,10 @@ export class SessionController {
     const source = this.store.binding(this.ref, bindingId); if (!source) return undefined;
     const current = this.store.runtime(this.ref);
     const owner = this.store.read(this.ref)?.worker;
-    if (!source.identity && owner && this.store.bindingProducer(this.ref, bindingId, owner)) return { version: 2, runtime: source.ref };
+    if (!source.identity) {
+      if (this.abortedBindings.has(bindingId) || ['stopped', 'retiring'].includes(source.phase)) return undefined;
+      return owner && this.store.bindingProducer(this.ref, bindingId, owner) ? { version: 2, runtime: source.ref } : undefined;
+    }
     if (sameRuntime(source.ref, current?.ref)) return { version: 2, runtime: source.ref };
     const execution = turnId ? this.store.executions(this.ref, turnId, dispatchAttempt)[0] : undefined;
     // A re-attach keeps the runtime ref but advances its worker; that record is
@@ -536,7 +581,19 @@ export class SessionController {
   }
   ingest(message: ControlledWorkerMessage, channel: WorkerRef, recoveredOrigin?: SessionEventContext,
     options?: { suppressOutputProjection?: boolean }): SessionEventAdmission {
-    return this.store.atomic(() => this.ingestInside(message, channel, recoveredOrigin, options?.suppressOutputProjection === true));
+    try {
+      return this.store.atomic(() => {
+        const admission = this.ingestInside(message, channel, recoveredOrigin, options?.suppressOutputProjection === true);
+        if (admission.kind === 'reject') throw new IngestRejectRollback(admission);
+        return admission;
+      });
+    } catch (error) {
+      if (error instanceof IngestRejectRollback) {
+        this.refresh();
+        return error.admission;
+      }
+      throw error;
+    }
   }
   /**
    * A Codex App recovery publication can name a predecessor-worker attempt
@@ -597,7 +654,7 @@ export class SessionController {
         // A start that never bound can still report why it failed; that report
         // is worker-scoped and must outlive the released reservation.
         const failureReport = message.type === 'error' || message.type === 'worker_error' || (message.type === 'restart_result' && message.status !== 'succeeded');
-        if (!runtime.identity && !failureReport && ['stopped', 'retiring'].includes(runtime.phase)) return { kind: 'reject', reason: 'runtime_reservation_abandoned' };
+        if (!runtime.identity && !failureReport && (this.abortedBindings.has(context.bindingId) || ['stopped', 'retiring'].includes(runtime.phase))) return { kind: 'reject', reason: 'runtime_reservation_abandoned' };
         if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'persistent_backend_target_ack', 'queued_activation_submitted'].includes(message.type))) {
           this.store.deferEvent(this.ref, context.bindingId, context.eventId, context.sequence, message);
           return { kind: 'defer', bindingId: context.bindingId };
