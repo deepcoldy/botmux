@@ -11,7 +11,10 @@ import {
 import { SettingsPage, parseSettings } from '../src/dashboard/web/settings-page.js';
 import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from '../src/core/personal-substitute-config.js';
+import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  normalizePersonalSubstituteConfig,
+} from '../src/core/personal-substitute-config.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1541,11 +1544,47 @@ it('adds a second time window and promotes it after removing the first', async (
   const activeHours = { enabled: true, start: '12:00', end: '14:00' };
   const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
   const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  const toggle = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-weekend-all-day' }).props;
+  expect(toggle().checked).toBe(false);
+  await act(async () => toggle().onChange({ currentTarget: { checked: true } }));
   await act(async () => field('personal-hours-add').onClick());
   expect(field('personal-substitute-save').disabled).toBe(true);
   await act(async () => field('personal-hours-start-1').onChange({ currentTarget: { value: '22:00' } }));
   await act(async () => field('personal-hours-end-1').onChange({ currentTarget: { value: '10:30' } }));
   await act(async () => field('personal-hours-remove-0').onClick());
   await act(async () => field('personal-substitute-save').onClick());
-  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { enabled: true, start: '22:00', end: '10:30' } }));
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { enabled: true, weekendAllDay: true, start: '22:00', end: '10:30' } }));
+});
+
+it('clears the saved state after a weekend toggle is persisted alongside extra windows', async () => {
+  const activeHours = {
+    enabled: true,
+    start: '12:00',
+    end: '14:00',
+    additional: [{ start: '18:00', end: '19:00' }],
+  };
+  const { renderer, onSave, onMigrationComplete } = await mountEditor(value({
+    revision: 'r1',
+    enabled: true,
+    targets: [{ openId: 'ou_owner' }],
+    activeHours,
+  }));
+  const toggle = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-weekend-all-day' }).props;
+  const saveButton = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props;
+  await act(async () => toggle().onChange({ currentTarget: { checked: true } }));
+  expect(saveButton()['data-save-state']).toBe('dirty');
+  await act(async () => saveButton().onClick());
+
+  const persisted = normalizePersonalSubstituteConfig(onSave.mock.calls[0]![0], { strict: false })!;
+  const next = value({ ...persisted, revision: 'r2' });
+  await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+    value: next,
+    disabled: false,
+    saving: false,
+    onSave,
+    onMigrationComplete,
+  })));
+
+  expect(saveButton()['data-save-state']).toBe('saved');
+  expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
 });
