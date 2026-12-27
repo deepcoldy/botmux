@@ -9,7 +9,6 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   constants,
   fchmodSync,
@@ -23,6 +22,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
   writeSync,
@@ -68,6 +68,12 @@ const CREATE_FLAGS =
   (constants.O_NOFOLLOW ?? 0);
 const DIRECTORY_FLAGS = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 const BUFFER_BYTES = 64 * 1024;
+const MAX_SMALL_METADATA_BYTES = 1 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+const MAX_PROJECTION_BYTES = 64 * 1024 * 1024;
+const MAX_JOURNAL_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_TREE_DEPTH = 64;
+const ARCHIVE_RAW_PREFIX_DEPTH = 3;
 const MANIFEST_FILE = 'manifest.json';
 const COMMIT_FILE = 'COMMITTED';
 const STAGING_PREFIX = '.staging-v2-run-archive-';
@@ -203,7 +209,7 @@ function assertPathInside(parent: string, child: string, label: string): void {
   }
 }
 
-function assertPlainDirectory(path: string, label: string): void {
+function openVerifiedDirectoryFd(path: string, label: string): number {
   let stat;
   try { stat = lstatSync(path); }
   catch (err) {
@@ -212,11 +218,38 @@ function assertPlainDirectory(path: string, label: string): void {
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     fail('UNSAFE_DIRECTORY', `${label} must be a real directory, not a symlink/special entry: ${path}`);
   }
-  const fd = openSync(path, DIRECTORY_FLAGS);
+  let fd: number;
+  try {
+    fd = openSync(path, DIRECTORY_FLAGS);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'ENOTDIR') {
+      fail('UNSAFE_DIRECTORY', `${label} must be a real directory, not a symlink/special entry: ${path}`);
+    }
+    throw err;
+  }
   try {
     const opened = fstatSync(fd);
     if (!opened.isDirectory() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
       fail('DIRECTORY_RACED', `${label} changed while opening: ${path}`);
+    }
+    return fd;
+  } catch (err) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
+function assertPlainDirectory(path: string, label: string): void {
+  const fd = openVerifiedDirectoryFd(path, label);
+  closeSync(fd);
+}
+
+function fchmodPlainDirectory(path: string, mode: number, label: string): void {
+  const fd = openVerifiedDirectoryFd(path, label);
+  try {
+    if (process.platform !== 'win32') {
+      fchmodSync(fd, mode);
     }
   } finally {
     closeSync(fd);
@@ -225,8 +258,7 @@ function assertPlainDirectory(path: string, label: string): void {
 
 function ensurePrivateDirectory(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
-  assertPlainDirectory(path, 'archive directory');
-  chmodSync(path, 0o700);
+  fchmodPlainDirectory(path, 0o700, 'archive directory');
 }
 
 /**
@@ -236,9 +268,12 @@ function ensurePrivateDirectory(path: string): void {
  */
 function ensurePrivateArchiveBase(path: string): void {
   const created = mkdirSync(path, { recursive: true, mode: 0o700 });
-  assertPlainDirectory(path, 'archive base directory');
-  if (created !== undefined) chmodSync(path, 0o700);
-  else assertPrivateMode(path, 0o700, 'archive base directory');
+  if (created !== undefined) {
+    fchmodPlainDirectory(path, 0o700, 'archive base directory');
+  } else {
+    assertPlainDirectory(path, 'archive base directory');
+    assertPrivateMode(path, 0o700, 'archive base directory');
+  }
 }
 
 /**
@@ -259,26 +294,35 @@ function assertPrivateMode(path: string, wanted: number, label: string): void {
   if (mode !== wanted) fail('ARCHIVE_MODE_MISMATCH', `${label} ${path} mode=${mode.toString(8)}, expected ${wanted.toString(8)}`);
 }
 
-function readSecureFile(path: string): Buffer {
+function readSecureFile(path: string, maxBytes: number): Buffer {
   const before = lstatSync(path);
   if (before.isSymbolicLink() || !before.isFile()) {
     fail('UNSAFE_SOURCE_ENTRY', `expected regular file: ${path}`);
   }
   if (before.nlink !== 1) fail('SOURCE_HARDLINK', `hard-linked source file is not archive-safe: ${path}`);
+  if (before.size > maxBytes) {
+    fail('ARCHIVE_FILE_TOO_LARGE', `file ${path} exceeds ${maxBytes}-byte limit (${before.size} bytes)`);
+  }
   const fd = openSync(path, READ_FLAGS);
   try {
     const opened = fstatSync(fd);
     if (
       !opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
     ) fail('SOURCE_FILE_RACED', `source file changed while opening: ${path}`);
+    if (opened.size > maxBytes) {
+      fail('ARCHIVE_FILE_TOO_LARGE', `file ${path} exceeds ${maxBytes}-byte limit (${opened.size} bytes)`);
+    }
     const chunks: Buffer[] = [];
     const buffer = Buffer.alloc(BUFFER_BYTES);
     let total = 0;
     while (true) {
       const count = readSync(fd, buffer, 0, buffer.length, null);
       if (count === 0) break;
-      chunks.push(Buffer.from(buffer.subarray(0, count)));
       total += count;
+      if (total > maxBytes) {
+        fail('ARCHIVE_FILE_TOO_LARGE', `file ${path} exceeded ${maxBytes}-byte limit while reading`);
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, count)));
     }
     const after = fstatSync(fd);
     if (
@@ -355,9 +399,11 @@ function copyRegularFileSecure(copy: SourceCopy, payloadRoot: string): void {
   }
   if (before.nlink !== 1) fail('SOURCE_HARDLINK', `hard-linked source file is not archive-safe: ${copy.sourcePath}`);
 
-  const sourceFd = openSync(copy.sourcePath, READ_FLAGS);
-  const destinationFd = openSync(destination, CREATE_FLAGS, 0o600);
+  let sourceFd: number | undefined;
+  let destinationFd: number | undefined;
   try {
+    sourceFd = openSync(copy.sourcePath, READ_FLAGS);
+    destinationFd = openSync(destination, CREATE_FLAGS, 0o600);
     fchmodSync(destinationFd, 0o600);
     const opened = fstatSync(sourceFd);
     if (
@@ -389,8 +435,12 @@ function copyRegularFileSecure(copy: SourceCopy, payloadRoot: string): void {
       fail('SOURCE_CHANGED_DURING_ARCHIVE', `source bytes changed after first capture: ${copy.sourcePath}`);
     }
   } finally {
-    closeSync(sourceFd);
-    closeSync(destinationFd);
+    if (sourceFd !== undefined) {
+      try { closeSync(sourceFd); } catch { /* best effort */ }
+    }
+    if (destinationFd !== undefined) {
+      try { closeSync(destinationFd); } catch { /* best effort */ }
+    }
   }
 }
 
@@ -399,7 +449,10 @@ function captureDirectoryTree(root: string): CapturedTree {
   const directories: string[] = [];
   const files: CapturedTree['files'] = [];
 
-  const visit = (directory: string, relativeDirectory: string): void => {
+  const visit = (directory: string, relativeDirectory: string, depth: number): void => {
+    if (depth > MAX_TREE_DEPTH) {
+      fail('ARCHIVE_TREE_DEPTH_EXCEEDED', `source directory nesting exceeds ${MAX_TREE_DEPTH} levels: ${directory}`);
+    }
     assertPlainDirectory(directory, 'source tree directory');
     const entries = readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
@@ -413,7 +466,7 @@ function captureDirectoryTree(root: string): CapturedTree {
       if (stat.isSymbolicLink()) fail('SOURCE_SYMLINK', `symlinks are forbidden in the archive source: ${absolute}`);
       if (stat.isDirectory()) {
         directories.push(relativePath);
-        visit(absolute, relativePath);
+        visit(absolute, relativePath, depth + 1);
         continue;
       }
       if (!stat.isFile()) fail('SOURCE_SPECIAL_ENTRY', `special filesystem entry is forbidden: ${absolute}`);
@@ -422,7 +475,7 @@ function captureDirectoryTree(root: string): CapturedTree {
       files.push({ relativePath, sourcePath: absolute, ...hashed });
     }
   };
-  visit(root, '');
+  visit(root, '', ARCHIVE_RAW_PREFIX_DEPTH);
   directories.sort();
   files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   return { directories, files };
@@ -443,40 +496,114 @@ function treeDigest(tree: CapturedTree): string {
   }));
 }
 
-function strictReadJournal(runDir: string, runId: string): WorkflowEvent[] {
+function strictCountJournalEvents(runDir: string, runId: string): number {
   const path = join(runDir, 'events.ndjson');
-  const raw = readSecureFile(path).toString('utf-8');
-  if (!raw.endsWith('\n')) {
-    fail('TORN_EVENT_LOG', `${path} has no final newline (possible partial append)`);
+  const before = lstatSync(path);
+  if (before.isSymbolicLink() || !before.isFile()) {
+    fail('UNSAFE_SOURCE_ENTRY', `expected regular file: ${path}`);
   }
-  const events: WorkflowEvent[] = [];
-  let lineNumber = 0;
-  const lines = raw.split('\n');
-  lines.pop(); // exactly one final empty segment is required above
-  for (const line of lines) {
-    lineNumber++;
-    if (!line) fail('CORRUPT_EVENT_LOG', `${path}:${lineNumber}: blank journal line`);
-    let value: unknown;
-    try { value = JSON.parse(line); }
-    catch (err) {
-      fail('CORRUPT_EVENT_LOG', `${path}:${lineNumber}: ${err instanceof Error ? err.message : String(err)}`);
+  if (before.nlink !== 1) fail('SOURCE_HARDLINK', `hard-linked source file is not archive-safe: ${path}`);
+
+  const fd = openSync(path, READ_FLAGS);
+  try {
+    const opened = fstatSync(fd);
+    if (
+      !opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
+    ) fail('SOURCE_FILE_RACED', `source file changed while opening: ${path}`);
+
+    const buffer = Buffer.alloc(BUFFER_BYTES);
+    const lineChunks: Buffer[] = [];
+    let lineBytes = 0;
+    let lineNumber = 0;
+    let eventCount = 0;
+    let totalBytes = 0;
+    let lastByte = -1;
+
+    const validateLine = (lineBuf: Buffer): void => {
+      lineNumber++;
+      if (lineBuf.length === 0) {
+        fail('CORRUPT_EVENT_LOG', `${path}:${lineNumber}: blank journal line`);
+      }
+      const line = lineBuf.toString('utf-8');
+      let value: unknown;
+      try { value = JSON.parse(line); }
+      catch (err) {
+        fail('CORRUPT_EVENT_LOG', `${path}:${lineNumber}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      let event: WorkflowEvent;
+      try { event = parseEvent(value); }
+      catch (err) {
+        fail('CORRUPT_EVENT_LOG', `${path}:${lineNumber}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const expectedEventId = `${runId}-${eventCount + 1}`;
+      if (event.runId !== runId || event.eventId !== expectedEventId) {
+        fail(
+          'RUN_IDENTITY_MISMATCH',
+          `${path}:${lineNumber} expected runId/eventId ${runId}/${expectedEventId}, got ${event.runId}/${event.eventId}`,
+        );
+      }
+      eventCount++;
+    };
+
+    while (true) {
+      const count = readSync(fd, buffer, 0, buffer.length, null);
+      if (count === 0) break;
+      totalBytes += count;
+      const chunk = buffer.subarray(0, count);
+      lastByte = chunk[count - 1]!;
+
+      let offset = 0;
+      while (offset < count) {
+        const newlineIndex = chunk.indexOf(0x0a, offset);
+        if (newlineIndex === -1) {
+          const sliceLen = count - offset;
+          if (lineBytes + sliceLen > MAX_JOURNAL_LINE_BYTES) {
+            fail(
+              'ARCHIVE_FILE_TOO_LARGE',
+              `${path}:${lineNumber + 1} exceeds ${MAX_JOURNAL_LINE_BYTES}-byte line limit`,
+            );
+          }
+          lineChunks.push(Buffer.from(chunk.subarray(offset, count)));
+          lineBytes += sliceLen;
+          break;
+        }
+        const sliceLen = newlineIndex - offset;
+        if (lineBytes + sliceLen > MAX_JOURNAL_LINE_BYTES) {
+          fail(
+            'ARCHIVE_FILE_TOO_LARGE',
+            `${path}:${lineNumber + 1} exceeds ${MAX_JOURNAL_LINE_BYTES}-byte line limit`,
+          );
+        }
+        let lineBuf: Buffer;
+        if (lineChunks.length === 0) {
+          lineBuf = chunk.subarray(offset, newlineIndex);
+        } else {
+          if (sliceLen > 0) {
+            lineChunks.push(Buffer.from(chunk.subarray(offset, newlineIndex)));
+          }
+          lineBuf = Buffer.concat(lineChunks, lineBytes + sliceLen);
+          lineChunks.length = 0;
+        }
+        lineBytes = 0;
+        validateLine(lineBuf);
+        offset = newlineIndex + 1;
+      }
     }
-    let event: WorkflowEvent;
-    try { event = parseEvent(value); }
-    catch (err) {
-      fail('CORRUPT_EVENT_LOG', `${path}:${lineNumber}: ${err instanceof Error ? err.message : String(err)}`);
+
+    const after = fstatSync(fd);
+    if (
+      after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1 ||
+      after.size !== opened.size || after.size !== totalBytes || after.mtimeMs !== opened.mtimeMs
+    ) fail('SOURCE_FILE_CHANGED', `source file changed while reading: ${path}`);
+
+    if (totalBytes === 0 || lastByte !== 0x0a || lineBytes > 0 || lineChunks.length > 0) {
+      fail('TORN_EVENT_LOG', `${path} has no final newline (possible partial append)`);
     }
-    const expectedEventId = `${runId}-${events.length + 1}`;
-    if (event.runId !== runId || event.eventId !== expectedEventId) {
-      fail(
-        'RUN_IDENTITY_MISMATCH',
-        `${path}:${lineNumber} expected runId/eventId ${runId}/${expectedEventId}, got ${event.runId}/${event.eventId}`,
-      );
-    }
-    events.push(event);
+    if (eventCount === 0) fail('EMPTY_EVENT_LOG', `${path} has no workflow events`);
+    return eventCount;
+  } finally {
+    closeSync(fd);
   }
-  if (events.length === 0) fail('EMPTY_EVENT_LOG', `${path} has no workflow events`);
-  return events;
 }
 
 function presenceInTree(tree: CapturedTree): V2RunArchiveRun['presence'] {
@@ -603,14 +730,14 @@ async function captureSource(runsDirInput: string): Promise<SourceCapture> {
     }
 
     if (!isValidRunId(entry.name)) fail('INVALID_RUN_ID', `event-bearing directory has unsafe runId '${entry.name}'`);
-    const events = strictReadJournal(sourcePath, entry.name);
+    const eventCount = strictCountJournalEvents(sourcePath, entry.name);
     const snapshot = await readRunSnapshot(sourceRunsDir, entry.name);
     if (!snapshot) fail('UNPROJECTABLE_RUN', `current ops projection cannot read run ${entry.name}`);
     if (snapshot.runId !== entry.name || snapshot.run.runId !== entry.name) {
       fail('RUN_IDENTITY_MISMATCH', `projection identity for ${entry.name} does not match its directory`);
     }
-    if (snapshot.lastSeq !== events.length) {
-      fail('EVENT_SEQUENCE_MISMATCH', `projection lastSeq=${snapshot.lastSeq}, strict journal count=${events.length} for ${entry.name}`);
+    if (snapshot.lastSeq !== eventCount) {
+      fail('EVENT_SEQUENCE_MISMATCH', `projection lastSeq=${snapshot.lastSeq}, strict journal count=${eventCount} for ${entry.name}`);
     }
     if (!['succeeded', 'failed', 'cancelled'].includes(snapshot.run.status)) {
       fail('NONTERMINAL_RUN', `run ${entry.name} is ${snapshot.run.status}; drain it before archiving`);
@@ -702,7 +829,7 @@ function materializePayload(payloadRoot: string, capture: SourceCapture): void {
     const absolute = join(payloadRoot, ...directory.split('/'));
     assertPathInside(payloadRoot, absolute, 'payload directory');
     mkdirSync(absolute, { recursive: true, mode: 0o700 });
-    chmodSync(absolute, 0o700);
+    fchmodPlainDirectory(absolute, 0o700, 'payload directory');
   }
   for (const copy of capture.copies) copyRegularFileSecure(copy, payloadRoot);
   for (const [path, projection] of capture.projections) {
@@ -739,7 +866,7 @@ function publishCommitMarker(
       fsyncDirectorySyncPortable(archiveDir);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      const existing = readSecureFile(path);
+      const existing = readSecureFile(path, MAX_SMALL_METADATA_BYTES);
       if (!existing.equals(bytes)) fail('COMMIT_MARKER_CONFLICT', `existing ${path} differs from expected marker`);
       unlinkSync(tmp);
     }
@@ -756,6 +883,43 @@ function stageMarkerBytes(sourceRunsDir: string): Buffer {
   });
 }
 
+function assertOwnedStagingMarker(dirPath: string): void {
+  const markerPath = join(dirPath, STAGE_MARKER);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readSecureFile(markerPath, MAX_SMALL_METADATA_BYTES).toString('utf-8'));
+  } catch (err) {
+    if (err instanceof V2RunArchiveError && err.code === 'ARCHIVE_FILE_TOO_LARGE') throw err;
+    fail(
+      'UNKNOWN_STAGING_ENTRY',
+      `staging directory lacks a valid ownership marker: ${dirPath} (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  if (
+    !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+    (parsed as Record<string, unknown>).schemaVersion !== 1 ||
+    (parsed as Record<string, unknown>).kind !== V2_RUN_ARCHIVE_KIND
+  ) fail('UNKNOWN_STAGING_ENTRY', `staging ownership marker is not recognized: ${dirPath}`);
+}
+
+/**
+ * Delete owned staging contents strictly before unlinking the ownership marker.
+ * A crash before unlink leaves a valid marker; a crash after unlink leaves an
+ * empty staging shell that `cleanOwnedStaging` can reclaim safely.
+ */
+function removeOwnedStagingDir(dirPath: string): void {
+  assertPlainDirectory(dirPath, 'staging directory');
+  assertOwnedStagingMarker(dirPath);
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    if (entry.name === STAGE_MARKER) continue;
+    rmSync(join(dirPath, entry.name), { recursive: true, force: false });
+  }
+  fsyncDirectorySyncPortable(dirPath);
+  unlinkSync(join(dirPath, STAGE_MARKER));
+  fsyncDirectorySyncPortable(dirPath);
+  rmdirSync(dirPath);
+}
+
 function cleanOwnedStaging(archiveBaseDir: string): void {
   for (const entry of readdirSync(archiveBaseDir, { withFileTypes: true })) {
     if (!entry.name.startsWith(STAGING_PREFIX)) continue;
@@ -764,18 +928,13 @@ function cleanOwnedStaging(archiveBaseDir: string): void {
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
       fail('UNSAFE_STAGING_ENTRY', `refusing to clean non-directory staging path ${path}`);
     }
-    const markerPath = join(path, STAGE_MARKER);
-    let parsed: unknown;
-    try { parsed = JSON.parse(readSecureFile(markerPath).toString('utf-8')); }
-    catch (err) {
-      fail('UNKNOWN_STAGING_ENTRY', `staging directory lacks a valid ownership marker: ${path} (${err instanceof Error ? err.message : String(err)})`);
+    assertPlainDirectory(path, 'staging directory');
+    if (readdirSync(path).length === 0) {
+      rmdirSync(path);
+      fsyncDirectorySyncPortable(archiveBaseDir);
+      continue;
     }
-    if (
-      !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
-      (parsed as Record<string, unknown>).schemaVersion !== 1 ||
-      (parsed as Record<string, unknown>).kind !== V2_RUN_ARCHIVE_KIND
-    ) fail('UNKNOWN_STAGING_ENTRY', `staging ownership marker is not recognized: ${path}`);
-    rmSync(path, { recursive: true, force: false });
+    removeOwnedStagingDir(path);
     fsyncDirectorySyncPortable(archiveBaseDir);
   }
 }
@@ -830,16 +989,21 @@ export async function commitV2RunArchive(input: CommitV2RunArchiveInput): Promis
   ensureDisjoint(sourceInput, archiveBaseDir);
   ensureDisjoint(sourceReal, realpathProspective(archiveBaseDir));
   ensurePrivateArchiveBase(archiveBaseDir);
+  const archiveBaseReal = realpathSync(archiveBaseDir);
+  ensureDisjoint(sourceReal, archiveBaseReal);
   return withV2RunArchivePublicationLock(archiveBaseDir, async () => {
     cleanOwnedStaging(archiveBaseDir);
     const first = await captureSource(input.runsDir);
     ensureDisjoint(first.sourceRunsDir, archiveBaseDir);
+    ensureDisjoint(first.sourceRunsDir, archiveBaseReal);
     await input.onPhase?.('after-first-capture');
 
     const stageDir = join(archiveBaseDir, `${STAGING_PREFIX}${process.pid}-${randomBytes(8).toString('hex')}`);
     mkdirSync(stageDir, { mode: 0o700 });
-    chmodSync(stageDir, 0o700);
+    fchmodPlainDirectory(stageDir, 0o700, 'staging directory');
     writeNewPrivateFile(join(stageDir, STAGE_MARKER), stageMarkerBytes(first.sourceRunsDir));
+    fsyncDirectorySyncPortable(stageDir);
+    fsyncDirectorySyncPortable(archiveBaseDir);
     const payloadRoot = join(stageDir, 'payload');
     materializePayload(payloadRoot, first);
     await input.onPhase?.('after-copy');
@@ -870,8 +1034,8 @@ export async function commitV2RunArchive(input: CommitV2RunArchiveInput): Promis
 
     const archiveDir = join(archiveBaseDir, archiveDirectoryName(archiveId));
     let reused = false;
-    try {
-      const existing = lstatSync(archiveDir);
+    const existing = optionalLstat(archiveDir);
+    if (existing) {
       if (existing.isSymbolicLink() || !existing.isDirectory()) {
         fail('ARCHIVE_TARGET_UNSAFE', `content-address target is not a real directory: ${archiveDir}`);
       }
@@ -879,18 +1043,23 @@ export async function commitV2RunArchive(input: CommitV2RunArchiveInput): Promis
         archiveDir,
         allowMissingCommitMarker: true,
       });
+      if (existingVerification.manifest.sourceRunsDir !== first.sourceRunsDir) {
+        fail(
+          'ARCHIVE_SOURCE_MISMATCH',
+          `existing archive source ${existingVerification.manifest.sourceRunsDir} != live source ${first.sourceRunsDir}`,
+        );
+      }
       if (!comparableContent(existingVerification.manifest.content, manifest.content)) {
         fail('ARCHIVE_TARGET_CONFLICT', `existing content-address target does not match ${archiveId}`);
       }
       reused = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    } else {
       renameSync(payloadRoot, archiveDir);
       fsyncDirectorySyncPortable(archiveBaseDir);
     }
     await input.onPhase?.('after-publish');
 
-    const publishedManifestBytes = readSecureFile(join(archiveDir, MANIFEST_FILE));
+    const publishedManifestBytes = readSecureFile(join(archiveDir, MANIFEST_FILE), MAX_MANIFEST_BYTES);
     const marker: V2RunArchiveCommitMarker = {
       schemaVersion: V2_RUN_ARCHIVE_COMMIT_SCHEMA_VERSION,
       archiveId,
@@ -899,7 +1068,7 @@ export async function commitV2RunArchive(input: CommitV2RunArchiveInput): Promis
     publishCommitMarker(archiveDir, stageDir, marker);
     await input.onPhase?.('after-commit-marker');
 
-    try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* committed archive is already durable */ }
+    try { removeOwnedStagingDir(stageDir); } catch { /* committed archive is already durable */ }
     fsyncDirectorySyncPortable(archiveBaseDir);
     const verification = await verifyV2RunArchive({
       archiveDir,
@@ -913,7 +1082,10 @@ function walkArchiveTree(root: string): { directories: string[]; files: string[]
   assertPlainDirectory(root, 'archive root');
   const directories: string[] = [];
   const files: string[] = [];
-  const visit = (dir: string, relDir: string): void => {
+  const visit = (dir: string, relDir: string, depth: number): void => {
+    if (depth > MAX_TREE_DEPTH) {
+      fail('ARCHIVE_TREE_DEPTH_EXCEEDED', `archive directory nesting exceeds ${MAX_TREE_DEPTH} levels: ${dir}`);
+    }
     assertPlainDirectory(dir, 'archive directory');
     assertPrivateMode(dir, 0o700, 'archive directory');
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -927,7 +1099,7 @@ function walkArchiveTree(root: string): { directories: string[]; files: string[]
       if (stat.isSymbolicLink()) fail('ARCHIVE_SYMLINK', `archive contains symlink: ${absolute}`);
       if (stat.isDirectory()) {
         directories.push(rel);
-        visit(absolute, rel);
+        visit(absolute, rel, depth + 1);
       } else if (stat.isFile()) {
         if (stat.nlink !== 1) fail('ARCHIVE_HARDLINK', `archive contains hard-linked file: ${absolute}`);
         assertPrivateMode(absolute, 0o600, 'archive file');
@@ -937,16 +1109,47 @@ function walkArchiveTree(root: string): { directories: string[]; files: string[]
       }
     }
   };
-  visit(root, '');
+  visit(root, '', 0);
   return { directories: directories.sort(), files: files.sort() };
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSafeSingleSegmentName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    !name.includes('\0')
+  );
+}
+
 function assertProjectionMatchesVerdict(archiveDir: string, run: V2RunArchiveRun): void {
+  assertSafeRelativePath(run.projectionPath, 'archive projection');
   const path = join(archiveDir, ...run.projectionPath.split('/'));
-  let projection: RunSnapshotDTO;
-  try { projection = JSON.parse(readSecureFile(path).toString('utf-8')) as RunSnapshotDTO; }
+  assertPathInside(archiveDir, path, 'archive projection');
+  let parsed: unknown;
+  try { parsed = JSON.parse(readSecureFile(path, MAX_PROJECTION_BYTES).toString('utf-8')); }
   catch (err) {
+    if (err instanceof V2RunArchiveError) throw err;
     fail('ARCHIVE_PROJECTION_INVALID', `${path}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.run)) {
+    fail('ARCHIVE_PROJECTION_INVALID', `${path}: projection JSON must be an object with a run object`);
+  }
+  const projection = parsed as unknown as RunSnapshotDTO;
+  if (
+    typeof projection.runId !== 'string' ||
+    typeof projection.run.runId !== 'string' ||
+    typeof projection.run.status !== 'string' ||
+    typeof projection.lastSeq !== 'number' ||
+    typeof projection.updatedAt !== 'number'
+  ) {
+    fail('ARCHIVE_PROJECTION_INVALID', `${path}: projection JSON is missing required fields`);
   }
   if (
     projection.runId !== run.runId || projection.run.runId !== run.runId ||
@@ -1098,7 +1301,7 @@ function readRetirementReceipt(path: string): V2RunRetirementReceipt {
   }
   assertPrivateMode(path, 0o600, 'retirement receipt');
   try {
-    return parseV2RunRetirementReceipt(JSON.parse(readSecureFile(path).toString('utf-8')));
+    return parseV2RunRetirementReceipt(JSON.parse(readSecureFile(path, MAX_SMALL_METADATA_BYTES).toString('utf-8')));
   } catch (err) {
     if (err instanceof V2RunArchiveError) throw err;
     fail('RETIREMENT_RECEIPT_INVALID', `${path}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1182,26 +1385,35 @@ export async function retireV2RunSource(
   if (initialSourceStat && (initialSourceStat.isSymbolicLink() || !initialSourceStat.isDirectory())) {
     fail('UNSAFE_DIRECTORY', `workflow runs root must be a real directory: ${sourceInput}`);
   }
-  const initiallyEmpty = !initialSourceStat || readdirSync(sourceInput).length === 0;
+  const resolvedSourcePath = realpathProspective(sourceInput);
+  const resolvedArchiveBaseDir = realpathProspective(archiveBaseDir);
+  const initiallyEmpty = !initialSourceStat || readdirSync(resolvedSourcePath).length === 0;
   // A fresh install has no archive contract to verify and retirement should
   // be a genuine zero-write no-op. Only enter the publication transaction
   // when live bytes or a prior quarantine/receipt prove there is work.
-  if (initiallyEmpty && !hasRetirementArtifacts(sourceInput, archiveBaseDir)) {
-    return { status: 'nothing_to_retire', sourceRunsDir: realpathProspective(sourceInput) };
+  if (initiallyEmpty && !hasRetirementArtifacts(resolvedSourcePath, resolvedArchiveBaseDir)) {
+    return { status: 'nothing_to_retire', sourceRunsDir: resolvedSourcePath };
   }
   ensureDisjoint(sourceInput, archiveBaseDir);
-  ensureDisjoint(realpathProspective(sourceInput), realpathProspective(archiveBaseDir));
+  ensureDisjoint(resolvedSourcePath, resolvedArchiveBaseDir);
   ensurePrivateArchiveBase(archiveBaseDir);
+  const canonicalArchiveBaseDir = realpathSync(archiveBaseDir);
+  ensureDisjoint(resolvedSourcePath, canonicalArchiveBaseDir);
 
-  return withV2RunArchivePublicationLock(archiveBaseDir, async () => {
+  return withV2RunArchivePublicationLock(canonicalArchiveBaseDir, async () => {
     const archiveStat = optionalLstat(archiveDir);
-    const sourceStat = optionalLstat(sourceInput);
-    if (sourceStat && (sourceStat.isSymbolicLink() || !sourceStat.isDirectory())) {
+    const rawSourceStat = optionalLstat(sourceInput);
+    if (rawSourceStat && (rawSourceStat.isSymbolicLink() || !rawSourceStat.isDirectory())) {
       fail('UNSAFE_DIRECTORY', `workflow runs root must be a real directory: ${sourceInput}`);
+    }
+    const expectedSourcePath = realpathProspective(sourceInput);
+    const sourceStat = optionalLstat(expectedSourcePath);
+    if (sourceStat && (sourceStat.isSymbolicLink() || !sourceStat.isDirectory())) {
+      fail('UNSAFE_DIRECTORY', `workflow runs root must be a real directory: ${expectedSourcePath}`);
     }
 
     if (!archiveStat) {
-      if (!sourceStat || readdirSync(sourceInput).length === 0) {
+      if (!sourceStat || readdirSync(expectedSourcePath).length === 0) {
         fail(
           'RETIREMENT_STATE_REQUIRES_ARCHIVE',
           'found a retirement quarantine/receipt but the referenced committed archive is missing',
@@ -1212,13 +1424,13 @@ export async function retireV2RunSource(
     if (archiveStat.isSymbolicLink() || !archiveStat.isDirectory()) {
       fail('ARCHIVE_TARGET_UNSAFE', `retirement archive must be a real directory: ${archiveDir}`);
     }
-    if (dirname(archiveDir) !== archiveBaseDir) {
+    const canonicalArchiveDir = realpathSync(archiveDir);
+    if (dirname(canonicalArchiveDir) !== canonicalArchiveBaseDir) {
       fail('RETIREMENT_ARCHIVE_OUTSIDE_BASE', `retirement archive must be a direct child of ${archiveBaseDir}`);
     }
 
-    const staticVerification = await verifyV2RunArchive({ archiveDir });
+    const staticVerification = await verifyV2RunArchive({ archiveDir: canonicalArchiveDir });
     const manifest = staticVerification.manifest;
-    const expectedSourcePath = realpathProspective(sourceInput);
     if (expectedSourcePath !== manifest.sourceRunsDir) {
       fail(
         'ARCHIVE_SOURCE_MISMATCH',
@@ -1226,7 +1438,7 @@ export async function retireV2RunSource(
       );
     }
     const quarantineDir = quarantinePathFor(manifest.sourceRunsDir, manifest.archiveId);
-    const receiptPath = retirementReceiptPathFor(archiveBaseDir, manifest.archiveId);
+    const receiptPath = retirementReceiptPathFor(canonicalArchiveBaseDir, manifest.archiveId);
     const quarantineStat = optionalLstat(quarantineDir);
     const receiptStat = optionalLstat(receiptPath);
     if (quarantineStat && (quarantineStat.isSymbolicLink() || !quarantineStat.isDirectory())) {
@@ -1239,9 +1451,9 @@ export async function retireV2RunSource(
       fail('RETIREMENT_SOURCE_RESURRECTED', `source and quarantine both exist; an old writer may still be active`);
     }
     if (
-      (!sourceStat || readdirSync(sourceInput).length === 0) &&
+      (!sourceStat || readdirSync(expectedSourcePath).length === 0) &&
       !quarantineStat && !receiptStat &&
-      hasRetirementArtifacts(sourceInput, archiveBaseDir)
+      hasRetirementArtifacts(expectedSourcePath, canonicalArchiveBaseDir)
     ) {
       fail(
         'RETIREMENT_STATE_REQUIRES_ARCHIVE',
@@ -1249,9 +1461,9 @@ export async function retireV2RunSource(
       );
     }
 
-    if (sourceStat && readdirSync(sourceInput).length === 0) {
+    if (sourceStat && readdirSync(expectedSourcePath).length === 0) {
       if (receiptStat) fail('RETIREMENT_RECEIPT_WITH_LIVE_SOURCE', `receipt exists while source directory is present`);
-      return { status: 'nothing_to_retire', sourceRunsDir: realpathSync(sourceInput) };
+      return { status: 'nothing_to_retire', sourceRunsDir: realpathSync(expectedSourcePath) };
     }
     if (!sourceStat && !quarantineStat) {
       if (receiptStat) fail('RETIREMENT_QUARANTINE_MISSING', `receipt exists but quarantine is missing`);
@@ -1264,7 +1476,7 @@ export async function retireV2RunSource(
       );
     }
 
-    const manifestSha256 = sha256Ref(readSecureFile(join(archiveDir, MANIFEST_FILE)));
+    const manifestSha256 = sha256Ref(readSecureFile(join(canonicalArchiveDir, MANIFEST_FILE), MAX_MANIFEST_BYTES));
     const expectedReceipt = {
       schemaVersion: V2_RUN_RETIREMENT_SCHEMA_VERSION,
       kind: V2_RUN_RETIREMENT_KIND,
@@ -1276,7 +1488,7 @@ export async function retireV2RunSource(
 
     if (!sourceStat) {
       verifyRelocatedRawSourceAgainstManifest(quarantineDir, manifest);
-      chmodSync(quarantineDir, 0o700);
+      fchmodPlainDirectory(quarantineDir, 0o700, 'quarantine directory');
       fsyncDirectorySyncPortable(dirname(quarantineDir));
       const published = publishRetirementReceipt(receiptPath, expectedReceipt, input.now ?? new Date());
       await input.onPhase?.('after-retirement-receipt');
@@ -1294,20 +1506,21 @@ export async function retireV2RunSource(
       fail('RETIREMENT_RECEIPT_WITH_LIVE_SOURCE', `receipt exists while source directory is present`);
     }
     await verifyV2RunArchive({
-      archiveDir,
-      sourceRunsDir: sourceInput,
+      archiveDir: canonicalArchiveDir,
+      sourceRunsDir: expectedSourcePath,
     });
     await input.onPhase?.('after-first-source-verification');
     const secondVerification = await verifyV2RunArchive({
-      archiveDir,
-      sourceRunsDir: sourceInput,
+      archiveDir: canonicalArchiveDir,
+      sourceRunsDir: expectedSourcePath,
     });
     await input.onPhase?.('before-source-rename');
-    renameSync(sourceInput, quarantineDir);
-    fsyncDirectorySyncPortable(dirname(sourceInput));
+    assertPlainDirectory(expectedSourcePath, 'workflow runs root');
+    renameSync(expectedSourcePath, quarantineDir);
+    fsyncDirectorySyncPortable(dirname(expectedSourcePath));
     await input.onPhase?.('after-source-rename');
-    chmodSync(quarantineDir, 0o700);
     verifyRelocatedRawSourceAgainstManifest(quarantineDir, manifest);
+    fchmodPlainDirectory(quarantineDir, 0o700, 'quarantine directory');
     fsyncDirectorySyncPortable(dirname(quarantineDir));
     await input.onPhase?.('after-quarantine-verification');
     const published = publishRetirementReceipt(receiptPath, expectedReceipt, input.now ?? new Date());
@@ -1327,7 +1540,13 @@ export async function verifyV2RunArchive(input: VerifyV2RunArchiveInput): Promis
   const archiveDir = resolve(input.archiveDir);
   assertPlainDirectory(archiveDir, 'archive root');
   const manifestPath = join(archiveDir, MANIFEST_FILE);
-  const manifestBytes = readSecureFile(manifestPath);
+  let manifestBytes: Buffer;
+  try {
+    manifestBytes = readSecureFile(manifestPath, MAX_MANIFEST_BYTES);
+  } catch (err) {
+    if (err instanceof V2RunArchiveError) throw err;
+    fail('ARCHIVE_MANIFEST_UNREADABLE', `${manifestPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
   let manifest: V2RunArchiveManifest;
   try { manifest = parseV2RunArchiveManifest(JSON.parse(manifestBytes.toString('utf-8'))); }
   catch (err) {
@@ -1370,16 +1589,52 @@ export async function verifyV2RunArchive(input: VerifyV2RunArchiveInput): Promis
     totalBytes += actual.bytes;
   }
   for (const run of manifest.content.runs) {
+    if (!isValidRunId(run.runId)) {
+      fail('INVALID_RUN_ID', `manifest contains unsafe runId '${run.runId}'`);
+    }
+    const expectedRawRoot = posix.join('runs', run.runId, 'raw');
+    const expectedProjectionPath = posix.join('runs', run.runId, 'projection.json');
+    if (run.rawRoot !== expectedRawRoot) {
+      fail('ARCHIVE_MANIFEST_INVALID', `run ${run.runId} rawRoot must be ${expectedRawRoot}, got ${run.rawRoot}`);
+    }
+    if (run.projectionPath !== expectedProjectionPath) {
+      fail(
+        'ARCHIVE_MANIFEST_INVALID',
+        `run ${run.runId} projectionPath must be ${expectedProjectionPath}, got ${run.projectionPath}`,
+      );
+    }
+    if (!manifest.content.payloadDirectories.includes(run.rawRoot)) {
+      fail('ARCHIVE_RAW_ROOT_MISSING', `manifest does not contain raw root ${run.rawRoot}`);
+    }
     const projected = manifest.content.payloadFiles.find((file) => file.path === run.projectionPath);
     if (!projected || projected.sha256 !== run.projectionSha256) {
       fail('ARCHIVE_PROJECTION_HASH_MISMATCH', `projection file record is inconsistent for ${run.runId}`);
     }
     assertProjectionMatchesVerdict(archiveDir, run);
   }
+  for (const residual of manifest.content.residuals) {
+    if (!isSafeSingleSegmentName(residual.name)) {
+      fail('ARCHIVE_MANIFEST_INVALID', `manifest contains unsafe residual name '${residual.name}'`);
+    }
+    const expectedRawRoot = posix.join('residual', residual.name, 'raw');
+    if (residual.rawRoot !== expectedRawRoot) {
+      fail(
+        'ARCHIVE_MANIFEST_INVALID',
+        `residual ${residual.name} rawRoot must be ${expectedRawRoot}, got ${residual.rawRoot}`,
+      );
+    }
+    if (!manifest.content.payloadDirectories.includes(residual.rawRoot)) {
+      fail('ARCHIVE_RAW_ROOT_MISSING', `manifest does not contain raw root ${residual.rawRoot}`);
+    }
+  }
   if (hasCommitMarker) {
     let marker: V2RunArchiveCommitMarker;
-    try { marker = parseV2RunArchiveCommitMarker(JSON.parse(readSecureFile(join(archiveDir, COMMIT_FILE)).toString('utf-8'))); }
-    catch (err) {
+    try {
+      marker = parseV2RunArchiveCommitMarker(
+        JSON.parse(readSecureFile(join(archiveDir, COMMIT_FILE), MAX_SMALL_METADATA_BYTES).toString('utf-8')),
+      );
+    } catch (err) {
+      if (err instanceof V2RunArchiveError) throw err;
       fail('COMMIT_MARKER_INVALID', `${archiveDir}: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (marker.archiveId !== manifest.archiveId || marker.manifestSha256 !== sha256Ref(manifestBytes)) {
