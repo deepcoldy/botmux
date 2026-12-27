@@ -44,7 +44,7 @@ import {
   RuntimeReservationExpiredError,
   RuntimeReservationRefusedError,
 } from './services/runtime-reservation.js';
-import { applyWorkerLaunchModel, takeCodexModelPinApply } from './core/worker-launch-model.js';
+import { takeCodexModelPinApply } from './core/worker-launch-model.js';
 import {
   clearRuntimePluginRetirementTombstone,
   composeRuntimeHookEnv,
@@ -350,7 +350,15 @@ import {
   type CodexRunnerFreshnessState,
 } from './services/codex-runner-freshness.js';
 import { canStartInjectionFlush, minimaxCompactQueueSuppressesPromptReady, shouldDeferUserFlush, shouldFlushInjectionsFirst, type PendingInjection } from './core/inject-queue-policy.js';
-import { applyRespawnConfigPatch, respawnConfigPatchFromMessage } from './core/respawn-config-patch.js';
+import {
+  applyLaunchSettingsFromIpc,
+  createBackendGenerationFence,
+  decideFirstPromptTimeoutGateAction,
+  decideResumeFallbackToFresh,
+  decideSandboxPaneRelayReattachSafety,
+  fenceToGeneration,
+  shouldUseBwrapArgsFile,
+} from './core/worker-lifecycle-seams.js';
 import { classifyMergedRestart, decideRestartFollowup, decideRestartReceipt, decideUpgradeLaunchConvergence, restartLaunchSettings, settleDurableTurnForRestart, type RestartLaunchSettings } from './core/restart-followup-policy.js';
 import { stripAnsiForLog, tailChars } from './utils/crash-log.js';
 import {
@@ -3028,8 +3036,11 @@ function bindSessionPhysicalObservation<T extends (...args: any[]) => any>(callb
 }
 function bindSessionBackendExit<T extends (...args: any[]) => any>(callback: T): T {
   const observed = backend;
-  return bindSessionRuntimeCallback(((...args: Parameters<T>) => {
-    if (backend !== observed) {
+  return bindSessionRuntimeCallback(fenceToGeneration(
+    observed,
+    () => backend,
+    callback,
+    (...args: Parameters<T>) => {
       if (intentionalRestartBackend === observed || (observed && intentionallyRetiredBackends?.has(observed))) {
         if (observed) intentionallyRetiredBackends?.add(observed);
         if (intentionalRestartBackend === observed) intentionalRestartBackend = null;
@@ -3041,13 +3052,28 @@ function bindSessionBackendExit<T extends (...args: any[]) => any>(callback: T):
       // consumers interpret claude_exit as the current CLI and must not receive
       // a delayed exit from the planned replacement's predecessor.
       if (workerSessionEventScope) send({ type: 'claude_exit', code: args[0], signal: args[1] });
-      return;
-    }
-    return callback(...args);
-  }) as T);
+    },
+  ) as T);
 }
 function bindSessionObservation<T extends (...args: any[]) => any>(callback: T): T {
   return workerSessionEventScope ? workerSessionEventScope.bindObservation(callback) : callback;
+}
+function handleBackendTaskDone(observedBackend: unknown): void {
+  if (fatalWorkerErrorPending) return;
+  // The marker belongs to the retired turn whose final/failure just arrived.
+  // Consume it even when this is the stale generation: otherwise a late
+  // taskDone after replacement leaves it set and suppresses the next current
+  // backend's ready boundary.
+  if (mojoRetiredBoundaryPending) {
+    mojoRetiredBoundaryPending = false;
+    if (backend === observedBackend) {
+      log(`${cliName()} retired turn finished — prompt-ready stays with the current turn`);
+      return;
+    }
+  }
+  if (backend !== observedBackend) return;
+  log(`${cliName()} task finished — re-arming prompt-ready for queued follow-ups`);
+  markPromptReady();
 }
 function observeContractNativeSession(nativeSessionId: string): void {
   const scope = workerSessionEventScope;
@@ -9736,11 +9762,15 @@ function flushTypeAheadOnBusyFirstPromptTimeout(forced: boolean): boolean {
   })) {
     return false;
   }
-  if (forced && readyGate.shouldHold()) {
+  const gateAction = decideFirstPromptTimeoutGateAction({
+    forced,
+    gateHolding: readyGate.shouldHold(),
+  });
+  if (gateAction.releaseGate) {
     log('First prompt hard timeout — releasing ready gate before the hard-cap flush');
     releaseReadyGate('first-prompt hard timeout');
   }
-  if (forced) cancelFirstFlushSettle();
+  if (gateAction.cancelSettle) cancelFirstFlushSettle();
   settleTimeoutRestartBeforeFlush();
   flushPending();
   return true;
@@ -54138,37 +54168,30 @@ async function spawnCliBody(
     // would time out (and a scratch pane's host-side COW view is gone with it).
     // Treat it like any other unsafe generation: kill + cold-spawn, which
     // provisions a fresh tree and bind. The probes below never create anything.
-    const paneRelayBoundByInode = process.platform === 'linux'
-      && (sandboxRequested || credentialOnlyBwrap);
-    // A full macOS oncall pane also requires a host relay. Unlike bwrap it does
-    // not bind the directory by inode, but a legacy live pane has no
-    // BOTMUX_SEND_RELAY in its frozen environment, so creating a directory on
-    // reattach cannot upgrade it. Missing relay therefore forces one cold spawn.
-    const paneRequiresSeatbeltRelay = process.platform === 'darwin'
-      && sandboxRequested && !scratchRequested;
-    // The live pane runs against the tree of the flavour it was spawned with.
-    // A policy flip that keeps the same isolation capabilities (oncall ↔
-    // scratch) must not reattach it under the other flavour's arm.
-    const recordedTreeFlavour = paneRelayBoundByInode
-      ? recordedSandboxTreeFlavour(cfg.sessionId, isolationRuntimeDataDir)
-      : null;
-    const paneRelayReattachable = (!paneRelayBoundByInode && !paneRequiresSeatbeltRelay)
-      || (paneRequiresSeatbeltRelay
-        ? attachSandboxOutbox({ sessionId: cfg.sessionId, dataDir: isolationRuntimeDataDir }) !== null
-        : recordedTreeFlavour === requestedTreeFlavour && (scratchRequested
-        ? attachScratchSession({ sessionId: cfg.sessionId, dataDir: isolationRuntimeDataDir })
-        : sandboxRequested
-          ? attachSandboxOutbox({ sessionId: cfg.sessionId, dataDir: isolationRuntimeDataDir })
-          : attachCredentialOnlyRelayOutbox({
-              sessionId: cfg.sessionId,
-              dataDir: isolationRuntimeDataDir,
-            })) !== null);
-    if (paneLive && isolationMarkerMatches && !paneRelayReattachable) {
-      log(recordedTreeFlavour && recordedTreeFlavour !== requestedTreeFlavour
-        ? `[sandbox] persistent pane ${cfg.sessionId} runs a ${recordedTreeFlavour} sandbox tree, not ${requestedTreeFlavour} — killing + cold-spawning instead of reattaching`
+    // A full macOS oncall pane also requires a host relay; missing relay forces
+    // one cold spawn. A policy flip between oncall and scratch must not
+    // reattach under the other flavour's arm.
+    const relayReattach = decideSandboxPaneRelayReattachSafety({
+      platform: process.platform,
+      sandboxRequested,
+      scratchRequested,
+      credentialOnlyBwrap,
+      isolationMarkerMatches,
+      requestedTreeFlavour,
+      readRecordedTreeFlavour: () => recordedSandboxTreeFlavour(cfg.sessionId, isolationRuntimeDataDir),
+      canAttachScratch: () => attachScratchSession({ sessionId: cfg.sessionId, dataDir: isolationRuntimeDataDir }) !== null,
+      canAttachSandboxOutbox: () => attachSandboxOutbox({ sessionId: cfg.sessionId, dataDir: isolationRuntimeDataDir }) !== null,
+      canAttachCredentialOnlyOutbox: () => attachCredentialOnlyRelayOutbox({
+        sessionId: cfg.sessionId,
+        dataDir: isolationRuntimeDataDir,
+      }) !== null,
+    });
+    if (paneLive && isolationMarkerMatches && !relayReattach.paneRelayReattachable) {
+      log(relayReattach.mismatchReason === 'tree-flavour-mismatch'
+        ? `[sandbox] persistent pane ${cfg.sessionId} runs a ${relayReattach.recordedTreeFlavour} sandbox tree, not ${requestedTreeFlavour} — killing + cold-spawning instead of reattaching`
         : `[sandbox] persistent pane ${cfg.sessionId} lost its relay outbox — killing + cold-spawning instead of reattaching`);
     }
-    const isolationMarkerReattachSafe = isolationMarkerMatches && paneRelayReattachable;
+    const isolationMarkerReattachSafe = relayReattach.isolationMarkerReattachSafe;
     // Tombstone authorizes a policy-off warm reattach ONLY when it passes a SECURE
     // read (real 0600 regular file, right owner) + schema/version validation — a
     // bare lstat "present" (empty / dir / symlink / garbage) must NOT authorize.
@@ -54829,27 +54852,22 @@ async function spawnCliBody(
   }
   // Shared conversations live on the server. Local transcript probes and fresh fallback do not apply.
   const sharedClient = !!cfg.existingAppServerEndpoint || !!cfg.sharedServer;
-  const tier2ForceFresh = effectiveResume && !sharedClient && consecutiveInWorkerRestarts >= 2
-    // A DSH/DSH-Web restart must retain its exact native conversation even
-    // after repeated failures (missing history, old SDK, lock contention).
-    // Demotion would discard the persisted id and silently replace the
-    // conversation with a new default Host session.
-    && !cliKeepsExactResumeAcrossRestarts(cliAdapter.id)
-    && codexAutoUpgrade?.stage !== 'restoring' && !opts.exactResumeSessionId;
-  // Tier 0: see block comment above. The adapter itself drops --resume when
-  // the id is missing (its buildArgs starts fresh); demoting HERE keeps
-  // effectiveResume honest so the fresh-demotion notice below fires.
-  const missingExactResumeId = effectiveResume
-    && !willReattachPersistent
-    && !effectiveCliSessionId
-    && cliAdapter.resumeRequiresCliSessionId === true;
-  let tier1ProbeFalse = false;
   // AtomCode/Qoder sessions created in scratch mode live inside the per-session
   // COW overlay, which is mounted later in spawnCli. Probing the host CLI home
   // here would falsely demote valid overlay-only resumes (Tier 2 still guards loops).
   const skipTier1ScratchProbe = shouldSkipScratchResumeProbe(effectiveCliId, scratchRequested);
-  if (effectiveResume && !sharedClient && !tier2ForceFresh && !willReattachPersistent && !missingExactResumeId && !skipTier1ScratchProbe) {
-    const probe = cliAdapter.checkResumeTargetExists?.({
+  const resumeFallback = decideResumeFallbackToFresh({
+    resume: effectiveResume,
+    cliSessionId: effectiveCliSessionId,
+    resumeRequiresCliSessionId: cliAdapter.resumeRequiresCliSessionId === true,
+    willReattachPersistent,
+    sharedClient,
+    consecutiveInWorkerRestarts,
+    keepsExactResumeAcrossRestarts: cliKeepsExactResumeAcrossRestarts(cliAdapter.id),
+    codexAutoUpgradeRestoring: codexAutoUpgrade?.stage === 'restoring',
+    hasExactResumeSessionId: !!opts.exactResumeSessionId,
+    skipTier1ScratchProbe,
+    probeResumeTarget: () => cliAdapter?.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
       workingDir: cfg.workingDir,
@@ -54860,11 +54878,11 @@ async function spawnCliBody(
         ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
         ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
       },
-    });
-    if (probe === false) tier1ProbeFalse = true;
-  }
-  const fallBackToFresh =
-    effectiveResume && !willReattachPersistent && (tier1ProbeFalse || tier2ForceFresh || missingExactResumeId);
+    }),
+    hasClaudeDataDir: claudeDataDir !== undefined,
+    cliTranscriptEverExisted,
+  });
+  const fallBackToFresh = resumeFallback.demote;
   // An exact resume is asked for when the conversation itself is the point of
   // the restart: TraeX's capacity switch, and Claude Code transcript repairs
   // (the image purge, cutting a turn that failed without output) that rewrote
@@ -54890,11 +54908,7 @@ async function spawnCliBody(
     throw new Error('Antigravity fork source is unavailable; refusing to start an unrelated fresh conversation');
   }
   if (fallBackToFresh) {
-    const reason = tier2ForceFresh
-      ? `consecutive restart x${consecutiveInWorkerRestarts} — 2nd failed resume attempt`
-      : missingExactResumeId
-        ? 'no persisted CLI session id — this CLI can only resume a precise session (no --continue fallback)'
-        : 'adapter confirmed resume target does not exist on disk';
+    const reason = resumeFallback.reason!;
     log(`Resume fallback: dropping --resume (${reason}) → fresh session ${cfg.sessionId}`);
     effectiveResume = false;
     effectiveCliSessionId = undefined;
@@ -54933,27 +54947,8 @@ async function spawnCliBody(
       (backend as TmuxBackend | HcBackend | ZellijBackend).claudeJsonlPath =
         claudeJsonlPathForSession(effectiveAdapterSessionId, cfg.workingDir, claudeDataDir);
     }
-    // Report the FACT of the demotion to the daemon; it owns delivery.
-    //   - `/restart` forks a new worker, so any worker-level "already
-    //     notified" latch would re-post the notice on every restart. The
-    //     daemon dedupes per session and only speaks when the session really
-    //     had history.
-    //   - Tier 0 (no native id) is not a launch failure: it gets neutral copy.
-    //     Tier 1/2 keep the "startup failed" wording.
-    // claude-family only: when the transcript bridge never saw the session's
-    // JSONL file, the "history" that would not carry over never existed — the
-    // fallback is recovering a first-turn launch failure, and the pending
-    // first prompt is re-queued, not lost. That is reported as `lost: false`
-    // instead of being swallowed, so the fact stays auditable while the user
-    // is not told they lost context they never had. Other CLIs (no JSONL
-    // bridge) always report `lost: true`.
-    const resumeFallbackLost =
-      !((tier1ProbeFalse || tier2ForceFresh) && claudeDataDir !== undefined && !cliTranscriptEverExisted);
-    const resumeFallbackTier = tier2ForceFresh
-      ? 'restart-loop'
-      : missingExactResumeId
-        ? 'no-exact-id'
-        : 'probe-missing';
+    const resumeFallbackLost = resumeFallback.lost;
+    const resumeFallbackTier = resumeFallback.tier!;
     if (!resumeFallbackLost) {
       log('Resume fallback reported with lost=false: no CLI transcript ever existed for this session (first-turn launch recovery)');
     }
@@ -57887,7 +57882,7 @@ async function spawnCliBody(
             ...(service.attestProcessPeer ? { attestProcessPeer: true } : {}),
           })),
         larkCliDataDir: pin.mode === 'set' ? pin.path : null,
-        useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
+        useBwrapArgsFile: shouldUseBwrapArgsFile(effectiveBackendType),
         minimaxDataDir: cliAdapter.id === 'minimax' ? cliAdapter.authPaths?.[0] : undefined,
         childTarOptions: perBotInjectEnv.TAR_OPTIONS ?? childEnv.TAR_OPTIONS,
       });
@@ -58238,7 +58233,7 @@ async function spawnCliBody(
         childEnvForce: { CODEX_HOME: nativeCodexHome, TRAE_HOME: nativeTraeHome },
         readOnlyCarvePaths: scratchReadOnlyCarves,
         readWriteCarvePaths: scratchReadWriteCarves,
-        useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
+        useBwrapArgsFile: shouldUseBwrapArgsFile(effectiveBackendType),
       });
       if (!prepared.ok) {
         log(`scratch sandbox (${storage})${reusingRepairedScratch ? ' reuse' : ''} could not be established: ${prepared.failure.reason}${prepared.failure.detail ? ` (${prepared.failure.detail})` : ''}`);
@@ -61235,18 +61230,18 @@ async function spawnCliBody(
     }));
   }
 
-  observedBackend.onData(bindSessionRuntimeCallback((data) => {
-    if (backend !== observedBackend) return;
+  const backendFence = createBackendGenerationFence(observedBackend, () => backend);
+
+  observedBackend.onData(bindSessionRuntimeCallback(backendFence.guard((data: string) => {
     onPtyData(data);
-  }, true));
+  }), true));
   if (observedBackend instanceof HerdrBackend) {
     const transcriptSettle = makeBridgeTranscriptSettle(
-      () => backend === observedBackend && bridgeHeadTurnAwaitingTerminal(),
-      () => { if (backend === observedBackend) noteBridgeTurnCloseWaitExpired(); },
+      () => backendFence.isCurrent() && bridgeHeadTurnAwaitingTerminal(),
+      () => { if (backendFence.isCurrent()) noteBridgeTurnCloseWaitExpired(); },
     );
     const promptReadyEdgesAtSpawn = promptReadyEdges;
-    observedBackend.onAgentStatus(bindSessionRuntimeCallback((status) => {
-      if (backend !== observedBackend) return;
+    observedBackend.onAgentStatus(bindSessionRuntimeCallback(backendFence.guard((status: 'idle' | 'working' | 'done' | 'blocked') => {
       if (status === 'idle' || status === 'done') {
         // A just-launched CLI may be reported idle while booting (Kimi and
         // CodeBuddy have no startup guard), so Herdr status is never its first
@@ -61276,7 +61271,7 @@ async function spawnCliBody(
         // The stop hook behind this status can beat the transcript write of the
         // turn's final assistant line; settle (bounded) so that answer is not lost.
         transcriptSettle.request(() => {
-          if (backend !== observedBackend) return;
+          if (!backendFence.isCurrent()) return;
           drainBridgesThenMarkReady(status === 'done' ? 'herdr-done' : 'herdr-idle', readinessRevision, nativeWakeReadyEvidence);
         });
       } else if (status === 'working') {
@@ -61284,10 +61279,9 @@ async function spawnCliBody(
         revokePromptReadiness();
         idleDetector?.reset();
       }
-    }));
+    })));
   }
-  backend.onScreenResync?.(bindSessionRuntimeCallback((snapshot) => {
-    if (observedBackend !== backend) return;
+  backend.onScreenResync?.(bindSessionRuntimeCallback(backendFence.guard((snapshot: string) => {
     if (effectiveBackendType === 'remote-runner') {
       relayRemoteRunnerWebSnapshot(snapshot);
     } else if (effectiveBackendType === 'hc') {
@@ -61297,21 +61291,19 @@ async function spawnCliBody(
       log(`${effectiveBackendType} observer recovered — rebasing screen state from history`);
     }
     scheduleBackendScreenResync(snapshot, `${effectiveBackendType} observer recovery`);
-  }, true));
+  }), true));
   const hcBackend = backend instanceof HcBackend ? backend : null;
-  hcBackend?.onPaneSizeChange(bindSessionRuntimeCallback(() => {
-    if (observedBackend !== backend) return;
+  hcBackend?.onPaneSizeChange(bindSessionRuntimeCallback(backendFence.guard(() => {
     observedPaneGridRevision++;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     broadcastOwnedPaneReadOnlyFollowerGrid();
-  }, true));
+  }), true));
   const observedTmuxPipeBackend = backend instanceof TmuxPipeBackend ? backend : null;
-  observedTmuxPipeBackend?.onPaneSizeChange(bindSessionRuntimeCallback(() => {
-    if (observedBackend !== backend) return;
+  observedTmuxPipeBackend?.onPaneSizeChange(bindSessionRuntimeCallback(backendFence.guard(() => {
     observedPaneGridRevision++;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     rebaseTmuxReadOnlyFollowersAfterExternalResize();
-  }, true));
+  }), true));
   backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
     send({
       type: 'riff_access_url',
@@ -61320,38 +61312,24 @@ async function spawnCliBody(
       dispatchAttempt: currentBotmuxDispatchAttempt,
     });
   }));
-  // Remote-task turn boundary (riff): flushPending() marks the session busy on
-  // every write and riff has no PTY output, so the idle detector never re-arms
-  // prompt-ready — without this hook a follow-up arriving mid-task would sit
-  // in pendingMessages forever once the task finishes.
-  backend.onTaskDone?.(bindSessionExecutionEvent(() => {
-    if (fatalWorkerErrorPending) return;
-    if (mojoRetiredBoundaryPending) {
-      mojoRetiredBoundaryPending = false;
-      if (backend === observedBackend) {
-        log(`${cliName()} retired turn finished — prompt-ready stays with the current turn`);
-        return;
-      }
-    }
-    // Generation fence (matches the onAgentStatus above and the onExit below):
-    // a stale RiffBackend's `fetchAndEmitOutput(...).finally(taskDoneCb)` can
-    // resolve AFTER destroySession()/kill() during a restart (neither clears
-    // taskDoneCb nor awaits the in-flight fetch). If that late callback reached
-    // markPromptReady() while a replacement is spawning, it would ride through
-    // the global restart gate and emit a premature `restart_result: succeeded`,
-    // swallowing the replacement's true terminal outcome. Only the current
-    // backend generation may re-arm prompt-ready.
-    if (backend !== observedBackend) return;
-    log(`${cliName()} task finished — re-arming prompt-ready for queued follow-ups`);
-    markPromptReady();
-  }));
+  // Remote-task turn boundary (riff/mojo): flushPending() marks the session busy on
+  // every write and these backends have no PTY output, so the idle detector never
+  // re-arms prompt-ready — without this hook a follow-up arriving mid-task would
+  // sit in pendingMessages forever once the task finishes. handleBackendTaskDone
+  // keeps the generation check after retired-boundary cleanup so a stale late
+  // callback cannot re-arm the replacement generation while still consuming its
+  // old marker (#588).
+  backend.onTaskDone?.(bindSessionExecutionEvent(() => handleBackendTaskDone(observedBackend)));
   // Headless final-answer bridge: deliver the turn's answer to the
   // thread when the agent produced one but never called `botmux send`. Same
   // generation fence as onTaskDone above — a late callback from a backend the
   // worker has already replaced must not post into the current turn.
-  backend.onTurnFinal?.(bindSessionExecutionEvent((text, turnId, hostContext) => {
+  backend.onTurnFinal?.(bindSessionExecutionEvent(backendFence.guard((
+    text: string,
+    turnId?: string,
+    hostContext?: { linkRefMode?: 'observe' | 'enabled'; sessionOrigin?: CapturedSessionOrigin },
+  ) => {
     if (fatalWorkerErrorPending) return;
-    if (backend !== observedBackend) return;
     if (turnId && currentBotmuxTurnId && turnId !== currentBotmuxTurnId) {
       if (!retiredMojoTurnEndsLate(turnId)) {
         log(`Ignored stale remote final for turn ${turnId.substring(0, 12)}`);
@@ -61380,9 +61358,11 @@ async function spawnCliBody(
         completedTurnId === currentBotmuxTurnId ? currentBotmuxDispatchAttempt : undefined,
       );
     }
-  }, args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
-  backend.onPendingFinal?.(bindSessionRuntimeCallback((final) => {
-    if (fatalWorkerErrorPending || backend !== observedBackend) return;
+  }), args => ({ turnId: args[1], origin: args[2]?.sessionOrigin })));
+  backend.onPendingFinal?.(bindSessionRuntimeCallback(backendFence.guard((
+    final: { turnId: string; content: string },
+  ) => {
+    if (fatalWorkerErrorPending) return;
     log(`Re-delivering unconfirmed remote final for turn ${final.turnId.substring(0, 12)}`);
     try {
       deliverRemoteTurnFinal(
@@ -61395,7 +61375,7 @@ async function spawnCliBody(
     } catch (err) {
       log(`Remote final re-delivery failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }));
+  })));
   backend.onOutboundMessage?.(bindSessionExecutionEvent(async (message, hostContext) => {
     if (fatalWorkerErrorPending || backend !== observedBackend) {
       return {
@@ -62329,7 +62309,11 @@ async function spawnCliBody(
     // passed yet, exactly what the gate exists to prevent. Falling through
     // (rather than returning) keeps the settle → mark-ready path intact for
     // non-type-ahead adapters.
-    if (forced && readyGate.shouldHold()) {
+    const gateAction = decideFirstPromptTimeoutGateAction({
+      forced,
+      gateHolding: readyGate.shouldHold(),
+    });
+    if (gateAction.releaseGate) {
       log('First prompt hard timeout — releasing ready gate before the hard-cap flush');
       releaseReadyGate('first-prompt hard timeout');
     }
@@ -62340,7 +62324,7 @@ async function spawnCliBody(
     // cap" actually held the queued first input for 90–96s. A soft-timeout
     // release keeps its settle: that is the pre-existing behavior for legacy
     // adapters, whose own cap is far away.
-    if (forced) cancelFirstFlushSettle();
+    if (gateAction.cancelSettle) cancelFirstFlushSettle();
     // Keep soft-timeout and durable/cross-principal type-ahead behavior intact.
     // Only at the hard cap (forced === true), after deferPromptReadyWhileBusy
     // has already proved the reattached pane is neither busy nor mid-turn, let
@@ -70117,16 +70101,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // 那条路在 worker 内部直接 `{...lastInitConfig, resume:true}` 起 CLI，没有
       // restart IPC 可携带新值。三分态同 restart：undefined = 不携带（旧 daemon）
       // 保持快照；null = 明确不传模型。对已经在跑的 CLI 无影响（只在下次 spawn 用）。
-      applyWorkerLaunchModel(lastInitConfig ?? undefined, msg);
-      // startupCommands / launchShell / replyDelivery 同理，但只在**真的 parked**
-      // （下面那条恢复重启即将执行）时才收：daemon 的 crashDiagnosticParked 在
-      // worker 内恢复后不会清（只有 refork 的 ready 才清），之后每条消息都还捎带。
-      // 正在跑的 CLI 若在此换启动命令，会拿新列表配旧游标；若在此换投递方式，
-      // 则会出现旧提示配新门控。
       const parkedRespawnPending = !backend && crashDiagnosticStopped && !lastInitConfig?.adoptMode;
-      if (lastInitConfig) {
-        applyRespawnConfigPatch(lastInitConfig, respawnConfigPatchFromMessage(msg, parkedRespawnPending));
-      }
+      applyLaunchSettingsFromIpc(lastInitConfig, msg, { parkedRespawnPending });
       // NOTE: the mojo credential snapshot is deliberately NOT applied here. It
       // rides on the queue item and is applied when THIS turn is actually written
       // to the backend (see flushPending) — applying at receive time made two
@@ -71116,7 +71092,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // 先收敛 workingDir 才能让 CLI 在新目录重启（新 cwd 的 CLAUDE.md/记忆索引
       // 开场注入）。旧桶 transcript 由 resume 预检的 syncClaudeResumeTargetToCwd
       // （COPY 最新 <sid>.jsonl 进新 cwd 桶，已在 master）接住，上下文不丢。
-      applyWorkerLaunchModel(lastInitConfig ?? undefined, msg);
       if (msg.statuslineLaunchGen) pendingStatuslineLaunchGen = msg.statuslineLaunchGen;
       // 合并顺序约束：以下热更字段都放在合并守卫之前——被合并的重复 restart 也应
       // 带走更新，pending 的 respawn 展开 {...lastInitConfig} 时自然拿到新值。
@@ -71128,23 +71103,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       //    还是 fork 时的旧快照（startupCommands 曾因此重放旧的 /effort）。
       //    三分态：undefined = 不携带（旧 daemon / 取不到）保持快照；null = 明确清空。
       //  语义与不可覆盖项（/rename、per-session 冻结选择）见 core/respawn-config-patch.ts。
+      const patched = applyLaunchSettingsFromIpc(lastInitConfig, msg);
       if (lastInitConfig) {
-        const patched = applyRespawnConfigPatch(lastInitConfig, {
-          workingDir: msg.updateWorkingDir,
-          env: msg.env,
-          envUnset: msg.envUnset,
-          envFingerprint: msg.envFingerprint,
-          model: msg.model,
-          codexRpcInput: msg.codexRpcInput,
-          traexAutoModel: msg.traexAutoModel,
-          larkToolBinding: msg.larkToolBinding,
-          triggerUserAuth: msg.triggerUserAuth,
-          startupCommands: msg.startupCommands,
-          launchShell: msg.launchShell,
-          replyDelivery: msg.replyDelivery,
-          qoderPermissionMode: msg.qoderPermissionMode,
-          disableCliBypass: msg.disableCliBypass,
-        });
         if (patched.traexReconfigure) configureTraexAutoModel({ ...lastInitConfig, prompt: '' });
         if (patched.startupCommandsChanged) {
           log(`Startup commands updated from current bot config for the next spawn (${lastInitConfig.startupCommands?.length ?? 0} command(s))`);
