@@ -74,6 +74,11 @@ describe('desktop dashboard compat validation', () => {
       expect(result.reason).toBe('unauthorized');
       expect(result.message).toContain(`HTTP ${status}`);
       expect(result.message).toContain('登录');
+      expect(result.message).toContain('不共享外部浏览器的登录态');
+      expect(result.message).toContain('仅适用于在浏览器中打开控制台');
+      expect(result.message).toContain('本机直连地址');
+      expect(result.message).toContain('Dashboard 自身的鉴权入口');
+      expect(result.message).not.toContain('或在浏览器完成该平台的登录');
       expect(result.message).not.toContain('当前 CLI 未提供 Desktop 兼容协议');
       expect(result.message).not.toContain('请升级或切换全局 botmux CLI');
       expect(fetch).toHaveBeenCalledWith(
