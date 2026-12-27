@@ -289,8 +289,9 @@ export function createAgent(page: Page): PlaywrightAgent {
 // but bound both the queue wait and each load so one stalled page cannot hold
 // every lane until its 30-minute case timeout. The execution bound must exceed
 // loadMessenger's own worst case (generous cold wait + in-context reload +
-// classification, ~120s) so a real classified result wins over the queue
-// backstop; the wait bound stays above one full execution.
+// final hydration wait + bounded classification/diagnosis, ~155s) so a real
+// classified result wins over the queue backstop; the wait bound stays above
+// one full execution.
 const messengerLoadQueue = new BoundedSerialQueue(200_000, 160_000);
 
 /**
@@ -482,10 +483,12 @@ export async function navigateToMessenger(page: Page, url = getMessengerUrl()): 
 // First cold boot gets a deliberately generous window: the tenant account
 // accumulates thousands of unread topics and the first sync is the expensive
 // one. The second attempt reloads inside the SAME context so its IndexedDB
-// cache is retained. Worst case (two bounded navigations + classification) is
-// ~120s, under the queue's 160s execution bound above.
+// cache is retained. Worst case (two bounded navigations + final hydration wait
+// + classification and diagnosis) is ~155s, under the queue's 160s execution
+// bound above.
 const MESSENGER_FIRST_LOAD_WAIT_MS = 45_000;
 const MESSENGER_RELOAD_WAIT_MS = 30_000;
+const MESSENGER_FINAL_HYDRATION_WAIT_MS = 30_000;
 const MESSENGER_GOTO_TIMEOUT_MS = 15_000;
 const MESSENGER_RELOAD_TIMEOUT_MS = 15_000;
 const MESSENGER_CLASSIFY_TIMEOUT_MS = 5_000;
@@ -650,11 +653,22 @@ async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Pro
   }
   if ((await waitForMessengerShell(page, url, signal, MESSENGER_RELOAD_WAIT_MS)) === 'ready') return;
 
+  // Final wait in the same document: CI recordings show the sidebar still
+  // hydrating at this point. Let a slow live renderer finish without another
+  // navigation resetting it; keep this bounded so the queue can still retry.
+  if ((await waitForMessengerShell(page, url, signal, MESSENGER_FINAL_HYDRATION_WAIT_MS)) === 'ready') return;
+
   // Terminal classification: destroy/rebuild ONLY for a dead page, a login
   // redirect, or a confirmed hard white screen. A skeleton/loading state means
   // the account is still syncing — keep the warm context for the next case.
   const classification = await classifyStuckMessenger(page);
-  const title = await page.title().catch(() => '(page closed)');
+  // Diagnostics must not consume the queue's final headroom: an unbounded title
+  // read can turn a classified slow-loading result into a context-closing queue
+  // timeout. Preserve the old error fallback while bounding the protocol call.
+  const title = await settleWithin(
+    () => page.title().catch(() => '(page closed)'),
+    MESSENGER_CLASSIFY_TIMEOUT_MS,
+  ) ?? '(title unavailable)';
   const finalUrl = page.url?.() ?? '(unknown)';
   const diagnosis = `URL: ${finalUrl}, title: ${title}`;
   if (classification.closed || page.isClosed?.()) {
