@@ -421,6 +421,10 @@ describe('SQLite malformed JSON isolation, path/null tolerance, V2 completion, a
     db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
       .run('msg_bad', sid, 1200, '{malformed');
     expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(false);
+    // A later VALID non-assistant row must not mask the intermediate bad row.
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('msg_user', sid, 1250, JSON.stringify({ role: 'user' }));
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(false);
 
     // A later valid completed assistant closes the turn and releases the wait.
     db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
@@ -437,10 +441,38 @@ describe('SQLite malformed JSON isolation, path/null tolerance, V2 completion, a
     seedV2Session(v2, { id: sid2 });
     seedV2Message(v2, sid2, 'assistant', 1100, JSON.stringify({ time: { completed: 1100 } }), 1100);
     seedV2Message(v2, sid2, 'user', 1200, '{malformed', 1200);
+    seedV2Message(v2, sid2, 'user', 1250, JSON.stringify({ text: 'hi' }), 1250);
     expect(isOpenCodeInitialPromptComplete(1000, sid2, 'v2', v2Path)).toBe(false);
     seedV2Message(v2, sid2, 'assistant', 1300, JSON.stringify({ time: { completed: 1300 } }), 1300);
     expect(isOpenCodeInitialPromptComplete(1000, sid2, 'v2', v2Path)).toBe(true);
     v2.close();
+  });
+
+  it('fails closed when a part newer than the completed assistant is malformed, while a real running part blocks too', () => {
+    const db = openV1Db();
+    const sid = 'ses_bad_part';
+    seedV1Session(db, { id: sid });
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('msg_done', sid, 1100, JSON.stringify({ role: 'assistant', time: { completed: 1100 } }));
+    const partId = 'prt_bad';
+    db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run(partId, 'msg_done', sid, 1200, '{malformed part');
+
+    // A corrupt part cannot be proven finished: must not read as complete.
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(false);
+
+    // Positive control: the same timestamp/position as a real running tool.
+    db.prepare('UPDATE part SET data = ? WHERE id = ?')
+      .run(JSON.stringify({ type: 'tool', state: { status: 'running' } }), partId);
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(false);
+
+    // Tool completes and a newer completed assistant advances the candidate.
+    db.prepare('UPDATE part SET data = ? WHERE id = ?')
+      .run(JSON.stringify({ type: 'tool', state: { status: 'completed' } }), partId);
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('msg_done2', sid, 1300, JSON.stringify({ role: 'assistant', time: { completed: 1300 } }));
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1')).toBe(true);
+    db.close();
   });
 
   it('does not treat JSON text inside a V2 string content element as a running object part', () => {

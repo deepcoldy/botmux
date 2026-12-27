@@ -374,20 +374,21 @@ export function isOpenCodeInitialPromptComplete(
 ): boolean {
   return withDb((db) => {
     if (kind === 'v2') {
-      // 最新一行若损坏（或不是可识别的 message），无法确认当前回合状态：
-      // 不能跳过它去采用更旧的 completed assistant——坏行可能属于更新的回合。
-      const latest = db.prepare(
-        "SELECT CASE WHEN json_valid(data) THEN type END AS type " +
-        'FROM session_message WHERE session_id = ? AND time_created > ? ' +
-        'ORDER BY time_created DESC, rowid DESC LIMIT 1',
-      ).get(cliSessionId, baseline) as { type?: string | null } | undefined;
-      if (latest && latest.type == null) return false;
+      // 候选 completed assistant（坏行/非 assistant 行不参与候选）。以其
+      // time_created=t 为界：t 之后若存在不可解析的 message，说明候选完成之后的
+      // 状态无法确认（即使其后又有有效 user 行也不能证明坏行所属回合已结束），
+      // 继续等待；t 之前的旧坏行属于历史噪声，保留容错。
       const assistant = db.prepare(
-        "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+        "SELECT time_created AS t, CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
         "FROM session_message WHERE session_id = ? AND type = 'assistant' AND time_created > ? " +
         'ORDER BY time_created DESC, rowid DESC LIMIT 1',
-      ).get(cliSessionId, baseline) as { completed?: number | null } | undefined;
-      if (assistant?.completed === undefined || assistant.completed === null) return false;
+      ).get(cliSessionId, baseline) as { t?: number; completed?: number | null } | undefined;
+      if (assistant?.t === undefined || assistant.completed === undefined || assistant.completed === null) return false;
+      const newerMalformed = db.prepare(
+        'SELECT 1 AS bad FROM session_message ' +
+        'WHERE session_id = ? AND time_created > ? AND json_valid(data) = 0 LIMIT 1',
+      ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
+      if (newerMalformed?.bad) return false;
       const topLevelRunning = db.prepare(
         'SELECT 1 AS busy FROM session_message ' +
         'WHERE session_id = ? AND (time_created > ? OR time_updated > ?) ' +
@@ -409,22 +410,27 @@ export function isOpenCodeInitialPromptComplete(
       return !nestedRunning?.busy;
     }
 
-    // 最新一行损坏或缺 role 时无法确认当前回合已结束：不能跳过它去采用更旧的
-    // completed assistant——坏行可能属于更新的回合。继续等待有效行。
-    const latest = db.prepare(
-      "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END AS role " +
-      'FROM message WHERE session_id = ? AND time_created > ? ' +
-      'ORDER BY time_created DESC, rowid DESC LIMIT 1',
-    ).get(cliSessionId, baseline) as { role?: string | null } | undefined;
-    if (latest && latest.role == null) return false;
+    // 候选 completed assistant 同理：以其 time_created=t 为界，t 之后的
+    // message/part 若有不可解析行，不能跳过它复用旧完成态（后续有效 user 行
+    // 或 CASE 过滤都会掩盖坏行），继续等待；t 之前的旧坏行保留容错。
     const assistant = db.prepare(
-      "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+      "SELECT time_created AS t, CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
       'FROM message ' +
       'WHERE session_id = ? AND time_created > ? ' +
       "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' " +
       'ORDER BY time_created DESC, rowid DESC LIMIT 1',
-    ).get(cliSessionId, baseline) as { completed?: number | null } | undefined;
-    if (assistant?.completed === undefined || assistant.completed === null) return false;
+    ).get(cliSessionId, baseline) as { t?: number; completed?: number | null } | undefined;
+    if (assistant?.t === undefined || assistant.completed === undefined || assistant.completed === null) return false;
+    const newerBadMessage = db.prepare(
+      'SELECT 1 AS bad FROM message ' +
+      'WHERE session_id = ? AND time_created > ? AND json_valid(data) = 0 LIMIT 1',
+    ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
+    if (newerBadMessage?.bad) return false;
+    const newerBadPart = db.prepare(
+      'SELECT 1 AS bad FROM part ' +
+      'WHERE session_id = ? AND time_created > ? AND json_valid(data) = 0 LIMIT 1',
+    ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
+    if (newerBadPart?.bad) return false;
     const runningTool = db.prepare(
       'SELECT 1 AS busy FROM part ' +
       'WHERE session_id = ? AND time_created > ? ' +
