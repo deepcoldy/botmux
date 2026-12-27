@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeFileAtomic0600 } from '../services/cli-credential-source.js';
@@ -63,10 +63,28 @@ export const RUNTIME_PLUGIN_HOOK_TIMEOUT_MS = 30_000;
  * drift poisoning is permanent for the worker generation.
  */
 type LoadedRuntimePlugin = { fingerprint: string | undefined; mod: { beforeAgentSpawn?: unknown } };
-const runtimePluginLoads = new Map<string, Promise<LoadedRuntimePlugin>>();
+type RuntimePluginLoadEntry = { promise: Promise<LoadedRuntimePlugin>; settled: boolean };
+export type RuntimePluginBinding = {
+  fingerprint: string | undefined;
+  generation: string | undefined;
+};
+const runtimePluginLoads = new Map<string, RuntimePluginLoadEntry>();
 const runtimePluginPoisoned = new Set<string>();
 
-async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntimePlugin> {
+/** Fail-closed drift check: missing/unreadable binding on either side counts as drifted. */
+export function hasRuntimePluginBindingDrifted(
+  before: RuntimePluginBinding,
+  after: RuntimePluginBinding,
+): boolean {
+  return !before.fingerprint
+    || !before.generation
+    || !after.fingerprint
+    || !after.generation
+    || before.fingerprint !== after.fingerprint
+    || before.generation !== after.generation;
+}
+
+function loadRuntimePluginModule(modulePath: string): RuntimePluginLoadEntry {
   if (!isAbsolute(modulePath)) throw new Error('Runtime plugin requires an absolute module path');
   if (runtimePluginPoisoned.has(modulePath)) {
     throw new Error('Runtime plugin file changed while loading earlier; refusing to start until the daemon restarts');
@@ -74,80 +92,95 @@ async function loadRuntimePluginModule(modulePath: string): Promise<LoadedRuntim
   const existing = runtimePluginLoads.get(modulePath);
   if (existing) return existing;
 
+  const entry: RuntimePluginLoadEntry = {
+    promise: undefined as unknown as Promise<LoadedRuntimePlugin>,
+    settled: false,
+  };
   const load = (async (): Promise<LoadedRuntimePlugin> => {
-    // Read the exact bytes we will certify and import in one coherent buffer.
-    // A torn concurrent write either yields a syntax error (refused) or a
-    // complete version; the certificate below always matches the snapshot.
-    let bytes: Buffer;
-    try {
-      // Non-blocking + regular-file fstat: a FIFO/socket entry must fail fast
-      // instead of parking the synchronous read past the 30s deadline.
-      bytes = readRegularEntryBytes(modulePath);
-    } catch (cause) {
-      throw new Error('Runtime plugin load failed; launch refused', { cause });
-    }
-    // Generation identity of the original used by the fail-closed drift check.
-    const before = captureRuntimePluginBinding(modulePath);
-    const fingerprint = hashPluginBytes(modulePath, bytes);
-
-    // Race-free byte binding: import an immutable snapshot of these bytes. ESM
-    // would otherwise read the entry itself in the gap between our read and its
-    // import, so an A→B→A concurrent rewrite could execute B while we certify A.
-    //
-    // The snapshot lives next to the REAL entry (realpath resolves symlinks) so
-    // relative imports and import.meta.url directory resolution keep working.
-    // It is content-addressed and retained for the worker lifetime: deleting it
-    // would break a hook that re-reads its own import.meta.url / derives
-    // resources from it. Same content reuses one file; a plugin update adds one
-    // hidden snapshot per content version.
-    let importPath = modulePath;
     let snapshotPath: string | undefined;
+    let createdSnapshot = false;
+    const cleanupOrphanSnapshot = (): void => {
+      if (createdSnapshot && snapshotPath) {
+        try { unlinkSync(snapshotPath); } catch { /* best effort */ }
+      }
+    };
     try {
-      const realEntry = realpathSync(modulePath);
-      const realDir = dirname(realEntry);
-      const ext = extname(realEntry) || '.mjs';
-      const base = basename(realEntry, ext) || 'plugin';
-      const tag = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-      snapshotPath = join(realDir, `.${base}.botmux-snap-${tag}${ext}`);
-      writeFileAtomic0600(snapshotPath, bytes.toString('utf8'));
-      importPath = snapshotPath;
-    } catch (cause) {
-      // Cannot establish an immutable byte binding (e.g. read-only plugin dir
-      // and no writable snapshot location). A direct import cannot rule out a
-      // same-quantum ABA rewrite, so fail closed rather than certify unverified
-      // bytes. Operators should make the plugin directory writable or install
-      // the plugin in a user-writable location.
-      throw new Error('Runtime plugin cannot create an immutable load snapshot; refusing to start (make the plugin directory writable)', { cause });
-    }
+      // Read the exact bytes, content hash, and file generation from ONE opened
+      // fd so a concurrent edit cannot split the buffer from its binding identity.
+      let before: RegularEntrySnapshot;
+      try {
+        // Non-blocking + regular-file fstat: a FIFO/socket entry must fail fast
+        // instead of parking the synchronous read past the 30s deadline.
+        before = readRegularEntrySnapshot(modulePath);
+      } catch (cause) {
+        throw new Error('Runtime plugin load failed; launch refused', { cause });
+      }
+      const { bytes, fingerprint } = before;
 
-    let mod: { beforeAgentSpawn?: unknown };
-    try {
-      mod = await import(pathToFileURL(importPath).href);
-    } catch (cause) {
-      // Keep the underlying load error (missing file / syntax / permission).
-      throw new Error('Runtime plugin load failed; launch refused', { cause });
-    }
+      // Race-free byte binding: import an immutable snapshot of these bytes. ESM
+      // would otherwise read the entry itself in the gap between our read and its
+      // import, so an A→B→A concurrent rewrite could execute B while we certify A.
+      //
+      // The snapshot lives next to the REAL entry (realpath resolves symlinks) so
+      // relative imports and import.meta.url directory resolution keep working.
+      // It is content-addressed and retained for the worker lifetime: deleting it
+      // would break a hook that re-reads its own import.meta.url / derives
+      // resources from it. Same content reuses one file; a plugin update adds one
+      // hidden snapshot per content version.
+      let importPath = modulePath;
+      try {
+        const realEntry = realpathSync(modulePath);
+        const realDir = dirname(realEntry);
+        const ext = extname(realEntry) || '.mjs';
+        const base = basename(realEntry, ext) || 'plugin';
+        const tag = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+        snapshotPath = join(realDir, `.${base}.botmux-snap-${tag}${ext}`);
+        const existed = existsSync(snapshotPath);
+        writeFileAtomic0600(snapshotPath, bytes.toString('utf8'));
+        createdSnapshot = !existed;
+        importPath = snapshotPath;
+      } catch (cause) {
+        // Cannot establish an immutable byte binding (e.g. read-only plugin dir
+        // and no writable snapshot location). A direct import cannot rule out a
+        // same-quantum ABA rewrite, so fail closed rather than certify unverified
+        // bytes. Operators should make the plugin directory writable or install
+        // the plugin in a user-writable location.
+        throw new Error('Runtime plugin cannot create an immutable load snapshot; refusing to start (make the plugin directory writable)', { cause });
+      }
 
-    // Fail closed on any detectable change to the original across the load
-    // window (content hash OR file generation). The snapshot already guarantees
-    // certificate==execution even if a sub-quantum race defeats this comparison,
-    // but rejecting visible drift preserves the conservative contract.
-    const after = captureRuntimePluginBinding(modulePath);
-    const drifted = before.fingerprint !== after.fingerprint || before.generation !== after.generation;
-    if (drifted) {
-      runtimePluginPoisoned.add(modulePath);
-      throw new Error('Runtime plugin file changed while loading; refusing to start (let the file settle, then restart the daemon)');
+      let mod: { beforeAgentSpawn?: unknown };
+      try {
+        mod = await import(pathToFileURL(importPath).href);
+      } catch (cause) {
+        cleanupOrphanSnapshot();
+        // Keep the underlying load error (missing file / syntax / permission).
+        throw new Error('Runtime plugin load failed; launch refused', { cause });
+      }
+
+      // Fail closed on any detectable change or unreadability across the load
+      // window (content hash OR file generation). The snapshot already guarantees
+      // certificate==execution even if a sub-quantum race defeats this comparison,
+      // but rejecting visible drift preserves the conservative contract.
+      const after = captureRuntimePluginBinding(modulePath);
+      if (hasRuntimePluginBindingDrifted(before, after)) {
+        cleanupOrphanSnapshot();
+        runtimePluginPoisoned.add(modulePath);
+        throw new Error('Runtime plugin file changed while loading; refusing to start (let the file settle, then restart the daemon)');
+      }
+      return { fingerprint, mod };
+    } finally {
+      entry.settled = true;
     }
-    return { fingerprint, mod };
   })();
 
+  entry.promise = load;
   // A plain load failure is retryable; evict the rejected entry. Drift rejects
   // too but the poison set keeps the path locked regardless of eviction.
   load.catch(() => {
-    if (runtimePluginLoads.get(modulePath) === load) runtimePluginLoads.delete(modulePath);
+    if (runtimePluginLoads.get(modulePath) === entry) runtimePluginLoads.delete(modulePath);
   });
-  runtimePluginLoads.set(modulePath, load);
-  return load;
+  runtimePluginLoads.set(modulePath, entry);
+  return entry;
 }
 
 const GIT_CONFIG_COUNT_KEY = 'GIT_CONFIG_COUNT';
@@ -260,10 +293,18 @@ export async function resolveAgentRuntime(
   // finished after the deadline never starts (Promise.race cannot cancel it).
   let deadlineFired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let activeLoadEntry: RuntimePluginLoadEntry | undefined;
   const startedAt = Date.now();
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       deadlineFired = true;
+      // If module loading itself is still hung (e.g. a stalled top-level await),
+      // evict the unsettled entry so fixing the plugin allows in-process recovery
+      // instead of permanently deadlocking every later launch. A settled entry is
+      // kept to preserve the process-local module binding.
+      if (activeLoadEntry && !activeLoadEntry.settled && runtimePluginLoads.get(modulePath) === activeLoadEntry) {
+        runtimePluginLoads.delete(modulePath);
+      }
       reject(new Error(timeoutMessage));
     }, timeoutMs);
     timer.unref?.();
@@ -272,7 +313,9 @@ export async function resolveAgentRuntime(
   let result: { plan: Command; loadedFingerprint: string | undefined };
   try {
     const work = (async (): Promise<{ plan: Command; loadedFingerprint: string | undefined }> => {
-      const { fingerprint, mod } = await loadRuntimePluginModule(modulePath);
+      const loadEntry = loadRuntimePluginModule(modulePath);
+      activeLoadEntry = loadEntry;
+      const { fingerprint, mod } = await loadEntry.promise;
       if (deadlineFired || Date.now() - startedAt >= timeoutMs) {
         // A synchronous module evaluation can finish after the deadline before
         // the timer gets a turn. Do not invoke the hook in that case either.
@@ -299,48 +342,83 @@ export async function resolveAgentRuntime(
   }
 
   const { plan, loadedFingerprint } = result;
-  if (!plan || typeof plan.bin !== 'string' || !isAbsolute(plan.bin) || hasNul(plan.bin)
-    || typeof plan.cwd !== 'string' || !isAbsolute(plan.cwd) || hasNul(plan.cwd)
-    || !Array.isArray(plan.args)
-    || !plan.env || Object.getPrototypeOf(plan.env) !== Object.prototype
-    || Object.entries(plan.env).some(([key, value]) => !validEnvKey(key) || typeof value !== 'string' || hasNul(value))) {
+  if (!plan || typeof plan !== 'object') {
     throw new Error('Invalid runtime plugin launch; refusing to start');
   }
-  // Materialize first: spreading a sparse array turns holes into `undefined`,
-  // which `.some()` on the original would skip. Validate the materialized copy.
-  const args = [...plan.args];
+  // Extract each property once to prevent getter/Proxy TOCTOU between validation
+  // and returning the launch command.
+  const bin = plan.bin;
+  const cwd = plan.cwd;
+  const rawArgs = plan.args;
+  const rawEnv = plan.env;
+  if (typeof bin !== 'string' || !isAbsolute(bin) || hasNul(bin)
+    || typeof cwd !== 'string' || !isAbsolute(cwd) || hasNul(cwd)
+    || !Array.isArray(rawArgs)
+    || !rawEnv || typeof rawEnv !== 'object' || Object.getPrototypeOf(rawEnv) !== Object.prototype) {
+    throw new Error('Invalid runtime plugin launch; refusing to start');
+  }
+  // Materialize once: spreading a sparse array turns holes into `undefined`,
+  // which `.some()` on the original would skip, and validating the materialized
+  // copy guarantees the returned array contains only the checked strings.
+  const args = [...rawArgs];
   if (args.some(arg => typeof arg !== 'string' || hasNul(arg))) {
     throw new Error('Invalid runtime plugin launch; refusing to start');
   }
+  // Materialize env entries once and define onto a fresh plain object via
+  // Object.defineProperty (avoids __proto__ setter side effects and prevents
+  // property-getter TOCTOU between Object.entries() and returning the copy).
+  const envEntries = Object.entries(rawEnv);
+  const env: Record<string, string> = {};
+  for (const [key, value] of envEntries) {
+    if (!validEnvKey(key) || typeof value !== 'string' || hasNul(value)) {
+      throw new Error('Invalid runtime plugin launch; refusing to start');
+    }
+    Object.defineProperty(env, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
   // Own copies: the worker stamps and scrubs the env afterwards, and must not
   // write into an object the plugin may share across launches.
-  return { bin: plan.bin, args, cwd: plan.cwd, env: { ...plan.env }, fingerprint: loadedFingerprint };
+  return { bin, args, cwd, env, fingerprint: loadedFingerprint };
 }
 
 function hashPluginBytes(modulePath: string, content: Buffer | string): string {
   return createHash('sha256').update(modulePath).update('\0').update(content).digest('hex');
 }
 
+type RegularEntrySnapshot = {
+  bytes: Buffer;
+  fingerprint: string;
+  generation: string;
+};
+
 /**
- * Read a plugin ENTRY's bytes without ever blocking on a special file. The
- * synchronous `readFileSync` used here cannot be interrupted by the 30s Promise
- * deadline: a writerless FIFO entry would park the event loop forever. Open
- * O_NONBLOCK so a FIFO/socket returns immediately, fstat the opened fd and
- * require a regular file, then read from that fd. O_NOFOLLOW is deliberately
- * absent: a symlinked entry to a regular plugin is a supported setup (the
- * loader realpaths it and snapshots the target).
+ * Atomically read a plugin ENTRY's bytes, content fingerprint, and file
+ * generation from ONE opened fd without ever blocking on a special file. Open
+ * O_NONBLOCK so a FIFO/socket returns immediately, fstat the opened fd with
+ * bigint nanosecond timestamps and require a regular file, then read from that
+ * same fd. O_NOFOLLOW is deliberately absent: a symlinked entry to a regular
+ * plugin is a supported setup (the loader realpaths it and snapshots the target).
  */
-function readRegularEntryBytes(modulePath: string): Buffer {
+function readRegularEntrySnapshot(modulePath: string): RegularEntrySnapshot {
   const fd = openSync(
     modulePath,
     fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
   );
   try {
-    const st = fstatSync(fd);
+    const st = fstatSync(fd, { bigint: true });
     if (!st.isFile()) {
       throw new Error(`runtime plugin entry is not a regular file: ${modulePath}`);
     }
-    return readFileSync(fd);
+    const bytes = readFileSync(fd);
+    const fingerprint = hashPluginBytes(modulePath, bytes);
+    // bigint nanosecond timestamps avoid the ~1ms quantization of mtimeMs/ctimeMs
+    // under a tight rewrite burst.
+    const generation = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+    return { bytes, fingerprint, generation };
   } finally {
     try { closeSync(fd); } catch { /* best effort */ }
   }
@@ -353,29 +431,22 @@ function readRegularEntryBytes(modulePath: string): Buffer {
  */
 export function runtimePluginFingerprint(modulePath: string): string | undefined {
   try {
-    return hashPluginBytes(modulePath, readRegularEntryBytes(modulePath));
+    return readRegularEntrySnapshot(modulePath).fingerprint;
   } catch {
     return undefined;
   }
 }
 
 /**
- * Content hash plus a file-generation token. The generation catches edits that
- * restore identical bytes (A→B→A): every write/rename changes ctime/mtime (and
- * an atomic replace changes inode), even when the final content hash matches.
- * Undefined when the file cannot be stat/read; callers treat that as unreadable.
+ * Content hash plus a file-generation token from one fd. The generation catches
+ * edits that restore identical bytes (A→B→A): every write/rename changes
+ * ctime/mtime (and an atomic replace changes inode), even when the final content
+ * hash matches. Undefined when the file cannot be stat/read; callers treat that
+ * as unreadable.
  */
-function captureRuntimePluginBinding(modulePath: string): { fingerprint: string | undefined; generation: string | undefined } {
+function captureRuntimePluginBinding(modulePath: string): RuntimePluginBinding {
   try {
-    const content = readRegularEntryBytes(modulePath);
-    const fingerprint = createHash('sha256').update(modulePath).update('\0').update(content).digest('hex');
-    // bigint nanosecond timestamps avoid the ~1ms quantization of mtimeMs/ctimeMs
-    // under a tight rewrite burst. No generation token can be perfect against a
-    // concurrent writer that already owns write access to this trusted plugin
-    // path (that writer can run arbitrary code anyway); this closes ordinary
-    // editor/deploy A→B→A rollback windows.
-    const st = statSync(modulePath, { bigint: true });
-    const generation = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+    const { fingerprint, generation } = readRegularEntrySnapshot(modulePath);
     return { fingerprint, generation };
   } catch {
     return { fingerprint: undefined, generation: undefined };
@@ -712,8 +783,9 @@ function recoverPinnedStampUpdate(
   name: string,
   read: (path: string) => PinnedUpdateRecord = readPinnedStampFile,
 ): void {
-  const quarantines = readdirSync(base).filter((leaf) => leaf.startsWith(`${name}.update-`));
-  const temporaries = readdirSync(base).filter((leaf) => leaf.startsWith(`${name}.tmp-`));
+  const entries = readdirSync(base);
+  const quarantines = entries.filter((leaf) => leaf.startsWith(`${name}.update-`));
+  const temporaries = entries.filter((leaf) => leaf.startsWith(`${name}.tmp-`));
   if (quarantines.length === 0 && temporaries.length === 0) return;
   const canonical = join(base, name);
   const discardSupersededQuarantine = (quarantineName: string): void => {
@@ -817,14 +889,14 @@ function writePinnedAtomic(base: string, name: string, body: string, linkOnly = 
   }
 }
 
-type PinnedUpdateRecord = {
+export type PinnedUpdateRecord = {
   generation?: RuntimePluginLaunchGeneration;
   unreadable?: true;
   /** A symlink/non-directory cannot be a legitimate generation-owned file. */
   disposable?: true;
 };
 
-function readPinnedStampFile(path: string): RuntimePluginStampRecord & PinnedUpdateRecord {
+export function readPinnedStampFile(path: string): RuntimePluginStampRecord & PinnedUpdateRecord {
   let fd: number;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
@@ -856,17 +928,19 @@ function readPinnedStampFile(path: string): RuntimePluginStampRecord & PinnedUpd
 /**
  * Read/compare/publish as one generation-aware transition. The old leaf is first
  * moved aside, so a newer writer can publish at the original path without being
- * overwritten by this transition. Publication uses a hard link (EEXIST when a
- * newer generation already won) instead of rename-overwrite.
+ * overwritten by this transition. Publication and rollback both use no-clobber
+ * hard links (EEXIST when a concurrent generation already won) instead of
+ * rename-overwrite.
  */
-function withPinnedStampUpdate(
+export function withPinnedStampUpdate(
   base: string,
   name: string,
   action:
     | { kind: 'clear'; generation?: RuntimePluginLaunchGeneration; read?: (path: string) => PinnedUpdateRecord }
     | { kind: 'write'; body: string; generation?: RuntimePluginLaunchGeneration; requireProvenance?: boolean; read?: (path: string) => PinnedUpdateRecord },
 ): void {
-  recoverPinnedStampUpdate(base, name, action.read);
+  const read = action.read ?? readPinnedStampFile;
+  recoverPinnedStampUpdate(base, name, read);
   const original = join(base, name);
   const quarantineName = `${name}.update-${process.pid}-${randomBytes(6).toString('hex')}`;
   const quarantine = join(base, quarantineName);
@@ -879,21 +953,37 @@ function withPinnedStampUpdate(
   }
   const restoreOrDiscard = (): void => {
     if (!moved) return;
-    let originalPresent = true;
     try {
-      lstatSync(original);
+      // No-clobber rollback: link(2) restores only while original is absent,
+      // matching recoverPinnedStampUpdate so a concurrent winner is never overwritten.
+      linkSync(quarantine, original);
+      try { unlinkSync(quarantine); } catch { /* original + quarantine hard link are identical */ }
+      return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
-      originalPresent = false;
+      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
     }
-    if (originalPresent) removePinnedLeaf(base, quarantineName);
-    else renameSync(quarantine, original);
+    // EEXIST: a concurrent publication now occupies `original`. Discard the
+    // quarantined record only when both records are readable and `original`
+    // legitimately supersedes `quarantine`; otherwise keep `quarantine` so a
+    // newer or unreadable authoritative record is never silently dropped.
+    let current: PinnedUpdateRecord;
+    let old: PinnedUpdateRecord;
+    try {
+      current = read(original);
+      old = read(quarantine);
+    } catch {
+      return;
+    }
+    if (!current.unreadable && !old.unreadable
+      && (!old.generation || (current.generation && generationCanBeReplacedBy(old.generation, current.generation)))) {
+      try { removePinnedLeaf(base, quarantineName); } catch { /* best effort */ }
+    }
   };
   if (action.kind === 'clear') {
     if (moved) {
       let existing: PinnedUpdateRecord;
       try {
-        existing = (action.read ?? readPinnedStampFile)(quarantine);
+        existing = read(quarantine);
       } catch {
         restoreOrDiscard();
         return;
@@ -912,7 +1002,7 @@ function withPinnedStampUpdate(
   if (moved) {
     let existing: PinnedUpdateRecord;
     try {
-      existing = (action.read ?? readPinnedStampFile)(quarantine);
+      existing = read(quarantine);
     } catch (error) {
       restoreOrDiscard();
       if (action.requireProvenance) {
@@ -1246,21 +1336,131 @@ export function runtimePluginRetirementGenerationToClear(
   return evidence.generation;
 }
 
-function readPinnedRetirementFile(path: string): RuntimePluginRetirementRecord | { unreadable: true } {
-  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function validatePersistentBackendTarget(raw: unknown): PersistentBackendTarget | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const keys = Object.keys(raw);
+  const { backendType, sessionName } = raw;
+  if (!isNonEmptyString(sessionName)) return undefined;
+  switch (backendType) {
+    case 'tmux': {
+      for (const key of keys) {
+        if (key !== 'backendType' && key !== 'sessionName' && key !== 'socketName' && key !== 'socketRoot') return undefined;
+      }
+      if (raw.socketName !== undefined && !isNonEmptyString(raw.socketName)) return undefined;
+      if (raw.socketRoot !== undefined && !isNonEmptyString(raw.socketRoot)) return undefined;
+      return {
+        backendType,
+        sessionName,
+        ...(raw.socketName !== undefined ? { socketName: raw.socketName } : {}),
+        ...(raw.socketRoot !== undefined ? { socketRoot: raw.socketRoot } : {}),
+      };
+    }
+    case 'zellij': {
+      for (const key of keys) {
+        if (key !== 'backendType' && key !== 'sessionName') return undefined;
+      }
+      return { backendType, sessionName };
+    }
+    case 'zmx': {
+      for (const key of keys) {
+        if (key !== 'backendType' && key !== 'sessionName' && key !== 'socketDir') return undefined;
+      }
+      if (raw.socketDir !== undefined && !isNonEmptyString(raw.socketDir)) return undefined;
+      return {
+        backendType,
+        sessionName,
+        ...(raw.socketDir !== undefined ? { socketDir: raw.socketDir } : {}),
+      };
+    }
+    case 'herdr': {
+      for (const key of keys) {
+        if (key !== 'backendType' && key !== 'sessionName' && key !== 'agentName' && key !== 'sessionId') return undefined;
+      }
+      if (raw.agentName !== undefined && !isNonEmptyString(raw.agentName)) return undefined;
+      if (raw.sessionId !== undefined && !isNonEmptyString(raw.sessionId)) return undefined;
+      return {
+        backendType,
+        sessionName,
+        ...(raw.agentName !== undefined ? { agentName: raw.agentName } : {}),
+        ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
+      };
+    }
+    case 'hc': {
+      for (const key of keys) {
+        if (key !== 'backendType' && key !== 'sessionName' && key !== 'hcSession' && key !== 'socket') return undefined;
+      }
+      if (!isNonEmptyString(raw.hcSession) || !isNonEmptyString(raw.socket)) return undefined;
+      return { backendType, sessionName, hcSession: raw.hcSession, socket: raw.socket };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function readPinnedRetirementFile(
+  path: string,
+): RuntimePluginRetirementRecord | { unreadable: true; disposable?: true } {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      return { unreadable: true, disposable: true };
+    }
+    throw error;
+  }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_RUNTIME_PLUGIN_RETIREMENT_BYTES) return { unreadable: true };
+    if (!st.isFile()) return { unreadable: true, disposable: true };
+    if (st.size > MAX_RUNTIME_PLUGIN_RETIREMENT_BYTES) return { unreadable: true };
     const { overflow, text } = readCappedStamp(fd, MAX_RUNTIME_PLUGIN_RETIREMENT_BYTES);
     if (overflow) return { unreadable: true };
-    const value = JSON.parse(text) as Partial<RuntimePluginRetirementRecord>;
-    if (typeof value.sessionId !== 'string' || typeof value.reason !== 'string' || typeof value.createdAt !== 'string') {
+    const value = JSON.parse(text) as unknown;
+    if (!isPlainRecord(value)) return { unreadable: true };
+    if (!isNonEmptyString(value.sessionId)
+      || typeof value.reason !== 'string'
+      || !isNonEmptyString(value.createdAt)
+      || (value.backendType !== undefined && typeof value.backendType !== 'string')) {
       return { unreadable: true };
     }
-    if (value.generation && (typeof value.generation.id !== 'string' || !Number.isFinite(value.generation.startedAtMs))) {
-      return { unreadable: true };
+    let generation: RuntimePluginLaunchGeneration | undefined;
+    if (value.generation !== undefined) {
+      if (!isPlainRecord(value.generation)) return { unreadable: true };
+      for (const key of Object.keys(value.generation)) {
+        if (key !== 'id' && key !== 'startedAtMs' && key !== 'target') return { unreadable: true };
+      }
+      if (!isNonEmptyString(value.generation.id)
+        || typeof value.generation.startedAtMs !== 'number'
+        || !Number.isFinite(value.generation.startedAtMs)) {
+        return { unreadable: true };
+      }
+      let target: PersistentBackendTarget | undefined;
+      if (value.generation.target !== undefined) {
+        target = validatePersistentBackendTarget(value.generation.target);
+        if (!target) return { unreadable: true };
+      }
+      generation = {
+        id: value.generation.id,
+        startedAtMs: value.generation.startedAtMs,
+        ...(target ? { target } : {}),
+      };
     }
-    return value as RuntimePluginRetirementRecord;
+    return {
+      sessionId: value.sessionId,
+      reason: value.reason,
+      createdAt: value.createdAt,
+      ...(value.backendType !== undefined ? { backendType: value.backendType } : {}),
+      ...(generation ? { generation } : {}),
+    };
   } catch {
     return { unreadable: true };
   } finally {
@@ -1321,7 +1521,8 @@ export function readRuntimePluginRetirementRecord(dataDir: string, sessionId: st
     try {
       try {
         recoverPinnedStampUpdate(dir.base, leaf, readPinnedRetirementFile);
-        return readPinnedRetirementFile(join(dir.base, leaf));
+        const record = readPinnedRetirementFile(join(dir.base, leaf));
+        return 'unreadable' in record ? { unreadable: true } : record;
       } catch (error) {
         return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? undefined : { unreadable: true };
       }
