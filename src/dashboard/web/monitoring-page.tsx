@@ -23,9 +23,11 @@ import { CognitionHealthPanel } from './cognition-health-panel.js';
 import type { CognitionOverviewApiSnapshot } from '../../core/cognition/types.js';
 import {
   buildMonitoringDiagnosticSummary,
+  filterLarkConnections,
   filterMonitoringBots,
   filterMonitoringSessions,
   isBotAttentionNeeded,
+  isLarkConnectionUnhealthy,
   isSessionAttentionNeeded,
   MONITORING_REFRESH_INTERVALS,
   readMonitoringRefreshInterval,
@@ -317,25 +319,75 @@ function ResourcePill({ label, value, tone }: { label: string; value: string; to
 
 function LarkConnectionList({ rows }: { rows: LarkConnectionRow[] }) {
   const tr = useT();
+  const [query, setQuery] = useState('');
+  const [issuesOnly, setIssuesOnly] = useState(false);
   const date = new Intl.DateTimeFormat(ui.locale, { dateStyle: 'short', timeStyle: 'long' });
+  const filteredRows = useMemo(
+    () => filterLarkConnections(rows, { query, issuesOnly }),
+    [rows, query, issuesOnly],
+  );
+  const issueCount = useMemo(() => rows.filter(isLarkConnectionUnhealthy).length, [rows]);
+  const filtersActive = query.trim().length > 0 || issuesOnly;
   return (
     <section className="overview-block resource-block">
-      <SectionHeader title={tr('monitoring.larkConnections')} />
+      <SectionHeader
+        title={tr('monitoring.larkConnections')}
+        count={filtersActive ? tr('monitoring.filter.count', { shown: filteredRows.length, total: rows.length }) : undefined}
+      >
+        <div className="resource-filter-controls">
+          <input
+            type="search"
+            className="resource-filter-search"
+            value={query}
+            placeholder={tr('monitoring.filter.botSearch')}
+            aria-label={tr('monitoring.filter.botSearch')}
+            onChange={event => setQuery(event.target.value)}
+          />
+          <button
+            type="button"
+            className={`resource-filter-toggle${issuesOnly ? ' is-active' : ''}`}
+            aria-pressed={issuesOnly}
+            onClick={() => setIssuesOnly(prev => !prev)}
+          >
+            {tr('monitoring.filter.issuesOnly')}
+            {issueCount > 0 ? ` (${issueCount})` : ''}
+          </button>
+        </div>
+      </SectionHeader>
       <div className="panel resource-connections">
         <table aria-label={tr('monitoring.larkConnections')}>
           <thead><tr>
             <th>Bot</th><th>{tr('monitoring.wsState')}</th><th>{tr('monitoring.wsSince')}</th>
             <th>{tr('monitoring.wsAttempts')}</th><th>{tr('monitoring.wsLastInbound')}</th>
           </tr></thead>
-          <tbody>{rows.map(({ larkAppId, botName, larkConnection: ws }) => (
-            <tr key={larkAppId}>
-              <th scope="row">{botName || larkAppId}</th>
-              <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
-              <td>{ws ? date.format(ws.since) : '—'}</td>
-              <td>{ws?.attempts ?? '—'}</td>
-              <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
-            </tr>
-          ))}</tbody>
+          <tbody>
+            {filteredRows.map(({ larkAppId, botName, larkConnection: ws }) => (
+              <tr key={larkAppId}>
+                <th scope="row">{botName || larkAppId}</th>
+                <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
+                <td>{ws ? date.format(ws.since) : '—'}</td>
+                <td>{ws?.attempts ?? '—'}</td>
+                <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
+              </tr>
+            ))}
+            {filteredRows.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="resource-filter-empty resource-connection-empty">
+                  <span>{tr('monitoring.filter.emptyConnections')}</span>
+                  <button
+                    type="button"
+                    className="resource-filter-reset"
+                    onClick={() => {
+                      setQuery('');
+                      setIssuesOnly(false);
+                    }}
+                  >
+                    {tr('monitoring.filter.reset')}
+                  </button>
+                </td>
+              </tr>
+            ) : null}
+          </tbody>
         </table>
       </div>
     </section>

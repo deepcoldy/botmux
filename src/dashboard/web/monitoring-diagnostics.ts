@@ -272,6 +272,12 @@ export function filterLarkConnections(
 
 const REDACTED = '[REDACTED]';
 
+const SECRET_KEYS =
+  'access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|app[_-]?secret|client[_-]?secret|secret|password|passwd|cookie|set-cookie|authorization|token';
+
+// A quoted value may contain spaces; an unquoted run stops at common delimiters.
+const SECRET_VALUE = '(?:"[^"]*"|\'[^\']*\'|[^\\s,;\'"`]+)';
+
 export function sanitizeDiagnosticText(raw: string | undefined, maxLength = 80): string {
   if (!raw) return '-';
   let text = raw
@@ -283,16 +289,28 @@ export function sanitizeDiagnosticText(raw: string | undefined, maxLength = 80):
   text = text
     // Bearer / Basic auth headers
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi, `Bearer ${REDACTED}`)
-    // Key-value secrets (token=..., secret:..., cookie=..., api_key=...)
-    .replace(/\b(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|app[_-]?secret|client[_-]?secret|secret|password|passwd|cookie|set-cookie|authorization|token)\s*[:=]\s*["']?[^\s,;'"`]+["']?/gi, match => {
-      const sepIndex = match.search(/[:=]/);
-      const key = sepIndex >= 0 ? match.slice(0, sepIndex + 1) : 'secret=';
-      return `${key}${REDACTED}`;
-    })
-    // Common token prefixes (OpenAI/Anthropic/GitHub/Slack/Feishu tenant/user tokens)
-    .replace(/\b(?:sk-(?:proj-|ant-)?|gh[pousr]_|xox[baprs]-|t-[A-Za-z0-9])[A-Za-z0-9._-]{8,}\b/g, REDACTED)
-    // Mask local user home paths (/Users/<user>/, /home/<user>/, C:\Users\<user>\)
+    // PEM private-key blocks (newlines were collapsed to spaces above)
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, `-----BEGIN PRIVATE KEY-----${REDACTED}-----END PRIVATE KEY-----`)
+    // URLs carrying userinfo credentials (postgres://user:pass@host, ...)
+    .replace(/\b([a-z][a-z0-9+.-]{1,32}:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1***:***@')
+    // Key-value secrets. No leading \b: keys may be glued to another word with
+    // underscores (DB_PASSWORD=..., MY_SECRET=...) or quoted JSON keys
+    // ({"token": "..."}). An optional quote may sit before/after the key.
+    .replace(
+      new RegExp(`(["']?)(?:(${SECRET_KEYS}))(["']?)\\s*([:=])\\s*${SECRET_VALUE}`, 'gi'),
+      (_match, openQuote: string, key: string, closeQuote: string, sep: string) =>
+        `${openQuote}${key}${closeQuote}${sep}${sep === ':' ? ' ' : ''}${REDACTED}`,
+    )
+    // CLI flags with a whitespace value (--token abc123, --api-key ...)
+    .replace(
+      new RegExp(`(^|[\\s"'])(--?(?:${SECRET_KEYS}))\\s+${SECRET_VALUE}`, 'gi'),
+      (_match, lead: string, flag: string) => `${lead}${flag} ${REDACTED}`,
+    )
+    // Common token prefixes (OpenAI/Anthropic/GitHub classic+fine-grained/Slack/Feishu)
+    .replace(/\b(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[baprs]-|t-[A-Za-z0-9])[A-Za-z0-9._-]{8,}\b/g, REDACTED)
+    // Mask local user home paths (/Users/<user>/, /home/<user>/, C:\Users\<user>\, /root)
     .replace(/(\/(?:Users|home)\/)([^/\s]+)/g, '$1***')
+    .replace(/\/root(?=\/|\s|$)/g, '/home/***')
     .replace(/([A-Za-z]:\\Users\\)([^\\\s]+)/g, '$1***');
 
   if (text.length > maxLength) {

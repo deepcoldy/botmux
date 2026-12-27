@@ -1052,6 +1052,7 @@ export const en: Record<keyof typeof zh, string> = {
   'monitoring.filter.activeOrIssues': 'Issues / active',
   'monitoring.filter.emptyBots': 'No bots match the current filters.',
   'monitoring.filter.emptySessions': 'No sessions match the current filters.',
+  'monitoring.filter.emptyConnections': 'No Lark connections match the current filters.',
   'monitoring.filter.reset': 'Reset filters',
   'monitoring.filter.count': '{shown}/{total}',
   'sessions.title': 'Session Control',

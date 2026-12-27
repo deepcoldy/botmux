@@ -56,6 +56,7 @@ const NEW_MONITORING_KEYS = [
   'monitoring.filter.activeOrIssues',
   'monitoring.filter.emptyBots',
   'monitoring.filter.emptySessions',
+  'monitoring.filter.emptyConnections',
   'monitoring.filter.reset',
   'monitoring.filter.count',
 ] as const;
@@ -283,6 +284,31 @@ describe('monitoring diagnostic summary & redaction', () => {
     expect(maskIdentifier('short-id')).toBe('short-id');
     expect(maskIdentifier('cli_a1b2c3d4e5f6')).toBe('cli_a1…e5f6');
     expect(maskIdentifier('sess_abcdef1234567890')).toBe('sess_a…7890');
+  });
+
+  it('redacts JSON/underscore/CLI/URL credentials and non-home root paths', () => {
+    // Quoted JSON keys (the closing quote sits before the separator).
+    expect(sanitizeDiagnosticText('{"token": "abcdef123456"}')).not.toContain('abcdef123456');
+    expect(sanitizeDiagnosticText('{"api_key":"genericvalue123"}')).not.toContain('genericvalue123');
+    // Underscore-glued env keys must not rely on a word boundary before the keyword.
+    expect(sanitizeDiagnosticText('DB_PASSWORD=hunter2secret')).not.toContain('hunter2secret');
+    expect(sanitizeDiagnosticText('MY_SECRET=topsecret')).not.toContain('topsecret');
+    // CLI flag followed by a whitespace value.
+    expect(sanitizeDiagnosticText('--token abc123def456')).not.toContain('abc123def456');
+    expect(sanitizeDiagnosticText('--api-key sk-proj-abcdef1234567890')).not.toContain('abcdef1234567890');
+    // Quoted values containing spaces.
+    expect(sanitizeDiagnosticText('token="abc def ghi"')).not.toContain('abc def');
+    // URL userinfo credentials.
+    expect(sanitizeDiagnosticText('postgres://dbuser:dbpass123@db.example:5432/app')).not.toContain('dbpass123');
+    // Fine-grained GitHub PAT prefix.
+    expect(sanitizeDiagnosticText('github_pat_abcdefghijklmnopqrstuvwxyz123456')).not.toContain('abcdefghijklmnop');
+    // Root home path on Linux deployments.
+    const maskedRoot = sanitizeDiagnosticText('open /root/.botmux/bots.json');
+    expect(maskedRoot).not.toContain('/root/');
+    expect(maskedRoot).toContain('/home/***/.botmux');
+    // PEM private key blocks.
+    const pem = sanitizeDiagnosticText('-----BEGIN RSA PRIVATE KEY-----\nMIIabcdef1234567890\n-----END RSA PRIVATE KEY-----');
+    expect(pem).not.toContain('MIIabcdef1234567890');
   });
 
   it('builds a redacted structured Markdown diagnostic report in Chinese and English', () => {
@@ -660,8 +686,8 @@ describe('MonitoringPage controls & interactions', () => {
     const root = renderer.root;
 
     const searchInputs = root.findAllByProps({ className: 'resource-filter-search' });
-    expect(searchInputs).toHaveLength(2);
-    const [botSearch, sessionSearch] = searchInputs;
+    expect(searchInputs).toHaveLength(3);
+    const [, botSearch, sessionSearch] = searchInputs;
 
     // Filter bots to a non-matching term -> empty state + reset button
     act(() => {
@@ -678,9 +704,9 @@ describe('MonitoringPage controls & interactions', () => {
     const toggleButtons = root.findAll(
       node => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('resource-filter-toggle'),
     );
-    expect(toggleButtons).toHaveLength(2);
+    expect(toggleButtons).toHaveLength(3);
     act(() => {
-      toggleButtons[0].props.onClick();
+      toggleButtons[1].props.onClick();
     });
     const visibleBots = root.findAllByProps({ className: 'overview-list-item resource-list-item resource-bot-item' });
     expect(visibleBots).toHaveLength(1);
@@ -688,7 +714,7 @@ describe('MonitoringPage controls & interactions', () => {
 
     // Toggle session issues/active -> idle session filtered out, working session stays
     act(() => {
-      toggleButtons[1].props.onClick();
+      toggleButtons[2].props.onClick();
     });
     const visibleSessions = root.findAll(
       node => node.type === 'li' && typeof node.props.className === 'string' && node.props.className.includes('resource-session-item'),
@@ -709,6 +735,48 @@ describe('MonitoringPage controls & interactions', () => {
       node => node.type === 'li' && typeof node.props.className === 'string' && node.props.className.includes('resource-session-item'),
     );
     expect(restoredSessions).toHaveLength(2);
+    act(() => renderer.unmount());
+  });
+
+  it('filters Lark connection rows by keyword and issues-only and resets', () => {
+    installMinimalBrowserStubs();
+    const { current, history } = makeRichSnapshot();
+    const renderer = render(
+      React.createElement(MonitoringPage, {
+        initialCurrent: current,
+        initialHistory: history,
+        poll: false,
+      }),
+    );
+    const root = renderer.root;
+
+    const larkSearch = root.findAllByProps({ className: 'resource-filter-search' })[0];
+    act(() => {
+      larkSearch.props.onChange({ target: { value: 'alert' } });
+    });
+    expect(root.findAllByProps({ className: 'resource-ws-state' })).toHaveLength(1);
+    expect(textContent(root)).toContain('AlertBeta');
+
+    act(() => {
+      larkSearch.props.onChange({ target: { value: '' } });
+    });
+    const toggleButtons = root.findAll(
+      node => node.type === 'button' && typeof node.props.className === 'string' && node.props.className.includes('resource-filter-toggle'),
+    );
+    act(() => {
+      toggleButtons[0].props.onClick();
+    });
+    expect(root.findAllByProps({ className: 'resource-ws-state' })).toHaveLength(1);
+
+    act(() => {
+      larkSearch.props.onChange({ target: { value: 'no-such-connection' } });
+    });
+    expect(textContent(root)).toContain('没有符合筛选条件的飞书连接。');
+    const resetBtn = root.findByProps({ className: 'resource-filter-reset' });
+    act(() => {
+      resetBtn.props.onClick();
+    });
+    expect(root.findAllByProps({ className: 'resource-ws-state' })).toHaveLength(2);
     act(() => renderer.unmount());
   });
 

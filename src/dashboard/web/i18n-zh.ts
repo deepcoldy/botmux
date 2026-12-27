@@ -1056,6 +1056,7 @@ export const zh = {
   'monitoring.filter.activeOrIssues': '仅看异常/活跃',
   'monitoring.filter.emptyBots': '没有符合筛选条件的 Bot。',
   'monitoring.filter.emptySessions': '没有符合筛选条件的会话。',
+  'monitoring.filter.emptyConnections': '没有符合筛选条件的飞书连接。',
   'monitoring.filter.reset': '重置筛选',
   'monitoring.filter.count': '{shown}/{total}',
   'sessions.title': '会话控制',

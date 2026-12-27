@@ -1700,6 +1700,11 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
   font-size: var(--fs-13);
 }
 
+.resource-connections .resource-filter-empty.resource-connection-empty {
+  display: table-cell;
+  text-align: center;
+}
+
 .resource-filter-reset {
   height: 28px;
   padding: 0 10px;
