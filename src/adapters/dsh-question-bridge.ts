@@ -377,7 +377,12 @@ function validateAnswer(value, request) {
       if (answer.custom.length > MAX_CUSTOM_ANSWER_LENGTH) throw new Error('answer ' + (i + 1) + ' custom answer is too long');
     }
     const hasCustom = typeof answer.custom === 'string' && answer.custom.trim().length > 0;
-    if (answer.selected.length === 0 && !hasCustom) {
+    // An empty selection is only valid for multi-select questions: the ask
+    // broker deliberately allows confirming an empty all-multi answer (and
+    // per-question empty slots in a mixed batch), and the DSH question store
+    // accepts selected: [] as a real answer. Single-select questions must
+    // select one option or supply custom text.
+    if (!isMultiSelect && answer.selected.length === 0 && !hasCustom) {
       throw new Error('answer ' + (i + 1) + ' must select an option or provide custom text');
     }
     answers.push({ id: answer.id, selected: [...answer.selected], ...(answer.custom !== undefined ? { custom: answer.custom } : {}) });

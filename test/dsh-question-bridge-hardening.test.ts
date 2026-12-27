@@ -464,6 +464,50 @@ process.stdin.on('end', () => {
     }, async () => ({ answers: [] }))).rejects.toThrow(/stdin-overflow/);
     expect(existsSync(ranMarker)).toBe(false);
   }, 30_000);
+
+  it('accepts empty selections for multi-select questions and empty slots in mixed batches', async () => {
+    const home = tmp();
+    const ranMarker = join(home, 'hook-ran.marker');
+    const dynamicHook = makeHookScript(home, 'empty-multi-answer.mjs', `
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.argv[2], 'ran');
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(process.env.TEST_HOOK_REPLY || '');
+});
+`);
+    const listener = await loadOfficialListener(home, { cmd: process.execPath, args: [dynamicHook, ranMarker] }, 'empty-multi');
+    const multiReq = {
+      questions: [{ id: 'q', question: 'Q?', multiSelect: true, options: [{ label: 'Yes' }, { label: 'No' }] }],
+    };
+
+    // The ask broker lets users confirm an empty all-multi answer, and the
+    // DSH question store accepts selected: [] as a real answer.
+    process.env.TEST_HOOK_REPLY = JSON.stringify({ answers: [{ id: 'q', selected: [] }] });
+    await expect(listener(multiReq, async () => ({ answers: [] }))).resolves.toEqual({
+      answers: [{ id: 'q', selected: [] }],
+    });
+
+    const mixedReq = {
+      questions: [
+        { id: 'q1', question: 'single?', options: [{ label: 'A' }, { label: 'B' }] },
+        { id: 'q2', question: 'multi?', multiSelect: true, options: [{ label: 'X' }, { label: 'Y' }] },
+      ],
+    };
+    process.env.TEST_HOOK_REPLY = JSON.stringify({
+      answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: [] }],
+    });
+    await expect(listener(mixedReq, async () => ({ answers: [] }))).resolves.toEqual({
+      answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: [] }],
+    });
+
+    // A single-select slot must still be non-empty even inside a mixed batch.
+    process.env.TEST_HOOK_REPLY = JSON.stringify({
+      answers: [{ id: 'q1', selected: [] }, { id: 'q2', selected: ['X'] }],
+    });
+    await expect(listener(mixedReq, async () => ({ answers: [] }))).rejects.toThrow(/must select an option/);
+    delete process.env.TEST_HOOK_REPLY;
+  }, 30_000);
 });
 
 describe('dsh-question-bridge hardening: signal log safety, cross-agent state & provider restore', () => {
