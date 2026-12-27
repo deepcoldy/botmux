@@ -40,6 +40,13 @@ import { antigravitySessionLogPath } from './antigravity-session-fork.js';
 
 const NATIVE_LOG_CHUNK_BYTES = 256 * 1024;
 const NATIVE_LOG_FRONTIER_BYTES = 64 * 1024;
+/** Hard upper bound on a single unterminated glog line buffered in `tail`
+ *  before discarding the remainder of that line until the next `\n`. */
+const MAX_NATIVE_LOG_LINE_CHARS = 64 * 1024;
+/** Node.js / libuv maximum 32-bit signed timeout delay (ms). Values above this
+ *  trigger TimeoutOverflowWarning and silently collapse to 1ms. */
+const MAX_SAFE_TIMEOUT_DELAY_MS = 2_147_483_647;
+const DEFAULT_AWAITING_DAEMON_RESTART_DELAY_MS = 2_000;
 
 const USER_INPUT_FILE_MARKER = 'input_loop.go:';
 const USER_INPUT_CALL_MARKER = 'HandleUserInput called with text: ';
@@ -50,7 +57,7 @@ const CASCADE_DISPATCHED_LATENCY_MARKER = 'SEND_USER_CASCADE_MESSAGE_LATENCY';
 const CASCADE_DISPATCHED_STATUS_OK = 'status:OK';
 const CASCADE_DISPATCHED_SENDING_MARKER = 'Sending user message to conversation ';
 const GLOG_TIMESTAMP_RE = /^([A-Z](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d+))/;
-const CASCADE_LATENCY_TOKEN_RE = /SEND_USER_CASCADE_MESSAGE_LATENCY[:\s]+([0-9a-zA-Z.µ]+)/;
+const CASCADE_LATENCY_TOKEN_RE = /SEND_USER_CASCADE_MESSAGE_LATENCY[:=\s]+([^\s,;]+)/;
 const GO_DURATION_PART_RE = /([0-9]+(?:\.[0-9]+)?)(ns|µs|us|ms|s|m|h)/g;
 const SENDING_CONVERSATION_ID_RE = /Sending user message to conversation\s+([0-9a-f-]{8,})/i;
 const MAX_MULTILINE_ERROR_DETAIL_CHARS = 2048;
@@ -288,14 +295,15 @@ function parseGlogTimestampMs(match: RegExpExecArray, nowMs = Date.now()): numbe
   ) {
     return undefined;
   }
-  const nowYear = new Date(nowMs).getFullYear();
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const nowYear = new Date(safeNowMs).getFullYear();
   let bestMs: number | undefined;
   let bestDelta = Infinity;
   for (const year of [nowYear - 1, nowYear, nowYear + 1]) {
     const candidate = new Date(year, month - 1, day, hour, minute, second, ms);
     if (candidate.getMonth() !== month - 1 || candidate.getDate() !== day) continue;
     const t = candidate.getTime();
-    const delta = Math.abs(t - nowMs);
+    const delta = Math.abs(t - safeNowMs);
     if (delta < bestDelta) {
       bestDelta = delta;
       bestMs = t;
@@ -387,37 +395,34 @@ function isNativeCascadeDispatchedLineForLatestInput(
   if (line.includes(CASCADE_DISPATCHED_SENDING_MARKER)) {
     if (expectedConversationId) {
       const convMatch = SENDING_CONVERSATION_ID_RE.exec(line);
-      if (convMatch && convMatch[1]!.toLowerCase() !== expectedConversationId.toLowerCase()) {
+      if (!convMatch || convMatch[1]!.toLowerCase() !== expectedConversationId.toLowerCase()) {
         return false;
       }
     }
     // This record carries neither turn id nor RPC duration. It may be a delayed
-    // line from an earlier unresolved input, so sequence freshness is mandatory;
-    // when both timestamps exist, also refuse a record older than this input.
+    // line from an earlier unresolved input, so sequence freshness and valid
+    // timestamps are mandatory (fail closed on missing/unparseable timestamps).
     if (state.inputSequence > 1 && (state.resolvedInputSequence ?? 0) < state.inputSequence - 1) {
       return false;
     }
-    if (latestInput?.occurredAtMs !== undefined) {
-      const occurredAtMs = parseGlogTimestampMs(tsMatch, nowMs);
-      if (occurredAtMs === undefined || occurredAtMs < latestInput.occurredAtMs) return false;
-    }
+    if (latestInput?.occurredAtMs === undefined) return false;
+    const occurredAtMs = parseGlogTimestampMs(tsMatch, nowMs);
+    if (occurredAtMs === undefined || occurredAtMs < latestInput.occurredAtMs) return false;
     return true;
   }
   if (line.includes(CASCADE_DISPATCHED_LATENCY_MARKER) && line.includes(CASCADE_DISPATCHED_STATUS_OK)) {
-    // A latency completion belongs to this input only when its RPC did not start
-    // before this input. No time tolerance may grant a prior turn's RPC to the
-    // current input sequence.
-    if (latestInput?.occurredAtMs !== undefined) {
-      const occurredAtMs = parseGlogTimestampMs(tsMatch, nowMs);
-      const latMatch = CASCADE_LATENCY_TOKEN_RE.exec(line);
-      if (occurredAtMs !== undefined && latMatch) {
-        const latencyMs = parseGoDurationMs(latMatch[1]!);
-        if (latencyMs !== undefined && occurredAtMs - latencyMs < latestInput.occurredAtMs) {
-          return false;
-        }
-      }
-    }
-    return true;
+    // A latency completion belongs to this input only when both timestamps and
+    // the RPC duration are positively parsed and prove the RPC did not start
+    // before this input. Missing or unparseable fields fail closed so a prior
+    // turn's delayed OK can never swallow a real Eligibility check failure.
+    if (latestInput?.occurredAtMs === undefined) return false;
+    const occurredAtMs = parseGlogTimestampMs(tsMatch, nowMs);
+    if (occurredAtMs === undefined) return false;
+    const latMatch = CASCADE_LATENCY_TOKEN_RE.exec(line);
+    if (!latMatch) return false;
+    const latencyMs = parseGoDurationMs(latMatch[1]!);
+    if (latencyMs === undefined) return false;
+    return occurredAtMs - latencyMs >= latestInput.occurredAtMs;
   }
   return false;
 }
@@ -528,6 +533,7 @@ export class AntigravityNativeEligibilityLog {
   private inode: string | undefined;
   private offset = 0;
   private tail = '';
+  private discardingOversizedLine = false;
   private decoder = new StringDecoder('utf8');
   private frontier = Buffer.alloc(0);
   private observedVersion: { mtimeNs: bigint; ctimeNs: bigint } | undefined;
@@ -541,6 +547,7 @@ export class AntigravityNativeEligibilityLog {
     this.inode = inode;
     this.offset = 0;
     this.tail = '';
+    this.discardingOversizedLine = false;
     this.decoder = new StringDecoder('utf8');
     this.frontier = Buffer.alloc(0);
     this.observedVersion = undefined;
@@ -614,10 +621,40 @@ export class AntigravityNativeEligibilityLog {
         this.rememberFrontier(bytes);
         const decoded = this.decoder.write(bytes);
         if (!decoded) continue;
-        const lines = (this.tail + decoded).split('\n');
-        this.tail = lines.pop() ?? '';
-        for (const line of lines) {
-          ingestAntigravityEligibilityLogLine(this.state, line, nowMs, expectedConversationId);
+        let lineStart = 0;
+        while (lineStart < decoded.length) {
+          const nlIdx = decoded.indexOf('\n', lineStart);
+          if (nlIdx === -1) {
+            if (!this.discardingOversizedLine) {
+              const remainingLen = decoded.length - lineStart;
+              if (this.tail.length + remainingLen > MAX_NATIVE_LOG_LINE_CHARS) {
+                this.tail = '';
+                this.discardingOversizedLine = true;
+              } else {
+                this.tail += lineStart === 0 ? decoded : decoded.slice(lineStart);
+              }
+            }
+            break;
+          }
+          const segLen = nlIdx - lineStart;
+          if (this.discardingOversizedLine) {
+            this.discardingOversizedLine = false;
+            this.tail = '';
+            this.state.awaitingFailureContinuation = false;
+            lineStart = nlIdx + 1;
+            continue;
+          }
+          if (this.tail.length + segLen > MAX_NATIVE_LOG_LINE_CHARS) {
+            this.tail = '';
+            this.state.awaitingFailureContinuation = false;
+            lineStart = nlIdx + 1;
+            continue;
+          }
+          const segment = decoded.slice(lineStart, nlIdx);
+          lineStart = nlIdx + 1;
+          const fullLine = this.tail.length > 0 ? this.tail + segment : segment;
+          this.tail = '';
+          ingestAntigravityEligibilityLogLine(this.state, fullLine, nowMs, expectedConversationId);
         }
       }
     } catch {
@@ -742,6 +779,32 @@ function logicalTurnKey(write: {
   return `content:${digest}#${write.writeSequence ?? 0}`;
 }
 
+function clampTimeoutDelayMs(value: number | undefined, fallbackMs: number): number {
+  const safeFallback = Number.isFinite(fallbackMs) && fallbackMs >= 0
+    ? Math.min(Math.floor(fallbackMs), MAX_SAFE_TIMEOUT_DELAY_MS)
+    : 0;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return safeFallback;
+  if (value <= 0) return 0;
+  return Math.min(value, MAX_SAFE_TIMEOUT_DELAY_MS);
+}
+
+function sanitizeNonNegativeInt(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function sanitizePositiveFinite(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback;
+  return value;
+}
+
+function sanitizeTimestampMs(value: number | undefined, fallbackNow: () => number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const fromClock = fallbackNow();
+  if (typeof fromClock === 'number' && Number.isFinite(fromClock)) return fromClock;
+  return Date.now();
+}
+
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_TURN_KEYS): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
@@ -781,10 +844,22 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
   private windowRestartTimestamps: number[] = [];
 
   constructor(opts: AntigravityEligibilityRecoveryOptions = {}) {
-    this.maxRestartsPerTurn = opts.maxRestartsPerTurn ?? MAX_ANTIGRAVITY_ELIGIBILITY_RESTARTS_PER_TURN;
-    this.maxRestartsPerWindow = opts.maxRestartsPerWindow ?? MAX_ANTIGRAVITY_ELIGIBILITY_RESTARTS_PER_WINDOW;
-    this.restartWindowMs = opts.restartWindowMs ?? ANTIGRAVITY_ELIGIBILITY_RESTART_WINDOW_MS;
-    this.backoffMs = opts.backoffMs ?? ANTIGRAVITY_ELIGIBILITY_RESTART_BACKOFF_MS;
+    this.maxRestartsPerTurn = sanitizeNonNegativeInt(
+      opts.maxRestartsPerTurn,
+      MAX_ANTIGRAVITY_ELIGIBILITY_RESTARTS_PER_TURN,
+    );
+    this.maxRestartsPerWindow = sanitizeNonNegativeInt(
+      opts.maxRestartsPerWindow,
+      MAX_ANTIGRAVITY_ELIGIBILITY_RESTARTS_PER_WINDOW,
+    );
+    this.restartWindowMs = sanitizePositiveFinite(
+      opts.restartWindowMs,
+      ANTIGRAVITY_ELIGIBILITY_RESTART_WINDOW_MS,
+    );
+    const rawBackoff = opts.backoffMs && opts.backoffMs.length > 0
+      ? opts.backoffMs
+      : ANTIGRAVITY_ELIGIBILITY_RESTART_BACKOFF_MS;
+    this.backoffMs = rawBackoff.map(ms => clampTimeoutDelayMs(ms, DEFAULT_AWAITING_DAEMON_RESTART_DELAY_MS));
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -798,10 +873,18 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
     };
   }
 
+  /** Disarm the currently armed write once native start evidence confirms the
+   *  turn entered execution (matching either `turnId` or `originTurnId`).
+   *  Intentionally preserves `awaitingDaemonRestart*` so the worker can inspect
+   *  `awaitingDaemonRestartTurnIdentity()` and send the daemon cancellation IPC
+   *  before calling `clearAwaitingDaemonRestart()`. */
   noteTurnStarted(turnId?: string): void {
     const armed = this.armedWrite;
     if (!armed) return;
-    if (turnId !== undefined && armed.turnId !== undefined && armed.turnId !== turnId) return;
+    const hasIdentity = armed.turnId !== undefined || armed.originTurnId !== undefined;
+    if (turnId !== undefined && hasIdentity && armed.turnId !== turnId && armed.originTurnId !== turnId) {
+      return;
+    }
     armed.turnStarted = true;
     this.armedWrite = undefined;
   }
@@ -827,11 +910,19 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
   }
 
   markAwaitingDaemonRestart(
-    delayMs = 2_000,
+    delayMs = DEFAULT_AWAITING_DAEMON_RESTART_DELAY_MS,
     turn?: { readonly turnId?: string; readonly originTurnId?: string },
     nowMs = this.now(),
   ): void {
-    this.awaitingDaemonRestartUntilMs = nowMs + Math.max(0, delayMs) + AWAITING_DAEMON_RESTART_HOLD_BUFFER_MS;
+    const safeNowMs = sanitizeTimestampMs(nowMs, this.now);
+    const safeDelayMs = clampTimeoutDelayMs(delayMs, DEFAULT_AWAITING_DAEMON_RESTART_DELAY_MS);
+    const untilMs = safeNowMs + safeDelayMs + AWAITING_DAEMON_RESTART_HOLD_BUFFER_MS;
+    if (!Number.isFinite(untilMs)) {
+      this.awaitingDaemonRestartUntilMs = undefined;
+      this.awaitingDaemonRestartTurn = undefined;
+      return;
+    }
+    this.awaitingDaemonRestartUntilMs = untilMs;
     this.awaitingDaemonRestartTurn = turn;
   }
 
@@ -844,7 +935,13 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
 
   isAwaitingDaemonRestart(nowMs = this.now()): boolean {
     if (this.awaitingDaemonRestartUntilMs === undefined) return false;
-    if (nowMs >= this.awaitingDaemonRestartUntilMs) {
+    if (!Number.isFinite(this.awaitingDaemonRestartUntilMs)) {
+      this.awaitingDaemonRestartUntilMs = undefined;
+      this.awaitingDaemonRestartTurn = undefined;
+      return false;
+    }
+    const safeNowMs = sanitizeTimestampMs(nowMs, this.now);
+    if (safeNowMs >= this.awaitingDaemonRestartUntilMs) {
       this.awaitingDaemonRestartUntilMs = undefined;
       this.awaitingDaemonRestartTurn = undefined;
       return false;
@@ -879,7 +976,8 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
   evaluate(obs: AntigravityEligibilityEvaluationInput): AntigravityEligibilityDecision<TItem> {
     const armed = this.armedWrite;
     if (!armed) return { action: 'none' };
-    if (this.isAwaitingDaemonRestart(obs.nowMs ?? this.now())) return { action: 'none' };
+    const nowMs = sanitizeTimestampMs(obs.nowMs, this.now);
+    if (this.isAwaitingDaemonRestart(nowMs)) return { action: 'none' };
     // Never race an in-flight adapter write (`waitForHistoryAppend`): wait
     // until `writeInput` settles before inspecting post-submit evidence.
     if (obs.submissionInFlight) return { action: 'none' };
@@ -929,9 +1027,8 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
     const turnKey = logicalTurnKey(armed);
     const originTurnId = armed.originTurnId ?? armed.turnId;
     const attemptsUsed = this.attemptsByTurnKey.get(turnKey) ?? 0;
-    const nowMs = obs.nowMs ?? this.now();
     this.windowRestartTimestamps = this.windowRestartTimestamps.filter(
-      ts => nowMs - ts < this.restartWindowMs,
+      ts => Number.isFinite(ts) && nowMs - ts < this.restartWindowMs,
     );
 
     // Clear the armed write immediately before returning an action so overlapping
@@ -1024,7 +1121,8 @@ export class AntigravityEligibilityRecoveryController<TItem = unknown> {
     const nextAttempt = attemptsUsed + 1;
     setBoundedMap(this.attemptsByTurnKey, turnKey, nextAttempt);
     this.windowRestartTimestamps.push(nowMs);
-    const delayMs = this.backoffMs[Math.min(nextAttempt - 1, this.backoffMs.length - 1)] ?? 2_000;
+    const rawDelay = this.backoffMs[Math.min(nextAttempt - 1, this.backoffMs.length - 1)];
+    const delayMs = clampTimeoutDelayMs(rawDelay, DEFAULT_AWAITING_DAEMON_RESTART_DELAY_MS);
 
     return {
       action: 'request_recovery',
@@ -1099,6 +1197,9 @@ export interface AntigravityEligibilityDaemonRecoveryCallbacks<TPayload = unknow
 export interface AntigravityEligibilityDaemonRecoveryOptions<TTimer = ReturnType<typeof setTimeout>> {
   readonly setTimeoutFn?: (fn: () => void, ms: number) => TTimer;
   readonly clearTimeoutFn?: (timer: TTimer) => void;
+  /** Optional watchdog bound (ms) on how long an admitted restart may remain
+   *  unsettled before releasing the recovery slot and emitting fallback failure. */
+  readonly restartTimeoutMs?: number;
 }
 
 interface ActiveDaemonRecovery<TPayload, TTimer> {
@@ -1110,9 +1211,11 @@ interface ActiveDaemonRecovery<TPayload, TTimer> {
   readonly replayPayload?: TPayload;
   readonly startedAtLastMessageAt: number;
   timer?: TTimer;
+  restartTimer?: TTimer;
   restartAttemptId?: string;
   readonly onCancelled?: (reason: AntigravityEligibilityRecoveryCancelReason) => void;
   cancelled: boolean;
+  settled: boolean;
 }
 
 /** Pure, clock/timer-injectable daemon orchestrator for Antigravity
@@ -1125,12 +1228,18 @@ export class AntigravityEligibilityDaemonRecovery<
 > {
   private readonly setTimeoutFn: (fn: () => void, ms: number) => TTimer;
   private readonly clearTimeoutFn: (timer: TTimer) => void;
+  private readonly restartTimeoutMs?: number;
   private nextToken = 1;
   private active: ActiveDaemonRecovery<TPayload, TTimer> | undefined;
 
   constructor(opts: AntigravityEligibilityDaemonRecoveryOptions<TTimer> = {}) {
     this.setTimeoutFn = opts.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms) as unknown as TTimer);
     this.clearTimeoutFn = opts.clearTimeoutFn ?? (timer => clearTimeout(timer as unknown as ReturnType<typeof setTimeout>));
+    this.restartTimeoutMs = opts.restartTimeoutMs !== undefined
+      && Number.isFinite(opts.restartTimeoutMs)
+      && opts.restartTimeoutMs > 0
+      ? clampTimeoutDelayMs(opts.restartTimeoutMs, 1)
+      : undefined;
   }
 
   isActive(): boolean {
@@ -1149,20 +1258,25 @@ export class AntigravityEligibilityDaemonRecovery<
     req: AntigravityEligibilityDaemonRecoveryRequest<TPayload>,
     cb: AntigravityEligibilityDaemonRecoveryCallbacks<TPayload>,
   ): boolean {
+    const logicalOriginTurnId = req.originTurnId ?? req.turnId;
+    const attempt = sanitizeNonNegativeInt(req.attempt, 0);
     // Ownership and authoritative completion outrank every refusal/compensation
     // path. A late recovery for an already settled turn must be a clean no-op,
     // even when another recovery currently owns the single restart slot.
     if (!cb.isStillOwned()) return false;
-    if (req.turnId && cb.hasOriginalTurnEvidence?.(req.turnId, req.originTurnId ?? req.turnId)) return false;
+    if ((req.turnId || logicalOriginTurnId) && cb.hasOriginalTurnEvidence?.(req.turnId, logicalOriginTurnId)) {
+      return false;
+    }
     if (this.active && !this.active.cancelled) {
-      const sameLogicalTurn = this.active.originTurnId === (req.originTurnId ?? req.turnId);
+      const sameLogicalTurn = logicalOriginTurnId !== undefined
+        && this.active.originTurnId === logicalOriginTurnId;
       // A repeated observation of the same logical turn is already covered by
       // the active episode. A different turn refused here still needs its own
       // compensation; silently returning false would drop it after supersession.
       if (!sameLogicalTurn && req.turnId) {
         cb.notifyFallbackFailure({
           turnId: req.turnId,
-          attempts: Math.max(0, req.attempt - 1),
+          attempts: Math.max(0, attempt - 1),
           reason: 'restart_ineligible',
         });
       }
@@ -1172,7 +1286,7 @@ export class AntigravityEligibilityDaemonRecovery<
       if (req.turnId) {
         cb.notifyFallbackFailure({
           turnId: req.turnId,
-          attempts: Math.max(0, req.attempt - 1),
+          attempts: Math.max(0, attempt - 1),
           reason: 'restart_ineligible',
         });
       }
@@ -1183,113 +1297,179 @@ export class AntigravityEligibilityDaemonRecovery<
     const state: ActiveDaemonRecovery<TPayload, TTimer> = {
       token,
       turnId: req.turnId,
-      originTurnId: req.originTurnId ?? req.turnId,
-      attempt: req.attempt,
-      replayEligible: req.replayEligible && req.replayPayload !== undefined && Boolean(req.originTurnId ?? req.turnId),
+      originTurnId: logicalOriginTurnId,
+      attempt,
+      replayEligible: req.replayEligible && req.replayPayload !== undefined && Boolean(logicalOriginTurnId),
       replayPayload: req.replayPayload,
       startedAtLastMessageAt: req.startedAtLastMessageAt,
       onCancelled: reason => cb.onCancelled?.({
         reason,
         turnId: req.turnId,
-        originTurnId: req.originTurnId ?? req.turnId,
+        originTurnId: logicalOriginTurnId,
       }),
       cancelled: false,
+      settled: false,
     };
     this.active = state;
     const hasEvidence = (): boolean => cb.hasOriginalTurnEvidence?.(state.turnId, state.originTurnId) === true;
 
-    const delay = Math.max(0, req.delayMs);
-    const timer = this.setTimeoutFn(() => {
-      if (this.active !== state || state.cancelled) return;
-      state.timer = undefined;
+    const delay = clampTimeoutDelayMs(req.delayMs, 0);
+    let timerFired = false;
+    let timer: TTimer;
+    try {
+      timer = this.setTimeoutFn(() => {
+        timerFired = true;
+        if (this.active !== state || state.cancelled) return;
+        state.timer = undefined;
 
-      if (!cb.isStillOwned()) {
-        this.clearIfCurrent(state);
-        return;
-      }
-      if (hasEvidence()) {
-        this.cancelState(state, 'authoritative_evidence');
-        return;
-      }
-      if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
-        this.cancelState(state, 'superseded');
-        return;
-      }
-      if (!cb.canStartRestart()) {
-        this.clearIfCurrent(state);
-        if (state.turnId) {
-          cb.notifyFallbackFailure({
-            turnId: state.turnId,
-            attempts: Math.max(0, state.attempt - 1),
-            reason: 'restart_ineligible',
-          });
-        }
-        return;
-      }
-
-      const started = cb.requestRestart(status => {
-        if (status === 'in_progress') return;
-        if (this.active !== state) return;
-        if (!cb.isStillOwned()) {
-          this.clearIfCurrent(state);
-          return;
-        }
-        if (hasEvidence()) {
-          this.cancelState(state, 'authoritative_evidence');
-          return;
-        }
-        if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
-          this.cancelState(state, 'superseded');
-          return;
-        }
-        this.clearIfCurrent(state);
-        if (status !== 'succeeded') {
-          if (state.turnId) {
-            cb.notifyFallbackFailure({
-              turnId: state.turnId,
-              attempts: state.attempt,
-              reason: 'exhausted',
-            });
+        try {
+          if (!cb.isStillOwned()) {
+            this.clearIfCurrent(state);
+            return;
           }
-          return;
-        }
-        if (state.replayEligible && state.replayPayload !== undefined && state.originTurnId) {
-          // The settlement callback already checked once; keep a distinct final
-          // fence at the actual replay call so no later evidence can cross it.
           if (hasEvidence()) {
             this.cancelState(state, 'authoritative_evidence');
             return;
           }
-          const replayed = cb.replayTurn(state.replayPayload, state.originTurnId);
-          if (!replayed.accepted) {
-            cb.notifyFallbackFailure({
-              turnId: state.turnId,
-              attempts: state.attempt,
-              reason: 'exhausted',
-            });
+          if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+            this.cancelState(state, 'superseded');
+            return;
           }
-        }
-      });
+          if (!cb.canStartRestart()) {
+            this.clearIfCurrent(state);
+            if (state.turnId) {
+              cb.notifyFallbackFailure({
+                turnId: state.turnId,
+                attempts: Math.max(0, state.attempt - 1),
+                reason: 'restart_ineligible',
+              });
+            }
+            return;
+          }
 
-      if (!started.started) {
-        const stillActive = this.active === state;
-        this.clearIfCurrent(state);
-        if (stillActive && state.turnId) {
-          cb.notifyFallbackFailure({
-            turnId: state.turnId,
-            attempts: Math.max(0, state.attempt - 1),
-            reason: 'exhausted',
+          const started = cb.requestRestart(status => {
+            if (status === 'in_progress') return;
+            if (this.active !== state || state.cancelled || state.settled) return;
+            state.settled = true;
+            this.clearStateTimers(state);
+            try {
+              if (!cb.isStillOwned()) {
+                this.clearIfCurrent(state);
+                return;
+              }
+              if (hasEvidence()) {
+                this.cancelState(state, 'authoritative_evidence');
+                return;
+              }
+              if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+                this.cancelState(state, 'superseded');
+                return;
+              }
+              this.clearIfCurrent(state);
+              if (status !== 'succeeded') {
+                if (state.turnId) {
+                  cb.notifyFallbackFailure({
+                    turnId: state.turnId,
+                    attempts: state.attempt,
+                    reason: 'exhausted',
+                  });
+                }
+                return;
+              }
+              if (state.replayEligible && state.replayPayload !== undefined && state.originTurnId) {
+                // The settlement callback already checked once; keep a distinct final
+                // fence at the actual replay call so no later evidence can cross it.
+                if (hasEvidence()) {
+                  this.cancelState(state, 'authoritative_evidence');
+                  return;
+                }
+                const replayed = cb.replayTurn(state.replayPayload, state.originTurnId);
+                if (!replayed.accepted) {
+                  cb.notifyFallbackFailure({
+                    turnId: state.turnId,
+                    attempts: state.attempt,
+                    reason: 'exhausted',
+                  });
+                }
+              }
+            } catch (err) {
+              this.clearIfCurrent(state);
+              throw err;
+            }
           });
+
+          if (!started.started) {
+            const stillActive = this.active === state && !state.cancelled && !state.settled;
+            this.clearIfCurrent(state);
+            if (stillActive && state.turnId) {
+              cb.notifyFallbackFailure({
+                turnId: state.turnId,
+                attempts: Math.max(0, state.attempt - 1),
+                reason: 'exhausted',
+              });
+            }
+            return;
+          }
+          state.restartAttemptId = started.attemptId;
+
+          if (
+            this.restartTimeoutMs !== undefined
+            && this.active === state
+            && !state.cancelled
+            && !state.settled
+          ) {
+            let restartTimerFired = false;
+            const restartTimer = this.setTimeoutFn(() => {
+              restartTimerFired = true;
+              if (this.active !== state || state.cancelled || state.settled) return;
+              state.settled = true;
+              state.restartTimer = undefined;
+              this.clearIfCurrent(state);
+              try {
+                if (!cb.isStillOwned()) return;
+                if (hasEvidence()) {
+                  this.cancelState(state, 'authoritative_evidence');
+                  return;
+                }
+                if (cb.hasManualIntervention(state.startedAtLastMessageAt, state.turnId)) {
+                  this.cancelState(state, 'superseded');
+                  return;
+                }
+                if (state.turnId) {
+                  cb.notifyFallbackFailure({
+                    turnId: state.turnId,
+                    attempts: state.attempt,
+                    reason: 'exhausted',
+                  });
+                }
+              } catch (err) {
+                this.clearIfCurrent(state);
+                throw err;
+              }
+            }, this.restartTimeoutMs);
+            if (restartTimer && typeof (restartTimer as unknown as { unref?: () => void }).unref === 'function') {
+              (restartTimer as unknown as { unref: () => void }).unref();
+            }
+            if (!restartTimerFired && this.active === state && !state.cancelled && !state.settled) {
+              state.restartTimer = restartTimer;
+            }
+          }
+        } catch (err) {
+          this.clearIfCurrent(state);
+          throw err;
         }
-        return;
-      }
-      state.restartAttemptId = started.attemptId;
-    }, delay);
+      }, delay);
+    } catch (err) {
+      this.clearIfCurrent(state);
+      throw err;
+    }
 
     if (timer && typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
       (timer as unknown as { unref: () => void }).unref();
     }
-    state.timer = timer;
+    if (!timerFired && this.active === state && !state.cancelled) {
+      state.timer = timer;
+    }
     return true;
   }
 
@@ -1314,22 +1494,33 @@ export class AntigravityEligibilityDaemonRecovery<
     return this.cancelState(state, reason);
   }
 
+  private clearStateTimers(state: ActiveDaemonRecovery<TPayload, TTimer>): void {
+    if (state.timer !== undefined) {
+      const timer = state.timer;
+      state.timer = undefined;
+      try { this.clearTimeoutFn(timer); } catch { /* ignore */ }
+    }
+    if (state.restartTimer !== undefined) {
+      const restartTimer = state.restartTimer;
+      state.restartTimer = undefined;
+      try { this.clearTimeoutFn(restartTimer); } catch { /* ignore */ }
+    }
+  }
+
   private cancelState(
     state: ActiveDaemonRecovery<TPayload, TTimer>,
     reason: AntigravityEligibilityRecoveryCancelReason,
   ): boolean {
     if (state.cancelled) return false;
     state.cancelled = true;
-    if (state.timer !== undefined) {
-      this.clearTimeoutFn(state.timer);
-      state.timer = undefined;
-    }
+    this.clearStateTimers(state);
     if (this.active === state) this.active = undefined;
     state.onCancelled?.(reason);
     return true;
   }
 
   private clearIfCurrent(state: ActiveDaemonRecovery<TPayload, TTimer>): void {
+    this.clearStateTimers(state);
     if (this.active === state) {
       this.active = undefined;
     }
