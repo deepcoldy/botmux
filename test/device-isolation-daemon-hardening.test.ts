@@ -1121,6 +1121,19 @@ describe('device-isolation daemon hardening: teardown resilience & backend consi
           workerPresent: false,
         },
         {
+          sessionId: 'riff-bare-cli-pid',
+          adopted: false,
+          frozenBackend: 'riff',
+          workerPresent: true,
+          workerGeneration: 1,
+          attestation: {
+            backendType: 'riff',
+            credentialIsolated: false,
+            cliPid: 59003,
+            workerGeneration: 1,
+          },
+        },
+        {
           sessionId: 'riff-with-cli',
           adopted: false,
           frozenBackend: 'riff',
@@ -1157,6 +1170,7 @@ describe('device-isolation daemon hardening: teardown resilience & backend consi
     });
     expect(inventory.blockers).toEqual([
       { sessionId: 'pty-with-zmx-target', blocker: 'backend_inconsistent' },
+      { sessionId: 'riff-bare-cli-pid', blocker: 'backend_inconsistent' },
       { sessionId: 'riff-with-cli', blocker: 'backend_inconsistent' },
       { sessionId: 'riff-with-persistent', blocker: 'backend_inconsistent' },
       { sessionId: 'zmx-with-herdr-target', blocker: 'backend_inconsistent' },

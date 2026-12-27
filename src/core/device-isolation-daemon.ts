@@ -128,6 +128,9 @@ export interface DeviceIsolationRuntimeSession {
     backendType: BackendType;
     credentialIsolated: boolean;
     cli?: ProcessIdentity;
+    /** Retained when the birth identity could not be read. The PID alone is
+     *  still evidence of a local process and must fail backend consistency. */
+    cliPid?: number;
     workerGeneration?: number;
   };
   /**
@@ -530,6 +533,7 @@ export function toDeviceIsolationRuntimeSession(
         backendType: attestation.backendType,
         credentialIsolated: attestation.credentialIsolated,
         ...(cli ? { cli } : {}),
+        ...(attestation.cliPid !== undefined ? { cliPid: attestation.cliPid } : {}),
         ...(attestation.workerGeneration !== undefined
           ? { workerGeneration: attestation.workerGeneration }
           : {}),
@@ -770,7 +774,11 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
   }
   if (
     backendType === 'riff'
-    && (session.persistentBackendTarget || session.attestation?.cli)
+    && (
+      session.persistentBackendTarget
+      || session.attestation?.cli
+      || session.attestation?.cliPid !== undefined
+    )
   ) {
     return blockerEntry(session, backendType, 'backend_inconsistent');
   }
