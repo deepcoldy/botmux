@@ -46,12 +46,25 @@ export interface ExactChatGrantByLarkAppIdsInput {
 
 export type ExactChatGrantRequestInput = ExactChatGrantInput | ExactChatGrantByLarkAppIdsInput;
 
+export interface ExactChatGrantQuota {
+  limit: number;
+  used: number;
+}
+
+export interface ExactChatGrantItem {
+  openId: string;
+  quota?: ExactChatGrantQuota;
+  expiresAt?: number;
+}
+
 export interface ExactChatGrantSubjectResult {
   subjectOpenId: string;
   chatGrantActive: boolean;
   changed: boolean;
   grantsTalk: boolean;
   grantsOperate: false;
+  quota?: ExactChatGrantQuota;
+  expiresAt?: number;
 }
 
 export interface ExactChatGrantSuccess {
@@ -110,6 +123,35 @@ export interface ExactChatGrantDeps {
   ): Promise<GrantMutationResult>;
   removeChatGrant(larkAppId: string, chatId: string, openId: string): Promise<RevokeMutationResult>;
   listGrantedOpenIds(larkAppId: string, chatId: string): string[];
+  /** Optional enriched reader returning active chat grants with quota/expiry metadata. */
+  listActiveChatGrants?(larkAppId: string, chatId: string): ExactChatGrantItem[];
+}
+
+function readActiveChatGrants(larkAppId: string, chatId: string): ExactChatGrantItem[] {
+  const now = Date.now();
+  const bot = getBot(larkAppId);
+  const ids = bot.config.chatGrants?.[chatId] ?? [];
+  const quotaState = bot.config.quotaState ?? {};
+  const out: ExactChatGrantItem[] = [];
+  // A quiet member's expired row may remain until the next sweep. Readback
+  // reports its present state without removing the operator's stored grant.
+  for (const openId of ids) {
+    const key = chatQuotaKey(chatId, openId);
+    const expiresAt = getGrantExpiresAt(larkAppId, key);
+    if (expiresAt !== undefined && expiresAt <= now) continue;
+    const quotaRec = quotaState[key];
+    const quota = quotaRec
+      && typeof quotaRec.limit === 'number' && Number.isFinite(quotaRec.limit) && quotaRec.limit > 0
+      && typeof quotaRec.used === 'number' && Number.isFinite(quotaRec.used) && quotaRec.used >= 0
+      ? { limit: quotaRec.limit, used: quotaRec.used }
+      : undefined;
+    out.push({
+      openId,
+      ...(quota ? { quota } : {}),
+      ...(expiresAt !== undefined && Number.isFinite(expiresAt) ? { expiresAt } : {}),
+    });
+  }
+  return out;
 }
 
 const defaultDeps: ExactChatGrantDeps = {
@@ -122,15 +164,8 @@ const defaultDeps: ExactChatGrantDeps = {
   resolveCurrentChatBotOpenIdsByLarkAppIds,
   addChatGrant,
   removeChatGrant,
-  listGrantedOpenIds: (larkAppId, chatId) => {
-    const now = Date.now();
-    // A quiet member's expired row may remain until the next sweep. Readback
-    // reports its present state without removing the operator's stored grant.
-    return (getBot(larkAppId).config.chatGrants?.[chatId] ?? []).filter(openId => {
-      const expiresAt = getGrantExpiresAt(larkAppId, chatQuotaKey(chatId, openId));
-      return expiresAt === undefined || expiresAt > now;
-    });
-  },
+  listGrantedOpenIds: (larkAppId, chatId) => readActiveChatGrants(larkAppId, chatId).map(item => item.openId),
+  listActiveChatGrants: readActiveChatGrants,
 };
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -322,20 +357,26 @@ async function applyExactChatGrantInScope(
   }
 
   if (operation === 'readback') {
-    let granted: Set<string>;
+    let activeMap: Map<string, ExactChatGrantItem>;
     try {
-      granted = new Set(deps.listGrantedOpenIds(input.receiverLarkAppId, chatId));
+      const items = deps.listActiveChatGrants
+        ? deps.listActiveChatGrants(input.receiverLarkAppId, chatId)
+        : deps.listGrantedOpenIds(input.receiverLarkAppId, chatId).map(openId => ({ openId }));
+      activeMap = new Map(items.map(item => [item.openId, item]));
     } catch (err: any) {
       return failure(500, 'grant_read_failed', err?.message ?? 'Unable to read chat grants');
     }
     const subjects = subjectOpenIds.map((subjectOpenId): ExactChatGrantSubjectResult => {
-      const isGranted = granted.has(subjectOpenId);
+      const item = activeMap.get(subjectOpenId);
+      const isGranted = item !== undefined;
       return {
         subjectOpenId,
         chatGrantActive: isGranted,
         changed: false,
         grantsTalk: isGranted,
         grantsOperate: false,
+        ...(item?.quota ? { quota: item.quota } : {}),
+        ...(item?.expiresAt !== undefined ? { expiresAt: item.expiresAt } : {}),
       };
     });
     return {
@@ -376,6 +417,8 @@ async function applyExactChatGrantInScope(
         changed: result.created,
         grantsTalk: true,
         grantsOperate: false,
+        ...(quota !== undefined ? { quota: { limit: quota, used: 0 } } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
       });
     } else {
       const result = await deps.removeChatGrant(input.receiverLarkAppId, chatId, subjectOpenId);

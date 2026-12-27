@@ -8,6 +8,17 @@ import {
   isGlobalGrantEndpointMissing,
   parseGlobalGrantItems,
 } from './global-grants-ui.js';
+import {
+  buildOptimisticChatGrantMeta,
+  describeChatGrantExpiry,
+  describeChatGrantQuota,
+  detectGrantMetaLocale,
+  getGrantMetaCopy,
+  grantBadgeStyle,
+  parseChatGrantMeta,
+  type ChatGrantMeta,
+  type GrantMetaLocale,
+} from './member-access-grant-meta.js';
 import { toast } from './toast.js';
 
 type Tr = (key: string, values?: Record<string, string | number>) => string;
@@ -41,7 +52,7 @@ export function MemberAccessSection(props: {
   const [displays, setDisplays] = useState<GroupMemberDisplay[] | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [granted, setGranted] = useState<Set<string>>(() => new Set());
+  const [granted, setGranted] = useState<Map<string, ChatGrantMeta>>(() => new Map());
   const [globalGranted, setGlobalGranted] = useState<Set<string>>(() => new Set());
   const [globalReadState, setGlobalReadState] = useState<'loading' | 'ok' | 'unsupported' | 'error'>('loading');
   const [blocked, setBlocked] = useState<BlockedState>({ raw: [], resolved: [] });
@@ -51,6 +62,10 @@ export function MemberAccessSection(props: {
   const [quotaOption, setQuotaOption] = useState<string>('3');
   const [durationOption, setDurationOption] = useState<string>(String(GRANT_DURATION_OPTIONS[0]));
   const [busy, setBusy] = useState(false);
+  const [revokingChatOpenId, setRevokingChatOpenId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const locale = detectGrantMetaLocale(tr);
+  const metaCopy = getGrantMetaCopy(locale);
   // 挂载即加载：群管理抽屉在「成员权限」页签首次打开时才挂载本组件，
   // 所以打开抽屉本身不会打 members-display / 黑名单 / readback 请求。
   const seqRef = useRef(0);
@@ -75,11 +90,12 @@ export function MemberAccessSection(props: {
     if (!appId) {
       loadIdentityRef.current = '';
       setDisplays(null);
-      setGranted(new Set());
+      setGranted(new Map());
       setGlobalGranted(new Set());
       setGlobalReadState('loading');
       setBlocked({ raw: [], resolved: [] });
       setSelected(new Set());
+      setRevokingChatOpenId(null);
       return;
     }
     const identityChanged = loadIdentityRef.current !== identity;
@@ -87,12 +103,13 @@ export function MemberAccessSection(props: {
     const seq = ++seqRef.current;
     if (identityChanged) {
       setDisplays(null);
-      setGranted(new Set());
+      setGranted(new Map());
       setGlobalGranted(new Set());
       setBlocked({ raw: [], resolved: [] });
       setSelected(new Set());
       setSearch('');
       setBusy(false);
+      setRevokingChatOpenId(null);
     }
     // Retry keeps the last known grants visible until a new authoritative read succeeds.
     setLoadError(false);
@@ -134,6 +151,22 @@ export function MemberAccessSection(props: {
       globalSeqRef.current++;
     };
   }, [appId, chat.chatId, loadAttempt]);
+
+  const hasExpiringChatGrant = useMemo(() => {
+    for (const meta of granted.values()) {
+      if (meta.expiresAt !== undefined) return true;
+    }
+    return false;
+  }, [granted]);
+
+  useEffect(() => {
+    if (!hasExpiringChatGrant) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [hasExpiringChatGrant]);
 
   const blockedSet = useMemo(() => new Set(blocked.resolved), [blocked]);
 
@@ -264,12 +297,29 @@ export function MemberAccessSection(props: {
         }),
       });
       const body = await r.json().catch(() => ({}));
+      if (operationSeq !== seqRef.current) return;
       if (r.ok && body.ok) {
-        const subjectIds = (body.subjects ?? []).map((s: any) => String(s.subjectOpenId));
-        setGranted(cur => new Set([...cur, ...subjectIds]));
+        const now = Date.now();
+        const fallbackMeta = buildOptimisticChatGrantMeta(quotaOption, durationOption, now);
+        const subjects = Array.isArray(body.subjects) ? body.subjects : [];
+        const committedEntries: Array<[string, ChatGrantMeta]> = subjects.length > 0
+          ? subjects
+            .filter((s: any) => typeof s?.subjectOpenId === 'string')
+            .map((s: any) => {
+              const parsed = parseChatGrantMeta(s);
+              const hasServerMeta = parsed.quota !== undefined || parsed.expiresAt !== undefined;
+              return [String(s.subjectOpenId), hasServerMeta ? parsed : fallbackMeta] as [string, ChatGrantMeta];
+            })
+          : ids.map(id => [id, fallbackMeta] as [string, ChatGrantMeta]);
+        setGranted(cur => {
+          const next = new Map(cur);
+          for (const [id, meta] of committedEntries) next.set(id, meta);
+          return next;
+        });
+        setNowMs(now);
         dataVersionRef.current++;
         setSelected(new Set());
-        toast(tr('grantAdmin.grantOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
+        toast(tr('grantAdmin.grantOk', { count: committedEntries.length || ids.length }), { kind: 'success' });
         return;
       }
       // 整批先按同一份 live 成员快照校验，任何一人不通过就整批不写；
@@ -314,6 +364,50 @@ export function MemberAccessSection(props: {
       toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
     } finally {
       if (operationSeq === seqRef.current) setBusy(false);
+    }
+  }
+
+  async function revokeRowChat(openId: string): Promise<void> {
+    if (disabled || busy) return;
+    const operationSeq = seqRef.current;
+    const currentAppId = appId;
+    const currentChatId = chat.chatId;
+    setBusy(true);
+    setRevokingChatOpenId(openId);
+    try {
+      const r = await fetch(`/api/bots/${encodeURIComponent(currentAppId)}/grants/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'revoke',
+          receiverLarkAppId: currentAppId,
+          chatId: currentChatId,
+          subjectOpenIds: [openId],
+        }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (operationSeq !== seqRef.current) return;
+      if (r.ok && body.ok) {
+        setGranted(cur => {
+          if (!cur.has(openId)) return cur;
+          const next = new Map(cur);
+          next.delete(openId);
+          return next;
+        });
+        dataVersionRef.current++;
+        toast(metaCopy.revokeChatOk, { kind: 'success' });
+      } else {
+        const detail = body.message || body.error || r.status;
+        toast(`${metaCopy.revokeChatFailed}: ${detail}`, { kind: 'error' });
+      }
+    } catch (err) {
+      if (operationSeq !== seqRef.current) return;
+      toast(`${metaCopy.revokeChatFailed}: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+    } finally {
+      if (operationSeq === seqRef.current) {
+        setRevokingChatOpenId(null);
+        setBusy(false);
+      }
     }
   }
 
@@ -508,12 +602,17 @@ export function MemberAccessSection(props: {
                   member={member}
                   checked={selected.has(member.openId)}
                   granted={granted.has(member.openId)}
+                  grantMeta={granted.get(member.openId)}
                   globalGranted={globalGranted.has(member.openId)}
                   blocked={blockedSet.has(member.openId)}
                   disabled={disabled || busy}
+                  revokingChat={revokingChatOpenId === member.openId}
+                  nowMs={nowMs}
+                  locale={locale}
                   tr={tr}
                   onToggle={toggleMember}
                   onSetBlocked={setRowBlocked}
+                  onRevokeChat={revokeRowChat}
                   onRevokeGlobal={revokeRowGlobal}
                 />
               ))}
@@ -604,18 +703,26 @@ function MemberRow(props: {
   member: GroupMemberDisplay;
   checked: boolean;
   granted: boolean;
+  grantMeta?: ChatGrantMeta;
   globalGranted: boolean;
   blocked: boolean;
   disabled: boolean;
+  revokingChat: boolean;
+  nowMs: number;
+  locale: GrantMetaLocale;
   tr: Tr;
   onToggle(openId: string, checked: boolean): void;
   onSetBlocked(openId: string, block: boolean): void;
+  onRevokeChat(openId: string): void;
   onRevokeGlobal(openId: string): void;
 }) {
   const { member, tr } = props;
   const isSelf = member.self === true;
+  const copy = getGrantMetaCopy(props.locale);
+  const quotaBadge = props.granted ? describeChatGrantQuota(props.grantMeta?.quota, props.locale) : null;
+  const expiryBadge = props.granted ? describeChatGrantExpiry(props.grantMeta?.expiresAt, props.nowMs, props.locale) : null;
   // 群管理抽屉把 .checkbox-row 里的原生复选框隐藏且不接收点击（整颗胶囊才是点击
-  // 目标），所以这一行必须是 <label>，点胶囊才会勾选；行内的封禁按钮属于交互
+  // 目标），所以这一行必须是 <label>，点胶囊才会勾选；行内的封禁/撤销按钮属于交互
   // 子元素，点它不会连带勾选。
   return (
     <label className="checkbox-row" data-member-row={member.openId}>
@@ -633,8 +740,36 @@ function MemberRow(props: {
         {isSelf ? <small> · {tr('grantAdmin.selfTag')}</small> : null}
         {props.globalGranted ? <small className="hint-ok"> · {tr('grantAdmin.globalGrantedTag')}</small> : null}
         {props.granted ? <small className="hint-ok"> · {tr('grantAdmin.grantedTag')}</small> : null}
+        {quotaBadge ? (
+          <small
+            data-grant-quota
+            data-grant-quota-tone={quotaBadge.tone}
+            style={grantBadgeStyle(quotaBadge.tone)}
+          >
+            {quotaBadge.label}
+          </small>
+        ) : null}
+        {expiryBadge ? (
+          <small
+            data-grant-expiry
+            data-grant-expiry-tone={expiryBadge.tone}
+            title={expiryBadge.title}
+            style={grantBadgeStyle(expiryBadge.tone)}
+          >
+            {expiryBadge.label}
+          </small>
+        ) : null}
         {props.blocked ? <small className="hint-warn-inline"> · {tr('blocked.rowBlockedTag')}</small> : null}
       </span>
+      {props.granted ? (
+        <button
+          type="button"
+          data-action="row-revoke-chat"
+          aria-busy={props.revokingChat || undefined}
+          disabled={props.disabled}
+          onClick={() => void props.onRevokeChat(member.openId)}
+        >{props.revokingChat ? copy.revokingChat : copy.revokeChat}</button>
+      ) : null}
       {props.globalGranted ? (
         <button
           type="button"
@@ -673,14 +808,14 @@ async function loadBlocked(appId: string): Promise<BlockedState> {
 }
 
 // Readback is explicitly bounded by the service (MAX 50 subjects/request);
-// batch accordingly and merge the active ids.
+// batch accordingly and merge the active grants with their quota/expiry metadata.
 async function readbackGranted(
   appId: string,
   chatId: string,
   members: GroupMemberDisplay[],
-): Promise<Set<string>> {
+): Promise<Map<string, ChatGrantMeta>> {
   const ids = members.map(member => member.openId);
-  const active = new Set<string>();
+  const active = new Map<string, ChatGrantMeta>();
   for (let start = 0; start < ids.length; start += READBACK_BATCH) {
     const batch = ids.slice(start, start + READBACK_BATCH);
     const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/chat`, {
@@ -696,7 +831,9 @@ async function readbackGranted(
     const body = await r.json().catch(() => ({}));
     if (!r.ok || !body.ok || !Array.isArray(body.subjects)) continue;
     for (const subject of body.subjects) {
-      if (subject?.chatGrantActive === true) active.add(String(subject.subjectOpenId));
+      if (subject?.chatGrantActive === true) {
+        active.set(String(subject.subjectOpenId), parseChatGrantMeta(subject));
+      }
     }
   }
   return active;

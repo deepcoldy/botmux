@@ -679,4 +679,85 @@ describe('exact chat grant quota/duration forwarding', () => {
     expect(expiresAt).toBeGreaterThanOrEqual(before + durationMs - 2_000);
     expect(expiresAt).toBeLessThanOrEqual(after + durationMs + 2_000);
   });
+
+  it('echoes quota and expiresAt on grant subjects when supplied and omits them when absent', async () => {
+    const durationMs = 60_000;
+    const before = Date.now();
+    const withLimits = await applyExactChatGrant({
+      ...base,
+      operation: 'grant',
+      subjectOpenIds: ['ou_peer_a'],
+      quota: 5,
+      durationMs,
+    }, fixture.deps);
+    const after = Date.now();
+    expect(withLimits.ok).toBe(true);
+    if (!withLimits.ok) return;
+    expect(withLimits.subjects[0]).toMatchObject({
+      subjectOpenId: 'ou_peer_a',
+      chatGrantActive: true,
+      quota: { limit: 5, used: 0 },
+    });
+    expect(withLimits.subjects[0]!.expiresAt).toBeGreaterThanOrEqual(before + durationMs - 2_000);
+    expect(withLimits.subjects[0]!.expiresAt).toBeLessThanOrEqual(after + durationMs + 2_000);
+
+    const unlimited = await applyExactChatGrant({
+      ...base,
+      operation: 'grant',
+      subjectOpenIds: ['ou_peer_b'],
+    }, fixture.deps);
+    expect(unlimited.ok).toBe(true);
+    if (!unlimited.ok) return;
+    expect('quota' in unlimited.subjects[0]!).toBe(false);
+    expect('expiresAt' in unlimited.subjects[0]!).toBe(false);
+  });
+
+  it('readback returns quota and expiresAt from listActiveChatGrants and omits them when absent or inactive', async () => {
+    const expiresAt = Date.now() + 30 * 60_000;
+    const depsWithMeta: ExactChatGrantDeps = {
+      ...fixture.deps,
+      listActiveChatGrants: vi.fn(() => [
+        { openId: 'ou_peer_a', quota: { limit: 10, used: 3 }, expiresAt },
+        { openId: 'ou_peer_b' },
+      ]),
+    };
+
+    const result = await applyExactChatGrant({
+      ...base,
+      operation: 'readback',
+      subjectOpenIds: ['ou_peer_a', 'ou_peer_b', 'ou_ungranted'],
+    }, depsWithMeta);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.subjects).toEqual([
+      {
+        subjectOpenId: 'ou_peer_a',
+        chatGrantActive: true,
+        changed: false,
+        grantsTalk: true,
+        grantsOperate: false,
+        quota: { limit: 10, used: 3 },
+        expiresAt,
+      },
+      {
+        subjectOpenId: 'ou_peer_b',
+        chatGrantActive: true,
+        changed: false,
+        grantsTalk: true,
+        grantsOperate: false,
+      },
+      {
+        subjectOpenId: 'ou_ungranted',
+        chatGrantActive: false,
+        changed: false,
+        grantsTalk: false,
+        grantsOperate: false,
+      },
+    ]);
+    expect('quota' in result.subjects[1]!).toBe(false);
+    expect('expiresAt' in result.subjects[1]!).toBe(false);
+    expect('quota' in result.subjects[2]!).toBe(false);
+    expect('expiresAt' in result.subjects[2]!).toBe(false);
+  });
 });

@@ -543,4 +543,199 @@ describe('MemberAccessSection', () => {
     const rows = renderer.root.findAllByProps({ 'data-action': 'member-select' });
     expect(rows.map((r: any) => r.props.value)).toEqual(['ou_b_ns']);
   });
+
+  it('displays remaining quota and expiry countdown badges with warning/danger tones and switches locale', async () => {
+    const now = Date.now();
+    const readbackByMember: Record<string, any> = {
+      ou_u1: {
+        subjectOpenId: 'ou_u1',
+        chatGrantActive: true,
+        changed: false,
+        grantsTalk: true,
+        grantsOperate: false,
+        quota: { limit: 10, used: 8 },
+        expiresAt: now + 10 * 60_000,
+      },
+      ou_u2: {
+        subjectOpenId: 'ou_u2',
+        chatGrantActive: true,
+        changed: false,
+        grantsTalk: true,
+        grantsOperate: false,
+        quota: { limit: 3, used: 3 },
+        expiresAt: now - 5_000,
+      },
+      ou_b1: {
+        subjectOpenId: 'ou_b1',
+        chatGrantActive: false,
+        changed: false,
+        grantsTalk: false,
+        grantsOperate: false,
+      },
+    };
+    const installMetaFetch = () => {
+      globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const target = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (target.endsWith('/members-display')) return jsonResponse(200, { members: MEMBERS });
+        if (target.endsWith('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+        if (target.endsWith('/grants/global')) return jsonResponse(200, { ok: true, items: [] });
+        if (target.endsWith('/grants/chat') && body?.operation === 'readback') {
+          return jsonResponse(200, {
+            ok: true,
+            subjects: body.subjectOpenIds.map((id: string) => readbackByMember[id]),
+          });
+        }
+        return jsonResponse(404, { ok: false, error: 'unexpected_route' });
+      }) as any;
+    };
+
+    installMetaFetch();
+    const zhTr = (key: string) => (key === 'grantAdmin.grantedTag' ? '已授权' : key);
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(MemberAccessSection, {
+        chat: CHAT,
+        members: IN_CHAT,
+        tr: zhTr,
+      }));
+    });
+    await settle();
+
+    const row1 = renderer.root.findByProps({ 'data-member-row': 'ou_u1' });
+    const row1Quota = row1.findByProps({ 'data-grant-quota': true });
+    const row1Expiry = row1.findByProps({ 'data-grant-expiry': true });
+    expect(row1Quota.props['data-grant-quota-tone']).toBe('warning');
+    expect(row1Quota.props.style.color).toBe('var(--warning)');
+    expect(row1Quota.props.children).toBe('余 2/10');
+    expect(row1Expiry.props['data-grant-expiry-tone']).toBe('warning');
+    expect(row1Expiry.props.style.color).toBe('var(--warning)');
+    expect(String(row1Expiry.props.children)).toContain('剩 ');
+    expect(row1.findByProps({ 'data-action': 'row-revoke-chat' }).props.children).toBe('撤销');
+
+    const row2 = renderer.root.findByProps({ 'data-member-row': 'ou_u2' });
+    const row2Quota = row2.findByProps({ 'data-grant-quota': true });
+    const row2Expiry = row2.findByProps({ 'data-grant-expiry': true });
+    expect(row2Quota.props['data-grant-quota-tone']).toBe('danger');
+    expect(row2Quota.props.style.color).toBe('var(--danger)');
+    expect(row2Quota.props.children).toBe('额度已尽 (0/3)');
+    expect(row2Expiry.props['data-grant-expiry-tone']).toBe('danger');
+    expect(row2Expiry.props.style.color).toBe('var(--danger)');
+    expect(row2Expiry.props.children).toBe('已过期');
+
+    // Ungranted row shows neither metadata badges nor chat-revoke button.
+    const rowBot = renderer.root.findByProps({ 'data-member-row': 'ou_b1' });
+    expect(rowBot.findAllByProps({ 'data-grant-quota': true })).toHaveLength(0);
+    expect(rowBot.findAllByProps({ 'data-grant-expiry': true })).toHaveLength(0);
+    expect(rowBot.findAllByProps({ 'data-action': 'row-revoke-chat' })).toHaveLength(0);
+
+    // Switching translator to English switches badge labels & revoke button copy.
+    const enTr = (key: string) => (key === 'grantAdmin.grantedTag' ? 'Granted' : key);
+    act(() => {
+      renderer.update(React.createElement(MemberAccessSection, {
+        chat: CHAT,
+        members: IN_CHAT,
+        tr: enTr,
+      }));
+    });
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' }).findByProps({ 'data-grant-quota': true }).props.children).toBe('2/10 left');
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u1' }).findByProps({ 'data-action': 'row-revoke-chat' }).props.children).toBe('Revoke');
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u2' }).findByProps({ 'data-grant-quota': true }).props.children).toBe('Quota exhausted (0/3)');
+    expect(renderer.root.findByProps({ 'data-member-row': 'ou_u2' }).findByProps({ 'data-grant-expiry': true }).props.children).toBe('Expired');
+    await act(async () => { renderer.unmount(); });
+  });
+
+  it('revokes a single row chat grant with loading state, clears badges on success, and keeps state on failure', async () => {
+    const calls: FetchCall[] = [];
+    let releaseRevoke!: (res: Response) => void;
+    let revokeAttempt = 0;
+    const active = new Set(['ou_u1']);
+    const expiresAt = Date.now() + 2 * 3_600_000;
+
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.push({ url: target, method, body });
+      if (target.endsWith('/members-display')) return jsonResponse(200, { members: MEMBERS });
+      if (target.endsWith('/blocked-users')) return jsonResponse(200, { ok: true, raw: [], resolved: [] });
+      if (target.endsWith('/grants/global')) return jsonResponse(200, { ok: true, items: [] });
+      if (target.endsWith('/grants/chat') && body?.operation === 'readback') {
+        return jsonResponse(200, {
+          ok: true,
+          subjects: body.subjectOpenIds.map((openId: string) => ({
+            subjectOpenId: openId,
+            chatGrantActive: active.has(openId),
+            changed: false,
+            grantsTalk: active.has(openId),
+            grantsOperate: false,
+            ...(active.has(openId) ? { quota: { limit: 5, used: 1 }, expiresAt } : {}),
+          })),
+        });
+      }
+      if (target.endsWith('/grants/chat') && body?.operation === 'revoke') {
+        revokeAttempt += 1;
+        return await new Promise<Response>(resolve => { releaseRevoke = resolve; });
+      }
+      return jsonResponse(404, { ok: false, error: 'unexpected_route' });
+    }) as any;
+
+    const renderer = renderSection();
+    await open(renderer);
+
+    const row = () => renderer.root.findByProps({ 'data-member-row': 'ou_u1' });
+    expect(row().findByProps({ 'data-grant-quota': true }).props.children).toBe('余 4/5');
+    const revokeBtn = () => row().findByProps({ 'data-action': 'row-revoke-chat' });
+    expect(revokeBtn().props.children).toBe('撤销');
+
+    // Attempt 1: API error keeps the grant active and shows an error toast.
+    await act(async () => { revokeBtn().props.onClick(); });
+    expect(revokeBtn().props.disabled).toBe(true);
+    expect(revokeBtn().props['aria-busy']).toBe(true);
+    expect(revokeBtn().props.children).toBe('撤销中…');
+
+    await act(async () => {
+      releaseRevoke(jsonResponse(500, { ok: false, error: 'grant_write_failed', message: 'disk busy' }));
+    });
+    await settle();
+
+    expect(revokeAttempt).toBe(1);
+    expect(toast).toHaveBeenCalledWith('撤销本群授权失败: disk busy', expect.objectContaining({ kind: 'error' }));
+    expect(row().findAllByProps({ 'data-action': 'row-revoke-chat' })).toHaveLength(1);
+    expect(revokeBtn().props.disabled).toBe(false);
+    expect(revokeBtn().props.children).toBe('撤销');
+
+    // Attempt 2: success removes the chat grant badges and revoke button.
+    vi.mocked(toast).mockClear();
+    await act(async () => { revokeBtn().props.onClick(); });
+    expect(revokeBtn().props.children).toBe('撤销中…');
+
+    active.delete('ou_u1');
+    await act(async () => {
+      releaseRevoke(jsonResponse(200, {
+        ok: true,
+        operation: 'revoke',
+        subjects: [{ subjectOpenId: 'ou_u1', chatGrantActive: false, changed: true, grantsTalk: false, grantsOperate: false }],
+      }));
+    });
+    await settle();
+
+    const revokeCalls = calls.filter(c => c.body?.operation === 'revoke');
+    expect(revokeCalls).toHaveLength(2);
+    expect(revokeCalls[1]).toMatchObject({
+      url: '/api/bots/cli_a/grants/chat',
+      method: 'POST',
+      body: {
+        operation: 'revoke',
+        receiverLarkAppId: 'cli_a',
+        chatId: 'oc_test',
+        subjectOpenIds: ['ou_u1'],
+      },
+    });
+    expect(toast).toHaveBeenCalledWith('✓ 已撤销本群对话授权', expect.objectContaining({ kind: 'success' }));
+    expect(row().findAllByProps({ 'data-action': 'row-revoke-chat' })).toHaveLength(0);
+    expect(row().findAllByProps({ 'data-grant-quota': true })).toHaveLength(0);
+    expect(row().findAllByProps({ 'data-grant-expiry': true })).toHaveLength(0);
+    await act(async () => { renderer.unmount(); });
+  });
 });
