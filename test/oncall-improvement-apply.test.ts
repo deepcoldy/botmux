@@ -8,6 +8,7 @@ import { readTeamRoleStrict, teamRolePaths, updateTeamRole } from '../src/core/r
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from '../src/services/oncall-improvement/apply.js';
 import { createOncallImprovementRuntime, getOncallImprovementRuntime, saveOncallImprovementConfig, startOncallImprovement } from '../src/services/oncall-improvement/runtime.js';
 import { ImprovementStore, sha256, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
+import { FileLockTimeoutError, withFileLockSync } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const appId = 'cli_test';
@@ -444,4 +445,160 @@ it('orders terminal pruning by terminal transition sequence across auto-supersed
   });
   expect(storeRollback.readProposal(oldApplied.id)?.state).toBe('rolled_back');
   expect(storeRollback.readProposal('peer-rb-0')).toBeUndefined();
+});
+
+it('keeps an approved proposal retryable when a real target file lock times out, then applies cleanly after release', () => {
+  const p = seedProposal();
+  withFileLockSync(skills[0]!, () => {
+    applyImprovement(options(), p.id);
+  });
+  const afterBusy = store.read().proposals.find(item => item.id === p.id);
+  expect(afterBusy?.state).toBe('approved');
+  expect(afterBusy?.error).toBeUndefined();
+  expect(readTeamRoleStrict(appId, dataDir)).toEqual({ role: 'Original role', injectMode: 'every' });
+  expect(skills.map(path => readFileSync(path, 'utf8'))).toEqual(['Original skill', 'Original skill']);
+
+  // Once the competing lock clears, the next tick applies the proposal cleanly.
+  applyImprovement(options(), p.id);
+  expect(store.read().proposals.find(item => item.id === p.id)?.state).toBe('applied');
+  expect(readTeamRoleStrict(appId, dataDir)).toEqual({ role: 'Revised role', injectMode: 'once' });
+  expect(skills.map(path => readFileSync(path, 'utf8'))).toEqual(['Revised skill', 'Revised skill']);
+}, 15_000);
+
+it('tolerates transient store FileLockTimeoutError in applyImprovement catch paths without false conflict or unhandled throw', () => {
+  const p = seedProposal();
+  const lockErr = new FileLockTimeoutError(`${store.path}.lock`, process.pid, 5_000);
+
+  // 1. Store lock times out before entering applying, and catch's own store.read() also hits FileLockTimeoutError.
+  const origRead = store.read.bind(store);
+  const txSpy = vi.spyOn(store, 'transaction').mockImplementationOnce(() => { throw lockErr; });
+  const readSpy = vi.spyOn(store, 'read');
+  let readCalls = 0;
+  readSpy.mockImplementation(() => {
+    readCalls++;
+    // First read() happens inside readProposal() at entry; second read() happens inside catch.
+    if (readCalls === 2) throw lockErr;
+    return origRead();
+  });
+  try {
+    expect(() => applyImprovement(options(), p.id)).not.toThrow();
+  } finally {
+    txSpy.mockRestore();
+    readSpy.mockRestore();
+  }
+  expect(store.read().proposals.find(item => item.id === p.id)?.state).toBe('approved');
+  expect(readTeamRoleStrict(appId, dataDir).role).toBe('Original role');
+
+  // 2. Store lock times out during the second transaction (after entering applying and writing files):
+  //    catch must hand off to recoverImprovement and roll back the written files.
+  const origTx = store.transaction.bind(store);
+  let txCalls = 0;
+  const secondTxSpy = vi.spyOn(store, 'transaction').mockImplementation(fn => {
+    txCalls++;
+    if (txCalls === 2) throw lockErr;
+    return origTx(fn);
+  });
+  try {
+    expect(() => applyImprovement(options(), p.id)).not.toThrow();
+  } finally {
+    secondTxSpy.mockRestore();
+  }
+  expect(store.read().proposals.find(item => item.id === p.id)?.state).toBe('rolled_back');
+  expect(readTeamRoleStrict(appId, dataDir)).toEqual({ role: 'Original role', injectMode: 'every' });
+  expect(skills.map(path => readFileSync(path, 'utf8'))).toEqual(['Original skill', 'Original skill']);
+
+  // 3. Genuine target change while approved still settles to conflict (not kept approved).
+  const p2 = roleProposal('genuine-conflict', Date.now() + 1, 'approved', 'Changed role');
+  store.transaction(state => {
+    state.configEpoch = 0;
+    store.addProposal(state, p2);
+    return { value: undefined };
+  });
+  updateTeamRole(appId, { role: 'Human modified role', injectMode: 'every' }, undefined, dataDir);
+  applyImprovement(options(), p2.id);
+  const settled = store.read().proposals.find(item => item.id === p2.id);
+  expect(settled?.state).toBe('conflict');
+  expect(settled?.error).toBe('target_changed_or_unavailable');
+});
+
+it('converges missing-snapshot and missing-detail applying/rolling_back proposals to conflict instead of deadlocking', () => {
+  const detailsDir = join(dirname(store.path), sha256(appId));
+
+  // Case 1: rolling_back with hasSnapshot=false (no snapshots recorded in detail).
+  const rbNoSnap = roleProposal('rb-no-snap', Date.now(), 'rolling_back', 'Revised role');
+  // Case 2: rolling_back with empty snapshots array in detail.
+  const rbEmptySnap: ImprovementProposal = {
+    ...roleProposal('rb-empty-snap', Date.now() + 1, 'rolling_back', 'Revised role'),
+    snapshots: [],
+  };
+  // Case 3: rolling_back whose detail file is missing on disk.
+  const rbMissingDetail = roleProposal('rb-missing-detail', Date.now() + 2, 'rolling_back', 'Revised role');
+  // Case 4: non-wiki applying whose detail file is missing on disk.
+  const applyingMissingDetail = roleProposal('applying-missing-detail', Date.now() + 3, 'applying', 'Revised role');
+  // Case 5: wiki-only applying whose detail file is missing on disk (must also settle pending wikiInbox).
+  const wikiApplyingMissingDetail: ImprovementProposal = {
+    ...roleProposal('wiki-applying-missing-detail', Date.now() + 4, 'applying', 'Revised role'),
+    edits: [],
+    includeWikiNotes: true,
+    wikiInbox: { status: 'pending', notes: [] },
+    wikiNotes: [{
+      entity: 'svc-a', title: 'Lost note', kind: 'fact', body: 'Body', confidence: 'high', evidenceIds: [],
+    }],
+  };
+  // Case 6: wiki-only applying with already-written notes whose detail file is missing on disk (must settle to partial).
+  const wikiApplyingMissingDetailPartial: ImprovementProposal = {
+    ...roleProposal('wiki-applying-missing-detail-partial', Date.now() + 5, 'applying', 'Revised role'),
+    edits: [],
+    includeWikiNotes: true,
+    wikiInbox: {
+      status: 'pending',
+      notes: [{ digest: 'd1', filename: '2026-12-27-oncall-improvement-svc-a.md', entity: 'svc-a', title: 'Saved note' }],
+    },
+    wikiNotes: [{
+      entity: 'svc-a', title: 'Saved note', kind: 'fact', body: 'Body', confidence: 'high', evidenceIds: [],
+    }],
+  };
+
+  store.transaction(state => {
+    store.addProposal(state, rbNoSnap);
+    store.addProposal(state, rbEmptySnap);
+    store.addProposal(state, rbMissingDetail);
+    store.addProposal(state, applyingMissingDetail);
+    store.addProposal(state, wikiApplyingMissingDetail);
+    store.addProposal(state, wikiApplyingMissingDetailPartial);
+    // Simulate a corrupted index entry claiming hasSnapshot=true while detail snapshots=[].
+    state.proposals.find(item => item.id === rbEmptySnap.id)!.hasSnapshot = true;
+    return { value: undefined };
+  });
+
+  // Delete detail files for cases 3, 4, 5, 6.
+  for (const id of [rbMissingDetail.id, applyingMissingDetail.id, wikiApplyingMissingDetail.id, wikiApplyingMissingDetailPartial.id]) {
+    rmSync(join(detailsDir, `${sha256(id)}.json`), { force: true });
+    expect(store.readProposal(id)).toBeUndefined();
+  }
+
+  for (const id of [rbNoSnap.id, rbEmptySnap.id, rbMissingDetail.id, applyingMissingDetail.id, wikiApplyingMissingDetail.id, wikiApplyingMissingDetailPartial.id]) {
+    recoverImprovement(options(), id);
+  }
+
+  const byId = new Map(store.read().proposals.map(item => [item.id, item] as const));
+  expect(byId.get(rbNoSnap.id)?.state).toBe('conflict');
+  expect(byId.get(rbNoSnap.id)?.error).toBe('rollback_conflict');
+  expect(byId.get(rbEmptySnap.id)?.state).toBe('conflict');
+  expect(byId.get(rbEmptySnap.id)?.error).toBe('rollback_conflict');
+  expect(byId.get(rbMissingDetail.id)?.state).toBe('conflict');
+  expect(byId.get(rbMissingDetail.id)?.error).toBe('rollback_conflict');
+  expect(byId.get(applyingMissingDetail.id)?.state).toBe('conflict');
+  expect(byId.get(applyingMissingDetail.id)?.error).toBe('interrupted_apply_conflict');
+  expect(byId.get(wikiApplyingMissingDetail.id)?.state).toBe('conflict');
+  expect(byId.get(wikiApplyingMissingDetail.id)?.error).toBe('interrupted_apply_conflict');
+  expect(byId.get(wikiApplyingMissingDetail.id)?.wikiInbox?.status).toBe('failed');
+  expect(byId.get(wikiApplyingMissingDetail.id)?.wikiInbox?.error).toBe('interrupted_apply_conflict');
+  expect(byId.get(wikiApplyingMissingDetailPartial.id)?.state).toBe('conflict');
+  expect(byId.get(wikiApplyingMissingDetailPartial.id)?.error).toBe('interrupted_apply_conflict');
+  expect(byId.get(wikiApplyingMissingDetailPartial.id)?.wikiInbox?.status).toBe('partial');
+  expect(byId.get(wikiApplyingMissingDetailPartial.id)?.wikiInbox?.error).toBe('interrupted_apply_conflict');
+  // Re-running recoverImprovement on converged terminal proposals is a safe no-op.
+  recoverImprovement(options(), rbNoSnap.id);
+  expect(store.read().proposals.find(item => item.id === rbNoSnap.id)?.state).toBe('conflict');
 });

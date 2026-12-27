@@ -1359,10 +1359,29 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
         return { value: false };
       });
     });
-  } catch {
-    const state = options.store.read().proposals.find(p => p.id === id)?.state;
-    if (state === 'applying') recoverImprovement(options, id);
-    else finish(options, id, 'approved', 'conflict', 'target_changed_or_unavailable');
+  } catch (error) {
+    let state: ImprovementProposal['state'] | undefined;
+    try {
+      state = options.store.read().proposals.find(p => p.id === id)?.state;
+    } catch (readError) {
+      if (readError instanceof FileLockTimeoutError) return;
+      throw readError;
+    }
+    if (state === 'applying') {
+      recoverImprovement(options, id);
+      return;
+    }
+    if (error instanceof FileLockTimeoutError) {
+      // Transient target or store lock contention before any file was written:
+      // leave the proposal in 'approved' so the next runtime tick retries it.
+      return;
+    }
+    try {
+      finish(options, id, 'approved', 'conflict', 'target_changed_or_unavailable');
+    } catch (finishError) {
+      if (finishError instanceof FileLockTimeoutError) return;
+      throw finishError;
+    }
     return;
   }
   if (shouldApplyWikiNotes) {
@@ -1371,15 +1390,45 @@ export function applyImprovement(options: ApplyOptions, id: string): void {
 }
 
 export function recoverImprovement(options: ApplyOptions, id: string): void {
-  const found = options.store.readProposal(id);
-  if (!found || (found.state !== 'applying' && found.state !== 'rolling_back')) return;
-  if (!found.snapshots) {
-    if (found.state === 'applying' && found.wikiInbox?.status === 'pending') {
+  let index;
+  try {
+    index = options.store.read().proposals.find(p => p.id === id);
+  } catch (error) {
+    if (error instanceof FileLockTimeoutError) return;
+    throw error;
+  }
+  if (!index || (index.state !== 'applying' && index.state !== 'rolling_back')) return;
+  const found = options.store.loadProposal(index);
+  if (!found || !found.snapshots?.length) {
+    if (found && found.state === 'applying' && found.wikiInbox?.status === 'pending') {
       try { applyProposalWikiNotes(options, id, found.wikiNotes ?? []); }
       catch { /* A busy cooperating writer can clear its lock before the next runtime tick. */ }
       return;
     }
-    if (found.state === 'applying') finish(options, id, 'applying', 'conflict', 'interrupted_apply_restored');
+    const reason = index.state === 'applying' ? 'interrupted_apply_conflict' : 'rollback_conflict';
+    try {
+      options.store.transaction(state => {
+        const proposal = state.proposals.find(p => p.id === id);
+        if (!proposal || proposal.state !== index.state) return { value: undefined, changed: false };
+        const latest = options.store.loadProposal(proposal);
+        if (latest?.snapshots?.length) return { value: undefined, changed: false };
+        if (latest && proposal.state === 'applying' && proposal.wikiInbox?.status === 'pending') {
+          return { value: undefined, changed: false };
+        }
+        proposal.state = 'conflict';
+        proposal.error = reason;
+        if (proposal.wikiInbox?.status === 'pending') {
+          proposal.wikiInbox = {
+            ...proposal.wikiInbox,
+            status: proposal.wikiInbox.notes.length > 0 ? 'partial' : 'failed',
+            error: reason,
+          };
+        }
+        return { value: undefined };
+      });
+    } catch (error) {
+      if (!(error instanceof FileLockTimeoutError)) throw error;
+    }
     return;
   }
   const snapshots = found.snapshots;
