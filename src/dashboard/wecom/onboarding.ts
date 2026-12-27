@@ -88,6 +88,8 @@ interface Job {
   pendingCredentials?: { botId: string; secret: string };
   /** This process is settling the receipt's owed stop. */
   settlingStop?: Promise<void>;
+  /** Aborts any active owed-stop polling/backoff timer on retry or superseding cancel. */
+  stopSettleAbort?: AbortController;
 }
 export interface WecomOnboardingOptions {
   root?: string;
@@ -121,8 +123,29 @@ type OnboardingConnections = Pick<WecomDashboardManager, 'begin' | 'connection' 
  * says the stop did not happen; the next Dashboard start tries again.
  */
 export const WECOM_OWED_STOP_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 30_000, 60_000, 120_000];
+const WECOM_OWED_STOP_BUSY_BACKOFF_BASE_MS = 100;
+const WECOM_OWED_STOP_BUSY_BACKOFF_MAX_MS = 1_000;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const actorKey = (actor: OnboardingActor) => digest(JSON.stringify([actor.userId, actor.authSessionId]));
+
+/** Unref'd abortable timer so background waits never pin process exit or outlive retry/supersede. */
+function sleepUnref(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>(done => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      done(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      done(true);
+    }, Math.max(0, ms));
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /** A start the fleet did not carry out; `detail` is what the wizard shows. */
 class WecomStartFailedError extends Error {
@@ -335,8 +358,9 @@ export class WecomOnboardingManager {
   private armExpiry(job: Job) {
     if (job.expiration) {
       clearTimeout(job.expiration);
+      job.expiration = undefined;
     }
-    if (job.receipt.snapshot.status === 'completed') {
+    if (this.isTerminalReceipt(job.receipt)) {
       return;
     }
     job.expiration = setTimeout(() => {
@@ -346,60 +370,136 @@ export class WecomOnboardingManager {
     }, Math.max(1, job.receipt.snapshot.resumeUntil - this.now()));
     job.expiration.unref();
   }
-  private clearDraft(job: Job) {
-    const r = job.receipt;
-    delete job.pendingCredentials;
-    {
-      try {
-        unlinkSync(join(this.root, 'onboarding', `${r.snapshot.id}.secret`));
-      } catch { /* best effort; never remove a committed generation */ }
+  private isTerminalReceipt(receipt: Receipt): boolean {
+    return receipt.snapshot.status === 'completed'
+      || (receipt.snapshot.error === 'wecom_onboarding_expired' && !receipt.stopOwed);
+  }
+  private evictJob(id: string, job: Job) {
+    if (this.jobs.get(id) === job) {
+      this.jobs.delete(id);
     }
-    delete r.draftSecret;
-    delete r.ownerProof;
-    delete r.plannedConfig;
+    if (job.expiration) {
+      clearTimeout(job.expiration);
+      job.expiration = undefined;
+    }
+  }
+  private evictIfTerminal(job: Job) {
+    if (job.running || job.settlingStop || job.receipt.stopOwed) {
+      return;
+    }
+    if (this.isTerminalReceipt(job.receipt)) {
+      this.evictJob(job.receipt.snapshot.id, job);
+    }
+  }
+  private unlinkDraftCredentials(job: Job) {
+    delete job.pendingCredentials;
+    try {
+      unlinkSync(join(this.root, 'onboarding', `${job.receipt.snapshot.id}.secret`));
+    } catch { /* best effort; never remove a committed generation */ }
   }
   private expire(job: Job) {
     const s = job.receipt.snapshot;
     if (s.status === 'completed' || s.error === 'wecom_onboarding_expired' || this.now() < s.resumeUntil) {
       return;
     }
-    job.abort.abort();
-    job.receipt.generation++;
-    if (!job.running) {
-      this.clearDraft(job);
-    }
-    this.patch(job, {
-      status: 'failed',
-      error: 'wecom_onboarding_expired',
-      retryable: false,
-      pairingCode: undefined,
-      qrUrl: undefined,
-      qrDataUrl: undefined,
-      message: s.saved
-        ? '本地向导已过期；已保存配置保留，请从机器人列表管理。'
-        : '本地向导已过期，草稿凭据已清理；已创建的平台机器人仍保留，可用已有机器人入口重新绑定。',
+    const clearNow = !job.running;
+    this.updateReceipt(job, next => {
+      next.generation++;
+      if (clearNow) {
+        delete next.draftSecret;
+        delete next.ownerProof;
+        delete next.plannedConfig;
+      }
+      Object.assign(next.snapshot, {
+        status: 'failed',
+        error: 'wecom_onboarding_expired',
+        retryable: false,
+        pairingCode: undefined,
+        qrUrl: undefined,
+        qrDataUrl: undefined,
+        message: s.saved
+          ? '本地向导已过期；已保存配置保留，请从机器人列表管理。'
+          : '本地向导已过期，草稿凭据已清理；已创建的平台机器人仍保留，可用已有机器人入口重新绑定。',
+        updatedAt: this.now(),
+      });
     });
+    job.abort.abort();
+    if (clearNow) {
+      this.unlinkDraftCredentials(job);
+    }
+    this.evictIfTerminal(job);
   }
   private path(id: string) {
     return join(this.root, 'onboarding', `${id}.json`);
   }
-  private save(job: Job) {
-    const path = this.path(job.receipt.snapshot.id);
+  private cloneReceipt(receipt: Receipt): Receipt {
+    return {
+      ...receipt,
+      snapshot: { ...receipt.snapshot },
+      ...(receipt.stopOwed
+        ? {
+            stopOwed: {
+              ...receipt.stopOwed,
+              ...(receipt.stopOwed.lastFailure ? { lastFailure: { ...receipt.stopOwed.lastFailure } } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+  private applyReceipt(target: Receipt, next: Receipt) {
+    const snapshot = target.snapshot;
+    for (const key of Object.keys(target) as Array<keyof Receipt>) {
+      if (!(key in next)) {
+        delete target[key];
+      }
+    }
+    Object.assign(target, next, { snapshot });
+    for (const key of Object.keys(snapshot) as Array<keyof WecomOnboardingSnapshot>) {
+      if (!(key in next.snapshot)) {
+        delete snapshot[key];
+      }
+    }
+    Object.assign(snapshot, next.snapshot);
+  }
+  private commitReceipt(job: Job, next: Receipt, expectedGeneration?: number) {
+    const id = next.snapshot.id;
+    if (expectedGeneration !== undefined && job.receipt.generation !== expectedGeneration) {
+      throw new Error('wecom_onboarding_stale_generation');
+    }
+    const path = this.path(id);
     if (existsSync(path)) {
       const durable = JSON.parse(readFileSync(path, 'utf8')) as Receipt;
-      if (durable.owner !== job.receipt.owner || durable.generation !== job.persistedGeneration) {
+      if (
+        durable.owner !== next.owner
+        || durable.generation !== job.persistedGeneration
+        || (expectedGeneration !== undefined && durable.generation !== expectedGeneration)
+      ) {
+        if (durable.owner !== job.receipt.owner || durable.generation !== job.persistedGeneration) {
+          this.evictJob(id, job);
+        }
         throw new Error('wecom_onboarding_stale_generation');
       }
     } else if (job.persistedGeneration !== undefined) {
+      this.evictJob(id, job);
       throw new Error('wecom_onboarding_stale_generation');
     }
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(path, JSON.stringify(job.receipt), { mode: 0o600, durable: true, followTargetSymlink: false });
-    job.persistedGeneration = job.receipt.generation;
+    atomicWriteFileSync(path, JSON.stringify(next), { mode: 0o600, durable: true, followTargetSymlink: false });
+    this.applyReceipt(job.receipt, next);
+    job.persistedGeneration = next.generation;
   }
-  private patch(job: Job, patch: Partial<WecomOnboardingSnapshot>) {
-    Object.assign(job.receipt.snapshot, patch, { updatedAt: this.now() });
-    this.save(job);
+  private save(job: Job, expectedGeneration?: number) {
+    this.commitReceipt(job, this.cloneReceipt(job.receipt), expectedGeneration);
+  }
+  private updateReceipt(job: Job, mutate: (next: Receipt) => void, expectedGeneration?: number) {
+    const next = this.cloneReceipt(job.receipt);
+    mutate(next);
+    this.commitReceipt(job, next, expectedGeneration);
+  }
+  private patch(job: Job, patch: Partial<WecomOnboardingSnapshot>, expectedGeneration?: number) {
+    this.updateReceipt(job, next => {
+      Object.assign(next.snapshot, patch, { updatedAt: this.now() });
+    }, expectedGeneration);
   }
   private assert(job: Job, actor: OnboardingActor, generation: number) {
     this.expire(job);
@@ -431,6 +531,9 @@ export class WecomOnboardingManager {
       const receipt = JSON.parse(readFileSync(this.path(id), 'utf8')) as Receipt;
       if (receipt.version !== 1 || receipt.snapshot.id !== id || (owner !== undefined && receipt.owner !== owner)) {
         return;
+      }
+      if (this.isTerminalReceipt(receipt)) {
+        return { receipt, abort: new AbortController(), persistedGeneration: receipt.generation };
       }
       job = { receipt, abort: new AbortController(), persistedGeneration: receipt.generation };
       // A crash after the credential rename but before the receipt
@@ -477,10 +580,45 @@ export class WecomOnboardingManager {
     } catch {
       return [];
     }
-    return files.filter(file => /^wecom-[a-f0-9-]{36}\.json$/.test(file)).flatMap(file => {
-      const snapshot = this.get(file.slice(0, -5), actor);
-      return snapshot && snapshot.status !== 'completed' ? [snapshot] : [];
-    }).sort((a, b) => b.updatedAt - a.updatedAt);
+    const owner = actorKey(actor);
+    const results: WecomOnboardingSnapshot[] = [];
+    for (const file of files) {
+      if (!/^wecom-[a-f0-9-]{36}\.json$/.test(file)) {
+        continue;
+      }
+      try {
+        const id = file.slice(0, -5);
+        const existing = this.jobs.get(id);
+        if (existing) {
+          if (existing.receipt.owner !== owner) {
+            continue;
+          }
+          this.expire(existing);
+          if (existing.receipt.snapshot.status !== 'completed') {
+            results.push({ ...existing.receipt.snapshot });
+          }
+          continue;
+        }
+        const receipt = JSON.parse(readFileSync(this.path(id), 'utf8')) as Receipt;
+        if (receipt.version !== 1 || receipt.snapshot.id !== id || receipt.owner !== owner) {
+          continue;
+        }
+        if (receipt.snapshot.status === 'completed') {
+          continue;
+        }
+        if (receipt.snapshot.error === 'wecom_onboarding_expired' && !receipt.stopOwed) {
+          results.push({ ...receipt.snapshot });
+          continue;
+        }
+        const snapshot = this.get(id, actor);
+        if (snapshot && snapshot.status !== 'completed') {
+          results.push(snapshot);
+        }
+      } catch {
+        // Isolate corrupted receipts or cross-process generation conflicts so other jobs remain readable.
+      }
+    }
+    return results.sort((a, b) => b.updatedAt - a.updatedAt);
   }
   async start(raw: Record<string, unknown>, actor: OnboardingActor): Promise<WecomOnboardingSnapshot> {
     const input = await (this.options.preflight ?? preflightWecomOnboarding)(raw);
@@ -533,6 +671,9 @@ export class WecomOnboardingManager {
       if (job.receipt.generation !== generation || job.abort.signal.aborted) {
         return;
       }
+      if (error instanceof Error && error.message === 'wecom_onboarding_stale_generation') {
+        return;
+      }
       try {
         this.patch(job, {
           status: 'failed',
@@ -548,16 +689,21 @@ export class WecomOnboardingManager {
             : job.receipt.snapshot.externalBotCreated
               ? '企业微信机器人已创建，重试只继续本地配对和保存，不会再次创建。'
               : '本地流程未完成，请检查网络或刷新二维码。',
-        });
+        }, generation);
       } catch { /* keep the last durable receipt for explicit recovery */ }
     }).finally(() => {
       job.running = undefined;
       if (job.receipt.snapshot.error === 'wecom_onboarding_expired') {
-        this.clearDraft(job);
         try {
-          this.save(job);
-        } catch { /* expiry is already durable */ }
+          this.updateReceipt(job, next => {
+            delete next.draftSecret;
+            delete next.ownerProof;
+            delete next.plannedConfig;
+          }, job.receipt.generation);
+          this.unlinkDraftCredentials(job);
+        } catch { /* expiry is already durable or another process advanced generation */ }
       }
+      this.evictIfTerminal(job);
     });
   }
   private assertNoExistingBot(botId: string, ownFile?: string) {
@@ -594,35 +740,58 @@ export class WecomOnboardingManager {
             qrUrl: auth.authUrl,
             qrDataUrl: renderQrSvgDataUrl(auth.authUrl),
             expireAt: auth.expiresAt,
-          });
+          }, generation);
           credentials = await auth.waitForCredentials({ signal: job.abort.signal });
         } finally {
           auth.cancel();
         }
         check();
       }
-      r.botId = credentials.botId;
-      r.draftSecret = join(this.root, 'onboarding', `${r.snapshot.id}.secret`);
-      r.file = join(this.root, 'connections', digest(r.botId), 'config.json');
+      const draftSecret = join(this.root, 'onboarding', `${r.snapshot.id}.secret`);
+      const file = join(this.root, 'connections', digest(credentials.botId), 'config.json');
       job.pendingCredentials = credentials;
-      r.snapshot.externalBotCreated = r.input.mode === 'qr';
-      (this.options.writeDraft ?? atomicWriteFileSync)(r.draftSecret, JSON.stringify(credentials), {
-        mode: 0o600, durable: true, followTargetSymlink: false,
-      });
-      this.patch(job, {
-        status: 'verifying',
-        externalBotCreated: r.input.mode === 'qr',
-        retryable: true,
-        qrUrl: undefined,
-        qrDataUrl: undefined,
-        expireAt: undefined,
-      });
+      try {
+        (this.options.writeDraft ?? atomicWriteFileSync)(draftSecret, JSON.stringify(credentials), {
+          mode: 0o600, durable: true, followTargetSymlink: false,
+        });
+      } catch (error) {
+        // Keep pendingCredentials for retry and persist bot identity so retry never requests a second QR.
+        if (job.receipt.generation === generation && !job.abort.signal.aborted) {
+          try {
+            this.updateReceipt(job, next => {
+              next.botId = credentials!.botId;
+              next.draftSecret = draftSecret;
+              next.file = file;
+              next.snapshot.externalBotCreated = next.input.mode === 'qr';
+            }, generation);
+          } catch { /* stale generation or disk error; keep durable state intact */ }
+        }
+        throw error;
+      }
+      // Draft secret is now durable on disk; clear plaintext from heap before receipt patch.
       delete job.pendingCredentials;
+      this.updateReceipt(job, next => {
+        next.botId = credentials!.botId;
+        next.draftSecret = draftSecret;
+        next.file = file;
+        Object.assign(next.snapshot, {
+          status: 'verifying',
+          externalBotCreated: next.input.mode === 'qr',
+          retryable: true,
+          qrUrl: undefined,
+          qrDataUrl: undefined,
+          expireAt: undefined,
+          updatedAt: this.now(),
+        });
+      }, generation);
     }
-    if (job.pendingCredentials && r.draftSecret && !existsSync(r.draftSecret)) {
-      (this.options.writeDraft ?? atomicWriteFileSync)(r.draftSecret, JSON.stringify(job.pendingCredentials), {
-        mode: 0o600, durable: true, followTargetSymlink: false,
-      });
+    if (job.pendingCredentials && r.draftSecret) {
+      if (!existsSync(r.draftSecret)) {
+        (this.options.writeDraft ?? atomicWriteFileSync)(r.draftSecret, JSON.stringify(job.pendingCredentials), {
+          mode: 0o600, durable: true, followTargetSymlink: false,
+        });
+      }
+      delete job.pendingCredentials;
     }
     check();
     await withFileLock(join(this.root, `onboarding-target-${digest(r.botId!)}`), async () => {
@@ -633,14 +802,18 @@ export class WecomOnboardingManager {
         // Reconcile only this immutable planned generation, never another config.
         const visible = readWecomConfigSnapshot(r.file!);
         if (visible && r.plannedConfig && this.isPlannedConfig(visible, r)) {
-          r.configRevision = digest(visible);
-          this.patch(job, { saved: true, connectionId: wecomConfigId(r.file!) });
+          const revision = digest(visible);
+          const connectionId = wecomConfigId(r.file!);
+          this.updateReceipt(job, next => {
+            next.configRevision = revision;
+            Object.assign(next.snapshot, { saved: true, connectionId, updatedAt: this.now() });
+          }, generation);
         } else if (visible) {
           throw new Error('wecom_configuration_changed');
         }
       }
       if (!r.snapshot.saved) {
-        this.patch(job, { status: 'verifying', pairingCode: undefined, error: undefined });
+        this.patch(job, { status: 'verifying', pairingCode: undefined, error: undefined }, generation);
         const proof = await (this.options.pair ?? pairDraftWecomIdentity)({
           botId: r.botId!,
           secret: this.readDraft(r.draftSecret!, r.botId).secret,
@@ -655,7 +828,7 @@ export class WecomOnboardingManager {
               status: 'needs_pairing',
               pairingCode: challenge,
               message: '请向本次绑定的机器人私聊发送本次验证码，以绑定真实企业微信身份。',
-            });
+            }, generation);
           },
         });
         check();
@@ -663,11 +836,11 @@ export class WecomOnboardingManager {
           || /[\x00-\x20]/.test(proof.userid)) {
           throw new Error('wecom_invalid_owner_proof');
         }
-        r.ownerProof = { ...proof, generation };
+        const ownerProof = { ...proof, generation };
         const identity = digest(r.botId!);
         const input = r.input;
         const coreState = join(this.root, identity, 'core');
-        r.plannedConfig = parseWecomConfig({
+        const plannedConfig = parseWecomConfig({
           botId: r.botId,
           displayName: input.appName || undefined,
           secretFile: '/pending-credential-generation',
@@ -689,13 +862,22 @@ export class WecomOnboardingManager {
             },
           },
         });
-        this.patch(job, { status: 'verifying', pairingCode: undefined, message: '身份已验证，正在保存本地配置。' });
+        this.updateReceipt(job, next => {
+          next.ownerProof = ownerProof;
+          next.plannedConfig = plannedConfig;
+          Object.assign(next.snapshot, {
+            status: 'verifying',
+            pairingCode: undefined,
+            message: '身份已验证，正在保存本地配置。',
+            updatedAt: this.now(),
+          });
+        }, generation);
         check();
         try {
           await (this.options.commit ?? commitWecomConfiguration)({
             file: r.file!,
             previous: undefined,
-            config: r.plannedConfig,
+            config: r.plannedConfig!,
             newSecret: this.readDraft(r.draftSecret!, r.botId).secret,
             beforeCommit: () => {
               check();
@@ -706,17 +888,23 @@ export class WecomOnboardingManager {
             },
           });
         } catch (error) {
+          check();
           const committed = readWecomConfigSnapshot(r.file!);
           if (!committed || !this.isPlannedConfig(committed, r)) {
             throw error;
           }
         }
+        check();
         const committed = readWecomConfigSnapshot(r.file!);
         if (!committed || !this.isPlannedConfig(committed, r)) {
           throw new Error('wecom_configuration_changed');
         }
-        r.configRevision = digest(committed);
-        this.patch(job, { saved: true, connectionId: wecomConfigId(r.file!) });
+        const revision = digest(committed);
+        const connectionId = wecomConfigId(r.file!);
+        this.updateReceipt(job, next => {
+          next.configRevision = revision;
+          Object.assign(next.snapshot, { saved: true, connectionId, updatedAt: this.now() });
+        }, generation);
       }
       check();
       const current = readWecomConfigSnapshot(r.file!);
@@ -730,14 +918,14 @@ export class WecomOnboardingManager {
         pairingCode: undefined,
         error: undefined,
         message: '配置已保存，正在等待机器人认证连接和本机 core 就绪。',
-      });
+      }, generation);
       check();
       await this.startConnection(job, r.snapshot.connectionId!, () => {
         check();
         if (digest(readWecomConfigSnapshot(r.file!) ?? '') !== r.configRevision) {
           throw new Error('wecom_configuration_changed');
         }
-      });
+      }, generation);
       check();
       const gateway = this.options.waitForReady
         ? await this.options.waitForReady(r.snapshot.connectionId!, job.abort.signal)
@@ -746,13 +934,24 @@ export class WecomOnboardingManager {
       if (digest(readWecomConfigSnapshot(r.file!) ?? '') !== r.configRevision) {
         throw new Error('wecom_configuration_changed');
       }
-      this.patch(job, { status: 'completed', retryable: false, liveStarted: true, message: '企业微信机器人已连接并就绪。' });
+      const owner = r.ownerProof?.userid;
+      this.updateReceipt(job, next => {
+        delete next.draftSecret;
+        delete next.ownerProof;
+        delete next.plannedConfig;
+        Object.assign(next.snapshot, {
+          status: 'completed',
+          retryable: false,
+          liveStarted: true,
+          message: '企业微信机器人已连接并就绪。',
+          updatedAt: this.now(),
+        });
+      }, generation);
       if (job.expiration) {
         clearTimeout(job.expiration);
+        job.expiration = undefined;
       }
-      const owner = r.ownerProof?.userid;
-      this.clearDraft(job);
-      this.save(job);
+      this.unlinkDraftCredentials(job);
       // Only the transition to a durable completion sends. Never retry an uncertain
       // delivery or hold the onboarding lock while waiting for a platform ACK.
       if (gateway && owner) {
@@ -797,19 +996,25 @@ export class WecomOnboardingManager {
    * the connection list. The request is saved on the receipt first, so a cancel
    * stops the connection even when this Dashboard dies before the answer.
    */
-  private async startConnection(job: Job, id: string, beforeStart: () => void) {
+  private async startConnection(job: Job, id: string, beforeStart: () => void, generation: number) {
     const signal = job.abort.signal;
     await untilAborted(this.manager.idle(id), signal);
-    const current = await this.manager.connection(id);
+    const current = await untilAborted(this.manager.connection(id), signal);
+    if (signal.aborted) {
+      throw new Error('wecom_onboarding_cancelled');
+    }
+    beforeStart();
     if (current?.ownership === 'fleet' && current.desired === 'running' && !current.notRunning) {
       return;
     }
-    job.receipt.startRequestedAt = this.now();
-    delete job.receipt.startCommand;
-    this.save(job);
+    const startRequestedAt = this.now();
+    this.updateReceipt(job, next => {
+      next.startRequestedAt = startRequestedAt;
+      delete next.startCommand;
+    }, generation);
     const { settled } = this.manager.begin('start', id, {
       beforeStart,
-      onSpawn: pid => this.recordStartCommand(job, pid),
+      onSpawn: pid => this.recordStartCommand(job, pid, generation, startRequestedAt),
     });
     const outcome = await untilAborted(settled, signal);
     if (!outcome.ok) {
@@ -820,27 +1025,40 @@ export class WecomOnboardingManager {
   }
 
   /** Keep the start command's identity on the receipt (see Receipt.startCommand). */
-  private recordStartCommand(job: Job, pid: number) {
+  private recordStartCommand(job: Job, pid: number, generation: number, startRequestedAt: number) {
+    const sameGeneration = job.receipt.generation === generation && job.receipt.startRequestedAt === startRequestedAt;
+    const owedForThisStart = Boolean(job.receipt.stopOwed) && job.receipt.startRequestedAt === startRequestedAt;
+    if (!sameGeneration && !owedForThisStart) {
+      return;
+    }
     const runtime = this.options.processRuntime ?? fleetProcessIdentityRuntime;
     const processStart = runtime.readIdentity(pid);
     const pidNamespace = runtime.readPidNamespace(pid);
-    job.receipt.startCommand = {
+    const startCommand = {
       pid,
       ...(processStart ? { processStart } : {}),
       ...(pidNamespace ? { pidNamespace } : {}),
     };
+    const expectedGeneration = job.receipt.generation;
     try {
-      this.save(job);
+      this.updateReceipt(job, next => {
+        next.startCommand = startCommand;
+      }, expectedGeneration);
     } catch {
       // Not saved: a Dashboard taking over this job's owed stop does not wait for the command.
     }
   }
 
-  private trySave(job: Job) {
+  private tryUpdateReceipt(job: Job, mutate: (next: Receipt) => void): 'ok' | 'stale' | 'error' {
     try {
-      this.save(job);
-    } catch {
-      // Kept in memory; a later save, or the next Dashboard redoing the (idempotent) stop, settles it.
+      this.updateReceipt(job, mutate);
+      return 'ok';
+    } catch (error) {
+      if (error instanceof Error && error.message === 'wecom_onboarding_stale_generation') {
+        return 'stale';
+      }
+      // Kept in memory/disk; a later save, or the next Dashboard redoing the (idempotent) stop, settles it.
+      return 'error';
     }
   }
 
@@ -849,9 +1067,10 @@ export class WecomOnboardingManager {
    * was recorded, when it is gone, or once it has run past the Dashboard's own
    * limit for one command (it cannot be running any more).
    */
-  private async startCommandEnded(r: Receipt): Promise<void> {
-    const command = r.startCommand;
-    if (!command || r.startRequestedAt === undefined) {
+  private async startCommandEnded(job: Job, signal: AbortSignal): Promise<void> {
+    const command = job.receipt.startCommand;
+    const startRequestedAt = job.receipt.startRequestedAt;
+    if (!command || startRequestedAt === undefined) {
       return;
     }
     const runtime = this.options.processRuntime ?? fleetProcessIdentityRuntime;
@@ -865,18 +1084,40 @@ export class WecomOnboardingManager {
     // has ended by itself, and waiting longer would only hold the owed stop back.
     // (startRequestedAt is taken just before the spawn, a moment before the kill
     // timer starts; the slack in that limit covers the difference.)
-    const deadline = r.startRequestedAt + WECOM_LIFECYCLE_CLI_TIMEOUT_MS;
-    while (this.now() < deadline && alive()) {
-      await new Promise(done => setTimeout(done, this.options.startCommandPollMs ?? 500));
+    const deadline = startRequestedAt + WECOM_LIFECYCLE_CLI_TIMEOUT_MS;
+    while (!signal.aborted && job.receipt.stopOwed && this.now() < deadline && alive()) {
+      if (!(await sleepUnref(this.options.startCommandPollMs ?? 500, signal))) {
+        return;
+      }
     }
   }
 
-  /** Run the receipt's owed stop to its end; one loop per job in this process. */
-  private settleOwedStop(job: Job): Promise<void> {
-    job.settlingStop ??= this.runOwedStop(job).finally(() => {
-      job.settlingStop = undefined;
+  private cancelOwedStopLoop(job: Job) {
+    job.stopSettleAbort?.abort();
+    job.stopSettleAbort = undefined;
+    job.settlingStop = undefined;
+  }
+
+  /** Run the receipt's owed stop to its end; one active loop per job in this process. */
+  private settleOwedStop(job: Job, restart = false): Promise<void> {
+    if (!job.receipt.stopOwed) {
+      return Promise.resolve();
+    }
+    if (!restart && job.settlingStop && !job.stopSettleAbort?.signal.aborted) {
+      return job.settlingStop;
+    }
+    job.stopSettleAbort?.abort();
+    const controller = new AbortController();
+    job.stopSettleAbort = controller;
+    const loop = this.runOwedStop(job, controller.signal).finally(() => {
+      if (job.stopSettleAbort === controller) {
+        job.stopSettleAbort = undefined;
+        job.settlingStop = undefined;
+      }
+      this.evictIfTerminal(job);
     });
-    return job.settlingStop;
+    job.settlingStop = loop;
+    return loop;
   }
 
   /**
@@ -886,53 +1127,76 @@ export class WecomOnboardingManager {
    * Retried on failure (WECOM_OWED_STOP_RETRY_DELAYS_MS); ends early when a
    * retry of the job takes the owed stop back.
    */
-  private async runOwedStop(job: Job): Promise<void> {
-    const r = job.receipt;
+  private async runOwedStop(job: Job, signal: AbortSignal): Promise<void> {
     const delays = this.options.stopRetryDelaysMs ?? WECOM_OWED_STOP_RETRY_DELAYS_MS;
     let failures = 0;
-    while (r.stopOwed && r.snapshot.connectionId) {
-      const id = r.snapshot.connectionId;
-      await this.startCommandEnded(r);
-      await this.manager.idle(id);
-      if (!r.stopOwed) {
+    let busyRetries = 0;
+    while (!signal.aborted && job.receipt.stopOwed && job.receipt.snapshot.connectionId) {
+      const id = job.receipt.snapshot.connectionId;
+      await this.startCommandEnded(job, signal);
+      if (signal.aborted || !job.receipt.stopOwed) {
         return;
       }
-      if (r.stopOwed.commandsEndedAt === undefined) {
-        r.stopOwed = { ...r.stopOwed, commandsEndedAt: this.now() };
-        this.trySave(job);
+      await untilAborted(this.manager.idle(id), signal).catch(() => undefined);
+      if (signal.aborted || !job.receipt.stopOwed) {
+        return;
       }
-      if (this.startedSince(id, r.stopOwed.commandsEndedAt!)) {
+      if (job.receipt.stopOwed.commandsEndedAt === undefined) {
+        const commandsEndedAt = this.now();
+        if (this.tryUpdateReceipt(job, next => {
+          if (next.stopOwed) {
+            next.stopOwed.commandsEndedAt = commandsEndedAt;
+          }
+        }) === 'stale') {
+          return;
+        }
+      }
+      const commandsEndedAt = job.receipt.stopOwed?.commandsEndedAt;
+      if (commandsEndedAt !== undefined && this.startedSince(id, commandsEndedAt)) {
         // A person started the connection after this job's start was over (say,
         // from the list after the stop was given up on): that intent stands.
-        delete r.stopOwed;
-        delete r.startCommand;
-        delete r.startRequestedAt;
-        this.trySave(job);
+        this.tryUpdateReceipt(job, next => {
+          delete next.stopOwed;
+          delete next.startCommand;
+          delete next.startRequestedAt;
+        });
         return;
       }
-      const attempt = await this.attemptOwedStop(id, r);
-      if (!r.stopOwed) {
+      const attempt = await this.attemptOwedStop(id, job.receipt);
+      if (signal.aborted || !job.receipt.stopOwed) {
         return;
       }
       if (attempt.kind === 'busy') {
+        const busyDelay = Math.min(
+          WECOM_OWED_STOP_BUSY_BACKOFF_MAX_MS,
+          WECOM_OWED_STOP_BUSY_BACKOFF_BASE_MS * (2 ** Math.min(busyRetries, 4)),
+        );
+        busyRetries++;
+        if (!(await sleepUnref(busyDelay, signal))) {
+          return;
+        }
         continue;
       }
+      busyRetries = 0;
       if (attempt.kind === 'stopped') {
-        const hadFailed = r.stopOwed.lastFailure !== undefined;
+        const hadFailed = job.receipt.stopOwed.lastFailure !== undefined;
         // Settled: this job no longer stands for a start, so cancelling it again stops nothing.
-        delete r.stopOwed;
-        delete r.startCommand;
-        delete r.startRequestedAt;
-        if (hadFailed && r.snapshot.status === 'cancelled') {
-          this.patchQuietly(job, { message: this.cancelledMessage(r) });
-        } else {
-          this.trySave(job);
-        }
+        this.tryUpdateReceipt(job, next => {
+          delete next.stopOwed;
+          delete next.startCommand;
+          delete next.startRequestedAt;
+          if (hadFailed && next.snapshot.status === 'cancelled') {
+            Object.assign(next.snapshot, {
+              message: this.cancelledMessage(next),
+              updatedAt: this.now(),
+            });
+          }
+        });
         return;
       }
       failures++;
-      r.stopOwed = {
-        ...r.stopOwed,
+      const nextStopOwed = {
+        ...job.receipt.stopOwed,
         attempts: failures,
         lastFailure: { reason: attempt.reason, message: attempt.message, at: this.now() },
       };
@@ -940,15 +1204,25 @@ export class WecomOnboardingManager {
         const message = `取消向导时要停下的连接没有停下（${attempt.reason}）：${attempt.message}`
           + '；Dashboard 下次启动时会再试，也可以在连接列表里手动停止。';
         this.manager.noteFailure?.(id, { action: 'stop', reason: attempt.reason, message });
-        if (r.snapshot.status === 'cancelled') {
-          this.patchQuietly(job, { message: `${this.cancelledMessage(r)}${message}` });
-        } else {
-          this.trySave(job);
-        }
+        this.tryUpdateReceipt(job, next => {
+          next.stopOwed = nextStopOwed;
+          if (next.snapshot.status === 'cancelled') {
+            Object.assign(next.snapshot, {
+              message: `${this.cancelledMessage(next)}${message}`,
+              updatedAt: this.now(),
+            });
+          }
+        });
         return;
       }
-      this.trySave(job);
-      await new Promise(done => setTimeout(done, delays[failures - 1]));
+      if (this.tryUpdateReceipt(job, next => {
+        next.stopOwed = nextStopOwed;
+      }) === 'stale') {
+        return;
+      }
+      if (!(await sleepUnref(delays[failures - 1], signal))) {
+        return;
+      }
     }
   }
 
@@ -960,14 +1234,6 @@ export class WecomOnboardingManager {
     }
     const record = snapshot.connections.get(id);
     return record?.desired === 'running' && record.reason === undefined && Date.parse(record.updatedAt) > since;
-  }
-
-  private patchQuietly(job: Job, patch: Partial<WecomOnboardingSnapshot>) {
-    try {
-      this.patch(job, patch);
-    } catch {
-      // As trySave.
-    }
   }
 
   private cancelledMessage(r: Receipt): string {
@@ -1038,6 +1304,9 @@ export class WecomOnboardingManager {
     throw new Error('wecom_connection_not_ready');
   }
   async action(id: string, action: 'retry' | 'refresh' | 'cancel', actor: OnboardingActor): Promise<WecomOnboardingSnapshot | undefined> {
+    if (this.options.isActorLive?.(actor) === false) {
+      throw new Error('wecom_onboarding_cancelled');
+    }
     const job = this.load(id, actor);
     if (!job) {
       return;
@@ -1050,25 +1319,31 @@ export class WecomOnboardingManager {
       if (r.snapshot.status === 'completed') {
         throw new Error('wecom_onboarding_already_completed');
       }
-      job.abort.abort();
-      r.generation++;
       // Only a connection this job asked the fleet to start is owed a stop.
-      if (r.startRequestedAt !== undefined && r.snapshot.connectionId) {
-        r.stopOwed = { since: this.now(), attempts: 0 };
-      }
+      const nextStopOwed = r.startRequestedAt !== undefined && r.snapshot.connectionId
+        ? { since: this.now(), attempts: 0 }
+        : undefined;
       // One durable write: the cancel and the stop it owes, before answering.
-      this.patch(job, {
-        status: 'cancelled',
-        pairingCode: undefined,
-        qrUrl: undefined,
-        qrDataUrl: undefined,
-        retryable: Boolean(r.botId),
-        message: this.cancelledMessage(r),
+      this.updateReceipt(job, next => {
+        next.generation++;
+        if (nextStopOwed) {
+          next.stopOwed = nextStopOwed;
+        }
+        Object.assign(next.snapshot, {
+          status: 'cancelled',
+          pairingCode: undefined,
+          qrUrl: undefined,
+          qrDataUrl: undefined,
+          retryable: Boolean(next.botId),
+          message: this.cancelledMessage(next),
+          updatedAt: this.now(),
+        });
       });
+      job.abort.abort();
       if (r.stopOwed) {
         // Not awaited: a stop may wait out the start command and the gateway's
         // whole shutdown. The connection itself is kept; it is recorded as stopped.
-        void this.settleOwedStop(job);
+        void this.settleOwedStop(job, true);
       }
       return {
         ...r.snapshot,
@@ -1089,18 +1364,22 @@ export class WecomOnboardingManager {
     if (r.snapshot.status === 'completed') {
       throw new Error('wecom_onboarding_already_completed');
     }
+    this.updateReceipt(job, next => {
+      next.generation++;
+      // Continuing the job takes back a stop an earlier cancel owed.
+      delete next.stopOwed;
+      Object.assign(next.snapshot, {
+        status: 'starting',
+        pairingCode: undefined,
+        error: undefined,
+        qrUrl: undefined,
+        qrDataUrl: undefined,
+        updatedAt: this.now(),
+      });
+    });
+    this.cancelOwedStopLoop(job);
     job.abort.abort();
     job.abort = new AbortController();
-    r.generation++;
-    // Continuing the job takes back a stop an earlier cancel owed.
-    delete r.stopOwed;
-    this.patch(job, {
-      status: 'starting',
-      pairingCode: undefined,
-      error: undefined,
-      qrUrl: undefined,
-      qrDataUrl: undefined,
-    });
     this.launch(job, actor);
     return {
       ...r.snapshot,
@@ -1117,7 +1396,11 @@ export async function handleWecomOnboardingApi(req: IncomingMessage, res: Server
     if (!deps.hostAdmin || !deps.actor) {
       jsonRes(res, 403, { error: 'wecom_host_admin_required' });
     } else {
-      jsonRes(res, 200, { jobs: deps.manager.list(deps.actor) });
+      try {
+        jsonRes(res, 200, { jobs: deps.manager.list(deps.actor) });
+      } catch {
+        jsonRes(res, 409, { error: 'wecom_onboarding_action_rejected' });
+      }
     }
     return true;
   }
