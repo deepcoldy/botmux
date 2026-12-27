@@ -712,7 +712,15 @@ async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCa
     redirect: 'error',
     signal,
   });
-  const body = await res.json().catch(() => ({})) as any;
+  let body: any;
+  try {
+    body = await res.json();
+  } catch (err) {
+    // 超时或外部取消可能发生在 headers 已到达、body 尚未读完时；不能把中止
+    // 当成空 JSON 响应，否则 reaction 等把缺省 code 视为成功的调用方会误报成功。
+    if (signal.aborted) throw err;
+    body = {};
+  }
   if (res.status === 401) {
     throw new UserTokenMissingError('User Token 已失效（HTTP 401）。请在话题中 /login 重新授权。');
   }

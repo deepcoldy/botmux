@@ -76,6 +76,23 @@ function jsonResponse(status: number, body: unknown): Response {
   } as unknown as Response;
 }
 
+function bodyHangingResponse(init?: RequestInit): Response {
+  const signal = init?.signal;
+  return {
+    status: 200,
+    ok: true,
+    json: () => new Promise((_resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error('aborted'));
+        return;
+      }
+      signal?.addEventListener('abort', () => {
+        reject(signal.reason ?? new Error('aborted'));
+      }, { once: true });
+    }),
+  } as unknown as Response;
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -994,6 +1011,73 @@ describe('fetchWithUserToken redirect & timeout guards', () => {
     controller.abort(new Error('caller-cancelled'));
 
     await expect(pending).rejects.toThrow('caller-cancelled');
+  });
+
+  it('headers 已到达后 body 读取超时必须重抛，不能吞成空响应', async () => {
+    mocks.fetch.mockImplementation(async (_url: string, init?: RequestInit) => bodyHangingResponse(init));
+
+    const err = await __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+      timeoutMs: 25,
+    }).catch(e => e);
+
+    expect(err).toBeDefined();
+    expect((err as { name?: string }).name).toBe('TimeoutError');
+  });
+
+  it('headers 已到达后外部取消 body 读取也必须传播取消原因', async () => {
+    const controller = new AbortController();
+    mocks.fetch.mockImplementation(async (_url: string, init?: RequestInit) => bodyHangingResponse(init));
+
+    const pending = __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
+    controller.abort(new Error('body-read-cancelled'));
+
+    await expect(pending).rejects.toThrow('body-read-cancelled');
+  });
+
+  it('reaction 接口在 body 读取中止后不能把空响应当成成功', async () => {
+    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) =>
+      originalTimeout(ms === 30_000 ? 25 : ms));
+    try {
+      mocks.fetch.mockImplementation(async (_url: string, init?: RequestInit) => bodyHangingResponse(init));
+
+      const result = await addCommentReactionChecked(
+        'app-test',
+        FILE,
+        'comment-1',
+        'reply-1',
+        'Typing',
+      );
+
+      expect(result.ok).toBe(false);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it('普通非 JSON 响应仍保留旧的空对象兼容行为', async () => {
+    mocks.fetch.mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      },
+    } as unknown as Response);
+
+    await expect(__testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+    })).resolves.toEqual({});
   });
 
   it('遇到 3xx 重定向错误时不静默回退 tenant，直接抛错', async () => {
