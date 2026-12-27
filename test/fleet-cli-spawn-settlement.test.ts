@@ -43,7 +43,10 @@ function runCli(home: string, args: readonly string[], injectSpawnError = true) 
   return spawnSyncNodeJsScript(CLI_DIST, args, {
     env: cliEnv(home, injectSpawnError),
     encoding: 'utf8',
-    timeout: 30_000,
+    // The suite launches the full CLI bundle several times. Under loaded
+    // self-hosted shards, startup and login-shell probing can exceed the default
+    // 30s even when the ENOENT path is correct; the Bun per-test ceiling is 180s.
+    timeout: 120_000,
   });
 }
 
