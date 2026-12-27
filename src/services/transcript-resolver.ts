@@ -162,6 +162,40 @@ export interface ResolvedTranscriptPath {
   writableTreeRoot?: string;
 }
 
+const MAX_CONTINUATION_SCAN_ENTRIES = 20_000;
+const MAX_CONTINUATION_HEADER_CHECKS = 256;
+const MAX_PATH_SEGMENT_LENGTH = 255;
+
+function isSafeSinglePathSegment(value: string): boolean {
+  if (!value || value.length > MAX_PATH_SEGMENT_LENGTH) return false;
+  if (value === '.' || value === '..') return false;
+  return !/[/\\\0]/.test(value);
+}
+
+function cacheKey(...parts: Array<string | number | boolean | null | undefined>): string {
+  return JSON.stringify(parts);
+}
+
+function scratchCacheScope(mappings: ScratchPathMapping[] | undefined): string {
+  if (!mappings || mappings.length === 0) return '';
+  return JSON.stringify(mappings.map(m => [m.from, m.to]));
+}
+
+function isDirectoryNoFollowAtOrUnderRoot(root: string, candidate: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedCandidate = resolve(candidate);
+  if (!isDirectoryNoFollow(resolvedRoot)) return false;
+  if (resolvedCandidate === resolvedRoot) return true;
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  let current = resolvedRoot;
+  for (const part of rel.split(sep).filter(Boolean)) {
+    current = join(current, part);
+    if (!isDirectoryNoFollow(current)) return false;
+  }
+  return true;
+}
+
 /** Continuations share a native thread ID but may live on different dates. */
 export function resolveSessionTranscriptPaths(q: TranscriptPathQuery): string[] {
   const current = resolveSessionTranscriptPath({ ...q, fresh: true });
@@ -175,23 +209,54 @@ export function resolveSessionTranscriptPaths(q: TranscriptPathQuery): string[] 
   if (!/^\d{2}$/.test(day.split(sep).pop()!) || !/^\d{2}$/.test(month.split(sep).pop()!)
     || !/^\d{4}$/.test(year.split(sep).pop()!)) return [current.path];
   const root = dirname(year);
+  if (current.writableTreeRoot && !isDirectoryNoFollowAtOrUnderRoot(current.writableTreeRoot, root)) {
+    return [current.path];
+  }
   const found = new Set([current.path]);
   const suffix = new RegExp(`-${id}(?:_[a-f0-9-]{36})?\\.jsonl$`, 'i');
+  let scannedEntries = 0;
+  let headerChecks = 0;
   const walk = (dir: string, depth: number): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (scannedEntries >= MAX_CONTINUATION_SCAN_ENTRIES || headerChecks >= MAX_CONTINUATION_HEADER_CHECKS) {
+      return;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (scannedEntries >= MAX_CONTINUATION_SCAN_ENTRIES || headerChecks >= MAX_CONTINUATION_HEADER_CHECKS) {
+        return;
+      }
+      scannedEntries++;
+      if (entry.isSymbolicLink()) continue;
       const path = join(dir, entry.name);
       if (depth < 3 && entry.isDirectory() && (depth === 0 ? /^\d{4}$/ : /^\d{2}$/).test(entry.name)) {
+        if (current.writableTreeRoot && !isDirectoryNoFollow(path)) continue;
         walk(path, depth + 1);
       } else if (depth === 3 && entry.isFile() && entry.name.startsWith('rollout-')
         && suffix.test(entry.name)) {
-        const header = rolloutHeaderCheck(path, true);
+        if (path === current.path) continue;
+        const validMtime = current.writableTreeRoot
+          ? noFollowRegularFileMtime(current.writableTreeRoot, path)
+          : regularFileMtime(path);
+        if (validMtime === null) continue;
+        headerChecks++;
+        let header;
+        try {
+          header = rolloutHeaderCheck(path, true);
+        } catch {
+          continue;
+        }
         if (header.verified && !header.internal && (!header.sid || header.sid.toLowerCase() === id.toLowerCase())) {
           found.add(path);
         }
       }
     }
   };
-  try { walk(root, 0); } catch { return [current.path]; }
+  walk(root, 0);
   const ordered = [...found].sort();
   // The single-path resolver's indexed generation is authoritative. A later-
   // named sibling cannot be its ancestor and must not poison the current end.
@@ -225,18 +290,52 @@ export function cachedTranscriptPathLookup(
   const cached = sessionPathCache.get(key);
   if (cached) {
     if (cached.path !== null) {
-      if (!opts?.refreshHit && (hitTtlMs === null || now - cached.atMs < hitTtlMs)) return cached.path;
+      if (!opts?.refreshHit && (hitTtlMs === null || now - cached.atMs < hitTtlMs)) {
+        sessionPathCache.delete(key);
+        sessionPathCache.set(key, cached);
+        return cached.path;
+      }
     } else if (!opts?.retryMiss && now - cached.atMs < PATH_MISS_RETRY_MS) {
+      sessionPathCache.delete(key);
+      sessionPathCache.set(key, cached);
       return null;
     }
   }
-  if (sessionPathCache.size >= SESSION_PATH_CACHE_MAX_ENTRIES && !sessionPathCache.has(key)) {
+  const path = lookup();
+  const finishedAt = Date.now();
+  if (sessionPathCache.has(key)) {
+    sessionPathCache.delete(key);
+  } else if (sessionPathCache.size >= SESSION_PATH_CACHE_MAX_ENTRIES) {
     const oldest = sessionPathCache.keys().next().value;
     if (oldest !== undefined) sessionPathCache.delete(oldest);
   }
-  const path = lookup();
-  sessionPathCache.set(key, { path, atMs: now });
+  sessionPathCache.set(key, { path, atMs: finishedAt });
   return path;
+}
+
+function cachedValidatedTranscriptLookup(
+  key: string,
+  hitTtlMs: number | null,
+  rawLookup: () => string | null,
+  opts: {
+    fresh?: boolean;
+    validate: (candidate: string | null) => boolean;
+  },
+): string | null {
+  const lookup = () => {
+    const candidate = rawLookup();
+    return opts.validate(candidate) ? candidate : null;
+  };
+  let path = cachedTranscriptPathLookup(
+    key,
+    hitTtlMs,
+    lookup,
+    { retryMiss: opts.fresh, refreshHit: opts.fresh },
+  );
+  if (path && !opts.validate(path)) {
+    path = cachedTranscriptPathLookup(key, hitTtlMs, lookup, { refreshHit: true, retryMiss: true });
+  }
+  return path && opts.validate(path) ? path : null;
 }
 
 function isRegularFile(path: string): boolean {
@@ -262,16 +361,42 @@ function realCwd(cwd: string): string {
  *  6-char hash suffix (custom algorithm, non-reproducible). For a KNOWN
  *  session id locate the jsonl by globbing the truncated project prefix plus
  *  the session UUID file name — collision-free regardless of the hash. */
-function findClaudeJsonlByGlob(projectsDir: string, slug: string, sessionId: string): string | null {
-  if (slug.length <= 200) return null;
+function findClaudeJsonlByGlob(
+  projectsDir: string,
+  slug: string,
+  sessionId: string,
+  opts?: { noFollow?: boolean; dataDir?: string },
+): string | null {
+  if (slug.length <= 200 || !isSafeSinglePathSegment(sessionId)) return null;
   const prefix = slug.slice(0, 200);
+  const target = `${sessionId}.jsonl`;
+  if (opts?.noFollow) {
+    let entries;
+    try { entries = readdirSync(projectsDir, { withFileTypes: true }); } catch { return null; }
+    const root = opts.dataDir ?? projectsDir;
+    const hits: string[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (entry.name !== prefix && !entry.name.startsWith(`${prefix}-`)) continue;
+      const projectDir = join(projectsDir, entry.name);
+      const candidate = join(projectDir, target);
+      if (relative(resolve(projectDir), resolve(candidate)) !== target) continue;
+      if (regularFileMtime(candidate) === null) continue;
+      if (noFollowRegularFileMtime(root, candidate) === null) continue;
+      hits.push(candidate);
+    }
+    return hits.length === 1 ? hits[0]! : null;
+  }
   let entries: string[];
   try { entries = readdirSync(projectsDir); } catch { return null; }
-  const target = `${sessionId}.jsonl`;
-  const hits = entries
-    .filter(name => name === prefix || name.startsWith(`${prefix}-`))
-    .map(name => join(projectsDir, name, target))
-    .filter(isRegularFile);
+  const hits: string[] = [];
+  for (const name of entries) {
+    if (name !== prefix && !name.startsWith(`${prefix}-`)) continue;
+    const projectDir = join(projectsDir, name);
+    const candidate = join(projectDir, target);
+    if (relative(resolve(projectDir), resolve(candidate)) !== target) continue;
+    if (isRegularFile(candidate)) hits.push(candidate);
+  }
   return hits.length === 1 ? hits[0]! : null;
 }
 
@@ -281,6 +406,7 @@ export function getClaudeSessionJsonlPath(
   dataDir: string,
   opts?: { noFollow?: boolean },
 ): string | null {
+  if (!isSafeSinglePathSegment(sessionId)) return null;
   // Claude stores sessions at ~/.claude/projects/<project-key>/<sessionId>.jsonl
   // where project-key = the REALPATH of cwd with non [A-Za-z0-9-] chars → '-'.
   // Resolve symlinks (realCwd), NOT just resolve(): under a symlinked cwd a
@@ -290,23 +416,21 @@ export function getClaudeSessionJsonlPath(
   const projectKey = realCwd(cwd).replace(/[^A-Za-z0-9-]/g, '-');
   const projectsDir = join(dataDir, 'projects');
   const projectDir = join(projectsDir, projectKey);
-  const jsonlPath = join(projectDir, `${sessionId}.jsonl`);
+  const target = `${sessionId}.jsonl`;
+  const jsonlPath = join(projectDir, target);
+  if (relative(resolve(projectDir), resolve(jsonlPath)) !== target) return null;
   if (!opts?.noFollow) {
     if (isRegularFile(jsonlPath)) return jsonlPath;
     return findClaudeJsonlByGlob(projectsDir, projectKey, sessionId);
   }
-  if (isDirectoryNoFollow(dataDir)
-    && isDirectoryNoFollow(projectsDir)
-    && isDirectoryNoFollow(projectDir)
-    && regularFileMtime(jsonlPath) !== null) {
+  if (!isDirectoryNoFollow(dataDir) || !isDirectoryNoFollow(projectsDir)) {
+    return null;
+  }
+  if (isDirectoryNoFollow(projectDir) && regularFileMtime(jsonlPath) !== null) {
     return jsonlPath;
   }
   // Long-slug truncated project dir: regularFileMtime on the exact path misses.
-  if (isDirectoryNoFollow(projectsDir)) {
-    const globbed = findClaudeJsonlByGlob(projectsDir, projectKey, sessionId);
-    if (globbed && regularFileMtime(globbed) !== null) return globbed;
-  }
-  return null;
+  return findClaudeJsonlByGlob(projectsDir, projectKey, sessionId, { noFollow: true, dataDir });
 }
 
 /** Claude Code data root for one session: its frozen config profile, else ~/.claude.
@@ -398,18 +522,20 @@ function atomcodeIndexInRoot(
   cwd: string | undefined,
   fresh: boolean | undefined,
   scope: 'primary' | 'bot-home',
+  scratchScope = '',
+  validationRoot?: string,
 ): string | null {
-  const root = scope === 'bot-home' ? resolve(dataDir) : join(dataDir, 'sessions');
-  const key = `atomcode:${scope}:${dataDir}:${nativeId}:${cwd ?? ''}`;
-  const lookup = () => findAtomcodeSessionIndexPath(dataDir, nativeId, cwd);
-  const validMtime = (candidate: string | null) => noFollowRegularFileMtime(root, candidate);
-  let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: fresh, refreshHit: fresh });
-  let mtime = validMtime(path);
-  if (path && mtime === null) {
-    path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
-    mtime = validMtime(path);
-  }
-  return mtime === null ? null : path;
+  const root = validationRoot ?? (scope === 'bot-home' ? resolve(dataDir) : join(dataDir, 'sessions'));
+  const key = cacheKey('atomcode', scope, scratchScope, dataDir, nativeId, cwd ?? '');
+  return cachedValidatedTranscriptLookup(
+    key,
+    null,
+    () => findAtomcodeSessionIndexPath(dataDir, nativeId, cwd),
+    {
+      fresh,
+      validate: candidate => noFollowRegularFileMtime(root, candidate) !== null,
+    },
+  );
 }
 
 /** The root of the CLI-writable tree `path` runs through, if any: for a
@@ -538,34 +664,40 @@ function codexRolloutInHome(
   q: TranscriptPathQuery,
   codexHome: string,
   noFollow: boolean,
+  scratchScope = '',
+  validationRoot?: string,
 ): string | null {
-  const key = `codex:${noFollow ? 'untrusted' : 'global'}:${codexHome}:${q.sessionId}:${q.cliSessionId ?? ''}`;
+  const key = cacheKey(
+    'codex',
+    noFollow ? 'untrusted' : 'global',
+    scratchScope,
+    codexHome,
+    q.sessionId,
+    q.cliSessionId ?? '',
+  );
   const finderOpts = noFollow ? { codexHome, noFollow: true } : { codexHome };
+  const noFollowRoot = validationRoot ?? codexHome;
   const candidateMtime = (path: string | null) => noFollow
-    ? noFollowRegularFileMtime(codexHome, path)
+    ? noFollowRegularFileMtime(noFollowRoot, path)
     : regularFileMtime(path);
-  const lookup = () => {
-    // cliSessionId comes from the live/adopted CLI and is authoritative. Avoid
-    // both the bounded history scan and any chance that an unrelated history
-    // row changes the selected rollout.
-    const mappedSid = q.cliSessionId
-      ? undefined
-      : findCodexSessionIdByBotmuxSessionId(q.sessionId, finderOpts);
-    const codexSid = q.cliSessionId || mappedSid || q.sessionId;
-    return findCodexRolloutBySessionId(codexSid, finderOpts) ?? null;
-  };
-  let path = cachedTranscriptPathLookup(
+  return cachedValidatedTranscriptLookup(
     key,
     CODEX_PATH_HIT_TTL_MS,
-    lookup,
-    { retryMiss: q.fresh, refreshHit: q.fresh },
+    () => {
+      // cliSessionId comes from the live/adopted CLI and is authoritative. Avoid
+      // both the bounded history scan and any chance that an unrelated history
+      // row changes the selected rollout.
+      const mappedSid = q.cliSessionId
+        ? undefined
+        : findCodexSessionIdByBotmuxSessionId(q.sessionId, finderOpts);
+      const codexSid = q.cliSessionId || mappedSid || q.sessionId;
+      return findCodexRolloutBySessionId(codexSid, finderOpts) ?? null;
+    },
+    {
+      fresh: q.fresh,
+      validate: candidate => candidateMtime(candidate) !== null,
+    },
   );
-  // Positive entries were historically cached forever. Refresh immediately if
-  // the file vanished or was replaced by a symlink/non-regular node.
-  if (path && candidateMtime(path) === null) {
-    path = cachedTranscriptPathLookup(key, CODEX_PATH_HIT_TTL_MS, lookup, { refreshHit: true, retryMiss: true });
-  }
-  return candidateMtime(path) === null ? null : path;
 }
 
 /** CLIs whose sessions expose a botmux-resolvable native transcript (the only
@@ -623,12 +755,20 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
   // merged overlay (Linux) or clone tree (macOS). Never read the real lower
   // transcript for a scratch session (it belongs to a different state).
   const svMappings = sessionScratchMappings(q);
+  const scratchScope = scratchCacheScope(svMappings);
   const v = (hostPath: string): string => scratchViewPath(svMappings, hostPath);
   const withWritableRoot = (path: string | null, kind: TranscriptKind): ResolvedTranscriptPath | null => {
     if (!path) return null;
     const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
     if (writableTreeRoot && noFollowRegularFileMtime(writableTreeRoot, path) === null) return null;
     return { path, kind, ...(writableTreeRoot ? { writableTreeRoot } : {}) };
+  };
+  const isValidCachedPath = (candidate: string | null): boolean => {
+    if (!candidate) return false;
+    const writableTreeRoot = claudeWritableTreeRoot(candidate, svMappings, q.larkAppId);
+    return writableTreeRoot
+      ? noFollowRegularFileMtime(writableTreeRoot, candidate) !== null
+      : regularFileMtime(candidate) !== null;
   };
   switch (q.cliId) {
     case 'minimax': {
@@ -657,17 +797,28 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
         const ownerDir = assistantBotHomeCliDataDir(q.larkAppId, assistantOwner, 'atomcode');
         const resolvedOwnerDir = ownerDir ? resolve(ownerDir) : null;
         path = resolvedOwnerDir
-          ? atomcodeIndexInRoot(resolvedOwnerDir, nativeId, q.cwd, q.fresh, 'bot-home')
+          ? atomcodeIndexInRoot(resolvedOwnerDir, nativeId, q.cwd, q.fresh, 'bot-home', scratchScope)
           : null;
       } else {
         const primaryDataDir = v(atomcodeDataDir(sessionCliEnv(q.sessionId, q.larkAppId)));
-        const primarySessionsRoot = join(primaryDataDir, 'sessions');
+        const primaryValidationRoot = svMappings
+          ? claudeWritableTreeRoot(primaryDataDir, svMappings, undefined)
+          : undefined;
+        const primarySessionsRoot = primaryValidationRoot ?? join(primaryDataDir, 'sessions');
         const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
-        const primaryPath = atomcodeIndexInRoot(primaryDataDir, nativeId, scratchCwd, q.fresh, 'primary');
+        const primaryPath = atomcodeIndexInRoot(
+          primaryDataDir,
+          nativeId,
+          scratchCwd,
+          q.fresh,
+          'primary',
+          scratchScope,
+          primaryValidationRoot,
+        );
         const botHomeDir = svMappings ? null : botHomeCliDataDir(q.larkAppId, 'atomcode');
         const resolvedBotHomeDir = botHomeDir ? resolve(botHomeDir) : null;
         const botHomePathCandidate = resolvedBotHomeDir
-          ? atomcodeIndexInRoot(resolvedBotHomeDir, nativeId, q.cwd, q.fresh, 'bot-home')
+          ? atomcodeIndexInRoot(resolvedBotHomeDir, nativeId, q.cwd, q.fresh, 'bot-home', scratchScope)
           : null;
         path = newerFile(
           primaryPath,
@@ -678,9 +829,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
             : null,
         );
       }
-      if (!path) return null;
-      const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
-      return { path, kind: 'atomcode', ...(writableTreeRoot ? { writableTreeRoot } : {}) };
+      return withWritableRoot(path, 'atomcode');
     }
     case 'qodercli': {
       const rawQoderSid = typeof q.cliSessionId === 'string' && q.cliSessionId.trim()
@@ -729,9 +878,7 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
           candidate => botHomeDir ? noFollowRegularFileMtime(botHomeDir, candidate) : null,
         );
       }
-      if (!path) return null;
-      const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
-      return { path, kind: 'qoder-jsonl', ...(writableTreeRoot ? { writableTreeRoot } : {}) };
+      return withWritableRoot(path, 'qoder-jsonl');
     }
     case 'claude-code': {
       // A session launched on a config profile (`cliConfigDir`, frozen on the
@@ -768,30 +915,55 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return withWritableRoot(path, 'claude');
     }
     case 'codex': {
-      const session = getSession(q.sessionId);
+      let session: ReturnType<typeof getSession>;
+      try { session = getSession(q.sessionId); } catch { session = undefined; }
       const frozenHome = session ? resolveSessionFrozenCodexHome(session) : undefined;
       if ((session?.cliInstanceBinding || frozenHome) && q.larkAppId && q.larkAppId !== session?.larkAppId) return null;
       const rawBinding = (!q.larkAppId || q.larkAppId === session?.larkAppId) ? session?.cliInstanceBinding : undefined;
       const binding = session ? effectiveCodexInstanceBinding(rawBinding, session) : rawBinding;
       if (binding) {
-        const path = codexRolloutInHome(q, binding.codexHome, binding.source !== 'legacy');
+        const bindingHome = svMappings ? v(binding.codexHome) : binding.codexHome;
+        const bindingValidationRoot = svMappings ? claudeWritableTreeRoot(bindingHome, svMappings, undefined) : undefined;
+        const path = codexRolloutInHome(
+          q,
+          bindingHome,
+          Boolean(svMappings) || binding.source !== 'legacy',
+          scratchScope,
+          bindingValidationRoot,
+        );
         return withWritableRoot(path, 'codex');
       }
       if (frozenHome) {
-        const path = codexRolloutInHome(q, frozenHome, false);
+        const mappedFrozenHome = svMappings ? v(frozenHome) : frozenHome;
+        const frozenValidationRoot = svMappings ? claudeWritableTreeRoot(mappedFrozenHome, svMappings, undefined) : undefined;
+        const path = codexRolloutInHome(
+          q,
+          mappedFrozenHome,
+          Boolean(svMappings),
+          scratchScope,
+          frozenValidationRoot,
+        );
         return withWritableRoot(path, 'codex');
       }
       // Resolve on every call: CODEX_HOME is intentionally dynamic, and the
       // absolute path is part of the cache key so changing it cannot reuse a
       // rollout discovered under a previous root.
       const globalCodexHome = resolve(configuredCodexHome());
-      const globalPath = codexRolloutInHome(q, svMappings ? v(globalCodexHome) : globalCodexHome, Boolean(svMappings));
+      const effectiveGlobalCodexHome = svMappings ? v(globalCodexHome) : globalCodexHome;
+      const globalValidationRoot = svMappings ? claudeWritableTreeRoot(effectiveGlobalCodexHome, svMappings, undefined) : undefined;
+      const globalPath = codexRolloutInHome(
+        q,
+        effectiveGlobalCodexHome,
+        Boolean(svMappings),
+        scratchScope,
+        globalValidationRoot,
+      );
       // Scratch uses the NATIVE codex home (no BOT_HOME redirect); scanning a
       // host-real BOT_HOME could only surface a stale rollout, so skip it.
       const botHomeDir = svMappings ? null : botHomeCliDataDir(q.larkAppId, 'codex');
       const resolvedBotHomeDir = botHomeDir ? resolve(botHomeDir) : null;
       const botHomeRollout = resolvedBotHomeDir
-        ? codexRolloutInHome(q, resolvedBotHomeDir, true)
+        ? codexRolloutInHome(q, resolvedBotHomeDir, true, scratchScope)
         : null;
       // A persistent session can straddle a sandbox flip while retaining its
       // CLI session id. Compare the two cached path candidates on every read
@@ -799,7 +971,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       const path = newerFile(
         globalPath,
         botHomeRollout,
-        regularFileMtime,
+        candidate => globalValidationRoot
+          ? noFollowRegularFileMtime(globalValidationRoot, candidate)
+          : regularFileMtime(candidate),
         candidate => resolvedBotHomeDir
           ? noFollowRegularFileMtime(resolvedBotHomeDir, candidate)
           : null,
@@ -812,31 +986,41 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return withWritableRoot(path, 'coco');
     }
     case 'cursor': {
-      const path = cachedTranscriptPathLookup(`cursor:${sid}`, null, () => foundWrap(findCursorTranscriptByChatId(sid), v), { retryMiss: q.fresh });
+      const path = cachedValidatedTranscriptLookup(
+        cacheKey('cursor', scratchScope, q.sessionId, sid),
+        null,
+        () => foundWrap(findCursorTranscriptByChatId(sid), v),
+        { fresh: q.fresh, validate: isValidCachedPath },
+      );
       return withWritableRoot(path, 'cursor');
     }
     case 'traex': {
       const traeHome = q.traeHome
         ? v(isAbsolute(q.traeHome) ? q.traeHome : resolve(q.cwd ?? process.cwd(), q.traeHome))
         : undefined;
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${traeHome ?? ''}`, null, () => {
-        const mappedSid = q.cliSessionId
-          ? undefined
-          : traeHome
-            ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'))
-            : findTraexSessionIdByBotmuxSessionId(q.sessionId);
-        const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        const rollout = findTraexRolloutBySessionId(traexSid, traeHome);
-        return traeHome ? rollout ?? null : foundWrap(rollout, v);
-      }, { retryMiss: q.fresh, refreshHit: q.fresh });
+      const path = cachedValidatedTranscriptLookup(
+        cacheKey('traex', scratchScope, q.sessionId, q.cliSessionId ?? '', traeHome ?? ''),
+        null,
+        () => {
+          const mappedSid = q.cliSessionId
+            ? undefined
+            : traeHome
+              ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'))
+              : findTraexSessionIdByBotmuxSessionId(q.sessionId);
+          const traexSid = q.cliSessionId || mappedSid || q.sessionId;
+          const rollout = findTraexRolloutBySessionId(traexSid, traeHome);
+          return traeHome ? rollout ?? null : foundWrap(rollout, v);
+        },
+        { fresh: q.fresh, validate: isValidCachedPath },
+      );
       return withWritableRoot(path, 'traex');
     }
     case 'grok': {
-      const path = cachedTranscriptPathLookup(
-        `grok:${sid}:${q.cwd ?? ''}`,
+      const path = cachedValidatedTranscriptLookup(
+        cacheKey('grok', scratchScope, q.sessionId, sid, q.cwd ?? ''),
         null,
         () => foundWrap(findGrokUpdatesBySessionId(sid, q.cwd), v),
-        { retryMiss: q.fresh },
+        { fresh: q.fresh, validate: isValidCachedPath },
       );
       return withWritableRoot(path, 'grok');
     }
@@ -856,20 +1040,32 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // size/mtime inside the lookup, so the repeated scan stays cheap.
       const kimiSid = q.cliSessionId && isKimiSessionId(q.cliSessionId) ? q.cliSessionId : undefined;
       const kimiEnv = sessionCliEnv(q.sessionId, q.larkAppId);
-      const path = cachedTranscriptPathLookup(
-        `kimi:${q.sessionId}:${kimiSid ?? ''}:${q.cwd ?? ''}:${resolveKimiHome(kimiEnv, q.cwd)}:${kimiSessionIndexStamp(kimiEnv, q.cwd)}`,
+      const path = cachedValidatedTranscriptLookup(
+        cacheKey(
+          'kimi',
+          scratchScope,
+          q.sessionId,
+          kimiSid ?? '',
+          q.cwd ?? '',
+          resolveKimiHome(kimiEnv, q.cwd),
+          kimiSessionIndexStamp(kimiEnv, q.cwd),
+        ),
         KIMI_PATH_HIT_TTL_MS,
         () => foundWrap(kimiSid
           ? findKimiWireBySessionId(kimiSid, kimiEnv, q.cwd)
           : findKimiWireForBotmuxSession(q.sessionId, q.cwd, { env: kimiEnv }), v),
-        { retryMiss: q.fresh, refreshHit: q.fresh },
+        { fresh: q.fresh, validate: isValidCachedPath },
       );
       return withWritableRoot(path, 'kimi');
     }
     case 'pi': {
       const nativeDir = piPreviousTranscriptDir(config.session.dataDir, q.sessionId);
-      const path = cachedTranscriptPathLookup(`pi:${q.sessionId}:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
-        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir, q.sessionId), v), { retryMiss: q.fresh });
+      const path = cachedValidatedTranscriptLookup(
+        cacheKey('pi', scratchScope, q.sessionId, sid, q.cwd ?? '', nativeDir ?? ''),
+        null,
+        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir, q.sessionId), v),
+        { fresh: q.fresh, validate: isValidCachedPath },
+      );
       return withWritableRoot(path, 'pi');
     }
     case 'antigravity': {
