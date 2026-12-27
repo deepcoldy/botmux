@@ -976,7 +976,7 @@ retry.addEventListener('click',begin);begin();
  *  same flight and receive this same cookie instead of each minting their own
  *  independently-revocable session. */
 type H5ExchangeOutcome =
-  | { ok: true; openId: string; token: string; expiresAt: number }
+  | { ok: true; openId: string; token: string; expiresAt: number; scope?: DashboardSessionScope }
   | { ok: false; openId: string };
 
 /**
@@ -1079,9 +1079,10 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
     // openId 已过 allowlist（配置侧按 validOpenId 过滤），create 只会因非法
     // openId/token 抛错，此处不会在审计落地后再失败。
     auditOrFail(openId, 'auth.login');
+    const mintedScope = allowed.has(openId) ? undefined : scope;
     let created: { token: string; identity: DashboardAuthIdentity };
     try {
-      created = sessions.create(openId, unionId, allowed.has(openId) ? undefined : scope);
+      created = sessions.create(openId, unionId, mintedScope);
     } catch (error) {
       throw new DashboardH5LocalFailure('session create', error);
     }
@@ -1118,7 +1119,13 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
     // replay must not mint a second one even if the provider would answer
     // again. Only the digest is retained — never the code, never the token.
     exchangeGate.markSpent(codeKey);
-    return { ok: true, openId, token: created.token, expiresAt: created.identity.expiresAt };
+    return {
+      ok: true,
+      openId,
+      token: created.token,
+      expiresAt: created.identity.expiresAt,
+      ...(mintedScope !== undefined ? { scope: mintedScope } : {}),
+    };
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> => {
@@ -1129,9 +1136,86 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
       json(res, 404, { ok: false, error: 'h5_auth_disabled' });
       return true;
     }
+
+    if (url.pathname === sessionPath) {
+      if (req.method !== 'GET') {
+        json(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
+      const sync = resolveSessionSync();
+      if (sync && token) {
+        await sync.hydrateToken(token).catch(error => {
+          logger.warn(`[dashboard-h5] durable session hydrate failed: ${describeForLog(error)}`);
+        });
+      }
+      const identity = resolve(req);
+      // Neither result-only nor workflow-sidebar sessions are Dashboard logins:
+      // answer exactly what an anonymous request gets (no open_id or expiry echo).
+      if (!identity || identity.resultOnly || identity.workflowViewOnly) {
+        json(res, 401, { ok: false, error: 'authentication_required' });
+      } else {
+        json(res, 200, { ok: true, user: { openId: identity.userId }, expiresAt: identity.expiresAt });
+      }
+      return true;
+    }
+
+    if (url.pathname === logoutPath) {
+      if (req.method !== 'POST') {
+        json(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
+      const sync = resolveSessionSync();
+      if (sync && token) {
+        await sync.hydrateToken(token).catch(error => {
+          logger.warn(`[dashboard-h5] durable session hydrate before logout failed: ${describeForLog(error)}`);
+        });
+      }
+      const identity = resolve(req);
+      if (!identity) {
+        json(res, 401, { ok: false, error: 'authentication_required' });
+        return true;
+      }
+      // 撤销在前（登出的安全动作已经完成、不可撤回），审计写失败不能再把清
+      // Cookie 的成功响应吞掉：否则浏览器留着一枚已死的 cookie，页面还以为自己
+      // 没登出。审计失败单独落日志，运维照样看得见。
+      // Primary 模式先把撤销 intent 持久化，再结束本地会话；入队失败时保留
+      // 会话且不 Clear-Cookie，调用方可以安全重试。intent 一旦落盘，后续
+      // sid/tok 写失败由 outbox 后台重放，不再阻塞登出成功响应。
+      if (sync) {
+        try {
+          await sync.revokeSession(
+            token ? hashDashboardSessionToken(token) : undefined,
+            identity.authSessionId,
+            'logout',
+          );
+        } catch (error) {
+          logger.error(`[dashboard-h5] durable logout intent failed: ${describeForLog(error)}`);
+          json(res, 503, { ok: false, error: 'logout_unavailable' });
+          return true;
+        }
+        // Idempotent local revocation: no-op when sync already revoked the
+        // local store, and ensures immediate in-memory revocation for custom or
+        // persistence-only sync adapters.
+        sessions.revokeToken(token);
+      } else {
+        sessions.revokeToken(token);
+      }
+      try {
+        audit.append(controlAuditRecord(identity.userId, 'dashboard', 'auth.logout'));
+      } catch (error) {
+        logger.error(`[dashboard-h5] auth.logout 审计写入失败（会话已撤销）：${describeForLog(error)}`);
+      }
+      json(res, 200, { ok: true }, { 'set-cookie': clearDashboardSessionCookie(config.secureCookies) });
+      return true;
+    }
+
     // The route gate must observe the same fresh authority as the exchanger;
     // otherwise a repaired direct config could stay blocked by an old null
     // marker, or a removed hosted app could pass the gate on a stale transport.
+    // Only entry/exchange require upstream OAuth credentials; session/logout
+    // stay reachable above so upstream outages or unbinds never block logout.
     const authority = reconcileAuthority();
     if (!authority.ok) {
       json(res, 503, { ok: false, error: 'h5_auth_not_configured' });
@@ -1218,74 +1302,20 @@ export function createDashboardH5AuthController(opts: DashboardH5AuthControllerO
         json(res, 403, { ok: false, error: 'open_id_not_allowed' });
         return true;
       }
+      if (outcome.scope !== undefined && outcome.scope !== scope) {
+        if (scope === undefined) {
+          json(res, 403, { ok: false, error: 'open_id_not_allowed' });
+        } else {
+          json(res, 409, { ok: false, error: 'authorization_code_already_used' });
+        }
+        return true;
+      }
       json(res, 200, {
         ok: true,
         user: { openId: outcome.openId },
         expiresAt: outcome.expiresAt,
         redirectTo: '/',
       }, { 'set-cookie': dashboardSessionCookie(outcome.token, config.sessionTtlMs, config.secureCookies) });
-      return true;
-    }
-
-    if (req.method === 'GET' && url.pathname === sessionPath) {
-      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
-      const sync = resolveSessionSync();
-      if (sync && token) {
-        await sync.hydrateToken(token).catch(error => {
-          logger.warn(`[dashboard-h5] durable session hydrate failed: ${describeForLog(error)}`);
-        });
-      }
-      const identity = resolve(req);
-      // A workflow-sidebar session is no Dashboard login: answer exactly what
-      // an anonymous request gets (its owner's open_id is not echoed either).
-      if (!identity || identity.workflowViewOnly) {
-        json(res, 401, { ok: false, error: 'authentication_required' });
-      } else {
-        json(res, 200, { ok: true, user: { openId: identity.userId }, expiresAt: identity.expiresAt });
-      }
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === logoutPath) {
-      const token = parseNamedCookie(req.headers.cookie, DASHBOARD_SESSION_COOKIE);
-      const sync = resolveSessionSync();
-      if (sync && token) {
-        await sync.hydrateToken(token).catch(error => {
-          logger.warn(`[dashboard-h5] durable session hydrate before logout failed: ${describeForLog(error)}`);
-        });
-      }
-      const identity = resolve(req);
-      if (!identity) {
-        json(res, 401, { ok: false, error: 'authentication_required' });
-        return true;
-      }
-      // 撤销在前（登出的安全动作已经完成、不可撤回），审计写失败不能再把清
-      // Cookie 的成功响应吞掉：否则浏览器留着一枚已死的 cookie，页面还以为自己
-      // 没登出。审计失败单独落日志，运维照样看得见。
-      // Primary 模式先把撤销 intent 持久化，再结束本地会话；入队失败时保留
-      // 会话且不 Clear-Cookie，调用方可以安全重试。intent 一旦落盘，后续
-      // sid/tok 写失败由 outbox 后台重放，不再阻塞登出成功响应。
-      if (sync) {
-        try {
-          await sync.revokeSession(
-            token ? hashDashboardSessionToken(token) : undefined,
-            identity.authSessionId,
-            'logout',
-          );
-        } catch (error) {
-          logger.error(`[dashboard-h5] durable logout intent failed: ${describeForLog(error)}`);
-          json(res, 503, { ok: false, error: 'logout_unavailable' });
-          return true;
-        }
-      } else {
-        sessions.revokeToken(token);
-      }
-      try {
-        audit.append(controlAuditRecord(identity.userId, 'dashboard', 'auth.logout'));
-      } catch (error) {
-        logger.error(`[dashboard-h5] auth.logout 审计写入失败（会话已撤销）：${describeForLog(error)}`);
-      }
-      json(res, 200, { ok: true }, { 'set-cookie': clearDashboardSessionCookie(config.secureCookies) });
       return true;
     }
 

@@ -675,6 +675,347 @@ describe('Feishu H5 passwordless dashboard auth', () => {
   });
 });
 
+describe('Dashboard H5 auth lifecycle and scope isolation hardening', () => {
+  function postExchangePayload(base: string, payload: Record<string, unknown>): Promise<Response> {
+    return fetch(`${base}/auth/feishu/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  it('keeps GET /session and POST /logout working without touching upstream authority when hosted OAuth is unbound', async () => {
+    const authorityDataDir = testTempDir();
+    let currentConfigs: readonly HostedOAuthConfig[] = [validHostedH5Config(authorityDataDir)];
+    let configLoads = 0;
+    const { base, sessions, audit } = await startController('ou_allowed', { value: 20_000 }, {
+      authorityDataDir,
+      loadConfigs: () => {
+        configLoads += 1;
+        return currentConfigs;
+      },
+    });
+
+    const login = await postExchange(base, 'before-oauth-unbind');
+    expect(login.status).toBe(200);
+    const cookie = cookiePair(login.headers.get('set-cookie') ?? '');
+    const token = parseNamedCookie(cookie, DASHBOARD_SESSION_COOKIE)!;
+    expect(sessions.resolveToken(token)).not.toBeNull();
+
+    // Simulate upstream hosted OAuth bot unbind/removal after login.
+    currentConfigs = [];
+    const loadsBeforeSessionAndLogout = configLoads;
+
+    // Session inspection stays available and does not reconcile upstream OAuth.
+    const sessionRes = await fetch(`${base}/auth/feishu/session`, { headers: { cookie } });
+    expect(sessionRes.status).toBe(200);
+    expect(await sessionRes.json()).toEqual({
+      ok: true,
+      user: { openId: 'ou_allowed' },
+      expiresAt: 80_000,
+    });
+    expect(configLoads).toBe(loadsBeforeSessionAndLogout);
+
+    // Wrong HTTP methods on session/logout return 405 without upstream checks.
+    const badSessionMethod = await fetch(`${base}/auth/feishu/session`, { method: 'POST', headers: { cookie } });
+    expect(badSessionMethod.status).toBe(405);
+    expect(await badSessionMethod.json()).toEqual({ ok: false, error: 'method_not_allowed' });
+    const badLogoutMethod = await fetch(`${base}/auth/feishu/logout`, { method: 'GET', headers: { cookie } });
+    expect(badLogoutMethod.status).toBe(405);
+    expect(await badLogoutMethod.json()).toEqual({ ok: false, error: 'method_not_allowed' });
+    expect(configLoads).toBe(loadsBeforeSessionAndLogout);
+
+    // Logout still succeeds, revokes locally, and clears the cookie.
+    const logoutRes = await fetch(`${base}/auth/feishu/logout`, { method: 'POST', headers: { cookie } });
+    expect(logoutRes.status).toBe(200);
+    expect(await logoutRes.json()).toEqual({ ok: true });
+    expect(logoutRes.headers.get('set-cookie')).toContain('Max-Age=0');
+    expect(sessions.resolveToken(token)).toBeNull();
+    expect(configLoads).toBe(loadsBeforeSessionAndLogout);
+    expect(audit.records.some(r => r.action === 'auth.logout' && r.user === 'ou_allowed')).toBe(true);
+
+    // Post-logout session check is 401.
+    const afterLogout = await fetch(`${base}/auth/feishu/session`, { headers: { cookie } });
+    expect(afterLogout.status).toBe(401);
+    expect(await afterLogout.json()).toEqual({ ok: false, error: 'authentication_required' });
+    expect(configLoads).toBe(loadsBeforeSessionAndLogout);
+
+    // Meanwhile login entry and exchange are still gated by upstream authority (503).
+    const entryRes = await fetch(`${base}/auth/feishu`);
+    expect(entryRes.status).toBe(503);
+    expect(await entryRes.json()).toEqual({ ok: false, error: 'h5_auth_not_configured' });
+    const exchangeRes = await postExchange(base, 'after-oauth-unbind');
+    expect(exchangeRes.status).toBe(503);
+    expect(await exchangeRes.json()).toEqual({ ok: false, error: 'h5_auth_not_configured' });
+    expect(configLoads).toBeGreaterThan(loadsBeforeSessionAndLogout);
+  });
+
+  it('keeps /session and /logout reachable when direct credentials are missing or allowlist is empty, while disabled still returns 404 everywhere', async () => {
+    // Missing appSecret / empty allowlist: entry & exchange are 503, session/logout do not 503.
+    const { base, sessions } = await startController('ou_allowed', { value: 30_000 }, {
+      config: { ...config, appSecret: '', allowedOpenIds: [] },
+    });
+    const scoped = sessions.create('ou_stranger', 'on_stranger_123', 'result');
+    const scopedCookie = `${DASHBOARD_SESSION_COOKIE}=${scoped.token}`;
+
+    expect((await fetch(`${base}/auth/feishu`)).status).toBe(503);
+    expect((await postExchange(base, 'no-creds-code')).status).toBe(503);
+    expect((await fetch(`${base}/auth/feishu/session`, { headers: { cookie: scopedCookie } })).status).toBe(401);
+    expect((await fetch(`${base}/auth/feishu/session`, { method: 'DELETE' })).status).toBe(405);
+    expect((await fetch(`${base}/auth/feishu/logout`, { method: 'GET' })).status).toBe(405);
+
+    const logoutRes = await fetch(`${base}/auth/feishu/logout`, {
+      method: 'POST',
+      headers: { cookie: scopedCookie },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get('set-cookie')).toContain('Max-Age=0');
+    expect(sessions.resolveToken(scoped.token)).toBeNull();
+
+    // Stop first server and verify config.enabled=false returns 404 on all four routes.
+    await new Promise<void>(resolve => server!.close(() => resolve()));
+    server = null;
+
+    const disabled = await startController('ou_allowed', { value: 30_000 }, {
+      config: { ...config, enabled: false },
+    });
+    for (const [method, path] of [
+      ['GET', '/auth/feishu'],
+      ['POST', '/auth/feishu/exchange'],
+      ['GET', '/auth/feishu/session'],
+      ['POST', '/auth/feishu/logout'],
+    ] as const) {
+      const res = await fetch(`${disabled.base}${path}`, { method });
+      expect(res.status, `${method} ${path}`).toBe(404);
+      expect(await res.json(), `${method} ${path}`).toEqual({ ok: false, error: 'h5_auth_disabled' });
+    }
+  });
+
+  it('revokes local in-memory session after POST /logout even when a custom sessionSync does not mutate the local store', async () => {
+    let failRevoke = false;
+    const revokeCalls: Array<{ tokenHash: string | undefined; authSessionId: string; reason: string }> = [];
+    const customSync: DashboardH5SessionSync = {
+      persistSession: vi.fn(async () => {}),
+      hydrateToken: vi.fn(async () => {}),
+      revokeSession: vi.fn(async (tokenHash, authSessionId, reason) => {
+        if (failRevoke) throw new Error('sync backend temporarily down');
+        revokeCalls.push({ tokenHash, authSessionId, reason });
+        // Deliberately does NOT call sessions.revokeToken / sessions.revokeAuthSession.
+      }),
+    };
+    const { base, sessions } = await startController('ou_allowed', { value: 40_000 }, {
+      sessionSync: customSync,
+    });
+    const endedIds: string[] = [];
+    sessions.onEnd(identity => endedIds.push(identity.authSessionId));
+
+    const login = await postExchange(base, 'custom-sync-logout-code');
+    expect(login.status).toBe(200);
+    const cookie = cookiePair(login.headers.get('set-cookie') ?? '');
+    const token = parseNamedCookie(cookie, DASHBOARD_SESSION_COOKIE)!;
+    const authSessionId = sessions.resolveToken(token)!.authSessionId;
+
+    // When sync.revokeSession fails, local session stays intact for safe retry.
+    failRevoke = true;
+    const failedLogout = await fetch(`${base}/auth/feishu/logout`, { method: 'POST', headers: { cookie } });
+    expect(failedLogout.status).toBe(503);
+    expect(failedLogout.headers.get('set-cookie')).toBeNull();
+    expect(sessions.resolveToken(token)).not.toBeNull();
+    expect(endedIds).toEqual([]);
+
+    // Once sync.revokeSession succeeds, controller still completes local revocation idempotently.
+    failRevoke = false;
+    const okLogout = await fetch(`${base}/auth/feishu/logout`, { method: 'POST', headers: { cookie } });
+    expect(okLogout.status).toBe(200);
+    expect(okLogout.headers.get('set-cookie')).toContain('Max-Age=0');
+    expect(revokeCalls).toHaveLength(1);
+    expect(revokeCalls[0].authSessionId).toBe(authSessionId);
+    expect(sessions.resolveToken(token)).toBeNull();
+    expect(sessions.liveAuthSession(authSessionId)).toBe(false);
+    expect(endedIds).toEqual([authSessionId]);
+
+    const afterSession = await fetch(`${base}/auth/feishu/session`, { headers: { cookie } });
+    expect(afterSession.status).toBe(401);
+  });
+
+  it('treats both resultOnly and workflowViewOnly narrow sessions identically to anonymous on GET /session without echoing identity', async () => {
+    const { base, sessions } = await startController('ou_unused', { value: 50_000 }, {
+      exchanger: {
+        exchange: vi.fn(async (code: string) => ({
+          openId: code === 'allowed-result-code' ? 'ou_allowed' : 'ou_stranger_secret',
+          unionId: 'on_narrow_union_123',
+        })),
+      },
+    });
+
+    const anonymousRes = await fetch(`${base}/auth/feishu/session`);
+    const anonymousText = await anonymousRes.text();
+    expect(anonymousRes.status).toBe(401);
+    expect(JSON.parse(anonymousText)).toEqual({ ok: false, error: 'authentication_required' });
+
+    for (const [code, payload] of [
+      ['narrow-result-code', { code: 'narrow-result-code', resultOnly: true }],
+      ['narrow-workflow-code', { code: 'narrow-workflow-code', workflowView: true }],
+    ] as const) {
+      const login = await postExchangePayload(base, payload);
+      expect(login.status, code).toBe(200);
+      const cookie = cookiePair(login.headers.get('set-cookie') ?? '');
+      const token = parseNamedCookie(cookie, DASHBOARD_SESSION_COOKIE)!;
+      expect(sessions.resolveToken(token), code).not.toBeNull();
+
+      const sessionRes = await fetch(`${base}/auth/feishu/session`, { headers: { cookie } });
+      const sessionText = await sessionRes.text();
+      expect(sessionRes.status, code).toBe(401);
+      expect(sessionText, code).toBe(anonymousText);
+      expect(sessionText, code).not.toContain('ou_stranger_secret');
+      expect(sessionText, code).not.toContain('expiresAt');
+    }
+
+    // Allowlisted users still mint a full session even when entering through a narrow entry.
+    const allowedLogin = await postExchangePayload(base, { code: 'allowed-result-code', resultOnly: true });
+    expect(allowedLogin.status).toBe(200);
+    const allowedCookie = cookiePair(allowedLogin.headers.get('set-cookie') ?? '');
+    const allowedSession = await fetch(`${base}/auth/feishu/session`, { headers: { cookie: allowedCookie } });
+    expect(allowedSession.status).toBe(200);
+    expect(await allowedSession.json()).toEqual({
+      ok: true,
+      user: { openId: 'ou_allowed' },
+      expiresAt: 110_000,
+    });
+  });
+
+  it('enforces scope consistency across concurrent single-flight /exchange requests for non-allowlisted users', async () => {
+    let release!: () => void;
+    const exchange = vi.fn(() => new Promise<{ openId: string; unionId: string }>(resolve => {
+      release = () => resolve({ openId: 'ou_stranger', unionId: 'on_stranger_union' });
+    }));
+    const exchangeGate = new DashboardH5ExchangeGate();
+    const shareSpy = vi.spyOn(exchangeGate, 'share');
+    const { base, sessions, minted } = await startController('ou_unused', { value: 60_000 }, {
+      exchanger: { exchange },
+      exchangeGate,
+    });
+
+    // Leader starts a resultOnly exchange for a non-allowlisted user.
+    const leaderReq = postExchangePayload(base, { code: 'shared-narrow-code-1', resultOnly: true });
+    await vi.waitFor(() => expect(exchange).toHaveBeenCalledTimes(1));
+
+    // Concurrent joiners arrive on the same code with: same scope, full Dashboard scope, and workflowView scope.
+    const sameScopeReq = postExchangePayload(base, { code: 'shared-narrow-code-1', resultOnly: true });
+    const fullScopeReq = postExchangePayload(base, { code: 'shared-narrow-code-1' });
+    const otherNarrowReq = postExchangePayload(base, { code: 'shared-narrow-code-1', workflowView: true });
+    await vi.waitFor(() => expect(shareSpy).toHaveBeenCalledTimes(4));
+
+    release();
+    const [leaderRes, sameScopeRes, fullScopeRes, otherNarrowRes] = await Promise.all([
+      leaderReq, sameScopeReq, fullScopeReq, otherNarrowReq,
+    ]);
+
+    // Single upstream exchange, single minted session.
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(minted).toHaveLength(1);
+
+    // Matching scope callers receive 200 with the exact same resultOnly cookie.
+    expect(leaderRes.status).toBe(200);
+    expect(sameScopeRes.status).toBe(200);
+    const leaderCookie = cookiePair(leaderRes.headers.get('set-cookie') ?? '');
+    const sameScopeCookie = cookiePair(sameScopeRes.headers.get('set-cookie') ?? '');
+    expect(leaderCookie).toBe(sameScopeCookie);
+    expect(sessions.resolveToken(parseNamedCookie(leaderCookie, DASHBOARD_SESSION_COOKIE))).toMatchObject({
+      userId: 'ou_stranger',
+      resultOnly: true,
+    });
+
+    // Full Dashboard requester gets 403 open_id_not_allowed with NO cookie.
+    expect(fullScopeRes.status).toBe(403);
+    expect(await fullScopeRes.json()).toEqual({ ok: false, error: 'open_id_not_allowed' });
+    expect(fullScopeRes.headers.get('set-cookie')).toBeNull();
+
+    // Conflicting narrow scope requester gets 409 authorization_code_already_used with NO cookie.
+    expect(otherNarrowRes.status).toBe(409);
+    expect(await otherNarrowRes.json()).toEqual({ ok: false, error: 'authorization_code_already_used' });
+    expect(otherNarrowRes.headers.get('set-cookie')).toBeNull();
+  });
+
+  it('isolates workflowView leader from concurrent resultOnly and full Dashboard joiners, while sharing full session for allowlisted users', async () => {
+    let releaseWorkflow!: () => void;
+    let releaseAllowed!: () => void;
+    const exchange = vi.fn((code: string) => {
+      if (code === 'shared-workflow-code') {
+        return new Promise<{ openId: string; unionId: string }>(resolve => {
+          releaseWorkflow = () => resolve({ openId: 'ou_stranger', unionId: 'on_workflow_member' });
+        });
+      }
+      return new Promise<{ openId: string; unionId: string }>(resolve => {
+        releaseAllowed = () => resolve({ openId: 'ou_allowed', unionId: 'on_allowed_union' });
+      });
+    });
+    const exchangeGate = new DashboardH5ExchangeGate();
+    const shareSpy = vi.spyOn(exchangeGate, 'share');
+    const { base, sessions, minted } = await startController('ou_unused', { value: 70_000 }, {
+      exchanger: { exchange },
+      exchangeGate,
+    });
+
+    // 1. workflowView leader + resultOnly joiner + full joiner + workflowView joiner.
+    const wfLeaderReq = postExchangePayload(base, { code: 'shared-workflow-code', workflowView: true });
+    await vi.waitFor(() => expect(exchange).toHaveBeenCalledTimes(1));
+
+    const wfSameReq = postExchangePayload(base, { code: 'shared-workflow-code', workflowView: true });
+    const wfResultJoinerReq = postExchangePayload(base, { code: 'shared-workflow-code', resultOnly: true });
+    const wfFullJoinerReq = postExchangePayload(base, { code: 'shared-workflow-code' });
+    await vi.waitFor(() => expect(shareSpy).toHaveBeenCalledTimes(4));
+
+    releaseWorkflow();
+    const [wfLeader, wfSame, wfResultJoiner, wfFullJoiner] = await Promise.all([
+      wfLeaderReq, wfSameReq, wfResultJoinerReq, wfFullJoinerReq,
+    ]);
+
+    expect(wfLeader.status).toBe(200);
+    expect(wfSame.status).toBe(200);
+    expect(cookiePair(wfLeader.headers.get('set-cookie') ?? '')).toBe(
+      cookiePair(wfSame.headers.get('set-cookie') ?? ''),
+    );
+    expect(sessions.resolveToken(
+      parseNamedCookie(cookiePair(wfLeader.headers.get('set-cookie') ?? ''), DASHBOARD_SESSION_COOKIE),
+    )).toMatchObject({ userId: 'ou_stranger', workflowViewOnly: true });
+
+    expect(wfResultJoiner.status).toBe(409);
+    expect(await wfResultJoiner.json()).toEqual({ ok: false, error: 'authorization_code_already_used' });
+    expect(wfResultJoiner.headers.get('set-cookie')).toBeNull();
+
+    expect(wfFullJoiner.status).toBe(403);
+    expect(await wfFullJoiner.json()).toEqual({ ok: false, error: 'open_id_not_allowed' });
+    expect(wfFullJoiner.headers.get('set-cookie')).toBeNull();
+    expect(minted).toHaveLength(1);
+
+    // 2. Allowlisted user mints a full session (outcome.scope === undefined), so all
+    //    concurrent callers share that single full session regardless of requested scope.
+    const allowedLeaderReq = postExchangePayload(base, { code: 'shared-allowed-code', resultOnly: true });
+    await vi.waitFor(() => expect(exchange).toHaveBeenCalledTimes(2));
+
+    const allowedFullReq = postExchangePayload(base, { code: 'shared-allowed-code' });
+    const allowedWorkflowReq = postExchangePayload(base, { code: 'shared-allowed-code', workflowView: true });
+    await vi.waitFor(() => expect(shareSpy).toHaveBeenCalledTimes(7));
+
+    releaseAllowed();
+    const [allowedLeader, allowedFull, allowedWorkflow] = await Promise.all([
+      allowedLeaderReq, allowedFullReq, allowedWorkflowReq,
+    ]);
+
+    for (const res of [allowedLeader, allowedFull, allowedWorkflow]) {
+      expect(res.status).toBe(200);
+      expect(res.headers.get('set-cookie')).toContain(`${DASHBOARD_SESSION_COOKIE}=`);
+    }
+    const allowedCookies = new Set([allowedLeader, allowedFull, allowedWorkflow].map(
+      res => cookiePair(res.headers.get('set-cookie') ?? ''),
+    ));
+    expect(allowedCookies.size).toBe(1);
+    expect(exchange).toHaveBeenCalledTimes(2);
+    expect(minted).toHaveLength(2);
+  });
+});
+
 // P1-5：审计是 fail-closed 的一环（与 terminal-control 的 takeover 同一套顺序），
 // 但「写不进去」不能变成半提交——登录不能留下浏览器永远拿不到的孤儿会话、也不能
 // 白烧掉一次性 code；登出的撤销已经完成，清 Cookie 的成功响应就必须发出去。
