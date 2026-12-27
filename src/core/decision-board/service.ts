@@ -21,6 +21,7 @@ import {
   BoardError,
   DecisionBoardStore,
   decisionBoardDbPath,
+  type CloseItemOptions,
   type ItemPatch,
   type StagedFileInput,
   type SubmitInput,
@@ -411,10 +412,25 @@ export class DecisionBoardService {
   private syncChangedCards(seqs: readonly number[], create = false): void {
     for (const seq of seqs) {
       this.markThreadPositionsDirty(seq);
-      if (this.cards) void this.cards.sync(seq, { create });
+      if (!this.cards) continue;
+      try {
+        void Promise.resolve(this.cards.sync(seq, { create })).catch(error => {
+          this.deps.log('warn', `[decision-board] card sync for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] card sync for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     // 一个事务只需要重算一次整张任务看板。
-    if (this.taskBoardCard) void this.taskBoardCard.refresh();
+    if (this.taskBoardCard) {
+      try {
+        void Promise.resolve(this.taskBoardCard.refresh()).catch(error => {
+          this.deps.log('warn', `[decision-board] task board card refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] task board card refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   private get positions(): ThreadPositionCache { return this.deps.threadPositions?.cache ?? threadPositionCache; }
@@ -1165,13 +1181,25 @@ export class DecisionBoardService {
   }
 
   /** Owner-only UI action; never calls submit, submitCard, deliverBatch or deliver. */
-  closeInChat(seq: number, baseRev: number, actorRef: string, options: { reason?: string; closeChildren?: boolean } = {}) {
+  closeInChat(seq: number, baseRev: number, actorRef: string, options: CloseItemOptions = {}) {
     this.requireSteward();
     const result = this.store().closeInChat(this.appId, seq, baseRev, actorRef, undefined, this.deps.locale(), options);
     // closedSeqs 只表示本次新写入；幂等重试也要给上次没刷成功的子孙卡片一次定向对账机会。
-    const cardSeqs = result.closedSeqs.length ? result.closedSeqs
-      : result.duplicate && options.closeChildren ? this.store().subtreeSeqs(this.appId, seq) : [seq];
-    for (const cardSeq of cardSeqs) this.syncCard(cardSeq);
+    let cardSeqs: number[];
+    if (result.closedSeqs.length) {
+      cardSeqs = result.closedSeqs;
+    } else if (result.duplicate && options.closeChildren) {
+      try {
+        const subtree = this.store().subtreeSeqs(this.appId, seq);
+        cardSeqs = subtree.length ? subtree : [seq];
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] closeInChat subtree lookup for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        cardSeqs = [seq];
+      }
+    } else {
+      cardSeqs = [seq];
+    }
+    this.syncChangedCards(cardSeqs);
     return result;
   }
 
@@ -1511,14 +1539,40 @@ export class DecisionBoardService {
     const item = Number.isSafeInteger(seq) ? store.getItem(this.appId, seq) : undefined;
     if (!item) return { toast: { type: 'warning', content: T.gone } };
     const refreshed = (content: string, type: 'info' | 'warning' = 'warning'): BoardCardClickResult => {
-      const r = cards.render(seq);
-      const renderToken = r && click.messageId ? cards.noteRendered(seq, click.messageId, r.hash) : undefined;
+      let r: ReturnType<DecisionCards['render']>;
+      try {
+        r = cards.render(seq);
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] card callback render for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        return { toast: { type, content } };
+      }
+      let renderToken: string | undefined;
+      if (r && click.messageId) {
+        try {
+          renderToken = cards.noteRendered(seq, click.messageId, r.hash);
+        } catch (error) {
+          this.deps.log('warn', `[decision-board] card callback noteRendered for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       return { toast: { type, content }, ...(r ? { card: r.card } : {}), ...(renderToken ? { renderToken } : {}) };
     };
     const retire = (reason: 'moved' | 'superseded' | 'replaced'): BoardCardClickResult => {
-      const r = cards.render(seq, reason);
+      let r: ReturnType<DecisionCards['render']>;
+      try {
+        r = cards.render(seq, reason);
+      } catch (error) {
+        this.deps.log('warn', `[decision-board] card callback retire render for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        return { toast: { type: 'warning', content: T.replaced } };
+      }
       // 回调会把被点击的消息换成退休卡；若它仍是登记活卡，必须落新 hash，切回原群后才能按差异恢复按钮。
-      const renderToken = r && click.messageId ? cards.noteRendered(seq, click.messageId, r.hash) : undefined;
+      let renderToken: string | undefined;
+      if (r && click.messageId) {
+        try {
+          renderToken = cards.noteRendered(seq, click.messageId, r.hash);
+        } catch (error) {
+          this.deps.log('warn', `[decision-board] card callback retire noteRendered for #${seq} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}), ...(renderToken ? { renderToken } : {}) };
     };
     // 关了开关：不写入，把这张卡收成只有链接的版本。
@@ -1536,9 +1590,34 @@ export class DecisionBoardService {
     // Close is separate from the form. Ignore all key/note fields and never return a delivery callback.
     if (v.action === DECISION_CARD_ACTION_CLOSE) {
       if (item.state !== 'decide') return refreshed(T.notDeciding);
-      if (v.ask !== decisionAskKey(item) || Number(v.rev) !== item.rev) return refreshed(T.stale);
-      this.closeInChat(seq, item.rev, click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId)
-        ? `u:${click.operatorUnionId}` : 'owner');
+      const buttonRev = typeof v.rev === 'string' && /^\d{1,9}$/.test(v.rev) ? Number(v.rev)
+        : typeof v.rev === 'number' && Number.isSafeInteger(v.rev) && v.rev > 0 ? v.rev : NaN;
+      if (v.ask !== decisionAskKey(item) || buttonRev !== item.rev) return refreshed(T.stale);
+      const actor = click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId)
+        ? `u:${click.operatorUnionId}` : 'owner';
+      let closed: ReturnType<DecisionBoardService['closeInChat']>;
+      try {
+        closed = this.closeInChat(seq, item.rev, actor);
+      } catch (error) {
+        if (error instanceof BoardError) {
+          if (error.code === 'not_steward') return refreshed(T.disabled);
+          if (error.code === 'item_not_found') return { toast: { type: 'warning', content: T.gone } };
+          if (error.code === 'item_changed') {
+            const latest = store.getItem(this.appId, seq);
+            if (!latest) return { toast: { type: 'warning', content: T.gone } };
+            const liveCardState = cards.cardStatus(seq, click.messageId, {
+              ...(buttonRound ? { round: buttonRound } : {}),
+              ...(buttonChat ? { chatId: buttonChat } : {}),
+            });
+            if (liveCardState === 'stale') return refreshed(T.stale);
+            if (liveCardState !== 'current') return retire(liveCardState);
+            if (latest.state !== 'decide') return refreshed(T.notDeciding);
+            return refreshed(T.stale);
+          }
+        }
+        throw error;
+      }
+      if (closed.duplicate && closed.item.state !== 'closed') return refreshed(T.notDeciding);
       return refreshed(this.deps.locale() === 'en' ? 'Closed; no further decision needed' : '已关闭，无需再拍板', 'info');
     }
     const choice = v.action === DECISION_CARD_ACTION_PICK && typeof v.key === 'string' && v.key ? v.key : undefined;
@@ -2025,8 +2104,23 @@ export class DecisionBoardService {
       return store.getBatch(app, batchId)!;
     }
     // 提交人名字要查通讯录（可能要等）：放在落 dispatched、读覆盖标记之前，读完到交给 deliver 之间不再等别的。
-    const ownerOpenId = this.deps.ownerOpenId();
     const ownerName = batch.authorName || await this.deps.ownerName().catch(() => undefined);
+    // 查通讯录期间批次状态或管家配置可能已变更：落 attempt / dispatched 之前复检最新状态，避免向已停用管家或旧群误投递。
+    const liveBatch = store.getBatch(app, batchId);
+    if (!liveBatch) throw new BoardError('batch_not_found', `没有批次 #${batchId}`);
+    if (liveBatch.delivery === 'delivered') return liveBatch;
+    if (liveBatch.delivery === 'dispatched') return this.settleInterruptedBatch(store, liveBatch);
+    const liveSteward = this.deps.steward();
+    if (!liveSteward?.enabled) {
+      store.markBatchFailed(app, batchId, 'steward_disabled');
+      return store.getBatch(app, batchId)!;
+    }
+    if (!liveSteward.chatId) {
+      store.markBatchFailed(app, batchId, 'steward_chat_missing');
+      return store.getBatch(app, batchId)!;
+    }
+    const ownerOpenId = this.deps.ownerOpenId();
+    const effectiveOwnerName = liveBatch.authorName || ownerName;
     store.markBatchAttempt(app, batchId);
     // 稳定回合 id + dispatched 在【调用 deliver 之前】落盘：deliver() 内部要发横幅、走
     // 会话锁、把输入交给 worker，其中任何一步后进程死亡，重启都只能看到「结果未知」的
@@ -2067,7 +2161,7 @@ export class DecisionBoardService {
         ...(option ? { choiceLabel: option.label } : {}),
         recommended: !optionsChanged && !!d.choice && item?.recommend === d.choice,
         ...(optionsChanged ? { optionsChanged: true } : {}),
-        ...(batch.source ? { source: batch.source } : {}),
+        ...(liveBatch.source ? { source: liveBatch.source } : {}),
         ...(() => {
           const detail = store.supersededDetail(app, batchId, d.seq);
           const settled = detail.filter(x => x.settled).map(x => x.batchId);
@@ -2083,8 +2177,8 @@ export class DecisionBoardService {
     });
     const prompt = formatBatchMessage({
       batchId,
-      authorName: ownerName || 'owner',
-      createdAt: batch.createdAt,
+      authorName: effectiveOwnerName || 'owner',
+      createdAt: liveBatch.createdAt,
       entries,
       locale,
       timeZone: this.deps.timeZone(),
@@ -2110,8 +2204,8 @@ export class DecisionBoardService {
         },
         attachments,
         ...(ownerOpenId ? { ownerOpenId } : {}),
-        ...(ownerName ? { ownerName } : {}),
-        chatId: steward.chatId,
+        ...(effectiveOwnerName ? { ownerName: effectiveOwnerName } : {}),
+        chatId: liveSteward.chatId,
         sessionTitle: locale === 'en' ? 'Steward' : '管家',
       });
       sessionId = res.sessionId;
