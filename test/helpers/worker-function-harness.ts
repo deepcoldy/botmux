@@ -464,6 +464,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'restoredUnsentInputs') return (scope.restoredUnsentInputs ??= new Set());
   if (key === 'scheduledInputReceipts') return (scope.scheduledInputReceipts ??= new Map());
   if (key === 'scheduledAdmissionWrites') return (scope.scheduledAdmissionWrites ??= new Set());
+  if (key === 'holdAutomaticScheduleForQuota') return loadWorkerFunction(key, scope);
   if (key === 'scheduledAdmissionRetryAttempts') return (scope.scheduledAdmissionRetryAttempts ??= new WeakMap());
   if (key === 'stoppedScheduledAdmissionItems' || key === 'literalInvalidatedScheduledAdmissionItems' || key === 'discardedUnwrittenScheduledInputs') return (scope[key] ??= new WeakSet());
   if (['coalescePendingScheduledInputs', 'discardRestoredUnsentInput', 'discardUnwrittenScheduledInput', 'discardScheduledBacklogForStop', 'requestScheduledInputAdmission', 'requestScheduledWriteAdmission', 'runScheduledCliInputWrite', 'scheduledAdmissionIsCurrent', 'scheduledAdmissionCandidate', 'scheduledAdmissionWasStopped', 'scheduledAdmissionWasLiteralInvalidated', 'unsentInputJournalPath', 'cancelScheduledAdmissionRetry', 'scheduleScheduledAdmissionRetry', 'scheduledCliInputWriteHold', 'settleScheduledCliInputHold', 'restoreSuspendedHeldWrite', 'suspendHeldForLiteralWrite', 'invalidateHeldForLiteralWrite', 'heldScheduledWriteIsCurrent', 'retireScheduledTaskItem'].includes(String(key))) return loadWorkerFunction(String(key), scope);

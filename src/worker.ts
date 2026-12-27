@@ -18556,6 +18556,15 @@ function cancelScheduledAdmissionRetry(item?: PendingCliInput): void {
   scheduledAdmissionRetry = undefined;
 }
 
+function holdAutomaticScheduleForQuota(item: PendingCliInput): boolean {
+  if (!automaticScheduledInputTask(item) || !usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) return false;
+  // Keep the backlog held, but let a new Codex tick after the failed turn try on its own schedule.
+  const freshCodexTick = lastInitConfig?.cliId === 'codex' && item.scheduledRun?.trigger === 'scheduler'
+    && item.turnId !== currentBotmuxTurnId && item.enqueuedAt !== undefined
+    && lastTurnFailureSurfacedAtMs !== undefined && item.enqueuedAt > lastTurnFailureSurfacedAtMs;
+  return !freshCodexTick;
+}
+
 function scheduleScheduledAdmissionRetry(item: PendingCliInput): void {
   const targetBackend = backend;
   if (!targetBackend) return;
@@ -34882,7 +34891,7 @@ async function writeAdoptMessage(
   if (!adoptWriteFenceIsCurrent(executionFence)) return 'stale-before-write';
   if (turnId && parseScheduledTurnId(turnId)) {
     const item = scheduledItem;
-    if (automaticScheduledInputTask(item) && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) return 'stale-before-write';
+    if (holdAutomaticScheduleForQuota(item)) return 'stale-before-write';
     const decision = await requestScheduledWriteAdmission(item);
     if (scheduledAdmissionWasStopped(item)) {
       cancelScheduledAdmissionRetry(item);
@@ -45831,9 +45840,7 @@ function promotePendingHumanInterruption(): boolean {
   if (durableTurnInFlight || directRpcTurnBlocksTypeAhead()) return false;
   const queue = lastInitConfig?.adoptMode && pendingAdoptMessages.length > 0 ? pendingAdoptMessages : pendingMessages;
   const head = queue[0] ?? {};
-  const quotaBlockedAutomaticHead = isPromptReady && automaticScheduledInputTask(head) !== undefined
-    && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn());
-  if (quotaBlockedAutomaticHead) {
+  if (isPromptReady && holdAutomaticScheduleForQuota(head)) {
     // The quota-blocked CLI is idle, so this remains a serial queue selection,
     // not type-ahead. It applies equally to adopt and idle remote backends; their
     // busy-transport exclusions must not suppress an in-memory reorder.
@@ -46261,9 +46268,7 @@ async function flushPending(): Promise<void> {
   const isDeferredIdleHoldScheduledHead = (candidate: PendingCliInput | undefined, readyNow: boolean): boolean => (
     !!candidate && readyNow
     && !!(candidate.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(candidate.turnId))
-    && !(typeof automaticScheduledInputTask === 'function' && automaticScheduledInputTask(candidate) !== undefined
-      && typeof usageLimitTracker !== 'undefined'
-      && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn()))
+    && !holdAutomaticScheduleForQuota(candidate)
     && canSupersedeIdleHoldFor(candidate)
   );
   if (pendingMessages.length > 0 && canSupersedeIdleHoldFor(pendingMessages[0]!)) {
@@ -46945,8 +46950,7 @@ async function flushPending(): Promise<void> {
         && admitTraexCatalogModelBeforeInput(catalogAdmissionHead.turnId, catalogAdmissionHead.dispatchAttempt)) break;
       const scheduledHead = pendingMessages[0]!;
       if (scheduledHead.turnId && parseScheduledTurnId(scheduledHead.turnId)) {
-        if (automaticScheduledInputTask(scheduledHead)
-          && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) {
+        if (holdAutomaticScheduleForQuota(scheduledHead)) {
           keepPromptReadyAfterHold();
           break;
         }

@@ -17,6 +17,7 @@ import {
   visibleTurnInputAllowsTypeAhead,
 } from '../src/utils/pending-input-queue.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
+import { createUsageLimitTracker } from '../src/utils/usage-limit-tracker.js';
 import { shouldAllowTypeAheadOnReattach } from '../src/services/queued-activation-reconcile.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -1827,6 +1828,39 @@ describe('scheduled admission at the real worker drain', () => {
       expect(h.requestScheduledInputAdmission).toHaveBeenCalledTimes(2);
       expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledOnce();
       expect(h.pendingMessages).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  const failedTurnId = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+  const failedAt = Date.parse('2026-05-01T12:09:00Z');
+  const nextNoon = Date.parse('2026-05-02T12:00:00Z');
+  it.each([
+    { name: 'admits the next daily Codex run', cliId: 'codex', previous: failedTurnId, enqueuedAt: nextNoon, admit: true },
+    { name: 'holds the pre-failure backlog', cliId: 'codex', previous: failedTurnId, enqueuedAt: failedAt - 1, admit: false },
+    { name: 'does not replay the failed turn', cliId: 'codex', previous: turnId, enqueuedAt: nextNoon, admit: false },
+    { name: 'preserves the Claude quota hold', cliId: 'claude-code', previous: failedTurnId, enqueuedAt: nextNoon, admit: false },
+  ])('after quota exhaustion, $name', async ({ cliId, previous, enqueuedAt, admit }) => {
+    vi.useFakeTimers({ now: nextNoon });
+    try {
+      const h = ready();
+      h.lastInitConfig.cliId = cliId;
+      h.currentBotmuxTurnId = previous;
+      h.lastTurnFailureSurfacedAtMs = failedAt;
+      const tick = { ...scheduled(), enqueuedAt };
+      h.pendingMessages = [tick];
+      const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+      tracker.beginTurn('');
+      // The previous turn's retry hint is still in the future when the next tick arrives.
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+        retryLabel: '12:01 PM', retryReady: false });
+      tracker.noteTurnCompleted('failed');
+      h.usageLimitTracker = tracker;
+      h.requestScheduledInputAdmission = vi.fn(async () => 'allow');
+
+      await h.flushPending();
+      expect(h.requestScheduledInputAdmission).toHaveBeenCalledTimes(admit ? 1 : 0);
+      expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledTimes(admit ? 1 : 0);
+      expect(h.pendingMessages).toEqual(admit ? [] : [tick]);
     } finally { vi.useRealTimers(); }
   });
 
