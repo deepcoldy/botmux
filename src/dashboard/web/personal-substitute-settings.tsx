@@ -96,6 +96,25 @@ function stringList(raw: unknown, fallback: string[] = []): string[] {
   return raw.filter((value): value is string => typeof value === 'string');
 }
 
+const URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+export function safeHttpUrl(raw: unknown, requireHttps = false): string | undefined {
+  if (typeof raw !== 'string' || URL_CONTROL_CHAR_RE.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (requireHttps) {
+      if (parsed.protocol !== 'https:') return undefined;
+    } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 function parseTargets(raw: unknown): SubstituteTarget[] {
   if (!Array.isArray(raw)) return [];
   const targets: SubstituteTarget[] = [];
@@ -103,9 +122,11 @@ function parseTargets(raw: unknown): SubstituteTarget[] {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
     const source = value as Record<string, unknown>;
     const target: SubstituteTarget = {};
-    for (const field of [...TARGET_ID_FIELDS, 'name', 'avatarUrl'] as const) {
+    for (const field of [...TARGET_ID_FIELDS, 'name'] as const) {
       if (typeof source[field] === 'string') target[field] = source[field] as string;
     }
+    const avatarUrl = safeHttpUrl(source.avatarUrl);
+    if (avatarUrl) target.avatarUrl = avatarUrl;
     if (TARGET_ID_FIELDS.some(field => !!target[field]?.trim())) targets.push(target);
   }
   return targets;
@@ -142,6 +163,7 @@ export function parsePersonalSubstitutePlatformProbe(raw: unknown): LarkCapabili
       || typeof value.sendAsUserSupported !== 'boolean'
       || typeof value.larkUserScopesStatus !== 'string'
       || typeof value.userAuthorizedSendAsUser !== 'boolean') return null;
+  const platformCredentialsUrl = safeHttpUrl(value.platformCredentialsUrl, true);
   return {
     bound: value.bound,
     endpointDeployed: value.endpointDeployed,
@@ -151,7 +173,7 @@ export function parsePersonalSubstitutePlatformProbe(raw: unknown): LarkCapabili
     userAuthorizedSendAsUser: value.userAuthorizedSendAsUser,
     readGroupAsUserSupported: value.readGroupAsUserSupported === true,
     readP2pAsUserSupported: value.readP2pAsUserSupported === true,
-    ...(typeof value.platformCredentialsUrl === 'string' ? { platformCredentialsUrl: value.platformCredentialsUrl } : {}),
+    ...(platformCredentialsUrl ? { platformCredentialsUrl } : {}),
     ...(typeof value.reason === 'string' ? { reason: value.reason as LarkCapabilitiesProbe['reason'] } : {}),
     ...(typeof value.status === 'number' ? { status: value.status } : {}),
   };
@@ -234,10 +256,12 @@ function normalizedList(values: string[]): string[] {
 function normalizedTargets(targets: SubstituteTarget[]): SubstituteTarget[] {
   return targets.flatMap((source): SubstituteTarget[] => {
     const target: SubstituteTarget = {};
-    for (const field of [...TARGET_ID_FIELDS, 'name', 'avatarUrl'] as const) {
+    for (const field of [...TARGET_ID_FIELDS, 'name'] as const) {
       const value = source[field]?.trim();
       if (value) target[field] = value;
     }
+    const avatarUrl = safeHttpUrl(source.avatarUrl);
+    if (avatarUrl) target.avatarUrl = avatarUrl;
     return TARGET_ID_FIELDS.some(field => !!target[field]) ? [target] : [];
   });
 }
@@ -448,10 +472,13 @@ export function PersonalSubstituteSettingsEditor(props: {
   const tr = useT();
   const [base, setBase] = useState(props.value);
   const [draft, setDraft] = useState<PersonalSubstituteSettingsValue>(props.value);
+  const mountedRef = useRef(true);
   const targetSequence = useRef(0);
   const resolveEpochs = useRef(new Map<number, number>());
   const resolutionInFlight = useRef(new Map<number, string>());
   const ownerRefreshEpoch = useRef(0);
+  const migrationEpoch = useRef(0);
+  const migrationController = useRef<AbortController | null>(null);
   const invalidAutoOwners = useRef(new Set<string>());
   const [targetRows, setTargetRows] = useState<PersonalSubstituteTargetRow[]>(() => rowsFromValue(props.value));
   const targetRowsRef = useRef(targetRows);
@@ -477,16 +504,20 @@ export function PersonalSubstituteSettingsEditor(props: {
   function makeTargetRow(target: SubstituteTarget, autoOwnerSource?: OwnerDefaultSource): PersonalSubstituteTargetRow {
     const idField = targetIdField(target);
     const hasResolvedIdentity = !!(target.openId || target.userId || target.unionId || target.appId);
+    const avatarUrl = safeHttpUrl(target.avatarUrl);
+    const persisted: SubstituteTarget = { ...target };
+    if (avatarUrl) persisted.avatarUrl = avatarUrl;
+    else delete persisted.avatarUrl;
     return {
       key: ++targetSequence.current,
       idField,
       idValue: target[idField] ?? '',
       name: target.name ?? '',
-      persisted: { ...target },
+      persisted,
       originalIdField: idField,
       autoOwnerSource,
-      ...(hasResolvedIdentity && (target.name || target.avatarUrl)
-        ? { resolution: { ok: true, name: target.name, avatarUrl: target.avatarUrl, appId: target.appId } }
+      ...(hasResolvedIdentity && (target.name || avatarUrl)
+        ? { resolution: { ok: true, name: target.name, ...(avatarUrl ? { avatarUrl } : {}), appId: target.appId } }
         : {}),
     };
   }
@@ -510,12 +541,37 @@ export function PersonalSubstituteSettingsEditor(props: {
     return rows.map(row => row.autoOwnerSource ? { ...row, autoOwnerInvalid: true } : row);
   }
 
-  function updateTargetRows(update: (rows: PersonalSubstituteTargetRow[]) => PersonalSubstituteTargetRow[]): void {
+  function cancelAllTargetResolutions(): void {
+    for (const key of resolveEpochs.current.keys()) {
+      resolveEpochs.current.set(key, (resolveEpochs.current.get(key) ?? 0) + 1);
+    }
+    resolutionInFlight.current.clear();
+  }
+
+  function cancelActiveMigration(): void {
+    migrationEpoch.current += 1;
+    migrationController.current?.abort();
+    migrationController.current = null;
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelAllTargetResolutions();
+      cancelActiveMigration();
+    };
+  }, []);
+
+  function updateTargetRows(
+    update: (rows: PersonalSubstituteTargetRow[]) => PersonalSubstituteTargetRow[],
+    options?: { markPolicyEdited?: boolean },
+  ): void {
     // Any explicit row edit wins over an older owner refresh. In particular, a
     // delete must not be undone by a response that was already in flight.
     ownerRefreshEpoch.current += 1;
     setOwnerRefresh({ kind: 'idle' });
-    setMigrationPolicyEdited(true);
+    if (options?.markPolicyEdited !== false) setMigrationPolicyEdited(true);
     setTargetRows(update);
   }
 
@@ -629,6 +685,8 @@ export function PersonalSubstituteSettingsEditor(props: {
     setDraft(current => ({ ...current, dutyMode: { ...current.dutyMode, ...value } }));
   };
   const controlsDisabled = props.disabled || props.saving || migration?.kind === 'pending';
+  const controlsDisabledRef = useRef(controlsDisabled);
+  controlsDisabledRef.current = controlsDisabled;
   const parsedPresence = /^\d+$/u.test(presenceDraft.trim()) ? Number(presenceDraft.trim()) : Number.NaN;
   const presenceValid = Number.isSafeInteger(parsedPresence)
     && parsedPresence >= 0 && parsedPresence <= PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES;
@@ -656,6 +714,12 @@ export function PersonalSubstituteSettingsEditor(props: {
       }
       return;
     }
+    cancelAllTargetResolutions();
+    if (props.value.targetBotAppId !== selectedTargetRef.current) {
+      cancelActiveMigration();
+      setMigration(null);
+    }
+    selectedTargetRef.current = props.value.targetBotAppId;
     setBase(props.value);
     ownerRefreshEpoch.current += 1;
     setDraft(props.value);
@@ -823,8 +887,8 @@ export function PersonalSubstituteSettingsEditor(props: {
   );
 
   async function resolveTargetRow(key: number): Promise<void> {
-    const row = targetRows.find(candidateRow => candidateRow.key === key);
-    if (!row || controlsDisabled) return;
+    const row = targetRowsRef.current.find(candidateRow => candidateRow.key === key);
+    if (!row || controlsDisabledRef.current) return;
     const idValue = row.idValue.trim();
     if (!idValue) {
       setTargetRows(rows => rows.map(current => current.key === key
@@ -849,9 +913,15 @@ export function PersonalSubstituteSettingsEditor(props: {
       : current));
     const input: SubstituteTarget = { [row.idField]: idValue };
     if (row.name.trim()) input.name = row.name.trim();
-    const result = await resolveSubstituteTarget(targetBotAppId, input);
-    if (resolutionInFlight.current.get(key) === signature) resolutionInFlight.current.delete(key);
-    if (resolveEpochs.current.get(key) !== epoch || selectedTargetRef.current !== targetBotAppId) return;
+    let result: Awaited<ReturnType<typeof resolveSubstituteTarget>>;
+    try {
+      result = await resolveSubstituteTarget(targetBotAppId, input);
+    } finally {
+      if (resolveEpochs.current.get(key) === epoch && resolutionInFlight.current.get(key) === signature) {
+        resolutionInFlight.current.delete(key);
+      }
+    }
+    if (!mountedRef.current || resolveEpochs.current.get(key) !== epoch || selectedTargetRef.current !== targetBotAppId) return;
     const currentRow = targetRowsRef.current.find(candidateRow => candidateRow.key === key);
     if (!currentRow || currentRow.idField !== row.idField || currentRow.idValue.trim() !== idValue) return;
     setTargetRows(rows => rows.map(current => {
@@ -888,15 +958,16 @@ export function PersonalSubstituteSettingsEditor(props: {
           [current.idField]: idValue,
           ...(preservedUnionId ? { unionId: preservedUnionId } : {}),
         }, entry);
+        const safeAvatarUrl = safeHttpUrl(entry.avatarUrl);
         if (name.trim()) persisted.name = name.trim();
-        if (entry.avatarUrl) persisted.avatarUrl = entry.avatarUrl;
+        if (safeAvatarUrl) persisted.avatarUrl = safeAvatarUrl;
         return {
           ...current,
           name,
           persisted,
           originalIdField: current.idField,
           resolving: false,
-          resolution: { ok: true, name, avatarUrl: entry.avatarUrl },
+          resolution: { ok: true, name, ...(safeAvatarUrl ? { avatarUrl: safeAvatarUrl } : {}) },
         };
       }
       if (current.idField === 'userId') {
@@ -961,12 +1032,17 @@ export function PersonalSubstituteSettingsEditor(props: {
       const fresh = parsePersonalSubstituteSettings(settings.personalSubstitute);
       const owner = defaultOwnerFor(fresh, targetBotAppId);
       if (!owner) throw new Error(tr('settings.personalSubstituteOwnerUnavailable'));
-      if (selectedTargetRef.current !== targetBotAppId || ownerRefreshEpoch.current !== epoch) return;
+      if (!mountedRef.current || selectedTargetRef.current !== targetBotAppId || ownerRefreshEpoch.current !== epoch) return;
       for (const attempt of autoUnionResolutionAttempts.current) {
         if (attempt.startsWith(`${targetBotAppId}\0`)) autoUnionResolutionAttempts.current.delete(attempt);
       }
       for (const key of invalidAutoOwners.current) {
         if (key.startsWith(`${targetBotAppId}\0`)) invalidAutoOwners.current.delete(key);
+      }
+      for (const row of targetRowsRef.current) {
+        if (!row.autoOwnerSource) continue;
+        resolveEpochs.current.set(row.key, (resolveEpochs.current.get(row.key) ?? 0) + 1);
+        resolutionInFlight.current.delete(row.key);
       }
       setDraft(current => ({
         ...current,
@@ -976,10 +1052,10 @@ export function PersonalSubstituteSettingsEditor(props: {
       updateTargetRows(rows => [
         makeTargetRow(owner.target, owner.source),
         ...rows.filter(row => !row.autoOwnerSource),
-      ]);
+      ], { markPolicyEdited: false });
       setOwnerRefresh({ kind: 'idle' });
     } catch (error) {
-      if (selectedTargetRef.current === targetBotAppId && ownerRefreshEpoch.current === epoch) {
+      if (mountedRef.current && selectedTargetRef.current === targetBotAppId && ownerRefreshEpoch.current === epoch) {
         setOwnerRefresh({ kind: 'error', detail: error instanceof Error ? error.message : String(error) });
       }
     }
@@ -1002,11 +1078,16 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (!targetBotAppId || conflict || controlsDisabled || validation !== null || !props.onMigrationComplete) return;
     ownerRefreshEpoch.current += 1;
     setOwnerRefresh({ kind: 'idle' });
+    cancelActiveMigration();
+    const epoch = migrationEpoch.current;
+    const controller = new AbortController();
+    migrationController.current = controller;
     setMigration({ kind: 'pending' });
     try {
       const response = await fetch('/api/settings/personal-substitute/migrate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           targetBotAppId,
           revision: base.revision,
@@ -1014,6 +1095,10 @@ export function PersonalSubstituteSettingsEditor(props: {
           ...(migration?.kind === 'partial' ? { retryBotAppIds: migration.failedBotAppIds ?? [] } : {}),
         }),
       });
+      if (!mountedRef.current || controller.signal.aborted || migrationEpoch.current !== epoch
+          || selectedTargetRef.current !== targetBotAppId) {
+        return;
+      }
       const body = await response.json().catch(() => ({})) as {
         ok?: boolean;
         settings?: unknown;
@@ -1021,6 +1106,10 @@ export function PersonalSubstituteSettingsEditor(props: {
         error?: unknown;
         detail?: unknown;
       };
+      if (!mountedRef.current || controller.signal.aborted || migrationEpoch.current !== epoch
+          || selectedTargetRef.current !== targetBotAppId) {
+        return;
+      }
       if (!response.ok || body.ok === false || !body.settings) {
         throw new Error(String(body.detail ?? body.error ?? `HTTP ${response.status}`));
       }
@@ -1032,7 +1121,15 @@ export function PersonalSubstituteSettingsEditor(props: {
         ? { kind: 'partial', failedBotAppIds }
         : { kind: 'success' });
     } catch (error) {
+      if (!mountedRef.current || controller.signal.aborted || migrationEpoch.current !== epoch
+          || selectedTargetRef.current !== targetBotAppId) {
+        return;
+      }
       setMigration({ kind: 'error', detail: error instanceof Error ? error.message : String(error) });
+    } finally {
+      if (migrationController.current === controller) {
+        migrationController.current = null;
+      }
     }
   }
 
@@ -1104,11 +1201,14 @@ export function PersonalSubstituteSettingsEditor(props: {
               value={draft.targetBotAppId ?? ''}
               disabled={controlsDisabled}
               onChange={event => {
+                cancelActiveMigration();
+                cancelAllTargetResolutions();
                 setMigration(null);
                 ownerRefreshEpoch.current += 1;
                 setOwnerRefresh({ kind: 'idle' });
                 const targetBotAppId = event.currentTarget.value || null;
-                const targets = targetRows.flatMap(row => {
+                selectedTargetRef.current = targetBotAppId;
+                const targets = targetRowsRef.current.flatMap(row => {
                   const target = targetForRow(row);
                   return target ? [target] : [];
                 });
@@ -1275,16 +1375,19 @@ export function PersonalSubstituteSettingsEditor(props: {
                             ) : null}
                             {platformAuthorizationPending ? (
                               <div className="personal-substitute-platform-actions">
-                                {currentPlatform.probe.platformCredentialsUrl ? (
-                                  <a
-                                    className="btn-link primary personal-substitute-platform-authorize"
-                                    data-testid="personal-substitute-platform-authorize"
-                                    href={currentPlatform.probe.platformCredentialsUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={() => setAuthorizationReturnPending(true)}
-                                  >{tr('settings.personalSubstitutePlatformAuthorize')}</a>
-                                ) : null}
+                                {(() => {
+                                  const authorizeHref = safeHttpUrl(currentPlatform.probe.platformCredentialsUrl, true);
+                                  return authorizeHref ? (
+                                    <a
+                                      className="btn-link primary personal-substitute-platform-authorize"
+                                      data-testid="personal-substitute-platform-authorize"
+                                      href={authorizeHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={() => setAuthorizationReturnPending(true)}
+                                    >{tr('settings.personalSubstitutePlatformAuthorize')}</a>
+                                  ) : null;
+                                })()}
                                 <button type="button" className="secondary" data-testid="personal-substitute-platform-recheck" disabled={controlsDisabled} onClick={() => setPlatformRefreshToken(token => token + 1)}>
                                   {tr('settings.personalSubstitutePlatformRecheckAuthorization')}
                                 </button>
@@ -1653,7 +1756,11 @@ export function PersonalSubstituteSettingsEditor(props: {
                 >
                   {row.resolving ? tr('settings.personalSubstituteTargetResolving') : tr('settings.personalSubstituteTargetResolve')}
                 </button>
-                <button type="button" className="icon-button" data-action="personal-substitute-target-remove" aria-label={`${tr('settings.personalSubstituteTargetRemove')} ${index + 1}`} disabled={controlsDisabled} onClick={() => updateTargetRows(rows => rows.filter(current => current.key !== row.key))}>
+                <button type="button" className="icon-button" data-action="personal-substitute-target-remove" aria-label={`${tr('settings.personalSubstituteTargetRemove')} ${index + 1}`} disabled={controlsDisabled} onClick={() => {
+                  resolveEpochs.current.set(row.key, (resolveEpochs.current.get(row.key) ?? 0) + 1);
+                  resolutionInFlight.current.delete(row.key);
+                  updateTargetRows(rows => rows.filter(current => current.key !== row.key));
+                }}>
                   <span aria-hidden="true">×</span>
                 </button>
                 {row.autoOwnerSource || row.resolving || row.resolution ? (
@@ -1832,6 +1939,12 @@ export function PersonalSubstituteSettingsEditor(props: {
         </span>
         {dirty ? (
           <button type="button" className="secondary" data-action="reset-personal-substitute" disabled={controlsDisabled} onClick={() => {
+            cancelAllTargetResolutions();
+            if (props.value.targetBotAppId !== selectedTargetRef.current) {
+              cancelActiveMigration();
+              setMigration(null);
+            }
+            selectedTargetRef.current = props.value.targetBotAppId;
             ownerRefreshEpoch.current += 1;
             setBase(props.value);
             setDraft(props.value);

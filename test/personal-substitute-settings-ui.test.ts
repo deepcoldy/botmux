@@ -3,9 +3,11 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PersonalSubstituteSettingsEditor,
+  parsePersonalSubstitutePlatformProbe,
   parsePersonalSubstituteSettings,
   personalSubstituteConfigForSave,
   retargetPersonalSubstituteSettings,
+  safeHttpUrl,
   type PersonalSubstituteSettingsValue,
 } from '../src/dashboard/web/personal-substitute-settings.js';
 import { SettingsPage, parseSettings } from '../src/dashboard/web/settings-page.js';
@@ -1587,4 +1589,542 @@ it('clears the saved state after a weekend toggle is persisted alongside extra w
 
   expect(saveButton()['data-save-state']).toBe('saved');
   expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+});
+
+describe('personal substitute URL protocol sanitization', () => {
+  it('validates http/https URLs and rejects unsafe schemes and control characters', () => {
+    expect(safeHttpUrl('https://platform.example/credentials?scope=im%3Amessage.send_as_user', true))
+      .toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
+    expect(safeHttpUrl('  https://cdn.example/avatar.png  ')).toBe('https://cdn.example/avatar.png');
+    expect(safeHttpUrl('http://cdn.example/avatar.png')).toBe('http://cdn.example/avatar.png');
+    expect(safeHttpUrl('http://platform.example/credentials', true)).toBeUndefined();
+
+    for (const unsafe of [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      'java\tscript:alert(1)',
+      'data:image/svg+xml,<svg/>',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'file:///etc/passwd',
+      '/relative/path',
+      '//evil.example/path',
+      'https://example.com/a\r\nb',
+      'https://example.com/a\u0000b',
+      'https://example.com/a\u007fb',
+      '\nhttps://example.com/a',
+      '',
+      '   ',
+      null,
+      undefined,
+      123,
+    ]) {
+      expect(safeHttpUrl(unsafe), `http/https should reject ${JSON.stringify(unsafe)}`).toBeUndefined();
+      expect(safeHttpUrl(unsafe, true), `https-only should reject ${JSON.stringify(unsafe)}`).toBeUndefined();
+    }
+  });
+
+  it('strips unsafe platformCredentialsUrl from platform probes and omits the authorize link', async () => {
+    const baseProbe = {
+      bound: true,
+      endpointDeployed: true,
+      sendAsUserSupported: true,
+      larkUserScopesStatus: 'known',
+      userAuthorizedSendAsUser: false,
+    };
+    for (const unsafeUrl of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'http://platform.example/credentials',
+      'https://platform.example/credentials\r\nX-Injected: 1',
+    ]) {
+      expect(parsePersonalSubstitutePlatformProbe({ ...baseProbe, platformCredentialsUrl: unsafeUrl })?.platformCredentialsUrl)
+        .toBeUndefined();
+    }
+    expect(parsePersonalSubstitutePlatformProbe({
+      ...baseProbe,
+      platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+    })?.platformCredentialsUrl).toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
+
+    vi.stubGlobal('fetch', vi.fn(async () => platformResponse({
+      userAuthorizedSendAsUser: false,
+      platformCredentialsUrl: 'javascript:alert(1)',
+    })));
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [{ unionId: 'on_owner' }],
+    }));
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-platform-authorize' })).toHaveLength(0);
+  });
+
+  it('strips unsafe avatarUrl in parsed settings and target resolution while keeping safe http/https avatars', async () => {
+    const parsed = parsePersonalSubstituteSettings({
+      targets: [
+        { openId: 'ou_bad_js', avatarUrl: 'javascript:alert(1)' },
+        { openId: 'ou_bad_data', avatarUrl: 'data:image/svg+xml,<svg/>' },
+        { openId: 'ou_bad_ctrl', avatarUrl: 'https://cdn.example/a\n.png' },
+        { openId: 'ou_good_http', avatarUrl: 'http://cdn.example/a.png' },
+        { openId: 'ou_good_https', avatarUrl: 'https://cdn.example/b.png' },
+      ],
+      defaultOwnerTarget: { unionId: 'on_owner', avatarUrl: 'vbscript:msgbox(1)' },
+    });
+    expect(parsed.targets).toEqual([
+      { openId: 'ou_bad_js' },
+      { openId: 'ou_bad_data' },
+      { openId: 'ou_bad_ctrl' },
+      { openId: 'ou_good_http', avatarUrl: 'http://cdn.example/a.png' },
+      { openId: 'ou_good_https', avatarUrl: 'https://cdn.example/b.png' },
+    ]);
+    expect(parsed.defaultOwnerTarget).toEqual({ unionId: 'on_owner' });
+
+    let call = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) {
+        call += 1;
+        return Response.json({
+          ok: true,
+          resolution: call === 1
+            ? { input: 'unsafe@example.com', ok: true, openId: 'ou_unsafe', name: 'Unsafe', avatarUrl: 'javascript:alert(1)' }
+            : { input: 'safe@example.com', ok: true, openId: 'ou_safe', name: 'Safe', avatarUrl: 'https://cdn.example/safe.png' },
+        });
+      }
+      return bridgeResponse([]);
+    }));
+    const { renderer, onSave } = await mountEditor(value({
+      targets: [{ email: 'unsafe@example.com' }, { email: 'safe@example.com' }],
+    }));
+    openAdvanced(renderer);
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-1' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolution-0' }).findAllByType('img'))
+      .toHaveLength(0);
+    const safeImgs = renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolution-1' }).findAllByType('img');
+    expect(safeImgs).toHaveLength(1);
+    expect(safeImgs[0]!.props.src).toBe('https://cdn.example/safe.png');
+
+    closeAdvanced(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls[0]![0].targets).toEqual([
+      { email: 'unsafe@example.com', openId: 'ou_unsafe', name: 'Unsafe' },
+      { email: 'safe@example.com', openId: 'ou_safe', name: 'Safe', avatarUrl: 'https://cdn.example/safe.png' },
+    ]);
+  });
+});
+
+describe('personal substitute concurrency and lifecycle guards', () => {
+  it('reads latest row state from targetRowsRef when auto Union ID resolution fires after a display-name edit', async () => {
+    const scheduled = new Map<number, () => void>();
+    let nextTimerId = 1;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler) => {
+      const id = nextTimerId++;
+      if (typeof fn === 'function') scheduled.set(id, fn as () => void);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((id: ReturnType<typeof setTimeout>) => {
+      scheduled.delete(id as unknown as number);
+    }) as typeof clearTimeout);
+
+    const resolvePayloads: Array<{ target?: Record<string, unknown> }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) {
+        resolvePayloads.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          ok: true,
+          resolution: { input: 'ou_owner', ok: true, openId: 'ou_owner', unionId: 'on_owner', name: 'Server Name' },
+        });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        const complete = url.includes('unionId=on_owner');
+        return platformResponse(complete ? {} : { userAuthorizedSendAsUser: false }, complete);
+      }
+      return bridgeResponse([]);
+    }));
+
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [],
+      defaultOwnerTarget: null,
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner', name: 'Original Name' },
+      }],
+    }));
+    expect(scheduled.size).toBe(1);
+    // Update the row's display name before the scheduled setTimeout(0) auto-resolution runs.
+    // automaticOwnerResolutionKey excludes name, so the original timer callback runs against
+    // the render-1 resolveTargetRow closure and must read the latest row from targetRowsRef.
+    openAdvanced(renderer);
+    act(() => renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.onChange({
+      currentTarget: { value: 'Updated Name' },
+    }));
+    expect(scheduled.size).toBe(1);
+    await act(async () => {
+      const callbacks = [...scheduled.values()];
+      scheduled.clear();
+      for (const callback of callbacks) callback();
+    });
+
+    expect(resolvePayloads).toEqual([{ target: { openId: 'ou_owner', name: 'Updated Name' } }]);
+  });
+
+  it('cancels in-flight target resolution on reset so a late response cannot overwrite rows or mark policy edited', async () => {
+    let finishResolve!: (response: Response) => void;
+    const pendingResolve = new Promise<Response>(resolve => { finishResolve = resolve; });
+    let migratePayload: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) return pendingResolve;
+      if (url === '/api/settings/personal-substitute/migrate') {
+        migratePayload = JSON.parse(String(init?.body));
+        return Response.json({ ok: true, settings: { personalSubstitute: {} }, failedBotAppIds: [] });
+      }
+      return bridgeResponse([]);
+    }));
+
+    const initial = value({
+      revision: 'r1',
+      targets: [],
+      defaultOwnerTarget: null,
+      legacyOwnerBotAppIds: ['cli_old'],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner' },
+      }],
+    });
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
+    openAdvanced(renderer);
+    act(() => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    closeAdvanced(renderer);
+
+    // Click Reset and let the in-flight resolution settle in the same turn before React commits the new row keys.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'reset-personal-substitute' }).props.onClick();
+      finishResolve(Response.json({
+        ok: true,
+        resolution: { input: 'ou_owner', ok: true, openId: 'ou_owner', unionId: 'on_late', name: 'Late Owner' },
+      }));
+      await pendingResolve;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    openAdvanced(renderer);
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.value).toBe('');
+    closeAdvanced(renderer);
+
+    // A background revision update must not trigger a false conflict after Reset.
+    await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+      value: value({
+        revision: 'r2',
+        targets: [],
+        defaultOwnerTarget: null,
+        legacyOwnerBotAppIds: ['cli_old'],
+        botOptions: initial.botOptions,
+      }),
+      disabled: false,
+      saving: false,
+      onSave,
+      onMigrationComplete,
+    })));
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migratePayload).toEqual({ targetBotAppId: 'cli_target', revision: 'r2' });
+  });
+
+  it('cancels in-flight target resolution on A-B-A bot switch and allows a fresh resolution after switching back', async () => {
+    const deferred: Array<(response: Response) => void> = [];
+    let migratePayload: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) {
+        return new Promise<Response>(resolve => { deferred.push(resolve); });
+      }
+      if (url === '/api/settings/personal-substitute/migrate') {
+        migratePayload = JSON.parse(String(init?.body));
+        return Promise.resolve(Response.json({ ok: true, settings: { personalSubstitute: {} }, failedBotAppIds: [] }));
+      }
+      return Promise.resolve(bridgeResponse([]));
+    }));
+
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const { renderer } = await mountEditor(value({
+      targetBotAppId: 'cli_a',
+      targets: [{ email: 'owner@example.com', openId: 'ou_old_a' }],
+      botOptions,
+      legacyOwnerBotAppIds: ['cli_old'],
+    }));
+    openAdvanced(renderer);
+    act(() => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    expect(deferred).toHaveLength(1);
+    closeAdvanced(renderer);
+
+    const selector = renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' });
+    await act(async () => {
+      selector.props.onChange({ currentTarget: { value: 'cli_b' } });
+      selector.props.onChange({ currentTarget: { value: 'cli_a' } });
+      deferred[0]!(Response.json({
+        ok: true,
+        resolution: { input: 'owner@example.com', ok: true, openId: 'ou_stale_a', name: 'Stale A' },
+      }));
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    // The cancelled A-B-A resolution must not have flipped migrationPolicyEdited to true.
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migratePayload).toEqual({ targetBotAppId: 'cli_a' });
+
+    openAdvanced(renderer);
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.value).toBe('');
+    // Switching back to A must not be locked out by resolutionInFlight from the cancelled request.
+    act(() => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    expect(deferred).toHaveLength(2);
+    await act(async () => {
+      deferred[1]!(Response.json({
+        ok: true,
+        resolution: { input: 'owner@example.com', ok: true, openId: 'ou_fresh_a', name: 'Fresh A' },
+      }));
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.value).toBe('Fresh A');
+    closeAdvanced(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migratePayload).toMatchObject({
+      targetBotAppId: 'cli_a',
+      config: expect.objectContaining({
+        targets: [{ email: 'owner@example.com', openId: 'ou_fresh_a', name: 'Fresh A' }],
+      }),
+    });
+  });
+
+  it('cancels in-flight target resolution when props.value syncs a clean revision', async () => {
+    let finishResolve!: (response: Response) => void;
+    const pendingResolve = new Promise<Response>(resolve => { finishResolve = resolve; });
+    let migratePayload: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) return pendingResolve;
+      if (url === '/api/settings/personal-substitute/migrate') {
+        migratePayload = JSON.parse(String(init?.body));
+        return Response.json({ ok: true, settings: { personalSubstitute: {} }, failedBotAppIds: [] });
+      }
+      return bridgeResponse([]);
+    }));
+
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(value({
+      revision: 'r1',
+      targets: [{ email: 'owner@example.com' }],
+      legacyOwnerBotAppIds: ['cli_old'],
+    }));
+    openAdvanced(renderer);
+    act(() => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    closeAdvanced(renderer);
+
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: value({
+          revision: 'r2',
+          targets: [{ email: 'owner@example.com' }],
+          legacyOwnerBotAppIds: ['cli_old'],
+        }),
+        disabled: false,
+        saving: false,
+        onSave,
+        onMigrationComplete,
+      }));
+    });
+    await act(async () => {
+      finishResolve(Response.json({
+        ok: true,
+        resolution: { input: 'owner@example.com', ok: true, openId: 'ou_stale', name: 'Stale Sync' },
+      }));
+      await pendingResolve;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    openAdvanced(renderer);
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.value).toBe('');
+    closeAdvanced(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migratePayload).toEqual({ targetBotAppId: 'cli_target', revision: 'r2' });
+  });
+
+  it('does not mark migrationPolicyEdited or trigger false conflict when refreshOwnerIdentity updates automatic owner', async () => {
+    const migratePayloads: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/settings') {
+        return Response.json({
+          settings: {
+            personalSubstitute: automaticOwnerValue('ou_fresh'),
+          },
+        });
+      }
+      if (url === '/api/settings/personal-substitute/migrate') {
+        migratePayloads.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true, settings: { personalSubstitute: {} }, failedBotAppIds: [] });
+      }
+      return bridgeResponse([]);
+    }));
+
+    const initial = value({
+      revision: 'r1',
+      enabled: false,
+      targets: [],
+      defaultOwnerTarget: null,
+      legacyOwnerBotAppIds: ['cli_old'],
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_old' },
+      }],
+    });
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
+    openAdvanced(renderer);
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.id' }).props.value).toBe('ou_fresh');
+    closeAdvanced(renderer);
+
+    // Clicking migrate right after owner refresh must NOT include config.
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migratePayloads[0]).toEqual({ targetBotAppId: 'cli_target', revision: 'r1' });
+
+    // Receiving a fresh revision after owner refresh must NOT trigger a false conflict alert.
+    await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+      value: { ...initial, revision: 'r2' },
+      disabled: false,
+      saving: false,
+      onSave,
+      onMigrationComplete,
+    })));
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+
+    // An explicit policy edit before owner refresh is still preserved for migration.
+    openAdvanced(renderer);
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({
+      currentTarget: { value: 'Explicit user edit' },
+    }));
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick();
+    });
+    closeAdvanced(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
+    expect(migratePayloads[1]).toMatchObject({
+      targetBotAppId: 'cli_target',
+      revision: 'r2',
+      config: expect.objectContaining({ customPrompt: 'Explicit user edit' }),
+    });
+  });
+
+  it('aborts and ignores late migrateLegacy responses when the editor unmounts', async () => {
+    let resolveMigration!: (response: Response) => void;
+    let capturedSignal: AbortSignal | undefined;
+    const migrationPromise = new Promise<Response>(resolve => { resolveMigration = resolve; });
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/settings/personal-substitute/migrate') {
+        capturedSignal = init?.signal ?? undefined;
+        return migrationPromise;
+      }
+      return Promise.resolve(bridgeResponse([]));
+    }));
+
+    const { renderer, onMigrationComplete } = await mountEditor(value({ legacyOwnerBotAppIds: ['cli_old'] }));
+    act(() => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick();
+    });
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    act(() => renderer.unmount());
+    // Remove from activeRenderers cleanup list since already unmounted.
+    activeRenderers.splice(activeRenderers.indexOf(renderer), 1);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveMigration(Response.json({
+        ok: true,
+        settings: { personalSubstitute: { enabled: true, targetBotAppId: 'cli_target' } },
+      }));
+      await migrationPromise;
+    });
+    expect(onMigrationComplete).not.toHaveBeenCalled();
+  });
+
+  it('aborts and drops late migrateLegacy responses when the target Bot changes mid-flight', async () => {
+    let resolveMigration!: (response: Response) => void;
+    let capturedSignal: AbortSignal | undefined;
+    const migrationPromise = new Promise<Response>(resolve => { resolveMigration = resolve; });
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/settings/personal-substitute/migrate') {
+        capturedSignal = init?.signal ?? undefined;
+        return migrationPromise;
+      }
+      return Promise.resolve(bridgeResponse([]));
+    }));
+
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(value({
+      targetBotAppId: 'cli_a',
+      botOptions,
+      legacyOwnerBotAppIds: ['cli_old'],
+    }));
+    act(() => {
+      void renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick();
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Parent updates targetBotAppId to cli_b while cli_a migration is still pending.
+    await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+      value: value({
+        targetBotAppId: 'cli_b',
+        botOptions,
+        legacyOwnerBotAppIds: ['cli_old'],
+      }),
+      disabled: false,
+      saving: false,
+      onSave,
+      onMigrationComplete,
+    })));
+    expect(capturedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveMigration(Response.json({
+        ok: true,
+        settings: { personalSubstitute: { enabled: true, targetBotAppId: 'cli_a' } },
+        failedBotAppIds: ['cli_stale_failed'],
+      }));
+      await migrationPromise;
+    });
+    expect(onMigrationComplete).not.toHaveBeenCalled();
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-migration-partial' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-settings' }).props['aria-busy']).toBe(false);
+  });
 });
