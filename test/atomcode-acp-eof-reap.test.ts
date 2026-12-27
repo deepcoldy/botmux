@@ -32,6 +32,11 @@ import { AtomcodeAcpSession } from '../src/services/atomcode-acp.js';
 
 const tempDirs: string[] = [];
 const extraPidsToClean = new Set<number>();
+// Every detached fake ACP process group is registered synchronously at spawn so
+// a failed or timed-out test still reaps the whole group (including helper
+// children spawned in the same group) in afterEach, without relying on the
+// success-path session.close()/PID registration.
+const spawnedGroups: ChildProcessByStdio<Writable, Readable, Readable>[] = [];
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -65,6 +70,7 @@ function installDirectDetachedSpawn(
       detached: true,
     }) as ChildProcessByStdio<Writable, Readable, Readable>;
     spawned.push(child);
+    spawnedGroups.push(child);
     onSpawn?.(child);
     return child;
   };
@@ -349,6 +355,14 @@ function createFakeAcp(extraEnv: Record<string, string> = {}) {
 
 afterEach(() => {
   spawnOverride = undefined;
+  // Reap every detached fake ACP group (leader plus same-group helpers) even
+  // when the test failed or timed out before its success-path PID registration.
+  for (const child of spawnedGroups.splice(0)) {
+    if (!child.pid) continue;
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch { /* group already gone */ }
+  }
   for (const pid of extraPidsToClean) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
   }
