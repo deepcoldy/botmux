@@ -458,13 +458,46 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
     return !!last && !last.settledAt && last.turnId !== marker.handoffMessageId && !!marker.turnIds?.includes(last.turnId);
   }
 
+  const MAX_TRACKED_TURNS = 32;
+  const MAX_STOPPED_PENDING_SESSIONS = 1024;
+  const stoppedPendingTurns = new Map<string, Set<string>>();
+  const inFlightMainTopic = new Map<string, { nonce: string; runId: string; nodeId: string }>();
+  const mainTopicKey = (executingLarkAppId: string, publishRoot: string): string =>
+    `${executingLarkAppId}\0${publishRoot}`;
+
+  function rememberStoppedPendingTurn(sessionId: string, turnId: string): void {
+    let turns = stoppedPendingTurns.get(sessionId);
+    if (turns) {
+      stoppedPendingTurns.delete(sessionId);
+    } else {
+      turns = new Set();
+    }
+    stoppedPendingTurns.set(sessionId, turns);
+    turns.delete(turnId);
+    turns.add(turnId);
+    while (turns.size > MAX_TRACKED_TURNS) {
+      const oldest = turns.values().next().value;
+      if (oldest === undefined) break;
+      turns.delete(oldest);
+    }
+    while (stoppedPendingTurns.size > MAX_STOPPED_PENDING_SESSIONS) {
+      const oldestSession = stoppedPendingTurns.keys().next().value;
+      if (oldestSession === undefined) break;
+      stoppedPendingTurns.delete(oldestSession);
+    }
+  }
+
   function stopHandoffTurn(nonce: string, sessionId: string | undefined, opts?: { evenIfIdle?: boolean }): boolean {
     for (const ds of deps.activeSessions()) {
       const marker = ds.session.workflowNode;
       if (!marker || marker.nonce !== nonce) continue;
       if (sessionId && ds.session.sessionId !== sessionId) continue;
       withdrawIdentity(ds, marker.handoffMessageId);
-      if (marker.placement !== 'main') return deps.interruptTurn(ds, opts);
+      if (marker.placement !== 'main') {
+        const interrupted = deps.interruptTurn(ds, opts);
+        if (!interrupted) rememberStoppedPendingTurn(ds.session.sessionId, marker.handoffMessageId);
+        return interrupted;
+      }
       // Main topic: the attempt is over for this ordinary session; stop only
       // the handoff's own turn, never someone else's turn in the same session
       // (a queued handoff turn is stopped when it starts, onTurnStarted).
@@ -473,6 +506,10 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
       if (marker.closedAt || marker.submittedAt) return false;
       ds.session.workflowNode = { ...marker, closedAt: new Date().toISOString() };
       deps.updateSession(ds);
+      if (!marker.handoffStartedAt) {
+        rememberStoppedPendingTurn(ds.session.sessionId, marker.handoffMessageId);
+        return false;
+      }
       return mainTopicNodeTurnRunning(ds, marker) ? deps.interruptTurn(ds, opts) : false;
     }
     return false;
@@ -711,16 +748,28 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
    * An earlier node whose handoff was revoked
    * (its stop may not have reached this daemon) no longer counts.
    */
+  function formatMainTopicBusy(executingLarkAppId: string, holder: { runId: string; nodeId: string }): string {
+    return `${deps.botName(executingLarkAppId)} 在主话题里正在执行另一个工作流节点（run ${holder.runId} 的 ${holder.nodeId}），`
+      + '同一个会话不能同时执行两个节点。请等正在执行的节点结束后，再重试本节点。';
+  }
+
   function mainTopicBusyReason(
     placement: 'main' | undefined,
     nonce: string,
     existing: WorkflowNodeSessionMarker | undefined,
     executingLarkAppId: string,
+    publishRoot?: string,
   ): string | undefined {
-    if (placement !== 'main' || !existing || existing.placement !== 'main' || existing.nonce === nonce) return undefined;
+    if (placement !== 'main') return undefined;
+    if (publishRoot !== undefined) {
+      const inFlight = inFlightMainTopic.get(mainTopicKey(executingLarkAppId, publishRoot));
+      if (inFlight && inFlight.nonce !== nonce) {
+        return formatMainTopicBusy(executingLarkAppId, inFlight);
+      }
+    }
+    if (!existing || existing.placement !== 'main' || existing.nonce === nonce) return undefined;
     if (closeMainMarkerIfOver(existing)) return undefined;
-    return `${deps.botName(executingLarkAppId)} 在主话题里正在执行另一个工作流节点（run ${existing.runId} 的 ${existing.nodeId}），`
-      + '同一个会话不能同时执行两个节点。请等正在执行的节点结束后，再重试本节点。';
+    return formatMainTopicBusy(executingLarkAppId, existing);
   }
 
   /** Slack on top of a main-topic attempt's latest possible deadline. */
@@ -760,7 +809,12 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         : (Number.isFinite(registered) ? registered : 0) + timeoutMs + v3MainTopicQueueGraceMs(timeoutMs);
       over = (deps.now ?? Date.now)() > latest + MAIN_MARKER_EXPIRY_SLACK_MS;
     }
-    if (over) closeMainMarker(undefined, marker.nonce);
+    if (over) {
+      if (found.kind === 'workflow' && found.revoked) {
+        stopHandoffTurn(marker.nonce, undefined, { evenIfIdle: true });
+      }
+      closeMainMarker(undefined, marker.nonce);
+    }
     return over;
   }
 
@@ -920,25 +974,26 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
     },
     startSelfTurn: async (input: V3SelfTurnRequest) => {
       const runDir = input.runDir;
+      const self = deps.selfLarkAppId();
       // §15.4 for the main bot's own nodes too: its current configuration
       // and the initiator's operate right decide, and a refusal blocks the
       // node (nothing is started). Decided FIRST: it may wait for lookups,
       // and everything below (busy session, existing session, revocation)
       // is read after the wait, never before it.
-      const dir = knownNodeWorkingDir(await nodeWorkingDir(runDir, input.marker.runId, deps.selfLarkAppId()));
-      // §5.5: the main session already carries another run's main-topic node.
-      const reused = deps.findNodeSession(input.publishRoot, deps.selfLarkAppId());
-      const busy = reused && reused.session.status !== 'closed'
-        ? mainTopicBusyReason(input.marker.placement, input.marker.nonce, reused.session.workflowNode, deps.selfLarkAppId())
-        : undefined;
+      const dir = knownNodeWorkingDir(await nodeWorkingDir(runDir, input.marker.runId, self));
+      // §5.5: the main session already carries (or is starting) another run's
+      // main-topic node.
+      const reused = deps.findNodeSession(input.publishRoot, self);
+      const existingMarker = reused && reused.session.status !== 'closed' ? reused.session.workflowNode : undefined;
+      const busy = mainTopicBusyReason(input.marker.placement, input.marker.nonce, existingMarker, self, input.publishRoot);
       if (busy) {
         deps.warn(`[workflow] node ${input.marker.nodeId} of ${input.marker.runId} not started: ${busy}`);
-        await refuse({ nonce: input.marker.nonce, sourceLarkAppId: deps.selfLarkAppId() }, input.handoffMessageId, busy, 'MAIN_TOPIC_BUSY');
+        await refuse({ nonce: input.marker.nonce, sourceLarkAppId: self }, input.handoffMessageId, busy, 'MAIN_TOPIC_BUSY');
         return { refused: true as const };
       }
       if (dir.kind === 'refused') {
         deps.warn(`[workflow] node ${input.marker.nodeId} of ${input.marker.runId} not started: ${dir.reason}`);
-        await refuse({ nonce: input.marker.nonce, sourceLarkAppId: deps.selfLarkAppId() }, input.handoffMessageId, dir.reason);
+        await refuse({ nonce: input.marker.nonce, sourceLarkAppId: self }, input.handoffMessageId, dir.reason);
         return { refused: true as const };
       }
       if (dir.kind === 'pinned') {
@@ -947,7 +1002,6 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         // (someone @-ed it there first, or moved it with /cd). Reusing it would
         // execute the node outside the pinned directory, so block instead —
         // never hand the turn to that session or fall back to any default.
-        const self = deps.selfLarkAppId();
         const found = deps.findNodeSession(input.publishRoot, self);
         // A closed session at this key is not reused either — the turn starts
         // a new one in the pinned directory, so it is no conflict.
@@ -963,37 +1017,64 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
       // A cancel / timeout / reassignment may have landed while the directory
       // was being decided: its stop() revoked the binding or closed the
       // attempt. Never start that turn (the executor checked only before).
-      if (isRevoked(input.marker.nonce)
-        || !classifyExternalAttempt(readJournal(join(runDir, 'journal.ndjson')), input.marker.attemptId).ok) {
+      if (isRevoked(input.marker.nonce)) {
         deps.warn(`[workflow] node ${input.marker.nodeId} of ${input.marker.runId} not started: stopped while its directory was being decided`);
         return { refused: true as const };
       }
-      const startDir = startDirOf(dir);
-      const inputs = readWorkflowAttemptInputs(runDir, input.marker.attemptId) ?? input.inputs;
-      const staged = stageWorkflowNodeInputs({
-        runDir,
-        inputs,
-        attachmentsDir: deps.attachmentsDir(deps.selfLarkAppId(), input.handoffMessageId),
-      });
-      for (const skipped of staged.skipped) {
-        deps.warn(`[workflow] input ${skipped.from}/${skipped.name} not staged: ${skipped.reason}`);
+      let attemptActive: boolean;
+      try {
+        attemptActive = classifyExternalAttempt(readJournal(join(runDir, 'journal.ndjson')), input.marker.attemptId).ok;
+      } catch (err) {
+        deps.warn(`[workflow] node ${input.marker.nodeId} of ${input.marker.runId} not started: reading journal failed: ${err instanceof Error ? err.message : String(err)}`);
+        return { refused: true as const };
       }
-      const started = await deps.deliverSelfTurn({
-        larkAppId: deps.selfLarkAppId(),
-        chatId: input.chatId,
-        publishRoot: input.publishRoot,
-        handoffMessageId: input.handoffMessageId,
-        marker: input.marker,
-        prompt: input.prompt,
-        attachments: staged.attachments,
-        sessionTitle: input.sessionTitle,
-        ...(input.identityDelegated ? { prepareTurnIdentity: deps.prepareTurnIdentity } : {}),
-        ...(startDir !== undefined ? { workingDir: startDir } : {}),
-      });
-      // The session registered the handoff: record acceptance now rather than
-      // at the acceptance deadline's probe (which would find the same marker).
-      registered(started.sessionId, input.marker);
-      return started;
+      if (!attemptActive) {
+        deps.warn(`[workflow] node ${input.marker.nodeId} of ${input.marker.runId} not started: stopped while its directory was being decided`);
+        return { refused: true as const };
+      }
+      // Claim the main-topic slot synchronously before yielding at
+      // deliverSelfTurn so concurrent starts for the same topic cannot both
+      // pass admission before the session marker is written.
+      const claimKey = input.marker.placement === 'main' ? mainTopicKey(self, input.publishRoot) : undefined;
+      if (claimKey !== undefined) {
+        inFlightMainTopic.set(claimKey, {
+          nonce: input.marker.nonce,
+          runId: input.marker.runId,
+          nodeId: input.marker.nodeId,
+        });
+      }
+      try {
+        const startDir = startDirOf(dir);
+        const inputs = readWorkflowAttemptInputs(runDir, input.marker.attemptId) ?? input.inputs;
+        const staged = stageWorkflowNodeInputs({
+          runDir,
+          inputs,
+          attachmentsDir: deps.attachmentsDir(self, input.handoffMessageId),
+        });
+        for (const skipped of staged.skipped) {
+          deps.warn(`[workflow] input ${skipped.from}/${skipped.name} not staged: ${skipped.reason}`);
+        }
+        const started = await deps.deliverSelfTurn({
+          larkAppId: self,
+          chatId: input.chatId,
+          publishRoot: input.publishRoot,
+          handoffMessageId: input.handoffMessageId,
+          marker: input.marker,
+          prompt: input.prompt,
+          attachments: staged.attachments,
+          sessionTitle: input.sessionTitle,
+          ...(input.identityDelegated ? { prepareTurnIdentity: deps.prepareTurnIdentity } : {}),
+          ...(startDir !== undefined ? { workingDir: startDir } : {}),
+        });
+        // The session registered the handoff: record acceptance now rather than
+        // at the acceptance deadline's probe (which would find the same marker).
+        registered(started.sessionId, input.marker);
+        return started;
+      } finally {
+        if (claimKey !== undefined && inFlightMainTopic.get(claimKey)?.nonce === input.marker.nonce) {
+          inFlightMainTopic.delete(claimKey);
+        }
+      }
     },
   });
 
@@ -1058,18 +1139,26 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
     return marker && !marker.submittedAt && workflowNodeMarkerActive(marker) ? marker : undefined;
   }
 
-  const MAX_TRACKED_TURNS = 32;
-
   function wake(binding: WorkflowHandoffBindingPayload, sessionId: string): void {
     const event: WorkflowHandoffEvent = { kind: 'wake', nonce: binding.nonce, sessionId };
-    const attempt = (retry: boolean) => {
-      void forward(binding.sourceLarkAppId, event).then((result) => {
-        if (result.status === 200 || !retry) return;
-        const timer = setTimeout(() => attempt(false), deps.noticeRetryMs ?? 3_000);
-        timer.unref?.();
-      }).catch(() => undefined);
+    const send = async (): Promise<boolean> => {
+      try {
+        const result = await forward(binding.sourceLarkAppId, event);
+        return result.status === 200;
+      } catch {
+        return false;
+      }
     };
-    attempt(true);
+    void (async () => {
+      if (await send()) return;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, deps.noticeRetryMs ?? 3_000);
+        timer.unref?.();
+      });
+      if (!(await send())) {
+        deps.warn(`[workflow] wake notice for ${binding.nonce} failed twice`);
+      }
+    })();
   }
 
   const wiring: WorkflowNodeDaemon = {
@@ -1203,7 +1292,7 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         : { status: 503, body: { ok: false, error: 'unknown' in got ? got.unknown : '主 Bot 查不到发起人的跨应用身份' } };
     },
     admitInbound: (binding, handoffMessageId, executingLarkAppId, existingSessionDir, existingMarker, decidedDir) => {
-      const busy = mainTopicBusyReason(binding.placement, binding.nonce, existingMarker, executingLarkAppId);
+      const busy = mainTopicBusyReason(binding.placement, binding.nonce, existingMarker, executingLarkAppId, binding.publishRoot);
       if (busy) {
         deps.warn(`[workflow] handoff ${handoffMessageId} not started: ${busy}`);
         void refuse(binding, handoffMessageId, busy, 'MAIN_TOPIC_BUSY');
@@ -1279,6 +1368,8 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
     },
     onTurnSettled: (ds, context) => {
       let current = ds.session.workflowNode;
+      let revoked: boolean | undefined;
+      const currentRevoked = (nonce: string): boolean => (revoked ??= isRevoked(nonce));
       if (current?.placement === 'main' && current.lastTurn && !current.lastTurn.settledAt) {
         // Whatever turn that was, the session is idle again.
         current = { ...current, lastTurn: { ...current.lastTurn, settledAt: new Date(context.at).toISOString() } };
@@ -1293,7 +1384,7 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         deps.updateSession(ds);
         // The start notice may have been lost; it is idempotent on the main
         // bot's side, so say it once more (the deadline then counts from it).
-        if (workflowNodeMarkerActive(current)) {
+        if (workflowNodeMarkerActive(current) && !currentRevoked(current.nonce)) {
           const sessionId = ds.session.sessionId;
           const startedAt = Date.parse(current.handoffStartedAt);
           notify({
@@ -1303,7 +1394,7 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         }
       }
       const marker = openMarker(ds);
-      if (!marker || !context.turnId) return;
+      if (!marker || !context.turnId || currentRevoked(marker.nonce)) return;
       // Only turns started under this handoff: an idle edge of a turn that
       // was already in flight before it was registered must not stall it.
       if (context.turnId !== marker.handoffMessageId && !marker.turnIds?.includes(context.turnId)) return;
@@ -1311,9 +1402,27 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         marker.orchestratorAppId);
     },
     onTurnStarted: (ds, context) => {
+      const sessionId = ds.session.sessionId;
+      const pendingTurns = stoppedPendingTurns.get(sessionId);
+      if (pendingTurns?.delete(context.turnId)) {
+        if (pendingTurns.size === 0) stoppedPendingTurns.delete(sessionId);
+        withdrawIdentity(ds, context.turnId);
+        deps.interruptTurn(ds, { evenIfIdle: true });
+        return;
+      }
       let marker = ds.session.workflowNode;
       if (!marker) return;
-      const sessionId = ds.session.sessionId;
+      if (context.turnId === marker.handoffMessageId && (!workflowNodeMarkerActive(marker) || isRevoked(marker.nonce))) {
+        // Stopped / revoked while it waited in the queue (any placement): it
+        // must not run.
+        if (marker.placement === 'main' && !marker.closedAt && !marker.submittedAt) {
+          ds.session.workflowNode = { ...marker, closedAt: new Date().toISOString() };
+          deps.updateSession(ds);
+        }
+        withdrawIdentity(ds, marker.handoffMessageId);
+        deps.interruptTurn(ds, { evenIfIdle: true });
+        return;
+      }
       if (marker.placement === 'main' && workflowNodeMarkerActive(marker) && context.turnId !== marker.handoffMessageId) {
         // Persisted (F2): a stop after a restart still finds the node's
         // later turn — and knows which worker generation it ran in.
@@ -1335,16 +1444,6 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
         deps.updateSession(ds);
       }
       const started = marker;
-      if (!workflowNodeMarkerActive(marker) || isRevoked(marker.nonce)) {
-        // Stopped while it waited in the queue: it must not run.
-        if (!marker.closedAt && !marker.submittedAt) {
-          ds.session.workflowNode = { ...marker, closedAt: new Date().toISOString() };
-          deps.updateSession(ds);
-        }
-        withdrawIdentity(ds, marker.handoffMessageId);
-        deps.interruptTurn(ds, { evenIfIdle: true });
-        return;
-      }
       // §5.5: queued handoffs were accepted on entering the queue; the node's
       // deadline counts from here.
       notify({
