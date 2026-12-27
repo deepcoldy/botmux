@@ -1,8 +1,9 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { scheduleListErrorJson, scheduleListJson } from '../src/cli/schedule-list.js';
 import type { ScheduledTask } from '../src/types.js';
-import { describeBatched, setupScheduleCliUpdateTests } from './helpers/schedule-cli-update-fixture.js';
+import { app, describeBatched, setupScheduleCliUpdateTests } from './helpers/schedule-cli-update-fixture.js';
 
 const { withFixture } = setupScheduleCliUpdateTests();
 
@@ -59,6 +60,27 @@ describeBatched('schedule list JSON CLI', 2, test => {
     expect(readFileSync(f.path, 'utf8')).toBe('{private-invalid-json');
   }));
 
+  test('uses the aggregate store id for legacy rows without larkAppId', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    const tasks = f.read();
+    delete tasks[f.task.id].larkAppId;
+    writeFileSync(f.path, JSON.stringify(tasks));
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([{ larkAppId: app }]));
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(0);
+    expect(JSON.parse(result.output).tasks[0]).toMatchObject({ id: f.task.id, larkAppId: app });
+  }));
+
+  test('fails JSON aggregate listing closed when another bot store is unreadable', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([{ larkAppId: app }, { larkAppId: 'cli_bad' }]));
+    mkdirSync(join(f.root, '.botmux', 'bots', 'cli_bad'), { recursive: true });
+    writeFileSync(join(f.root, '.botmux', 'bots', 'cli_bad', 'schedules.json'), '{private-invalid-json');
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(1);
+    expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'unknown' });
+  }));
+
   test('keeps the human-readable listing available', () => withFixture(async f => {
     const result = await f.run(['list']);
     expect(result.code, result.output).toBe(0);
@@ -81,6 +103,16 @@ describe('schedule metadata projection', () => {
       repeat: { times: null, completed: 2 }, runStats: { dispatched: null, skipped: null, failed: 0 },
       untilDone: { status: 'open', deadline: '2030-01-01T00:00:00.000Z', attempts: 3 } });
     expect(JSON.stringify(output)).not.toContain('private-');
+  });
+
+  it('preserves known transient statuses and resolves the owning store app id', () => {
+    const tasks = [
+      { id: 'aabbccdd', lastStatus: 'running', _storeAppId: 'cli_store' },
+      { id: 'eeff0011' },
+    ] as unknown as Parameters<typeof scheduleListJson>[0];
+    const output = scheduleListJson(tasks, 'UTC', 'cli_scope');
+    expect(output.tasks[0]).toMatchObject({ lastStatus: 'running', larkAppId: 'cli_store' });
+    expect(output.tasks[1]).toMatchObject({ lastStatus: null, larkAppId: 'cli_scope' });
   });
 
   it.each(['EPERM', 'EACCES'])('keeps %s actionable while discarding error text and paths', code => {

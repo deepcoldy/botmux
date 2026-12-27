@@ -1,5 +1,7 @@
 import type { ScheduledTask } from '../types.js';
 
+export type ScheduleListTask = ScheduledTask & { _storeAppId?: string };
+
 function count(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -15,21 +17,25 @@ function choice<T extends string>(value: unknown, values: readonly T[]): T | nul
 }
 
 /** Explicit metadata projection: never serialize task bodies, routing or errors. */
-export function scheduleListJson(tasks: readonly ScheduledTask[], timezone: string) {
+export function scheduleListJson(
+  tasks: readonly ScheduleListTask[],
+  timezone: string,
+  fallbackAppId?: string,
+) {
   return {
     schemaVersion: 1,
     status: 'ok' as const,
     timezone,
     tasks: tasks.map(task => ({
       id: task.id,
-      larkAppId: task.larkAppId ?? null,
+      larkAppId: task.larkAppId ?? task._storeAppId ?? fallbackAppId ?? null,
       enabled: task.enabled === true,
       silent: task.silent === true,
       scheduleKind: choice(task.parsed?.kind, ['cron', 'interval', 'once']) ?? 'unknown',
       createdAt: time(task.createdAt),
       nextRunAt: time(task.nextRunAt),
       lastRunAt: time(task.lastRunAt),
-      lastStatus: choice(task.lastStatus, ['ok', 'error']),
+      lastStatus: choice(task.lastStatus, ['ok', 'error', 'running', 'skipped', 'deferred']),
       disabledReason: choice(task.disabledReason, ['manual', 'once_completed']),
       repeat: task.repeat ? { times: count(task.repeat.times), completed: count(task.repeat.completed) } : null,
       runStats: task.runStats ? {

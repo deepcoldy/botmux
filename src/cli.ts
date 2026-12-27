@@ -57,7 +57,7 @@ import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
 import { messageTriggerFilterLines, messageTriggerFlagValues, messageTriggerLimitText, messageTriggerReceiptLines, readMessageTriggerFlags, readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
 import { SCHEDULE_HELP_BODY } from './cli/schedule-help.js';
-import { scheduleListErrorJson, scheduleListJson } from './cli/schedule-list.js';
+import { scheduleListErrorJson, scheduleListJson, type ScheduleListTask } from './cli/schedule-list.js';
 import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-update.js';
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
@@ -11841,11 +11841,22 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
   }
   if (!sub || sub === 'list' || sub === 'ls') {
     const json = rest.includes('--json');
-    let tasks: ReturnType<typeof scheduleStore.listTasksStrict>;
+    let tasks: ScheduleListTask[];
     try {
-      tasks = cliScopeAppId
-        ? scheduleStore.listTasksStrict()
-        : scheduleStore.listTasksForBots(allBotAppIds());
+      if (cliScopeAppId) {
+        tasks = scheduleStore.listTasksStrict();
+      } else if (json) {
+        // JSON 巡检不能把某个 Bot 存储读失败静默成“其他 Bot 都为空”。
+        // 普通文本列表保留聚合时跳过不可读 sibling store 的既有行为。
+        tasks = [];
+        for (const appId of allBotAppIds()) {
+          for (const task of scheduleStore.listTasksStrict(appId)) {
+            tasks.push({ ...task, _storeAppId: appId });
+          }
+        }
+      } else {
+        tasks = scheduleStore.listTasksForBots(allBotAppIds());
+      }
     } catch (error) {
       if (json) {
         console.log(JSON.stringify(scheduleListErrorJson(error)));
@@ -11863,7 +11874,11 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     const filter = argValue(rest, '--chat-id');
     const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
     if (json) {
-      console.log(JSON.stringify(scheduleListJson(filtered, scheduleTimeZone())));
+      console.log(JSON.stringify(scheduleListJson(
+        filtered,
+        scheduleTimeZone(),
+        scheduleStore.getScheduleScope() ?? undefined,
+      )));
       return;
     }
     if (tasks.length === 0) {
