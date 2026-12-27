@@ -12,7 +12,7 @@ import {
   isSupersededFinalDeliveryEligible,
   turnHasOwnDurableFinal,
 } from '../../src/core/superseded-turn-origin.js';
-import { hasCompletedTurn } from '../../src/core/turn-outcome.js';
+import { hasCompletedTurn, latestTurnOutcomeStatus } from '../../src/core/turn-outcome.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
@@ -262,6 +262,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   }
   if (!('hasCompletedTurn' in scope)) {
     scope.hasCompletedTurn = hasCompletedTurn;
+  }
+  if (!('latestTurnOutcomeStatus' in scope)) {
+    scope.latestTurnOutcomeStatus = latestTurnOutcomeStatus;
   }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];

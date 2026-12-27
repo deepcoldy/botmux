@@ -998,6 +998,10 @@ export interface Session {
   /** Failure cards / worker notices whose send hit a Feishu transport failure,
    * retried until delivered (bounded, pending ones only). */
   turnNotices?: import('./services/ordinary-recovery-notice.js').TurnNoticeRecord[];
+  /** Never-sent durable turn notices deferred when `turnNotices` is saturated
+   * with unsettled in-flight / pending-receipt rows. Drains automatically once
+   * any `turnNotices` slot settles to a terminal state (bounded independently). */
+  deferredTurnNotices?: import('./services/ordinary-recovery-notice.js').TurnNoticeRecord[];
   /**
    * Bounded, crash-recoverable proof that a durable-primary Inbox message
    * crossed the Remote Runner provider submission boundary. The turn id is the

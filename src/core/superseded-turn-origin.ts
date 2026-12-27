@@ -142,9 +142,9 @@ export interface SupersededFollowUpCheckOptions {
   /** True during historical / restart replay where live in-memory worker maps may be empty. */
   historical?: boolean;
   /** Returns true when a candidate follow-up is known to have been rejected, failed, or cancelled. */
-  isSuccessorRejectedOrFailed?: (candidateTurnId: string) => boolean;
+  isSuccessorRejectedOrFailed?: (candidateTurnId: string, dispatchAttempt?: number) => boolean;
   /** Returns true when a candidate follow-up is known to have already completed / delivered. */
-  isSuccessorCompleted?: (candidateTurnId: string) => boolean;
+  isSuccessorCompleted?: (candidateTurnId: string, dispatchAttempt?: number) => boolean;
 }
 
 function isAttemptSettled(
@@ -343,14 +343,17 @@ export function hasSupersededSameConversationFollowUp(
   if (opts.successorIsLocal === true) return false;
 
   const isCompleted = (candidateTurnId: string): boolean => {
-    if (opts.isSuccessorCompleted?.(candidateTurnId) === true) return true;
+    const attempt = candidateTurnId === opts.successorTurnId ? opts.successorDispatchAttempt : undefined;
+    if (opts.isSuccessorCompleted?.(candidateTurnId, attempt) === true) return true;
     const lastTurn = ds.session.lastTurn;
-    return lastTurn?.turnId === candidateTurnId && lastTurn.outcome === 'delivered';
+    return lastTurn?.turnId === candidateTurnId
+      && lastTurn.outcome === 'delivered'
+      && (attempt === undefined || lastTurn.dispatchAttempt === attempt);
   };
   const isRejectedOrFailed = (candidateTurnId: string): boolean => {
-    const completed = isCompleted(candidateTurnId);
-    if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId) === true) return true;
     const attempt = candidateTurnId === opts.successorTurnId ? opts.successorDispatchAttempt : undefined;
+    const completed = isCompleted(candidateTurnId);
+    if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId, attempt) === true) return true;
     return defaultSuccessorRejectedOrFailed(ds, candidateTurnId, completed, attempt);
   };
 
@@ -602,7 +605,7 @@ export function hasSupersededSameConversationFollowUpWithStores(
   dataDir: string | undefined,
   turnId: string,
   opts: SupersededFollowUpCheckOptions & {
-    hasCompletedTurn?: (candidateTurnId: string) => boolean;
+    hasCompletedTurn?: (candidateTurnId: string, dispatchAttempt?: number) => boolean;
   } = {},
 ): boolean {
   const cardStore = dataDir ? new TurnReplyCardStore(dataDir) : undefined;
@@ -613,9 +616,8 @@ export function hasSupersededSameConversationFollowUpWithStores(
     }
     return latestLiveDispatchAttemptForTurn(ds, candidateTurnId);
   };
-  const readCard = (candidateTurnId: string) => {
+  const readCard = (candidateTurnId: string, dispatchAttempt: number | undefined = attemptForCandidate(candidateTurnId)) => {
     if (!cardStore) return undefined;
-    const dispatchAttempt = attemptForCandidate(candidateTurnId);
     try {
       return cardStore.read({
         larkAppId: ds.larkAppId,
@@ -627,19 +629,37 @@ export function hasSupersededSameConversationFollowUpWithStores(
       return undefined;
     }
   };
+  const hasNewerSettledAttempt = (candidateTurnId: string, attempt: number | undefined): boolean => {
+    if (!ds.settledInputTurns) return false;
+    const prefix = `${candidateTurnId}\0`;
+    const base = attempt ?? -1;
+    for (const key of ds.settledInputTurns.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const suffix = key.slice(prefix.length);
+      if (suffix === '') continue;
+      const num = Number(suffix);
+      if (Number.isFinite(num) && num > base) return true;
+    }
+    return false;
+  };
   const isCandidateCompleted = (candidateTurnId: string): boolean => {
-    if (opts.isSuccessorCompleted?.(candidateTurnId) === true) return true;
-    if (opts.hasCompletedTurn?.(candidateTurnId) === true) return true;
+    const dispatchAttempt = attemptForCandidate(candidateTurnId);
+    if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId, dispatchAttempt) === true) return false;
+    if (opts.isSuccessorCompleted?.(candidateTurnId, dispatchAttempt) === true) return true;
+    if (opts.hasCompletedTurn?.(candidateTurnId, dispatchAttempt) === true) return true;
     const lastTurn = ds.session.lastTurn;
-    if (lastTurn?.turnId === candidateTurnId && lastTurn.outcome === 'delivered') return true;
-    const card = readCard(candidateTurnId);
+    if (lastTurn?.turnId === candidateTurnId
+      && lastTurn.outcome === 'delivered'
+      && (dispatchAttempt === undefined || lastTurn.dispatchAttempt === dispatchAttempt)) {
+      return true;
+    }
+    const card = readCard(candidateTurnId, dispatchAttempt);
     if (card && (card.phase === 'completed'
       || (card.finalDelivered === true && card.failureFinal !== true)
       || card.externalFinal === true)) {
       return true;
     }
     if (sendLedger) {
-      const dispatchAttempt = attemptForCandidate(candidateTurnId);
       try {
         if (sendLedger.readFinalForAttempt({
           larkAppId: ds.larkAppId,
@@ -649,6 +669,35 @@ export function hasSupersededSameConversationFollowUpWithStores(
         })?.messageId) {
           return true;
         }
+        // When no specific dispatchAttempt was requested (e.g. post-restart or
+        // attempt-less terminal after `lastTurn` advanced), recognize a durable
+        // completed attempt in the session's send ledger only if that turn has
+        // no recorded failure/cancellation or newer unsettled/failed attempt.
+        if (dispatchAttempt === undefined
+          && ds.session.lastFailedTurn?.turnId !== candidateTurnId
+          && !ds.session.cancelledActivationTurnIds?.includes(candidateTurnId)) {
+          const finals = sendLedger.listFinalsForSession({
+            larkAppId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+          }).filter(rec => rec.turnId === candidateTurnId && !!rec.final?.messageId);
+          for (const rec of finals) {
+            if (hasNewerSettledAttempt(candidateTurnId, rec.dispatchAttempt)) continue;
+            const recCard = readCard(candidateTurnId, rec.dispatchAttempt);
+            if (recCard && (recCard.phase === 'failed' || recCard.phase === 'cancelled' || recCard.phase === 'ambiguous')
+              && !(recCard.finalDelivered === true && recCard.failureFinal !== true)
+              && recCard.externalFinal !== true) {
+              continue;
+            }
+            const nextAttempt = (rec.dispatchAttempt ?? -1) + 1;
+            const nextCard = readCard(candidateTurnId, nextAttempt);
+            if (nextCard && (nextCard.phase === 'failed' || nextCard.phase === 'cancelled' || nextCard.phase === 'ambiguous')
+              && !(nextCard.finalDelivered === true && nextCard.failureFinal !== true)
+              && nextCard.externalFinal !== true) {
+              continue;
+            }
+            return true;
+          }
+        }
       } catch { /* unreadable ledger */ }
     }
     return false;
@@ -656,14 +705,14 @@ export function hasSupersededSameConversationFollowUpWithStores(
   return hasSupersededSameConversationFollowUp(ds, turnId, {
     ...opts,
     isSuccessorCompleted: isCandidateCompleted,
-    isSuccessorRejectedOrFailed: candidateTurnId => {
-      if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId) === true) return true;
+    isSuccessorRejectedOrFailed: (candidateTurnId, attempt) => {
+      const effectiveAttempt = attempt ?? attemptForCandidate(candidateTurnId);
+      if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId, effectiveAttempt) === true) return true;
       if (isCandidateCompleted(candidateTurnId)) return false;
-      const effectiveAttempt = attemptForCandidate(candidateTurnId);
       if (effectiveAttempt === undefined && isActivelyRecoveringTurn(ds, candidateTurnId)) {
         return false;
       }
-      const card = readCard(candidateTurnId);
+      const card = readCard(candidateTurnId, effectiveAttempt);
       if (card && (card.phase === 'failed' || card.phase === 'cancelled' || card.phase === 'ambiguous')
         && !(card.finalDelivered === true && card.failureFinal !== true)
         && card.externalFinal !== true) {

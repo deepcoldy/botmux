@@ -25354,6 +25354,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
               sessionId,
               chatId,
               rootMessageId: lastInitConfig?.rootMessageId,
+              turnId: turn.replyAnchorTurnId,
             }, marker);
           }),
         };

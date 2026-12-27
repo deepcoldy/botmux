@@ -45,7 +45,9 @@ import {
   bridgeGateInputForTurn,
   bridgeSendMarkerCoversOwnThread,
   isFinalBridgeSendMarker,
+  shouldSuppressBridgeEmit,
 } from '../src/services/bridge-fallback-gate.js';
+import { latestTurnOutcomeStatus, recordTurnOutcome } from '../src/core/turn-outcome.js';
 import { resolvePassthroughCommands } from '../src/core/command-handler.js';
 import { classifySlash } from '../src/core/command-router.js';
 import { isLocalCliCommand } from '../src/core/passthrough-commands.js';
@@ -3681,9 +3683,16 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     await vi.advanceTimersByTimeAsync(10);
 
     // All 10 overdue WAL rows abandoned WITHOUT extra provider sends; tombstones persisted.
+    // Meanwhile, deferred never-sent #11 and #12 automatically drain once slots free up!
     const afterResume = sessionStore.getSessionFresh(ds2.session.sessionId)!;
     expect(afterResume.uncertainFailureCardTurnIds).toContain('om_p3a_1');
-    expect(server.attempts).toHaveLength(MAX_TURN_NOTICES);
+    expect(server.attempts.filter(a => a.turnId !== 'om_p3a_11' && a.turnId !== 'om_p3a_12')).toHaveLength(MAX_TURN_NOTICES);
+    for (const id of [11, 12] as const) {
+      const autoHits = server.delivered.filter(d => d.turnId === `om_p3a_${id}`);
+      expect(autoHits).toHaveLength(1);
+      expect(autoHits[0]?.target).toEqual({ mode: 'thread', rootMessageId: `om_p3a_root_${id}` });
+      expect(autoHits[0]?.replyContext).toMatchObject({ requesterOpenId: `ou_p3a_req_${id}`, sourceMessageId: `om_p3a_${id}`, inThread: true });
+    }
 
     // Historical replay of earliest #1 past 61m -> STILL delivered ONLY ONCE!
     w2.emit('message', {
@@ -3698,8 +3707,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     await vi.advanceTimersByTimeAsync(10);
     expect(server.delivered.filter(d => d.turnId === 'om_p3a_1')).toHaveLength(1);
 
-    // Backpressured #11 and #12 (never dialed before crash) now succeed once slots are released,
-    // preserving their original topics and private-reply recipients!
+    // Manual historical replay of already auto-drained #11 and #12 stays strictly idempotent (still 1 each)!
     for (const id of [11, 12] as const) {
       const h = makeHistoricalController(ds2, `om_p3a_${id}`);
       vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(h.controller as any);
@@ -4048,5 +4056,334 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     const afterRelease = addTurnNotice(terminalList, makeRec('p_fresh', { uncertain: true, offset: 20 }));
     expect(afterRelease).toHaveLength(1);
     expect(afterRelease[0]!.delivery.uuid).toBe('uuid_p_fresh');
+  });
+
+  it('R6521-1: online saturation of 10 hanging sends durably defers #11 and #12 and auto-delivers them once each after online release (no restart, no manual replay), stays strictly bounded, and never overwrites uncertain receipts', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T16:30:00.000Z'));
+    vi.spyOn(roleResolver, 'readRoleReplyPrivately').mockImplementation((_app, chatId) => chatId === 'oc_r6521_1');
+    sessionStore.init(APP_LEGACY);
+
+    const server = new SyntheticFeishuDedupeServer();
+    let armed = false;
+    let hangFirstTen = true;
+    const resolvers: Array<() => void> = [];
+
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || !turnId?.startsWith('om_r6521_1_')) return 'om_non_target';
+        if (hangFirstTen) {
+          await new Promise<void>(resolve => { resolvers.push(resolve); });
+        }
+        return server.post(Date.now(), {
+          uuid: opts?.uuid,
+          turnId,
+          target: opts?.replyTarget,
+          replyContext: opts?.replyContext,
+        });
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_r6521_1' });
+    for (let i = 1; i <= 12; i++) {
+      freezeTopicTurn(ds, `om_r6521_1_${i}`, `om_r6521_1_root_${i}`, `ou_r6521_req_${i}`);
+    }
+    sessionStore.updateSession(ds.session);
+
+    const w = bootSession(ds, 'om_r6521_1_1', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    armed = true;
+
+    // Fire 12 concurrent interrupted turns; first 10 hang in flight, #11 & #12 defer durably.
+    for (let i = 1; i <= 12; i++) {
+      w.emit('message', {
+        type: 'turn_terminal',
+        sessionId: ds.session.sessionId,
+        turnId: `om_r6521_1_${i}`,
+        status: 'ambiguous',
+        errorCode: 'grok_turn_cancelled',
+        supersededByLocal: true,
+      } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    }
+    // Duplicate IPC event for #11 while queued must NOT create a second deferred row.
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_r6521_1_11',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(resolvers).toHaveLength(MAX_TURN_NOTICES);
+    const duringLoad = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    expect(duringLoad.turnNotices?.map(n => n.turnId)).toHaveLength(MAX_TURN_NOTICES);
+    expect(duringLoad.turnNotices?.map(n => n.turnId)).toContain('om_r6521_1_1');
+    expect(duringLoad.deferredTurnNotices?.map(n => n.turnId)).toEqual(['om_r6521_1_11', 'om_r6521_1_12']);
+    expect(duringLoad.deferredTurnNotices?.every(n => n.delivery.uncertainSince === undefined)).toBe(true);
+
+    // Release first 10 online — NO restart, NO manual replay!
+    hangFirstTen = false;
+    for (const resolve of resolvers) resolve();
+    await vi.advanceTimersByTimeAsync(100);
+
+    for (const id of [11, 12] as const) {
+      const hits = server.delivered.filter(d => d.turnId === `om_r6521_1_${id}`);
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.target).toEqual({ mode: 'thread', rootMessageId: `om_r6521_1_root_${id}` });
+      expect(hits[0]?.replyContext).toMatchObject({ requesterOpenId: `ou_r6521_req_${id}`, sourceMessageId: `om_r6521_1_${id}`, inThread: true });
+    }
+    const afterDrain = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    expect(afterDrain.deferredTurnNotices).toBeUndefined();
+    expect(afterDrain.deliveredFailureCardTurnIds).toContain('om_r6521_1_11');
+    expect(afterDrain.deliveredFailureCardTurnIds).toContain('om_r6521_1_12');
+
+    // Bounded cap & uncertain-receipt safety: filling 10 uncertain WAL rows + 32 deferred rows rejects #33
+    // cleanly WITHOUT evicting or overwriting any of the 10 uncertain WAL rows!
+    const dsCap = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_r6521_cap' });
+    const now = Date.now();
+    dsCap.session.turnNotices = Array.from({ length: MAX_TURN_NOTICES }, (_, i) => ({
+      kind: 'turn_failure' as const,
+      turnId: `om_cap_u_${i}`,
+      msgType: 'interactive' as const,
+      content: '{}',
+      createdAt: now + i,
+      delivery: { state: 'pending' as const, attempts: 0, uuid: `sf_cap_u_${i}`, uncertainSince: now + i, nextAttemptAt: now + 30_000 },
+    }));
+    dsCap.session.deferredTurnNotices = Array.from({ length: 32 }, (_, i) => ({
+      kind: 'turn_failure' as const,
+      turnId: `om_cap_d_${i}`,
+      msgType: 'interactive' as const,
+      content: '{}',
+      createdAt: now + i,
+      delivery: { state: 'pending' as const, attempts: 0, uuid: `sf_cap_d_${i}`, nextAttemptAt: now },
+    }));
+    freezeTopicTurn(dsCap, 'om_cap_overflow', 'om_cap_root_ovf', 'ou_user_a');
+    sessionStore.updateSession(dsCap.session);
+    const wCap = bootSession(dsCap, 'om_cap_u_0', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+
+    wCap.emit('message', {
+      type: 'turn_terminal',
+      sessionId: dsCap.session.sessionId,
+      turnId: 'om_cap_overflow',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    const afterCap = sessionStore.getSessionFresh(dsCap.session.sessionId)!;
+    expect(afterCap.turnNotices?.map(n => n.turnId)).toContain('om_cap_u_0');
+    expect(afterCap.turnNotices).toHaveLength(MAX_TURN_NOTICES);
+    expect(afterCap.deferredTurnNotices).toHaveLength(32);
+    expect(afterCap.deferredTurnNotices?.map(n => n.turnId)).not.toContain('om_cap_overflow');
+  });
+
+  it('R6521-2: rootless or chat-top-level (oc_) current_session_send cannot be borrowed for a rooted topic (with same-root, other-root, valid top-level, and legacy/same-turn controls)', () => {
+    const rootedTurn = {
+      sessionId: 'sid_r6521_2',
+      chatId: 'oc_probe',
+      rootMessageId: 'om_topic_b',
+      turnId: 'om_topic_b',
+      markTimeMs: 100,
+      isLocal: false,
+      supersededTurns: [{ turnId: 'om_topic_a' }],
+      terminalStatus: 'completed' as const,
+      finalText: '',
+    };
+    const basePred = {
+      sessionId: 'sid_r6521_2',
+      turnId: 'om_topic_a',
+      messageId: 'om_pred_final',
+      sentAtMs: 150,
+      deliveryKind: 'current_session_send' as const,
+      responseKind: 'final' as const,
+      targetChatId: 'oc_probe',
+    };
+
+    // 1. Chat-top-level (`oc_probe`) & rootless (`undefined`) predecessor markers MUST be rejected!
+    const topLevelPred = { ...basePred, targetRootMessageId: 'oc_probe' };
+    const rootlessPred = { ...basePred };
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, topLevelPred)).toBe(false);
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, rootlessPred)).toBe(false);
+    expect(bridgeSendMarkerCoversOwnThread({ sessionId: 'sid_r6521_2', chatId: 'oc_probe', rootMessageId: 'om_topic_b' }, topLevelPred)).toBe(false);
+    expect(bridgeSendMarkerCoversOwnThread({ sessionId: 'sid_r6521_2', chatId: 'oc_probe', rootMessageId: 'om_topic_b' }, rootlessPred)).toBe(false);
+    expect(attributableSupersededFinalMarkers(rootedTurn, undefined, [topLevelPred, rootlessPred])).toHaveLength(0);
+    expect(shouldSuppressBridgeEmit({ ...rootedTurn, finalText: '已通过 botmux 发出最终结论。' }, undefined, [topLevelPred, rootlessPred], false)).toBe(false);
+
+    // 2. Different topic root (`om_topic_a`) -> rejected!
+    const otherRootPred = { ...basePred, targetRootMessageId: 'om_topic_a' };
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, otherRootPred)).toBe(false);
+    expect(attributableSupersededFinalMarkers(rootedTurn, undefined, [otherRootPred])).toHaveLength(0);
+
+    // 3. Same topic root (`om_topic_b`) -> accepted!
+    const sameRootPred = { ...basePred, targetRootMessageId: 'om_topic_b' };
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, sameRootPred)).toBe(true);
+    expect(attributableSupersededFinalMarkers(rootedTurn, undefined, [sameRootPred])).toHaveLength(1);
+
+    // 4. Valid top-level session/turn (`rootMessageId: 'oc_probe'` or `undefined`) -> accepted!
+    const topLevelTurn = { ...rootedTurn, rootMessageId: 'oc_probe' };
+    expect(bridgeSendMarkerCoversOwnThread(topLevelTurn, topLevelPred)).toBe(true);
+    expect(bridgeSendMarkerCoversOwnThread(topLevelTurn, rootlessPred)).toBe(true);
+    expect(bridgeSendMarkerCoversOwnThread({ ...rootedTurn, rootMessageId: undefined }, rootlessPred)).toBe(true);
+
+    // 5. Legacy / existing behavior controls:
+    //    - Legacy marker without `deliveryKind` retains credit.
+    //    - Same-turn own receipt (`marker.turnId === turn.turnId`) omitting `targetRootMessageId` retains credit,
+    //      while explicit top-level `oc_probe` on a rooted turn still fails closed!
+    const legacyPred = { ...basePred, deliveryKind: undefined };
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, legacyPred)).toBe(true);
+    const ownRootless = { ...basePred, turnId: 'om_topic_b' };
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, ownRootless)).toBe(true);
+    expect(bridgeSendMarkerCoversOwnThread(rootedTurn, { ...ownRootless, targetRootMessageId: 'oc_probe' })).toBe(false);
+  });
+
+  it('R6521-3: completed attemptful same-topic successor stays recognized after lastTurn advances (in-memory & post-restart), while strictly rejecting failed, wrong-attempt, and other-topic successors', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T17:00:00.000Z'));
+    sessionStore.init(APP_LEGACY);
+
+    const posted: Array<{ turnId?: string; target?: any }> = [];
+    let armed = false;
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || !turnId?.startsWith('om_r6521_3_')) return 'om_non_target';
+        posted.push({ turnId, target: opts?.replyTarget });
+        return `om_card_${posted.length}`;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_r6521_3' });
+    freezeTopicTurn(ds, 'om_r6521_3_a', 'om_r6521_3_root_a', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_r6521_3_b', 'om_r6521_3_root_a', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_r6521_3_a_fail', 'om_r6521_3_root_a', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_r6521_3_b_fail', 'om_r6521_3_root_a', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_r6521_3_a_other', 'om_r6521_3_root_a', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_r6521_3_b_other', 'om_r6521_3_root_b', 'ou_user_b');
+    freezeTopicTurn(ds, 'om_r6521_3_c', 'om_r6521_3_root_c', 'ou_user_c');
+    sessionStore.updateSession(ds.session);
+
+    const w = bootSession(ds, 'om_r6521_3_a', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+
+    // 1. Positive case: same-topic B completes at dispatchAttempt=1, TurnSendLedger persists final,
+    //    then lastTurn advances to unrelated C (no_output).
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute(
+      { larkAppId: APP_LEGACY, sessionId: ds.session.sessionId, turnId: 'om_r6521_3_b', dispatchAttempt: 1 },
+      'final', 'fp-r6521-b1', async () => 'om_r6521_b1_final',
+    );
+    await recordTurnOutcome(ds, { turnId: 'om_r6521_3_b', dispatchAttempt: 1, status: 'completed' }, {
+      isFinalDelivered: () => true, dataDir,
+    });
+    ds.session.lastTurn = { turnId: 'om_r6521_3_c', outcome: 'no_output', at: Date.now() + 100 };
+    sessionStore.updateSession(ds.session);
+
+    const outcomeCallbacks = {
+      hasCompletedTurn: (id: string, attempt?: number) => latestTurnOutcomeStatus(ds, id, attempt) === 'completed',
+      isSuccessorRejectedOrFailed: (id: string, attempt?: number) => {
+        const status = latestTurnOutcomeStatus(ds, id, attempt);
+        return status !== undefined && status !== 'completed';
+      },
+    };
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_r6521_3_a', {
+      successorTurnId: 'om_r6521_3_b',
+      ...outcomeCallbacks,
+    })).toBe(true);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_r6521_3_a', {
+      successorTurnId: 'om_r6521_3_b',
+      successorDispatchAttempt: 1,
+      ...outcomeCallbacks,
+    })).toBe(true);
+
+    // Real worker-pool turn_terminal for A with supersededByTurnId='om_r6521_3_b' stays silent!
+    armed = true;
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_r6521_3_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByTurnId: 'om_r6521_3_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(posted.filter(p => p.turnId === 'om_r6521_3_a')).toHaveLength(0);
+
+    // Post-restart (fresh DaemonSession with empty in-memory terminalStatuses) STILL recognizes B via TurnSendLedger!
+    const dsRestarted = { ...ds, session: structuredClone(ds.session) } as DaemonSession;
+    expect(latestTurnOutcomeStatus(dsRestarted, 'om_r6521_3_b')).toBeUndefined();
+    expect(hasSupersededSameConversationFollowUpWithStores(dsRestarted, dataDir, 'om_r6521_3_a', {
+      successorTurnId: 'om_r6521_3_b',
+      historical: true,
+    })).toBe(true);
+
+    // 2. Strict negative control — OTHER ATTEMPT: asking for attempt 2 (or 0) when only attempt 1 completed MUST be false!
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_r6521_3_a', {
+      successorTurnId: 'om_r6521_3_b',
+      successorDispatchAttempt: 2,
+      ...outcomeCallbacks,
+    })).toBe(false);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_r6521_3_a', {
+      successorTurnId: 'om_r6521_3_b',
+      successorDispatchAttempt: 0,
+      ...outcomeCallbacks,
+    })).toBe(false);
+
+    // 3. Strict negative control — FAILED successor (even if an older attempt 0 had a ledger final!):
+    await ledger.execute(
+      { larkAppId: APP_LEGACY, sessionId: ds.session.sessionId, turnId: 'om_r6521_3_b_fail', dispatchAttempt: 0 },
+      'final', 'fp-r6521-bf0', async () => 'om_r6521_bf0_final',
+    );
+    await recordTurnOutcome(ds, { turnId: 'om_r6521_3_b_fail', dispatchAttempt: 1, status: 'failed', errorCode: 'provider_error' }, {
+      isFinalDelivered: () => false, dataDir,
+    });
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_r6521_3_a_fail', {
+      successorTurnId: 'om_r6521_3_b_fail',
+      ...outcomeCallbacks,
+    })).toBe(false);
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_r6521_3_a_fail',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByTurnId: 'om_r6521_3_b_fail',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(posted.filter(p => p.turnId === 'om_r6521_3_a_fail')).toHaveLength(1);
+
+    // 4. Strict negative control — OTHER TOPIC: completed attemptful successor in Topic B MUST NOT silence Topic A!
+    await ledger.execute(
+      { larkAppId: APP_LEGACY, sessionId: ds.session.sessionId, turnId: 'om_r6521_3_b_other', dispatchAttempt: 1 },
+      'final', 'fp-r6521-bo1', async () => 'om_r6521_bo1_final',
+    );
+    await recordTurnOutcome(ds, { turnId: 'om_r6521_3_b_other', dispatchAttempt: 1, status: 'completed' }, {
+      isFinalDelivered: () => true, dataDir,
+    });
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_r6521_3_a_other', {
+      successorTurnId: 'om_r6521_3_b_other',
+      ...outcomeCallbacks,
+    })).toBe(false);
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_r6521_3_a_other',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByTurnId: 'om_r6521_3_b_other',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    const otherTopicPosts = posted.filter(p => p.turnId === 'om_r6521_3_a_other');
+    expect(otherTopicPosts).toHaveLength(1);
+    expect(otherTopicPosts[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_r6521_3_root_a' });
   });
 });
