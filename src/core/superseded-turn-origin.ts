@@ -7,7 +7,11 @@
  * actually has a live or completed follow-up. Otherwise A must finalize at its
  * own original reply location without cross-topic content forwarding.
  */
-import type { CodexAppDispatchLedgerEntry, FrozenSessionReplyTarget } from '../types.js';
+import type {
+  CodexAppDispatchLedgerEntry,
+  FrozenSessionReplyContext,
+  FrozenSessionReplyTarget,
+} from '../types.js';
 import type { CodexAppSteerPolicy } from '../utils/codex-app-steerable.js';
 import { TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
@@ -240,6 +244,49 @@ export function frozenReplyTargetForTurnOrigin(
     return { ...ctx.target };
   }
   return undefined;
+}
+
+/** Freeze Turn A's original reply context (topic target + authenticated private-reply
+ *  requester, excluding any third-party quoted author) so outbox retries keep the
+ *  exact original recipient and destination even after bounded reply indexes prune
+ *  `turnId`. */
+export function frozenReplyContextForTurnOrigin(
+  ds: Pick<DaemonSession, 'scope' | 'session'>,
+  turnId: string | undefined,
+): FrozenSessionReplyContext | undefined {
+  if (!turnId) return undefined;
+  const ctx = ds.session.turnReplyContexts?.[turnId];
+  const replyTargetEntry = ds.session.replyTargets?.[turnId];
+  const originTarget = frozenReplyTargetForTurnOrigin(ds, turnId);
+  const target: FrozenSessionReplyTarget | undefined = originTarget
+    ?? ctx?.target
+    ?? (ds.scope === 'thread' && ds.session.rootMessageId
+      ? { mode: 'thread', rootMessageId: ds.session.rootMessageId }
+      : undefined);
+  const requesterOpenId = ctx?.requesterOpenId ?? replyTargetEntry?.senderOpenId;
+  if (!target || (!ctx && !requesterOpenId)) return undefined;
+  const requesterIsBot = ctx?.requesterIsBot
+    ?? (requesterOpenId
+      ? replyTargetEntry?.participants?.find(p => p.openId === requesterOpenId)?.isBot
+      : undefined);
+  const isForeignQuote = ctx?.quoteTargetId !== undefined
+    && ctx.quoteTargetId !== turnId
+    && (ctx.sourceMessageId === undefined || ctx.quoteTargetId !== ctx.sourceMessageId);
+  return {
+    target: { ...target },
+    ...(requesterOpenId ? { requesterOpenId } : {}),
+    ...(requesterIsBot !== undefined ? { requesterIsBot } : {}),
+    ...(ctx?.sourceMessageId ? { sourceMessageId: ctx.sourceMessageId } : {}),
+    ...(ctx?.quoteTargetId ? { quoteTargetId: ctx.quoteTargetId } : {}),
+    ...(!isForeignQuote && ctx?.replyTargetSenderOpenId
+      ? { replyTargetSenderOpenId: ctx.replyTargetSenderOpenId }
+      : {}),
+    ...(!isForeignQuote && ctx?.replyTargetSenderIsBot !== undefined
+      ? { replyTargetSenderIsBot: ctx.replyTargetSenderIsBot }
+      : {}),
+    ...(ctx?.crossChatOrigin ? { crossChatOrigin: { ...ctx.crossChatOrigin } } : {}),
+    ...(ctx?.inThread !== undefined ? { inThread: ctx.inThread } : {}),
+  };
 }
 
 function defaultSuccessorRejectedOrFailed(

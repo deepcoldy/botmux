@@ -24,7 +24,7 @@
  * worker-pool.ts and the retry dispatch in core/ordinary-recovery-retry.ts.
  */
 import { randomUUID } from 'node:crypto';
-import type { FrozenSessionReplyTarget, TrustedCaller } from '../types.js';
+import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, TrustedCaller } from '../types.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import {
@@ -427,6 +427,10 @@ export interface TurnNoticeRecord {
   /** Original reply destination frozen at the first send so outbox retries
    *  preserve the originating topic even after bounded reply indexes evict `turnId`. */
   replyTarget?: FrozenSessionReplyTarget;
+  /** Original reply context (including private-reply requester) frozen at the
+   *  first send so outbox retries preserve the originating recipient even after
+   *  bounded reply indexes prune `turnId`. */
+  replyContext?: FrozenSessionReplyContext;
   msgType: 'interactive' | 'text';
   content: string;
   createdAt: number;
@@ -553,6 +557,19 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
     }
   }
 
+  /** Run a caller-managed initial send while holding the in-flight lock so a
+   *  concurrent `resume()` call cannot overlap it on the same notice key. */
+  async runExclusive<T>(hostKey: string, recordKey: string, work: () => Promise<T>): Promise<T> {
+    const key = this.keyOf(hostKey, recordKey);
+    this.clearTimer(hostKey, recordKey);
+    this.inFlight.add(key);
+    try {
+      return await work();
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
   private keyOf(hostKey: string, logicalTurnId: string): string {
     return `${hostKey}\u0000${logicalTurnId}`;
   }
@@ -613,23 +630,53 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
     if (!host.canDeliver()) return;
     this.inFlight.add(key);
     try {
+      const priorUncertainSince = record.delivery.uncertainSince;
+      const attemptStartedAt = this.now();
+      // Write-ahead durability: persist `uncertainSince` BEFORE dialing Feishu.
+      // If this attempt lands on Feishu and the process crashes or receipt
+      // persistence fails, recovery sees `uncertainSince` on disk and refuses to
+      // re-send after Feishu's UUID de-duplication window closes (e.g. +56m).
+      // If pre-send persistence itself fails, abort without dialing Feishu.
+      let armedRecord: TRecord | undefined;
+      try {
+        armedRecord = host.update(logicalTurnId, entry => {
+          if (entry.delivery.state !== 'pending') return;
+          if (entry.delivery.uncertainSince === undefined) {
+            entry.delivery.uncertainSince = attemptStartedAt;
+          }
+        });
+      } catch (error) {
+        const delayMs = recoveryNoticeRetryDelayMs(record.delivery.attempts + 1);
+        this.deps.log?.('error', `recovery notice ${logicalTurnId.slice(0, 16)}: pre-send persist failed `
+          + `(${errorText(error)}); delaying retry by ${Math.round(delayMs / 1000)}s`);
+        this.arm(host, logicalTurnId, delayMs);
+        return;
+      }
+      if (!armedRecord || armedRecord.delivery.state !== 'pending') return;
+
       let messageId: string | undefined;
       try {
-        messageId = await host.send(record);
+        messageId = await host.send(armedRecord);
       } catch (error) {
+        const neverLanded = recoveryNoticeSendNeverLanded(error)
+          || ((error as { code?: unknown } | null | undefined)?.code === 'TOPIC_SEND_CHECK_FAILED');
         if (this.deps.retryable && !this.deps.retryable(error)) {
+          const definiteNoLand = neverLanded || !recoveryNoticeSendOutcomeUnknown(error);
           this.safeUpdate(host, logicalTurnId, entry => {
             if (entry.delivery.state !== 'pending') return;
             entry.delivery.state = 'abandoned';
             entry.delivery.attempts += 1;
             entry.delivery.lastError = errorText(error);
+            if (definiteNoLand) {
+              if (priorUncertainSince === undefined) delete entry.delivery.uncertainSince;
+              else entry.delivery.uncertainSince = priorUncertainSince;
+            }
           });
           this.deps.log?.('warn', `recovery notice ${logicalTurnId.slice(0, 16)} abandoned: `
             + `the failure is not retryable (${errorText(error)})`);
           return;
         }
         const failedAt = this.now();
-        const uncertain = !recoveryNoticeSendNeverLanded(error);
         const planDelay = (attempts: number, since: number | undefined): number => {
           const delay = recoveryNoticeRetryDelayMs(attempts);
           // Keep one last try inside the de-duplication window.
@@ -637,17 +684,21 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
           const windowLeft = since + RECOVERY_NOTICE_UUID_WINDOW_MS - failedAt;
           return windowLeft > 0 ? Math.min(delay, windowLeft) : delay;
         };
+        const nextUncertainSince = neverLanded
+          ? priorUncertainSince
+          : (priorUncertainSince ?? attemptStartedAt);
         let delayMs = 0;
         this.safeUpdate(host, logicalTurnId, entry => {
           if (entry.delivery.state !== 'pending') return;
           entry.delivery.attempts += 1;
           entry.delivery.lastError = errorText(error);
-          if (uncertain && entry.delivery.uncertainSince === undefined) entry.delivery.uncertainSince = failedAt;
+          if (nextUncertainSince === undefined) delete entry.delivery.uncertainSince;
+          else entry.delivery.uncertainSince = nextUncertainSince;
           delayMs = planDelay(entry.delivery.attempts, entry.delivery.uncertainSince);
           entry.delivery.nextAttemptAt = failedAt + delayMs;
         });
         if (delayMs === 0) {
-          delayMs = planDelay(record.delivery.attempts + 1, record.delivery.uncertainSince ?? (uncertain ? failedAt : undefined));
+          delayMs = planDelay(record.delivery.attempts + 1, nextUncertainSince);
         }
         this.deps.log?.('warn', `recovery notice ${logicalTurnId.slice(0, 16)} not delivered `
           + `(${errorText(error)}); retrying in ${Math.round(delayMs / 1000)}s`);
@@ -661,6 +712,8 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
         entry.delivery.deliveredAt = deliveredAt;
         entry.delivery.nextAttemptAt = undefined;
         entry.delivery.lastError = undefined;
+        if (priorUncertainSince === undefined) delete entry.delivery.uncertainSince;
+        else entry.delivery.uncertainSince = priorUncertainSince;
         if (messageId) entry.delivery.messageId = messageId;
       });
       this.deps.log?.('info', `recovery notice ${logicalTurnId.slice(0, 16)} delivered`);

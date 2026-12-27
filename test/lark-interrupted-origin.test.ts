@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -55,6 +55,11 @@ import {
   resolveRotationSupersededMeta,
   rotationReasonMatchesCommandKind,
 } from '../src/services/rotation-command-origin.js';
+import {
+  RecoveryNoticeOutbox,
+  type RecoveryNoticeHost,
+  type TurnNoticeRecord,
+} from '../src/services/ordinary-recovery-notice.js';
 import { resetPiPendingTurnState, decidePiSessionRotation, piSessionIdFromPath } from '../src/services/pi-transcript.js';
 import { decideAntigravityNotifyAction } from '../src/services/antigravity-bridge-decision.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
@@ -2711,5 +2716,533 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
       mode: 'thread',
       rootMessageId: 'om_s5_root_a',
     });
+  });
+});
+
+describe('crash-safe pre-send WAL & restart idempotency for legacy interruption reminders (Round 2)', () => {
+  const FEISHU_DEDUPE_TTL_MS = 60 * 60 * 1000;
+
+  class SyntheticFeishuDedupeServer {
+    private readonly dedupe = new Map<string, { messageId: string; atMs: number }>();
+    public readonly delivered: Array<{
+      messageId: string;
+      uuid?: string;
+      turnId?: string;
+      target?: FrozenSessionReplyTarget;
+      replyContext?: any;
+      atMs: number;
+    }> = [];
+    public readonly attempts: Array<{
+      uuid?: string;
+      turnId?: string;
+      target?: FrozenSessionReplyTarget;
+      replyContext?: any;
+      atMs: number;
+    }> = [];
+
+    post(nowMs: number, req: { uuid?: string; turnId?: string; target?: FrozenSessionReplyTarget; replyContext?: any }): string {
+      this.attempts.push({ ...req, atMs: nowMs });
+      if (req.uuid) {
+        const existing = this.dedupe.get(req.uuid);
+        if (existing && nowMs - existing.atMs < FEISHU_DEDUPE_TTL_MS) {
+          return existing.messageId;
+        }
+      }
+      const messageId = `om_feishu_wal_${this.delivered.length + 1}`;
+      this.delivered.push({ messageId, ...req, atMs: nowMs });
+      if (req.uuid) {
+        this.dedupe.set(req.uuid, { messageId, atMs: nowMs });
+      }
+      return messageId;
+    }
+  }
+
+  function snapshotSqlite(appId: string, tag: string): string {
+    const base = join(dataDir, 'session-stores', appId, 'sessions.db');
+    const dst = join(dataDir, `sessions-wal-${tag}.db`);
+    copyFileSync(base, dst);
+    if (existsSync(`${base}-wal`)) copyFileSync(`${base}-wal`, `${dst}-wal`);
+    if (existsSync(`${base}-shm`)) copyFileSync(`${base}-shm`, `${dst}-shm`);
+    return dst;
+  }
+
+  function restoreSqliteSnapshot(appId: string, snapBase: string): void {
+    const base = join(dataDir, 'session-stores', appId, 'sessions.db');
+    copyFileSync(snapBase, base);
+    if (existsSync(`${snapBase}-wal`)) copyFileSync(`${snapBase}-wal`, `${base}-wal`);
+    else rmSync(`${base}-wal`, { force: true });
+    if (existsSync(`${snapBase}-shm`)) copyFileSync(`${snapBase}-shm`, `${base}-shm`);
+    else rmSync(`${base}-shm`, { force: true });
+    sessionStore.init(appId);
+  }
+
+  function restoreDaemonSession(dsPrev: DaemonSession, persisted: ReturnType<typeof sessionStore.getSession>): DaemonSession {
+    sessions.delete(activeSessionKey(dsPrev));
+    const dsNext = {
+      larkAppId: dsPrev.larkAppId,
+      session: structuredClone(persisted!),
+      worker: null,
+      workerGeneration: (dsPrev.workerGeneration ?? 1) + 1,
+      chatId: persisted!.chatId,
+      chatType: 'group',
+      scope: dsPrev.scope,
+      workerPort: null,
+      workerToken: null,
+      hasHistory: true,
+      lastScreenStatus: 'idle',
+      spawnedAt: Date.now(),
+      lastMessageAt: Date.now(),
+      acceptedInputTurns: new Map(),
+      settledInputTurns: new Map(),
+    } as unknown as DaemonSession;
+    dsNext.session.status = 'active';
+    sessions.set(activeSessionKey(dsNext), dsNext);
+    return dsNext;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('R1: direct send lands on Feishu but receipt persistence fails -> Process 2 historical replay (inside 55m and past 56m + compaction) never posts a duplicate card', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T08:00:00.000Z'));
+    sessionStore.init(APP_LEGACY);
+
+    const server = new SyntheticFeishuDedupeServer();
+    let armed = false;
+    let preReceiptSnap = '';
+
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || turnId !== 'om_wal_r1_a') return 'om_non_target';
+        const msgId = server.post(Date.now(), {
+          uuid: opts?.uuid,
+          turnId,
+          target: opts?.replyTarget,
+          replyContext: opts?.replyContext,
+        });
+        // Capture exact SQLite state right as Feishu returns HTTP 200 (before receipt write lands).
+        if (!preReceiptSnap) preReceiptSnap = snapshotSqlite(APP_LEGACY, 'r1');
+        return msgId;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds1 = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_wal_r1' });
+    freezeTopicTurn(ds1, 'om_wal_r1_a', 'om_wal_r1_root_a', 'ou_user_a');
+    const w1 = bootSession(ds1, 'om_wal_r1_a', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    armed = true;
+
+    w1.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds1.session.sessionId,
+      turnId: 'om_wal_r1_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(server.delivered).toHaveLength(1);
+    const firstUuid = server.delivered[0]!.uuid;
+    expect(firstUuid).toMatch(/^sf_[0-9a-f]{32}$/);
+
+    // Verify pre-send WAL was already durably persisted BEFORE HTTP 200 returned!
+    restoreSqliteSnapshot(APP_LEGACY, preReceiptSnap);
+    const preReceiptRow = sessionStore.getSession(ds1.session.sessionId)!;
+    expect(preReceiptRow.deliveredFailureCardTurnIds).toBeUndefined();
+    expect(preReceiptRow.turnNotices).toHaveLength(1);
+    expect(preReceiptRow.turnNotices![0]).toMatchObject({
+      kind: 'turn_failure',
+      turnId: 'om_wal_r1_a',
+      replyTarget: { mode: 'thread', rootMessageId: 'om_wal_r1_root_a' },
+      delivery: { state: 'pending', uuid: firstUuid },
+    });
+    expect(preReceiptRow.turnNotices![0]!.delivery.uncertainSince).toEqual(expect.any(Number));
+
+    // Sub-case A: Process 2 restarts 2 minutes later (inside Feishu's 55m dedupe window).
+    // Worker boot automatically resumes turnNotices, reconciling with the SAME UUID -> Feishu dedupes (still 1 card!),
+    // and historical replay must NOT spawn any additional send!
+    ds1.session.status = 'closed' as any;
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    const ds2 = restoreDaemonSession(ds1, preReceiptRow);
+    const { controller: ctrl2, context: ctx2 } = makeHistoricalController(ds2, 'om_wal_r1_a');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(ctrl2 as any);
+    const w2 = bootSession(ds2, 'om_wal_r1_b', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(server.delivered).toHaveLength(1);
+    expect(server.attempts).toHaveLength(2);
+    expect(server.attempts[1]!.uuid).toBe(firstUuid);
+    expect(server.attempts[1]!.target).toEqual({ mode: 'thread', rootMessageId: 'om_wal_r1_root_a' });
+    expect(sessionStore.getSession(ds2.session.sessionId)?.deliveredFailureCardTurnIds).toContain('om_wal_r1_a');
+
+    w2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_wal_r1_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: ctx2,
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(server.delivered).toHaveLength(1);
+    expect(server.attempts).toHaveLength(2);
+
+    // Sub-case B: Process 3 restores from the exact same pre-receipt crash snapshot AFTER 56 minutes (> 55m window).
+    // Outbox must abandon WITHOUT calling Feishu, record uncertainFailureCardTurnIds, and historical replay
+    // (even after 12 later notices compact turnNotices) must NEVER post a 2nd card!
+    ds2.session.status = 'closed' as any;
+    await vi.advanceTimersByTimeAsync(55 * 60_000); // total elapsed since t0 = 57m > 55m
+    restoreSqliteSnapshot(APP_LEGACY, preReceiptSnap);
+    const ds3 = restoreDaemonSession(ds2, sessionStore.getSession(ds1.session.sessionId)!);
+    const { controller: ctrl3, context: ctx3 } = makeHistoricalController(ds3, 'om_wal_r1_a');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(ctrl3 as any);
+    const w3 = bootSession(ds3, 'om_wal_r1_c', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+
+    const attemptsBeforeP3 = server.attempts.length;
+    resumeTurnNotices(ds3);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.attempts).toHaveLength(attemptsBeforeP3); // zero sends past 55m!
+    expect(server.delivered).toHaveLength(1);
+    const afterAbandon = sessionStore.getSession(ds3.session.sessionId)!;
+    expect(afterAbandon.uncertainFailureCardTurnIds).toContain('om_wal_r1_a');
+    expect(afterAbandon.turnNotices?.[0]?.delivery.state).toBe('abandoned');
+
+    // Even after turnNotices is cleared/compacted by later notices, uncertainFailureCardTurnIds blocks replay!
+    ds3.session.turnNotices = [];
+    sessionStore.updateSession(ds3.session);
+    w3.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds3.session.sessionId,
+      turnId: 'om_wal_r1_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: ctx3,
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(server.attempts).toHaveLength(attemptsBeforeP3);
+    expect(server.delivered).toHaveLength(1);
+  });
+
+  it('R2: attempt 1 definitely never landed (ENOTFOUND), attempt 2 lands on Feishu but receipt persist fails -> Process 2 at +56m refuses to re-send (with 90m pure-DNS control)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T09:00:00.000Z'));
+    sessionStore.init(APP_LEGACY);
+
+    const server = new SyntheticFeishuDedupeServer();
+    let attemptCount = 0;
+    let preReceiptSnap = '';
+    let armed = false;
+
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || turnId !== 'om_wal_r2_a') return 'om_non_target';
+        attemptCount += 1;
+        if (attemptCount === 1) {
+          throw Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+        }
+        const msgId = server.post(Date.now(), {
+          uuid: opts?.uuid,
+          turnId,
+          target: opts?.replyTarget,
+          replyContext: opts?.replyContext,
+        });
+        if (attemptCount === 2) preReceiptSnap = snapshotSqlite(APP_LEGACY, 'r2');
+        return msgId;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds1 = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_wal_r2' });
+    freezeTopicTurn(ds1, 'om_wal_r2_a', 'om_wal_r2_root_a', 'ou_user_a');
+    const w1 = bootSession(ds1, 'om_wal_r2_a', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    armed = true;
+
+    // Attempt 1 (t=0): definite DNS failure -> never landed -> uncertainSince MUST be cleared!
+    w1.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds1.session.sessionId,
+      turnId: 'om_wal_r2_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attemptCount).toBe(1);
+    expect(server.delivered).toHaveLength(0);
+    const afterDnsRow = sessionStore.getSession(ds1.session.sessionId)!;
+    expect(afterDnsRow.turnNotices?.[0]?.delivery.state).toBe('pending');
+    expect(afterDnsRow.turnNotices?.[0]?.delivery.uncertainSince).toBeUndefined();
+
+    // Attempt 2 (t=+31s): pre-send WAL writes uncertainSince BEFORE dialing Feishu -> Feishu delivers ->
+    // Process 1 crashes before receipt write lands.
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(attemptCount).toBe(2);
+    expect(server.delivered).toHaveLength(1);
+    expect(preReceiptSnap).toBeTruthy();
+
+    ds1.session.status = 'closed' as any;
+    sessions.delete(activeSessionKey(ds1));
+
+    // Advance 61 minutes (exceeds both 55m dedupe safety margin and Feishu's 60m UUID cache!).
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    restoreSqliteSnapshot(APP_LEGACY, preReceiptSnap);
+    const preReceiptRow = sessionStore.getSession(ds1.session.sessionId)!;
+    expect(preReceiptRow.turnNotices?.[0]?.delivery.uncertainSince).toEqual(expect.any(Number));
+
+    const ds2 = restoreDaemonSession(ds1, preReceiptRow);
+    const { controller: ctrl2, context: ctx2 } = makeHistoricalController(ds2, 'om_wal_r2_a');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(ctrl2 as any);
+    const w2 = bootSession(ds2, 'om_wal_r2_b', 'grok', { commitFirstTurn: false });
+    resumeTurnNotices(ds2);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    // Zero additional HTTP sends; Feishu delivered count stays 1!
+    expect(server.attempts).toHaveLength(1);
+    expect(server.delivered).toHaveLength(1);
+    expect(sessionStore.getSession(ds2.session.sessionId)?.uncertainFailureCardTurnIds).toContain('om_wal_r2_a');
+
+    // Historical replay after abandonment also stays silent (no 2nd card).
+    w2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_wal_r2_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: ctx2,
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(server.attempts).toHaveLength(1);
+    expect(server.delivered).toHaveLength(1);
+
+    // Control: pure definite never-landed DNS outage lasting 90 minutes MUST NOT be swallowed!
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(undefined);
+    const dnsOutageStart = Date.now();
+    const dnsOutageUntil = dnsOutageStart + 90 * 60_000;
+    const dnsServer = new SyntheticFeishuDedupeServer();
+    let dnsArmed = false;
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!dnsArmed || turnId !== 'om_wal_dns90') return 'om_non_target';
+        if (Date.now() < dnsOutageUntil) {
+          throw Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+        }
+        return dnsServer.post(Date.now(), { uuid: opts?.uuid, turnId, target: opts?.replyTarget, replyContext: opts?.replyContext });
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const dsDns = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_wal_dns90' });
+    freezeTopicTurn(dsDns, 'om_wal_dns90', 'om_wal_dns90_root', 'ou_user_a');
+    const wDns = bootSession(dsDns, 'om_wal_dns90', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    dnsArmed = true;
+
+    wDns.emit('message', {
+      type: 'turn_terminal',
+      sessionId: dsDns.session.sessionId,
+      turnId: 'om_wal_dns90',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dnsServer.delivered).toHaveLength(0);
+
+    // Step past 90-minute DNS outage: safe retries continue past 55m and deliver once DNS recovers!
+    for (let m = 0; m < 105; m++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(dnsServer.delivered).toHaveLength(1);
+    expect(dnsServer.delivered[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_wal_dns90_root' });
+    expect(sessionStore.getSession(dsDns.session.sessionId)?.deliveredFailureCardTurnIds).toContain('om_wal_dns90');
+  });
+
+  it('R3: privateReply outbox retry preserves frozen original recipient (without quoted author) after index pruning, and explicit non-retryable rejection cleans WAL cleanly', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T10:00:00.000Z'));
+    vi.spyOn(roleResolver, 'readRoleReplyPrivately').mockImplementation((_app, chatId) => chatId === 'oc_wal_r3_priv');
+
+    const server = new SyntheticFeishuDedupeServer();
+    let mode: 'none' | 'dns' | 'audit400' = 'none';
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (turnId !== 'om_wal_r3_a' && turnId !== 'om_wal_r3_audit') return 'om_non_target';
+        if (mode === 'dns') {
+          mode = 'none';
+          throw Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+        }
+        if (mode === 'audit400') {
+          throw Object.assign(new Error('Request failed with status code 400'), {
+            response: { status: 400, data: { code: 230028, msg: 'content audit' } },
+          });
+        }
+        return server.post(Date.now(), { uuid: opts?.uuid, turnId, target: opts?.replyTarget, replyContext: opts?.replyContext });
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds = createSharedChatSession({
+      larkAppId: APP_LEGACY,
+      cliId: 'grok',
+      scope: 'thread',
+      chatId: 'oc_wal_r3_priv',
+      rootMessageId: 'om_wal_r3_root',
+    });
+    // User A quotes Author Q -> frozen replyContext MUST keep requesterOpenId='ou_user_a' and strip Author Q.
+    ds.session.quoteTargetId = 'om_quoted_q';
+    ds.session.quoteTargetSenderOpenId = 'ou_author_q';
+    ds.session.quoteTargetSenderIsBot = false;
+    beginReplyTargetTurn(ds, 'om_wal_r3_root', 'om_wal_r3_a', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      sourceMessageId: 'om_wal_r3_a',
+    });
+    sessionStore.updateSession(ds.session);
+    const w = bootSession(ds, 'om_wal_r3_a', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+
+    mode = 'dns';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_wal_r3_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.delivered).toHaveLength(0);
+
+    // Prune both replyTargets and turnReplyContexts completely before outbox retry fires!
+    delete ds.session.replyTargets?.['om_wal_r3_a'];
+    delete ds.session.turnReplyContexts?.['om_wal_r3_a'];
+    sessionStore.updateSession(ds.session);
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(server.delivered).toHaveLength(1);
+    expect(server.delivered[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_wal_r3_root' });
+    expect(server.delivered[0]?.replyContext?.requesterOpenId).toBe('ou_user_a');
+    expect(server.delivered[0]?.replyContext?.replyTargetSenderOpenId).toBeUndefined();
+
+    // Control: explicit non-retryable Feishu 400 content audit cleans pre-send WAL, does NOT spin-retry,
+    // does NOT poison uncertainFailureCardTurnIds, and allows a later clean retry!
+    freezeTopicTurn(ds, 'om_wal_r3_audit', 'om_wal_r3_root', 'ou_user_a');
+    mode = 'audit400';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_wal_r3_audit',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const auditRow = sessionStore.getSession(ds.session.sessionId)!;
+    expect(auditRow.turnNotices?.some(n => n.turnId === 'om_wal_r3_audit')).toBe(false);
+    expect(auditRow.uncertainFailureCardTurnIds ?? []).not.toContain('om_wal_r3_audit');
+    expect(server.delivered.filter(d => d.turnId === 'om_wal_r3_audit')).toHaveLength(0);
+
+    // Once rejection clears, an explicit retry succeeds cleanly.
+    mode = 'none';
+    w.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_wal_r3_audit',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(server.delivered.filter(d => d.turnId === 'om_wal_r3_audit')).toHaveLength(1);
+  });
+
+  it('R4: RecoveryNoticeOutbox aborts without dialing Feishu when pre-send WAL persist fails, and delivers once persistence recovers', async () => {
+    let now = Date.parse('2026-12-27T11:00:00.000Z');
+    let timerSeq = 0;
+    const timers = new Map<number, { at: number; run: () => void }>();
+    const advance = async (ms: number) => {
+      const until = now + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].run();
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      }
+      now = until;
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    const records: TurnNoticeRecord[] = [{
+      kind: 'turn_failure',
+      turnId: 'om_wal_r4',
+      msgType: 'interactive',
+      content: '{"card":"r4"}',
+      createdAt: now,
+      delivery: { state: 'pending', attempts: 1, uuid: 'sf_r4_uuid', nextAttemptAt: now },
+    }];
+    let failPersist = true;
+    const sent: string[] = [];
+    const outbox = new RecoveryNoticeOutbox<number, TurnNoticeRecord>({
+      schedule: (delayMs, run) => {
+        const id = ++timerSeq;
+        timers.set(id, { at: now + delayMs, run });
+        return id;
+      },
+      cancel: id => { timers.delete(id); },
+      now: () => now,
+    });
+    const host: RecoveryNoticeHost<TurnNoticeRecord> = {
+      key: 'sid_r4',
+      list: () => records,
+      update: (uuid, mutate) => {
+        if (failPersist) throw new Error('SQLITE_BUSY: pre-send WAL failed');
+        const rec = records.find(r => r.delivery.uuid === uuid);
+        if (!rec) return undefined;
+        mutate(rec);
+        return rec;
+      },
+      send: async rec => {
+        sent.push(rec.delivery.uuid);
+        return 'om_r4_delivered';
+      },
+      canDeliver: () => true,
+    };
+
+    // Pre-send persist fails -> MUST NOT call host.send()!
+    await outbox.deliver(host, 'sf_r4_uuid');
+    expect(sent).toHaveLength(0);
+    expect(records[0]!.delivery.state).toBe('pending');
+    expect(records[0]!.delivery.uncertainSince).toBeUndefined();
+
+    // Persistence recovers -> scheduled retry delivers cleanly once!
+    failPersist = false;
+    await advance(120_000);
+    expect(sent).toEqual(['sf_r4_uuid']);
+    expect(records[0]!.delivery.state).toBe('delivered');
+    expect(records[0]!.delivery.messageId).toBe('om_r4_delivered');
+    expect(records[0]!.delivery.uncertainSince).toBeUndefined();
   });
 });

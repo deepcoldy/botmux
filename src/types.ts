@@ -1549,6 +1549,11 @@ export interface Session {
    *  restarts so cross-process replay of an earlier interrupted turn does not
    *  re-send its reminder. */
   deliveredFailureCardTurnIds?: string[];
+  /** Bounded FIFO of turnIds whose legacy failure card had a commit-unknown
+   *  send whose Feishu UUID de-duplication window later closed (max 64).
+   *  Prevents subsequent replays or outbox compaction from starting a fresh
+   *  send that could post a duplicate card. */
+  uncertainFailureCardTurnIds?: string[];
   /** A failed input that was cut from the transcript and re-sent (alone or
    *  ahead of a newer input) as `turnId`. While that turn keeps failing
    *  without output, the chain's one card is updated in place with the count
