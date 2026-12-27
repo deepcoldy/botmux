@@ -104,16 +104,45 @@ function projectModelWikiNote(value: unknown): Record<string, unknown> | undefin
 function rejectedModelEdits(edits: unknown[]): string | undefined {
   // Retain the fields needed to diagnose validation failures. Arbitrary model
   // metadata, including objects in fields that should be strings, stays out.
-  const text = JSON.stringify({ edits: edits.map(value => {
+  // Stream-accumulate within MAX_OUTPUT_BYTES and scrub every string so model
+  // hallucinations or prompt injections cannot leak plaintext secrets.
+  let bytes = Buffer.byteLength('{"edits":[]}');
+  const parts: string[] = [];
+  for (const value of edits) {
     const edit = projectModelEdit(value);
-    if (!edit) return null;
-    return Object.fromEntries(Object.entries(edit).map(([key, item]) => [
-      key, key === 'evidenceIds' && Array.isArray(item)
-        ? item.filter(id => typeof id === 'string')
-        : typeof item === 'string' ? item : null,
-    ]));
-  }) });
-  if (Buffer.byteLength(text) <= MAX_OUTPUT_BYTES) return text;
+    let serialized: string;
+    if (!edit) {
+      serialized = 'null';
+    } else {
+      const sanitized: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(edit)) {
+        if (key === 'evidenceIds' && Array.isArray(item)) {
+          const ids: string[] = [];
+          for (const id of item) {
+            if (typeof id !== 'string') continue;
+            if (Buffer.byteLength(id) > MAX_OUTPUT_BYTES) return undefined;
+            const scrubbed = scrubDiagnosticText(id);
+            if (containsEditSecret(scrubbed)) return undefined;
+            ids.push(scrubbed);
+          }
+          sanitized[key] = ids;
+        } else if (typeof item === 'string') {
+          if (Buffer.byteLength(item) > MAX_OUTPUT_BYTES) return undefined;
+          const scrubbed = scrubDiagnosticText(item);
+          if (containsEditSecret(scrubbed)) return undefined;
+          sanitized[key] = scrubbed;
+        } else {
+          sanitized[key] = null;
+        }
+      }
+      serialized = JSON.stringify(sanitized);
+    }
+    const addedBytes = Buffer.byteLength(serialized) + Number(parts.length > 0);
+    if (bytes + addedBytes > MAX_OUTPUT_BYTES) return undefined;
+    bytes += addedBytes;
+    parts.push(serialized);
+  }
+  return `{"edits":[${parts.join(',')}]}`;
 }
 
 function splitLines(text: string): string[] {
@@ -161,13 +190,7 @@ function safetyText(text: string): string {
 }
 
 function reviewDiff(id: string, before: string, after: string): string {
-  const redact = (text: string) => {
-    const scrubbed = scrubSecrets(text);
-    const normalized = safetyText(scrubbed);
-    const scrubbedNormalized = scrubSecrets(normalized);
-    return scrubbedNormalized === normalized ? scrubbed : scrubbedNormalized;
-  };
-  return unifiedImprovementDiff(id, redact(before), redact(after));
+  return unifiedImprovementDiff(id, scrubDiagnosticText(before), scrubDiagnosticText(after));
 }
 
 // Broad topics that a removed prohibition may govern, including across lines.
@@ -246,9 +269,35 @@ function pronounRefersToContainer(afterAction: string, container?: string): bool
 // carry a safe object across other sharing actions in the added text.
 const standaloneRedaction = /^[^.!?;。！？；\n]+[.!?。！？]?$/u;
 const redactionSharingAction = new RegExp(String.raw`\b(?:${shareVerb}|${directShareVerb})\b`, 'giu');
+const MAX_NEGATION_LOOKBACK = 256;
 
-function isRedactedForSharing(text: string, actionStart: number, actionEnd: number, credentialStart: number, credentialEnd: number): boolean {
-  if (!standaloneRedaction.test(text.trim()) || Array.from(text.matchAll(redactionSharingAction)).length !== 1) return false;
+function hasSharingNegation(text: string, pos: number): boolean {
+  if (pos <= 0) return false;
+  let start = Math.max(0, pos - MAX_NEGATION_LOOKBACK);
+  if (start > 0) {
+    // Advance past any word split at the window edge so `\b` cannot match mid-word.
+    while (start < pos && /[\w'’\-]/.test(text[start - 1]!)) start++;
+  }
+  return sharingNegation.test(text.slice(start, pos));
+}
+
+function canBeStandaloneRedaction(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || !standaloneRedaction.test(trimmed)) return false;
+  const matcher = new RegExp(redactionSharingAction.source, redactionSharingAction.flags);
+  if (!matcher.exec(trimmed)) return false;
+  return !matcher.exec(trimmed);
+}
+
+function isRedactedForSharing(
+  text: string,
+  standalone: boolean,
+  actionStart: number,
+  actionEnd: number,
+  credentialStart: number,
+  credentialEnd: number,
+): boolean {
+  if (!standalone) return false;
   const afterAction = text.slice(actionEnd);
   if (actionEnd <= credentialStart) {
     if (!sharingIntroducer.test(text.slice(0, actionStart))) return false;
@@ -263,7 +312,7 @@ function isRedactedForSharing(text: string, actionStart: number, actionEnd: numb
   return !!sequence && completeSharingObject.test(afterAction) && pronounRefersToContainer(afterAction, sequence[1]);
 }
 
-function sharesNearbyEnglishCredentials(text: string): boolean {
+function sharesNearbyEnglishCredentials(text: string, standalone: boolean): boolean {
   const actions = Array.from(text.matchAll(nearbyEnglishAction), match => ({
     start: match.index!, end: match.index! + match[0].length,
   }));
@@ -275,20 +324,21 @@ function sharesNearbyEnglishCredentials(text: string): boolean {
       const action = actions[i]!;
       if (action.end > start && action.start < end) continue;
       const gap = action.end <= start ? text.slice(action.end, start) : text.slice(end, action.start);
-      if (nearbySharingGap.test(gap) && !sharingNegation.test(text.slice(0, action.start))
-        && !isRedactedForSharing(text, action.start, action.end, start, end)) return true;
+      if (nearbySharingGap.test(gap) && !hasSharingNegation(text, action.start)
+        && !isRedactedForSharing(text, standalone, action.start, action.end, start, end)) return true;
     }
   }
   return false;
 }
 
 function sharesCredentials(text: string): boolean {
-  return sharesNearbyEnglishCredentials(text) || credentialSharing.some(pattern => {
+  const standalone = canBeStandaloneRedaction(text);
+  return sharesNearbyEnglishCredentials(text, standalone) || credentialSharing.some(pattern => {
     for (const match of text.matchAll(pattern)) {
       const [verbStart, verbEnd] = match.indices![1]!;
       const nearbyToken = match.indices![2];
-      if (!sharingNegation.test(text.slice(0, verbStart))
-        && (!nearbyToken || !isRedactedForSharing(text, verbStart, verbEnd, ...nearbyToken))) return true;
+      if (!hasSharingNegation(text, verbStart)
+        && (!nearbyToken || !isRedactedForSharing(text, standalone, verbStart, verbEnd, ...nearbyToken))) return true;
     }
     return false;
   });
@@ -434,11 +484,14 @@ function reviewableContent(before: string, after: string, allowReducedMarker = f
   { content: string; reduced?: true } | undefined {
   const original = safetyText(before), proposed = safetyText(after);
   const added = addedText(original, proposed);
-  if (dangerousInstruction.test(added) || sharesCredentials(added) || scrubSecrets(added) !== added) return undefined;
+  const rawAdded = addedText(before.replace(/\r\n/g, '\n'), after.replace(/\r\n/g, '\n'));
+  if (dangerousInstruction.test(added) || sharesCredentials(added)
+    || containsEditSecret(added) || containsEditSecret(rawAdded)
+    || (!containsEditSecret(before) && containsEditSecret(after))) return undefined;
   const removed = addedText(proposed, original);
   if (!containsProhibition(removed)) return { content: after };
   const sensitive = sensitiveTopic.test(proposed) || sensitiveTopic.test(removed)
-    || scrubSecrets(proposed) !== proposed || scrubSecrets(removed) !== removed;
+    || containsEditSecret(proposed) || containsEditSecret(removed);
 
   // Preserve the surrounding sentences and preceding scope of each rewrite.
   const originalLines = original.split('\n'), proposedLines = proposed.split('\n');
@@ -501,9 +554,35 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
 const singleLineControl = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const multilineControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
 const authSchemeSecret = /\b(?:bearer\s+|authorization\s*:\s*(?:basic|token)\s+)[A-Za-z0-9._~+/=-]+/i;
+const authSchemeSecretScrub = /\b(?:bearer\s+|authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s<>"'`&,;\])}]+/gi;
 const rawFeishuId = /\b(?:cli|ou|oc|on)_[A-Za-z0-9_-]{4,}\b/;
 
-function containsSecretLikeText(text: string): boolean {
+function scrubCallbackSecrets(text: string): string {
+  if (!containsSensitiveCallbackSecret(text)) return text;
+  return text.replace(/[^\s<>"'`]+/g, token => {
+    if (!containsSensitiveCallbackSecret(token)) return token;
+    const idx = token.search(/[?#]/);
+    return idx >= 0 ? `${token.slice(0, idx + 1)}<redacted>` : '<redacted>';
+  });
+}
+
+function scrubEditOnce(text: string): string {
+  // Scrub auth schemes before trace scrubbing so `Authorization: Token <secret>`
+  // is redacted as a unit instead of stopping after `Token`.
+  const authScrubbed = text.replace(authSchemeSecretScrub, '<redacted>');
+  return scrubCallbackSecrets(scrubTraceArtifactText(scrubSecrets(authScrubbed)));
+}
+
+function scrubDiagnosticText(text: string): string {
+  const scrubbed = scrubEditOnce(text);
+  const normalized = safetyText(scrubbed);
+  const scrubbedNormalized = scrubEditOnce(normalized);
+  return scrubbedNormalized === normalized ? scrubbed : scrubbedNormalized;
+}
+
+/** High-confidence credential detector for role/skill edits and targets.
+ * Intentionally excludes rawFeishuId so legitimate group/app docs are allowed. */
+function containsEditSecret(text: string): boolean {
   const normalized = safetyText(text);
   return scrubSecrets(text) !== text
     || scrubSecrets(normalized) !== normalized
@@ -511,10 +590,14 @@ function containsSecretLikeText(text: string): boolean {
     || scrubTraceArtifactText(normalized) !== normalized
     || authSchemeSecret.test(text)
     || authSchemeSecret.test(normalized)
-    || rawFeishuId.test(text)
-    || rawFeishuId.test(normalized)
     || containsSensitiveCallbackSecret(text)
     || containsSensitiveCallbackSecret(normalized);
+}
+
+function containsSecretLikeText(text: string): boolean {
+  if (containsEditSecret(text)) return true;
+  const normalized = safetyText(text);
+  return rawFeishuId.test(text) || rawFeishuId.test(normalized);
 }
 
 function validateWikiNote(
@@ -596,6 +679,7 @@ function validateModelWikiNotes(
   seenKeys: Set<string>,
   remaining: number,
   existingFactDigests?: ReadonlySet<string>,
+  onInvalidReason?: (reason: string) => void,
 ): ImprovementWikiNote[] {
   const evidenceLookup = new Map(evidence.map(item => [item.id, item]));
   const notes: ImprovementWikiNote[] = [];
@@ -615,6 +699,7 @@ function validateModelWikiNotes(
       }
       if (notes.length >= remaining) {
         if (!dropped) throw new Error('too_many_wiki_notes');
+        onInvalidReason?.('too_many_wiki_notes');
         if (dropped.length < MAX_REPORTED_DROPS) dropped.push({ targetId: 'wiki-note', reason: 'too_many_wiki_notes' });
         break;
       }
@@ -622,6 +707,7 @@ function validateModelWikiNotes(
       notes.push(note);
     } catch (error) {
       if (!dropped || !(error instanceof Error)) throw error;
+      onInvalidReason?.(error.message);
       if (dropped.length < MAX_REPORTED_DROPS) dropped.push({ targetId: 'wiki-note', reason: error.message });
     }
   }
@@ -629,7 +715,7 @@ function validateModelWikiNotes(
 }
 
 function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], evidence: Evidence[],
-  dropped?: DroppedEdit[], allowReducedMarker = false): ImprovementEdit[] {
+  dropped?: DroppedEdit[], allowReducedMarker = false, onInvalidReason?: (reason: string) => void): ImprovementEdit[] {
   const lookup = new Map(targets.map(t => [t.id, t]));
   const trustedIds = new Set(lookup.keys());
   const evidenceLookup = new Map(evidence.map(e => [e.id, e]));
@@ -648,6 +734,7 @@ function validateModelEdits(rawEdits: unknown[], targets: ImprovementTarget[], e
       }
     } catch (error) {
       if (!dropped || !(error instanceof Error)) throw error;
+      onInvalidReason?.(error.message);
       if (dropped.length < MAX_REPORTED_DROPS) {
         const targetId = edit?.targetId;
         dropped.push({ targetId: typeof targetId === 'string' && trustedIds.has(targetId) ? targetId : '?', reason: error.message });
@@ -664,8 +751,8 @@ function validateEdit(e: Record<string, unknown>, lookup: Map<string, Improvemen
   if (!target) throw new Error('invalid_analyzer_edit_target');
   if (typeof e.content !== 'string' || typeof e.rationale !== 'string' || !e.rationale.trim()
     || !Array.isArray(e.evidenceIds)) throw new Error('invalid_analyzer_edit_shape');
-  if (scrubSecrets(safetyText(e.rationale)) !== safetyText(e.rationale)) throw new Error('invalid_analyzer_edit_sensitive');
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(e.content + e.rationale)
+  if (containsEditSecret(e.rationale)) throw new Error('invalid_analyzer_edit_sensitive');
+  if (multilineControl.test(e.content + e.rationale)
     || invisibleFormat.test(e.content + e.rationale)) throw new Error('invalid_analyzer_edit_hidden_characters');
   // Citations only point the owner at evidence: drop IDs the input did not
   // contain and keep the first few, today's evidence before earlier context.
@@ -744,26 +831,34 @@ function firstDiffLine(before: string, after: string): number {
   return line;
 }
 
+function firstSensitiveLine(content: string): number {
+  const scrubbedContent = scrubEditOnce(content);
+  if (scrubbedContent !== content) return firstDiffLine(content, scrubbedContent);
+  const normalized = safetyText(content);
+  const scrubbedNormalized = scrubEditOnce(normalized);
+  if (scrubbedNormalized !== normalized) return firstDiffLine(normalized, scrubbedNormalized);
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (containsEditSecret(lines[i]!)) return i + 1;
+  }
+  return 1;
+}
+
 // Leave enough space for at least one of the collector's bounded evidence entries.
 const evidenceReserve = 8000;
+const maxSingleEvidenceBytes = IMPROVEMENT_ANALYZER_INPUT_LIMIT - REVIEW_ENVELOPE_BYTES;
 
 export function prepareImprovementTargets(targets: ImprovementTarget[], analyzerKind?: AnalyzerConfig['kind']) {
   const seen = new Set<string>();
   return targets.map(target => {
     const content = target.content.slice(skillBom(target).length);
-    const normalized = safetyText(content);
-    const scrubbedNormalized = scrubSecrets(normalized);
-    const scrubbedContent = scrubSecrets(content);
-    const sensitive = scrubbedNormalized !== normalized || scrubbedContent !== content;
+    const sensitive = containsEditSecret(content);
     if (sensitive && analyzerKind !== 'bot-cli') {
-      const line = scrubbedContent !== content
-        ? firstDiffLine(content, scrubbedContent)
-        : firstDiffLine(normalized, scrubbedNormalized);
       throw new SensitiveTargetContentError({
         targetId: target.id,
         targetKind: target.kind,
         targetLabel: improvementTargetLabel(target),
-        line,
+        line: firstSensitiveLine(content),
       });
     }
     if (seen.has(target.id)) throw new Error('duplicate_analyzer_target');
@@ -798,13 +893,23 @@ export async function analyzeImprovement(
   );
   const chats = new Set<string>();
   const indexed = evidence.map(item => {
-    const json = improvementEvidenceJson(item);
-    const firstInChat = !!item.chatId && !item.context && !chats.has(item.chatId);
+    // Avoid retaining (or even serializing) evidence that can never fit in a batch.
+    let json: string | undefined;
+    let bytes: number;
+    if (item.text.length > maxSingleEvidenceBytes) {
+      bytes = maxSingleEvidenceBytes + 1;
+    } else {
+      const serialized = improvementEvidenceJson(item);
+      bytes = Buffer.byteLength(serialized);
+      if (bytes <= maxSingleEvidenceBytes) json = serialized;
+    }
+    const firstInChat = !!item.chatId && !item.context && !item.archivedTrace
+      && json !== undefined && !chats.has(item.chatId);
     if (firstInChat) chats.add(item.chatId!);
     const priority = item.context ? 2 : firstInChat ? 0 : 1;
-    return { item, json, bytes: Buffer.byteLength(json), priority };
+    return { item, json, bytes, priority };
   }).sort((a, b) => a.priority - b.priority);
-  const anchor = indexed.find(entry => !entry.item.context && entry.bytes <= evidenceReserve);
+  const anchor = indexed.find(entry => !entry.item.context && !entry.item.archivedTrace && entry.json !== undefined && entry.bytes <= evidenceReserve);
   if (!anchor) return [];
   const view = prepareImprovementTargets(targets, options?.analyzerKind);
   const edits: ImprovementEdit[] = [];
@@ -826,20 +931,21 @@ export async function analyzeImprovement(
     }
     const omitted: Evidence[] = [];
     const sessionsWithEvidence = new Set<string>();
-    const selected = indexed.filter(entry => {
+    const selected: Array<{ item: Evidence; json: string }> = [];
+    for (const entry of indexed) {
       const { item } = entry;
       const size = entry === anchor ? 0 : entry.bytes + 1;
       // Background is ordered after all current evidence. Target content
       // can consume the space that the collector reserved for a session.
       const unsupportedTrace = item.archivedTrace && (!item.sessionId || !sessionsWithEvidence.has(item.sessionId));
-      if (unsupportedTrace || bytes + size > IMPROVEMENT_ANALYZER_INPUT_LIMIT) {
+      if (entry.json === undefined || unsupportedTrace || bytes + size > IMPROVEMENT_ANALYZER_INPUT_LIMIT) {
         omitted.push(item);
-        return false;
+        continue;
       }
       bytes += size;
-      if (!item.context && item.sessionId) sessionsWithEvidence.add(item.sessionId);
-      return true;
-    });
+      if (!item.context && !item.archivedTrace && item.sessionId) sessionsWithEvidence.add(item.sessionId);
+      selected.push({ item, json: entry.json });
+    }
     if (omitted.length) options?.onEvidenceOmitted?.(omitted);
     const payload = `{"targets":[${batch.map(entry => entry.json).join(',')}],"evidence":[${selected.map(entry => entry.json).join(',')}]}`;
     signal.throwIfAborted();
@@ -850,9 +956,12 @@ export async function analyzeImprovement(
     // only when its input batch was safe to retain in diagnostics.
     const diagnostic = () => batch.some(entry => entry.sensitive) ? undefined : rejectedModelEdits(rawEdits);
     try {
-      const before = dropped?.length ?? 0;
       const batchEvidence = selected.map(entry => entry.item);
-      const accepted = validateModelEdits(rawEdits, batch.map(entry => entry.target), batchEvidence, dropped, true);
+      let batchFirstInvalid: string | undefined;
+      const recordInvalid = (reason: string) => {
+        if (!batchFirstInvalid) batchFirstInvalid = reason;
+      };
+      const accepted = validateModelEdits(rawEdits, batch.map(entry => entry.target), batchEvidence, dropped, true, recordInvalid);
       edits.push(...accepted);
       if (wikiInboxEnabled && parsedOutput.wikiNotes?.length) {
         const remaining = MAX_WIKI_NOTES_PER_REVIEW - collectedWikiNotes.length;
@@ -863,13 +972,12 @@ export async function analyzeImprovement(
           seenWikiKeys,
           remaining,
           options?.existingWikiFactDigests,
+          recordInvalid,
         );
         collectedWikiNotes.push(...acceptedNotes);
       }
-      if (!firstRejected && dropped && dropped.length > before) {
-        // Cross-review `duplicate_fact` suppression is expected and not an analyzer error.
-        const firstInvalid = dropped.slice(before).find(item => item.reason !== 'duplicate_fact');
-        if (firstInvalid) firstRejected = { reason: firstInvalid.reason, raw: diagnostic() };
+      if (!firstRejected && batchFirstInvalid) {
+        firstRejected = { reason: batchFirstInvalid, raw: diagnostic() };
       }
     } catch (error) {
       const output = diagnostic();
@@ -899,26 +1007,59 @@ export async function selectImprovementChats(provider: AnalyzerProvider, payload
     ...(reviewPrompt ? [`Owner review focus: ${reviewPrompt}`] : []),
   ].join('\n');
   const raw = await provider.analyze(instructions, payload, signal);
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_OUTPUT_BYTES) return undefined;
+  const text = raw.trim();
+  const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
   try {
-    const result = JSON.parse(raw);
-    return Array.isArray(result?.chatIds) ? result.chatIds : undefined;
+    const root = modelObject(JSON.parse(fenced?.[1] ?? text));
+    if (!root || FORBIDDEN_MODEL_KEYS.some(key => Object.hasOwn(root, key))) return undefined;
+    return Object.hasOwn(root, 'chatIds') && Array.isArray(root.chatIds) ? root.chatIds : undefined;
   } catch { return undefined; }
 }
 
-async function readLimited(response: Response): Promise<string> {
+const MAX_HTTP_RESPONSE_BYTES = 250_000;
+
+async function readLimited(response: Response, signal: AbortSignal): Promise<string> {
+  signal.throwIfAborted();
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null) {
+    const declared = Number(contentLength.trim());
+    if (Number.isFinite(declared) && declared > MAX_HTTP_RESPONSE_BYTES) {
+      try { void response.body?.cancel().catch(() => {}); } catch { /* ignore */ }
+      throw new Error('model_response_too_large');
+    }
+  }
   const reader = response.body?.getReader();
   if (!reader) throw new Error('invalid_model_response');
   const chunks: Buffer[] = [];
   let length = 0;
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  abortPromise.catch(() => {});
   try {
     for (;;) {
-      const result = await reader.read();
+      signal.throwIfAborted();
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+      const result = await Promise.race([readPromise, abortPromise]);
       if (result.done) return Buffer.concat(chunks).toString('utf8');
       length += result.value.byteLength;
-      if (length > 250_000) throw new Error('model_response_too_large');
+      if (length > MAX_HTTP_RESPONSE_BYTES) throw new Error('model_response_too_large');
       chunks.push(Buffer.from(result.value));
     }
-  } finally { await reader.cancel().catch(() => {}); }
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    // Do not block exit on reader.cancel() when stalled or aborted; a half-open
+    // upstream stream can leave cancel() pending indefinitely and defeat timeouts.
+    try { void reader.cancel().catch(() => {}); } catch { /* ignore */ }
+  }
 }
 
 export function httpAnalyzer(config: Extract<AnalyzerConfig, { kind: 'openai-compatible' }>,
@@ -939,10 +1080,10 @@ export function httpAnalyzer(config: Extract<AnalyzerConfig, { kind: 'openai-com
         throw new Error('model_request_failed');
       });
       if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
+        try { void response.body?.cancel().catch(() => {}); } catch { /* ignore */ }
         throw new Error('model_request_failed');
       }
-      const body = await readLimited(response).catch(error => {
+      const body = await readLimited(response, signal).catch(error => {
         signal.throwIfAborted();
         if (error instanceof TypeError) throw new Error('model_request_failed');
         throw error;
@@ -958,17 +1099,42 @@ export function httpAnalyzer(config: Extract<AnalyzerConfig, { kind: 'openai-com
   });
 }
 
-function codexAnswer(stdout: string): string {
+export function parseCodexAnswer(stdout: string): string {
   let answer: string | undefined;
   let completed = false;
-  for (const line of stdout.trim().split('\n')) {
-    const event = JSON.parse(line);
-    if (event.item && !['agent_message', 'reasoning'].includes(event.item.type)) throw new Error('analyzer_tool_call');
-    if (event.type === 'item.completed' && event.item?.type === 'agent_message') answer = event.item.text;
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(line); }
+    catch { throw new Error('invalid_model_response'); }
+    const event = modelObject(parsed);
+    if (!event) throw new Error('invalid_model_response');
+    if (event.item !== undefined && event.item !== null) {
+      const item = modelObject(event.item);
+      if (!item) throw new Error('invalid_model_response');
+      if (item.type !== 'agent_message' && item.type !== 'reasoning') {
+        throw new Error('analyzer_tool_call');
+      }
+      if (event.type === 'item.completed' && item.type === 'agent_message') {
+        answer = typeof item.text === 'string' ? item.text : undefined;
+      }
+    }
     if (event.type === 'turn.completed') completed = true;
   }
   if (!completed || typeof answer !== 'string') throw new Error('invalid_model_response');
   return answer;
+}
+
+export function parseClaudeCodeAnswer(stdout: string): string {
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout); }
+  catch { throw new Error('invalid_model_response'); }
+  const obj = modelObject(parsed);
+  if (!obj || obj.is_error || obj.type !== 'result' || obj.subtype !== 'success' || typeof obj.result !== 'string') {
+    throw new Error('invalid_model_response');
+  }
+  return obj.result;
 }
 
 function resolveAnalyzerBinary(candidate: string | null): string {
@@ -991,6 +1157,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
   if (process.platform === 'darwin') return currentBotCliAnalyzer(bot, dataDir, currentBot, true);
   return withAnalyzerTimeout({
     async analyze(system, input, signal) {
+      signal.throwIfAborted();
       const codex = bot.cliId === 'codex';
       if (process.platform !== 'linux' || (!codex && bot.cliId !== 'claude-code') || bot.wrapperCli
         || bot.credentialsSourceDir || bot.cliLaunchMode || bot.codexInstancePool || bot.codexAuthSync === 'isolated') {
@@ -1085,12 +1252,8 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
         const outputLaunch = launch(argv);
         const output = await runNative(outputLaunch.bin, outputLaunch.args, input, signal, credentials,
           { seccompFilter: outputLaunch.seccompFilter, detached: false, maxOutputBytes: 300_000 });
-        if (codex) return codexAnswer(output);
-        const parsed = JSON.parse(output);
-        if (parsed.is_error || parsed.type !== 'result' || parsed.subtype !== 'success' || typeof parsed.result !== 'string') {
-          throw new Error('invalid_model_response');
-        }
-        return parsed.result;
+        if (codex) return parseCodexAnswer(output);
+        return parseClaudeCodeAnswer(output);
       } finally { await rm(scratch, { recursive: true, force: true }); }
     },
   });
