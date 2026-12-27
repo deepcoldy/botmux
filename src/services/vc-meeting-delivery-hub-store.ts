@@ -11,8 +11,8 @@
  * One JSON file is used per (listenerAppId, meetingId). Every RMW is protected
  * by the repository file lock and written with tmp+rename at mode 0600.
  */
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   VC_MEETING_DELIVERY_GAP_REASONS,
   VC_MEETING_DELIVERY_KINDS,
@@ -48,6 +48,8 @@ import { normalizeVcMeetingProfileInstructions } from './vc-meeting-profile-inst
 
 const DIR_NAME = 'vc-meeting-delivery-hub';
 const SCHEMA_VERSION = 1 as const;
+const MAX_RETIRED_BOOT_IDS = 128;
+const MAX_RETAINED_MEMBER_EPOCHS = 8;
 
 const HASH_RE = /^sha256:[0-9a-f]{64}$/;
 const DELIVERY_KEY_RE = /^vc_[0-9a-f]{1,47}$/;
@@ -209,6 +211,7 @@ export type VcMeetingHubProjectionRejectReason =
   | 'meeting_closed'
   | 'stale_owner_epoch'
   | 'stale_owner_boot'
+  | 'retired_boot_limit'
   | 'stale_member_epoch'
   | 'stale_membership_generation'
   | 'stale_sink_owner_generation'
@@ -285,6 +288,7 @@ export interface VcMeetingHubReceiptObservationInput extends VcMeetingHubMemberK
 export type VcMeetingHubObserveRejectReason =
   | 'invalid'
   | 'unknown_meeting'
+  | 'meeting_closed'
   | 'unknown_member'
   | 'stale_owner_epoch'
   | 'owner_epoch_not_registered'
@@ -322,21 +326,177 @@ export type VcMeetingHubCloseResult =
   | { ok: true; close: VcMeetingHubCloseRecord }
   | {
       ok: false;
-      reason: 'invalid' | 'unknown_meeting' | 'stale_owner_epoch' | 'owner_epoch_not_registered'
+      reason: 'invalid' | 'unknown_meeting' | 'meeting_closed' | 'stale_owner_epoch' | 'owner_epoch_not_registered'
         | 'stale_owner_boot' | 'close_phase_regression' | 'close_phase_jump' | 'final_not_acked'
         | 'in_flight_not_settled';
     };
 
-function safeFileToken(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._-]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
+function errCode(err: unknown): string | undefined {
+  return err && typeof err === 'object' && 'code' in err ? String((err as NodeJS.ErrnoException).code) : undefined;
 }
 
-function meetingFilePath(dataDir: string, listenerAppId: string, meetingId: string): string {
-  return join(dataDir, DIR_NAME, `${safeFileToken(listenerAppId)}__${safeFileToken(meetingId)}.json`);
+function encodeUtf8Percent(input: string): string {
+  const bytes = Buffer.from(input, 'utf8');
+  let encoded = '';
+  for (const byte of bytes) {
+    encoded += `%${byte.toString(16).padStart(2, '0')}`;
+  }
+  return encoded;
+}
+
+function safeFileToken(raw: string): string {
+  return raw
+    .replace(/[^A-Za-z0-9._-]/g, (ch) => encodeUtf8Percent(ch))
+    .replace(/(?:_{2,}|^_|_$)/g, (run) => '%5f'.repeat(run.length));
 }
 
 function stateDirectory(dataDir: string): string {
   return join(dataDir, DIR_NAME);
+}
+
+function isValidScopeId(value: unknown): value is string {
+  return isNonEmpty(value) && value !== '.' && value !== '..';
+}
+
+function meetingFilePath(dataDir: string, listenerAppId: string, meetingId: string): string {
+  if (!isNonEmpty(dataDir) || !isValidScopeId(listenerAppId) || !isValidScopeId(meetingId)) {
+    throw new StoreFileUnavailableError(
+      'vc meeting hub state',
+      String(dataDir),
+      'path',
+      new Error('invalid hub store scope identifier'),
+    );
+  }
+  const left = safeFileToken(listenerAppId);
+  const right = safeFileToken(meetingId);
+  if (!left || !right || left === '.' || left === '..' || right === '.' || right === '..') {
+    throw new StoreFileUnavailableError(
+      'vc meeting hub state',
+      stateDirectory(dataDir),
+      'path',
+      new Error('invalid hub store path token'),
+    );
+  }
+  const fileName = `${left}__${right}.json`;
+  if (fileName === '.' || fileName === '..' || basename(fileName) !== fileName) {
+    throw new StoreFileUnavailableError(
+      'vc meeting hub state',
+      stateDirectory(dataDir),
+      'path',
+      new Error('invalid hub store filename'),
+    );
+  }
+  const dir = stateDirectory(dataDir);
+  const filePath = join(dir, fileName);
+  const resolvedDir = resolve(dir);
+  const resolvedFile = resolve(filePath);
+  if (dirname(resolvedFile) !== resolvedDir || basename(resolvedFile) !== fileName) {
+    throw new StoreFileUnavailableError(
+      'vc meeting hub state',
+      filePath,
+      'path',
+      new Error('hub store path escapes state directory'),
+    );
+  }
+  return filePath;
+}
+
+function assertSafeHubStorePaths(dataDir: string, filePath: string): void {
+  const dir = stateDirectory(dataDir);
+  let dirExists = false;
+  try {
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink()) {
+      throw new StoreFileUnavailableError(
+        'vc meeting hub state',
+        dir,
+        'stat',
+        new Error('hub state directory must not be a symbolic link'),
+      );
+    }
+    if (!dirStat.isDirectory()) {
+      throw new StoreFileUnavailableError(
+        'vc meeting hub state',
+        dir,
+        'stat',
+        new Error('hub state directory is not a directory'),
+      );
+    }
+    dirExists = true;
+  } catch (err) {
+    if (err instanceof StoreFileUnavailableError) throw err;
+    const code = errCode(err);
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw new StoreFileUnavailableError('vc meeting hub state', dir, 'stat', err);
+    }
+  }
+
+  if (dirExists) {
+    try {
+      const realDataDir = realpathSync(dataDir);
+      const realStateDir = realpathSync(dir);
+      const expectedStateDir = join(realDataDir, DIR_NAME);
+      if (realStateDir !== expectedStateDir) {
+        throw new StoreFileUnavailableError(
+          'vc meeting hub state',
+          dir,
+          'stat',
+          new Error('hub state directory resolves outside dataDir'),
+        );
+      }
+    } catch (err) {
+      if (err instanceof StoreFileUnavailableError) throw err;
+      throw new StoreFileUnavailableError('vc meeting hub state', dir, 'stat', err);
+    }
+  }
+
+  for (const targetPath of [filePath, `${filePath}.lock`]) {
+    try {
+      const fileStat = lstatSync(targetPath);
+      if (fileStat.isSymbolicLink()) {
+        throw new StoreFileUnavailableError(
+          'vc meeting hub state',
+          targetPath,
+          'stat',
+          new Error('hub state path must not be a symbolic link'),
+        );
+      }
+      if (!fileStat.isFile()) {
+        throw new StoreFileUnavailableError(
+          'vc meeting hub state',
+          targetPath,
+          'stat',
+          new Error('hub state path is not a regular file'),
+        );
+      }
+    } catch (err) {
+      if (err instanceof StoreFileUnavailableError) throw err;
+      const code = errCode(err);
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new StoreFileUnavailableError('vc meeting hub state', targetPath, 'stat', err);
+      }
+    }
+  }
+}
+
+function nextQuarantinePath(filePath: string): string {
+  const base = `${filePath}.corrupt.${Date.now()}.${process.pid}`;
+  for (let suffix = 0; suffix < 10_000; suffix += 1) {
+    const candidate = suffix === 0 ? base : `${base}.${suffix}`;
+    try {
+      lstatSync(candidate);
+    } catch (err) {
+      const code = errCode(err);
+      if (code === 'ENOENT') return candidate;
+      throw new StoreFileUnavailableError('vc meeting hub state', candidate, 'quarantine', err);
+    }
+  }
+  throw new StoreFileUnavailableError(
+    'vc meeting hub state',
+    base,
+    'quarantine',
+    new Error('exhausted quarantine filename suffixes'),
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -573,8 +733,8 @@ function validMemberRecord(value: unknown): value is VcMeetingHubMemberRecord {
       'createdAt',
       'updatedAt',
     ])
-    || !isNonEmpty(value.listenerAppId)
-    || !isNonEmpty(value.meetingId)
+    || !isValidScopeId(value.listenerAppId)
+    || !isValidScopeId(value.meetingId)
     || !isNonEmpty(value.memberId)
     || !isPositiveInteger(value.memberEpoch)
     || !isNonEmpty(value.ownerBootId)
@@ -637,7 +797,12 @@ function validMemberRecord(value: unknown): value is VcMeetingHubMemberRecord {
   if (value.inFlight) {
     if (value.inFlight.fromSeq !== value.senderAckedThrough + 1
       || value.nextDeliverySeq !== value.inFlight.toSeq + 1) return false;
+    if (value.inFlight.final && value.finalAssignedSeq !== value.inFlight.toSeq) return false;
+    if (value.inFlight.lastObservation
+      && value.inFlight.lastObservation.receiverCommittedThrough < value.senderAckedThrough) return false;
   } else if (value.nextDeliverySeq !== value.senderAckedThrough + 1) return false;
+  if (value.lastAckedAssignment?.final
+    && (value.finalAckedAt === undefined || value.finalAssignedSeq !== value.lastAckedAssignment.toSeq)) return false;
   if (value.finalAckedAt !== undefined
     && (value.finalAssignedSeq === undefined || value.senderAckedThrough < value.finalAssignedSeq)) return false;
   return true;
@@ -668,15 +833,17 @@ function validState(value: unknown): value is VcMeetingHubStateFile {
       'updatedAt',
     ])
     || value.schemaVersion !== SCHEMA_VERSION
-    || !isNonEmpty(value.listenerAppId)
-    || !isNonEmpty(value.meetingId)
+    || !isValidScopeId(value.listenerAppId)
+    || !isValidScopeId(value.meetingId)
     || !isRecord(value.owner)
     || !hasOnlyKeys(value.owner, ['ownerBootId', 'ownerEpoch', 'retiredBootIds'])
     || !isNonEmpty(value.owner.ownerBootId)
     || !isPositiveInteger(value.owner.ownerEpoch)
     || !Array.isArray(value.owner.retiredBootIds)
+    || value.owner.retiredBootIds.length > MAX_RETIRED_BOOT_IDS
     || !value.owner.retiredBootIds.every(isNonEmpty)
     || new Set(value.owner.retiredBootIds).size !== value.owner.retiredBootIds.length
+    || value.owner.retiredBootIds.includes(value.owner.ownerBootId)
     || !validClose(value.close)
     || !isRecord(value.members)
     || !isFiniteNonNegative(value.createdAt)
@@ -734,7 +901,10 @@ function normalizePersistedMemberPolicies(value: unknown): void {
   }
 }
 
-function readStateForAccess(filePath: string): VcMeetingHubStateFile | undefined {
+function readStateForAccess(
+  filePath: string,
+  expectedScope: { listenerAppId: string; meetingId: string },
+): VcMeetingHubStateFile | undefined {
   // Read failures other than ENOENT (EMFILE, EIO, EACCES, …) propagate as
   // StoreFileUnavailableError: the bytes were never seen, so they are neither
   // "missing" (initializable) nor "corrupt" (quarantinable).
@@ -750,14 +920,45 @@ function readStateForAccess(filePath: string): VcMeetingHubStateFile | undefined
     const parsed: unknown = JSON.parse(read.text);
     normalizePersistedMemberPolicies(parsed);
     if (!validState(parsed)) throw new Error('state failed schema/invariant validation');
+    if (parsed.listenerAppId !== expectedScope.listenerAppId
+      || parsed.meetingId !== expectedScope.meetingId) {
+      throw new Error(
+        `state scope mismatch: expected ${expectedScope.listenerAppId}/${expectedScope.meetingId}, `
+        + `found ${parsed.listenerAppId}/${parsed.meetingId}`,
+      );
+    }
     return parsed;
   } catch (err) {
-    const aside = `${filePath}.corrupt.${Date.now()}.${process.pid}`;
+    const aside = nextQuarantinePath(filePath);
     let moved = false;
-    try { moved = quarantineStoreFileIfUnchanged(filePath, read.ident, aside); } catch { /* another process may already quarantine it */ }
-    if (!moved && existsSync(filePath)) {
-      // Replaced after it was judged (e.g. repaired): never move the new file.
-      throw new StoreFileUnavailableError('vc meeting hub state', filePath, 'quarantine', new Error('file was replaced after it was read'));
+    try {
+      moved = quarantineStoreFileIfUnchanged(filePath, read.ident, aside);
+    } catch (quarantineErr) {
+      if (errCode(quarantineErr) !== 'ENOENT') {
+        throw new StoreFileUnavailableError('vc meeting hub state', filePath, 'quarantine', quarantineErr);
+      }
+    }
+    if (!moved) {
+      let stillExists: boolean;
+      try {
+        stillExists = storeFileExistsStrict(filePath, 'vc meeting hub state');
+      } catch (statErr) {
+        throw new StoreFileUnavailableError('vc meeting hub state', filePath, 'quarantine', statErr);
+      }
+      if (stillExists) {
+        // Replaced after it was judged (e.g. repaired): never move the new file.
+        throw new StoreFileUnavailableError(
+          'vc meeting hub state',
+          filePath,
+          'quarantine',
+          new Error('file was replaced after it was read'),
+        );
+      }
+      logger.warn(
+        `[vc-meeting-delivery-hub-store] corrupt state at ${filePath} vanished before quarantine: `
+        + `${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new Error(`vc meeting hub state is corrupt: ${filePath}`);
     }
     logger.warn(
       `[vc-meeting-delivery-hub-store] corrupt state at ${filePath}, moved aside to ${aside}: `
@@ -771,14 +972,25 @@ function readStateForAccess(filePath: string): VcMeetingHubStateFile | undefined
   }
 }
 
-function writeState(filePath: string, state: VcMeetingHubStateFile, now: number): void {
+function writeState(dataDir: string, filePath: string, state: VcMeetingHubStateFile, now: number): void {
   state.updatedAt = now;
   if (!validState(state)) {
     throw new Error('refusing to write invalid vc meeting hub state');
   }
-  const actualDir = join(filePath, '..');
-  if (!existsSync(actualDir)) mkdirSync(actualDir, { recursive: true, mode: 0o700 });
-  atomicWriteFileSync(filePath, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+  assertSafeHubStorePaths(dataDir, filePath);
+  const actualDir = dirname(filePath);
+  if (!storeFileExistsStrict(actualDir, 'vc meeting hub state')) {
+    mkdirSync(actualDir, { recursive: true, mode: 0o700 });
+    assertSafeHubStorePaths(dataDir, filePath);
+  }
+  atomicWriteFileSync(filePath, JSON.stringify(state, null, 2) + '\n', {
+    mode: 0o600,
+    followTargetSymlink: false,
+    durable: true,
+    preRename: () => {
+      assertSafeHubStorePaths(dataDir, filePath);
+    },
+  });
 }
 
 function mutateState<T>(
@@ -789,18 +1001,25 @@ function mutateState<T>(
   fn: (state: VcMeetingHubStateFile | undefined) => { result: T; write?: VcMeetingHubStateFile },
 ): T {
   const dir = stateDirectory(dataDir);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const filePath = meetingFilePath(dataDir, listenerAppId, meetingId);
+  assertSafeHubStorePaths(dataDir, filePath);
+  if (!storeFileExistsStrict(dir, 'vc meeting hub state')) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    assertSafeHubStorePaths(dataDir, filePath);
+  }
   return withFileLockSync(filePath, () => {
-    const state = readStateForAccess(filePath);
+    assertSafeHubStorePaths(dataDir, filePath);
+    const state = readStateForAccess(filePath, { listenerAppId, meetingId });
     const mutation = fn(state);
-    if (mutation.write) writeState(filePath, mutation.write, now);
+    if (mutation.write) writeState(dataDir, filePath, mutation.write, now);
     return mutation.result;
   });
 }
 
 function readState(dataDir: string, listenerAppId: string, meetingId: string): VcMeetingHubStateFile | undefined {
+  if (!isValidScopeId(listenerAppId) || !isValidScopeId(meetingId)) return undefined;
   const filePath = meetingFilePath(dataDir, listenerAppId, meetingId);
+  assertSafeHubStorePaths(dataDir, filePath);
   if (!storeFileExistsStrict(filePath, 'vc meeting hub state')) {
     // Same rule as the locked read: quarantined evidence is not "no state".
     if (hasQuarantinedSibling(filePath, '.corrupt.', 'vc meeting hub state')) {
@@ -808,7 +1027,10 @@ function readState(dataDir: string, listenerAppId: string, meetingId: string): V
     }
     return undefined;
   }
-  return withFileLockSync(filePath, () => readStateForAccess(filePath));
+  return withFileLockSync(filePath, () => {
+    assertSafeHubStorePaths(dataDir, filePath);
+    return readStateForAccess(filePath, { listenerAppId, meetingId });
+  });
 }
 
 function newState(input: VcMeetingHubMemberProjectionInput, now: number): VcMeetingHubStateFile {
@@ -849,8 +1071,8 @@ function projectionInputValid(input: VcMeetingHubMemberProjectionInput): boolean
       'outputChatId',
       'outputPlacement',
     ])
-    && isNonEmpty(input.listenerAppId)
-    && isNonEmpty(input.meetingId)
+    && isValidScopeId(input.listenerAppId)
+    && isValidScopeId(input.meetingId)
     && isNonEmpty(input.memberId)
     && isPositiveInteger(input.memberEpoch)
     && isNonEmpty(input.ownerBootId)
@@ -910,6 +1132,23 @@ function projectionContentEquals(
     && a.sinkOwnerGeneration === b.sinkOwnerGeneration;
 }
 
+function pruneSupersededMemberEpochs(member: VcMeetingHubMemberState): void {
+  const epochKeys = Object.keys(member.epochs)
+    .map((key) => ({ key, epoch: Number(key) }))
+    .filter((entry) => Number.isSafeInteger(entry.epoch))
+    .sort((a, b) => a.epoch - b.epoch);
+  while (epochKeys.length > MAX_RETAINED_MEMBER_EPOCHS) {
+    const oldest = epochKeys[0]!;
+    if (oldest.epoch >= member.maxKnownEpoch) break;
+    const remainingHasHighWater = epochKeys
+      .slice(1)
+      .some(({ key }) => member.epochs[key]?.membershipGeneration === member.generationHighWater);
+    if (!remainingHasHighWater) break;
+    delete member.epochs[oldest.key];
+    epochKeys.shift();
+  }
+}
+
 function updateOwner(
   state: VcMeetingHubStateFile,
   ownerEpoch: number,
@@ -963,6 +1202,17 @@ export function applyVcMeetingHubMemberProjection(
     if (input.ownerEpoch === state.owner.ownerEpoch
       && state.owner.retiredBootIds.includes(input.ownerBootId)) {
       return { result: { ok: false as const, reason: 'stale_owner_boot' as const } };
+    }
+    if (input.ownerEpoch === state.owner.ownerEpoch
+      && input.ownerBootId !== state.owner.ownerBootId
+      && state.owner.retiredBootIds.length >= MAX_RETIRED_BOOT_IDS) {
+      return {
+        result: {
+          ok: false as const,
+          reason: 'retired_boot_limit' as const,
+          detail: 'same-epoch owner boot rotation limit reached; advance ownerEpoch',
+        },
+      };
     }
 
     const member = state.members[input.memberId] ?? {
@@ -1043,6 +1293,7 @@ export function applyVcMeetingHubMemberProjection(
     member.epochs[String(input.memberEpoch)] = record;
     member.maxKnownEpoch = Math.max(member.maxKnownEpoch, input.memberEpoch);
     member.generationHighWater = Math.max(member.generationHighWater, input.membershipGeneration);
+    pruneSupersededMemberEpochs(member);
     state.members[input.memberId] = member;
     return { result: { ok: true as const, record }, write: state };
   });
@@ -1069,8 +1320,8 @@ function freezeInputValid(input: VcMeetingHubFreezeInput): boolean {
       'instructionVersion',
       'target',
     ])
-    || !isNonEmpty(input.listenerAppId)
-    || !isNonEmpty(input.meetingId)
+    || !isValidScopeId(input.listenerAppId)
+    || !isValidScopeId(input.meetingId)
     || !isNonEmpty(input.memberId)
     || !isPositiveInteger(input.memberEpoch)
     || !isNonEmpty(input.ownerBootId)
@@ -1230,18 +1481,24 @@ export function freezeVcMeetingHubDeliveryAssignment(
       && input.entries.some(entry => entry.kind === 'item' || entry.kind === 'gap')) {
       return { result: { kind: 'conflict' as const, reason: 'stream_finalized' as const } };
     }
-    for (const entry of input.entries) {
-      if (entry.kind !== 'item') continue;
-      const priorAck = member.ackedItemVersions.find(item => item.itemVersionKey === entry.itemVersionKey);
-      if (!priorAck) continue;
-      const sameIdentity = priorAck.ingestSeq === entry.ingestSeq
-        && priorAck.contentHash === entry.contentHash;
-      return {
-        result: {
-          kind: 'conflict' as const,
-          reason: sameIdentity ? 'item_already_acked' as const : 'acked_item_conflict' as const,
-        },
-      };
+    if (member.ackedItemVersions.length > 0 && input.entries.some(entry => entry.kind === 'item')) {
+      const ackedByKey = new Map<string, VcMeetingHubAckedItemVersion>();
+      for (const item of member.ackedItemVersions) {
+        ackedByKey.set(item.itemVersionKey, item);
+      }
+      for (const entry of input.entries) {
+        if (entry.kind !== 'item') continue;
+        const priorAck = ackedByKey.get(entry.itemVersionKey!);
+        if (!priorAck) continue;
+        const sameIdentity = priorAck.ingestSeq === entry.ingestSeq
+          && priorAck.contentHash === entry.contentHash;
+        return {
+          result: {
+            kind: 'conflict' as const,
+            reason: sameIdentity ? 'item_already_acked' as const : 'acked_item_conflict' as const,
+          },
+        };
+      }
     }
     const expected = member.senderAckedThrough + 1;
     if (input.fromSeq <= member.senderAckedThrough) {
@@ -1318,8 +1575,8 @@ function observationInputValid(input: VcMeetingHubReceiptObservationInput): bool
       'status',
       'receiverCommittedThrough',
     ])
-    && isNonEmpty(input.listenerAppId)
-    && isNonEmpty(input.meetingId)
+    && isValidScopeId(input.listenerAppId)
+    && isValidScopeId(input.meetingId)
     && isNonEmpty(input.memberId)
     && isPositiveInteger(input.memberEpoch)
     && isNonEmpty(input.ownerBootId)
@@ -1371,6 +1628,24 @@ export function observeVcMeetingHubReceiverReceipt(
     const member = memberState.epochs[String(input.memberEpoch)];
     if (!member) return { result: { ok: false as const, reason: 'unknown_member' as const } };
 
+    if (state.close.phase === 'closed') {
+      if (!member.inFlight
+        && member.lastAckedAssignment
+        && observationMatchesAck(input, member.lastAckedAssignment)
+        && (input.status === 'completed' || input.status === 'duplicate')
+        && input.receiverCommittedThrough >= input.toSeq) {
+        return {
+          result: {
+            ok: true as const,
+            kind: 'already_acked' as const,
+            senderAckedThrough: member.senderAckedThrough,
+            ack: member.lastAckedAssignment,
+          },
+        };
+      }
+      return { result: { ok: false as const, reason: 'meeting_closed' as const } };
+    }
+
     if (!member.inFlight) {
       if (member.lastAckedAssignment
         && observationMatchesAck(input, member.lastAckedAssignment)
@@ -1398,6 +1673,10 @@ export function observeVcMeetingHubReceiverReceipt(
       return { result: { ok: false as const, reason: 'range_mismatch' as const } };
     }
     if (input.receiverCommittedThrough < member.senderAckedThrough) {
+      return { result: { ok: false as const, reason: 'receiver_cursor_regression' as const } };
+    }
+    if (assignment.lastObservation
+      && input.receiverCommittedThrough < assignment.lastObservation.receiverCommittedThrough) {
       return { result: { ok: false as const, reason: 'receiver_cursor_regression' as const } };
     }
     const terminal = input.status === 'completed' || input.status === 'duplicate';
@@ -1432,6 +1711,11 @@ export function observeVcMeetingHubReceiverReceipt(
       receiverCommittedThrough: input.receiverCommittedThrough,
       ackedAt: now,
     };
+    const ackedByKey = new Map<string, VcMeetingHubAckedItemVersion>();
+    for (const item of member.ackedItemVersions) {
+      ackedByKey.set(item.itemVersionKey, item);
+    }
+    const pendingKeys = new Set<string>();
     const newlyAckedItems: VcMeetingHubAckedItemVersion[] = [];
     for (const entry of assignment.entries) {
       if (entry.kind !== 'item') continue;
@@ -1441,17 +1725,17 @@ export function observeVcMeetingHubReceiverReceipt(
       if (entry.ingestSeq === undefined || entry.itemVersionKey === undefined || entry.contentHash === undefined) {
         return { result: { ok: false as const, reason: 'acked_item_conflict' as const } };
       }
-      const existing = member.ackedItemVersions.find(item => item.itemVersionKey === entry.itemVersionKey);
+      const existing = ackedByKey.get(entry.itemVersionKey);
       if (existing) {
         if (existing.ingestSeq !== entry.ingestSeq || existing.contentHash !== entry.contentHash) {
           return { result: { ok: false as const, reason: 'acked_item_conflict' as const } };
         }
         continue;
       }
-      const pendingDuplicate = newlyAckedItems.find(item => item.itemVersionKey === entry.itemVersionKey);
-      if (pendingDuplicate) {
+      if (pendingKeys.has(entry.itemVersionKey)) {
         return { result: { ok: false as const, reason: 'acked_item_conflict' as const } };
       }
+      pendingKeys.add(entry.itemVersionKey);
       newlyAckedItems.push({
         ingestSeq: entry.ingestSeq,
         itemVersionKey: entry.itemVersionKey,
@@ -1478,6 +1762,11 @@ export function getVcMeetingHubMember(
   dataDir: string,
   key: VcMeetingHubMemberKey,
 ): VcMeetingHubMemberRecord | undefined {
+  if (!isRecord(key)
+    || !isValidScopeId(key.listenerAppId)
+    || !isValidScopeId(key.meetingId)
+    || !isNonEmpty(key.memberId)
+    || !isPositiveInteger(key.memberEpoch)) return undefined;
   return readState(dataDir, key.listenerAppId, key.meetingId)
     ?.members[key.memberId]?.epochs[String(key.memberEpoch)];
 }
@@ -1493,6 +1782,7 @@ export function listVcMeetingHubMembers(
   dataDir: string,
   scope: { listenerAppId: string; meetingId: string },
 ): VcMeetingHubMemberRecord[] {
+  if (!isRecord(scope) || !isValidScopeId(scope.listenerAppId) || !isValidScopeId(scope.meetingId)) return [];
   const state = readState(dataDir, scope.listenerAppId, scope.meetingId);
   if (!state) return [];
   const records = Object.values(state.members).flatMap((member) => Object.values(member.epochs));
@@ -1503,6 +1793,7 @@ export function getVcMeetingHubCloseState(
   dataDir: string,
   scope: { listenerAppId: string; meetingId: string },
 ): VcMeetingHubCloseRecord | undefined {
+  if (!isRecord(scope) || !isValidScopeId(scope.listenerAppId) || !isValidScopeId(scope.meetingId)) return undefined;
   return readState(dataDir, scope.listenerAppId, scope.meetingId)?.close;
 }
 
@@ -1528,8 +1819,8 @@ export function updateVcMeetingHubCloseState(
       'finalizationDeadlineAt',
       'reason',
     ])
-    || !isNonEmpty(input.listenerAppId)
-    || !isNonEmpty(input.meetingId)
+    || !isValidScopeId(input.listenerAppId)
+    || !isValidScopeId(input.meetingId)
     || !isNonEmpty(input.ownerBootId)
     || !isPositiveInteger(input.ownerEpoch)
     || !(Object.keys(CLOSE_PHASE_ORDER) as VcMeetingHubClosePhase[]).includes(input.phase)
@@ -1553,6 +1844,15 @@ export function updateVcMeetingHubCloseState(
     }
     if (CLOSE_PHASE_ORDER[input.phase] > CLOSE_PHASE_ORDER[state.close.phase] + 1) {
       return { result: { ok: false as const, reason: 'close_phase_jump' as const } };
+    }
+    if (state.close.phase === 'closed') {
+      const reasonChanged = input.reason !== undefined && input.reason !== state.close.reason;
+      const deadlineChanged = input.finalizationDeadlineAt !== undefined
+        && input.finalizationDeadlineAt !== state.close.finalizationDeadlineAt;
+      if (reasonChanged || deadlineChanged) {
+        return { result: { ok: false as const, reason: 'meeting_closed' as const } };
+      }
+      return { result: { ok: true as const, close: state.close } };
     }
     if (input.phase === 'closed') {
       for (const memberState of Object.values(state.members)) {
