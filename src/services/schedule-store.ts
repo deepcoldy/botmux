@@ -3,17 +3,20 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readdirSync,
+  readSync,
   renameSync,
-  statSync,
   unlinkSync,
   watch,
   writeFileSync,
+  type Stats,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
@@ -313,25 +316,197 @@ function stateFor(fp: string): FileState {
   return s;
 }
 
+export const MAX_SCHEDULES_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_OUTPUT_LOG_BYTES = 1024 * 1024;
+export const MAX_OUTPUT_LOGS_PER_TASK = 100;
+
+const READ_CHUNK_BYTES = 64 * 1024;
+const UNREADABLE_VERSION = 'unreadable';
+const OUTPUT_LOG_TRUNCATION_MARKER = '\n...[truncated]\n';
+const OUTPUT_TASK_ID_RE = /^[0-9a-zA-Z_-]{1,64}$/;
+const FORBIDDEN_TASK_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeStoredTaskKey(key: string): boolean {
+  if (typeof key !== 'string' || key.length === 0 || key === '.') return false;
+  if (FORBIDDEN_TASK_KEYS.has(key)) return false;
+  if (key.includes('/') || key.includes('\\') || key.includes('..') || key.includes('\0')) {
+    return false;
+  }
+  return true;
+}
+
+function assertSafeOutputTaskId(taskId: string): void {
+  if (typeof taskId !== 'string' || !OUTPUT_TASK_ID_RE.test(taskId)) {
+    throw new TypeError(`[schedule-store] Invalid output task id: ${JSON.stringify(taskId)}`);
+  }
+}
+
 function getOutputDir(): string {
   return join(config.session.dataDir, 'schedules-output');
 }
 
 export function getTaskOutputDir(taskId: string): string {
-  return join(getOutputDir(), taskId);
+  assertSafeOutputTaskId(taskId);
+  const baseDir = resolve(getOutputDir());
+  const targetDir = resolve(baseDir, taskId);
+  const rel = relative(baseDir, targetDir);
+  if (
+    !rel
+    || rel === '.'
+    || rel === '..'
+    || rel.startsWith(`..${sep}`)
+    || isAbsolute(rel)
+    || rel.includes(sep)
+  ) {
+    throw new TypeError(`[schedule-store] Output dir escapes base directory: ${JSON.stringify(taskId)}`);
+  }
+  return targetDir;
 }
 
-function ensureDir(d: string): void {
-  if (!existsSync(d)) mkdirSync(d, { recursive: true });
+function formatStatVersion(stat: Stats): string {
+  // Atomic rename can replace a file without advancing mtime on coarse
+  // filesystems. Include inode/size/ctime so a stale process notices the
+  // replacement before serving another read.
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 }
 
-function fileVersion(fp: string): string {
+function assertSafeDirectory(dir: string): void {
+  let stat: Stats | undefined;
   try {
-    const stat = statSync(fp);
-    // Atomic rename can replace a file without advancing mtime on coarse
-    // filesystems. Include inode/size/ctime so a stale process notices the
-    // replacement before serving another read.
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    stat = lstatSync(dir);
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (!stat) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    stat = lstatSync(dir);
+  }
+  if (stat.isSymbolicLink()) {
+    const err = new Error(`[schedule-store] Refusing to traverse symlink directory: ${dir}`) as NodeJS.ErrnoException;
+    err.code = 'ELOOP';
+    throw err;
+  }
+  if (!stat.isDirectory()) {
+    const err = new Error(`[schedule-store] Expected directory path: ${dir}`) as NodeJS.ErrnoException;
+    err.code = 'ENOTDIR';
+    throw err;
+  }
+}
+
+function assertSafeExistingDirectory(dir: string): boolean {
+  let stat: Stats;
+  try {
+    stat = lstatSync(dir);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    const err = new Error(`[schedule-store] Refusing to traverse symlink directory: ${dir}`) as NodeJS.ErrnoException;
+    err.code = 'ELOOP';
+    throw err;
+  }
+  if (!stat.isDirectory()) {
+    const err = new Error(`[schedule-store] Expected directory path: ${dir}`) as NodeJS.ErrnoException;
+    err.code = 'ENOTDIR';
+    throw err;
+  }
+  return true;
+}
+
+function assertSafeStoreParent(fp: string, create: boolean): boolean {
+  const botDir = dirname(fp);
+  const botsDir = dirname(botDir);
+  if (create) {
+    assertSafeDirectory(botsDir);
+    assertSafeDirectory(botDir);
+    return true;
+  }
+  return assertSafeExistingDirectory(botsDir) && assertSafeExistingDirectory(botDir);
+}
+
+type BoundRegularFileRead =
+  | { missing: true; version: 'missing' }
+  | { missing: false; content: string; version: string };
+
+function readRegularFileBoundSync(fp: string, maxBytes: number): BoundRegularFileRead {
+  if (!assertSafeStoreParent(fp, false)) {
+    return { missing: true, version: 'missing' };
+  }
+  if (!constants.O_NOFOLLOW) {
+    let pre: Stats;
+    try {
+      pre = lstatSync(fp);
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') return { missing: true, version: 'missing' };
+      throw err;
+    }
+    if (pre.isSymbolicLink()) {
+      const err = new Error(`[schedule-store] Refusing to open symlink: ${fp}`) as NodeJS.ErrnoException;
+      err.code = 'ELOOP';
+      throw err;
+    }
+  }
+  const openFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(fp, openFlags);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return { missing: true, version: 'missing' };
+    throw err;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      const err = new Error(
+        `[schedule-store] Refusing to read non-regular schedules file: ${fp}`,
+      ) as NodeJS.ErrnoException;
+      err.code = stat.isDirectory() ? 'EISDIR' : 'EINVAL';
+      throw err;
+    }
+    if (stat.size > maxBytes) {
+      const err = new Error(
+        `[schedule-store] Schedules file exceeds ${maxBytes} byte limit (${stat.size} bytes): ${fp}`,
+      ) as NodeJS.ErrnoException;
+      err.code = 'EFBIG';
+      throw err;
+    }
+    const version = formatStatVersion(stat);
+    const chunkSize = Math.max(1, Math.min(READ_CHUNK_BYTES, maxBytes + 1));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, chunkSize, totalBytes);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        const err = new Error(
+          `[schedule-store] Schedules file exceeds ${maxBytes} byte limit: ${fp}`,
+        ) as NodeJS.ErrnoException;
+        err.code = 'EFBIG';
+        throw err;
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return {
+      missing: false,
+      content: Buffer.concat(chunks, totalBytes).toString('utf-8'),
+      version,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fileVersion(fp: string): string | null {
+  if (!assertSafeStoreParent(fp, false)) return 'missing';
+  try {
+    const stat = lstatSync(fp);
+    if (!stat.isFile()) return null;
+    return formatStatVersion(stat);
   } catch (err: any) {
     if (err?.code === 'ENOENT') return 'missing';
     throw err;
@@ -518,8 +693,14 @@ function deferredRunStillOwesTargets(task: ScheduledTask, runId: string | undefi
 
 const DEFERRED_RETRY_MS = 30_000;
 
-function migrate(raw: any): ScheduledTask | null {
-  if (!raw || typeof raw !== 'object') return null;
+function migrate(raw: any, keyId?: string): ScheduledTask | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const resolvedId = keyId ?? (typeof raw.id === 'string' ? raw.id : undefined);
+  if (!resolvedId || !isSafeStoredTaskKey(resolvedId)) {
+    logger.warn(`[schedule-store] Dropping task with unsafe id: ${JSON.stringify(resolvedId)}`);
+    return null;
+  }
 
   let parsed: ParsedSchedule | undefined = raw.parsed;
   if (!parsed) {
@@ -530,7 +711,7 @@ function migrate(raw: any): ScheduledTask | null {
       // Best-effort fallback
       parsed = { kind: 'cron', expr: raw.schedule, display: raw.schedule };
     } else {
-      logger.warn(`[schedule-store] Dropping un-migratable task ${raw.id}: missing schedule`);
+      logger.warn(`[schedule-store] Dropping un-migratable task ${resolvedId}: missing schedule`);
       return null;
     }
   }
@@ -550,16 +731,24 @@ function migrate(raw: any): ScheduledTask | null {
   } catch (error) {
     // `chatIds` is additive metadata. A malformed manually-written value must
     // not make one row empty the entire schedules file; retain the legacy
-    // primary target when that field is still usable.
-    targets = normalizeScheduleChatTargets({ chatId: raw.chatId });
-    logger.warn(
-      `[schedule-store] Ignoring invalid chatIds for task ${String(raw.id)}: `
-      + `${error instanceof Error ? error.message : String(error)}`,
-    );
+    // primary target when that field is still usable, or drop only this row.
+    try {
+      targets = normalizeScheduleChatTargets({ chatId: raw.chatId });
+      logger.warn(
+        `[schedule-store] Ignoring invalid chatIds for task ${resolvedId}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    } catch (fallbackError) {
+      logger.warn(
+        `[schedule-store] Dropping task ${resolvedId} with invalid chatId: `
+        + `${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+      );
+      return null;
+    }
   }
 
   return {
-    id: raw.id,
+    id: resolvedId,
     // Preserve malformed bindings so runtime fails closed instead of dropping the gate.
     calendar: raw.calendar,
     calendarDayType: raw.calendarDayType,
@@ -653,36 +842,47 @@ function migrate(raw: any): ScheduledTask | null {
 interface DiskSnapshot {
   map: Map<string, ScheduledTask>;
   migratedCount: number;
+  version: string;
+  failed: boolean;
 }
 
 function readDiskSnapshot(fp: string, strict: boolean): DiskSnapshot {
   const map = new Map<string, ScheduledTask>();
-  if (!existsSync(fp)) return { map, migratedCount: 0 };
-
   try {
-    const data = JSON.parse(readFileSync(fp, 'utf-8'));
+    const file = readRegularFileBoundSync(fp, MAX_SCHEDULES_FILE_BYTES);
+    if (file.missing) {
+      return { map, migratedCount: 0, version: 'missing', failed: false };
+    }
+    const data = JSON.parse(file.content);
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       throw new Error('schedules.json root must be an object');
     }
     let migratedCount = 0;
     for (const [id, raw] of Object.entries(data)) {
-      const migrated = migrate(raw);
+      if (!isSafeStoredTaskKey(id)) {
+        logger.warn(`[schedule-store] Dropping task with unsafe key: ${JSON.stringify(id)}`);
+        continue;
+      }
+      const migrated = migrate(raw, id);
       if (migrated) {
         map.set(id, migrated);
         if (!(raw as any).parsed) migratedCount++;
       }
     }
-    return { map, migratedCount };
+    return { map, migratedCount, version: file.version, failed: false };
   } catch (err) {
     if (strict) throw err;
     logger.error(`Failed to load schedules: ${err}`);
-    return { map: new Map(), migratedCount: 0 };
+    return { map: new Map(), migratedCount: 0, version: UNREADABLE_VERSION, failed: true };
   }
 }
 
 function serializeTasks(map: ReadonlyMap<string, ScheduledTask>): string {
-  const obj: Record<string, ScheduledTask> = {};
-  for (const [id, task] of map) obj[id] = task;
+  const obj: Record<string, ScheduledTask> = Object.create(null);
+  for (const [id, task] of map) {
+    if (!isSafeStoredTaskKey(id)) continue;
+    obj[id] = task;
+  }
   return JSON.stringify(obj, null, 2);
 }
 
@@ -732,6 +932,37 @@ export function __resetScheduleStoreForTest(): void {
   watcherStarted = false;
 }
 
+function assertSafeOverwriteTarget(fp: string): void {
+  let stat: Stats;
+  try {
+    stat = lstatSync(fp);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return;
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    const err = new Error(
+      `[schedule-store] Refusing to overwrite symlink schedules file: ${fp}`,
+    ) as NodeJS.ErrnoException;
+    err.code = 'ELOOP';
+    throw err;
+  }
+  if (stat.isDirectory()) {
+    const err = new Error(
+      `[schedule-store] Refusing to overwrite directory at schedules path: ${fp}`,
+    ) as NodeJS.ErrnoException;
+    err.code = 'EISDIR';
+    throw err;
+  }
+  if (!stat.isFile()) {
+    const err = new Error(
+      `[schedule-store] Refusing to overwrite non-regular schedules path: ${fp}`,
+    ) as NodeJS.ErrnoException;
+    err.code = 'EINVAL';
+    throw err;
+  }
+}
+
 /**
  * Crash-durable replace. The random O_EXCL temp prevents two writers from
  * sharing a staging file; the caller's schedules.json lock serializes the
@@ -739,9 +970,10 @@ export function __resetScheduleStoreForTest(): void {
  * rename, and the parent fsync makes the rename durable before callers see the
  * new in-memory snapshot.
  */
-function persistDiskSnapshot(fp: string, map: ReadonlyMap<string, ScheduledTask>): void {
+function persistDiskSnapshot(fp: string, map: ReadonlyMap<string, ScheduledTask>): string {
   const parent = dirname(fp);
-  ensureDir(parent);
+  assertSafeStoreParent(fp, true);
+  assertSafeOverwriteTarget(fp);
   const tmpFp = join(
     parent,
     `.${basename(fp)}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`,
@@ -751,17 +983,28 @@ function persistDiskSnapshot(fp: string, map: ReadonlyMap<string, ScheduledTask>
   try {
     fd = openSync(
       tmpFp,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
       0o600,
     );
     writeFileSync(fd, serializeTasks(map), 'utf-8');
     fsyncSync(fd);
+    const writtenStat = fstatSync(fd);
     closeSync(fd);
     fd = undefined;
     beforeRenameTestHook?.();
+    assertSafeOverwriteTarget(fp);
     withManagedDirectories([...map.values()], () => renameSync(tmpFp, fp));
     renamed = true;
     fsyncDirectorySyncPortable(parent);
+    try {
+      const committedStat = lstatSync(fp);
+      if (committedStat.isFile() && committedStat.dev === writtenStat.dev && committedStat.ino === writtenStat.ino) {
+        return formatStatVersion(committedStat);
+      }
+    } catch {
+      /* fall back to writtenStat so next read detects any external replacement */
+    }
+    return formatStatVersion(writtenStat);
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* best effort */ }
@@ -772,10 +1015,10 @@ function persistDiskSnapshot(fp: string, map: ReadonlyMap<string, ScheduledTask>
   }
 }
 
-function installSnapshot(map: Map<string, ScheduledTask>, fp: string): void {
+function installSnapshot(map: Map<string, ScheduledTask>, fp: string, version: string): void {
   const s = stateFor(fp);
   s.tasks = map;
-  s.version = fileVersion(fp);
+  s.version = version;
   s.loaded = true;
 }
 
@@ -795,39 +1038,44 @@ function mutateTasks<T>(
   appId?: string,
 ): T {
   const fp = getFilePath(appId);
-  ensureDir(dirname(fp));
+  assertSafeStoreParent(fp, true);
   return withFileLockSync(fp, () => {
-    const working = readDiskSnapshot(fp, true).map;
+    const snapshot = readDiskSnapshot(fp, true);
+    const working = snapshot.map;
     const outcome = mutate(working);
-    if (outcome.changed) persistDiskSnapshot(fp, working);
+    const nextVersion = outcome.changed
+      ? persistDiskSnapshot(fp, working)
+      : snapshot.version;
     // Install only after the commit succeeds. No-op/idempotent mutations still
     // refresh a stale process from the authoritative disk snapshot.
-    installSnapshot(working, fp);
+    installSnapshot(working, fp, nextVersion);
     return outcome.result;
   });
 }
 
 function load(appId?: string): void {
   const fp = getFilePath(appId);
-  ensureDir(dirname(fp));
   const state = stateFor(fp);
   const currentVersion = fileVersion(fp);
 
   // Reload if the file has been atomically replaced externally (e.g. by
-  // `botmux schedule add`) or on first load.
-  if (state.loaded && currentVersion === state.version) return;
+  // `botmux schedule add`), if a previous load failed (`unreadable`), or on
+  // first load. Never cache-hit when currentVersion is null (non-regular path).
+  if (state.loaded && currentVersion !== null && currentVersion === state.version) return;
 
-  const snapshot = readDiskSnapshot(fp, false);
-  let nextMap = snapshot.map;
+  let snapshot = readDiskSnapshot(fp, false);
 
   // Persist legacy normalization under the same mutation lock. Re-read inside
   // the lock so migration cannot overwrite a concurrent modern writer.
-  if (snapshot.migratedCount > 0) {
+  if (!snapshot.failed && snapshot.migratedCount > 0) {
     try {
-      nextMap = withFileLockSync(fp, () => {
+      snapshot = withFileLockSync(fp, () => {
         const current = readDiskSnapshot(fp, true);
-        if (current.migratedCount > 0) persistDiskSnapshot(fp, current.map);
-        return current.map;
+        if (current.migratedCount > 0) {
+          const nextVersion = persistDiskSnapshot(fp, current.map);
+          return { ...current, version: nextVersion };
+        }
+        return current;
       });
     } catch (err) {
       // Reading remains backward compatible even if the optional normalization
@@ -836,19 +1084,19 @@ function load(appId?: string): void {
       // A different process may have committed between our optimistic read and
       // lock acquisition. Never pair that newer file version with the stale
       // pre-lock map, or this process could serve stale data indefinitely.
-      nextMap = readDiskSnapshot(fp, false).map;
+      snapshot = readDiskSnapshot(fp, false);
     }
   }
 
   if (!state.loaded) {
     logger.info(
-      `Loaded ${nextMap.size} scheduled tasks from ${fp}` +
+      `Loaded ${snapshot.map.size} scheduled tasks from ${fp}` +
       `${snapshot.migratedCount ? ` (migrated ${snapshot.migratedCount} legacy)` : ''}`,
     );
   } else {
-    logger.info(`[schedule-store] Reloaded ${nextMap.size} tasks (file changed)`);
+    logger.info(`[schedule-store] Reloaded ${snapshot.map.size} tasks (file changed)`);
   }
-  installSnapshot(nextMap, fp);
+  installSnapshot(snapshot.map, fp, snapshot.version);
 }
 
 /** Allowed task id alphabet/width. Producers are the 8-hex legacy ids and the
@@ -1342,12 +1590,9 @@ export function listTasks(appId?: string): ScheduledTask[] {
  *  nothing; a store that has never been written still lists as empty. */
 export function listTasksStrict(appId?: string): ScheduledTask[] {
   const fp = getFilePath(appId);
-  try { readFileSync(fp, 'utf-8'); } catch (err: any) {
-    if (err?.code !== 'ENOENT') throw err;
-    return listTasks(appId);
-  }
-  readDiskSnapshot(fp, true);
-  return listTasks(appId);
+  const snapshot = readDiskSnapshot(fp, true);
+  installSnapshot(snapshot.map, fp, snapshot.version);
+  return [...snapshot.map.values()];
 }
 
 /** Aggregate view across several bots' stores (unsandboxed admin CLI). Bots
@@ -1372,7 +1617,11 @@ export function importTasks(appId: string, entries: ReadonlyArray<[string, unkno
   mutateTasks(working => {
     let changed = false;
     for (const [id, raw] of entries) {
-      const task = migrate(raw);
+      if (!isSafeStoredTaskKey(id)) {
+        logger.warn(`[schedule-store] import: dropping task with unsafe id ${JSON.stringify(id)}`);
+        continue;
+      }
+      const task = migrate(raw, id);
       if (!task) continue;
       if (working.has(id)) {
         logger.warn(`[schedule-store] import: id ${id} already exists in ${appId}'s store — keeping existing entry`);
@@ -1401,13 +1650,97 @@ export function findTaskAcrossBots(
   return undefined;
 }
 
+function truncateUtf8ToBytes(content: string, maxBytes: number): Buffer {
+  const buf = Buffer.from(content, 'utf-8');
+  if (buf.byteLength <= maxBytes) return buf;
+  const marker = Buffer.from(OUTPUT_LOG_TRUNCATION_MARKER, 'utf-8');
+  const budget = Math.max(0, maxBytes - marker.byteLength);
+  let cut = budget;
+  while (cut > 0 && (buf[cut] & 0xc0) === 0x80) {
+    cut--;
+  }
+  return Buffer.concat([buf.subarray(0, cut), marker]);
+}
+
+function pruneTaskOutputLogs(dir: string, keepCount: number, protectedName: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const regularLogs: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+  for (const name of names) {
+    if (!name.endsWith('.md')) continue;
+    const fullPath = join(dir, name);
+    let stat: Stats;
+    try {
+      stat = lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    regularLogs.push({ name, fullPath, mtimeMs: stat.mtimeMs });
+  }
+  if (regularLogs.length <= keepCount) return;
+
+  regularLogs.sort((a, b) => {
+    if (a.name === protectedName) return -1;
+    if (b.name === protectedName) return 1;
+    return (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name);
+  });
+
+  for (const stale of regularLogs.slice(keepCount)) {
+    try {
+      const current = lstatSync(stale.fullPath);
+      if (!current.isSymbolicLink() && current.isFile()) {
+        unlinkSync(stale.fullPath);
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
 /** Ensure per-task output dir exists and return path to today's run log. */
 export function appendOutputLog(taskId: string, content: string): string {
   const dir = getTaskOutputDir(taskId);
-  ensureDir(dir);
-  const fname = new Date().toISOString().replace(/[:.]/g, '-') + '.md';
-  const fp = join(dir, fname);
-  writeFileSync(fp, content, 'utf-8');
+  assertSafeDirectory(getOutputDir());
+  assertSafeDirectory(dir);
+  const payload = truncateUtf8ToBytes(content, MAX_OUTPUT_LOG_BYTES);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const openFlags = constants.O_WRONLY
+    | constants.O_CREAT
+    | constants.O_EXCL
+    | (constants.O_NOFOLLOW ?? 0);
+  const maxAttempts = 8;
+  let fp = '';
+  let fd: number | undefined;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const suffix = randomBytes(4).toString('hex');
+    const candidate = join(dir, `${stamp}-${suffix}.md`);
+    try {
+      fd = openSync(candidate, openFlags, 0o600);
+      fp = candidate;
+      break;
+    } catch (err: any) {
+      if (err?.code === 'EEXIST' && attempt + 1 < maxAttempts) continue;
+      throw err;
+    }
+  }
+  let written = false;
+  try {
+    writeFileSync(fd!, payload);
+    written = true;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    if (!written && fp) {
+      try { unlinkSync(fp); } catch { /* best effort */ }
+    }
+  }
+  pruneTaskOutputLogs(dir, MAX_OUTPUT_LOGS_PER_TASK, basename(fp));
   return fp;
 }
 
@@ -1430,7 +1763,7 @@ export function startExternalWriteWatcher(): void {
   // sure the BOT_HOME + file exist before we try to watch — fs.watch on a
   // non-existent path throws ENOENT.
   const fp = getFilePath();
-  ensureDir(dirname(fp));
+  assertSafeStoreParent(fp, true);
   if (!existsSync(fp)) {
     try {
       mutateTasks(working => ({ result: undefined, changed: !existsSync(fp) && working.size === 0 }));
