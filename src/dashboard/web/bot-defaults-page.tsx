@@ -9961,6 +9961,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   ];
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
+  const allowTalkPrincipal = policy?.allowTalkPrincipal === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
   const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
@@ -10129,7 +10130,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; allowTalkPrincipal?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -10139,6 +10140,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       credentialSource: next.credentialSource ?? credentialSource,
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
+      allowTalkPrincipal: next.allowTalkPrincipal ?? allowTalkPrincipal,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
       allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
@@ -10489,6 +10491,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {info?.crossPrincipalIsolation === true ? (
             <p className="bd-section-note" data-action="trigger-user-auth-speaker-switch-xpi-note">{tr('botDefaults.triggerUserAuthAllowSpeakerSwitchXpi')}</p>
           ) : null}
+          <ToggleRow
+            checked={allowTalkPrincipal}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-talk-principal"
+            title={tr('botDefaults.triggerUserAuthAllowTalkPrincipal')}
+            help={tr('botDefaults.triggerUserAuthAllowTalkPrincipalHelp')}
+            onChange={checked => saveWith({ allowTalkPrincipal: checked })}
+          />
           <ToggleRow
             checked={gitCommitIdentity}
             disabled={busy}

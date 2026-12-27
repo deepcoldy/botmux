@@ -3,8 +3,9 @@
  * turn: a background job, a detached script, a notification turn nobody sent,
  * a scheduled run without a registered executor. It is the latest person a
  * turn of this session ran as, else the bot owner. Every use re-checks the
- * person's live admission: operate, or on a hosted bot talk in the session's
- * chat. `BOTMUX_AS` still requires a live-turn speaker proof.
+ * person's live admission: operate, or talk in the session's chat on a hosted
+ * bot or when `triggerUserAuth.allowTalkPrincipal` is enabled on a direct bot.
+ * `BOTMUX_AS` still requires a live-turn speaker proof.
  *
  * Credentials are published under the pseudo turn `session:<open_id>` in the
  * proven store, the same way a registered background job publishes its own.
@@ -57,7 +58,8 @@ function sessionPrincipalAdmissionSync(
 ): SessionPrincipalAdmission {
   try {
     if (canOperate(larkAppId, chatId, openId)) return { allowed: true, requiresMembership: false };
-    if (getBot(larkAppId).config.larkTransport?.mode !== 'hosted') return { allowed: false, requiresMembership: false };
+    const { larkTransport, triggerUserAuth } = getBot(larkAppId).config;
+    if (larkTransport?.mode !== 'hosted' && triggerUserAuth?.allowTalkPrincipal !== true) return { allowed: false, requiresMembership: false };
     const person = personOf(openId);
     const { verdict, sourceChatId, sourceChatType } = evaluateRecoveryTalk(
       larkAppId, chatId, openId, undefined, person?.appId === larkAppId ? person.unionId : undefined, chatType,

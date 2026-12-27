@@ -5602,6 +5602,55 @@ describe('PUT + GET /api/bot-trigger-user-auth — 开关刷新回显', () => {
     }
   });
 
+  it('stores allowTalkPrincipal only when turned on and preserves it across older saves', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-trigger-user-auth-talk-principal-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-trigger-user-auth-talk-principal-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'codex',
+        triggerUserAuth: { enabled: true, tools: ['bytedcli'], gitHost: 'code.example.com' },
+      }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (triggerUserAuth: unknown) => fetch(`${base}/api/bot-trigger-user-auth`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ triggerUserAuth }),
+      });
+      const stored = () => JSON.parse(readFileSync(configPath, 'utf-8'))[0].triggerUserAuth;
+
+      expect((await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: true })).status).toBe(200);
+      expect(stored()).toMatchObject({ allowTalkPrincipal: true, gitHost: 'code.example.com' });
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).triggerUserAuth)
+        .toMatchObject({ allowTalkPrincipal: true });
+
+      // An older Dashboard bundle omits the field; the server merge must keep it.
+      expect((await put({ enabled: true, tools: ['bytedcli'] })).status).toBe(200);
+      expect(stored()).toMatchObject({ allowTalkPrincipal: true });
+
+      // Turning it off sends false; the parser stores only explicit true.
+      expect((await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: false })).status).toBe(200);
+      expect(stored()).not.toHaveProperty('allowTalkPrincipal');
+      expect(stored()).toMatchObject({ gitHost: 'code.example.com' });
+
+      await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: true });
+      const invalid = await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: 'yes' });
+      expect(invalid.status).toBe(400);
+      expect(stored()).toMatchObject({ allowTalkPrincipal: true });
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('preserves the UI-less gitHost / gitTokenExchangeUrl across a tools-only save', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-trigger-user-auth-git-'));
     const configPath = join(dir, 'bots.json');
