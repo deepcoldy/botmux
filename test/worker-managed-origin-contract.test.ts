@@ -626,7 +626,8 @@ it('authorizes the real bound auth-request route from the human origin produced 
   expect(body).toMatchObject({ ok: true, delivery: 'inline' });
   expect(typeof body.requestId).toBe('string');
   expect(body.authUrl).toBeUndefined();
-  expect(reply).toHaveBeenCalledWith(h.ds.larkAppId, 'om_auth_root', expect.stringContaining('user_code=test'), 'interactive', true);
+  expect(reply).toHaveBeenCalledWith(h.ds.larkAppId, 'om_auth_root', expect.stringContaining('user_code=test'), 'interactive', true,
+    undefined, undefined, { beforeWrite: expect.any(Function) });
   expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
   expect(vi.mocked(tokens.requestUserAuthorization).mock.calls[0]?.[4]).toBe('ou_human');
 });

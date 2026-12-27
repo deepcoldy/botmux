@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { initSessionGroups, registerSessionGroup } from '../src/services/session-groups-store.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
+import { DOC_COMMENT_OAUTH_SCOPES } from '../src/utils/user-token.js';
 import '../src/core/command-handler.js';
 import {
   restoreUserAuthorizationCards,
@@ -137,5 +138,18 @@ describe('local /login durable recovery admission', () => {
     const value = binding({});
     bot.config.triggerUserAuth = { enabled: true, tools: ['lark-cli'], credentialSource: 'platform' } as any;
     expect(recoveryOutcome(value)).toEqual({ canOperate: true, recoveryCurrent: false, restored: 0 });
+  });
+
+  it('restarts document OAuth with the original scopes and enforces the same policy fence', async () => {
+    const bot = setupBot({});
+    const value = binding({ requested: [...DOC_COMMENT_OAUTH_SCOPES] });
+    const handler = userAuthorizationCardRecoveryHandler('local-login-v1')!;
+
+    const restarted = await handler.restart(value);
+    expect(restarted.state).not.toBe(value.state);
+    expect(restarted.scopes).toEqual(expect.arrayContaining(DOC_COMMENT_OAUTH_SCOPES));
+
+    bot.config.triggerUserAuth = { enabled: true, tools: ['lark-cli'], credentialSource: 'platform' } as any;
+    await expect(handler.restart(value)).rejects.toThrow('authorization policy changed');
   });
 });

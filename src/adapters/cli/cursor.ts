@@ -128,6 +128,8 @@ export function cursorOpeningBridgeMarkInput(opts: {
   };
 }
 
+type CursorDrainState = Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> & { turnOpen?: boolean };
+
 /** Cursor agent-transcripts JSONL. Always-on structured fallback (adopt,
  *  ordinary spawns and zero-prompt spawns share the same send-marker-gated
  *  harvest — except under the scratch COW sandbox, where the host cannot read
@@ -140,11 +142,24 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     // botmux-unaware and a leading BOTMUX_NOTHING_TO_SEND is content, so the
     // reader must not apply the sentinel-prefix leak strip (rule 1).
     const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true, identity: ctx.cursorTranscriptIdentity });
-    if (ctx.backendType !== 'hc' || ctx.adoptMode) return result;
-    const prior = ctx.state as Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> | undefined;
+    const prior = ctx.state as CursorDrainState | undefined;
+    // An error footer is re-read on every poll until the next turn truncates
+    // it. It fails a turn only after a user line read since attach, and only
+    // while the queue still holds that turn open (it retires turns no record
+    // ends) or the line arrived in this same read, ahead of its mark.
+    let turnOpen = prior?.turnOpen === true;
+    let userInRead = false;
+    const events = result.events.filter(event => {
+      if (event.kind === 'user') turnOpen = userInRead = true;
+      if (event.kind !== 'assistant_final') return true;
+      const ownsFailure = turnOpen && (userInRead || (ctx.openTurns ?? 0) > 0);
+      turnOpen = userInRead = false;
+      return event.terminalStatus !== 'failed' || ownsFailure;
+    });
+    if (ctx.backendType !== 'hc' || ctx.adoptMode) return { ...result, events, state: { turnOpen } };
     let { softNewlineInput, cursorInputMarker } = prior ?? {};
     if (!ctx.cursorInputMarkers) cursorInputMarker = undefined;
-    for (const event of result.events) {
+    for (const event of events) {
       if (event.kind === 'user') {
         const marker = ctx.cursorInputMarkers ? readCursorInputMarker(event.text) : undefined;
         const userOffset = Number(event.uuid.slice(path.length + 1));
@@ -161,7 +176,7 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
         // record. Keep their route even if the first row was unclaimed.
       }
     }
-    return { ...result, state: { softNewlineInput, cursorInputMarker } };
+    return { ...result, events, state: { softNewlineInput, cursorInputMarker, turnOpen } };
   },
   stateCommit: 'ingest',
   locate: {

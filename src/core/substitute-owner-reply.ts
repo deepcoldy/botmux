@@ -12,6 +12,7 @@ import type { OutputProviderEffectHooks } from '../services/output-delivery-jour
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
 import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
+import { isSubstituteEnabledForChat } from '../services/substitute-chat-toggle-store.js';
 import {
   sendSubstituteOwnerPlatform,
   type SubstituteOwnerPlatformSendDeps,
@@ -103,8 +104,38 @@ function assertOwnerSendEnabled(
         || personal.targetBotAppId !== input.bot.larkAppId) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
+    // The per-chat /substitute switch is a personal-mode gate for both
+    // transports. This assertion runs initially, before grant and before send.
+    if (!isSubstituteEnabledForChat(input.bot.larkAppId, input.chatId)) {
+      throw new SubstituteOwnerSendError('not_enabled');
+    }
     if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
       throw new SubstituteOwnerSendError('transport_changed');
+    }
+    // Platform sends are group-only. A grant can outlive a chat policy edit.
+    if (input.ownerPolicy.transport === 'platform') {
+      const bridge = input.ownerPolicy.personalBridge;
+      const chatIds = new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
+        .filter((id): id is string => typeof id === 'string' && id.length > 0));
+      const matches = (configured: readonly string[] | undefined) =>
+        configured?.some(chatId => chatIds.has(chatId)) === true;
+      for (const chatId of chatIds) {
+        if (personal.enableGroup === false || !isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
+            || matches(personal.excludedChats)
+            || (personal.chatScope === 'allowlist' && !matches(personal.chats))) {
+          throw new SubstituteOwnerSendError('not_enabled');
+        }
+      }
+      if (input.ownerPolicy.ownerCommand) {
+        const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+        if (personal.readOnlyTools === false || personal.ownerCommandEnabled === false || !matches(personal.ownerCommandChats)
+            || personal.ignoreMentionsBetweenTargets === true
+            || targets.length !== 1 || !targets[0].openId || targets[0].appId
+            || personal.ignoredSenderOpenIds?.includes(targets[0].openId)
+            || targets[0].openId !== input.ownerPolicy.personalOwner?.openId) {
+          throw new SubstituteOwnerSendError('not_enabled');
+        }
+      }
     }
   } else {
     if (input.bot.substituteMode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
@@ -205,7 +236,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         input.ownerPolicy.personalBridge?.providerChatId,
         input.ownerPolicy.personalBridge?.openChatId,
       ].filter((chatId): chatId is string => !!chatId))];
-      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds);
+      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds, Date.now(), input.clientRequestId);
     } catch (error) {
       // The provider has already accepted the message; never turn a bookkeeping
       // failure into an ambiguous retry that could duplicate the owner answer.

@@ -80,6 +80,31 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(admit(message(), { readOnlyTools: false })).toMatchObject({ ok: true, readOnly: false });
   });
 
+  it('exempts only an authenticated internal owner trigger, including when read-only defaults on', () => {
+    const owner = message({
+      eventId: 'owner-internal', providerMessageId: '80002', openMessageId: 'om_owner_internal',
+      sender: { openId: 'ou_owner', userId: 'owner-user', name: '本人', senderType: 'user' },
+    });
+    expect(admit(owner)).toMatchObject({ ok: true, readOnly: false });
+    expect(admit(owner, { readOnlyTools: false })).toMatchObject({ ok: true, readOnly: false });
+    expect(admit({ ...owner, isExternal: true }, { allowExternal: true }))
+      .toMatchObject({ ok: true, readOnly: true });
+  });
+
+  it('fails closed for a forged owner display name or mismatched stable identifiers', () => {
+    for (const [index, sender] of [
+      { name: '本人', senderType: 'user' },
+      { openId: 'ou_other', userId: 'other-user', name: '本人', senderType: 'user' },
+      { openId: 'ou_other', userId: 'other-user', unionId: 'on_wrong', name: '本人', senderType: 'user', isSelf: false },
+    ].entries()) {
+      const result = admit(message({
+        eventId: `forged-${index}`, providerMessageId: `8100${index}`, openMessageId: `om_forged_${index}`,
+        sender,
+      }));
+      expect(result).toMatchObject({ ok: true, readOnly: true });
+    }
+  });
+
   it('enables human DM by default but requires its trigger prefix', () => {
     const dm = message({
       eventId: 'dm-1', chatId: '70002', providerChatId: '70002', openChatId: undefined,
@@ -88,6 +113,47 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(admit(dm)).toMatchObject({ ok: true, promptText: 'hello', chatId: '70002' });
     expect(admit({ ...dm, eventId: 'dm-2', providerMessageId: '80002', openMessageId: undefined, text: 'hello' }))
       .toMatchObject({ ok: false, reason: 'prefix_required' });
+  });
+
+  it.each([0, 30])('treats an unsigned self DM as owner presence, not a prompt, with empty prefixes (pause=%i)', ownerPresencePauseMinutes => {
+    const noteOwnerSpoke = vi.fn();
+    const selfDm = message({
+      eventId: `self-dm-${ownerPresencePauseMinutes}`,
+      providerMessageId: `80${ownerPresencePauseMinutes}`,
+      openMessageId: undefined,
+      chatId: '70002', providerChatId: '70002', openChatId: undefined,
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: 'On my way',
+      sender: { openId: 'ou_owner', userId: 'owner-user', name: '本人', senderType: 'user', isSelf: true },
+    });
+    expect(admit(selfDm, { triggerPrefixes: [], ownerPresencePauseMinutes }, { noteOwnerSpoke }))
+      .toMatchObject({ ok: false, reason: 'sender_ignored' });
+    expect(noteOwnerSpoke).toHaveBeenCalledWith(['70002'], NOW);
+
+    // A deliberate prefix remains an explicit owner instruction on the legacy path.
+    expect(admit({
+      ...selfDm,
+      eventId: `self-dm-explicit-${ownerPresencePauseMinutes}`,
+      providerMessageId: `90${ownerPresencePauseMinutes}`,
+      text: '/botmux explicit instruction',
+    }, { ownerPresencePauseMinutes })).toMatchObject({ ok: true, promptText: 'explicit instruction' });
+  });
+
+  it('keeps owner pause and resume commands operational with empty prefixes', () => {
+    const setPaused = vi.fn();
+    const selfDm = message({
+      eventId: 'self-pause', providerMessageId: '88001', openMessageId: undefined,
+      chatId: '70002', providerChatId: '70002', openChatId: undefined,
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: '/ai-pause',
+      sender: { openId: 'ou_owner', userId: 'owner-user', name: '本人', senderType: 'user', isSelf: true },
+    });
+    const commands = { triggerPrefixes: [], pauseCommand: '/ai-pause', resumeCommand: '/ai-resume' };
+    expect(admit(selfDm, commands, { setPaused })).toMatchObject({ ok: false, reason: 'paused' });
+    expect(setPaused).toHaveBeenLastCalledWith(['70002'], true);
+
+    expect(admit({
+      ...selfDm, eventId: 'self-resume', providerMessageId: '88002', text: '/ai-resume',
+    }, commands, { setPaused, isPaused: () => true })).toMatchObject({ ok: false, reason: 'resumed' });
+    expect(setPaused).toHaveBeenLastCalledWith(['70002'], false);
   });
 
   it('matches chat scopes against every authenticated alias when openChatId is absent', () => {
@@ -259,6 +325,67 @@ describe('personal bridge admission without a Bot in chat', () => {
     await expect(delivery(message())).resolves.toBeUndefined();
     expect(handlerCalls).toBe(1);
   });
+  it.each([
+    { order: 'owner-first', chatMode: 'group' },
+    { order: 'owner-first', chatMode: 'topic' },
+    { order: 'colleague-first', chatMode: 'group' },
+    { order: 'colleague-first', chatMode: 'topic' },
+  ] as const)('isolates mixed sender turns on the bridge: $order in a $chatMode chat', async ({ order, chatMode }) => {
+    const activeAnchors = new Set<string>();
+    const calls: Array<{ kind: 'new' | 'reply'; ctx: any }> = [];
+    const accept = (kind: 'new' | 'reply') => async (_data: any, ctx: any) => {
+      activeAnchors.add(ctx.runtimeRoutingAnchor);
+      calls.push({ kind, ctx });
+      ctx.ingressAdmission!.admitted = true;
+    };
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(),
+      ownsSession: anchor => activeAnchors.has(anchor),
+      handleThreadReply: accept('reply'), handleNewTopic: accept('new'),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
+        isKnownOwnerEcho: () => false, isPaused: () => false, ownerSpokeAt: () => undefined,
+      },
+    });
+    const senders = order === 'owner-first' ? ['owner', 'colleague'] as const : ['colleague', 'owner'] as const;
+    let index = 0;
+    for (const sender of [...senders, ...senders]) {
+      index += 1;
+      const topic = chatMode === 'topic';
+      await delivery(message({
+        eventId: `${order}-${chatMode}-${index}`,
+        providerMessageId: `9${index}`,
+        openMessageId: `om_${index}`,
+        chatMode,
+        ...(topic ? { rootMessageId: 'om_native_root', parentMessageId: 'om_parent', threadId: 'thread-native' } : {}),
+        sender: sender === 'owner'
+          ? { openId: 'ou_owner', userId: 'owner-user', name: '本人', senderType: 'user' }
+          : { userId: 'colleague-user', name: '同事', senderType: 'user', isSelf: false },
+      }));
+    }
+
+    expect(activeAnchors.size).toBe(2);
+    expect(calls.slice(0, 2).map(call => call.kind)).toEqual(['new', 'new']);
+    expect(calls.slice(2).map(call => call.kind)).toEqual(['reply', 'reply']);
+    const ownerCalls = calls.filter(call => call.ctx.substituteTrigger.sessionLane === 'unrestricted');
+    const colleagueCalls = calls.filter(call => call.ctx.substituteTrigger.sessionLane === 'read-only');
+    expect(ownerCalls).toHaveLength(2);
+    expect(colleagueCalls).toHaveLength(2);
+    expect(new Set(ownerCalls.map(call => call.ctx.runtimeRoutingAnchor)).size).toBe(1);
+    expect(new Set(colleagueCalls.map(call => call.ctx.runtimeRoutingAnchor)).size).toBe(1);
+    expect(ownerCalls[0]!.ctx.runtimeRoutingAnchor).not.toBe(colleagueCalls[0]!.ctx.runtimeRoutingAnchor);
+    for (const call of calls) {
+      expect(call.ctx.anchor).toBe(chatMode === 'topic' ? 'om_native_root' : 'oc_group');
+      expect(call.ctx.substituteTrigger.personalEvidence.bridge.external).toBe(false);
+      if (chatMode === 'topic') {
+        expect(call.ctx.replyRootId).toBeUndefined();
+        expect(call.ctx.substituteTrigger.personalEvidence.bridge.chatMode).toBe('topic');
+      } else {
+        expect(call.ctx.replyRootId).toBe(call.ctx.messageId);
+      }
+    }
+  });
+
   it('never admits a plugin message while the selected transport is platform', async () => {
     const handleNewTopic = vi.fn(async () => {});
     const handleThreadReply = vi.fn(async () => {});

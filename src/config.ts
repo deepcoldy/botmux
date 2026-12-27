@@ -265,6 +265,13 @@ export const config = {
      *  BOTMUX_REQUIRE_MENTION_DECISION=false to disable (kill-switch if the
      *  gate misfires in production). */
     requireMentionDecision: (process.env.BOTMUX_REQUIRE_MENTION_DECISION ?? 'true').toLowerCase() !== 'false',
+    /** Cross-thread / cross-chat route hard-gate: on a followed-thread turn
+     *  carrying `crossChatOrigin`, require an explicit destination choice
+     *  (--reply-origin / --to-session / --into / --chat-id / --top-level)
+     *  instead of silently defaulting back to the origin session topic.
+     *  Set BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false to disable. */
+    requireCrossThreadRouteDecision:
+      (process.env.BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION ?? 'true').toLowerCase() !== 'false',
   },
   daemon: {
     cliId: (process.env.CLI_ID ?? 'claude-code') as import('./adapters/cli/types.js').CliId,

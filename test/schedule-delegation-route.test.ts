@@ -164,6 +164,22 @@ function harness(overrides: Record<string, unknown> = {}) {
 }
 
 describe('delegated schedule add route', () => {
+  it.each([undefined, { retryMinutes: 30 }])(
+    'refuses session-bound creation from a personal-substitute lane, including until-done: %s',
+    async untilDone => {
+      const h = harness();
+      h.ds.session.personalSubstituteSessionLane = 'read-only';
+      if (untilDone) h.body.task.untilDone = untilDone;
+
+      expect(await h.run()).toMatchObject({
+        status: 403,
+        value: { ok: false, error: 'schedule_personal_lane_unsupported' },
+      });
+      expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+      expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+    },
+  );
+
   it('redeems a bot grant only while the receiving host permits its exact scope', async () => {
     const h = harness();
     const original = h.scope.dispatchUserForTurn;

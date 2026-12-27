@@ -61,6 +61,28 @@ describe('desktop dashboard compat validation', () => {
     expect(result.message).toContain('升级或切换全局 botmux CLI');
   });
 
+  it.each([401, 403] as const)(
+    'classifies HTTP %s auth gates as unauthorized instead of CLI incompatibility',
+    async (status) => {
+      const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
+      const fetch = vi.fn().mockResolvedValue(response(status, { error: 'unauthorized' }));
+
+      const result = await validateDashboardCompat('https://platform.example.test/?t=token', { fetch });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error('expected failure');
+      expect(result.reason).toBe('unauthorized');
+      expect(result.message).toContain(`HTTP ${status}`);
+      expect(result.message).toContain('登录');
+      expect(result.message).not.toContain('当前 CLI 未提供 Desktop 兼容协议');
+      expect(result.message).not.toContain('请升级或切换全局 botmux CLI');
+      expect(fetch).toHaveBeenCalledWith(
+        'https://platform.example.test/__desktop/compat?t=token',
+        expect.any(Object),
+      );
+    },
+  );
+
   it('degrades safely when the compat manifest is malformed', async () => {
     const { validateDashboardCompat } = await import('../../src/desktop/host/dashboard-compat.js');
     const fetch = vi.fn().mockResolvedValue(response(200, {

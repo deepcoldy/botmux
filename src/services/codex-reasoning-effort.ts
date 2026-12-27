@@ -1,4 +1,5 @@
 import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-model-catalog.js';
+import { isLinboLocalModel, linboHybridCloudModel } from '../linbo-protocol.js';
 
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 /** Common verified effort levels honored by both Antigravity terminal and ACP. */
@@ -365,7 +366,11 @@ export function codexModelSupportsReasoningEffort(
  * catalogue. An empty model ("whatever the CLI defaults to") keeps only the
  * common four: no catalogue row can vouch for it.
  *
- * Every other CLI keeps its existing contract.
+ * Linbo keeps every shared legal level as a restorable preference, including
+ * while a local/peer launch cannot receive it. Launch and presentation must
+ * still use cliModelSupportsReasoningEffort for the current model.
+ *
+ * Other non-Codex CLIs keep their existing contract.
  */
 export function cliModelMayKeepReasoningEffort(
   cliId: string | undefined,
@@ -373,6 +378,7 @@ export function cliModelMayKeepReasoningEffort(
   effort: CodexReasoningEffort,
   catalog?: ReasoningCatalog | null,
 ): boolean {
+  if (cliId === 'linbo') return (LINBO_REASONING_EFFORTS as readonly string[]).includes(effort);
   if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort, catalog);
   const verdict = codexStaticTableVerdict(model);
   if (verdict?.direct) return verdict.levels.includes(effort);
@@ -521,9 +527,38 @@ export function doubaoReasoningEffortsForModel(
   return DOUBAO_REASONING_EFFORTS;
 }
 
+/** Linbo `chat models --json` advertises per-model `supportedEffortLevels` and
+ *  explicitly marks local Sophon models with `supportsEffort: false` (`[]`).
+ *  When a live catalogue names the model (or the cloud leg of a `hybrid:` spec)
+ *  with an explicit array, that array decides — including `[]` to disable effort
+ *  for models that do not support it. Without a catalogue entry, local specs
+ *  (`local`, `local:*`, `local@*`) statically report `[]` and other specs fall
+ *  back to `LINBO_REASONING_EFFORTS`. */
+export function linboReasoningEffortsForModel(
+  model: string | undefined,
+  catalog?: ReasoningCatalog | null,
+): readonly CodexReasoningEffort[] {
+  const name = model?.trim();
+  if (name && catalog) {
+    const lookup = (target: string) => {
+      const lower = target.toLowerCase();
+      return catalog.find(item => item.slug === target)
+        ?? catalog.find(item => item.slug.trim().toLowerCase() === lower);
+    };
+    const hybridCloud = linboHybridCloudModel(name);
+    const entry = lookup(name) ?? (hybridCloud ? lookup(hybridCloud) : undefined);
+    if (entry && Array.isArray(entry.reasoningEfforts)) {
+      const advertised = new Set(entry.reasoningEfforts);
+      return LINBO_REASONING_EFFORTS.filter(effort => advertised.has(effort));
+    }
+  }
+  if (isLinboLocalModel(name)) return [];
+  return LINBO_REASONING_EFFORTS;
+}
+
 /** Reasoning choices exposed by a CLI's Botmux control plane. `catalog` is the
  *  live catalogue of the runtime that will launch the model, when the caller
- *  has one; Codex and Qoder CLI consult it when provided. */
+ *  has one; Codex, Qoder, Doubao, and Linbo consult it when provided. */
 export function reasoningEffortsForCliModel(
   cliId: string | undefined,
   model: string | undefined,
@@ -537,7 +572,7 @@ export function reasoningEffortsForCliModel(
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
-  if (cliId === 'linbo') return LINBO_REASONING_EFFORTS;
+  if (cliId === 'linbo') return linboReasoningEffortsForModel(model, catalog);
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
   if (cliId === 'doubao') return doubaoReasoningEffortsForModel(model, catalog);

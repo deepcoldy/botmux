@@ -599,12 +599,17 @@ function authorityAppId(appId?: string): string | undefined {
   return appId ?? ownerAppId ?? (typeof getScope === 'function' ? getScope() ?? undefined : undefined);
 }
 
-function runtimeTasks(): ScheduledTask[] {
+function runtimeTasks(strict = false): ScheduledTask[] {
+  if (strict) assertScheduleAuthorityAvailable();
   if (authorityUnavailable) return [];
-  if (!authorityStore) return scheduleStore.listTasks();
   const appId = authorityAppId();
-  if (!appId || !authorityStore.isInitialized(appId)) return scheduleStore.listTasks();
-  return authorityStore.listTasks(appId);
+  if (authorityStore && appId && authorityStore.isInitialized(appId)) return authorityStore.listTasks(appId);
+  return strict ? scheduleStore.listTasksStrict() : scheduleStore.listTasks();
+}
+
+/** For displays that must distinguish an unavailable inventory from zero tasks. */
+export function getRuntimeTasksStrict(): ScheduledTask[] {
+  return runtimeTasks(true);
 }
 
 /** Every task of this daemon's bot as the daemon executes it (authority rows

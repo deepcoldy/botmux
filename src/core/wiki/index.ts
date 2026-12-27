@@ -19,6 +19,7 @@ export {
   type RenderedWikiInboxNote,
   type WriteWikiInboxNoteOptions,
   type WikiInitResult,
+  type WikiBuildIndexResult,
   type WikiLintStats,
   type WikiLintReport,
   type PreparedWikiPointer,
@@ -30,6 +31,7 @@ export {
   renderWikiInboxNote,
   writeWikiInboxNote,
   renderWikiL1Index,
+  buildWikiL1IndexMarkdown,
 } from './store.js';
 
 export {
@@ -41,3 +43,35 @@ export {
   prepareSessionWikiPointer,
   validateCompiledWikiHostRoot,
 } from './pointer.js';
+
+export {
+  WIKI_ONTOLOGY_SCHEMA_VERSION,
+  WIKI_ONTOLOGY_CLASSIFICATIONS,
+  WIKI_ONTOLOGY_DEFAULT_CLASSIFICATION,
+  WIKI_ONTOLOGY_MAX_HOPS,
+  inspectWikiOntologyLedger,
+  isOntologySecurityVisible,
+  projectOntologyEntityForPrincipal,
+  sanitizeOntologyErrorsForPrincipal,
+  queryWikiOntology,
+  queryWikiGraph,
+  traceWikiProvenance,
+  type WikiOntologyClassification,
+  type WikiOntologySecurityLabel,
+  type WikiOntologySchema,
+  type WikiOntologyEntity,
+  type WikiOntologyRelation,
+  type WikiOntologyReadPrincipal,
+  type WikiOntologyProjectedEntity,
+  type WikiOntologyProjectedRelation,
+  type WikiOntologyIssue,
+  type WikiOntologyYamlFile,
+  type WikiOntologyInspection,
+  type WikiOntologyQueryOptions,
+  type WikiOntologyQueryHit,
+  type WikiOntologyQueryResult,
+  type WikiOntologyGraphOptions,
+  type WikiOntologyGraphResult,
+  type WikiOntologyTracePageProvenance,
+  type WikiOntologyTraceResult,
+} from './ontology.js';

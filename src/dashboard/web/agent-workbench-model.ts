@@ -1,6 +1,7 @@
 import type { WorkspaceMetadata } from '../../core/workspace-metadata.js';
 import { resolveSessionDisplayTitle, type SessionDisplayFields } from '../../core/session-display-title.js';
 import type { SessionTitleMode } from '../../core/session-title-mode.js';
+import { t } from './ui.js';
 export const WORKBENCH_MAIN_ROUTE = '#/agent-workbench';
 export const WORKBENCH_DOCK_ROUTE = '#/agent-workbench-dock';
 export const WORKBENCH_RAIL_DEFAULT = 300;
@@ -26,6 +27,18 @@ export const WORKBENCH_GROUP_DIMENSIONS: readonly { value: WorkbenchGroupDimensi
   { value: 'time', label: '活跃时间' },
   { value: 'worktree', label: 'Worktree' },
 ];
+
+export function workbenchGroupDimensionLabel(dimension: WorkbenchGroupDimension, tr: typeof t = t): string {
+  switch (dimension) {
+    case 'status': return tr('workbench.dim.status');
+    case 'bot': return tr('workbench.dim.bot');
+    case 'chat': return tr('workbench.dim.chat');
+    case 'kind': return tr('workbench.dim.kind');
+    case 'cli': return tr('workbench.dim.cli');
+    case 'time': return tr('workbench.dim.time');
+    case 'worktree': return tr('workbench.dim.worktree');
+  }
+}
 
 export function isWorkbenchGroupDimension(value: unknown): value is WorkbenchGroupDimension {
   return typeof value === 'string' && WORKBENCH_GROUP_DIMENSIONS.some(option => option.value === value);
@@ -298,19 +311,38 @@ export function deriveResponsiveWorkbenchLayout(
   };
 }
 
-export function attentionSummary(session: WorkbenchSessionRow): string | null {
+export function attentionSummary(session: WorkbenchSessionRow, tr: typeof t = t): string | null {
   if (session.status === 'closed') return null;
   const explicit = String(session.agentAttention?.reason ?? '').trim();
   if (explicit) return explicit;
-  if (session.agentAttention) return 'Agent 请求协助';
-  if (session.pendingRepo) return '需要选择仓库';
-  if (session.tuiPromptActive) return '终端有待确认的提示';
-  if (session.executionCapacity?.phase === 'waiting_for_capacity') return '等待执行容量';
-  if (session.executionCapacity?.phase === 'reconciliation_required') return '执行状态待确认';
-  if (session.executionCapacity?.phase === 'rejected') return `执行请求已拒绝：${session.executionCapacity.reason ?? 'capacity'}`;
-  if (session.queued) return '待启动';
-  if (session.status === 'limited') return '用量已达上限';
+  if (session.agentAttention) return tr('workbench.attention.requestHelp');
+  if (session.pendingRepo) return tr('workbench.attention.selectRepo');
+  if (session.tuiPromptActive) return tr('workbench.attention.tuiPrompt');
+  if (session.executionCapacity?.phase === 'waiting_for_capacity') return tr('workbench.attention.waitingCapacity');
+  if (session.executionCapacity?.phase === 'reconciliation_required') return tr('workbench.attention.reconciliationRequired');
+  if (session.executionCapacity?.phase === 'rejected') {
+    return tr('workbench.attention.rejected', { reason: session.executionCapacity.reason ?? 'capacity' });
+  }
+  if (session.queued) return tr('workbench.attention.queued');
+  if (session.status === 'limited') return tr('workbench.attention.limited');
   return null;
+}
+
+/**
+ * 服务端 `src/dashboard/preview-interaction.ts` 的
+ * `PREVIEW_OVERLAY_SECURITY_NOTICE` 唯一生产文案（原文逐字复制到 zh 词典的
+ * `workbench.web.securityNotice.production`）。该服务端模块带 node 依赖，
+ * 不能进浏览器 bundle，所以这里按原文做语义映射；测试会比对两边常量防漂移。
+ * 服务端若返回未知文案，原样展示，不翻译也不吞掉。
+ */
+export const PRODUCTION_PREVIEW_SECURITY_NOTICE_ZH = '交互蒙层仅用于防止误触，不是应用级强只读安全边界。';
+
+export function localizePreviewSecurityNotice(notice: string, tr: typeof t = t): string {
+  if (!notice.trim()) return tr('workbench.web.securityNotice');
+  if (notice === PRODUCTION_PREVIEW_SECURITY_NOTICE_ZH) {
+    return tr('workbench.web.securityNotice.production');
+  }
+  return notice;
 }
 
 /** 会话类型徽标用的三分类。`null` = 数据不足（旧 daemon 既没给 scope 也没给
@@ -384,22 +416,29 @@ export function groupWorkbenchSessions(
   return groups;
 }
 
-const NEEDS_YOU_LABEL = '待你处理';
+function legacyGroupLabel(group: WorkbenchSessionGroup, tr: typeof t = t): string {
+  switch (group) {
+    case 'needs-you': return tr('workbench.group.needsYou');
+    case 'active': return tr('workbench.group.active');
+    case 'recent': return tr('workbench.group.recent');
+  }
+}
 
-/** 旧三组的中文标签。status 维度沿用同一套 key（needs-you/active/recent），
- *  所以老的分组头配色和行前状态点在默认维度下完全不变。 */
-const LEGACY_GROUP_LABEL: Record<WorkbenchSessionGroup, string> = {
-  'needs-you': NEEDS_YOU_LABEL,
-  active: '进行中',
-  recent: '最近',
-};
-
-/** 会话类型徽标 → 分组标签，和 KIND_COPY 的文案保持一致。 */
-const KIND_GROUP_LABEL: Record<WorkbenchSessionKind, string> = {
+/** 会话类型徽标 → 稳定的分组 key 后缀与本地化标签。 */
+const KIND_GROUP_KEY_SUFFIX: Record<WorkbenchSessionKind, string> = {
   thread: '话题',
   group: '群',
   p2p: '单聊',
 };
+
+function kindGroupLabel(kind: WorkbenchSessionKind | null, tr: typeof t = t): string {
+  switch (kind) {
+    case 'thread': return tr('workbench.kind.thread');
+    case 'group': return tr('workbench.kind.group');
+    case 'p2p': return tr('workbench.kind.p2p');
+    default: return tr('workbench.group.other');
+  }
+}
 
 const KIND_GROUP_ORDER = ['话题', '群', '单聊', '其他'] as const;
 const TIME_GROUP_ORDER = ['今天', '昨天', '本周', '更早'] as const;
@@ -440,23 +479,27 @@ function timeBucketBounds(now: number): TimeBucketBounds {
   return { today: today.getTime(), yesterday: yesterday.getTime(), week: week.getTime() };
 }
 
-function timeGroupLabel(activityAt: number, bounds: TimeBucketBounds): string {
-  if (!(activityAt > 0)) return '更早';
-  if (activityAt >= bounds.today) return '今天';
-  if (activityAt >= bounds.yesterday) return '昨天';
-  if (activityAt >= bounds.week) return '本周';
-  return '更早';
+function timeGroupBucket(activityAt: number, bounds: TimeBucketBounds, tr: typeof t = t): { key: string; label: string } {
+  if (!(activityAt > 0)) return { key: 'time:更早', label: tr('workbench.time.earlier') };
+  if (activityAt >= bounds.today) return { key: 'time:今天', label: tr('workbench.time.today') };
+  if (activityAt >= bounds.yesterday) return { key: 'time:昨天', label: tr('workbench.time.yesterday') };
+  if (activityAt >= bounds.week) return { key: 'time:本周', label: tr('workbench.time.thisWeek') };
+  return { key: 'time:更早', label: tr('workbench.time.earlier') };
 }
 
 /** 一个会话在某个维度下落进哪个桶。key 带维度前缀，避免和 needs-you/active/recent
  *  这些保留 key 撞车（真有机器人叫「active」也不会串组）。 */
 /** The host owns path canonicalisation. Never fold case or resolve paths in the browser. */
-export function workbenchWorkspaceBucket(session: WorkbenchSessionRow): { key: string; label: string } {
+export function workbenchWorkspaceBucket(session: WorkbenchSessionRow, tr: typeof t = t): { key: string; label: string } {
   const ws = session.workspace;
   if (ws?.rootPath && ws.kind !== 'unknown') {
     const name = ws.displayName || ws.rootPath;
-    const suffix = ws.kind === 'git' ? '' : ' · 工作目录';
-    const state = ws.state === 'missing' ? ' · 已删除' : ws.state === 'error' ? ' · 无法读取' : '';
+    const suffix = ws.kind === 'git' ? '' : ` · ${tr('workbench.worktree.workingDir')}`;
+    const state = ws.state === 'missing'
+      ? ` · ${tr('workbench.worktree.missing')}`
+      : ws.state === 'error'
+        ? ` · ${tr('workbench.worktree.unreadable')}`
+        : '';
     return { key: `worktree:${JSON.stringify([ws.sourceId, ws.kind, ws.rootPath])}`,
       label: `${name}${suffix}${state}` };
   }
@@ -464,50 +507,56 @@ export function workbenchWorkspaceBucket(session: WorkbenchSessionRow): { key: s
   // Keep its sessions separate, even when their textual cwd is identical.
   if (session.workingDir) return {
     key: `worktree:${JSON.stringify(['unresolved', session.larkAppId, session.sessionId])}`,
-    label: `${session.workingDir.split(/[\\/]/).filter(Boolean).pop() || session.workingDir} · 未识别工作区`,
+    label: `${session.workingDir.split(/[\\/]/).filter(Boolean).pop() || session.workingDir} · ${tr('workbench.worktree.unresolved')}`,
   };
-  return { key: 'worktree:unknown', label: '未识别工作区' };
+  return { key: 'worktree:unknown', label: tr('workbench.worktree.unresolved') };
 }
 
-export function workbenchWorkspaceDetail(session: WorkbenchSessionRow): string {
+export function workbenchWorkspaceDetail(session: WorkbenchSessionRow, tr: typeof t = t): string {
   const ws = session.workspace;
   return [ws?.rootPath || session.workingDir, ws?.branch,
-    ws?.sourceId ? `来源 ${ws.sourceId.slice(0, 8)}` : '来源未识别'].filter(Boolean).join(' · ');
+    ws?.sourceId
+      ? tr('workbench.worktree.source', { id: ws.sourceId.slice(0, 8) })
+      : tr('workbench.worktree.sourceUnknown')].filter(Boolean).join(' · ');
 }
 
 function sessionBucket(
   session: WorkbenchSessionRow,
   dimension: WorkbenchGroupDimension,
   bounds: TimeBucketBounds,
+  tr: typeof t = t,
 ): { key: string; label: string } {
   switch (dimension) {
-    case 'worktree': return workbenchWorkspaceBucket(session);
+    case 'worktree': return workbenchWorkspaceBucket(session, tr);
     case 'bot': {
-      const label = trimmed(session.botName) || '未知机器人';
-      return { key: `bot:${label}`, label };
+      const name = trimmed(session.botName);
+      return name
+        ? { key: `bot:${name}`, label: name }
+        : { key: 'bot:未知机器人', label: tr('workbench.group.unknownBot') };
     }
     case 'chat': {
-      const label = trimmed(session.chatDisplayName) || trimmed(session.chatId) || '未知会话';
-      return { key: `chat:${label}`, label };
+      const name = trimmed(session.chatDisplayName) || trimmed(session.chatId);
+      return name
+        ? { key: `chat:${name}`, label: name }
+        : { key: 'chat:未知会话', label: tr('workbench.group.unknownChat') };
     }
     case 'kind': {
       const kind = workbenchSessionKind(session);
-      const label = kind ? KIND_GROUP_LABEL[kind] : '其他';
-      return { key: `kind:${label}`, label };
+      const keySuffix = kind ? KIND_GROUP_KEY_SUFFIX[kind] : '其他';
+      return { key: `kind:${keySuffix}`, label: kindGroupLabel(kind, tr) };
     }
     case 'cli': {
       const label = trimmed(session.cliId) || 'unknown';
       return { key: `cli:${label}`, label };
     }
     case 'time': {
-      const label = timeGroupLabel(sessionActivityAt(session), bounds);
-      return { key: `time:${label}`, label };
+      return timeGroupBucket(sessionActivityAt(session), bounds, tr);
     }
     case 'status':
     default: {
       // 沿用旧分类：关闭/休眠进「最近」，其余都在「进行中」。
       const group: WorkbenchSessionGroup = classifyWorkbenchSession(session) === 'recent' ? 'recent' : 'active';
-      return { key: group, label: LEGACY_GROUP_LABEL[group] };
+      return { key: group, label: legacyGroupLabel(group, tr) };
     }
   }
 }
@@ -550,18 +599,23 @@ export function groupWorkbenchSessionsForDimension(
       needsYou.push(session);
       continue;
     }
-    const bucket = sessionBucket(session, dimension, bounds);
+    const bucket = sessionBucket(session, dimension, bounds, t);
     const existing = buckets.get(bucket.key);
     if (existing) existing.sessions.push(session);
     else buckets.set(bucket.key, { key: bucket.key, label: bucket.label, kind: 'plain', sessions: [session],
-      ...(dimension === 'worktree' ? { detail: workbenchWorkspaceDetail(session) } : {}) });
+      ...(dimension === 'worktree' ? { detail: workbenchWorkspaceDetail(session, t) } : {}) });
   }
 
   if (dimension === 'worktree') {
     const labels = new Map<string, number>();
     for (const group of buckets.values()) labels.set(group.label, (labels.get(group.label) ?? 0) + 1);
     for (const group of buckets.values()) {
-      if ((labels.get(group.label) ?? 0) > 1) group.label += ` · 来源 ${group.sessions[0].workspace?.sourceId.slice(0, 8) || '未知'} · ${group.sessions[0].workspace?.rootPath || group.sessions[0].workingDir || ''}`;
+      if ((labels.get(group.label) ?? 0) > 1) {
+        const source = t('workbench.worktree.source', {
+          id: group.sessions[0].workspace?.sourceId.slice(0, 8) || t('workbench.common.unknown'),
+        });
+        group.label += ` · ${source} · ${group.sessions[0].workspace?.rootPath || group.sessions[0].workingDir || ''}`;
+      }
     }
   }
   const order = FIXED_GROUP_ORDER[dimension];
@@ -586,7 +640,7 @@ export function groupWorkbenchSessionsForDimension(
   const groups: WorkbenchDynamicGroup[] = [];
   if (needsYou.length > 0) {
     needsYou.sort(byActivityDesc);
-    groups.push({ key: 'needs-you', label: NEEDS_YOU_LABEL, kind: 'needs-you', sessions: needsYou });
+    groups.push({ key: 'needs-you', label: legacyGroupLabel('needs-you', t), kind: 'needs-you', sessions: needsYou });
   }
   groups.push(...plain);
   return groups;
@@ -595,7 +649,7 @@ export function groupWorkbenchSessionsForDimension(
 function legacyGroupsToDynamic(groups: WorkbenchSessionGroups): WorkbenchDynamicGroup[] {
   return (['needs-you', 'active', 'recent'] as const).map(group => ({
     key: group,
-    label: LEGACY_GROUP_LABEL[group],
+    label: legacyGroupLabel(group, t),
     kind: group === 'needs-you' ? ('needs-you' as const) : ('plain' as const),
     sessions: groups[group],
   }));

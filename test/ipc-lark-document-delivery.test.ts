@@ -58,7 +58,10 @@ describe('attested managed document delivery IPC', () => {
     expect(await result.json()).toMatchObject({ ok: true, policyOnly: true, documentDelivery: false });
     expect(executor.executeHostLarkDocument).not.toHaveBeenCalled();
   });
-  it('creates using authenticated current-turn recipient and repeats same-turn payload without a new write', async () => {
+  it.each(['oc_chat', 'schedule-private:a1b2c3d4:run'])(
+    'creates using authenticated current-turn recipient and repeats same-turn payload without a new write (%s)', async chatId => {
+    session.chatId = chatId;
+    session.session.chatId = chatId;
     const first = await create(); expect(first.status).toBe(200);
     expect(await first.json()).toMatchObject({ ok: true, result: { data: { document: { document_id: 'doc_created' } }, document_delivery: { status: 'verified' } } });
     const second = await create(); expect(second.status).toBe(200);

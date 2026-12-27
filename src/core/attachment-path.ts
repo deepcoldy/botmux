@@ -7,6 +7,8 @@ import { config } from '../config.js';
  *  the sandbox cannot reach (the shared bucket is sandbox-writable), and only
  *  the bytes are handed back. */
 export const ATTACHMENTS_ROOT_ENV = 'BOTMUX_ATTACHMENTS_ROOT';
+/** Trusted host switch requiring a symlink-free root below SESSION_DATA_DIR. */
+export const STRICT_ATTACHMENTS_ROOT_ENV = 'BOTMUX_STRICT_ATTACHMENTS_ROOT';
 
 export function attachmentsRoot(env: NodeJS.ProcessEnv = process.env, dataDir = config.session.dataDir): string {
   const override = env[ATTACHMENTS_ROOT_ENV]?.trim();

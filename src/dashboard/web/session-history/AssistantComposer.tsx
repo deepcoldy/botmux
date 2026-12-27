@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import { isDutyOwnerTurn } from '../../../utils/duty-turn.js';
 import { controlCsrfHeaders } from '../control-csrf.js';
 import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from '../image-upload.js';
+import { useT } from '../react-hooks.js';
+import { t } from '../ui.js';
 import type { DashboardUpload } from '../../../core/dashboard-images.js';
 import type { GuidanceView } from '../../../services/private-guidance.js';
 import type { HistoryMessageItem } from './types.js';
@@ -29,13 +31,13 @@ export function useAssistantNotes(sessionId: string | undefined, refreshHistory:
         let delivered = false;
         while (more) {
           const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/turns?since=${since}&limit=100`, { signal: controller.signal, cache: 'no-store' });
-          if (!response.ok) throw new Error('无法加载后台补充记录');
+          if (!response.ok) throw new Error(t('assistant.notes.loadFailed'));
           const page: { turns: Turn[]; next: string } = await response.json();
           for (const turn of page.turns) {
             if (turn.replies.some(r => r.responseKind === 'final' && r.messageId.startsWith('om_'))) delivered = true;
             if (!isDutyOwnerTurn(turn.turnId)) continue;
             notes.set(turn.turnId, {
-              messageId: turn.turnId, createTime: turn.at, senderType: 'user', senderName: '值班人员 · 后台补充',
+              messageId: turn.turnId, createTime: turn.at, senderType: 'user', senderName: t('assistant.notes.senderDuty'),
               msgType: 'text', parts: turn.inbound.map(m => ({ type: 'text', text: m.text })),
             });
           }
@@ -47,7 +49,7 @@ export function useAssistantNotes(sessionId: string | undefined, refreshHistory:
         if (!initial && delivered) await refreshHistory(id);
         initial = false;
       } catch {
-        if (!controller.signal.aborted) setState({ id, notes: [...notes.values()], error: '后台补充记录暂时无法读取' });
+        if (!controller.signal.aborted) setState({ id, notes: [...notes.values()], error: t('assistant.notes.temporarilyUnavailable') });
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(read, 4000);
       }
@@ -59,6 +61,7 @@ export function useAssistantNotes(sessionId: string | undefined, refreshHistory:
 }
 
 export function usePrivateHistory(sessionId: string | undefined) {
+  const tr = useT();
   const [current, setCurrent] = useState<{ sessionId: string; view: GuidanceView }>();
   const view = current && current.sessionId === sessionId ? current.view : undefined;
   const [sending, setSending] = useState(false);
@@ -77,15 +80,15 @@ export function usePrivateHistory(sessionId: string | undefined) {
       });
       const result = await response.json();
       if (seq !== generation.current) return false;
-      if (!response.ok) throw new Error(result.error || '请求失败');
+      if (!response.ok) throw new Error(result.error || tr('privateGuidance.requestFailed'));
       setCurrent({ sessionId, view: result });
       setError('');
       return true;
     } catch (e) {
-      if (seq === generation.current) setError(e instanceof Error ? e.message : '请求失败');
+      if (seq === generation.current) setError(e instanceof Error ? e.message : tr('privateGuidance.requestFailed'));
       return false;
     } finally { if (seq === generation.current) setSending(false); }
-  }, [sessionId]);
+  }, [sessionId, tr]);
   useEffect(() => {
     setCurrent(undefined);
     setError('');
@@ -100,25 +103,26 @@ export function usePrivateHistory(sessionId: string | undefined) {
   const notes: HistoryMessageItem[] = [];
   function add(id: string, text: string, at: number, assistant = false, attachments?: Array<{ name: string; mimeType: string }>) {
     notes.push({ messageId: id, createTime: at, senderType: assistant ? 'app' : 'user',
-      senderName: assistant ? '助手 · 仅后台可见' : '值班人员 · 仅后台可见',
+      senderName: assistant ? tr('assistant.history.senderAssistant') : tr('assistant.history.senderDuty'),
       msgType: 'text', parts: [...(text ? [{ type: 'text' as const, text }] : []),
         ...(attachments ?? []).map((file, index) => file.mimeType === 'application/octet-stream'
           ? { type: 'file' as const, fileKey: String(index), fileName: file.name }
           : { type: 'image' as const, imageKey: String(index), alt: file.name })] });
   }
-  for (const t of view?.turns ?? []) {
-    if (!t.history || !t.askedAt) continue;
-    const attachments = t.attachments ?? t.images;
-    add(attachments?.length ? 'duty-image-' + t.id : t.id + '-input', t.input, t.askedAt, false, attachments);
-    if (t.state === 'failed') add(t.id + '-status', '本次未收到助手回复', t.askedAt, true);
-    else if (t.state === 'running') add(t.id + '-status', '助手仍在处理，答复会自动回写', t.askedAt, true);
-    else if (t.state === 'guided') add(t.id + '-status', '已合并处理', t.answeredAt ?? t.askedAt, true);
-    else if (t.answer && t.answeredAt) add(t.id, t.answer, t.answeredAt, true);
+  for (const turn of view?.turns ?? []) {
+    if (!turn.history || !turn.askedAt) continue;
+    const attachments = turn.attachments ?? turn.images;
+    add(attachments?.length ? 'duty-image-' + turn.id : turn.id + '-input', turn.input, turn.askedAt, false, attachments);
+    if (turn.state === 'failed') add(turn.id + '-status', tr('privateGuidance.noReply'), turn.askedAt, true);
+    else if (turn.state === 'running') add(turn.id + '-status', tr('privateGuidance.stillProcessing'), turn.askedAt, true);
+    else if (turn.state === 'guided') add(turn.id + '-status', tr('assistant.history.guided'), turn.answeredAt ?? turn.askedAt, true);
+    else if (turn.answer && turn.answeredAt) add(turn.id, turn.answer, turn.answeredAt, true);
   }
   return { view, notes, sending, error, request };
 }
 
 function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
+  const tr = useT();
   const [src, setSrc] = useState<string>();
   useEffect(() => {
     if (!CREATE_IMAGE_TYPES.has(file.type)) return;
@@ -126,7 +130,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
     setSrc(url);
     return () => URL.revokeObjectURL(url);
   }, [file]);
-  return <button type="button" aria-label={'移除 ' + file.name} disabled={disabled} onClick={remove}>
+  return <button type="button" aria-label={tr('assistant.editor.removeAttachmentAria', { name: file.name })} disabled={disabled} onClick={remove}>
     {CREATE_IMAGE_TYPES.has(file.type) ? <img src={src} alt={file.name} /> : <strong title={file.name}>{file.name}</strong>}
     <span aria-hidden="true">×</span>
   </button>;
@@ -165,6 +169,7 @@ export function AssistantEditor({ history, ownerActions, embedded = false, draft
   embedded?: boolean;
   draft?: AssistantDraft;
 }) {
+  const tr = useT();
   const internalDraft = useAssistantDraft();
   const { text, setText, attachments, setAttachments, allowPublish, setAllowPublish, attachmentError, setAttachmentError } = draft ?? internalDraft;
   const [reading, setReading] = useState(false);
@@ -177,10 +182,10 @@ export function AssistantEditor({ history, ownerActions, embedded = false, draft
   function addFiles(files: File[]) {
     if (!files.length || sending || reading) return;
     setAttachmentError('');
-    if (files.length + attachments.length > CREATE_IMAGE_MAX_COUNT) return setAttachmentError('一次最多发送 8 个附件');
+    if (files.length + attachments.length > CREATE_IMAGE_MAX_COUNT) return setAttachmentError(tr('assistant.editor.maxAttachments', { max: CREATE_IMAGE_MAX_COUNT }));
     if (files.some(file => file.size > CREATE_IMAGE_MAX_BYTES)
       || [...attachments, ...files].reduce((sum, file) => sum + file.size, 0) > CREATE_IMAGE_MAX_TOTAL_BYTES) {
-      return setAttachmentError('单个文件最大 10 MB，合计最大 25 MB');
+      return setAttachmentError(tr('assistant.editor.maxSize'));
     }
     setAttachments(prev => [...prev, ...files]);
     composer.current?.focus();
@@ -201,7 +206,7 @@ export function AssistantEditor({ history, ownerActions, embedded = false, draft
         setText(''); setAttachments([]); setAttachmentError(''); setAllowPublish(false);
         composer.current?.focus();
       }
-    } catch { setAttachmentError('读取附件失败，请重新选择'); }
+    } catch { setAttachmentError(tr('bridge.error.readAttachmentFailed')); }
     finally { setReading(false); }
   }
   return <>
@@ -216,7 +221,7 @@ export function AssistantEditor({ history, ownerActions, embedded = false, draft
             const files = e.clipboardData.files.length ? Array.from(e.clipboardData.files)
               : items.flatMap(item => { const file = item.kind === 'file' ? item.getAsFile() : null; return file ? [file] : []; });
             if (files.length) { e.preventDefault(); addFiles(files); }
-          }} placeholder="给当前 AI 会话补充，可粘贴截图…" value={text} readOnly={sending || reading} onChange={e => setText(e.target.value)} onKeyDown={e => {
+          }} placeholder={tr('assistant.editor.placeholder')} value={text} readOnly={sending || reading} onChange={e => setText(e.target.value)} onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
               e.preventDefault();
               void send();
@@ -228,21 +233,21 @@ export function AssistantEditor({ history, ownerActions, embedded = false, draft
         }} />
         <button type="button" className="guidance-add-file" disabled={disabled} onClick={() => picker.current?.click()}>
           <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="m20 11-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg>
-          添加文件
+          {tr('assistant.editor.addFiles')}
         </button>
         {ownerActions && view?.canAgentPublish && <label className="guidance-publish-permission">
           <input type="checkbox" checked={mayPublish} disabled={disabled}
             onChange={e => setAllowPublish(e.target.checked)} />
-          允许本轮代发到原群或话题
+          {tr('assistant.editor.allowPublish')}
         </label>}
         <button type="button" className="user-bridge-send-btn" disabled={!canSend}
-          onClick={() => void send()}>{view?.active ? '加入队列' : '私下发送'}</button>
+          onClick={() => void send()}>{view?.active ? tr('assistant.editor.enqueue') : tr('privateGuidance.sendPrivate')}</button>
       </div>
     </div>
     {attachmentError && <span className="user-bridge-error" role="alert">{attachmentError}</span>}
     {(error || view?.error) && <div className="user-bridge-error" role="alert">{error || view?.error}
-      <button type="button" onClick={() => void request('open')}>刷新</button></div>}
-    {view?.busy && <span className="user-bridge-header" role="status">等待助手回复…</span>}
+      <button type="button" onClick={() => void request('open')}>{tr('privateGuidance.refresh')}</button></div>}
+    {view?.busy && <span className="user-bridge-header" role="status">{tr('assistant.editor.waitingReply')}</span>}
   </>;
 }
 
@@ -250,16 +255,25 @@ export function AssistantQueueStrip({ history, compact = false }: {
   history: AssistantHistory;
   compact?: boolean;
 }) {
+  const tr = useT();
   const { view, sending, request } = history;
   if (!view?.active) return null;
-  return <div className={`guidance-queue${compact ? ' is-compact' : ''}`} role="group" aria-label="消息队列">
+  const queuedCount = view.active.queued ?? 0;
+  const queuedLabel = view.active.replyDestination === 'dashboard'
+    ? tr('assistant.queue.dashboard', { count: queuedCount })
+    : tr('assistant.queue.feishu', { count: queuedCount });
+  const destinationLabel = view.active.replyDestination === 'dashboard'
+    ? tr('assistant.queue.destDashboard')
+    : view.canAgentPublish === false
+      ? tr('assistant.queue.destDm')
+      : tr('assistant.queue.destOriginal');
+  return <div className={`guidance-queue${compact ? ' is-compact' : ''}`} role="group" aria-label={tr('assistant.queue.aria')}>
     <div className="guidance-queue-summary">
-      <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
-      {!compact && <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
-        : view.canAgentPublish === false ? '答复优先发到飞书私聊' : '答复发回原群或话题'}</span>}
+      <span>{queuedLabel}</span>
+      {!compact && <span>{destinationLabel}</span>}
     </div>
-    {view.active.target && <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
-      onClick={() => void request('guide', { target: view.active!.target })}>↑ 引导</button>}
+    {view.active.target && <button type="button" title={tr('assistant.queue.guideAria')} aria-label={tr('assistant.queue.guideAria')} disabled={sending}
+      onClick={() => void request('guide', { target: view.active!.target })}>{tr('assistant.queue.guideButton')}</button>}
   </div>;
 }
 
@@ -268,17 +282,29 @@ export function AssistantComposer({ history, ownerActions, draft }: {
   ownerActions: boolean;
   draft?: AssistantDraft;
 }) {
+  const tr = useT();
   const { view, sending, request } = history;
+  const queuedLabel = view?.active
+    ? (view.active.replyDestination === 'dashboard'
+      ? tr('assistant.queue.dashboard', { count: view.active.queued ?? 0 })
+      : tr('assistant.queue.feishu', { count: view.active.queued ?? 0 }))
+    : '';
+  const destinationLabel = view?.active
+    ? (view.active.replyDestination === 'dashboard'
+      ? tr('assistant.queue.destDashboard')
+      : view.canAgentPublish === false
+        ? tr('assistant.queue.destDm')
+        : tr('assistant.queue.destOriginal'))
+    : '';
   return <div className="user-bridge-composer">
     <div className="user-bridge-header guidance-header">
-      <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
-      {ownerActions && view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label="消息队列">
+      <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? tr('assistant.composer.activeTitle', { question: view.active.question }) : tr('assistant.composer.privateTitle')}</label>
+      {ownerActions && view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label={tr('assistant.queue.aria')}>
         <div className="guidance-queue-summary">
-          <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
-          <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
-            : view.canAgentPublish === false ? '答复优先发到飞书私聊' : '答复发回原群或话题'}</span>
+          <span>{queuedLabel}</span>
+          <span>{destinationLabel}</span>
         </div>
-        <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
+        <button type="button" title={tr('assistant.queue.guideAria')} aria-label={tr('assistant.queue.guideAria')} disabled={sending}
           onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
       </div>}
     </div>

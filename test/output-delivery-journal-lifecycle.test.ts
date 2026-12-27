@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { OutputDeliveryCoordinator } from '../src/services/output-delivery-coordinator.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { outputDeliveryJournal, type OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 
 const directories: string[] = [];
@@ -69,4 +71,37 @@ describe('output delivery journal cache lifecycle', () => {
     expect(otherApp.sink('session', 'turn')).toBeUndefined();
     expect(otherDirectory.sink('session', 'turn')).toBeUndefined();
   });
+});
+
+it('resumes native settlement without resending when another holder fails between read and claim', async () => {
+  vi.useFakeTimers();
+  try {
+    const dir = directory();
+    const store = journal(dir);
+    const record = store.accept(outputSnapshot('cli_lifecycle', {
+      type: 'final_output', sessionId: 'session', turnId: 'turn', lastUuid: 'uuid', content: 'answer',
+    }), { kind: 'im', chatId: 'oc_chat', chatType: 'group', context: { target: { mode: 'thread', rootMessageId: 'om_root' } } });
+    const send = vi.fn();
+    const settled = vi.fn();
+    const error = vi.fn();
+    const owns = vi.fn(() => true).mockImplementationOnce(() => {
+      const owner = store.newOwner();
+      expect(store.claim(record.id, owner)).toBe(true);
+      store.recordOwnerSendFailure(record.id, owner, 'owner_not_authorized');
+      store.block(record.id, owner, 'interrupted');
+      vi.advanceTimersByTime(65_000);
+      return true;
+    });
+    await new OutputDeliveryCoordinator(store).deliver(record, {
+      owns, settled, error, process: async (_, control) => {
+        if (!control.record.ownerSendFailure) send();
+        return { status: 'suppressed' };
+      },
+    });
+    expect(error).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(settled).toHaveBeenCalledOnce();
+    store.close();
+    expect(journal(dir).read(record.id)?.ownerSendFailure).toBe('owner_not_authorized');
+  } finally { vi.useRealTimers(); }
 });

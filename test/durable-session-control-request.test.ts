@@ -4,6 +4,8 @@ import type {
   DurableSessionRecord,
 } from '../src/services/durable-coordination.js';
 import { requestDurableSessionControl } from '../src/services/durable-session-control-request.js';
+import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 
 function record(status: 'active' | 'closed', revision: number, withControl = false): DurableSessionRecord {
   const operationId = 'trusted-host.session-control:cli_test:session-1:7:close';
@@ -159,6 +161,36 @@ describe('trusted-host durable Session control request', () => {
       omitHistory: true,
     });
     expect(readSession).toHaveBeenCalledWith('om_root::cli_test');
+  });
+
+  it('continues the exact sessionId lookup when the visible key belongs to a legacy sibling lane', async () => {
+    const visibleKey = sessionKey('om_root', 'cli_test');
+    const laneKey = sessionKey(
+      personalSubstituteSessionRoutingAnchor('om_root', 'unrestricted'),
+      'cli_test',
+    );
+    const legacy = record('active', 4);
+    (legacy.value as any).session.sessionId = 'session-legacy';
+    const laneClosed = record('closed', 9);
+    laneClosed.sessionKey = laneKey;
+    (laneClosed.value as any).session.personalSubstituteSessionLane = 'unrestricted';
+    const readSession = vi.fn(async (key: string) => key === visibleKey ? legacy : laneClosed);
+    const listSessions = vi.fn(async () => ({ records: [laneClosed], nextSessionKey: undefined }));
+    const enqueueInbox = vi.fn();
+    const store = { readSession, listSessions, enqueueInbox } as unknown as DurableCoordinationStore;
+
+    await expect(requestDurableSessionControl({
+      store,
+      request: {
+        larkAppId: 'cli_test',
+        sessionKey: visibleKey,
+        sessionId: 'session-1',
+        action: 'close',
+      },
+    })).resolves.toEqual({ ok: true, outcome: 'closed', alreadyClosed: true });
+    expect(listSessions).toHaveBeenCalledOnce();
+    expect(readSession).toHaveBeenCalledWith(laneKey);
+    expect(enqueueInbox).not.toHaveBeenCalled();
   });
 
   it('returns closing instead of timeout when a close control is queued past the wait window, while resume still times out', async () => {

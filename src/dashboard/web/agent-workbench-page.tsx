@@ -2,13 +2,15 @@ import { DutySessionsPage } from './duty-sessions-page.js';
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useDashboardStore } from './react-hooks.js';
+import { useDashboardLocale, useDashboardStore, useT } from './react-hooks.js';
 import { ui } from './ui.js';
 import { parseWorkbenchHash, type WorkbenchSessionRow } from './agent-workbench-model.js';
 import { AgentWorkbenchView } from './agent-workbench-view.js';
 import { useWorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 
 function AgentWorkbenchRoutePage(): React.JSX.Element {
+  const tr = useT();
+  const dashboardLocale = useDashboardLocale();
   const snapshot = useDashboardStore();
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
@@ -21,10 +23,10 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
   const sessions = [...snapshot.sessions.values()] as WorkbenchSessionRow[];
   const canGuide = ui.authed || ui.workbenchCapabilities.canRequestGuidance;
   if (new URLSearchParams(location.search).get('duty') === '1') {
-    return canGuide ? <DutySessionsPage sessions={sessions} /> : <p>请使用值班管理身份打开此页面。</p>;
+    return canGuide ? <DutySessionsPage sessions={sessions} /> : <p>{tr('dutySessions.authRequired')}</p>;
   }
   return (<>
-    {canGuide && <a className="wg-entry" href="?duty=1#/agent-workbench">值班会话</a>}
+    {canGuide && <a className="wg-entry" href="?duty=1#/agent-workbench">{tr('dutySessions.title')}</a>}
     <AgentWorkbenchView
       sessions={sessions}
       online={snapshot.online}
@@ -37,7 +39,7 @@ function AgentWorkbenchRoutePage(): React.JSX.Element {
       manageAuthed={ui.authed}
       initialSessionId={initialSessionId}
       linkedSession={linkedSession}
-      locale="zh-CN"
+      locale={dashboardLocale === 'en' ? 'en' : 'zh-CN'}
       now={now}
     />
   </>);

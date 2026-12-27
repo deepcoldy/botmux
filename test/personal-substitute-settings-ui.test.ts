@@ -110,6 +110,10 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'all',
       chats: [],
+      alwaysOnChats: [],
+      ownerCommandChats: [],
+      ownerCommandEnabled: false,
+      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: [],
       allowExternal: false,
       targets: [],
@@ -196,6 +200,10 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'blocklist',
       chats: ['oc_allow'],
+      alwaysOnChats: [],
+      ownerCommandChats: [],
+      ownerCommandEnabled: false,
+      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: ['oc_block'],
       allowExternal: true,
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
@@ -1019,6 +1027,26 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
+  it('refreshes a clean signature and protects a draft until explicit reload', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({ revision: 'a' }));
+    const refresh = async (revision: string) => {
+      await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: value({ revision, ownerSendSignature: revision }), disabled: false, saving: false,
+        onSave, onMigrationComplete: vi.fn(),
+      })));
+    };
+    const signature = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-signature' }).props;
+    await refresh('b');
+    expect(signature().value).toBe('b');
+    act(() => signature().onChange({ currentTarget: { value: 'draft' } }));
+    await refresh('c');
+    expect(signature().value).toBe('draft');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    act(() => renderer.root.findByProps({ 'data-action': 'reset-personal-substitute' }).props.onClick());
+    expect(signature().value).toBe('c');
+  });
+
   it('opens an accessible advanced dialog, preserves one draft across close/reopen, and saves on the main panel', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([
       { ready: true, authenticated: true, capabilities: ['send', 'inbound'] },
@@ -1047,6 +1075,93 @@ describe('PersonalSubstituteSettingsEditor', () => {
     closeAdvanced(renderer);
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
     expect(onSave.mock.calls[0][0]).toMatchObject({ chatScope: 'blocklist', customPrompt: 'Advanced draft' });
+  });
+
+  it('preserves an explicit empty prefix list while still defaulting a missing field', () => {
+    expect(parsePersonalSubstituteSettings({ triggerPrefixes: [] }).triggerPrefixes).toEqual([]);
+    expect(parsePersonalSubstituteSettings({}).triggerPrefixes).toEqual(['/ai', '!ai']);
+    expect(personalSubstituteConfigForSave(
+      parsePersonalSubstituteSettings({ triggerPrefixes: [] }),
+    ).triggerPrefixes).toEqual([]);
+  });
+
+  it('saves an explicit empty prefix list, summarizes "@ only", and dims the prefix toggles without losing preferences', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    expect(prefixInput.props.value).toBe('/ai\n!ai');
+
+    act(() => prefixInput.props.onChange({ currentTarget: { value: '' } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
+      .toContain('仅 @');
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(false);
+    await act(async () => save.props.onClick());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).toMatchObject({
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+
+    openAdvanced(renderer);
+    const groupInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-group-prefix' });
+    const dmInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-dm-prefix' });
+    expect(groupInput.props.checked).toBe(false);
+    expect(groupInput.props.disabled).toBe(true);
+    expect(dmInput.props.checked).toBe(false);
+    expect(dmInput.props.disabled).toBe(true);
+    const hint = groupInput.parent.findAllByType('small')
+      .map(node => node.children.join('')).join(' ');
+    expect(hint).toContain('尚未填写触发前缀');
+
+    // Re-entering a prefix re-enables both switches with their stored preference.
+    act(() => prefixInput.props.onChange({ currentTarget: { value: '/ai' } }));
+    expect(groupInput.props.checked).toBe(true);
+    expect(groupInput.props.disabled).toBe(false);
+    expect(dmInput.props.checked).toBe(true);
+    expect(dmInput.props.disabled).toBe(false);
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
+
+    closeAdvanced(renderer);
+    await act(async () => save.props.onClick());
+    expect(onSave.mock.calls[1][0]).toMatchObject({ triggerPrefixes: ['/ai'] });
+  });
+
+  it.each([
+    { label: 'a single invalid token', raw: 'x'.repeat(33) },
+    { label: 'an invalid token mixed with a valid prefix', raw: `/ai\n${'x'.repeat(33)}` },
+  ])('rejects $label instead of silently saving a different prefix policy', async ({ raw }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    act(() => prefixInput.props.onChange({ currentTarget: { value: raw } }));
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe('commands');
+    await act(async () => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('summarizes no @ or prefix requirement when mention is off and the prefix list is empty', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+      requireMention: false,
+      triggerPrefixes: [],
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
+      .toContain('无需 @/前缀');
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {
@@ -1404,4 +1519,33 @@ describe('SettingsPage personal substitute integration', () => {
     expect(config).not.toHaveProperty('legacyOwnerBotAppIds');
     expect(renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.checked).toBe(true);
   });
+});
+
+it('edits a saved overnight window and prevents ambiguous all-day saves', async () => {
+  const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+  const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
+  const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  expect(field('personal-hours-start').value).toBe('21:00');
+  const change = async (value: string) => act(async () => {
+    field('personal-hours-end').onChange({ currentTarget: { value } });
+  });
+  await change('21:00');
+  expect(field('personal-substitute-save').disabled).toBe(true);
+  await change('09:30');
+  await act(async () => field('personal-substitute-alwaysOnChats').onChange({ currentTarget: { value: 'oc_one\noc_two' } }));
+  await act(async () => field('personal-substitute-save').onClick());
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ alwaysOnChats: ['oc_one', 'oc_two'], activeHours: { ...activeHours, end: '09:30' } }));
+});
+
+it('adds a second time window and promotes it after removing the first', async () => {
+  const activeHours = { enabled: true, start: '12:00', end: '14:00' };
+  const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
+  const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  await act(async () => field('personal-hours-add').onClick());
+  expect(field('personal-substitute-save').disabled).toBe(true);
+  await act(async () => field('personal-hours-start-1').onChange({ currentTarget: { value: '22:00' } }));
+  await act(async () => field('personal-hours-end-1').onChange({ currentTarget: { value: '10:30' } }));
+  await act(async () => field('personal-hours-remove-0').onClick());
+  await act(async () => field('personal-substitute-save').onClick());
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { enabled: true, start: '22:00', end: '10:30' } }));
 });

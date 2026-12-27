@@ -1922,7 +1922,7 @@ export type TranscriptCotEntry =
     /** 截断前从完整 input 提取的单行主题（≤1000）；无可用字段时不带此键。 */
     subject?: string;
   }
-  | { kind: 'tool_result'; id: string; result: string };
+  | { kind: 'tool_result'; id: string; result: string; failed?: true };
 
 /** Flatten a tool_result block's content (string, or array of text blocks)
  *  to a display string. Non-text blocks (images) are skipped. */
@@ -1976,7 +1976,10 @@ export function extractCotEntries(event: TranscriptEvent): TranscriptCotEntry[] 
       });
     } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
       const result = stringifyToolResultContent(block.content);
-      entries.push({ kind: 'tool_result', id: block.tool_use_id, result: truncateForCot(result, COT_TOOL_RESULT_MAX_CHARS) });
+      entries.push({
+        kind: 'tool_result', id: block.tool_use_id, result: truncateForCot(result, COT_TOOL_RESULT_MAX_CHARS),
+        ...(block.is_error === true ? { failed: true as const } : {}),
+      });
     }
   }
   return entries;

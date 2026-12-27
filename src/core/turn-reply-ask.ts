@@ -13,7 +13,7 @@ import { TurnReplyCardStore, replyCardIsTerminal, replyCardTurnStartedAtMs, type
 import { buildTurnReplyCard, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import { getSession } from '../services/session-store.js';
 import { supportsTaskSummary } from '../services/task-progress-activity.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress, replyCardPlanStart } from './task-progress-display.js';
 import { askPresentation, type AskPresentation } from '../im/lark/ask-card-look.js';
 import { MessageWithdrawnError, replyMessage, sendMessage, uploadFile } from '../im/lark/client.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -138,7 +138,7 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
         larkAppId: ask.larkAppId,
         sessionId: record.sessionId,
         cliId,
-        planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+        planSinceMs: replyCardPlanStart(cliId, record, hidden),
         turnStartedAtMs: replyCardTurnStartedAtMs(record),
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,

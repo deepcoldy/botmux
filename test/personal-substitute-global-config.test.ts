@@ -102,6 +102,36 @@ describe('personalSubstitute global persistence', () => {
     expect(readGlobalConfig({ fresh: true }).personalSubstitute?.targetBotAppId).toBe('cli_a');
   });
 
+  it('persists an explicit empty trigger prefix list through writes, fresh reads and strict cold reads', () => {
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(raw.personalSubstitute.triggerPrefixes).toEqual([]);
+
+    const fresh = readGlobalConfig({ fresh: true });
+    expect(fresh.personalSubstitute?.triggerPrefixes).toEqual([]);
+    const strict = readGlobalConfig({ fresh: true, strict: true });
+    expect(strict.personalSubstitute?.triggerPrefixes).toEqual([]);
+  });
+
+  it('keeps triggerPrefixes absent on disk when a legacy config omits it', () => {
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      groupRequirePrefix: true,
+    });
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(raw.personalSubstitute).not.toHaveProperty('triggerPrefixes');
+    expect(readGlobalConfig({ fresh: true }).personalSubstitute?.triggerPrefixes).toBeUndefined();
+  });
+
   it('rejects an invalid enabled write without changing the last valid document', () => {
     const before = readFileSync(path, 'utf-8');
     expect(() => writePersonalSubstituteConfig({ enabled: true })).toThrow('personalSubstitute_target_required');

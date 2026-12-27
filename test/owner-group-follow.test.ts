@@ -628,6 +628,43 @@ describe('owner group follow', () => {
     const scan = h.scan(); await started.promise; h.follower.stop(); gate.resolve('late'); await scan;
     await h.scan(); expect(h.listChats).not.toHaveBeenCalled(); expect(h.token).toHaveBeenCalledTimes(1);
   });
+  it('wake bypasses the ordinary poll interval', async () => {
+    const h = harness();
+    await h.scan();
+    h.chats(['oc_old', 'oc_new']);
+    await h.follower.wake();
+    expect(h.invite).toHaveBeenCalledExactlyOnceWith('oc_new', 'token:ou_owner', expect.any(AbortSignal));
+    expect(h.store.read()?.entries.oc_new.status).toBe('joined');
+  });
+  it('coalesces wakes during an active scan into one trailing scan', async () => {
+    const h = harness();
+    await h.scan();
+    const gate = deferred<string[]>(), started = deferred<void>();
+    h.listChats.mockImplementationOnce(async () => { started.resolve(); return gate.promise; });
+    const scan = h.scan(60);
+    await started.promise;
+    const callsWhileRunning = h.listChats.mock.calls.length;
+    await Promise.all([h.follower.wake(), h.follower.wake(), h.follower.wake()]);
+    expect(h.listChats).toHaveBeenCalledTimes(callsWhileRunning);
+    gate.resolve(['oc_old']);
+    await scan;
+    expect(h.listChats).toHaveBeenCalledTimes(callsWhileRunning + 1);
+  });
+  it('cancels a trailing wake when the follower stops during an active scan', async () => {
+    const h = harness();
+    await h.scan();
+    const gate = deferred<string[]>(), started = deferred<void>();
+    h.listChats.mockImplementationOnce(async () => { started.resolve(); return gate.promise; });
+    const scan = h.scan(60);
+    await started.promise;
+    const callsWhileRunning = h.listChats.mock.calls.length;
+    await h.follower.wake();
+    h.follower.stop();
+    gate.resolve(['oc_old']);
+    await scan;
+    await h.follower.wake();
+    expect(h.listChats).toHaveBeenCalledTimes(callsWhileRunning);
+  });
 });
 
 describe('owner follow policy validation', () => {

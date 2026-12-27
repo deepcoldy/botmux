@@ -337,6 +337,41 @@ describe('addCommentReaction / removeCommentReaction / driveApiCall identity bou
     expect(id).toBe('r-user');
   });
 
+  it('tenant 5xx 结果未知后 user 回退成功：标记身份不确定，清理需覆盖双身份', async () => {
+    mocks.tenantRequest.mockRejectedValue({ response: { status: 500 } });
+    const fetchSpy = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => ({ code: 0, data: { reaction_id: 'r-user' } }),
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = await addCommentReactionChecked('app-test', FILE, COMMENT_ID, REPLY_ID, 'Typing');
+    expect(result).toEqual({
+      ok: true,
+      reactionId: 'r-user',
+      identity: 'user',
+      identityUncertain: true,
+    });
+  });
+
+  it('tenant 4xx 明确拒绝后 user 回退成功：不标记身份不确定', async () => {
+    mocks.tenantRequest.mockRejectedValue({ response: { status: 403 } });
+    const fetchSpy = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => ({ code: 0, data: { reaction_id: 'r-user' } }),
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = await addCommentReactionChecked('app-test', FILE, COMMENT_ID, REPLY_ID, 'Typing');
+    expect(result).toEqual({
+      ok: true,
+      reactionId: 'r-user',
+      identity: 'user',
+    });
+  });
+
   it('driveApiCall 同时指定 userOnly 与 tenantOnly 时抛错，绝不静默降级', async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);

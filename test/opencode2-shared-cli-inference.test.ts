@@ -3,7 +3,8 @@
  * inference (`botmux send`) when the shell runs under `opencode serve --service`
  * outside BotMux's tmux pane ancestry, carrying `OPENCODE_SESSION_ID`.
  */
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { openCodeServiceFixture } from './helpers/opencode2-service.js';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -34,6 +35,7 @@ function runCliCleanEnv(
   dataDir: string,
   args: string[],
   extraEnv: Record<string, string | undefined>,
+  service?: ReturnType<typeof openCodeServiceFixture>,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const cleanEnv: Record<string, string> = {};
@@ -47,10 +49,9 @@ function runCliCleanEnv(
       if (v === undefined) delete cleanEnv[k];
       else cleanEnv[k] = v;
     }
-    const child = spawnTsScript(CLI_PATH, args, {
-      env: cleanEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }) as ChildProcessWithoutNullStreams;
+    const tool = service?.tool(CLI_PATH, args, cleanEnv);
+    const child = (tool ? spawn(tool.command, tool.args, { ...tool.options, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawnTsScript(CLI_PATH, args, { env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'] })) as ChildProcessWithoutNullStreams;
 
     let stdout = '';
     let stderr = '';
@@ -66,7 +67,8 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-oc2-cli-entry-'));
     tempDirs.push(dataDir);
 
-    const thinClient = spawnTsEval('setInterval(() => {}, 60000)', {
+    const service = process.platform === 'linux' ? openCodeServiceFixture(join(dataDir, 'home'), dataDir) : undefined;
+    const thinClient = service?.thinClient('sid-oc2-shared') ?? spawnTsEval('setInterval(() => {}, 60000)', {
       stdio: 'ignore',
     });
     const wrongDaemonReqs: Array<{ method?: string; url?: string; body: unknown }> = [];
@@ -156,7 +158,7 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
       // 1) Zero BOTMUX_* env: resolves session, daemon, turnId, and dispatchAttempt.
       const cont = await runCliCleanEnv(dataDir, ['continuation', 'start'], {
         OPENCODE_SESSION_ID: OPENCODE_SID,
-      });
+      }, service);
       expect(cont.status, cont.stderr).toBe(0);
       expect(JSON.parse(cont.stdout)).toMatchObject({ ok: true, leaseId: 'lease-oc2', status: 'active' });
       expect(wrongDaemonReqs).toEqual([]);
@@ -178,7 +180,7 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
         BOTMUX_SESSION_ID: 'sid-ambient',
         BOTMUX_LARK_APP_ID: 'cli_a_other',
         BOTMUX_TURN_ID: 'om_stale_turn_0',
-      });
+      }, service);
       expect(contWithStaleTurn.status, contWithStaleTurn.stderr).toBe(0);
       expect(wrongDaemonReqs).toEqual([]);
       expect(targetDaemonReqs).toContainEqual({
@@ -211,7 +213,7 @@ describe('CLI entrypoint inference under OpenCode 2 shared service', () => {
         BOTMUX_SESSION_ID: 'sid-ambient',
         BOTMUX_LARK_APP_ID: 'cli_a_other',
         BOTMUX_TURN_ID: 'om_stale_turn_0',
-      });
+      }, service);
       expect(send.stderr).not.toContain('无法推断 session-id');
       expect(wrongDaemonReqs).toEqual([]);
       expect(targetDaemonReqs, `status=${send.status} stdout=${send.stdout} stderr=${send.stderr}`).toContainEqual(expect.objectContaining({

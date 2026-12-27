@@ -39,7 +39,7 @@ function fixture() {
   const ask = (which: 'old' | 'new') => requestBytedcliActorAuthorization(authority(which), undefined, {
     botConfig: () => cfg, bindingKey: () => undefined, platformPage: () => null,
     local: { bytedcliAuthorized: async () => false, startBytedcliLogin: async () => ({ state: 'challenge', challenge: { authUrl: 'https://auth.example.com/device?code=private', completeToken: 'private' } }) },
-    deliver: (text, command, current) => authLinkDeliverer(ds, cfg, 'ou_person', 'bytedcli', undefined, current, true)(text, command),
+    deliver: (text, command, current, card) => authLinkDeliverer(ds, cfg, 'ou_person', 'bytedcli', undefined, current, true)(text, command, card),
   });
   return { ask, create, request, writes, replaceTurn: () => { phase = 'new'; } };
 }
@@ -52,7 +52,10 @@ it('releases an authorization delivery claim when a queued direct-message write 
   const next = f.ask('new'); await vi.advanceTimersByTimeAsync(1000);
   expect(await next).toEqual({ status: 'delivered' }); expect(f.writes).toEqual(['dm']);
   expect(f.create.mock.calls[0][0].data).toMatchObject({ receive_id: 'ou_person', msg_type: 'interactive' });
-  expect(JSON.parse(f.create.mock.calls[0][0].data.content).elements[0].content).toContain('https://auth.example.com/device?code=private');
+  const content = JSON.parse(f.create.mock.calls[0][0].data.content);
+  expect(content.schema).toBe('2.0');
+  expect(content.body.elements.find((element: any) => element.tag === 'button').behaviors)
+    .toEqual([{ type: 'open_url', default_url: 'https://auth.example.com/device?code=private' }]);
 });
 it('checks the queued ephemeral write after a definitive direct-message refusal and preserves link privacy after turn replacement', async () => {
   const f = fixture(); f.create.mockImplementationOnce(async () => ({ code: 10003, data: { message_id: '' } }));

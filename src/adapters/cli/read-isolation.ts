@@ -570,11 +570,15 @@ const MAX_ISOLATION_SYMLINK_HOPS = 40;
  * expanded too), and refuses symlink loops / excessive hops. Returns null
  * only for blank input; callers fall back to the lexical path.
  */
-export function resolvePathThroughSymlinksOrNearest(rawPath: string, label: string): string | null {
+export function resolvePathThroughSymlinksOrNearest(
+  rawPath: string,
+  label: string,
+  baseCwd: string = process.cwd(),
+): string | null {
   if (!rawPath || !rawPath.trim()) return null;
   const startSegments = rawPath.startsWith('/')
     ? rawPath.split('/').filter(Boolean)
-    : [...process.cwd().split('/').filter(Boolean), ...rawPath.split('/').filter(Boolean)];
+    : baseCwd.split('/').filter(Boolean).concat(rawPath.split('/').filter(Boolean));
   // Segment work queue. `canonical` is the realpath of the resolved existing
   // directory prefix ('' = filesystem root). `..` pops that prefix, matching
   // kernel path walking after symlink expansion.

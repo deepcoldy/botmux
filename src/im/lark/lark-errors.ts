@@ -22,8 +22,6 @@ export const LARK_CODE_USER_SCOPE_MISSING = 99991679;
 export const LARK_CODE_FREQUENCY_LIMITED = 99991400;
 /** open_id 属于另一个飞书应用（app-scoped），换用同一应用重试永远修不好。 */
 export const LARK_CODE_CROSS_APP_OPEN_ID = 99992361;
-/** OpenAPI 请求字段格式校验失败（例如非法的 user_id / open_id 参数）。 */
-export const LARK_CODE_FIELD_VALIDATION_FAILED = 99992402;
 /** Contact API：参数非法 / 无此用户（确定性失败）。 */
 export const LARK_CODE_CONTACT_INVALID_PARAM = 40001;
 export const LARK_CODE_CONTACT_NO_SUCH_USER = 41012;

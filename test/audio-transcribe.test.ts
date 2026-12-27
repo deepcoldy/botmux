@@ -14,15 +14,21 @@ vi.mock('../src/services/voice/asr.js', () => ({
   transcribeAudioFile: vi.fn(),
 }));
 
-vi.mock('../src/im/lark/client.js', () => ({
-  downloadMessageResource: vi.fn(),
-  deleteMessage: vi.fn(),
-}));
+vi.mock('../src/im/lark/client.js', () => {
+  class UserTokenMissingError extends Error {
+    constructor(message: string) { super(message); this.name = 'UserTokenMissingError'; }
+  }
+  return {
+    downloadMessageResource: vi.fn(),
+    deleteMessage: vi.fn(),
+    UserTokenMissingError,
+  };
+});
 
 import { resolveInboundAudio, AUDIO_TRANSCRIPTION_PREFIX } from '../src/im/lark/audio-transcribe.js';
 import { resolveAsrConfig } from '../src/services/voice/index.js';
 import { transcribeAudioFile } from '../src/services/voice/asr.js';
-import { deleteMessage, downloadMessageResource } from '../src/im/lark/client.js';
+import { deleteMessage, downloadMessageResource, UserTokenMissingError } from '../src/im/lark/client.js';
 
 const mocks = {
   resolveAsrConfig: vi.mocked(resolveAsrConfig),
@@ -93,12 +99,63 @@ describe('resolveInboundAudio', () => {
     expect(mocks.downloadMessageResource).not.toHaveBeenCalled();
   });
 
-  it('下载失败：错误透传到用户提示', async () => {
+  it('普通下载失败：错误透传，但不按错误文本误发授权卡', async () => {
     mocks.resolveAsrConfig.mockReturnValue(cfg);
     mocks.downloadMessageResource.mockRejectedValue(new Error('UserTokenMissing: 请 /login'));
+    const requestAuthorization = vi.fn(async () => 'delivered' as const);
     const { fn, calls } = makeReply();
-    const r = await resolveInboundAudio(APP, MSG, 'audio', AUDIO_CONTENT, '[语音]', fn);
+    const r = await resolveInboundAudio(
+      APP, MSG, 'audio', AUDIO_CONTENT, '[语音]', fn, 'ou_speaker', { requestAuthorization },
+    );
     expect(r.kind).toBe('failed');
+    expect(calls.some(t => t.includes('语音下载失败') && t.includes('/login'))).toBe(true);
+    expect(requestAuthorization).not.toHaveBeenCalled();
+    expect(mocks.transcribeAudioFile).not.toHaveBeenCalled();
+  });
+
+  it('缺少资源授权：清占位并交给授权卡，不重复旧 /login 提示', async () => {
+    mocks.resolveAsrConfig.mockReturnValue(cfg);
+    mocks.downloadMessageResource.mockRejectedValue(new UserTokenMissingError('no token, send /login'));
+    const requestAuthorization = vi.fn(async () => 'delivered' as const);
+    const { fn, calls } = makeReply();
+    const r = await resolveInboundAudio(
+      APP, MSG, 'audio', AUDIO_CONTENT, '[语音]', fn, 'ou_speaker', { requestAuthorization },
+    );
+    expect(r.kind).toBe('failed');
+    expect(requestAuthorization).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(1);
+    expect(mocks.deleteMessage).toHaveBeenCalledTimes(1);
+    expect(mocks.transcribeAudioFile).not.toHaveBeenCalled();
+  });
+
+  it('授权在写前取消：当前轮不再补旧提示或任何后续文本', async () => {
+    mocks.resolveAsrConfig.mockReturnValue(cfg);
+    mocks.downloadMessageResource.mockRejectedValue(new UserTokenMissingError('no token'));
+    const requestAuthorization = vi.fn(async () => 'cancelled' as const);
+    const { fn, calls } = makeReply();
+    const r = await resolveInboundAudio(
+      APP, MSG, 'audio', AUDIO_CONTENT, '[语音]', fn, 'ou_speaker', { requestAuthorization },
+    );
+    expect(r.kind).toBe('failed');
+    expect(requestAuthorization).toHaveBeenCalledOnce();
+    // Only the pre-cancellation transcription placeholder exists; no download
+    // failure text is emitted after the cancelled authorization result.
+    expect(calls).toHaveLength(1);
+    expect(mocks.deleteMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['unavailable', 'throws'] as const)('授权卡 %s 时保留旧下载提示', async outcome => {
+    mocks.resolveAsrConfig.mockReturnValue(cfg);
+    mocks.downloadMessageResource.mockRejectedValue(new UserTokenMissingError('no token, send /login'));
+    const requestAuthorization = vi.fn(async () => {
+      if (outcome === 'throws') throw new Error('card failed');
+      return 'unavailable' as const;
+    });
+    const { fn, calls } = makeReply();
+    await expect(resolveInboundAudio(
+      APP, MSG, 'audio', AUDIO_CONTENT, '[语音]', fn, 'ou_speaker', { requestAuthorization },
+    )).resolves.toMatchObject({ kind: 'failed' });
+    expect(requestAuthorization).toHaveBeenCalledOnce();
     expect(calls.some(t => t.includes('语音下载失败') && t.includes('/login'))).toBe(true);
     expect(mocks.transcribeAudioFile).not.toHaveBeenCalled();
   });

@@ -88,6 +88,12 @@ const DISPATCH_ROOT_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
  * Keep the marker after the positional report text. Older receivers do not know
  * this boolean flag, but their generic positional parser safely ignores an
  * unknown trailing flag instead of consuming the report text as its value.
+ *
+ * The visible footer text is also a cross-version wire contract: the daemon's
+ * zero-injection strip (`stripDispatchCompletionProtocol`) removes this exact
+ * suffix with the receiver's own builder, and a rolling upgrade pairs old
+ * receivers with new senders and vice versa. Do not reword or add markers here;
+ * the runner prompt recognizes the visible heading instead.
  */
 export function appendLegacyDispatchReportProtocol(brief: string): string {
   return brief.trimEnd()

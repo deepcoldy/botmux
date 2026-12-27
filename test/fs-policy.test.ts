@@ -2450,6 +2450,8 @@ describe('buildFsPolicy — trigger-user CLI identity', () => {
     for (const file of ['bytedcli.env','codebase.env','bitscli.env','turn']) {
       expect(accessForPath(p.rules, `${identity}/.data/${file}`).access).toBe('deny');
     }
+    expect(accessForPath(p.rules, `${identity}/.botmux-no-keychain/security`).access).toBe('readOnly');
+    expect(accessForPath(p.rules, `${dataDir}/cli-identity/sess-other.bin/.botmux-no-keychain/security`).access).toBe('deny');
     expect(accessForPath(p.rules, `${dataDir}/cli-identity/sess-mine.bin`).access).toBe('deny');
   });
 });

@@ -20,8 +20,8 @@ function fixture(source:'local'|'platform'|'auto'='local'){
   const send=vi.fn(async(to:string,text:string)=>{deliveries.push({to,text});});
   const deps={botConfig:()=>cfg,bindingKey:()=>binding,platformPage:()=>binding?'https://platform.example/credentials':null,
     local,chatId:'oc_topic',locale:'zh' as const,
-    deliver:(text:string,command:string,current:()=>boolean)=>deliverAuthLink({privateChat:false,openId:'ou_A',text,privateCommand:command,isCurrent:current,
-      sendDirect:send,replyInPlace:async text=>{notes.push(text);}}),
+    deliver:(text:string,command:string,current:()=>boolean,card?:string)=>deliverAuthLink({privateChat:false,openId:'ou_A',text,privateCommand:command,isCurrent:current,
+      sendDirect:send,...(card?{card,sendDirectCard:send}:{}),replyInPlace:async text=>{notes.push(text);}}),
     askPlatform:(args:any)=>askPlatformToAuthorize(args,{request,unionIdFor:lookup})};
   return {authority,controller,deps,local,request,lookup,send,deliveries,notes,
     ask:()=>requestBytedcliActorAuthorization(authority,controller.signal,deps),
@@ -31,6 +31,8 @@ it('delivers a missing local login only to the frozen requester and returns no l
   const f=fixture();expect(await f.ask()).toEqual({status:'delivered'});
   expect(f.deliveries).toHaveLength(1);expect(f.deliveries[0]).toMatchObject({to:'ou_A'});
   expect(f.deliveries[0].text).toContain(url);expect(f.notes.join('')).not.toContain(url);
+  const card=JSON.parse(f.deliveries[0].text);expect(card.schema).toBe('2.0');
+  expect(card.body.elements.find((element:any)=>element.tag==='button').behaviors).toEqual([{type:'open_url',default_url:url}]);
   expect(f.request).not.toHaveBeenCalled();
 });
 it('concurrent refusals share the existing challenge delivery window',async()=>{
@@ -80,6 +82,8 @@ it('unknown local provider state cannot start another login automatically',async
 it('a missing platform endpoint uses the private page and never a local login',async()=>{
   const f=fixture('auto');f.deps.askPlatform=async()=>({kind:'legacy'} as any);
   expect(await f.ask()).toEqual({status:'delivered'});expect(f.deliveries[0].text).toContain('https://platform.example/credentials');expect(f.local.startBytedcliLogin).not.toHaveBeenCalled();
+  const card=JSON.parse(f.deliveries[0].text);expect(card.schema).toBe('2.0');
+  expect(card.body.elements.find((element:any)=>element.tag==='button').behaviors[0].default_url).toBe('https://platform.example/credentials');
 });
 it('a delivery with an uncertain outcome is not repeated in the same window',async()=>{
   const f=fixture();f.send.mockRejectedValue(new Error('provider accepted, reply lost'));

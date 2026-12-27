@@ -1,3 +1,6 @@
+import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import { resolveSignatureBot } from './substitute-signature-bot.js';
+import { logger } from '../utils/logger.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
@@ -6,7 +9,7 @@ import {
   withHardTimeout,
   type CredentialGrantResult,
 } from '../platform/credential-grant-client.js';
-import { postJson } from '../platform/platform-http.js';
+import { getJson, postJson } from '../platform/platform-http.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 import {
   appendOwnerSendSignature,
@@ -17,7 +20,8 @@ import {
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
 
 export interface OwnerPlatformSendTarget {
-  /** Required for a top-level chat message; ignored by the reply endpoint. */
+  /** Required for a top-level chat message. Bot-name mentions only support this
+   * form and read the roster of this exact chat. */
   chatId: string;
   /** Reply to this message when present; null retains a malformed legacy reply target. */
   replyToMessageId?: string | null;
@@ -33,6 +37,8 @@ export interface OwnerPlatformMention {
   unionId?: string;
   /** Stable across apps within one tenant; accepted directly by text and post mentions. */
   userId?: string;
+  /** Exact display name of any same-tenant app bot in the target chat. */
+  botName?: string;
 }
 
 export interface OwnerPlatformSendInput {
@@ -43,14 +49,18 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
+  personalPost?: { chatIds?: readonly string[] };
   /** Configured signature; non-empty values switch to a rich-post quote block. */
   ownerSendSignature?: string;
-  /** Explicit mentions. open_id values are never passed directly to the platform token. */
+  /** Explicit mentions. Human open_id values are converted first; bot names are
+   * resolved to the platform app's own open_id view after the scoped grant. */
   mentions?: readonly OwnerPlatformMention[];
   attachments?: readonly unknown[];
   clientRequestId: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Whole-operation deadline, including lookups, grant and the provider POST. */
+  totalTimeoutMs?: number;
   beforeGrant?(): void;
   beforeSend?(): void;
 }
@@ -58,6 +68,7 @@ export interface OwnerPlatformSendInput {
 export interface OwnerPlatformSendDeps {
   requestGrant: typeof requestCredentialGrant;
   post: typeof postJson;
+  get: typeof getJson;
   resolveUnionId(larkAppId: string, openId: string, signal?: AbortSignal): Promise<string | null>;
 }
 
@@ -109,6 +120,10 @@ function providerFailure(code: string): OwnerPlatformSendOutcome {
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,125}$/;
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
 const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
+const BOT_LIST_MAX_PAGES = 20;
+const BOT_LIST_RESPONSE_MAX_BYTES = 256 * 1024;
+export const OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS = 80_000;
 const INLINE_AT_RE = /<at\b[^>]*\buser_id\s*=\s*(?:"(all|[A-Za-z0-9_-]{1,128})"|'(all|[A-Za-z0-9_-]{1,128})')[^>]*>/gi;
 const POST_REQUEST_MAX_BYTES = 30 * 1024;
 const TEXT_REQUEST_MAX_BYTES = 150 * 1024;
@@ -131,14 +146,21 @@ type OpenIdResolver = (openId: string) => Promise<string | null>;
 type MentionFailure = { ok: false; code: string };
 
 function validUserId(value: string): boolean {
-  return USER_ID_RE.test(value) && !value.startsWith('ou_') && !value.startsWith('on_');
+  return USER_ID_RE.test(value) && !value.startsWith('ou_') && !value.startsWith('on_') && !value.startsWith('cli_');
+}
+
+function normalizedBotName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  return name && name.length <= 200 && !/[\r\n\0]/.test(value) ? name : null;
 }
 
 async function resolveMention(
   mention: OwnerPlatformMention,
   resolveOpenId: OpenIdResolver,
 ): Promise<ResolvedMention | MentionFailure> {
-  const ids = [mention.openId, mention.unionId, mention.userId].filter((id): id is string => typeof id === 'string');
+  const ids = [mention.openId, mention.unionId, mention.userId, mention.botName]
+    .filter((id): id is string => typeof id === 'string');
   if (ids.length !== 1 || typeof mention.name !== 'string' || !mention.name) return { ok: false, code: 'invalid_mentions' };
   if (mention.unionId !== undefined) {
     return UNION_ID_RE.test(mention.unionId)
@@ -219,6 +241,23 @@ function encodeMentionName(value: string): string {
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
+type SignatureBot = Awaited<ReturnType<typeof resolveSignatureBot>>;
+
+/** Model prose is untrusted in the personal substitute path. Explicit caller
+ * mentions and the frozen bot signature use separate, trusted channels. Lark
+ * interprets at tags even in text, so invisibly break every model-provided tag. */
+function neutralizePersonalModelBody(body: string): string {
+  return body.replace(/<(?=\/?at\b)/gi, '<\u200b');
+}
+
+function ownerSignatureWithBot(signature: string, bot: SignatureBot | undefined, native: boolean): string {
+  if (!bot) return signature;
+  const replacement = native && bot.openId && OPEN_ID_RE.test(bot.openId)
+    ? `<at user_id="${bot.openId}">${encodeMentionName(bot.name || 'bot')}</at>`
+    : `@${bot.name || 'bot'}`;
+  return signature.replaceAll('@{{bot}}', replacement);
+}
+
 interface PostNode {
   tag: 'text' | 'at' | 'md';
   text?: string;
@@ -249,12 +288,14 @@ function ownerPlatformTextPayload(
   parts: OwnerSendSignatureParts,
   mentions: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
+  signatureBot?: SignatureBot,
 ): { msg_type: 'text'; content: string } {
   const body = renderTextBody(parts.body, mentions, inlineMentions);
+  const signature = ownerSignatureWithBot(parts.signature, signatureBot, false);
   return {
     msg_type: 'text',
     content: JSON.stringify({
-      text: parts.signature ? appendOwnerSendSignature(body, parts.signature) : body,
+      text: signature ? appendOwnerSendSignature(body, signature) : body,
     }),
   };
 }
@@ -268,8 +309,9 @@ function ownerPlatformContent(
   parts: OwnerSendSignatureParts,
   mentions: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
+  signatureBot?: SignatureBot,
 ): { msg_type: 'text' | 'post'; content: string } {
-  if (!parts.signature) return ownerPlatformTextPayload(parts, mentions, inlineMentions);
+  if (!parts.signature) return ownerPlatformTextPayload(parts, mentions, inlineMentions, signatureBot);
   const bodyNodes: PostNode[] = [];
   mentions.forEach((mention, index) => {
     if (index > 0) bodyNodes.push({ tag: 'text', text: ' ', un_escape: true });
@@ -289,17 +331,69 @@ function ownerPlatformContent(
   pushText(`${prefix}${parts.body.slice(cursor)}`);
   const content: Array<PostNode[]> = [];
   if (bodyNodes.length) content.push(bodyNodes);
-  content.push([{ tag: 'md', text: parts.signature.split('\n').map(line => `> ${line}`).join('\n') }]);
+  const signature = ownerSignatureWithBot(parts.signature, signatureBot, true);
+  content.push([{ tag: 'md', text: signature.split('\n').map(line => `> ${line}`).join('\n') }]);
   return { msg_type: 'post', content: JSON.stringify({ zh_cn: { content } }) };
+}
+
+/** Send with one request-owned cancellation and an overall deadline below the
+ * Steward CLI's 90s wait. The race bounds callers even if an injected transport
+ * ignores abort; the inner final fence still prevents a late provider POST. */
+export async function sendOwnerTextViaPlatform(
+  input: OwnerPlatformSendInput,
+  overrides: Partial<OwnerPlatformSendDeps> = {},
+): Promise<OwnerPlatformSendOutcome> {
+  const scoped = input.totalTimeoutMs !== undefined
+    || (input.mentions ?? []).some(mention => mention.botName !== undefined);
+  if (!scoped) return sendOwnerTextViaPlatformInner(input, overrides, Number.POSITIVE_INFINITY);
+  const totalTimeoutMs = input.totalTimeoutMs ?? OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS;
+  if (!Number.isSafeInteger(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    return { ok: false, code: 'invalid_timeout', providerAttempted: false };
+  }
+  if (input.signal?.aborted) {
+    return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+  }
+
+  const controller = new AbortController();
+  let providerAttempted = false;
+  let settleCancellation!: (outcome: OwnerPlatformSendOutcome) => void;
+  const cancellation = new Promise<OwnerPlatformSendOutcome>(resolve => { settleCancellation = resolve; });
+  const cancel = (code: string): void => {
+    controller.abort(new Error(code));
+    settleCancellation({ ok: false, code, providerAttempted });
+  };
+  const onParentAbort = (): void => cancel('steward_request_cancelled');
+  input.signal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => cancel('steward_send_timeout'), totalTimeoutMs);
+  timer.unref?.();
+  const trackedOverrides: Partial<OwnerPlatformSendDeps> = {
+    ...overrides,
+    post: (url, body, options) => {
+      providerAttempted = true;
+      return (overrides.post ?? postJson)(url, body, options);
+    },
+  };
+  try {
+    return await Promise.race([
+      sendOwnerTextViaPlatformInner(
+        { ...input, signal: controller.signal }, trackedOverrides, Date.now() + totalTimeoutMs,
+      ),
+      cancellation,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 /** Send one text or signed rich-post message with a short-lived owner token. The
  * Lark POST is the point of no return: every result after it stays
  * provider-attempted. Neither grant variables nor provider response details are
  * included in the outcome. */
-export async function sendOwnerTextViaPlatform(
+async function sendOwnerTextViaPlatformInner(
   input: OwnerPlatformSendInput,
-  overrides: Partial<OwnerPlatformSendDeps> = {},
+  overrides: Partial<OwnerPlatformSendDeps>,
+  deadlineAt: number,
 ): Promise<OwnerPlatformSendOutcome> {
   try {
     input.beforeGrant?.();
@@ -308,6 +402,10 @@ export async function sendOwnerTextViaPlatform(
   }
   if (input.attachments?.length) {
     return { ok: false, code: 'attachments_unsupported', providerAttempted: false };
+  }
+  if (input.target.replyToMessageId
+      && (input.mentions ?? []).some(mention => mention.botName !== undefined)) {
+    return { ok: false, code: 'bot_mention_reply_unsupported', providerAttempted: false };
   }
   const unionLookups = new Map<string, Promise<string | null>>();
   const resolveOpenId: OpenIdResolver = openId => {
@@ -319,14 +417,31 @@ export async function sendOwnerTextViaPlatform(
     return pending;
   };
   const mentions: ResolvedMention[] = [];
+  const botMentions: Array<{ index: number; botName: string; name: string }> = [];
   for (const mention of input.mentions ?? []) {
+    if (mention.botName !== undefined) {
+      const botName = normalizedBotName(mention.botName);
+      const identities = [mention.openId, mention.unionId, mention.userId, mention.botName]
+        .filter(value => value !== undefined);
+      if (identities.length !== 1 || !botName || typeof mention.name !== 'string' || !mention.name) {
+        return { ok: false, code: 'invalid_mentions', providerAttempted: false };
+      }
+      // A placeholder keeps human and bot mentions in caller order. Every slot is
+      // replaced from the single platform-view bot listing before payload build.
+      botMentions.push({ index: mentions.length, botName, name: mention.name });
+      mentions.push({ id: '', name: mention.name });
+      continue;
+    }
     const resolved = await resolveMention(mention, resolveOpenId);
     if ('ok' in resolved) return { ok: false, code: resolved.code, providerAttempted: false };
     mentions.push(resolved);
   }
   const signatureParts = splitOwnerSendSignature(input.text, input.ownerSendSignature);
-  const inlineMentions = signatureParts.signature
-    ? await resolveInlineMentions(signatureParts.body, resolveOpenId)
+  const contentParts = input.personalPost
+    ? { ...signatureParts, body: neutralizePersonalModelBody(signatureParts.body) }
+    : signatureParts;
+  const inlineMentions = contentParts.signature && !input.personalPost
+    ? await resolveInlineMentions(contentParts.body, resolveOpenId)
     : { ok: true as const, value: [] as InlineMention[] };
   if (!inlineMentions.ok) return { ok: false, code: inlineMentions.code, providerAttempted: false };
 
@@ -339,7 +454,8 @@ export async function sendOwnerTextViaPlatform(
   const url = replying
     ? `${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId!)}/reply`
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
-  let payload = ownerPlatformContent(input, signatureParts, mentions, inlineMentions.value);
+  let signatureBot: SignatureBot | undefined;
+  const needsSignatureBot = !!input.personalPost && contentParts.signature.includes('@{{bot}}');
   const buildRequestBody = (payloadValue: { msg_type: 'text' | 'post'; content: string }) => replying
     ? {
         ...payloadValue,
@@ -351,17 +467,27 @@ export async function sendOwnerTextViaPlatform(
         ...payloadValue,
         uuid,
       };
-  let body = buildRequestBody(payload);
-  if (payload.msg_type === 'post'
-      && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
-    // Feishu caps post requests at 30 KB while text requests allow 150 KB. Keep
-    // delivery for long bodies by using the plain-text signature form.
-    payload = ownerPlatformTextPayload(signatureParts, mentions, inlineMentions.value);
-    body = buildRequestBody(payload);
-  }
-  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES) {
-    return { ok: false, code: 'text_too_large', providerAttempted: false };
-  }
+  const prepareRequest = (resolved: readonly ResolvedMention[]):
+    | { ok: true; body: Record<string, unknown> }
+    | { ok: false; code: 'text_too_large' } => {
+    let payload = ownerPlatformContent(input, contentParts, resolved, inlineMentions.value, signatureBot);
+    let body = buildRequestBody(payload);
+    if (payload.msg_type === 'post'
+        && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
+      // Feishu caps post requests at 30 KB while text requests allow 150 KB. Keep
+      // delivery for long bodies by using the plain-text signature form.
+      payload = ownerPlatformTextPayload(contentParts, resolved, inlineMentions.value, signatureBot);
+      body = buildRequestBody(payload);
+    }
+    return Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES
+      ? { ok: false, code: 'text_too_large' }
+      : { ok: true, body };
+  };
+  // Preflight without unknown bot IDs rejects obvious oversize before grant.
+  // The exact provider body is rebuilt and checked again after bot resolution.
+  const preflight = prepareRequest(mentions);
+  if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
+  const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
 
   let unionId = input.owner?.unionId;
   if (!unionId && input.owner?.openId) {
@@ -390,7 +516,9 @@ export async function sendOwnerTextViaPlatform(
       unionId,
       appId: input.bot.larkAppId,
       sessionId: input.sessionId,
-      requiredScopes: [...SEND_AS_USER_OAUTH_SCOPES],
+      requiredScopes: botMentions.length
+        ? [...SEND_AS_USER_OAUTH_SCOPES, 'im:chat.members:read']
+        : [...SEND_AS_USER_OAUTH_SCOPES],
       ...(input.bot.larkTransport?.mode === 'hosted' && input.bot.larkTransport.platformUrl
         ? { platformUrl: input.bot.larkTransport.platformUrl }
         : {}),
@@ -404,23 +532,148 @@ export async function sendOwnerTextViaPlatform(
     return { ok: false, code: 'credential_expired', providerAttempted: false };
   }
 
+  const timeoutMs = input.timeoutMs ?? 10_000;
+  const get = (getUrl: string): Promise<{ status: number; json: unknown }> => {
+    const requestTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
+    return withHardTimeout(
+      signal => (overrides.get ?? getJson)(getUrl, {
+        headers: { authorization: `Bearer ${token}` },
+        timeoutMs: requestTimeoutMs,
+        freshConnection: true,
+        maxResponseBytes: BOT_LIST_RESPONSE_MAX_BYTES,
+        signal,
+      }),
+      requestTimeoutMs,
+      input.signal,
+    );
+  };
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  const permissionDenied = (response: { status: number; json: unknown }): boolean => {
+    const code = record(response.json)?.code;
+    return code === 99991679 || code === '99991679';
+  };
+
+  if (needsSignatureBot) {
+    signatureBot = await resolveSignatureBot(
+      input.bot.larkAppId, input.target.chatId, origin, grant.value, input.signal, get,
+    );
+  }
+
+  if (botMentions.length) {
+    const targetChatId = input.target.chatId;
+    if (!CHAT_ID_RE.test(targetChatId)) {
+      return { ok: false, code: 'chat_id_required', providerAttempted: false };
+    }
+
+    const bots: Array<{ id: string; name: string }> = [];
+    const pageTokens = new Set<string>();
+    let pageToken: string | undefined;
+    let complete = false;
+    for (let page = 0; page < BOT_LIST_MAX_PAGES; page++) {
+      const botsUrl = new URL(`${origin}/open-apis/im/v1/chats/${encodeURIComponent(targetChatId)}/members/bots`);
+      if (pageToken) botsUrl.searchParams.set('page_token', pageToken);
+      let response: { status: number; json: unknown };
+      try {
+        response = await get(botsUrl.toString());
+      } catch {
+        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+      }
+      if (permissionDenied(response)) {
+        return { ok: false, code: 'owner_not_authorized', providerAttempted: false };
+      }
+      const rec = record(response.json);
+      const data = response.status >= 200 && response.status < 300 && rec?.code === 0 ? record(rec.data) : undefined;
+      if (!data || !Array.isArray(data.items)
+        || (data.has_more !== undefined && typeof data.has_more !== 'boolean')) {
+        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+      }
+      for (const raw of data.items) {
+        const item = record(raw);
+        if (!item || typeof item.bot_id !== 'string' || typeof item.bot_name !== 'string') {
+          return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+        }
+        bots.push({ id: item.bot_id, name: item.bot_name });
+      }
+      const next = data.page_token;
+      if (data.has_more !== true) {
+        // Only an absent/null/empty token can be a final page. Any other
+        // value, including a malformed non-string token, is not proof of a
+        // complete roster and must never resolve uniqueness from this prefix.
+        if (next !== undefined && next !== null && next !== '') {
+          return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+        }
+        complete = true;
+        break;
+      }
+      if (typeof next !== 'string' || !next || pageTokens.has(next)) {
+        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+      }
+      pageTokens.add(next);
+      pageToken = next;
+    }
+    if (!complete) return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+
+    for (const mention of botMentions) {
+      const matches = bots.filter(bot => bot.name === mention.botName);
+      if (!matches.length) return { ok: false, code: 'mention_bot_not_found', providerAttempted: false };
+      if (matches.length > 1) return { ok: false, code: 'mention_bot_ambiguous', providerAttempted: false };
+      if (!OPEN_ID_RE.test(matches[0]!.id)) {
+        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+      }
+      mentions[mention.index] = { id: matches[0]!.id, name: mention.name };
+    }
+  }
+
+  const request = prepared ?? prepareRequest(mentions);
+  if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
+  // Human ID mapping and bot pagination can all yield while live authority or
+  // request cancellation changes. This is the final synchronous pre-POST fence.
   try {
     input.beforeSend?.();
   } catch (error) {
     return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
   }
+  if (Date.now() >= deadlineAt) {
+    return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
+  }
+  if (input.signal?.aborted) {
+    return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+  }
+  if (input.personalPost) {
+    try {
+      const outboundBody = request.body as { msg_type?: 'text' | 'post'; content?: string };
+      if (outboundBody.msg_type && typeof outboundBody.content === 'string') {
+        notePersonalSubstituteOwnerOutbound(
+          input.bot.larkAppId,
+          input.clientRequestId,
+          outboundBody.msg_type,
+          outboundBody.content,
+          input.personalPost.chatIds ?? [input.target.chatId],
+          input.owner,
+          Date.now(),
+          signatureBot?.openId && signatureBot.echoIds?.length
+            ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
+        );
+      }
+    } catch (error) {
+      // Provider delivery remains the source of truth. A persistence failure
+      // must not create a second owner-answer attempt; ID evidence applies later.
+      logger.warn(`[personal-substitute] failed to persist outbound echo evidence: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   let response: { status: number; json: unknown };
-  const timeoutMs = input.timeoutMs ?? 10_000;
+  const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
   try {
     response = await withHardTimeout(
-      signal => (overrides.post ?? postJson)(url, body, {
+      signal => (overrides.post ?? postJson)(url, request.body, {
         headers: { authorization: `Bearer ${token}` },
-        timeoutMs,
+        timeoutMs: postTimeoutMs,
         freshConnection: true,
         signal,
       }),
-      timeoutMs,
+      postTimeoutMs,
       input.signal,
     );
   } catch {

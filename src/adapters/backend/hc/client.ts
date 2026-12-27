@@ -569,11 +569,6 @@ export class HcClient {
   }
 }
 
-/** Connects to the core at `socketPath`; see HcClient.connect. */
-export function connectHc(socketPath: string, opts?: HcCallOptions): Promise<HcClient> {
-  return HcClient.connect(socketPath, opts);
-}
-
 function helloResult(line: string): HcHello {
   let reply: { result?: HcHello; error?: { message?: unknown; data?: { kind?: unknown; hint?: unknown }; code?: unknown } };
   try {

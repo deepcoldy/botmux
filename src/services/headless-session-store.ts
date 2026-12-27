@@ -23,6 +23,15 @@ export interface HeadlessSessionRecord {
   updatedAt: string;
   latestTriggerId?: string;
   lastRunAt?: string;
+  /** Audit-only provenance of the LATEST dispatch into this session: which
+   *  session it was dispatched from, that session's live turn, and the person
+   *  the turn belongs to. Daemon-resolved from the calling process (`source.
+   *  callerPid`) and never accepted as a caller-supplied session id; cleared
+   *  when a dispatch cannot be attributed. Read only after the fact — it takes
+   *  part in no authorization decision. */
+  originSessionId?: string;
+  originTurnId?: string;
+  originOpenId?: string;
   lastPublishedAt?: string;
   lastPublishedMessageId?: string;
   boundAt?: string;
@@ -102,6 +111,9 @@ function parseRecord(raw: unknown): HeadlessSessionRecord | null {
   ) out.reasoningEffort = raw.reasoningEffort;
   if (typeof raw.latestTriggerId === 'string') out.latestTriggerId = raw.latestTriggerId;
   if (typeof raw.lastRunAt === 'string') out.lastRunAt = raw.lastRunAt;
+  if (typeof raw.originSessionId === 'string') out.originSessionId = raw.originSessionId;
+  if (typeof raw.originTurnId === 'string') out.originTurnId = raw.originTurnId;
+  if (typeof raw.originOpenId === 'string') out.originOpenId = raw.originOpenId;
   if (typeof raw.lastPublishedAt === 'string') out.lastPublishedAt = raw.lastPublishedAt;
   if (typeof raw.lastPublishedMessageId === 'string') out.lastPublishedMessageId = raw.lastPublishedMessageId;
   if (typeof raw.boundAt === 'string') out.boundAt = raw.boundAt;

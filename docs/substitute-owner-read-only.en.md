@@ -35,7 +35,9 @@ Restricted substitute sessions freeze transcript final delivery: once Bash is de
 
 Allowed: administrator-approved reads in `bytedcliBroker.hostReadOnlyMcpTools`, `WebSearch`/`WebFetch`, and `Read`/`Grep`/`Glob` inside the existing sandbox. File writes, Bash/shell, write execution and unapproved MCP servers are denied.
 
-Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. **Read-only mode currently supports only Claude Code.** Codex is rejected consistently at save, admission and worker launch because unified_exec and other execution surfaces cannot be disabled reliably in current releases; a read-only filesystem sandbox alone is not enough.
+Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. The standard Codex CLI remains unsupported because its execution tools cannot be reliably disabled.
+
+**Codex App** requires read-only mode for personal replies. It uses ephemeral `isolatedDynamicTools` threads (verified with Codex 0.180.0). Answers use only supplied conversation and attachments, without built-in tools, MCP, browser tools or inherited project instructions. The read-only tool list above applies only to Claude Code. Each new regular group question gets its own topic. Restarting creates a fresh ephemeral thread without history. Startup fails if the server does not explicitly confirm isolation, ephemeral storage and a read-only sandbox without network access.
 
 Each restricted session uses process-level `--settings` containing only audited Botmux hooks. An empty `--setting-sources` list excludes user/project/local hooks. The worker merges provider env into the child environment instead of argv or extra settings files. RPC viewers, remote backends, wrappers/profiles, scratch and other runtimes that cannot prove enforcement are rejected rather than silently running with full permissions.
 

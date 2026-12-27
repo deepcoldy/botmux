@@ -99,6 +99,10 @@ export function dashboardHistoryMessages(turns: unknown): DashboardHistoryMessag
   return messages;
 }
 
+export function shouldIncludeDashboardHistory(scope: string, policy: string, excludeDashboard: boolean): boolean {
+  return scope === 'session' && policy !== 'on-demand' && !excludeDashboard;
+}
+
 export function selectSessionHistoryWindow<T extends { create_time?: string }>(feishu: T[], dashboard: DashboardHistoryMessage[], limit: number) {
   const window = [
     ...feishu.map(message => ({ source: 'feishu' as const, message, time: Number(message.create_time) || 0 })),

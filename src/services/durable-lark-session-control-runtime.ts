@@ -3,7 +3,8 @@ import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualForRow } from '../core/legacy-tmates.js';
 import type { DaemonSession } from '../core/types.js';
-import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
+import { activeSessionKey, larkTransportEnabled, sessionAnchorId } from '../core/types.js';
+import { readDurableSessionControlCanonical } from './durable-session-control-canonical.js';
 import {
   closeBusyAlreadyConfirmed,
   type SessionCloseBusyState,
@@ -301,7 +302,7 @@ export function createDurableLarkSessionControlRuntime(
   const ownedPartitionKeys = (): string[] => {
     const partitions = new Set<string>();
     for (const ds of options.listActiveSessions()) {
-      const canonicalKey = sessionKey(sessionAnchorId(ds), options.larkAppId);
+      const canonicalKey = activeSessionKey(ds);
       if (ds.larkAppId === options.larkAppId
           && ds.session.status === 'active'
           && options.facade().ownsLease(canonicalKey)) {
@@ -346,6 +347,14 @@ export function createDurableLarkSessionControlRuntime(
     return undefined;
   };
 
+  const readCanonicalForControl = (rootId: string, sessionId: string) =>
+    readDurableSessionControlCanonical({
+      store: options.store,
+      larkAppId: options.larkAppId,
+      rootId,
+      sessionId,
+    });
+
   const authorizeBeforeAck = async (raw: unknown): Promise<boolean> => {
     const data = record(raw);
     const action = record(data?.action);
@@ -371,8 +380,7 @@ export function createDurableLarkSessionControlRuntime(
         || typeof cardMessageId !== 'string'
         || options.privateCard
         || value?.visibility === 'private') return false;
-    const session = canonicalPrimarySession(
-      await options.store.readSession(sessionKey(rootId, options.larkAppId)));
+    const { session } = await readCanonicalForControl(rootId, sessionId);
     if (!session) {
       if (actionType !== 'toggle_display'
           || (value?.target_display_mode !== 'hidden'
@@ -428,8 +436,7 @@ export function createDurableLarkSessionControlRuntime(
         || typeof rootId !== 'string'
         || typeof operatorOpenId !== 'string'
         || typeof cardMessageId !== 'string') return undefined;
-    const session = canonicalPrimarySession(
-      await options.store.readSession(sessionKey(rootId, options.larkAppId)));
+    const { session } = await readCanonicalForControl(rootId, sessionId);
     if (!session
         || session.larkAppId !== options.larkAppId
         || session.sessionId !== sessionId
@@ -503,9 +510,11 @@ export function createDurableLarkSessionControlRuntime(
         && (options.privateCard || record(value)?.visibility === 'private')) {
       return { kind: 'ignored', reason: 'private lifecycle cards are not durable yet' };
     }
-    const canonicalKey = sessionKey(control.rootId, options.larkAppId);
-    const canonicalRecord = await options.store.readSession(canonicalKey);
-    const canonicalSession = canonicalPrimarySession(canonicalRecord);
+    const {
+      key: canonicalKey,
+      record: canonicalRecord,
+      session: canonicalSession,
+    } = await readCanonicalForControl(control.rootId, control.sessionId);
     if (!canonicalSession || canonicalSession.larkAppId !== options.larkAppId) {
       if (now() - context.claim.event.createdAt < CANONICAL_SESSION_ADMISSION_HORIZON_MS) {
         throw new Error('durable lifecycle control canonical Session is unavailable');

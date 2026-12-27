@@ -218,7 +218,7 @@ import {
 } from '../src/core/worker-pool.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import * as sessionStore from '../src/services/session-store.js';
-import { sessionKey } from '../src/core/types.js';
+import { activeSessionKey, sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { writeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -243,6 +243,7 @@ afterEach(() => {
 
 function makeClosedSession(overrides: Partial<Parameters<typeof sessionStore.createSession>[0]> & {
   scope?: 'thread' | 'chat'; larkAppId?: string; workingDir?: string; cliId?: any; backendType?: any;
+  personalSubstituteSessionLane?: 'unrestricted' | 'read-only';
 } = {}): ReturnType<typeof sessionStore.createSession> {
   const s = sessionStore.createSession(
     overrides.chatId ?? 'oc_chat1',
@@ -254,6 +255,7 @@ function makeClosedSession(overrides: Partial<Parameters<typeof sessionStore.cre
   s.workingDir = overrides.workingDir ?? '/tmp/proj';
   s.cliId = overrides.cliId ?? 'claude-code';
   s.backendType = overrides.backendType;
+  s.personalSubstituteSessionLane = overrides.personalSubstituteSessionLane;
   s.scope = overrides.scope ?? 'thread';
   sessionStore.updateSession(s);
   sessionStore.closeSession(s.sessionId);
@@ -425,6 +427,64 @@ describe('takeOverDurableActiveRemoteSession', () => {
 });
 
 describe('resumeSession', () => {
+  it('resumes two personal-substitute privilege lanes independently at one visible topic', async () => {
+    const owner = makeClosedSession({
+      chatId: 'oc_personal', rootMessageId: 'om_personal_root', personalSubstituteSessionLane: 'unrestricted',
+    });
+    const colleague = makeClosedSession({
+      chatId: 'oc_personal', rootMessageId: 'om_personal_root', personalSubstituteSessionLane: 'read-only',
+    });
+    // A pre-lane row remains at the legacy visible key and must neither capture
+    // nor block either new isolated lane.
+    const legacy = sessionStore.createSession('oc_personal', 'om_personal_root', 'Legacy active');
+    legacy.larkAppId = 'app_test';
+    legacy.cliId = 'claude-code';
+    legacy.scope = 'thread';
+    sessionStore.updateSession(legacy);
+
+    const map = new Map<string, DaemonSession>();
+    const ownerResult = await resumeSession(owner.sessionId, map);
+    const colleagueResult = await resumeSession(colleague.sessionId, map);
+    expect(ownerResult.ok).toBe(true);
+    expect(colleagueResult.ok).toBe(true);
+    if (!ownerResult.ok || !colleagueResult.ok) return;
+
+    expect(map.size).toBe(2);
+    expect(activeSessionKey(ownerResult.ds)).not.toBe(activeSessionKey(colleagueResult.ds));
+    expect(map.get(activeSessionKey(ownerResult.ds))).toBe(ownerResult.ds);
+    expect(map.get(activeSessionKey(colleagueResult.ds))).toBe(colleagueResult.ds);
+    expect(sessionAnchorId(ownerResult.ds)).toBe('om_personal_root');
+    expect(sessionAnchorId(colleagueResult.ds)).toBe('om_personal_root');
+    expect(ownerResult.ds.runtimeRoutingAnchor).not.toBe(sessionAnchorId(ownerResult.ds));
+    expect(colleagueResult.ds.runtimeRoutingAnchor).not.toBe(sessionAnchorId(colleagueResult.ds));
+    expect(sessionStore.getSession(legacy.sessionId)?.status).toBe('active');
+  });
+
+  it('keeps legacy principal-lane resume registration aligned with activeSessionKey', async () => {
+    const closed = makeClosedSession({
+      chatId: 'oc_principal_resume', rootMessageId: 'om_principal_resume', scope: 'chat',
+    });
+    const now = new Date().toISOString();
+    closed.principalLane = {
+      version: 1, laneId: 'lane-b', sourceSessionId: 'source-a',
+      principalKey: 'user:union:b',
+      principal: { senderType: 'user', kind: 'union', unionId: 'b' },
+      routingAnchor: 'principal-test:lane-b',
+      displayTarget: { scope: 'chat', larkAppId: 'app_test', chatId: 'oc_principal_resume' },
+      workspaceEpoch: 1, phase: 'active', revision: 1,
+      createdAt: now, updatedAt: now,
+    };
+    sessionStore.updateSession(closed);
+
+    const map = new Map<string, DaemonSession>();
+    const result = await resumeSession(closed.sessionId, map);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.ds.runtimeRoutingAnchor).toBeUndefined();
+    expect(activeSessionKey(result.ds)).toBe(sessionKey('oc_principal_resume', 'app_test'));
+    expect(map.get(activeSessionKey(result.ds))).toBe(result.ds);
+  });
+
   it('rechecks retirement after waiting for the active-session lock', async () => {
     const closed = makeClosedSession();
     const map = new Map<string, DaemonSession>();
@@ -1177,6 +1237,31 @@ describe('resumeSession', () => {
       const r = await resumeSession(closed.sessionId, new Map());
       expect(r).toEqual({ ok: false, error: 'resume_cancelled' });
       expect(sessionStore.getSession(closed.sessionId)?.status).toBe('closed');
+    });
+
+    it('restores same-topic personal privilege lanes into distinct runtime slots', async () => {
+      const rows = (['unrestricted', 'read-only'] as const).map((lane, index) => {
+        const row = sessionStore.createSession('oc_restore_personal', 'om_restore_personal', `personal ${lane}`);
+        row.larkAppId = 'app_test';
+        row.scope = 'thread';
+        row.cliId = 'claude-code';
+        row.lastCliInput = `turn ${index}`;
+        row.personalSubstituteSessionLane = lane;
+        sessionStore.updateSession(row);
+        return row;
+      });
+      const map = new Map<string, DaemonSession>();
+      wp.registry = map;
+
+      await restoreActiveSessions(map);
+
+      expect(map.size).toBe(2);
+      const restored = [...map.values()];
+      expect(new Set(restored.map(ds => ds.session.sessionId))).toEqual(new Set(rows.map(row => row.sessionId)));
+      expect(new Set(restored.map(ds => activeSessionKey(ds))).size).toBe(2);
+      expect(new Set(restored.map(ds => ds.runtimeRoutingAnchor)).size).toBe(2);
+      expect(restored.map(ds => sessionAnchorId(ds))).toEqual(['om_restore_personal', 'om_restore_personal']);
+      expect(rows.map(row => sessionStore.getSession(row.sessionId)?.status)).toEqual(['active', 'active']);
     });
 
     it('restores a real session ahead of an older same-anchor command scratch', async () => {

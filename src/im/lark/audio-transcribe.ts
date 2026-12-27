@@ -19,10 +19,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
-import { deleteMessage, downloadMessageResource } from './client.js';
+import { deleteMessage, downloadMessageResource, UserTokenMissingError } from './client.js';
 import { extractAudioMeta } from './message-parser.js';
 import { resolveAsrConfig } from '../../services/voice/index.js';
 import { transcribeAudioFile } from '../../services/voice/asr.js';
+import type { ResourceDownloadAuthorizationStatus } from '../../core/resource-download-authorization.js';
 
 /** 注入会话的转写文本前缀——CLI 与群成员据此可知输入来自语音转写。 */
 export const AUDIO_TRANSCRIPTION_PREFIX = '🎤 语音转写：';
@@ -67,6 +68,10 @@ export async function resolveInboundAudio(
    *  re-authorized — and the failure reads as "please /login" to someone who
    *  just did. */
   senderOpenId?: string,
+  options?: {
+    /** Delivered/throttled/cancelled all suppress the legacy text for this turn. */
+    requestAuthorization?: () => Promise<ResourceDownloadAuthorizationStatus>;
+  },
 ): Promise<AudioTurnOutcome> {
   if (msgType !== 'audio') return { kind: 'not_audio' };
 
@@ -113,10 +118,19 @@ export async function resolveInboundAudio(
       // 飞书语音是 ogg/opus；type='file' 走 im.v1.message.resource 下载。
       await downloadMessageResource(larkAppId, messageId, meta.fileKey, 'file', audioPath, senderOpenId);
     } catch (err) {
-      // UserTokenMissingError 的 message 已含 /login 提示，直接透传。
       const userMessage = `语音下载失败：${errMsg(err)}`;
       await clearPlaceholder();
-      await safeReply(reply, userMessage);
+      let authorizationHandled = false;
+      if (err instanceof UserTokenMissingError && options?.requestAuthorization) {
+        try {
+          authorizationHandled = await options.requestAuthorization() !== 'unavailable';
+        } catch (authErr) {
+          // The authorization UI is an enhancement of the download failure
+          // notice; its failure must retain the original actionable /login text.
+          logger.debug(`[audio-transcribe] authorization prompt failed: ${errMsg(authErr)}`);
+        }
+      }
+      if (!authorizationHandled) await safeReply(reply, userMessage);
       return { kind: 'failed', userMessage };
     }
 

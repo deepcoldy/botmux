@@ -17,6 +17,7 @@ import {
   V3_CHECKPOINT_LABEL,
   resolveLoopTerminalNode,
   v3RunIdFromHash,
+  workflowNodeCountKey,
 } from '../src/dashboard/web/v3-model.js';
 import {
   cancelV3Run,
@@ -31,7 +32,9 @@ import {
   nodeTerminalSignature,
 } from '../src/dashboard/web/v3-terminal.js';
 import type { RunNodeView, RunSummary, RunView } from '../src/workflows/v3/ops-projection.js';
-import { DagNode, NodeExecution, NodeInterventions, V3CancelButton } from '../src/dashboard/web/v3-components.js';
+import { DagNode, NodeExecution, NodeInterventions, NodeErrorLine, RevisionHistory, V3CancelButton, V3Legend } from '../src/dashboard/web/v3-components.js';
+import './helpers/dashboard-i18n-register.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,6 +86,23 @@ describe('v3 dashboard model', () => {
     expect(v3RunIdFromHash('#/workflows/r-260602-0907')).toBe('r-260602-0907');
     expect(v3RunIdFromHash('#/workflows/run%20with%20space?tab=dag')).toBe('run with space');
     expect(v3RunIdFromHash('#/legacy-workflow/r-1')).toBeNull();
+  });
+
+  it('routes the singular node-count key only for one node and interpolates the count', () => {
+    const en = createDashboardTranslator('en');
+    const zh = createDashboardTranslator('zh');
+    for (const prefix of ['workflow.v3m.nodeCount', 'workflow.v3m.nodes'] as const) {
+      expect(workflowNodeCountKey(0, prefix)).toBe(`${prefix}.many`);
+      expect(workflowNodeCountKey(1, prefix)).toBe(`${prefix}.one`);
+      expect(workflowNodeCountKey(2, prefix)).toBe(`${prefix}.many`);
+      for (const n of [1, 2] as const) {
+        for (const tr of [en, zh]) {
+          const rendered = tr(workflowNodeCountKey(n, prefix), { n });
+          expect(rendered).toContain(String(n));
+          expect(rendered).not.toContain('{n}');
+        }
+      }
+    }
   });
 
   it('lays out the main DAG without loop body instances and marks live edges', () => {
@@ -534,5 +554,105 @@ describe('v3 dashboard 节点：负责 Bot、五类状态与耗时', () => {
     });
     expect(renderer.root.findAllByType('li')).toHaveLength(0);
     act(() => { renderer.unmount(); });
+  });
+});
+
+describe('v3 shared components follow the dashboard locale', () => {
+  it('renders the legend without Chinese under en and in Chinese under zh', () => {
+    const state = ui as any;
+    const previous = { locale: state.locale, translate: state.translate };
+    const switchTo = (locale: 'zh' | 'en') => {
+      state.locale = locale;
+      state.translate = createDashboardTranslator(locale);
+    };
+    try {
+      switchTo('en');
+      const en = renderToStaticMarkup(React.createElement(V3Legend));
+      expect(en).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(en).toContain('In progress');
+      switchTo('zh');
+      expect(renderToStaticMarkup(React.createElement(V3Legend))).toContain('进行中');
+    } finally {
+      Object.assign(state, previous);
+    }
+  });
+
+  it('renders node card, detail, status line and terminal messages without Chinese under en', () => {
+    const state = ui as any;
+    const previous = { locale: state.locale, translate: state.translate };
+    const cjk = /[\u4e00-\u9fff]/;
+    try {
+      state.locale = 'en';
+      state.translate = createDashboardTranslator('en');
+      const running = node({
+        status: 'running',
+        startedAt: 1000,
+        hasPtyLog: true,
+        bot: { name: 'Main Bot', cliId: 'claude' } as any,
+        attempts: [
+          { attemptId: 'a1', startedAt: 1000, endedAt: 3000, outcome: 'failed' },
+          { attemptId: 'a2', startedAt: 4000 },
+        ] as any,
+      });
+      const now = 7000;
+      const card = renderToStaticMarkup(React.createElement('svg', null,
+        React.createElement(DagNode, { box: { node: running, x: 0, y: 0, width: 200, height: 66 }, generatedAt: now, selected: false, onSelect: vi.fn() })));
+      // Positive controls: the fixture must actually render execution rows,
+      // otherwise a no-CJK assertion on the empty root is vacuous.
+      const detail = renderToStaticMarkup(React.createElement(NodeExecution, { node: running, generatedAt: now }));
+      expect(detail).toContain('Executor');
+      expect(detail).toContain('Elapsed');
+      expect(detail).toContain('Attempt 1');
+      expect(detail).toContain('Failed');
+      const markup = [card, detail, nodeStatusLine(running, now), formatV3Duration(7000)];
+      for (const html of markup) expect(html).not.toMatch(cjk);
+      const replay = buildNodeTerminalRender('r', running);
+      const empty = buildNodeTerminalRender('r', node());
+      const starting = buildNodeTerminalRender('r', node({ webTerminal: { status: 'live', sessionId: 's', webPort: 0 } as any }));
+      for (const r of [replay, empty, starting]) expect(r.html).not.toMatch(cjk);
+      expect(empty.html).toContain('No terminal record');
+      expect(starting.html).toContain('Terminal is starting');
+      expect(buildReplayTerminalSrcdoc('/x', 'r / n')).not.toMatch(cjk);
+    } finally {
+      Object.assign(state, previous);
+    }
+  });
+
+  it('covers interventions, revision history, error line and locale-aware terminal signatures', () => {
+    const state = ui as any;
+    const previous = { locale: state.locale, translate: state.translate };
+    const cjk = /[\u4e00-\u9fff]/;
+    try {
+      state.locale = 'en';
+      state.translate = createDashboardTranslator('en');
+      const interventions = renderToStaticMarkup(React.createElement(NodeInterventions, {
+        node: node({ interventions: [{ at: 0, kind: 'handedToHuman', by: 'initiator', reason: 'need login' }] as any }),
+      }));
+      expect(interventions).toContain('Automatic handling');
+      expect(interventions).toContain('Handed to a person');
+      expect(interventions).toContain('Initiator');
+      expect(interventions).not.toMatch(cjk);
+
+      const revision = renderToStaticMarkup(React.createElement(RevisionHistory, {
+        revision: { current: 2, history: [{ revision: 2, at: 0, by: 'mainBot', state: 'applied', confirmed: true, summary: 's' }] } as any,
+      }));
+      expect(revision).toContain('Flow version');
+      expect(revision).toContain('Applied');
+      expect(revision).not.toMatch(cjk);
+
+      const errorLine = renderToStaticMarkup(React.createElement(NodeErrorLine, {
+        node: node({ status: 'blocked', errorClass: 'AUTH_REQUIRED', errorCode: 'X' }),
+      }));
+      expect(errorLine).toContain('Reason:');
+      expect(errorLine).not.toMatch(cjk);
+
+      const signatureNode = node({ webTerminal: { status: 'live', sessionId: 's', webPort: 1 } as any });
+      expect(nodeTerminalSignature(signatureNode)).toContain('en');
+      state.locale = 'zh';
+      state.translate = createDashboardTranslator('zh');
+      expect(nodeTerminalSignature(signatureNode)).toContain('zh');
+    } finally {
+      Object.assign(state, previous);
+    }
   });
 });

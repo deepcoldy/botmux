@@ -5,6 +5,7 @@ import type { DurableInboxPrimaryDispatchResult } from './durable-inbox-primary-
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 import type { DurableCoordinationStore, DurableSessionRecord } from './durable-coordination.js';
 import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
+import { personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
 import type { DurableInboxAdmissionEvidence } from './durable-inbox-admission-evidence.js';
 import { durableLarkOutboxMessage } from './durable-lark-outbox.js';
 
@@ -90,19 +91,28 @@ export async function durableInboxCanonicalInputCommitEvidence(
   }
   let unknown = false;
   for (const anchor of anchors) {
-    let record: DurableSessionRecord | undefined;
-    try {
-      record = await store.readSession(sessionKey(anchor, message.larkAppId));
-    } catch {
-      unknown = true;
-      continue;
-    }
-    if (!record) continue;
-    try {
-      if (parseDurablePrimarySessionRecord(record).admissions
-        .some(entry => entry.messageId === message.messageId)) return 'present';
-    } catch {
-      unknown = true;
+    // Retry exhaustion can happen after the local Session mirror is gone, so
+    // no persisted lane marker remains here. Probe both process-isolation keys
+    // as well as the legacy visible key before inviting the user to rerun.
+    for (const runtimeAnchor of [
+      anchor,
+      personalSubstituteSessionRoutingAnchor(anchor, 'unrestricted'),
+      personalSubstituteSessionRoutingAnchor(anchor, 'read-only'),
+    ]) {
+      let record: DurableSessionRecord | undefined;
+      try {
+        record = await store.readSession(sessionKey(runtimeAnchor, message.larkAppId));
+      } catch {
+        unknown = true;
+        continue;
+      }
+      if (!record) continue;
+      try {
+        if (parseDurablePrimarySessionRecord(record).admissions
+          .some(entry => entry.messageId === message.messageId)) return 'present';
+      } catch {
+        unknown = true;
+      }
     }
   }
   return unknown ? 'unknown' : 'absent';

@@ -1,6 +1,8 @@
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { controlCsrfHeaders } from '../control-csrf.js';
+import { useT } from '../react-hooks.js';
+import { t } from '../ui.js';
 import {
   emojiGlyphForType,
   userBridgeFeatureEnabled,
@@ -21,7 +23,7 @@ export const COMMON_HISTORY_EMOJIS = [
   'MUSCLE',
 ] as const;
 
-function reactionErrorText(status: number, body: Record<string, any>): string {
+function reactionErrorText(status: number, body: Record<string, any>, tr: typeof t = t): string {
   const detail = typeof body?.message === 'string' && body.message.trim()
     ? body.message.trim()
     : typeof body?.error === 'string' && body.error.trim()
@@ -29,7 +31,7 @@ function reactionErrorText(status: number, body: Record<string, any>): string {
       : typeof body?.code === 'string' && body.code.trim()
         ? body.code.trim()
         : `HTTP ${status}`;
-  return `表情回复失败：${detail}`;
+  return tr('bridge.reaction.failed', { detail });
 }
 
 interface ReactionOperator {
@@ -178,6 +180,7 @@ export function FeishuReactionBar(props: {
   onReactionsChange?: (reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element | null {
+  const tr = useT();
   const enhancedReact = props.bridge?.features?.react === true;
   // Remove is a v0.2 wire capability gated by the plugin's features.react;
   // the client offers the toggle whenever the enhanced feature is advertised.
@@ -317,7 +320,7 @@ export function FeishuReactionBar(props: {
         // Discard the overlay: the rendered list settles to the latest
         // authoritative list (which hydration may have updated mid-request).
         updateOverlay(null);
-        setErrorText(reactionErrorText(response.status, body));
+        setErrorText(reactionErrorText(response.status, body, tr));
         return;
       }
       if (Array.isArray(body.reactions)) {
@@ -348,7 +351,7 @@ export function FeishuReactionBar(props: {
     } catch (error) {
       if (requestSeqRef.current !== seq) return;
       updateOverlay(null);
-      setErrorText(`表情回复失败：${error instanceof Error ? error.message : String(error)}`);
+      setErrorText(tr('bridge.reaction.failed', { detail: error instanceof Error ? error.message : String(error) }));
     } finally {
       if (requestSeqRef.current === seq) {
         pendingRef.current = null;
@@ -366,7 +369,7 @@ export function FeishuReactionBar(props: {
   if (!canReact) {
     if (!list || list.length === 0) return null;
     return (
-      <div className="fh-reactions" role="list" aria-label="Reactions">
+      <div className="fh-reactions" role="list" aria-label={tr('bridge.reaction.listAria')}>
         {list.map(reaction => {
           const glyph = emojiGlyphForType(reaction.emojiType);
           const tooltip = reaction.operators?.length
@@ -396,17 +399,26 @@ export function FeishuReactionBar(props: {
   const renderButton = (emojiType: string, count?: number): React.JSX.Element => {
     const own = owns(emojiType);
     const removeUnsupported = own && !removeSupported;
+    const ariaLabel = removeUnsupported
+      ? (count !== undefined
+        ? tr('bridge.reaction.addedNoRemoveCountAria', { emoji: emojiType, count })
+        : tr('bridge.reaction.addedNoRemoveAria', { emoji: emojiType }))
+      : own
+        ? (count !== undefined
+          ? tr('bridge.reaction.removeCountAria', { emoji: emojiType, count })
+          : tr('bridge.reaction.removeAria', { emoji: emojiType }))
+        : (count !== undefined
+          ? tr('bridge.reaction.addCountAria', { emoji: emojiType, count })
+          : tr('bridge.reaction.addAria', { emoji: emojiType }));
     return (
       <button
         key={emojiType}
         type="button"
         className={`fh-reaction-pill${own ? ' is-own' : ''}`}
-        aria-label={removeUnsupported
-          ? `已添加 ${emojiType} 表情回复，当前桥接不支持取消${count !== undefined ? `，当前 ${count} 次` : ''}`
-          : `${own ? '移除' : '添加'} ${emojiType} 表情回复${count !== undefined ? `，当前 ${count} 次` : ''}`}
+        aria-label={ariaLabel}
         aria-pressed={own}
         disabled={pendingEmoji !== null || awaitingAcceptedHydration || removeUnsupported}
-        title={removeUnsupported ? `${emojiType}：当前桥接不支持取消` : `${emojiType}${count !== undefined ? ` × ${count}` : ''}`}
+        title={removeUnsupported ? tr('bridge.reaction.removeUnsupportedTitle', { emoji: emojiType }) : `${emojiType}${count !== undefined ? ` × ${count}` : ''}`}
         onClick={() => void handleReaction(emojiType)}
       >
         <span className="fh-reaction-emoji" aria-hidden="true">{emojiGlyphForType(emojiType)}</span>
@@ -427,7 +439,7 @@ export function FeishuReactionBar(props: {
       }}
     >
       {list.length > 0 ? (
-        <div className="fh-reactions" role="group" aria-label="Reactions">
+        <div className="fh-reactions" role="group" aria-label={tr('bridge.reaction.listAria')}>
           {list.map(reaction => renderButton(reaction.emojiType, reaction.count))}
         </div>
       ) : null}
@@ -435,7 +447,7 @@ export function FeishuReactionBar(props: {
         <button
           type="button"
           className="fh-reaction-tool"
-          aria-label="添加表情回复"
+          aria-label={tr('bridge.reaction.pickerAria')}
           aria-expanded={paletteOpen}
           disabled={pendingEmoji !== null || awaitingAcceptedHydration}
           onClick={() => setPaletteOpen(open => !open)}
@@ -443,7 +455,7 @@ export function FeishuReactionBar(props: {
           <span aria-hidden="true">☺</span>
         </button>
         {paletteOpen ? (
-          <div className="fh-reaction-palette" role="group" aria-label="常用表情">
+          <div className="fh-reaction-palette" role="group" aria-label={tr('bridge.reaction.paletteAria')}>
             {COMMON_HISTORY_EMOJIS.map(emojiType => renderButton(emojiType))}
           </div>
         ) : null}

@@ -39,7 +39,9 @@
 - `WebSearch` / `WebFetch`；
 - 既有沙盒边界内的 `Read` / `Grep` / `Glob`。
 
-禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。**只读模式目前仅支持 Claude Code**；Codex 当前版本的 unified_exec 等执行面无法可靠禁用，Dashboard 保存、回合准入与 worker 启动会一致拒绝，不会只凭 read-only 文件沙箱放行。
+禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。普通 Codex CLI 的执行面无法可靠禁用，因此仍拒绝只读替身。
+
+**Codex App** 使用原生 `isolatedDynamicTools` 临时线程（已验证 Codex 0.180.0）。开启 AI 分身时须保留只读选项。该模式只根据提供的对话和附件作答，不加载内置工具、MCP、浏览器或项目指令，上面的只读工具清单仅适用于 Claude Code。每个普通群新问题独立开话题，重启后新建临时线程，不恢复历史。若 app-server 未明确确认隔离、临时线程和只读无网络沙箱，启动会失败，不会回退到普通会话。
 
 Claude Code 用 `--disallowed-tools` 与仅含 Botmux gateway 的 strict MCP 配置执行；只读会话通过进程级 `--settings` 仅注入审核过的 Botmux hooks，并以 `--setting-sources` 空集排除用户/项目/本地 hooks。供应商 env 由 worker 合并到子进程环境，不写入 argv 或额外配置文件。RPC viewer、远端后端、wrapper/profile、scratch 等无法证明硬约束的组合会拒绝开启或拒绝回合，不会退回全权限。
 

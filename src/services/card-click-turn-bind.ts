@@ -5,6 +5,7 @@
  * getOwnerOpenId, and it never copies the session owner or creator into the
  * caller or the reply-target sender.
  */
+import { bindSessionWorkingDir } from '../core/session-working-dir.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from '../core/assistant-spawn.js';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -444,7 +445,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     setWorkingDir: (session, dir) => {
       const ds = liveSession(session);
       ds.workingDir = dir;
-      ds.session.workingDir = dir;
+      bindSessionWorkingDir(ds.session, dir);
       sessionStore.updateSession(ds.session);
     },
     sessionBlockedShape: (session) => {

@@ -223,7 +223,7 @@ describe('敏感动作清单', () => {
     'pin_more_actions', 'purge_images_continue', 'quote_confirm', 'refresh_screenshot', 'reply_card_menu', 'reply_model_pick',
     'repo_manual_submit', 'repo_rebuild_worktree', 'repo_worktree_submit', 'restart', 'resume',
     'retry_edited_prompt', 'retry_last_task', 'retry_turn', 'run_card_command', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'session_model_unpin', 'set_claude_advisor', 'set_codex_app_follow_up_mode', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
-    'toggle_display', 'toggle_idle_compact', 'toggle_keys_panel', 'toggle_kimi_expiry_compact', 'toggle_stream', 'toggle_substitute', 'tui_keys', 'tui_text_input', 'wf_approve', 'wf_cancel', 'wf_reject',
+    'toggle_display', 'toggle_idle_compact', 'toggle_keys_panel', 'toggle_kimi_expiry_compact', 'toggle_stream', 'toggle_substitute', 'topic_start_submit', 'tui_keys', 'tui_text_input', 'wf_approve', 'wf_cancel', 'wf_reject',
     'worktree_toggle_mode',
   ];
 
@@ -257,9 +257,9 @@ describe('敏感动作清单', () => {
     ]);
   });
 
-  it('pendingRepo 发起人例外只给 skip_repo / repo_manual_submit / repo_worktree_submit；worktree_toggle_mode 明确不享受', () => {
+  it('pendingRepo 发起人可提交首次启动；worktree_toggle_mode 明确不享受例外', () => {
     const exempt = [...SENSITIVE_CARD_ACTIONS].filter(([, m]) => m.pendingRepoOwnerException).map(([a]) => a).sort();
-    expect(exempt).toEqual(['repo_manual_submit', 'repo_worktree_submit', 'skip_repo']);
+    expect(exempt).toEqual(['repo_manual_submit', 'repo_worktree_submit', 'skip_repo', 'topic_start_submit']);
     expect(sensitiveCardActionMeta('worktree_toggle_mode')?.pendingRepoOwnerException).toBeUndefined();
   });
 

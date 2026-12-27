@@ -36,7 +36,7 @@ import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
-import type { AntigravityTimerCondition } from './antigravity-transcript.js';
+import type { AntigravityTimerCondition, AntigravityTranscriptState } from './antigravity-transcript.js';
 
 export interface DoubaoExportJournalCall {
   id: string;
@@ -62,7 +62,7 @@ export interface BridgeTurnJournalEntry {
   turnId: string;
   /** Optional Antigravity file-generation cursor captured with the pending
    *  turn. Older journals omit it and retain byte-offset-only recovery. */
-  antigravityCursor?: {
+  antigravityCursor?: Pick<AntigravityTranscriptState, 'lastServerRestartStep' | 'foldedCommandRuns' | 'backgroundLaunchSteps'> & {
     transcriptPath: string;
     transcriptFileIdentity: string;
     transcriptMaxStepIndex?: number;
@@ -242,6 +242,71 @@ export function planBridgeTurnRecovery(
  *  first to fail the restore age gate). */
 const MAX_JOURNAL_ENTRIES = 32;
 
+const MAX_CURSOR_PROVENANCE_IDS = 256;
+type FoldedCommandRun = NonNullable<AntigravityTranscriptState['foldedCommandRuns']>[number];
+
+function isCursorStep(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNativeBackgroundId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= 512 && !/[^A-Za-z0-9._/-]/.test(id);
+}
+
+function isReleasedId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= 512 && !/[\u0000-\u001f\u007f]/.test(id);
+}
+
+function isFoldedCommandRun(run: unknown): run is FoldedCommandRun {
+  if (!isJsonObject(run) || !isNativeBackgroundId(run.taskId)
+    || (run.runningStep !== undefined && !isCursorStep(run.runningStep))) return false;
+  if (run.kind === 'subagent') {
+    return !run.taskId.includes('/') && run.timerTaskKind === undefined
+      && (run.ownerStep === undefined || (run.runningStep === undefined && isCursorStep(run.ownerStep)));
+  }
+  return run.kind === undefined && run.ownerStep === undefined && (run.timerTaskKind === undefined || run.timerTaskKind === 'other');
+}
+
+function copyFoldedCommandRun(run: FoldedCommandRun): FoldedCommandRun {
+  return {
+    taskId: run.taskId,
+    ...(run.kind ? { kind: run.kind } : {}),
+    ...(run.ownerStep !== undefined ? { ownerStep: run.ownerStep } : {}),
+    ...(run.runningStep !== undefined ? { runningStep: run.runningStep } : {}),
+    ...(run.timerTaskKind !== undefined ? { timerTaskKind: run.timerTaskKind } : {}),
+  };
+}
+
+function isLaunchStep([id, step]: [string, unknown]): boolean {
+  return isNativeBackgroundId(id) && !Object.hasOwn(Object.prototype, id) && id !== 'prototype' && isCursorStep(step);
+}
+
+/** Snapshot the restart boundary at the same byte offset as the journal mark. */
+export function antigravityCursorFromState(state: AntigravityTranscriptState | undefined): BridgeTurnJournalEntry['antigravityCursor'] {
+  if (!state?.transcriptPath || !state.transcriptFileIdentity) return undefined;
+  const active = new Set([...(state.activeDaemonTaskIds ?? []), ...(state.pendingSubagentIds ?? [])]);
+  const launches = Object.entries(state.backgroundLaunchSteps ?? {})
+    .filter(entry => active.has(entry[0]) && isLaunchStep(entry));
+  // An out-of-order launch can have been inserted last while belonging to an older step.
+  if (launches.length > MAX_CURSOR_PROVENANCE_IDS) launches.sort((a, b) => a[1] - b[1]);
+  const folded = new Map((state.foldedCommandRuns ?? []).filter(isFoldedCommandRun).map(run => [run.taskId, run]));
+  const released = [...new Set(state.releasedOrphanTaskIds?.filter(isReleasedId))].slice(-MAX_CURSOR_PROVENANCE_IDS);
+  return {
+    transcriptPath: state.transcriptPath,
+    transcriptFileIdentity: state.transcriptFileIdentity,
+    ...(state.transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex: state.transcriptMaxStepIndex } : {}),
+    ...(state.transcriptConsumedSteps ? { transcriptConsumedSteps: state.transcriptConsumedSteps } : {}),
+    ...(state.transcriptConsumedRecordIds ? { transcriptConsumedRecordIds: state.transcriptConsumedRecordIds } : {}),
+    ...(state.transcriptTail ? { transcriptTail: state.transcriptTail } : {}),
+    ...(state.transcriptCursorComplete !== undefined ? { transcriptCursorComplete: state.transcriptCursorComplete } : {}),
+    ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
+    ...(released.length ? { releasedOrphanTaskIds: released } : {}),
+    ...(isCursorStep(state.lastServerRestartStep) ? { lastServerRestartStep: state.lastServerRestartStep } : {}),
+    ...(folded.size ? { foldedCommandRuns: [...folded.values()].slice(-MAX_CURSOR_PROVENANCE_IDS).map(copyFoldedCommandRun) } : {}),
+    ...(launches.length ? { backgroundLaunchSteps: Object.fromEntries(launches.slice(-MAX_CURSOR_PROVENANCE_IDS)) } : {}),
+  };
+}
+
 interface BridgeTurnJournalFile {
   version: 1;
   pending: BridgeTurnJournalEntry[];
@@ -321,10 +386,15 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
       const cursorReleasedIds = antigravityCursor?.releasedOrphanTaskIds;
       const cursorReleasedIdsValid = cursorReleasedIds === undefined
         || (Array.isArray(cursorReleasedIds)
-          && cursorReleasedIds.length <= 256
-          && cursorReleasedIds.every((id: unknown) => typeof id === 'string'
-            && id.length > 0 && id.length <= 512
-            && !/[\u0000-\u001f\u007f]/.test(id)));
+          && cursorReleasedIds.length <= MAX_CURSOR_PROVENANCE_IDS && cursorReleasedIds.every(isReleasedId));
+      const foldedRuns = antigravityCursor?.foldedCommandRuns;
+      const foldedRunsValid = foldedRuns === undefined || (Array.isArray(foldedRuns)
+        && foldedRuns.length <= MAX_CURSOR_PROVENANCE_IDS && foldedRuns.every(isFoldedCommandRun)
+        && new Set(foldedRuns.map(run => run.taskId)).size === foldedRuns.length);
+      const launchSteps = antigravityCursor?.backgroundLaunchSteps;
+      const launchEntries = isJsonObject(launchSteps) ? Object.entries(launchSteps) : undefined;
+      const launchStepsValid = launchSteps === undefined || (launchEntries !== undefined
+        && launchEntries.length <= MAX_CURSOR_PROVENANCE_IDS && launchEntries.every(isLaunchStep));
       const validCursor = isJsonObject(antigravityCursor)
         && typeof antigravityCursor.transcriptPath === 'string' && !!antigravityCursor.transcriptPath
         && typeof antigravityCursor.transcriptFileIdentity === 'string' && !!antigravityCursor.transcriptFileIdentity
@@ -336,7 +406,8 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
             && antigravityCursor.transcriptGeneration >= 0))
         && (antigravityCursor.transcriptCursorComplete === undefined
           || typeof antigravityCursor.transcriptCursorComplete === 'boolean')
-        && cursorStepsValid && cursorIdsValid && cursorTailValid && cursorReleasedIdsValid;
+        && (antigravityCursor.lastServerRestartStep === undefined || isCursorStep(antigravityCursor.lastServerRestartStep))
+        && cursorStepsValid && cursorIdsValid && cursorTailValid && cursorReleasedIdsValid && foldedRunsValid && launchStepsValid;
       const cursor = validCursor ? {
         transcriptPath: antigravityCursor.transcriptPath as string,
         transcriptFileIdentity: antigravityCursor.transcriptFileIdentity as string,
@@ -364,8 +435,11 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         ...(typeof antigravityCursor.transcriptGeneration === 'number'
           ? { transcriptGeneration: antigravityCursor.transcriptGeneration } : {}),
         ...(Array.isArray(cursorReleasedIds) && cursorReleasedIds.length > 0
-          ? { releasedOrphanTaskIds: [...new Set(cursorReleasedIds as string[])].slice(-256) }
+          ? { releasedOrphanTaskIds: [...new Set(cursorReleasedIds)] }
           : {}),
+        ...(antigravityCursor.lastServerRestartStep !== undefined ? { lastServerRestartStep: antigravityCursor.lastServerRestartStep } : {}),
+        ...(foldedRuns?.length ? { foldedCommandRuns: foldedRuns.map(copyFoldedCommandRun) } : {}),
+        ...(launchEntries?.length ? { backgroundLaunchSteps: Object.fromEntries(launchEntries) } : {}),
       } : undefined;
       const validStringArray = (value: unknown): boolean => value === undefined
         || (Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0));

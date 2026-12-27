@@ -44,9 +44,10 @@ function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt
   const pending: Promise<void>[] = []; const assignments: any[] = [];
   const workerEnv: any = { workerSessionEventScope: scope, codexBridgeDrainAndMaybeEmit: vi.fn() };
   const assign = loadWorkerMessageHandler('runtime_contract_assigned', workerEnv);
-  const ipcWorker: any = { send: (message: any) => { assignments.push(message); if (message.type === 'runtime_contract_assigned') pending.push(assign(message)); } }; ds.worker = ipcWorker;
+  const ipcWorker: any = { connected: true, send: (message: any) => { assignments.push(message); if (message.type === 'runtime_contract_assigned') pending.push(assign(message)); } }; ds.worker = ipcWorker;
+  const legacy = vi.fn();
   const hostEnv: any = { sessionController: controller, contractWorker: worker, ds, worker: ipcWorker,
-    sameWorker, isCodexAppCliId, logger: { warn: vi.fn(), debug: vi.fn() }, t: 'observer', handleLegacyWorkerMessage: vi.fn() };
+    sameWorker, isCodexAppCliId, logger: { warn: vi.fn(), debug: vi.fn() }, t: 'observer', handleLegacyWorkerMessage: legacy };
   const host = loadWorkerPoolClosure<any>('handleWorkerMessage', hostEnv); hostEnv.handleWorkerMessage = host;
   const stamp = loadWorkerFunction<any>('sessionEventMetadata', workerEnv);
   const enrich = async () => {
@@ -60,7 +61,7 @@ function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt
   const message = (type: string, execution: any = historical, runtime: any = old, producer: any = worker) => ({ type,
     turnId: execution.turnId, dispatchAttempt: execution.dispatchAttempt, content: 'historical answer', status: 'completed',
     sessionContract: context(execution, runtime, producer) });
-  return { dir, ref, store, controller, ds, worker, oldWorker, old, historical, middle, current: current.ref, scope, binding, assignments, enrich, context, message, identity };
+  return { dir, ref, store, controller, ds, worker, oldWorker, old, historical, middle, current: current.ref, scope, binding, assignments, enrich, context, message, identity, host, legacy };
 }
 describe('historical execution observation across occupied bare runtime', () => {
   it('grants exact historical output and terminal observation while preserving the active runtime and its unfinished input', async () => {
@@ -85,6 +86,21 @@ describe('historical execution observation across occupied bare runtime', () => 
       expect(h.controller.ingest(h.message(type), h.worker).kind).toBe('reject');
       expect(h.store.read(h.ref)!.revision).toBe(before); expect(h.controller.currentRuntime()).toEqual(h.current);
     });
+  it('admits a prepared recovery origin through both pool admissions after the observer grant', async () => {
+    const h = fixture(); await h.enrich();
+    // The worker publishes the origin under the live binding while the
+    // execution still belongs to the predecessor runtime. worker-pool
+    // re-admits the event after flushPrimary, so the prepared-origin
+    // exception must survive that second gateway call too.
+    const origin = h.context(h.historical, h.current, h.worker);
+    const msg = { type: 'managed_turn_origin', sessionId: h.ref.sessionId, requestId: 'req-origin',
+      workerGeneration: h.worker.generation, capability: 'capability-recovered',
+      turnId: h.historical.turnId, dispatchAttempt: h.historical.dispatchAttempt,
+      trustedCaller: null, sessionContract: origin };
+    await h.host(msg);
+    expect(h.legacy).toHaveBeenCalledTimes(1);
+    expect(h.assignments.filter(m => m.type === 'managed_turn_origin_applied' && m.ok === false)).toHaveLength(0);
+  });
   it.each(['wrong-attempt', 'unknown-execution', 'wrong-runtime', 'stale-worker'])(
     'rejects a mismatched observer envelope: %s', async failure => {
       const h = fixture(); await h.enrich();

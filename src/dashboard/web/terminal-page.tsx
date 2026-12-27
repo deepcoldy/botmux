@@ -7,6 +7,7 @@ import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { relTime, t, ui } from './ui.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
+import { formatDashboardActionError } from './dashboard-action-error.js';
 import { IS_TOUCH, workspace, type HostTerminalKey, type HostTerminalView } from './host-terminal-client.js';
 import type {
   HostTerminalTarget,
@@ -101,7 +102,7 @@ function TargetPicker({ onClose }: { onClose: () => void }): React.JSX.Element {
     void workspace.syncFromServer();
     workspace.listTargets().then(
       next => { if (alive) setTargets(next); },
-      err => { if (alive) setError(err instanceof Error ? err.message : String(err)); },
+      err => { if (alive) setError(formatDashboardActionError(t, err)); },
     );
     return () => { alive = false; };
   }, []);
@@ -176,7 +177,7 @@ function TargetPicker({ onClose }: { onClose: () => void }): React.JSX.Element {
                   ) : null}
                 </div>
                 {unavailable ? <div className="terminal-picker-empty">{t('terminal.picker.notInstalled')}</div> : null}
-                {!unavailable && listError ? <div className="terminal-picker-empty is-error">{listError}</div> : null}
+                {!unavailable && listError ? <div className="terminal-picker-empty is-error">{formatDashboardActionError(t, listError)}</div> : null}
                 {!unavailable && !listError && items.length === 0 && section !== 'managed'
                   ? <div className="terminal-picker-empty">{t('terminal.picker.none')}</div> : null}
                 {items.map(item => {
@@ -361,7 +362,7 @@ function TerminalPage(): React.JSX.Element {
         await keyboard?.lock?.(['Escape']).catch(() => undefined);
       }
     } catch (err) {
-      toast(String(err), { kind: 'error' });
+      toast(t('terminal.fullscreenFailed', { reason: formatDashboardActionError(t, err) }), { kind: 'error' });
     }
     workspace.activeView?.term.focus();
   }, []);
@@ -474,7 +475,9 @@ function TerminalPage(): React.JSX.Element {
           <div className="terminal-exit-overlay">
             <span>
               {active.status === 'failed'
-                ? `${t('terminal.status.failed')}: ${active.error ?? ''}`
+                ? (active.error
+                  ? `${t('terminal.status.failed')}: ${formatDashboardActionError(t, active.error)}`
+                  : t('terminal.status.failed'))
                 : active.exitCode !== null
                   ? t('terminal.exitedWithCode', { code: active.exitCode })
                   : t('terminal.status.exited')}

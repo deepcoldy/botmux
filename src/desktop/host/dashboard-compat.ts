@@ -63,6 +63,19 @@ export async function validateDashboardCompat(
   try {
     const response = await fetchCompat(compatUrl, { signal: controller.signal });
     if (!response.ok) {
+      // 401/403 is an authentication/authorization gate (e.g. the central
+      // platform edge SSO login) rather than a missing Desktop protocol.
+      // Classifying it as `incompatible` misled users into upgrading the CLI
+      // while the real local direct URL was simply never tried. Never relax
+      // auth here: the probe still fails closed; the caller may fall back to
+      // another candidate URL.
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          reason: 'unauthorized',
+          message: authBlockedMessage(response.status),
+        };
+      }
       return {
         ok: false,
         reason: 'incompatible',
@@ -92,6 +105,10 @@ export async function validateDashboardCompat(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function authBlockedMessage(status: number): string {
+  return `控制台兼容协议入口 /__desktop/compat 返回 HTTP ${status}，该地址被登录鉴权拦截（常见于平台 SSO 入口或反代网关；本机直连的兼容探测本身无需登录）。这不是 CLI 协议不兼容，无需升级或切换 CLI；请改用本机直连地址（如 Tailscale/内网地址）后重试，或在浏览器完成该平台的登录。`;
 }
 
 function validateCompatManifest(manifest: unknown): DashboardCompatResult {

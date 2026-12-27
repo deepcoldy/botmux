@@ -6,7 +6,12 @@ import { hostLarkDocumentCommand, larkDocumentTarget, normalizeLarkDocumentReque
 import { readLarkToolBinding, parseLarkToolInvocation, larkToolChildEnv, larkToolPassthroughEnv, LARK_TOOL_ROUTE, larkToolPrompt } from './core/lark-tool-binding.js';
 import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from './core/lark-document-budget.js';
 import { larkToolExecutionArgs } from './core/lark-tool-command.js';
-import { loopbackFetch } from './core/loopback-fetch.js';
+import {
+  createLarkToolLoopbackTransport,
+  LARK_TOOL_LOOPBACK_HELPER_ARGV,
+  runLarkToolLoopbackHelper,
+  type LarkToolLoopbackTransport,
+} from './core/lark-tool-loopback-transport.js';
 import { isHeadlessSessionChatId } from './core/types.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from './platform/credential-grant-budget.js';
 import {
@@ -33,7 +38,7 @@ function machineUserSuffix(realBinary: string): string {
   } catch { return ''; }
 }
 
-async function main(): Promise<void> {
+async function mainWithTransport(transport: LarkToolLoopbackTransport): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === '__lark-tool-runner') argv.shift();
   if (argv[0] !== '--binding' || !argv[1] || argv[2] !== '--') throw new Error('Invalid managed lark-cli invocation');
@@ -67,11 +72,12 @@ async function main(): Promise<void> {
       ...(ownerReadOnly ? { ownerReadOnly: true } : {}) });
     // `--as user` can run a platform credential grant inside this request.
     const request = async (body: string, timeoutMs = GRANT_ROUTE_CLIENT_TIMEOUT_MS) => {
-      const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
+      const response = await transport.request({
+        url: `http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`,
         method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
-        body, signal: AbortSignal.timeout(timeoutMs),
+        body, timeoutMs,
       });
-      const result = await response.json() as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string;
+      const result = JSON.parse(response.body) as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string;
         credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string;
         issuer?: string; actingAs?: string; brand?: string; userName?: string;
         hosted?: boolean; botResponse?: LarkToolProxyResponse; reason?: string;
@@ -79,7 +85,7 @@ async function main(): Promise<void> {
         ownerDocumentEditDelegated?: boolean; ownerDocumentEditResponse?: LarkToolProxyResponse;
         documentId?: string; operations?: string[];
         documentDelivery?: boolean; documentDeliveryRequired?: boolean; documentIdentity?: string; result?: Record<string, unknown> };
-      if (!response.ok || result.ok !== true) {
+      if (response.status < 200 || response.status >= 300 || result.ok !== true) {
         const code = result.error ?? result.code ?? 'lark_tool_identity_unavailable';
         const reason = typeof result.reason === 'string'
           && (IDENTITY_REFUSAL_REASONS as readonly string[]).includes(result.reason)
@@ -283,10 +289,26 @@ async function main(): Promise<void> {
   } finally { await hostedProxy?.close(); }
 }
 
-await main().catch(error => {
-  const lines = error instanceof CurrentExecutionIdentityError
-    ? identityRefusalLines('lark-cli', error.code, error.reason)
-    : [`botmux: ${error instanceof Error ? error.message : 'lark_tool_identity_unavailable'}`];
-  process.stderr.write(`${lines.join('\n')}\n`);
-  process.exitCode = 77;
-});
+async function main(): Promise<void> {
+  const transport = createLarkToolLoopbackTransport({ useHelper: process.platform === 'linux' });
+  try {
+    await mainWithTransport(transport);
+  } finally {
+    await transport.close();
+  }
+}
+
+const entryArgs = process.argv.slice(2);
+const helperMode = entryArgs[0] === LARK_TOOL_LOOPBACK_HELPER_ARGV
+  || (entryArgs[0] === '__lark-tool-runner' && entryArgs[1] === LARK_TOOL_LOOPBACK_HELPER_ARGV);
+if (helperMode) {
+  await runLarkToolLoopbackHelper();
+} else {
+  await main().catch(error => {
+    const lines = error instanceof CurrentExecutionIdentityError
+      ? identityRefusalLines('lark-cli', error.code, error.reason)
+      : [`botmux: ${error instanceof Error ? error.message : 'lark_tool_identity_unavailable'}`];
+    process.stderr.write(`${lines.join('\n')}\n`);
+    process.exitCode = 77;
+  });
+}

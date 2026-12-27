@@ -13,12 +13,14 @@ import type { TriggerUserAuthCredentialSourceConfig } from '../../services/trigg
 import type { ScratchCapability } from '../../adapters/backend/scratch-capability.js';
 import type { ProviderId } from './providers/types.js';
 import { FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS } from './providers/profile.js';
+import { mermaidLimitKeys, mermaidLimits } from '../../services/reply-mermaid-settings.js';
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 import { disambiguateModelLabels } from '../../utils/model-labels.js';
+import { linboHybridCloudModel } from '../../linbo-protocol.js';
 import {
   allowedQoderPermissionModes,
   type QoderPermissionMode,
@@ -137,8 +139,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.workingDirField'],
-    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp'],
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.topicStartConfirm', 'botDefaults.workingDirField'],
+    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp', 'botDefaults.topicStartConfirmHelp'],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -354,13 +356,14 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'cards',
     titleKey: 'botDefaults.sectionCard',
     fieldKeys: [
+      'botDefaults.replyCardMermaidTitle', 'botDefaults.mermaidCount', 'botDefaults.mermaidSeconds', 'botDefaults.mermaidHours', 'botDefaults.mermaidWidth',
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterVoice',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
@@ -552,6 +555,18 @@ export function isOncallAutomationField(key: string | null | undefined): boolean
 export const ONCALL_AUTOMATION_FALLBACK_SECTION_ID = 'working-dir';
 
 /**
+ * 字段从旧区块移到新宿主区块后的显式旧深链迁移（书签 / 旧卡片）：
+ * `section=<旧区块>&field=<已迁移字段>` 直接改投新区块，避免落到已不含该字段的区块且无法高亮。
+ * `field` 用于把 help 别名键归一到可高亮的规范字段键（解析器只登记 fieldKeys）。
+ */
+export const LEGACY_FIELD_SECTION_REDIRECTS: Readonly<Record<string, Readonly<Record<string, { section: string; field?: string }>>>> = {
+  'oncall-auto-start': {
+    'botDefaults.topicStartConfirm': { section: 'working-dir' },
+    'botDefaults.topicStartConfirmHelp': { section: 'working-dir', field: 'botDefaults.topicStartConfirm' },
+  },
+};
+
+/**
  * `#/bot-defaults?bot=<appId>&tab=<分类>&section=<区块>&field=<配置项>` 深链；都不给就是 Bot 配置页本身。
  * 给了区块就不必再给分类，页面按区块所在的分类切过去。
  */
@@ -669,7 +684,7 @@ export type BotSubstituteMode = {
   topicActiveSessionTrigger?: boolean;
 };
 
-export type BotDefaultsRow = {
+export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settings.js').MermaidSettings> & {
   provider?: ProviderId;
   providerBotId?: string;
   ownerReminderStates?:readonly string[];
@@ -856,6 +871,7 @@ export type BotDefaultsRow = {
   replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;
+  replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
   replyFooterCompact?: boolean;
   showReplyTiming?: boolean;
@@ -1025,6 +1041,7 @@ export type BotDefaultsRow = {
   groupJoinCommandEnabled?: boolean;
   groupJoinCommand?: string;
   autoStartOnNewTopic?: boolean;
+  topicStartConfirm?: boolean;
   chatManagerEnabled?: boolean;
   chatManagerSharedTopic?: boolean;
   autoStartExcludedChats?: string[];
@@ -1112,7 +1129,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
       || text(bot.defaultOncall?.workingDir)
       || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false
-      || bot.defaultWorkingDirAutoWorktreeFailClosed === true],
+      || bot.defaultWorkingDirAutoWorktreeFailClosed === true
+      || bot.topicStartConfirm === true],
     [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
     [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
@@ -1163,7 +1181,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
-      || bot.replyCardShowTools === false || bot.replyCardNativeCot
+      || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
+      || mermaidLimitKeys.some(key => bot[key] !== undefined && bot[key] !== mermaidLimits[key].initial)
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
       || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
@@ -1302,6 +1321,17 @@ export function liveCodexReasoningEfforts(
   const lower = name.toLowerCase();
   const key = Object.keys(byModel).find(slug => slug.trim().toLowerCase() === lower);
   return key === undefined ? undefined : byModel[key];
+}
+
+/** Live Linbo effort lookup that also resolves the cloud leg of custom `hybrid:<local>:<cloud>` specs. */
+export function liveLinboReasoningEfforts(
+  byModel: Readonly<Record<string, readonly string[]>> | undefined,
+  model: string,
+): readonly string[] | undefined {
+  const direct = liveCodexReasoningEfforts(byModel, model);
+  if (direct !== undefined) return direct;
+  const cloud = linboHybridCloudModel(model);
+  return cloud ? liveCodexReasoningEfforts(byModel, cloud) : undefined;
 }
 
 export async function fetchDetectedModels(

@@ -212,6 +212,33 @@ describe('shared new topic persistence', () => {
     expect(listSessions().filter(row => row.entryAgentHit)).toHaveLength(1);
   });
 
+  it('preserves inherited chat names only within the same chat and persists cross-chat tombstones', () => {
+    init('chat-name-inheritance');
+    const source = createSession('oc_old', 'om_old', 'source', 'p2p', 'chat', { source: 'ordinary-feishu' });
+    source.chatDisplayName = 'Old Peer';
+    updateSession(source);
+
+    const sameChat = createSession('oc_old', 'om_same_fork', 'same', 'p2p', 'thread', {
+      source: 'fork', inherit: source,
+    });
+    expect(sameChat.chatDisplayName).toBe('Old Peer');
+    expect(getSessionFresh(sameChat.sessionId)?.chatDisplayName).toBe('Old Peer');
+
+    const crossChat = createSession('oc_new', 'om_cross_fork', 'cross', 'p2p', 'chat', {
+      source: 'fork', inherit: source,
+    });
+    expect(crossChat.chatDisplayName).toBe('');
+    expect(getSessionFresh(crossChat.sessionId)?.chatDisplayName).toBe('');
+
+    source.chatDisplayName = '';
+    updateSession(source);
+    const sameChatTombstone = createSession('oc_old', 'om_tombstone_fork', 'tombstone', 'p2p', 'thread', {
+      source: 'fork', inherit: source,
+    });
+    expect(sameChatTombstone.chatDisplayName).toBe('');
+    expect(getSessionFresh(sameChatTombstone.sessionId)?.chatDisplayName).toBe('');
+  });
+
   it('attributes a webhook-created row to its connector and preserves the template opening model', async () => {
     const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
     init('webhook-entry-stats');

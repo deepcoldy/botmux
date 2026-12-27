@@ -13,6 +13,7 @@ import {
 } from '../src/services/durable-lark-session-control.js';
 import { durableRemoteOrphanOperationId, durableRemoteOrphanScanEpoch } from '../src/services/durable-remote-orphan-reconciler.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { Session } from '../src/types.js';
 
 const dirs: string[] = [];
@@ -49,16 +50,17 @@ async function seedRemoteControlSession(
   store: SqliteDurableCoordinationStore,
   canonical: Session,
   nowMs: number,
+  admissionId = canonical.rootMessageId!,
 ): Promise<void> {
   const facade = createDurableSessionFacade({ store, ownerId: 'seed' });
   await admitDurableLarkSession({
     facade,
     session: canonical,
     message: {
-      eventId: `im.message.receive_v1:cli_app:${canonical.rootMessageId}`,
+      eventId: `im.message.receive_v1:cli_app:${admissionId}`,
       partitionKey: `lark-message-routing:cli_app:${canonical.rootMessageId}`,
       larkAppId: 'cli_app',
-      messageId: canonical.rootMessageId!,
+      messageId: admissionId,
       chatId: canonical.chatId,
       data: {},
       attempts: 1,
@@ -68,6 +70,57 @@ async function seedRemoteControlSession(
 }
 
 describe('durable remote control resolver (handoff & terminalize_orphan)', () => {
+  it.each(['handoff', 'terminalize_orphan'] as const)(
+    'resolves a personal-substitute lane by exact sessionId when the visible key has a legacy sibling: %s',
+    async action => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-remote-ctrl-lane-'));
+      dirs.push(dir);
+      const nowMs = 1_700_000_000_000;
+      const store = new SqliteDurableCoordinationStore(join(dir, 'coord.sqlite'), { now: () => nowMs });
+      const lane = makeRemoteSession({
+        sessionId: 'sess-owner-lane',
+        personalSubstituteSessionLane: 'unrestricted',
+      });
+      const legacy = makeRemoteSession({ sessionId: 'sess-legacy-visible' });
+      await seedRemoteControlSession(store, lane, nowMs, lane.sessionId);
+      await seedRemoteControlSession(store, legacy, nowMs, legacy.sessionId);
+      const peerFacade = createDurableSessionFacade({ store, ownerId: 'peer-2' });
+      const resolver = createDurableRemoteControlResolver({
+        larkAppId: 'cli_app', privateCard: false, store, facade: () => peerFacade,
+        findActiveSession: () => undefined, getPersistedSession: () => undefined,
+        materializeClosedSession: s => s,
+        takeOverActiveSession: vi.fn(), abandonOrphanTakeover: vi.fn(async () => {}),
+        terminalizeOrphanSession: vi.fn(async () => ({ ok: true })),
+        isResumeReady: () => true, now: () => nowMs,
+      });
+      const event = durableDirectSessionControlEvent({
+        source: 'trusted-host', larkAppId: 'cli_app',
+        operationId: action === 'terminalize_orphan'
+          ? durableRemoteOrphanOperationId({
+              larkAppId: 'cli_app', sessionId: lane.sessionId, generation: 1,
+              epoch: durableRemoteOrphanScanEpoch(nowMs, lane.sessionId),
+            })
+          : 'trusted-host.session-control:cli_app:sess-owner-lane:7:handoff',
+        action, sessionId: lane.sessionId, rootId: 'om_root_1',
+        ...(action === 'handoff' ? { retiringOwnerId: 'retiring-owner' } : {}),
+        now: nowMs,
+      });
+      const claim = { event, workerId: 'ctrl', claimEpoch: 1, claimUntil: nowMs + 30_000, attempts: 1 };
+      const resolved = await resolver.resolve(parseDurableSessionControlClaim(claim), {
+        claim, signal: new AbortController().signal,
+      });
+
+      expect(resolved.kind).toBe('target');
+      if (resolved.kind !== 'target') throw new Error(`unexpected resolution: ${resolved.kind}`);
+      expect(resolved.target.sessionKey).toBe(sessionKey(
+        personalSubstituteSessionRoutingAnchor('om_root_1', 'unrestricted'),
+        'cli_app',
+      ));
+      await peerFacade.stop(1_000);
+      await store.close();
+    },
+  );
+
   it('settles terminalize_orphan via read-only precheck without taking over or starting a worker', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-remote-ctrl-precheck-'));
     dirs.push(dir);

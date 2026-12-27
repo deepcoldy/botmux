@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { request as httpRequest } from 'node:http';
 import {
   routeHasNarrowUntrustedAuth,
   setIpcAuthSecret,
@@ -161,5 +162,32 @@ describe('Steward daemon IPC authority', () => {
     });
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ ok: false, error: 'origin_unproven' });
+  });
+
+  it('propagates client disconnect cancellation into the owner sender', async () => {
+    let observedSignal: AbortSignal | undefined;
+    send.mockImplementationOnce((input: any) => new Promise(resolve => {
+      observedSignal = input.signal;
+      const timer = setTimeout(() => resolve({ ok: false, code: 'missing_cancellation', providerAttempted: false }), 200);
+      input.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        resolve({ ok: false, code: 'steward_request_cancelled', providerAttempted: false });
+      }, { once: true });
+    }));
+    const payload = JSON.stringify({
+      action: 'send-as-owner', text: 'body', chatId: 'oc_target', replyInThread: false,
+      mentions: [], clientRequestId: 'disconnect-test', originCapability: CAP, originTurnId: 'turn_current',
+    });
+    const clientRequest = httpRequest({
+      host: '127.0.0.1', port: handle.port, path: `/api/sessions/${SID}/steward`, method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+    });
+    clientRequest.on('error', () => {});
+    clientRequest.on('response', response => response.resume());
+    clientRequest.end(payload);
+    await vi.waitFor(() => { expect(send).toHaveBeenCalledOnce(); });
+    expect(observedSignal).toBeDefined();
+    clientRequest.destroy();
+    await vi.waitFor(() => { expect(observedSignal?.aborted).toBe(true); });
   });
 });

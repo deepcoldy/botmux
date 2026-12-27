@@ -53,6 +53,9 @@
  *     ("Let me read…", "Now I'll check…") are deliberately not relayed to Lark.
  *   - An interrupted turn (process killed / Esc mid-tool, leaving no text-only
  *     line) emits NOTHING rather than a half-answer — the safe failure mode.
+ *   - A turn whose first `turn_ended` footer reports `status: "error"` before
+ *     any text-only line closes as a failed final carrying Cursor's error text.
+ *     Other role-less records in the footer run carry no outcome.
  *
  * Cursor's JSONL carries no per-event timestamp, so the worker baselines this
  * transcript by byte offset at adopt time (history is behind the offset and
@@ -65,7 +68,13 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { isCursorInputMarker, readCursorInputMarker, type CodexBridgeEvent } from './codex-transcript.js';
+import {
+  codexTaskFailureCode,
+  isCursorInputMarker,
+  readCursorInputMarker,
+  safeFailureSummary,
+  type CodexBridgeEvent,
+} from './codex-transcript.js';
 import type { JsonlCursor } from './jsonl-cursor.js';
 import {
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
@@ -634,6 +643,33 @@ function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: n
   return undefined;
 }
 
+function isTurnEndedFooter(obj: unknown): boolean {
+  return isStatusFooterObject(obj) && (obj as { type?: unknown }).type === 'turn_ended';
+}
+
+function failedTurnFromFooter(
+  path: string,
+  runStart: number,
+  footer: any,
+  events: readonly CodexBridgeEvent[],
+): CodexBridgeEvent | undefined {
+  if (footer.type !== 'turn_ended' || footer.status !== 'error') return undefined;
+  if (events.at(-1)?.kind === 'assistant_final') return undefined;
+  const summary = safeFailureSummary(footer.error);
+  return {
+    // The next turn writes its first line at this same offset.
+    uuid: `${path}:${runStart}:turn_ended`,
+    rolloutPath: path,
+    rolloutOffset: runStart,
+    timestampMs: Date.now(),
+    kind: 'assistant_final',
+    text: '',
+    terminalStatus: 'failed',
+    terminalErrorCode: codexTaskFailureCode(footer.error),
+    ...(summary ? { terminalErrorSummary: summary } : {}),
+  };
+}
+
 /** Leading bytes of a footer that is still being written (no closing brace
  *  yet). Only consulted for an unparseable EOF fragment at attach time. */
 const STATUS_FOOTER_PREFIX = Buffer.from('{"type":"turn_ended"', 'utf8');
@@ -652,6 +688,8 @@ interface CursorWindowScan {
   /** Absolute start of the trailing run of complete status-footer lines, if
    *  the complete lines end with one. Blank lines don't break the run. */
   footerRunStart: number | undefined;
+  /** That trailing run already holds a `turn_ended` record. */
+  footerRunEndedTurn: boolean;
   /** Raw bytes after the last '\n' (a line written without its '\n' yet). */
   tail: Buffer;
 }
@@ -667,24 +705,34 @@ interface CursorWindowScan {
 function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolean, adoptMode = false): CursorWindowScan {
   const events: CodexBridgeEvent[] = [];
   const footerRun = new CursorFooterRunTracker();
+  let footerRunEndedTurn = false;
   let segStart = 0;
   for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, segStart)) {
     if (nl > segStart) {
       const lineStart = base + segStart;
       const obj = parseJsonBytes(data.subarray(segStart, nl));
       footerRun.observeParsed(lineStart, obj);
-      if (obj !== PARSE_FAILED && !isStatusFooterObject(obj) && emit) {
+      if (obj !== PARSE_FAILED && emit) {
         // No per-event timestamp in Cursor's JSONL — stamp with the drain
         // wall-clock. Combined with byte-offset baselining at attach, this
         // keeps the CodexBridgeQueue freshness gates happy without a real
         // timestamp.
-        const ev = eventFromLine(path, lineStart, obj, Date.now(), adoptMode);
+        const ev = isStatusFooterObject(obj)
+          ? (footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRun.start!, obj, events))
+          : eventFromLine(path, lineStart, obj, Date.now(), adoptMode);
         if (ev) events.push(ev);
       }
+      footerRunEndedTurn = footerRun.start !== undefined && (footerRunEndedTurn || isTurnEndedFooter(obj));
     }
     segStart = nl + 1;
   }
-  return { events, completeEnd: base + segStart, footerRunStart: footerRun.start, tail: data.subarray(segStart) };
+  return {
+    events,
+    completeEnd: base + segStart,
+    footerRunStart: footerRun.start,
+    footerRunEndedTurn,
+    tail: data.subarray(segStart),
+  };
 }
 
 /** Open `path` read-only without ever blocking, and only if it is a regular
@@ -713,8 +761,9 @@ function openRegularFile(path: string, identity?: CursorTranscriptIdentity): { f
  *  footers (complete lines or a parseable EOF tail). The next turn rewrites
  *  from the footer's start, which is then exactly the committed offset. The
  *  cost is re-reading the ~40-300 byte footer on each poll; it re-parses to
- *  zero events, so nothing duplicates. A message line after the footer ends
- *  the run, so the frontier still only moves forward. */
+ *  zero events, or to the same failed final under the same uuid, so nothing
+ *  duplicates. A message line after the footer ends the run, so the frontier
+ *  still only moves forward. */
 export function drainCursorTranscript(
   path: string,
   fromOffset: number,
@@ -765,6 +814,8 @@ export function drainCursorTranscript(
       pendingTail = scan.tail.toString('utf8');
     } else if (isStatusFooterObject(obj)) {
       footerRunStart ??= scan.completeEnd;
+      const ev = scan.footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRunStart, obj, events);
+      if (ev) events.push(ev);
     } else {
       const ev = eventFromLine(path, scan.completeEnd, obj, Date.now(), adoptMode);
       if (!opts.recovery || ev?.kind === 'assistant_final') {

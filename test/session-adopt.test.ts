@@ -209,6 +209,7 @@ import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
 import { rememberNamedPicker } from '../src/services/codex-named-adopt.js';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -249,6 +250,22 @@ function makeDeps(activeSessions: Map<string, DaemonSession>): CardHandlerDeps {
     sessionReply: vi.fn(async () => 'om_reply_1'),
     lastRepoScan: new Map(),
   };
+}
+
+function makeMixedPersonalLaneSessions() {
+  const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'read-only');
+  const lane = makeDaemonSession({ worker: null });
+  lane.session.sessionId = 'uuid-read-only-lane';
+  lane.session.personalSubstituteSessionLane = 'read-only';
+  lane.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+  lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+  const legacy = makeDaemonSession({ worker: null });
+  legacy.session.sessionId = 'uuid-unrestricted-legacy';
+  const sessions = new Map<string, DaemonSession>([
+    [sessionKey(ROOT_ID, APP_ID), legacy],
+    [sessionKey(runtimeRoutingAnchor, APP_ID), lane],
+  ]);
+  return { lane, legacy, sessions, deps: makeDeps(sessions) };
 }
 
 function makeDisconnectEvent(rootId: string, operatorOpenId = 'ou_user') {
@@ -627,6 +644,35 @@ describe('Adopt card actions', () => {
     const replies = (deps: CardHandlerDeps) =>
       vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join('\n');
 
+    it('uses the exact source personal lane for adopt_confirm instead of the visible legacy sibling', async () => {
+      const { lane, legacy, sessions, deps } = makeMixedPersonalLaneSessions();
+      await cacheSnapshot(sessions, Date.now());
+      const click = makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`);
+      click.action.value.source_session_id = lane.session.sessionId;
+
+      await handleCardAction(click, deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(forkWorker).toHaveBeenCalledWith(lane, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+      expect(lane.session.cliSessionId).toBe(PICKED);
+      expect(legacy.session.cliSessionId).toBeUndefined();
+    });
+
+    it('fails closed for an old adopt card when personal lanes share its visible root', async () => {
+      const { lane, legacy, sessions, deps } = makeMixedPersonalLaneSessions();
+      await cacheSnapshot(sessions, Date.now());
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(lane.session.cliSessionId).toBeUndefined();
+      expect(legacy.session.cliSessionId).toBeUndefined();
+    });
+
     it('imports a history entry that is in the card only because live duplicates were skipped', async () => {
       const { ds, sessions, deps } = setup();
       const snapshot = await cacheSnapshot(sessions, Date.now());
@@ -880,6 +926,30 @@ describe('Adopt card actions', () => {
       }
     });
 
+    it('uses the exact source personal lane for a Codex App thread selection', async () => {
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex-app', cliPathOverride: '/opt/codex',
+        },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([{
+        threadId: 'thread-cross-lane', name: 'Cross lane thread', preview: 'preview',
+        cwd: '/repo/codex-app', updatedAtMs: 1780000000000,
+      }]);
+      const { lane, legacy, deps } = makeMixedPersonalLaneSessions();
+      const click = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: 'thread-cross-lane' }));
+      click.action.value.source_session_id = lane.session.sessionId;
+
+      await handleCardAction(click, deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(forkWorker).toHaveBeenCalledWith(lane, '', true);
+      expect(lane.session.cliSessionId).toBe('thread-cross-lane');
+      expect(legacy.session.cliSessionId).toBeUndefined();
+    });
+
     it('should resume selected Codex App thread without adopt metadata', async () => {
       vi.mocked(getBot).mockReturnValue({
         config: {
@@ -1001,6 +1071,41 @@ describe('Adopt card actions', () => {
   });
 
   describe('antigravity shared conversation select', () => {
+    it('uses the exact source personal lane for a shared conversation selection', async () => {
+      const home = mkdtempSync(join(tmpdir(), 'agy-shared-lane-card-'));
+      const discoveryDir = join(home, '.gemini', 'antigravity-cli', 'daemon');
+      mkdirSync(discoveryDir, { recursive: true });
+      writeFileSync(join(discoveryDir, 'cli-server.json'), JSON.stringify({
+        schemaVersion: 1, protocolVersion: 1, pid: process.pid, port: 13733,
+        csrfToken: 'card-lane-token', mode: 'local', version: '1.6.1',
+      }), { mode: 0o600 });
+      __setLoopbackTransportForTests(async () => new Response(JSON.stringify({
+        conversation: { id: 'conv-cross-lane', annotations: { title: 'Cross lane target' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'antigravity',
+          existingAppServer: { serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json' },
+          env: { HOME: home },
+        },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const { lane, legacy, deps } = makeMixedPersonalLaneSessions();
+      const click = makeAntigravitySharedSelectEvent(ROOT_ID, JSON.stringify({ conversationId: 'conv-cross-lane' }));
+      click.action.value.source_session_id = lane.session.sessionId;
+      try {
+        await handleCardAction(click, deps, APP_ID);
+
+        expect(forkWorker).toHaveBeenCalledTimes(1);
+        expect(forkWorker).toHaveBeenCalledWith(lane, '', true, { onAdmission: expect.any(Function) });
+        expect(lane.session.cliSessionId).toBe('conv-cross-lane');
+        expect(legacy.session.cliSessionId).toBeUndefined();
+      } finally {
+        __setLoopbackTransportForTests(undefined);
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+
     it('resolves the selected conversation and carries the frozen HOME through a real card click', async () => {
       const home = mkdtempSync(join(tmpdir(), 'agy-shared-card-'));
       const discoveryDir = join(home, '.gemini', 'antigravity-cli', 'daemon');

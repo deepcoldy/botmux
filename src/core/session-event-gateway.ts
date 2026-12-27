@@ -45,7 +45,7 @@ export class SessionEventGateway {
     readonly session: ContractSessionRef,
     private readonly admitContinuedPromptReady = false,
   ) {}
-  admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, workerScopedNotice = false): SessionEventAdmission {
+  admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, workerScopedNotice = false, preparedOrigin = false): SessionEventAdmission {
     if (!context || context.version !== 2) return { kind: 'reject', reason: 'session_event_context_missing' };
     if (context.session.appId !== this.session.appId || context.session.sessionId !== this.session.sessionId || !sameWorker(context.producer, channel)) return { kind: 'reject', reason: 'session_event_channel_mismatch' };
     if (!Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`) return { kind: 'reject', reason: 'invalid_session_event_sequence' };
@@ -107,7 +107,15 @@ export class SessionEventGateway {
       // leaves the worker alive with backend=null and no daemon restart owner.
       // Keep validating the execution reference above; never grant it runtime
       // ownership merely because its process died.
-      if (type !== 'claude_exit' && !sameRuntime(execution.runtime, runtime) && !sameContinuedExecutionRuntime
+      // The publication belongs to the active producer, not the retired
+      // runtime. An observer grant alone cannot authorize a replacement CLI.
+      const restoredOrigin = preparedOrigin && (type === 'managed_turn_origin' || type === 'managed_turn_origin_revoked')
+        && sameRuntime(state.activeRuntime, runtime) && !!execution.runtime
+        && this.store.authorizedExecutionObserver(this.session, execution.runtime, channel, execution.ref)
+        && (type === 'managed_turn_origin_revoked'
+          || this.store.latestCancel(this.session, execution.ref.executionId)?.phase !== 'confirmed')
+        && !!this.store.executionObserverSource(this.session, channel, execution.ref);
+      if (type !== 'claude_exit' && !restoredOrigin && !sameRuntime(execution.runtime, runtime) && !sameContinuedExecutionRuntime
         && !(!execution.runtime && (recovery || workerEvents.has(type) || unboundCurrent))) {
         return { kind: 'reject', reason: 'execution_scope_unproven' };
       }

@@ -72,7 +72,7 @@ afterEach(() => {
 });
 
 describe('bulk mode update through the real worker pool', () => {
-  it.each([['codex', 'resume'], ['codex', 'adopt'], ['traex', 'resume'], ['traex', 'adopt']])(
+  it.each([['codex', 'resume'], ['codex', 'adopt'], ['traex', 'resume'], ['traex', 'adopt'], ['claude-code', 'resume'], ['claude-code', 'adopt']])(
     'forwards the detailed progress preference to a %s worker on %s', async (cliId, mode) => {
     registerBot({ larkAppId: appId, larkAppSecret: 'review-test-secret', cliId, backendType: 'tmux',
       sandbox: false, defaultWorkingDir: dataDir, codexAppProgress: 'detailed' });
@@ -85,13 +85,16 @@ describe('bulk mode update through the real worker pool', () => {
       await pool.updateExistingSessionPromptInjection(appId, 'none');
       await tick();
     }
-    expect(initMessages()[0]).toMatchObject({ cliId, codexAppProgress: 'detailed', cliSessionId: 'native-original' });
+    expect(initMessages()[0]).toMatchObject({
+      cliId, codexAppProgress: 'detailed',
+      ...(cliId === 'claude-code' && mode === 'adopt' ? {} : { cliSessionId: 'native-original' }),
+    });
   });
 
   it('cold-suspends once and launches the requested mode with the same native conversation', async () => {
     const f = fixture(); const old = f.ds.worker!;
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
-    expect(old.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(old.send).toHaveBeenCalledWith({ type: 'suspend', willReplace: true });
     expect(transport.spawn).toHaveBeenCalledTimes(1);
     expect(initMessages()).toHaveLength(1);
     expect(initMessages()[0]).toMatchObject({ promptInjection: 'none', resume: true, cliSessionId: 'native-original' });
@@ -107,7 +110,7 @@ describe('bulk mode update through the real worker pool', () => {
     const f = fixture(); (f.ds as any)[field] = held; const old = f.ds.worker!;
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick(); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
-    expect(old.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(old.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'suspend' }));
     expect((f.ds as any)[field]).toBe(held);
     expect(store.getSessionFresh(f.row.sessionId)?.promptInjection).toBe('default');
     (f.ds as any)[field] = cleared; await tick();

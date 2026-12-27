@@ -6,7 +6,7 @@ import type { DurableCoordinationStore } from '../services/durable-coordination.
 import { canonicalPrimarySession } from '../services/durable-session-primary.js';
 import { config } from '../config.js';
 import type { Session } from '../types.js';
-import { sessionKey, storedSessionAnchorId } from './types.js';
+import { sessionKey, storedRuntimeSessionAnchorId } from './types.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import type { ExecutionContract } from '../services/session-contract.js';
 import { sessionContractStore } from '../services/session-contract-store.js';
@@ -26,7 +26,7 @@ export async function resolveAsyncCompletionSession(
   if (!primary && !(coordinationModeIsPrimary() && !getBot(owner).config.apiOnly)) return session;
   const store = primaryStore ?? primary?.store;
   if (!store || session?.larkAppId !== owner) return undefined;
-  const key = sessionKey(storedSessionAnchorId(session), owner);
+  const key = sessionKey(storedRuntimeSessionAnchorId(session), owner);
   return canonicalPrimarySession(await store.readSession(key));
 }
 

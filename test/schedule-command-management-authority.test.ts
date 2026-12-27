@@ -79,6 +79,7 @@ function runCommand(args: string, options: HarnessOptions = {}) {
     getBot: () => ({ config: {} }),
     authorizeScheduleTaskManagement,
     scheduleTaskAuthorizationFingerprint,
+    commandSessionKey: (_deps: unknown, rootId: string, appId: string) => `${appId}:${rootId}`,
     ScheduleTaskGenerationConflictError,
     effectiveTalkerSchedulePolicy: (policy: { enabled: boolean }) => policy,
     talkerSchedulePolicy: () => ({ enabled: options.talkerEnabled === true, maxTasksPerUser: 5 }),

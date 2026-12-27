@@ -3,7 +3,7 @@
 import { supportsTaskSummary } from '../services/task-progress-activity.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { CliId } from '../adapters/cli/types.js';
+import { isClaudeFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import type { DaemonSession } from './types.js';
 import { executionDisplayTurnId, sessionExecutionSource } from './session-execution-activity.js';
 import { effectiveBotDisplayName, getBot, getBotBrand } from '../bot-registry.js';
@@ -63,10 +63,26 @@ function lookupCrossProcessBotDisplayName(larkAppId: string, dataDir: string): s
 
 /** A queued message can arrive while its predecessor is still writing plans.
  * Only the exact native write is the start of this attempt. Null means that
- * no plan can be attributed yet. Other CLIs retain the session-wide view. */
+ * no plan can be attributed yet. Claude keeps its earlier boundary (known
+ * execution start, else turn receipt, else session-wide) so its plans are not
+ * hidden after a daemon restart. */
 export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
   key?: { turnId: string; dispatchAttempt?: number }): number | null | undefined {
   if (!supportsTaskSummary(cliId)) return;
+  if (isClaudeFamilyCliId(cliId)) {
+    const turnId = executionDisplayTurnId(ds);
+    if (!turnId) return undefined;
+    if (key) {
+      const source = sessionExecutionSource(ds);
+      const high = ds.turnDispatchAttemptHighWater;
+      const attempt = high?.turnId === turnId ? high.dispatchAttempt
+        : source?.turnId === turnId ? source.dispatchAttempt : undefined;
+      // Only a known newer attempt fences an older card; before any attempt is
+      // observed the card's own start remains the boundary.
+      if (key.turnId !== turnId || (attempt !== undefined && key.dispatchAttempt !== attempt)) return null;
+    }
+    return currentTurnStartedAtMs(ds);
+  }
   const turnId = executionDisplayTurnId(ds);
   if (!turnId) return null;
   const source = sessionExecutionSource(ds);
@@ -77,6 +93,19 @@ export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
     || ds.lastScreenStatusFromSuppressedFrame || ds.session.hiddenThinkingTurns?.includes(turnId)) return null;
   const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
   return execution && execution.workerGeneration === ds.workerGeneration ? execution.startedAtMs : null;
+}
+
+/** Plan boundary for an authored card (Ask / `botmux send`), which only knows
+ * its own persisted start. Claude keeps its session-wide fallback when the
+ * start was not recorded; Codex/TraeX require a known attempt start. */
+export function replyCardPlanStart(
+  cliId: string | undefined,
+  record: { startedAtMs?: number; createdAtMs: number },
+  hidden: boolean | undefined,
+): number | null | undefined {
+  if (!supportsTaskSummary(cliId)) return;
+  if (hidden && !isClaudeFamilyCliId(cliId)) return null;
+  return record.startedAtMs ?? (isClaudeFamilyCliId(cliId) ? record.createdAtMs : null);
 }
 
 /** Start of the turn on the live streaming card. Unified cards use their own

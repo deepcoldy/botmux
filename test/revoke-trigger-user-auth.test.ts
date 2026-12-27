@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { bytedcliSpawnArgs } from './helpers/bytedcli-spawn-args.js';
 
 const spawns: Array<{ cmd: string; args: string[]; home?: string; homeExisted: boolean }> = [];
 let failSpawn = false;
@@ -33,8 +34,9 @@ vi.mock('node:child_process', async (importOriginal) => {
   return {
     ...orig,
     spawn: vi.fn((cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
+      const actualArgs = bytedcliSpawnArgs(args);
       const home = opts?.env?.HOME;
-      spawns.push({ cmd, args: [...args], home, homeExisted: !!home && homeExists(home) });
+      spawns.push({ cmd: args.includes('bytedcli') ? 'bytedcli' : cmd, args: actualArgs, home, homeExisted: !!home && homeExists(home) });
       const child = new EventEmitter() as EventEmitter & {
         stdout: EventEmitter; stderr: EventEmitter; kill: () => void;
       };
@@ -42,7 +44,7 @@ vi.mock('node:child_process', async (importOriginal) => {
       child.stderr = new EventEmitter();
       child.kill = () => {};
       setImmediate(() => {
-        const scripted = scriptSpawn?.([...args], home);
+        const scripted = scriptSpawn?.(actualArgs, home);
         child.stdout.emit('data', scripted?.stdout
           ?? '{"ok":true,"status":"success","data":{"authenticated":true}}\n');
         child.emit('close', scripted?.code ?? (failSpawn ? 1 : 0));

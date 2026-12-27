@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow } from '../src/cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory } from '../src/cli/history-read.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from '../src/cli/quoted-render.js';
 import type { GuidanceTurn } from '../src/services/private-guidance.js';
 
@@ -143,6 +143,17 @@ describe('history read views', () => {
     const indexed = await readHistoryMessages('app', [btnCard], parseHistoryReadOptions(['--view', 'index']), false, d);
     expect(d.resolveMergedCard).not.toHaveBeenCalled();
     expect(indexed.retrieval.detailsDeferred).toEqual(['om_btn_fallback']);
+  });
+});
+
+describe('Dashboard-private history admission', () => {
+  it.each([
+    { scope: 'session', policy: 'normal', excluded: false, expected: true },
+    { scope: 'session', policy: 'normal', excluded: true, expected: false },
+    { scope: 'session', policy: 'on-demand', excluded: false, expected: false },
+    { scope: 'chat', policy: 'normal', excluded: false, expected: false },
+  ])('scope=$scope policy=$policy excluded=$excluded', ({ scope, policy, excluded, expected }) => {
+    expect(shouldIncludeDashboardHistory(scope, policy, excluded)).toBe(expected);
   });
 });
 

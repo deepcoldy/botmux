@@ -2172,15 +2172,6 @@ describe('shouldSuppressBridgeEmit', () => {
 });
 
 describe('shouldEmitEmptyCompletedBridgeFallback', () => {
-  it('emits a visible diagnostic when a completed turn has empty final text and no send marker', () => {
-    expect(shouldEmitEmptyCompletedBridgeFallback(
-      { ...turn(100), finalText: '', terminalStatus: 'completed' },
-      undefined,
-      [],
-      false,
-    )).toBe(true);
-  });
-
   it('does not emit when the completed empty turn already has a botmux send marker', () => {
     expect(shouldEmitEmptyCompletedBridgeFallback(
       { ...turn(100), finalText: '', terminalStatus: 'completed' },
@@ -2310,15 +2301,6 @@ describe('shouldEmitEmptyCompletedBridgeFallback', () => {
     )).toBe(false);
   });
 
-  it('treats legacy empty assistant_final as completed for fallback purposes', () => {
-    expect(shouldEmitEmptyCompletedBridgeFallback(
-      { ...turn(100), finalText: '' },
-      undefined,
-      [],
-      false,
-    )).toBe(true);
-  });
-
   // Cross-CLI coverage: the two shipping producers of an empty-final turn that
   // reach this shared gate. Traex -> empty task_complete with no terminalStatus
   // (undefined); Grok -> empty end_turn with terminalStatus 'completed'. Both
@@ -2415,6 +2397,17 @@ describe('shouldEmitFailedBridgeFallback', () => {
 describe('shouldSuppressStructuredFallback', () => {
   const progress = [markerForContent(150, 'still working')];
   const failed = { ...turn(100), finalText: '', terminalStatus: 'failed' as const };
+
+  it('distinguishes deliberate silence from empty completion on a zero-prompt peer bot turn', () => {
+    const completed = { ...turn(100), terminalStatus: 'completed' as const };
+    const silent = { ...completed, finalText: BRIDGE_NOTHING_TO_SEND_SENTINEL };
+    const empty = { ...completed, finalText: '' };
+
+    expect(structuredFallbackKind(silent, undefined, [], false, true, 'transcript')).toBe('final');
+    expect(shouldSuppressStructuredFallback('final', silent, undefined, [], false, 'transcript')).toBe(true);
+    expect(structuredFallbackKind(empty, undefined, [], false, true, 'transcript')).toBe('empty_completed');
+    expect(shouldSuppressStructuredFallback('empty_completed', empty, undefined, [], false, 'transcript')).toBe(false);
+  });
 
   it('never lets a progress marker suppress a terminal failure fallback', () => {
     expect(shouldSuppressStructuredFallback('failed', failed, 200, progress, false)).toBe(false);

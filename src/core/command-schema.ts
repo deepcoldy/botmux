@@ -105,6 +105,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     notes: 'Codex App 活会话中的文字消息按原生 FIFO 新轮次执行；其它 CLI 明确拒绝，不创建会话' },
   { name: '/help', sessionPolicy: 'default', help: ['help.help'] },
   { name: '/insight', sessionPolicy: 'default', help: ['help.insight'] },
+  { name: '/connections', sessionPolicy: 'sessionless', help: ['help.connections'] },
   { name: '/detach', aliases: ['/disconnect'], sessionPolicy: 'default', help: ['help.detach'] },
   { name: '/cd', sessionPolicy: 'default', help: ['help.cd'], notes: '剥命令名的正则大小写敏感' },
   {

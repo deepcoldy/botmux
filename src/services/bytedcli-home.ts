@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
@@ -8,7 +8,7 @@ import { isUsableOpenId } from '../utils/open-id.js';
 import { cliAuthEpochChangedAt, readCliAuthEpoch } from './cli-auth-epoch.js';
 import { personOf, personStoreKey, type PersonRecord } from './person-directory.js';
 import { grantSharedLoginConsentForPerson } from './shared-login-consent.js';
-import { MEEGO_CHALLENGE_FILE, meegoChallengePath, readLiveMeegoChallenge } from './meego-challenge-layout.js';
+import { meegoChallengePath, meegoGenerationPath, meegoInterruptedPath, meegoNotSavedPath, readLiveMeegoChallenge } from './meego-challenge-layout.js';
 
 /** Host credentials and detached execution state share a fixed authority root,
  * independent of SESSION_DATA_DIR / core-only routing configuration. */
@@ -106,6 +106,48 @@ function liveMeegoLogins(home: string, revokedAt: number): Map<string, number> {
   return logins;
 }
 
+/** Move the independent poll/failure/retry records under the same locks as the
+ * challenge. Newer generations win; equal generations use their observation time. */
+function migrateMeegoFlowFiles(legacyHome: string, home: string, tenant: 'dcar' | undefined, revokedAt: number): void {
+  const files = [
+    { kind: 'at' as const, legacy: meegoInterruptedPath(legacyHome, tenant), current: meegoInterruptedPath(home, tenant) },
+    { kind: 'at' as const, legacy: meegoNotSavedPath(legacyHome, tenant), current: meegoNotSavedPath(home, tenant) },
+    { kind: 'generation' as const, legacy: meegoGenerationPath(legacyHome, tenant), current: meegoGenerationPath(home, tenant) },
+  ];
+  const read = (path: string): { raw: string; value: Record<string, unknown> } | null => {
+    try {
+      const raw = readFileSync(path, 'utf8');
+      const value = JSON.parse(raw) as Record<string, unknown>;
+      return value && typeof value === 'object' ? { raw, value } : null;
+    } catch { return null; }
+  };
+  for (const file of files) {
+    const legacy = read(file.legacy);
+    if (!legacy) continue;
+    if (file.kind === 'generation') {
+      const legacyGeneration = typeof legacy.value.generation === 'number' && Number.isInteger(legacy.value.generation)
+        ? legacy.value.generation : 0;
+      const current = read(file.current);
+      const currentGeneration = current && typeof current.value.generation === 'number' && Number.isInteger(current.value.generation)
+        ? current.value.generation as number : 0;
+      if (legacyGeneration > currentGeneration) atomicWriteFileSync(file.current, legacy.raw, { mode: 0o600, followTargetSymlink: false });
+      rmSync(file.legacy, { force: true });
+      continue;
+    }
+    const at = typeof legacy.value.at === 'number' && Number.isFinite(legacy.value.at) ? legacy.value.at : 0;
+    if (at <= revokedAt) { rmSync(file.legacy, { force: true }); continue; }
+    const current = read(file.current);
+    const currentAt = current && typeof current.value.at === 'number' && Number.isFinite(current.value.at) ? current.value.at : 0;
+    const generation = typeof legacy.value.generation === 'number' && Number.isInteger(legacy.value.generation) ? legacy.value.generation : 0;
+    const currentGeneration = current && typeof current.value.generation === 'number' && Number.isInteger(current.value.generation)
+      ? current.value.generation as number : 0;
+    if (!current || generation > currentGeneration || (generation === currentGeneration && at > currentAt)) {
+      atomicWriteFileSync(file.current, legacy.raw, { mode: 0o600, followTargetSymlink: false });
+    }
+    rmSync(file.legacy, { force: true });
+  }
+}
+
 /** Move live device-flow control state without losing a link already delivered.
  * Pollers re-resolve meegoHomeFor on every tick, so after this locked move they
  * continue at the person's current HOME instead of the vanished legacy path. */
@@ -113,10 +155,9 @@ function migrateLiveMeegoChallenges(legacyHome: string, home: string, now: numbe
   mkdirSync(home, { recursive: true, mode: 0o700 });
   let entries: string[];
   try { entries = readdirSync(legacyHome); } catch { return; }
-  for (const name of entries) {
-    const tenant = name === MEEGO_CHALLENGE_FILE ? undefined
-      : name === `${MEEGO_CHALLENGE_FILE}-dcar` ? 'dcar' : undefined;
-    if (name !== MEEGO_CHALLENGE_FILE && tenant === undefined) continue;
+  const tenants = new Set<'dcar' | undefined>([undefined]);
+  for (const name of entries) if (name.endsWith('-dcar')) tenants.add('dcar');
+  for (const tenant of tenants) {
     const legacyPath = meegoChallengePath(legacyHome, tenant);
     const currentPath = meegoChallengePath(home, tenant);
     withFileLockSync(legacyPath, () => {
@@ -124,6 +165,7 @@ function migrateLiveMeegoChallenges(legacyHome: string, home: string, now: numbe
         const legacy = readLiveMeegoChallenge(legacyPath, now);
         if (!legacy || legacy.createdAt <= revokedAt) {
           rmSync(legacyPath, { force: true });
+          migrateMeegoFlowFiles(legacyHome, home, tenant, revokedAt);
           return;
         }
         let current = readLiveMeegoChallenge(currentPath, now);
@@ -138,6 +180,7 @@ function migrateLiveMeegoChallenges(legacyHome: string, home: string, now: numbe
           atomicWriteFileSync(currentPath, legacy.raw, { mode: 0o600 });
         }
         rmSync(legacyPath, { force: true });
+        migrateMeegoFlowFiles(legacyHome, home, tenant, revokedAt);
       });
     });
   }

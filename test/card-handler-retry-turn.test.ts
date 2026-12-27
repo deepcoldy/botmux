@@ -200,6 +200,7 @@ import { nextStepIo } from '../src/core/next-step-io.js';
 import { noteCliRecap, noteRecapCard, noteRecapTurnStarted, recapIdle, type RecapIo } from '../src/core/turn-recap-state.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { Session, FailedTurnRecord } from '../src/types.js';
 import { sensitiveCardActionMeta } from '../src/im/lark/card-action-routes.js';
 import { takePurgeClickRollback } from '../src/services/image-purge-recovery.js';
@@ -869,6 +870,60 @@ describe('/quote cold admission', () => {
       action: 'quote_confirm', chat_id: 'oc_chat', root_id: ROOT,
       container_id: 'omt_quoted', container_kind: 'thread', title: 'quoted', invoker_open_id: OWNER,
     } } });
+  it('uses the exact personal-lane session from the card instead of the unrestricted visible sibling', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT, 'read-only');
+    const lane = makeDs({ worker: null, sessionOverrides: {
+      sessionId: 'sess-read-only-lane', personalSubstituteSessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+    } });
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ worker: null, sessionOverrides: { sessionId: 'sess-unrestricted-legacy' } });
+    const deps = depsWith(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, LARK_APP_ID), lane);
+    const click = event();
+    click.action.value.session_id = lane.session.sessionId;
+
+    await handleCardAction(click, deps, LARK_APP_ID);
+
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    expect(forkWorkerMock.mock.calls[0][0]).toBe(lane);
+    expect(forkWorkerMock.mock.calls[0][0]).not.toBe(legacy);
+  });
+  it('rejects a source session id that belongs to another visible root', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor('om_other_quote_root', 'read-only');
+    const lane = makeDs({ worker: null, sessionOverrides: {
+      sessionId: 'sess-read-only-lane', rootMessageId: 'om_other_quote_root',
+      personalSubstituteSessionLane: 'read-only',
+    } });
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ worker: null, sessionOverrides: { sessionId: 'sess-unrestricted-legacy' } });
+    const deps = depsWith(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, LARK_APP_ID), lane);
+    const click = event();
+    click.action.value.session_id = lane.session.sessionId;
+
+    const result = await handleCardAction(click, deps, LARK_APP_ID);
+
+    expect(result?.toast?.type).toBe('error');
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(sendWorkerInputMock).not.toHaveBeenCalled();
+  });
+  it('fails closed for a legacy quote card when personal lanes share its visible root', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT, 'read-only');
+    const lane = makeDs({ worker: null, sessionOverrides: {
+      sessionId: 'sess-read-only-lane', personalSubstituteSessionLane: 'read-only',
+    } });
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ worker: null, sessionOverrides: { sessionId: 'sess-unrestricted-legacy' } });
+    const deps = depsWith(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, LARK_APP_ID), lane);
+
+    const result = await handleCardAction(event(), deps, LARK_APP_ID);
+
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(sendWorkerInputMock).not.toHaveBeenCalled();
+    expect(result?.toast?.type).toBe('error');
+  });
   it('dispatches and remembers the exact same quote turn', async () => {
     const ds = makeDs({ worker: null });
     await handleCardAction(event(), depsWith(ds), LARK_APP_ID);

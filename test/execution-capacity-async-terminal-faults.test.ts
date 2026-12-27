@@ -303,13 +303,31 @@ describe('independent exact async terminal adversarial controls', () => {
     evidence('ADV-ASYNC-OUTBOX-ACK-FAIL', { writes, asyncRecord: asyncTriggers.lookup(b.session.sessionId, 'turn-2'), history: record(b).history });
   });
 
-  for (const stronger of ['completed', 'interrupted', 'worker-failed', 'foreign-owner'] as const) {
+  for (const stronger of ['completed', 'interrupted', 'worker-failed', 'foreign-owner', 'ownerless', 'foreign-owner-absent'] as const) {
     it(`ADV-ASYNC-OUTBOX-STRONGER-${stronger}: capacity rejection cannot overwrite existing exact authority`, async () => {
       const { b } = await armed();
       if (stronger === 'completed') asyncTriggers.recordCompletedStrict(b.session.sessionId, 'turn-2', 'authoritative completion', Date.now(), APP);
       else if (stronger === 'interrupted') asyncTriggers.recordInterruptedStrict(b.session.sessionId, 'turn-2', Date.now(), APP);
       else if (stronger === 'worker-failed') asyncTriggers.recordTerminalFailureStrict(b.session.sessionId, 'turn-2', Date.now(), APP, 'provider_authentication_failed');
-      else {
+      else if (stronger === 'ownerless') {
+        // Independent branch test for guard2 (missing owner on an existing pending trigger):
+        // removing guard2 would overwrite turn-2 as failed.
+        const ownerlessPath = asyncFile(b);
+        const ownerlessFile = JSON.parse(readFileSync(ownerlessPath, 'utf8')) as { ownerLarkAppId?: string };
+        delete ownerlessFile.ownerLarkAppId;
+        writeFileSync(ownerlessPath, JSON.stringify(ownerlessFile, null, 2));
+      } else if (stronger === 'foreign-owner-absent') {
+        // Independent branch test for guard1 (foreign owner when triggerId is absent):
+        // removing guard1 would silently return on `prev === undefined` and falsely ACK the capacity terminal.
+        const foreignPath = asyncFile(b);
+        const foreignFile = JSON.parse(readFileSync(foreignPath, 'utf8')) as {
+          ownerLarkAppId?: string;
+          results: Record<string, unknown>;
+        };
+        foreignFile.ownerLarkAppId = 'different-owner';
+        delete foreignFile.results['turn-2'];
+        writeFileSync(foreignPath, JSON.stringify(foreignFile, null, 2));
+      } else {
         // recordPending now rejects a mismatched owner instead of re-stamping
         // the file, so seed the foreign-owned authority directly to keep
         // covering the capacity writer's own owner-mismatch guard.
@@ -321,7 +339,12 @@ describe('independent exact async terminal adversarial controls', () => {
       const before = readFileSync(asyncFile(b), 'utf8');
       await vi.advanceTimersByTimeAsync(2000);
       expect(readFileSync(asyncFile(b), 'utf8')).toBe(before);
-      if (stronger === 'foreign-owner') { churnRejected(b); expect(capacity.executionCapacityTerminalForTurn(APP, b.session.sessionId, 'turn-2')).toBeDefined(); expect(readFileSync(asyncFile(b), 'utf8')).toBe(before); }
+      if (stronger === 'foreign-owner' || stronger === 'ownerless' || stronger === 'foreign-owner-absent') {
+        expect(record(b).history.find(r => r.turnId === 'turn-2')?.terminalAcknowledged).not.toBe(true);
+        churnRejected(b);
+        expect(capacity.executionCapacityTerminalForTurn(APP, b.session.sessionId, 'turn-2')).toBeDefined();
+        expect(readFileSync(asyncFile(b), 'utf8')).toBe(before);
+      }
       evidence(`ADV-ASYNC-OUTBOX-STRONGER-${stronger}`, { result: asyncTriggers.lookup(b.session.sessionId, 'turn-2'), capacity: record(b) });
     });
   }

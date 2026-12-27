@@ -1,5 +1,6 @@
 import type React from 'react';
 import { botDisplayName } from './ui.js';
+import { useT } from './react-hooks.js';
 import {
   useCallback,
   useEffect,
@@ -181,6 +182,7 @@ function usePendingWorkbenchSave(
 }
 
 export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.Element {
+  const tr = useT();
   const api = useMemo(() => props.api ?? createWorkbenchApi(), [props.api]);
   const storage = props.storage === undefined ? browserStorage() : props.storage;
   const location = props.location === undefined ? browserLocation() : props.location;
@@ -578,12 +580,12 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   );
 
   const workspace = selected ? (
-    <section className="wb-workspace" aria-label={`工作台 — ${selectedTitle}`}>
+    <section className="wb-workspace" aria-label={tr('workbench.workspace.aria', { title: selectedTitle })}>
       <header className="wb-workspace-header">
         <div className="wb-workspace-title">
           <span>
             <strong title={selectedTitle}>{selectedTitle}</strong>
-            <small>{selected.botName || selected.larkAppId ? botDisplayName(selected) : 'Bot'} · {selected.cliId || '未知'} · {selected.repoName || '无仓库'}</small>
+            <small>{selected.botName || selected.larkAppId ? botDisplayName(selected) : 'Bot'} · {selected.cliId || tr('workbench.common.unknown')} · {selected.repoName || tr('workbench.workspace.noRepo')}</small>
           </span>
         </div>
         <div className="wb-workspace-controls">
@@ -592,9 +594,9 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
               type="button"
               className="wb-layout-level wb-terminal-toggle"
               aria-pressed="true"
-              title="关闭终端面板"
+              title={tr('workbench.workspace.closeTerminalTitle')}
               onClick={() => setTerminal(null)}
-            >关闭终端 ✕</button>
+            >{tr('workbench.workspace.closeTerminal')}</button>
           ) : null}
           {/* 手机上不重复给入口：列表页顶栏的 ◐ 已经直达同一块面板（底部 sheet）。 */}
           {responsive.mode !== 'mobile'
@@ -624,7 +626,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
         ) : (
           <div className="wb-pane-placeholder" role="status">
             <span aria-hidden="true">›_</span>
-            <p>在左侧会话行点击终端图标打开终端</p>
+            <p>{tr('workbench.workspace.terminalPlaceholder')}</p>
           </div>
         )}
       </div>
@@ -632,8 +634,8 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   ) : (
     <section className="wb-workspace wb-no-selection" aria-live="polite">
       <span aria-hidden="true">⌁</span>
-      <h2>{selectedSessionId ? '会话不存在' : '选择一个会话'}</h2>
-      <p>{selectedSessionId ? '该会话已结束或被清理' : '从左侧列表选择会话，查看终端或网页预览'}</p>
+      <h2>{selectedSessionId ? tr('workbench.workspace.sessionNotFound') : tr('workbench.workspace.selectSession')}</h2>
+      <p>{selectedSessionId ? tr('workbench.workspace.sessionNotFoundDesc') : tr('workbench.workspace.selectSessionDesc')}</p>
     </section>
   );
 
@@ -660,7 +662,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
           {mobilePage === 'sessions' ? sessionList : (
             <div className="wb-mobile-detail">
               <div className="wb-mobile-detail-bar">
-                <button type="button" className="wb-mobile-back" onClick={() => setMobilePage('sessions')}>‹ 会话列表</button>
+                <button type="button" className="wb-mobile-back" onClick={() => setMobilePage('sessions')}>{tr('workbench.mobile.backToSessions')}</button>
                 {selected ? (
                   <span className="wb-mobile-detail-title" title={selectedTitle}>
                     {selectedTitle}
@@ -673,7 +675,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
                       type="button"
                       aria-current={mobilePage === page ? 'page' : undefined}
                       onClick={() => setMobilePage(page)}
-                    >{page === 'workspace' ? '终端' : page === 'preview' ? '网页' : '信息'}</button>
+                    >{page === 'workspace' ? tr('workbench.mobile.tab.terminal') : page === 'preview' ? tr('workbench.mobile.tab.web') : tr('workbench.mobile.tab.info')}</button>
                   ))}
                 </span>
               </div>
@@ -704,7 +706,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
               type="button"
               className="wb-rail-separator"
               role="separator"
-              aria-label="调整列表宽度"
+              aria-label={tr('workbench.rail.resizeAria')}
               aria-orientation="vertical"
               aria-valuemin={WORKBENCH_RAIL_MIN}
               aria-valuemax={WORKBENCH_RAIL_MAX}

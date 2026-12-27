@@ -1,8 +1,9 @@
 import type { ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { ensureGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { waitForWorkerMessage } from './helpers/worker-ipc-waiter.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
@@ -44,6 +45,7 @@ function launch(
   missingHome = false,
   readIsolation = false,
   initOverrides: Partial<Extract<DaemonToWorker, { type: 'init' }>> = {},
+  seedGateway = false,
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-worker-instance-')));
   const home = join(root, 'instance-a');
@@ -52,6 +54,11 @@ function launch(
   if (!missingHome) {
     mkdirSync(home, { mode: 0o700 });
     writeFileSync(join(home, 'config.toml'), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
+    if (seedGateway) {
+      expect(ensureGatewayEntry({
+        id: 'codex', mcpGateway: { format: 'codex-toml', configPath: join(home, 'config.toml') },
+      }).state).toBe('installed');
+    }
     writeFileSync(join(home, 'auth.json'), '{"tokens":{"access_token":"fixture-only"}}', { mode: 0o600 });
   }
   const observation = join(root, 'cli-observation.jsonl');
@@ -85,13 +92,13 @@ setInterval(() => {}, 1000);
 }
 
 describe('frozen Codex instance through real worker IPC (workflow PTY path)', () => {
-  it('launches the fake CLI with the frozen HOME and removes inherited authentication overrides', async () => {
-    const f = launch();
+  it('cleans the last plugin gateway and inherited auth overrides before launching in the frozen HOME', async () => {
+    const f = launch(false, false, { pluginBindings: [] }, true);
     // Give Node+tsx and worker init their own startup budget. Once ready, the
     // observation assertions below retain the original functional timeout.
     await waitForWorkerMessage(f.child, f.messages, 'ready', f.logs, WORKER_BOOT_TIMEOUT_MS);
-    // The file exists from the first append's open(), before its line lands.
-    await until(() => readJsonLines(f.observation).length > 0, f.logs);
+    // A version probe alone does not prove the actual launch saw the cleanup.
+    await until(() => readJsonLines(f.observation).some(row => !row.argv.includes('--version')), f.logs);
     const invocations = readJsonLines(f.observation);
     expect(invocations.length).toBeGreaterThan(0);
     for (const invocation of invocations) {
@@ -99,8 +106,9 @@ describe('frozen Codex instance through real worker IPC (workflow PTY path)', ()
       expect(invocation.key).toBeUndefined();
       expect(invocation.codexKey).toBeUndefined();
       expect(invocation.base).toBeUndefined();
-      if (!invocation.argv.includes('--version')) expect(invocation.gatewayConfigured).toBe(true);
+      if (!invocation.argv.includes('--version')) expect(invocation.gatewayConfigured).toBe(false);
     }
+    expect(readFileSync(join(f.home, 'config.toml'), 'utf8')).toContain('cli_auth_credentials_store = "file"');
     expect(existsSync(join(f.root, 'wrong-global-home'))).toBe(false);
   }, TEST_TIMEOUT_MS);
   it('launches Codex with the default-on hook-trust bypass and model-nudge suppression', async () => {

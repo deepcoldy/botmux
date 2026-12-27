@@ -107,3 +107,23 @@ it('飞书名册的 ⌘K 索引把迁移字段登记在 Oncall 区块下，且 W
   expect(keys.has('setting:bot-defaults-field:working-dir:botDefaults.autoStartExcludedChats')).toBe(false);
   expect(keys.has('setting:bot-defaults-field:working-dir:botDefaults.ownerGroupFollowEnabled')).toBe(false);
 });
+
+it('旧 oncall-auto-start 深链的 topicStartConfirm 字段迁到 working-dir（标题键与 help 键）', () => {
+  const cases: Array<[string, string]> = [
+    ['botDefaults.topicStartConfirm', 'botDefaults.topicStartConfirm'],
+    // help 别名键归一到可高亮的规范字段键。
+    ['botDefaults.topicStartConfirmHelp', 'botDefaults.topicStartConfirm'],
+  ];
+  for (const [requested, expectedField] of cases) {
+    stubHash(`#/bot-defaults?section=oncall-auto-start&field=${requested}`);
+    const link = readBotDefaultsDeepLink();
+    expect(link).toMatchObject({ tab: 'common', section: { id: 'working-dir' }, field: expectedField });
+  }
+});
+
+it('oncall-auto-start 的其余字段仍落在原区块，不被 topic 迁移影响', () => {
+  stubHash('#/bot-defaults?section=oncall-auto-start&field=botDefaults.autoStartTopic');
+  const link = readBotDefaultsDeepLink();
+  expect(link?.section?.id).toBe('oncall-auto-start');
+  expect(link?.field).toBe('botDefaults.autoStartTopic');
+});

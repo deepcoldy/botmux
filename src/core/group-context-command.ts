@@ -77,7 +77,7 @@ export async function runGroupContextSlashCommand(
     return { kind: 'error', error: 'invalid_chat' };
   }
 
-  // This changes what every managed bot may receive from the group. Use the
+  // This changes what this bot may receive from the group. Use the
   // same fail-closed administrator source as /project: resolvedAllowedUsers
   // must be non-empty and contain the human sender. Talk grants and bot peers
   // are deliberately insufficient.
@@ -114,7 +114,7 @@ export async function runGroupContextSlashCommand(
   const stale = new Error('settings_changed');
   let settings: GroupContextSettings;
   try {
-    settings = await setGroupContextSettings(input.chatId, patch, deps.dataDir, {
+    settings = await setGroupContextSettings(input.larkAppId, input.chatId, patch, deps.dataDir, {
       beforeWrite(previous) {
         if (!stillAdmin()) throw revoked;
         if (previous.enabled !== current.enabled || previous.allowHistoryLookup !== current.allowHistoryLookup

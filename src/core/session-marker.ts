@@ -1,3 +1,4 @@
+import { isOpenCodeService, matchesOpenCodeService } from './opencode2-service-origin.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -977,6 +978,36 @@ export function findLiveSharedServerSessionMarkerContext(
   if (conflicted || !matchedSessionId || (opencode2Detected && !opencode2Matched)) return null;
   if (!opencode2Matched && envSessionId && matchedSessionId !== envSessionId) return null;
   return findLiveSessionMarkerContextBySessionId(dataDir, matchedSessionId);
+}
+
+/**
+ * Linux host CLI preflight. Reuse the native binding and live marker lookup
+ * above, but require an actual service ancestry before borrowing another
+ * tree's marker. A normal pane can still prove its own turn independently.
+ */
+export function verifyOpenCode2ToolOrigin(dataDir: string): AncestorSessionMarkerContext | undefined {
+  if (process.platform !== 'linux') return;
+  const lineage = [process.pid];
+  for (let pid = process.ppid; pid > 1 && lineage.length < 40; pid = readParentPid(pid) ?? 0) {
+    lineage.unshift(pid);
+    if (isOpenCodeService(pid)) break;
+  }
+  const shared = isOpenCodeService(lineage[0]);
+  const nativeId = extractOpencodeSessionIdFromEnv(process.env);
+  if (!shared && !nativeId) return;
+  const identity = resolveSharedServerActiveSessionId(dataDir, process.env);
+  if (!shared) {
+    if (!identity.opencode2Detected) return; // v1 or unrelated CLI
+    const ancestor = findAuthenticatedAncestorSessionContext(dataDir);
+    if (ancestor && ancestor.sessionId === identity.opencode2SessionId) return;
+    throw new SessionMarkerAuthenticationError('unverified OpenCode 2 service ancestry');
+  }
+  const marker = findLiveSharedServerSessionMarkerContext(dataDir, undefined, process.env, identity);
+  if (!nativeId || !identity.opencode2Matched || !marker?.turnId
+    || !matchesOpenCodeService(lineage, dataDir, nativeId, marker)) {
+    throw new SessionMarkerAuthenticationError('no verified OpenCode 2 service and live turn');
+  }
+  return marker;
 }
 
 export function resolveSessionContext(

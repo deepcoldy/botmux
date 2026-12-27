@@ -1,7 +1,8 @@
 import type { CotEntry } from '../types.js';
+import { isClaudeFamilyCliId } from '../adapters/cli/types.js';
 
 export function supportsTaskSummary(cli: string | undefined): boolean {
-  return cli === 'codex-app' || cli === 'codex' || cli === 'traex';
+  return cli === 'codex-app' || cli === 'codex' || cli === 'traex' || isClaudeFamilyCliId(cli);
 }
 
 // Only these keys may cross the progress channel. Never forward command text,
@@ -27,9 +28,9 @@ export function toolActivityLabel(value: unknown, en: boolean): string | undefin
 }
 
 export function classifyToolActivity(call: Extract<CotEntry, { kind: 'tool_call' }>): ToolActivity | undefined {
-  if (['apply_patch', 'Write', 'Edit', 'MultiEdit'].includes(call.name)) return 'edit';
+  if (['apply_patch', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(call.name)) return 'edit';
   if (['Read', 'Grep', 'Glob'].includes(call.name)) return 'read';
-  if (call.name === 'web_search') return 'search';
+  if (call.name === 'web_search' || call.name === 'WebSearch') return 'search';
   if (!['shell', 'exec_command', 'exec', 'Bash'].includes(call.name)) return;
   let input: unknown;
   try {

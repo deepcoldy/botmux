@@ -3,6 +3,14 @@ import type { PersonalSubstituteGlobalConfig } from './personal-substitute-confi
 import { substituteReadOnlySupportReason } from './substitute-mode-policy.js';
 import { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
 
+// Codex App delivers a signed runner final without a file transcript. Only
+// admit that exception for isolated substitutes, never ordinary CLI sessions.
+export function supportsSubstituteDelivery(bot: Pick<BotConfig, 'cliId' | 'sandbox'>, readOnly: boolean): boolean {
+  return bot.cliId === 'codex-app'
+    ? readOnly && bot.sandbox !== 'scratch'
+    : supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox });
+}
+
 export type PersonalSubstituteTargetValidation =
   | { ok: true }
   | { ok: false; error: string };
@@ -24,7 +32,7 @@ export function validatePersonalSubstituteTargetBot(
       const unsupported = substituteReadOnlySupportReason(bot);
       if (unsupported) return { ok: false, error: `personalSubstitute_read_only_${unsupported}` };
     }
-    if (!supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
+    if (!supportsSubstituteDelivery(bot, personal.readOnlyTools !== false)) {
       return { ok: false, error: 'personalSubstitute_transcript_unsupported' };
     }
   }

@@ -19,8 +19,10 @@
  * binding is atomically get-or-created before the provider dispatch:
  *   • a deleted ledger record or a new process still recovers the original
  *     UUID for the same logical request (no duplicate provider effect);
- *   • concurrent retries converge on the first persisted UUID
- *     (`INSERT … ON CONFLICT DO NOTHING` + authoritative SELECT);
+ *   • concurrent retries converge on the first persisted live UUID
+ *     (`INSERT … ON CONFLICT DO UPDATE WHERE created_at > 0 AND created_at < cutoff`
+ *     + authoritative SELECT: live rows stay first-writer-wins, while rows
+ *     expired under the unified TTL policy refresh atomically);
  *   • A/B requests with different plugin dimensions get different keys and
  *     therefore different UUIDs (the R19 providerUuidCollision stays closed).
  *
@@ -70,7 +72,10 @@ export interface ProviderUuidBinding {
 
 export interface BindProviderUuidInput {
   lineageKey: string;
-  /** Candidate UUID for a new lineage; ignored when the key already exists. */
+  /**
+   * Candidate UUID for a new lineage (or an expired lineage refreshed under
+   * the unified TTL policy); ignored when a live binding already exists.
+   */
   providerUuid: string;
   ledgerId?: string;
   currentFingerprint?: string;
@@ -80,10 +85,12 @@ export interface BindProviderUuidInput {
 
 export interface ProviderUuidRegistryStore {
   /**
-   * Atomic first-writer-wins get-or-create. Returns the authoritative
-   * binding: the newly inserted row for a fresh lineage, or the pre-existing
-   * row for a concurrent/earlier bind (the caller MUST dispatch with the
-   * returned `providerUuid` so retries dedupe at the provider).
+   * Atomic first-writer-wins get-or-create for live lineages. Returns the
+   * authoritative binding: the newly inserted row for a fresh lineage, a
+   * refreshed row when an existing binding has expired under the unified TTL
+   * policy (`createdAt > 0 && now - createdAt > PROVIDER_UUID_REGISTRY_TTL_MS`),
+   * or the pre-existing live row for a concurrent/earlier bind (the caller MUST
+   * dispatch with the returned `providerUuid` so retries dedupe at the provider).
    */
   bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding;
   /** Read a live (non-expired) binding; undefined when absent/expired. */
@@ -157,7 +164,15 @@ const BIND_INSERT_SQL = `
   INSERT INTO provider_uuid_lineage
     (lineage_key, provider_uuid, ledger_id, current_fingerprint, legacy_fingerprint, created_at, last_used_at)
   VALUES (?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(lineage_key) DO NOTHING
+  ON CONFLICT(lineage_key) DO UPDATE SET
+    provider_uuid = excluded.provider_uuid,
+    ledger_id = excluded.ledger_id,
+    current_fingerprint = excluded.current_fingerprint,
+    legacy_fingerprint = excluded.legacy_fingerprint,
+    created_at = excluded.created_at,
+    last_used_at = excluded.last_used_at
+  WHERE provider_uuid_lineage.created_at > 0
+    AND provider_uuid_lineage.created_at < ?
 `;
 
 const BIND_SELECT_SQL = `
@@ -168,20 +183,49 @@ const BIND_SELECT_SQL = `
 
 const TOUCH_USED_SQL = `UPDATE provider_uuid_lineage SET last_used_at = ? WHERE lineage_key = ?`;
 
-const PRUNE_SQL = `DELETE FROM provider_uuid_lineage WHERE created_at < ?`;
+// The `created_at > 0` guard matches `isProviderUuidBindingExpired` and the
+// Memory prune: a non-positive timestamp is unknown age and must not be swept.
+const HAS_EXPIRED_SQL = `SELECT 1 FROM provider_uuid_lineage WHERE created_at > 0 AND created_at < ? LIMIT 1`;
+
+const PRUNE_SQL = `DELETE FROM provider_uuid_lineage WHERE created_at > 0 AND created_at < ?`;
+
+const SCHEMA_READY_SQL = `
+  SELECT count(*) AS count
+  FROM sqlite_master
+  WHERE (type = 'table' AND name = 'provider_uuid_lineage')
+     OR (type = 'index' AND name = 'idx_provider_uuid_lineage_created')
+`;
+
+/** Align SQLite busy wait with the 30s cross-process quarantine lock budget. */
+const SQLITE_BUSY_TIMEOUT_MS = 30_000;
 
 /** In-memory registry for unit tests and isolated ledgers. */
 export class MemoryProviderUuidRegistry implements ProviderUuidRegistryStore {
   private readonly rows = new Map<string, ProviderUuidBinding>();
 
   bindOrGet(input: BindProviderUuidInput): ProviderUuidBinding {
+    const now = input.createdAt ?? Date.now();
     const existing = this.rows.get(input.lineageKey);
     if (existing) {
-      const now = input.createdAt ?? Date.now();
+      // An expired row is not a live idempotency key: refresh it to the new
+      // candidate instead of returning the stale UUID (aligns with SQLite's
+      // conditional UPSERT and the `get` TTL contract; review of #5867 R3).
+      if (isProviderUuidBindingExpired(existing, now)) {
+        const refreshed: ProviderUuidBinding = {
+          lineageKey: input.lineageKey,
+          providerUuid: input.providerUuid,
+          ledgerId: input.ledgerId ?? '',
+          ...(input.currentFingerprint !== undefined ? { currentFingerprint: input.currentFingerprint } : {}),
+          ...(input.legacyFingerprint !== undefined ? { legacyFingerprint: input.legacyFingerprint } : {}),
+          createdAt: now,
+          lastUsedAt: now,
+        };
+        this.rows.set(input.lineageKey, refreshed);
+        return { ...refreshed };
+      }
       existing.lastUsedAt = now;
       return { ...existing };
     }
-    const now = input.createdAt ?? Date.now();
     const binding: ProviderUuidBinding = {
       lineageKey: input.lineageKey,
       providerUuid: input.providerUuid,
@@ -329,28 +373,56 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
 
   private static openHealthy(path: string): SqliteProviderUuidRegistry {
     const db = openDatabaseSyncOrThrow(path);
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS provider_uuid_lineage (
-        lineage_key TEXT PRIMARY KEY,
-        provider_uuid TEXT NOT NULL,
-        ledger_id TEXT NOT NULL DEFAULT '',
-        current_fingerprint TEXT,
-        legacy_fingerprint TEXT,
-        created_at INTEGER NOT NULL,
-        last_used_at INTEGER NOT NULL
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS idx_provider_uuid_lineage_created
-        ON provider_uuid_lineage(created_at);
-    `);
-    try { chmodSync(path, 0o600); } catch { /* data dir is 0700 in production; defense-in-depth only */ }
-    const store = new SqliteProviderUuidRegistry(db);
     try {
-      store.prune();
+      db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS};`);
+      // Check current journal_mode and schema with lock-free WAL reads first so
+      // concurrent openers on an already-initialized registry never take
+      // unnecessary write/exclusive locks against an active writer (#4949).
+      const journalRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+      if (journalRow?.journal_mode?.toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode=WAL;');
+      }
+      db.exec('PRAGMA synchronous=FULL;');
+      const schemaRow = db.prepare(SCHEMA_READY_SQL).get() as { count?: number } | undefined;
+      if (Number(schemaRow?.count ?? 0) < 2) {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS provider_uuid_lineage (
+            lineage_key TEXT PRIMARY KEY,
+            provider_uuid TEXT NOT NULL,
+            ledger_id TEXT NOT NULL DEFAULT '',
+            current_fingerprint TEXT,
+            legacy_fingerprint TEXT,
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL
+          ) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS idx_provider_uuid_lineage_created
+            ON provider_uuid_lineage(created_at);
+        `);
+      }
+      try { chmodSync(path, 0o600); } catch { /* data dir is 0700 in production; defense-in-depth only */ }
+      const store = new SqliteProviderUuidRegistry(db);
+      // Startup retention is best-effort and runs while this process holds the
+      // cross-process quarantine lock. It must not inherit the long steady-state
+      // busy budget: a blocking DELETE here would hold the lock for up to 30s and
+      // make queued openers exceed their own 30s lock-acquisition budget
+      // (FILE_LOCK_TIMEOUT, review of #5867 R2). Use a zero budget so a
+      // contended write lock skips this cleanup immediately. This is only table
+      // hygiene: an expired row that survives is still never served, because
+      // both `get` and the TTL-aware `bindOrGet` enforce the TTL. A later open
+      // sweeps it; restore the steady-state budget for the returned store's writes.
+      try {
+        db.exec('PRAGMA busy_timeout=0;');
+        store.prune();
+      } catch (err) {
+        logger.warn(`[provider-uuid-registry] initial prune skipped: ${(err as Error)?.message ?? String(err)}`);
+      } finally {
+        try { db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS};`); } catch { /* connection-local pragma; ignore */ }
+      }
+      return store;
     } catch (err) {
-      logger.warn(`[provider-uuid-registry] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
     }
-    return store;
   }
 
   private stmt(key: string, sql: string): StatementLike {
@@ -371,6 +443,9 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
     const providerUuid = input.providerUuid?.trim();
     if (!lineageKey || !providerUuid) throw new Error('provider uuid lineage bind requires key and uuid');
     const now = input.createdAt ?? Date.now();
+    // Only an expired existing row is replaced by the new candidate; a live
+    // row keeps first-writer-wins (the UPSERT WHERE is false for it).
+    const expiryCutoff = now - PROVIDER_UUID_REGISTRY_TTL_MS;
     this.stmt('insert', BIND_INSERT_SQL).run(
       lineageKey,
       providerUuid,
@@ -379,6 +454,7 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
       input.legacyFingerprint ?? null,
       now,
       now,
+      expiryCutoff,
     );
     const binding = this.selectRow(lineageKey);
     if (!binding) throw new Error('provider uuid lineage bind did not persist');
@@ -400,7 +476,9 @@ export class SqliteProviderUuidRegistry implements ProviderUuidRegistryStore {
   }
 
   prune(now: number = Date.now(), maxAgeMs: number = PROVIDER_UUID_REGISTRY_TTL_MS): number {
-    const result = this.stmt('prune', PRUNE_SQL).run(now - maxAgeMs);
+    const cutoff = now - maxAgeMs;
+    if (!this.stmt('has_expired', HAS_EXPIRED_SQL).get(cutoff)) return 0;
+    const result = this.stmt('prune', PRUNE_SQL).run(cutoff);
     return Number(result.changes ?? 0);
   }
 

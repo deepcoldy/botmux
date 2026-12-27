@@ -46,11 +46,12 @@ This adds an optional body-verbosity preference to the single-switch design
 introduced in #1477. It intentionally keeps the master switch, defaults and tool
 completion events unchanged, at the cost of one additional bot preference.
 
-## Codex CLI, Codex App and TraeX progress on Feishu
+## Codex CLI, Codex App, TraeX and Claude Code progress on Feishu
 
-Codex CLI, Codex App and TraeX share the original setting `codexAppProgress` and
-default to `compact`. Existing configurations need no migration. To inspect
-command arguments and output during debugging,
+Codex CLI, Codex App, TraeX and the Claude Code family (`claude-code`, `seed`,
+`relay`, `genius`) share the original setting `codexAppProgress` and default
+to `compact`. Existing configurations need no migration. To inspect command
+arguments and output during debugging,
 run `/botconfig set codexAppProgress detailed`. Use
 `/botconfig unset codexAppProgress` to restore the default. The setting applies
 when the bot next starts a worker. It does not rewrite a running timeline.
@@ -60,10 +61,13 @@ progress messages, milestones, failures and the end of each attempt. It shows
 file names or a file count, recognizes common build and test commands, and
 keeps status and elapsed time when available. Failures can include one short
 line from the output. TraeX matches completion events by turn and tool call,
-including parallel results. Both CLIs use recorded status, so a check
-mark printed by a tool cannot turn a failed command into a success. Milestones
-with no confirmed outcome show an unknown status. This display preference
-does not redact secrets.
+including parallel results. Claude Code uses the structured `is_error` flag on
+its tool results (never stdout text) to distinguish failed tool calls from
+successful ones: a milestone result without `is_error` is succeeded, and a
+milestone still open when the attempt ends is unknown. All of these CLIs use
+recorded status, so a check mark printed by a tool cannot turn a failed command
+into a success. Milestones with no confirmed outcome show an unknown status.
+This display preference does not redact secrets.
 
 The setting covers Feishu's native progress messages and the unified card
 where supported. Core-only bots, virtual HTTP sessions and other CLIs keep

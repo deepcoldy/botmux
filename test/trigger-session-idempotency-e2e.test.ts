@@ -11,7 +11,7 @@
  * Run:  pnpm vitest run test/trigger-session-idempotency-e2e.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
@@ -607,9 +607,25 @@ describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
     const sid = first.target!.sessionId!;
     const ds = [...shared.values()].find((d: any) => d.session.sessionId === sid) as any;
     const gen = ds.idempotentAsyncTurns.get(first.triggerId!).workerGeneration;
-    // Foreign bot writes a completed on OUR sessionId/triggerId (adversarial /
-    // sessionId collision). ownerLarkAppId != our APP.
-    asyncTriggerStore.recordCompleted(sid, first.triggerId!, 'B answer', 100, 'cli_OTHER_BOT');
+    // Foreign bot owns the on-disk file for OUR sessionId/triggerId (adversarial /
+    // sessionId collision). Seed directly because recordCompleted now refuses
+    // cross-owner overwrites fail-closed (#5550).
+    writeFileSync(
+      join(tempDir, 'async-triggers', `${sid}.json`),
+      JSON.stringify({
+        ownerLarkAppId: 'cli_OTHER_BOT',
+        latestTriggerId: first.triggerId!,
+        results: {
+          [first.triggerId!]: {
+            status: 'completed',
+            createdAt: 100,
+            completedAt: 100,
+            content: 'B answer',
+          },
+        },
+      }, null, 2),
+      'utf-8',
+    );
     ds.worker = null;
     convergeIdempotentAsyncTurnOnWorkerExit(ds, gen);
     // The foreign completed did NOT count as our completion: convergence attempted

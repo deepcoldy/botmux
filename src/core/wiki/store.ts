@@ -20,10 +20,17 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { withFileLockSync } from '../../utils/file-lock.js';
 import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.js';
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
+import {
+  inspectWikiOntologyLedger,
+  projectOntologyEntityForPrincipal,
+  type WikiOntologyReadPrincipal,
+} from './ontology.js';
 import { buildWikiTemplateBundle } from './templates.js';
 import {
+  countWikiLines,
   formatWikiStatusPrefix,
   truncateUtf8Bytes,
   WIKI_DIR_TO_PAGE_TYPE,
@@ -35,6 +42,7 @@ import {
   WIKI_PAGE_TYPES,
   WIKI_TEMPLATES,
   type RenderedWikiInboxNote,
+  type WikiBuildIndexResult,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type WikiInitResult,
@@ -222,6 +230,7 @@ function writeFileAtomicallyNoFollow(
   relPosixPath: string,
   content: string,
   overwrite: boolean,
+  beforeRename?: () => void,
 ): void {
   const parentRel = toPosix(dirname(relPosixPath));
   const parentAbs =
@@ -260,29 +269,31 @@ function writeFileAtomicallyNoFollow(
     constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollowFlag,
     0o644,
   );
+  let closeNeeded = true;
+  let published = false;
   try {
     writeFileSync(fd, content, 'utf8');
-  } catch (err) {
     closeSync(fd);
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup.
-    }
-    throw err;
-  }
-  closeSync(fd);
-
-  try {
+    closeNeeded = false;
     assertSafeTargetFile(canonicalRoot, relPosixPath, true);
+    beforeRename?.();
     renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup.
+    published = true;
+  } finally {
+    if (closeNeeded) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Preserve the original write/close failure.
+      }
     }
-    throw err;
+    if (!published) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort cleanup, including a close that reported failure after closing.
+      }
+    }
   }
 }
 
@@ -1027,4 +1038,551 @@ export function renderWikiL1Index(
   }
 
   return lines;
+}
+
+const SHARED_INDEX_LEDGER_PRINCIPAL: WikiOntologyReadPrincipal = {
+  maxClassification: 'internal',
+  scopes: [],
+};
+
+const L2_SECTION_LABELS: Readonly<Record<WikiPageType, string>> = {
+  entity: 'Entities',
+  topic: 'Topics',
+  decision: 'Decisions',
+  preference: 'Preferences',
+  pattern: 'Patterns',
+};
+
+function escapeMarkdownLinkLabel(text: string): string {
+  return sanitizeSingleLine(text).replace(/([\\[\]])/g, '\\$1');
+}
+
+function sanitizeNonLinkText(text: string): string {
+  return sanitizeSingleLine(text)
+    .replace(/`/g, "'")
+    .replace(/\]\(/g, '] (');
+}
+
+interface BuildIndexFormalPage {
+  relPath: string;
+  pageType: WikiPageType;
+  title: string;
+  summary: string;
+  status: WikiPageStatus;
+  supersededBy: string;
+  aliases: string[];
+}
+
+function parseOptionalAliasesRaw(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const cleaned = sanitizeSingleLine(item);
+    if (cleaned.length > 0) out.push(cleaned);
+  }
+  return out;
+}
+
+/** Encode each literal path segment for Gate 2/3's single decodeURIComponent
+ * pass. Parentheses need an explicit replacement because encodeURIComponent
+ * leaves them intact and bare Markdown destinations cannot safely contain them. */
+function encodeWikiIndexLinkPath(relPath: string): string {
+  return relPath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment).replace(/\(/g, '%28').replace(/\)/g, '%29'))
+    .join('/');
+}
+
+interface BuildWikiL1IndexOptions {
+  maxLines?: number;
+  maxBytes?: number;
+  maxFileBytes?: number;
+  title?: string;
+  write?: boolean;
+}
+
+class WikiBuildIndexConflictError extends Error {}
+
+interface WikiIndexGuard {
+  indexPath: string;
+  fd?: number;
+  before?: Buffer;
+  dev?: number;
+  ino?: number;
+}
+
+function readRegularFdFromStart(fd: number): Buffer {
+  const chunks: Buffer[] = [];
+  const scratch = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  for (;;) {
+    const read = readSync(fd, scratch, 0, scratch.length, offset);
+    if (read <= 0) break;
+    chunks.push(Buffer.from(scratch.subarray(0, read)));
+    offset += read;
+  }
+  return Buffer.concat(chunks);
+}
+
+function captureWikiIndexGuard(canonicalRoot: string): WikiIndexGuard {
+  const indexPath = join(canonicalRoot, 'index.md');
+  let fd: number;
+  try {
+    fd = openSync(indexPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { indexPath };
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error('Refusing to update non-regular wiki index.md');
+    return { indexPath, fd, before: readRegularFdFromStart(fd), dev: st.dev, ino: st.ino };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function closeWikiIndexGuard(guard: WikiIndexGuard): void {
+  if (guard.fd === undefined) return;
+  closeSync(guard.fd);
+  guard.fd = undefined;
+}
+
+function assertWikiIndexGuardUnchanged(guard: WikiIndexGuard): void {
+  if (guard.fd === undefined) {
+    if (tryLstat(guard.indexPath)) {
+      throw new WikiBuildIndexConflictError('index.md was created during build; refusing to overwrite it');
+    }
+    return;
+  }
+
+  let currentFd: number;
+  try {
+    currentFd = openSync(
+      guard.indexPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new WikiBuildIndexConflictError('index.md was removed during build; refusing to overwrite it');
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(currentFd);
+    const changed = st.dev !== guard.dev
+      || st.ino !== guard.ino
+      || !readRegularFdFromStart(currentFd).equals(guard.before!);
+    if (changed) {
+      throw new WikiBuildIndexConflictError('index.md changed during build; refusing to overwrite it');
+    }
+  } finally {
+    closeSync(currentFd);
+  }
+}
+
+/** Detect an in-place edit to the old inode even if it happened after the
+ * beforeRename path check but immediately before the actual rename. */
+function readWikiIndexInPlaceConflict(guard: WikiIndexGuard): Buffer | undefined {
+  if (guard.fd === undefined) return undefined;
+  const current = readRegularFdFromStart(guard.fd);
+  return current.equals(guard.before!) ? undefined : current;
+}
+
+function mergeBuildIndexErrors(...groups: ReadonlyArray<readonly string[] | undefined>): string[] {
+  const out = new Set<string>();
+  for (const group of groups) {
+    for (const error of group ?? []) out.add(error);
+  }
+  return [...out];
+}
+
+/**
+ * Deterministically compiles a three-section high-SNR `index.md` (Compiled Wiki v2 PR-3):
+ * 1. Private Aliases & Grounding (backtick refs; never creates duplicate Markdown links)
+ * 2. Active Commitments & Key Decisions (active decisions/patterns + unrestricted ledger invariants/scars)
+ * 3. L2 Domain Pages (exact 1:1 relative Markdown links satisfying Gate 2 bijection)
+ *
+ * Strictly enforces `<= maxLines` (hard cap 200) and `<= maxBytes` (hard cap 16 KiB).
+ * Ledger entities with `classification > internal` or non-empty `acl_scopes` are NEVER
+ * materialized into the shared `index.md`.
+ */
+function compileWikiL1IndexCandidate(
+  canonicalRoot: string,
+  opts: BuildWikiL1IndexOptions,
+): WikiBuildIndexResult {
+  const maxLines = resolveFiniteLimit(
+    opts?.maxLines,
+    WIKI_L1_DEFAULT_MAX_LINES,
+    WIKI_L1_HARD_MAX_LINES,
+  );
+  const maxBytes = resolveFiniteLimit(
+    opts?.maxBytes,
+    WIKI_L1_HARD_MAX_BYTES,
+    WIKI_L1_HARD_MAX_BYTES,
+  );
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
+
+  // Collect all formal pages deterministically
+  const formalPages: BuildIndexFormalPage[] = [];
+  for (const dirName of Object.values(WIKI_PAGE_DIRS)) {
+    const expectedType = WIKI_DIR_TO_PAGE_TYPE[dirName]!;
+    const dirAbs = join(canonicalRoot, dirName);
+    for (const file of collectSafeMarkdownUnder(dirAbs, canonicalRoot)) {
+      const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+      if (content === undefined) continue;
+      const parsed = parseWikiFrontmatter(content);
+      const fm = parsed.ok ? parsed.data : undefined;
+      const stem = basename(file.relPath, '.md');
+      const rawType = fm?.type;
+      const pageType: WikiPageType =
+        typeof rawType === 'string' && (WIKI_PAGE_TYPES as readonly string[]).includes(rawType)
+          ? (rawType as WikiPageType)
+          : expectedType;
+      const title = sanitizeSingleLine(fm?.title) || extractFirstHeading(parsed.body) || stem;
+      const summary = sanitizeSingleLine(fm?.summary) || title;
+      const status = parseOptionalStatus(fm?.status);
+      const supersededBy = status === 'superseded' ? sanitizeSingleLine(fm?.superseded_by) : '';
+      const aliases = parseOptionalAliasesRaw(fm?.aliases);
+      formalPages.push({
+        relPath: file.relPath,
+        pageType,
+        title,
+        summary,
+        status,
+        supersededBy,
+        aliases,
+      });
+    }
+  }
+
+  formalPages.sort((a, b) => {
+    const statusDiff = STATUS_RANK[a.status] - STATUS_RANK[b.status];
+    if (statusDiff !== 0) return statusDiff;
+    return compareAscii(a.relPath, b.relPath);
+  });
+
+  // Load optional ledger strictly filtered by SHARED_INDEX_LEDGER_PRINCIPAL (fail-closed on invalid security labels)
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
+  const ledger = inspectWikiOntologyLedger(canonicalRoot, {
+    formalPageSet,
+    ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+  });
+  const sharedLedgerEntities = ledger.present
+    ? ledger.entities
+        .map((e) => projectOntologyEntityForPrincipal(e, SHARED_INDEX_LEDGER_PRINCIPAL))
+        .filter((e): e is NonNullable<typeof e> => e !== null && e.status === 'active')
+        .sort((a, b) => compareAscii(a.id, b.id))
+    : [];
+
+  // Build Section 3 (mandatory L2 formal page 1:1 bijection links)
+  const headingTitle = sanitizeNonLinkText(opts?.title ?? '') || 'Compiled Wiki Index';
+  const headerLines = [
+    `# ${headingTitle}`,
+    '',
+    '> Read-only L1 index (`<= 200` lines / `<= 16 KiB`). Load L2 pages on demand.',
+  ];
+  if (ledger.present && sharedLedgerEntities.length > 0) {
+    headerLines.push(
+      `> Relational ontology active (\`ledger/\`: ${sharedLedgerEntities.length} shared entities; use \`botmux wiki graph <dir> <id|kw>\`).`,
+    );
+  }
+
+  const section3Lines: string[] = ['', '## L2 Domain Pages'];
+  for (const pageType of WIKI_PAGE_TYPES) {
+    const group = formalPages.filter((p) => p.pageType === pageType);
+    if (group.length === 0) continue;
+    section3Lines.push(`### ${L2_SECTION_LABELS[pageType]}`);
+    for (const page of group) {
+      const statusPrefix = formatWikiStatusPrefix(page.status, page.supersededBy);
+      const safeTitle = escapeMarkdownLinkLabel(page.title);
+      const safeSummary = sanitizeNonLinkText(`${statusPrefix}${page.summary}`);
+      const linkTarget = encodeWikiIndexLinkPath(page.relPath);
+      section3Lines.push(`- [${safeTitle}](${linkTarget}) — ${safeSummary}`);
+    }
+  }
+  if (formalPages.length === 0) {
+    section3Lines.push('- (no formal pages yet)');
+  }
+
+  // Candidate lines for Section 2 (Active Commitments & Key Decisions) — backtick refs only!
+  const commitmentCandidates: string[] = [];
+  for (const page of formalPages) {
+    if (page.status !== 'active') continue;
+    if (page.pageType !== 'decision' && page.pageType !== 'pattern') continue;
+    commitmentCandidates.push(
+      `- [${page.pageType}] **${sanitizeNonLinkText(page.title)}** (\`${page.relPath}\`) — ${sanitizeNonLinkText(page.summary)}`,
+    );
+  }
+  for (const entity of sharedLedgerEntities) {
+    if (entity.type !== 'decision' && entity.type !== 'invariant' && entity.type !== 'scar') continue;
+    const detail = entity.fact ? sanitizeNonLinkText(entity.fact) : sanitizeNonLinkText(entity.title);
+    commitmentCandidates.push(
+      `- [${entity.type}] **${sanitizeNonLinkText(entity.title)}** (\`${entity.id}\`) — ${detail}`,
+    );
+  }
+
+  // Candidate lines for Section 1 (Private Aliases & Grounding Dictionary) — backtick refs only!
+  const aliasCandidates: string[] = [];
+  const seenAliasKeys = new Set<string>();
+  for (const page of formalPages) {
+    if (page.status !== 'active') continue;
+    for (const alias of page.aliases) {
+      const key = alias.toLowerCase();
+      if (seenAliasKeys.has(key)) continue;
+      seenAliasKeys.add(key);
+      aliasCandidates.push(
+        `- \`${sanitizeNonLinkText(alias)}\` -> ${sanitizeNonLinkText(page.title)} (\`${page.relPath}\`)`,
+      );
+    }
+  }
+  for (const entity of sharedLedgerEntities) {
+    for (const alias of entity.aliases) {
+      const key = alias.toLowerCase();
+      if (seenAliasKeys.has(key)) continue;
+      seenAliasKeys.add(key);
+      const ref = entity.page ? `\`${entity.id}\`, \`${entity.page}\`` : `\`${entity.id}\``;
+      aliasCandidates.push(
+        `- \`${sanitizeNonLinkText(alias)}\` -> ${sanitizeNonLinkText(entity.title)} (${ref})`,
+      );
+    }
+  }
+
+  // Budget packing: reserve Header + Section 3 first so Gate 2 bijection is preserved,
+  // then allocate remaining line & UTF-8 byte budget to Section 2 and Section 1.
+  const baseLines = [...headerLines, ...section3Lines];
+  const byteSizeOfLines = (arr: readonly string[]): number =>
+    Buffer.byteLength(`${arr.join('\n')}\n`, 'utf8');
+
+  let truncated = false;
+  const chosenCommitments: string[] = [];
+  const chosenAliases: string[] = [];
+
+  const canFit = (aliases: readonly string[], commitments: readonly string[]): boolean => {
+    const assembled: string[] = [...headerLines];
+    if (aliases.length > 0) {
+      assembled.push('', '## Private Aliases & Grounding', ...aliases);
+    }
+    if (commitments.length > 0) {
+      assembled.push('', '## Active Commitments & Key Decisions', ...commitments);
+    }
+    assembled.push(...section3Lines);
+    return assembled.length <= maxLines && byteSizeOfLines(assembled) <= maxBytes;
+  };
+
+  const baseBytes = byteSizeOfLines(baseLines);
+  const section3Fits = baseLines.length <= maxLines && baseBytes <= maxBytes;
+
+  if (section3Fits) {
+    for (const line of commitmentCandidates) {
+      if (canFit(chosenAliases, [...chosenCommitments, line])) {
+        chosenCommitments.push(line);
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+    for (const line of aliasCandidates) {
+      if (canFit([...chosenAliases, line], chosenCommitments)) {
+        chosenAliases.push(line);
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+  }
+
+  let finalLines: string[] = [...headerLines];
+  if (chosenAliases.length > 0) {
+    finalLines.push('', '## Private Aliases & Grounding', ...chosenAliases);
+  }
+  if (chosenCommitments.length > 0) {
+    finalLines.push('', '## Active Commitments & Key Decisions', ...chosenCommitments);
+  }
+  finalLines.push(...section3Lines);
+
+  if (finalLines.length > maxLines) {
+    finalLines = finalLines.slice(0, maxLines);
+    truncated = true;
+  }
+
+  let markdown = `${finalLines.join('\n')}\n`;
+  if (Buffer.byteLength(markdown, 'utf8') > maxBytes) {
+    const clipped = truncateUtf8Bytes(markdown, Math.max(1, maxBytes - 1));
+    markdown = clipped.text.endsWith('\n') ? clipped.text : `${clipped.text}\n`;
+    truncated = true;
+  }
+
+  const errors: string[] = [];
+  if (ledger.present && ledger.errors.length > 0) {
+    errors.push(
+      `Cannot publish index.md while Gate 6 relational ontology validation has ${ledger.errors.length} error(s):`,
+      ...ledger.errors.map((issue) => issue.message),
+    );
+  }
+
+  const indexPath = join(canonicalRoot, 'index.md');
+  let lint: ReturnType<typeof lintCompiledWiki> | undefined;
+  if (opts.write === true) {
+    if (!section3Fits) {
+      errors.push(
+        `L1 index capacity exceeded: ${formalPages.length} formal page(s) require ${baseLines.length} lines and ${baseBytes} bytes for Section 3 (budget: ${maxLines} lines / ${maxBytes} bytes). Existing index.md was preserved to protect Gate 2 bijection.`,
+      );
+    }
+
+    // Validate the exact in-memory candidate before publication. This covers
+    // Gate 4/5 on the new Markdown itself as well as every existing Markdown
+    // and ledger YAML file, so a rejected candidate never reaches index.md.
+    lint = lintCompiledWiki(canonicalRoot, {
+      ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+      indexContentOverride: markdown,
+    });
+    const seenErrors = new Set(errors);
+    for (const error of lint.errors) {
+      if (seenErrors.has(error)) continue;
+      seenErrors.add(error);
+      errors.push(error);
+    }
+  }
+
+  return {
+    root: canonicalRoot,
+    indexPath,
+    markdown,
+    lines: countWikiLines(markdown),
+    bytes: Buffer.byteLength(markdown, 'utf8'),
+    formalPages: formalPages.length,
+    aliasEntries: chosenAliases.length,
+    commitmentEntries: chosenCommitments.length,
+    ledgerEntities: sharedLedgerEntities.length,
+    truncated,
+    written: false,
+    ...(errors.length > 0 ? { errors } : {}),
+    ...(lint ? { lint } : {}),
+  };
+}
+
+export function buildWikiL1IndexMarkdown(
+  wikiDir: string,
+  opts?: BuildWikiL1IndexOptions,
+): WikiBuildIndexResult {
+  const canonicalRoot = ensureSafeWikiRootDir(wikiDir, false);
+  if (!canonicalRoot) {
+    throw new Error(`Wiki directory does not exist: ${resolve(wikiDir)}`);
+  }
+  if (opts?.write !== true) {
+    return compileWikiL1IndexCandidate(canonicalRoot, opts ?? {});
+  }
+
+  const lintActualIndex = (): ReturnType<typeof lintCompiledWiki> => lintCompiledWiki(
+    canonicalRoot,
+    opts?.maxFileBytes !== undefined ? { maxFileBytes: opts.maxFileBytes } : undefined,
+  );
+
+  // Serialize cooperating writers, then re-check everything after publication.
+  // A failed post-write lint triggers one fresh collect/preflight attempt rather
+  // than returning a stale candidate with a false success report.
+  return withFileLockSync(join(canonicalRoot, '.botmux-build-index'), () => {
+    let originalIndex: WikiIndexGuard | undefined;
+    let lastPublished: Buffer | undefined;
+    let lastFailure: WikiBuildIndexResult | undefined;
+
+    const failureResult = (
+      candidate: WikiBuildIndexResult,
+      lint: ReturnType<typeof lintCompiledWiki>,
+      errors: readonly string[] = [],
+    ): WikiBuildIndexResult => ({
+      ...candidate,
+      written: false,
+      errors: mergeBuildIndexErrors(candidate.errors, errors, lint.errors),
+      lint,
+    });
+
+    const rollbackPublishedCandidate = (failure: WikiBuildIndexResult): WikiBuildIndexResult => {
+      const currentGuard = captureWikiIndexGuard(canonicalRoot);
+      let current: Buffer | undefined;
+      try {
+        current = currentGuard.before;
+      } finally {
+        closeWikiIndexGuard(currentGuard);
+      }
+
+      const rollbackErrors: string[] = [];
+      if (lastPublished !== undefined && current?.equals(lastPublished) === true) {
+        if (originalIndex?.before !== undefined) {
+          writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', originalIndex.before.toString('utf8'), true);
+        } else {
+          unlinkSync(join(canonicalRoot, 'index.md'));
+        }
+      } else {
+        rollbackErrors.push('index.md changed externally during build; left the newer version untouched');
+      }
+      const finalLint = lintActualIndex();
+      return failureResult(failure, finalLint, rollbackErrors);
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const candidate = compileWikiL1IndexCandidate(canonicalRoot, opts ?? {});
+      if ((candidate.errors?.length ?? 0) > 0 || candidate.lint?.ok !== true) {
+        return lastFailure ? rollbackPublishedCandidate(candidate) : candidate;
+      }
+
+      const guard = captureWikiIndexGuard(canonicalRoot);
+      if (!originalIndex) {
+        originalIndex = {
+          indexPath: guard.indexPath,
+          before: guard.before,
+          dev: guard.dev,
+          ino: guard.ino,
+        };
+      }
+      try {
+        writeFileAtomicallyNoFollow(
+          canonicalRoot,
+          'index.md',
+          candidate.markdown,
+          true,
+          () => assertWikiIndexGuardUnchanged(guard),
+        );
+        const inPlaceConflict = readWikiIndexInPlaceConflict(guard);
+        if (inPlaceConflict !== undefined) {
+          // The old inode changed after the path check but before rename. Keep
+          // the human version rather than silently overwriting it.
+          writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', inPlaceConflict.toString('utf8'), true);
+          const lint = lintActualIndex();
+          return failureResult(
+            candidate,
+            lint,
+            ['index.md changed during publication; preserved the externally edited version'],
+          );
+        }
+      } catch (error) {
+        if (error instanceof WikiBuildIndexConflictError) {
+          return failureResult(candidate, lintActualIndex(), [error.message]);
+        }
+        throw error;
+      } finally {
+        closeWikiIndexGuard(guard);
+      }
+
+      lastPublished = Buffer.from(candidate.markdown, 'utf8');
+      const finalLint = lintActualIndex();
+      if (finalLint.ok) {
+        const success = { ...candidate, written: true, lint: finalLint };
+        delete success.errors;
+        return success;
+      }
+      lastFailure = failureResult(
+        candidate,
+        finalLint,
+        ['index inputs changed during publication; retrying with freshly collected inputs'],
+      );
+    }
+
+    return rollbackPublishedCandidate(lastFailure!);
+  });
 }

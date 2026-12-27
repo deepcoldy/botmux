@@ -1,12 +1,19 @@
-import { getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
+import { effectiveBotDisplayName, getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
 import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../core/lark-tool-platform-credential.js';
 import { platformAuthorizeUrl } from '../core/platform-credential-source.js';
 import { askPlatformToAuthorize } from '../core/platform-authorization-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../core/refusal-reasons.js';
+import { AuthLinkWriteCancelledError, authLinkButtonCard } from '../core/auth-link-delivery.js';
+import {
+  deliverUserAuthorizationCard,
+  registerUserAuthorizationCardRecoveryHandler,
+  type UserAuthorizationCardRecoveryBinding,
+} from '../core/user-authorization-card.js';
 import { larkGet } from '../im/lark/lark-get.js';
-import { chatAppLink, larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+import { chatAppLink, larkHosts, normalizeBrand, type Brand } from '../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage } from '../im/lark/client.js';
-import { resolveUserToken, generateAuthUrl } from '../utils/user-token.js';
+import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
+import { resolveUserToken, generateAuthUrl, trackAuthorizationCodeRequest, type UserAuthorizationRequest } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
 import { localeForBot, t } from '../i18n/index.js';
 import { FOLLOW_SCOPES } from './owner-group-follow-policy.js';
@@ -42,7 +49,7 @@ const RATE_LIMIT_BACKOFF_MS = [500, 1_500] as const;
 const OWNER_FOLLOW_CHAT_SORT_TYPE = 'ByCreateTimeAsc' as const;
 
 /** Internal cancellation: the follower releases, rather than retains, its notice claim. */
-class OwnerGroupFollowNotificationCancelled extends Error {}
+class OwnerGroupFollowNotificationCancelled extends AuthLinkWriteCancelledError {}
 
 function apiData(json: any, status = 200): any {
   if (status >= 200 && status < 300 && json?.code === 0) return json.data;
@@ -237,6 +244,183 @@ export async function callOwnerFollowApi(
   return json;
 }
 
+const OWNER_GROUP_FOLLOW_CARD_RECOVERY_KIND = 'owner-group-follow-v1';
+
+interface OwnerGroupFollowRecoveryOrigin {
+  brand: Brand;
+  /** Exact credential policy at issuance; any edit invalidates the old card. */
+  policyKey: string;
+}
+
+interface OwnerGroupFollowRuntimeRegistryEntry {
+  wake(): Promise<void>;
+}
+
+const ownerGroupFollowRuntimes = new Map<string, OwnerGroupFollowRuntimeRegistryEntry>();
+
+function ownerGroupFollowPolicyKey(triggerUserAuth: unknown): string {
+  return JSON.stringify(triggerUserAuth) ?? 'undefined';
+}
+
+function ownerGroupFollowRecoveryOrigin(value: unknown): OwnerGroupFollowRecoveryOrigin | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (!Object.keys(candidate).every(key => ['brand', 'policyKey'].includes(key))) return null;
+  if (candidate.brand !== 'feishu' && candidate.brand !== 'lark') return null;
+  if (typeof candidate.policyKey !== 'string' || candidate.policyKey.length > 16_384) return null;
+  return { brand: candidate.brand, policyKey: candidate.policyKey };
+}
+
+function ownerGroupFollowOriginCurrent(
+  appId: string,
+  ownerOpenId: string,
+  origin: OwnerGroupFollowRecoveryOrigin,
+): boolean {
+  try {
+    const cfg = getBot(appId).config;
+    return cfg.larkAppId === appId && getOwnerOpenId(appId) === ownerOpenId
+      && cfg.ownerGroupFollow?.enabled === true && !cfg.apiOnly
+      && botAppUserOAuthConfigured(cfg) && boundLarkPlatformPolicy(cfg) !== 'platform-only'
+      && normalizeBrand(cfg.brand) === origin.brand
+      && ownerGroupFollowPolicyKey(cfg.triggerUserAuth) === origin.policyKey;
+  } catch {
+    return false;
+  }
+}
+
+function ownerGroupFollowRecoveryCurrent(binding: UserAuthorizationCardRecoveryBinding): boolean {
+  const origin = ownerGroupFollowRecoveryOrigin(binding.recovery.payload);
+  return !!origin && ownerGroupFollowOriginCurrent(binding.appId, binding.openId, origin);
+}
+
+function issueOwnerGroupFollowAuthorization(
+  appId: string,
+  ownerOpenId: string,
+  origin: OwnerGroupFollowRecoveryOrigin,
+  isCurrent: () => boolean,
+): UserAuthorizationRequest {
+  if (!isCurrent() || !ownerGroupFollowOriginCurrent(appId, ownerOpenId, origin)) {
+    throw new Error('owner_group_follow_authorization_origin_changed');
+  }
+  const cfg = getBot(appId).config;
+  syncHostedOAuthTransport(cfg);
+  const { authUrl, state } = generateAuthUrl(
+    appId, cfg.larkAppSecret, normalizeBrand(cfg.brand), [...FOLLOW_SCOPES], ownerOpenId,
+    cfg.openApiBaseUrl, cfg.clientAssertion,
+  );
+  return trackAuthorizationCodeRequest({
+    appId,
+    appSecret: cfg.larkAppSecret,
+    brand: normalizeBrand(cfg.brand),
+    openId: ownerOpenId,
+    state,
+    authUrl,
+    isCurrent: () => isCurrent() && ownerGroupFollowOriginCurrent(appId, ownerOpenId, origin),
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+}
+
+function resumeOwnerGroupFollowAuthorization(
+  binding: UserAuthorizationCardRecoveryBinding,
+): UserAuthorizationRequest {
+  if (!ownerGroupFollowRecoveryCurrent(binding)) throw new Error('owner_group_follow_authorization_origin_changed');
+  const cfg = getBot(binding.appId).config;
+  syncHostedOAuthTransport(cfg);
+  return trackAuthorizationCodeRequest({
+    appId: binding.appId,
+    appSecret: cfg.larkAppSecret,
+    brand: normalizeBrand(cfg.brand),
+    openId: binding.openId,
+    state: binding.state,
+    authUrl: binding.authUrl,
+    scopes: binding.scopes,
+    expiresAt: binding.expiresAt,
+    isCurrent: () => ownerGroupFollowRecoveryCurrent(binding),
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+}
+
+registerUserAuthorizationCardRecoveryHandler(OWNER_GROUP_FOLLOW_CARD_RECOVERY_KIND, {
+  isCurrent: ownerGroupFollowRecoveryCurrent,
+  resume: resumeOwnerGroupFollowAuthorization,
+  restart: async binding => {
+    const origin = ownerGroupFollowRecoveryOrigin(binding.recovery.payload);
+    if (!origin || !ownerGroupFollowRecoveryCurrent(binding)) {
+      throw new Error('owner_group_follow_authorization_origin_changed');
+    }
+    return issueOwnerGroupFollowAuthorization(
+      binding.appId, binding.openId, origin, () => ownerGroupFollowRecoveryCurrent(binding),
+    );
+  },
+  completed: async binding => {
+    if (!ownerGroupFollowRecoveryCurrent(binding)) return false;
+    // Startup restores cards before starting this service. In that window the
+    // service's existing immediate start tick is the continuation; an online
+    // completion instead wakes the currently registered live follower.
+    await ownerGroupFollowRuntimes.get(binding.appId)?.wake();
+    return ownerGroupFollowRecoveryCurrent(binding);
+  },
+});
+
+function ownerGroupFollowCardFailure(error: unknown): string {
+  const rawName = error instanceof Error ? error.name : '';
+  const name = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(rawName) ? rawName : 'Error';
+  const candidate = (error as any)?.response?.data?.code ?? (error as any)?.code;
+  return Number.isSafeInteger(candidate) ? `${name} (code ${candidate})` : name;
+}
+
+async function deliverLocalOwnerGroupFollowAuthorization(input: {
+  appId: string;
+  ownerOpenId: string;
+  origin: OwnerGroupFollowRecoveryOrigin;
+  notice: string;
+  isCurrent: () => boolean;
+  beforeWrite: () => void;
+}): Promise<'delivered' | 'fallback' | 'cancelled' | 'unknown'> {
+  if (!botAppUserOAuthConfigured(getBot(input.appId).config)) return 'fallback';
+  let providerWriteStarted = false;
+  const beforeWrite = () => {
+    input.beforeWrite();
+    // Once this fence succeeds, a later transport error or stop cannot prove
+    // that Feishu did not accept the card. Preserve the notice dedup claim.
+    providerWriteStarted = true;
+  };
+  try {
+    const authorization = issueOwnerGroupFollowAuthorization(
+      input.appId, input.ownerOpenId, input.origin, input.isCurrent,
+    );
+    const result = await deliverUserAuthorizationCard({
+      appId: input.appId,
+      botName: effectiveBotDisplayName(getBot(input.appId)),
+      openId: input.ownerOpenId,
+      locale: localeForBot(input.appId),
+      notice: input.notice,
+      privateChat: true,
+      authorization,
+      replyText: async () => undefined,
+      replyCard: card => sendUserMessage(
+        input.appId, input.ownerOpenId, card, 'interactive', undefined, undefined,
+        { beforeWrite },
+      ),
+      isCurrent: input.isCurrent,
+      beforeWrite,
+      recovery: { kind: OWNER_GROUP_FOLLOW_CARD_RECOVERY_KIND, payload: { ...input.origin } },
+    });
+    if (result.delivery === 'cancelled_before_write') return providerWriteStarted ? 'unknown' : 'cancelled';
+    if (['inline', 'dm', 'ephemeral', 'platform_dm'].includes(result.delivery)) return 'delivered';
+    if (!input.isCurrent()) return providerWriteStarted ? 'unknown' : 'cancelled';
+    logger.warn(`[owner-group-follow:${input.appId}] local authorization card was not delivered: ${result.delivery}`);
+    return 'fallback';
+  } catch (error) {
+    if (providerWriteStarted) return 'unknown';
+    if (error instanceof OwnerGroupFollowNotificationCancelled || !input.isCurrent()) return 'cancelled';
+    logger.warn(`[owner-group-follow:${input.appId}] local authorization card failed: ${ownerGroupFollowCardFailure(error)}`);
+    return 'fallback';
+  }
+}
+
 /** A daemon-owned personal feature, independent of any CLI turn or credential env. */
 export function startOwnerGroupFollow(appId: string, dataDir: string): { stop(): void } {
   let stopped = false;
@@ -334,11 +518,21 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     },
     notify: async (ownerOpenId, chatId, issue, current) => {
       const cfg = getBot(appId).config;
-      const policyKey = JSON.stringify(cfg.triggerUserAuth);
+      const policyKey = ownerGroupFollowPolicyKey(cfg.triggerUserAuth);
+      const origin: OwnerGroupFollowRecoveryOrigin = { brand: normalizeBrand(cfg.brand), policyKey };
       const currentOwner = () => !stopped && current() && getOwnerOpenId(appId) === ownerOpenId
         && getBot(appId).config.ownerGroupFollow?.enabled === true && !getBot(appId).config.apiOnly;
       const platformAllowed = () => boundLarkPlatformPolicy(getBot(appId).config) !== 'off'
-        && JSON.stringify(getBot(appId).config.triggerUserAuth) === policyKey;
+        && ownerGroupFollowPolicyKey(getBot(appId).config.triggerUserAuth) === policyKey;
+      const localCardCurrent = () => currentOwner() && ownerGroupFollowOriginCurrent(appId, ownerOpenId, origin);
+      const beforeWrite = () => {
+        if (!currentOwner() || (issue?.authorizationSource === 'platform' && !platformAllowed())) {
+          throw new OwnerGroupFollowNotificationCancelled();
+        }
+      };
+      const beforeLocalCardWrite = () => {
+        if (!localCardCurrent()) throw new OwnerGroupFollowNotificationCancelled();
+      };
       if (!currentOwner()) return false;
       if (issue?.authorizationSource === 'platform' && !platformAllowed()) return false;
       let platformNotice: string | undefined;
@@ -350,25 +544,48 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
           case 'ready': platformNotice = '平台确认你的授权已可用，自动跟随会在下一次检查时继续。'; break;
           case 'legacy': {
             const page = issue.authorizeUrl ?? platformAuthorizeUrl();
-            platformNotice = page
-              ? `当前平台使用旧授权接口，请打开授权入口补齐群操作授权：\n${platformIncrementalAuthorizeUrl(page, FOLLOW_SCOPES)}\n完成后后台会继续检查。`
-              : '当前平台使用旧授权接口，但没有可用的授权入口，请联系平台维护者。';
+            if (!page) {
+              platformNotice = '当前平台使用旧授权接口，但没有可用的授权入口，请联系平台维护者。';
+              break;
+            }
+            let legacyUrl = page;
+            try { legacyUrl = platformIncrementalAuthorizeUrl(page, FOLLOW_SCOPES); } catch { /* card validation below also fails closed */ }
+            platformNotice = `当前平台使用旧授权接口，请打开授权入口补齐群操作授权：\n${legacyUrl}\n完成后后台会继续检查。`;
+            try {
+              const loc = localeForBot(appId);
+              const card = authLinkButtonCard({
+                title: t('auth_link.action_required_title', undefined, loc),
+                text: t('owner_group_follow.auth_notice', undefined, loc),
+                url: legacyUrl,
+                buttonText: t('auth_link.platform_action_button', undefined, loc),
+              });
+              await sendUserMessage(appId, ownerOpenId, card, 'interactive', undefined, undefined, { beforeWrite });
+              return true;
+            } catch (error) {
+              if (error instanceof OwnerGroupFollowNotificationCancelled || !currentOwner() || !platformAllowed()) return false;
+              logger.warn(`[owner-group-follow:${appId}] legacy platform authorization card failed: ${ownerGroupFollowCardFailure(error)}`);
+            }
             break;
           }
           case 'undeliverable': platformNotice = '平台未能把授权卡片送达你，自动跟随暂时暂停。请检查平台机器人的可用范围或联系平台维护者。'; break;
           case 'request_cap': platformNotice = '平台今天的授权卡片请求已达上限，本次没有发送卡片。自动跟随暂时暂停，稍后会再检查。'; break;
           case 'scope_not_enabled': {
             const rejected = requested.notEnabledScopes.join(' ');
-            if (boundLarkPlatformPolicy(cfg) === 'prefer-bot-app' && botAppUserOAuthConfigured(cfg)) {
-              try {
-                const { authUrl } = generateAuthUrl(
-                  appId, cfg.larkAppSecret, normalizeBrand(cfg.brand), [...FOLLOW_SCOPES], ownerOpenId, cfg.openApiBaseUrl, cfg.clientAssertion,
-                );
-                platformNotice = `${t('auth_link.scope_fallback_notice', { scopes: rejected }, localeForBot(appId))}\n${authUrl}`;
+            if (boundLarkPlatformPolicy(cfg) === 'prefer-bot-app') {
+              const loc = localeForBot(appId);
+              const delivered = await deliverLocalOwnerGroupFollowAuthorization({
+                appId,
+                ownerOpenId,
+                origin,
+                notice: `${t('auth_link.scope_fallback_notice', { scopes: rejected }, loc)}\n${t('owner_group_follow.auth_notice', undefined, loc)}`,
+                isCurrent: localCardCurrent,
+                beforeWrite: beforeLocalCardWrite,
+              });
+              if (delivered === 'cancelled') return false;
+              if (delivered === 'unknown') return true;
+              if (delivered === 'delivered') {
                 logger.info(`[owner-group-follow:${appId}] using bot-app OAuth after platform rejected scopes: ${rejected}`);
-                break;
-              } catch (error) {
-                logger.warn(`[owner-group-follow:${appId}] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
+                return true;
               }
             }
             const key = boundLarkPlatformPolicy(cfg) === 'platform-only'
@@ -388,15 +605,24 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
         : chatId
         ? `自动跟随未能把机器人加进这个群：\n${chatAppLink(chatId, normalizeBrand(cfg.brand))}\n请检查你是否有邀请权限，以及该群是否允许此机器人加入。自动重试已停止。`
         : '自动跟随新群已开启，但缺少可用的用户授权或群权限。请为本机器人授权 im:chat:read、im:chat.members:write_only 和 offline_access（也可使用已有 im:chat 授权），完成授权后后台会继续检查。首次成功检查只记录已有群。');
+      if (!platformNotice && !chatId && issue?.authorizationSource !== 'platform'
+        && !(issue?.authorizationSource === 'bot' && issue.guidance)) {
+        const delivered = await deliverLocalOwnerGroupFollowAuthorization({
+          appId,
+          ownerOpenId,
+          origin,
+          notice: t('owner_group_follow.auth_notice', undefined, localeForBot(appId)),
+          isCurrent: localCardCurrent,
+          beforeWrite: beforeLocalCardWrite,
+        });
+        if (delivered === 'cancelled') return false;
+        if (delivered === 'delivered' || delivered === 'unknown') return true;
+      }
       try {
         await sendUserMessage(appId, ownerOpenId, content, 'text', undefined, undefined, {
           // The gate can queue or retry after this notify() was validated.
           // Recheck immediately before every provider write as well.
-          beforeWrite: () => {
-            if (!currentOwner() || (issue?.authorizationSource === 'platform' && !platformAllowed())) {
-              throw new OwnerGroupFollowNotificationCancelled();
-            }
-          },
+          beforeWrite,
         });
         return true;
       } catch (error) {
@@ -407,9 +633,18 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     log: message => logger.warn(`[owner-group-follow:${appId}] ${message}`),
   });
   const tick = () => { void follower.tick().catch(() => logger.warn(`[owner-group-follow:${appId}] journal or configuration unavailable`)); };
+  const runtimeEntry: OwnerGroupFollowRuntimeRegistryEntry = { wake: () => follower.wake() };
+  ownerGroupFollowRuntimes.set(appId, runtimeEntry);
   // A cheap config check allows hot enable/disable; disabled bots make no API calls.
   const timer = setInterval(tick, 5_000);
   timer.unref?.();
   tick();
-  return { stop() { stopped = true; clearInterval(timer); follower.stop(); } };
+  return {
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+      follower.stop();
+      if (ownerGroupFollowRuntimes.get(appId) === runtimeEntry) ownerGroupFollowRuntimes.delete(appId);
+    },
+  };
 }

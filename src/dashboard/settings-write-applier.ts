@@ -75,6 +75,7 @@ import {
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from '../core/personal-substitute-config.js';
+import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 /**
@@ -160,7 +161,7 @@ export interface ResolvedDashboardSettingsView {
      *  alert can't be delivered — the UI surfaces this). */
     targetDaemonOnline?: boolean;
   };
-  personalSubstitute?: Omit<import('../global-config.js').PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+  personalSubstitute?: { revision?: string } & Omit<import('../global-config.js').PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
     targetBotAppId: string | null;
     botOptions?: Array<{
       larkAppId: string;
@@ -1089,11 +1090,14 @@ export async function applySettingsWrite(
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
-    const incoming = raw as Record<string, unknown>;
+    const { revision, ...incoming } = raw as Record<string, unknown>;
+    // Deleting a window silently opens automatic replies all day. Require an explicit switch.
+    if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
     // still dropped by strict normalization; unknown keys already on disk survive.
     const apply = (current: unknown): Record<string, unknown> => {
+      checkPersonalSubstituteRevision(current, revision, incoming);
       const currentBlock = mutableConfigBlock(current);
       const merged: Record<string, unknown> = {
         ...currentBlock,

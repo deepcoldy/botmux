@@ -37,8 +37,13 @@ export function parseFleetState(raw: unknown): FleetState | null {
       startedAt: typeof q.startedAt === 'string' ? q.startedAt : null,
       // Optional fields are a WHITELIST — every new FleetProcState field must
       // round-trip here or it disappears on the next read.
+      ...(q.entry === 'daemon' || q.entry === 'dashboard' || q.entry === 'topic-indexer' ? { entry: q.entry } : {}),
+      ...(typeof q.external === 'boolean'
+        ? { external: q.external }
+        : (q.external && typeof q.external === 'object' ? { external: true } : {})),
       ...(typeof q.configHash === 'string' ? { configHash: q.configHash } : {}),
       ...(typeof q.processStart === 'string' ? { processStart: q.processStart } : {}),
+      ...(typeof q.pidNamespace === 'string' ? { pidNamespace: q.pidNamespace } : {}),
       ...(typeof q.startCommandId === 'string' ? { startCommandId: q.startCommandId } : {}),
     });
   }

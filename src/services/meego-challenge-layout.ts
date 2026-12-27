@@ -14,6 +14,22 @@ export function meegoChallengePath(home: string, tenant?: string): string {
   return join(home, tenant ? `${MEEGO_CHALLENGE_FILE}-${tenant}` : MEEGO_CHALLENGE_FILE);
 }
 
+export const MEEGO_NOT_SAVED_FILE = '.botmux-meego-not-saved';
+export const MEEGO_INTERRUPTED_FILE = '.botmux-meego-interrupted';
+export const MEEGO_GENERATION_FILE = '.botmux-meego-retry-generation';
+
+export function meegoNotSavedPath(home: string, tenant?: string): string {
+  return join(home, tenant ? `${MEEGO_NOT_SAVED_FILE}-${tenant}` : MEEGO_NOT_SAVED_FILE);
+}
+
+export function meegoInterruptedPath(home: string, tenant?: string): string {
+  return join(home, tenant ? `${MEEGO_INTERRUPTED_FILE}-${tenant}` : MEEGO_INTERRUPTED_FILE);
+}
+
+export function meegoGenerationPath(home: string, tenant?: string): string {
+  return join(home, tenant ? `${MEEGO_GENERATION_FILE}-${tenant}` : MEEGO_GENERATION_FILE);
+}
+
 export interface LiveChallengeFile {
   /** Exact JSON document, including delivery/consent fences unknown to migration. */
   raw: string;

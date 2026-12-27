@@ -390,6 +390,29 @@ describe('botmux ask — CLI boundary', () => {
     } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
   });
 
+  it('non-JSON output cannot carry custom text: only an empty line plus a --json pointer on stderr', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'ask-custom-nonjson-cli-')); tempDirs.push(dataDir);
+    const requests: Record<string, unknown>[] = [];
+    const server = createServer(async (req, res) => {
+      if (!isAskPost(req)) { req.resume(); res.writeHead(404).end(); return; }
+      const body = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true });
+      requests.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ kind: 'answered', answers: [[]], customAnswers: ['改用隔离环境'], by: 'human', comment: null, timedOut: false }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      mkdirSync(join(dataDir, 'dashboard-daemons'));
+      writeFileSync(join(dataDir, 'dashboard-daemons/cli_test.json'), JSON.stringify({ larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now() }));
+      const out = await runAsk(dataDir, ['ask', 'buttons', '--options', 'yes=Yes,no=No', 'Continue?']);
+      expect(out.status).toBe(0);
+      expect(out.stdout).toBe('\n');
+      expect(out.stdout).not.toContain('改用隔离环境');
+      expect(out.stderr).toContain('--json');
+      expect(requests.some(r => r.acknowledge === true), 'the answer is still acknowledged after delivery').toBe(true);
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+  });
+
   it('emits a note written next to ticked options as `notes` in JSON stdout, keeping the option keys in `answers`', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'ask-notes-cli-')); tempDirs.push(dataDir);
     const server = createServer(async (req, res) => {

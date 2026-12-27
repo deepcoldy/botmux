@@ -1,8 +1,8 @@
 /** Model IDs safe to pass as a single argument to the interactive /model command. */
-export const MODEL_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+export const MODEL_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
 
 /** Bot defaults are launch arguments, so they may also carry a #variant suffix. */
-export const DEFAULT_MODEL_VALUE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}(?:#[A-Za-z0-9._-]{1,32})?$/;
+export const DEFAULT_MODEL_VALUE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}(?:#[A-Za-z0-9._-]{1,32})?$/;
 
 const MAX_CUSTOM_MODELS = 50;
 

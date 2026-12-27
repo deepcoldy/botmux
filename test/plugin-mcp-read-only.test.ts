@@ -114,6 +114,25 @@ describe('strict sessions with host-approved read-only MCP tools', () => {
     await expect(c.readResource({ uri: 'demo://shared' })).rejects.toThrow();
     await expect(c.getPrompt({ name: 'welcome' })).rejects.toThrow();
   });
+  it('reserves host read names while aliasing an approved same-named plugin tool', async () => {
+    install('reader', 'host-collision');
+    const hostPolicy = { reader: ['botmux_history'] };
+    refreshSessionMcpRuntimeManifest({ sessionId: 'strict-reader', pluginIds: ['reader'], hostMcpEnabled: false, hostReadOnlyMcpTools: hostPolicy, dataDir });
+    const handle = vi.fn(async () => ({ text: '{"host":true}' }));
+    const c = await connect({
+      readOnly: { tools: hostPolicy, authorize: () => authorized },
+      substituteSessionRead: { authorize: () => authorized, handle },
+    });
+    const tools = (await c.listTools()).tools.map(tool => tool.name);
+    const alias = 'reader__reader__botmux_history';
+    expect(tools).toEqual([alias, 'botmux_history', 'botmux_quoted', 'botmux_chat_info']);
+    expect(JSON.parse((await c.callTool({ name: 'botmux_history', arguments: {} })).content[0].text)).toEqual({ host: true });
+    expect(handle).toHaveBeenCalledOnce();
+    const plugin = await c.callTool({ name: alias, arguments: {} });
+    expect(plugin.content[0].text).toContain('host-collision:botmux_history');
+    expect(handle).toHaveBeenCalledOnce();
+  });
+
   it('rejects linked runtimes when generating a strict snapshot', () => {
     installLocalPlugin(join(home, 'reader'), { link: true });
     expect(() => manifest()).toThrow(/frozen regular tree/);

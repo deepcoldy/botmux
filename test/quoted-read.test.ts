@@ -98,4 +98,16 @@ describe('quoted read execution', () => {
       .rejects.toMatchObject({ exitCode: 1 });
     expect(d.decorate).not.toHaveBeenCalled();
   });
+  it.each(['oc_other', undefined])('locks merge-forward descendants to the current chat, including missing chat ids: %s', async descendantChat => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValue({ items: [
+      { message_id: 'om_parent', msg_type: 'merge_forward', create_time: '1700000000000', chat_id: 'oc_current', body: { content: '{}' } },
+      { message_id: 'om_child', msg_type: 'text', create_time: '1700000000001', ...(descendantChat ? { chat_id: descendantChat } : {}), body: { content: '{"text":"DESCENDANT_PRIVATE"}' } },
+    ] });
+    await expect(readQuotedMessages('app', { messageIds: ['om_parent'], batch: false, raw: true, download: true, currentChatId: 'oc_current' }, d))
+      .rejects.toMatchObject({ exitCode: 1 });
+    expect(d.expandMergeForward).not.toHaveBeenCalled();
+    expect(d.downloadResources).not.toHaveBeenCalled();
+    expect(d.decorate).not.toHaveBeenCalled();
+  });
 });

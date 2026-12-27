@@ -277,6 +277,29 @@ describe('parseStatuslinePayload (Antigravity)', () => {
     }, NOW)!;
     expect(slugOnlyOrchestratorArgon.sevenDayPercent).toBeCloseTo(45, 6);
 
+    // Slug-only `gemini-pro-orchestrator` (without display_name) resolves to carbon (falling back to canonical gemini-weekly, never gemini-pro-weekly)
+    const slugOnlyOrchestratorCarbon = parseStatuslinePayload({
+      product: 'antigravity',
+      model: { id: 'gemini-pro-orchestrator' },
+      quota: {
+        'gemini-pro-weekly': { remaining_fraction: 0.2, reset_time: RESET_7D_ISO },
+        'gemini-weekly': AGY_QUOTA['gemini-weekly'],
+      },
+    }, NOW)!;
+    expect(slugOnlyOrchestratorCarbon.sevenDayPercent).toBeCloseTo(7, 6);
+
+    // Helium is a recognized codename: prefer its own sub-bucket over the `pro` tier bucket.
+    const heliumBucket = parseStatuslinePayload({
+      product: 'antigravity',
+      model: { id: 'gemini-helium-high' },
+      quota: {
+        'gemini-helium-weekly': { remaining_fraction: 0.3, reset_time: RESET_7D_ISO },
+        'gemini-pro-weekly': { remaining_fraction: 0.2, reset_time: RESET_7D_ISO },
+        'gemini-weekly': AGY_QUOTA['gemini-weekly'],
+      },
+    }, NOW)!;
+    expect(heliumBucket.sevenDayPercent).toBeCloseTo(70, 6);
+
     // Active sibling bucket must not be shadowed by an expired 100% sibling bucket
     const activeOverExpired = parseStatuslinePayload({
       product: 'antigravity',
@@ -475,15 +498,45 @@ describe('isStatuslineModelCompatible', () => {
   it('matches Antigravity slugs with display names and rejects cross-family / cross-variant switches', () => {
     expect(isStatuslineModelCompatible('antigravity', 'Gemini 4 Neon (XHigh)', 'gemini-4-neon-xhigh')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Gemini 4 Neon (High)', 'gemini-4-neon-xhigh')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-neon-high', 'Gemini Neon (High)')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Neon (High)', 'gemini-4-neon-xhigh')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-carbon-high', 'Gemini Carbon (High)')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-argon-high', 'Gemini Argon (High)')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Gemini 4 Argon (High)', 'gemini-4-argon-high')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-helium-high', 'Gemini Helium (High)')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Argon)', 'gemini-pro-orchestrator-g1-pro')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Neon)', 'gemini-pro-orchestrator-neon')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Carbon)')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Carbon)', 'gemini-pro-orchestrator')).toBe(true);
+    // Legacy native display name `Gemini Orchestrator` is the pre-Carbon alias of the bare entry.
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Gemini Orchestrator')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'gemini-pro-orchestrator')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Orchestrator (Carbon)')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Carbon)', 'Gemini Orchestrator')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-orchestrator', 'Gemini Orchestrator')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Claude Opus 5.5 (High)', 'claude-opus-5-5-high')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'GPT-OSS 120B (Medium)', 'gpt-oss-120b-medium')).toBe(true);
 
     expect(isStatuslineModelCompatible('antigravity', 'Gemini 4 Argon (High)', 'gemini-4-neon-xhigh')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-neon-high', 'Gemini Carbon (High)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-neon-high', 'Gemini Argon (High)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-4-neon-high', 'Gemini Helium (High)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'Claude Opus 5.5 (High)', 'gemini-4-neon-xhigh')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Argon)', 'gemini-pro-orchestrator-neon')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Neon)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Argon)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Gemini Carbon (High)')).toBe(false);
+    // The legacy unqualified alias must not swallow variant-specific Orchestrator buckets or Native.
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Orchestrator (Neon)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Orchestrator (Argon)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Gemini Carbon (High)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'gemini-pro-orchestrator-neon')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Native Orchestrator')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-2.5-pro', 'gemini-3-pro')).toBe(false);
+    // Only pure numeric generation tokens between `gemini` and a codename are stripped;
+    // a tier token in that position must keep the slug fail-closed.
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-neon', 'Gemini Neon (High)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'Claude Sonnet 5.5 (High)', 'claude-opus-5-5-high')).toBe(false);
   });
 

@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { bytedcliSpawnArgs } from './helpers/bytedcli-spawn-args.js';
 
 const statuses = new Map<string, { code: number; stdout?: string }>();
 const spawned: string[][] = [];
@@ -18,7 +19,7 @@ vi.mock('node:child_process', () => ({
   // execFile at module top level; the auth paths under test only use spawn.
   execFile: vi.fn(),
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
-    spawned.push(args);
+    spawned.push(bytedcliSpawnArgs(args));
     const reply = statuses.get(opts?.env?.HOME ?? '') ?? { code: 0, stdout: '{"status":"success","data":{"authenticated":false}}\n' };
     const child = new EventEmitter() as EventEmitter & {
       stdout: EventEmitter; stderr: EventEmitter; kill: () => void;

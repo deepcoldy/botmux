@@ -29,7 +29,16 @@ import {
   RefreshIconButton,
 } from './dashboard-components.js';
 import { store } from './store.js';
-import { botNameForAppId, chatDisplayTitle, loadNameMaps, ui } from './ui.js';
+import { botNameForAppId, buildKnownChatLabelMap, buildScheduleLabelResolver, chatDisplayTitle, loadNameMaps, ui } from './ui.js';
+import {
+  buildGroupLabelMap,
+  formatDisambiguatedGroupLabel,
+  resolveGroupLabelParts,
+  type GroupDisambiguationInput,
+  type GroupLabelParts,
+  type NameAwareLabelResolver,
+} from './group-disambiguation.js';
+import { renderGroupLabel, renderGroupLabelList } from './group-label.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { BotSearchPicker } from './bot-search-picker.js';
@@ -1098,7 +1107,11 @@ function ScheduleRunLogDialog(props: {
                         {selectedSessions.length ? <ul>
                           {selectedSessions.map(session => {
                             const location = scheduleRunSessionLocation(session);
-                            const title = chatDisplayTitle({ chatId: session.chatId }) ?? session.chatId;
+                            const title = formatDisambiguatedGroupLabel(
+                              buildKnownChatLabelMap(),
+                              session.chatId,
+                              chatDisplayTitle({ chatId: session.chatId }),
+                            );
                             return <li key={session.sessionId}>
                               <a href={`#/sessions?session=${encodeURIComponent(session.sessionId)}`} onClick={closeDialog}>
                                 <span>{tr('schedules.logs.sessionId')}</span> <code>{session.sessionId}</code>
@@ -1380,10 +1393,16 @@ function scheduleRunHistoryLabel(
   });
 }
 
-function scheduleChatPresentation(
+function scheduleChatListSeparator(tr: ReturnType<typeof useT>): string {
+  const sep = tr('schedules.chatSummaryTwo', { first: '', second: '' });
+  return sep && sep !== 'schedules.chatSummaryTwo' ? sep : '、';
+}
+
+export function scheduleChatPresentation(
   schedule: ScheduleRow,
   tr: ReturnType<typeof useT>,
-): { summary: string; title: string } | null {
+  resolveLabel?: NameAwareLabelResolver,
+): { summary: string; title: string; parts?: GroupLabelParts[]; singleParts?: GroupLabelParts } | null {
   if (schedule.wecom && schedule.chatId) {
     return { summary: schedule.chatDisplayName || schedule.chatId, title: schedule.chatId };
   }
@@ -1393,10 +1412,19 @@ function scheduleChatPresentation(
   }
   const chatIds = scheduleTargetChatIds(schedule);
   if (chatIds.length === 0) return null;
-  const labels = chatIds.map(chatId => chatDisplayTitle({
-    chatId,
-    chatDisplayName: schedule.chatId === chatId ? schedule.chatDisplayName : undefined,
-  }) ?? chatId);
+  const resolve = resolveLabel ?? buildScheduleLabelResolver(
+    schedule.chatId && schedule.chatDisplayName
+      ? [{ chatId: schedule.chatId, name: schedule.chatDisplayName }]
+      : undefined,
+  );
+  const partsList = chatIds.map(chatId => {
+    const fallbackName = chatDisplayTitle({
+      chatId,
+      chatDisplayName: schedule.chatId === chatId ? schedule.chatDisplayName : undefined,
+    });
+    return resolve(chatId, fallbackName);
+  });
+  const labels = partsList.map(parts => parts.text);
   const summary = labels.length === 1
     ? labels[0]!
     : labels.length === 2
@@ -1407,15 +1435,19 @@ function scheduleChatPresentation(
           count: labels.length,
           remaining: labels.length - 2,
         });
-  const title = chatIds.map((chatId, index) => (
-    labels[index] === chatId ? chatId : `${labels[index]} · ${chatId}`
-  )).join('\n');
-  return { summary, title };
+  const title = partsList.map(parts => parts.tooltip).join('\n');
+  return {
+    summary,
+    title,
+    parts: partsList,
+    ...(partsList.length === 1 ? { singleParts: partsList[0] } : {}),
+  };
 }
 
 function ScheduleRowCard(props: {
   schedule: ScheduleRow;
   scheduleTimeZone?: string;
+  resolveLabel?: NameAwareLabelResolver;
   pending: string | null;
   feedback: Record<string, ActionFeedback>;
   selected?: boolean;
@@ -1428,9 +1460,9 @@ function ScheduleRowCard(props: {
   onEdit(schedule: ScheduleRow): void;
   onDelete(schedule: ScheduleRow): void;
 }) {
-  const { schedule: s, scheduleTimeZone, tr } = props;
+  const { schedule: s, scheduleTimeZone, resolveLabel, tr } = props;
   const locale = useDashboardLocale();
-  const chatPresentation = scheduleChatPresentation(s, tr);
+  const chatPresentation = scheduleChatPresentation(s, tr, resolveLabel);
   const kind = String(s.parsed?.kind ?? 'unknown');
   const toggleOp: ScheduleAction = s.enabled ? 'pause' : 'resume';
   const toggleKey = `${s.id}:${toggleOp}`;
@@ -1582,12 +1614,36 @@ function ScheduleRowCard(props: {
         <div className="schedule-chip-strip">
           <span>{kind}</span>
           {chatPresentation ? (
-            <span
-              className="schedule-chat-chip"
-              title={chatPresentation.title}
-            >
-              {tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat')}: {chatPresentation.summary}
-            </span>
+            (() => {
+              const parts = chatPresentation.parts ?? [];
+              const visibleParts = parts.length > 2 ? parts.slice(0, 2) : parts;
+              const structured = visibleParts.some(part => Boolean(part.disambiguator));
+              const isMultiStructured = structured && visibleParts.length > 1;
+              const prefixLabel = tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat');
+              const separator = scheduleChatListSeparator(tr);
+              return (
+                <span
+                  className={`schedule-chat-chip${structured ? ' has-disambiguator' : ''}${isMultiStructured ? ' has-multi-disambiguator' : ''}`}
+                  title={chatPresentation.title}
+                >
+                  {structured ? (
+                    <>
+                      <span className="schedule-chat-chip-prefix">{`${prefixLabel}: `}</span>
+                      {visibleParts.length === 1
+                        ? renderGroupLabel(visibleParts[0]!)
+                        : renderGroupLabelList(visibleParts, separator)}
+                      {parts.length > 2 ? (
+                        <span className="schedule-chat-chip-more">
+                          {tr('schedules.chatSummaryTail', { count: parts.length, remaining: parts.length - 2 })}
+                        </span>
+                      ) : null}
+                    </>
+                  ) : (
+                    `${prefixLabel}: ${chatPresentation.summary}`
+                  )}
+                </span>
+              );
+            })()
           ) : null}
           {!s.wecom && <span>{tr('schedules.delivery')}: {placementLabel(s, tr)}</span>}
           {s.silent ? <span>🔇 {tr('schedules.silent')}</span> : null}
@@ -1762,6 +1818,16 @@ export function SchedulesPage() {
         .map(([value, label]) => ({ value, label })),
     ];
   }, [bots, wecom.bots, scheduleRows, nameMapsVersion, tr]);
+
+  const scheduleLabelResolver = useMemo(() => {
+    const extraChats: GroupDisambiguationInput[] = [];
+    for (const row of larkRows) {
+      if (row.chatId && row.chatDisplayName) {
+        extraChats.push({ chatId: row.chatId, name: row.chatDisplayName });
+      }
+    }
+    return buildScheduleLabelResolver(extraChats);
+  }, [larkRows, nameMapsVersion]);
 
   const errorCount = useMemo(
     () => scheduleRows.filter(s => s.lastStatus === 'error').length,
@@ -2348,6 +2414,7 @@ export function SchedulesPage() {
                   key={s.id}
                   schedule={s}
                   scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
+                  resolveLabel={scheduleLabelResolver}
                   pending={pending}
                   feedback={feedback}
                   selected={selectedIds.has(selectionKey(s))}
@@ -2957,34 +3024,62 @@ export function ScheduleFormModal(props: {
     ...groupOptions,
     ...selectedUnknownChatIds.map(chatId => ({ chatId, memberBots: [], retained: true })),
   ];
+  const resolveOptionDisplayName = (group: { chatId: string; name?: string }) => (
+    group.name ?? chatDisplayTitle({
+      chatId: group.chatId,
+      chatDisplayName: source?.chatId === group.chatId ? source.chatDisplayName : undefined,
+    })
+  );
+  // 在全量候选群上做同名消歧，确保按 chatId 搜索仅命中单群时仍显示消歧标识。
+  const selectorLabelMap = useMemo(() => buildGroupLabelMap(
+    selectorOptions.map(group => ({ chatId: group.chatId, name: resolveOptionDisplayName(group) })),
+  ), [selectorOptions, source]);
+  const allGroupsLabelMap = useMemo(() => buildGroupLabelMap([
+    ...groups.map(group => ({ chatId: group.chatId, name: resolveOptionDisplayName(group) })),
+    ...droppedChatsOnBotSwitch.map(chatId => ({
+      chatId,
+      name: groups.find(g => g.chatId === chatId)?.name
+        ?? chatDisplayTitle({
+          chatId,
+          chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
+        }),
+    })),
+  ]), [groups, droppedChatsOnBotSwitch, source]);
+
   const normalizedChatQuery = chatQuery.trim().toLocaleLowerCase();
   const visibleSelectorOptions = normalizedChatQuery
-    ? selectorOptions.filter(group => (
-        group.chatId.toLocaleLowerCase().includes(normalizedChatQuery)
-        || (group.name ?? chatDisplayTitle({
-          chatId: group.chatId,
-          chatDisplayName: source?.chatId === group.chatId ? source.chatDisplayName : undefined,
-        }) ?? '')
-          .toLocaleLowerCase()
-          .includes(normalizedChatQuery)
-      ))
+    ? selectorOptions.filter(group => {
+        const displayName = resolveOptionDisplayName(group);
+        const disambiguated = resolveGroupLabelParts(selectorLabelMap, group.chatId, displayName).text;
+        return (
+          group.chatId.toLocaleLowerCase().includes(normalizedChatQuery)
+          || (displayName ?? '').toLocaleLowerCase().includes(normalizedChatQuery)
+          || disambiguated.toLocaleLowerCase().includes(normalizedChatQuery)
+        );
+      })
     : selectorOptions;
 
-  const selectedChatLabels = chatIds.map(chatId => (
-    selectorOptions.find(group => group.chatId === chatId)?.name
-    ?? chatDisplayTitle({
-      chatId,
-      chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
-    })
-    ?? chatId
-  ));
-  const droppedChatLabels = droppedChatsOnBotSwitch.map(chatId => (
+  const selectedChatParts = chatIds.map(chatId => {
+    const matched = selectorOptions.find(group => group.chatId === chatId);
+    const fallbackName = matched
+      ? resolveOptionDisplayName(matched)
+      : chatDisplayTitle({
+          chatId,
+          chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
+        });
+    return resolveGroupLabelParts(selectorLabelMap, chatId, fallbackName);
+  });
+  const selectedChatTitle = selectedChatParts
+    .map(parts => (parts.disambiguator ? parts.tooltip : parts.text))
+    .join('\n');
+  const droppedChatLabels = droppedChatsOnBotSwitch.map(chatId => formatDisambiguatedGroupLabel(
+    allGroupsLabelMap,
+    chatId,
     groups.find(g => g.chatId === chatId)?.name
-    ?? chatDisplayTitle({
-      chatId,
-      chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
-    })
-    ?? chatId
+      ?? chatDisplayTitle({
+        chatId,
+        chatDisplayName: source?.chatId === chatId ? source.chatDisplayName : undefined,
+      }),
   ));
   const scheduleInvalid = scheduleTouched && !check.ok;
   const schedulePreview = check.ok ? check.preview : undefined;
@@ -3646,14 +3741,27 @@ export function ScheduleFormModal(props: {
                 aria-controls={chatPickerOpen ? 'schedule-chat-picker-panel' : undefined}
                 aria-invalid={chatMissing || topicChatCountInvalid || taskChatCountInvalid || chatCountInvalid || undefined}
                 aria-describedby={chatCountInvalid ? 'schedule-chat-limit-error' : undefined}
-                title={selectedChatLabels.join('\n')}
+                title={selectedChatTitle}
                 onClick={() => setChatPickerOpen(value => !value)}
               >
-                <span className="schedule-chat-picker-summary">
-                  {selectedChatLabels.length > 0
-                    ? selectedChatLabels.join('、')
-                    : tr('schedules.form.chatSelectPlaceholder')}
-                </span>
+                {(() => {
+                  const listSep = scheduleChatListSeparator(tr);
+                  const isMultiDisambiguated = selectedChatParts.length > 1
+                    && selectedChatParts.some(part => Boolean(part.disambiguator));
+                  return (
+                    <span
+                      className={`schedule-chat-picker-summary${isMultiDisambiguated ? ' is-multi-disambiguated' : ''}`}
+                    >
+                      {selectedChatParts.length === 0
+                        ? tr('schedules.form.chatSelectPlaceholder')
+                        : selectedChatParts.length === 1
+                          ? renderGroupLabel(selectedChatParts[0]!)
+                          : isMultiDisambiguated
+                            ? renderGroupLabelList(selectedChatParts, listSep)
+                            : selectedChatParts.map(parts => parts.text).join(listSep)}
+                    </span>
+                  );
+                })()}
                 {chatIds.length > 0 ? (
                   <small>{tr('schedules.form.chatSelectedCount', { count: chatIds.length })}</small>
                 ) : null}
@@ -3709,17 +3817,13 @@ export function ScheduleFormModal(props: {
                     aria-describedby={chatCountInvalid ? 'schedule-chat-limit-error' : undefined}
                   >
                     {visibleSelectorOptions.length > 0 ? visibleSelectorOptions.map(group => {
-                      const displayName = group.name ?? chatDisplayTitle({
-                        chatId: group.chatId,
-                        chatDisplayName: source?.chatId === group.chatId
-                          ? source.chatDisplayName
-                          : undefined,
-                      });
+                      const displayName = resolveOptionDisplayName(group);
+                      const parts = resolveGroupLabelParts(selectorLabelMap, group.chatId, displayName);
                       return (
                         <label
                           key={group.chatId}
                           className={`schedule-chat-option${group.retained ? ' is-retained' : ''}`}
-                          title={displayName ? `${displayName} · ${group.chatId}` : group.chatId}
+                          title={parts.tooltip}
                         >
                           <input
                             type="checkbox"
@@ -3730,7 +3834,7 @@ export function ScheduleFormModal(props: {
                             onChange={event => toggleChat(group.chatId, event.currentTarget.checked)}
                           />
                           <span>
-                            <strong>{displayName ?? group.chatId}</strong>
+                            <strong>{renderGroupLabel(parts)}</strong>
                             {displayName ? <code>{group.chatId}</code> : null}
                             {group.retained ? <small>{tr('schedules.form.chatRetained')}</small> : null}
                           </span>

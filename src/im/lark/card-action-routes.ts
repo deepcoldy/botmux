@@ -19,6 +19,7 @@
  */
 import { localeForBot, type Locale } from '../../i18n/index.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
+import { TOPIC_START_ACTION } from './topic-start-card.js';
 import type { CardActionData, CardHandlerDeps } from './card-handler.js';
 import {
   handleV3GateAction,
@@ -288,6 +289,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['skip_repo', { pendingRepoOwnerException: true }],
   ['repo_manual_submit', { pendingRepoOwnerException: true }],
   ['repo_worktree_submit', { pendingRepoOwnerException: true }],
+  [TOPIC_START_ACTION, { pendingRepoOwnerException: true }],
   ['repo_rebuild_worktree', NO_META],
   ['worktree_toggle_mode', NO_META],
   ['retry_last_task', NO_META],

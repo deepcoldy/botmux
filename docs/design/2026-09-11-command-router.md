@@ -234,6 +234,7 @@ Codex App 仅放行已有会话的 `/compact`，由认证控制通道调用原�
 
 | 变化 | 今天 | 之后 | 理由 | PR |
 |---|---|---|---|---|
+| `/connections` | 未注册，按 `unknown_slash` 转发 | 两条入口均识别为 `sessionless` daemon 命令（`help.connections`）。仅限当前 Bot 所有者在私聊中查询跨聊天、跨话题的全部接入和共享连接，含休眠连接。检测到启用中的定时任务时标记相应话题 | 只读查询。primary 模式下拒绝查询。未恢复的记录仅供查看，已恢复的连接仍在原聊天或话题使用 `/detach` | 连接查询 |
 | `/resume [id]` | 未注册，整条当未知命令转发给 CLI | 无会话（相位 `none`，或现有会话只是命令空壳 `sessionIsCommandScratch`；`closed` 臂是防御性的，两条入口关闭即删注册项、当前不可达）时由 schema 的 `claimWithoutSessionOnly` 认领为 sessionless daemon 命令（`permission: 'talk'`，有对话权限即可）：恢复本锚点最近关闭的会话，或把别处的已关闭会话复制（cold fork）到这里；有会话时与今天逐字一致（自定义透传照常透传，否则未知命令转发）。不进全局 daemon 集合 | 会话群关闭后改为默认开新会话，需要一个不翻聊天记录的恢复入口；有会话时保留 CLI 原生 `/resume` | session-group 新会话 |
 | `/queue <消息>` | 未注册，作为普通模型输入，可引导当前轮 | existingOnly、多行 daemon 命令；Codex App 活会话冻结为 serial FIFO，新轮次执行；其它 CLI / 无活 worker 明确拒绝 | 不改变普通消息引导；不创建会话；仍走命令授权；附件暂不支持 |  #1880（接纳前刷新按人身份；等待期间单槽可被新消息覆盖） |
 | `/modelpin <model> [effort]` / `/modelpin --follow-bot` | 未注册，整条作为未知命令转发 | existingOnly daemon 命令；设置/清除显式话题模型固定，按 canOperate 授权；不建会话；原生 `/model` 透传保留 | 提供可见、可解除的持久模型选择，避免继承默认值被误冻结 | topic-model-pin |

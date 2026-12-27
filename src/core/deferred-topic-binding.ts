@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { withFileLock } from '../utils/file-lock.js';
@@ -23,14 +23,9 @@ export function deferredTopicBindingPath(dataDir: string, sessionId: string): st
   return join(bindingDir(dataDir), `${sessionId}.json`);
 }
 
-export function readDeferredTopicBinding(
-  dataDir: string,
-  sessionId: string,
-): DeferredTopicBinding | undefined {
-  const path = deferredTopicBindingPath(dataDir, sessionId);
-  if (!existsSync(path)) return undefined;
+function parseDeferredTopicBinding(raw: string, sessionId: string): DeferredTopicBinding | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<DeferredTopicBinding>;
+    const parsed = JSON.parse(raw) as Partial<DeferredTopicBinding>;
     if (
       parsed.sessionId !== sessionId
       || typeof parsed.turnId !== 'string'
@@ -42,6 +37,71 @@ export function readDeferredTopicBinding(
       || typeof parsed.createdAt !== 'string'
     ) return undefined;
     return parsed as DeferredTopicBinding;
+  } catch {
+    return undefined;
+  }
+}
+
+export type DeferredTopicBindingObservation =
+  | { status: 'present'; binding: DeferredTopicBinding }
+  | { status: 'missing' }
+  | { status: 'unobservable'; code?: string };
+
+const UNOBSERVABLE_FS_CODES = new Set(['EACCES', 'EPERM', 'EROFS']);
+
+/**
+ * Three-state observation of a deferred-topic binding sidecar.
+ * Distinguishes confirmed absence (`missing`) from permission/sandbox masking
+ * (`unobservable`) so CLI status/list views never claim a masked host binding
+ * is permanently unmaterialized.
+ */
+export function observeDeferredTopicBinding(
+  dataDir: string,
+  sessionId: string,
+  opts?: { hostFilesystemHidden?: boolean },
+): DeferredTopicBindingObservation {
+  const path = deferredTopicBindingPath(dataDir, sessionId);
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      if (opts?.hostFilesystemHidden) {
+        return { status: 'unobservable', code };
+      }
+      // Check whether the sidecar dir or dataDir itself is inaccessible (e.g.
+      // chmod 000 or Seatbelt read-deny), which can surface as ENOENT or EACCES.
+      for (const dir of [bindingDir(dataDir), dataDir]) {
+        try {
+          accessSync(dir, constants.R_OK | constants.X_OK);
+          break;
+        } catch (dirErr) {
+          const dirCode = (dirErr as NodeJS.ErrnoException | null)?.code;
+          if (dirCode && UNOBSERVABLE_FS_CODES.has(dirCode)) {
+            return { status: 'unobservable', code: dirCode };
+          }
+          if (dirCode !== 'ENOENT' && dirCode !== 'ENOTDIR') {
+            return { status: 'unobservable', code: dirCode };
+          }
+        }
+      }
+      return { status: 'missing' };
+    }
+    return { status: 'unobservable', code };
+  }
+  const binding = parseDeferredTopicBinding(raw, sessionId);
+  return binding ? { status: 'present', binding } : { status: 'missing' };
+}
+
+export function readDeferredTopicBinding(
+  dataDir: string,
+  sessionId: string,
+): DeferredTopicBinding | undefined {
+  const path = deferredTopicBindingPath(dataDir, sessionId);
+  if (!existsSync(path)) return undefined;
+  try {
+    return parseDeferredTopicBinding(readFileSync(path, 'utf8'), sessionId);
   } catch {
     return undefined;
   }

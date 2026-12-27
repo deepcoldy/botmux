@@ -16,6 +16,36 @@ export function isLinboThinkingLevel(value: string | undefined): value is LinboT
   return (LINBO_THINKING_LEVELS as readonly string[]).includes(value.trim().toLowerCase());
 }
 
+/** Whether a Linbo `--model` spec targets a local Sophon model (`local`, `local:*`, `local@*`, `<profile>@<peer>`). */
+export function isLinboLocalModel(model: string | undefined): boolean {
+  const normalized = model?.trim().toLowerCase() ?? '';
+  if (!normalized) return false;
+  if (normalized === 'local' || normalized.startsWith('local:') || normalized.startsWith('local@')) {
+    return true;
+  }
+  // Paired peer local shorthand: `<profile>@<peer>` (no `/` or `:` prefix).
+  return /^[^@:/\s]+@[^@:/\s]+$/.test(normalized);
+}
+
+/** Extract the cloud model ID from `hybrid:<cloud>` / `hybrid:<local>:<cloud>` (or `collaborative:...`). */
+export function linboHybridCloudModel(model: string | undefined): string | undefined {
+  const trimmed = model?.trim() ?? '';
+  const match = /^(?:hybrid|collaborative):(.+)$/i.exec(trimmed);
+  if (!match) return undefined;
+  const rest = match[1]!.trim();
+  if (!rest) return undefined;
+  const colon = rest.indexOf(':');
+  if (colon < 0) return rest;
+  const prefix = rest.slice(0, colon);
+  // If the first segment is a known cloud prefix (`employee_cloud:`, `cloud_catalog:`, `pi_native:`)
+  // or already contains `/` (e.g. `ap/...`), the full `rest` is the cloud spec.
+  if (prefix.includes('/') || /^(?:employee_cloud|cloud_catalog|pi_native)$/i.test(prefix)) {
+    return rest;
+  }
+  const cloud = rest.slice(colon + 1).trim();
+  return cloud || undefined;
+}
+
 export interface LinboTurnArgsOptions {
   model?: string;
   thinking?: string;
@@ -33,7 +63,8 @@ export function buildLinboTurnArgs(opts: LinboTurnArgsOptions): string[] {
     args.push('--model', model);
   }
   const thinking = opts.thinking?.trim().toLowerCase();
-  if (thinking && (thinking === 'off' || isLinboThinkingLevel(thinking))) {
+  // Local Sophon models do not support `--thinking` / `--effort`; omit the flag.
+  if (thinking && !isLinboLocalModel(model) && (thinking === 'off' || isLinboThinkingLevel(thinking))) {
     args.push('--thinking', thinking);
   }
   const resumeId = opts.resumeChatId?.trim();
@@ -60,8 +91,131 @@ export function buildLinboTurnArgs(opts: LinboTurnArgsOptions): string[] {
   return args;
 }
 
-/** Parse `linbo model list --json` output into selectable `--model` specs. */
-export function parseLinboModelsJson(stdout: string): string[] {
+export interface LinboParsedModelEntry {
+  readonly id: string;
+  readonly name?: string;
+  readonly kind?: string;
+  readonly peerName?: string;
+  /** `undefined` when unspecified (e.g. unknown custom schema); `[]` when effort is explicitly unsupported. */
+  readonly supportedEffortLevels?: readonly string[];
+  readonly defaultEffortLevel?: string;
+}
+
+export interface LinboParsedChatCatalog {
+  readonly defaultModel?: string;
+  readonly hybridSupported: boolean;
+  readonly models: readonly LinboParsedModelEntry[];
+}
+
+/** Parse `linbo chat models --json` (Linbo >= 0.2.10) into selectable available models with effort metadata. */
+export function parseLinboChatModelsCatalog(stdout: string): LinboParsedChatCatalog | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  if (!Array.isArray(root.models)) return null;
+
+  const isLegacyModelList = 'modelsDir' in root || 'hardware' in root || 'sophon' in root;
+  if (isLegacyModelList && !('defaultModel' in root) && !('hybridSupported' in root)) {
+    return null;
+  }
+
+  const seen = new Set<string>();
+  const models: LinboParsedModelEntry[] = [];
+  const cloudModels: LinboParsedModelEntry[] = [];
+  let hasAvailableHostLocal = false;
+  let hasAvailableAnyLocal = false;
+
+  const pushEntry = (entry: LinboParsedModelEntry): void => {
+    const id = entry.id.trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    models.push({ ...entry, id });
+  };
+
+  for (const item of root.models) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    if (!id) continue;
+    if (rec.available === false) continue;
+
+    const kind = typeof rec.kind === 'string' ? rec.kind.trim() : undefined;
+    const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : undefined;
+    const peerName = typeof rec.peerName === 'string' && rec.peerName.trim() ? rec.peerName.trim() : undefined;
+    const isLocal = kind === 'local_sophon' || isLinboLocalModel(id);
+
+    let supportedEffortLevels: string[] | undefined;
+    if (rec.supportsEffort === false || (isLocal && rec.supportsEffort !== true)) {
+      supportedEffortLevels = [];
+    } else if (Array.isArray(rec.supportedEffortLevels)) {
+      supportedEffortLevels = rec.supportedEffortLevels
+        .filter((lvl): lvl is string => typeof lvl === 'string' && lvl.trim().length > 0)
+        .map(lvl => lvl.trim().toLowerCase());
+    }
+    const defaultEffortLevel = typeof rec.defaultEffortLevel === 'string' && rec.defaultEffortLevel.trim()
+      ? rec.defaultEffortLevel.trim().toLowerCase()
+      : undefined;
+
+    const entry: LinboParsedModelEntry = {
+      id,
+      ...(name ? { name } : {}),
+      ...(kind ? { kind } : {}),
+      ...(peerName ? { peerName } : {}),
+      ...(supportedEffortLevels !== undefined ? { supportedEffortLevels } : {}),
+      ...(defaultEffortLevel ? { defaultEffortLevel } : {}),
+    };
+    pushEntry(entry);
+
+    if (isLocal) {
+      hasAvailableAnyLocal = true;
+      if (!peerName && !id.includes('@')) hasAvailableHostLocal = true;
+    } else if (!/^(?:hybrid|collaborative):/i.test(id)) {
+      cloudModels.push(entry);
+    }
+  }
+
+  // Only offer the generic `local` auto alias when this host actually has an available local model.
+  if (hasAvailableHostLocal) {
+    pushEntry({
+      id: 'local',
+      name: 'Local (Auto)',
+      kind: 'local_sophon',
+      supportedEffortLevels: [],
+    });
+  }
+
+  const hybridSupported = root.hybridSupported === true;
+  if (hybridSupported && hasAvailableAnyLocal && cloudModels.length > 0) {
+    for (const cloud of cloudModels) {
+      const hybridId = `hybrid:${cloud.id}`;
+      const labelBase = cloud.name || cloud.id;
+      pushEntry({
+        id: hybridId,
+        name: `Hybrid · ${labelBase}`,
+        kind: 'hybrid',
+        ...(cloud.supportedEffortLevels !== undefined ? { supportedEffortLevels: cloud.supportedEffortLevels } : {}),
+        ...(cloud.defaultEffortLevel ? { defaultEffortLevel: cloud.defaultEffortLevel } : {}),
+      });
+    }
+  }
+
+  const defaultModel = typeof root.defaultModel === 'string' && root.defaultModel.trim()
+    ? root.defaultModel.trim()
+    : undefined;
+  return {
+    ...(defaultModel ? { defaultModel } : {}),
+    hybridSupported,
+    models,
+  };
+}
+
+/** Parse legacy `linbo model list --json` (Linbo < 0.2.10) into installed local chat model entries. */
+export function parseLinboLegacyModelListEntries(stdout: string): LinboParsedModelEntry[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -73,15 +227,7 @@ export function parseLinboModelsJson(stdout: string): string[] {
   if (!Array.isArray(rawModels)) return [];
 
   const seen = new Set<string>();
-  const models: string[] = [];
-  const push = (spec: string): void => {
-    const trimmed = spec.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    models.push(trimmed);
-  };
-
-  push('local');
+  const installed: LinboParsedModelEntry[] = [];
   for (const item of rawModels) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
@@ -92,9 +238,28 @@ export function parseLinboModelsJson(stdout: string): string[] {
     const isChatModel = kind === 'local_chat' || caps?.chat === true;
     const isInstalled = rec.downloaded === true || rec.installState === 'installed';
     if (!isChatModel || !isInstalled) continue;
-    push(`local:${id}`);
+    const spec = `local:${id}`;
+    if (seen.has(spec)) continue;
+    seen.add(spec);
+    const displayName = typeof rec.displayName === 'string' && rec.displayName.trim()
+      ? rec.displayName.trim()
+      : typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : undefined;
+    installed.push({
+      id: spec,
+      ...(displayName ? { name: displayName } : {}),
+      kind: 'local_sophon',
+      supportedEffortLevels: [],
+    });
   }
-  return models;
+
+  // Never emit a synthetic `local` entry when zero local chat models are installed.
+  if (installed.length === 0) return [];
+  return [
+    ...installed,
+    { id: 'local', name: 'Local (Auto)', kind: 'local_sophon', supportedEffortLevels: [] },
+  ];
 }
 
 export interface LinboStreamSummary {
@@ -110,6 +275,7 @@ export interface LinboStreamSummary {
 
 export interface LinboStreamEventCallbacks {
   onChatId?: (chatId: string) => void;
+  onModel?: (model: string) => void;
   onToolStart?: (tool: string) => void;
   onToolEnd?: (tool: string, isError: boolean) => void;
 }
@@ -163,8 +329,10 @@ export class LinboStreamAccumulator {
       this.chatId = candidateChatId;
       this.callbacks.onChatId?.(candidateChatId);
     }
-    if (typeof obj.model === 'string' && obj.model.trim()) {
-      this.model = obj.model.trim();
+    const candidateModel = typeof obj.model === 'string' ? obj.model.trim() : '';
+    if (candidateModel && candidateModel !== this.model) {
+      this.model = candidateModel;
+      this.callbacks.onModel?.(candidateModel);
     }
     if (typeof obj.turnId === 'string' && obj.turnId.trim()) {
       this.turnId = obj.turnId.trim();

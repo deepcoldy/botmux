@@ -61,13 +61,13 @@ export function withCardRuntimeIdentity(
   // Suppress the saved default where it doesn't represent the live effort.
   const fallbackEffort = (effectiveCliId !== 'grok' ? ds.activeReasoningEffort?.trim() : undefined)
     || (!strictEffort ? ds.session.reasoningEffort?.trim() : undefined);
-  // Antigravity encodes the tier in the final model id for tier/orchestrator
-  // slugs and only accepts low/medium/high on base models. The launch resolver
-  // filters the retained preference per launch; the card fallback must apply the
-  // same filter so a kept-but-not-sent level is not reported as the running one.
-  const reasoningEffort = effectiveCliId === 'antigravity' && fallbackEffort
-    && (reasoningEffortsForCliModel('antigravity', runtimeModel) as readonly string[]).includes(fallbackEffort)
-    ? fallbackEffort : effectiveCliId === 'antigravity' ? undefined : fallbackEffort;
+  // Antigravity encodes tiers in model ids; Linbo local/peer models accept no
+  // effort flag. Both may retain a preference for a later compatible model, but
+  // a kept-but-not-sent level must not be reported as the running one.
+  const filtersEffortByRuntimeModel = effectiveCliId === 'antigravity' || effectiveCliId === 'linbo';
+  const reasoningEffort = filtersEffortByRuntimeModel && fallbackEffort
+    && !(reasoningEffortsForCliModel(effectiveCliId, runtimeModel) as readonly string[]).includes(fallbackEffort)
+    ? undefined : fallbackEffort;
   const remoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner';
   const remoteUsage = remoteRunner ? normalizeRemoteRunnerUsageReport(ds.session.remoteRunnerUsage) : undefined;
   const remoteState = remoteRunner ? normalizeRemoteRunnerBackendState(ds.session.remoteBackendState) : undefined;

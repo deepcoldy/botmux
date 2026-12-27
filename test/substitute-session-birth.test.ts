@@ -32,6 +32,8 @@ describe('substitute session birth persistence', () => {
       source: 'ordinary-feishu',
       substituteTrigger: {
         readOnly: { external: false, trust: 'internal' },
+        personalSubstitute: true,
+        sessionLane: 'read-only',
         replyAsOwner: true,
       },
     });
@@ -41,8 +43,28 @@ describe('substitute session birth persistence', () => {
     store.init(APP_ID);
     expect(store.getSessionFresh(created.sessionId)).toMatchObject({
       substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      personalSubstituteSessionLane: 'read-only',
       substituteTranscriptDelivery: true,
       substituteOwnerSession: true,
     });
+  });
+
+  it('persists an unrestricted owner lane without inventing a read-only marker', () => {
+    const created = store.createSession('oc_chat', 'om_owner_root', 'owner task', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      substituteTrigger: {
+        personalSubstitute: true,
+        sessionLane: 'unrestricted',
+        replyAsOwner: true,
+      },
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId);
+    expect(restored).toMatchObject({
+      personalSubstituteSessionLane: 'unrestricted',
+      substituteTranscriptDelivery: true,
+      substituteOwnerSession: true,
+    });
+    expect(restored).not.toHaveProperty('substituteReadOnly');
   });
 });

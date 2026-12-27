@@ -3,18 +3,27 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mocks } from './helpers/owner-group-follow-platform-auth-mocks.js';
-vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: mocks.config }), getOwnerOpenId: () => mocks.owner, getBotClient: () => ({}) }));
-vi.mock('../src/im/lark/client.js', () => ({ sendUserMessage: mocks.notify, resolveUnionIdFromOpenId: async () => 'on_owner' }));
+const localTrack = vi.hoisted(() => vi.fn());
+vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: mocks.config }), getOwnerOpenId: () => mocks.owner, getBotClient: () => ({}), effectiveBotDisplayName: () => 'Follow bot' }));
+vi.mock('../src/im/lark/client.js', () => ({
+  sendUserMessage: mocks.notify,
+  resolveUnionIdFromOpenId: async () => 'on_owner',
+  updateMessage: vi.fn(async () => undefined),
+  sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
+  deleteEphemeralCard: vi.fn(async () => true),
+}));
 vi.mock('../src/im/lark/lark-get.js', () => ({ larkGet: mocks.botList }));
 vi.mock('../src/platform/credential-request-client.js', () => ({ requestCredentialAuthorization: mocks.request }));
 vi.mock('../src/utils/user-token.js', () => ({
   resolveUserToken: mocks.localToken,
   generateAuthUrl: mocks.localAuth,
+  trackAuthorizationCodeRequest: localTrack,
 }));
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import { __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
 import { startOwnerGroupFollow } from '../src/services/owner-group-follow-runtime.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import { notifyOwnerGroupFollowChanged } from '../src/services/owner-group-follow-policy.js';
 
 let dir: string, stop: (() => void) | undefined;
@@ -26,6 +35,11 @@ beforeEach(() => {
   mocks.config.triggerUserAuth.credentialSource = 'platform';
   mocks.notify.mockClear(); mocks.request.mockReset().mockResolvedValue({ ok: true, status: 'sent', deduped: false });
   mocks.localAuth.mockClear();
+  localTrack.mockReset().mockImplementation((input: any) => ({
+    authUrl: input.authUrl, state: input.state, expiresIn: 300,
+    scopes: ['im:chat:read', 'im:chat.members:write_only', 'offline_access'],
+    flow: 'authorization_code', poll: vi.fn(async () => ({ status: 'pending' as const })),
+  }));
   mocks.localToken.mockReset().mockImplementation(async () => { throw new Error('platform-only must not consult local'); });
   mocks.botList.mockReset().mockResolvedValue({ code: 0, data: { items: [], has_more: false } });
   mocks.grant.mockReset().mockResolvedValue({ ok: false, reason: 'not_authorized', error: 'grant missing', authorizeUrl: 'https://platform.example/credentials' });
@@ -37,7 +51,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
-  stop?.(); stop = undefined; __setPlatformCredentialDepsForTest(null); __resetPlatformAuthorizationRequestForTest();
+  stop?.(); stop = undefined; __testOnly_resetUserAuthorizationCards(); __setPlatformCredentialDepsForTest(null); __resetPlatformAuthorizationRequestForTest();
   __resetPlatformScopeFallbackForTest();
   vi.unstubAllGlobals(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true });
 });
@@ -62,23 +76,40 @@ describe('owner follow with the real platform resolver and authorization request
     expect(mocks.notify).toHaveBeenCalledTimes(1);
     expect(mocks.notify.mock.calls[0][2]).not.toContain('https://');
   });
-  it('uses an incremental authorization link only for the legacy platform endpoint', async () => {
+  it('uses an interactive incremental authorization button only for the legacy platform endpoint', async () => {
     mocks.request.mockResolvedValue({ ok: false, reason: 'not_deployed' }); await start();
     expect(mocks.request).toHaveBeenCalledTimes(1);
-    const text = mocks.notify.mock.calls[0][2];
-    const link = /(https:\/\/\S+)/.exec(text)![1];
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    expect(mocks.notify.mock.calls[0][3]).toBe('interactive');
+    const card = JSON.parse(mocks.notify.mock.calls[0][2]);
+    const button = card.body.elements.find((element: any) => element.tag === 'button');
+    const link = button.behaviors[0].default_url;
     expect(new URL(link).origin).toBe('https://platform.example');
     expect(new URL(link).searchParams.get('scope')?.split(' ')).toEqual(['im:chat:read', 'im:chat.members:write_only', 'offline_access']);
+    expect(card.body.elements[0].content).not.toContain('https://');
   });
-  it('auto sends a local Bot OAuth link when the platform cannot enable a follow scope', async () => {
+  it('falls back to the legacy platform text when its interactive card cannot be sent', async () => {
+    mocks.request.mockResolvedValue({ ok: false, reason: 'not_deployed' });
+    mocks.notify.mockRejectedValueOnce(new Error('interactive unavailable'));
+    await start();
+    expect(mocks.notify).toHaveBeenCalledTimes(2);
+    expect(mocks.notify.mock.calls.map(call => call[3])).toEqual(['interactive', 'text']);
+    expect(mocks.notify.mock.calls[1][2]).toContain('https://platform.example');
+  });
+  it('auto sends a tracked local Bot OAuth card when the platform cannot enable a follow scope', async () => {
     mocks.config.triggerUserAuth.credentialSource = 'auto';
     mocks.localToken.mockResolvedValue(null);
     mocks.request.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:chat.members:write_only'] });
     await start();
     expect(mocks.request).toHaveBeenCalledTimes(1);
     expect(mocks.notify).toHaveBeenCalledTimes(1);
+    expect(mocks.notify.mock.calls[0][3]).toBe('interactive');
     expect(mocks.notify.mock.calls[0][2]).toContain('im:chat.members:write_only');
     expect(mocks.notify.mock.calls[0][2]).toContain('https://local-bot.example.test/authorize');
+    expect(localTrack).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      appId: 'cli_follow_auth', openId: 'ou_owner', state: 'local-state',
+      authUrl: 'https://local-bot.example.test/authorize',
+    }));
   });
   it('drops an auto scope fallback when live policy becomes explicit platform mid-request', async () => {
     mocks.config.triggerUserAuth.credentialSource = 'auto';
@@ -162,7 +193,8 @@ describe('owner follow with the real platform resolver and authorization request
     await settle();
     expect(mocks.localToken).toHaveBeenCalled();
     expect(mocks.notify).toHaveBeenCalledTimes(1);
-    expect(mocks.notify.mock.calls[0][2]).toContain('缺少可用的用户授权或群权限');
+    expect(mocks.notify.mock.calls[0][3]).toBe('interactive');
+    expect(mocks.notify.mock.calls[0][2]).toContain('"schema":"2.0"');
   });
   it('re-evaluates a stale platform issue through the live local token path', async () => {
     mocks.grant.mockResolvedValue({ ok: true, value: {
@@ -195,7 +227,8 @@ describe('owner follow with the real platform resolver and authorization request
     await vi.advanceTimersByTimeAsync(65_000);
     await settle();
     expect(mocks.notify).toHaveBeenCalledTimes(1);
-    expect(mocks.notify.mock.calls[0][2]).toContain('缺少可用的用户授权或群权限');
+    expect(mocks.notify.mock.calls[0][3]).toBe('interactive');
+    expect(mocks.notify.mock.calls[0][2]).toContain('"schema":"2.0"');
   });
   it('releases a platform notice cancelled at the provider write fence', async () => {
     const delivered = vi.fn();

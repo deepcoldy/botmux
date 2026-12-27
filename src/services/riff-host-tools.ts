@@ -48,7 +48,7 @@ export interface RiffHostContext {
 const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; files?: string }> = {
   send: {
     values: '--chat-id --into --response-kind --mention --layout --expected-link --quote --as --plugin-card-action --card-json --image-mode',
-    bools: '--top-level --mention-back --no-mention --no-auto-mention --no-quote --anyway --attention --urgent --schedule-remove-self --voice --text --card --follow-thread-at --no-follow-thread',
+    bools: '--top-level --reply-origin --to-session --mention-back --no-mention --no-auto-mention --no-quote --anyway --attention --urgent --schedule-remove-self --voice --text --card --follow-thread-at --no-follow-thread',
     files: '--content-file --card-file --images --image --files --file --videos --video-covers --completion-proposal-file',
   },
   ask: { sub: ['buttons'], values: '--options --timeout', bools: '--json --multi', files: '--questions-file' },

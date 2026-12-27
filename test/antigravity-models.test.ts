@@ -1,9 +1,13 @@
 /** Antigravity account catalogue parsing, adapter wiring and Dashboard fallback behavior. */
 import { execFile } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseAntigravityModels } from '../src/adapters/cli/antigravity-models.js';
+import { parseAntigravityModelCapabilities } from '../src/adapters/cli/antigravity-models.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
+import { registerBot } from '../src/bot-registry.js';
+import type { DaemonSession } from '../src/core/types.js';
+import { sessionModelPickerData } from '../src/im/lark/session-model-picker.js';
+import { buildTopicStartCard } from '../src/im/lark/topic-start-card.js';
 import { buildModelChoicesResponse, staticModelChoices } from '../src/services/model-catalog.js';
 
 vi.mock('node:child_process', () => ({
@@ -26,12 +30,15 @@ beforeEach(() => execFileMock.mockReset());
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Antigravity model discovery', () => {
-  it('parses model IDs in order, removes duplicates and ignores progress or malformed rows', () => {
-    expect(parseAntigravityModels(CATALOG + [
+  it('retains the first label for each ID in order and ignores malformed rows', () => {
+    expect(parseAntigravityModelCapabilities(CATALOG + [
       'gemini-4-argon-high\tDuplicate', 'invalid model\tLabel', '\tMissing ID',
       'no-label\t', 'error: authentication required', 'three\tcolumns\tbad', '',
-    ].join('\r\n'))).toEqual(['gemini-4-argon-high', 'claude-opus-5-5-high']);
-    expect(parseAntigravityModels('Fetching available models...\n')).toEqual([]);
+    ].join('\r\n'))).toMatchObject([
+      { slug: 'gemini-4-argon-high', displayName: 'Gemini 4 Argon (High)' },
+      { slug: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)' },
+    ]);
+    expect(parseAntigravityModelCapabilities('Fetching available models...\n')).toEqual([]);
   });
 
   for (const transport of ['terminal', 'acp'] as const) {
@@ -67,7 +74,37 @@ describe('Antigravity model discovery', () => {
       }));
       expect(process.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('false');
     });
+
+    it(`${transport} exposes the native display names through model capabilities`, async () => {
+      complete(CATALOG);
+      const adapter = transport === 'terminal'
+        ? createCliAdapterSync('antigravity', process.execPath)
+        : createAntigravityAcpAdapter(process.execPath);
+      await expect(adapter.detectModelCapabilities?.()).resolves.toMatchObject([
+        { slug: 'gemini-4-argon-high', displayName: 'Gemini 4 Argon (High)' },
+        { slug: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)' },
+      ]);
+      expect(execFileMock).toHaveBeenCalledTimes(1);
+    });
   }
+
+  it('renders AGY names in the Feishu startup form while submitting the model IDs', async () => {
+    complete(CATALOG);
+    const larkAppId = 'cli_agy_startup_model_labels';
+    registerBot({ larkAppId, larkAppSecret: 'test', cliId: 'antigravity', cliPathOverride: process.execPath });
+    const data = await sessionModelPickerData({ larkAppId, session: {} } as DaemonSession, { includeLoad: false });
+    const card = JSON.parse(buildTopicStartCard({
+      rootId: 'om_agy', sessionId: 'agy-session', projects: [], defaultDir: '/tmp', locale: 'en',
+      models: data.models, modelLabels: data.modelLabels,
+    }).json);
+    const picker = card.body.elements[0].elements.find((element: { name?: string }) => element.name === 'topic_start_model');
+    expect(picker?.options.slice(1).map((option: { value: string; text: { content: string } }) =>
+      [option.value, option.text.content],
+    )).toEqual([
+      ['gemini-4-argon-high', 'Gemini 4 Argon (High)'],
+      ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)'],
+    ]);
+  });
 
   it('Dashboard uses live IDs exclusively and reuses successful probes within the existing cache', async () => {
     complete(CATALOG);

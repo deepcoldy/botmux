@@ -17,7 +17,7 @@
  * currently absent (unmounted/deleted clone): that would surface stale data.
  */
 import { isAbsolute, join, resolve } from 'node:path';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 
 export interface ScratchPathMapping {
   /** Host-side real prefix (absolute, canonical). */
@@ -115,9 +115,4 @@ export function persistedScratchMappings(dataDir: string, sessionId: string): Sc
     }
   } catch { /* not a scratch session */ }
   return undefined;
-}
-
-/** Whether a scratch session's clone/merged tree currently exists on disk. */
-export function scratchViewPresent(dataDir: string, sessionId: string): boolean {
-  return existsSync(join(dataDir, 'sandboxes', sessionId));
 }

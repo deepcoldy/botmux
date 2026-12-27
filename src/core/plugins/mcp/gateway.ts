@@ -104,6 +104,7 @@ import {
 import { ProtectedSecretClientTransport } from './protected-secret-transport.js';
 import { PROTECTED_HTTP_EGRESS_SOCKET_ENV } from '../../protected-http-egress-host.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOnlyMcpRuntimeTree, readOnlyMcpTurnKey, type HostReadOnlyMcpTools } from './read-only-policy.js';
+import { HOST_SESSION_READ_TOOL_NAMES, HOST_SESSION_READ_TOOL_SCHEMAS, isHostSessionReadToolName, type HostSessionReadToolName } from './session-read-tools.js';
 import { appendOwnerSendSignature } from '../../owner-send-signature.js';
 import { isAotBinary, isStandaloneBinary } from '../../self-spawn.js';
 import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from '../external-service-entry.js';
@@ -200,6 +201,16 @@ export interface GatewayResultStatus {
 export type GatewayTrustedResultStatusHandler = (input: {
   identity: GatewayTrustedTurnIdentity; pluginId: string; deliveryId: string;
 }) => Promise<GatewayResultStatus>;
+export interface GatewaySubstituteSessionReadCapability {
+  /** Substitute-only live execution check; never consults a plugin grant. */
+  authorize: (identity: GatewayTrustedTurnIdentity) => boolean;
+  handle: (input: {
+    tool: HostSessionReadToolName;
+    arguments: unknown;
+    identity: GatewayTrustedTurnIdentity;
+    assertCurrent: () => void;
+  }) => Promise<{ text: string; isError?: boolean }>;
+}
 export type GatewayLinkRefRegistrationHandler = (input: {
   pluginId: string;
   identity: GatewayTrustedTurnIdentity;
@@ -487,6 +498,7 @@ export class PluginMcpGateway {
   private readonly protectedEgressSocketPath?: string;
   private readonly ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   private readonly readOnly?: GatewayReadOnlyPolicy;
+  private readonly substituteSessionRead?: GatewaySubstituteSessionReadCapability;
   private readonly pluginIds: string[];
   private readonly descriptors: GatewayDescriptor[];
   private readonly diagnostics: McpGatewayDiagnostic[] = [];
@@ -526,10 +538,12 @@ export class PluginMcpGateway {
       protectedEgressSocketPath?: string;
       ownerSendSignature?: GatewayOwnerSendSignatureProvider;
       readOnly?: GatewayReadOnlyPolicy;
+      substituteSessionRead?: GatewaySubstituteSessionReadCapability;
     } = {},
   ) {
     this.env = env;
     this.readOnly = opts.readOnly;
+    this.substituteSessionRead = opts.readOnly ? opts.substituteSessionRead : undefined;
     this.resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
     this.trustedTurnIdentity = opts.trustedTurnIdentity;
     this.refreshTrustedTurnIdentity = opts.refreshTrustedTurnIdentity;
@@ -1021,7 +1035,10 @@ export class PluginMcpGateway {
     }
     const counts = new Map<string, number>();
     for (const { tool } of entries) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
-    const used = new Set<string>(this.trustedResultStatus ? [HOST_RESULT_STATUS_TOOL] : []);
+    const used = new Set<string>([
+      ...(this.trustedResultStatus ? [HOST_RESULT_STATUS_TOOL] : []),
+      ...(this.substituteSessionRead ? HOST_SESSION_READ_TOOL_NAMES : []),
+    ]);
     this.toolRoutes.clear();
     const exposed = entries.map(({ connection, tool }) => {
       const candidate = counts.get(tool.name) === 1 ? tool.name : `${connection.routeName}__${tool.name}`;
@@ -1038,6 +1055,7 @@ export class PluginMcpGateway {
         delivery_id: { type: 'string', minLength: 8, maxLength: 128 },
       }, required: ['plugin_id', 'delivery_id'], additionalProperties: false },
     });
+    if (this.substituteSessionRead) exposed.push(...HOST_SESSION_READ_TOOL_SCHEMAS);
     return exposed;
   }
 
@@ -1148,6 +1166,17 @@ export class PluginMcpGateway {
     return turn;
   }
 
+  private assertSubstituteSessionReadCall(identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string {
+    const turn = readOnlyMcpTurnKey(identity);
+    const current = readOnlyMcpTurnKey(this.trustedTurnIdentity?.());
+    if (!this.substituteSessionRead || !turn || turn !== current
+      || expectedTurn !== undefined && expectedTurn !== turn
+      || !this.substituteSessionRead.authorize(identity!)) {
+      throw new Error('substitute session read requires a current authorized execution turn');
+    }
+    return turn;
+  }
+
   private assertProtectedCall(route: NamedRoute, identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string | undefined {
     if (!this.readOnly || route.connection.readOnlyTools) return undefined;
     const turn = readOnlyMcpTurnKey(identity);
@@ -1189,6 +1218,26 @@ export class PluginMcpGateway {
       const currentIdentity = await this.refreshRequestIdentity();
       const identity = currentIdentity ? structuredClone(currentIdentity) : undefined;
       const authorityScope = resultAuthorityScope(identity);
+      if (isHostSessionReadToolName(request.params.name) && this.substituteSessionRead) {
+        const tool = request.params.name;
+        const turn = this.assertSubstituteSessionReadCall(identity);
+        const result = await this.substituteSessionRead.handle({
+          tool,
+          arguments: request.params.arguments ?? {},
+          identity: identity!,
+          assertCurrent: () => { this.assertSubstituteSessionReadCall(identity, turn); },
+        });
+        this.assertSubstituteSessionReadCall(identity, turn);
+        if (!isRecord(result) || typeof result.text !== 'string'
+          || Buffer.byteLength(result.text, 'utf8') > 8 * 1024 * 1024
+          || result.isError !== undefined && typeof result.isError !== 'boolean') {
+          throw new Error('substitute session read returned an invalid result');
+        }
+        return {
+          content: [{ type: 'text', text: result.text }],
+          ...(result.isError === true ? { isError: true } : {}),
+        };
+      }
       if (request.params.name === HOST_RESULT_STATUS_TOOL && this.trustedResultStatus) {
         const args = request.params.arguments;
         const isolatedStatus = isRecord(args) && typeof args.plugin_id === 'string'

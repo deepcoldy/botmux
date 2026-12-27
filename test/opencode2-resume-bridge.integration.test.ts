@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
@@ -16,6 +16,7 @@ it('baselines unpersisted opencode2 resume before adjacent duplicate input so st
   const dataDir = join(root, 'data');
   const cliPath = join(root, 'opencode2');
   const launchedPath = join(root, 'argv.json');
+  const serviceStartedPath = join(root, 'service-started');
   mkdirSync(dbDir, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
 
@@ -71,6 +72,10 @@ const { DatabaseSync } = require('node:sqlite');
 const dbPath = ${JSON.stringify(dbPath)};
 const sid = ${JSON.stringify(nativeSessionId)};
 const repeatedPrompt = ${JSON.stringify(repeatedPrompt)};
+if (process.argv[2] === 'service' && process.argv[3] === 'start') {
+  fs.writeFileSync(${JSON.stringify(serviceStartedPath)}, 'started');
+  process.exit(0);
+}
 fs.writeFileSync(${JSON.stringify(launchedPath)}, JSON.stringify(process.argv.slice(1)));
 process.stdout.write('shift+tab agents  ctrl+p commands\\n');
 let handled = false;
@@ -106,6 +111,10 @@ setInterval(() => {}, 1000);
       ...process.env,
       HOME: root,
       XDG_DATA_HOME: xdgData,
+      XDG_CONFIG_HOME: join(root, 'xdg-config'),
+      XDG_STATE_HOME: join(root, 'xdg-state'),
+      XDG_CACHE_HOME: join(root, 'xdg-cache'),
+      XDG_RUNTIME_DIR: join(root, 'xdg-runtime'),
       SESSION_DATA_DIR: dataDir,
       BOTMUX_TEST_IDLE_QUIESCENCE_MS: '300',
     },
@@ -149,6 +158,10 @@ setInterval(() => {}, 1000);
     } satisfies DaemonToWorker);
 
     const argv = await waitForJsonFile<string[]>(launchedPath, { timeoutMs: 10_000 });
+    if (process.platform === 'linux') {
+      expect(existsSync(serviceStartedPath)).toBe(true);
+      expect(readFileSync(serviceStartedPath, 'utf8')).toBe('started');
+    }
     expect(argv).toContain('--session');
     expect(argv[argv.indexOf('--session') + 1]).toBe(nativeSessionId);
 

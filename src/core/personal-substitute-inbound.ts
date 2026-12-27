@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import {
   isPersonalSubstituteChatPaused,
@@ -19,6 +20,10 @@ import {
 } from './personal-substitute-runtime.js';
 import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import {
+  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionRoutingAnchor,
+} from './personal-substitute-session-lane.js';
+import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
@@ -38,7 +43,8 @@ const DEDUP_MAX_ENTRIES = 8_192;
 const PENDING_BATCH_DEFAULT_MAX_AGE_MS = 60_000;
 
 type DedupSource = 'bot-ws' | 'user-bridge';
-type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol };
+type DedupSettlement = 'delivered' | 'ignored';
+type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol; settlement?: DedupSettlement };
 type DedupInput = {
   larkAppId: string;
   source: DedupSource;
@@ -55,7 +61,7 @@ export interface PersonalSubstituteMessageDedupClaim {
   /** A different transport is still deciding whether this event is admitted. */
   duplicatePending: boolean;
   /** Settle every normal route outcome, including a policy denial. */
-  complete(): void;
+  complete(settlement?: DedupSettlement): void;
   /** Idempotently release only entries still owned by this exact claim. */
   release(): void;
 }
@@ -81,17 +87,31 @@ export class PersonalSubstituteMessageDedupLedger {
    * duplicates do not take ownership: their aliases remain part of the original
    * delivery's lease and are released together with it. */
   claimWithLease(input: DedupInput, now = Date.now()): PersonalSubstituteMessageDedupClaim {
+    return this.lease(input, now, false);
+  }
+
+  /** An ordinary Bot route may supersede a cross-transport copy that was fully
+   * evaluated but only denied by personal gates. A pending or actually delivered
+   * copy still wins, so WS fallback cannot double-deliver or swallow a turn. */
+  claimOrdinaryWithLease(input: DedupInput, now = Date.now()): PersonalSubstituteMessageDedupClaim {
+    return this.lease(input, now, true);
+  }
+
+  private lease(input: DedupInput, now: number, overrideIgnored: boolean): PersonalSubstituteMessageDedupClaim {
     const owner = Symbol('personal-substitute-message-claim');
-    const outcome = this.claimOwned(input, now, owner);
+    const outcome = this.claimOwned(input, now, owner, overrideIgnored);
     let active = outcome.claimed;
     if (active) this.pendingOwners.add(owner);
     return {
       claimed: outcome.claimed,
       duplicatePending: outcome.duplicatePending,
-      complete: () => {
+      complete: (settlement: DedupSettlement = 'delivered') => {
         if (!active) return;
         active = false;
         this.pendingOwners.delete(owner);
+        for (const entry of this.entries.values()) {
+          if (entry.owner === owner) entry.settlement = settlement;
+        }
       },
       release: () => {
         if (!active) return;
@@ -104,7 +124,7 @@ export class PersonalSubstituteMessageDedupLedger {
     };
   }
 
-  private claimOwned(input: DedupInput, now: number, owner: symbol): {
+  private claimOwned(input: DedupInput, now: number, owner: symbol, overrideIgnored: boolean): {
     claimed: boolean;
     duplicatePending: boolean;
   } {
@@ -119,28 +139,27 @@ export class PersonalSubstituteMessageDedupLedger {
       .update(input.text.replace(/\s+/gu, ' ').trim().toLowerCase()).digest('hex');
     const fallback = `fallback\0${input.larkAppId}\0${Math.floor(input.createdAtMs / DEDUP_FALLBACK_BUCKET_MS)}\0${fingerprint}`;
     const sourceBit = input.source === 'bot-ws' ? 1 : 2;
+    const isPending = (entry: DedupEntry) => entry.owner !== undefined && this.pendingOwners.has(entry.owner);
+    const canOverride = (entry: DedupEntry) => overrideIgnored && entry.settlement === 'ignored' && !isPending(entry);
     for (const key of ids) {
       const existing = this.entries.get(key);
-      if (existing && existing.expiresAt > now) {
-        return {
-          claimed: false,
-          duplicatePending: existing.owner !== undefined && this.pendingOwners.has(existing.owner),
-        };
+      if (existing && existing.expiresAt > now && !canOverride(existing)) {
+        return { claimed: false, duplicatePending: isPending(existing) };
       }
     }
     const previousFallback = this.entries.get(fallback);
     const distinctProviderEvent = !!(input.eventId && previousFallback?.eventId
       && input.eventId !== previousFallback.eventId);
-    if (previousFallback && previousFallback.expiresAt > now
+    if (previousFallback && previousFallback.expiresAt > now && !canOverride(previousFallback)
         && (previousFallback.sources & sourceBit) === 0 && !distinctProviderEvent) {
       previousFallback.sources |= sourceBit;
       previousFallback.expiresAt = now + DEDUP_TTL_MS;
       previousFallback.eventId ??= input.eventId;
-      for (const id of ids) this.set(id, { expiresAt: now + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner });
-      return {
-        claimed: false,
-        duplicatePending: previousFallback.owner !== undefined && this.pendingOwners.has(previousFallback.owner),
-      };
+      for (const id of ids) this.set(id, {
+        expiresAt: now + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner,
+        ...(previousFallback.settlement ? { settlement: previousFallback.settlement } : {}),
+      });
+      return { claimed: false, duplicatePending: isPending(previousFallback) };
     }
     const expiresAt = now + DEDUP_TTL_MS;
     for (const id of ids) this.set(id, { expiresAt, sources: 3, owner });
@@ -212,11 +231,13 @@ export interface PersonalSubstituteInboundAdmissionDeps {
   ownerSpokeAt?(chatIds: readonly string[]): number | undefined;
   noteOwnerSpoke?(chatIds: readonly string[], eventAt: number): void;
   setPaused?(chatIds: readonly string[], paused: boolean): void;
+  /** Selected-Bot identity in the authenticated bridge's own mention projection. */
+  isDirectBotMention?(message: ImUserBridgeInboundMessage): boolean;
   now?: () => number;
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -230,7 +251,7 @@ export type PersonalSubstituteInboundAdmission =
       /** Roll back only a delivery that failed before durable admission. */
       releaseClaim(): void;
       /** Settle every normal or post-admission outcome. */
-      completeClaim(): void;
+      completeClaim(settlement?: 'delivered' | 'ignored'): void;
     };
 
 function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], larkAppId: string): boolean {
@@ -310,12 +331,35 @@ export function admitPersonalSubstituteInboundMessage(input: {
       else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, false);
       return { ok: false, reason: 'resumed', gate };
     }
-    if (!gate.ok) return { ok: false, reason: gate.reason, gate };
+    // Direct @Bot is an ordinary identity decision on both transports. Only
+    // the new mentionless/unprefixed mode needs this guard; @Bot + @target
+    // remains an explicit substitute hand-off. Release rather than settle the
+    // bridge lease so the ordinary WS route can claim and deliver exactly once.
+    if (message.chatType === 'group'
+        && mode.personalSubstitute.requireMention === false
+        && mode.personalSubstitute.triggerPrefixes?.length === 0
+        && !targetMentioned
+        && deps.isDirectBotMention?.(message) === true) {
+      claim.release();
+      return { ok: false, reason: 'ordinary_bot_mention', gate };
+    }
+    if (!gate.ok) {
+      claim.complete('ignored');
+      return { ok: false, reason: gate.reason, gate };
+    }
     if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
+      claim.complete('ignored');
       return { ok: false, reason: 'topic_disabled', gate };
     }
-    const trust = personalSubstituteTrustAdmission(mode.personalSubstitute, { external: message.isExternal });
-    if (!trust.allow) return { ok: false, reason: 'external_blocked', gate };
+    const trust = personalSubstituteTrustAdmission(
+      mode.personalSubstitute,
+      { external: message.isExternal },
+      { ownerSender },
+    );
+    if (!trust.allow) {
+      claim.complete('ignored');
+      return { ok: false, reason: 'external_blocked', gate };
+    }
 
     const replyMessageId = message.openMessageId ?? message.providerMessageId;
     const replyTarget = message.chatMode === 'topic'
@@ -424,6 +468,14 @@ export function createPersonalSubstituteInboundDelivery(
   options: PersonalSubstituteInboundDeliveryOptions,
 ): (message: ImUserBridgeInboundMessage) => Promise<void> {
   const log = options.log ?? logger;
+  const isDirectBotMention = options.admissionDeps?.isDirectBotMention ?? ((message: ImUserBridgeInboundMessage) => {
+    try {
+      const botOpenId = getBot(options.larkAppId).botOpenId;
+      return !!botOpenId && message.mentions.some(mention => mention.openId === botOpenId);
+    } catch {
+      return false;
+    }
+  });
   return async (message) => {
     const mode = options.resolveMode();
     if (!mode?.personalSubstitute || personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
@@ -431,7 +483,7 @@ export function createPersonalSubstituteInboundDelivery(
       larkAppId: options.larkAppId,
       message,
       mode,
-      deps: options.admissionDeps,
+      deps: { ...options.admissionDeps, isDirectBotMention },
     });
     if (!admission.ok) {
       if (admission.reason === 'duplicate_pending') {
@@ -456,6 +508,8 @@ export function createPersonalSubstituteInboundDelivery(
       const topic = message.chatMode === 'topic';
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
       const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;
+      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+      const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(target.name ? { name: target.name } : {}),
@@ -473,6 +527,7 @@ export function createPersonalSubstituteInboundDelivery(
         ),
         ...(admission.customPrompt ? { customPrompt: admission.customPrompt } : {}),
         personalSubstitute: true,
+        sessionLane,
         personalEvidence: {
           chatType: message.chatType,
           targetMentioned: message.mentions.some(mention => mention.isSelf === true
@@ -513,6 +568,7 @@ export function createPersonalSubstituteInboundDelivery(
         chatType: message.chatType,
         scope,
         anchor,
+        runtimeRoutingAnchor,
         larkAppId: options.larkAppId,
         substituteTrigger,
         personalBridgeInbound: true,
@@ -521,8 +577,11 @@ export function createPersonalSubstituteInboundDelivery(
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId
           ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
       };
-      const ownsSession = options.ownsSession(anchor);
-      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) return;
+      const ownsSession = options.ownsSession(runtimeRoutingAnchor);
+      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) {
+        admission.completeClaim('ignored');
+        return;
+      }
       if (ownsSession) await options.handleThreadReply(data, ctx);
       else await options.handleNewTopic(data, ctx);
     } catch (error) {

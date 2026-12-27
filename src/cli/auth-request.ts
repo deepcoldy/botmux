@@ -18,7 +18,7 @@ wait 每 2 秒查询一次，最多等待 5 分钟，返回 JSON。
 --provider 由 bytedcli 包装脚本调用：botmux 把 Meego / ByteCloud 授权链接直接私下发给本轮发起人，只输出一句不含链接的说明。
 --tenant 仅用于 Meego，取值同 bytedcli meego login --tenant。
 --unattended 由包装脚本在无人值守的运行里调用：只把授权链接私下发给任务执行人（同一链接不重复发），不等待、不返回链接。
-退出码 0 已授权，3 尚未授权（链接已发出或发不出去），4 授权服务暂不可用，5 无人值守的授权入口没能送达任务执行人。`;
+退出码 0 已授权，3 尚未授权（链接已发出或发不出去，或本人已授权但这台机器没存上），4 授权服务暂不可用，5 无人值守的授权入口没能送达任务执行人。`;
 
 export type ParsedAuthArgs =
   | { help: true }
@@ -89,7 +89,7 @@ export function providerAuthExitCode(ok: boolean, status: unknown): number {
   if (!ok) return status === 'refused' ? 3 : 1;
   switch (status) {
     case 'ready': return 0;
-    case 'delivered': case 'pending': case 'undeliverable': return 3;
+    case 'delivered': case 'pending': case 'undeliverable': case 'not_saved': return 3;
     case 'undelivered': case 'platform_undelivered': return 5;
     case 'unavailable': return 4;
     default: return 1;
@@ -106,6 +106,7 @@ export function providerAuthAnswerTag(ok: boolean, status: unknown): string | un
   switch (status) {
     case 'delivered': case 'pending': case 'undeliverable': return reasonTag('authorization_requested');
     case 'unavailable': return reasonTag('authorization_unavailable');
+    case 'not_saved': return reasonTag('authorization_not_saved');
     default: return undefined;
   }
 }

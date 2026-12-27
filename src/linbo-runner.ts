@@ -156,6 +156,12 @@ class LinboRunnerClient {
             emitMarker('thread', { threadId: chatId });
           }
         },
+        onModel: model => {
+          emitMarker('runtime', {
+            ...(this.nativeChatId ? { threadId: this.nativeChatId } : {}),
+            model,
+          });
+        },
         onToolStart: tool => {
           writeLine(`· ${tool}`);
         },

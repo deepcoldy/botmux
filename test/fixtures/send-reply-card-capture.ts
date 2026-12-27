@@ -121,10 +121,16 @@ let providerPatchSequence = 0;
       // The captured body stands for a provider-side commit whose ACK was lost.
       throw Object.assign(new Error('socket hang up after the card commit'), { isAxiosError: true, name: 'AxiosError' });
     }
+    const diagramFault = method === 'POST' && process.env.BOTMUX_TEST_DIAGRAM_FAULT;
+    const limited = String(body.content).includes('bm_mermaid_');
+    if (diagramFault === 'lose-first' || (diagramFault === 'lose-fallback' && !limited)) {
+      throw Object.assign(new Error('lost diagram receipt'), { isAxiosError: true, name: 'AxiosError' });
+    }
     const refusedPatch = method === 'PATCH' && Number(process.env.BOTMUX_TEST_REFUSE_PATCH_CODE);
     const oversize = process.env.BOTMUX_TEST_CARD_SIZE_LIMIT === '1' && body.msg_type === 'interactive'
       && Buffer.byteLength(String(body.content)) > 30_000;
-    data = refusedPatch ? { code: refusedPatch, msg: 'patch refused by test' }
+    data = diagramFault && limited ? { code: 230099, msg: 'ErrCode: 10002; img mode is not supported' }
+      : refusedPatch ? { code: refusedPatch, msg: 'patch refused by test' }
       : oversize ? { code: 230025, msg: 'message content too long' }
       : { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
       ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };

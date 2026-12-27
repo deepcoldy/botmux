@@ -11,8 +11,8 @@
  * Shared by the Feishu resource download (im/lark/client.ts) and the WeCom
  * gateway's inbound media (im/wecom/gateway/media.ts).
  */
-import { closeSync, constants as fsConstants, existsSync, linkSync, lstatSync, openSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { closeSync, constants as fsConstants, existsSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 /** The directory a download was validated against: same inode at rename time,
@@ -23,6 +23,46 @@ export function assertWithinRoot(real: string, root: string, shown: string): voi
   if (real !== root && !real.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) {
     throw new Error(`Refusing to download outside ${root}: ${shown}`);
   }
+}
+
+/** Prepare a host-private root below an already established data directory.
+ * Every component BELOW the canonical anchor must be a real directory. Unlike
+ * `realpathSync(root)` alone, this rejects a pre-planted symlink at the root or
+ * any of its ancestors instead of accepting the symlink target as authority. */
+export function prepareRealAttachmentRoot(rootInput: string, anchorInput: string): string {
+  if (!isAbsolute(rootInput) || resolve(rootInput) !== rootInput
+    || !isAbsolute(anchorInput) || resolve(anchorInput) !== anchorInput) {
+    throw new Error('Attachment root and anchor must be absolute normalized paths');
+  }
+  const rel = relative(anchorInput, rootInput);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Refusing attachment root outside its trusted anchor: ${rootInput}`);
+  }
+  const anchor = realpathSync(anchorInput);
+  let current = anchor;
+  for (const segment of rel.split(sep)) {
+    if (!segment || segment === '.' || segment === '..') throw new Error('Attachment root contains an unsafe path segment');
+    current = join(current, segment);
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      try {
+        mkdirSync(current, { mode: 0o700 });
+      } catch (mkdirError) {
+        // Another worker/process can create the same component between the
+        // lstat and mkdir; re-validate the winner below instead of failing the
+        // whole download.
+        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
+      }
+      info = lstatSync(current);
+    }
+    if (info.isSymbolicLink() || !info.isDirectory() || realpathSync(current) !== current) {
+      throw new Error(`Refusing symlinked or non-directory attachment root component: ${current}`);
+    }
+  }
+  return current;
 }
 
 /** Containment of the deepest EXISTING ancestor of `dir`, so mkdir -p cannot be

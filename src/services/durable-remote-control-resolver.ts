@@ -11,11 +11,12 @@ import {
   normalizeRemoteRunnerBackendState,
   type RemoteRunnerOrphanVerdict,
 } from '../adapters/backend/remote-runner-protocol.js';
-import { sessionKey, type DaemonSession } from '../core/types.js';
+import type { DaemonSession } from '../core/types.js';
 import type { Session } from '../types.js';
 import type { DurableCoordinationStore, DurableJson } from './durable-coordination.js';
 import { durableLarkOutboxMessage } from './durable-lark-outbox.js';
 import type { DurableSessionControlDispatchOptions } from './durable-session-control-dispatch.js';
+import { readDurableSessionControlCanonical } from './durable-session-control-canonical.js';
 import { DurableSessionControlOwnerHandoffError } from './durable-session-control-errors.js';
 import type { DurableSessionFacade } from './durable-session-facade.js';
 import {
@@ -135,9 +136,16 @@ export function createDurableRemoteControlResolver(
     if (control.larkAppId !== options.larkAppId) {
       return { kind: 'ignored', reason: 'control belongs to another Lark application' };
     }
-    const canonicalKey = sessionKey(control.rootId, options.larkAppId);
-    const canonical = await options.store.readSession(canonicalKey);
-    const canonicalSession = canonicalPrimarySession(canonical);
+    const {
+      key: canonicalKey,
+      record: canonical,
+      session: canonicalSession,
+    } = await readDurableSessionControlCanonical({
+      store: options.store,
+      larkAppId: options.larkAppId,
+      rootId: control.rootId,
+      sessionId: control.sessionId,
+    });
     if (!canonicalSession || canonicalSession.larkAppId !== options.larkAppId) {
       return { kind: 'ignored', reason: 'canonical Session is unavailable' };
     }

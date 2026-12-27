@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
+import { logger } from '../src/utils/logger.js';
 
 let tempDir: string;
 
@@ -28,6 +29,18 @@ vi.mock('../src/config.js', () => ({
 vi.mock('../src/utils/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+
+const writeFault = vi.hoisted(() => ({ on: false }));
+vi.mock('../src/utils/atomic-write.js', async original => {
+  const actual = await original<typeof import('../src/utils/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (writeFault.on) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 import {
   recordPending,
@@ -44,6 +57,7 @@ import {
   lookupStrict,
   recordSteerParked,
   followSteerParkedChain,
+  setAsyncTriggerSettlementObserver,
 } from '../src/services/async-trigger-store.js';
 
 beforeEach(() => {
@@ -168,6 +182,62 @@ describe('recordPending + lookup', () => {
     writeFileSync(corruptPath, '{{corrupt', 'utf-8');
     expect(() => recordPending('sess_corrupt', 'trg_x', 1000, 'cli_botA')).not.toThrow();
     expect(readFileSync(corruptPath, 'utf-8')).toBe('{{corrupt');
+  });
+
+  it('aligns recordCompleted and recordSteerParked with best-effort owner/corrupt fail-closed semantics (#5550)', () => {
+    recordPending('sess_sym', 'trg_a', 1000, 'cli_botA');
+    const filePath = join(tempDir, 'async-triggers', 'sess_sym.json');
+    const before = readFileSync(filePath, 'utf-8');
+
+    // Cross-owner and empty-owner calls must leave another bot's file byte-untouched.
+    recordCompleted('sess_sym', 'trg_a', 'hijacked', 2000, 'cli_botB');
+    recordCompleted('sess_sym', 'trg_a', 'hijacked-empty', 2100, '');
+    recordSteerParked('sess_sym', 'trg_a', 'trg_evil', 2200, 'cli_botB');
+    recordSteerParked('sess_sym', 'trg_a', 'trg_evil2', 2300, '');
+    expect(readFileSync(filePath, 'utf-8')).toBe(before);
+
+    // Same-owner calls still succeed normally.
+    recordSteerParked('sess_sym', 'trg_a', 'trg_b', 2400, 'cli_botA');
+    expect(lookupStrict('sess_sym', 'trg_a')?.result.steerParkedBy).toBe('trg_b');
+    recordCompleted('sess_sym', 'trg_a', 'owner final', 2500, 'cli_botA');
+    expect(lookupStrict('sess_sym', 'trg_a')?.result).toMatchObject({
+      status: 'completed',
+      content: 'owner final',
+    });
+
+    // Corrupt files are never clobbered or thrown over by best-effort writers.
+    const dir = join(tempDir, 'async-triggers');
+    mkdirSync(dir, { recursive: true });
+    const corruptPath = join(dir, 'sess_corrupt_sym.json');
+    writeFileSync(corruptPath, '{{corrupt', 'utf-8');
+    expect(() => recordCompleted('sess_corrupt_sym', 'trg_x', 'ok', 1000, 'cli_botA')).not.toThrow();
+    expect(() => recordSteerParked('sess_corrupt_sym', 'trg_x', 'trg_y', 1000, 'cli_botA')).not.toThrow();
+    expect(readFileSync(corruptPath, 'utf-8')).toBe('{{corrupt');
+  });
+
+  it('backfills ownerLarkAppId on ownerless legacy files when re-recording an existing trigger (#5550)', () => {
+    const dir = join(tempDir, 'async-triggers');
+    mkdirSync(dir, { recursive: true });
+    const legacyPath = join(dir, 'sess_legacy_ownerless.json');
+    writeFileSync(legacyPath, JSON.stringify({
+      latestTriggerId: 'trg_latest',
+      results: {
+        trg_existing: { status: 'completed', createdAt: 1000, completedAt: 1500, content: 'legacy answer' },
+        trg_latest: { status: 'pending', createdAt: 2000 },
+      },
+    }, null, 2), 'utf-8');
+
+    recordPending('sess_legacy_ownerless', 'trg_existing', 9999, 'cli_botA');
+
+    const got = lookupStrict('sess_legacy_ownerless', 'trg_existing');
+    expect(got?.ownerLarkAppId).toBe('cli_botA');
+    expect(got?.result).toEqual({
+      status: 'completed',
+      createdAt: 1000,
+      completedAt: 1500,
+      content: 'legacy answer',
+    });
+    expect(lookupStrict('sess_legacy_ownerless')?.triggerId).toBe('trg_latest');
   });
 
   it('serializes under the per-session file lock against a concurrent cross-process writer', async () => {
@@ -758,5 +828,140 @@ describe('strict final result capture', () => {
     expect(lookupStrict('strict-session', 'turn')?.result.status).toBe('interrupted');
     expect(() => recordCompletedStrict('strict-session', 'turn', 'cross bot', 4, 'cli_other')).toThrow('owner_mismatch');
     expect(lookupStrict('strict-session', 'turn')?.ownerLarkAppId).toBe('cli_owner');
+  });
+});
+
+describe('recordCompleted persistence guards', () => {
+  afterEach(() => {
+    writeFault.on = false;
+    setAsyncTriggerSettlementObserver(undefined);
+  });
+
+  it('does not notify settlement when the best-effort write fails', () => {
+    recordPending('sess_fault', 'trg_a', 1000, 'cli_test');
+    const observer = vi.fn();
+    setAsyncTriggerSettlementObserver(observer);
+    writeFault.on = true;
+    recordCompleted('sess_fault', 'trg_a', 'final', 2000, 'cli_test');
+    writeFault.on = false;
+    expect(observer).not.toHaveBeenCalled();
+    expect(lookupStrict('sess_fault', 'trg_a')?.result.status).toBe('pending');
+  });
+
+  function seedBadEntry(sessionId: string): { filePath: string; raw: string } {
+    mkdirSync(join(tempDir, 'async-triggers'), { recursive: true });
+    const filePath = join(tempDir, 'async-triggers', `${sessionId}.json`);
+    const raw = JSON.stringify({
+      ownerLarkAppId: 'cli_test',
+      results: { trg_bad: { status: 'pending', createdAt: 'not-a-number' } },
+    });
+    writeFileSync(filePath, raw, 'utf-8');
+    return { filePath, raw };
+  }
+
+  it('best-effort writers leave a malformed entry untouched, silent and logged', () => {
+    const observer = vi.fn();
+    setAsyncTriggerSettlementObserver(observer);
+    for (const [sid, write] of [
+      ['sess_bad_completed', () => recordCompleted('sess_bad_completed', 'trg_bad', 'final', 2000, 'cli_test')],
+      ['sess_bad_parked', () => recordSteerParked('sess_bad_parked', 'trg_bad', 'succ', 2000, 'cli_test')],
+    ] as const) {
+      const { filePath, raw } = seedBadEntry(sid);
+      vi.mocked(logger.debug).mockClear();
+      write();
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+      expect(vi.mocked(logger.debug).mock.calls.some(c => String(c[0]).includes('corrupt'))).toBe(true);
+    }
+    expect(observer).not.toHaveBeenCalled();
+  });
+
+  it('strict writers throw on a malformed entry and keep the file intact', () => {
+    const writers: Array<[string, () => unknown]> = [
+      ['completed', () => recordCompletedStrict('sess_bad_s0', 'trg_bad', 'final', 2000, 'cli_test')],
+      ['failed', () => recordFailedStrict('sess_bad_s1', 'trg_bad', 2000, 'cli_test')],
+      ['terminal', () => recordTerminalFailureStrict('sess_bad_s2', 'trg_bad', 2000, 'cli_test', 'E_X')],
+      ['interrupted', () => recordInterruptedStrict('sess_bad_s3', 'trg_bad', 2000, 'cli_test')],
+    ];
+    writers.forEach(([, write], idx) => {
+      const { filePath, raw } = seedBadEntry(`sess_bad_s${idx}`);
+      expect(write).toThrow(/corrupt/);
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+    });
+  });
+
+  it('supersede writer rejects a malformed predecessor and keeps the file intact', () => {
+    mkdirSync(join(tempDir, 'async-triggers'), { recursive: true });
+    const filePath = join(tempDir, 'async-triggers', 'sess_bad_sup.json');
+    const raw = JSON.stringify({
+      ownerLarkAppId: 'cli_test',
+      results: {
+        trg_bad: { status: 'pending', createdAt: 'not-a-number' },
+        trg_ok: { status: 'completed', createdAt: 1000, completedAt: 1100, content: 'x' },
+      },
+    });
+    writeFileSync(filePath, raw, 'utf-8');
+    expect(() => supersedePendingTriggerByCompletedSuccessorStrict(
+      'sess_bad_sup', 'trg_bad', 'trg_ok', 2000, 'cli_test',
+    )).toThrow(/corrupt/);
+    expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+  });
+});
+
+describe('non-finite persisted timestamps', () => {
+  function seedRaw(sessionId: string, resultsLiteral: string): { filePath: string; raw: string } {
+    mkdirSync(join(tempDir, 'async-triggers'), { recursive: true });
+    const filePath = join(tempDir, 'async-triggers', `${sessionId}.json`);
+    const raw = `{"ownerLarkAppId":"cli_test","results":${resultsLiteral}}`;
+    writeFileSync(filePath, raw, 'utf-8');
+    return { filePath, raw };
+  }
+
+  it('rejects JSON overflow timestamps (Infinity/-Infinity) on every timestamp field', () => {
+    for (const literal of ['1e400', '-1e400']) {
+      for (const [label, entry] of [
+        ['pending-createdAt', `{"status":"pending","createdAt":${literal}}`],
+        ['completed-createdAt', `{"status":"completed","createdAt":${literal},"completedAt":1100,"content":"x"}`],
+        ['completed-completedAt', `{"status":"completed","createdAt":1000,"completedAt":${literal},"content":"x"}`],
+        ['failed-createdAt', `{"status":"failed","createdAt":${literal},"failedAt":1100,"errorCode":"no_output","reason":"dispatch_unknown"}`],
+        ['failed-failedAt', `{"status":"failed","createdAt":1000,"failedAt":${literal},"errorCode":"no_output","reason":"dispatch_unknown"}`],
+        ['interrupted-createdAt', `{"status":"interrupted","createdAt":${literal},"interruptedAt":1100}`],
+        ['interrupted-interruptedAt', `{"status":"interrupted","createdAt":1000,"interruptedAt":${literal}}`],
+      ] as const) {
+        const sid = `sess_nonfinite_${literal.replace(/[^0-9]/g, '')}_${label}`;
+        seedRaw(sid, `{"trg_bad":${entry}}`);
+        expect(() => lookupStrict(sid, 'trg_bad'), `${literal} ${label}`).toThrow(/corrupt/);
+      }
+    }
+  });
+
+  it('rejects a pending entry whose createdAt overflowed to Infinity in both writers and preserves the file', () => {
+    for (const literal of ['1e400', '-1e400']) {
+      const sid = `sess_overflow_${literal.replace(/[^0-9]/g, '')}`;
+      const { filePath, raw } = seedRaw(sid, `{"trg_bad":{"status":"pending","createdAt":${literal}},`
+        + '"trg_ok":{"status":"completed","createdAt":1000,"completedAt":1100,"content":"x"}}');
+      vi.mocked(logger.debug).mockClear();
+
+      expect(() => recordCompletedStrict(sid, 'trg_bad', 'final', 2000, 'cli_test')).toThrow(/corrupt/);
+      expect(() => recordFailedStrict(sid, 'trg_bad', 2000, 'cli_test')).toThrow(/corrupt/);
+      expect(() => recordInterruptedStrict(sid, 'trg_bad', 2000, 'cli_test')).toThrow(/corrupt/);
+      expect(() => supersedePendingTriggerByCompletedSuccessorStrict(
+        sid, 'trg_bad', 'trg_ok', 2000, 'cli_test',
+      )).toThrow(/corrupt/);
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+
+      recordCompleted(sid, 'trg_bad', 'final', 2000, 'cli_test');
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+      expect(vi.mocked(logger.debug).mock.calls.some(c => String(c[0]).includes('corrupt'))).toBe(true);
+    }
+  });
+
+  it('still accepts normal finite timestamps', () => {
+    const sid = 'sess_finite_ok';
+    seedRaw(sid, '{"trg_ok":{"status":"completed","createdAt":1000,"completedAt":1100,"content":"x"},'
+      + '"trg_fail":{"status":"failed","createdAt":1000,"failedAt":1200,"errorCode":"no_output","reason":"dispatch_unknown"},'
+      + '"trg_int":{"status":"interrupted","createdAt":1000,"interruptedAt":1300}}');
+    expect(lookupStrict(sid, 'trg_ok')?.result.completedAt).toBe(1100);
+    expect(lookupStrict(sid, 'trg_fail')?.result.failedAt).toBe(1200);
+    expect(lookupStrict(sid, 'trg_int')?.result.interruptedAt).toBe(1300);
   });
 });

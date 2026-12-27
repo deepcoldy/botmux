@@ -31,6 +31,7 @@ import { useTerminalViewLink, useTouchEnvironment } from './agent-workbench-touc
 // 按后端能力门控，否则 ZMX 行会被当成可恢复终端而永久轮询失败（复审 6200666440 P2）。
 import { backendSupportsWebTerminal } from '../../adapters/backend/capabilities.js';
 import type { BackendType } from '../../adapters/backend/types.js';
+import { useT } from './react-hooks.js';
 
 export interface AgentWorkbenchDockViewProps {
   sessions: readonly WorkbenchSessionRow[];
@@ -57,6 +58,7 @@ function firstSessionId(sessions: readonly WorkbenchSessionRow[]): string | null
 }
 
 export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): React.JSX.Element {
+  const tr = useT();
   const api = useMemo(() => props.api ?? createWorkbenchApi(), [props.api]);
   // 坞和完整工作台是同一份外观：挂载期间落到文档根，离开时还回全站机制。
   useWorkbenchAppearanceRoot();
@@ -138,8 +140,8 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
   return (
     <main className="agent-workbench-dock" data-surface="sidebar" style={{ minWidth: 350 }}>
       <header className="wb-dock-header">
-        <div><span aria-hidden="true">◖</span><strong>会话坞</strong></div>
-        <span className={props.online ? 'is-online' : 'is-offline'}>{props.online ? '● 在线' : '○ 离线'}</span>
+        <div><span aria-hidden="true">◖</span><strong>{tr('workbench.dock.title')}</strong></div>
+        <span className={props.online ? 'is-online' : 'is-offline'}>{props.online ? tr('workbench.dock.online') : tr('workbench.dock.offline')}</span>
         {/* 精简形态头部放不下单列图标，外观仍走 ⋯ 菜单——和完整工作台同一个状态源。 */}
         <WorkbenchAppearanceMenu standingLink={props.manageAuthed === true} api={api} />
       </header>
@@ -161,13 +163,13 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
             </div>
             {!props.authenticated ? (
               <a className="wb-primary-action" href={buildWorkbenchLoginUrl(h5?.entryPath ?? '/auth/feishu', 'dock', selected.sessionId)}>
-                登录后继续
+                {tr('workbench.dock.loginToContinue')}
               </a>
             ) : appCenterLink ? (
-              <a className="wb-primary-action" href={appCenterLink}>打开完整工作台</a>
+              <a className="wb-primary-action" href={appCenterLink}>{tr('workbench.dock.openFullWorkbench')}</a>
             ) : (
               <a className="wb-primary-action" href={buildWorkbenchHash('main', selected.sessionId)} target="_top">
-                打开完整工作台
+                {tr('workbench.dock.openFullWorkbench')}
               </a>
             )}
             <div className="wb-dock-action-grid">
@@ -181,23 +183,23 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
                     href={selected.feishuChatLink || buildChatAppLink(selected.chatId, h5?.brand)}
                     target="_blank"
                     rel="noopener"
-                  >打开聊天</a>
+                  >{tr('workbench.dock.openChat')}</a>
                 )
-                : <span aria-disabled="true">无聊天</span>}
+                : <span aria-disabled="true">{tr('workbench.dock.noChat')}</span>}
               {terminalLink
-                ? <a href={terminalLink} target="_blank" rel="noopener noreferrer">终端链接</a>
+                ? <a href={terminalLink} target="_blank" rel="noopener noreferrer">{tr('workbench.dock.terminalLink')}</a>
                 : wantsViewToken
                   ? (viewLink.phase === 'failed'
-                    ? <button type="button" onClick={viewLink.retry}>终端重试</button>
-                    : <span aria-disabled="true">{viewLink.phase === 'suspended' ? '会话已挂起' : '终端准备中…'}</span>)
-                  : <span aria-disabled="true">无终端</span>}
-              {previewLink ? <a href={previewLink} target="_blank" rel="noopener noreferrer">网页链接</a> : <span aria-disabled="true">无网页预览</span>}
+                    ? <button type="button" onClick={viewLink.retry}>{tr('workbench.dock.terminalRetry')}</button>
+                    : <span aria-disabled="true">{viewLink.phase === 'suspended' ? tr('workbench.terminal.suspended') : tr('workbench.dock.terminalPreparing')}</span>)
+                  : <span aria-disabled="true">{tr('workbench.dock.noTerminal')}</span>}
+              {previewLink ? <a href={previewLink} target="_blank" rel="noopener noreferrer">{tr('workbench.dock.webLink')}</a> : <span aria-disabled="true">{tr('workbench.dock.noWebPreview')}</span>}
             </div>
           </>
         ) : props.linkedSession && props.linkedSession.id === selectedId
-          ? <WorkbenchLinkedSessionNotice link={props.linkedSession} /> : <p>请选择一个会话。</p>}
+          ? <WorkbenchLinkedSessionNotice link={props.linkedSession} /> : <p>{tr('workbench.dock.selectSession')}</p>}
       </section>
-      <footer>轻量会话坞 · 终端/网页请在完整工作台查看 · 聊天使用飞书原生窗口</footer>
+      <footer>{tr('workbench.dock.footer')}</footer>
     </main>
   );
 }
