@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { findMissingAskEnv } from '../src/core/ask-args.js';
 import { inheritBotEnv } from '../src/core/env-policy.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
-import { waitForJson } from './helpers/wait-for-json.js';
+import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 
 let realTmux: string | undefined;
 try { realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim(); } catch { /* optional native tool */ }
@@ -87,10 +87,10 @@ console.log('Ready >'); setTimeout(() => {}, 30000);
         envPolicy: { mode: 'strict', inherit: ['HTTPS_PROXY'] }, env: { MODEL_AUTH: 'bot-sentinel', OPENAI_API_KEY: 'own-model-auth' },
         ...(cliId === 'codex' ? { codexAuthSync: 'isolated' } : {}),
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none' });
-      const reportJson = await waitForJson<{ askEnv: NodeJS.ProcessEnv } & Record<string, unknown>>(report, {
+      const reportJson = await waitForJsonFile<{ askEnv: NodeJS.ProcessEnv } & Record<string, unknown>>(report, {
         timeoutMs: 20_000,
         intervalMs: 50,
-        stopWhen: () => worker.exitCode !== null || worker.signalCode !== null,
+        shouldStop: () => worker.exitCode !== null || worker.signalCode !== null,
         diagnostics: () => `worker=${JSON.stringify({ pid: worker.pid, connected: worker.connected, exitCode: worker.exitCode, signalCode: worker.signalCode })}\n${diagnostics}`,
       });
       const { askEnv, ...checks } = reportJson;

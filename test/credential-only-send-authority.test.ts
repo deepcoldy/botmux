@@ -46,7 +46,7 @@ import {
   RELAY_ORIGIN_CAPABILITY_BASENAME,
 } from '../src/core/managed-origin-capability.js';
 import { linuxIsolationLaunch } from '../src/core/linux-isolation.js';
-import { waitForFileContent } from './helpers/wait-for-json.js';
+import { waitForFileContent } from './helpers/wait-for-json-file.js';
 
 const bwrapPath = (): string | null => {
   const r = spawnSync('sh', ['-c', 'command -v bwrap'], { encoding: 'utf8' });
@@ -377,7 +377,7 @@ describe('credential-only pane on the default tmux backend', () => {
           ]),
         ], tmuxEnv(childEnv));
         // Written THROUGH the read-write bind from inside the pane.
-        expect(await waitForFileContent(join(relay.outbox, 'confined-env'), { timeoutMs: 20_000 })).toBe(relay.outbox);
+        expect(await waitForFileContent(join(relay.outbox, 'confined-env'), relay.outbox, { timeoutMs: 20_000 })).toBe(relay.outbox);
 
         // A co-tenant, non-credential-only pane on the same server must not
         // inherit it (no server-global seeding, no ambient leak).
@@ -388,7 +388,7 @@ describe('credential-only pane on the default tmux backend', () => {
             '/bin/sh', '-c', 'printf "%s" "${BOTMUX_SEND_RELAY-unset}" > "$0"', plainOut,
           ]),
         ], tmuxEnv({ ...clientBase, BOTMUX_SESSION_ID: 'other' }));
-        expect(await waitForFileContent(plainOut, { timeoutMs: 10_000 })).toBe('unset');
+        expect(await waitForFileContent(plainOut, 'unset', { timeoutMs: 10_000 })).toBe('unset');
       } finally {
         spawnSync('tmux', ['-L', socket, 'kill-server'], { env: clientBase, timeout: 10_000 });
         rmSync(root, { recursive: true, force: true });

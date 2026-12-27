@@ -31,7 +31,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { prepareScratchSandbox } from './src/adapters/backend/scratch-sandbox.js';
 import { enumerateScratchSecretPaths } from './src/adapters/backend/scratch-credentials.js';
-import { waitForJson } from './test/helpers/wait-for-json.js';
+import { waitForJsonFile } from './test/helpers/wait-for-json-file.js';
 const base = ${JSON.stringify(base)};
 const ghostData = ${JSON.stringify(ghostData)};
 const symlinkedBotmux = ${JSON.stringify(symlinkedBotmux)};
@@ -105,7 +105,7 @@ late(probes.otherIdentityLate, 'late-secret');
 writeFileSync(join(sbx.outbox, 'go'), '');
 let report = null;
 try {
-  report = await waitForJson(join(sbx.outbox, 'report.json'), { timeoutMs: 20_000, intervalMs: 100 });
+  report = await waitForJsonFile(join(sbx.outbox, 'report.json'), { timeoutMs: 20_000, intervalMs: 100 });
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
 } finally {

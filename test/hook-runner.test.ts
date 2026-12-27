@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSyncTsEvalWithRepoImports, tsRunnerPrefix, tsEvalArgs } from './helpers/ts-runner.js';
-import { waitForJson } from './helpers/wait-for-json.js';
+import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -300,7 +300,7 @@ describe('runGroupJoinCommand', () => {
       runGroupJoinCommand(`${process.execPath} ${script} ${output}`, {
         larkAppId: 'cli_app', chatId: 'oc_join', operatorOpenId: 'ou_op',
       });
-      const got = await waitForJson<{
+      const got = await waitForJsonFile<{
         input: Record<string, unknown>;
         env: Record<string, string | undefined>;
       }>(output, { timeoutMs: 10_000, intervalMs: 50 });

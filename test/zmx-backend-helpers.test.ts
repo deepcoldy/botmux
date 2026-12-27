@@ -37,7 +37,7 @@ import {
 } from '../src/setup/ensure-zmx.js';
 
 import { selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
-import { waitForFileContent } from './helpers/wait-for-json.js';
+import { waitForFileContent } from './helpers/wait-for-json-file.js';
 
 const execFileSyncMock = vi.mocked(execFileSync);
 const tempDirs: string[] = [];

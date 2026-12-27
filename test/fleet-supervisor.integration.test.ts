@@ -18,7 +18,7 @@ import { readFleetState, mutateFleetState } from '../src/core/fleet-state-store.
 import { resolveTopicIndexSpec, waitFleetOnline } from '../src/core/fleet-runtime.js';
 import { sessionTempDir } from '../src/core/session-temp.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
-import { waitForFileContent, waitForJson } from './helpers/wait-for-json.js';
+import { waitForFileContent, waitForJsonFile } from './helpers/wait-for-json-file.js';
 import { pathToFileURL } from 'node:url';
 import { readTopicStatus } from '../src/services/topic-search/status.js';
 
@@ -1450,8 +1450,8 @@ setInterval(() => {}, 1000);
     expect(pidAlive(proc.pid)).toBe(true);
     killLater(proc.pid);
     // It really executed OUR command (not a botmux entry module).
-    const markerBody = await waitForFileContent(marker, { timeoutMs: 5_000, intervalMs: 50 });
-    expect(markerBody.trim()).toBe(String(proc.pid));
+    const markerBody = await waitForFileContent(marker, String(proc.pid), { timeoutMs: 5_000, intervalMs: 50 });
+    expect(markerBody).toBe(String(proc.pid));
     await sup.stopAll();
   });
 
@@ -1516,7 +1516,7 @@ setInterval(() => {}, 1000);
       statePath, distDir: fakeDist(root, STAY), daemonEnv: poisoned, cwd: root, log: () => {},
     });
     sup.start([svc]);
-    const seen = await waitForJson<Record<string, string>>(dump, { timeoutMs: 5_000, intervalMs: 50 });
+    const seen = await waitForJsonFile<Record<string, string>>(dump, { timeoutMs: 5_000, intervalMs: 50 });
     killLater(readFleetState(statePath)?.procs[0]?.pid);
 
     for (const key of [
@@ -1595,7 +1595,7 @@ setInterval(() => {}, 1000);
       statePath, distDir: fakeDist(root, DUMPER), daemonEnv: base, cwd: root, log: () => {},
     });
     sup.start([{ name: 'botmux-0', appId: 'cli_a', botIndex: 0 }]);
-    const seen = await waitForJson<Record<string, string>>(dump, { timeoutMs: 5_000, intervalMs: 50 });
+    const seen = await waitForJsonFile<Record<string, string>>(dump, { timeoutMs: 5_000, intervalMs: 50 });
     killLater(readFleetState(statePath)?.procs[0]?.pid);
     // Passed through untouched — NOT scrubbed. If this ever starts failing, the
     // external scrub has leaked onto our own members.
@@ -1652,9 +1652,9 @@ setInterval(() => {}, 1000);
       statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {},
     });
     sup.start([svc]);
-    const seenCwd = await waitForFileContent(dump, { timeoutMs: 5_000, intervalMs: 50 });
+    const seenCwd = await waitForFileContent(dump, realpathSync(workdir), { timeoutMs: 5_000, intervalMs: 50 });
     killLater(readFleetState(statePath)?.procs[0]?.pid);
-    expect(seenCwd.trim()).toBe(realpathSync(workdir));
+    expect(seenCwd).toBe(realpathSync(workdir));
     await sup.stopAll();
   });
 

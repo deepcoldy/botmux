@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { spawnBunScript, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
-import { waitForJson } from './helpers/wait-for-json.js';
+import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 
 const hasTmux = process.platform === 'linux' && spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0;
 const backends = [
@@ -93,10 +93,10 @@ setTimeout(() => {}, 30000);
         envFingerprint: 'fp-session-env-test',
         loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded', promptInjection: 'none',
       });
-      const seen = await waitForJson<Record<string, unknown>>(report, {
+      const seen = await waitForJsonFile<Record<string, unknown>>(report, {
         timeoutMs: 25_000,
         intervalMs: 50,
-        stopWhen: () => worker.exitCode !== null || worker.signalCode !== null,
+        shouldStop: () => worker.exitCode !== null || worker.signalCode !== null,
         diagnostics: () => `worker=${JSON.stringify({ pid: worker.pid, connected: worker.connected, exitCode: worker.exitCode, signalCode: worker.signalCode })}\n${diagnostics}`,
       });
       expect(seen.HOST_KEPT, diagnostics).toBe('kept');

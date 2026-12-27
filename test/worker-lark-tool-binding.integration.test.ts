@@ -8,7 +8,7 @@ import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { larkToolPrompt } from '../src/core/lark-tool-binding.js';
 import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
-import { waitForJson } from './helpers/wait-for-json.js';
+import { waitForJsonFile } from './helpers/wait-for-json-file.js';
 const headlessId = 'hl_11111111-1111-4111-8111-111111111111';
 const headlessChat = `headless_${headlessId}`;
 
@@ -53,10 +53,10 @@ it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real Trae worker pin
       backendType:'tmux', prompt:'', larkAppId:'cli_current_app', larkAppSecret:'', sandbox:false,
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true, larkToolBinding: true } : {}),
       env:{PATH:botBin + ':' + process.env.PATH} });
-    const result = await waitForJson<{ status: number | null; out: string; err: string; path: string }>(output, {
+    const result = await waitForJsonFile<{ status: number | null; out: string; err: string; path: string }>(output, {
       timeoutMs: 60_000,
       intervalMs: 50,
-      stopWhen: () => child.exitCode !== null,
+      shouldStop: () => child.exitCode !== null || child.signalCode !== null,
       diagnostics: () => logs,
     });
     expect(result.status, result.err).toBe(0);
@@ -128,12 +128,12 @@ setInterval(()=>{},1000);
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', larkToolBinding,
       env: { PATH: `${botBin}:${process.env.PATH}`, LARKSUITE_CLI_APP_ID: 'cli_wrong' } });
-    const result = await waitForJson<{
+    const result = await waitForJsonFile<{
       status: number | null; out: string; err: string; path: string; hasAppSecret: boolean; hasUserToken: boolean;
     }>(output, {
       timeoutMs: WORKER_RESULT_WAIT_MS,
       intervalMs: 50,
-      stopWhen: () => child.exitCode !== null,
+      shouldStop: () => child.exitCode !== null || child.signalCode !== null,
       diagnostics: () => logs,
     });
     expect(result.status, result.err).toBe(0);
@@ -180,10 +180,10 @@ setInterval(()=>{},1000);
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', locale: 'zh', larkToolBinding: true,
       triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] },
       env: { PATH: `${botBin}:${process.env.PATH}` } });
-    const { prompt } = await waitForJson<{ prompt: string }>(output, {
+    const { prompt } = await waitForJsonFile<{ prompt: string }>(output, {
       timeoutMs: WORKER_RESULT_WAIT_MS,
       intervalMs: 50,
-      stopWhen: () => child.exitCode !== null,
+      shouldStop: () => child.exitCode !== null || child.signalCode !== null,
       diagnostics: () => logs,
     });
     expect(prompt).toContain('lark-cli 固定使用当前机器人的应用 cli_current_app');
@@ -260,7 +260,7 @@ process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
       ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true } : {}),
       sandboxPaths: { readOnly: [join(root, 'bot-bin')] },
       env: { PATH: `${join(root, 'bot-bin')}:${process.env.PATH}`, LARKSUITE_CLI_APP_ID: 'cli_wrong' } });
-    const result = await waitForJson<{
+    const result = await waitForJsonFile<{
       direct: { status: number | null; out: string; err: string };
       sh: { status: number | null; out: string; err: string };
       bash: { status: number | null; out: string; err: string };
@@ -269,7 +269,7 @@ process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
     }>(output, {
       timeoutMs: WORKER_RESULT_WAIT_MS,
       intervalMs: 50,
-      stopWhen: () => child.exitCode !== null,
+      shouldStop: () => child.exitCode !== null || child.signalCode !== null,
       diagnostics: () => logs,
     });
     for (const mode of ['direct', 'sh', 'bash'] as const) {
