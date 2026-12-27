@@ -11762,15 +11762,25 @@ export function createLarkEventDispatcherRuntime(
           throw new Error('durable primary routing does not yet support stale forward-followup seeds');
         }
         stalePendingSeedDispatched = true;
-        const enqueuePendingThenCurrent = () => {
-          for (const pendingSeed of pendingSeedsToFlush) {
-            void trackSeedBirthRun(pendingSeed.payload.ctx.anchor, dispatchHumanMessage(pendingSeed.payload))
-              .then(() => removeForwardFollowup(larkAppId, pendingSeed.messageId))
-              .catch(err => logger.warn(
-                `[forward-followup] failed to flush pending seed=${pendingSeed.messageId.substring(0, 12)}; `
-                + `continuing current msg=${messageId.substring(0, 12)}: ${err}`,
-              ));
-          }
+        const flushPendingSeed = (
+          pendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload>,
+          settleDeferredBirth?: () => void,
+        ) => {
+          const run = dispatchHumanMessage(pendingSeed.payload);
+          const tracked = settleDeferredBirth
+            ? run
+            : trackSeedBirthRun(pendingSeed.payload.ctx.anchor, run);
+          void tracked
+            .then(() => removeForwardFollowup(larkAppId, pendingSeed.messageId))
+            .catch(err => logger.warn(
+              `[forward-followup] failed to flush pending seed=${pendingSeed.messageId.substring(0, 12)}; `
+              + `continuing current msg=${messageId.substring(0, 12)}: ${err}`,
+            ))
+            .finally(() => {
+              settleDeferredBirth?.();
+            });
+        };
+        const enqueueCurrent = () => {
           void dispatchHumanMessage(payload)
             .catch(err => logger.error(`Error handling message event: ${err}`));
         };
@@ -11779,12 +11789,36 @@ export function createLarkEventDispatcherRuntime(
         // is complete. All calls append synchronously to the same canonical
         // FIFO; their handler completion is deliberately not awaited by the raw lane.
         if (!sessionsRestored || startupDeferredAnchors.has(ctx.anchor)) {
+          // Register a birth marker synchronously before releasing the raw chat
+          // lane (#6154): a same-root mention-free topic reply arriving before
+          // sessionsReady resolves must wait for this deferred flush to settle
+          // (then re-check talk access + ownership) instead of dropping on a
+          // missing marker.
+          const deferredBirths = pendingSeedsToFlush.map(pendingSeed => {
+            let settle!: () => void;
+            const birthDone = new Promise<void>(resolve => { settle = resolve; });
+            void trackSeedBirthRun(pendingSeed.payload.ctx.anchor, birthDone);
+            return { pendingSeed, settle, handedOff: false };
+          });
           void queueStartupDeferredAnchor(ctx.anchor, async () => {
-            await sessionsReady;
-            enqueuePendingThenCurrent();
+            try {
+              await sessionsReady;
+              for (const entry of deferredBirths) {
+                flushPendingSeed(entry.pendingSeed, entry.settle);
+                entry.handedOff = true;
+              }
+              enqueueCurrent();
+            } finally {
+              for (const entry of deferredBirths) {
+                if (!entry.handedOff) entry.settle();
+              }
+            }
           }).catch(err => logger.error(`Error awaiting restored sessions for pending seed: ${err}`));
         } else {
-          enqueuePendingThenCurrent();
+          for (const pendingSeed of pendingSeedsToFlush) {
+            flushPendingSeed(pendingSeed);
+          }
+          enqueueCurrent();
         }
         return;
       }
