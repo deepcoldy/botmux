@@ -474,6 +474,11 @@ export async function hostArchitect(runDir: string, deps: ArchitectDeps, now: Da
     const attemptDir = attempt.attemptDir;
 
     assertRunNotCommitted(runDir, mustRead(runDir), 'architect');
+    if (deps.cancelSignal?.aborted) {
+      const problems = ['编排已取消'];
+      const state = transition(runDir, 'spec_approved', { problems }, now);
+      return { ok: false, state, problems, attemptDir };
+    }
     if (res.status !== 'ok' || !res.dagPath || !res.notesPath) {
       const problems = res.problems ?? [
         !res.dagPath ? 'architect 未产出 dag.json' : undefined,
@@ -511,6 +516,12 @@ export async function hostArchitect(runDir: string, deps: ArchitectDeps, now: Da
       }
     } catch (err) {
       const problems = (err as { problems?: string[] }).problems ?? [err instanceof Error ? err.message : String(err)];
+      const state = transition(runDir, 'spec_approved', { problems }, now);
+      return { ok: false, state, problems, attemptDir };
+    }
+
+    if (deps.cancelSignal?.aborted) {
+      const problems = ['编排已取消'];
       const state = transition(runDir, 'spec_approved', { problems }, now);
       return { ok: false, state, problems, attemptDir };
     }

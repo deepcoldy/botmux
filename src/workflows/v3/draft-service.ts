@@ -209,6 +209,8 @@ export const LAUNCH_UUID_DEDUP_SAFE_MS = 55 * 60_000;
  *  this long: the forms that offer one are filled in minutes; an older pick
  *  is checked against a fresh scan (a refusal reloads the page's list). */
 export const DRAFT_PROJECT_OFFER_TTL_MS = 60 * 60_000;
+/** Upper bound for the in-memory orphan clarify-session retry map (oldest evicted). */
+export const WORKFLOW_DRAFT_MAX_MEMORY_ORPHANS = 512;
 const MAX_GOAL_CHARS = 4_000;
 const MAX_MESSAGE_CHARS = 16_000;
 const MAX_NOTE_CHARS = 4_000;
@@ -609,6 +611,7 @@ interface ArchitectTask {
   controller: AbortController;
   cancelled: boolean;
   timedOut: boolean;
+  cancelTimer: () => void;
   done: Promise<void>;
 }
 
@@ -1507,6 +1510,16 @@ export class WorkflowDraftService {
     while (this.closedSessions.size > 256) this.closedSessions.delete(this.closedSessions.values().next().value!);
   }
 
+  private rememberOrphan(entry: { sessionId: string; headlessId?: string }): void {
+    this.orphans.delete(entry.sessionId);
+    this.orphans.set(entry.sessionId, entry);
+    while (this.orphans.size > WORKFLOW_DRAFT_MAX_MEMORY_ORPHANS) {
+      const oldest = this.orphans.keys().next().value;
+      if (oldest === undefined) break;
+      this.orphans.delete(oldest);
+    }
+  }
+
   /** Close a clarify session; on failure remember it (in memory, and on the
    *  draft when it still exists) so the sweep retries. */
   private async closeOrRemember(runId: string | undefined, session: { sessionId?: string; headlessId?: string }): Promise<boolean> {
@@ -1523,7 +1536,7 @@ export class WorkflowDraftService {
       // draft look unclosed after the other close marked it ready.
       if (this.closedSessions.has(entry.sessionId)) return true;
       this.log(`[workflow-draft] closing clarify session ${entry.sessionId} failed (will retry): ${errorText(error)}`);
-      this.orphans.set(entry.sessionId, entry);
+      this.rememberOrphan(entry);
       if (runId) {
         try {
           this.mutate(runId, undefined, { allowAbandoned: true, allowDeleted: true }, ({ draft }) => {
@@ -1545,15 +1558,19 @@ export class WorkflowDraftService {
   // from the bot's repo-picker candidates (the Feishu repo card's list, never
   // a typed path). Every clarify session of the draft opens there.
 
+  private pruneExpiredOfferedProjects(nowMs = this.now().getTime()): void {
+    for (const [path, at] of this.offeredProjects) {
+      if (nowMs - at >= DRAFT_PROJECT_OFFER_TTL_MS) this.offeredProjects.delete(path);
+    }
+  }
+
   /** What 新建 / 运行模板 / 复制 offer for this bot (scans for candidates). */
   projectOptions(): WorkflowDraftProjectOptions {
     const dir = this.deps.projects.defaultDir();
     if (dir) return { kind: 'default', dir };
     const candidates = this.deps.projects.candidates();
     const now = this.now().getTime();
-    for (const [path, at] of this.offeredProjects) {
-      if (now - at >= DRAFT_PROJECT_OFFER_TTL_MS) this.offeredProjects.delete(path);
-    }
+    this.pruneExpiredOfferedProjects(now);
     for (const candidate of candidates) this.offeredProjects.set(candidate.path, now);
     return { kind: 'pick', candidates };
   }
@@ -2801,10 +2818,17 @@ export class WorkflowDraftService {
 
   private launchArchitect(runId: string, runDir: string, note: string | undefined): void {
     const controller = new AbortController();
-    const task: ArchitectTask = { controller, cancelled: false, timedOut: false, done: Promise.resolve() };
-    this.tasks.set(runId, task);
     const timeoutMs = this.deps.architectTimeoutMs ?? DRAFT_ARCHITECT_TIMEOUT_MS;
-    const cancelTimer = this.setTimer(() => {
+    const task: ArchitectTask = {
+      controller,
+      cancelled: false,
+      timedOut: false,
+      cancelTimer: () => {},
+      done: Promise.resolve(),
+    };
+    this.tasks.set(runId, task);
+    task.cancelTimer = this.setTimer(() => {
+      if (task.cancelled) return;
       task.timedOut = true;
       controller.abort();
     }, timeoutMs);
@@ -2852,39 +2876,67 @@ export class WorkflowDraftService {
         problems = [errorText(error)];
         this.retreatIfStuck(runDir, problems);
       } finally {
-        cancelTimer();
+        task.cancelTimer();
       }
-      const state = ok ? 'succeeded' : task.timedOut ? 'timed_out' : task.cancelled ? 'cancelled' : 'failed';
-      const why = state === 'timed_out'
+      const preliminaryState = task.timedOut ? 'timed_out' : task.cancelled ? 'cancelled' : ok ? 'succeeded' : 'failed';
+      const why = preliminaryState === 'timed_out'
         ? [`编排超时（${Math.round(timeoutMs / 60_000)} 分钟）`, ...(problems ?? [])]
-        : state === 'cancelled' ? ['编排已取消'] : problems;
+        : preliminaryState === 'cancelled' ? ['编排已取消'] : problems;
       // The task stays registered until its outcome is recorded, so no write
       // in between mistakes it for a lost one. Recording is tried with the
       // problems, then without them; if both fail, the next write or read
       // finds 编排中 with no task and heals it to 编排中断.
-      const logs = ok ? {} : architectFailureLogs(attemptDir);
-      const record = (problemsToKeep: string[] | undefined) => this.mutate(runId, undefined, { allowAbandoned: true }, ({ draft }) => {
+      const logs = preliminaryState === 'succeeded' ? {} : architectFailureLogs(attemptDir);
+      let finalState = preliminaryState;
+      const record = (problemsToKeep: string[] | undefined) => this.mutate(runId, undefined, { allowAbandoned: true }, ({ draft, grill }) => {
         if (draft.architect?.state !== 'running') return { changed: false, result: undefined };
+        const effectiveState = task.timedOut
+          ? 'timed_out'
+          : (task.cancelled || !!draft.abandonedAt)
+            ? 'cancelled'
+            : ok
+              ? 'succeeded'
+              : 'failed';
+        finalState = effectiveState;
+        const effectiveProblems = effectiveState === 'succeeded'
+          ? undefined
+          : effectiveState === 'cancelled'
+            ? ['编排已取消']
+            : effectiveState === 'timed_out' && preliminaryState !== 'timed_out'
+              ? [`编排超时（${Math.round(timeoutMs / 60_000)} 分钟）`]
+              : problemsToKeep;
+        if (ok && effectiveState !== 'succeeded' && grill.status === 'dag_ready' && !existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+          withHostMutationLockSync(runDir, () => {
+            if (readGrillState(runDir)?.status === 'dag_ready' && !existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+              transition(
+                runDir,
+                'spec_approved',
+                { dagPath: undefined, notesPath: undefined, architectManifestPath: undefined, problems: effectiveProblems },
+                this.now(),
+              );
+            }
+          });
+        }
         const { problems: _old, ...rest } = draft.architect;
         draft.architect = {
           ...rest,
-          state,
+          state: effectiveState,
           finishedAt: this.now().toISOString(),
-          ...(problemsToKeep && problemsToKeep.length > 0 && !ok ? { problems: problemsToKeep } : {}),
+          ...(effectiveProblems && effectiveProblems.length > 0 ? { problems: effectiveProblems } : {}),
         };
-        if (ok) {
+        if (effectiveState === 'succeeded') {
           this.flowChanged(draft, { nodeBots: true });
           this.noteModelOk(draft);
-        } else if (state === 'timed_out' || state === 'failed') {
+        } else if (effectiveState === 'timed_out' || effectiveState === 'failed') {
           // The Architect's problems are its own words (validation, manifest):
           // only a code-shaped token in them is taken as the cause; they and
           // its worker's stderr are the raw error, its pty.log the terminal.
-          const code = state === 'failed'
+          const code = effectiveState === 'failed'
             ? (why ?? []).map((problem) => extractFailureCode(problem)).find((found) => !!found)
             : undefined;
-          const detail = [...(problemsToKeep ?? []), ...(logs.stderr ? [logs.stderr.trim()] : [])].filter(Boolean).join('\n');
+          const detail = [...(effectiveProblems ?? []), ...(logs.stderr ? [logs.stderr.trim()] : [])].filter(Boolean).join('\n');
           this.noteFailure(draft, 'architect', {
-            ...(state === 'timed_out' ? { category: 'timeout' as const } : {}),
+            ...(effectiveState === 'timed_out' ? { category: 'timeout' as const } : {}),
             ...(code ? { code } : {}),
             ...(detail ? { detail } : {}),
             ...(logs.terminal ? { terminalTail: logs.terminal } : {}),
@@ -2897,14 +2949,14 @@ export class WorkflowDraftService {
           record(why?.map((problem) => failureDetail(problem, 4000) ?? '').filter(Boolean).slice(0, 200));
         } catch (error) {
           this.log(`[workflow-draft] recording architect outcome for ${runId} failed, retrying without details: ${errorText(error).slice(0, 300)}`);
-          record(ok ? undefined : ['编排失败，详细原因没能记录']);
+          record(preliminaryState === 'succeeded' ? undefined : ['编排失败，详细原因没能记录']);
         }
       } catch (error) {
         this.log(`[workflow-draft] recording architect outcome for ${runId} failed: ${errorText(error).slice(0, 300)}`);
       } finally {
-        this.tasks.delete(runId);
+        if (this.tasks.get(runId) === task) this.tasks.delete(runId);
       }
-      this.log(`[workflow-draft] architect ${runId} → ${state}`);
+      this.log(`[workflow-draft] architect ${runId} → ${finalState}`);
     })();
   }
 
@@ -2930,6 +2982,7 @@ export class WorkflowDraftService {
       if (healed) return { changed: true, result: undefined };
       if (!task || draft.architect?.state !== 'running') throw err('state_conflict', '当前没有在编排');
       task.cancelled = true;
+      task.cancelTimer();
       task.controller.abort();
       return { changed: false, result: undefined };
     });
@@ -3162,6 +3215,7 @@ export class WorkflowDraftService {
       const task = this.tasks.get(runId);
       if (task) {
         task.cancelled = true;
+        task.cancelTimer();
         task.controller.abort();
       }
       const at = this.now().toISOString();
@@ -5023,6 +5077,22 @@ export class WorkflowDraftService {
   }
 
   /**
+   * Daemon shutdown / test teardown: abort every in-flight Architect task,
+   * cancel its timeout timer, and clear in-memory caches/retry tracking.
+   * Idempotent.
+   */
+  dispose(): void {
+    for (const task of this.tasks.values()) {
+      task.cancelled = true;
+      task.cancelTimer();
+      task.controller.abort();
+    }
+    this.offeredProjects.clear();
+    this.orphans.clear();
+    this.closedSessions.clear();
+  }
+
+  /**
    * §4.2: release the CLI process of a clarify session idle for 30 minutes
    * (since its last message or reply); the session record stays and the next
    * message resumes it by its CLI session id. Decided under the lock, done
@@ -5032,6 +5102,7 @@ export class WorkflowDraftService {
    * interrupted deletes. Returns the drafts suspended.
    */
   async sweepIdleClarify(): Promise<string[]> {
+    this.pruneExpiredOfferedProjects();
     const due: Array<{ runId: string; sessionId: string }> = [];
     for (const { runId, runDir } of listWorkflowDraftDirs(this.deps.baseDir)) {
       try {
@@ -5039,7 +5110,7 @@ export class WorkflowDraftService {
           const draft = readWorkflowDraft(runDir);
           if (!draft || draft.deletedAt || draft.orchestratorAppId !== this.deps.appId) return;
           for (const orphan of draft.orphanSessions ?? []) {
-            if (!this.orphans.has(orphan.sessionId)) this.orphans.set(orphan.sessionId, orphan);
+            this.rememberOrphan(orphan);
           }
           if (draft.abandonedAt) return;
           const refreshed = this.refreshClarifyInPlace(draft);
@@ -5098,15 +5169,26 @@ export class WorkflowDraftService {
         continue;
       }
       this.orphans.delete(entry.sessionId);
+      this.rememberClosed(entry.sessionId);
       for (const { runId, runDir } of listWorkflowDraftDirs(this.deps.baseDir)) {
         const draft = readWorkflowDraft(runDir);
-        if (!draft?.orphanSessions?.some((item) => item.sessionId === entry.sessionId) || draft.deletedAt) continue;
+        const hasOrphan = !!draft?.orphanSessions?.some((item) => item.sessionId === entry.sessionId);
+        const hasDeletedClarify = !!draft?.deletedAt && draft.clarify.sessionId === entry.sessionId;
+        if (!draft || draft.orchestratorAppId !== this.deps.appId || (!hasOrphan && !hasDeletedClarify)) continue;
         try {
-          this.mutate(runId, undefined, { allowAbandoned: true }, ({ draft: current }) => {
+          this.mutate(runId, undefined, { allowAbandoned: true, allowDeleted: true, keepUpdatedAt: true }, ({ draft: current }) => {
+            let changed = false;
             const rest = (current.orphanSessions ?? []).filter((item) => item.sessionId !== entry.sessionId);
-            if (rest.length === (current.orphanSessions ?? []).length) return { changed: false, result: undefined };
-            if (rest.length > 0) current.orphanSessions = rest; else delete current.orphanSessions;
-            return { changed: true, result: undefined };
+            if (rest.length !== (current.orphanSessions ?? []).length) {
+              if (rest.length > 0) current.orphanSessions = rest; else delete current.orphanSessions;
+              changed = true;
+            }
+            if (current.deletedAt && current.clarify.sessionId === entry.sessionId) {
+              delete current.clarify.sessionId;
+              delete current.clarify.headlessId;
+              changed = true;
+            }
+            return { changed, result: undefined };
           });
         } catch { /* stays listed; closing again is harmless */ }
       }
