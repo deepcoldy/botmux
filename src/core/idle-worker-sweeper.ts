@@ -180,18 +180,17 @@ export interface IdleAgeSweepResult {
   failures: IdleAgeSweepFailure[];
 }
 
-function liveWorkers(activeSessions: Map<string, DaemonSession>): DaemonSession[] {
-  return [...activeSessions.values()].filter(ds => !!ds.worker && !ds.worker.killed);
-}
-
 function uniqueLiveWorkers(activeSessions: Map<string, DaemonSession>): DaemonSession[] {
   const seen = new Set<string>();
-  return liveWorkers(activeSessions).filter(ds => {
+  const unique: DaemonSession[] = [];
+  for (const ds of activeSessions.values()) {
+    if (!ds.worker || ds.worker.killed) continue;
     const sessionId = ds.session.sessionId;
-    if (seen.has(sessionId)) return false;
+    if (seen.has(sessionId)) continue;
     seen.add(sessionId);
-    return true;
-  });
+    unique.push(ds);
+  }
+  return unique;
 }
 
 interface LiveWorkerTarget {
@@ -323,11 +322,12 @@ function hasUnsettledSuspendWork(ds: DaemonSession, now: number): boolean {
  * session, so this only has to be conservative about Host-side state.
  */
 export function isIdleForReleaseDetach(ds: DaemonSession, nowMs: number, idleMs: number): boolean {
-  if (idleMs <= 0 || hasUnsettledIdleSuspendState(ds, nowMs)) return false;
+  if (!Number.isFinite(nowMs) || nowMs <= 0 || !Number.isFinite(idleMs) || idleMs <= 0) return false;
+  if (hasUnsettledIdleSuspendState(ds, nowMs)) return false;
   if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return false;
   if (hasDurableIngressWaiting(ds, nowMs)) return false;
   const lastActivity = Date.parse(ds.session.lastMessageAt ?? '');
-  return Number.isFinite(lastActivity) && nowMs - lastActivity >= idleMs;
+  return Number.isFinite(lastActivity) && lastActivity <= nowMs && nowMs - lastActivity >= idleMs;
 }
 
 /** Durable primary idle TTL for remote sessions. A bot's `idleSuspendMinutes`
@@ -459,24 +459,72 @@ export function selectIdleSuspendCandidates(
   return strictIdleWorkerTargets(activeSessions, opts).map(target => target.candidate);
 }
 
+function isStrictIdleTargetEligible(
+  activeSessions: Map<string, DaemonSession>,
+  target: StrictIdleWorkerTarget,
+  opts: IdleAgeSweepOptions,
+  selectIds?: ReadonlySet<string>,
+  workerReady?: boolean,
+): boolean {
+  const current = stillOwnsLiveWorker(activeSessions, target)
+    && isUniqueLiveWorkerRepresentative(activeSessions, target)
+    && (selectIds === undefined || selectIds.has(target.sessionId))
+    && strictIdleCandidateState(target.ds, opts.olderThanMs, opts.now ?? Date.now(), workerReady);
+  return !!current && isDeepStrictEqual(current.backend, target.backing);
+}
+
+function strictIdleOwnsAtEffect(
+  activeSessions: Map<string, DaemonSession>,
+  target: StrictIdleWorkerTarget,
+  opts: IdleAgeSweepOptions,
+  selectIds: ReadonlySet<string> | undefined,
+  isInitialSyncCall: () => boolean,
+): (operationId?: string) => boolean {
+  const { ds } = target;
+  const recheck = opts.recheckBeforeSuspend;
+  return (operationId?: string): boolean => {
+    if (!isInitialSyncCall() && opts.shouldAbort?.()) return false;
+    if (operationId) {
+      // A primary intent can outlive the turn-drain callback. Its own
+      // operation masks workerReady while the same Worker is still online.
+      const controller = controllerForSession(ds);
+      const state = controller?.store.read(controller.ref);
+      const workerOnline = state?.activeOperationId === operationId && state.workerOnline;
+      if (!isStrictIdleTargetEligible(activeSessions, target, opts, selectIds, workerOnline)) return false;
+    } else if (!isInitialSyncCall() && !isStrictIdleTargetEligible(activeSessions, target, opts, selectIds)) {
+      return false;
+    }
+    return recheck ? recheck(ds) : true;
+  };
+}
+
 export function sweepIdleWorkersByAge(
   activeSessions: Map<string, DaemonSession>,
   opts: IdleAgeSweepOptions,
 ): IdleAgeSweepResult {
-  const candidates = selectIdleSuspendCandidates(activeSessions, opts);
-  const bySessionId = new Map(
-    uniqueLiveWorkers(activeSessions).map(ds => [ds.session.sessionId, ds] as const),
-  );
+  const reason = opts.reason ?? 'idle_timeout';
+  const maxCandidates = opts.maxCandidates !== undefined && Number.isFinite(opts.maxCandidates)
+    ? Math.max(0, Math.floor(opts.maxCandidates))
+    : undefined;
+  if (maxCandidates === 0) return { candidates: [], suspended: [], failures: [] };
+
+  let targets = strictIdleWorkerTargets(activeSessions, opts);
+  if (maxCandidates !== undefined) targets = targets.slice(0, maxCandidates);
+
   const suspended: IdleSuspendCandidate[] = [];
   const failures: IdleAgeSweepFailure[] = [];
-  for (const candidate of candidates) {
-    const ds = bySessionId.get(candidate.sessionId);
-    if (!ds) {
+  for (const target of targets) {
+    if (opts.shouldAbort?.()) break;
+    const { candidate, ds } = target;
+    if (!isStrictIdleTargetEligible(activeSessions, target, opts)) {
       failures.push({ candidate, error: 'session_changed' });
       continue;
     }
+    let inInitialSyncCall = true;
+    const ownsAtEffect = strictIdleOwnsAtEffect(activeSessions, target, opts, undefined, () => inInitialSyncCall);
     try {
-      if (suspendWorker(ds, 'idle_timeout')) {
+      const suspendedNow = suspendWorker(ds, reason, ownsAtEffect);
+      if (suspendedNow) {
         suspended.push({
           ...candidate,
           backingReleased: true,
@@ -490,9 +538,11 @@ export function sweepIdleWorkersByAge(
         `[idle-suspend] failed session=${candidate.sessionId} bot=${candidate.larkAppId}: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      inInitialSyncCall = false;
     }
   }
-  return { candidates, suspended, failures };
+  return { candidates: targets.map(target => target.candidate), suspended, failures };
 }
 
 /**
@@ -557,31 +607,14 @@ export async function suspendSelectedIdleCandidatesAsync(
     await yieldBetweenCandidates();
     if (opts.shouldAbort?.()) break;
     const { candidate, ds } = target;
-    const stillEligible = (workerReady?: boolean) => {
-      const current = stillOwnsLiveWorker(activeSessions, target)
-        && isUniqueLiveWorkerRepresentative(activeSessions, target)
-        && (selectIds === undefined || selectIds.has(target.sessionId))
-        && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now(), workerReady);
-      return !!current && isDeepStrictEqual(current.backend, target.backing);
-    };
     // The same worker can publish a new backing address over IPC. Leave it
     // for the next sweep rather than suspend that target with the old preview.
-    if (!stillEligible()) {
+    if (!isStrictIdleTargetEligible(activeSessions, target, opts, selectIds)) {
       failures.push({ candidate, error: 'session_changed' });
       continue;
     }
-    const recheck = opts.recheckBeforeSuspend;
-    const ownsAtEffect = recheck && ((operationId?: string) => {
-      if (operationId) {
-        // A primary intent can outlive the turn-drain callback. Its own
-        // operation masks workerReady while the same Worker is still online.
-        const controller = controllerForSession(ds);
-        const state = controller?.store.read(controller.ref);
-        const workerOnline = state?.activeOperationId === operationId && state.workerOnline;
-        if (opts.shouldAbort?.() || !stillEligible(workerOnline)) return false;
-      }
-      return recheck(ds);
-    });
+    let inInitialSyncCall = true;
+    const ownsAtEffect = strictIdleOwnsAtEffect(activeSessions, target, opts, selectIds, () => inInitialSyncCall);
     try {
       let observing = false;
       const onPrimary = (observePrimary || opts.primaryConfirmation) && ((confirmation: Promise<boolean>) => {
@@ -602,6 +635,8 @@ export async function suspendSelectedIdleCandidatesAsync(
         `[idle-suspend] failed session=${candidate.sessionId} bot=${candidate.larkAppId}: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      inInitialSyncCall = false;
     }
   }
   return { candidates: targets.map(target => target.candidate), suspended, failures };
@@ -671,6 +706,36 @@ interface UnsettledTurnHold {
   /** Existing waits have a start; protected calls already carry an absolute bound. */
   since?: number;
   until: number;
+  /** Elapsed monotonic duration when wall-clock skew clamping is active. */
+  elapsedMs?: number;
+}
+
+/**
+ * Monotonic anchor used only when wall-clock skew (`now < since`) would
+ * otherwise stretch a bounded grace window across the backward jump.
+ */
+const clockSkewHoldAnchors = new WeakMap<DaemonSession, { key: string; monoStart: number }>();
+
+function boundedGraceHold(
+  ds: DaemonSession,
+  waitingOn: 'final_delivery' | 'turn_terminal',
+  since: number,
+  graceMs: number,
+  now: number,
+): UnsettledTurnHold {
+  if (now >= since) {
+    clockSkewHoldAnchors.delete(ds);
+    return { waitingOn, since, until: since + graceMs };
+  }
+  const key = `${waitingOn}:${since}`;
+  let anchor = clockSkewHoldAnchors.get(ds);
+  if (!anchor || anchor.key !== key) {
+    anchor = { key, monoStart: performance.now() };
+    clockSkewHoldAnchors.set(ds, anchor);
+  }
+  const elapsedMs = Math.max(0, performance.now() - anchor.monoStart);
+  const remainingMs = Math.max(0, graceMs - elapsedMs);
+  return { waitingOn, since, until: now + remainingMs, elapsedMs };
 }
 
 /**
@@ -690,21 +755,23 @@ interface UnsettledTurnHold {
  * delivery or bridge cannot keep the session live.
  */
 function unsettledTurnHold(ds: DaemonSession, now: number): UnsettledTurnHold | undefined {
+  if (!Number.isFinite(now)) return undefined;
   const deadlineMs = protectedMcpCallHoldUntil(ds, now);
-  if (deadlineMs !== undefined) {
+  if (deadlineMs !== undefined && Number.isFinite(deadlineMs)) {
     // Use the admitted call's absolute deadline, never a renewed grace period.
     return { waitingOn: 'protected_mcp_call', until: deadlineMs };
   }
   const deliverySince = oldestFinalOutputDeliveryStartedAt(ds);
-  if (deliverySince !== undefined) {
-    return { waitingOn: 'final_delivery', since: deliverySince, until: deliverySince + FINAL_DELIVERY_RECLAIM_GRACE_MS };
+  if (deliverySince !== undefined && Number.isFinite(deliverySince)) {
+    return boundedGraceHold(ds, 'final_delivery', deliverySince, FINAL_DELIVERY_RECLAIM_GRACE_MS, now);
   }
   if (!cliReportsTurnTerminals(ds)) return undefined;
   const latest = latestUnsettledAcceptedInput(ds);
-  if (!latest) return undefined;
+  if (!latest || !Number.isFinite(latest.at)) return undefined;
   // A turn that never showed as working keeps an old idle edge.
-  const since = Math.max(ds.idleSinceAt ?? 0, latest.at);
-  return { waitingOn: 'turn_terminal', since, until: since + UNSETTLED_TURN_RECLAIM_GRACE_MS };
+  const idleSinceAt = typeof ds.idleSinceAt === 'number' && Number.isFinite(ds.idleSinceAt) ? ds.idleSinceAt : 0;
+  const since = Math.max(idleSinceAt, latest.at);
+  return boundedGraceHold(ds, 'turn_terminal', since, UNSETTLED_TURN_RECLAIM_GRACE_MS, now);
 }
 
 /** Holds already logged, so repeated sweeps log a hold and its expiry once. */
@@ -718,21 +785,22 @@ const loggedUnsettledHold = new WeakMap<DaemonSession, string>();
  */
 export function unsettledReplyHoldUntil(ds: DaemonSession, now: number = Date.now()): number | undefined {
   const hold = unsettledTurnHold(ds, now);
-  if (!hold) return undefined;
+  if (!hold || !Number.isFinite(hold.until)) return undefined;
   return now < hold.until ? hold.until : undefined;
 }
 
 function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
   const hold = unsettledTurnHold(ds, now);
-  if (!hold) return false;
+  if (!hold || !Number.isFinite(hold.until)) return false;
   const expired = now >= hold.until;
-  const logKey = `${hold.waitingOn}:${hold.until}:${expired}`;
+  const logKey = `${hold.waitingOn}:${hold.since ?? hold.until}:${expired}`;
   if (loggedUnsettledHold.get(ds) !== logKey) {
     loggedUnsettledHold.set(ds, logKey);
     if (expired) {
+      const waitedMs = hold.elapsedMs ?? Math.max(0, now - (hold.since ?? hold.until));
       logger.warn(
         `[idle-worker-sweeper] session=${ds.session.sessionId} still waiting on ${hold.waitingOn} `
-        + `after ${Math.round((now - (hold.since ?? hold.until)) / 1000)}s; no longer holding reclaim`,
+        + `after ${Math.round(waitedMs / 1000)}s; no longer holding reclaim`,
       );
     } else {
       logger.info(`[idle-worker-sweeper] holding reclaim of session=${ds.session.sessionId}: waiting on ${hold.waitingOn}`);
@@ -758,8 +826,12 @@ function canReclaimRateLimitedWorker(ds: DaemonSession, now: number, suspendOper
     && !!ds.session.cliSessionId
     && isHttpVirtualSession(ds.chatId)
     && isWorkerReadyForSuspend(ds, suspendOperationId)
+    && Number.isFinite(now)
+    && now > 0
     && limit?.kind === 'rate'
     && limit.retryReady === true
+    && typeof limit.retryAtMs === 'number'
+    && Number.isFinite(limit.retryAtMs)
     && limit.retryAtMs <= now
     && !ds.activeInteractiveTurn
     && !ds.preparingInteractiveTurn
@@ -837,10 +909,13 @@ function suspendableIdleCandidates(
   now: number = Date.now(),
   includeRateLimited = false,
 ): LiveWorkerTarget[] {
+  const seen = new Set<string>();
   const ranked: Array<{ target: LiveWorkerTarget; activity: number; lastMessage: number }> = [];
   for (const [key, ds] of activeSessions) {
     const target = liveWorkerTarget(key, ds);
-    if (!target || !(canReclaimIdleWorker(ds, now)
+    if (!target || seen.has(target.sessionId)) continue;
+    seen.add(target.sessionId);
+    if (!(canReclaimIdleWorker(ds, now)
       || (includeRateLimited && canReclaimRateLimitedWorker(ds, now, rateLimitedSuspendOperationId(ds))))) continue;
     ranked.push({ target, activity: conservativeIdleActivityAt(ds) ?? 0, lastMessage: ds.lastMessageAt || 0 });
   }
@@ -849,9 +924,14 @@ function suspendableIdleCandidates(
 }
 
 function exceedsLiveWorkerCap(activeSessions: Map<string, DaemonSession>, cap: number): boolean {
-  let count = 0;
+  if (!Number.isFinite(cap) || cap <= 0) return false;
+  const seen = new Set<string>();
   for (const ds of activeSessions.values()) {
-    if (ds.worker && !ds.worker.killed && ++count > cap) return true;
+    if (!ds.worker || ds.worker.killed) continue;
+    const sessionId = ds.session.sessionId;
+    if (seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    if (seen.size > cap) return true;
   }
   return false;
 }
@@ -871,8 +951,9 @@ function ownsRateLimitedCapCandidate(
   // over cap). cap <= 0 is the documented "never count-suspend" escape hatch:
   // it revokes even a pending retry's permission, leaving an undetermined
   // operation as 'uncertain' rather than fabricating a failed result.
-  const capAllows = cap > 0 && (retryingOwnTeardown || exceedsLiveWorkerCap(activeSessions, cap));
+  const capAllows = Number.isFinite(cap) && cap > 0 && (retryingOwnTeardown || exceedsLiveWorkerCap(activeSessions, cap));
   const owns = stillOwnsLiveWorker(activeSessions, target)
+    && isUniqueLiveWorkerRepresentative(activeSessions, target)
     && capAllows
     && !terminalViewerHoldsWorker(worker, now)
     && canReclaimRateLimitedWorker(ds, now, suspendOperationId)
@@ -884,10 +965,31 @@ function ownsRateLimitedCapCandidate(
 }
 
 function idleTtlExpiredNow(ds: DaemonSession, opts: IdleWorkerSweepOptions): boolean {
-  return ds.lastScreenStatus === 'idle'
-    && opts.idleTtlMs !== undefined
-    && ds.idleSinceAt !== undefined
-    && ds.idleSinceAt + opts.idleTtlMs <= (opts.now ?? Date.now());
+  if (ds.lastScreenStatus !== 'idle') return false;
+  const ttlMs = opts.idleTtlMs;
+  if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) return false;
+  const idleSinceAt = ds.idleSinceAt;
+  if (typeof idleSinceAt !== 'number' || !Number.isFinite(idleSinceAt) || idleSinceAt <= 0) return false;
+  const now = opts.now ?? Date.now();
+  if (!Number.isFinite(now) || now <= 0 || idleSinceAt > now) return false;
+  return now - idleSinceAt >= ttlMs;
+}
+
+function ownsIdleCapOrTtlCandidate(
+  activeSessions: Map<string, DaemonSession>,
+  target: LiveWorkerTarget,
+  opts: IdleWorkerSweepOptions,
+): boolean {
+  const { ds, worker } = target;
+  if (!stillOwnsLiveWorker(activeSessions, target)
+    || !isUniqueLiveWorkerRepresentative(activeSessions, target)) return false;
+  const now = opts.now ?? Date.now();
+  if (!canReclaimIdleWorker(ds, now)) return false;
+  if (idleTtlExpiredNow(ds, { ...opts, now })) return true;
+  const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+  return !terminalViewerHoldsWorker(worker, now)
+    && Number.isFinite(cap) && cap > 0
+    && exceedsLiveWorkerCap(activeSessions, cap);
 }
 
 const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setImmediate(resolve));
@@ -896,9 +998,10 @@ function suspendAutomaticCandidate(
   ds: DaemonSession,
   reason: string,
   policy: 'cap_ttl' | 'admission',
+  stillOwned?: (operationId?: string) => boolean,
 ): boolean {
   try {
-    const suspended = suspendWorker(ds, reason);
+    const suspended = suspendWorker(ds, reason, stillOwned);
     if (!suspended) {
       logger.warn(
         `[idle-worker-sweeper] candidate refused session=${ds.session.sessionId} `
@@ -934,8 +1037,8 @@ export function sweepIdleWorkers(
   opts: IdleWorkerSweepOptions = {},
 ): IdleWorkerSweepResult[] {
   const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-  const running = liveWorkers(activeSessions);
-  const overCap = cap > 0 && running.length > cap;
+  const running = uniqueLiveWorkers(activeSessions);
+  const overCap = Number.isFinite(cap) && cap > 0 && running.length > cap;
   const now = opts.now ?? Date.now();
   const sweepOpts = { ...opts, now };
   const retryingTeardown = running.some(ds => rateLimitedSuspendOperationId(ds) !== undefined);
@@ -944,6 +1047,8 @@ export function sweepIdleWorkers(
   const suspended: IdleWorkerSweepResult[] = [];
   let liveCount = running.length;
   for (const target of suspendableIdleCandidates(activeSessions, now, overCap || retryingTeardown)) {
+    if (!stillOwnsLiveWorker(activeSessions, target)
+      || !isUniqueLiveWorkerRepresentative(activeSessions, target)) continue;
     const { ds } = target;
     const isTtl = idleTtlExpiredNow(ds, sweepOpts);
     // TTL victims suspend regardless of the cap; a non-TTL candidate only
@@ -952,14 +1057,14 @@ export function sweepIdleWorkers(
     // later TTL-due entries must still be visited.
     const retryOperationId = rateLimitedSuspendOperationId(ds);
     if (!isTtl && (terminalViewerHoldsWorker(ds.worker, now)
-      || ((cap <= 0 || liveCount <= cap) && retryOperationId === undefined))) continue;
+      || ((!Number.isFinite(cap) || cap <= 0 || liveCount <= cap) && retryOperationId === undefined))) continue;
     const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
     if (ds.lastScreenStatus === 'limited') {
       if (!suspendWorker(ds, reason, operationId =>
         ownsRateLimitedCapCandidate(activeSessions, target, cap, opts.now ?? Date.now(), operationId),
       retryOperationId)) continue;
       rateLimitedSuspends.delete(ds);
-    } else if (!suspendWorker(ds, reason)) {
+    } else if (!suspendWorker(ds, reason, () => ownsIdleCapOrTtlCandidate(activeSessions, target, opts))) {
       continue;
     }
     suspended.push({ sessionId: ds.session.sessionId, reason });
@@ -980,8 +1085,8 @@ export async function sweepIdleWorkersAsync(
   yieldBetweenCandidates: () => Promise<void> = yieldToEventLoop,
 ): Promise<IdleWorkerSweepResult[]> {
   const initialCap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-  const initialRunning = liveWorkers(activeSessions);
-  const initiallyOverCap = initialCap > 0 && initialRunning.length > initialCap;
+  const initialRunning = uniqueLiveWorkers(activeSessions);
+  const initiallyOverCap = Number.isFinite(initialCap) && initialCap > 0 && initialRunning.length > initialCap;
   const initiallyTtlDue = initialRunning.some(ds => idleTtlExpiredNow(ds, opts));
   const retryingTeardown = initialRunning.some(ds => rateLimitedSuspendOperationId(ds) !== undefined);
   if (!initiallyOverCap && !initiallyTtlDue && !retryingTeardown) return [];
@@ -997,14 +1102,15 @@ export async function sweepIdleWorkersAsync(
     for (const target of candidates) {
       await yieldBetweenCandidates();
       const candidate = target.ds;
-      if (!stillOwnsLiveWorker(activeSessions, target)) continue;
+      if (!stillOwnsLiveWorker(activeSessions, target)
+        || !isUniqueLiveWorkerRepresentative(activeSessions, target)) continue;
 
       const now = opts.now ?? Date.now();
       const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
       const isTtl = idleTtlExpiredNow(candidate, { ...opts, now });
       const retryOperationId = rateLimitedSuspendOperationId(candidate);
       if (!isTtl && (terminalViewerHoldsWorker(target.worker, now)
-        || (retryOperationId === undefined && (cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap))))) continue;
+        || (retryOperationId === undefined && (!Number.isFinite(cap) || cap <= 0 || !exceedsLiveWorkerCap(activeSessions, cap))))) continue;
 
       const reason = isTtl ? IDLE_TTL_REASON : 'live_worker_cap';
       if (candidate.lastScreenStatus === 'limited') {
@@ -1018,19 +1124,38 @@ export async function sweepIdleWorkersAsync(
             timer.unref?.();
           });
         }
+        const cleanupRateLimitedClaim = () => {
+          const claim = rateLimitedSuspends.get(candidate);
+          if (claim && claim.worker === target.worker
+            && (candidate.worker !== target.worker || target.worker.killed)) {
+            rateLimitedSuspends.delete(candidate);
+          }
+        };
         try {
-          const result = suspendWorkerAsync(candidate, reason, operationId =>
+          const safeAttempt = suspendWorkerAsync(candidate, reason, operationId =>
             hasTime() && ownsRateLimitedCapCandidate(activeSessions, target,
               opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS, opts.now ?? Date.now(), operationId)
-            && hasTime(), retryOperationId);
-          if (!await Promise.race([result, timedOut])) continue;
+            && hasTime(), retryOperationId).then(
+            outcome => {
+              cleanupRateLimitedClaim();
+              return outcome;
+            },
+            error => {
+              cleanupRateLimitedClaim();
+              logger.error(`[idle-worker-sweeper] rate-limited suspend failed for ${target.sessionId}: ${String(error)}`);
+              return false;
+            },
+          );
+          if (!await Promise.race([safeAttempt, timedOut])) continue;
         } catch (error) {
+          cleanupRateLimitedClaim();
           logger.error(`[idle-worker-sweeper] rate-limited suspend failed for ${target.sessionId}: ${String(error)}`);
           continue;
         } finally {
-          if (candidate.worker !== target.worker) rateLimitedSuspends.delete(candidate);
+          cleanupRateLimitedClaim();
         }
-      } else if (!canReclaimIdleWorker(candidate, now) || !suspendAutomaticCandidate(candidate, reason, 'cap_ttl')) {
+      } else if (!canReclaimIdleWorker(candidate, now)
+        || !suspendAutomaticCandidate(candidate, reason, 'cap_ttl', () => ownsIdleCapOrTtlCandidate(activeSessions, target, opts))) {
         continue;
       }
       suspended.push({ sessionId: target.sessionId, reason, workerGeneration: target.generation });
@@ -1054,12 +1179,19 @@ export function reclaimIdleWorkersForAdmission(
   opts: ReclaimIdleWorkersOptions = {},
 ): IdleWorkerSweepResult[] {
   const maxSuspend = opts.maxSuspend ?? ADMISSION_RECLAIM_MAX_SUSPEND;
-  if (maxSuspend <= 0) return [];
+  if (!Number.isFinite(maxSuspend) || maxSuspend <= 0) return [];
   const suspended: IdleWorkerSweepResult[] = [];
-  for (const { ds } of suspendableIdleCandidates(activeSessions)) {
+  for (const target of suspendableIdleCandidates(activeSessions)) {
     if (suspended.length >= maxSuspend) break;
+    const { ds } = target;
     if (opts.excludeSessionId !== undefined && ds.session.sessionId === opts.excludeSessionId) continue;
-    if (!suspendWorker(ds, ADMISSION_RECLAIM_REASON)) continue;
+    if (!stillOwnsLiveWorker(activeSessions, target)
+      || !isUniqueLiveWorkerRepresentative(activeSessions, target)) continue;
+    const stillOwned = () => stillOwnsLiveWorker(activeSessions, target)
+      && isUniqueLiveWorkerRepresentative(activeSessions, target)
+      && (opts.excludeSessionId === undefined || ds.session.sessionId !== opts.excludeSessionId)
+      && canReclaimIdleWorker(ds, Date.now());
+    if (!suspendWorker(ds, ADMISSION_RECLAIM_REASON, stillOwned)) continue;
     suspended.push({ sessionId: ds.session.sessionId, reason: ADMISSION_RECLAIM_REASON });
   }
   return suspended;
@@ -1122,10 +1254,18 @@ export async function reclaimIdleWorkersForAdmissionAsync(
       // Its effect must stay within this bot's lease and the bounded rescue.
       const stillOwned = () => hasTime() && !opts.shouldAbort?.() && isInAdmissionReclaimScope(ds, opts)
         && stillOwnsLiveWorker(activeSessions, target)
+        && isUniqueLiveWorkerRepresentative(activeSessions, target)
         && admissionReclaimBackendKey(ds) === backendKey
         && canReclaimIdleWorker(ds, Date.now()) && hasTime();
       try {
-        if (!await Promise.race([suspendWorkerAsync(ds, ADMISSION_RECLAIM_REASON, stillOwned), timedOut])) continue;
+        const safeAttempt = suspendWorkerAsync(ds, ADMISSION_RECLAIM_REASON, stillOwned).catch(error => {
+          logger.error(
+            `[idle-worker-sweeper] candidate failed session=${sessionId} policy=admission reason=${ADMISSION_RECLAIM_REASON}: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return false;
+        });
+        if (!await Promise.race([safeAttempt, timedOut])) continue;
       } catch (error) {
         logger.error(
           `[idle-worker-sweeper] candidate failed session=${sessionId} policy=admission reason=${ADMISSION_RECLAIM_REASON}: `
@@ -1153,18 +1293,40 @@ export async function reclaimIdleWorkersForAdmissionAsync(
 export function coalesceSweepTriggers<S>(run: (source: S) => Promise<void>): (source: S) => void {
   let running = false;
   let rerun: { source: S } | undefined;
+  const finish = (): void => {
+    running = false;
+    const next = rerun;
+    rerun = undefined;
+    if (next) trigger(next.source);
+  };
   const trigger = (source: S): void => {
     if (running) {
       rerun ??= { source };
       return;
     }
     running = true;
-    void run(source).finally(() => {
+    let pending: Promise<void>;
+    try {
+      pending = Promise.resolve(run(source));
+    } catch (error) {
+      logger.error(
+        `[idle-worker-sweeper] coalesced sweep threw synchronously: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
       running = false;
       const next = rerun;
       rerun = undefined;
-      if (next) trigger(next.source);
-    });
+      if (next) queueMicrotask(() => trigger(next.source));
+      return;
+    }
+    void pending
+      .catch(error => {
+        logger.error(
+          `[idle-worker-sweeper] coalesced sweep failed: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        );
+      })
+      .finally(finish);
   };
   return trigger;
 }
