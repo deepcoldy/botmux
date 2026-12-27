@@ -133,4 +133,79 @@ onPosix('botmux-launcher.sh', () => {
   it('is POSIX sh (no bashisms) — pnpm and npm shims both exec it with /bin/sh', () => {
     expect(spawnSync('sh', ['-n', LAUNCHER], { encoding: 'utf-8' }).status).toBe(0);
   });
+
+  it('caches uname -s and uname -m (1 fork each) and avoids spawning ls on Linux', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-launcher-forks-'));
+    try {
+      const nm = join(dir, 'node_modules');
+      const main = join(nm, 'botmux');
+      mkdirSync(join(main, 'scripts'), { recursive: true });
+      const shipped = join(main, 'scripts', 'botmux-launcher.sh');
+      writeFileSync(shipped, readFileSync(LAUNCHER, 'utf-8'), { mode: 0o755 });
+
+      // Provide a fake linux-x64 binary (fallback for both glibc and musl hosts).
+      const linuxBinDir = join(nm, 'botmux-linux-x64');
+      mkdirSync(linuxBinDir, { recursive: true });
+      writeFakeBinary(join(linuxBinDir, 'botmux'));
+
+      const fakeBin = join(dir, 'fake-bin');
+      mkdirSync(fakeBin, { recursive: true });
+      const unameLog = join(dir, 'uname.log');
+      const lsLog = join(dir, 'ls.log');
+
+      writeFileSync(
+        join(fakeBin, 'uname'),
+        [
+          '#!/bin/sh',
+          `echo "$*" >> "${unameLog}"`,
+          'case "$1" in',
+          '  -s) echo "${FAKE_UNAME_S:-Linux}" ;;',
+          '  -m) echo "${FAKE_UNAME_M:-x86_64}" ;;',
+          '  *)  echo "unexpected:$*" >&2; exit 2 ;;',
+          'esac',
+        ].join('\n') + '\n',
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(fakeBin, 'ls'),
+        [
+          '#!/bin/sh',
+          `echo "$*" >> "${lsLog}"`,
+          'exit 99',
+        ].join('\n') + '\n',
+        { mode: 0o755 },
+      );
+
+      const env = {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      };
+
+      // 1) Simulated Linux/x86_64: uname -s and uname -m each called once, ls never spawned.
+      const linuxRun = spawnSync(shipped, ['--version'], {
+        encoding: 'utf-8',
+        timeout: 20_000,
+        env: { ...env, FAKE_UNAME_S: 'Linux', FAKE_UNAME_M: 'x86_64' },
+      });
+      expect(linuxRun.status, `stderr=${linuxRun.stderr}`).toBe(0);
+      expect(linuxRun.stdout.trim()).toBe('FAKE-BINARY --version');
+      const linuxUnameCalls = readFileSync(unameLog, 'utf-8').trim().split('\n');
+      expect(linuxUnameCalls).toEqual(['-s', '-m']);
+      expect(() => readFileSync(lsLog, 'utf-8')).toThrow();
+
+      // 2) Unsupported platform error path also reuses cached uname values (1 call each).
+      writeFileSync(unameLog, '');
+      const unsupportedRun = spawnSync(shipped, ['--version'], {
+        encoding: 'utf-8',
+        timeout: 20_000,
+        env: { ...env, FAKE_UNAME_S: 'Plan9', FAKE_UNAME_M: 'mips' },
+      });
+      expect(unsupportedRun.status).toBe(1);
+      expect(unsupportedRun.stderr).toContain('unsupported platform Plan9/mips');
+      const unsupportedUnameCalls = readFileSync(unameLog, 'utf-8').trim().split('\n');
+      expect(unsupportedUnameCalls).toEqual(['-s', '-m']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
