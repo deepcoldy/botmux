@@ -1380,12 +1380,16 @@ jobs:
             --jq '"published: isDraft=\(.isDraft) prerelease=\(.isPrerelease) assets=\(.assets|length)"'
 
   desktop-retry-gate:
-    # A cancelled desktop need does not reveal whether it executed any steps.
     # Inspect the CURRENT attempt on an unprivileged Linux job before allowing
-    # the protected macOS retry to start. API/shape failures fail closed; a
-    # started desktop step produces a successful `false` output so the retry is
-    # skipped and the existing manual workflow_dispatch recovery remains intact.
-    needs: [desktop, release, publish-github-release, sign-darwin-binaries]
+    # the protected macOS retry to start. `desktop` is intentionally NOT in
+    # `needs`: in the observed hosted-runner capacity shape, GitHub can
+    # suppress dependents of a cancelled, never-acquired job before the gate
+    # expression runs. Dropping this dependency edge avoids that
+    # scheduler-level suppression; the gate then waits for desktop through
+    # the read-only API. API/shape failures fail closed; a desktop step that
+    # started produces a successful `false` output so the retry is skipped and
+    # manual recovery remains available.
+    needs: [release, publish-github-release, sign-darwin-binaries]
     if: >-
       ${{
         !cancelled() &&
@@ -1393,12 +1397,12 @@ jobs:
         github.actor == 'deepcoldy' &&
         github.triggering_actor == 'deepcoldy' &&
         !contains(github.ref_name, '-') &&
-        needs.desktop.result == 'cancelled' &&
         needs.release.result == 'success' &&
         needs.publish-github-release.result == 'success' &&
         needs.sign-darwin-binaries.result == 'success'
       }}
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
@@ -1409,7 +1413,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Require zero executed desktop steps in this attempt
+      - name: Wait for desktop and require zero executed steps in this attempt
         id: inspect
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1419,39 +1423,92 @@ jobs:
         run: |
           set -euo pipefail
           jobs_json="$RUNNER_TEMP/desktop-retry-jobs.json"
-          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" > "$jobs_json"
+          wait_seconds="${DESKTOP_WAIT_SECONDS:-20700}"
+          poll_interval="${DESKTOP_POLL_INTERVAL:-15}"
+          deadline=$((SECONDS + wait_seconds))
+
+          # Desktop may still be queued or building when the Release tail reaches
+          # this job. Wait for its terminal conclusion without adding it to
+          # `needs`, whose cancellation semantics would skip this gate.
+          while :; do
+            gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100" > "$jobs_json"
+            desktop_state="$(
+              node - "$jobs_json" <<'NODE'
+          const fs = require('node:fs');
+          const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (!payload || typeof payload !== 'object' || !Array.isArray(payload.jobs)) {
+            console.error('REFUSING automatic retry: jobs response must contain a jobs array');
+            process.exit(1);
+          }
+          const jobs = payload.jobs;
+          const desktop = jobs.filter((job) => job.name === 'desktop');
+          if (desktop.length > 1) {
+            console.error(`REFUSING automatic retry: expected one desktop job, found ${desktop.length}`);
+            process.exit(1);
+          }
+          if (desktop.length === 0) {
+            process.stdout.write('missing');
+          } else if (desktop[0].status !== 'completed') {
+            process.stdout.write('pending');
+          } else {
+            process.stdout.write('completed');
+          }
+          NODE
+            )"
+            case "$desktop_state" in
+              completed) break ;;
+              pending|missing) ;;
+              *) echo "REFUSING automatic retry: invalid desktop state: $desktop_state"; exit 1 ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "REFUSING automatic retry: timed out waiting for the desktop job to finish"
+              exit 1
+            fi
+            sleep "$poll_interval"
+          done
+
           zero_step="$(
             node - "$jobs_json" <<'NODE'
           const fs = require('node:fs');
           const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
-          const desktop = jobs.filter((job) => job.name === 'desktop' && job.conclusion === 'cancelled');
+          if (!payload || typeof payload !== 'object' || !Array.isArray(payload.jobs)) {
+            console.error('REFUSING automatic retry: jobs response must contain a jobs array');
+            process.exit(1);
+          }
+          const jobs = payload.jobs;
+          const desktop = jobs.filter((job) => job.name === 'desktop');
           if (desktop.length !== 1) {
-            console.error(`REFUSING automatic retry: expected one cancelled desktop job, found ${desktop.length}`);
+            console.error(`REFUSING automatic retry: expected one desktop job, found ${desktop.length}`);
             process.exit(1);
           }
-          const rawSteps = desktop[0].steps;
-          if (rawSteps != null && !Array.isArray(rawSteps)) {
-            console.error('REFUSING automatic retry: desktop steps are not an array');
+          const job = desktop[0];
+          if (job.conclusion !== 'cancelled') {
+            console.error(`Desktop concluded ${job.conclusion ?? 'unknown'}; no automatic retry.`);
+            process.stdout.write('false');
+            process.exit(0);
+          }
+          const rawSteps = job.steps;
+          if (!Array.isArray(rawSteps)) {
+            console.error('REFUSING automatic retry: desktop steps must be an array');
             process.exit(1);
           }
-          const steps = rawSteps ?? [];
+          const steps = rawSteps;
           if (steps.some((step) => step === null || typeof step !== 'object' || Array.isArray(step))) {
             console.error('REFUSING automatic retry: desktop steps contain a non-object entry');
             process.exit(1);
           }
-          // A missing/empty step list is proof of a zero-step cancellation only
-          // when the job itself explicitly has not started. A non-empty list is
-          // accepted only when every entry is explicitly queued and has neither
-          // started nor completed; ambiguous/malformed metadata never retries.
-          const zeroStep = steps.length === 0
-            ? desktop[0].started_at === null
-            : steps.every((step) =>
-              step.status === 'queued' &&
-              step.conclusion === null &&
-              step.started_at === null &&
-              step.completed_at === null
-            );
+          // The job-level started_at is populated when GitHub creates/queues the
+          // job, before a runner executes the first step. It is therefore not
+          // evidence that a step ran. An empty steps array is the zero-step
+          // shape; otherwise every entry must still be explicitly queued with
+          // no start/completion timestamps. Ambiguous or malformed metadata
+          // never retries.
+          const zeroStep = steps.length === 0 || steps.every((step) =>
+            step.status === 'queued' &&
+            step.conclusion === null &&
+            step.started_at === null &&
+            step.completed_at === null
+          );
           process.stdout.write(zeroStep ? 'true' : 'false');
           NODE
           )"
@@ -1463,21 +1520,24 @@ jobs:
           if [ "$zero_step" = true ]; then
             echo "Confirmed zero executed desktop steps in run $RUN_ID attempt $RUN_ATTEMPT."
           else
-            echo "Desktop executed at least one step; skip automatic retry and keep manual recovery."
+            echo "Automatic retry condition not confirmed; skip automatic retry and keep manual recovery."
           fi
 
   desktop-retry:
     # ONE bounded, in-run retry for the hosted-runner capacity failure shape:
     # desktop waited for a runner and was cancelled before it could do any work.
-    # desktop-retry-gate proves that zero-step shape on the current attempt.
-    # A normal desktop success skips this job; a build/sign/notary failure also
-    # skips it and keeps the existing manual workflow_dispatch recovery path.
+    # desktop-retry-gate proves that shape on the current attempt. The gate is
+    # the only job allowed to observe the cancelled desktop job; `desktop` is
+    # deliberately not a need here so its cancellation cannot suppress this
+    # job before the gate output is evaluated. A normal desktop success skips
+    # this job; a build/sign/notary failure also skips it and keeps the existing
+    # manual workflow_dispatch recovery path.
     #
     # This deliberately does NOT dispatch another workflow or rerun the release:
     # the original actor/triggering_actor, immutable github.sha, protected
     # environment, and one-attempt limit all remain in this run. npm and the
     # public CLI Release have already succeeded before this job can start.
-    needs: [desktop, desktop-retry-gate, release, publish-github-release, sign-darwin-binaries]
+    needs: [desktop-retry-gate, release, publish-github-release, sign-darwin-binaries]
     if: >-
       ${{
         !cancelled() &&
@@ -1485,7 +1545,6 @@ jobs:
         github.actor == 'deepcoldy' &&
         github.triggering_actor == 'deepcoldy' &&
         !contains(github.ref_name, '-') &&
-        needs.desktop.result == 'cancelled' &&
         needs.release.result == 'success' &&
         needs.publish-github-release.result == 'success' &&
         needs.sign-darwin-binaries.result == 'success' &&
