@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import {
   ANTIGRAVITY_LEGACY_OAUTH_TOKEN_BASENAME,
   ANTIGRAVITY_SHARED_OAUTH_BASENAMES,
@@ -28,6 +29,24 @@ import { readProcessStartIdentity } from '../utils/process-identity.js';
 import { PROCESS_TABLE_MAX_BUFFER } from '../utils/exec-limits.js';
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
+
+/** Parse Linux `/proc/<pid>/stat` into process state and PGID.
+ * Returns `undefined` on truncated/malformed input so callers fail closed. */
+export function parseLinuxProcStatGroupEntry(stat: string): { state: string; pgid: number } | undefined {
+  const closeIdx = stat.lastIndexOf(')');
+  if (closeIdx === -1) return undefined;
+  const tail = stat.slice(closeIdx + 1);
+  if (!tail.startsWith(' ')) return undefined;
+  const fields = tail.trim().split(/\s+/);
+  if (fields.length < 3) return undefined;
+  const state = fields[0]!;
+  const pgidRaw = fields[2]!;
+  if (!/^[A-Za-z]$/.test(state) || !/^\d+$/.test(pgidRaw)) return undefined;
+  const pgid = Number(pgidRaw);
+  if (!Number.isSafeInteger(pgid)) return undefined;
+  return { state, pgid };
+}
 
 /** Inspect the whole owned group: an exited/zombie leader may leave live tools.
  * Unknown evidence must keep the lease closed. No signals are sent here. */
@@ -38,9 +57,9 @@ function nativeGroupHasLiveMembers(pgid: number): boolean | undefined {
         if (!/^\d+$/.test(entry)) continue;
         try {
           const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
-          const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
-          if (fields.length < 3) return undefined;
-          if (Number(fields[2]) === pgid && fields[0] !== 'Z' && fields[0] !== 'X') return true;
+          const parsed = parseLinuxProcStatGroupEntry(stat);
+          if (!parsed) return undefined;
+          if (parsed.pgid === pgid && parsed.state !== 'Z' && parsed.state !== 'X') return true;
         } catch (error) {
           if (!['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
         }
@@ -64,28 +83,128 @@ function nativeGroupHasLiveMembers(pgid: number): boolean | undefined {
   return undefined;
 }
 
+function assertSafeDirOrAbsent(dirPath: string, label: string): Stats | undefined {
+  const st = lstatOrUndefined(dirPath);
+  if (!st) return undefined;
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Invalid Antigravity ${label} directory: refusing symlink or non-directory`);
+  }
+  return st;
+}
+
+function assertRegularFileNoSymlink(filePath: string, errorMessage: string): Stats {
+  const st = lstatOrUndefined(filePath);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(errorMessage);
+  }
+  return st;
+}
+
+function assertNoSymlinkSqliteSidecars(
+  dbPath: string,
+  errorMessage = 'Invalid Antigravity SQLite sidecar: refusing symlink or non-regular file',
+): void {
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    const st = lstatOrUndefined(`${dbPath}${suffix}`);
+    if (st && (st.isSymbolicLink() || !st.isFile())) {
+      throw new Error(errorMessage);
+    }
+  }
+}
+
+function assertNoSymlinkInTree(
+  dirPath: string,
+  errorMessage = 'Invalid Antigravity brain directory: refusing symlink or special file',
+): void {
+  const rootSt = lstatOrUndefined(dirPath);
+  if (!rootSt || rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    throw new Error(errorMessage);
+  }
+  const stack: string[] = [dirPath];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const entry of readdirSync(current)) {
+      const child = join(current, entry);
+      const st = lstatSync(child);
+      if (st.isSymbolicLink()) {
+        throw new Error(errorMessage);
+      }
+      if (st.isDirectory()) {
+        stack.push(child);
+      } else if (!st.isFile()) {
+        throw new Error(errorMessage);
+      }
+    }
+  }
+}
+
+function hasSafeStoreReadyMarker(root: string): boolean {
+  const marker = join(root, '.store-ready');
+  const st = lstatOrUndefined(marker);
+  if (!st) return false;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Invalid Antigravity store ready marker: refusing symlink or non-regular file');
+  }
+  return true;
+}
+
+/** Read a regular non-symlink JSON object file; returns `undefined` only when
+ * absent (`ENOENT`). Symlinks (including dangling ones), non-regular files,
+ * unreadable files, malformed JSON and non-object JSON fail closed with the
+ * caller's domain error. */
+function readRegularJsonObjectOrThrow(filePath: string, errorMessage: string): Record<string, unknown> | undefined {
+  let st: Stats | undefined;
+  try {
+    st = lstatOrUndefined(filePath);
+  } catch {
+    throw new Error(errorMessage);
+  }
+  if (!st) return undefined;
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(errorMessage);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    throw new Error(errorMessage);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(errorMessage);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 /** Only a creation started in this empty topic store may be recovered without
  * a host ID. Never select an arbitrary/latest conversation from an old store. */
 function recoverNativeSession(root: string, sessionId: string, supplied?: string): string | undefined {
   const saved = join(root, 'native-session.json');
-  if (existsSync(saved)) {
-    const record = JSON.parse(readFileSync(saved, 'utf8')) as { sessionId?: unknown; nativeSessionId?: unknown };
-    if (record.sessionId !== sessionId || typeof record.nativeSessionId !== 'string' || !SAFE_ID.test(record.nativeSessionId)
-      || (supplied !== undefined && supplied !== record.nativeSessionId)) throw new Error('Antigravity saved native session identity differs');
-    return record.nativeSessionId;
+  const savedRecord = readRegularJsonObjectOrThrow(saved, 'Antigravity saved native session identity differs');
+  if (savedRecord) {
+    if (savedRecord.sessionId !== sessionId || typeof savedRecord.nativeSessionId !== 'string' || !SAFE_ID.test(savedRecord.nativeSessionId)
+      || (supplied !== undefined && supplied !== savedRecord.nativeSessionId)) {
+      throw new Error('Antigravity saved native session identity differs');
+    }
+    return savedRecord.nativeSessionId;
   }
   if (supplied !== undefined) return supplied;
   const pending = join(root, 'session-new-pending.json');
-  if (!existsSync(pending)) return;
-  const record = JSON.parse(readFileSync(pending, 'utf8')) as { sessionId?: unknown };
-  if (record.sessionId !== sessionId) throw new Error('Invalid Antigravity pending session ownership');
+  const pendingRecord = readRegularJsonObjectOrThrow(pending, 'Invalid Antigravity pending session ownership');
+  if (!pendingRecord) return;
+  if (pendingRecord.sessionId !== sessionId) throw new Error('Invalid Antigravity pending session ownership');
   const dir = join(root, 'conversations');
-  const files = existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.db')) : [];
+  const dirSt = lstatOrUndefined(dir);
+  if (dirSt && (dirSt.isSymbolicLink() || !dirSt.isDirectory())) {
+    throw new Error('Invalid Antigravity pending native session');
+  }
+  const files = dirSt ? readdirSync(dir).filter(name => name.endsWith('.db')) : [];
   if (files.length === 0) return;
   if (files.length !== 1) throw new Error('Antigravity pending native session identity is ambiguous');
   const id = files[0]!.slice(0, -3);
   const path = join(dir, files[0]!);
-  if (!SAFE_ID.test(id) || !lstatSync(path).isFile()) throw new Error('Invalid Antigravity pending native session');
+  if (!SAFE_ID.test(id)) throw new Error('Invalid Antigravity pending native session');
+  assertRegularFileNoSymlink(path, 'Invalid Antigravity pending native session');
+  assertNoSymlinkSqliteSidecars(path, 'Invalid Antigravity pending native session');
   // Use a normal connection, as for import: a crash may leave a committed WAL
   // whose index needs initializing. The topic lease already proves no writer.
   const db = openDatabaseSyncOrThrow(path);
@@ -137,19 +256,15 @@ export function antigravityTerminalStateDir(sessionId: string, home = homedir())
 export function antigravitySessionStateDir(sessionId: string, home = homedir(), mapPath = (path: string) => path): string {
   if (SAFE_ID.test(sessionId)) {
     for (const isolated of [antigravityAcpStateDir(sessionId, home), antigravityTerminalStateDir(sessionId, home)]) {
-      if (existsSync(mapPath(join(isolated, '.store-ready')))) return isolated;
+      try {
+        const st = lstatSync(mapPath(join(isolated, '.store-ready')));
+        if (st.isFile() && !st.isSymbolicLink()) return isolated;
+      } catch {
+        // Absent or inaccessible store marker; keep checking.
+      }
     }
   }
   return join(home, '.gemini', 'antigravity-cli');
-}
-
-function lstatExists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -163,14 +278,34 @@ function botmuxUnifiedFlagMirrorTarget(): string {
   return join('..', '..', ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
 }
 
-function isBotmuxUnifiedFlagMirror(flagTarget: string, st: Stats): boolean {
+function isBotmuxUnifiedFlagMirror(
+  flagTarget: string,
+  st: Stats,
+  readlink: typeof readlinkSync = readlinkSync,
+): boolean {
   if (!st.isSymbolicLink()) return false;
   try {
-    return readlinkSync(flagTarget) === botmuxUnifiedFlagMirrorTarget();
+    return readlink(flagTarget) === botmuxUnifiedFlagMirrorTarget();
   } catch {
     return false;
   }
 }
+
+export interface ReconcileUnifiedFlagOps {
+  lstat: typeof lstatSync;
+  exists: typeof existsSync;
+  readlink: typeof readlinkSync;
+  unlink: typeof unlinkSync;
+  atomicWrite: typeof atomicWriteFileSync;
+}
+
+const DEFAULT_RECONCILE_FLAG_OPS: ReconcileUnifiedFlagOps = {
+  lstat: lstatSync,
+  exists: existsSync,
+  readlink: readlinkSync,
+  unlink: unlinkSync,
+  atomicWrite: atomicWriteFileSync,
+};
 
 /**
  * Converge the isolated unified selector flag with the host's selected slot.
@@ -190,15 +325,22 @@ function isBotmuxUnifiedFlagMirror(flagTarget: string, st: Stats): boolean {
  *    shape Botmux synthesizes; a non-empty regular marker is real marker/session
  *    state agy or the user wrote inside the isolated store and is preserved.
  */
-function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean): void {
+export function reconcileUnifiedSessionFlag(
+  root: string,
+  hostSelectsUnified: boolean,
+  ops?: Partial<ReconcileUnifiedFlagOps>,
+): void {
+  const resolvedOps: ReconcileUnifiedFlagOps = ops
+    ? { ...DEFAULT_RECONCILE_FLAG_OPS, ...ops }
+    : DEFAULT_RECONCILE_FLAG_OPS;
   const flagTarget = join(root, ANTIGRAVITY_UNIFIED_SESSION_BASENAME);
   let st: Stats | undefined;
   try {
-    st = lstatSync(flagTarget);
+    st = resolvedOps.lstat(flagTarget);
   } catch {
     st = undefined;
   }
-  const isMirror = st ? isBotmuxUnifiedFlagMirror(flagTarget, st) : false;
+  const isMirror = st ? isBotmuxUnifiedFlagMirror(flagTarget, st, resolvedOps.readlink) : false;
 
   if (hostSelectsUnified) {
     if (st) {
@@ -206,10 +348,16 @@ function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean):
       // consumer that stats the link sees ENOENT and would not select unified
       // even with the force env. Replace only our own dangling mirror with a
       // concrete empty marker. A valid mirror and any foreign link are kept.
-      if (isMirror && !existsSync(flagTarget)) {
-        try { unlinkSync(flagTarget); } catch { /* raced; re-check below */ }
-        if (!lstatExists(flagTarget)) {
-          atomicWriteFileSync(flagTarget, '', { mode: 0o600, durable: true });
+      if (isMirror && !resolvedOps.exists(flagTarget)) {
+        try { resolvedOps.unlink(flagTarget); } catch { /* raced; re-check below */ }
+        let stillPresent = true;
+        try {
+          resolvedOps.lstat(flagTarget);
+        } catch {
+          stillPresent = false;
+        }
+        if (!stillPresent) {
+          resolvedOps.atomicWrite(flagTarget, '', { mode: 0o600, durable: true });
         }
       }
       return;
@@ -217,8 +365,14 @@ function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean):
     // Absent: synthesize an empty marker when the unified token is present (the
     // link loop above links it when the host has it).
     const tokenTarget = join(root, ANTIGRAVITY_UNIFIED_OAUTH_TOKEN_BASENAME);
-    if (lstatExists(tokenTarget)) {
-      atomicWriteFileSync(flagTarget, '', { mode: 0o600, durable: true });
+    let tokenPresent = true;
+    try {
+      resolvedOps.lstat(tokenTarget);
+    } catch {
+      tokenPresent = false;
+    }
+    if (tokenPresent) {
+      resolvedOps.atomicWrite(flagTarget, '', { mode: 0o600, durable: true });
     }
     return;
   }
@@ -227,12 +381,15 @@ function reconcileUnifiedSessionFlag(root: string, hostSelectsUnified: boolean):
   if (st.isSymbolicLink()) {
     // Remove only the canonical Botmux mirror (in this branch it is necessarily
     // dangling, since a live host flag would select unified). Foreign links stay.
-    if (isMirror) unlinkSync(flagTarget);
+    if (isMirror) resolvedOps.unlink(flagTarget);
     return;
   }
   if (st.isFile()) {
     try {
-      if (statSync(flagTarget).size === 0) unlinkSync(flagTarget);
+      const cur = resolvedOps.lstat(flagTarget);
+      if (!cur.isSymbolicLink() && cur.isFile() && cur.size === 0 && cur.dev === st.dev && cur.ino === st.ino) {
+        resolvedOps.unlink(flagTarget);
+      }
     } catch {
       // Uncertain (e.g. raced replacement): leave the marker rather than risk
       // deleting a foreign file. The next reconcile retries.
@@ -305,6 +462,9 @@ export function createFirstLinkBounded(
   maxAttempts = 4,
   ops?: { lstat: typeof lstatSync; symlink: typeof symlinkSync },
 ): { kind: 'created' } | { kind: 'existing'; stat: Stats } | { kind: 'failed' } {
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw new RangeError(`maxAttempts must be a positive integer, got ${String(maxAttempts)}`);
+  }
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const outcome = ops
       ? createSymlinkOrRecover(target, linkTarget, ops)
@@ -313,7 +473,14 @@ export function createFirstLinkBounded(
     if (outcome.status === 'existing') return { kind: 'existing', stat: outcome.stat };
     // status 'missing': the EEXIST racer's link vanished; retry.
   }
-  const finalStat = lstatOrUndefined(target);
+  const lstat = ops?.lstat ?? lstatSync;
+  let finalStat: Stats | undefined;
+  try {
+    finalStat = lstat(target);
+  } catch (err) {
+    if (errnoCode(err) !== 'ENOENT') throw err;
+    finalStat = undefined;
+  }
   if (finalStat) return { kind: 'existing', stat: finalStat };
   return { kind: 'failed' };
 }
@@ -405,11 +572,12 @@ export function commitDetachedTokenLink(input: {
   linkTarget: string;
   /** Identity of the target inode that was classified/read. */
   pinned?: { dev: number; ino: number };
-}, ops: DetachedCommitOps = DEFAULT_COMMIT_OPS): DetachedCommitOutcome {
+}, ops?: Partial<DetachedCommitOps>): DetachedCommitOutcome {
+  const resolvedOps: DetachedCommitOps = ops ? { ...DEFAULT_COMMIT_OPS, ...ops } : DEFAULT_COMMIT_OPS;
   // 1. Host must be a resolvable regular file (symlinked host token allowed).
   let hostStat: Stats;
   try {
-    hostStat = ops.stat(input.source);
+    hostStat = resolvedOps.stat(input.source);
   } catch {
     return 'aborted';
   }
@@ -417,73 +585,78 @@ export function commitDetachedTokenLink(input: {
 
   // 2. Move the detached file aside; its inode survives at `backup`.
   try {
-    ops.rename(input.target, input.backup);
+    resolvedOps.rename(input.target, input.backup);
   } catch (err) {
     if (errnoCode(err) === 'ENOENT') return 'aborted';
     throw err;
   }
 
-  // 2b. Generation check: if the inode now at `backup` is not the one we
-  // classified, a concurrent writer published a newer file in the move window.
-  // Restore that newer file to `target` and abort instead of discarding it.
-  if (input.pinned) {
-    let backupStat: Stats | undefined;
-    try {
-      backupStat = ops.stat(input.backup);
-    } catch {
-      backupStat = undefined;
-    }
-    if (!backupStat || backupStat.dev !== input.pinned.dev || backupStat.ino !== input.pinned.ino) {
-      // Move the concurrently-published inode back; a failure must propagate
-      // (backup retained for the next prepare's recovery sweep), never report
-      // a silent abort that lets prepare mark the session ready.
-      ops.rename(input.backup, input.target);
-      return 'aborted';
-    }
+  // 2b. Ownership & generation check: inspect the moved entry via lstat (never
+  // following symlinks). A foreign symlink or non-regular entry must never be
+  // replaced/unlinked, and if the inode does not match `pinned`, a concurrent
+  // writer published a newer file in the move window. Restore it and abort.
+  let backupLstat: Stats | undefined;
+  try {
+    backupLstat = resolvedOps.lstat(input.backup);
+  } catch {
+    backupLstat = undefined;
+  }
+  const isNonRegularBackup = !backupLstat || backupLstat.isSymbolicLink() || !backupLstat.isFile();
+  const isPinnedMismatch = Boolean(
+    input.pinned
+    && backupLstat
+    && (backupLstat.dev !== input.pinned.dev || backupLstat.ino !== input.pinned.ino),
+  );
+  if (isNonRegularBackup || isPinnedMismatch) {
+    // Move the entry back; a failure must propagate (backup retained for the
+    // next prepare's recovery sweep), never report a silent abort that lets
+    // prepare mark the session ready.
+    resolvedOps.rename(input.backup, input.target);
+    return 'aborted';
   }
 
   // 3. Install the link. EEXIST => a concurrent publisher owns target now.
   try {
-    ops.symlink(input.linkTarget, input.target);
+    resolvedOps.symlink(input.linkTarget, input.target);
   } catch (err) {
     if (errnoCode(err) !== 'EEXIST') {
       // Best-effort put the detached file back before propagating.
-      try { ops.rename(input.backup, input.target); } catch { /* backup retained */ }
+      try { resolvedOps.rename(input.backup, input.target); } catch { /* backup retained */ }
       throw err;
     }
     // Keep the backup only when the surviving target is a usable credential.
     // If the winner is a dangling link / directory / invalid content, our
     // backup may be the sole good copy: restore it over the bad target.
-    if (survivingTargetUsable(input.target, ops)) {
-      try { ops.unlink(input.backup); } catch { /* cleanup */ }
+    if (survivingTargetUsable(input.target, resolvedOps)) {
+      try { resolvedOps.unlink(input.backup); } catch { /* cleanup */ }
       return 'aborted';
     }
-    ops.rename(input.backup, input.target);
+    resolvedOps.rename(input.backup, input.target);
     return 'restored-detached';
   }
 
   // 4. Link must resolve to the host regular file.
   let resolves = false;
   try {
-    resolves = ops.stat(input.target).isFile();
+    resolves = resolvedOps.stat(input.target).isFile();
   } catch {
     resolves = false;
   }
   if (resolves) {
-    try { ops.unlink(input.backup); } catch { /* cleanup */ }
+    try { resolvedOps.unlink(input.backup); } catch { /* cleanup */ }
     return 'committed';
   }
 
   // 5. Dangling. If the host was recreated in the window, the link is valid now.
   try {
-    if (ops.stat(input.source).isFile() && ops.stat(input.target).isFile()) {
-      try { ops.unlink(input.backup); } catch { /* cleanup */ }
+    if (resolvedOps.stat(input.source).isFile() && resolvedOps.stat(input.target).isFile()) {
+      try { resolvedOps.unlink(input.backup); } catch { /* cleanup */ }
       return 'committed';
     }
   } catch { /* host still unavailable -> restore */ }
 
   // Restore the moved-aside detached credential atomically over the dangling link.
-  ops.rename(input.backup, input.target);
+  resolvedOps.rename(input.backup, input.target);
   return 'restored-detached';
 }
 
@@ -521,14 +694,21 @@ export type BackupRecoveryOutcome = 'none' | 'restored' | 'removed-stale';
 export function recoverDetachedTokenBackup(
   root: string,
   file: string,
-  ops: BackupRecoveryOps = DEFAULT_BACKUP_RECOVERY_OPS,
+  ops?: Partial<BackupRecoveryOps>,
 ): BackupRecoveryOutcome {
+  if (!file || file === '.' || file === '..' || file.includes('/') || file.includes('\\') || file.includes('\0')) {
+    throw new Error(`Invalid Antigravity token filename: ${file}`);
+  }
+  const resolvedOps: BackupRecoveryOps = ops
+    ? { ...DEFAULT_BACKUP_RECOVERY_OPS, ...ops }
+    : DEFAULT_BACKUP_RECOVERY_OPS;
   const owned = ownedBackupNamePattern(file);
   let names: string[];
   try {
-    names = ops.readdir(root) as string[];
-  } catch {
-    return 'none';
+    names = resolvedOps.readdir(root) as string[];
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return 'none';
+    throw err;
   }
   const backups = names.filter(name => owned.test(name));
   if (backups.length === 0) return 'none';
@@ -542,9 +722,10 @@ export function recoverDetachedTokenBackup(
   // name is foreign/suspicious and must not be followed or deleted.
   let backupSt: Stats;
   try {
-    backupSt = ops.lstat(backup);
-  } catch {
-    return 'none';
+    backupSt = resolvedOps.lstat(backup);
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return 'none';
+    throw err;
   }
   if (backupSt.isSymbolicLink() || !backupSt.isFile()) {
     throw new Error(`Antigravity token backup ${backups[0]} is not a regular file; refusing to touch it`);
@@ -552,7 +733,7 @@ export function recoverDetachedTokenBackup(
 
   let targetSt: Stats | undefined;
   try {
-    targetSt = ops.lstat(target);
+    targetSt = resolvedOps.lstat(target);
   } catch (err) {
     if (errnoCode(err) !== 'ENOENT') throw err;
     targetSt = undefined;
@@ -560,24 +741,24 @@ export function recoverDetachedTokenBackup(
 
   if (!targetSt) {
     // Crash after move-aside (or a failed restore): backup is the only credential.
-    ops.rename(backup, target);
+    resolvedOps.rename(backup, target);
     return 'restored';
   }
 
   if (targetSt.isSymbolicLink()) {
     let resolves = false;
     try {
-      resolves = ops.stat(target).isFile();
+      resolves = resolvedOps.stat(target).isFile();
     } catch {
       resolves = false;
     }
     if (resolves) {
       // Commit had installed a valid host link; the backup is redundant.
-      ops.unlink(backup);
+      resolvedOps.unlink(backup);
       return 'removed-stale';
     }
     // Dangling link: atomically replace it with the backed-up credential.
-    ops.rename(backup, target);
+    resolvedOps.rename(backup, target);
     return 'restored';
   }
 
@@ -714,6 +895,7 @@ function ensureSharedAntigravityFileLink(shared: string, root: string, file: str
   }
   try {
     const detachedStat = lstatSync(target);
+    if (detachedStat.isSymbolicLink() || !detachedStat.isFile()) return;
     pinnedTarget = { dev: detachedStat.dev, ino: detachedStat.ino };
     detachedRaw = readFileSync(target, 'utf8');
   } catch {
@@ -744,22 +926,57 @@ function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCach
   const hostSelectsUnified = selectAntigravityTokenPath(hostLayout) === hostLayout.unifiedTokenPath;
   reconcileUnifiedSessionFlag(root, hostSelectsUnified);
   if (!includeTuiCache) return;
+  const cacheDir = join(root, 'cache');
+  assertSafeDirOrAbsent(cacheDir, 'cache');
   // Native TUI checks cache/onboarding.json on startup; without it every fresh
   // isolated topic blocks on the interactive onboarding / Terms wizard.
   for (const file of ['onboarding.json', 'default_project_id.txt']) {
     const source = join(shared, 'cache', file);
-    const target = join(root, 'cache', file);
-    if (existsSync(source) && !lstatExists(target)) {
-      mkdirSync(join(root, 'cache'), { recursive: true, mode: 0o700 });
-      symlinkSync(join('..', '..', '..', 'cache', file), target);
+    let sourceIsFile = false;
+    try {
+      sourceIsFile = statSync(source).isFile();
+    } catch {
+      sourceIsFile = false;
+    }
+    if (!sourceIsFile) continue;
+    const target = join(cacheDir, file);
+    if (lstatOrUndefined(target)) continue;
+    assertSafeDirOrAbsent(cacheDir, 'cache');
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const created = createFirstLinkBounded(target, join('..', '..', '..', 'cache', file));
+    if (created.kind === 'failed') {
+      throw new Error(`Antigravity shared TUI cache link could not be created after retries: ${target}`);
     }
   }
 }
 
 function importExactAntigravityConversation(sourceRoot: string, root: string, id: string): void {
-  const source = join(sourceRoot, 'conversations', `${id}.db`);
-  if (!existsSync(source)) throw new Error('Antigravity saved conversation is unavailable; refusing to start a replacement conversation');
+  const sourceConversations = join(sourceRoot, 'conversations');
+  assertSafeDirOrAbsent(sourceConversations, 'source conversations');
+  const source = join(sourceConversations, `${id}.db`);
+  const sourceSt = lstatOrUndefined(source);
+  if (!sourceSt) {
+    throw new Error('Antigravity saved conversation is unavailable; refusing to start a replacement conversation');
+  }
+  if (sourceSt.isSymbolicLink() || !sourceSt.isFile()) {
+    throw new Error('Invalid Antigravity saved conversation: refusing symlink or non-regular file');
+  }
+  assertNoSymlinkSqliteSidecars(source, 'Invalid Antigravity saved conversation: refusing symlink SQLite sidecar');
+
   const conversations = join(root, 'conversations');
+  assertSafeDirOrAbsent(conversations, 'conversations');
+  const rootBrain = join(root, 'brain');
+  assertSafeDirOrAbsent(rootBrain, 'brain');
+  assertSafeDirOrAbsent(join(rootBrain, id), 'conversation brain');
+
+  const sourceBrainRoot = join(sourceRoot, 'brain');
+  assertSafeDirOrAbsent(sourceBrainRoot, 'source brain');
+  const brain = join(sourceBrainRoot, id);
+  const brainSt = lstatOrUndefined(brain);
+  if (brainSt) {
+    assertNoSymlinkInTree(brain);
+  }
+
   const target = join(conversations, `${id}.db`);
   const stage = join(root, `.import-${randomUUID()}`);
   mkdirSync(stage, { mode: 0o700 });
@@ -770,15 +987,19 @@ function importExactAntigravityConversation(sourceRoot: string, root: string, id
     const db = openDatabaseSyncOrThrow(source);
     try { db.exec(`VACUUM INTO '${join(stage, 'conversation.db').replace(/'/g, "''")}'`); }
     finally { db.close(); }
-    const brain = join(sourceRoot, 'brain', id);
-    if (existsSync(brain)) {
-      cpSync(brain, join(stage, 'brain'), { recursive: true });
-      mkdirSync(join(root, 'brain'), { recursive: true });
+    if (brainSt) {
+      const stagedBrain = join(stage, 'brain');
+      cpSync(brain, stagedBrain, { recursive: true });
+      assertNoSymlinkInTree(stagedBrain);
+      assertSafeDirOrAbsent(rootBrain, 'brain');
+      mkdirSync(rootBrain, { recursive: true, mode: 0o700 });
+      assertSafeDirOrAbsent(join(rootBrain, id), 'conversation brain');
       // A brain without its published DB can only be an unfinished import.
-      rmSync(join(root, 'brain', id), { recursive: true, force: true });
-      renameSync(join(stage, 'brain'), join(root, 'brain', id));
+      rmSync(join(rootBrain, id), { recursive: true, force: true });
+      renameSync(stagedBrain, join(rootBrain, id));
     }
-    mkdirSync(conversations, { recursive: true });
+    assertSafeDirOrAbsent(conversations, 'conversations');
+    mkdirSync(conversations, { recursive: true, mode: 0o700 });
     renameSync(join(stage, 'conversation.db'), target);
   } finally { rmSync(stage, { recursive: true, force: true }); }
 }
@@ -794,25 +1015,35 @@ export function prepareAntigravityAcpState(input: {
   const home = input.home ?? homedir();
   ensureAntigravityMcpConfigSafe(home);
   const root = antigravityAcpStateDir(input.sessionId, home);
+  assertSafeDirOrAbsent(root, 'topic state');
   const shared = join(home, '.gemini', 'antigravity-cli');
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  const storeReady = hasSafeStoreReadyMarker(root);
   const ready = (): string => {
-    if (!existsSync(join(root, '.store-ready'))) atomicWriteFileSync(join(root, '.store-ready'), '1\n');
+    if (!hasSafeStoreReadyMarker(root)) atomicWriteFileSync(join(root, '.store-ready'), '1\n', { mode: 0o600 });
     return root;
   };
   linkSharedAntigravityFiles(shared, root, false);
   const id = input.nativeSessionId;
   const conversations = join(root, 'conversations');
+  const conversationsSt = assertSafeDirOrAbsent(conversations, 'conversations');
   if (!id) {
-    if (existsSync(conversations) && readdirSync(conversations).some(file => file.endsWith('.db'))) {
+    if (conversationsSt && readdirSync(conversations).some(file => file.endsWith('.db'))) {
       throw new Error('Antigravity topic already has saved conversations; its exact native session ID is required');
     }
     return ready();
   }
   if (!SAFE_ID.test(id)) throw new Error('Invalid Antigravity native session identity');
   const target = join(conversations, `${id}.db`);
-  if (existsSync(target)) return ready();
-  if (existsSync(join(root, '.store-ready'))) {
+  const targetSt = lstatOrUndefined(target);
+  if (targetSt) {
+    if (targetSt.isSymbolicLink() || !targetSt.isFile()) {
+      throw new Error('Invalid Antigravity isolated conversation: refusing symlink or non-regular file');
+    }
+    assertNoSymlinkSqliteSidecars(target, 'Invalid Antigravity isolated conversation: refusing symlink SQLite sidecar');
+    return ready();
+  }
+  if (storeReady) {
     throw new Error('Antigravity isolated conversation is unavailable; refusing to restore stale global history');
   }
   importExactAntigravityConversation(shared, root, id);
@@ -823,6 +1054,7 @@ export function prepareAntigravityAcpState(input: {
  * files into an already-prepared isolated terminal state store (e.g. after
  * managed multi-account reconciliation restores a missing live oauth token). */
 export function syncAntigravityTerminalSharedLinks(root: string, home = homedir()): void {
+  assertSafeDirOrAbsent(root, 'topic state');
   const shared = join(home, '.gemini', 'antigravity-cli');
   linkSharedAntigravityFiles(shared, root, true);
 }
@@ -842,26 +1074,43 @@ export function prepareAntigravityTerminalState(input: {
   home?: string;
 }): string {
   const home = input.home ?? homedir();
-  ensureAntigravityMcpConfigSafe(home);
   const root = antigravityTerminalStateDir(input.sessionId, home);
+  if (
+    input.forkSourceSessionId !== undefined
+    && (!SAFE_ID.test(input.forkSourceSessionId) || input.forkSourceSessionId === input.sessionId)
+  ) {
+    throw new Error('Invalid Antigravity fork source session identity');
+  }
+  ensureAntigravityMcpConfigSafe(home);
+  assertSafeDirOrAbsent(root, 'topic state');
   const shared = join(home, '.gemini', 'antigravity-cli');
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  const storeReady = hasSafeStoreReadyMarker(root);
   const ready = (): string => {
-    if (!existsSync(join(root, '.store-ready'))) atomicWriteFileSync(join(root, '.store-ready'), '1\n');
+    if (!hasSafeStoreReadyMarker(root)) atomicWriteFileSync(join(root, '.store-ready'), '1\n', { mode: 0o600 });
     return root;
   };
   linkSharedAntigravityFiles(shared, root, true);
   const id = input.nativeSessionId;
+  const conversations = join(root, 'conversations');
+  assertSafeDirOrAbsent(conversations, 'conversations');
   if (!id) return ready();
   if (!SAFE_ID.test(id)) throw new Error('Invalid Antigravity native session identity');
-  const target = join(root, 'conversations', `${id}.db`);
-  if (existsSync(target)) return ready();
-  if (!input.forkSourceSessionId && !input.allowSharedImport && existsSync(join(root, '.store-ready'))) {
-    throw new Error('Antigravity isolated conversation is unavailable; refusing to restore stale global history');
+  const target = join(conversations, `${id}.db`);
+  const targetSt = lstatOrUndefined(target);
+  if (targetSt) {
+    if (targetSt.isSymbolicLink() || !targetSt.isFile()) {
+      throw new Error('Invalid Antigravity isolated conversation: refusing symlink or non-regular file');
+    }
+    assertNoSymlinkSqliteSidecars(target, 'Invalid Antigravity isolated conversation: refusing symlink SQLite sidecar');
+    return ready();
   }
-  const sourceRoot = input.forkSourceSessionId
+  const sourceRoot = input.forkSourceSessionId !== undefined
     ? antigravitySessionStateDir(input.forkSourceSessionId, home)
     : shared;
+  if (storeReady && !input.allowSharedImport && sourceRoot === shared) {
+    throw new Error('Antigravity isolated conversation is unavailable; refusing to restore stale global history');
+  }
   importExactAntigravityConversation(sourceRoot, root, id);
   return ready();
 }
@@ -879,20 +1128,27 @@ export async function withAntigravityAcpState<T>(input: {
 }) => Promise<T>): Promise<T> {
   input.signal.throwIfAborted();
   const root = antigravityAcpStateDir(input.sessionId, input.home);
+  assertSafeDirOrAbsent(root, 'topic state');
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const marker = join(root, 'native-owner.json');
-  const deadline = Date.now() + 5_000;
+  const deadline = performance.now() + 5_000;
   while (true) {
     input.signal.throwIfAborted();
     let entered = false;
     try {
       return await withFileLock(join(root, 'process'), async () => {
         entered = true;
-        while (existsSync(marker)) {
+        while (true) {
           input.signal.throwIfAborted();
-          const owner = JSON.parse(readFileSync(marker, 'utf8')) as { pid?: unknown; start?: unknown };
-          if (!Number.isSafeInteger(owner.pid) || Number(owner.pid) <= 1) throw new Error('Invalid Antigravity native process lease');
-          const pid = Number(owner.pid);
+          const owner = readRegularJsonObjectOrThrow(marker, 'Invalid Antigravity native process lease');
+          if (!owner) break;
+          if (typeof owner.pid !== 'number' || !Number.isSafeInteger(owner.pid) || owner.pid <= 1) {
+            throw new Error('Invalid Antigravity native process lease');
+          }
+          if (owner.start !== undefined && (typeof owner.start !== 'string' || owner.start.trim().length === 0)) {
+            throw new Error('Invalid Antigravity native process lease');
+          }
+          const pid = owner.pid;
           let alive = true;
           try { process.kill(pid, 0); } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
@@ -902,7 +1158,7 @@ export async function withAntigravityAcpState<T>(input: {
           // kill(pid, 0) succeeds on zombies and says nothing about descendants
           // after the leader is reaped. Release only after group-wide proof.
           if (nativeGroupHasLiveMembers(pid) === false) break;
-          if (Date.now() >= deadline) throw new Error('Previous Antigravity native process is still shutting down');
+          if (performance.now() >= deadline) throw new Error('Previous Antigravity native process is still shutting down');
           await new Promise(resolve => setTimeout(resolve, 25));
         }
         input.signal.throwIfAborted();
@@ -911,17 +1167,29 @@ export async function withAntigravityAcpState<T>(input: {
         const pending = join(root, 'session-new-pending.json');
         if (!nativeSessionId) atomicWriteFileSync(pending, JSON.stringify({ sessionId: input.sessionId }), { mode: 0o600 });
         let ownLease = false;
+        let ownPid: number | undefined;
+        let boundNativeSessionId = nativeSessionId;
         try {
           return await run(antigravityAcpStateName(input.sessionId), pid => {
             input.signal.throwIfAborted();
+            if (!Number.isSafeInteger(pid) || pid <= 1) {
+              throw new Error('Invalid Antigravity native process lease');
+            }
+            if (ownLease && ownPid !== pid) {
+              throw new Error('Invalid Antigravity native process lease');
+            }
             const start = readProcessStartIdentity(pid);
             atomicWriteFileSync(marker, JSON.stringify({ pid, ...(start ? { start } : {}) }), { mode: 0o600 });
             ownLease = true;
+            ownPid = pid;
           }, { nativeSessionId, onSession: id => {
-            if (!SAFE_ID.test(id) || (nativeSessionId !== undefined && id !== nativeSessionId)) throw new Error('Invalid Antigravity native session identity');
+            if (typeof id !== 'string' || !SAFE_ID.test(id) || (boundNativeSessionId !== undefined && id !== boundNativeSessionId)) {
+              throw new Error('Invalid Antigravity native session identity');
+            }
             // Persist before notifying the host. A crash or callback failure
             // between the two must still restore the same native conversation.
             atomicWriteFileSync(join(root, 'native-session.json'), JSON.stringify({ sessionId: input.sessionId, nativeSessionId: id }), { mode: 0o600 });
+            boundNativeSessionId = id;
             rmSync(pending, { force: true });
           } });
         } finally {
@@ -934,7 +1202,7 @@ export async function withAntigravityAcpState<T>(input: {
       // topic. Never retry errors thrown after entering the business callback.
       if (entered) throw error;
       input.signal.throwIfAborted();
-      if (!(error instanceof FileLockTimeoutError) || Date.now() >= deadline) throw error;
+      if (!(error instanceof FileLockTimeoutError) || performance.now() >= deadline) throw error;
     }
   }
 }
