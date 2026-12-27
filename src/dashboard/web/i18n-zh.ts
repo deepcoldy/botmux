@@ -3569,6 +3569,8 @@ export const zh = {
   'update.confirmRestart': '需要重启 botmux 以应用新版本。现在重启？（所有会话会冷恢复，仪表盘会短暂断开并自动重连）',
   'update.alreadyLatestRun': '已是最新版本（{version}），无需更新。',
   'update.updateFailed': '更新失败：{detail}',
+  'update.resultUnknown': '更新结果暂未确认。请刷新状态，确认已安装版本后再操作。',
+  'update.installedRestartFailed': '{version} 已安装，重启未完成：{detail}。请检查运行状态后重启。',
   'update.noRestartHint': '更新完成。稍后请手动重启（botmux restart）以应用新版本。',
   'update.confirmPlainRestart': '重启 botmux？所有会话会冷恢复，仪表盘会短暂断开并自动重连。',
   'update.restarting': '正在重启 botmux，等待重连…',
