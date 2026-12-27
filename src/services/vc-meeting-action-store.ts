@@ -8,7 +8,16 @@
  * daemons sharing a dataDir cannot both claim the same action.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+} from 'node:fs';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
@@ -213,16 +222,44 @@ function nonEmpty(...values: string[]): boolean {
   return values.every((value) => typeof value === 'string' && value.trim().length > 0);
 }
 
-function safeFileToken(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._-]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
+const MAX_SCOPE_PREFIX_LEN = 32;
+
+function safeFilePrefix(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9-]/g, '').slice(0, MAX_SCOPE_PREFIX_LEN) || 'scope';
+}
+
+function scopeDigest(scope: VcMeetingActionScope): string {
+  return createHash('sha256')
+    .update(
+      canonicalJson({ listenerAppId: scope.listenerAppId, meetingId: scope.meetingId }),
+      'utf8',
+    )
+    .digest('hex')
+    .slice(0, 24);
 }
 
 function meetingFileName(scope: VcMeetingActionScope): string {
-  return `${safeFileToken(scope.listenerAppId)}__${safeFileToken(scope.meetingId)}.json`;
+  return `${safeFilePrefix(scope.listenerAppId)}__${safeFilePrefix(scope.meetingId)}__${scopeDigest(scope)}.json`;
 }
 
-function meetingFilePath(dataDir: string, scope: VcMeetingActionScope): string {
-  return join(dataDir, DIR_NAME, meetingFileName(scope));
+function createNullProtoActions(
+  source?: Record<string, VcMeetingActionRecord>,
+): Record<string, VcMeetingActionRecord> {
+  const actions = Object.create(null) as Record<string, VcMeetingActionRecord>;
+  if (source) {
+    for (const key of Object.keys(source)) {
+      actions[key] = source[key]!;
+    }
+  }
+  return actions;
+}
+
+function getOwnActionRecord(
+  state: VcMeetingActionStateFile | undefined,
+  actionId: string,
+): VcMeetingActionRecord | undefined {
+  if (!state || !Object.hasOwn(state.actions, actionId)) return undefined;
+  return state.actions[actionId];
 }
 
 function cloneRecord(record: VcMeetingActionRecord): VcMeetingActionRecord {
@@ -268,12 +305,15 @@ function validateSource(source: unknown): asserts source is VcMeetingActionSourc
 
 function validateApprovalCard(record: VcMeetingActionRecord): void {
   const card = record.approvalCard;
-  if (!card) {
-    if (record.status === 'pendingApproval') throw new Error('pending approval is missing card effect');
+  if (card === undefined) {
+    if (record.status === 'pendingApproval' || record.status === 'approved') {
+      throw new Error(`${record.status} action is missing approval card effect`);
+    }
     return;
   }
   if (
-    !nonEmpty(card.providerKey)
+    !isPlainObject(card)
+    || !nonEmpty(card.providerKey)
     || card.providerKey !== deriveVcMeetingApprovalCardKey(record.actionId)
     || !APPROVAL_CARD_STATUSES.has(card.status)
     || !Number.isInteger(card.attemptCount)
@@ -284,15 +324,17 @@ function validateApprovalCard(record: VcMeetingActionRecord): void {
     || (card.finishedAt !== undefined && !isFiniteTimestamp(card.finishedAt))
     || (card.errorCode !== undefined && !nonEmpty(card.errorCode))
   ) throw new Error('invalid approval card effect');
-  if (card.status === 'requested' && (card.attemptCount !== 0 || card.attemptedAt !== undefined)) {
-    throw new Error('requested approval card has attempt evidence');
+  if (card.status === 'requested'
+    && (card.attemptCount !== 0 || card.attemptedAt !== undefined || card.finishedAt !== undefined)) {
+    throw new Error('requested approval card has attempt or finish evidence');
   }
-  if (card.status === 'attempting' && (card.attemptCount < 1 || card.attemptedAt === undefined)) {
-    throw new Error('attempting approval card lacks attempt evidence');
+  if (card.status === 'attempting'
+    && (card.attemptCount < 1 || card.attemptedAt === undefined || card.finishedAt !== undefined)) {
+    throw new Error('attempting approval card has invalid attempt/finish evidence');
   }
   if (['presented', 'failed', 'unknown'].includes(card.status)
     && (card.attemptCount < 1 || card.attemptedAt === undefined || card.finishedAt === undefined)) {
-    throw new Error('terminal approval card lacks finishedAt');
+    throw new Error('terminal approval card lacks attempt or finish evidence');
   }
   if (card.externalRefs !== undefined) validateJsonRecord(card.externalRefs, 'approval externalRefs');
 }
@@ -347,11 +389,22 @@ function validateActionRecord(
   if (record.providerKey !== deriveVcMeetingProviderKey(record.actionId)) {
     throw new Error(`providerKey mismatch for ${mapKey}`);
   }
-  if (record.status === 'attempting' && (record.attemptCount < 1 || record.attemptedAt === undefined)) {
-    throw new Error(`attempting action ${mapKey} lacks attempt evidence`);
-  }
-  if (isVcMeetingActionTerminal(record.status) && record.finishedAt === undefined) {
-    throw new Error(`terminal action ${mapKey} lacks finishedAt`);
+  if (record.status === 'requested' || record.status === 'pendingApproval' || record.status === 'approved') {
+    if (record.attemptCount !== 0 || record.attemptedAt !== undefined || record.finishedAt !== undefined) {
+      throw new Error(`pre-attempt action ${mapKey} has unexpected attempt or finish evidence`);
+    }
+  } else if (record.status === 'attempting') {
+    if (record.attemptCount < 1 || record.attemptedAt === undefined || record.finishedAt !== undefined) {
+      throw new Error(`attempting action ${mapKey} has invalid attempt/finish evidence`);
+    }
+  } else if (record.status === 'succeeded' || record.status === 'failed' || record.status === 'unknown') {
+    if (record.attemptCount < 1 || record.attemptedAt === undefined || record.finishedAt === undefined) {
+      throw new Error(`post-attempt terminal action ${mapKey} lacks attempt or finish evidence`);
+    }
+  } else if (record.status === 'rejected' || record.status === 'expired') {
+    if (record.attemptCount !== 0 || record.attemptedAt !== undefined || record.finishedAt === undefined) {
+      throw new Error(`pre-attempt terminal action ${mapKey} has invalid attempt/finish evidence`);
+    }
   }
   if (record.externalRefs !== undefined) validateJsonRecord(record.externalRefs, 'externalRefs');
   if (record.status === 'requested' && record.approvalCard !== undefined) {
@@ -360,11 +413,77 @@ function validateActionRecord(
   validateApprovalCard(record);
 }
 
-function readStateFile(fp: string, scope: VcMeetingActionScope): VcMeetingActionStateFile | undefined {
-  if (!existsSync(fp)) return undefined;
+function assertSafeLedgerDir(dataDir: string, create: boolean): string | undefined {
+  const dir = join(dataDir, DIR_NAME);
+  try {
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`vc meeting action ledger directory is unsafe at ${dir}`);
+    }
+    return dir;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (!create) return undefined;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`vc meeting action ledger directory is unsafe at ${dir}`);
+  }
+  return dir;
+}
+
+function assertRegularTargetIfExists(fp: string): void {
+  try {
+    const st = lstatSync(fp);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`vc meeting action ledger target is unsafe at ${fp}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
+function readRegularFileUtf8(fp: string): string | undefined {
+  const flags = constants.O_RDONLY
+    | (process.platform === 'win32'
+      ? 0
+      : ((constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)));
+  let fd: number;
+  try {
+    fd = openSync(fp, flags);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new Error(
+      `vc meeting action ledger is unreadable at ${fp}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`vc meeting action ledger is unreadable at ${fp}: not a regular file`);
+    }
+    return readFileSync(fd, 'utf8');
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('vc meeting action ledger is unreadable')) {
+      throw err;
+    }
+    throw new Error(
+      `vc meeting action ledger is unreadable at ${fp}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseAndValidateState(
+  rawText: string,
+  fp: string,
+  expectedScope?: VcMeetingActionScope,
+): VcMeetingActionStateFile {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(fp, 'utf-8'));
+    parsed = JSON.parse(rawText);
   } catch (err) {
     // Fail closed: rebuilding an effect ledger from empty could duplicate an
     // already-executed provider side effect.
@@ -378,36 +497,80 @@ function readStateFile(fp: string, scope: VcMeetingActionScope): VcMeetingAction
   const state = parsed as Partial<VcMeetingActionStateFile>;
   if (
     state.schemaVersion !== SCHEMA_VERSION
-    || state.listenerAppId !== scope.listenerAppId
-    || state.meetingId !== scope.meetingId
-    || basename(fp) !== meetingFileName(scope)
+    || !nonEmpty(state.listenerAppId as string, state.meetingId as string)
     || !isPlainObject(state.actions)
     || !isFiniteTimestamp(state.createdAt)
     || !isFiniteTimestamp(state.updatedAt)
   ) {
     throw new Error(`vc meeting action ledger binding/schema mismatch at ${fp}`);
   }
-  for (const [mapKey, record] of Object.entries(state.actions)) {
-    validateActionRecord(mapKey, record, scope);
+  const scope: VcMeetingActionScope = {
+    listenerAppId: state.listenerAppId!,
+    meetingId: state.meetingId!,
+  };
+  if (
+    (expectedScope && (
+      scope.listenerAppId !== expectedScope.listenerAppId
+      || scope.meetingId !== expectedScope.meetingId
+    ))
+    || basename(fp) !== meetingFileName(scope)
+  ) {
+    throw new Error(`vc meeting action ledger binding/schema mismatch at ${fp}`);
   }
-  return state as VcMeetingActionStateFile;
+  const rawActions = state.actions as Record<string, unknown>;
+  const validatedActions = createNullProtoActions();
+  for (const mapKey of Object.keys(rawActions)) {
+    const record = rawActions[mapKey];
+    validateActionRecord(mapKey, record, scope);
+    validatedActions[mapKey] = record;
+  }
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    listenerAppId: scope.listenerAppId,
+    meetingId: scope.meetingId,
+    actions: validatedActions,
+    createdAt: state.createdAt,
+    updatedAt: state.updatedAt,
+  };
+}
+
+function readStateFile(dataDir: string, scope: VcMeetingActionScope): VcMeetingActionStateFile | undefined {
+  const dir = assertSafeLedgerDir(dataDir, false);
+  if (!dir) return undefined;
+  const fp = join(dir, meetingFileName(scope));
+  const rawText = readRegularFileUtf8(fp);
+  if (rawText === undefined) return undefined;
+  return parseAndValidateState(rawText, fp, scope);
 }
 
 function newStateFile(scope: VcMeetingActionScope, now: number): VcMeetingActionStateFile {
   return {
     schemaVersion: SCHEMA_VERSION,
     ...scope,
-    actions: {},
+    actions: createNullProtoActions(),
     createdAt: now,
     updatedAt: now,
   };
 }
 
-function writeStateFile(fp: string, state: VcMeetingActionStateFile, now: number): void {
+function writeStateFile(
+  dataDir: string,
+  fp: string,
+  state: VcMeetingActionStateFile,
+  now: number,
+): void {
+  if (!isFiniteTimestamp(now)) {
+    throw new RangeError(`invalid vc meeting action ledger timestamp: ${String(now)}`);
+  }
+  assertSafeLedgerDir(dataDir, true);
+  assertRegularTargetIfExists(fp);
   state.updatedAt = now;
-  const dir = join(fp, '..');
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  atomicWriteFileSync(fp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+  atomicWriteFileSync(fp, JSON.stringify(state, null, 2) + '\n', {
+    mode: 0o600,
+    durable: true,
+    followTargetSymlink: false,
+    preRename: () => assertRegularTargetIfExists(fp),
+  });
 }
 
 function mutateState<T>(
@@ -417,14 +580,14 @@ function mutateState<T>(
   createIfMissing: boolean,
   fn: (state: VcMeetingActionStateFile | undefined) => { result: T; write?: VcMeetingActionStateFile },
 ): T {
-  const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fp = meetingFilePath(dataDir, scope);
+  const dir = assertSafeLedgerDir(dataDir, createIfMissing);
+  if (!dir) return fn(undefined).result;
+  const fp = join(dir, meetingFileName(scope));
   return withFileLockSync(fp, () => {
-    let state = readStateFile(fp, scope);
+    let state = readStateFile(dataDir, scope);
     if (!state && createIfMissing) state = newStateFile(scope, now);
     const { result, write } = fn(state);
-    if (write) writeStateFile(fp, write, now);
+    if (write) writeStateFile(dataDir, fp, write, now);
     return result;
   });
 }
@@ -518,6 +681,20 @@ export function beginVcMeetingAction(
   input: VcMeetingActionBeginInput,
   now = Date.now(),
 ): VcMeetingActionBeginResult {
+  if (!isPlainObject(input)) {
+    return {
+      kind: 'conflict',
+      reason: 'invalid',
+      detail: 'invalid action input',
+    };
+  }
+  if (!isFiniteTimestamp(now)) {
+    return {
+      kind: 'conflict',
+      reason: 'invalid',
+      detail: 'invalid timestamp',
+    };
+  }
   const slot = input.actionSlot ?? 'primary';
   const validationError = validateBegin(input, slot);
   if (validationError) {
@@ -555,7 +732,7 @@ export function beginVcMeetingAction(
   const scope = { listenerAppId: input.listenerAppId, meetingId: input.meetingId };
 
   return mutateState<VcMeetingActionBeginResult>(dataDir, scope, now, true, (state) => {
-    const existing = state!.actions[actionId];
+    const existing = getOwnActionRecord(state, actionId);
     if (existing) {
       if (existing.inputHash !== inputHash) {
         return {
@@ -599,12 +776,16 @@ function transition(
   now: number,
   apply: (record: VcMeetingActionRecord) => 'existing' | 'updated' | 'invalid_transition',
 ): VcMeetingActionTransitionResult {
-  if (!nonEmpty(ref.listenerAppId, ref.meetingId, ref.actionId, ref.inputHash)) {
+  if (
+    !isPlainObject(ref)
+    || !isFiniteTimestamp(now)
+    || !nonEmpty(ref.listenerAppId, ref.meetingId, ref.actionId, ref.inputHash)
+  ) {
     return { kind: 'conflict', reason: 'invalid' };
   }
   const scope = { listenerAppId: ref.listenerAppId, meetingId: ref.meetingId };
   return mutateState<VcMeetingActionTransitionResult>(dataDir, scope, now, false, (state) => {
-    const record = state?.actions[ref.actionId];
+    const record = getOwnActionRecord(state, ref.actionId);
     if (!record) return { result: { kind: 'conflict' as const, reason: 'not_found' as const } };
     if (record.inputHash !== ref.inputHash) {
       return {
@@ -706,7 +887,8 @@ export function finishVcMeetingApprovalCard(
   },
   now = Date.now(),
 ): VcMeetingActionTransitionResult {
-  if (!(finish && ['presented', 'failed', 'unknown'].includes(finish.status))
+  if (!isPlainObject(finish)
+    || !['presented', 'failed', 'unknown'].includes(finish.status)
     || (finish.errorCode !== undefined && !nonEmpty(finish.errorCode))) {
     return { kind: 'conflict', reason: 'invalid' };
   }
@@ -746,7 +928,8 @@ export function resolveVcMeetingActionApproval(
   opts: { externalRefs?: Record<string, unknown>; errorCode?: string } = {},
   now = Date.now(),
 ): VcMeetingActionTransitionResult {
-  if (!['approved', 'rejected', 'expired'].includes(decision)
+  if (!isPlainObject(opts)
+    || !['approved', 'rejected', 'expired'].includes(decision)
     || (opts.errorCode !== undefined && !nonEmpty(opts.errorCode))) {
     return { kind: 'conflict', reason: 'invalid' };
   }
@@ -786,6 +969,9 @@ export function approveAndClaimVcMeetingAction(
   opts: { externalRefs?: Record<string, unknown> } = {},
   now = Date.now(),
 ): VcMeetingActionClaimResult {
+  if (!isPlainObject(opts)) {
+    return { kind: 'conflict', reason: 'invalid' };
+  }
   let normalizedRefs: Record<string, unknown> | undefined;
   try {
     normalizedRefs = normalizedExternalRefs(opts.externalRefs);
@@ -818,7 +1004,7 @@ export function rejectVcMeetingAction(
   opts: { errorCode: string; externalRefs?: Record<string, unknown> },
   now = Date.now(),
 ): VcMeetingActionTransitionResult {
-  if (!opts || !nonEmpty(opts.errorCode)) {
+  if (!isPlainObject(opts) || !nonEmpty(opts.errorCode)) {
     return { kind: 'conflict', reason: 'invalid' };
   }
   let normalizedRefs: Record<string, unknown> | undefined;
@@ -854,6 +1040,7 @@ export function claimVcMeetingActionAttempt(
     record.status = 'attempting';
     record.attemptCount += 1;
     record.attemptedAt = now;
+    delete record.errorCode;
     return 'updated';
   });
   if (result.kind === 'updated') return { kind: 'claimed', record: result.record };
@@ -870,7 +1057,8 @@ export function finishVcMeetingAction(
   },
   now = Date.now(),
 ): VcMeetingActionTransitionResult {
-  if (!(finish && ['succeeded', 'failed', 'unknown'].includes(finish.status))
+  if (!isPlainObject(finish)
+    || !['succeeded', 'failed', 'unknown'].includes(finish.status)
     || (finish.errorCode !== undefined && !nonEmpty(finish.errorCode))) {
     return { kind: 'conflict', reason: 'invalid' };
   }
@@ -904,9 +1092,9 @@ export function findVcMeetingAction(
   scope: VcMeetingActionScope,
   actionId: string,
 ): VcMeetingActionRecord | undefined {
-  if (!nonEmpty(scope.listenerAppId, scope.meetingId, actionId)) return undefined;
-  const state = readStateFile(meetingFilePath(dataDir, scope), scope);
-  const record = state?.actions[actionId];
+  if (!isPlainObject(scope) || !nonEmpty(scope.listenerAppId, scope.meetingId, actionId)) return undefined;
+  const state = readStateFile(dataDir, scope);
+  const record = getOwnActionRecord(state, actionId);
   return record ? cloneRecord(record) : undefined;
 }
 
@@ -915,8 +1103,10 @@ export function listVcMeetingActions(
   scope: VcMeetingActionScope,
   filter: { status?: VcMeetingActionStatus; memberId?: string; sink?: VcMeetingActionSink } = {},
 ): VcMeetingActionRecord[] {
-  if (!nonEmpty(scope.listenerAppId, scope.meetingId)) return [];
-  const state = readStateFile(meetingFilePath(dataDir, scope), scope);
+  if (!isPlainObject(scope) || !isPlainObject(filter) || !nonEmpty(scope.listenerAppId, scope.meetingId)) {
+    return [];
+  }
+  const state = readStateFile(dataDir, scope);
   if (!state) return [];
   return Object.values(state.actions)
     .filter((record) => filter.status === undefined || record.status === filter.status)
@@ -928,29 +1118,21 @@ export function listVcMeetingActions(
 
 /** Enumerate durable meeting scopes so daemon boot can reconcile every ledger. */
 export function listVcMeetingActionScopes(dataDir: string): VcMeetingActionScope[] {
-  const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) return [];
+  const dir = assertSafeLedgerDir(dataDir, false);
+  if (!dir) return [];
   const scopes: VcMeetingActionScope[] = [];
   for (const name of readdirSync(dir).filter((entry) => entry.endsWith('.json')).sort()) {
     const fp = join(dir, name);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(readFileSync(fp, 'utf8'));
-    } catch (err) {
-      throw new Error(
-        `vc meeting action ledger is unreadable at ${fp}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+    const rawText = readRegularFileUtf8(fp);
+    if (rawText === undefined) {
+      throw new Error(`vc meeting action ledger is unreadable at ${fp}: file disappeared during scan`);
     }
-    if (!isPlainObject(raw) || !nonEmpty(raw.listenerAppId as string, raw.meetingId as string)) {
-      throw new Error(`vc meeting action ledger binding/schema mismatch at ${fp}`);
-    }
-    const scope = {
-      listenerAppId: raw.listenerAppId as string,
-      meetingId: raw.meetingId as string,
-    };
-    // Full validation also proves the filename and every record bind to scope.
-    readStateFile(fp, scope);
-    scopes.push(scope);
+    // Single-read parse + full validation proves filename, schema, and every record bind to scope.
+    const state = parseAndValidateState(rawText, fp);
+    scopes.push({
+      listenerAppId: state.listenerAppId,
+      meetingId: state.meetingId,
+    });
   }
   return scopes.sort(
     (a, b) => a.listenerAppId.localeCompare(b.listenerAppId) || a.meetingId.localeCompare(b.meetingId),
@@ -970,18 +1152,24 @@ export function reconcileVcMeetingActionsOnBoot(
   scope: VcMeetingActionScope,
   now = Date.now(),
 ): VcMeetingActionBootReconcileResult {
+  if (!isFiniteTimestamp(now)) {
+    throw new RangeError(`invalid vc meeting action ledger timestamp: ${String(now)}`);
+  }
   const empty = (): VcMeetingActionBootReconcileResult => ({
     providerAttempts: [],
     approvalCards: [],
     terminalizedUnknown: [],
     terminalizedExpired: [],
   });
-  if (!nonEmpty(scope.listenerAppId, scope.meetingId)) return empty();
+  if (!isPlainObject(scope) || !nonEmpty(scope.listenerAppId, scope.meetingId)) return empty();
   return mutateState<VcMeetingActionBootReconcileResult>(dataDir, scope, now, false, (state) => {
     if (!state) return { result: empty() };
     const result = empty();
     let changed = false;
-    for (const record of Object.values(state.actions)) {
+    const records = Object.values(state.actions).sort(
+      (a, b) => a.createdAt - b.createdAt || a.actionId.localeCompare(b.actionId),
+    );
+    for (const record of records) {
       // A historical two-write approval crash residue has not been fenced
       // against the current meeting/member/owner state. New callers use the
       // atomic approve+claim path after revalidation and never persist this
@@ -1026,6 +1214,7 @@ export function reconcileVcMeetingActionsOnBoot(
         record.errorCode = `approval_card_${card.status}`;
         record.finishedAt = now;
         record.updatedAt = now;
+        result.terminalizedExpired.push(cloneRecord(record));
         changed = true;
         continue;
       }
