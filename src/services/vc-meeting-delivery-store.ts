@@ -19,8 +19,9 @@ import { normalizeVcMeetingListenerPolicy, vcMeetingListenerPoliciesEqual, type 
  * read-modify-write 经 withFileLockSync 跨进程串行化。不引 SQLite。
  * 会议正文不落盘——这里只有位置、身份与 hash（§12.1）。
  */
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, unlinkSync, type Stats } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -256,7 +257,8 @@ export type VcMeetingDeliveryTransitionErrorReason =
   | 'stale_dispatch_attempt'
   | 'stale_worker_generation'
   | 'stream_not_poisoned'
-  | 'stream_abandoned';
+  | 'stream_abandoned'
+  | 'stream_poisoned';
 
 export type VcMeetingDeliveryTransitionResult =
   | { ok: true; receipt: VcMeetingDeliveryReceiptRecord; receiverCommittedThrough: number; noop?: boolean }
@@ -286,8 +288,61 @@ interface VcMeetingDeliveryStateFile {
   updatedAt: number;
 }
 
+const MAX_SAFE_FILE_TOKEN_LENGTH = 80;
+const TRUNCATED_TOKEN_HASH_LENGTH = 32;
+const TRUNCATED_TOKEN_PREFIX_LENGTH = MAX_SAFE_FILE_TOKEN_LENGTH - 1 - TRUNCATED_TOKEN_HASH_LENGTH;
+const DEFAULT_MAX_COMPLETED_RECEIPTS = 256;
+
+function getOwnRecordValue<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  if (!record || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+
+function setOwnRecordValue<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function deleteOwnRecordKey<T>(record: Record<string, T>, key: string): void {
+  if (Object.hasOwn(record, key)) {
+    delete record[key];
+  }
+}
+
+function errCode(err: unknown): string | undefined {
+  return err && typeof err === 'object' && 'code' in err ? String((err as NodeJS.ErrnoException).code) : undefined;
+}
+
+function pathExistsNoFollow(fp: string): boolean {
+  try {
+    lstatSync(fp);
+    return true;
+  } catch (err) {
+    return errCode(err) !== 'ENOENT';
+  }
+}
+
 function safeFileToken(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._-]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
+  let encoded = '';
+  for (const ch of raw) {
+    if (/^[A-Za-z0-9.-]$/.test(ch)) {
+      encoded += ch;
+    } else {
+      for (const byte of Buffer.from(ch, 'utf8')) {
+        encoded += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+      }
+    }
+  }
+  if (encoded.length <= MAX_SAFE_FILE_TOKEN_LENGTH) return encoded;
+  let prefix = encoded.slice(0, TRUNCATED_TOKEN_PREFIX_LENGTH);
+  if (prefix.endsWith('%')) prefix = prefix.slice(0, -1);
+  else if (prefix.length >= 2 && prefix[prefix.length - 2] === '%') prefix = prefix.slice(0, -2);
+  const digest = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, TRUNCATED_TOKEN_HASH_LENGTH);
+  return `${prefix}_${digest}`;
 }
 
 function meetingFilePath(dataDir: string, listenerAppId: string, meetingId: string): string {
@@ -296,6 +351,174 @@ function meetingFilePath(dataDir: string, listenerAppId: string, meetingId: stri
 
 function streamKey(memberId: string, memberEpoch: number): string {
   return `${memberId}:${memberEpoch}`;
+}
+
+function ensurePrivateStoreDirSync(dir: string): void {
+  let st: Stats | undefined;
+  try {
+    st = lstatSync(dir);
+  } catch (err) {
+    if (errCode(err) !== 'ENOENT') {
+      throw new StoreFileUnavailableError('vc meeting delivery state', dir, 'stat', err);
+    }
+  }
+  if (!st) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      st = lstatSync(dir);
+    } catch (err) {
+      throw new StoreFileUnavailableError('vc meeting delivery state', dir, 'mkdir', err);
+    }
+  }
+  if (st.isSymbolicLink()) {
+    throw new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      dir,
+      'stat',
+      new Error('store directory must not be a symlink'),
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      dir,
+      'stat',
+      Object.assign(new Error('store path is not a directory'), { code: 'ENOTDIR' }),
+    );
+  }
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    try {
+      chmodSync(dir, 0o700);
+    } catch (err) {
+      throw new StoreFileUnavailableError('vc meeting delivery state', dir, 'chmod', err);
+    }
+  }
+}
+
+function assertStoreDirOrMissingSync(dir: string): void {
+  let st: Stats;
+  try {
+    st = lstatSync(dir);
+  } catch (err) {
+    if (errCode(err) === 'ENOENT') return;
+    throw new StoreFileUnavailableError('vc meeting delivery state', dir, 'stat', err);
+  }
+  if (st.isSymbolicLink()) {
+    throw new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      dir,
+      'stat',
+      new Error('store directory must not be a symlink'),
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      dir,
+      'stat',
+      Object.assign(new Error('store path is not a directory'), { code: 'ENOTDIR' }),
+    );
+  }
+}
+
+function assertRegularFileOrMissingSync(fp: string): void {
+  let st: Stats;
+  try {
+    st = lstatSync(fp);
+  } catch (err) {
+    const code = errCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw new StoreFileUnavailableError('vc meeting delivery state', fp, 'stat', err);
+  }
+  if (st.isSymbolicLink()) {
+    throw new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      fp,
+      'stat',
+      new Error('refusing to access symlinked state file'),
+    );
+  }
+  if (!st.isFile()) {
+    throw new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      fp,
+      'stat',
+      Object.assign(
+        new Error('state file is not a regular file'),
+        st.isDirectory() ? { code: 'EISDIR' } : undefined,
+      ),
+    );
+  }
+}
+
+function uniqueCorruptAsidePath(fp: string): string {
+  const base = `${fp}.corrupt.${Date.now()}`;
+  let dest = base;
+  for (let seq = 1; pathExistsNoFollow(dest) && seq < 1000; seq += 1) {
+    dest = `${base}.${seq}`;
+  }
+  if (pathExistsNoFollow(dest)) {
+    dest = `${base}.${process.pid}.${randomBytes(4).toString('hex')}`;
+  }
+  return dest;
+}
+
+function safeListStateFiles(
+  dir: string,
+  ioErrors: VcMeetingDeliveryReadIoErrors = 'skip',
+  context?: string,
+): string[] {
+  const prefix = context ? `${context}: ` : '';
+  let st: Stats;
+  try {
+    st = lstatSync(dir);
+  } catch (err) {
+    if (errCode(err) === 'ENOENT') return [];
+    const wrapped = new StoreFileUnavailableError('vc meeting delivery state', dir, 'list', err);
+    if (ioErrors === 'throw') throw wrapped;
+    logger.warn(`[vc-meeting-delivery-store] ${prefix}cannot list ${dir}: ${wrapped.message}`);
+    return [];
+  }
+  if (st.isSymbolicLink()) {
+    const wrapped = new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      dir,
+      'list',
+      new Error('store directory must not be a symlink'),
+    );
+    if (ioErrors === 'throw') throw wrapped;
+    logger.warn(`[vc-meeting-delivery-store] ${prefix}cannot list ${dir}: ${wrapped.message}`);
+    return [];
+  }
+  if (!st.isDirectory()) {
+    const wrapped = new StoreFileUnavailableError(
+      'vc meeting delivery state',
+      dir,
+      'list',
+      Object.assign(new Error('store path is not a directory'), { code: 'ENOTDIR' }),
+    );
+    if (ioErrors === 'throw') throw wrapped;
+    logger.warn(`[vc-meeting-delivery-store] ${prefix}cannot list ${dir}: ${wrapped.message}`);
+    return [];
+  }
+  try {
+    if (!storeFileExistsStrict(dir, 'vc meeting delivery state')) return [];
+  } catch (err) {
+    if (ioErrors === 'throw') throw err;
+    logger.warn(
+      `[vc-meeting-delivery-store] ${prefix}cannot list ${dir}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return [];
+  }
+  try {
+    return readdirSync(dir).filter((name) => name.endsWith('.json'));
+  } catch (err) {
+    if (errCode(err) === 'ENOENT') return [];
+    const wrapped = new StoreFileUnavailableError('vc meeting delivery state', dir, 'list', err);
+    if (ioErrors === 'throw') throw wrapped;
+    logger.warn(`[vc-meeting-delivery-store] ${prefix}cannot list ${dir}: ${wrapped.message}`);
+    return [];
+  }
 }
 
 function normalizePersistedProjectionPolicies(state: VcMeetingDeliveryStateFile): void {
@@ -330,21 +553,43 @@ function normalizePersistedProjectionPolicies(state: VcMeetingDeliveryStateFile)
  * "unreadable → undefined" behaviour for every other caller.
  */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
- * Structural check for the strict (retirement-safety) read. A parseable but
- * wrongly-shaped file must fail closed instead of being traversed as an empty
- * member set (e.g. `members: []` iterates to zero entries and would be mistaken
- * for "no projection"). Only the containers traversed by
- * listVcMeetingMemberProjections are validated; the permissive default read is
- * unchanged.
+ * Full structural validation for persisted delivery state files. Both soft/strict
+ * reads and mutating reads run this check so parseable-but-malformed JSON fails
+ * closed (or is quarantined on mutation) instead of crashing or silently reading
+ * as an empty member/stream set.
  */
 function assertVcMeetingDeliveryStateShape(raw: unknown): asserts raw is VcMeetingDeliveryStateFile {
   if (!isPlainRecord(raw)) throw new Error('vc meeting delivery state is malformed: root');
-  if (typeof raw.schemaVersion !== 'number') {
+  if (typeof raw.schemaVersion !== 'number' || !Number.isFinite(raw.schemaVersion)) {
     throw new Error('vc meeting delivery state is malformed: schemaVersion');
+  }
+  if (typeof raw.listenerAppId !== 'string' || raw.listenerAppId.length === 0) {
+    throw new Error('vc meeting delivery state is malformed: listenerAppId');
+  }
+  if (typeof raw.meetingId !== 'string' || raw.meetingId.length === 0) {
+    throw new Error('vc meeting delivery state is malformed: meetingId');
+  }
+  if (!isPlainRecord(raw.owner)) {
+    throw new Error('vc meeting delivery state is malformed: owner must be an object');
+  }
+  if (typeof raw.owner.ownerEpoch !== 'number'
+    || !Number.isInteger(raw.owner.ownerEpoch)
+    || raw.owner.ownerEpoch < 0) {
+    throw new Error('vc meeting delivery state is malformed: owner.ownerEpoch');
+  }
+  if (typeof raw.owner.ownerBootId !== 'string') {
+    throw new Error('vc meeting delivery state is malformed: owner.ownerBootId');
+  }
+  if (raw.owner.retiredBootIds !== undefined
+    && (!Array.isArray(raw.owner.retiredBootIds)
+      || !raw.owner.retiredBootIds.every((id) => typeof id === 'string'))) {
+    throw new Error('vc meeting delivery state is malformed: owner.retiredBootIds');
   }
   if (!isPlainRecord(raw.members)) {
     throw new Error('vc meeting delivery state is malformed: members must be an object');
@@ -353,10 +598,19 @@ function assertVcMeetingDeliveryStateShape(raw: unknown): asserts raw is VcMeeti
     if (!isPlainRecord(member)) {
       throw new Error(`vc meeting delivery state is malformed: member ${memberKey}`);
     }
-    if (member.projections !== undefined && !isPlainRecord(member.projections)) {
+    if (typeof member.maxKnownEpoch !== 'number'
+      || !Number.isInteger(member.maxKnownEpoch)
+      || member.maxKnownEpoch < 0) {
+      throw new Error(`vc meeting delivery state is malformed: member ${memberKey} maxKnownEpoch`);
+    }
+    if (typeof member.generationHighWater !== 'number'
+      || !Number.isInteger(member.generationHighWater)
+      || member.generationHighWater < 0) {
+      throw new Error(`vc meeting delivery state is malformed: member ${memberKey} generationHighWater`);
+    }
+    if (!isPlainRecord(member.projections)) {
       throw new Error(`vc meeting delivery state is malformed: projections for ${memberKey}`);
     }
-    if (!isPlainRecord(member.projections)) continue;
     for (const [epochKey, projection] of Object.entries(member.projections)) {
       if (!isPlainRecord(projection)) {
         throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey}`);
@@ -386,14 +640,95 @@ function assertVcMeetingDeliveryStateShape(raw: unknown): asserts raw is VcMeeti
       }
     }
   }
+  if (!isPlainRecord(raw.streams)) {
+    throw new Error('vc meeting delivery state is malformed: streams must be an object');
+  }
+  for (const [sk, stream] of Object.entries(raw.streams)) {
+    if (!isPlainRecord(stream)) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk}`);
+    }
+    if (typeof stream.listenerAppId !== 'string' || stream.listenerAppId.length === 0) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} listenerAppId`);
+    }
+    if (typeof stream.meetingId !== 'string' || stream.meetingId.length === 0) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} meetingId`);
+    }
+    if (typeof stream.memberId !== 'string' || stream.memberId.length === 0) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} memberId`);
+    }
+    if (typeof stream.memberEpoch !== 'number'
+      || !Number.isInteger(stream.memberEpoch)
+      || stream.memberEpoch < 1) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} memberEpoch`);
+    }
+    if (typeof stream.receiverSessionId !== 'string') {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} receiverSessionId`);
+    }
+    if (typeof stream.receiverCommittedThrough !== 'number'
+      || !Number.isInteger(stream.receiverCommittedThrough)
+      || stream.receiverCommittedThrough < 0) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} receiverCommittedThrough`);
+    }
+    if (stream.activeDeliveryKey !== undefined && typeof stream.activeDeliveryKey !== 'string') {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} activeDeliveryKey`);
+    }
+    if (stream.abandoned !== undefined
+      && (!isPlainRecord(stream.abandoned)
+        || typeof stream.abandoned.at !== 'number'
+        || !Number.isFinite(stream.abandoned.at))) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} abandoned`);
+    }
+    if (stream.poisoned !== undefined
+      && (!isPlainRecord(stream.poisoned)
+        || typeof stream.poisoned.deliveryKey !== 'string'
+        || typeof stream.poisoned.at !== 'number'
+        || !Number.isFinite(stream.poisoned.at))) {
+      throw new Error(`vc meeting delivery state is malformed: stream ${sk} poisoned`);
+    }
+    if (!isPlainRecord(stream.receipts)) {
+      throw new Error(`vc meeting delivery state is malformed: receipts for stream ${sk} must be an object`);
+    }
+    for (const [rk, receipt] of Object.entries(stream.receipts)) {
+      if (!isPlainRecord(receipt)) {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk}`);
+      }
+      if (typeof receipt.deliveryKey !== 'string' || receipt.deliveryKey !== rk) {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk} deliveryKey mismatch`);
+      }
+      if (typeof receipt.fromSeq !== 'number' || !Number.isFinite(receipt.fromSeq)) {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk} fromSeq`);
+      }
+      if (typeof receipt.toSeq !== 'number' || !Number.isFinite(receipt.toSeq)) {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk} toSeq`);
+      }
+      if (typeof receipt.status !== 'string') {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk} status`);
+      }
+      if (typeof receipt.dispatchAttempt !== 'number' || !Number.isFinite(receipt.dispatchAttempt)) {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk} dispatchAttempt`);
+      }
+      if (typeof receipt.workerGeneration !== 'number' || !Number.isFinite(receipt.workerGeneration)) {
+        throw new Error(`vc meeting delivery state is malformed: receipt ${sk}/${rk} workerGeneration`);
+      }
+    }
+  }
+  if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt)) {
+    throw new Error('vc meeting delivery state is malformed: createdAt');
+  }
+  if (typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt)) {
+    throw new Error('vc meeting delivery state is malformed: updatedAt');
+  }
 }
 
 function readStateFile(
   fp: string,
   ioErrors: VcMeetingDeliveryReadIoErrors = 'skip',
+  expectedIdentity?: { listenerAppId: string; meetingId: string },
 ): VcMeetingDeliveryStateFile | undefined {
   let text: string | undefined;
   try {
+    assertStoreDirOrMissingSync(dirname(fp));
+    assertRegularFileOrMissingSync(fp);
     text = readStoreFileTextStrict(fp, 'vc meeting delivery state');
   } catch (err) {
     if (ioErrors === 'throw') throw err;
@@ -402,15 +737,16 @@ function readStateFile(
   }
   if (text === undefined) return undefined;
   try {
-    const raw = JSON.parse(text) as VcMeetingDeliveryStateFile;
-    if (!raw || typeof raw !== 'object' || typeof raw.schemaVersion !== 'number') {
-      // Strict callers (retirement safety decisions) must distinguish
-      // "unreadable/corrupt" from "no projection": a malformed file must not be
-      // read as an empty member set and then claimed removed.
-      if (ioErrors === 'throw') throw new Error('vc meeting delivery state is malformed');
-      return undefined;
+    const raw = JSON.parse(text) as unknown;
+    assertVcMeetingDeliveryStateShape(raw);
+    if (
+      expectedIdentity
+      && (raw.listenerAppId !== expectedIdentity.listenerAppId || raw.meetingId !== expectedIdentity.meetingId)
+    ) {
+      throw new Error(
+        `vc meeting delivery state identity mismatch: expected ${expectedIdentity.listenerAppId}/${expectedIdentity.meetingId}`,
+      );
     }
-    if (ioErrors === 'throw') assertVcMeetingDeliveryStateShape(raw);
     normalizePersistedProjectionPolicies(raw);
     return raw;
   } catch (err) {
@@ -423,26 +759,37 @@ function readStateFile(
 }
 
 /**
- * 锁内读取：损坏文件改名保留取证（.corrupt.<ts>），当作缺失重建——cursor 丢失
+ * 锁内读取：损坏文件改名保留取证（.corrupt.<ts>[.<seq>]），当作缺失重建——cursor 丢失
  * 只会导致 at-least-once 重放，由 action gate 兜副作用；静默覆盖才是事故。
  */
-function readStateFileForMutation(fp: string): VcMeetingDeliveryStateFile | undefined {
+function readStateFileForMutation(
+  fp: string,
+  expectedIdentity?: { listenerAppId: string; meetingId: string },
+): VcMeetingDeliveryStateFile | undefined {
+  assertRegularFileOrMissingSync(fp);
   // 读错误（EMFILE/EIO/EACCES…）不是损坏：既不隔离也不当缺失重建，按暂时失败
   // 抛 StoreFileUnavailableError，否则一次 I/O 抖动就会把完好的 cursor 状态重置。
   const read = readStoreFileStrict(fp, 'vc meeting delivery state');
   if (read === undefined) return undefined;
   try {
-    const raw = JSON.parse(read.text) as VcMeetingDeliveryStateFile;
-    if (!raw || typeof raw !== 'object' || typeof raw.schemaVersion !== 'number') {
-      throw new Error('not a delivery state file');
+    const raw = JSON.parse(read.text) as unknown;
+    assertVcMeetingDeliveryStateShape(raw);
+    if (
+      expectedIdentity
+      && (raw.listenerAppId !== expectedIdentity.listenerAppId || raw.meetingId !== expectedIdentity.meetingId)
+    ) {
+      throw new Error(
+        `vc meeting delivery state identity mismatch: expected ${expectedIdentity.listenerAppId}/${expectedIdentity.meetingId}`,
+      );
     }
     normalizePersistedProjectionPolicies(raw);
     return raw;
   } catch (err) {
-    const aside = `${fp}.corrupt.${Date.now()}`;
+    assertRegularFileOrMissingSync(fp);
+    const aside = uniqueCorruptAsidePath(fp);
     let moved = false;
     try { moved = quarantineStoreFileIfUnchanged(fp, read.ident, aside); } catch { /* 已被并发处理，容忍 */ }
-    if (!moved && existsSync(fp)) {
+    if (!moved && pathExistsNoFollow(fp)) {
       // 读完后文件被替换（如运维修复）：不能挪走新文件，也不能当缺失重建覆盖它。
       throw new StoreFileUnavailableError('vc meeting delivery state', fp, 'quarantine', new Error('file was replaced after it was read'));
     }
@@ -456,9 +803,13 @@ function readStateFileForMutation(fp: string): VcMeetingDeliveryStateFile | unde
 
 function writeStateFile(fp: string, state: VcMeetingDeliveryStateFile, now: number): void {
   state.updatedAt = now;
-  const dir = join(fp, '..');
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  atomicWriteFileSync(fp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+  ensurePrivateStoreDirSync(dirname(fp));
+  assertRegularFileOrMissingSync(fp);
+  atomicWriteFileSync(fp, JSON.stringify(state, null, 2) + '\n', {
+    mode: 0o600,
+    followTargetSymlink: false,
+    preRename: assertRegularFileOrMissingSync,
+  });
 }
 
 function newStateFile(listenerAppId: string, meetingId: string, now: number): VcMeetingDeliveryStateFile {
@@ -481,11 +832,13 @@ function mutateState<T>(
   opts: { createIfMissing: boolean; now: number },
   fn: (state: VcMeetingDeliveryStateFile | undefined) => { result: T; write?: VcMeetingDeliveryStateFile },
 ): T {
-  const fp = meetingFilePath(dataDir, listenerAppId, meetingId);
   const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensurePrivateStoreDirSync(dir);
+  const fp = meetingFilePath(dataDir, listenerAppId, meetingId);
+  assertRegularFileOrMissingSync(fp);
+  const expectedIdentity = { listenerAppId, meetingId };
   return withFileLockSync(fp, () => {
-    let state = readStateFileForMutation(fp);
+    let state = readStateFileForMutation(fp, expectedIdentity);
     if (!state && opts.createIfMissing) state = newStateFile(listenerAppId, meetingId, opts.now);
     const { result, write } = fn(state);
     if (write) writeStateFile(fp, write, opts.now);
@@ -625,7 +978,7 @@ export function applyVcMeetingMemberProjection(
       };
     }
 
-    const member = s.members[input.memberId] ?? {
+    const member = getOwnRecordValue(s.members, input.memberId) ?? {
       maxKnownEpoch: 0,
       generationHighWater: 0,
       projections: {},
@@ -654,7 +1007,7 @@ export function applyVcMeetingMemberProjection(
     }
 
     // removed epoch 永久失效（§10.1）：同 epoch 只接受 removed 状态的幂等重放。
-    const prior = member.projections[String(input.memberEpoch)];
+    const prior = getOwnRecordValue(member.projections, String(input.memberEpoch));
     if (prior?.status === 'removed' && input.status !== 'removed') {
       return { result: { ok: false as const, reason: 'epoch_removed' as const } };
     }
@@ -717,10 +1070,10 @@ export function applyVcMeetingMemberProjection(
       createdAt: prior?.createdAt ?? now,
       updatedAt: now,
     };
-    member.projections[String(input.memberEpoch)] = record;
+    setOwnRecordValue(member.projections, String(input.memberEpoch), record);
     member.maxKnownEpoch = Math.max(member.maxKnownEpoch, input.memberEpoch);
     member.generationHighWater = Math.max(member.generationHighWater, input.membershipGeneration);
-    s.members[input.memberId] = member;
+    setOwnRecordValue(s.members, input.memberId, member);
     if (input.ownerEpoch > s.owner.ownerEpoch) {
       // epoch 抬高：新任期从零开始，旧 epoch 的 boot 整体被 stale_owner_epoch
       // 挡住，退休名单归零。
@@ -743,8 +1096,15 @@ export function getVcMeetingMemberProjection(
   dataDir: string,
   key: VcMeetingMemberKey,
 ): VcMeetingMemberProjectionRecord | undefined {
-  const state = readStateFile(meetingFilePath(dataDir, key.listenerAppId, key.meetingId));
-  return state?.members[key.memberId]?.projections[String(key.memberEpoch)];
+  const state = readStateFile(
+    meetingFilePath(dataDir, key.listenerAppId, key.meetingId),
+    'skip',
+    { listenerAppId: key.listenerAppId, meetingId: key.meetingId },
+  );
+  return getOwnRecordValue(
+    getOwnRecordValue(state?.members, key.memberId)?.projections,
+    String(key.memberEpoch),
+  );
 }
 
 export type VcMeetingDeliveryReadIoErrors = 'skip' | 'throw';
@@ -754,7 +1114,11 @@ export function listVcMeetingMemberProjections(
   scope: { listenerAppId: string; meetingId: string },
   opts: { ioErrors?: VcMeetingDeliveryReadIoErrors } = {},
 ): VcMeetingMemberProjectionRecord[] {
-  const state = readStateFile(meetingFilePath(dataDir, scope.listenerAppId, scope.meetingId), opts.ioErrors);
+  const state = readStateFile(
+    meetingFilePath(dataDir, scope.listenerAppId, scope.meetingId),
+    opts.ioErrors,
+    { listenerAppId: scope.listenerAppId, meetingId: scope.meetingId },
+  );
   if (!state) return [];
   const out: VcMeetingMemberProjectionRecord[] = [];
   for (const member of Object.values(state.members)) {
@@ -772,6 +1136,9 @@ export function acceptVcMeetingDelivery(
 ): VcMeetingDeliveryAcceptResult {
   if (
     !nonEmpty(input.listenerAppId, input.meetingId, input.memberId, input.deliveryKey, input.inputHash, input.receiverBootId, input.ownerBootId)
+    || !Number.isInteger(input.ownerEpoch) || input.ownerEpoch < 1
+    || !Number.isInteger(input.memberEpoch) || input.memberEpoch < 1
+    || !Number.isInteger(input.membershipGeneration) || input.membershipGeneration < 1
     || !Number.isInteger(input.fromSeq) || input.fromSeq < 1
     || !Number.isInteger(input.toSeq) || input.toSeq < input.fromSeq
     || (input.responseMode !== 'silent' && input.responseMode !== 'listener_thread')
@@ -800,12 +1167,12 @@ export function acceptVcMeetingDelivery(
       return { result: { kind: 'conflict' as const, reason: 'owner_epoch_not_registered' as const } };
     }
 
-    const member = state.members[input.memberId];
+    const member = getOwnRecordValue(state.members, input.memberId);
     if (!member) return { result: { kind: 'conflict' as const, reason: 'unknown_member' as const } };
     if (input.memberEpoch < member.maxKnownEpoch) {
       return { result: { kind: 'conflict' as const, reason: 'stale_member_epoch' as const } };
     }
-    const projection = member.projections[String(input.memberEpoch)];
+    const projection = getOwnRecordValue(member.projections, String(input.memberEpoch));
     if (!projection) return { result: { kind: 'conflict' as const, reason: 'unknown_member' as const } };
     if (projection.status === 'removed') {
       return { result: { kind: 'conflict' as const, reason: 'membership_removed' as const } };
@@ -815,7 +1182,7 @@ export function acceptVcMeetingDelivery(
     }
 
     const sk = streamKey(input.memberId, input.memberEpoch);
-    let stream = state.streams[sk];
+    let stream = getOwnRecordValue(state.streams, sk);
     if (stream?.abandoned) {
       return { result: { kind: 'conflict' as const, reason: 'stream_abandoned' as const } };
     }
@@ -838,7 +1205,7 @@ export function acceptVcMeetingDelivery(
     //    恢复的前置条件已在上方校验：同 ownerEpoch、该 memberEpoch 仍是当前
     //    epoch 且 active、stream 未 abandoned；再要求 receiver session 绑定未变。
     //    异 hash 永远是冲突（§10.3）。
-    const existing = stream?.receipts[input.deliveryKey];
+    const existing = getOwnRecordValue(stream?.receipts, input.deliveryKey);
     if (existing && stream) {
       if (existing.inputHash !== input.inputHash) {
         return {
@@ -895,7 +1262,7 @@ export function acceptVcMeetingDelivery(
         createdAt: now,
         updatedAt: now,
       };
-      state.streams[sk] = stream;
+      setOwnRecordValue(state.streams, sk, stream);
     }
 
     // 2. 整批已在 cursor 之下：duplicate（§9.4 规则 3）。
@@ -907,7 +1274,7 @@ export function acceptVcMeetingDelivery(
 
     // 3. stream head 已被非终态 receipt 占用：不同 key 一律 delivery_in_flight（§9.3 冻结）。
     if (stream.activeDeliveryKey) {
-      const active = stream.receipts[stream.activeDeliveryKey];
+      const active = getOwnRecordValue(stream.receipts, stream.activeDeliveryKey);
       if (active && !TERMINAL_RECEIPT_STATUSES.has(active.status)) {
         return {
           result: {
@@ -964,7 +1331,7 @@ export function acceptVcMeetingDelivery(
       createdAt: now,
       updatedAt: now,
     };
-    stream.receipts[input.deliveryKey] = receipt;
+    setOwnRecordValue(stream.receipts, input.deliveryKey, receipt);
     stream.activeDeliveryKey = input.deliveryKey;
     stream.updatedAt = now;
 
@@ -995,9 +1362,9 @@ function transitionReceipt(
   ) => VcMeetingDeliveryTransitionResult,
 ): VcMeetingDeliveryTransitionResult {
   return mutateState<VcMeetingDeliveryTransitionResult>(dataDir, key.listenerAppId, key.meetingId, { createIfMissing: false, now }, (state) => {
-    const stream = state?.streams[streamKey(key.memberId, key.memberEpoch)];
+    const stream = getOwnRecordValue(state?.streams, streamKey(key.memberId, key.memberEpoch));
     if (!state || !stream) return { result: { ok: false as const, reason: 'unknown_stream' as const } };
-    const receipt = stream.receipts[key.deliveryKey];
+    const receipt = getOwnRecordValue(stream.receipts, key.deliveryKey);
     if (!receipt) return { result: { ok: false as const, reason: 'unknown_receipt' as const } };
     const result = fn(stream, receipt);
     if (result.ok && !result.noop) {
@@ -1007,6 +1374,41 @@ function transitionReceipt(
     }
     return { result };
   });
+}
+
+function pruneCompletedReceipts(
+  stream: VcMeetingReceiverStreamRecord,
+  maxCompleted = DEFAULT_MAX_COMPLETED_RECEIPTS,
+  alwaysKeepKey?: string,
+): void {
+  const limit = Number.isInteger(maxCompleted) && maxCompleted >= 1
+    ? maxCompleted
+    : DEFAULT_MAX_COMPLETED_RECEIPTS;
+  const completed: Array<{ key: string; receipt: VcMeetingDeliveryReceiptRecord }> = [];
+  for (const [key, receipt] of Object.entries(stream.receipts)) {
+    if (receipt.status === 'completed') completed.push({ key, receipt });
+  }
+  if (completed.length <= limit) return;
+  completed.sort((a, b) =>
+    (b.receipt.updatedAt - a.receipt.updatedAt)
+    || (b.receipt.toSeq - a.receipt.toSeq)
+    || (b.receipt.createdAt - a.receipt.createdAt)
+    || b.key.localeCompare(a.key));
+
+  const protectedKeys = new Set<string>();
+  if (stream.activeDeliveryKey) protectedKeys.add(stream.activeDeliveryKey);
+  if (stream.poisoned?.deliveryKey) protectedKeys.add(stream.poisoned.deliveryKey);
+  if (alwaysKeepKey) protectedKeys.add(alwaysKeepKey);
+  if (completed[0]) protectedKeys.add(completed[0].key);
+
+  let kept = 0;
+  for (const entry of completed) {
+    if (kept < limit || protectedKeys.has(entry.key)) {
+      kept += 1;
+      continue;
+    }
+    deleteOwnRecordKey(stream.receipts, entry.key);
+  }
 }
 
 /**
@@ -1020,6 +1422,13 @@ export function markVcMeetingDeliveryDispatched(
   input: { receiverBootId: string; workerGeneration: number },
   now = Date.now(),
 ): VcMeetingDeliveryTransitionResult {
+  if (
+    !nonEmpty(input.receiverBootId)
+    || !Number.isInteger(input.workerGeneration)
+    || input.workerGeneration < 0
+  ) {
+    return { ok: false, reason: 'invalid_transition' };
+  }
   return transitionReceipt(dataDir, key, now, (stream, receipt) => {
     if (receipt.status === 'dispatched') {
       return { ok: false, reason: 'already_dispatched', receipt };
@@ -1029,6 +1438,7 @@ export function markVcMeetingDeliveryDispatched(
       return { ok: false, reason: 'invalid_transition', receipt };
     }
     if (stream.abandoned) return { ok: false, reason: 'stream_abandoned', receipt };
+    if (stream.poisoned) return { ok: false, reason: 'stream_poisoned', receipt };
     receipt.status = 'dispatched';
     receipt.receiverBootId = input.receiverBootId;
     receipt.workerGeneration = input.workerGeneration;
@@ -1049,7 +1459,7 @@ export function markVcMeetingDeliveryDispatched(
 export function completeVcMeetingDelivery(
   dataDir: string,
   key: TransitionInput,
-  input: { workerGeneration?: number; dispatchAttempt?: number } = {},
+  input: { workerGeneration?: number; dispatchAttempt?: number; maxRetainedCompletedReceipts?: number } = {},
   now = Date.now(),
 ): VcMeetingDeliveryTransitionResult {
   return transitionReceipt(dataDir, key, now, (stream, receipt) => {
@@ -1072,8 +1482,10 @@ export function completeVcMeetingDelivery(
       return { ok: false, reason: 'invalid_transition', receipt };
     }
     receipt.status = 'completed';
-    stream.receiverCommittedThrough = receipt.toSeq;
+    receipt.updatedAt = now;
+    stream.receiverCommittedThrough = Math.max(stream.receiverCommittedThrough, receipt.toSeq);
     if (stream.activeDeliveryKey === receipt.deliveryKey) delete stream.activeDeliveryKey;
+    pruneCompletedReceipts(stream, input.maxRetainedCompletedReceipts, receipt.deliveryKey);
     return { ok: true, receipt, receiverCommittedThrough: stream.receiverCommittedThrough };
   });
 }
@@ -1194,12 +1606,20 @@ export function abandonVcMeetingDeliveryStream(
   now = Date.now(),
 ): { ok: true; stream: VcMeetingReceiverStreamRecord } | { ok: false; reason: 'unknown_stream' } {
   return mutateState<{ ok: true; stream: VcMeetingReceiverStreamRecord } | { ok: false; reason: 'unknown_stream' }>(dataDir, key.listenerAppId, key.meetingId, { createIfMissing: false, now }, (state) => {
-    const stream = state?.streams[streamKey(key.memberId, key.memberEpoch)];
+    const stream = getOwnRecordValue(state?.streams, streamKey(key.memberId, key.memberEpoch));
     if (!state || !stream) return { result: { ok: false as const, reason: 'unknown_stream' as const } };
-    if (stream.abandoned) return { result: { ok: true as const, stream } };
+    if (stream.abandoned) {
+      if (stream.poisoned) {
+        delete stream.poisoned;
+        stream.updatedAt = now;
+        return { result: { ok: true as const, stream }, write: state };
+      }
+      return { result: { ok: true as const, stream } };
+    }
     stream.abandoned = { at: now, ...(input.reason ? { reason: input.reason } : {}) };
+    delete stream.poisoned;
     if (stream.activeDeliveryKey) {
-      const active = stream.receipts[stream.activeDeliveryKey];
+      const active = getOwnRecordValue(stream.receipts, stream.activeDeliveryKey);
       if (active && !TERMINAL_RECEIPT_STATUSES.has(active.status)) {
         active.status = 'abandoned';
         active.updatedAt = now;
@@ -1238,7 +1658,6 @@ export function reconcileVcMeetingDeliveriesOnBoot(
   now = Date.now(),
 ): VcMeetingAmbiguousReceiptRef[] {
   const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) return [];
   const affected: VcMeetingAmbiguousReceiptRef[] = [];
   // Runs synchronously in daemon startup for every bot, over every meeting file
   // (filtering by agent happens after the read). One unreadable file must not
@@ -1247,25 +1666,24 @@ export function reconcileVcMeetingDeliveriesOnBoot(
   // (expireVcMeetingDeliveryLeases) — both isolate per file. The bad file's
   // own stale receipts stay untouched until the file is repaired/removed
   // (a persistent error such as EISDIR/EACCES is never self-healing).
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch (err) {
-    logger.warn(`[vc-meeting-delivery-store] boot reconcile skipped: cannot list ${dir}: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
-  }
+  const names = safeListStateFiles(dir, 'skip', 'boot reconcile skipped');
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
     const fp = join(dir, name);
     try {
+      assertRegularFileOrMissingSync(fp);
       withFileLockSync(fp, () => {
         const state = readStateFileForMutation(fp);
         if (!state) return;
         let changed = false;
         for (const stream of Object.values(state.streams)) {
-          const projection = state.members[stream.memberId]?.projections[String(stream.memberEpoch)];
+          const projection = getOwnRecordValue(
+            getOwnRecordValue(state.members, stream.memberId)?.projections,
+            String(stream.memberEpoch),
+          );
           if (projection?.agentAppId !== input.agentAppId) continue;
-          const active = stream.activeDeliveryKey ? stream.receipts[stream.activeDeliveryKey] : undefined;
+          const active = stream.activeDeliveryKey
+            ? getOwnRecordValue(stream.receipts, stream.activeDeliveryKey)
+            : undefined;
           if (!active || active.status !== 'dispatched') continue;
           if (active.receiverBootId === input.receiverBootId) continue;
           active.status = 'ambiguous';
@@ -1322,27 +1740,25 @@ export function expireVcMeetingDeliveryLeases(
 ): VcMeetingAmbiguousReceiptRef[] {
   if (!Number.isFinite(input.leaseMs) || input.leaseMs <= 0 || !input.agentAppId.trim()) return [];
   const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) return [];
   const affected: VcMeetingAmbiguousReceiptRef[] = [];
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch (err) {
-    logger.warn(`[vc-meeting-delivery-store] lease sweep skipped: cannot list ${dir}: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
-  }
+  const names = safeListStateFiles(dir, 'skip', 'lease sweep skipped');
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
     const fp = join(dir, name);
     try {
+      assertRegularFileOrMissingSync(fp);
       withFileLockSync(fp, () => {
         const state = readStateFileForMutation(fp);
         if (!state) return;
         let changed = false;
         for (const stream of Object.values(state.streams)) {
-          const projection = state.members[stream.memberId]?.projections[String(stream.memberEpoch)];
+          const projection = getOwnRecordValue(
+            getOwnRecordValue(state.members, stream.memberId)?.projections,
+            String(stream.memberEpoch),
+          );
           if (projection?.agentAppId !== input.agentAppId) continue;
-          const active = stream.activeDeliveryKey ? stream.receipts[stream.activeDeliveryKey] : undefined;
+          const active = stream.activeDeliveryKey
+            ? getOwnRecordValue(stream.receipts, stream.activeDeliveryKey)
+            : undefined;
           if (!active || active.status !== 'dispatched') continue;
           const anchoredAt = active.dispatchedAt ?? active.updatedAt;
           if (now - anchoredAt <= input.leaseMs) continue;
@@ -1381,9 +1797,13 @@ export function getVcMeetingDeliveryReceipt(
   key: VcMeetingMemberKey,
   deliveryKey: string,
 ): { receipt: VcMeetingDeliveryReceiptRecord; receiverCommittedThrough: number } | undefined {
-  const state = readStateFile(meetingFilePath(dataDir, key.listenerAppId, key.meetingId));
-  const stream = state?.streams[streamKey(key.memberId, key.memberEpoch)];
-  const receipt = stream?.receipts[deliveryKey];
+  const state = readStateFile(
+    meetingFilePath(dataDir, key.listenerAppId, key.meetingId),
+    'skip',
+    { listenerAppId: key.listenerAppId, meetingId: key.meetingId },
+  );
+  const stream = getOwnRecordValue(state?.streams, streamKey(key.memberId, key.memberEpoch));
+  const receipt = getOwnRecordValue(stream?.receipts, deliveryKey);
   if (!stream || !receipt) return undefined;
   return { receipt, receiverCommittedThrough: stream.receiverCommittedThrough };
 }
@@ -1392,8 +1812,12 @@ export function getVcMeetingReceiverStream(
   dataDir: string,
   key: VcMeetingMemberKey,
 ): VcMeetingReceiverStreamRecord | undefined {
-  const state = readStateFile(meetingFilePath(dataDir, key.listenerAppId, key.meetingId));
-  return state?.streams[streamKey(key.memberId, key.memberEpoch)];
+  const state = readStateFile(
+    meetingFilePath(dataDir, key.listenerAppId, key.meetingId),
+    'skip',
+    { listenerAppId: key.listenerAppId, meetingId: key.meetingId },
+  );
+  return getOwnRecordValue(state?.streams, streamKey(key.memberId, key.memberEpoch));
 }
 
 export interface VcMeetingDeliveryLookupResult {
@@ -1420,13 +1844,11 @@ export function findVcMeetingDeliveryByKey(
 ): VcMeetingDeliveryLookupResult | undefined {
   if (!deliveryKey.trim()) return undefined;
   const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) return undefined;
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue;
+  for (const name of safeListStateFiles(dir, 'skip')) {
     const state = readStateFile(join(dir, name));
     if (!state) continue;
     for (const stream of Object.values(state.streams)) {
-      const receipt = stream.receipts[deliveryKey];
+      const receipt = getOwnRecordValue(stream.receipts, deliveryKey);
       if (!receipt) continue;
       if (opts.receiverSessionId !== undefined && stream.receiverSessionId !== opts.receiverSessionId) {
         return undefined;
@@ -1463,16 +1885,14 @@ export function listActiveVcMeetingDeliveriesForSession(
 ): VcMeetingDeliveryLookupResult[] {
   if (!receiverSessionId.trim()) return [];
   const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) return [];
 
   const out: VcMeetingDeliveryLookupResult[] = [];
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue;
+  for (const name of safeListStateFiles(dir, 'skip')) {
     const state = readStateFile(join(dir, name));
     if (!state) continue;
     for (const stream of Object.values(state.streams)) {
       if (stream.receiverSessionId !== receiverSessionId || !stream.activeDeliveryKey) continue;
-      const receipt = stream.receipts[stream.activeDeliveryKey];
+      const receipt = getOwnRecordValue(stream.receipts, stream.activeDeliveryKey);
       if (!receipt || TERMINAL_RECEIPT_STATUSES.has(receipt.status)) continue;
       out.push({
         memberKey: {
@@ -1519,11 +1939,9 @@ export function latestVcMeetingDeliveryForSession(
 ): VcMeetingDeliveryLookupResult | undefined {
   if (!receiverSessionId.trim()) return undefined;
   const dir = join(dataDir, DIR_NAME);
-  if (!existsSync(dir)) return undefined;
 
   let best: VcMeetingDeliveryLookupResult | undefined;
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue;
+  for (const name of safeListStateFiles(dir, 'skip')) {
     const state = readStateFile(join(dir, name));
     if (!state) continue;
     for (const stream of Object.values(state.streams)) {
@@ -1566,25 +1984,14 @@ export function listVcMeetingActiveProjectionsForReceiverSession(
 ): VcMeetingMemberProjectionRecord[] {
   if (!receiverSessionId.trim()) return [];
   const dir = join(dataDir, DIR_NAME);
-  // A directory we cannot stat is not "no projections": for a caller that must
-  // tell them apart (IM turn routing) it surfaces like every other read error,
-  // instead of demoting a sealed receiver route to ordinary on a transient EIO.
-  // Other callers keep the historical "unreadable → []".
-  try {
-    if (!storeFileExistsStrict(dir, 'vc meeting delivery state')) return [];
-  } catch (err) {
-    if (opts.ioErrors === 'throw') throw err;
-    logger.warn(`[vc-meeting-delivery-store] failed to stat ${dir}: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
-  }
+  const names = safeListStateFiles(dir, opts.ioErrors ?? 'skip');
 
   const out: VcMeetingMemberProjectionRecord[] = [];
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.json')) continue;
+  for (const name of names) {
     const state = readStateFile(join(dir, name), opts.ioErrors);
     if (!state) continue;
     for (const member of Object.values(state.members)) {
-      const current = member.projections[String(member.maxKnownEpoch)];
+      const current = getOwnRecordValue(member.projections, String(member.maxKnownEpoch));
       if (!current || current.status !== 'active') continue;
       if (current.receiverSessionId !== receiverSessionId) continue;
       out.push(current);
@@ -1596,4 +2003,91 @@ export function listVcMeetingActiveProjectionsForReceiverSession(
     || a.meetingId.localeCompare(b.meetingId)
     || a.memberId.localeCompare(b.memberId)
     || a.memberEpoch - b.memberEpoch);
+}
+
+export interface PruneVcMeetingDeliveryStatesOptions {
+  maxAgeMs: number;
+  now?: number;
+}
+
+export interface PruneVcMeetingDeliveryStatesResult {
+  removed: number;
+  skipped: number;
+  files: string[];
+}
+
+function hasActiveMemberProjection(state: VcMeetingDeliveryStateFile): boolean {
+  for (const member of Object.values(state.members)) {
+    const current = getOwnRecordValue(member.projections, String(member.maxKnownEpoch));
+    if (current) {
+      if (current.status !== 'removed') return true;
+      continue;
+    }
+    // Defensive fallback if maxKnownEpoch does not resolve to an entry.
+    for (const projection of Object.values(member.projections)) {
+      if (projection.status !== 'removed') return true;
+    }
+  }
+  return false;
+}
+
+function hasNonTerminalDeliveryHead(state: VcMeetingDeliveryStateFile): boolean {
+  for (const stream of Object.values(state.streams)) {
+    if (stream.poisoned) return true;
+    if (!stream.activeDeliveryKey) continue;
+    const active = getOwnRecordValue(stream.receipts, stream.activeDeliveryKey);
+    if (!active || !TERMINAL_RECEIPT_STATUSES.has(active.status)) return true;
+  }
+  return false;
+}
+
+/**
+ * 清理过期且已终态的会议状态文件：加锁检查每份非软链 `.json`，仅当
+ * `now - state.updatedAt > maxAgeMs` 且无活跃/暂停 member 与非终态
+ * `activeDeliveryKey`（含 poisoned stream）时安全删除。
+ */
+export function pruneVcMeetingDeliveryStates(
+  dataDir: string,
+  opts: PruneVcMeetingDeliveryStatesOptions,
+): PruneVcMeetingDeliveryStatesResult {
+  const now = opts.now ?? Date.now();
+  if (!Number.isFinite(opts.maxAgeMs) || opts.maxAgeMs < 0 || !Number.isFinite(now)) {
+    return { removed: 0, skipped: 0, files: [] };
+  }
+  const dir = join(dataDir, DIR_NAME);
+  const names = safeListStateFiles(dir, 'skip', 'prune skipped');
+  let removed = 0;
+  let skipped = 0;
+  const files: string[] = [];
+
+  for (const name of names) {
+    const fp = join(dir, name);
+    try {
+      assertRegularFileOrMissingSync(fp);
+      withFileLockSync(fp, () => {
+        assertRegularFileOrMissingSync(fp);
+        const state = readStateFile(fp, 'throw');
+        if (!state) return;
+        if (!(now - state.updatedAt > opts.maxAgeMs)) {
+          skipped += 1;
+          return;
+        }
+        if (hasActiveMemberProjection(state) || hasNonTerminalDeliveryHead(state)) {
+          skipped += 1;
+          return;
+        }
+        assertRegularFileOrMissingSync(fp);
+        unlinkSync(fp);
+        removed += 1;
+        files.push(name);
+      });
+    } catch (err) {
+      skipped += 1;
+      logger.warn(
+        `[vc-meeting-delivery-store] prune skipped ${fp}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { removed, skipped, files };
 }
