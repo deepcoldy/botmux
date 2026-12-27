@@ -6,18 +6,27 @@ import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } 
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { relTime, t, ui } from './ui.js';
 import { confirm } from './confirm-modal.js';
+import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { formatDashboardActionError } from './dashboard-action-error.js';
 import { IS_TOUCH, workspace, type HostTerminalKey, type HostTerminalView } from './host-terminal-client.js';
+import {
+  DEFAULT_TERMINAL_TAIL_LINES,
+  extractXtermTailText,
+  formatCopyTailCopy,
+  formatReconnectBannerCopy,
+  type CopyTailFeedback,
+} from './host-terminal-tail.js';
 import type {
   HostTerminalTarget,
   HostTerminalTargets,
 } from '../host-terminal-protocol.js';
 
 const XTERM_CSS_ID = 'botmux-xterm-css';
+const COPY_TAIL_FEEDBACK_MS = 2_000;
 
 function ensureXtermCss(): void {
-  if (document.getElementById(XTERM_CSS_ID)) return;
+  if (typeof document === 'undefined' || document.getElementById(XTERM_CSS_ID)) return;
   const link = document.createElement('link');
   link.id = XTERM_CSS_ID;
   link.rel = 'stylesheet';
@@ -290,23 +299,27 @@ function statusLabel(view: HostTerminalView): string | null {
     case 'starting':
     case 'connecting': return t('terminal.status.connecting');
     case 'reconnecting': return t('terminal.status.reconnecting');
+    case 'disconnected': return formatReconnectBannerCopy(ui.locale, view.reconnectAttempt, 'disconnected').statusLabel;
     case 'exited': return t('terminal.status.exited');
     case 'failed': return t('terminal.status.failed');
     default: return null;
   }
 }
 
-function TerminalPage(): React.JSX.Element {
+export function TerminalPage(): React.JSX.Element {
   const [, rerender] = useReducer((x: number) => x + 1, 0);
   const pageRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const tailFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [tailFeedback, setTailFeedback] = useState<CopyTailFeedback>('idle');
   // 触屏默认沉浸：手机上 dashboard 的顶栏 + 导航条会吃掉三分之一屏。
   const [immersive, setImmersive] = useState(IS_TOUCH);
   useImmersiveViewport(immersive, pageRef);
 
   useEffect(() => workspace.subscribe(rerender), []);
+  useEffect(() => ui.on(rerender), []);
   useEffect(() => {
     ensureXtermCss();
     const host = hostRef.current;
@@ -315,20 +328,45 @@ function TerminalPage(): React.JSX.Element {
     return () => workspace.unmount();
   }, []);
   useEffect(() => {
+    if (typeof document === 'undefined') return;
     const onChange = () => setFullscreen(document.fullscreenElement === pageRef.current);
     document.addEventListener('fullscreenchange', onChange);
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
+  useEffect(() => () => {
+    if (tailFeedbackTimerRef.current !== null) {
+      clearTimeout(tailFeedbackTimerRef.current);
+      tailFeedbackTimerRef.current = null;
+    }
+  }, []);
+
+  const clearTailFeedbackTimer = useCallback(() => {
+    if (tailFeedbackTimerRef.current !== null) {
+      clearTimeout(tailFeedbackTimerRef.current);
+      tailFeedbackTimerRef.current = null;
+    }
+  }, []);
+
+  const setTailFeedbackTransient = useCallback((next: CopyTailFeedback) => {
+    clearTailFeedbackTimer();
+    setTailFeedback(next);
+    if (next !== 'idle') {
+      tailFeedbackTimerRef.current = setTimeout(() => {
+        tailFeedbackTimerRef.current = null;
+        setTailFeedback('idle');
+      }, COPY_TAIL_FEEDBACK_MS);
+    }
+  }, [clearTailFeedbackTimer]);
 
   const closePicker = useCallback(() => {
     setPickerOpen(false);
-    workspace.activeView?.term.focus();
+    workspace.activeView?.term?.focus?.();
   }, []);
 
   const closeView = useCallback(async (view: HostTerminalView) => {
     if (workspace.isClosing(view)) return;
     // 关 shell = 结束里面的进程；tmux/herdr 只是断开 attach 客户端，会话本身不受影响。
-    if (view.target.kind === 'shell' && (view.status === 'open' || view.status === 'reconnecting')) {
+    if (view.target.kind === 'shell' && (view.status === 'open' || view.status === 'reconnecting' || view.status === 'disconnected')) {
       const ok = await confirm({
         title: t('terminal.closeShellTitle'),
         message: t('terminal.closeShellMessage'),
@@ -343,6 +381,26 @@ function TerminalPage(): React.JSX.Element {
       toast(t('terminal.closeUnconfirmed'), { kind: 'error' });
     }
   }, []);
+
+  const copyTail = useCallback(async () => {
+    const view = workspace.activeView;
+    if (!view) return;
+    const text = typeof view.getTailText === 'function'
+      ? view.getTailText(DEFAULT_TERMINAL_TAIL_LINES)
+      : extractXtermTailText(view.term, DEFAULT_TERMINAL_TAIL_LINES);
+    if (!text) {
+      setTailFeedbackTransient('empty');
+      toast(formatCopyTailCopy(ui.locale, 'empty', DEFAULT_TERMINAL_TAIL_LINES).toastMessage);
+      return;
+    }
+    const ok = await copyText(text, undefined, pageRef.current);
+    const kind: CopyTailFeedback = ok ? 'copied' : 'failed';
+    setTailFeedbackTransient(kind);
+    toast(formatCopyTailCopy(ui.locale, kind, DEFAULT_TERMINAL_TAIL_LINES).toastMessage, {
+      kind: ok ? 'success' : 'error',
+    });
+    view.term?.focus?.();
+  }, [setTailFeedbackTransient]);
 
   const toggleFullscreen = useCallback(async () => {
     const page = pageRef.current;
@@ -364,11 +422,25 @@ function TerminalPage(): React.JSX.Element {
     } catch (err) {
       toast(t('terminal.fullscreenFailed', { reason: formatDashboardActionError(t, err) }), { kind: 'error' });
     }
-    workspace.activeView?.term.focus();
+    workspace.activeView?.term?.focus?.();
   }, []);
 
   const views = workspace.views;
   const active = workspace.activeView;
+  const activeUid = active?.uid ?? null;
+
+  useEffect(() => {
+    clearTailFeedbackTimer();
+    setTailFeedback('idle');
+  }, [activeUid, clearTailFeedbackTimer]);
+
+  const copyTailCopy = formatCopyTailCopy(ui.locale, tailFeedback, DEFAULT_TERMINAL_TAIL_LINES);
+  const reconnectBannerStatus = active && (active.status === 'reconnecting' || active.status === 'disconnected')
+    ? active.status
+    : null;
+  const reconnectBannerCopy = reconnectBannerStatus && active
+    ? formatReconnectBannerCopy(ui.locale, active.reconnectAttempt, reconnectBannerStatus)
+    : null;
 
   if (!ui.hostTerminal) {
     return (
@@ -438,6 +510,26 @@ function TerminalPage(): React.JSX.Element {
               {active.renderer === 'webgl' ? 'GPU' : 'DOM'}
             </span>
           ) : null}
+          {active ? (
+            <button
+              type="button"
+              className="terminal-copy-tail-btn"
+              data-action="copy-terminal-tail"
+              data-feedback={tailFeedback}
+              title={copyTailCopy.title}
+              aria-label={copyTailCopy.title}
+              style={tailFeedback === 'copied'
+                ? { borderColor: 'var(--success)', color: 'var(--success)' }
+                : tailFeedback === 'failed'
+                  ? { borderColor: 'var(--danger)', color: 'var(--danger)' }
+                  : tailFeedback === 'empty'
+                    ? { borderColor: 'var(--warning)', color: 'var(--warning)' }
+                    : undefined}
+              onClick={() => void copyTail()}
+            >
+              {copyTailCopy.label}
+            </button>
+          ) : null}
           <div className="terminal-font-size" aria-label={t('terminal.fontSize')}>
             <button type="button" onClick={() => workspace.adjustFontSize(-1)} aria-label="A-">A−</button>
             <span>{workspace.fontSize}</span>
@@ -449,6 +541,67 @@ function TerminalPage(): React.JSX.Element {
         </div>
         {pickerOpen ? <TargetPicker onClose={closePicker} /> : null}
       </div>
+      {active && reconnectBannerStatus && reconnectBannerCopy ? (() => {
+        const toneColor = reconnectBannerStatus === 'disconnected' ? 'var(--danger)' : 'var(--warning)';
+        const toneBg = reconnectBannerStatus === 'disconnected' ? 'var(--danger-soft)' : 'var(--warning-soft)';
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            data-terminal-reconnect-banner={reconnectBannerStatus}
+            data-reconnect-attempt={active.reconnectAttempt}
+            style={{
+              flex: '0 0 auto',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              padding: '6px 12px',
+              background: toneBg,
+              color: toneColor,
+              borderBottom: `1px solid color-mix(in srgb, ${toneColor} 35%, var(--border))`,
+              fontSize: '12px',
+              lineHeight: 1.4,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+              <span
+                aria-hidden="true"
+                style={{
+                  flex: '0 0 auto',
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  background: toneColor,
+                }}
+              />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {reconnectBannerCopy.message}
+              </span>
+            </span>
+            <button
+              type="button"
+              data-action="reconnect-terminal-now"
+              onClick={() => active.reconnectNow()}
+              style={{
+                flex: '0 0 auto',
+                height: '24px',
+                padding: '0 10px',
+                borderRadius: 'var(--radius-sm)',
+                border: `1px solid ${toneColor}`,
+                background: 'transparent',
+                color: toneColor,
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {reconnectBannerCopy.reconnectButton}
+            </button>
+          </div>
+        );
+      })() : null}
       <div className="terminal-stage">
         <div className="terminal-host" ref={hostRef} />
         {views.length === 0 && workspace.inventoryState !== 'ready' ? (

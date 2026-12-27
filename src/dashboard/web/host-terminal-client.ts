@@ -37,15 +37,18 @@ import { ctrlChord, hostTerminalKeyBytes, type HostTerminalKey } from './host-te
 export type { HostTerminalKey } from './host-terminal-keys.js';
 import { copyText } from './clipboard.js';
 import { decodeTerminalClipboard } from './host-terminal-clipboard.js';
+import { DEFAULT_TERMINAL_TAIL_LINES, extractXtermTailText } from './host-terminal-tail.js';
 import { toast } from './toast.js';
 import { t } from './ui.js';
 
-export type HostTerminalStatus = 'starting' | 'connecting' | 'open' | 'reconnecting' | 'exited' | 'failed';
+export type HostTerminalStatus = 'starting' | 'connecting' | 'open' | 'reconnecting' | 'disconnected' | 'exited' | 'failed';
 export type RendererMode = 'webgl' | 'dom';
 
 const FONT_SIZE_KEY = 'botmux.terminal.fontSize';
 const RENDERER_KEY = 'botmux.terminal.renderer';
 const DEFAULT_FONT_SIZE = 13;
+const INITIAL_RECONNECT_DELAY_MS = 400;
+const MAX_RECONNECT_DELAY_MS = 5_000;
 /** 同时持有 WebGL 渲染器的标签数（浏览器活跃 WebGL 上下文通常上限 16，给页面其它部分留余量）。 */
 const MAX_WEBGL_VIEWS = 4;
 const ACK_IDLE_MS = 40;
@@ -193,6 +196,8 @@ export class HostTerminalView {
   readonly term: Terminal;
   info: HostTerminalInfo | null = null;
   status: HostTerminalStatus = 'starting';
+  /** 当前断线周期内已发起的重连尝试次数；恢复 open 或退出后清零。 */
+  reconnectAttempt = 0;
   exitCode: number | null = null;
   error: string | null = null;
   /** 程序通过 OSC 0/2 设置的标题（shell 提示符常会带 cwd）。 */
@@ -226,7 +231,9 @@ export class HostTerminalView {
   private resizeTimer: number | null = null;
   private fitFrame: number | null = null;
   private reconnectTimer: number | null = null;
-  private reconnectDelay = 400;
+  private reconnectDelay = INITIAL_RECONNECT_DELAY_MS;
+  /** 每次发起重连 / 成功连接 / 退出 / 销毁时递增，丢弃旧异步重连探测的迟到结果。 */
+  private reconnectSeq = 0;
   /** PTY 当前的真实尺寸（hello / 别的端接管时服务端推来；本端接管时乐观更新）。 */
   private serverSize: { cols: number; rows: number } | null = null;
   /** 别的端在用：本地 xterm 跟随它的网格显示，不按自己的容器折行。 */
@@ -463,6 +470,33 @@ export class HostTerminalView {
   }
 
   focus(): void { this.term.focus(); }
+
+  /** 提取终端缓冲末尾最近 N 行可读文本（去除 ANSI 与末尾空行）。 */
+  getTailText(maxLines: number = DEFAULT_TERMINAL_TAIL_LINES): string {
+    return extractXtermTailText(this.term, maxLines);
+  }
+
+  /**
+   * 立即发起重连：清除等待中的重连定时器、重置退避延迟并立刻探测重连。
+   * 仅在 `reconnecting` / `disconnected` 状态下生效。
+   */
+  reconnectNow(): boolean {
+    if (this.disposed || !this.info) return false;
+    if (this.status !== 'reconnecting' && this.status !== 'disconnected') return false;
+    this.clearReconnectTimer();
+    this.reconnectDelay = INITIAL_RECONNECT_DELAY_MS;
+    const staleWs = this.ws;
+    if (staleWs && staleWs.readyState !== WebSocket.OPEN) {
+      this.ws = null;
+      staleWs.onopen = null;
+      staleWs.onmessage = null;
+      staleWs.onclose = null;
+      try { staleWs.close(); } catch { /* ignore */ }
+    }
+    this.status = 'reconnecting';
+    void this.reconnect();
+    return true;
+  }
 
   private canCopyFromTerminal(): boolean {
     return !this.disposed && this.active && this.element.isConnected && this.owner
@@ -791,8 +825,9 @@ export class HostTerminalView {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.reconnectSeq += 1;
     this.clipboardRepair = null;
-    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.clearReconnectTimer();
     if (this.ackTimer !== null) clearTimeout(this.ackTimer);
     if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
     if (this.gestureNavReset !== null) clearTimeout(this.gestureNavReset);
@@ -807,10 +842,19 @@ export class HostTerminalView {
     this.element.remove();
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   // ── 连接 ────────────────────────────────────────────────────────────────
   private connect(): void {
     if (this.disposed || !this.info) return;
-    this.status = this.status === 'open' || this.status === 'reconnecting' ? 'reconnecting' : 'connecting';
+    this.status = this.status === 'open' || this.status === 'reconnecting' || this.status === 'disconnected'
+      ? 'reconnecting'
+      : 'connecting';
     this.onChange();
     const ws = new WebSocket(wsUrl(this.info.id));
     ws.binaryType = 'arraybuffer';
@@ -831,7 +875,10 @@ export class HostTerminalView {
     this.claimAfterReplay = false;
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      this.reconnectDelay = 400;
+      this.reconnectDelay = INITIAL_RECONNECT_DELAY_MS;
+      this.reconnectAttempt = 0;
+      this.reconnectSeq += 1;
+      this.clearReconnectTimer();
       this.status = 'open';
       this.onChange();
       // 尺寸等 hello 带来 PTY 的真实尺寸后再定（断线期间可能被别的端改过）。
@@ -886,7 +933,7 @@ export class HostTerminalView {
   private scheduleReconnect(): void {
     if (this.reconnectTimer !== null || this.disposed) return;
     const delay = this.reconnectDelay;
-    this.reconnectDelay = Math.min(this.reconnectDelay * 2, 5_000);
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       void this.reconnect();
@@ -896,13 +943,22 @@ export class HostTerminalView {
   /** 重连前确认服务端终端还在：被回收/关掉了就停在「已退出」，不无限重试。 */
   private async reconnect(): Promise<void> {
     if (this.disposed || !this.info) return;
+    const seq = ++this.reconnectSeq;
+    this.reconnectAttempt += 1;
+    this.onChange();
     try {
       const { terminals } = await api<{ terminals: HostTerminalInfo[] }>(HOST_TERMINAL_API);
+      if (this.disposed || !this.info || seq !== this.reconnectSeq || this.status === 'exited' || this.status === 'open') {
+        return;
+      }
       if (!terminals.some(t => t.id === this.info!.id)) {
         this.markExited(null);
         return;
       }
     } catch {
+      if (this.disposed || seq !== this.reconnectSeq || this.status === 'exited' || this.status === 'open') {
+        return;
+      }
       // dashboard 正在重启之类：继续退避重试。
       this.scheduleReconnect();
       return;
@@ -912,6 +968,9 @@ export class HostTerminalView {
 
   private markExited(code: number | null): void {
     if (this.status === 'exited') return;
+    this.reconnectSeq += 1;
+    this.clearReconnectTimer();
+    this.reconnectAttempt = 0;
     this.status = 'exited';
     this.exitCode = code;
     const ws = this.ws;
@@ -1105,6 +1164,10 @@ export class HostTerminalWorkspace {
   private synced = false;
   private pendingInventories = new Set<Set<string>>();
   private visibilityBound = false;
+  private onlineBound = false;
+  private readonly handleWindowOnline = (): void => {
+    this.reconnectOnOnline();
+  };
 
   /** 关闭确认超时；默认 10s，测试可注入短超时用真实定时器快速验证。 */
   constructor(private readonly closeConfirmTimeoutMs: number = CLOSE_CONFIRM_TIMEOUT_MS) {}
@@ -1124,14 +1187,27 @@ export class HostTerminalWorkspace {
     this.host = host;
     this.fontSize = readFontSize();
     this.bindVisibility();
+    this.bindOnline();
     for (const view of this.views) view.attach(host);
     this.applyActive(true);
     if (!this.synced) void this.syncFromServer();
   }
 
   unmount(): void {
+    this.unbindOnline();
     for (const view of this.views) view.detach();
     this.host = null;
+  }
+
+  /** 浏览器网络恢复（online）时，立刻唤醒所有断线重连中的终端视图。 */
+  reconnectOnOnline(): number {
+    let triggered = 0;
+    for (const view of this.views) {
+      if (view.status === 'reconnecting' || view.status === 'disconnected') {
+        if (view.reconnectNow()) triggered += 1;
+      }
+    }
+    return triggered;
   }
 
   /** 页面首次挂载：把服务端已有的终端（别的标签页/刷新前开的）都接回来。 */
@@ -1364,11 +1440,25 @@ export class HostTerminalWorkspace {
   }
 
   private bindVisibility(): void {
-    if (this.visibilityBound) return;
+    if (this.visibilityBound || typeof document === 'undefined') return;
     this.visibilityBound = true;
     document.addEventListener('visibilitychange', () => {
       for (const view of this.views) view.setVisibility(document.hidden);
     });
+  }
+
+  private bindOnline(): void {
+    if (this.onlineBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    this.onlineBound = true;
+    window.addEventListener('online', this.handleWindowOnline);
+  }
+
+  private unbindOnline(): void {
+    if (!this.onlineBound) return;
+    this.onlineBound = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', this.handleWindowOnline);
+    }
   }
 }
 
