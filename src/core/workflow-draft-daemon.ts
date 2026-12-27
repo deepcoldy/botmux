@@ -59,6 +59,7 @@
  * Reads need 1 and 2 only (any Dashboard admin may look, §7.2).
  */
 
+import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { config } from '../config.js';
@@ -100,6 +101,12 @@ export const WORKFLOW_PROJECTS_PATH = '/api/v3/orchestration/projects';
 const ROOT_CARD_SCAN_MAX = 500;
 const ROOT_CARD_DETAIL_MAX = 30;
 
+/** Strict format guards for identifiers crossing IPC / Lark boundaries. */
+const VALID_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/;
+const VALID_MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_CLARIFY_REQUEST_ID_LEN = 256;
+
 /** How often the daemon closes idle clarify processes (§4.2). */
 const IDLE_SWEEP_MS = 5 * 60_000;
 
@@ -122,20 +129,83 @@ function bodyObject(value: unknown): Record<string, unknown> {
 
 function baseVersionOf(body: Record<string, unknown>): number | undefined | 'bad' {
   if (body.baseVersion === undefined) return undefined;
-  return typeof body.baseVersion === 'number' && Number.isInteger(body.baseVersion) && body.baseVersion >= 1
+  return typeof body.baseVersion === 'number' && Number.isSafeInteger(body.baseVersion) && body.baseVersion >= 1
     ? body.baseVersion
     : 'bad';
 }
 
 function hasRequestBody(req: IncomingMessage): boolean {
-  const length = req.headers['content-length'];
-  if (typeof length === 'string' && /^\d+$/.test(length)) return Number(length) > 0;
-  return req.headers['transfer-encoding'] !== undefined;
+  const rawLength: unknown = req.headers['content-length'];
+  if (rawLength !== undefined) {
+    if (Array.isArray(rawLength) || typeof rawLength !== 'string') return false;
+    const trimmed = rawLength.trim();
+    if (!/^\d+$/.test(trimmed)) return false;
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) return false;
+    if (parsed > 0) return true;
+  }
+  const transferEncoding: unknown = req.headers['transfer-encoding'];
+  if (typeof transferEncoding === 'string') return transferEncoding.trim().length > 0;
+  if (Array.isArray(transferEncoding)) {
+    return transferEncoding.some((item: unknown) => typeof item === 'string' && item.trim().length > 0);
+  }
+  return false;
 }
 
-function decodeParam(value: string | undefined): string | undefined {
+function decodeSafePathParam(value: string | undefined): string | undefined | 'bad' {
   if (value === undefined) return undefined;
-  try { return decodeURIComponent(value); } catch { return undefined; }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    return 'bad';
+  }
+  if (
+    !decoded
+    || decoded === '.'
+    || decoded === '..'
+    || decoded.includes('/')
+    || decoded.includes('\\')
+    || CONTROL_CHAR_RE.test(decoded)
+  ) {
+    return 'bad';
+  }
+  return decoded;
+}
+
+function isPayloadTooLargeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: unknown; status?: unknown; statusCode?: unknown; code?: unknown };
+  return err.name === 'JsonBodyTooLargeError'
+    || err.status === 413
+    || err.statusCode === 413
+    || err.code === 'PAYLOAD_TOO_LARGE'
+    || err.code === 'ERR_BODY_TOO_LARGE';
+}
+
+function extractSubjectOpenId(body: unknown, targetAppId: string, errMsg: string): string {
+  if (!body || typeof body !== 'object') throw new Error(errMsg);
+  const record = body as { ok?: unknown; subjectMappings?: unknown };
+  if (record.ok === false || !Array.isArray(record.subjectMappings)) {
+    throw new Error(errMsg);
+  }
+  const mapping = record.subjectMappings.find(
+    (item): item is { larkAppId?: unknown; subjectOpenId?: unknown } =>
+      Boolean(item && typeof item === 'object' && (item as { larkAppId?: unknown }).larkAppId === targetAppId),
+  );
+  const subjectOpenId = typeof mapping?.subjectOpenId === 'string' ? mapping.subjectOpenId : '';
+  if (!VALID_OPEN_ID_RE.test(subjectOpenId)) throw new Error(errMsg);
+  return subjectOpenId;
+}
+
+function buildClarifyRequestId(headlessId: string, requestId: string): string {
+  const raw = `${headlessId}:${requestId}`;
+  if (raw.length <= MAX_CLARIFY_REQUEST_ID_LEN) return raw;
+  const digest = createHash('sha256')
+    .update(`${headlessId.length}:${headlessId}\0${requestId}`)
+    .digest('hex')
+    .slice(0, 48);
+  return `${headlessId.slice(0, 180)}:${digest}`;
 }
 
 /**
@@ -160,7 +230,13 @@ export function registerWorkflowDraftIpcRoutes(
 
   const respondError = (res: ServerResponse, error: unknown, what: string) => {
     if (error instanceof WorkflowDraftError) {
-      ctx.jsonRes(res, error.status, { ok: false, error: error.code, message: error.message, retryable: error.retryable, ...error.details });
+      ctx.jsonRes(res, error.status, {
+        ...error.details,
+        ok: false,
+        error: error.code,
+        message: error.message,
+        retryable: error.retryable,
+      });
       return;
     }
     logger.warn(`[workflow-draft] ${what} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -181,13 +257,30 @@ export function registerWorkflowDraftIpcRoutes(
   ) => route('POST', path, async (req, res, params) => {
     const service = gate(req, res);
     if (!service) return;
-    const runId = decodeParam(params.runId) ?? '';
+    const decodedRunId = decodeSafePathParam(params.runId);
+    if (decodedRunId === 'bad') return fail(res, 400, 'bad_request', { message: 'runId 不合法' });
+    const decodedNodeId = decodeSafePathParam(params.nodeId);
+    if (decodedNodeId === 'bad') return fail(res, 400, 'bad_request', { message: 'nodeId 不合法' });
+    const decodedWorkflowId = decodeSafePathParam(params.workflowId);
+    if (decodedWorkflowId === 'bad') return fail(res, 400, 'bad_request', { message: 'workflowId 不合法' });
+    const runId = decodedRunId ?? '';
+    const safeParams: Record<string, string> = {
+      ...params,
+      ...(decodedRunId !== undefined ? { runId: decodedRunId } : {}),
+      ...(decodedNodeId !== undefined ? { nodeId: decodedNodeId } : {}),
+      ...(decodedWorkflowId !== undefined ? { workflowId: decodedWorkflowId } : {}),
+    };
     // Every write names its initiator and carries a JSON object body, `{}` at
     // least: a body-less request may have taken the platform's direct path,
     // where nobody is identified (D1 review).
     if (!hasRequestBody(req)) return fail(res, 400, 'json_body_required');
     let raw: unknown;
-    try { raw = await ctx.readJsonBody(req); } catch { return fail(res, 400, 'invalid_json'); }
+    try {
+      raw = await ctx.readJsonBody(req);
+    } catch (error) {
+      if (isPayloadTooLargeError(error)) return fail(res, 413, 'payload_too_large');
+      return fail(res, 400, 'invalid_json');
+    }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fail(res, 400, 'json_body_required');
     const resolved = await ctx.resolveInitiator(req);
     if (!resolved.ok) return ctx.jsonRes(res, resolved.status, initiatorFailureBody(resolved));
@@ -195,7 +288,7 @@ export function registerWorkflowDraftIpcRoutes(
     const baseVersion = baseVersionOf(body);
     if (baseVersion === 'bad') return fail(res, 400, 'bad_request', { message: 'baseVersion 必须是正整数' });
     try {
-      const result = await fn({ service, initiator: resolved.initiator, body, ...(baseVersion ? { baseVersion } : {}), runId, params });
+      const result = await fn({ service, initiator: resolved.initiator, body, ...(baseVersion ? { baseVersion } : {}), runId, params: safeParams });
       ctx.jsonRes(res, 200, { ok: true, ...(result && typeof result === 'object' ? result : {}) });
     } catch (error) {
       respondError(res, error, `${path} ${runId}`);
@@ -232,7 +325,8 @@ export function registerWorkflowDraftIpcRoutes(
   route('GET', `${WORKFLOW_DRAFTS_PATH}/:runId`, async (req, res, params) => {
     const service = gate(req, res);
     if (!service) return;
-    const runId = decodeParam(params.runId) ?? '';
+    const runId = decodeSafePathParam(params.runId);
+    if (!runId || runId === 'bad') return fail(res, 400, 'bad_request', { message: 'runId 不合法' });
     try {
       ctx.jsonRes(res, 200, { ok: true, draft: await service.view(runId) });
     } catch (error) {
@@ -254,12 +348,12 @@ export function registerWorkflowDraftIpcRoutes(
   write(draftPath('architect/cancel'), async ({ service, initiator, runId }) =>
     ({ draft: await service.cancelArchitect(runId, initiator) }));
   write(draftPath('nodes/:nodeId/bot'), async ({ service, initiator, body, baseVersion, runId, params }) => {
-    const nodeId = decodeParam(params.nodeId);
+    const nodeId = params.nodeId;
     if (!nodeId) throw new WorkflowDraftError('bad_request', 'nodeId 不合法');
     return { draft: await service.setNodeBot(runId, initiator, nodeId, { larkAppId: body.larkAppId, baseVersion }) };
   });
   write(draftPath('nodes/:nodeId/text'), async ({ service, initiator, body, baseVersion, runId, params }) => {
-    const nodeId = decodeParam(params.nodeId);
+    const nodeId = params.nodeId;
     if (!nodeId) throw new WorkflowDraftError('bad_request', 'nodeId 不合法');
     return { draft: await service.setNodeText(runId, initiator, nodeId, { goal: body.goal, completion: body.completion, baseVersion }) };
   });
@@ -322,7 +416,7 @@ export function registerWorkflowDraftIpcRoutes(
     }) }));
   write(`${WORKFLOW_LIBRARY_PATH}/:workflowId/run`, async ({ service, initiator, body, params }) =>
     ({ draft: await service.createFromTemplate(initiator, {
-      workflowId: decodeParam(params.workflowId),
+      workflowId: params.workflowId,
       params: body.params,
       expectedRevisionId: body.expectedRevisionId,
       project: body.project,
@@ -353,13 +447,14 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
   };
   return {
     async resolveEmails(emails) {
-      const resolved = await resolveAllowedUsersWithMap(appId, emails);
+      const uniqueEmails = [...new Set(emails)];
+      const resolved = await resolveAllowedUsersWithMap(appId, uniqueEmails);
       const openIds = new Map<string, string>();
-      for (const email of emails) {
+      for (const email of uniqueEmails) {
         const openId = resolved.map.get(email);
-        if (openId?.startsWith('ou_')) openIds.set(email, openId);
+        if (typeof openId === 'string' && VALID_OPEN_ID_RE.test(openId)) openIds.set(email, openId);
       }
-      if (openIds.size < emails.length && resolved.errored) {
+      if (openIds.size < uniqueEmails.length && resolved.errored) {
         return { ok: false, retryable: true, message: '通讯录查询暂时失败，请稍后重试' };
       }
       return { ok: true, openIds };
@@ -404,7 +499,9 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
         if (owner.channel === 'open_id') return owner.openId;
         const resolved = await resolveAllowedUsersWithMap(appId, [owner.unionId]);
         const openId = resolved.map.get(owner.unionId);
-        if (!openId?.startsWith('ou_')) throw new Error('发起人的 union_id 在编排 Bot 的应用里换算不出 open_id');
+        if (typeof openId !== 'string' || !VALID_OPEN_ID_RE.test(openId)) {
+          throw new Error('发起人的 union_id 在编排 Bot 的应用里换算不出 open_id');
+        }
         return openId;
       };
       return joinLaunchInitiator(id, {
@@ -439,7 +536,11 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
       // message — is read in full and matched on its signature row.
       const sinceMs = Date.parse(sinceIso) - 60_000;
       if (!Number.isFinite(sinceMs)) throw new Error('inconclusive: 首次尝试时间不合法');
-      const timeOf = (message: any) => Number(message?.create_time);
+      const timeOf = (message: any) => {
+        const raw = message?.create_time;
+        if (raw === null || raw === undefined || raw === '') return Number.NaN;
+        return Number(raw);
+      };
       const scanned = await listChatMessagesUntil(appId, chatId, {
         pageSize: 50,
         stopAfter: (message: any, seen: number) => !(timeOf(message) >= sinceMs) || seen >= ROOT_CARD_SCAN_MAX,
@@ -448,29 +549,49 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
       // caller then stops as for a failed lookup, never as "not there":
       //   a time that is not a millisecond timestamp (missing, or seconds),
       //   a scan cut by its cap before reaching the first try.
-      const oldest = scanned[0];
-      if (scanned.some((message: any) => !Number.isFinite(timeOf(message)) || timeOf(message) < 1e12)) {
+      const times = scanned.map(timeOf);
+      if (times.some((t) => !Number.isFinite(t) || t < 1e12)) {
         throw new Error('inconclusive: 群消息的时间无法判断');
       }
-      if (scanned.length >= ROOT_CARD_SCAN_MAX && oldest && timeOf(oldest) >= sinceMs) {
+      let oldestMs = Number.POSITIVE_INFINITY;
+      for (const t of times) {
+        if (t < oldestMs) oldestMs = t;
+      }
+      if (scanned.length >= ROOT_CARD_SCAN_MAX && times.length > 0 && oldestMs >= sinceMs) {
         throw new Error(`inconclusive: 首次尝试之后的群消息超过 ${ROOT_CARD_SCAN_MAX} 条`);
       }
       const selfOpenId = getBotOpenId(appId);
-      const candidates = scanned
-        .filter((message: any) => message?.msg_type === 'interactive' && message.deleted !== true
+      const candidateSet = new Set<string>();
+      for (const message of scanned) {
+        const isMainTopLevelCard = message?.msg_type === 'interactive'
+          && message.deleted !== true
           && (message?.sender?.sender_type === 'app' || message?.sender?.sender_type === 'bot')
           && (message.sender.id === appId || (!!selfOpenId && message.sender.id === selfOpenId))
           && !message.root_id && !message.parent_id
-          && Number(message.create_time) >= sinceMs
-          && /^om_[A-Za-z0-9_-]{1,128}$/.test(String(message.message_id)))
-        .map((message: any) => String(message.message_id));
+          && timeOf(message) >= sinceMs;
+        if (!isMainTopLevelCard) continue;
+        const messageId = typeof message.message_id === 'string' ? message.message_id : '';
+        if (!VALID_MESSAGE_ID_RE.test(messageId)) {
+          throw new Error('inconclusive: 候选根卡片缺少合法 message_id');
+        }
+        candidateSet.add(messageId);
+      }
+      const candidates = [...candidateSet];
       if (candidates.length > ROOT_CARD_DETAIL_MAX) {
         throw new Error(`inconclusive: 首次尝试之后主 Bot 发的卡片超过 ${ROOT_CARD_DETAIL_MAX} 张`);
       }
       const found: string[] = [];
       for (const messageId of candidates) {
         const detail = await getMessageDetail(appId, messageId, { userCardContent: true });
-        if (isLaunchRootCardOf(detail?.items?.[0]?.body?.content, runId)) found.push(messageId);
+        const item = detail?.items?.[0];
+        if (!item) {
+          throw new Error('inconclusive: 无法读取候选根卡片详情');
+        }
+        if (item.deleted === true) continue;
+        if (typeof item.body?.content !== 'string') {
+          throw new Error('inconclusive: 候选根卡片正文缺失');
+        }
+        if (isLaunchRootCardOf(item.body.content, runId)) found.push(messageId);
       }
       return found;
     },
@@ -494,13 +615,14 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
         operation: 'grant',
         subjectLarkAppIds: [subject],
       });
-      const mapping = (body.subjectMappings as Array<{ larkAppId?: string; subjectOpenId?: string }> | undefined)
-        ?.find((item) => item.larkAppId === subject);
-      if (!mapping?.subjectOpenId) throw new Error('授权结果里没有对方的 open_id');
-      return { subjectOpenId: mapping.subjectOpenId };
+      const subjectOpenId = extractSubjectOpenId(body, subject, '授权结果里没有合法的对方 open_id');
+      return { subjectOpenId };
     },
     async revoke(chatId, receiver, subjectOpenId) {
-      await requestExactChatGrant({
+      if (!VALID_OPEN_ID_RE.test(subjectOpenId)) {
+        throw new Error('撤权目标 open_id 不合法');
+      }
+      const body = await requestExactChatGrant({
         daemon: receiverDaemon(receiver),
         secret: loadDaemonIpcSecret(),
         receiverLarkAppId: receiver,
@@ -508,6 +630,9 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
         operation: 'revoke',
         subjectOpenIds: [subjectOpenId],
       });
+      if (body && typeof body === 'object' && (body as { ok?: unknown }).ok === false) {
+        throw new Error('撤权请求被接收方拒绝');
+      }
     },
     async resolveSubject(chatId, receiver, subjectAppId) {
       const body = await requestExactChatGrant({
@@ -518,10 +643,7 @@ export function createProductionDraftLaunchDeps(input: ProductionDraftLaunchInpu
         operation: 'resolve',
         subjectLarkAppIds: [subjectAppId],
       });
-      const mapping = (body.subjectMappings as Array<{ larkAppId?: string; subjectOpenId?: string }> | undefined)
-        ?.find((item) => item.larkAppId === subjectAppId);
-      if (!mapping?.subjectOpenId) throw new Error('接收方没有给出对方的 open_id');
-      return mapping.subjectOpenId;
+      return extractSubjectOpenId(body, subjectAppId, '接收方没有给出合法的对方 open_id');
     },
     startRun: input.startRun,
     mainTopicAvailability: input.mainTopicAvailability,
@@ -584,7 +706,7 @@ export function createProductionDraftClarifier(deps: ProductionDraftClarifierDep
         source: {
           type: 'headless',
           connectorId: 'botmux-workflow-draft',
-          requestId: `${headlessId}:${requestId}`.slice(0, 256),
+          requestId: buildClarifyRequestId(headlessId, requestId),
           receivedAt: new Date().toISOString(),
         },
         target: { kind: 'turn', botId: larkAppId, sessionId },
@@ -626,6 +748,7 @@ export function createProductionDraftClarifier(deps: ProductionDraftClarifierDep
     suspend(sessionId) {
       const ds = findActive(sessionId);
       if (!ds) return true; // nothing live: the goal state already holds
+      if (deps.lifecycleInFlight(ds)) return false;
       if (!ds.worker || ds.worker.killed) return true;
       if (deps.isSuspendable(ds)) return deps.suspendWorker(ds, 'workflow_draft_idle');
       // A pty-like backend cannot go dormant: retire the worker as /cd does
@@ -633,12 +756,20 @@ export function createProductionDraftClarifier(deps: ProductionDraftClarifierDep
       // CLI with resume. A remote backend (riff / mojo) is never retired this
       // way, nor a session in transfer or holding dispatch ownership.
       if (!deps.canRetireWorker(ds)) return false;
+      const prevHasHistory = ds.hasHistory;
       ds.hasHistory = true;
-      deps.killWorker(ds);
+      try {
+        deps.killWorker(ds);
+      } catch (err) {
+        ds.hasHistory = prevHasHistory;
+        throw err;
+      }
       return true;
     },
     async close({ sessionId, headlessId }) {
-      if (deps.sessionStatus(sessionId) && deps.sessionStatus(sessionId) !== 'closed') {
+      const status = deps.sessionStatus(sessionId);
+      const live = findActive(sessionId);
+      if ((status && status !== 'closed') || Boolean(live)) {
         const result = await deps.closeSession(sessionId);
         // A refused close leaves the session active: report it so the draft
         // keeps the id and the sweep retries.
@@ -653,6 +784,8 @@ export function createProductionDraftClarifier(deps: ProductionDraftClarifierDep
 
 let installed: WorkflowDraftService | undefined;
 let sweepTimer: ReturnType<typeof setInterval> | undefined;
+let installGeneration = 0;
+let sweepInFlight = false;
 
 /** The daemon's draft service (one per daemon process). */
 export function workflowDraftService(): WorkflowDraftService | undefined {
@@ -667,11 +800,30 @@ export function workflowDraftService(): WorkflowDraftService | undefined {
 export function installWorkflowDraftService(service: WorkflowDraftService, opts: { sweep?: boolean } = {}): void {
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = undefined;
-  installed = service;
+  installed = undefined;
+  const gen = ++installGeneration;
+  sweepInFlight = false;
   service.recoverInterrupted();
+  installed = service;
   if (opts.sweep !== false) {
     sweepTimer = setInterval(() => {
-      void service.sweepIdleClarify().catch(() => {});
+      if (gen !== installGeneration || sweepInFlight) return;
+      sweepInFlight = true;
+      let sweepPromise: Promise<unknown>;
+      try {
+        sweepPromise = Promise.resolve(service.sweepIdleClarify());
+      } catch (err) {
+        if (gen === installGeneration) sweepInFlight = false;
+        logger.warn(`[workflow-draft] idle sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      void sweepPromise
+        .catch((err) => {
+          logger.warn(`[workflow-draft] idle sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          if (gen === installGeneration) sweepInFlight = false;
+        });
     }, IDLE_SWEEP_MS);
     sweepTimer.unref?.();
   }
@@ -680,6 +832,8 @@ export function installWorkflowDraftService(service: WorkflowDraftService, opts:
 export function resetWorkflowDraftServiceForTests(): void {
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = undefined;
+  installGeneration += 1;
+  sweepInFlight = false;
   installed = undefined;
 }
 
