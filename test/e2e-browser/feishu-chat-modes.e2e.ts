@@ -342,14 +342,30 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
  * with a group card; a group created seconds ago is often not searchable yet,
  * so the card is tried before the chat list.
  */
-async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
+export async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
+  const opened = `右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`;
+  // The bot's share_chat card is a real link. Try visible link-role matches
+  // only: a same-named user prompt or a hidden cached card is not a candidate.
+  const links = page.getByRole('link', { name: groupName, exact: false });
+  const linkCount = await links.count().catch(() => 0);
+  for (let i = linkCount - 1; i >= 0; i--) {
+    const link = links.nth(i);
+    if (!(await link.isVisible().catch(() => false))) continue;
+    try {
+      await link.click({ timeout: 10_000 });
+      await agent.aiWaitFor(opened, { timeoutMs: 20_000, checkIntervalMs: 3_000 });
+      return;
+    } catch {
+      // Try the previous visible link, then use the original fallbacks below.
+    }
+  }
   try {
     await agent.aiWaitFor(
       `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`,
       { timeoutMs: 90_000, checkIntervalMs: 5_000 },
     );
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
-    await agent.aiWaitFor(`右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`, {
+    await agent.aiWaitFor(opened, {
       timeoutMs: 20_000,
       checkIntervalMs: 3_000,
     });

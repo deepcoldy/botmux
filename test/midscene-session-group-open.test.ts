@@ -1,0 +1,78 @@
+import { describe, expect, it, vi } from 'vitest';
+
+const fake = vi.hoisted(() => ({
+  openGroupChat: vi.fn(),
+}));
+
+vi.mock('./e2e-browser/helpers.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./e2e-browser/helpers.js')>()),
+  openGroupChat: fake.openGroupChat,
+}));
+
+import { openSessionGroup } from './e2e-browser/feishu-chat-modes.e2e.js';
+
+function rig(click: ReturnType<typeof vi.fn>) {
+  const locator = {
+    click,
+    last: () => locator,
+    isVisible: async () => true,
+  };
+  return {
+    page: {
+      getByText: vi.fn(() => locator),
+      getByRole: vi.fn(() => ({
+        count: async () => 1,
+        nth: () => locator,
+      })),
+    },
+    agent: { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) },
+  };
+}
+
+describe('session-group card opening', () => {
+  it('clicks a visible share_chat card with bounded DOM navigation before vision fallback', async () => {
+    const click = vi.fn(async () => {});
+    const { page, agent } = rig(click);
+
+    await openSessionGroup({ page, agent } as any, 'e2e-sg-1798360766493');
+
+    expect(click).toHaveBeenCalledOnce();
+    expect(agent.aiAct).not.toHaveBeenCalled();
+    expect(agent.aiWaitFor).toHaveBeenCalledOnce();
+    expect(fake.openGroupChat).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original vision fallback when the DOM card click fails', async () => {
+    const click = vi.fn(async () => { throw new Error('not clickable'); });
+    const { page, agent } = rig(click);
+
+    await openSessionGroup({ page, agent } as any, 'e2e-sg-1798360766493');
+
+    expect(click).toHaveBeenCalledOnce();
+    expect(agent.aiAct).toHaveBeenCalledOnce();
+    expect(fake.openGroupChat).not.toHaveBeenCalled();
+  });
+
+  it('skips same-name prompt text and hidden cached card copies', async () => {
+    const cardClick = vi.fn(async () => {});
+    const hiddenClick = vi.fn(async () => {});
+    const promptClick = vi.fn(async () => {});
+    const card = { click: cardClick, isVisible: async () => true };
+    const hidden = { click: hiddenClick, isVisible: async () => false };
+    const prompt = { click: promptClick, last: () => prompt };
+    const page = {
+      getByText: vi.fn(() => prompt),
+      getByRole: vi.fn(() => ({
+        count: async () => 2,
+        nth: (index: number) => index === 0 ? card : hidden,
+      })),
+    };
+    const agent = { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) };
+
+    await openSessionGroup({ page, agent } as any, 'e2e-sg-1798360766493');
+
+    expect(cardClick).toHaveBeenCalledOnce();
+    expect(hiddenClick).not.toHaveBeenCalled();
+    expect(promptClick).not.toHaveBeenCalled();
+  });
+});
