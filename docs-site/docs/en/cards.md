@@ -282,7 +282,7 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
 | `replyFooterSession` | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID | Off |
-| `replyFooterContextSharing` | Context sharing status in this group (also on the live status card) | On |
+| `replyFooterContextSharing` | Display switch for this group's missed-message hint and history-lookup status (also on the live status card; the status itself is not rendered when the group feature is off) | On |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
 
