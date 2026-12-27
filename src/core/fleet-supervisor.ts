@@ -373,6 +373,25 @@ export class FleetSupervisor {
     return this.opts.commandPath ?? join(dirname(this.opts.statePath), 'fleet-commands.json');
   }
 
+  private clearRestartTimer(name: string): void {
+    const existing = this.restartTimers.get(name);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.restartTimers.delete(name);
+    }
+  }
+
+  private scheduleRestartTimer(name: string, delayMs: number, fn: () => void): void {
+    this.clearRestartTimer(name);
+    const timer = setTimeout(() => {
+      if (this.restartTimers.get(name) === timer) {
+        this.restartTimers.delete(name);
+      }
+      fn();
+    }, delayMs);
+    this.restartTimers.set(name, timer);
+  }
+
   /**
    * Remove one completed command by id without letting a lock/IO failure abort
    * the rest of a drained snapshot. A failed acknowledgement leaves the command
@@ -440,6 +459,7 @@ export class FleetSupervisor {
    *  Returns false — having touched nothing — when fleet-state names ANOTHER
    *  live, identity-verified supervisor: that one owns the fleet. */
   start(bots: readonly FleetBotSpec[]): boolean {
+    if (this.stopping) return false;
     const identityRuntime = this.opts.processIdentityRuntime ?? fleetProcessIdentityRuntime;
     // Taken before the claim below: a CLI can only address this supervisor
     // after reading that claim, so every member op meant for it is enqueued
@@ -456,6 +476,16 @@ export class FleetSupervisor {
     // handle and the orphaned callback could still spawn after that stop.
     for (const timer of this.startStaggerTimers.values()) clearTimeout(timer);
     this.startStaggerTimers.clear();
+    // Clear stale backoff/deferral timers for members without a currently live
+    // child. Done AFTER claimFleetOwnership() so resolveDaemonSpec() still sees
+    // maintenance/backoff aliases, and BEFORE planStart() so pending stop-bot
+    // or removed members cannot be resurrected by an old timer.
+    for (const name of [...this.restartTimers.keys()]) {
+      const active = this.children.get(name);
+      if (!active || active.exitCode !== null || active.signalCode !== null) {
+        this.clearRestartTimer(name);
+      }
+    }
     const specByName = claim.specByName;
     // Remember the spec set so queued start-bot/stop-bot can resolve name→spec.
     this.knownSpecs.clear();
@@ -789,16 +819,18 @@ export class FleetSupervisor {
         }
       } else {
         const killAt = Date.now() + (spec.external?.killTimeoutMs ?? this.killTimeoutMs);
-        let escalated = false;
+        let hardDeadline: number | undefined;
         for (;;) {
           const current = inspectFleetProcess(proc.pid, target.processStart, target.pidNamespace,
             () => true, runtime, /* verifyPersistedCommand */ false);
           if (current.status === 'stale' || (current.status === 'exact' && isLinuxZombie(proc.pid))) break;
           if (current.status === 'unverifiable') throw new Error(`lost verification for unowned ${proc.name}`);
-          if (Date.now() >= killAt + 5_000) throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
-          if (!escalated && Date.now() >= killAt) {
+          const nowMs = Date.now();
+          if (hardDeadline === undefined && nowMs >= killAt) {
             signalAttestedFleetProcess(target, 'SIGKILL', runtime);
-            escalated = true;
+            hardDeadline = nowMs + 5_000;
+          } else if (hardDeadline !== undefined && nowMs >= hardDeadline) {
+            throw new Error(`fleet: stop not confirmed for unowned ${proc.name}`);
           }
           await new Promise<void>(resolve => setTimeout(resolve, 50));
         }
@@ -940,8 +972,7 @@ export class FleetSupervisor {
     // tracks (not in `children`/state, its exit ignored by the generation guard),
     // never reaped by stopAll/stop-bot: two daemons for one bot. Cancelling the
     // timer makes this the single, owned (re)spawn.
-    const pendingRestart = this.restartTimers.get(spec.name);
-    if (pendingRestart) { clearTimeout(pendingRestart); this.restartTimers.delete(spec.name); }
+    this.clearRestartTimer(spec.name);
     // A boot stagger slot for this name is now owned by this spawn (an explicit
     // start-bot, a group reconcile first-seen start, or upsertExternal). Cancel
     // the queued slot so its timer cannot fire later and start a second
@@ -982,6 +1013,7 @@ export class FleetSupervisor {
     await this.stopOneBot(name);
     this.knownSpecs.delete(name);
     this.liveGeneration.delete(name);
+    this.policySpawnedAt.delete(name);
     mutateFleetState(this.opts.statePath, (cur) => {
       cur.procs = cur.procs.filter(p => p.name !== name);
       return cur;
@@ -1046,8 +1078,7 @@ export class FleetSupervisor {
         return;
       }
     }
-    const timer = this.restartTimers.get(name);
-    if (timer) { clearTimeout(timer); this.restartTimers.delete(name); }
+    this.clearRestartTimer(name);
     // A cold start still waiting for its stagger slot is exactly the "nothing
     // live yet" case below: without this cancel it would spawn after the stop.
     const stagger = this.startStaggerTimers.get(name);
@@ -1072,7 +1103,18 @@ export class FleetSupervisor {
       return;
     }
     this.explicitStop.add(name); // onChildExit will suppress the restart + mark stopped
-    await this.stopOne(name, child);
+    try {
+      await this.stopOne(name, child);
+    } catch (err) {
+      if (this.children.get(name) === child) this.explicitStop.delete(name);
+      throw err;
+    }
+    if (this.children.get(name) === child) {
+      this.children.delete(name);
+      this.explicitStop.delete(name);
+      this.liveGeneration.delete(name);
+      this.markStopped(name, { code: child.exitCode, signal: child.signalCode }, 'stopped');
+    }
   }
 
   /**
@@ -1118,6 +1160,7 @@ export class FleetSupervisor {
         this.acknowledgeCommandSafely(cmd.id);
         continue;
       }
+      if (this.stopping) continue;
       // A stop whose start()-side retirement is still in flight is owned by
       // that path; skip it in EVERY drain (startup replay or a later live
       // SIGHUP) so a concurrent name-keyed stopOneBot cannot cancel a peer's
@@ -1311,7 +1354,11 @@ export class FleetSupervisor {
       if (alreadyOnline && live.pid !== undefined && shuttingDownPid === live.pid) {
         return refuse('member_stopping', `its process (pid ${live.pid}) is shutting down; nothing was started`);
       }
-      this.startOneBot(resolved);
+      try {
+        this.startOneBot(resolved);
+      } catch (err) {
+        return refuse('spawn_failed', err instanceof Error ? err.message : String(err));
+      }
       if (alreadyOnline) return done('already-online');
       const child = this.children.get(resolved.name);
       const ready = child ? this.spawnReady.get(child) : undefined;
@@ -1417,6 +1464,11 @@ export class FleetSupervisor {
     if (this.stopping) return;
     // A full reconcile may remove/reassign this member while retirement waits.
     if (this.knownSpecs.get(spec.name)?.appId !== spec.appId) return;
+    const active = this.children.get(spec.name);
+    if (active && active.exitCode === null && active.signalCode === null) {
+      this.log(`spawn ${spec.name}: skipped because child (pid ${active.pid ?? 'unknown'}) is still live`);
+      return;
+    }
     if (spec.external) {
       try {
         // Crash/backoff and linked restarts must re-read the entry, not reuse
@@ -1437,11 +1489,11 @@ export class FleetSupervisor {
     if (unowned.length > 0) {
       if (unowned.some(p => this.orphanStops.has(p.name))) {
         // The same cancellable start slot covers recovery and crash backoff.
-        const timer = setTimeout(() => {
-          this.restartTimers.delete(spec.name);
-          this.spawnBot(spec, isRestart, undefined, startCommandId);
-        }, 100);
-        this.restartTimers.set(spec.name, timer);
+        this.scheduleRestartTimer(spec.name, 100, () => {
+          const currentSpec = this.knownSpecs.get(spec.name);
+          if (currentSpec && currentSpec.appId !== spec.appId) return;
+          this.spawnBot(currentSpec ?? spec, isRestart, undefined, startCommandId);
+        });
       } else {
         this.log(`start-bot ${spec.name}: blocked by an unowned live process`);
       }
@@ -1474,11 +1526,11 @@ export class FleetSupervisor {
       // handle in a single-member fleet. Keep it ref'd so the event loop cannot
       // drain before admission is retried. stopAll/stopOneBot cancel it through
       // restartTimers, so a requested shutdown still drains normally.
-      const timer = setTimeout(() => {
-        this.restartTimers.delete(spec.name);
-        this.spawnBot(spec, isRestart, undefined, startCommandId);
-      }, 1000);
-      this.restartTimers.set(spec.name, timer);
+      this.scheduleRestartTimer(spec.name, 1000, () => {
+        const currentSpec = this.knownSpecs.get(spec.name);
+        if (currentSpec && currentSpec.appId !== spec.appId) return;
+        this.spawnBot(currentSpec ?? spec, isRestart, undefined, startCommandId);
+      });
       return;
     }
     // An external member (a plugin service) runs an arbitrary command instead of
@@ -1538,28 +1590,36 @@ export class FleetSupervisor {
     // after the scrub would silently undo it for exactly the keys that matter
     // (a sibling's CLI home, the dashboard app secret, the graceful sentinel).
     // A service needing its own data root must resolve it internally.
-    let childEnv: NodeJS.ProcessEnv;
-    // The spawn cwd is decided here and reused below. The env scrub must resolve
-    // RELATIVE manifest values against this same cwd: a manifest can pair a
-    // relative session-shaped TMPDIR with its own absolute cwd, and resolving
-    // against the supervisor's cwd would let the value evade the layout check
-    // while the child resolves it back to the session scratch.
-    const childCwd = spec.external?.cwd ?? this.opts.cwd;
-    if (spec.external) {
-      childEnv = { ...externalParentEnv(this.opts.daemonEnv, spec.external.envInheritance), ...(spec.external.env ?? {}) };
-      scrubExternalMemberEnv(childEnv);
-      scrubSessionTempEnv(childEnv, childCwd);
-    } else if (entry === 'daemon') {
-      childEnv = { ...this.opts.daemonEnv, BOTMUX_BOT_INDEX: String(spec.botIndex) };
-    } else {
-      childEnv = { ...this.opts.daemonEnv };
+    let child: ChildProcess;
+    try {
+      let childEnv: NodeJS.ProcessEnv;
+      // The spawn cwd is decided here and reused below. The env scrub must resolve
+      // RELATIVE manifest values against this same cwd: a manifest can pair a
+      // relative session-shaped TMPDIR with its own absolute cwd, and resolving
+      // against the supervisor's cwd would let the value evade the layout check
+      // while the child resolves it back to the session scratch.
+      const childCwd = spec.external?.cwd ?? this.opts.cwd;
+      if (spec.external) {
+        childEnv = { ...externalParentEnv(this.opts.daemonEnv, spec.external.envInheritance), ...(spec.external.env ?? {}) };
+        scrubExternalMemberEnv(childEnv);
+        scrubSessionTempEnv(childEnv, childCwd);
+      } else if (entry === 'daemon') {
+        childEnv = { ...this.opts.daemonEnv, BOTMUX_BOT_INDEX: String(spec.botIndex) };
+      } else {
+        childEnv = { ...this.opts.daemonEnv };
+      }
+      child = spawn(command, [...nodeArgs, ...args], {
+        cwd: childCwd,
+        stdio,
+        env: childEnv,
+        windowsHide: true,
+      });
+    } finally {
+      // The child dup'd the fds (or spawn/env setup threw before exec); close
+      // our parent copies unconditionally so we never leak one per respawn.
+      if (outFd !== undefined) { try { closeSync(outFd); } catch { /* */ } }
+      if (errFd !== undefined) { try { closeSync(errFd); } catch { /* */ } }
     }
-    const child = spawn(command, [...nodeArgs, ...args], {
-      cwd: childCwd,
-      stdio,
-      env: childEnv,
-      windowsHide: true,
-    });
     let spawned = false;
     const ready = new Promise<void>((resolve, reject) => {
       child.once('spawn', () => { spawned = true; resolve(); });
@@ -1569,9 +1629,6 @@ export class FleetSupervisor {
     // their failures. Explicit plugin starts await the same exec boundary.
     void ready.catch(() => {});
     this.spawnReady.set(child, ready);
-    // The child dup'd the fds; close our copies so we don't leak one per respawn.
-    if (outFd !== undefined) { try { closeSync(outFd); } catch { /* */ } }
-    if (errFd !== undefined) { try { closeSync(errFd); } catch { /* */ } }
     const now = new Date().toISOString();
 
     // Persist the new generation + pid atomically, bumping generation on restart.
@@ -1645,6 +1702,7 @@ export class FleetSupervisor {
     this.children.set(spec.name, child);
     this.liveGeneration.set(spec.name, generation);
     if (spec.external?.restartPolicy) this.policySpawnedAt.set(spec.name, this.now());
+    else this.policySpawnedAt.delete(spec.name);
     this.log(`${isRestart ? 'restarted' : 'started'} ${spec.name} (pid ${child.pid}, gen ${generation})`);
 
     child.on('exit', (code, signal) => this.onChildExit(spec, generation, { code, signal }));
@@ -1660,6 +1718,9 @@ export class FleetSupervisor {
     // Generation guard: ignore an exit from a child we already replaced. A stale
     // exit must never mutate the newer generation's row or trigger a double spawn.
     if (this.liveGeneration.get(spec.name) !== generation) return;
+    // Consume this generation atomically so duplicate terminal events (e.g.
+    // spawn error + exit) run exit handling at most once.
+    this.liveGeneration.delete(spec.name);
     this.children.delete(spec.name);
     if (this.stopping) return;
 
@@ -1720,8 +1781,11 @@ export class FleetSupervisor {
     // after scheduling the first restart). A ref'd timer holds the process until
     // the respawn fires. (stopOne's kill timer stays unref'd — it's a shutdown
     // safety net that must NOT keep the loop alive.)
-    const timer = setTimeout(() => { this.restartTimers.delete(spec.name); this.spawnBot(spec, true); }, decision.delayMs);
-    this.restartTimers.set(spec.name, timer);
+    this.scheduleRestartTimer(spec.name, decision.delayMs, () => {
+      const currentSpec = this.knownSpecs.get(spec.name);
+      if (currentSpec && currentSpec.appId !== spec.appId) return;
+      this.spawnBot(currentSpec ?? spec, true);
+    });
   }
 
   /**
@@ -1764,11 +1828,11 @@ export class FleetSupervisor {
     );
     // Ref'd for the same reason as the supervisor-wide restart timer: it may be
     // the only handle keeping the supervisor's event loop alive.
-    const timer = setTimeout(() => {
-      this.restartTimers.delete(spec.name);
-      this.spawnBot(this.knownSpecs.get(spec.name) ?? spec, true);
-    }, decision.delayMs);
-    this.restartTimers.set(spec.name, timer);
+    this.scheduleRestartTimer(spec.name, decision.delayMs, () => {
+      const currentSpec = this.knownSpecs.get(spec.name);
+      if (currentSpec && currentSpec.appId !== spec.appId) return;
+      this.spawnBot(currentSpec ?? spec, true);
+    });
   }
 
   private markStopped(name: string, exit: ChildExit, status: 'stopped' | 'errored'): void {
@@ -1778,6 +1842,7 @@ export class FleetSupervisor {
       return cur;
     });
     this.liveGeneration.delete(name);
+    this.policySpawnedAt.delete(name);
   }
 
   /** Graceful stop of the whole fleet: SIGTERM each child, then SIGKILL any that
@@ -1787,29 +1852,52 @@ export class FleetSupervisor {
    *  rows — onChildExit is short-circuited while stopping. */
   async stopAll(): Promise<void> {
     this.stopping = true;
-    for (const t of this.restartTimers.values()) clearTimeout(t);
-    this.restartTimers.clear();
+    for (const name of [...this.restartTimers.keys()]) this.clearRestartTimer(name);
     // A staggered cold start that has not fired yet must not spawn after the stop.
     for (const t of this.startStaggerTimers.values()) clearTimeout(t);
     this.startStaggerTimers.clear();
     const pending = [...this.children.entries()];
+    const failedAdmissionEntries = [...this.failedAdmissions.entries()];
     // A failed admission owns the child handle but never the durable name.
     // Waiting for that child must not mark a live successor's row as stopped.
-    await Promise.all([
-      ...pending.map(([name, child]) => this.stopOne(name, child)),
-      ...Array.from(this.failedAdmissions, ([spec, child]) => this.stopOne(spec.name, child)),
+    const [childResults, failedAdmissionResults] = await Promise.all([
+      Promise.allSettled(pending.map(([name, child]) => this.stopOne(name, child))),
+      Promise.allSettled(failedAdmissionEntries.map(([spec, child]) => this.stopOne(spec.name, child))),
     ]);
     await Promise.allSettled(this.orphanStops.values());
+    const stoppedOwned = new Set<string>();
+    let firstError: unknown;
+    let hasError = false;
+    childResults.forEach((result, idx) => {
+      const [name, child] = pending[idx];
+      if (result.status === 'fulfilled') {
+        stoppedOwned.add(name);
+        if (this.children.get(name) === child) this.children.delete(name);
+        this.liveGeneration.delete(name);
+        this.explicitStop.delete(name);
+      } else if (!hasError) {
+        hasError = true;
+        firstError = result.reason;
+      }
+    });
+    for (const result of failedAdmissionResults) {
+      if (result.status === 'rejected' && !hasError) {
+        hasError = true;
+        firstError = result.reason;
+      }
+    }
+    this.policySpawnedAt.clear();
     // Reflect the stop in the durable record. onChildExit ignored these exits
     // (stopping=true), so without this the state file would keep the now-dead
     // pids as 'online'. Clear supervisorPid too: this supervisor is exiting.
     const identityRuntime = this.opts.processIdentityRuntime ?? fleetProcessIdentityRuntime;
     mutateFleetState(this.opts.statePath, (cur) => {
       for (const p of cur.procs) {
-        // Unverifiable or failed orphan retirement must survive shutdown for the
-        // next supervisor/operator; do not turn a live PID into a stopped row.
+        // Unverifiable/failed orphan retirement or an owned child whose stop
+        // failed while still alive must survive shutdown for the next
+        // supervisor/operator; do not turn a live PID into a stopped row.
         // pid=0 is a pending retry, not an orphan; kill(0, 0) probes our group.
-        if (p.pid > 1 && !pending.some(([name]) => name === p.name)
+        if (p.pid > 1 && !stoppedOwned.has(p.name)
           && identityRuntime.pidExists(p.pid) && !isRecycledPid(p, identityRuntime)) continue;
         if (p.status === 'online' || p.status === 'launching') { p.status = 'stopped'; p.pid = 0; }
       }
@@ -1819,6 +1907,7 @@ export class FleetSupervisor {
       delete cur.supervisorCommand;
       return cur;
     });
+    if (hasError) throw firstError;
   }
 
   private stopOne(name: string, child: ChildProcess): Promise<void> {
@@ -1829,12 +1918,25 @@ export class FleetSupervisor {
       const childExited = () => child.exitCode !== null || child.signalCode !== null
         || (child.pid !== undefined && (isLinuxZombie(child.pid) || !pidNotProvablyGone(child.pid)));
       let deadline: ReturnType<typeof setTimeout> | undefined;
+      const cleanupListeners = () => {
+        child.removeListener('exit', finish);
+        child.removeListener('close', finish);
+        child.removeListener('error', onError);
+      };
       const finish = () => {
         if (done) return;
         done = true;
         clearTimeout(killTimer);
         if (deadline) clearTimeout(deadline);
+        cleanupListeners();
         resolve();
+      };
+      const onError = () => {
+        if (done) return;
+        // A child with pid === undefined never spawned (e.g. ENOENT/EACCES)
+        // and will never emit 'exit'. Keep tracking a live child (pid !== undefined)
+        // when signalling fails (e.g. kill EPERM) until exit or the deadline.
+        if (child.pid === undefined || childExited()) finish();
       };
       const failIfNotExited = () => {
         if (done) return;
@@ -1843,7 +1945,7 @@ export class FleetSupervisor {
         // rejecting here would skip stopAll's durable state reconciliation.
         if (childExited()) { finish(); return; }
         done = true;
-        child.removeListener('exit', finish);
+        cleanupListeners();
         reject(new Error(`fleet: stop not confirmed for ${name}`));
       };
       const killTimer = setTimeout(() => {
@@ -1858,6 +1960,8 @@ export class FleetSupervisor {
       }, timeout);
       killTimer.unref?.();
       child.once('exit', finish);
+      child.once('close', finish);
+      child.on('error', onError);
       try { child.kill('SIGTERM'); } catch { /* wait for exit or the deadline */ }
     });
   }

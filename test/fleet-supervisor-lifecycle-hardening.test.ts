@@ -1,0 +1,817 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  FleetSupervisor,
+  pidAlive,
+  type FleetBotSpec,
+  type FleetGroupResolution,
+} from '../src/core/fleet-supervisor.js';
+import {
+  enqueueFleetCommand,
+  readFleetCommands,
+  type FleetCommand,
+  type FleetCommandResult,
+} from '../src/core/fleet-command-queue.js';
+import {
+  mutateFleetState,
+  readFleetState,
+  writeFleetState,
+} from '../src/core/fleet-state-store.js';
+import {
+  freshProc,
+  type ExternalRestartPolicy,
+} from '../src/core/fleet-supervisor-policy.js';
+import {
+  fleetProcessIdentityRuntime,
+  type FleetProcessIdentityRuntime,
+} from '../src/core/fleet-process-identity.js';
+
+const dirs: string[] = [];
+const supervisors: FleetSupervisor[] = [];
+const strayPids: number[] = [];
+
+function tmp(prefix = 'fleet-hardening-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await delay(20);
+  }
+  return predicate();
+}
+
+function readLines(filePath: string): string[] {
+  return existsSync(filePath)
+    ? readFileSync(filePath, 'utf8').trim().split('\n').filter(Boolean)
+    : [];
+}
+
+function stayScript(markerPath: string, tag: string): string {
+  return `require('node:fs').appendFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(tag)} + '\\n');`
+    + `process.on('SIGTERM', () => process.exit(0));`
+    + `setInterval(() => {}, 1000);`;
+}
+
+function externalSpec(
+  name: string,
+  script: string,
+  extra: Partial<NonNullable<FleetBotSpec['external']>> = {},
+  topExtra: Partial<FleetBotSpec> = {},
+): FleetBotSpec {
+  return {
+    name,
+    appId: '',
+    botIndex: -1,
+    ...topExtra,
+    external: {
+      command: process.execPath,
+      args: ['-e', script],
+      killTimeoutMs: 2_000,
+      ...extra,
+    },
+  };
+}
+
+function openFdCount(): number | undefined {
+  for (const dir of ['/dev/fd', '/proc/self/fd']) {
+    if (existsSync(dir)) return readdirSync(dir).length;
+  }
+  return undefined;
+}
+
+function createSupervisor(
+  root: string,
+  extra: Partial<ConstructorParameters<typeof FleetSupervisor>[0]> = {},
+): { sup: FleetSupervisor; statePath: string; commandPath: string } {
+  const statePath = join(root, 'fleet.json');
+  const commandPath = join(root, 'fleet-commands.json');
+  const distDir = join(root, 'dist');
+  mkdirSync(distDir, { recursive: true });
+  const sup = new FleetSupervisor({
+    statePath,
+    commandPath,
+    distDir,
+    daemonEnv: {},
+    cwd: root,
+    log: () => {},
+    ...extra,
+  });
+  supervisors.push(sup);
+  return { sup, statePath, commandPath };
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.setSystemTime();
+  for (const sup of supervisors.splice(0)) {
+    try { await sup.stopAll(); } catch { /* already handled in test */ }
+  }
+  for (const pid of strayPids.splice(0)) {
+    if (pid > 1) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+  for (const dir of dirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('FleetSupervisor restart timers, generation atomicity, and start() guards', () => {
+  it('consumes liveGeneration atomically on duplicate error+exit events without scheduling two restart timers', async () => {
+    const root = tmp();
+    const { sup, statePath } = createSupervisor(root, {
+      policy: { maxRestarts: 5, restartDelayMs: 60_000 },
+    });
+    sup.start([]);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const missing: FleetBotSpec = {
+        name: 'missing-bin-member',
+        appId: '',
+        botIndex: -1,
+        external: { command: join(root, 'definitely-missing-binary') },
+      };
+      sup.startOneBot(missing);
+      const child = (sup as unknown as { children: Map<string, ChildProcess> }).children.get(missing.name);
+      expect(child).toBeDefined();
+
+      // Simulate duplicate terminal events on a child that failed to spawn:
+      // an 'error' event followed immediately by an 'exit' event.
+      child!.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+      child!.emit('exit', 1, null);
+
+      const row = readFleetState(statePath)?.procs.find((p) => p.name === missing.name);
+      expect(row).toMatchObject({ status: 'launching', pid: 0, restarts: 1 });
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Stopping cancels the single restart timer cleanly with zero leaked timers.
+      await sup.stopOneBot(missing.name);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('respawns a non-policy crashed member with the spec refreshed during backoff instead of the stale closure spec', async () => {
+    const root = tmp();
+    const marker = join(root, 'launches.log');
+    const v1 = externalSpec('wecom-refresh-backoff', stayScript(marker, 'v1'), { configHash: 'h1' }, { group: 'wecom' });
+    const v2 = externalSpec('wecom-refresh-backoff', stayScript(marker, 'v2'), { configHash: 'h2' }, { group: 'wecom' });
+    let resolution: FleetGroupResolution = { members: [v1], indeterminate: [] };
+    const { sup, statePath } = createSupervisor(root, {
+      policy: { maxRestarts: 5, restartDelayMs: 250 },
+      resolveGroup: () => resolution,
+    });
+
+    sup.start([v1]);
+    expect(await waitFor(() => readLines(marker).includes('v1'))).toBe(true);
+    const firstPid = readFleetState(statePath)!.procs[0].pid;
+
+    // Crash v1 so it enters supervisor-wide backoff (onChildExit path, no ExternalRestartPolicy).
+    process.kill(firstPid, 'SIGKILL');
+    expect(await waitFor(() => readFleetState(statePath)?.procs[0]?.status === 'launching')).toBe(true);
+
+    // Refresh the member's spec during backoff via reconcileGroup.
+    resolution = { members: [v2], indeterminate: [] };
+    const reconciled = await sup.reconcileGroup('wecom');
+    expect(reconciled).toMatchObject({ status: 'reconciled', updated: [v1.name] });
+
+    // Wait for backoff restart to fire; it must spawn v2, not stale v1.
+    expect(await waitFor(() => {
+      const row = readFleetState(statePath)?.procs[0];
+      return !!row && row.status === 'online' && row.pid !== firstPid;
+    })).toBe(true);
+    expect(await waitFor(() => readLines(marker).length >= 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['v1', 'v2']);
+    expect(readFleetState(statePath)!.procs[0].configHash).toBe('h2');
+  });
+
+  it('refuses to spawn a second child over an already live child when fleet-state is stale', async () => {
+    const root = tmp();
+    const marker = join(root, 'single-child.log');
+    const spec = externalSpec('single-live-guard', stayScript(marker, 'boot'));
+    const { sup, statePath } = createSupervisor(root);
+
+    sup.start([spec]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const livePid = readFleetState(statePath)!.procs[0].pid;
+    strayPids.push(livePid);
+
+    // Simulate a stale/desynced state file so startOneBot's state check does not short-circuit.
+    mutateFleetState(statePath, (cur) => {
+      const row = cur.procs.find((p) => p.name === spec.name);
+      if (row) { row.status = 'stopped'; row.pid = 0; }
+      return cur;
+    });
+
+    sup.startOneBot(spec);
+    await delay(200);
+
+    // spawnBot must protect the live child: no second spawn, original child still owned and reaped by stopAll.
+    expect(readLines(marker)).toEqual(['boot']);
+    expect(pidAlive(livePid)).toBe(true);
+
+    await sup.stopAll();
+    expect(pidAlive(livePid)).toBe(false);
+  });
+
+  it('returns false from start() after stopAll() without reclaiming supervisorPid or mutating state', async () => {
+    const root = tmp();
+    const marker = join(root, 'after-stop.log');
+    const spec = externalSpec('reentry-guard', stayScript(marker, 'boot'));
+    const { sup, statePath } = createSupervisor(root);
+
+    expect(sup.start([spec])).toBe(true);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+
+    await sup.stopAll();
+    const afterStop = readFleetState(statePath)!;
+    expect(afterStop.supervisorPid).toBe(0);
+    expect(afterStop.procs[0]).toMatchObject({ status: 'stopped', pid: 0 });
+
+    // Re-calling start() on a stopped supervisor must be a strict no-op.
+    expect(sup.start([spec])).toBe(false);
+    await delay(150);
+
+    const afterReentry = readFleetState(statePath)!;
+    expect(afterReentry.supervisorPid).toBe(0);
+    expect(afterReentry.procs[0]).toMatchObject({ status: 'stopped', pid: 0 });
+    expect(readLines(marker)).toEqual(['boot']);
+  });
+
+  it('clears stale backoff timers in start() so pending stop-bot and removed members do not resurrect', async () => {
+    const root = tmp();
+    const markerA = join(root, 'a.log');
+    const markerB = join(root, 'b.log');
+    const markerC = join(root, 'c.log');
+    const specA = externalSpec('member-stop-pending', stayScript(markerA, 'A'));
+    const specB = externalSpec('member-removed', stayScript(markerB, 'B'));
+    const specC = externalSpec('member-fresh', stayScript(markerC, 'C'));
+    const { sup, statePath, commandPath } = createSupervisor(root, {
+      policy: { maxRestarts: 5, restartDelayMs: 250 },
+    });
+
+    sup.start([specA, specB]);
+    expect(await waitFor(() => readLines(markerA).length === 1 && readLines(markerB).length === 1)).toBe(true);
+
+    const pidA = readFleetState(statePath)!.procs.find((p) => p.name === specA.name)!.pid;
+    const pidB = readFleetState(statePath)!.procs.find((p) => p.name === specB.name)!.pid;
+    process.kill(pidA, 'SIGKILL');
+    process.kill(pidB, 'SIGKILL');
+    expect(await waitFor(() => {
+      const procs = readFleetState(statePath)?.procs ?? [];
+      return procs.every((p) => p.status === 'launching' && p.pid === 0);
+    })).toBe(true);
+
+    // Enqueue a pending stop-bot for A, and remove B from the desired fleet set.
+    enqueueFleetCommand(commandPath, {
+      id: 'stop-a-during-backoff',
+      op: 'stop-bot',
+      name: specA.name,
+      appId: '',
+      botIndex: -1,
+      at: new Date().toISOString(),
+    });
+
+    sup.start([specA, specC]);
+    expect(await waitFor(() => readLines(markerC).length === 1)).toBe(true);
+
+    // Wait well past the 250ms backoff window: neither A nor B may resurrect.
+    await delay(550);
+    expect(readLines(markerA)).toEqual(['A']);
+    expect(readLines(markerB)).toEqual(['B']);
+    expect(readLines(markerC)).toEqual(['C']);
+    const procs = readFleetState(statePath)!.procs;
+    expect(procs.find((p) => p.name === specA.name)).toMatchObject({ status: 'stopped', pid: 0 });
+    expect(procs.find((p) => p.name === specB.name)).toBeUndefined();
+    expect(procs.find((p) => p.name === specC.name)?.status).toBe('online');
+  });
+});
+
+describe('FleetSupervisor log FD leak protection and policySpawnedAt cleanup', () => {
+  it('closes opened log FDs in finally when spawn() throws synchronously', () => {
+    const root = tmp();
+    const logDir = join(root, 'logs');
+    const { sup } = createSupervisor(root, { logDir });
+    sup.start([]);
+
+    const before = openFdCount();
+    const badSpec: FleetBotSpec = {
+      name: 'bad-nul-command',
+      appId: '',
+      botIndex: 0,
+      logBaseName: 'bad-nul',
+      external: { command: 'invalid\0binary' },
+    };
+
+    // Warm up log directory creation once, then assert repeated sync spawn errors leak 0 FDs.
+    expect(() => sup.startOneBot(badSpec)).toThrow();
+    const baseline = openFdCount();
+    const attempts = 20;
+    for (let i = 0; i < attempts; i++) {
+      expect(() => sup.startOneBot(badSpec)).toThrow();
+    }
+    const after = openFdCount();
+
+    expect(existsSync(join(logDir, 'bad-nul-out.log'))).toBe(true);
+    expect(existsSync(join(logDir, 'bad-nul-err.log'))).toBe(true);
+    if (before !== undefined && baseline !== undefined && after !== undefined) {
+      // Without try/finally closeSync, 20 failed spawns leak 40 FDs (outFd + errFd each).
+      expect(after - baseline).toBeLessThan(6);
+    }
+  });
+
+  it('clears policySpawnedAt on markStopped, removeExternal, and stopAll', async () => {
+    const root = tmp();
+    const marker = join(root, 'policy-clean.log');
+    const policy: ExternalRestartPolicy = {
+      noRestartExitCodes: [42],
+      initialDelayMs: 50,
+      maxDelayMs: 100,
+      stableRunMs: 10_000,
+    };
+    const parkedSpec = externalSpec('policy-parked', 'process.exit(42);', { restartPolicy: policy });
+    const removedSpec = externalSpec('policy-removed', stayScript(marker, 'rem'), { restartPolicy: policy });
+    const stoppedAllSpec = externalSpec('policy-stopall', stayScript(marker, 'all'), { restartPolicy: policy });
+    const { sup, statePath } = createSupervisor(root);
+    const policyMap = (sup as unknown as { policySpawnedAt: Map<string, number> }).policySpawnedAt;
+
+    sup.start([parkedSpec, removedSpec, stoppedAllSpec]);
+    expect(await waitFor(() => readFleetState(statePath)?.procs.find((p) => p.name === parkedSpec.name)?.status === 'errored')).toBe(true);
+    expect(await waitFor(() => readLines(marker).includes('rem') && readLines(marker).includes('all'))).toBe(true);
+
+    // markStopped (via no-restart exit code) cleared parkedSpec's timestamp.
+    expect(policyMap.has(parkedSpec.name)).toBe(false);
+    expect(policyMap.has(removedSpec.name)).toBe(true);
+    expect(policyMap.has(stoppedAllSpec.name)).toBe(true);
+
+    // removeExternal clears removedSpec's timestamp.
+    await sup.removeExternal(removedSpec.name);
+    expect(policyMap.has(removedSpec.name)).toBe(false);
+    expect(policyMap.has(stoppedAllSpec.name)).toBe(true);
+
+    // stopAll clears remaining policySpawnedAt entries.
+    await sup.stopAll();
+    expect(policyMap.size).toBe(0);
+  });
+});
+
+describe('FleetSupervisor stopOne, stopOneBot, and stopAll hardening', () => {
+  it('settles stopOneBot promptly on an ENOENT child (pid === undefined) without hanging killTimeoutMs and cleans up state', async () => {
+    const root = tmp();
+    const { sup, statePath } = createSupervisor(root, { killTimeoutMs: 49_000 });
+    sup.start([]);
+
+    const badSpec: FleetBotSpec = {
+      name: 'enoent-member',
+      appId: '',
+      botIndex: -1,
+      external: { command: join(root, 'no-such-executable-anywhere'), killTimeoutMs: 49_000 },
+    };
+
+    sup.startOneBot(badSpec);
+    const startedAt = Date.now();
+    await sup.stopOneBot(badSpec.name);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(readFleetState(statePath)?.procs.find((p) => p.name === badSpec.name)).toMatchObject({
+      status: 'stopped',
+      pid: 0,
+    });
+    const internal = sup as unknown as {
+      children: Map<string, ChildProcess>;
+      explicitStop: Set<string>;
+      liveGeneration: Map<string, number>;
+    };
+    expect(internal.children.has(badSpec.name)).toBe(false);
+    expect(internal.explicitStop.has(badSpec.name)).toBe(false);
+    expect(internal.liveGeneration.has(badSpec.name)).toBe(false);
+  });
+
+  it('cleans up children, explicitStop, liveGeneration, and marks stopped when stopOne resolves before onChildExit runs', async () => {
+    const root = tmp();
+    const marker = join(root, 'close-first.log');
+    const spec = externalSpec('close-before-exit', stayScript(marker, 'run'), { killTimeoutMs: 10_000 });
+    const { sup, statePath } = createSupervisor(root);
+
+    sup.start([spec]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const pid = readFleetState(statePath)!.procs[0].pid;
+    strayPids.push(pid);
+
+    const internal = sup as unknown as {
+      children: Map<string, ChildProcess>;
+      explicitStop: Set<string>;
+      liveGeneration: Map<string, number>;
+    };
+    const child = internal.children.get(spec.name)!;
+    const origKill = ChildProcess.prototype.kill;
+    ChildProcess.prototype.kill = function (this: ChildProcess) {
+      // Emit 'close' without emitting 'exit' so stopOne resolves while
+      // onChildExit has not yet run.
+      this.emit('close', 0, null);
+      return true;
+    };
+    try {
+      await sup.stopOneBot(spec.name);
+      expect(internal.children.has(spec.name)).toBe(false);
+      expect(internal.explicitStop.has(spec.name)).toBe(false);
+      expect(internal.liveGeneration.has(spec.name)).toBe(false);
+      expect(readFleetState(statePath)?.procs.find((p) => p.name === spec.name)).toMatchObject({
+        status: 'stopped',
+        pid: 0,
+      });
+    } finally {
+      ChildProcess.prototype.kill = origKill;
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  });
+
+  it('clears explicitStop when stopOneBot fails so a subsequent crash still self-heals, and removes stopOne listeners', async () => {
+    const root = tmp();
+    const marker = join(root, 'self-heal.log');
+    const spec = externalSpec('eperm-self-heal', stayScript(marker, 'run'), { killTimeoutMs: 0 });
+    const { sup, statePath } = createSupervisor(root, {
+      policy: { maxRestarts: 5, restartDelayMs: 50 },
+    });
+
+    sup.start([spec]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const firstPid = readFleetState(statePath)!.procs[0].pid;
+    strayPids.push(firstPid);
+    const child = (sup as unknown as { children: Map<string, ChildProcess> }).children.get(spec.name)!;
+    const baseExitListeners = child.listenerCount('exit');
+    const baseCloseListeners = child.listenerCount('close');
+    const baseErrorListeners = child.listenerCount('error');
+
+    const origKill = ChildProcess.prototype.kill;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    ChildProcess.prototype.kill = function (this: ChildProcess) {
+      this.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM' }));
+      return false;
+    };
+    try {
+      const stopPromise = sup.stopOneBot(spec.name);
+      const rejection = expect(stopPromise).rejects.toThrow('stop not confirmed');
+      await vi.advanceTimersByTimeAsync(5_500);
+      await rejection;
+
+      const afterFirstExit = child.listenerCount('exit');
+      const afterFirstClose = child.listenerCount('close');
+      const afterFirstError = child.listenerCount('error');
+      expect(afterFirstExit).toBe(baseExitListeners);
+      expect(afterFirstClose).toBe(baseCloseListeners);
+      expect(afterFirstError).toBeLessThanOrEqual(baseErrorListeners);
+
+      // A second failed stop must not accumulate any leaked listeners either.
+      const stopPromise2 = sup.stopOneBot(spec.name);
+      const rejection2 = expect(stopPromise2).rejects.toThrow('stop not confirmed');
+      await vi.advanceTimersByTimeAsync(5_500);
+      await rejection2;
+
+      expect(child.listenerCount('exit')).toBe(afterFirstExit);
+      expect(child.listenerCount('close')).toBe(afterFirstClose);
+      expect(child.listenerCount('error')).toBe(afterFirstError);
+    } finally {
+      ChildProcess.prototype.kill = origKill;
+      vi.useRealTimers();
+    }
+
+    // Because explicitStop was rolled back on stop failure, crashing the still-live
+    // child must self-heal into a fresh generation rather than staying permanently stopped.
+    process.kill(firstPid, 'SIGKILL');
+    expect(await waitFor(() => {
+      const row = readFleetState(statePath)?.procs[0];
+      return !!row && row.status === 'online' && row.pid !== firstPid && row.restarts >= 1;
+    })).toBe(true);
+    expect(await waitFor(() => readLines(marker).length >= 2)).toBe(true);
+    strayPids.push(readFleetState(statePath)!.procs[0].pid);
+  });
+
+  it('stopAll settles all children, marks stopped ones stopped, preserves failed live ones, clears supervisorPid, then rethrows', async () => {
+    const root = tmp();
+    const markerHealthy = join(root, 'healthy.log');
+    const markerStuck = join(root, 'stuck.log');
+    const healthySpec = externalSpec('healthy-child', stayScript(markerHealthy, 'H'), { killTimeoutMs: 2_000 });
+    const stuckSpec = externalSpec('stuck-child', stayScript(markerStuck, 'S'), { killTimeoutMs: 0 });
+    const { sup, statePath } = createSupervisor(root);
+
+    sup.start([healthySpec, stuckSpec]);
+    expect(await waitFor(() => readLines(markerHealthy).length === 1 && readLines(markerStuck).length === 1)).toBe(true);
+
+    const healthyPid = readFleetState(statePath)!.procs.find((p) => p.name === healthySpec.name)!.pid;
+    const stuckPid = readFleetState(statePath)!.procs.find((p) => p.name === stuckSpec.name)!.pid;
+    strayPids.push(healthyPid, stuckPid);
+
+    const origKill = ChildProcess.prototype.kill;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    ChildProcess.prototype.kill = function (this: ChildProcess, signal?: NodeJS.Signals | number) {
+      if (this.pid === stuckPid) {
+        this.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM' }));
+        return false;
+      }
+      return origKill.call(this, signal);
+    };
+    try {
+      const stopAllPromise = sup.stopAll();
+      const rejection = expect(stopAllPromise).rejects.toThrow(`stop not confirmed for ${stuckSpec.name}`);
+      await vi.advanceTimersByTimeAsync(5_500);
+      await rejection;
+
+      const state = readFleetState(statePath)!;
+      expect(state.supervisorPid).toBe(0);
+      expect(state.procs.find((p) => p.name === healthySpec.name)).toMatchObject({ status: 'stopped', pid: 0 });
+      expect(state.procs.find((p) => p.name === stuckSpec.name)).toMatchObject({ status: 'online', pid: stuckPid });
+      expect(pidAlive(healthyPid)).toBe(false);
+      expect(pidAlive(stuckPid)).toBe(true);
+    } finally {
+      ChildProcess.prototype.kill = origKill;
+      vi.useRealTimers();
+    }
+
+    // A retry after the EPERM fault clears stops the remaining child cleanly.
+    await sup.stopAll();
+    expect(pidAlive(stuckPid)).toBe(false);
+    expect(readFleetState(statePath)!.procs.find((p) => p.name === stuckSpec.name)).toMatchObject({
+      status: 'stopped',
+      pid: 0,
+    });
+  });
+});
+
+describe('FleetSupervisor retireUnowned SIGKILL escalation order', () => {
+  it('still sends SIGKILL and grants the 5s confirmation window after a large clock jump instead of skipping SIGKILL', async () => {
+    const root = tmp();
+    const orphanPid = 888_001;
+    const orphanStart = 'v2:888001:1700000000';
+    const marker = join(root, 'respawned.log');
+    const spec = externalSpec('orphan-clock-jump', stayScript(marker, 'new'), { killTimeoutMs: 1_000 });
+    const orphanCmd = `${spec.external!.command} ${spec.external!.args!.join(' ')}`;
+
+    let orphanAlive = true;
+    const signals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = [];
+    const runtime: FleetProcessIdentityRuntime = {
+      ...fleetProcessIdentityRuntime,
+      readIdentityAndCommandLine: undefined,
+      pidExists: (pid) => (pid === orphanPid ? orphanAlive : fleetProcessIdentityRuntime.pidExists(pid)),
+      readIdentity: (pid, existing) => (pid === orphanPid
+        ? (orphanAlive ? orphanStart : undefined)
+        : fleetProcessIdentityRuntime.readIdentity(pid, existing)),
+      readCommandLine: (pid) => (pid === orphanPid
+        ? (orphanAlive ? orphanCmd : undefined)
+        : fleetProcessIdentityRuntime.readCommandLine(pid)),
+      readPidNamespace: (pid) => (pid === orphanPid
+        ? fleetProcessIdentityRuntime.readPidNamespace(process.pid)
+        : fleetProcessIdentityRuntime.readPidNamespace(pid)),
+    };
+
+    const { sup, statePath } = createSupervisor(root, {
+      killTimeoutMs: 1_000,
+      processIdentityRuntime: runtime,
+    });
+    writeFleetState(statePath, {
+      supervisorPid: 0,
+      supervisorStartedAt: 'prior',
+      procs: [{
+        ...freshProc(spec.name, '', orphanPid, 'T'),
+        processStart: orphanStart,
+        pidNamespace: fleetProcessIdentityRuntime.readPidNamespace(process.pid),
+      }],
+    });
+
+    const baseTime = 1_700_000_000_000;
+    const origProcessKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === orphanPid) {
+        if (signal === 0) {
+          if (orphanAlive) return true;
+          throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+        }
+        signals.push({ pid, signal });
+        if (signal === 'SIGKILL') orphanAlive = false;
+        return true;
+      }
+      return origProcessKill(pid, signal as never);
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(baseTime);
+    try {
+      sup.start([spec]);
+      // SIGTERM has been issued immediately on inspection.
+      expect(signals).toEqual([{ pid: orphanPid, signal: 'SIGTERM' }]);
+
+      // Simulate a host sleep / event loop freeze jumping 60s past killAt + 5s
+      // BEFORE the next 50ms poll runs.
+      vi.setSystemTime(baseTime + 60_000);
+      await vi.advanceTimersByTimeAsync(150);
+
+      // Must escalate to SIGKILL (never throw timeout skipping SIGKILL) and retire cleanly.
+      expect(signals).toEqual([
+        { pid: orphanPid, signal: 'SIGTERM' },
+        { pid: orphanPid, signal: 'SIGKILL' },
+      ]);
+      expect(orphanAlive).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+      vi.useRealTimers();
+      vi.setSystemTime();
+    }
+  });
+
+  it('starts the 5s hard deadline from SIGKILL dispatch and rejects if the unowned process still refuses to exit', async () => {
+    const root = tmp();
+    const orphanPid = 888_002;
+    const orphanStart = 'v2:888002:1700000000';
+    const spec = externalSpec('orphan-unkillable', 'setInterval(() => {}, 1000);', { killTimeoutMs: 1_000 });
+    const orphanCmd = `${spec.external!.command} ${spec.external!.args!.join(' ')}`;
+
+    const signals: Array<NodeJS.Signals | number | undefined> = [];
+    const runtime: FleetProcessIdentityRuntime = {
+      ...fleetProcessIdentityRuntime,
+      readIdentityAndCommandLine: undefined,
+      pidExists: (pid) => (pid === orphanPid ? true : fleetProcessIdentityRuntime.pidExists(pid)),
+      readIdentity: (pid, existing) => (pid === orphanPid ? orphanStart : fleetProcessIdentityRuntime.readIdentity(pid, existing)),
+      readCommandLine: (pid) => (pid === orphanPid ? orphanCmd : fleetProcessIdentityRuntime.readCommandLine(pid)),
+      readPidNamespace: (pid) => (pid === orphanPid
+        ? fleetProcessIdentityRuntime.readPidNamespace(process.pid)
+        : fleetProcessIdentityRuntime.readPidNamespace(pid)),
+    };
+
+    const { sup, statePath } = createSupervisor(root, {
+      killTimeoutMs: 1_000,
+      processIdentityRuntime: runtime,
+    });
+    writeFleetState(statePath, {
+      supervisorPid: 0,
+      supervisorStartedAt: 'prior',
+      procs: [{
+        ...freshProc(spec.name, '', orphanPid, 'T'),
+        processStart: orphanStart,
+        pidNamespace: fleetProcessIdentityRuntime.readPidNamespace(process.pid),
+      }],
+    });
+    (sup as unknown as { knownSpecs: Map<string, FleetBotSpec> }).knownSpecs.set(spec.name, spec);
+
+    const baseTime = 1_700_000_000_000;
+    const origProcessKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === orphanPid) {
+        if (signal === 0) return true;
+        signals.push(signal);
+        return true;
+      }
+      return origProcessKill(pid, signal as never);
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(baseTime);
+    try {
+      const stopPromise = sup.stopOneBot(spec.name);
+      let settled: 'pending' | 'resolved' | 'rejected' = 'pending';
+      let errorMsg = '';
+      stopPromise.then(
+        () => { settled = 'resolved'; },
+        (err) => { settled = 'rejected'; errorMsg = err instanceof Error ? err.message : String(err); },
+      );
+
+      expect(signals).toEqual(['SIGTERM']);
+
+      // Jump 60s ahead: SIGKILL must fire, and the 5s window begins NOW (not already expired).
+      vi.setSystemTime(baseTime + 60_000);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(settled).toBe('pending');
+
+      // Advance 4.5s after SIGKILL: still within the 5s confirmation window.
+      vi.setSystemTime(baseTime + 64_500);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe('pending');
+
+      // Cross 5s after SIGKILL: now it rejects with stop not confirmed.
+      vi.setSystemTime(baseTime + 65_100);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe('rejected');
+      expect(errorMsg).toContain(`stop not confirmed for unowned ${spec.name}`);
+    } finally {
+      killSpy.mockRestore();
+      vi.useRealTimers();
+      vi.setSystemTime();
+    }
+  });
+});
+
+describe('FleetSupervisor command queue boundary guards', () => {
+  it('converts synchronous startOneBot errors inside applyMemberCommand into spawn_failed, notifies, acks, and continues draining', async () => {
+    const root = tmp();
+    const marker = join(root, 'member-good.log');
+    const results: FleetCommandResult[] = [];
+    const badSpec: FleetBotSpec = {
+      name: 'wecom-sync-throw',
+      appId: '',
+      botIndex: -1,
+      group: 'wecom',
+      external: { command: 'bad\0command' },
+    };
+    const goodSpec = externalSpec('wecom-good-after-bad', stayScript(marker, 'good'), {}, { group: 'wecom' });
+    const { sup, commandPath, statePath } = createSupervisor(root, {
+      resolveGroup: () => ({ members: [badSpec, goodSpec], indeterminate: [] }),
+      onMemberCommandResult: (res) => { results.push(res); },
+    });
+
+    sup.start([]);
+    const afterStart = new Date(Date.now() + 10).toISOString();
+    const badCmd: FleetCommand = {
+      id: 'cmd-member-bad',
+      op: 'start-member',
+      name: badSpec.name,
+      appId: '',
+      botIndex: -1,
+      at: afterStart,
+    };
+    const goodCmd: FleetCommand = {
+      id: 'cmd-member-good',
+      op: 'start-member',
+      name: goodSpec.name,
+      appId: '',
+      botIndex: -1,
+      at: afterStart,
+    };
+    enqueueFleetCommand(commandPath, badCmd);
+    enqueueFleetCommand(commandPath, goodCmd);
+
+    await sup.drainCommands(readFleetCommands(commandPath));
+
+    expect(results).toEqual([
+      expect.objectContaining({ id: badCmd.id, ok: false, reason: 'spawn_failed' }),
+      expect.objectContaining({ id: goodCmd.id, ok: true, state: 'started' }),
+    ]);
+    expect(readFleetCommands(commandPath)).toEqual([]);
+    expect(await waitFor(() => readLines(marker).includes('good'))).toBe(true);
+    expect(readFleetState(statePath)?.procs.find((p) => p.name === goodSpec.name)?.status).toBe('online');
+  });
+
+  it('preserves supervisor_stopping for member ops during shutdown while leaving start-bot/stop-bot unacknowledged on disk', async () => {
+    const root = tmp();
+    const results: FleetCommandResult[] = [];
+    const memberSpec = externalSpec('wecom-during-stop', 'setInterval(() => {}, 1000);', {}, { group: 'wecom' });
+    const { sup, commandPath } = createSupervisor(root, {
+      resolveGroup: () => ({ members: [memberSpec], indeterminate: [] }),
+      onMemberCommandResult: (res) => { results.push(res); },
+    });
+
+    sup.start([]);
+    await sup.stopAll();
+
+    const at = new Date(Date.now() + 10).toISOString();
+    const startBotCmd: FleetCommand = {
+      id: 'cmd-start-bot-shutdown',
+      op: 'start-bot',
+      name: 'botmux-0',
+      appId: 'cli_keep',
+      botIndex: 0,
+      at,
+    };
+    const startMemberCmd: FleetCommand = {
+      id: 'cmd-start-member-shutdown',
+      op: 'start-member',
+      name: memberSpec.name,
+      appId: '',
+      botIndex: -1,
+      at,
+    };
+    const stopBotCmd: FleetCommand = {
+      id: 'cmd-stop-bot-shutdown',
+      op: 'stop-bot',
+      name: 'botmux-1',
+      appId: 'cli_stop',
+      botIndex: 1,
+      at,
+    };
+    enqueueFleetCommand(commandPath, startBotCmd);
+    enqueueFleetCommand(commandPath, startMemberCmd);
+    enqueueFleetCommand(commandPath, stopBotCmd);
+
+    await sup.drainCommands(readFleetCommands(commandPath));
+
+    // Member command still produces supervisor_stopping and is acknowledged.
+    expect(results).toEqual([
+      expect.objectContaining({ id: startMemberCmd.id, ok: false, reason: 'supervisor_stopping' }),
+    ]);
+    // Non-member commands must NOT be falsely acknowledged/dropped during shutdown.
+    expect(readFleetCommands(commandPath).map((c) => c.id)).toEqual([
+      startBotCmd.id,
+      stopBotCmd.id,
+    ]);
+  });
+});
