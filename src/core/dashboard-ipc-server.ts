@@ -15658,6 +15658,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
     // Annotate each chat with its oncall binding (if any) so the dashboard
     // matrix can show toggle state without a second round-trip.
     const enriched = chats.map(c => {
+      const sgFields = sessionGroupFields(c.chatId);
       const oncall = oncallStore.getOncallStatus(cachedLarkAppId, c.chatId);
       const hasRole = resolveRoleFile(cachedLarkAppId, c.chatId) !== null;
       const hasMessageListener = effectiveMessageListenerForChat?.(c.chatId) ?? false;
@@ -15675,7 +15676,9 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
         serialInput: groupSerialInput[c.chatId] === true,
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeState(cachedLarkAppId, c.chatId),
-        groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId),
+        groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {
+          isSessionGroup: sgFields.sessionGroup === true,
+        }),
         mentionMode: resolveGroupMentionMode(cachedLarkAppId, c.chatId),
         ...(groupDefaultModels[c.chatId] ? { defaultModels: groupDefaultModels[c.chatId] } : {}),
         firstSeenAt: seenMap.get(c.chatId) ?? null,
@@ -15694,7 +15697,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
         // 会话群分型（p2pMode=group 自动创建）：dashboard 群组页据此把它们放进
         // 独立的「会话群」视图，避免淹没需要人工管理的常驻群；附带的摘要用于
         // 按最近活跃排序、显示会话状态和跳转当前会话。
-        ...sessionGroupFields(c.chatId),
+        ...sgFields,
       };
     });
     jsonRes(res, 200, { chats: enriched });

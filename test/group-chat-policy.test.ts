@@ -50,6 +50,7 @@ import {
   updateBotGroupChatPolicy,
   updateChatGroupChatPolicy,
 } from '../src/services/group-chat-policy-store.js';
+import * as sessionGroupsStore from '../src/services/session-groups-store.js';
 import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
 
 describe('group-chat-policy pure model & resolution', () => {
@@ -384,5 +385,40 @@ describe('group-chat-policy-store persistence & hot updates', () => {
     const r2 = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_1', { botRounds: { mode: 'confirm', maxRounds: 9999 } });
     expect(r2.ok).toBe(false);
     expect(getBotGroupChatPolicy('cli_store_alpha')).toBeNull();
+  });
+
+  it('degrades read display safely without double-probing while failing closed on writes when session-group registry throws', async () => {
+    const spy = vi.spyOn(sessionGroupsStore, 'isSessionGroup').mockImplementation(() => {
+      throw new Error('EACCES: mkdir denied');
+    });
+    try {
+      // Pre-resolved caller (e.g. GET /api/groups per-request circuit) performs 0 extra probes.
+      const preResolved = getChatGroupChatPolicyState('cli_store_alpha', 'oc_unknown', { isSessionGroup: false });
+      expect(preResolved.isSessionGroup).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(0);
+
+      // Direct read probes at most once (never retries inside catch) and degrades safely.
+      const direct = getChatGroupChatPolicyState('cli_store_alpha', 'oc_unknown');
+      expect(direct.isSessionGroup).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      // Even if getBot throws after the probe, catch reuses the probed flag instead of re-probing.
+      const missingBot = getChatGroupChatPolicyState('cli_nonexistent', 'oc_unknown');
+      expect(missingBot.isSessionGroup).toBe(false);
+      expect(missingBot.override).toBeNull();
+      expect(spy).toHaveBeenCalledTimes(2);
+
+      // Write path MUST fail closed (503) when session-group status is unknown, leaving disk untouched.
+      const writeRes = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_unknown', { humans: 'open' });
+      expect(writeRes).toEqual({ ok: false, reason: 'session_group_state_unavailable', status: 503 });
+      const savedOnDisk = JSON.parse(readFileSync(botsPath, 'utf8'));
+      expect(savedOnDisk[0].chatGroupChatPolicies).toBeUndefined();
+
+      // Clearing a stale override remains allowed even when registry read is unavailable.
+      const clearRes = await updateChatGroupChatPolicy('cli_store_alpha', 'oc_unknown', { clear: true });
+      expect(clearRes.ok).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

@@ -625,7 +625,7 @@ import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
-import { getBotRoundGuardStore } from '../services/bot-round-guard.js';
+import { recordBotRoundEffectiveReplyIfTracked } from '../services/bot-round-guard.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
@@ -646,16 +646,15 @@ function recordBotRoundEffectiveReply(
   replyMessageId: string | undefined,
 ): void {
   if (!turnId || !replyMessageId) return;
-  const triggerId = ds.session.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+  const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
   try {
-    const store = getBotRoundGuardStore(config.session.dataDir);
-    const res = store.recordEffectiveReply({
+    const res = recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
       appId: ds.larkAppId,
       triggerMessageId: triggerId,
       replyMessageId,
     });
     if (!res.recorded && res.reason === 'not_tracked' && triggerId !== turnId) {
-      store.recordEffectiveReply({
+      recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
         appId: ds.larkAppId,
         triggerMessageId: turnId,
         replyMessageId,

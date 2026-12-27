@@ -45,15 +45,42 @@ export function getBotGroupChatPolicy(larkAppId: string): GroupChatPolicyConfig 
   }
 }
 
-export function getChatGroupChatPolicyState(larkAppId: string, chatId: string): ChatGroupChatPolicyState {
-  const globalBreaker = readGlobalConfig().botLoopBreaker;
+export interface GetChatGroupChatPolicyStateOptions {
+  /**
+   * Pre-resolved session-group flag from a caller that already probed the
+   * session-group registry (for example, `GET /api/groups`'s per-request
+   * circuit breaker). Avoids duplicating or re-probing a failed registry read.
+   */
+  isSessionGroup?: boolean;
+}
+
+function probeSessionGroupForDisplay(chatId: string, preResolved?: boolean): boolean {
+  if (preResolved !== undefined) return preResolved;
+  try {
+    return isSessionGroup(chatId);
+  } catch {
+    return false;
+  }
+}
+
+export function getChatGroupChatPolicyState(
+  larkAppId: string,
+  chatId: string,
+  opts?: GetChatGroupChatPolicyStateOptions,
+): ChatGroupChatPolicyState {
+  let globalBreaker: ReturnType<typeof readGlobalConfig>['botLoopBreaker'];
+  try {
+    globalBreaker = readGlobalConfig().botLoopBreaker;
+  } catch {
+    globalBreaker = undefined;
+  }
+  const sessionGroup = probeSessionGroupForDisplay(chatId, opts?.isSessionGroup);
   try {
     const bot = getBot(larkAppId);
     const botDefault = normalizeGroupChatPolicyConfig(bot.config.groupChatPolicy) ?? null;
     const chatMap = normalizeChatGroupChatPolicyMap(bot.config.chatGroupChatPolicies);
     const override = chatMap?.[chatId] ?? null;
     const resolved = resolveGroupChatPolicy(bot.config, chatId);
-    const sessionGroup = isSessionGroup(chatId);
     const legacyWholeChatGranted = Boolean(bot.config.allowedChatGroups?.includes(chatId));
     const isOncallChat = !sessionGroup && Boolean(getOncallStatus(larkAppId, chatId));
     const botLoopBreaker = resolveBotLoopBreaker({
@@ -76,7 +103,7 @@ export function getChatGroupChatPolicyState(larkAppId: string, chatId: string): 
       override: null,
       botDefault: null,
       resolved: resolveGroupChatPolicy(undefined, chatId),
-      isSessionGroup: isSessionGroup(chatId),
+      isSessionGroup: sessionGroup,
       legacyWholeChatGranted: false,
       isOncallChat: false,
       botLoopBreaker: resolveBotLoopBreaker({ global: globalBreaker }),
@@ -169,20 +196,40 @@ export async function updateChatGroupChatPolicy(
   }
 
   // Reject creating or keeping any override on a session group (`p2pMode='group'`).
-  // Clearing back to undefined is still allowed so stale disk entries can be cleaned up.
-  if (isSessionGroup(chatId) && previewNext !== undefined) {
-    return { ok: false, reason: 'session_group_not_configurable', status: 409 };
+  // Fail closed if the session-group registry cannot be read so an unknown chat
+  // is never opened by mistake. Clearing back to undefined is still allowed so
+  // stale disk entries can be cleaned up.
+  if (previewNext !== undefined) {
+    let sessionGroup = true;
+    try {
+      sessionGroup = isSessionGroup(chatId);
+    } catch {
+      return { ok: false, reason: 'session_group_state_unavailable', status: 503 };
+    }
+    if (sessionGroup) {
+      return { ok: false, reason: 'session_group_not_configurable', status: 409 };
+    }
   }
 
   let committedMap: Record<string, GroupChatPolicyOverride> | undefined;
   let rejectedSessionGroup = false;
+  let sessionGroupUnavailable = false;
   const r = await rmwBotEntry<Record<string, GroupChatPolicyOverride> | undefined>(larkAppId, (entry) => {
     const existingMap = normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies) ?? {};
     const nextEntry = applyChatGroupChatPolicyPatch(existingMap[chatId], rawPatch);
     // Re-check inside the file lock to prevent TOCTOU if session-group state changed concurrently.
-    if (isSessionGroup(chatId) && nextEntry !== undefined) {
-      rejectedSessionGroup = true;
-      return { write: false, result: undefined };
+    if (nextEntry !== undefined) {
+      let sessionGroup = true;
+      try {
+        sessionGroup = isSessionGroup(chatId);
+      } catch {
+        sessionGroupUnavailable = true;
+        return { write: false, result: undefined };
+      }
+      if (sessionGroup) {
+        rejectedSessionGroup = true;
+        return { write: false, result: undefined };
+      }
     }
     if (nextEntry) {
       existingMap[chatId] = nextEntry;
@@ -199,6 +246,9 @@ export async function updateChatGroupChatPolicy(
       bot.config.chatGroupChatPolicies = committedMap;
     },
   });
+  if (sessionGroupUnavailable) {
+    return { ok: false, reason: 'session_group_state_unavailable', status: 503 };
+  }
   if (rejectedSessionGroup) {
     return { ok: false, reason: 'session_group_not_configurable', status: 409 };
   }

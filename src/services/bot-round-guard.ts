@@ -29,7 +29,7 @@
  *     pollute the fresh cycle.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   BOT_ROUND_DEFAULT_MAX_ROUNDS,
@@ -1365,6 +1365,28 @@ export function getBotRoundGuardStore(dataDir: string): BotRoundGuardStore {
     storesByDir.set(dataDir, store);
   }
   return store;
+}
+
+/**
+ * Record an effective final reply only when a round-guard database actually
+ * exists in `dataDir`. An admitted bot trigger always creates the database on
+ * disk before its turn runs (same-process or co-hosted sibling), so missing
+ * database means no turn can be tracked and avoids creating empty SQLite files
+ * on human-only bots or ephemeral test directories.
+ */
+export function recordBotRoundEffectiveReplyIfTracked(
+  dataDir: string,
+  input: {
+    appId: string;
+    triggerMessageId: string;
+    replyMessageId: string;
+    now?: number;
+  },
+): RecordEffectiveReplyResult {
+  if (!existsSync(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
+    return { recorded: false, reason: 'not_tracked' };
+  }
+  return getBotRoundGuardStore(dataDir).recordEffectiveReply(input);
 }
 
 export function __resetBotRoundGuardStoresForTest(): void {

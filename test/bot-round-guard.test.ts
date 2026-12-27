@@ -1,15 +1,17 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOT_ROUND_DUAL_CARD_COALESCE_MS,
+  BOT_ROUND_GUARD_DB_FILENAME,
   BOT_ROUND_MAX_HELD_MESSAGES,
   BOT_ROUND_PENDING_TTL_MS,
   BotRoundGuardStore,
   __resetBotRoundGuardStoresForTest,
   botRoundTopicKey,
 } from '../src/services/bot-round-guard.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
   BOT_ROUND_EXEMPT_ACTION,
@@ -771,5 +773,58 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     expect(store.countHeldMessages('cli_b', nonceDef)).toBe(0);
     // Second claim is strictly empty (at-most-once)
     expect(store.claimApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 130 })).toEqual([]);
+  });
+
+  it('executes real production recordBotRoundEffectiveReply via worker-pool-function-harness without creating orphan DBs', () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'botmux-round-harness-empty-'));
+    try {
+      const warn = vi.fn();
+      const recordEmpty = loadWorkerPoolFunction<
+        (ds: any, turnId: string | undefined, replyMessageId: string | undefined) => void
+      >('recordBotRoundEffectiveReply', {
+        config: { session: { dataDir: emptyDir } },
+        logger: { warn },
+      });
+      recordEmpty(
+        { larkAppId: 'cli_a', session: { sessionId: 'sess_1' } },
+        'om_untracked',
+        'om_reply_untracked',
+      );
+      expect(warn).not.toHaveBeenCalled();
+      expect(existsSync(join(emptyDir, BOT_ROUND_GUARD_DB_FILENAME))).toBe(false);
+
+      // Against tmpDir where a real bot trigger was admitted, harness records the round in SQLite.
+      const p10 = { mode: 'confirm' as const, maxRounds: 10 };
+      store.evaluateInboundBotTrigger({
+        appId: 'cli_a',
+        chatId: 'oc_h1',
+        rootId: 'om_root_h1',
+        peerKey: 'ou_peer_b',
+        messageId: 'om_trigger_h1',
+        policy: p10,
+        now: 14_000_000,
+      });
+      const recordTracked = loadWorkerPoolFunction<
+        (ds: any, turnId: string | undefined, replyMessageId: string | undefined) => void
+      >('recordBotRoundEffectiveReply', {
+        config: { session: { dataDir: tmpDir } },
+        logger: { warn },
+      });
+      recordTracked(
+        {
+          larkAppId: 'cli_a',
+          session: {
+            sessionId: 'sess_2',
+            turnReplyContexts: { om_turn_alias: { sourceMessageId: 'om_trigger_h1' } },
+          },
+        },
+        'om_turn_alias',
+        'om_reply_h1',
+      );
+      expect(warn).not.toHaveBeenCalled();
+      expect(store.inspectBucket('cli_a', 'oc_h1', 'om_root_h1', 'ou_peer_b')?.completedRounds).toBe(1);
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
   });
 });
