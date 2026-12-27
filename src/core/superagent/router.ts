@@ -15,6 +15,7 @@ import {
   isExternalAllChatsGroup,
   isFinalOnlyOrigin,
   isGlobalRouterSurface,
+  isTicketActiveStatus,
   isTicketBoundToWorker,
   isTicketReusableStatus,
   normalizeCardMarkdown,
@@ -117,6 +118,35 @@ function isSameWorkerThread(
   );
 }
 
+function dedupeTicketsById(tickets: readonly SuperAgentTicket[]): SuperAgentTicket[] {
+  if (tickets.length <= 1) return [...tickets];
+  const seen = new Set<string>();
+  const unique: SuperAgentTicket[] = [];
+  for (const ticket of tickets) {
+    if (seen.has(ticket.ticketId)) continue;
+    seen.add(ticket.ticketId);
+    unique.push(ticket);
+  }
+  return unique;
+}
+
+function normalizeInlineLimit(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return SUPERAGENT_LIMITS.defaultInlineTickets;
+  }
+  const floored = Math.floor(raw);
+  if (floored < SUPERAGENT_LIMITS.minInlineTickets) return SUPERAGENT_LIMITS.minInlineTickets;
+  if (floored > SUPERAGENT_LIMITS.maxInlineTickets) return SUPERAGENT_LIMITS.maxInlineTickets;
+  return floored;
+}
+
+function normalizeStickyWindowMs(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return 0;
+  }
+  return Math.min(Math.floor(raw), SUPERAGENT_LIMITS.maxStickyWindowMs);
+}
+
 /**
  * 纯函数：决定一条入站消息走哪条 Super-Agent 路径。
  */
@@ -131,7 +161,7 @@ export function decideSuperAgentInboundRoute(input: {
   if (message.isSlashCommand) return { kind: 'bypass_command' };
 
   const existing = lookup.getRoutingEvent(message.routerAppId, message.messageId);
-  if (existing && existing.status !== 'failed') {
+  if (existing && existing.routerAppId === message.routerAppId && existing.status !== 'failed') {
     return { kind: 'duplicate', event: existing };
   }
 
@@ -140,12 +170,19 @@ export function decideSuperAgentInboundRoute(input: {
     dmOpen: message.dmOpen === true,
   });
 
-  // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效；支持 done 自动重开，仅拒收人工 closed）
+  // F1: 显式工单标签 `#T-12 ...`（仅在全局入口面生效；支持 done 自动重开，仅拒收人工 closed；
+  // 排除 Worker 自身所在线程避免自回环）
   if (onGlobalSurface) {
     const tagged = parseExplicitTicketTag(message.text);
     if (tagged) {
       const ticket = lookup.getTicket(message.routerAppId, tagged.ticketId);
-      if (ticket && isTicketReusableStatus(ticket.status) && isTicketBoundToWorker(ticket)) {
+      if (
+        ticket
+        && ticket.routerAppId === message.routerAppId
+        && isTicketReusableStatus(ticket.status)
+        && isTicketBoundToWorker(ticket)
+        && !isSameWorkerThread(ticket, message.routerAppId, message.chatId, message.rootId, message.routingScope)
+      ) {
         return {
           kind: 'passthrough',
           reason: 'explicit_tag',
@@ -166,9 +203,16 @@ export function decideSuperAgentInboundRoute(input: {
     for (const refId of anchorCandidates) {
       if (seen.has(refId)) continue;
       seen.add(refId);
-      const matched = lookup
-        .findTicketsBySubscription(message.routerAppId, 'anchor_msg', message.chatId, refId)
-        .filter(t => isTicketReusableStatus(t.status) && isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
+      const matched = dedupeTicketsById(
+        lookup
+          .findTicketsBySubscription(message.routerAppId, 'anchor_msg', message.chatId, refId)
+          .filter(
+            t => t.routerAppId === message.routerAppId
+              && isTicketReusableStatus(t.status)
+              && isTicketBoundToWorker(t)
+              && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope),
+          ),
+      );
       if (matched.length > 0) {
         return {
           kind: 'passthrough',
@@ -181,15 +225,22 @@ export function decideSuperAgentInboundRoute(input: {
     }
   }
 
-  // F3 在普通关联群保留订阅直通；但 excluded、all_chats 外部群和开放 DM 必须与
-  // F1/F2 共用同一 Owner/入口面闸，不能借 rootId 绕开 not_surface。
-  const subscriptionNeedsSurface = config.excludedChatIds?.includes(message.chatId) === true
+  // F3 在普通关联群保留订阅直通；但 excluded、all_chats 外部群和所有私聊（含 includeDm: false 与 dmOpen）
+  // 必须与 F1/F2 共用同一 Owner/入口面闸，不能借 rootId 绕开 not_surface。
+  const subscriptionNeedsSurface = (Array.isArray(config.excludedChatIds) && config.excludedChatIds.includes(message.chatId))
     || isExternalAllChatsGroup(config, message.chatId, message.chatType)
-    || (message.chatType === 'p2p' && message.dmOpen === true);
+    || message.chatType === 'p2p';
   if (message.rootId && (!subscriptionNeedsSurface || onGlobalSurface)) {
-    const subscribed = lookup
-      .findTicketsBySubscription(message.routerAppId, 'thread', message.chatId, message.rootId)
-      .filter(t => isTicketReusableStatus(t.status) && isTicketBoundToWorker(t) && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope));
+    const subscribed = dedupeTicketsById(
+      lookup
+        .findTicketsBySubscription(message.routerAppId, 'thread', message.chatId, message.rootId)
+        .filter(
+          t => t.routerAppId === message.routerAppId
+            && isTicketReusableStatus(t.status)
+            && isTicketBoundToWorker(t)
+            && !isSameWorkerThread(t, message.routerAppId, message.chatId, message.rootId, message.routingScope),
+        ),
+    );
     if (subscribed.length > 0) {
       return {
         kind: 'passthrough',
@@ -203,19 +254,36 @@ export function decideSuperAgentInboundRoute(input: {
 
   if (!onGlobalSurface) return { kind: 'not_surface' };
 
-  const inlineLimit = config.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets;
-  const activeTickets = lookup.listActiveTickets(message.routerAppId, inlineLimit);
+  const inlineLimit = normalizeInlineLimit(config.maxInlineTickets);
+  const activeTickets = dedupeTicketsById(
+    lookup
+      .listActiveTickets(message.routerAppId, inlineLimit)
+      .filter(t => t.routerAppId === message.routerAppId),
+  );
 
   // F4: 可选单活跃工单粘性窗口（默认 0 关闭）
-  const stickyWindowMs = config.stickySingleActiveWindowMs ?? 0;
+  const stickyWindowMs = normalizeStickyWindowMs(config.stickySingleActiveWindowMs);
   // 唯一性判定不能被 Router 注入上限截断：maxInlineTickets=1 时仍要读取第二条。
   const stickyCandidates = stickyWindowMs > 0
-    ? lookup.listActiveTickets(message.routerAppId, 2)
+    ? dedupeTicketsById(
+        lookup
+          .listActiveTickets(message.routerAppId, 2)
+          .filter(t => t.routerAppId === message.routerAppId),
+      )
     : activeTickets;
   if (stickyWindowMs > 0 && stickyCandidates.length === 1) {
-    const only = stickyCandidates[0];
+    const only = stickyCandidates[0]!;
     const now = message.now ?? Date.now();
-    if (isTicketBoundToWorker(only) && now - only.lastRoutedAt <= stickyWindowMs) {
+    if (
+      only.routerAppId === message.routerAppId
+      && isTicketActiveStatus(only.status)
+      && isTicketBoundToWorker(only)
+      && !isSameWorkerThread(only, message.routerAppId, message.chatId, message.rootId, message.routingScope)
+      && Number.isFinite(now)
+      && Number.isFinite(only.lastRoutedAt)
+      && now >= only.lastRoutedAt
+      && now - only.lastRoutedAt <= stickyWindowMs
+    ) {
       return {
         kind: 'passthrough',
         reason: 'sticky_single_active',
@@ -230,8 +298,76 @@ export function decideSuperAgentInboundRoute(input: {
   return { kind: 'router_eval', activeTickets };
 }
 
+const CONTROL_TAG_RE = /<\/?\s*botmux_superagent_(?:router|worker)(?:\s[^>]*)?>/gi;
+const INVALID_LINK_ID_RE = /[\s\u0000-\u001f\u007f\u2028\u2029]/;
+
+function neutralizeControlPlaneTags(text: string): string {
+  return text.replace(CONTROL_TAG_RE, match => match.replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+}
+
 function escapeInline(text: string): string {
-  return text.replace(/[\r\n|]+/g, ' ').trim();
+  const cleaned = text
+    .replace(/[\r\n\u2028\u2029|]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]+/g, '')
+    .trim();
+  return neutralizeControlPlaneTags(cleaned);
+}
+
+function sanitizeRouterPrompt(text: string): string {
+  const cleaned = text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, '');
+  return neutralizeControlPlaneTags(cleaned);
+}
+
+function sanitizeSingleLine(value: string): string {
+  return value
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]+/g, '')
+    .trim();
+}
+
+function escapeDoubleQuotedShellArg(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, '')
+    .replace(/[\\"$`]/g, '\\$&');
+}
+
+function sanitizeCliToken(value: string): string {
+  return value.replace(/[\s\u0000-\u001f\u007f\u2028\u2029`$;&|"'\\()<>]+/g, '');
+}
+
+function safeInlineSlice(text: string, max: number): string {
+  if (max <= 0) return '';
+  if (text.length <= max) return text;
+  let cut = max;
+  const last = text.charCodeAt(cut - 1);
+  const next = text.charCodeAt(cut);
+  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    cut -= 1;
+  }
+  return text.slice(0, cut);
+}
+
+function isSafeLinkId(value: string | undefined): value is string {
+  return typeof value === 'string' && value.length > 0 && !INVALID_LINK_ID_RE.test(value);
+}
+
+function encodeMarkdownLinkUrl(url: string): string {
+  return url.replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
+function formatSenderLabel(
+  senderName: string | undefined,
+  senderId: string | undefined,
+  fallback: string,
+): string {
+  const cleanName = senderName ? sanitizeSingleLine(senderName) : '';
+  const cleanId = senderId ? sanitizeSingleLine(senderId) : '';
+  if (cleanName) {
+    return cleanId ? `${cleanName} (${cleanId})` : cleanName;
+  }
+  return cleanId || fallback;
 }
 
 /**
@@ -248,12 +384,14 @@ export function renderSuperAgentRouterContextBlock(input: {
   const { activeTickets, recentDoneTickets = [], config, currentChatId, homeChatId } = input;
   const unified = config.routerSessionMode !== 'per_chat';
   const finalOnly = isFinalOnlyOrigin(config, currentChatId);
+  const safeCurrentChatId = escapeInline(currentChatId);
+  const safeHomeChatId = escapeInline(homeChatId ?? currentChatId);
   const lines: string[] = [
     '<botmux_superagent_router>',
     '你是当前用户的全局 Super-Agent 路由中枢（Control Plane）。职责是理解意图、维护全局任务脉络、将具体执行路由到隔离的子订阅 Agent Thread，而不是在当前全局会话里亲自执行长耗时代码修改或阻塞任务。',
     ...(unified
       ? [
-          `当前运行在**全局唯一 Router 会话**模式（主会话：${homeChatId ?? currentChatId}）：来自私聊、白名单群及任意外部群（Owner 发起）的消息都会汇聚到本会话统一保持连贯记忆。收到标注了「来源会话：oc_xxx」的跨群汇聚消息时：`,
+          `当前运行在**全局唯一 Router 会话**模式（主会话：${safeHomeChatId}）：来自私聊、白名单群及任意外部群（Owner 发起）的消息都会汇聚到本会话统一保持连贯记忆。收到标注了「来源会话：oc_xxx」的跨群汇聚消息时：`,
           finalOnly
             ? '- 路由或新建子工单请附带 `--origin-chat <来源会话>`；当前入口只向私聊发送经你整理的关键状态、可用结果和必要决定/授权，宿主不会在私聊发送路由回执卡或原始 Worker 回传，内部完成事件会注入本会话等待你汇总。'
             : '- 路由或新建子工单请附带 `--origin-chat <来源会话>`（如省略则默认按最近一条来源会话原路回发），让回执卡和后续子 Worker `relay` 都精准回到用户说话的原群；',
@@ -278,13 +416,13 @@ export function renderSuperAgentRouterContextBlock(input: {
   ];
 
   if (config.defaultWorkerChatId) {
-    lines.push(`默认子 Thread 承载群：${config.defaultWorkerChatId}（当前全局入口：${currentChatId}）。`);
+    lines.push(`默认子 Thread 承载群：${escapeInline(config.defaultWorkerChatId)}（当前全局入口：${safeCurrentChatId}）。`);
   }
   if (config.defaultWorkerAppId) {
-    lines.push(`默认执行 Worker Bot：${config.defaultWorkerAppId}。`);
+    lines.push(`默认执行 Worker Bot：${escapeInline(config.defaultWorkerAppId)}。`);
   }
   if (config.routerPrompt) {
-    lines.push('', '用户附加路由规则：', config.routerPrompt);
+    lines.push('', '用户附加路由规则：', sanitizeRouterPrompt(config.routerPrompt));
   }
   if (finalOnly) {
     lines.push(
@@ -304,10 +442,10 @@ export function renderSuperAgentRouterContextBlock(input: {
     lines.push('|---|---|---|---|---|');
     for (const t of activeTickets) {
       const workerRef = t.workerThreadRoot
-        ? `${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`
+        ? escapeInline(`${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`)
         : '未绑定';
-      const summary = t.summary ? escapeInline(t.summary).slice(0, 80) : '-';
-      lines.push(`| ${t.ticketId} | ${t.status} | ${escapeInline(t.title)} | ${workerRef} | ${summary} |`);
+      const summary = t.summary ? safeInlineSlice(escapeInline(t.summary), 80) : '-';
+      lines.push(`| ${escapeInline(t.ticketId)} | ${escapeInline(t.status)} | ${escapeInline(t.title)} | ${workerRef} | ${summary} |`);
     }
   }
   if (recentDoneTickets.length > 0) {
@@ -317,10 +455,10 @@ export function renderSuperAgentRouterContextBlock(input: {
     lines.push('|---|---|---|---|---|');
     for (const t of recentDoneTickets) {
       const workerRef = t.workerThreadRoot
-        ? `${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`
+        ? escapeInline(`${t.workerAppId ?? 'self'}:${t.workerThreadRoot}`)
         : '未绑定';
-      const summary = t.summary ? escapeInline(t.summary).slice(0, 80) : '-';
-      lines.push(`| ${t.ticketId} | ${t.status} | ${escapeInline(t.title)} | ${workerRef} | ${summary} |`);
+      const summary = t.summary ? safeInlineSlice(escapeInline(t.summary), 80) : '-';
+      lines.push(`| ${escapeInline(t.ticketId)} | ${escapeInline(t.status)} | ${escapeInline(t.title)} | ${workerRef} | ${summary} |`);
     }
   }
   lines.push('</botmux_superagent_router>');
@@ -332,14 +470,16 @@ export function renderSuperAgentRouterContextBlock(input: {
  * 让 Worker 知道自己承载的 Ticket，何时通过 `relay` 回传全局入口，何时通过 `handback` 退回 Router。
  */
 export function renderSuperAgentWorkerContextBlock(ticket: SuperAgentTicket): string {
+  const safeTicketId = escapeInline(ticket.ticketId);
+  const safeTicketToken = sanitizeCliToken(ticket.ticketId);
   return [
     '<botmux_superagent_worker>',
-    `当前子线程已绑定全局 Super-Agent 工单 **${ticket.ticketId}**（标题：${escapeInline(ticket.title)}，来源全局入口：${ticket.originChatId}）。`,
+    `当前子线程已绑定全局 Super-Agent 工单 **${safeTicketId}**（标题：${escapeInline(ticket.title)}，来源全局入口：${escapeInline(ticket.originChatId)}）。`,
     '- 阶段关键结果、最终交付或需要用户拍板时，请执行：',
-    `  \`botmux superagent relay --ticket ${ticket.ticketId} --status completed|blocked|in_progress "<给用户的精炼进展或结论>"\``,
+    `  \`botmux superagent relay --ticket ${safeTicketToken} --status completed|blocked|in_progress "<给用户的精炼进展或结论>"\``,
     '  （宿主会自动回传到全局入口、登记引用直通锚点，并在本子话题内镜像展示完整回传卡片；无需在子话题再手工重复粘贴一遍长正文。）',
     '- 若收到一条程序直通进来的用户消息，经判断**明显不属于本工单范围**，请不要硬做，执行：',
-    `  \`botmux superagent handback --ticket ${ticket.ticketId} --reason "<越界原因>" --message "<原消息>"\``,
+    `  \`botmux superagent handback --ticket ${safeTicketToken} --reason "<越界原因>" --message "<原消息>"\``,
     '  交由全局 Router 重新分派。',
     '</botmux_superagent_worker>',
   ].join('\n');
@@ -356,27 +496,36 @@ export function formatPassthroughWorkerPrompt(input: {
   text: string;
   attachmentsBlock?: string;
 }): string {
-  const who = input.senderName
-    ? `${input.senderName}${input.senderOpenId ? ` (${input.senderOpenId})` : ''}`
-    : (input.senderOpenId ?? '用户');
-  const reasonLabel: Record<SuperAgentPassthroughReason, string> = {
-    explicit_tag: '显式工单标签直通',
-    quote_anchor: '引用全局回执直通',
-    subscribed_thread: '订阅线程直通',
-    sticky_single_active: '单活跃工单粘性直通',
-  };
+  const who = formatSenderLabel(input.senderName, input.senderOpenId, '用户');
+  const reasonLabel: Record<SuperAgentPassthroughReason, string> = Object.assign(
+    Object.create(null) as Record<SuperAgentPassthroughReason, string>,
+    {
+      explicit_tag: '显式工单标签直通',
+      quote_anchor: '引用全局回执直通',
+      subscribed_thread: '订阅线程直通',
+      sticky_single_active: '单活跃工单粘性直通',
+    },
+  );
+  const resolvedReason = Object.hasOwn(reasonLabel, input.reason)
+    ? reasonLabel[input.reason]
+    : '未知直通路径';
+  const safeTicketId = sanitizeSingleLine(input.ticket.ticketId);
+  const safeTicketToken = sanitizeCliToken(input.ticket.ticketId);
+  const safeSourceChatId = sanitizeSingleLine(input.sourceChatId);
+  const safeSourceMessageId = sanitizeSingleLine(input.sourceMessageId);
+  const safeSourceMessageToken = sanitizeCliToken(input.sourceMessageId);
   const crossChatHint = input.ticket.workerChatId && input.ticket.workerChatId !== input.sourceChatId
-    ? `注意：该消息来自另一会话（${input.sourceChatId}）的程序直通，未经全局 Router 润色；若原话含省略或跨群指代，先结合本工单上下文理解，仍不明确时再通过 \`botmux superagent relay --ticket ${input.ticket.ticketId} --status blocked\` 简短确认，切勿盲猜。`
+    ? `注意：该消息来自另一会话（${safeSourceChatId}）的程序直通，未经全局 Router 润色；若原话含省略或跨群指代，先结合本工单上下文理解，仍不明确时再通过 \`botmux superagent relay --ticket ${safeTicketToken} --status blocked\` 简短确认，切勿盲猜。`
     : '注意：该消息为程序直通，请结合本工单已有上下文直接承接。';
   return [
-    `[Super-Agent 直通消息 | 工单 ${input.ticket.ticketId} | 路径：${reasonLabel[input.reason]}]`,
-    `发送人：${who} | 来源会话：${input.sourceChatId} | 消息ID：${input.sourceMessageId}`,
+    `[Super-Agent 直通消息 | 工单 ${safeTicketId} | 路径：${resolvedReason}]`,
+    `发送人：${who} | 来源会话：${safeSourceChatId} | 消息ID：${safeSourceMessageId}`,
     '',
     input.text,
     ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     crossChatHint,
-    `（如该消息超出 ${input.ticket.ticketId} 范围，请运行 \`botmux superagent handback --ticket ${input.ticket.ticketId} --source-message-id ${input.sourceMessageId} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${input.ticket.ticketId} --status completed "<结论>"\` 回传全局入口。）`,
+    `（如该消息超出 ${safeTicketId} 范围，请运行 \`botmux superagent handback --ticket ${safeTicketToken} --source-message-id ${safeSourceMessageToken} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${safeTicketToken} --status completed "<结论>"\` 回传全局入口。）`,
   ].join('\n');
 }
 
@@ -391,21 +540,23 @@ export function formatConvergedRouterPrompt(input: {
   homeChatId: string;
   attachmentsBlock?: string;
 }): string {
-  const who = input.senderName
-    ? `${input.senderName}${input.senderOpenId ? ` (${input.senderOpenId})` : ''}`
-    : (input.senderOpenId ?? 'Owner');
+  const who = formatSenderLabel(input.senderName, input.senderOpenId, 'Owner');
   const surfaceLabel = input.sourceChatType === 'p2p' ? '私聊' : '群聊';
+  const safeSourceChatId = sanitizeSingleLine(input.sourceChatId);
+  const safeSourceChatToken = sanitizeCliToken(input.sourceChatId);
+  const safeSourceMessageId = sanitizeSingleLine(input.sourceMessageId);
+  const safeHomeChatId = sanitizeSingleLine(input.homeChatId);
   return [
     `[Super-Agent 跨群汇聚消息 | 统一全局 Router]`,
-    `来源会话：${input.sourceChatId}（${surfaceLabel}） | 来源消息 ID：${input.sourceMessageId} | 发送人：${who}`,
+    `来源会话：${safeSourceChatId}（${surfaceLabel}） | 来源消息 ID：${safeSourceMessageId} | 发送人：${who}`,
     '',
     input.text,
     ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
-    `原路回发指引（当前主会话为 ${input.homeChatId}，本条消息来自 ${input.sourceChatId}）：`,
-    `- 路由或新建子任务：运行 \`botmux superagent route --new --origin-chat ${input.sourceChatId} --title "<短标题>" --brief "<结合全局记忆补全后的清晰简报>"\`（或 \`--ticket <T-N> --origin-chat ${input.sourceChatId} --message ...\`），回执卡与后续子 Worker 结论都会自动发回 ${input.sourceChatId}。`,
+    `原路回发指引（当前主会话为 ${safeHomeChatId}，本条消息来自 ${safeSourceChatId}）：`,
+    `- 路由或新建子任务：运行 \`botmux superagent route --new --origin-chat ${safeSourceChatToken} --title "<短标题>" --brief "<结合全局记忆补全后的清晰简报>"\`（或 \`--ticket <T-N> --origin-chat ${safeSourceChatToken} --message ...\`），回执卡与后续子 Worker 结论都会自动发回 ${safeSourceChatId}。`,
     ...(input.attachmentsBlock ? ['- 如上述 `<attachments>` 包含本机图片/文件路径，派发给子 Worker 时请在 `--brief` / `--message` 中附带对应绝对路径，方便子 Worker 直接读取。'] : []),
-    `- 若只需直接回复（无需建单）：请运行 \`botmux send --chat-id ${input.sourceChatId} --response-kind final --no-mention ...\` 把回答发回 ${input.sourceChatId}。`,
+    `- 若只需直接回复（无需建单）：请运行 \`botmux send --chat-id ${safeSourceChatToken} --response-kind final --no-mention ...\` 把回答发回 ${safeSourceChatId}。`,
   ].join('\n');
 }
 
@@ -420,19 +571,24 @@ export function formatExternalInboundRouterPrompt(input: {
   text: string;
   attachmentsBlock?: string;
 }): string {
-  const who = input.senderName
-    ? `${input.senderName}${input.senderId ? ` (${input.senderId})` : ''}`
-    : (input.senderId ?? '外部用户');
+  const who = formatSenderLabel(input.senderName, input.senderId, '外部用户');
+  const safeRequestId = sanitizeSingleLine(input.requestId);
+  const safeExternalChatId = sanitizeSingleLine(input.externalChatId);
+  const safeExternalThreadId = sanitizeSingleLine(input.externalThreadId);
+  const safeExternalMessageId = input.externalMessageId ? sanitizeSingleLine(input.externalMessageId) : '';
+  const argExternalChat = escapeDoubleQuotedShellArg(input.externalChatId);
+  const argExternalThread = escapeDoubleQuotedShellArg(input.externalThreadId);
+  const argRequestId = escapeDoubleQuotedShellArg(input.requestId);
   return [
-    `[Super-Agent 外部渠道入站 | requestId: ${input.requestId}]`,
-    `外部会话：${input.externalChatId} | 外部话题：${input.externalThreadId}${input.externalMessageId ? ` | 消息ID：${input.externalMessageId}` : ''} | 发送人：${who}`,
+    `[Super-Agent 外部渠道入站 | requestId: ${safeRequestId}]`,
+    `外部会话：${safeExternalChatId} | 外部话题：${safeExternalThreadId}${safeExternalMessageId ? ` | 消息ID：${safeExternalMessageId}` : ''} | 发送人：${who}`,
     '',
     input.text,
     ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     '处理指引（外部调用方正在等待本次 requestId 的最终答复）：',
-    `- 需要派发子任务（推荐）：运行 \`botmux superagent route --new --title "<短标题>" --brief "<补全上下文后的清晰任务简报>" --external-chat "${input.externalChatId}" --external-ref "${input.externalThreadId}" --external-request "${input.requestId}"\`（或追问已有工单加 \`--ticket <T-N> --message ...\`）。系统会自动登记 \`external\` 订阅（后续同话题追问零成本直通），并在子 Worker 回传（relay 或回合结束自动同步）时把答复自动交付给该外部请求。`,
-    `- 若只需直接回复（无需建单）：运行 \`botmux superagent external-reply --request "${input.requestId}" "<完整回复正文>"\` 立即向外部调用方交付结果。`,
+    `- 需要派发子任务（推荐）：运行 \`botmux superagent route --new --title "<短标题>" --brief "<补全上下文后的清晰任务简报>" --external-chat "${argExternalChat}" --external-ref "${argExternalThread}" --external-request "${argRequestId}"\`（或追问已有工单加 \`--ticket <T-N> --message ...\`）。系统会自动登记 \`external\` 订阅（后续同话题追问零成本直通），并在子 Worker 回传（relay 或回合结束自动同步）时把答复自动交付给该外部请求。`,
+    `- 若只需直接回复（无需建单）：运行 \`botmux superagent external-reply --request "${argRequestId}" "<完整回复正文>"\` 立即向外部调用方交付结果。`,
   ].join('\n');
 }
 
@@ -452,17 +608,25 @@ export function formatInternalCompletionRouterPrompt(input: {
 }): string {
   const deliveryMode = input.autoRelay === true ? 'host_auto' : 'worker_explicit';
   const staleLabel = input.stale === true ? 'true（较早回合）' : 'false';
-  const statusLabel = input.status ?? '(未指定)';
+  const statusLabel = input.status ? sanitizeSingleLine(input.status) : '(未指定)';
+  const safeTicketId = sanitizeSingleLine(input.ticket.ticketId);
+  const safeOriginChatId = sanitizeSingleLine(input.originChatId);
+  const safeOriginChatToken = sanitizeCliToken(input.originChatId);
+  const safeTicketStatus = sanitizeSingleLine(input.ticket.status);
+  const safeWorkerAppId = sanitizeSingleLine(input.workerAppId ?? input.ticket.workerAppId ?? 'self');
+  const safeWorkerChatId = sanitizeSingleLine(input.workerChatId ?? input.ticket.workerChatId ?? '-');
+  const safeWorkerThreadRoot = sanitizeSingleLine(input.workerThreadRoot ?? input.ticket.workerThreadRoot ?? '-');
+  const safeWorkerTurnId = sanitizeSingleLine(input.workerTurnId ?? '-');
   const lines = [
-    `[Super-Agent 内部完成事件 | 工单 ${input.ticket.ticketId} | relay=${statusLabel}]`,
-    `originChatId: ${input.originChatId}`,
-    `ticketId: ${input.ticket.ticketId}`,
+    `[Super-Agent 内部完成事件 | 工单 ${safeTicketId} | relay=${statusLabel}]`,
+    `originChatId: ${safeOriginChatId}`,
+    `ticketId: ${safeTicketId}`,
     `ticketTitle: ${escapeInline(input.ticket.title)}`,
-    `ticketStatus: ${input.ticket.status}`,
-    `workerAppId: ${input.workerAppId ?? input.ticket.workerAppId ?? 'self'}`,
-    `workerChatId: ${input.workerChatId ?? input.ticket.workerChatId ?? '-'}`,
-    `workerThreadRoot: ${input.workerThreadRoot ?? input.ticket.workerThreadRoot ?? '-'}`,
-    `workerTurnId: ${input.workerTurnId ?? '-'}`,
+    `ticketStatus: ${safeTicketStatus}`,
+    `workerAppId: ${safeWorkerAppId}`,
+    `workerChatId: ${safeWorkerChatId}`,
+    `workerThreadRoot: ${safeWorkerThreadRoot}`,
+    `workerTurnId: ${safeWorkerTurnId}`,
     `deliveryMode: ${deliveryMode}`,
     `staleTurn: ${staleLabel}`,
     '',
@@ -471,7 +635,7 @@ export function formatInternalCompletionRouterPrompt(input: {
     '',
     '处理要求：',
     '- 这是内部完成事件，不是用户消息；禁止把本段正文或回传卡片直接转发/relay 到来源私聊。',
-    `- 交付对象是来源会话 ${input.originChatId}：若当前会话不是它，用 \`botmux send --chat-id ${input.originChatId} --response-kind final --no-mention ...\` 交付；否则用正常 final 发送。`,
+    `- 交付对象是来源会话 ${safeOriginChatId}：若当前会话不是它，用 \`botmux send --chat-id ${safeOriginChatToken} --response-kind final --no-mention ...\` 交付；否则用正常 final 发送。`,
     '- 何时交付：显式 completed/blocked/failed 必须整理后交付；宿主自动同步（含 in_progress 标记）是 Worker 本轮最终答复，通常应汇总为关键状态或可用结果交付；纯中间进展或重复无变化进度保持静默并最终只输出 `BOTMUX_NOTHING_TO_SEND`。',
     '- staleTurn=true 只作较早回合留痕，不得当作当前最终结论；若已有更新结论或无需补充，保持静默（输出 `BOTMUX_NOTHING_TO_SEND`）。',
     ...(input.correction === true
@@ -497,20 +661,25 @@ export function formatHandbackRouterPrompt(input: {
   sourceMessageId: string;
   activeTickets: readonly SuperAgentTicket[];
 }): string {
+  const safeTicketId = sanitizeSingleLine(input.ticket.ticketId);
+  const safeOriginChatId = sanitizeSingleLine(input.ticket.originChatId);
+  const safeOriginChatToken = sanitizeCliToken(input.ticket.originChatId);
+  const safeSourceMessageId = sanitizeSingleLine(input.sourceMessageId);
+  const safeReason = sanitizeSingleLine(input.reason);
   const lines = [
-    `[Super-Agent Handback 退回重路由 | 原工单 ${input.ticket.ticketId}（${escapeInline(input.ticket.title)}）]`,
-    `来源会话：${input.ticket.originChatId} | 来源消息 ID：${input.sourceMessageId}`,
-    `Worker 退回原因：${input.reason}`,
+    `[Super-Agent Handback 退回重路由 | 原工单 ${safeTicketId}（${escapeInline(input.ticket.title)}）]`,
+    `来源会话：${safeOriginChatId} | 来源消息 ID：${safeSourceMessageId}`,
+    `Worker 退回原因：${safeReason}`,
     '',
     '用户原始消息：',
     input.originalMessage,
     '',
-    `请根据当前活跃工单重新决策：调用 \`botmux superagent route --ticket <其他T-N> --origin-chat ${input.ticket.originChatId} --message ...\` 改派，或 \`botmux superagent route --new --origin-chat ${input.ticket.originChatId} --title ... --brief ...\` 新建子工单，或直接答复用户。`,
+    `请根据当前活跃工单重新决策：调用 \`botmux superagent route --ticket <其他T-N> --origin-chat ${safeOriginChatToken} --message ...\` 改派，或 \`botmux superagent route --new --origin-chat ${safeOriginChatToken} --title ... --brief ...\` 新建子工单，或直接答复用户。`,
   ];
   if (input.activeTickets.length > 0) {
     lines.push('', '当前活跃工单：');
     for (const t of input.activeTickets) {
-      lines.push(`- ${t.ticketId} [${t.status}] ${escapeInline(t.title)}`);
+      lines.push(`- ${sanitizeSingleLine(t.ticketId)} [${sanitizeSingleLine(t.status)}] ${escapeInline(t.title)}`);
     }
   }
   return lines.join('\n');
@@ -521,15 +690,16 @@ export function buildSuperAgentThreadJumpMarkdown(
   brand: Brand = 'feishu',
   opts?: { createdGroup?: boolean },
 ): string {
-  if (!ticket.workerChatId) return '';
-  if (ticket.workerThreadId) {
-    return `[🔗 打开子话题](${threadAppLink(ticket.workerChatId, ticket.workerThreadId, brand)})`;
+  if (!isSafeLinkId(ticket.workerChatId)) return '';
+  if (ticket.workerThreadId !== undefined && ticket.workerThreadId !== '') {
+    if (!isSafeLinkId(ticket.workerThreadId)) return '';
+    return `[🔗 打开子话题](${encodeMarkdownLinkUrl(threadAppLink(ticket.workerChatId, ticket.workerThreadId, brand))})`;
   }
   if (opts?.createdGroup) {
-    return `[🔗 进入新群跟进](${chatAppLink(ticket.workerChatId, brand)})`;
+    return `[🔗 进入新群跟进](${encodeMarkdownLinkUrl(chatAppLink(ticket.workerChatId, brand))})`;
   }
   if (ticket.workerChatId !== ticket.originChatId) {
-    return `[🔗 打开子任务群](${chatAppLink(ticket.workerChatId, brand)})`;
+    return `[🔗 打开子任务群](${encodeMarkdownLinkUrl(chatAppLink(ticket.workerChatId, brand))})`;
   }
   return '';
 }
@@ -545,6 +715,8 @@ export function buildSuperAgentReceiptCard(input: {
   adoptedLabel?: string;
 }): string {
   const { ticket, mode, brief, brand = 'feishu', createdGroup = false, groupName, adoptedLabel } = input;
+  const safeTicketId = escapeInline(ticket.ticketId);
+  const safeTitle = escapeInline(ticket.title);
   const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand, { createdGroup });
   const titlePrefix = mode === 'new'
     ? (createdGroup ? '🆕 已新建跟进群' : '🧵 已创建子线程')
@@ -553,22 +725,22 @@ export function buildSuperAgentReceiptCard(input: {
       : '↪ 已路由至子线程';
   const headline = mode === 'new'
     ? (createdGroup
-        ? `已新建专属跟进群「${escapeInline(groupName || ticket.title)}」并派发任务：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`
-        : `已将任务派发给隔离的子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`)
+        ? `已新建专属跟进群「${escapeInline(groupName || ticket.title)}」并派发任务：**${safeTicketId} · ${safeTitle}**`
+        : `已将任务派发给隔离的子订阅 Agent Thread：**${safeTicketId} · ${safeTitle}**`)
     : mode === 'adopt'
-      ? `已中途桥接至已有工作会话${adoptedLabel ? `（${escapeInline(adoptedLabel)}）` : ''}：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`
-      : `已将追问转发给子订阅 Agent Thread：**${ticket.ticketId} · ${escapeInline(ticket.title)}**`;
+      ? `已中途桥接至已有工作会话${adoptedLabel ? `（${escapeInline(adoptedLabel)}）` : ''}：**${safeTicketId} · ${safeTitle}**`
+      : `已将追问转发给子订阅 Agent Thread：**${safeTicketId} · ${safeTitle}**`;
   const bodyLines = [
     headline,
-    ...(brief ? [`> ${escapeInline(brief).slice(0, 180)}`] : []),
+    ...(brief ? [`> ${safeInlineSlice(escapeInline(brief), 180)}`] : []),
     ...(jumpLink ? [`${jumpLink}`] : []),
-    `<font color='grey'>直接**引用本卡片**或发送 #${ticket.ticketId} ... 即可零延迟直通该子线程</font>`,
+    `<font color='grey'>直接**引用本卡片**或发送 #${safeTicketId} ... 即可零延迟直通该子线程</font>`,
   ];
   return JSON.stringify({
     schema: '2.0',
     config: {},
     header: {
-      title: { tag: 'plain_text', content: `${titlePrefix} · ${ticket.ticketId}` },
+      title: { tag: 'plain_text', content: `${titlePrefix} · ${safeTicketId}` },
       template: 'blue',
     },
     body: {
@@ -589,6 +761,7 @@ export function buildSuperAgentRelayCard(input: {
   stale?: boolean;
 }): string {
   const { ticket, status, content: rawContent, brand = 'feishu', autoRelay = false, stale = false } = input;
+  const safeTicketId = escapeInline(ticket.ticketId);
   const content = normalizeCardMarkdown(rawContent);
   const isDone = !stale && (status === 'completed' || ticket.status === 'done');
   const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
@@ -600,8 +773,8 @@ export function buildSuperAgentRelayCard(input: {
     : (isDone ? '✅ 已完成' : isWarn ? '⏸ 需关注' : '🔄 进展更新');
   const jumpLink = buildSuperAgentThreadJumpMarkdown(ticket, brand);
   const hint = autoRelay
-    ? `宿主在子线程本轮结束后自动同步；直接引用本卡片或发送 #${ticket.ticketId} ... 可直通回该子线程`
-    : `直接引用本卡片或发送 #${ticket.ticketId} ... 可直通回该子线程`;
+    ? `宿主在子线程本轮结束后自动同步；直接引用本卡片或发送 #${safeTicketId} ... 可直通回该子线程`
+    : `直接引用本卡片或发送 #${safeTicketId} ... 可直通回该子线程`;
   const footerParts = [
     ...(jumpLink ? [jumpLink] : []),
     `<font color='grey'>${hint}</font>`,
@@ -610,7 +783,7 @@ export function buildSuperAgentRelayCard(input: {
     schema: '2.0',
     config: {},
     header: {
-      title: { tag: 'plain_text', content: `${badge} · ${ticket.ticketId} ${escapeInline(ticket.title)}` },
+      title: { tag: 'plain_text', content: `${badge} · ${safeTicketId} ${escapeInline(ticket.title)}` },
       template,
     },
     body: {
@@ -637,6 +810,9 @@ export function buildSuperAgentRelayMirrorCard(input: {
   lateAfterClose?: boolean;
 }): string {
   const { ticket, status, content: rawContent, globalMessageId, stale = false, internal = false, lateAfterClose = false } = input;
+  const safeTicketId = escapeInline(ticket.ticketId);
+  const safeOriginChatId = escapeInline(ticket.originChatId);
+  const safeGlobalMessageId = globalMessageId ? escapeInline(globalMessageId) : '-';
   const content = normalizeCardMarkdown(rawContent);
   const isDone = !stale && !lateAfterClose && (status === 'completed' || ticket.status === 'done');
   const isWarn = !stale && !lateAfterClose && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
@@ -651,10 +827,10 @@ export function buildSuperAgentRelayMirrorCard(input: {
       title: {
         tag: 'plain_text',
         content: lateAfterClose
-          ? `📝 迟到回传已留痕 · ${badge} · ${ticket.ticketId}`
+          ? `📝 迟到回传已留痕 · ${badge} · ${safeTicketId}`
           : internal
-            ? `📥 已内部同步给 Router · ${badge} · ${ticket.ticketId}`
-            : `📤 已回传主入口 · ${badge} · ${ticket.ticketId}`,
+            ? `📥 已内部同步给 Router · ${badge} · ${safeTicketId}`
+            : `📤 已回传主入口 · ${badge} · ${safeTicketId}`,
       },
       template,
     },
@@ -666,10 +842,10 @@ export function buildSuperAgentRelayMirrorCard(input: {
         {
           tag: 'markdown',
           content: lateAfterClose
-            ? `<font color='grey'>工单已人工关闭，结果仅保留历史记录；未注入 Router 完成事件，也未向来源会话 ${ticket.originChatId} 发卡</font>`
+            ? `<font color='grey'>工单已人工关闭，结果仅保留历史记录；未注入 Router 完成事件，也未向来源会话 ${safeOriginChatId} 发卡</font>`
             : internal
-              ? `<font color='grey'>已内部同步给全局 Router 汇总（来源会话 ${ticket.originChatId} 启用只交付最终结果，未展示回传卡片）；等待 Root 汇总后交付最终结果</font>`
-              : `<font color='grey'>已送达主入口 ${ticket.originChatId}（消息 ${globalMessageId ?? '-'}）；用户在主入口引用该卡片即可零延迟直通回本子话题</font>`,
+              ? `<font color='grey'>已内部同步给全局 Router 汇总（来源会话 ${safeOriginChatId} 启用只交付最终结果，未展示回传卡片）；等待 Root 汇总后交付最终结果</font>`
+              : `<font color='grey'>已送达主入口 ${safeOriginChatId}（消息 ${safeGlobalMessageId}）；用户在主入口引用该卡片即可零延迟直通回本子话题</font>`,
         },
       ],
     },
@@ -682,8 +858,8 @@ export function buildSuperAgentRelayMirrorCard(input: {
  * 字符上限（UTF-16 码元）不能直接换算成请求字节：中文每码元 3 字节、emoji 占 2 码元 4 字节，
  * 引号/反斜杠/换行还会经历卡片 JSON + 外层请求 JSON 两次转义。这里用仓库统一的
  * `turnReplyCardRequestBytes` 尺子（含序列化、转义、uuid/收件人包装）对真实卡片实测，
- * 超预算时按测得的字节密度下调字符上限并重跑结构截断，直到真实请求体达标。
- * 只在确实超限时收缩；返回的正文一定能让 renderCard 的请求体 ≤ maxBytes。
+ * 超预算时在 `[1, content.length]` 上做有界二分搜索，避免前缀高密度字符引发线性步进过冲清空，
+ * 且每轮仅测算 1 次。只在确实超限时收缩；返回的正文一定能让 renderCard 的请求体 ≤ maxBytes。
  */
 export function fitMarkdownToCardWire(input: {
   content: string;
@@ -692,24 +868,32 @@ export function fitMarkdownToCardWire(input: {
   uuid?: string;
   maxBytes?: number;
 }): string {
-  const maxBytes = input.maxBytes ?? TURN_REPLY_CARD_MAX_BYTES;
+  const rawMax = input.maxBytes;
+  const maxBytes = (rawMax === undefined || rawMax === Number.POSITIVE_INFINITY)
+    ? TURN_REPLY_CARD_MAX_BYTES
+    : rawMax;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return '';
+
   const wireBytes = (content: string): number =>
     turnReplyCardRequestBytes(input.renderCard(content), input.chatId, input.uuid);
   if (wireBytes(input.content) <= maxBytes) return input.content;
+  if (wireBytes('') > maxBytes) return '';
 
-  const wrapperBytes = wireBytes('');
-  const measuredBytes = wireBytes(input.content);
-  const density = Math.max(1, (measuredBytes - wrapperBytes) / Math.max(1, input.content.length));
-  let cap = Math.min(input.content.length, Math.floor((maxBytes - wrapperBytes) / density));
-  let candidate = input.content;
-  // cap 每轮严格下降；cap=0 时正文为空，只剩卡片骨架（远小于 30KB），必然收敛。
-  while (cap > 0) {
-    candidate = truncateMarkdown(input.content, cap);
-    if (wireBytes(candidate) <= maxBytes) return candidate;
-    const overflow = wireBytes(candidate) - maxBytes;
-    cap = Math.max(0, cap - Math.max(1, Math.ceil(overflow / Math.max(1, density))));
+  let lo = 1;
+  let hi = input.content.length;
+  let bestFit = '';
+  while (lo <= hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    const candidate = truncateMarkdown(input.content, mid);
+    const bytes = wireBytes(candidate);
+    if (bytes <= maxBytes) {
+      bestFit = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return '';
+  return bestFit;
 }
 
 export const SUPERAGENT_GUIDE_TEXT = `# botmux Super-Agent 使用指南
