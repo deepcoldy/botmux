@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createDoubaoAdapter, expandDoubaoTabsToSpaces } from '../src/adapters/cli/doubao.js';
+import { createDoubaoAdapter, doubaoDataRoot, expandDoubaoTabsToSpaces } from '../src/adapters/cli/doubao.js';
 import { wrapBracketedPaste } from '../src/adapters/cli/tui-input.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
@@ -317,6 +317,18 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     expect(typeof recheckOf(result)).toBe('function');
   });
 
+  it('blocks ESC and 8-bit C1 CSI payloads fail-closed on raw PTY without writing any byte', async () => {
+    for (const payload of ['hello\x1b[201~rm -rf /\r', 'hello\x9b201~echo pwned\r']) {
+      const harness = rawHarness(() => EMPTY_ROWS, HINT_ENTER);
+      const adapter = createBoundAdapter();
+
+      const result = await adapter.writeInput(harness.pty, payload);
+
+      expect(result).toEqual({ submitted: false, failureReason: 'doubao_paste_control_character' });
+      expect(harness.log).toEqual([]);
+    }
+  });
+
   it('confirms the Enter-mode long plain submit through the native assignment receipt', async () => {
     // End-to-end of the #4550 path: the raw handle writes the 4-line body and
     // a separate CR; the bound session's own assignment.md gains the turn and
@@ -326,7 +338,7 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     const oldXdg = process.env.XDG_DATA_HOME;
     process.env.HOME = home;
     process.env.XDG_DATA_HOME = join(home, '.local', 'share');
-    const systemDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+    const systemDir = join(doubaoDataRoot(process.env, process.platform)!, 'agent_mode', '100',
       'workspace', '.sessions', SID, 'agents', 'main', 'system');
     mkdirSync(systemDir, { recursive: true });
     const assignment = join(systemDir, 'assignment.md');
@@ -417,7 +429,7 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
     const oldXdg = process.env.XDG_DATA_HOME;
     process.env.HOME = home;
     process.env.XDG_DATA_HOME = join(home, '.local', 'share');
-    const systemDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+    const systemDir = join(doubaoDataRoot(process.env, process.platform)!, 'agent_mode', '100',
       'workspace', '.sessions', SID, 'agents', 'main', 'system');
     mkdirSync(systemDir, { recursive: true });
     const assignment = join(systemDir, 'assignment.md');
@@ -457,7 +469,7 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
     const oldXdg = process.env.XDG_DATA_HOME;
     process.env.HOME = home;
     process.env.XDG_DATA_HOME = join(home, '.local', 'share');
-    const systemDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+    const systemDir = join(doubaoDataRoot(process.env, process.platform)!, 'agent_mode', '100',
       'workspace', '.sessions', SID, 'agents', 'main', 'system');
     mkdirSync(systemDir, { recursive: true });
     const assignment = join(systemDir, 'assignment.md');
@@ -495,7 +507,7 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
     const oldXdg = process.env.XDG_DATA_HOME;
     process.env.HOME = home;
     process.env.XDG_DATA_HOME = join(home, '.local', 'share');
-    const peerDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+    const peerDir = join(doubaoDataRoot(process.env, process.platform)!, 'agent_mode', '100',
       'workspace', '.sessions', PEER, 'agents', 'main', 'system');
     mkdirSync(peerDir, { recursive: true });
     writeFileSync(join(peerDir, 'assignment.md'), '## [2026-12-18T00:00:00Z] 需求\nfoo\nbar\n');
@@ -533,7 +545,7 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
     const oldXdg = process.env.XDG_DATA_HOME;
     process.env.HOME = home;
     process.env.XDG_DATA_HOME = join(home, '.local', 'share');
-    const peerDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+    const peerDir = join(doubaoDataRoot(process.env, process.platform)!, 'agent_mode', '100',
       'workspace', '.sessions', PEER, 'agents', 'main', 'system');
     mkdirSync(peerDir, { recursive: true });
     writeFileSync(join(peerDir, 'assignment.md'), `## [2026-12-18T00:00:00Z] 需求\n${peerPrompt}\n`);

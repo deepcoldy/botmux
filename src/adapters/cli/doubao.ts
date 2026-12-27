@@ -435,6 +435,54 @@ async function awaitDoubaoComposerDraft(
   }
 }
 
+/** 7-bit ESC (`\x1b`) or 8-bit C1 controls (`\x80-\x9f`, notably CSI `\x9b`,
+ *  which closes bracketed paste via `\x9b201~` in VT220/xterm terminals). */
+const DOUBAO_PASTE_ESCAPE_CONTROL_RE = /[\x1b\x80-\x9f]/;
+
+/** True when `sessionId` definitively has no `assignment.md` on disk yet, as
+ *  opposed to an unreadable root/agents directory that could hide an existing
+ *  file with historical turns. */
+function isDoubaoAssignmentDefinitivelyAbsent(
+  sessionId: string,
+  dataRoot: string | undefined = doubaoDataRoot(),
+): boolean {
+  if (!dataRoot) return false;
+  const agentMode = join(dataRoot, 'agent_mode');
+  let accounts: string[];
+  try {
+    accounts = readdirSync(agentMode);
+  } catch (error) {
+    return isAbsentPathError(error);
+  }
+  for (const uid of accounts) {
+    const sessionsRoot = join(agentMode, uid, 'workspace', '.sessions');
+    try {
+      if (!statSync(sessionsRoot).isDirectory()) continue;
+    } catch (error) {
+      if (!isAbsentPathError(error)) return false;
+      continue;
+    }
+    const agentsDir = join(sessionsRoot, sessionId, 'agents');
+    let agents: string[];
+    try {
+      agents = readdirSync(agentsDir);
+    } catch (error) {
+      if (!isAbsentPathError(error)) return false;
+      continue;
+    }
+    for (const agent of agents) {
+      const assignment = join(agentsDir, agent, 'system', 'assignment.md');
+      try {
+        statSync(assignment);
+        return false;
+      } catch (error) {
+        if (!isAbsentPathError(error)) return false;
+      }
+    }
+  }
+  return true;
+}
+
 /** True when the session directory exists locally; undefined when no session
  *  root is readable (cannot tell — let the worker's secondary guard decide).
  *  A definite ENOENT/ENOTDIR on every root means "absent" (false); any other
@@ -637,14 +685,46 @@ function execDoubaoProbe(
   return new Promise(resolve => {
     let dir: string | undefined;
     let fd: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    let child: ReturnType<typeof spawn> | undefined;
+    const processGroup = process.platform !== 'win32';
+    const closeFd = () => {
+      if (fd === undefined) return;
+      const toClose = fd;
+      fd = undefined;
+      try { closeSync(toClose); } catch { /* Best-effort close. */ }
+    };
+    const clearTimer = () => {
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = undefined;
+    };
+    const cleanup = () => {
+      if (!dir) return;
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        dir = undefined;
+      } catch { /* Retry on child close if the platform still holds stdin. */ }
+    };
+    const terminateChild = () => {
+      if (!child) return;
+      // A launcher can leave descendants holding stdout/stderr after it exits.
+      // Retire only this probe's process group, and do not await pipe closure.
+      if (processGroup && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* May already be gone. */ }
+      }
+      try { child.kill('SIGKILL'); } catch { /* May already be gone. */ }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
     try {
       // Node's default subprocess stdin can be a socket, which the native CLI
       // rejects. These probes consume no input: give them a private readable
       // empty file, without changing stdin for interactive/task execution.
       dir = mkdtempSync(join(tmpdir(), 'botmux-doubao-probe-'));
       fd = openSync(join(dir, 'stdin'), 'wx+', 0o600);
-      const processGroup = process.platform !== 'win32';
-      const child = spawn(bin, [...args], {
+      child = spawn(bin, [...args], {
         timeout: timeoutMs,
         killSignal: 'SIGKILL',
         windowsHide: true,
@@ -652,25 +732,15 @@ function execDoubaoProbe(
         stdio: [fd, 'pipe', 'pipe'],
         env,
       });
-      closeSync(fd);
-      fd = undefined;
+      closeFd();
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let outBytes = 0;
       let errBytes = 0;
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const cleanup = () => {
-        if (!dir) return;
-        try {
-          rmSync(dir, { recursive: true, force: true });
-          dir = undefined;
-        } catch { /* Retry on child close if the platform still holds stdin. */ }
-      };
       const finish = (err: Error | null, discardOutput = false) => {
         if (settled) return;
         settled = true;
-        if (timer) clearTimeout(timer);
+        clearTimer();
         cleanup();
         resolve({
           err,
@@ -680,23 +750,16 @@ function execDoubaoProbe(
       };
       const stop = (err: Error) => {
         if (settled) return;
-        // A launcher can leave descendants holding stdout/stderr after it exits.
-        // Retire only this probe's process group, and do not await pipe closure.
-        if (processGroup && child.pid) {
-          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* May already be gone. */ }
-        }
-        try { child.kill('SIGKILL'); } catch { /* May already be gone. */ }
-        child.stdout?.destroy();
-        child.stderr?.destroy();
+        terminateChild();
         finish(err, true);
       };
-      child.stdout!.on('data', (chunk: Buffer) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
         if (settled) return;
         outBytes += chunk.length;
         if (outBytes > maxBuffer) stop(new Error('Doubao probe stdout exceeds maxBuffer'));
         else stdout.push(chunk);
       });
-      child.stderr!.on('data', (chunk: Buffer) => {
+      child.stderr?.on('data', (chunk: Buffer) => {
         if (settled) return;
         errBytes += chunk.length;
         if (errBytes > maxBuffer) stop(new Error('Doubao probe stderr exceeds maxBuffer'));
@@ -711,18 +774,21 @@ function execDoubaoProbe(
       });
       // Independent deadline also bounds launchers whose descendants retain
       // the captured pipes; spawn's timeout alone only signals the direct child.
-      timer = setTimeout(() => stop(new Error('Doubao probe timed out')), timeoutMs);
+      if (!settled) {
+        timer = setTimeout(() => stop(new Error('Doubao probe timed out')), timeoutMs);
+        timer.unref?.();
+      }
     } catch (err) {
-      if (fd !== undefined) {
-        closeSync(fd);
-        fd = undefined;
+      clearTimer();
+      closeFd();
+      terminateChild();
+      cleanup();
+      if (!settled) {
+        settled = true;
+        resolve({ err: err instanceof Error ? err : new Error(String(err)), stdout: '', stderr: '' });
       }
-      if (dir) {
-        try { rmSync(dir, { recursive: true, force: true }); } catch { /* Preserve the probe error. */ }
-      }
-      resolve({ err: err instanceof Error ? err : new Error(String(err)), stdout: '', stderr: '' });
     } finally {
-      if (fd !== undefined) closeSync(fd);
+      closeFd();
     }
   });
 }
@@ -868,6 +934,13 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       const submittedContent = launchCapture
         ? doubaoContentWithCaptureId(content, launchCapture.id)
         : content;
+      // ESC (7-bit \x1b) and C1 controls (8-bit \x80-\x9f, notably CSI \x9b)
+      // can prematurely terminate a bracketed-paste frame (`201~`) or inject
+      // arbitrary terminal control sequences in xterm/VT220 emulators. Reject
+      // fail-closed before mutating launch state or writing any bytes to PTY.
+      if (DOUBAO_PASTE_ESCAPE_CONTROL_RE.test(submittedContent)) {
+        return { submitted: false, failureReason: 'doubao_paste_control_character' };
+      }
       const startedAt = Date.now();
       if (launchCapture) {
         // A later input must still be able to recover an earlier, longer turn
@@ -904,10 +977,23 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         const sessionId = current.sessionId;
         const assignment = doubaoAssignmentPathForSession(sessionId);
         const baseline = assignment ? doubaoLogSize(assignment) : undefined;
-        if (assignment && baseline !== undefined) {
-          receipt = () => doubaoAssignmentHasInputSince(assignment, baseline, submittedContent)
-            ? { submitted: true, cliSessionId: sessionId, ownershipProven: true }
-            : false;
+        if (assignment) {
+          if (baseline !== undefined) {
+            receipt = () => doubaoAssignmentHasInputSince(assignment, baseline, submittedContent)
+              ? { submitted: true, cliSessionId: sessionId, ownershipProven: true }
+              : false;
+          }
+        } else if (isDoubaoAssignmentDefinitivelyAbsent(sessionId)) {
+          // Cold `--resume` sessions may not have a local assignment.md on disk
+          // before the first resumed turn is accepted. Lazily resolve the path
+          // inside `receipt()` so the turn confirms once the file lands.
+          receipt = () => {
+            const resolved = doubaoAssignmentPathForSession(sessionId);
+            if (!resolved) return false;
+            return doubaoAssignmentHasInputSince(resolved, 0, submittedContent)
+              ? { submitted: true, cliSessionId: sessionId, ownershipProven: true }
+              : false;
+          };
         }
       }
       // Read the authoritative composer before any byte: the empty-box check

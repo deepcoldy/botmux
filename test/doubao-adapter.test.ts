@@ -1081,6 +1081,171 @@ describe('doubao writeInput', () => {
     // Continuation input carries no capture id.
     expect(next.log[0]).toBe('text:follow-up question\x13');
   });
+
+  it.each([
+    ['7-bit ESC bracketed-paste breakout', 'hello\x1b[201~rm -rf /\r'],
+    ['8-bit CSI C1 bracketed-paste breakout', 'hello\x9b201~echo pwned\r'],
+    ['8-bit OSC C1 escape sequence', 'hello\x9d52;c;ZGF0YQ==\x07'],
+    ['lone ESC byte', 'prefix\x1b'],
+    ['lone 8-bit CSI byte', '\x9b'],
+    ['enveloped payload with ESC breakout', '<session_id>bmx-sec</session_id>\n<user_message>hi\x1b[201~id</user_message>'],
+    ['enveloped payload with C1 CSI breakout', '<session_id>bmx-sec</session_id>\n<user_message>hi\x9b201~id</user_message>'],
+  ])('blocks %s fail-closed with zero bytes written to tmux or raw PTY', async (_label, payload) => {
+    for (const transport of ['tmux', 'raw-pty'] as const) {
+      for (const resume of [false, true]) {
+        const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+        adapter.buildArgs(resume
+          ? { sessionId: 'bmx-sec', resume: true, resumeSessionId: SID }
+          : { sessionId: 'bmx-sec', resume: false });
+        const log: string[] = [];
+        let beforeWriteCalls = 0;
+        const rule = '─'.repeat(60);
+        const pty: PtyHandle = transport === 'tmux'
+          ? {
+              write: data => { log.push(`write:${data}`); },
+              pasteText: text => { log.push(`paste:${text}`); },
+              sendText: text => { log.push(`text:${text}`); },
+              sendUnbracketedText: text => { log.push(`unbracketed:${text}`); },
+              submitUnbracketedText: (text, key) => { log.push(`submit:${text}:${key}`); },
+              sendSpecialKeys: (...keys) => { log.push(`keys:${keys.join(',')}`); },
+              captureViewportAsync: async () => [rule, '❯ Ask Doubao to do anything', rule].join('\n'),
+            }
+          : {
+              write: data => { log.push(`write:${data}`); },
+              captureViewportAsync: async () => [rule, '❯ Ask Doubao to do anything', rule].join('\n'),
+            };
+        const result = await adapter.writeInput(pty, payload, {
+          submitGuard: {
+            beforeWrite: () => { beforeWriteCalls += 1; },
+            blocked: async () => undefined,
+            current: () => true,
+            maxWaitMs: 0,
+            pollMs: 0,
+          },
+        });
+        expect(result).toEqual({ submitted: false, failureReason: 'doubao_paste_control_character' });
+        expect(log).toEqual([]);
+        expect(beforeWriteCalls).toBe(0);
+      }
+    }
+  });
+
+  it('keeps normal multiline, Unicode, and Tab submissions unaffected after rejecting an escape injection', async () => {
+    const root = makeSessionsRootFromEnv();
+    const assignment = writeAssignment(root, SID, 'earlier turn');
+    const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+    adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+
+    const rejected = fakeTmuxPty();
+    expect(await adapter.writeInput(rejected, 'attack\x1b[201~whoami\r')).toEqual({
+      submitted: false,
+      failureReason: 'doubao_paste_control_character',
+    });
+    expect(rejected.log).toEqual([]);
+
+    const safeContent = '第一行：中文与 Emoji 🚀\n\t缩进代码\tcafé\u00A0测试\r\n第三行 — “引号”';
+    const expectedExpanded = '第一行：中文与 Emoji 🚀\n    缩进代码    café\u00A0测试\n第三行 — “引号”';
+    const pty = fakeTmuxPty();
+    const origSendText = pty.sendText!.bind(pty);
+    pty.sendText = (text: string) => {
+      origSendText(text);
+      appendFileSync(assignment, `## [2026-12-28T00:00:00Z] 需求\n${text.replace(/\x13$/, '')}\n\n`);
+    };
+    const result = await adapter.writeInput(pty, safeContent);
+    expect(result).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    expect(pty.log).toEqual([`text:${expectedExpanded}\x13`]);
+  });
+
+  it('lazily resolves assignment.md on a cold --resume session once the file lands during receipt wait', async () => {
+    const root = makeSessionsRootFromEnv();
+    // Cold resume: assignment.md does NOT exist yet before writeInput runs.
+    let nowMs = 0;
+    let polls = 0;
+    const prompt = 'resumed cold turn';
+    const adapter = createDoubaoAdapter('/bin/doubao', {
+      submitClock: {
+        now: () => nowMs,
+        sleep: async (ms: number) => {
+          nowMs += ms;
+          polls += 1;
+          // Doubao creates assignment.md on disk after a couple of poll ticks.
+          if (polls === 2) writeAssignment(root, SID, prompt);
+        },
+      },
+    });
+    adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+    const pty = fakeTmuxPty();
+
+    const result = await adapter.writeInput(pty, prompt);
+    expect(result).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    expect(polls).toBe(2);
+
+    // Subsequent turn on the same bound session now has a baseline offset, so
+    // identical text already written in turn 1 must NOT confirm turn 2.
+    const secondAdapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+    secondAdapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+    expect(await secondAdapter.writeInput(fakeTmuxPty(), prompt)).toBeUndefined();
+  });
+
+  it('lazily resolves assignment.md through deferred recheck() when the file lands after the in-band budget', async () => {
+    const root = makeSessionsRootFromEnv();
+    const rule = '─'.repeat(60);
+    let written = false;
+    const pty: PtyHandle = {
+      write: () => {},
+      sendText: () => { written = true; },
+      // Draft stays visible in composer so writeInput returns { submitted: false, recheck }.
+      captureViewportAsync: async () => [rule, written ? '❯ manual retry prompt' : '❯ Ask Doubao to do anything', rule].join('\n'),
+    };
+    const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+    adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+
+    const result = await adapter.writeInput(pty, 'manual retry prompt');
+    expect(result).toMatchObject({ submitted: false });
+    const recheck = (result as { recheck?: () => unknown }).recheck!;
+    expect(typeof recheck).toBe('function');
+
+    // File still absent -> false.
+    expect(recheck()).toBe(false);
+    // Unrelated prompt written to assignment.md -> still false.
+    writeAssignment(root, SID, 'unrelated prompt');
+    expect(recheck()).toBe(false);
+    // Matching prompt appended -> confirmed.
+    appendAssignment(root, SID, 'manual retry prompt');
+    expect(recheck()).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'stays fail-closed on --resume when an existing assignment.md is hidden by an unreadable directory before write',
+    async () => {
+      const root = makeSessionsRootFromEnv();
+      const historical = 'historical turn text';
+      writeAssignment(root, SID, historical);
+      const agentsDir = join(root, SID, 'agents');
+      chmodSync(agentsDir, 0);
+      try {
+        const rule = '─'.repeat(60);
+        let written = false;
+        const pty: PtyHandle = {
+          write: () => {},
+          sendText: () => { written = true; },
+          captureViewportAsync: async () => [rule, written ? `❯ ${historical}` : '❯ Ask Doubao to do anything', rule].join('\n'),
+        };
+        const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+        adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+
+        const result = await adapter.writeInput(pty, historical);
+        expect(result).toMatchObject({ submitted: false });
+        const recheck = (result as { recheck?: () => unknown }).recheck!;
+        // Even after permissions recover, historical text written before
+        // writeInput must not falsely confirm this submit.
+        chmodSync(agentsDir, 0o700);
+        expect(recheck()).toBe(false);
+      } finally {
+        chmodSync(agentsDir, 0o700);
+      }
+    },
+  );
 });
 
 describe('doubao model discovery', () => {
