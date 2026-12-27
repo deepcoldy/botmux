@@ -134,6 +134,18 @@ describe('bracketed paste hardening and NUL-safe writes', () => {
     expect(sanitizeBracketedPastePayload('line 1\n中文\x1b[32mok\x1b[0m')).toBe('line 1\n中文\x1b[32mok\x1b[0m');
   });
 
+  it('sanitizeBracketedPastePayload stays linear on deeply nested markers', () => {
+    // Each layer splits a marker (`ESC[20` + inner marker + `1~`). A
+    // repeated global-replace loop rescans the whole string per layer and was
+    // quadratic (~4 s at 30k layers); the stack pass must finish far below the
+    // bound even on a loaded CI worker.
+    let nested = '\x1b[201~';
+    for (let i = 0; i < 30_000; i++) nested = `\x1b[20${nested}1~`;
+    const start = Date.now();
+    expect(sanitizeBracketedPastePayload(nested)).toBe('');
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
   it('sendBracketedPaste sanitizes payload before framing and sending', () => {
     setHerdrResponses([
       { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY() },

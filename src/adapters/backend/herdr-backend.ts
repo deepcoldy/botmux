@@ -423,19 +423,45 @@ const HERDR_SEND_TEXT_MAX_ARG_BYTES = 131072 - 8192;
 
 const BRACKETED_PASTE_START = '\x1b[200~';
 const BRACKETED_PASTE_END = '\x1b[201~';
-const BRACKETED_PASTE_CONTROL_RE = /(?:\x1b\[|\x9b)20[01]~|\0/g;
+const BRACKETED_PASTE_START_8BIT = '\x9b200~';
+const BRACKETED_PASTE_END_8BIT = '\x9b201~';
+const BRACKETED_PASTE_MAX_MARKER_LEN = BRACKETED_PASTE_START.length;
 
 /** Strip embedded bracketed-paste boundary sequences (7-bit CSI and 8-bit CSI)
  *  and NUL bytes so untrusted paste text cannot prematurely close paste mode
- *  and inject raw keystrokes or break execve argv. Iterates to a fixed point so
- *  nested/NUL-split sequences cannot reassemble into a paste marker. */
+ *  and inject raw keystrokes or break execve argv.
+ *
+ *  A single left-to-right pass keeps the unconfirmed suffix in a stack: NULs
+ *  are dropped as they arrive, and whenever the tail is a complete marker it is
+ *  popped. Removing a marker can join the prefix before it with later bytes into
+ *  another marker, so the tail is rechecked after each append; every character is
+ *  pushed and popped at most once, keeping this linear even for deeply nested
+ *  input (a repeated global-replace-to-fixed-point loop was O(n²) there). */
 export function sanitizeBracketedPastePayload(text: string): string {
-  let sanitized = text;
-  while (true) {
-    const next = sanitized.replace(BRACKETED_PASTE_CONTROL_RE, '');
-    if (next === sanitized) return sanitized;
-    sanitized = next;
+  const chars: string[] = [];
+  for (const ch of text) {
+    if (ch === '\0') continue;
+    chars.push(ch);
+    for (;;) {
+      const len = chars.length;
+      if (len >= BRACKETED_PASTE_MAX_MARKER_LEN) {
+        const tail = chars.slice(len - BRACKETED_PASTE_MAX_MARKER_LEN).join('');
+        if (tail === BRACKETED_PASTE_START || tail === BRACKETED_PASTE_END) {
+          chars.splice(len - BRACKETED_PASTE_MAX_MARKER_LEN, BRACKETED_PASTE_MAX_MARKER_LEN);
+          continue;
+        }
+      }
+      if (len >= BRACKETED_PASTE_START_8BIT.length) {
+        const tail = chars.slice(len - BRACKETED_PASTE_START_8BIT.length).join('');
+        if (tail === BRACKETED_PASTE_START_8BIT || tail === BRACKETED_PASTE_END_8BIT) {
+          chars.splice(len - BRACKETED_PASTE_START_8BIT.length, BRACKETED_PASTE_START_8BIT.length);
+          continue;
+        }
+      }
+      break;
+    }
   }
+  return chars.join('');
 }
 
 /** Split a string into pieces whose UTF-8 byte length is <= maxBytes, never
