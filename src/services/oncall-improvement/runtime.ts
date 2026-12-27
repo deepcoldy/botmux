@@ -350,9 +350,26 @@ const blockedDeliveryCodes = new Set([LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USE
 const rejectedDeliveryCodes = new Set([...blockedDeliveryCodes, LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED]);
 const noticeIsUnconfirmed = resultNoticeUnconfirmed;
 const resultDeliveryBlocked = isResultDeliveryParked;
+const LOCAL_DELIVERY_GUARD_ABORT = Symbol('oncallImprovementLocalDeliveryGuardAbort');
+
+class LocalDeliveryGuardAbortError extends Error {
+  readonly [LOCAL_DELIVERY_GUARD_ABORT] = true;
+  constructor(readonly reason: 'owner_changed' | 'stale_result_notice') {
+    super(reason);
+    this.name = 'LocalDeliveryGuardAbortError';
+  }
+}
+
+function isLocalDeliveryGuardAbort(error: unknown): error is LocalDeliveryGuardAbortError {
+  return error instanceof Error && LOCAL_DELIVERY_GUARD_ABORT in error;
+}
+
+function attemptDefinitelyUnsent(attempt: unknown): boolean {
+  return recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0);
+}
+
 function definitelyUnsent(error: unknown): boolean {
-  return [...getLarkGatePriorAttemptErrors(error), error].every(attempt =>
-    recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
+  return [...getLarkGatePriorAttemptErrors(error), error].every(attemptDefinitelyUnsent);
 }
 
 const REVOKED_AUTHORITY_STATES = new Set<ImprovementReadiness['state']>([
@@ -475,6 +492,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   // during that probe; malformed stores retain the existing tick retry path.
   let evidenceAuthoritySettled = false;
   try { evidenceAuthoritySettled = store.read().readySource === undefined; } catch { /* retried by tick */ }
+  let launchPendingProbe = false;
   let probeGeneration = 0;
   let checkedGroups: string[] | undefined;
   let checking: { epoch: number; groups: string[]; result: Promise<CredentialCheck> } | undefined;
@@ -596,7 +614,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           let wrote = false;
           let messageId: string | undefined;
           const beforeWrite = () => {
-            if (!ownsResult()) throw new Error('owner_changed');
+            if (!ownsResult()) throw new LocalDeliveryGuardAbortError('owner_changed');
             const current = store.transaction(state => {
               if (resultDeliveryBlocked(state, owner)) return { value: false, changed: false };
               const record = state.resultNotices?.find(item => item.runId === notice.runId);
@@ -612,7 +630,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               if (index) index.notification = { state: 'sending', attemptedAt: record.attemptedAt };
               return { value: true };
             });
-            if (!current) throw new Error('stale_result_notice');
+            if (!current) throw new LocalDeliveryGuardAbortError('stale_result_notice');
             wrote = true;
           };
           try {
@@ -622,6 +640,44 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               await deps.notifyResult!(notice, beforeWrite);
             }
           } catch (error) {
+            if (isLocalDeliveryGuardAbort(error)) {
+              const stillOwns = ownsResult();
+              if (!wrote) {
+                if (error.reason === 'owner_changed' || !stillOwns) {
+                  // Local ownership/close guard aborted before any attempt wrote
+                  // a receipt: leave the previous owner's notice untouched.
+                  break;
+                }
+                // Same-owner stale notice before any write: keep existing backoff
+                // bookkeeping so the superseded/updated notice retries on a later tick.
+                store.transaction(state => {
+                  const record = state.resultNotices?.find(item => item.runId === notice.runId);
+                  if (!record) return { value: undefined, changed: false };
+                  record.retryCount = (record.retryCount ?? 0) + 1;
+                  record.lastAttemptAt = deps.now();
+                  return { value: undefined };
+                });
+                continue;
+              }
+              // A prior transport attempt already wrote `attemptedAt` before the
+              // retry's `beforeWrite` guard aborted. Evaluate only the prior
+              // attempt errors so the local abort itself never strands a provably
+              // unsent notice in permanent `unconfirmed`.
+              const priorErrors = getLarkGatePriorAttemptErrors(error);
+              const priorDefinitelyUnsent = priorErrors.length > 0 && priorErrors.every(attemptDefinitelyUnsent);
+              if (priorAttempt === undefined && priorDefinitelyUnsent) {
+                store.transaction(state => {
+                  const record = state.resultNotices?.find(item => item.runId === notice.runId);
+                  if (!record) return { value: undefined, changed: false };
+                  delete record.attemptedAt;
+                  const index = proposal && state.proposals.find(item => item.id === proposal.id);
+                  if (index) index.notification = { state: 'pending' };
+                  return { value: undefined };
+                });
+              }
+              if (!stillOwns) break;
+              continue;
+            }
             const blocked = blockedDeliveryCodes.has(extractLarkBusinessCode(error) ?? 0);
             store.transaction(state => {
               const record = state.resultNotices?.find(item => item.runId === notice.runId);
@@ -734,11 +790,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
     } };
     const epoch = ctx.state.configEpoch;
-    if (ctx.state.readySource) evidenceAuthoritySettled = false;
     // A joining launch needs its own long-lived probe: a cached entry may belong
     // to a 28s dashboard/tick check whose signal aborts mid-collection, and its
     // returned `read` is bound to that short signal.
     if (!options.fresh && checking?.epoch === epoch && isDeepStrictEqual(checking.groups, groups)) return checking.result;
+    if (ctx.state.readySource) evidenceAuthoritySettled = false;
     probeGeneration++;
     const result = deps.credential(ctx.bot, ctx.owner, groups, ctx.config, signal, checkedAt)
       .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt } }));
@@ -829,8 +885,22 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     let respond!: (result: Start) => void;
     const started = new Promise<Start>(resolve => { respond = resolve; });
     const cancel = new AbortController();
+    let holdingAuthority = false;
     try {
-      if (store.read().readySource) evidenceAuthoritySettled = false;
+      const pre = scope();
+      const preState = store.read();
+      const preEligible = pre.available && pre.config?.enabled === true && !!pre.owner && (!actor || pre.owner === actor);
+      const preDue = preEligible && (key !== undefined || (() => {
+        const w = improvementWindow(pre.config!, deps.now());
+        const r = preState.run;
+        const resuming = r?.state === 'running' && r.date === w.date && r.epoch === preState.configEpoch;
+        return resuming || (w.dueAt !== undefined && w.dueAt <= deps.now()
+          && w.dueAt > (preState.scheduleSince ?? 0) && preState.daily[w.date] === undefined);
+      })());
+      if (preDue && preState.readySource) {
+        launchPendingProbe = true;
+        holdingAuthority = true;
+      }
       mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       void withFileLock(store.path + '.run', async () => {
         const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
@@ -869,6 +939,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
         const groups = deps.groups();
         const checkingPermission = permission(initial, signal, groups, { fresh: true });
+        if (holdingAuthority) {
+          launchPendingProbe = false;
+          holdingAuthority = false;
+        }
         const generation = probeGeneration;
         const check = await checkingPermission;
         const current = reconcile();
@@ -1042,8 +1116,19 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         }
       }, { maxWaitMs: 20, minStaleAgeMs: 1000 }).catch(error => {
         respond({ status: error instanceof FileLockTimeoutError ? 'busy' : 'temporarily_unavailable' });
-      }).finally(() => { if (controller === cancel) controller = undefined; running = false; });
+      }).finally(() => {
+        if (holdingAuthority) {
+          launchPendingProbe = false;
+          holdingAuthority = false;
+        }
+        if (controller === cancel) controller = undefined;
+        running = false;
+      });
     } catch {
+      if (holdingAuthority) {
+        launchPendingProbe = false;
+        holdingAuthority = false;
+      }
       running = false;
       if (controller === cancel) controller = undefined;
       respond({ status: 'temporarily_unavailable' });
@@ -1127,7 +1212,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const wikiAllowed = canContinueWikiApply();
     for (const proposal of proposals) {
       try {
-        if (evidenceAuthoritySettled && proposal.state === 'approved') {
+        if (evidenceAuthoritySettled && !launchPendingProbe && proposal.state === 'approved') {
           applyImprovement(applyOptions, proposal.id);
         } else if (isPendingWikiOnlyApplying(proposal)) {
           if (wikiAllowed || !applyOptions.current(proposal)) {
@@ -1232,6 +1317,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     if (result.kind === 'scope_not_enabled' && boundLarkPlatformPolicy(bot) === 'prefer-bot-app' && botAppUserOAuthConfigured(bot)) {
       logger.info(`[oncall-improvement] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
       const brand = normalizeBrand(bot.brand);
+      syncHostedOAuthTransport(bot);
       return { readiness: auth.readiness, diagnostics, canAuthorize,
         authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl,
           bot.clientAssertion, { includeDefaultScopes: false }).authUrl };
@@ -1265,16 +1351,16 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     async requestDashboardPair(browser: string) {
       const owner = deps.owner();
-      if (!owner || !deps.pair || !eligible(deps.bot())) return undefined;
-      if (pairing && pairing.until > deps.now()) {
-        return pairing.browser === browser && pairing.owner === owner && pairing.messageId ? pairing.code : undefined;
+      if (closed || !owner || !deps.pair || !eligible(deps.bot())) return undefined;
+      if (pairing && pairing.until > deps.now() && pairing.owner === owner) {
+        return pairing.browser === browser && pairing.messageId ? pairing.code : undefined;
       }
       const nonce = randomUUID();
       const request: NonNullable<typeof pairing> = { browser, owner, nonce, code: nonce.slice(-6).toUpperCase(), until: deps.now() + 180_000 };
       pairing = request;
       try {
         const messageId = await deps.pair(owner, request.nonce, request.code);
-        if (pairing !== request || deps.owner() !== owner) {
+        if (closed || pairing !== request || deps.owner() !== owner || !eligible(deps.bot()) || !messageId) {
           if (pairing === request) pairing = undefined;
           return undefined;
         }
@@ -1286,14 +1372,16 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       }
     },
     confirmDashboardPair(owner: string, messageId: string, nonce: string) {
-      if (!pairing || pairing.until <= deps.now() || pairing.owner !== owner || deps.owner() !== owner
+      if (closed || !eligible(deps.bot()) || !pairing || !Boolean(pairing.messageId)
+        || pairing.until <= deps.now() || pairing.owner !== owner || deps.owner() !== owner
         || pairing.messageId !== messageId || pairing.nonce !== nonce) return false;
       paired = { browser: pairing.browser, owner, until: deps.now() + 3_600_000 };
       pairing = undefined;
       return true;
     },
     dashboardPaired(browser: string, owner: string) {
-      return paired?.browser === browser && paired.owner === owner && deps.owner() === owner && paired.until > deps.now();
+      return !closed && eligible(deps.bot()) && paired?.browser === browser
+        && paired.owner === owner && deps.owner() === owner && paired.until > deps.now();
     },
     decide,
     processApplies,
@@ -1301,7 +1389,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     refreshCard,
     run: launch,
     configChanged: reconcile,
-    stop() { closed = true; controller?.abort(); },
+    stop() { closed = true; pairing = undefined; paired = undefined; controller?.abort(); },
     async check() {
       return (await permission(reconcile(), AbortSignal.timeout(28_000))).readiness;
     },
@@ -1321,11 +1409,15 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (!isCallbackUrl(trimmed)) throw new Error('invalid_callback_url');
       const fingerprint = draftAuthority();
       const current = () => !closed && draftAuthority() === fingerprint;
+      if (!current()) throw new Error('configuration_changed');
+      syncHostedOAuthTransport(bot);
       const detailed = await (deps.exchangeCallback ?? handleCallbackUrlDetailed)(trimmed, { expectedAppId: appId });
       if (!current()) throw new Error('configuration_changed');
       const exchanged = !!detailed?.message.startsWith('✅');
       const checked = settings ? await inspectDraft(bot, owner, settings) : undefined;
-      const fallbackReadiness = !settings ? (await permission(reconcile(), AbortSignal.timeout(28_000))).readiness : undefined;
+      const fallbackReadiness = !settings
+        ? (await permission(reconcile(), AbortSignal.timeout(28_000), undefined, { fresh: true })).readiness
+        : undefined;
       if (!current()) throw new Error('configuration_changed');
       const nextReadiness = checked?.auth.readiness ?? fallbackReadiness!;
       const ok = exchanged || nextReadiness.state === 'ready';
@@ -1488,12 +1580,15 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
     prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths), draft.analyzer.kind);
   }
   const result = await rmwBotEntry(appId, entry => {
+    const liveBot = getBot(appId).config;
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+    // A disk owner or eligibility change can precede hot reload of the registry.
+    if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
+      || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
+    const merged = { ...bot.config, ...entry };
+    if (!eligible(liveBot) || !eligible(merged)) throw new Error('owner_required');
     if (draft?.analyzer.kind === 'bot-cli') {
-      // A disk owner change can precede hot reload of the registry.
-      if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
-        || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
-      const reason = draft.enabled && currentBotCliConfigReason({ ...bot.config, ...entry }, config.session.dataDir);
+      const reason = draft.enabled && currentBotCliConfigReason(merged, config.session.dataDir);
       if (reason) throw new Error(reason);
     }
     // The allowlist was scanned against this entry's original workspace. Never mix
