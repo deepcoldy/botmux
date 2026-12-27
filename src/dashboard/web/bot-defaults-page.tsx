@@ -12721,7 +12721,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
-                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : key === 'replyFooterContextSharing' ? tr('botDefaults.replyFooterContextSharingHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;

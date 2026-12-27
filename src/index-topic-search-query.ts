@@ -10,7 +10,6 @@ const envelopeSchema = z.object({
   options: z.object({
     sessions: z.array(z.unknown()).optional(),
     anchors: z.array(z.string()).optional(),
-    candidateLimit: z.number().optional(),
     visibleSessionIds: z.array(z.string()).optional(),
     busyTimeoutMs: z.number().optional(),
   }),
@@ -29,7 +28,6 @@ try {
   const result = searchTopics(input.dataDir,input.request as SearchRequest,undefined,{
     sessions: input.options.sessions as Session[],
     anchors: input.options.anchors === undefined ? undefined : new Set(input.options.anchors),
-    candidateLimit: input.options.candidateLimit,
     visibleSessionIds: input.options.visibleSessionIds === undefined ? undefined : new Set(input.options.visibleSessionIds),
     busyTimeoutMs: input.options.busyTimeoutMs,
   });

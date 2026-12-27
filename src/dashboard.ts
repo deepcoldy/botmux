@@ -8814,6 +8814,32 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // Card 2.0 水合与 @ 提及候选：和 /history 相同的 owner-only / 本地历史边界。
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/(history\/cards|members)$/))) {
+      const sid = decodeURIComponent(m[1]);
+      const route = m[2];
+      if (!localSessionHistoryAllowed(aggregator.getSession(sid)?.chatId as string | undefined, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      const upstream = await proxyToDaemon(
+        owner,
+        `/api/sessions/${encodeURIComponent(sid)}/${route}${url.search ?? ''}`,
+        { method: 'GET' },
+      );
+      const routeBody = await upstream.text();
+      // The aggregator row can be stale while the owning daemon resolves a
+      // private schedule session. Apply the same post-response boundary as
+      // /history so the pre-check cannot be bypassed by a missing/stale chatId.
+      if (!localHistoryResponsePermitted(routeBody, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(routeBody);
+      return;
+    }
+
     // 会话历史按需表情回应批量拉取（owner-only）。
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history\/reactions$/))) {
       const sid = decodeURIComponent(m[1]);
