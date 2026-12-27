@@ -13,8 +13,8 @@ import type { BotConfig } from '../../bot-registry.js';
 import { parseScheduledTurnId } from '../../core/scheduled-turn-provenance.js';
 import { workflowGateApproval } from './human-gate-policy.js';
 import { createHash } from 'node:crypto';
-import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { lstatSync, promises as fs, readFileSync } from 'node:fs';
+import { basename, isAbsolute, join, relative } from 'node:path';
 import { withFileLock, withFileLockSync } from '../../utils/file-lock.js';
 import type { RawParamInput } from '../shared/params.js';
 import {
@@ -251,6 +251,78 @@ async function loadMatchingIdempotentSave(
   return current;
 }
 
+function assertValidSavedWorkflowIdForContext(workflowId: string, label = 'workflowId'): void {
+  if (typeof workflowId !== 'string' || !SAVED_WORKFLOW_ID_RE.test(workflowId)) {
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `Invalid Saved Workflow ${label} ${JSON.stringify(workflowId)}`,
+    );
+  }
+}
+
+async function assertWorkflowDirNotSymlinkIfPresent(
+  dataDir: string,
+  workflowId: string,
+): Promise<void> {
+  const dir = savedWorkflowDir(dataDir, workflowId);
+  let stat;
+  try {
+    stat = await fs.lstat(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new SavedWorkflowConflictError(
+      `Saved workflow '${workflowId}' path has unsafe topology`,
+    );
+  }
+}
+
+/**
+ * Safely clean up an uncommitted directory remnant (created before
+ * `metadata.json` became the store's commit marker) under the store's own
+ * `.mutation-${workflowId}` lock domain.
+ *
+ * `withFileLock` is non-reentrant and `createSavedWorkflow` acquires the same
+ * `.mutation-${workflowId}` lock internally, so this helper acquires and
+ * releases `.mutation-${workflowId}` strictly before `createSavedWorkflow` is
+ * called. Returns `true` when `metadata.json` is already present (indicating a
+ * concurrent creator committed while we waited) and `false` otherwise.
+ */
+async function cleanupUncommittedRemnantSafely(
+  dataDir: string,
+  workflowId: string,
+): Promise<boolean> {
+  assertValidSavedWorkflowIdForContext(workflowId, 'workflowId');
+  const root = workflowLibraryRoot(dataDir);
+  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const dir = savedWorkflowDir(dataDir, workflowId);
+  const metadataPath = join(dir, 'metadata.json');
+  return withFileLock(join(root, `.mutation-${workflowId}`), async () => {
+    let dirStat;
+    try {
+      dirStat = await fs.lstat(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new SavedWorkflowConflictError(
+        `Saved workflow '${workflowId}' path has unsafe topology`,
+      );
+    }
+    try {
+      await fs.lstat(metadataPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    await fs.rm(dir, { recursive: true, force: true });
+    return false;
+  });
+}
+
 async function createSavedWorkflowIdempotently(input: {
   dataDir: string;
   workflowId: string;
@@ -263,10 +335,12 @@ async function createSavedWorkflowIdempotently(input: {
   context: SavedWorkflowActorContext;
   now?: Date;
 }): Promise<SavedWorkflowWriteResult & { created: boolean }> {
+  assertValidSavedWorkflowIdForContext(input.workflowId, 'workflowId');
   const root = workflowLibraryRoot(input.dataDir);
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   const lockTarget = join(root, `.terminal-save-${input.workflowId}`);
   return withFileLock(lockTarget, async () => {
+    await assertWorkflowDirNotSymlinkIfPresent(input.dataDir, input.workflowId);
     try {
       const existing = await loadMatchingIdempotentSave(
         input.dataDir,
@@ -279,14 +353,17 @@ async function createSavedWorkflowIdempotently(input: {
       if (!(err instanceof SavedWorkflowNotFoundError)) throw err;
     }
 
-    // A process may have died after creating the private directory but before
-    // metadata.json became the store's commit marker. The deterministic source
-    // lock makes this directory ours; remove only that uncommitted remnant.
-    const dir = savedWorkflowDir(input.dataDir, input.workflowId);
-    const metadataPath = join(dir, 'metadata.json');
-    if (existsSync(dir) && !existsSync(metadataPath)) {
-      await fs.rm(dir, { recursive: true, force: true });
+    const committed = await cleanupUncommittedRemnantSafely(input.dataDir, input.workflowId);
+    if (committed) {
+      const existing = await loadMatchingIdempotentSave(
+        input.dataDir,
+        input.workflowId,
+        input.context,
+        input.revision,
+      );
+      return { ...existing, created: false };
     }
+
     try {
       const written = await createSavedWorkflow(input.dataDir, {
         workflowId: input.workflowId,
@@ -301,6 +378,7 @@ async function createSavedWorkflowIdempotently(input: {
       return { ...written, created: true };
     } catch (err) {
       if (!(err instanceof SavedWorkflowConflictError)) throw err;
+      await assertWorkflowDirNotSymlinkIfPresent(input.dataDir, input.workflowId);
       const existing = await loadMatchingIdempotentSave(
         input.dataDir,
         input.workflowId,
@@ -347,8 +425,89 @@ export interface ResolveOwnedTerminalRunInput {
 
 type TerminalSourceStatus = 'succeeded' | 'failed' | 'blocked';
 
+function isPathInsideDir(realParent: string, realChild: string): boolean {
+  const rel = relative(realParent, realChild);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function assertNonSymlinkDirectorySync(dirPath: string, label: string): void {
+  let stat;
+  try {
+    stat = lstatSync(dirPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `${label} is not accessible (${code ?? 'unknown error'})`,
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `${label} must be a real non-symlink directory`,
+    );
+  }
+}
+
+function assertRegularNonSymlinkFileSync(filePath: string, label: string): void {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `${label} is missing or unreadable (${code ?? 'unknown error'})`,
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `${label} must be a regular non-symlink file`,
+    );
+  }
+}
+
+function assertOptionalRegularNonSymlinkFileSync(filePath: string, label: string): void {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `${label} cannot be inspected (${code ?? 'unknown error'})`,
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new SavedWorkflowServiceError(
+      'invalid_context',
+      `${label} must be a regular non-symlink file`,
+    );
+  }
+}
+
+function assertRunArtifactsRegularNonSymlink(
+  runDir: string,
+  loaded: LoadedAuthorizedV3Run,
+): void {
+  const runId = loaded.envelope.runId;
+  const artifacts = loaded.envelope.artifacts as Record<string, { path?: string } | undefined>;
+  for (const ref of Object.values(artifacts)) {
+    if (ref?.path) {
+      assertRegularNonSymlinkFileSync(
+        join(runDir, ref.path),
+        `Run '${runId}' artifact '${ref.path}'`,
+      );
+    }
+  }
+}
+
 function terminalSourceStatus(runDir: string, runId: string): TerminalSourceStatus {
-  const events = readJournal(join(runDir, 'journal.ndjson'));
+  const journalPath = join(runDir, 'journal.ndjson');
+  assertOptionalRegularNonSymlinkFileSync(journalPath, `Run '${runId}' journal.ndjson`);
+  const events = readJournal(journalPath);
   const starts = events.filter((event) => event.type === 'runStarted');
   if (starts.length !== 1 || starts[0]!.runId !== runId) {
     throw new SavedWorkflowServiceError(
@@ -399,6 +558,37 @@ function loadOwnedTerminalRunForSave(
   if (!isValidRunId(runId)) {
     throw new SavedWorkflowServiceError('invalid_context', `Invalid source runId ${JSON.stringify(runId)}`);
   }
+  assertNonSymlinkDirectorySync(runDir, `Run '${runId}' directory`);
+
+  const assertLegacyGrillOwner = () => {
+    assertOptionalRegularNonSymlinkFileSync(
+      join(runDir, 'grill.state.json'),
+      `Run '${runId}' grill.state.json`,
+    );
+    const grill = readGrillState(runDir);
+    const binding = grill?.chatBinding;
+    if (
+      !grill ||
+      grill.runId !== runId ||
+      grill.status !== 'dag_approved' ||
+      !binding ||
+      !binding.ownerOpenId
+    ) {
+      throw new SavedWorkflowServiceError(
+        'invalid_context',
+        `Run '${runId}' predates Saved Workflow sealing and its owner cannot be proven. ` +
+        'Re-run it on the current version, or migrate it explicitly as an administrator.',
+      );
+    }
+    if (
+      binding.ownerOpenId !== context.actor.openId ||
+      binding.larkAppId !== context.actor.larkAppId ||
+      binding.chatId !== context.chatId
+    ) {
+      throw new SavedWorkflowServiceError('source_not_owned', `Source run '${runId}' belongs to a different actor`);
+    }
+    return { grill, binding };
+  };
 
   const sealIfNeeded = (): void => {
     const initial = readRunEnvelope(runDir, runId);
@@ -410,6 +600,11 @@ function loadOwnedTerminalRunForSave(
       );
     }
 
+    // Lockless read-only preflight before taking run.json.lock: ensures a
+    // `'last'` scan never touches or synchronously blocks on another actor's
+    // unsealed run directory. Re-checked inside the lock to close TOCTOU.
+    assertLegacyGrillOwner();
+
     withFileLockSync(join(runDir, 'run.json'), () => {
       const current = readRunEnvelope(runDir, runId);
       if (current.kind === 'ok') return;
@@ -420,43 +615,31 @@ function loadOwnedTerminalRunForSave(
         );
       }
 
-      const grill = readGrillState(runDir);
-      const binding = grill?.chatBinding;
-      if (
-        !grill ||
-        grill.runId !== runId ||
-        grill.status !== 'dag_approved' ||
-        !binding ||
-        !binding.ownerOpenId
-      ) {
-        throw new SavedWorkflowServiceError(
-          'invalid_context',
-          `Run '${runId}' predates Saved Workflow sealing and its owner cannot be proven. ` +
-          'Re-run it on the current version, or migrate it explicitly as an administrator.',
-        );
-      }
-      if (
-        binding.ownerOpenId !== context.actor.openId ||
-        binding.larkAppId !== context.actor.larkAppId ||
-        binding.chatId !== context.chatId
-      ) {
-        throw new SavedWorkflowServiceError('source_not_owned', `Source run '${runId}' belongs to a different actor`);
-      }
+      const { grill, binding } = assertLegacyGrillOwner();
 
       const dagPath = join(runDir, 'dag.json');
       const specPath = join(runDir, 'spec.json');
       const botPath = join(runDir, 'bots.snapshot.json');
-      if (![dagPath, specPath, botPath].every(existsSync)) {
+      assertRegularNonSymlinkFileSync(dagPath, `Run '${runId}' dag.json`);
+      assertRegularNonSymlinkFileSync(specPath, `Run '${runId}' spec.json`);
+      assertRegularNonSymlinkFileSync(botPath, `Run '${runId}' bots.snapshot.json`);
+      try {
+        const dag = loadDag(dagPath);
+        if (dag.runId !== runId) {
+          throw new SavedWorkflowServiceError('invalid_context', `legacy DAG runId mismatch: ${dag.runId}`);
+        }
+        const spec = validateSpec(JSON.parse(readFileSync(specPath, 'utf-8')));
+        if (spec.runId !== runId) {
+          throw new SavedWorkflowServiceError('invalid_context', `legacy spec runId mismatch: ${spec.runId}`);
+        }
+        parseFrozenBotSnapshots(JSON.parse(readFileSync(botPath, 'utf-8')), dag);
+      } catch (err) {
+        if (err instanceof SavedWorkflowServiceError) throw err;
         throw new SavedWorkflowServiceError(
           'invalid_context',
-          `Run '${runId}' is missing canonical dag/spec/bot artifacts and cannot be sealed for saving`,
+          `Run '${runId}' has invalid canonical artifacts: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      const dag = loadDag(dagPath);
-      if (dag.runId !== runId) throw new Error(`legacy DAG runId mismatch: ${dag.runId}`);
-      const spec = validateSpec(JSON.parse(readFileSync(specPath, 'utf-8')));
-      if (spec.runId !== runId) throw new Error(`legacy spec runId mismatch: ${spec.runId}`);
-      parseFrozenBotSnapshots(JSON.parse(readFileSync(botPath, 'utf-8')), dag);
       terminalSourceStatus(runDir, runId);
 
       publishRunEnvelopeOnce(runDir, makeLegacyV3RunEnvelope({
@@ -479,6 +662,7 @@ function loadOwnedTerminalRunForSave(
   const loaded = loadAuthorizedV3Run(runDir, {
     allowedSources: ['ad_hoc', 'saved_definition', 'legacy_v3'],
   });
+  assertRunArtifactsRegularNonSymlink(runDir, loaded);
   assertSourceOwnedByCaller(loaded, context);
   return { loaded, status: terminalSourceStatus(runDir, runId) };
 }
@@ -493,20 +677,36 @@ export async function resolveOwnedTerminalRunDir(
       throw new SavedWorkflowServiceError('invalid_context', `Invalid source runId ${JSON.stringify(input.source)}`);
     }
     const runDir = join(input.baseDir, input.source);
+    let stat;
     try {
-      const stat = await fs.stat(runDir);
-      if (!stat.isDirectory()) throw notFound(input.source);
+      stat = await fs.lstat(runDir);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw notFound(input.source);
       throw err;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new SavedWorkflowServiceError(
+        'invalid_context',
+        `Source run directory '${input.source}' must not be a symlink`,
+      );
+    }
+    if (!stat.isDirectory()) throw notFound(input.source);
+    const [realBase, realRun] = await Promise.all([fs.realpath(input.baseDir), fs.realpath(runDir)]);
+    if (!isPathInsideDir(realBase, realRun)) {
+      throw new SavedWorkflowServiceError(
+        'invalid_context',
+        `Source run directory '${input.source}' resolves outside baseDir`,
+      );
     }
     loadOwnedTerminalRunForSave(runDir, context);
     return runDir;
   }
 
   let names: string[];
-  try { names = await fs.readdir(input.baseDir); }
-  catch (err) {
+  let realBase: string;
+  try {
+    [names, realBase] = await Promise.all([fs.readdir(input.baseDir), fs.realpath(input.baseDir)]);
+  } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw notFound('last run');
     throw err;
   }
@@ -521,8 +721,10 @@ export async function resolveOwnedTerminalRunDir(
     if (!isValidRunId(runId)) continue;
     const runDir = join(input.baseDir, runId);
     try {
-      const stat = await fs.stat(runDir);
-      if (!stat.isDirectory()) continue;
+      const stat = await fs.lstat(runDir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      const realRun = await fs.realpath(runDir);
+      if (!isPathInsideDir(realBase, realRun)) continue;
       const candidate = loadOwnedTerminalRunForSave(runDir, context);
       candidates.push({ runDir, createdAt: candidate.loaded.envelope.createdAt, runId });
     } catch (err) {
@@ -553,7 +755,7 @@ export async function resolveOwnedTerminalRunDir(
 
 /** Best-effort mtime for ordering non-terminal candidates; 0 if unreadable. */
 function safeRunDirMtimeMs(runDir: string): number {
-  try { return statSync(runDir).mtimeMs; } catch { return 0; }
+  try { return lstatSync(runDir).mtimeMs; } catch { return 0; }
 }
 
 /**
@@ -578,6 +780,7 @@ export async function saveTerminalRunAsWorkflow(
   const compiled = compileSavedWorkflowFromRun(input.runDir, compileOptions);
 
   if (input.workflowId !== undefined) {
+    if (!SAVED_WORKFLOW_ID_RE.test(input.workflowId)) throw notFound(input.workflowId);
     let metadata: SavedWorkflowMetadata;
     try {
       metadata = await readSavedWorkflowMetadata(input.dataDir, input.workflowId);
@@ -1026,12 +1229,17 @@ export function planDashboardRunSave(input: {
   const actor = requireActorContext({ actor: input.actor }).actor;
   const runId = basename(input.runDir);
   if (!isValidRunId(runId)) throw new SavedWorkflowServiceError('invalid_context', `Invalid source runId ${JSON.stringify(runId)}`);
+  assertNonSymlinkDirectorySync(input.runDir, `Run '${runId}' directory`);
+  for (const name of ['run.json', 'dag.json', 'spec.json', 'bots.snapshot.json', 'params.resolved.json', 'definition.snapshot.json', 'journal.ndjson']) {
+    assertOptionalRegularNonSymlinkFileSync(join(input.runDir, name), `Run '${runId}' ${name}`);
+  }
   let loaded: LoadedAuthorizedV3Run;
   try {
     loaded = loadAuthorizedV3Run(input.runDir, { allowedSources: ['ad_hoc', 'saved_definition', 'legacy_v3'] });
   } catch (error) {
     throw new SavedWorkflowServiceError('invalid_context', `Run '${runId}' cannot be read as an authorized run: ${error instanceof Error ? error.message : String(error)}`);
   }
+  assertRunArtifactsRegularNonSymlink(input.runDir, loaded);
   const binding = loaded.envelope.chatBinding;
   // I9: only the caller's own run, on the bot that orchestrated it.
   if (!binding?.ownerOpenId || binding.larkAppId !== actor.larkAppId || binding.ownerOpenId !== actor.openId) {
@@ -1156,17 +1364,58 @@ export interface CommitDashboardSaveInput {
   now?: Date;
 }
 
+function assertDashboardAppendMetadataAllowed(
+  metadata: SavedWorkflowMetadata,
+  actor: SavedWorkflowOwner,
+  workflowId: string,
+): void {
+  if (metadata.owner.larkAppId !== actor.larkAppId || metadata.status === 'archived') {
+    throw notFound(workflowId);
+  }
+  if (!sameOwner(metadata.owner, actor)) {
+    throw new SavedWorkflowPermissionError(metadata.workflowId);
+  }
+  if (metadata.scope.kind !== 'global') {
+    throw new SavedWorkflowServiceError(
+      'scope_mismatch',
+      `Saved Workflow '${metadata.workflowId}' is chat-scoped: append to it in its chat`,
+    );
+  }
+}
+
 export async function commitDashboardSave(input: CommitDashboardSaveInput): Promise<SavedWorkflowWriteResult & { created: boolean; replayed?: boolean }> {
   const actor = requireActorContext({ actor: input.actor }).actor;
   if (input.workflowId !== undefined) {
     const workflowId = input.workflowId;
-    // Re-checked under the store's lock by appendSavedWorkflowRevision (owner,
-    // archived, expected latest); scope and app here.
-    await loadDashboardAppendTarget({ dataDir: input.dataDir, workflowId, actor, revision: input.plan.revision });
-    const requestId = input.appendRequest ? dashboardAppendRequestId({ workflowId, actor, ...input.appendRequest }) : undefined;
+    if (!SAVED_WORKFLOW_ID_RE.test(workflowId)) throw notFound(workflowId);
+    const requestId = input.appendRequest
+      ? dashboardAppendRequestId({ workflowId, actor, ...input.appendRequest })
+      : undefined;
     const provenance = input.plan.revision.provenance;
-    const revision = requestId && provenance ? { ...input.plan.revision, provenance: { ...provenance, requestId } } : input.plan.revision;
-    const append = async () => {
+    if (requestId && !provenance) {
+      throw new SavedWorkflowServiceError(
+        'invalid_context',
+        'Dashboard append with appendRequest requires revision provenance to persist idempotency requestId',
+      );
+    }
+    // Preflight before acquiring the append lock (also rejects missing/foreign/
+    // archived/chat-scoped targets without creating lock artifacts).
+    await loadDashboardAppendTarget({ dataDir: input.dataDir, workflowId, actor, revision: input.plan.revision });
+    const revision = requestId && provenance
+      ? { ...input.plan.revision, provenance: { ...provenance, requestId } }
+      : input.plan.revision;
+    const root = workflowLibraryRoot(input.dataDir);
+    await fs.mkdir(root, { recursive: true, mode: 0o700 });
+    return withFileLock(join(root, `.dashboard-append-${workflowId}`), async () => {
+      let currentMetadata: SavedWorkflowMetadata;
+      try {
+        currentMetadata = await readSavedWorkflowMetadata(input.dataDir, workflowId);
+      } catch (err) {
+        if (err instanceof SavedWorkflowNotFoundError) throw notFound(workflowId);
+        throw err;
+      }
+      assertDashboardAppendMetadataAllowed(currentMetadata, actor, workflowId);
+
       if (requestId) {
         // Already written by this very request (a retry, a second tab).
         for (const existing of await listSavedWorkflowRevisions(input.dataDir, workflowId)) {
@@ -1176,7 +1425,15 @@ export async function commitDashboardSave(input: CommitDashboardSaveInput): Prom
             if (canonicalJsonStringify(comparableDashboardSave(existing.payload)) !== canonicalJsonStringify(comparableDashboardSave(revision))) {
               throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already has a version from this request with different content`);
             }
-            return { metadata: await readSavedWorkflowMetadata(input.dataDir, workflowId), revision: existing, created: false, replayed: true };
+            let latestMetadata: SavedWorkflowMetadata;
+            try {
+              latestMetadata = await readSavedWorkflowMetadata(input.dataDir, workflowId);
+            } catch (err) {
+              if (err instanceof SavedWorkflowNotFoundError) throw notFound(workflowId);
+              throw err;
+            }
+            assertDashboardAppendMetadataAllowed(latestMetadata, actor, workflowId);
+            return { metadata: latestMetadata, revision: existing, created: false, replayed: true };
           }
         }
       }
@@ -1188,14 +1445,16 @@ export async function commitDashboardSave(input: CommitDashboardSaveInput): Prom
         now: input.now,
       });
       return { ...written, created: false };
-    };
-    if (!requestId) return append();
-    return withFileLock(join(workflowLibraryRoot(input.dataDir), `.dashboard-append-${workflowId}`), append);
+    });
   }
   const workflowId = input.newWorkflowId;
+  if (workflowId !== undefined) {
+    assertValidSavedWorkflowIdForContext(workflowId, 'newWorkflowId');
+  }
+  const displayName = input.displayName ?? input.plan.displayName;
   const create = () => createSavedWorkflow(input.dataDir, {
     ...(workflowId ? { workflowId } : {}),
-    displayName: input.displayName ?? input.plan.displayName,
+    displayName,
     owner: actor,
     // Dashboard runs each live in a group of their own: 「本群」 means nothing (I9).
     scope: { kind: 'global' },
@@ -1203,16 +1462,50 @@ export async function commitDashboardSave(input: CommitDashboardSaveInput): Prom
     publish: input.plan.publish,
     now: input.now,
   });
-  if (!workflowId) return { ...await create(), created: true };
+  if (workflowId === undefined) return { ...await create(), created: true };
   const root = workflowLibraryRoot(input.dataDir);
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   return withFileLock(join(root, `.dashboard-save-${workflowId}`), async () => {
-    const existing = await loadExistingDashboardSave(input.dataDir, workflowId, actor, input.plan.revision, input.displayName ?? input.plan.displayName);
+    await assertWorkflowDirNotSymlinkIfPresent(input.dataDir, workflowId);
+    const existing = await loadExistingDashboardSave(
+      input.dataDir,
+      workflowId,
+      actor,
+      input.plan.revision,
+      displayName,
+      input.plan.publish,
+    );
     if (existing) return { ...existing, created: false };
-    const dir = savedWorkflowDir(input.dataDir, workflowId);
-    // Same remnant rule as the card save: our deterministic lock owns it.
-    if (existsSync(dir) && !existsSync(join(dir, 'metadata.json'))) await fs.rm(dir, { recursive: true, force: true });
-    return { ...await create(), created: true };
+
+    const committed = await cleanupUncommittedRemnantSafely(input.dataDir, workflowId);
+    if (committed) {
+      const reread = await loadExistingDashboardSave(
+        input.dataDir,
+        workflowId,
+        actor,
+        input.plan.revision,
+        displayName,
+        input.plan.publish,
+      );
+      if (reread) return { ...reread, created: false };
+    }
+
+    try {
+      return { ...await create(), created: true };
+    } catch (err) {
+      if (!(err instanceof SavedWorkflowConflictError)) throw err;
+      await assertWorkflowDirNotSymlinkIfPresent(input.dataDir, workflowId);
+      const reread = await loadExistingDashboardSave(
+        input.dataDir,
+        workflowId,
+        actor,
+        input.plan.revision,
+        displayName,
+        input.plan.publish,
+      );
+      if (reread) return { ...reread, created: false };
+      throw err;
+    }
   });
 }
 
@@ -1222,6 +1515,7 @@ async function loadExistingDashboardSave(
   actor: SavedWorkflowOwner,
   revision: SavedWorkflowRevisionDraft,
   displayName: string,
+  expectedPublish: boolean,
 ): Promise<SavedWorkflowWriteResult | undefined> {
   let current: SavedWorkflowWriteResult;
   try {
@@ -1230,11 +1524,21 @@ async function loadExistingDashboardSave(
     if (err instanceof SavedWorkflowNotFoundError) return undefined;
     throw err;
   }
+  const publishMatches = expectedPublish
+    ? current.metadata.status === 'active' && current.metadata.publishedRevision === current.revision.revisionId
+    : current.metadata.status === 'draft' && current.metadata.publishedRevision === undefined;
   // Same request key, same save — or a conflict: never answer a changed
-  // confirmation, source or name with what an earlier request wrote.
-  if (!sameOwner(current.metadata.owner, actor) || current.revision.payload.humanVersion !== 1
+  // confirmation, source, scope, status, publish state or name with what an
+  // earlier request wrote.
+  if (
+    !sameOwner(current.metadata.owner, actor)
+    || current.metadata.status === 'archived'
+    || current.metadata.scope.kind !== 'global'
+    || !publishMatches
+    || current.revision.payload.humanVersion !== 1
     || current.metadata.displayName !== displayName.trim().normalize('NFC')
-    || canonicalJsonStringify(comparableDashboardSave(current.revision.payload)) !== canonicalJsonStringify(comparableDashboardSave(revision))) {
+    || canonicalJsonStringify(comparableDashboardSave(current.revision.payload)) !== canonicalJsonStringify(comparableDashboardSave(revision))
+  ) {
     throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists with different content`);
   }
   return current;
