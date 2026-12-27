@@ -99,7 +99,7 @@ describe('RiffBackend', () => {
 
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), 'riff-attachments-'));
-      be = makeBackend({ injectStatusLines: false });
+      be = makeBackend({ injectStatusLines: false, allowedAttachmentRoots: [dir] });
       let taskNumber = 0;
       fetchMock.mockImplementation(async (url: string | URL, init?: RequestInit) => {
         const u = String(url);
