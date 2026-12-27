@@ -251,6 +251,7 @@ class LiveCard<S> {
   private flushedVersion = 0;
   private retries = 0;
   private retryTimer: unknown;
+  private disposed = false;
   private chain: Promise<void> = Promise.resolve();
   /** One uuid per card we mean to post; a replacement card gets a new one. */
   private uuid: string;
@@ -263,6 +264,8 @@ class LiveCard<S> {
   }
 
   update(ref: S, view: () => OutageCardView, now: number): void {
+    if (this.disposed) return;
+    this.cancelRetry();
     this.ref = ref;
     this.view = view;
     this.version += 1;
@@ -271,40 +274,57 @@ class LiveCard<S> {
     this.enqueue();
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.cancelRetry();
+  }
+
   /** Resolves once every update requested so far has been attempted (tests). */
   settled(): Promise<void> {
     return this.chain;
   }
 
+  private cancelRetry(): void {
+    if (this.retryTimer === undefined) return;
+    this.deps.clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
   private newUuid(): string {
     cardSerial += 1;
-    return `bmx-outage-${this.sessionId.slice(0, 8)}-${Date.now().toString(36)}-${cardSerial}`;
+    return `bmx-outage-${this.sessionId.slice(0, 8)}-${Math.max(0, Math.trunc(this.deps.now())).toString(36)}-${cardSerial}`;
   }
 
   private enqueue(): void {
+    if (this.disposed) return;
     this.chain = this.chain.then(() => this.flush()).catch(() => undefined);
   }
 
   private retryLater(): void {
+    if (this.disposed) return;
     const delay = this.timings.cardRetryDelaysMs[this.retries];
     if (delay === undefined || this.retryTimer !== undefined) return;
     this.retries += 1;
     this.retryTimer = this.deps.setTimeout(() => {
       this.retryTimer = undefined;
+      if (this.disposed) return;
       this.enqueue();
     }, delay);
   }
 
   private async flush(): Promise<void> {
-    if (this.flushedVersion === this.version) return;
+    if (this.disposed || this.flushedVersion === this.version) return;
     const target = this.version;
     const json = this.deps.render(this.ref, this.view());
     if (this.messageId) {
       try {
         await this.deps.patch(this.ref, this.messageId, json);
+        if (this.disposed) return;
         this.flushedVersion = target;
+        this.cancelRetry();
         return;
       } catch (err) {
+        if (this.disposed) return;
         this.deps.log(`outage card patch failed: ${err instanceof Error ? err.message : String(err)}`);
         if (!this.deps.patchIsFinal?.(err)) {
           this.retryLater();
@@ -315,11 +335,19 @@ class LiveCard<S> {
         this.uuid = this.newUuid();
       }
     }
+    if (this.disposed) return;
     try {
-      this.messageId = await this.deps.post(this.ref, json, this.uuid);
-      if (this.messageId) this.flushedVersion = target;
-      else this.retryLater();
+      const postedId = await this.deps.post(this.ref, json, this.uuid);
+      if (this.disposed) return;
+      this.messageId = postedId;
+      if (this.messageId) {
+        this.flushedVersion = target;
+        this.cancelRetry();
+      } else {
+        this.retryLater();
+      }
     } catch (err) {
+      if (this.disposed) return;
       this.deps.log(`outage card post failed: ${err instanceof Error ? err.message : String(err)}`);
       this.retryLater();
     }
@@ -361,6 +389,7 @@ interface DormantMember<S> {
   report: ServerLossReport;
   notices: string[];
   serverRetries: number;
+  closedAt: number;
 }
 
 type EpisodePhase =
@@ -403,6 +432,8 @@ export class BackendOutageCoordinator<S> {
   private readonly dormant = new Map<string, DormantMember<S>>();
   private readonly lossHistory = new Map<string, number[]>();
   private readonly timings: BackendOutageTimings;
+  private lastRawNow: number | undefined;
+  private monoNow = 0;
 
   constructor(private readonly deps: BackendOutageDeps<S>, timings: Partial<BackendOutageTimings> = {}) {
     this.timings = { ...DEFAULT_BACKEND_OUTAGE_TIMINGS, ...timings };
@@ -412,9 +443,29 @@ export class BackendOutageCoordinator<S> {
    *  caller must not run its crash-loop accounting or post exit notices. */
   onServerLost(ref: S, sessionId: string, report: ServerLossReport): void {
     this.dormant.delete(sessionId);
-    const now = this.deps.now();
+    const now = this.monotonicNow();
     const backend = report.backend ?? 'tmux';
     const key = episodeKey(report.larkAppId, backend, report.socketName);
+
+    let detachedEpisode: Episode<S> | undefined;
+    const previousKey = this.membership.get(sessionId);
+    if (previousKey && previousKey !== key) {
+      const previousEpisode = this.episodes.get(previousKey);
+      const previousMember = previousEpisode?.members.get(sessionId);
+      if (previousEpisode && previousMember) {
+        previousMember.token += 1;
+        previousMember.restartPending = false;
+        previousMember.settling = false;
+        previousMember.canary = false;
+        previousMember.externalRecoveryUntil = undefined;
+        previousMember.timedOutAt = undefined;
+        if (previousMember.state === 'interrupted' || previousMember.state === 'recovering') {
+          previousMember.state = 'stopped';
+        }
+        detachedEpisode = previousEpisode;
+      }
+    }
+
     let episode = this.episodes.get(key);
     if (!episode) {
       episode = {
@@ -440,6 +491,11 @@ export class BackendOutageCoordinator<S> {
 
     let member = episode.members.get(sessionId);
     if (member) {
+      if (member.state === 'recovering') {
+        member.attempts = Math.max(0, member.attempts - 1);
+      } else if (member.state !== 'interrupted') {
+        member.attempts = 0;
+      }
       member.ref = ref;
       member.report = { ...report, turnInFlight: member.report.turnInFlight || report.turnInFlight };
       member.token += 1;
@@ -457,8 +513,8 @@ export class BackendOutageCoordinator<S> {
         canary: false, canaryCount: 0, restartPending: false, settling: false,
       };
       episode.members.set(sessionId, member);
-      this.membership.set(sessionId, key);
     }
+    this.membership.set(sessionId, key);
     this.deps.log(`session ${sessionId.slice(0, 8)} lost ${backend} ${serverLabel(report.socketName, backend)} (${report.kind}); ${episode.members.size} session(s) in this outage`);
 
     if (history.length > this.timings.maxLossesPerWindow) {
@@ -481,6 +537,7 @@ export class BackendOutageCoordinator<S> {
       // Budget spent, but give a late member one look at the server.
       this.schedule(episode, 0);
     }
+    if (detachedEpisode) this.progress(detachedEpisode);
     this.progress(episode);
   }
 
@@ -528,7 +585,13 @@ export class BackendOutageCoordinator<S> {
     }
     if (member.state === 'recovered' || member.state === 'stopped') return;
     const episode = this.episodes.get(this.membership.get(sessionId)!)!;
-    if (this.deps.eligible(member.ref) === 'dormant') return; // late, unauthorized prompt
+    const eligibility = this.deps.eligible(member.ref);
+    if (eligibility === 'dormant') return; // late, unauthorized prompt
+    if (eligibility === 'never') {
+      this.dropIfIneligible(member, eligibility);
+      this.progress(episode);
+      return;
+    }
     this.markRecovered(episode, member);
   }
 
@@ -537,13 +600,20 @@ export class BackendOutageCoordinator<S> {
   private onDormantPromptReady(sessionId: string): void {
     const dormant = this.dormant.get(sessionId);
     if (!dormant) return;
+    if (dormant.report.silent) {
+      this.dormant.delete(sessionId);
+      return;
+    }
     const eligibility = this.deps.eligible(dormant.ref);
     if (eligibility === 'dormant' || eligibility === 'later') return;
     this.dormant.delete(sessionId);
     if (eligibility === 'never') return;
-    const now = this.deps.now();
+    const now = this.monotonicNow();
     let card = this.cards.get(sessionId);
-    if (card && now - card.lastUpdatedAt >= this.timings.cardReuseMs) card = undefined;
+    if (card && now - card.lastUpdatedAt >= this.timings.cardReuseMs) {
+      card.dispose();
+      card = undefined;
+    }
     if (!card) {
       card = new LiveCard(this.deps, this.timings, sessionId);
       this.cards.set(sessionId, card);
@@ -567,11 +637,33 @@ export class BackendOutageCoordinator<S> {
   /** Test seam: drop every episode and timer. */
   reset(): void {
     for (const episode of this.episodes.values()) this.clearTimers(episode);
+    for (const card of this.cards.values()) card.dispose();
     this.episodes.clear();
     this.membership.clear();
     this.cards.clear();
     this.dormant.clear();
     this.lossHistory.clear();
+    this.lastRawNow = undefined;
+    this.monoNow = 0;
+  }
+
+  /** Drift-compensating monotonic view of `deps.now()`: tracks forward
+   *  progress identically to `deps.now()` when the clock is monotonic, and
+   *  avoids stepping backward on wall-clock jumps so relative windows,
+   *  timeouts and durations keep advancing normally on subsequent ticks. */
+  private monotonicNow(): number {
+    const raw = this.deps.now();
+    if (!Number.isFinite(raw)) return this.monoNow;
+    if (this.lastRawNow === undefined) {
+      this.lastRawNow = raw;
+      this.monoNow = raw;
+      return this.monoNow;
+    }
+    if (raw >= this.lastRawNow) {
+      this.monoNow += raw - this.lastRawNow;
+    }
+    this.lastRawNow = raw;
+    return this.monoNow;
   }
 
   // ─── episode state machine ───────────────────────────────────────────────
@@ -615,7 +707,7 @@ export class BackendOutageCoordinator<S> {
    */
   private progress(episode: Episode<S>): void {
     if (this.episodes.get(episode.key) !== episode) return;
-    if (episode.downProbe) return; // wait for the current-server confirmation
+    if (episode.downProbe?.generation === episode.generation) return; // wait for the current-server confirmation
     if (episode.timer !== undefined) return; // an assessment is due anyway
     if (episode.phase === 'failed') {
       for (const member of episode.members.values()) {
@@ -697,7 +789,7 @@ export class BackendOutageCoordinator<S> {
   /** While the canary runs, ask the server whether it is back: the others can
    *  start as soon as it is, without waiting for the canary's CLI. */
   private pollServer(episode: Episode<S>): void {
-    if (episode.phase !== 'canary' || episode.pollTimer !== undefined || episode.downProbe) return;
+    if (episode.phase !== 'canary' || episode.pollTimer !== undefined || episode.downProbe?.generation === episode.generation) return;
     const generation = episode.generation;
     episode.pollTimer = this.deps.setTimeout(() => {
       episode.pollTimer = undefined;
@@ -781,13 +873,17 @@ export class BackendOutageCoordinator<S> {
       member.canary = false;
       member.attempts = Math.max(0, member.attempts - 1);
       member.state = 'interrupted';
-      member.externalRecoveryUntil = this.deps.now() + this.timings.externalRecoveryGraceMs;
+      member.externalRecoveryUntil = this.monotonicNow() + this.timings.externalRecoveryGraceMs;
       this.renderCard(member);
       this.progress(episode);
       return;
     }
     if (status === 'succeeded') {
       member.settling = false;
+      if (this.dropIfIneligible(member)) {
+        this.progress(episode);
+        return;
+      }
       this.markRecovered(episode, member);
       return;
     }
@@ -812,7 +908,7 @@ export class BackendOutageCoordinator<S> {
         // closed / replaced / put to sleep while its restart was settling
       } else if (status === 'timed_out') {
         this.fail(member, 'timed_out', { giveUp: false });
-        member.timedOutAt = this.deps.now();
+        member.timedOutAt = this.monotonicNow();
       } else if (member.attempts < this.timings.memberMaxAttempts) {
         member.token += 1;
         member.state = 'interrupted';
@@ -845,7 +941,7 @@ export class BackendOutageCoordinator<S> {
         // Not ready in time, not proven dead either: never kill a CLI that
         // may still be starting. A later prompt_ready flips the card.
         this.fail(member, 'timed_out', { giveUp: false });
-        member.timedOutAt = this.deps.now();
+        member.timedOutAt = this.monotonicNow();
       } else if (member.attempts < this.timings.memberMaxAttempts) {
         member.token += 1;
         member.state = 'interrupted';
@@ -881,15 +977,16 @@ export class BackendOutageCoordinator<S> {
    *  the current server before charging another retry; concurrent late reports
    *  share this one decision, and a newer phase decision invalidates the answer. */
   private confirmServerDown(episode: Episode<S>): void {
-    if (episode.downProbe) return;
+    if (episode.downProbe?.generation === episode.generation) return;
     const probe = { generation: episode.generation };
     episode.downProbe = probe;
     void (async () => {
       const up = await this.serverUp(episode);
-      if (episode.downProbe === probe) episode.downProbe = undefined;
+      const isCurrent = episode.downProbe === probe;
+      if (isCurrent) episode.downProbe = undefined;
       if (this.episodes.get(episode.key) !== episode) return;
       if (probe.generation === episode.generation && !up) this.serverDown(episode);
-      this.progress(episode);
+      if (isCurrent) this.progress(episode);
     })();
   }
 
@@ -900,7 +997,7 @@ export class BackendOutageCoordinator<S> {
     const until = member.externalRecoveryUntil;
     if (until === undefined) return false;
     const external = this.deps.externalRecoveryInFlight?.(member.ref) ?? true;
-    if (this.deps.now() < until && external) return true;
+    if (this.monotonicNow() < until && external) return true;
     member.externalRecoveryUntil = undefined;
     return false;
   }
@@ -973,11 +1070,17 @@ export class BackendOutageCoordinator<S> {
   private maybeSettle(episode: Episode<S>): void {
     if (this.episodes.get(episode.key) !== episode) return;
     if (episode.timer !== undefined || inFlight(episode) > 0 || episode.summaryTimer !== undefined) return;
-    const now = this.deps.now();
+    const now = this.monotonicNow();
     let delay = this.timings.summarySettleMs;
     for (const member of episode.members.values()) {
       if (member.state === 'interrupted' || member.state === 'recovering') return;
-      if (member.timedOutAt !== undefined) delay = Math.max(delay, member.timedOutAt + this.timings.timedOutGraceMs - now);
+      if (member.timedOutAt !== undefined) {
+        const graceRemaining = Math.min(
+          this.timings.timedOutGraceMs,
+          Math.max(0, member.timedOutAt + this.timings.timedOutGraceMs - now),
+        );
+        delay = Math.max(delay, graceRemaining);
+      }
     }
     episode.summaryTimer = this.deps.setTimeout(() => {
       episode.summaryTimer = undefined;
@@ -998,14 +1101,16 @@ export class BackendOutageCoordinator<S> {
     for (const sessionId of episode.members.keys()) {
       if (this.membership.get(sessionId) === episode.key) this.membership.delete(sessionId);
     }
+    const now = this.monotonicNow();
     const members = [...episode.members.values()];
     for (const member of members) {
-      if (member.state === 'dormant') {
+      if (member.state === 'dormant' && !member.report.silent) {
         this.dormant.set(member.sessionId, {
           ref: member.ref,
           report: member.report,
           notices: [...member.notices],
           serverRetries: episode.serverRetries,
+          closedAt: now,
         });
       }
     }
@@ -1014,7 +1119,7 @@ export class BackendOutageCoordinator<S> {
       serverLabel: serverLabel(episode.socketName, episode.backend),
       ...nonTmuxBackend(episode.backend),
       startedAt: episode.startedAt,
-      endedAt: this.deps.now(),
+      endedAt: now,
       serverRetries: episode.serverRetries,
       members: members.map(m => ({
         sessionId: m.sessionId,
@@ -1036,14 +1141,24 @@ export class BackendOutageCoordinator<S> {
         .then(() => this.deps.summarize(summary))
         .catch(err => this.deps.log(`outage summary failed: ${err instanceof Error ? err.message : String(err)}`));
     }
-    const now = this.deps.now();
     for (const [sessionId, history] of this.lossHistory) {
       if (!this.membership.has(sessionId) && history.every(at => now - at >= this.timings.lossWindowMs)) {
         this.lossHistory.delete(sessionId);
       }
     }
     for (const [sessionId, card] of this.cards) {
-      if (now - card.lastUpdatedAt >= this.timings.cardReuseMs && !this.membership.has(sessionId)) this.cards.delete(sessionId);
+      if (now - card.lastUpdatedAt >= this.timings.cardReuseMs && !this.membership.has(sessionId)) {
+        card.dispose();
+        this.cards.delete(sessionId);
+      }
+    }
+    for (const [sessionId, entry] of this.dormant) {
+      if (
+        this.deps.eligible(entry.ref) === 'never'
+        || (now - entry.closedAt >= this.timings.cardReuseMs && !this.cards.has(sessionId))
+      ) {
+        this.dormant.delete(sessionId);
+      }
     }
   }
 
@@ -1057,9 +1172,12 @@ export class BackendOutageCoordinator<S> {
 
   private renderCard(member: Member<S>): void {
     if (member.report.silent) return;
-    const now = this.deps.now();
+    const now = this.monotonicNow();
     let card = this.cards.get(member.sessionId);
-    if (card && now - card.lastUpdatedAt >= this.timings.cardReuseMs) card = undefined;
+    if (card && now - card.lastUpdatedAt >= this.timings.cardReuseMs) {
+      card.dispose();
+      card = undefined;
+    }
     if (!card) {
       card = new LiveCard(this.deps, this.timings, member.sessionId);
       this.cards.set(member.sessionId, card);
@@ -1081,7 +1199,7 @@ export class BackendOutageCoordinator<S> {
 
 function inFlight<S>(episode: Episode<S>): number {
   let n = 0;
-  for (const member of episode.members.values()) if (member.restartPending) n += 1;
+  for (const member of episode.members.values()) if (member.restartPending || member.settling) n += 1;
   return n;
 }
 
