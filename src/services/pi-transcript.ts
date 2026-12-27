@@ -87,6 +87,53 @@ import {
 const PI_SESSIONS_ROOT = join(homedir(), '.pi', 'agent', 'sessions');
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export interface PiSessionPersistenceOwner {
+  turnId?: string;
+  dispatchAttempt?: number;
+}
+
+export type PiSessionPersistenceOwnerSelection =
+  | { inheritCurrentTurn: true }
+  | ({ inheritCurrentTurn: false } & PiSessionPersistenceOwner);
+
+/** FIFO attribution for raw Pi /new commands whose native session_start arrives
+ * later. A competing non-new rotation consumes its slot but is explicitly
+ * unowned; once attribution saturates, fail closed for this worker lifetime. */
+export class PiSessionPersistenceOwnerTracker {
+  private owners: PiSessionPersistenceOwner[] = [];
+  private saturated = false;
+
+  arm(owner: PiSessionPersistenceOwner): boolean {
+    if (this.saturated || this.owners.length >= 8) {
+      this.saturated = true;
+      return false;
+    }
+    this.owners.push({ ...owner });
+    return true;
+  }
+
+  cancel(turnId: string | undefined): void {
+    this.owners = this.owners.filter(owner => owner.turnId !== turnId);
+  }
+
+  next(reason: string | undefined): PiSessionPersistenceOwnerSelection {
+    const owner = this.owners.shift();
+    if (owner) {
+      return reason === 'new'
+        ? { inheritCurrentTurn: false, ...owner }
+        : { inheritCurrentTurn: false };
+    }
+    // An overflowed/unowned native event must never inherit whichever BotMux
+    // turn happens to be current when the file poll observes it.
+    return this.saturated ? { inheritCurrentTurn: false } : { inheritCurrentTurn: true };
+  }
+
+  reset(): void {
+    this.owners = [];
+    this.saturated = false;
+  }
+}
+
 export interface PiBridgeEvent {
   uuid: string;
   timestampMs: number;

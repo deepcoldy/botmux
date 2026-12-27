@@ -31,6 +31,7 @@ const LEGACY = { error: 'larkAppId_not_set' };
 const OK_FALSE = { ok: false, error: 'larkAppId_not_set' };
 const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-p2p-mode', LEGACY],
+  ['/api/bot-pi-dm-reset', LEGACY],
   ['/api/bot-envelope-injection', LEGACY],
   ['/api/bot-topic-unavailable-policy', LEGACY],
   ['/api/bot-prompt-injection', LEGACY],
@@ -80,6 +81,11 @@ const CASES: readonly Case[] = [
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"excludeChatIds":["ou_other"]}}', 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-p2p-mode', '{"p2pMode":"thread"}', 200, { ok: true, p2pMode: 'thread' }, { p2pMode: 'thread' }],
   ['/api/bot-p2p-mode', '{"p2pMode":5}', 200, { ok: true, p2pMode: 'chat' }, { p2pMode: undefined }],
+  ['/api/bot-pi-dm-reset', '{"enabled":true}', 200, { ok: true, piDmReset: true }, { piDmReset: true }],
+  ['/api/bot-pi-dm-reset', '{"piDmReset":true}', 200, { ok: true, piDmReset: true }, { piDmReset: true }],
+  ['/api/bot-pi-dm-reset', '{"enabled":false}', 200, { ok: true, piDmReset: false }, { piDmReset: undefined }],
+  ['/api/bot-pi-dm-reset', '{"enabled":"yes"}', 400, { ok: false, error: 'invalid_bool' }],
+  ['/api/bot-pi-dm-reset', '{}', 400, { ok: false, error: 'invalid_bool' }],
   ['/api/bot-envelope-injection', '{"envelopeInjection":"auto"}', 200, { ok: true, envelopeInjection: 'auto' }, { envelopeInjection: undefined }],
   ['/api/bot-envelope-injection', '{"envelopeInjection":"off"}', 200, { ok: true, envelopeInjection: 'auto' }, { envelopeInjection: undefined }],
   ['/api/bot-topic-unavailable-policy', '{"topicUnavailablePolicy":"stop"}', 200, { ok: true, topicUnavailablePolicy: 'stop' }, { topicUnavailablePolicy: 'stop' }],
