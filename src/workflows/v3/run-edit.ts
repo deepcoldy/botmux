@@ -25,11 +25,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
-import { isGoalNode, isHostNode, isLoopNode, type V3Dag } from './dag.js';
+import { isGoalNode, isHostNode, isLoopNode, V3_DAG_SEGMENT_RE, type V3Dag } from './dag.js';
 import type { BotSnapshot } from './contract.js';
 import {
   foldV3Revisions,
@@ -191,6 +191,60 @@ function writeRevisionWait(runDir: string, wait: V3RevisionWait): void {
   ensurePrivateDir(join(runDir, 'waits'));
   ensurePrivateDir(join(runDir, 'waits', 'revisions'));
   writeJsonDurable(v3RevisionWaitPath(runDir, wait.revision), wait);
+}
+
+export type PendingRevisionWaitWriteOutcome = 'written' | 'exists' | 'inactive';
+
+/**
+ * Create a pending proposal wait only while the journal still shows that
+ * revision as `pending` and no wait file exists yet, serialized by the wait
+ * file's lock so a late writer can neither clobber a decided wait nor
+ * resurrect a ghost pending wait for an already-settled proposal.
+ */
+export function writePendingRevisionWaitIfActive(
+  runDir: string,
+  journalPath: string,
+  wait: V3RevisionWait,
+): PendingRevisionWaitWriteOutcome {
+  ensurePrivateDir(join(runDir, 'waits'));
+  ensurePrivateDir(join(runDir, 'waits', 'revisions'));
+  const path = v3RevisionWaitPath(runDir, wait.revision);
+  return withFileLockSync(path, () => {
+    if (readV3RevisionWait(runDir, wait.revision)) return 'exists';
+    if (!existsSync(journalPath)) return 'inactive';
+    const history = foldV3Revisions(readJournal(journalPath));
+    const record = history.records.find((candidate) => candidate.revision === wait.revision);
+    if (record?.state !== 'pending') return 'inactive';
+    writeRevisionWait(runDir, wait);
+    return 'written';
+  });
+}
+
+/**
+ * Follow the authoritative journal's `carriedFrom` chain forward from
+ * `revision` to the latest carried successor, guarding against cycles.
+ * Returns `undefined` when `revision` was not carried or a cycle is present.
+ */
+export function resolveCarriedTargetRevision(
+  events: readonly StoredEvent[],
+  revision: number,
+): number | undefined {
+  const nextBySource = new Map<number, number>();
+  for (const event of events) {
+    if (event.type !== 'dagRevisionProposed' || event.carriedFrom === undefined) continue;
+    if (!nextBySource.has(event.carriedFrom)) {
+      nextBySource.set(event.carriedFrom, event.revision);
+    }
+  }
+  let current = revision;
+  const visited = new Set<number>([revision]);
+  while (true) {
+    const next = nextBySource.get(current);
+    if (next === undefined) return current === revision ? undefined : current;
+    if (visited.has(next)) return undefined;
+    visited.add(next);
+    current = next;
+  }
 }
 
 /** Compare-and-set a pending proposal wait. First decision wins. */
@@ -630,14 +684,27 @@ export function applyV3RunEdit(input: ApplyV3RunEditInput): V3RunEditOutcome {
     if (!hasChanges(plan.changes)) return { kind: 'invalid', problems: ['the patch changes nothing'] };
     const placementProblems = newlyMainTopicProblems(effective.dag, plan.dag, input.mainTopic);
     if (placementProblems.length > 0) return { kind: 'invalid', problems: placementProblems };
+
+    const newBots = new Map<string, BotSnapshot>();
+    const problems: string[] = [];
+    for (const selector of plan.changes.newBots) {
+      try {
+        newBots.set(selector, input.resolveNewBotSnapshot(selector));
+      } catch (err) {
+        problems.push(`bot "${selector}" cannot run workflow nodes: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (problems.length > 0) return { kind: 'invalid', problems };
+
+    const allBots = v3ApprovedBotScope(knownBots, newBots);
     const ownMainProblem = newlyMainSessionNodesProblem({
       before: effective.dag,
       after: plan.dag,
       snap,
-      bots: knownBots,
+      bots: allBots,
       reassigned: plan.changes.reassigned,
       added: plan.changes.added,
-      mainLarkAppId: run.binding?.larkAppId ?? snapshotForSelector(knownBots, '')?.larkAppId ?? '',
+      mainLarkAppId: run.binding?.larkAppId ?? snapshotForSelector(allBots, '')?.larkAppId ?? '',
       workingDir: frozenNodeWorkingDir(run.envelope),
       mainSessionDir: input.mainSessionDir,
     });
@@ -654,17 +721,6 @@ export function applyV3RunEdit(input: ApplyV3RunEditInput): V3RunEditOutcome {
         rerunBudget: { ...spent, epoch: v3RevisitBudgetEpoch(events, spent.nodeId, spent.tier) },
       };
     }
-
-    const newBots = new Map<string, BotSnapshot>();
-    const problems: string[] = [];
-    for (const selector of plan.changes.newBots) {
-      try {
-        newBots.set(selector, input.resolveNewBotSnapshot(selector));
-      } catch (err) {
-        problems.push(`bot "${selector}" cannot run workflow nodes: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-    if (problems.length > 0) return { kind: 'invalid', problems };
 
     // Only the initiator (or a turn acting for them) may replace a pending
     // proposal; another member's proposal must not void it.
@@ -683,7 +739,7 @@ export function applyV3RunEdit(input: ApplyV3RunEditInput): V3RunEditOutcome {
       by: actor,
       newBots,
     });
-    const effects = remapAssignTargets(plan.effects, v3ApprovedBotScope(knownBots, newBots));
+    const effects = remapAssignTargets(plan.effects, allBots);
     const pending = effective.history.pending;
     const voidedRevisions: Array<{ revision: number; reason: V3VoidedProposal['reason']; cause?: V3ProposalVoidCause }> = [];
     const carried: CarriedInJournal[] = [];
@@ -728,7 +784,7 @@ export function applyV3RunEdit(input: ApplyV3RunEditInput): V3RunEditOutcome {
             run,
             pending,
             before: { events, snap, effective, knownBots },
-            direct: { plan, revision, events: [...events, ...appended], knownBots: v3ApprovedBotScope(knownBots, newBots) },
+            direct: { plan, revision, events: [...events, ...appended], knownBots: allBots },
           });
           if (carry.ok) {
             carriedWritten = writeRevisionFiles(runDir, next, {
@@ -841,7 +897,7 @@ export function applyV3RunEdit(input: ApplyV3RunEditInput): V3RunEditOutcome {
   );
   // The journal already holds the proposal; a crash before this wait exists
   // is healed by cold attach (it recreates the wait and re-posts the card).
-  writeRevisionWait(runDir, {
+  writePendingRevisionWaitIfActive(runDir, journalPath, {
     runId: input.runId,
     revision: locked.revision,
     status: 'pending',
@@ -962,19 +1018,26 @@ function moveProposalWait(
   run: LoadedEditableRun,
   item: CarriedInJournal,
 ): { kind: 'carried'; carried: V3CarriedProposal } | { kind: 'voided'; voided: V3VoidedProposal } {
+  let writeOutcome: PendingRevisionWaitWriteOutcome;
   try {
-    if (!readV3RevisionWait(runDir, item.revision)) {
-      writeRevisionWait(runDir, {
-        runId,
-        revision: item.revision,
-        status: 'pending',
-        ...(run.initiatorOpenId ? { initiatorOpenId: run.initiatorOpenId } : {}),
-        view: item.view,
-        createdAt: Date.now(),
-      });
-    }
+    writeOutcome = writePendingRevisionWaitIfActive(runDir, join(runDir, 'journal.ndjson'), {
+      runId,
+      revision: item.revision,
+      status: 'pending',
+      ...(run.initiatorOpenId ? { initiatorOpenId: run.initiatorOpenId } : {}),
+      view: item.view,
+      createdAt: Date.now(),
+    });
   } catch {
     return { kind: 'voided', voided: abandonCarriedProposal(runDir, item) };
+  }
+  if (writeOutcome === 'inactive') {
+    const voided = voidProposalWait(runDir, item.fromRevision, 'stale') ?? {
+      revision: item.fromRevision,
+      reason: 'stale' as const,
+      cardMessageIds: [],
+    };
+    return { kind: 'voided', voided };
   }
   let inherited: string[] = [];
   try {
@@ -1033,6 +1096,11 @@ export type V3RevisionDecisionOutcome =
   | { kind: 'unauthorized' }
   | { kind: 'missing' };
 
+type JournalSettleResult =
+  | { kind: 'approved'; resolvedRevision: number; baseRevision?: number; effects?: V3RevisionEffects }
+  | { kind: 'rejected'; resolvedRevision: number; baseRevision?: number }
+  | { kind: 'stale'; resolvedRevision: number; baseRevision?: number; detail: string };
+
 /** Journal half of a decision: re-validate the pinned patch against the
  *  CURRENT flow and node states, then record the outcome. Idempotent. */
 function settleProposalInJournal(
@@ -1040,35 +1108,58 @@ function settleProposalInJournal(
   revision: number,
   decision: 'approve' | 'reject',
   by: string,
-): { kind: 'approved'; effects?: V3RevisionEffects } | { kind: 'rejected' } | { kind: 'stale'; detail: string } {
+): JournalSettleResult {
   const journalPath = join(run.runDir, 'journal.ndjson');
-  return withJournalMutationSync(journalPath, ({ events, append }) => {
+  return withJournalMutationSync(journalPath, ({ events, append }): JournalSettleResult => {
     const history = foldV3Revisions(events);
-    const record = history.records.find((candidate) => candidate.revision === revision);
-    if (!record) return { kind: 'stale', detail: 'proposal is not in the journal' };
-    if (record.state === 'applied') return { kind: 'approved', ...(record.effects ? { effects: record.effects } : {}) };
+    let targetRevision = revision;
+    let record = history.records.find((candidate) => candidate.revision === targetRevision);
+    if (!record) return { kind: 'stale', resolvedRevision: targetRevision, detail: 'proposal is not in the journal' };
+    if (record.state === 'rejected' && record.rejected?.reason === 'superseded') {
+      const carriedTarget = resolveCarriedTargetRevision(events, targetRevision);
+      if (carriedTarget !== undefined) {
+        const carriedRecord = history.records.find((candidate) => candidate.revision === carriedTarget);
+        if (carriedRecord?.state === 'pending') {
+          targetRevision = carriedTarget;
+          record = carriedRecord;
+        }
+      }
+    }
+    if (record.state === 'applied') {
+      return {
+        kind: 'approved',
+        resolvedRevision: targetRevision,
+        baseRevision: record.baseRevision,
+        ...(record.effects ? { effects: record.effects } : {}),
+      };
+    }
     if (record.state === 'rejected') {
       return record.rejected?.reason === 'rejected'
-        ? { kind: 'rejected' }
-        : { kind: 'stale', detail: `proposal is ${record.rejected?.reason ?? 'closed'}` };
+        ? { kind: 'rejected', resolvedRevision: targetRevision, baseRevision: record.baseRevision }
+        : {
+            kind: 'stale',
+            resolvedRevision: targetRevision,
+            baseRevision: record.baseRevision,
+            detail: `proposal is ${record.rejected?.reason ?? 'closed'}`,
+          };
     }
     const snap = materialize([...events]);
     const stale = (detail: string, reason: 'stale' | 'runEnded' = 'stale') => {
-      append({ type: 'dagRevisionRejected', revision, by: 'system', reason, detail }, { durable: true });
-      return { kind: 'stale' as const, detail };
+      append({ type: 'dagRevisionRejected', revision: targetRevision, by: 'system', reason, detail }, { durable: true });
+      return { kind: 'stale' as const, resolvedRevision: targetRevision, baseRevision: record.baseRevision, detail };
     };
     if (snap.runStatus !== 'running' && snap.runStatus !== 'blocked') {
       return stale(`run is ${snap.runStatus}`, 'runEnded');
     }
     if (decision === 'reject') {
-      append({ type: 'dagRevisionRejected', revision, by, reason: 'rejected' }, { durable: true });
-      return { kind: 'rejected' };
+      append({ type: 'dagRevisionRejected', revision: targetRevision, by, reason: 'rejected' }, { durable: true });
+      return { kind: 'rejected', resolvedRevision: targetRevision, baseRevision: record.baseRevision };
     }
     const replanned = replanProposal(run, record, events, snap);
     if (!replanned.ok) return stale(replanned.detail);
     append({
       type: 'dagRevised',
-      revision,
+      revision: targetRevision,
       baseRevision: record.baseRevision,
       sha256: record.sha256,
       patchSha256: record.patchSha256,
@@ -1080,7 +1171,7 @@ function settleProposalInJournal(
       approval: { by, proposedBy: record.by },
       ...(Object.keys(replanned.effects).length > 0 ? { effects: replanned.effects } : {}),
     }, { durable: true });
-    append({ type: 'dagRevisionApproved', revision, by }, { durable: true });
+    append({ type: 'dagRevisionApproved', revision: targetRevision, by }, { durable: true });
     for (const edge of replanned.edges) append(edge, { durable: true });
     for (const followUp of v3RevisionFollowUps(events, {
       retry: replanned.effects.retry,
@@ -1088,7 +1179,12 @@ function settleProposalInJournal(
       by: record.by,
       ...(record.auto ? { auto: record.auto } : {}),
     })) append(followUp, { durable: true });
-    return { kind: 'approved', effects: replanned.effects };
+    return {
+      kind: 'approved',
+      resolvedRevision: targetRevision,
+      baseRevision: record.baseRevision,
+      effects: replanned.effects,
+    };
   });
 }
 
@@ -1202,6 +1298,85 @@ export function decideV3RevisionProposal(input: {
   return finishDecision(run, input.revision, input.decision, input.by, settled.wait.view);
 }
 
+/**
+ * Sync the original wait (voided + carriedTo) and the carried successor wait
+ * (approved/rejected/voided) when a decision on a pre-carry revision linearized
+ * onto its carried successor inside the journal lock.
+ */
+function syncCarriedDecisionWaits(
+  run: LoadedEditableRun,
+  fromRevision: number,
+  resolvedRevision: number,
+  result: JournalSettleResult,
+  by: string,
+  fallbackView: V3RevisionCardView | undefined,
+): V3RevisionCardView | undefined {
+  let originalCardMessageIds: string[] = [];
+  try {
+    originalCardMessageIds = readV3RevisionWait(run.runDir, fromRevision)?.cardMessageIds ?? [];
+  } catch {
+    // Best effort.
+  }
+  const targetStatus: Exclude<V3RevisionWaitStatus, 'pending'> =
+    result.kind === 'approved' ? 'approved' : result.kind === 'rejected' ? 'rejected' : 'voided';
+  let resolvedView: V3RevisionCardView | undefined = fallbackView
+    ? {
+        ...fallbackView,
+        revision: resolvedRevision,
+        ...(result.baseRevision !== undefined ? { baseRevision: result.baseRevision } : {}),
+      }
+    : undefined;
+  try {
+    ensurePrivateDir(join(run.runDir, 'waits'));
+    ensurePrivateDir(join(run.runDir, 'waits', 'revisions'));
+    const targetPath = v3RevisionWaitPath(run.runDir, resolvedRevision);
+    withFileLockSync(targetPath, () => {
+      const existing = readV3RevisionWait(run.runDir, resolvedRevision);
+      if (existing?.view) resolvedView = existing.view;
+      const mergedIds = [...new Set([...(existing?.cardMessageIds ?? []), ...originalCardMessageIds])].slice(-8);
+      const viewToWrite = existing?.view ?? resolvedView;
+      if (!viewToWrite) return;
+      const next: V3RevisionWait = {
+        runId: existing?.runId ?? run.envelope.runId,
+        revision: resolvedRevision,
+        status: targetStatus,
+        ...(existing?.initiatorOpenId ?? run.initiatorOpenId
+          ? { initiatorOpenId: existing?.initiatorOpenId ?? run.initiatorOpenId }
+          : {}),
+        view: viewToWrite,
+        createdAt: existing?.createdAt ?? Date.now(),
+        resolvedAt: Date.now(),
+        by: result.kind === 'stale' ? 'system' : by,
+        ...(mergedIds.length > 0 ? { cardMessageIds: mergedIds } : {}),
+        ...(result.kind === 'stale' ? { voidReason: 'stale' as const } : {}),
+      };
+      writeRevisionWait(run.runDir, next);
+    });
+  } catch {
+    // Display state only; journal is authoritative.
+  }
+  try {
+    const fromPath = v3RevisionWaitPath(run.runDir, fromRevision);
+    if (existsSync(fromPath)) {
+      withFileLockSync(fromPath, () => {
+        const current = readV3RevisionWait(run.runDir, fromRevision);
+        if (!current) return;
+        writeRevisionWait(run.runDir, {
+          ...current,
+          status: 'voided',
+          voidReason: 'superseded',
+          carriedTo: resolvedRevision,
+          by: 'system',
+          resolvedAt: current.resolvedAt ?? Date.now(),
+        });
+      });
+    }
+  } catch {
+    // Display state only; journal is authoritative.
+  }
+  return resolvedView;
+}
+
 function finishDecision(
   run: LoadedEditableRun,
   revision: number,
@@ -1210,20 +1385,42 @@ function finishDecision(
   view: V3RevisionCardView | undefined,
 ): V3RevisionDecisionOutcome {
   const result = settleProposalInJournal(run, revision, decision, by);
+  const resolvedRevision = result.resolvedRevision;
+  const resolvedView = resolvedRevision !== revision
+    ? syncCarriedDecisionWaits(run, revision, resolvedRevision, result, by, view)
+    : view;
   if (result.kind === 'approved') {
-    return { kind: 'approved', revision, voidedGates: voidGateWaits(run.runDir, result.effects), ...(view ? { view } : {}) };
+    return {
+      kind: 'approved',
+      revision: resolvedRevision,
+      voidedGates: voidGateWaits(run.runDir, result.effects),
+      ...(resolvedView ? { view: resolvedView } : {}),
+    };
   }
-  if (result.kind === 'rejected') return { kind: 'rejected', revision, ...(view ? { view } : {}) };
-  // The wait said approved but the journal refused: keep both sides honest.
-  try {
-    withFileLockSync(v3RevisionWaitPath(run.runDir, revision), () => {
-      const current = readV3RevisionWait(run.runDir, revision);
-      if (current) writeRevisionWait(run.runDir, { ...current, status: 'voided', voidReason: 'stale' });
-    });
-  } catch {
-    // Display state only.
+  if (result.kind === 'rejected') {
+    return {
+      kind: 'rejected',
+      revision: resolvedRevision,
+      ...(resolvedView ? { view: resolvedView } : {}),
+    };
   }
-  return { kind: 'stale', revision, detail: result.detail, ...(view ? { view } : {}) };
+  if (resolvedRevision === revision) {
+    // The wait said approved/rejected but the journal refused: keep both sides honest.
+    try {
+      withFileLockSync(v3RevisionWaitPath(run.runDir, revision), () => {
+        const current = readV3RevisionWait(run.runDir, revision);
+        if (current) writeRevisionWait(run.runDir, { ...current, status: 'voided', voidReason: 'stale' });
+      });
+    } catch {
+      // Display state only.
+    }
+  }
+  return {
+    kind: 'stale',
+    revision: resolvedRevision,
+    detail: result.detail,
+    ...(resolvedView ? { view: resolvedView } : {}),
+  };
 }
 
 // ─── Cold attach ──────────────────────────────────────────────────────────
@@ -1245,6 +1442,91 @@ export interface V3RevisionRecovery {
    *  not be loaded, so they were left alone (the caller logs this; proposals
    *  were still reconciled). */
   followUpError?: string;
+}
+
+function isAuthorizedDecisionWait(
+  run: LoadedEditableRun,
+  wait: V3RevisionWait | undefined,
+): wait is V3RevisionWait & { status: 'approved' | 'rejected'; by: string } {
+  return !!wait &&
+    (wait.status === 'approved' || wait.status === 'rejected') &&
+    typeof run.initiatorOpenId === 'string' &&
+    run.initiatorOpenId.length > 0 &&
+    wait.by === run.initiatorOpenId;
+}
+
+/**
+ * Reset a persisted `approved` / `rejected` wait whose `by` is missing or does
+ * not match the run's authenticated initiator back to `pending`, so cold attach
+ * never signs the journal on an unauthorized actor's behalf.
+ */
+function resetUnauthorizedRevisionWaitToPending(
+  runDir: string,
+  revision: number,
+  initiatorOpenId: string | undefined,
+): V3RevisionWait | undefined {
+  const path = v3RevisionWaitPath(runDir, revision);
+  if (!existsSync(path)) return undefined;
+  return withFileLockSync(path, () => {
+    const current = readV3RevisionWait(runDir, revision);
+    if (!current) return undefined;
+    if (current.status === 'pending') return current;
+    if (current.status !== 'approved' && current.status !== 'rejected') return undefined;
+    if (initiatorOpenId && current.by === initiatorOpenId) return undefined;
+    const { resolvedAt: _r, by: _b, carriedTo: _c, voidReason: _v, ...rest } = current;
+    const next: V3RevisionWait = {
+      ...rest,
+      status: 'pending',
+      ...(initiatorOpenId ? { initiatorOpenId } : {}),
+    };
+    writeRevisionWait(runDir, next);
+    return next;
+  });
+}
+
+function findCarriedSourceDecisionWait(
+  runDir: string,
+  records: readonly V3RevisionRecord[],
+  record: V3RevisionRecord,
+): { fromRevision: number; wait: V3RevisionWait; intermediateRevisions: number[] } | undefined {
+  const byRevision = new Map(records.map((item) => [item.revision, item]));
+  const visited = new Set<number>([record.revision]);
+  const intermediateRevisions: number[] = [];
+  let cursor = record.carriedFrom;
+  while (cursor !== undefined && !visited.has(cursor)) {
+    visited.add(cursor);
+    const wait = readV3RevisionWait(runDir, cursor);
+    if (wait && (wait.status === 'approved' || wait.status === 'rejected')) {
+      return { fromRevision: cursor, wait, intermediateRevisions };
+    }
+    intermediateRevisions.push(cursor);
+    cursor = byRevision.get(cursor)?.carriedFrom;
+  }
+  return undefined;
+}
+
+function applyReconciledDecision(
+  run: LoadedEditableRun,
+  runDir: string,
+  rec: V3RevisionRecovery,
+  revision: number,
+  decision: 'approve' | 'reject',
+  by: string,
+  view: V3RevisionCardView | undefined,
+  fallbackCardMessageIds: string[],
+): void {
+  const outcome = finishDecision(run, revision, decision, by, view);
+  if (outcome.kind === 'approved' || outcome.kind === 'rejected') {
+    rec.resume = true;
+  } else if (outcome.kind === 'stale') {
+    const latestWait = readV3RevisionWait(runDir, outcome.revision);
+    rec.voided.push({
+      revision: outcome.revision,
+      reason: 'stale',
+      ...(outcome.view ?? latestWait?.view ? { view: outcome.view ?? latestWait?.view } : {}),
+      cardMessageIds: latestWait?.cardMessageIds ?? fallbackCardMessageIds,
+    });
+  }
 }
 
 /**
@@ -1318,20 +1600,98 @@ export function reconcileV3RevisionProposals(baseDir: string, ownerLarkAppId?: s
             if (voided) rec.voided.push(voided);
             continue;
           }
-          if (record.carriedFrom !== undefined && (!wait || unmoved.has(record.carriedFrom))) {
-            const moved = moveProposalWait(runDir, runId, run, {
-              fromRevision: record.carriedFrom,
-              revision: record.revision,
-              view: wait?.view ?? proposalViewFromJournal(run, record, events, snap),
-            });
-            if (moved.kind === 'carried') rec.moved.push(moved.carried);
-            else rec.voided.push(moved.voided);
+          if (wait && (wait.status === 'approved' || wait.status === 'rejected')) {
+            if (isAuthorizedDecisionWait(run, wait)) {
+              // The click landed on this revision but its journal half did not.
+              applyReconciledDecision(
+                run,
+                runDir,
+                rec,
+                record.revision,
+                wait.status === 'approved' ? 'approve' : 'reject',
+                wait.by,
+                wait.view,
+                wait.cardMessageIds ?? [],
+              );
+              if (record.carriedFrom !== undefined) {
+                settleRevisionWaitOnce(runDir, record.carriedFrom, 'voided', 'system', {
+                  carriedTo: record.revision,
+                  voidReason: 'superseded',
+                });
+              }
+              continue;
+            }
+            const reset = resetUnauthorizedRevisionWaitToPending(runDir, record.revision, run.initiatorOpenId);
+            if (record.carriedFrom !== undefined && unmoved.has(record.carriedFrom)) {
+              const moved = moveProposalWait(runDir, runId, run, {
+                fromRevision: record.carriedFrom,
+                revision: record.revision,
+                view: reset?.view ?? wait.view,
+              });
+              if (moved.kind === 'carried') rec.moved.push(moved.carried);
+              else rec.voided.push(moved.voided);
+            } else if (reset) {
+              rec.repost.push(reset.view);
+            }
             continue;
+          }
+          if (record.carriedFrom !== undefined) {
+            const fromDecision = findCarriedSourceDecisionWait(runDir, history.records, record);
+            if (fromDecision) {
+              if (isAuthorizedDecisionWait(run, fromDecision.wait)) {
+                applyReconciledDecision(
+                  run,
+                  runDir,
+                  rec,
+                  fromDecision.fromRevision,
+                  fromDecision.wait.status === 'approved' ? 'approve' : 'reject',
+                  fromDecision.wait.by,
+                  wait?.view ?? fromDecision.wait.view,
+                  wait?.cardMessageIds ?? fromDecision.wait.cardMessageIds ?? [],
+                );
+                for (const mid of fromDecision.intermediateRevisions) {
+                  settleRevisionWaitOnce(runDir, mid, 'voided', 'system', {
+                    carriedTo: record.revision,
+                    voidReason: 'superseded',
+                  });
+                }
+                continue;
+              }
+              resetUnauthorizedRevisionWaitToPending(runDir, fromDecision.fromRevision, run.initiatorOpenId);
+              if (fromDecision.fromRevision !== record.carriedFrom) {
+                settleRevisionWaitOnce(runDir, fromDecision.fromRevision, 'voided', 'system', {
+                  carriedTo: record.revision,
+                  voidReason: 'superseded',
+                });
+              }
+              if (!wait || fromDecision.fromRevision === record.carriedFrom || unmoved.has(record.carriedFrom)) {
+                const moved = moveProposalWait(runDir, runId, run, {
+                  fromRevision: record.carriedFrom,
+                  revision: record.revision,
+                  view: wait?.view ?? proposalViewFromJournal(run, record, events, snap),
+                });
+                if (moved.kind === 'carried') rec.moved.push(moved.carried);
+                else rec.voided.push(moved.voided);
+              } else if (wait.status === 'pending') {
+                rec.repost.push(wait.view);
+              }
+              continue;
+            }
+            if (!wait || unmoved.has(record.carriedFrom)) {
+              const moved = moveProposalWait(runDir, runId, run, {
+                fromRevision: record.carriedFrom,
+                revision: record.revision,
+                view: wait?.view ?? proposalViewFromJournal(run, record, events, snap),
+              });
+              if (moved.kind === 'carried') rec.moved.push(moved.carried);
+              else rec.voided.push(moved.voided);
+              continue;
+            }
           }
           if (!wait) {
             // Crash between the journal proposal and its wait file.
             const view = proposalViewFromJournal(run, record, events, snap);
-            writeRevisionWait(runDir, {
+            const written = writePendingRevisionWaitIfActive(runDir, journalPath, {
               runId,
               revision: record.revision,
               status: 'pending',
@@ -1339,13 +1699,14 @@ export function reconcileV3RevisionProposals(baseDir: string, ownerLarkAppId?: s
               view,
               createdAt: Date.now(),
             });
-            rec.repost.push(view);
+            if (written === 'written') {
+              rec.repost.push(view);
+            } else if (written === 'exists') {
+              const currentWait = readV3RevisionWait(runDir, record.revision);
+              if (currentWait?.status === 'pending') rec.repost.push(currentWait.view);
+            }
           } else if (wait.status === 'pending') {
             rec.repost.push(wait.view);
-          } else if (wait.status === 'approved' || wait.status === 'rejected') {
-            // The click landed but its journal half did not.
-            finishDecision(run, record.revision, wait.status === 'approved' ? 'approve' : 'reject', wait.by ?? 'system', wait.view);
-            rec.resume = true;
           }
         } else if (wait?.status === 'pending') {
           const voided = voidProposalWait(
@@ -1589,13 +1950,54 @@ export function formatV3RunStatus(view: V3RunStatusView): string {
 
 // ─── Rerun budget grant (「追加重做额度」card) ─────────────────────────────
 
+function validateRerunBudgetBlock(block: V3RerunBudgetBlock): void {
+  if (
+    !block ||
+    typeof block.nodeId !== 'string' ||
+    block.nodeId === '.' ||
+    block.nodeId === '..' ||
+    !V3_DAG_SEGMENT_RE.test(block.nodeId)
+  ) {
+    throw new Error(`v3 rerun grant: invalid nodeId "${String(block?.nodeId)}"`);
+  }
+  if (block.tier !== 'pair' && block.tier !== 'run') {
+    throw new Error(`v3 rerun grant: invalid tier "${String(block.tier)}"`);
+  }
+  if (!Number.isSafeInteger(block.epoch) || block.epoch < 0) {
+    throw new Error(`v3 rerun grant: invalid epoch "${String(block.epoch)}"`);
+  }
+}
+
 function rerunGrantCardMarkerPath(baseDir: string, runId: string, block: V3RerunBudgetBlock): string {
-  return join(runDirFor(baseDir, runId), 'waits', 'rerun-grants', `${block.nodeId}.${block.tier}.${block.epoch}.json`);
+  validateRerunBudgetBlock(block);
+  const grantsDir = resolve(runDirFor(baseDir, runId), 'waits', 'rerun-grants');
+  const markerPath = resolve(grantsDir, `${block.nodeId}.${block.tier}.${block.epoch}.json`);
+  if (dirname(markerPath) !== grantsDir || !markerPath.startsWith(`${grantsDir}${sep}`)) {
+    throw new Error('v3 rerun grant: marker path escapes waits/rerun-grants');
+  }
+  return markerPath;
 }
 
 /** Has a grant card for this exact exhaustion (node, tier, epoch) been posted? */
 export function v3RerunGrantCardPosted(baseDir: string, runId: string, block: V3RerunBudgetBlock): boolean {
-  return existsSync(rerunGrantCardMarkerPath(baseDir, runId, block));
+  const markerPath = rerunGrantCardMarkerPath(baseDir, runId, block);
+  const runDir = runDirFor(baseDir, runId);
+  for (const dir of [join(runDir, 'waits'), join(runDir, 'waits', 'rerun-grants')]) {
+    try {
+      const dirStat = lstatSync(dir);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+  try {
+    const stat = lstatSync(markerPath);
+    return stat.isFile() && !stat.isSymbolicLink();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
 }
 
 /** In-process: grant cards being posted right now, by (run, node, tier, epoch). */
@@ -1624,6 +2026,9 @@ export async function postV3RerunGrantCardOnce(input: {
   post: () => Promise<string | undefined>;
 }): Promise<V3RerunGrantCardPostOutcome> {
   const { block } = input;
+  const runDir = runDirFor(input.baseDir, input.runId);
+  validateRerunBudgetBlock(block);
+  const markerPath = rerunGrantCardMarkerPath(input.baseDir, input.runId, block);
   const key = `${input.runId}\u0000${block.nodeId}\u0000${block.tier}\u0000${block.epoch}`;
   if (rerunGrantCardsInFlight.has(key) || v3RerunGrantCardPosted(input.baseDir, input.runId, block)) return 'already';
   rerunGrantCardsInFlight.add(key);
@@ -1634,17 +2039,20 @@ export async function postV3RerunGrantCardOnce(input: {
     } catch {
       return 'failed';
     }
-    const runDir = runDirFor(input.baseDir, input.runId);
     ensurePrivateDir(join(runDir, 'waits'));
     ensurePrivateDir(join(runDir, 'waits', 'rerun-grants'));
     try {
       writeFileSync(
-        rerunGrantCardMarkerPath(input.baseDir, input.runId, block),
+        markerPath,
         `${JSON.stringify({ ...block, ...(messageId ? { messageId } : {}), at: Date.now() })}\n`,
         { flag: 'wx', mode: 0o600 },
       );
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const existingStat = lstatSync(markerPath);
+      if (!existingStat.isFile() || existingStat.isSymbolicLink()) {
+        throw new Error('v3 rerun grant: marker path must be a regular file');
+      }
     }
     return 'posted';
   } finally {
@@ -1676,6 +2084,11 @@ export function grantV3RerunBudget(input: {
   epoch: number;
   by: string;
 }): V3RerunBudgetGrantOutcome {
+  try {
+    validateRerunBudgetBlock({ nodeId: input.nodeId, tier: input.tier, epoch: input.epoch });
+  } catch (err) {
+    return { kind: 'stale', detail: err instanceof Error ? err.message : String(err) };
+  }
   let run: LoadedEditableRun;
   try {
     run = loadEditableRun(input.baseDir, input.runId);
@@ -1686,6 +2099,15 @@ export function grantV3RerunBudget(input: {
   return withJournalMutationSync(join(run.runDir, 'journal.ndjson'), ({ events, append }): V3RerunBudgetGrantOutcome => {
     const status = materialize([...events]).runStatus;
     if (status !== 'running' && status !== 'blocked') return { kind: 'stale', detail: `run is ${status}` };
+    let effective;
+    try {
+      effective = loadEffectiveV3Dag(run.runDir, run.approvedDag, events);
+    } catch (err) {
+      return { kind: 'stale', detail: err instanceof Error ? err.message : String(err) };
+    }
+    if (!effective.dag.nodes.some((node) => node.id === input.nodeId)) {
+      return { kind: 'stale', detail: `node "${input.nodeId}" is not in the effective flow` };
+    }
     const budget = revisitBudgetStatus([...events], input.nodeId, input.nodeId);
     if (budget.ok) return { kind: 'already-granted' };
     const current: V3RerunBudgetBlock = {
