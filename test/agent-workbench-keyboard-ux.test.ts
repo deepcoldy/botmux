@@ -215,6 +215,16 @@ describe('键盘切会话终端防抖策略与组件行为', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     await pressListKey('j');
 
+    // 真实路由包装层会在 store 驱动的重渲染里解析刚 replaceState 的 hash，并把同一个
+    // 会话作为 initialSessionId 回传；这次回写不能取消尚在等待的终端防抖。
+    await act(async () => {
+      renderer.update(React.createElement(AgentWorkbenchView, buildProps({
+        api,
+        onRouteChange: hash => routes.push(hash),
+        initialSessionId: 'session-d',
+      })));
+    });
+
     // 选中态与路由立刻更新到 session-d，但终端尚未对中间会话重挂。
     expect(routes[routes.length - 1]).toContain('session-d');
     expect(activeTerminalSessionId(renderer)).toBe('session-a');

@@ -339,9 +339,14 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     const changed = previousInitialSessionId.current !== props.initialSessionId;
     previousInitialSessionId.current = props.initialSessionId;
     if (!changed || props.initialSessionId === undefined) return;
-    terminalFollowRef.current?.cancel();
+    // 自身选择已经同步更新选中态，并通过 history.replaceState 写了 hash；外层
+    // store 重渲染再把同一个 initialSessionId 传回来时，不能把正在等待的终端跟随
+    // 当外部跳转取消。只有选中态还停在别处（真正的深链/外部路由变化）才取消。
+    if (props.initialSessionId !== selectedSessionId) {
+      terminalFollowRef.current?.cancel();
+    }
     setSelectedSessionId(props.initialSessionId);
-  }, [props.initialSessionId]);
+  }, [props.initialSessionId, selectedSessionId]);
 
   useEffect(() => {
     if (layoutEnvelope.sessionId === selectedSessionId) return;
