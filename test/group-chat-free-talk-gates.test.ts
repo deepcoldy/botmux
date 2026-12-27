@@ -32,11 +32,20 @@ import {
 } from '../src/im/lark/event-dispatcher.js';
 import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
 import { evaluatePrivateOncallAccess } from '../src/services/oncall-private-access.js';
-import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import {
+  beginReplyTargetTurn,
+  frozenReplyContextForTurn,
+  resolveInboundReplySenderIdentity,
+  setFinalOutputOriginRecorder,
+} from '../src/core/reply-target.js';
+import { parseEventMessage } from '../src/im/lark/message-parser.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
+import { FinalOutputHandoffHost } from '../src/services/final-output-handoff-host.js';
+import { finalOutputSnapshot, validateFinalOutputSnapshot, type FinalOutputOffer } from '../src/services/final-output-handoff.js';
 import { OutputDeliveryTerminalError } from '../src/services/output-delivery-coordinator.js';
+import { OutputDeliveryJournal, type OutputSink } from '../src/services/output-delivery-journal.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
-import type { OutputSink } from '../src/services/output-delivery-journal.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function registerConfiguredBot(overrides: Partial<BotConfig> = {}): void {
@@ -61,6 +70,8 @@ describe('group free-talk permission gates, precedence & security boundaries', (
   });
 
   afterEach(() => {
+    setFinalOutputOriginRecorder(undefined);
+    vi.unstubAllEnvs();
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -364,8 +375,9 @@ describe('group free-talk permission gates, precedence & security boundaries', (
     });
     expect(checkDelivery(dsBotOpen, botFrozen)).toEqual({ ok: true });
 
-    // App-id-only bot sender (no open_id) under bots='open' -> ALLOWED!
+    // App-id-only bot sender (no open_id, trusted senderIsBot=true) under bots='open' -> ALLOWED!
     beginReplyTargetTurn(dsBotOpen, undefined, 'om_turn_bot_apponly', undefined, {
+      senderIsBot: true,
       senderAppId: 'cli_ext_bot_only',
     });
     const appOnlyBot = dsBotOpen.session.turnReplyContexts!['om_turn_bot_apponly']!;
@@ -373,6 +385,7 @@ describe('group free-talk permission gates, precedence & security boundaries', (
       requesterIsBot: true,
       requesterAppId: 'cli_ext_bot_only',
     });
+    expect(appOnlyBot.requesterOpenId).toBeUndefined();
     expect(checkDelivery(dsBotOpen, appOnlyBot)).toEqual({ ok: true });
 
     // Zero identity mixing: unauthorized human quoting a bot under bots='open' + humans='restricted' -> DENIED!
@@ -534,6 +547,394 @@ describe('group free-talk permission gates, precedence & security boundaries', (
     } finally {
       hostBotOpen.store.close();
       hostHumanOpen.store.close();
+    }
+  });
+
+  it('freezes, persists, hands off, and revokes app-id-only bots from real inbound events without identity mixing', async () => {
+    vi.stubEnv('BOTMUX_FINAL_OUTPUT_HANDOFF', '1');
+    registerConfiguredBot({
+      larkAppId: 'cli_g_apponly_recv',
+      allowedUsers: ['ou_admin_a'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open' },
+    });
+    getBot('cli_g_apponly_recv').botOpenId = 'ou_self_recv';
+
+    const journal = new OutputDeliveryJournal(tempDir, 'cli_g_apponly_recv');
+    let activeStore = new FinalOutputHandoffStore(tempDir, 'cli_g_apponly_recv');
+    const activeById = new Map<string, DaemonSession>();
+    const assertFrozenImDeliveryAllowed = loadWorkerPoolFunction<(ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>) => void>(
+      'assertFrozenImDeliveryAllowed',
+      { evaluateTalk, evaluateBotTalk, OutputDeliveryTerminalError },
+    );
+    const acceptFinalOutputOffer = loadWorkerPoolFunction<(ds: DaemonSession, offer: FinalOutputOffer) => void>(
+      'acceptFinalOutputOffer',
+      {
+        validateFinalOutputSnapshot,
+        finalOutputHandoffSupported: () => true,
+        finalOutputHandoffHost: () => ({ store: activeStore, run: vi.fn(async () => {}) }),
+      },
+    );
+    const initPool = loadWorkerPoolFunction<(cb: Record<string, unknown>) => void>('initWorkerPool', {
+      executionCapacitySessionOwners: new Map(),
+      executionCapacityObservations: new Map(),
+      capacityAdministrativeStops: new Map(),
+      executionCapacityWaiterOptions: new Map(),
+      executionCapacityAdoptWaiters: new Map(),
+      executionCapacityReprobeLastAt: new Map(),
+      executionCapacityRecoveryReady: false,
+      executionCapacityTimer: undefined,
+      executionCapacityTimerKey: undefined,
+      executionCapacityColdStartTimer: undefined,
+      executionCapacityLastColdStartAt: 0,
+      callbacks: undefined,
+      refreshExecutionCapacityQueueTimer: () => {},
+      setFinalOutputOriginRecorder,
+      finalOutputHandoffAdmitNew: () => true,
+      globalFinalOutputHandoffEnabled: () => true,
+      resolveDocCommentTarget: () => undefined,
+      isMeetingDrivenTurn: () => false,
+      durableImRepliesEnabled: () => false,
+      isHumanInboundTurnId: (id: string) => id.startsWith('om_'),
+      isSharedAdoptSession: () => false,
+      isSilentMessageListenerSession: () => false,
+      isStructuredBridgeLifecycleBlockingCli: () => false,
+      sessionCliId: () => 'claude-code',
+      getBot,
+      outputDeliveryJournal: () => journal,
+      config: { session: { dataDir: tempDir } },
+      TurnSendLedger,
+      finalOutputHandoffHost: () => ({ store: activeStore }),
+      setTurnResultRuntime: () => {},
+      createTurnResultRuntime: () => ({}),
+      PersistentTurnResultStore: class { constructor(_d: string) {} },
+      turnResultEnabled: () => false,
+    });
+    initPool({});
+
+    const makeRealHost = (store: FinalOutputHandoffStore, deliverSpy: ReturnType<typeof vi.fn>) => {
+      const hostsMap = new Map<string, FinalOutputHandoffHost>();
+      const buildHost = loadWorkerPoolFunction<(appId: string) => FinalOutputHandoffHost>('finalOutputHandoffHost', {
+        config: { session: { dataDir: tempDir } },
+        finalOutputHandoffHosts: hostsMap,
+        FinalOutputHandoffStore: class { constructor() { return store; } },
+        FinalOutputHandoffHost: class extends FinalOutputHandoffHost {
+          constructor(s: FinalOutputHandoffStore, deps: any) {
+            super(s, { ...deps, deliver: deliverSpy });
+          }
+        },
+        findActiveBySessionId: (sid: string) => activeById.get(sid),
+        sessionStore: { getSession: () => undefined },
+        TurnSendLedger,
+        readBridgeTurnJournal: () => [],
+        publishAttentionPatch: () => {},
+        raiseDaemonAttention: () => false,
+        FINAL_HANDOFF_WAIT_REASON: 'wait',
+        FINAL_HANDOFF_DELIVERY_REASON: 'delivery',
+        logger: { warn: () => {} },
+        evaluateBotTalk,
+        canTalk,
+        getBot,
+        isSessionTransferring: () => false,
+      });
+      return buildHost('cli_g_apponly_recv');
+    };
+
+    const makeSession = (sessionId: string, chatId = 'oc_grp_apponly', chatType: 'group' | 'p2p' = 'group'): DaemonSession => {
+      const ds = {
+        larkAppId: 'cli_g_apponly_recv',
+        chatId,
+        chatType,
+        scope: 'chat',
+        worker: { send: vi.fn() },
+        initConfig: { finalOutputHandoff: { token: 'tok_app', admitNew: true } },
+        session: {
+          sessionId,
+          status: 'active',
+          turnReplyContexts: {},
+          replyTargets: {},
+        },
+      } as unknown as DaemonSession;
+      activeById.set(sessionId, ds);
+      return ds;
+    };
+
+    const checkDelivery = (ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>) => {
+      try {
+        assertFrozenImDeliveryAllowed(ds, sink);
+        return { ok: true as const };
+      } catch (err) {
+        return {
+          ok: false as const,
+          terminal: err instanceof OutputDeliveryTerminalError,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    try {
+      // 1) Real Feishu inbound event for an app-id-only bot (`sender_type: 'app'`, no `open_id`),
+      //    even when quoting an allowed admin human (`quoteTargetSenderOpenId: 'ou_admin_a'`).
+      const dsAppBot = makeSession('sess_apponly_bot');
+      dsAppBot.session.quoteTargetId = 'om_admin_quoted';
+      dsAppBot.session.quoteTargetSenderOpenId = 'ou_admin_a';
+      dsAppBot.session.quoteTargetSenderIsBot = false;
+
+      const rawAppBotEvent: any = {
+        sender: { sender_type: 'app', sender_id: { app_id: 'cli_ext_apponly' } },
+        message: {
+          message_id: 'om_bot_apponly_1',
+          chat_id: 'oc_grp_apponly',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: 'hello from app-id-only bot' }),
+        },
+      };
+      const { parsed: parsedAppBot } = parseEventMessage(rawAppBotEvent);
+      expect(parsedAppBot.senderId).toBe('');
+      expect(parsedAppBot.senderAppId).toBe('cli_ext_apponly');
+      expect(parsedAppBot.senderType).toBe('app');
+
+      const resolvedAppBot = resolveInboundReplySenderIdentity({
+        senderType: parsedAppBot.senderType,
+        senderOpenId: parsedAppBot.senderId || rawAppBotEvent.sender.sender_id.open_id,
+        senderAppId: parsedAppBot.senderAppId,
+        senderUnionId: parsedAppBot.senderUnionId,
+        knownPeerBot: false,
+        selfBotOpenId: 'ou_self_recv',
+        selfAppId: 'cli_g_apponly_recv',
+      });
+      expect(resolvedAppBot).toEqual({
+        isBotSenderType: true,
+        isForeignBot: true,
+        senderIsBot: true,
+        senderAppId: 'cli_ext_apponly',
+      });
+
+      beginReplyTargetTurn(dsAppBot, undefined, parsedAppBot.messageId, new Date().toISOString(), {
+        senderOpenId: resolvedAppBot.senderOpenId,
+        senderIsBot: resolvedAppBot.senderIsBot,
+        senderAppId: resolvedAppBot.senderAppId,
+        senderUnionId: resolvedAppBot.senderUnionId,
+        sourceMessageId: parsedAppBot.messageId,
+      });
+
+      // Verify both OutputDeliveryJournal sink AND FinalOutputHandoffStore origin persisted!
+      const persistedSink = journal.sink(dsAppBot.session.sessionId, parsedAppBot.messageId);
+      expect(persistedSink).toMatchObject({
+        kind: 'im',
+        chatId: 'oc_grp_apponly',
+        chatType: 'group',
+        context: {
+          requesterIsBot: true,
+          requesterAppId: 'cli_ext_apponly',
+          replyTargetSenderOpenId: 'ou_admin_a',
+          replyTargetSenderIsBot: false,
+        },
+      });
+      expect(persistedSink?.kind === 'im' ? persistedSink.context.requesterOpenId : undefined).toBeUndefined();
+
+      const persistedOrigin = activeStore.readOrigin(dsAppBot.session.sessionId, parsedAppBot.messageId);
+      expect(persistedOrigin).toMatchObject({
+        chatId: 'oc_grp_apponly',
+        chatType: 'group',
+        actorIsBot: true,
+        actorAppId: 'cli_ext_apponly',
+      });
+      expect(persistedOrigin?.actorOpenId).toBeUndefined();
+
+      // While bots='open': legitimate app-id-only bot CAN deliver AND hand off!
+      expect(checkDelivery(dsAppBot, persistedSink as Extract<OutputSink, { kind: 'im' }>)).toEqual({ ok: true });
+      const offerSnap1 = finalOutputSnapshot('cli_g_apponly_recv', {
+        sessionId: dsAppBot.session.sessionId,
+        turnId: parsedAppBot.messageId,
+        lastUuid: 'uuid_apponly_1',
+        content: 'allowed answer',
+      });
+      acceptFinalOutputOffer(dsAppBot, { type: 'final_output_offer', version: 1, token: 'tok_app', ...offerSnap1 });
+      const deliverOpenSpy = vi.fn(async (_rec, control) => { control.beforeEffect(); return { messageId: 'om_sent_1' }; });
+      const hostOpen = makeRealHost(activeStore, deliverOpenSpy);
+      await hostOpen.pump();
+      expect(deliverOpenSpy).toHaveBeenCalledTimes(1);
+      expect(activeStore.read(offerSnap1.intentId)?.state).toBe('delivered');
+
+      // Stage a second turn for the same app-id-only bot, then TIGHTEN bots='restricted' BEFORE delivery & handoff!
+      beginReplyTargetTurn(dsAppBot, undefined, 'om_bot_apponly_2', new Date().toISOString(), {
+        senderOpenId: resolvedAppBot.senderOpenId,
+        senderIsBot: resolvedAppBot.senderIsBot,
+        senderAppId: resolvedAppBot.senderAppId,
+        sourceMessageId: 'om_bot_apponly_2',
+      });
+      const offerSnap2 = finalOutputSnapshot('cli_g_apponly_recv', {
+        sessionId: dsAppBot.session.sessionId,
+        turnId: 'om_bot_apponly_2',
+        lastUuid: 'uuid_apponly_2',
+        content: 'should be blocked after tightening',
+      });
+      // Even if bounded turnReplyContexts evicts the turn in memory, persisted origin + sink survive!
+      delete dsAppBot.session.turnReplyContexts!['om_bot_apponly_2'];
+      acceptFinalOutputOffer(dsAppBot, { type: 'final_output_offer', version: 1, token: 'tok_app', ...offerSnap2 });
+
+      // Tighten policy BEFORE final delivery & handoff pump:
+      getBot('cli_g_apponly_recv').config.groupChatPolicy = { humans: 'restricted', bots: 'restricted' };
+      const persistedSink2 = journal.sink(dsAppBot.session.sessionId, 'om_bot_apponly_2') as Extract<OutputSink, { kind: 'im' }>;
+      expect(checkDelivery(dsAppBot, persistedSink2)).toEqual({
+        ok: false,
+        terminal: false,
+        message: 'output_permission_pending',
+      });
+      // Reopen store from disk to verify persisted recovery cancels without delivering!
+      activeStore.close();
+      activeStore = new FinalOutputHandoffStore(tempDir, 'cli_g_apponly_recv');
+      const deliverTightenedSpy = vi.fn(async () => ({ messageId: 'om_must_not_send' }));
+      const hostTightened = makeRealHost(activeStore, deliverTightenedSpy);
+      await hostTightened.pump();
+      expect(deliverTightenedSpy).not.toHaveBeenCalled();
+      expect(activeStore.read(offerSnap2.intentId)?.state).toBe('cancelled');
+
+      const store2 = activeStore;
+      const acceptOffer2 = acceptFinalOutputOffer;
+      {
+
+        // 2) Ordinary human event (even carrying a bogus/unrelated app_id) MUST NOT inherit bot app_id
+        getBot('cli_g_apponly_recv').config.groupChatPolicy = { humans: 'open', bots: 'restricted' };
+        const rawHumanEvent: any = {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_regular_human', app_id: 'cli_ext_apponly', union_id: 'on_h1' } },
+          message: {
+            message_id: 'om_human_1',
+            chat_id: 'oc_grp_apponly',
+            chat_type: 'group',
+            message_type: 'text',
+            content: JSON.stringify({ text: 'human hi' }),
+          },
+        };
+        const { parsed: parsedHuman } = parseEventMessage(rawHumanEvent);
+        const resolvedHuman = resolveInboundReplySenderIdentity({
+          senderType: parsedHuman.senderType,
+          senderOpenId: parsedHuman.senderId,
+          senderAppId: parsedHuman.senderAppId,
+          senderUnionId: parsedHuman.senderUnionId,
+          knownPeerBot: false,
+          selfBotOpenId: 'ou_self_recv',
+          selfAppId: 'cli_g_apponly_recv',
+        });
+        expect(resolvedHuman).toEqual({
+          isBotSenderType: false,
+          isForeignBot: false,
+          senderOpenId: 'ou_regular_human',
+          senderIsBot: false,
+        });
+        const dsHuman = makeSession('sess_human_regular');
+        beginReplyTargetTurn(dsHuman, undefined, 'om_human_1', new Date().toISOString(), {
+          senderOpenId: resolvedHuman.senderOpenId,
+          senderIsBot: resolvedHuman.senderIsBot,
+          senderAppId: resolvedHuman.senderAppId,
+          sourceMessageId: 'om_human_1',
+        });
+        const humanSink: Extract<OutputSink, { kind: 'im' }> = {
+          kind: 'im', chatId: 'oc_grp_apponly', chatType: 'group', privateReply: false,
+          context: frozenReplyContextForTurn(dsHuman, 'om_human_1'),
+        };
+        expect(humanSink.context.requesterAppId).toBeUndefined();
+        expect(checkDelivery(dsHuman, humanSink)).toEqual({ ok: true });
+        getBot('cli_g_apponly_recv').config.groupChatPolicy = { humans: 'restricted', bots: 'open' };
+        expect(checkDelivery(dsHuman, humanSink)).toEqual({
+          ok: false, terminal: false, message: 'output_permission_pending',
+        });
+
+        // 3) Incomplete bot identity (`sender_type: 'app'`, NO open_id and NO app_id) quoting allowed admin human
+        //    MUST fail closed (never borrow admin's permission; handoff offer rejected as unproven).
+        const dsIncBot = makeSession('sess_incomplete_bot');
+        dsIncBot.session.quoteTargetId = 'om_admin_q2';
+        dsIncBot.session.quoteTargetSenderOpenId = 'ou_admin_a';
+        dsIncBot.session.quoteTargetSenderIsBot = false;
+        const resolvedIncBot = resolveInboundReplySenderIdentity({
+          senderType: 'app',
+          senderOpenId: '',
+          senderAppId: undefined,
+          knownPeerBot: false,
+          selfBotOpenId: 'ou_self_recv',
+          selfAppId: 'cli_g_apponly_recv',
+        });
+        expect(resolvedIncBot).toEqual({ isBotSenderType: true, isForeignBot: true, senderIsBot: true });
+        beginReplyTargetTurn(dsIncBot, undefined, 'om_bot_inc_1', new Date().toISOString(), {
+          senderOpenId: resolvedIncBot.senderOpenId,
+          senderIsBot: resolvedIncBot.senderIsBot,
+          senderAppId: resolvedIncBot.senderAppId,
+          sourceMessageId: 'om_bot_inc_1',
+        });
+        const incSink: Extract<OutputSink, { kind: 'im' }> = {
+          kind: 'im', chatId: 'oc_grp_apponly', chatType: 'group', privateReply: false,
+          context: frozenReplyContextForTurn(dsIncBot, 'om_bot_inc_1'),
+        };
+        expect(incSink.context.requesterIsBot).toBe(true);
+        expect(checkDelivery(dsIncBot, incSink)).toEqual({
+          ok: false, terminal: false, message: 'output_permission_pending',
+        });
+        const incSnap = finalOutputSnapshot('cli_g_apponly_recv', {
+          sessionId: dsIncBot.session.sessionId, turnId: 'om_bot_inc_1', lastUuid: 'uuid_inc', content: 'nope',
+        });
+        expect(() => acceptOffer2(dsIncBot, {
+          type: 'final_output_offer', version: 1, token: 'tok_app', ...incSnap,
+        })).toThrow('final_output_handoff_origin_unproven');
+
+        // 4) Untrusted / unknown sender_type carrying an app_id (and self-echo app_id, malformed app_id):
+        //    MUST NOT promote to bot or persist app_id.
+        expect(resolveInboundReplySenderIdentity({
+          senderType: undefined,
+          senderAppId: 'cli_untrusted_app',
+          selfAppId: 'cli_g_apponly_recv',
+        })).toEqual({ isBotSenderType: false, isForeignBot: false });
+        expect(resolveInboundReplySenderIdentity({
+          senderType: 'app',
+          senderAppId: 'cli_g_apponly_recv',
+          selfAppId: 'cli_g_apponly_recv',
+        })).toEqual({ isBotSenderType: true, isForeignBot: false, senderIsBot: true });
+        expect(resolveInboundReplySenderIdentity({
+          senderType: 'app',
+          senderAppId: 'not_a_cli_id',
+          selfAppId: 'cli_g_apponly_recv',
+        })).toEqual({ isBotSenderType: true, isForeignBot: true, senderIsBot: true });
+
+        const dsUntrusted = makeSession('sess_untrusted_app');
+        beginReplyTargetTurn(dsUntrusted, undefined, 'om_untrusted_1', new Date().toISOString(), {
+          senderAppId: 'cli_untrusted_app',
+          sourceMessageId: 'om_untrusted_1',
+        });
+        expect(dsUntrusted.session.turnReplyContexts!['om_untrusted_1']!.requesterAppId).toBeUndefined();
+        expect(dsUntrusted.session.turnReplyContexts!['om_untrusted_1']!.requesterIsBot).toBeUndefined();
+        expect(() => store2.rememberOrigin(
+          'sess_untrusted_app', 'om_untrusted_1', { mode: 'plain', chatId: 'oc_grp_apponly' }, undefined, Date.now(),
+          { chatId: 'oc_grp_apponly', chatType: 'group', actorIsBot: false, actorAppId: 'cli_untrusted_app' },
+        )).toThrow('final_output_origin_invalid');
+
+        // 5) Blocked bot (with open_id + app_id): terminal rejection in delivery & cancelled in handoff even under bots='open'
+        getBot('cli_g_apponly_recv').config.groupChatPolicy = { humans: 'restricted', bots: 'open' };
+        getBot('cli_g_apponly_recv').config.blockedUsers = ['ou_blocked_bot'];
+        getBot('cli_g_apponly_recv').resolvedBlockedUsers = ['ou_blocked_bot'];
+        const dsBlockedBot = makeSession('sess_blocked_bot');
+        beginReplyTargetTurn(dsBlockedBot, undefined, 'om_bot_blk_1', new Date().toISOString(), {
+          senderOpenId: 'ou_blocked_bot',
+          senderIsBot: true,
+          senderAppId: 'cli_blocked_bot',
+          sourceMessageId: 'om_bot_blk_1',
+        });
+        expect(checkDelivery(dsBlockedBot, {
+          kind: 'im', chatId: 'oc_grp_apponly', chatType: 'group', privateReply: false,
+          context: frozenReplyContextForTurn(dsBlockedBot, 'om_bot_blk_1'),
+        })).toEqual({ ok: false, terminal: true, message: 'output_permission_revoked' });
+        const blkSnap = finalOutputSnapshot('cli_g_apponly_recv', {
+          sessionId: dsBlockedBot.session.sessionId, turnId: 'om_bot_blk_1', lastUuid: 'uuid_blk', content: 'blocked',
+        });
+        acceptOffer2(dsBlockedBot, { type: 'final_output_offer', version: 1, token: 'tok_app', ...blkSnap });
+        const deliverBlockedSpy = vi.fn();
+        const hostBlocked = makeRealHost(store2, deliverBlockedSpy);
+        await hostBlocked.pump();
+        expect(deliverBlockedSpy).not.toHaveBeenCalled();
+        expect(store2.read(blkSnap.intentId)?.state).toBe('cancelled');
+      }
+    } finally {
+      journal.close();
+      try { activeStore.close(); } catch { /* ignore */ }
     }
   });
 });

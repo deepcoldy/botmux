@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { beginReplyTargetTurn, pickTurnReplyRequester, pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { beginReplyTargetTurn, pickTurnReplyRequester, pickTurnReplyTarget, resolveInboundReplySenderIdentity } from '../src/core/reply-target.js';
 import { authorityForDispatch, dispatchCallerFromReply, resolveDispatchSenderUnionId } from '../src/core/dispatch-user-delegation.js';
 
 // Execute the production queue handler without starting its daemon. The real
@@ -29,6 +29,7 @@ function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolea
     getBot: () => ({ botName: 'source', botOpenId: 'ou_bot' }),
     buildFollowUpCliInput: () => 'queued input', sessionPromptInjection: () => undefined,
     beginReplyTargetTurn,
+    resolveInboundReplySenderIdentity,
     noteTurnReceived: async () => { if (options.replace) ds.session.workerGeneration = 2; },
     trustedCallerForInboundTurn: async () => ({ senderType: message.senderType,
       requestLarkAppId: 'cli_source', requestUserOpenId: 'ou_alice' }),
@@ -135,6 +136,7 @@ describe('/queue final authorization and uncertain-send outcome', () => {
       buildFollowUpCliInput: () => 'queued input',
       sessionPromptInjection: () => undefined,
       beginReplyTargetTurn,
+      resolveInboundReplySenderIdentity,
       noteTurnReceived: async () => {
         if (options.revokeDuring === 'note') talkAllowed = false;
       },

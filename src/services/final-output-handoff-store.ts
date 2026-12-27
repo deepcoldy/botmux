@@ -7,11 +7,27 @@ import { isOutputJournalAppId } from './universal-output-handoff.js';
 import type { FrozenSessionReplyTarget } from '../types.js';
 
 export type FinalHandoffState = 'prepared' | 'attempting' | 'delivered' | 'suppressed' | 'cancelled' | 'ambiguous' | 'rejected';
+
+/** Proven requester identity for durable final-output handoff persistence:
+ *  either a receiver-scoped `ou_` open_id, or (when open_id is absent) a
+ *  platform-stamped bot (`actorIsBot === true`) carrying a valid `cli_` app_id. */
+export function hasProvenHandoffActor(
+  actorOpenId: string | undefined,
+  channel: { actorIsBot?: boolean; actorAppId?: string } = {},
+): boolean {
+  if (actorOpenId !== undefined) {
+    return typeof actorOpenId === 'string' && actorOpenId.startsWith('ou_');
+  }
+  return channel.actorIsBot === true
+    && typeof channel.actorAppId === 'string'
+    && /^cli_[a-zA-Z0-9_-]+$/.test(channel.actorAppId);
+}
+
 export interface StoredFinalOutput extends FinalOutputSnapshot {
   appId: string;
   state: FinalHandoffState;
   target: FrozenSessionReplyTarget;
-  actorOpenId: string;
+  actorOpenId?: string;
   actorIsBot?: boolean;
   actorAppId?: string;
   actorUnionId?: string;
@@ -75,12 +91,12 @@ export class FinalOutputHandoffStore {
     sessionId: string,
     turnId: string,
     target: FrozenSessionReplyTarget,
-    actorOpenId: string,
+    actorOpenId: string | undefined,
     now = Date.now(),
     channel: { chatId?: string; chatType?: 'group' | 'p2p'; actorIsBot?: boolean; actorAppId?: string; actorUnionId?: string } = {},
   ): void {
-    if (!actorOpenId.startsWith('ou_') || !turnId.startsWith('om_')) throw new Error('final_output_origin_invalid');
-    const value = JSON.stringify({ target, actorOpenId, ...channel });
+    if (!hasProvenHandoffActor(actorOpenId, channel) || !turnId.startsWith('om_')) throw new Error('final_output_origin_invalid');
+    const value = JSON.stringify({ target, ...(actorOpenId ? { actorOpenId } : {}), ...channel });
     this.transaction(() => {
       const prior = this.readOrigin(sessionId, turnId);
       if (prior && JSON.stringify(prior) !== value) throw new Error('final_output_origin_conflict');
@@ -90,7 +106,7 @@ export class FinalOutputHandoffStore {
   }
   readOrigin(sessionId: string, turnId: string): {
     target: FrozenSessionReplyTarget;
-    actorOpenId: string;
+    actorOpenId?: string;
     actorIsBot?: boolean;
     actorAppId?: string;
     actorUnionId?: string;
@@ -113,19 +129,19 @@ export class FinalOutputHandoffStore {
   accept(
     snapshot: FinalOutputSnapshot,
     target: FrozenSessionReplyTarget,
-    actorOpenId: string,
+    actorOpenId: string | undefined,
     now = Date.now(),
     channel: { chatId?: string; chatType?: 'group' | 'p2p'; actorIsBot?: boolean; actorAppId?: string; actorUnionId?: string } = {},
   ): StoredFinalOutput {
     const verified = validateFinalOutputSnapshot(this.appId, snapshot);
-    if (!actorOpenId.startsWith('ou_')) throw new Error('final_output_actor_unproven');
+    if (!hasProvenHandoffActor(actorOpenId, channel)) throw new Error('final_output_actor_unproven');
     return this.transaction(() => {
       const prior = this.read(verified.intentId);
       if (prior) {
         if (prior.fingerprint !== verified.fingerprint) throw new Error('final_output_handoff_conflict');
         return prior; // The first trusted target wins; retries cannot readdress.
       }
-      const record: StoredFinalOutput = { ...verified, appId: this.appId, state: 'prepared', target: structuredClone(target), actorOpenId, ...channel, createdAt: now };
+      const record: StoredFinalOutput = { ...verified, appId: this.appId, state: 'prepared', target: structuredClone(target), ...(actorOpenId ? { actorOpenId } : {}), ...channel, createdAt: now };
       this.db.prepare('INSERT INTO final_outputs(id,fingerprint,value,state,created_at,updated_at) VALUES(?,?,?,?,?,?)')
         .run(record.intentId, record.fingerprint, JSON.stringify(record), 'prepared', now, now);
       return record;

@@ -1249,7 +1249,7 @@ import {
 import { parseCollabKickoffRequest, validateCollabKickoffPrepare, type CollabKickoffMutation } from './core/collab-kickoff-ipc.js';
 import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readCollabKickoffOperation } from './core/collab-kickoff-store.js';
 import { collabPayloadHash } from './services/collab-group-config.js';
-import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
+import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, resolveThreadReplyCodexAppSteerPolicy, trustedSessionController } from './core/trusted-session-controller.js';
@@ -9283,8 +9283,16 @@ async function submitQueuedMessage(
     && ds.session.workerGeneration === generation
     && ds.session.cliSessionId === nativeThread;
   if (!isCurrent()) return false;
-  const senderIsBot = senderIsBotTriState(message.senderType,
-    isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId));
+  const queuedInboundSender = resolveInboundReplySenderIdentity({
+    senderType: message.senderType,
+    senderOpenId: message.senderId,
+    senderAppId: message.senderAppId,
+    senderUnionId: message.senderUnionId,
+    knownPeerBot: !!message.senderId && isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId),
+    selfBotOpenId: getBot(ds.larkAppId).botOpenId,
+    selfAppId: ds.larkAppId,
+  });
+  const senderIsBot = queuedInboundSender.senderIsBot;
   const sender = await resolveSender(ds.larkAppId, message.senderId, message.senderType);
   if (!isCurrent()) return false;
   const bot = getBot(ds.larkAppId);
@@ -9313,16 +9321,20 @@ async function submitQueuedMessage(
     sessionStore.updateSession(ds.session);
   };
   ds.session.quoteTargetId = message.messageId;
-  ds.session.quoteTargetSenderOpenId = message.senderId;
+  ds.session.quoteTargetSenderOpenId = queuedInboundSender.senderOpenId;
   ds.session.quoteTargetSenderIsBot = senderIsBot === true;
   const root = replyTarget?.mode === 'thread' || replyTarget?.mode === 'quote'
     ? replyTarget.rootMessageId : undefined;
   beginReplyTargetTurn(ds, root, message.messageId, new Date().toISOString(), {
     quoteOnly: replyTarget?.mode === 'quote',
-    senderOpenId: message.senderId,
-    participants: [{
-      openId: message.senderId, ...(senderIsBot !== undefined ? { isBot: senderIsBot } : {}),
-    }],
+    senderOpenId: queuedInboundSender.senderOpenId,
+    senderIsBot: queuedInboundSender.senderIsBot,
+    ...(queuedInboundSender.senderAppId ? { senderAppId: queuedInboundSender.senderAppId } : {}),
+    ...(queuedInboundSender.senderUnionId ? { senderUnionId: queuedInboundSender.senderUnionId } : {}),
+    participants: queuedInboundSender.senderOpenId
+      ? [{ openId: queuedInboundSender.senderOpenId, ...(senderIsBot !== undefined ? { isBot: senderIsBot } : {}) }]
+      : [],
+    participantsIncomplete: !queuedInboundSender.senderOpenId,
     inThread: !!message.threadId,
     sourceMessageId: message.messageId,
   });
@@ -31335,6 +31347,9 @@ async function runPassthroughCascade(args: {
   replyRootId?: string;
   senderOpenId?: string;
   senderIsBot: boolean;
+  senderType?: string;
+  senderAppId?: string;
+  senderUnionId?: string;
   substitute: boolean;
   substituteReplyAsOwner?: boolean;
   substituteOwnerPolicy?: import('./types.js').SubstituteOwnerTurnPolicy;
@@ -31396,6 +31411,9 @@ async function runPassthroughCascade(args: {
           replyRootId: args.replyRootId,
           senderOpenId: args.senderOpenId,
           senderIsBot: args.senderIsBot,
+          senderType: args.senderType,
+          senderAppId: args.senderAppId,
+          senderUnionId: args.senderUnionId,
           substitute: args.substitute,
           substituteReplyAsOwner: args.substituteReplyAsOwner,
           substituteOwnerPolicy: args.substituteOwnerPolicy,
@@ -31486,6 +31504,9 @@ function deliverPassthroughToExistingSession(
     replyRootId?: string;
     senderOpenId?: string;
     senderIsBot: boolean;
+    senderType?: string;
+    senderAppId?: string;
+    senderUnionId?: string;
     substitute: boolean;
     /** Internal controlled command already validated its own admission and may
      *  bypass generic passthrough deny/argument guards. */
@@ -31582,12 +31603,27 @@ function deliverPassthroughToExistingSession(
     // Passthrough is a raw CLI command (no @-mentions) — window is the sender only.
     const localCliCommand = isLocalCliCommand(cmd);
     const passthroughWindow = buildTurnParticipants(larkAppId, turn.senderOpenId, turn.senderIsBot, undefined);
+    const passthroughTurnSender = resolveInboundReplySenderIdentity({
+      senderType: turn.senderType,
+      senderOpenId: turn.senderOpenId,
+      senderAppId: turn.senderAppId,
+      senderUnionId: turn.senderUnionId,
+      knownPeerBot: turn.senderIsBot,
+      selfBotOpenId: getBot(larkAppId).botOpenId,
+      selfAppId: larkAppId,
+    });
+    const passthroughSenderIsBot = turn.senderType !== undefined
+      ? passthroughTurnSender.senderIsBot
+      : turn.senderIsBot;
     beginReplyTargetTurn(ds, turn.replyRootId, turnId, new Date().toISOString(), {
       quoteOnly: substituteReplyMode === 'quote',
       substitute: turn.substitute,
       substituteReplyAsOwner: turn.substituteReplyAsOwner === true,
       substituteOwnerPolicy: turn.substituteOwnerPolicy,
-      senderOpenId: turn.senderOpenId,
+      senderOpenId: passthroughTurnSender.senderOpenId,
+      senderIsBot: passthroughSenderIsBot,
+      ...(passthroughTurnSender.senderAppId ? { senderAppId: passthroughTurnSender.senderAppId } : {}),
+      ...(passthroughTurnSender.senderUnionId ? { senderUnionId: passthroughTurnSender.senderUnionId } : {}),
       participants: passthroughWindow.participants,
       participantsIncomplete: passthroughWindow.incomplete,
       inThread: turn.inThread,
@@ -31856,7 +31892,29 @@ async function startInitialPassthroughSession(args: {
   const substituteReplyMode = substitute
     ? (resolveEffectiveSubstituteMode(larkAppId)?.replyMode ?? 'thread')
     : 'thread';
-  beginReplyTargetTurn(ds, replyRootId, messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute, substituteReplyAsOwner: substitute && substituteReplyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId, participants: initialWindow.participants, participantsIncomplete: initialWindow.incomplete, inThread: !!parsed.threadId, sourceMessageId: parsed.messageId });
+  const initialPassthroughInboundSender = resolveInboundReplySenderIdentity({
+    senderType: parsed.senderType,
+    senderOpenId,
+    senderAppId: senderAppId ?? parsed.senderAppId,
+    senderUnionId: senderUnionId ?? parsed.senderUnionId,
+    knownPeerBot: senderIsBot === true && !!senderOpenId,
+    selfBotOpenId: getBot(larkAppId).botOpenId,
+    selfAppId: larkAppId,
+  });
+  beginReplyTargetTurn(ds, replyRootId, messageId, new Date().toISOString(), {
+    quoteOnly: substituteReplyMode === 'quote',
+    substitute,
+    substituteReplyAsOwner: substitute && substituteReplyAsOwner === true,
+    substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
+    senderOpenId: initialPassthroughInboundSender.senderOpenId,
+    senderIsBot: initialPassthroughInboundSender.senderIsBot ?? resolvedSenderIsBotTriState,
+    ...(initialPassthroughInboundSender.senderAppId ? { senderAppId: initialPassthroughInboundSender.senderAppId } : {}),
+    ...(initialPassthroughInboundSender.senderUnionId ? { senderUnionId: initialPassthroughInboundSender.senderUnionId } : {}),
+    participants: initialWindow.participants,
+    participantsIncomplete: initialWindow.incomplete,
+    inThread: !!parsed.threadId,
+    sourceMessageId: parsed.messageId,
+  });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -33285,10 +33343,17 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const groupAutoTitlePending = groupAutoTitleEligible(data, larkAppId, chatId, chatType);
 
   const senderOpenId: string | undefined = data.sender?.sender_id?.open_id;
-  const isBotSenderType = data.sender?.sender_type === 'app' || data.sender?.sender_type === 'bot';
-  const isForeignBotSender = isBotSenderType
-    || (!!senderOpenId && senderOpenId !== getBot(larkAppId).botOpenId
-        && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId));
+  const newTopicInboundSender = resolveInboundReplySenderIdentity({
+    senderType: parsed.senderType ?? data.sender?.sender_type,
+    senderOpenId,
+    senderAppId: parsed.senderAppId ?? data.sender?.sender_id?.app_id,
+    senderUnionId: parsed.senderUnionId ?? data.sender?.sender_id?.union_id,
+    knownPeerBot: !!senderOpenId && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
+    selfBotOpenId: getBot(larkAppId).botOpenId,
+    selfAppId: larkAppId,
+  });
+  const isBotSenderType = newTopicInboundSender.isBotSenderType;
+  const isForeignBotSender = newTopicInboundSender.isForeignBot;
   // `@steer` is a generic bot-to-bot transport directive, not model content.
   // Consume it only from a positively classified bot sender; a human writing
   // the same text keeps the literal body (human turns are already steerable).
@@ -34116,11 +34181,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     substitute: !!substituteTrigger,
     substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
     substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
-    senderOpenId,
-    ...(isForeignBotSender ? {
-      senderAppId: data?.sender?.sender_id?.app_id,
-      senderUnionId: data?.sender?.sender_id?.union_id,
-    } : {}),
+    senderOpenId: newTopicInboundSender.senderOpenId,
+    senderIsBot: newTopicInboundSender.senderIsBot,
+    ...(newTopicInboundSender.senderAppId ? { senderAppId: newTopicInboundSender.senderAppId } : {}),
+    ...(newTopicInboundSender.senderUnionId ? { senderUnionId: newTopicInboundSender.senderUnionId } : {}),
     participants: newTopicWindow.participants,
     participantsIncomplete: newTopicWindow.incomplete,
     inThread: !!parsed.threadId,
@@ -35641,6 +35705,7 @@ export const __testOnly_handleBotAdded = handleBotAdded;
 function lookupForeignBotName(senderOpenId: string, larkAppId: string, senderUnionId?: string): string {
   const currentName = resolveSiblingBotNameByUnionId(config.session.dataDir, larkAppId, senderUnionId);
   if (currentName) return currentName;
+  if (!senderOpenId) return 'Bot';
   for (const [name, openId] of Object.entries(readPeerCrossRef(config.session.dataDir, larkAppId))) {
     if (openId === senderOpenId) return name;
   }
@@ -36363,13 +36428,20 @@ async function handleThreadReplyAdmittedInner(
   //      里能匹配到一个 botmux 同伴名字 —— 兜底覆盖 sender_type 又变其他取值
   //      或者全无的边角情况，前提是之前已通过 @mention 学习链路记录过对方。
   const senderOpenIdForPrefix = parsed.senderId || data?.sender?.sender_id?.open_id;
+  const senderAppIdForPrefix = parsed.senderAppId || data?.sender?.sender_id?.app_id;
+  const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
   const selfBotOpenId = getBot(larkAppId).botOpenId;
-  const isBotSenderType = parsed.senderType === 'app' || parsed.senderType === 'bot';
-  const isForeignBot =
-    !!senderOpenIdForPrefix &&
-    senderOpenIdForPrefix !== selfBotOpenId &&
-    (isBotSenderType ||
-      isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix));
+  const threadInboundSender = resolveInboundReplySenderIdentity({
+    senderType: parsed.senderType ?? data?.sender?.sender_type,
+    senderOpenId: senderOpenIdForPrefix,
+    senderAppId: senderAppIdForPrefix,
+    senderUnionId: senderUnionIdForPrefix,
+    knownPeerBot: !!senderOpenIdForPrefix && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix),
+    selfBotOpenId,
+    selfAppId: larkAppId,
+  });
+  const isBotSenderType = threadInboundSender.isBotSenderType;
+  const isForeignBot = threadInboundSender.isForeignBot;
   if (await reconcileRetiredInputBeforeBirth(ctx, parsed, resources, creatorFactsFromTrustedCaller(larkAppId,
     trustedCallerForTurn(larkAppId, senderOpenIdForPrefix, parsed.senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId))) return;
   const nativeBirthEvent = ctx.completionProposalContinuation || ctx.cascadeBodyReentry ? undefined
@@ -36456,8 +36528,7 @@ async function handleThreadReplyAdmittedInner(
     parsed.content = listenerPrompt;
     threadCommandLane = listenerPrompt;
   }
-  const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
-  const foreignBotName = isForeignBot ? lookupForeignBotName(senderOpenIdForPrefix!, larkAppId, senderUnionIdForPrefix) : undefined;
+  const foreignBotName = isForeignBot ? lookupForeignBotName(senderOpenIdForPrefix ?? '', larkAppId, senderUnionIdForPrefix) : undefined;
   const inputSession = activeSessions.get(runtimeSessionKey);
   const zeroInjection = zeroPromptInjectionForBot(larkAppId, undefined,
     inputSession ? sessionPromptInjection(inputSession) : undefined);
@@ -37099,11 +37170,10 @@ async function handleThreadReplyAdmittedInner(
         ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
         quoteOnly: substituteReplyMode === 'quote',
         substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
-        senderOpenId: callerOpenId,
-        ...(isForeignBot ? {
-          senderAppId: data?.sender?.sender_id?.app_id,
-          senderUnionId: data?.sender?.sender_id?.union_id,
-        } : {}),
+        senderOpenId: threadInboundSender.senderOpenId,
+        senderIsBot: threadInboundSender.senderIsBot,
+        ...(threadInboundSender.senderAppId ? { senderAppId: threadInboundSender.senderAppId } : {}),
+        ...(threadInboundSender.senderUnionId ? { senderUnionId: threadInboundSender.senderUnionId } : {}),
         participants: window.participants,
         participantsIncomplete: window.incomplete,
         inThread: !!parsed.threadId,
@@ -37585,11 +37655,10 @@ async function handleThreadReplyAdmittedInner(
       ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
       quoteOnly: substituteReplyMode === 'quote',
       substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
-      senderOpenId: callerOpenId,
-      ...(isForeignBot ? {
-        senderAppId: data?.sender?.sender_id?.app_id,
-        senderUnionId: data?.sender?.sender_id?.union_id,
-      } : {}),
+      senderOpenId: threadInboundSender.senderOpenId,
+      senderIsBot: threadInboundSender.senderIsBot,
+      ...(threadInboundSender.senderAppId ? { senderAppId: threadInboundSender.senderAppId } : {}),
+      ...(threadInboundSender.senderUnionId ? { senderUnionId: threadInboundSender.senderUnionId } : {}),
       participants: existingWindow.participants,
       participantsIncomplete: existingWindow.incomplete,
       inThread: !!parsed.threadId,
@@ -38235,11 +38304,11 @@ async function handleThreadReplyAdmittedInner(
     beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), {
       ...(parsed.messageId.startsWith('secretary_') ? { synthetic: true as const } : {}),
       quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
-      substituteOwnerPolicy: substituteTrigger?.ownerPolicy, senderOpenId: senderOId,
-      ...(isForeignBot ? {
-        senderAppId: data?.sender?.sender_id?.app_id,
-        senderUnionId: data?.sender?.sender_id?.union_id,
-      } : {}),
+      substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
+      senderOpenId: threadInboundSender.senderOpenId,
+      senderIsBot: threadInboundSender.senderIsBot,
+      ...(threadInboundSender.senderAppId ? { senderAppId: threadInboundSender.senderAppId } : {}),
+      ...(threadInboundSender.senderUnionId ? { senderUnionId: threadInboundSender.senderUnionId } : {}),
       participants: autoCreateWindow.participants,
       participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId,
     });
@@ -38486,8 +38555,11 @@ async function handleThreadReplyAdmittedInner(
         messageId: parsed.messageId,
         sourceChatId: data?.message?.chat_id,
         replyRootId,
-        senderOpenId: threadSenderOpenId,
+        senderOpenId: threadInboundSender.senderOpenId,
         senderIsBot: isForeignBot,
+        senderType: parsed.senderType ?? data?.sender?.sender_type,
+        senderAppId: threadInboundSender.senderAppId,
+        senderUnionId: threadInboundSender.senderUnionId,
         substitute: !!substituteTrigger,
         substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
         substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
@@ -40028,6 +40100,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       replyRootId,
       senderOpenId: senderOpenId,
       senderIsBot: isForeignBotSender,
+      senderType: parsed.senderType ?? data?.sender?.sender_type,
+      senderAppId: teamTrustAppId,
+      senderUnionId: isBotSenderType ? senderUnionId : undefined,
       substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
     }).catch(err => {
       logger.error(`[${anchor.substring(0, 12)}] cascade failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -40393,6 +40468,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           replyRootId,
           senderOpenId: senderOpenId,
           senderIsBot: isForeignBotSender,
+          senderType: parsed.senderType ?? data?.sender?.sender_type,
+          senderAppId: teamTrustAppId,
+          senderUnionId: isBotSenderType ? senderUnionId : undefined,
           substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true, substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
           inThread: !!parsed.threadId,
           onDelivered: () => markIngressAdmitted(ctx),

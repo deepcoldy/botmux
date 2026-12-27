@@ -617,7 +617,7 @@ import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { noteNextStepDirectSubmit } from './reply-card-turn-ownership.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
-import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
+import { FinalOutputHandoffStore, hasProvenHandoffActor, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
 import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
@@ -2789,7 +2789,15 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
   callbacks = cb;
   refreshExecutionCapacityQueueTimer();
   setFinalOutputOriginRecorder((ds, turnId, context, opts) => {
-    if (!context.requesterOpenId || !finalOutputHandoffAdmitNew(ds)) return;
+    const hasProvenOriginActor = hasProvenHandoffActor(context.requesterOpenId, {
+      actorIsBot: context.requesterIsBot,
+      actorAppId: context.requesterAppId,
+    });
+    const hasFrozenRequester = Boolean(
+      context.requesterOpenId
+      || context.requesterIsBot !== undefined,
+    );
+    if (!hasFrozenRequester || !finalOutputHandoffAdmitNew(ds)) return;
     const global = globalFinalOutputHandoffEnabled();
     const ordinaryIm = !ds.pendingWaitPromises?.has(turnId) && !ds.asyncTriggerResults?.has(turnId)
       && !resolveDocCommentTarget(ds, turnId) && !ds.session.vcMeetingReceiver && !isMeetingDrivenTurn(ds, turnId);
@@ -2808,7 +2816,7 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
             && sessionCliId(ds, getBot(ds.larkAppId).config) === 'codex' ? { recoverEmptyReply: true } : {}) });
     }
     new TurnSendLedger(config.session.dataDir).enableHandoffFence({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId }, answerRequired);
-    if (global && turnId.startsWith('om_')) {
+    if (global && turnId.startsWith('om_') && (context.requesterOpenId || hasProvenOriginActor)) {
       finalOutputHandoffHost(ds.larkAppId).store.rememberOrigin(
         ds.session.sessionId,
         turnId,
@@ -2995,8 +3003,11 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
       const chatId = record.chatId ?? ds.chatId;
       const chatType = record.chatType ?? ds.chatType;
       const talkAllowed = record.actorIsBot === true
-        ? (chatType !== 'p2p' && evaluateBotTalk(appId, chatId, record.actorOpenId, record.actorUnionId, record.actorAppId).allowed)
-        : canTalk(appId, chatId, record.actorOpenId, undefined, undefined, chatType);
+        ? (chatType !== 'p2p'
+            && hasProvenHandoffActor(record.actorOpenId, { actorIsBot: true, actorAppId: record.actorAppId })
+            && evaluateBotTalk(appId, chatId, record.actorOpenId, record.actorUnionId, record.actorAppId).allowed)
+        : (typeof record.actorOpenId === 'string' && record.actorOpenId.startsWith('ou_')
+            && canTalk(appId, chatId, record.actorOpenId, undefined, undefined, chatType));
       if (ds.larkAppId !== appId || ds.session.status === 'closed' || getBot(appId).config.apiOnly || !talkAllowed) return 'cancelled';
       return isSessionTransferring(ds) ? 'wait' : 'ready';
     },
@@ -3340,12 +3351,17 @@ function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSi
   if (ds.chatId !== sink.chatId || ds.chatType !== sink.chatType || privateReplyEnabled(ds.session) !== !!sink.privateReply) {
     throw new OutputDeliveryTerminalError('output_original_channel_changed');
   }
-  const hasRequester = Boolean(sink.context.requesterOpenId || sink.context.requesterAppId);
+  const hasRequester = Boolean(
+    sink.context.requesterOpenId
+    || sink.context.requesterAppId
+    || sink.context.requesterIsBot !== undefined,
+  );
   const actorOpenId = hasRequester ? sink.context.requesterOpenId : sink.context.replyTargetSenderOpenId;
   const actorAppId = hasRequester ? sink.context.requesterAppId : undefined;
   const actorUnionId = hasRequester ? sink.context.requesterUnionId : undefined;
   // Never borrow replyTargetSenderIsBot when an explicit requester identity is frozen
-  // (prevents a human quoting a bot from borrowing `bots: 'open'` or vice versa).
+  // (prevents a human quoting a bot from borrowing `bots: 'open'` or vice versa,
+  // and prevents an incomplete bot from borrowing a quoted human).
   const actorIsBot = hasRequester
     ? sink.context.requesterIsBot === true
     : sink.context.replyTargetSenderIsBot === true;
@@ -3406,23 +3422,41 @@ function acceptFinalOutputOffer(ds: DaemonSession, offer: FinalOutputOffer): voi
   const existing = host.store.read(snapshot.intentId);
   const origin = existing ?? host.store.readOrigin(ds.session.sessionId, snapshot.output.turnId);
   const turnCtx = ds.session.turnReplyContexts?.[snapshot.output.turnId];
-  const frozen = origin ? { target: origin.target, requesterOpenId: origin.actorOpenId } : turnCtx;
-  const actor = frozen?.requesterOpenId ?? ds.session.replyTargets?.[snapshot.output.turnId]?.senderOpenId;
-  if (!frozen || !actor) throw new Error('final_output_handoff_origin_unproven');
+  const frozen = origin
+    ? {
+        target: origin.target,
+        requesterOpenId: origin.actorOpenId,
+        requesterIsBot: origin.actorIsBot,
+        requesterAppId: origin.actorAppId,
+        requesterUnionId: origin.actorUnionId,
+      }
+    : turnCtx;
+  const hasFrozenRequesterInCtx = Boolean(
+    turnCtx?.requesterOpenId
+    || turnCtx?.requesterAppId
+    || turnCtx?.requesterIsBot !== undefined,
+  );
+  const actor = frozen?.requesterOpenId
+    ?? (!origin && !hasFrozenRequesterInCtx
+      ? ds.session.replyTargets?.[snapshot.output.turnId]?.senderOpenId
+      : undefined);
   // Preserve frozen bot identity ONLY for the exact same actor (never mix flags across actors).
   const actorIsBot = origin
     ? origin.actorIsBot
-    : (turnCtx?.requesterOpenId === actor
+    : (turnCtx?.requesterOpenId && turnCtx.requesterOpenId === actor
         ? turnCtx.requesterIsBot
-        : (!turnCtx?.requesterOpenId && turnCtx?.replyTargetSenderOpenId === actor && turnCtx.replyTargetSenderIsBot === true
-            ? true
-            : undefined));
+        : (!turnCtx?.requesterOpenId && turnCtx?.requesterIsBot !== undefined
+            ? turnCtx.requesterIsBot
+            : (!hasFrozenRequesterInCtx && Boolean(actor) && turnCtx?.replyTargetSenderOpenId === actor && turnCtx?.replyTargetSenderIsBot === true
+                ? true
+                : undefined)));
   const actorAppId = origin
     ? origin.actorAppId
-    : (turnCtx?.requesterOpenId === actor && turnCtx.requesterIsBot === true ? turnCtx.requesterAppId : undefined);
+    : (turnCtx?.requesterIsBot === true && (!actor || turnCtx?.requesterOpenId === actor) ? turnCtx.requesterAppId : undefined);
   const actorUnionId = origin
     ? origin.actorUnionId
-    : (turnCtx?.requesterOpenId === actor && turnCtx.requesterIsBot === true ? turnCtx.requesterUnionId : undefined);
+    : (turnCtx?.requesterIsBot === true && (!actor || turnCtx?.requesterOpenId === actor) ? turnCtx.requesterUnionId : undefined);
+  if (!frozen || !hasProvenHandoffActor(actor, { actorIsBot, actorAppId })) throw new Error('final_output_handoff_origin_unproven');
   if (ds.initConfig?.finalOutputHandoff?.admitNew !== true && !existing
     && !readBridgeTurnJournal(join(config.session.dataDir, 'turn-marks', `${ds.session.sessionId}.json`))
       .some(entry => entry.pendingFinal?.intentId === snapshot.intentId && entry.pendingFinal.fingerprint === snapshot.fingerprint)) {
