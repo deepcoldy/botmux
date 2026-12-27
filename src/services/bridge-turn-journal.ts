@@ -31,10 +31,23 @@
  * the pending set is tiny (type-ahead depth, single digits), so this is
  * cheaper and simpler than an append-only log with compaction.
  */
-import { mkdirSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
+import { errorMessage } from '../utils/error-message.js';
+import { isJsonObject } from '../utils/json-file.js';
+import { logger } from '../utils/logger.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
 import type { AntigravityTimerCondition, AntigravityTranscriptState } from './antigravity-transcript.js';
 
@@ -242,8 +255,123 @@ export function planBridgeTurnRecovery(
  *  first to fail the restore age gate). */
 const MAX_JOURNAL_ENTRIES = 32;
 
+/** Maximum byte size accepted when loading a bridge turn journal from disk.
+ *  A legitimate journal holds at most MAX_JOURNAL_ENTRIES entries (typically
+ *  a few KiB); refusing oversized files avoids V8 OOM on corrupted or hostile
+ *  replacements. */
+export const BRIDGE_TURN_JOURNAL_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
 const MAX_CURSOR_PROVENANCE_IDS = 256;
+const MAX_CURSOR_STEP_TYPES = 64;
+const MAX_CURSOR_STEP_RANGES_PER_TYPE = 1024;
+const MAX_CURSOR_CONSUMED_RECORD_IDS = 4096;
+const MAX_SCHEDULED_FRONTIER_ITEMS = 512;
+const MAX_DOUBAO_EXPORT_CALLS = 1024;
+const MAX_MERGED_SUPERSEDED_TURNS = 256;
 type FoldedCommandRun = NonNullable<AntigravityTranscriptState['foldedCommandRuns']>[number];
+
+function isRetainedJournalEntry(entry: BridgeTurnJournalEntry): boolean {
+  return Boolean(
+    entry.pendingFinal
+    || entry.pendingNotice
+    || entry.handoffVersion === 1
+    || entry.scheduledFire !== undefined
+    || entry.scheduledFrontier !== undefined,
+  );
+}
+
+function errCode(err: unknown): string | undefined {
+  return err && typeof err === 'object' && 'code' in err
+    ? String((err as NodeJS.ErrnoException).code)
+    : undefined;
+}
+
+function pathExistsNoFollow(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function quarantinePathFor(filePath: string): string {
+  const base = `${filePath}.corrupt-${Date.now()}`;
+  let dest = base;
+  for (let i = 1; pathExistsNoFollow(dest) && i < 1000; i++) dest = `${base}-${i}`;
+  return dest;
+}
+
+function quarantineCorruptJournal(
+  filePath: string,
+  readIdent: { dev: number; ino: number },
+  reason: string,
+): void {
+  try {
+    const cur = lstatSync(filePath);
+    if (cur.isSymbolicLink() || !cur.isFile() || cur.dev !== readIdent.dev || cur.ino !== readIdent.ino) {
+      logger.warn(`[json-file] bridge-turn-journal: ${filePath} ${reason}, but it was replaced since it was read; not quarantining`);
+      return;
+    }
+    const dest = quarantinePathFor(filePath);
+    renameSync(filePath, dest);
+    logger.warn(`[json-file] bridge-turn-journal: ${filePath} ${reason}; moved to ${dest}, continuing with fallback`);
+  } catch (err) {
+    logger.warn(`[json-file] bridge-turn-journal: ${filePath} ${reason}; failed to quarantine (${errCode(err) ?? errorMessage(err)}), continuing with fallback — the next write may overwrite it`);
+  }
+}
+
+function readBoundedUtf8FromFd(fd: number, maxBytes: number): string | null {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const chunkSize = 64 * 1024;
+  while (true) {
+    const remainingWithSentinel = maxBytes - totalBytes + 1;
+    const toRead = Math.min(chunkSize, remainingWithSentinel);
+    const chunk = Buffer.allocUnsafe(toRead);
+    const bytesRead = readSync(fd, chunk, 0, toRead, totalBytes);
+    if (bytesRead === 0) break;
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) return null;
+    chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
+}
+
+function fsyncDirectorySync(filePath: string): void {
+  if (process.platform === 'win32') return;
+  const dirFd = openSync(dirname(filePath), 'r');
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+function removeJournalFileSync(filePath: string, opts: { durable?: boolean } = {}): void {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch (err) {
+    const code = errCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw err;
+  }
+  if (st.isDirectory()) {
+    logger.warn(`[bridge-turn-journal] refusing to unlink directory at journal path ${filePath}`);
+    return;
+  }
+  try {
+    unlinkSync(filePath);
+  } catch (err) {
+    const code = errCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw err;
+  }
+  if (opts.durable) {
+    fsyncDirectorySync(filePath);
+  }
+}
 
 function isCursorStep(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -312,50 +440,122 @@ interface BridgeTurnJournalFile {
   pending: BridgeTurnJournalEntry[];
 }
 
+function readJournalJsonNoFollow(filePath: string): BridgeTurnJournalFile | null {
+  if (process.platform === 'win32') {
+    try {
+      if (lstatSync(filePath).isSymbolicLink()) {
+        logger.warn(`[bridge-turn-journal] refusing to follow symlink journal ${filePath}`);
+        return null;
+      }
+    } catch (err) {
+      const code = errCode(err);
+      if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+      logger.warn(`[bridge-turn-journal] cannot stat ${filePath} (${code ?? errorMessage(err)}); using fallback without quarantining`);
+      return null;
+    }
+  }
+
+  let fd: number | undefined;
+  let ident: { dev: number; ino: number } | undefined;
+  let raw: string | null = null;
+  try {
+    const flags = constants.O_RDONLY
+      | (process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW | constants.O_NONBLOCK));
+    fd = openSync(filePath, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      logger.warn(`[bridge-turn-journal] refusing to read non-regular journal ${filePath}`);
+      return null;
+    }
+    if (st.size > BRIDGE_TURN_JOURNAL_MAX_FILE_BYTES) {
+      logger.warn(`[bridge-turn-journal] refusing to read oversized journal ${filePath} (${st.size} bytes > ${BRIDGE_TURN_JOURNAL_MAX_FILE_BYTES})`);
+      return null;
+    }
+    ident = { dev: st.dev, ino: st.ino };
+    raw = readBoundedUtf8FromFd(fd, BRIDGE_TURN_JOURNAL_MAX_FILE_BYTES);
+    if (raw === null) {
+      logger.warn(`[bridge-turn-journal] refusing to read oversized journal ${filePath} (> ${BRIDGE_TURN_JOURNAL_MAX_FILE_BYTES} bytes)`);
+      return null;
+    }
+  } catch (err) {
+    const code = errCode(err);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      logger.warn(`[bridge-turn-journal] refusing to follow symlink journal ${filePath} (${code})`);
+      return null;
+    }
+    logger.warn(`[bridge-turn-journal] cannot read ${filePath} (${code ?? errorMessage(err)}); using fallback without quarantining`);
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    quarantineCorruptJournal(filePath, ident, `is not valid JSON (${errorMessage(err)})`);
+    return null;
+  }
+
+  if (!isJsonObject(parsed) || parsed.version !== 1 || !Array.isArray(parsed.pending)) {
+    quarantineCorruptJournal(filePath, ident, 'has an unexpected shape');
+    return null;
+  }
+  return parsed as BridgeTurnJournalFile;
+}
+
 export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
-  // 缺失 / 损坏 / 形状不符 → []。损坏的文件被隔离为 .corrupt-*（而不是被下一次
-  // writeBridgeTurnJournal 覆盖），见 utils/json-file.ts。
-  const parsed = readJsonFileSoft<BridgeTurnJournalFile | null>(path, {
-    fallback: () => null,
-    validate: (v): v is BridgeTurnJournalFile =>
-      isJsonObject(v) && v.version === 1 && Array.isArray(v.pending),
-    label: 'bridge-turn-journal',
-  });
+  // 缺失 / 损坏 / 形状不符 / 软链 / 非普通文件 / 超大文件 → []。
+  // 仅对合法普通文件的解析/形状损坏隔离为 .corrupt-*，绝不跟随软链或搬运外部目标。
+  const parsed = readJournalJsonNoFollow(path);
   if (!parsed) return [];
   return parsed.pending.filter(entry => {
+    if (!isJsonObject(entry)) return false;
     // Pinned obligations (a pending final handoff / notice) are delivered
     // independently of business-turn replay: their mark/offset are not used to
     // bound replay, so a corrupted/clock-jumped non-finite mark must not make
     // the reader silently drop a user-visible obligation (#4960 R2 P2-2). They
     // still pass the pin-specific validation in the map below. Ordinary
-    // business turns keep the strict finite-cursor requirement.
-    const pinned = !!(entry?.pendingFinal || entry?.pendingNotice);
-    const finiteMark = typeof entry?.markTimeMs === 'number'
+    // business turns require a non-negative safe integer byte offset so one
+    // malformed row cannot poison planBridgeTurnRecovery for the entire batch.
+    const pinned = !!(entry.pendingFinal || entry.pendingNotice);
+    const validTurnId = typeof entry.turnId === 'string'
+      && entry.turnId.length > 0
+      && !entry.turnId.includes('\0');
+    const validJsonlPath = typeof entry.jsonlPath === 'string'
+      && entry.jsonlPath.length > 0
+      && !entry.jsonlPath.includes('\0');
+    const finiteMark = typeof entry.markTimeMs === 'number'
       && (pinned || Number.isFinite(entry.markTimeMs));
-    const finiteOffset = typeof entry?.offsetAtMark === 'number'
-      && (pinned || Number.isFinite(entry.offsetAtMark));
-    return typeof entry?.turnId === 'string'
+    const validOffset = typeof entry.offsetAtMark === 'number'
+      && (pinned || (Number.isSafeInteger(entry.offsetAtMark) && entry.offsetAtMark >= 0));
+    return validTurnId
       && finiteMark
-      && typeof entry?.jsonlPath === 'string'
-      && finiteOffset
+      && validJsonlPath
+      && validOffset
     // Invalid passed metadata must drop the entry, never sanitize it into an
     // ordinary old-cursor mark that could replay and duplicate its successor.
-      && (entry?.passedBySuccessor === undefined
+      && (entry.passedBySuccessor === undefined
         || (isJsonObject(entry.passedBySuccessor)
           && Number.isFinite(entry.passedBySuccessor.replayFloorMs)
           && entry.passedBySuccessor.replayFloorMs >= 0))
-      && (entry?.linkRefMode === undefined
+      && (entry.linkRefMode === undefined
         || entry.linkRefMode === 'observe'
         || entry.linkRefMode === 'enabled');
   })
     .map(entry => {
-      if (entry.pendingFinal && (!canHandoffFinalOutput(entry.pendingFinal.output)
+      if (entry.pendingFinal && (!isJsonObject(entry.pendingFinal)
+        || !canHandoffFinalOutput(entry.pendingFinal.output)
         || !/^[a-f0-9]{64}$/.test(entry.pendingFinal.intentId)
         || !/^[a-f0-9]{64}$/.test(entry.pendingFinal.fingerprint)
         || entry.pendingFinal.output.turnId !== entry.turnId)) {
         throw new Error('Invalid pending final handoff journal');
       }
-      if (entry.pendingNotice && (!/^[a-f0-9]{32}$/.test(entry.pendingNotice.noticeId)
+      if (entry.pendingNotice && (!isJsonObject(entry.pendingNotice)
+        || !/^[a-f0-9]{32}$/.test(entry.pendingNotice.noticeId)
         || typeof entry.pendingNotice.message !== 'string'
         || (!entry.pendingNotice.message && entry.pendingNotice.silent !== true)
         || Buffer.byteLength(entry.pendingNotice.message) > 8 * 1024
@@ -365,13 +565,20 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
       const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, scheduledFire, scheduledFrontier, doubaoExport, ...rest } = entry;
       const cursorStepsValid = antigravityCursor?.transcriptConsumedSteps === undefined
         || (Array.isArray(antigravityCursor.transcriptConsumedSteps)
+          && antigravityCursor.transcriptConsumedSteps.length <= MAX_CURSOR_STEP_TYPES
           && antigravityCursor.transcriptConsumedSteps.every((item: any) => typeof item?.type === 'string'
-            && Array.isArray(item.ranges) && item.ranges.every((range: any) =>
+            && Array.isArray(item.ranges)
+            && item.ranges.length <= MAX_CURSOR_STEP_RANGES_PER_TYPE
+            && item.ranges.every((range: any) =>
               Number.isSafeInteger(range?.start) && Number.isSafeInteger(range?.end)
               && range.start >= 0 && range.end >= range.start)));
+      const cursorRecordEntries = isJsonObject(antigravityCursor?.transcriptConsumedRecordIds)
+        ? Object.entries(antigravityCursor.transcriptConsumedRecordIds)
+        : undefined;
       const cursorIdsValid = antigravityCursor?.transcriptConsumedRecordIds === undefined
-        || (isJsonObject(antigravityCursor.transcriptConsumedRecordIds)
-          && Object.entries(antigravityCursor.transcriptConsumedRecordIds).every(([id, count]) =>
+        || (cursorRecordEntries !== undefined
+          && cursorRecordEntries.length <= MAX_CURSOR_CONSUMED_RECORD_IDS
+          && cursorRecordEntries.every(([id, count]) =>
             /^[a-f0-9]{64}$/.test(id) && Number.isSafeInteger(count) && (count as number) > 0));
       const cursorTail = antigravityCursor?.transcriptTail;
       const cursorTailValid = cursorTail === undefined || (isJsonObject(cursorTail)
@@ -442,7 +649,9 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         ...(launchEntries?.length ? { backgroundLaunchSteps: Object.fromEntries(launchEntries) } : {}),
       } : undefined;
       const validStringArray = (value: unknown): boolean => value === undefined
-        || (Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0));
+        || (Array.isArray(value)
+          && value.length <= MAX_SCHEDULED_FRONTIER_ITEMS
+          && value.every(item => typeof item === 'string' && item.length > 0));
       const validScheduledFire = scheduledFire === undefined || (isJsonObject(scheduledFire)
         && typeof scheduledFire.fireId === 'string' && scheduledFire.fireId.length > 0
         && (scheduledFire.taskId === undefined || typeof scheduledFire.taskId === 'string')
@@ -450,6 +659,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && (scheduledFire.replyContextTurnId === undefined || typeof scheduledFire.replyContextTurnId === 'string'));
       const validOneShotScheduleTimers = scheduledFrontier?.oneShotScheduleTimers === undefined
         || (Array.isArray(scheduledFrontier.oneShotScheduleTimers)
+          && scheduledFrontier.oneShotScheduleTimers.length <= MAX_SCHEDULED_FRONTIER_ITEMS
           && scheduledFrontier.oneShotScheduleTimers.every((timer: any) => isJsonObject(timer)
             && typeof timer.taskId === 'string' && timer.taskId.length > 0
             && (timer.runningStep === undefined
@@ -495,6 +705,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
       const validDoubaoExport = isJsonObject(doubaoExport)
         && Number.isSafeInteger(doubaoExport.trajectoryOffset) && doubaoExport.trajectoryOffset >= 0
         && Array.isArray(doubaoExport.calls)
+        && doubaoExport.calls.length <= MAX_DOUBAO_EXPORT_CALLS
         && doubaoExport.calls.every((call: any) => isJsonObject(call)
           && typeof call.id === 'string' && call.id.length > 0
           && (call.description === undefined || typeof call.description === 'string')
@@ -525,6 +736,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         || (mergedExecution.sourceSessionId !== undefined && typeof mergedExecution.sourceSessionId !== 'string')
         || !Array.isArray(mergedExecution.supersededTurnIds)
         || !mergedExecution.supersededTurnIds.length
+        || mergedExecution.supersededTurnIds.length > MAX_MERGED_SUPERSEDED_TURNS
         || !mergedExecution.supersededTurnIds.every(id => typeof id === 'string' && id.length > 0)) return plain;
       return { ...plain, mergedExecution: {
         sourceTurnId: mergedExecution.sourceTurnId,
@@ -551,20 +763,29 @@ export function writeBridgeTurnJournal(path: string, pending: BridgeTurnJournalE
   for (const entry of pinned) {
     const index = pending.findIndex(item => item.turnId === entry.turnId && item.dispatchAttempt === entry.dispatchAttempt);
     if (index < 0) pending.push(entry);
-    else pending[index] = { ...entry, ...pending[index] };
+    else {
+      const merged: BridgeTurnJournalEntry = { ...entry, ...pending[index] };
+      if (entry.pendingFinal && !merged.pendingFinal) merged.pendingFinal = entry.pendingFinal;
+      if (entry.pendingNotice && !merged.pendingNotice) merged.pendingNotice = entry.pendingNotice;
+      if (entry.pendingFinal && entry.handoffVersion === 1 && merged.handoffVersion === undefined) {
+        merged.handoffVersion = 1;
+      }
+      pending[index] = merged;
+    }
   }
-  const retained = pending.filter(entry => !!entry.pendingFinal || !!entry.pendingNotice || entry.handoffVersion === 1
-    || entry.scheduledFire !== undefined || entry.scheduledFrontier !== undefined);
+  const retained = pending.filter(isRetainedJournalEntry);
   if (retained.length > MAX_JOURNAL_ENTRIES) throw new Error('final_output_handoff_backpressure');
   const slots = MAX_JOURNAL_ENTRIES - retained.length;
-  const ordinary = pending.filter(entry => !entry.pendingFinal && !entry.pendingNotice && entry.handoffVersion !== 1);
+  const ordinary = pending.filter(entry => !isRetainedJournalEntry(entry));
   const selected = new Set([...retained, ...(slots > 0 ? ordinary.slice(-slots) : [])]);
   const bounded = pending.filter(entry => selected.has(entry));
   const payload: BridgeTurnJournalFile = { version: 1, pending: bounded };
-  mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false,
-    durable: pending.some(entry => entry.handoffVersion === 1 || entry.pendingNotice
-      || entry.scheduledFire !== undefined || entry.scheduledFrontier !== undefined) });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, {
+    mode: 0o600,
+    followTargetSymlink: false,
+    durable: Boolean(acknowledgedIntentId || acknowledgedNoticeId) || bounded.some(isRetainedJournalEntry),
+  });
 }
 
 export function stageBridgeFinalOutput(path: string, snapshot: FinalOutputSnapshot, allowFinalSnapshot = false): void {
@@ -588,7 +809,17 @@ export function acknowledgeBridgeFinalOutput(path: string, snapshot: FinalOutput
   const entry = entries.find(item => item.pendingFinal?.intentId === snapshot.intentId);
   if (!entry) return;
   if (entry.pendingFinal?.fingerprint !== snapshot.fingerprint) throw new Error('final_output_handoff_ack_mismatch');
-  writeBridgeTurnJournal(path, entries.filter(item => item !== entry), snapshot.intentId);
+  const remaining = entries.filter(item => item !== entry);
+  if (entry.pendingNotice) {
+    const noticeOnly = { ...entry };
+    delete noticeOnly.pendingFinal;
+    remaining.push(noticeOnly);
+  }
+  if (remaining.length === 0) {
+    removeJournalFileSync(path, { durable: true });
+    return;
+  }
+  writeBridgeTurnJournal(path, remaining, snapshot.intentId);
 }
 
 /** Atomically turn a missing-final owner into a durable notice obligation.
@@ -632,8 +863,11 @@ export function acknowledgeBridgeTurnNotice(path: string, turnId: string, notice
     delete finalOnly.pendingNotice;
     remaining.push(finalOnly);
   }
-  if (remaining.length === 0) { rmSync(path, { force: true }); return; }
-  writeBridgeTurnJournal(path, remaining, entry.pendingFinal?.intentId, noticeId);
+  if (remaining.length === 0) {
+    removeJournalFileSync(path, { durable: true });
+    return;
+  }
+  writeBridgeTurnJournal(path, remaining, undefined, noticeId);
 }
 
 export function appendBridgeTurnJournalEntry(path: string, entry: BridgeTurnJournalEntry): void {
@@ -654,7 +888,7 @@ export function removeBridgeTurnJournalEntry(
       && (dispatchAttempt === undefined || entry.dispatchAttempt === dispatchAttempt)));
   if (remaining.length === pending.length) return;
   if (remaining.length === 0) {
-    rmSync(path, { force: true });
+    removeJournalFileSync(path);
     return;
   }
   writeBridgeTurnJournal(path, remaining);
@@ -663,7 +897,7 @@ export function removeBridgeTurnJournalEntry(
 export function clearBridgeTurnJournal(path: string): void {
   const pinned = readBridgeTurnJournal(path).filter(entry => !!entry.pendingFinal || !!entry.pendingNotice);
   if (pinned.length > 0) { writeBridgeTurnJournal(path, pinned); return; }
-  rmSync(path, { force: true });
+  removeJournalFileSync(path);
 }
 
 /** Slack for comparing a mark against a process start read from the OS: Linux
