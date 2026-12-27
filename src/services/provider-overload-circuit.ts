@@ -48,6 +48,12 @@ export const MAX_PAUSE_REASON_CHARS = 200;
 export const MAX_ID_CHARS = 128;
 
 const REASON_SCAN_MAX_CHARS = 4_096;
+const MAX_RETRY_AFTER_HEADER_CHARS = 512;
+/**
+ * Upper bound for configured durations (cooldowns / timeouts) so `now + duration`
+ * and backoff arithmetic stay strictly within finite safe-integer bounds.
+ */
+const MAX_SAFE_DURATION_MS = Math.floor(Number.MAX_SAFE_INTEGER / 2);
 
 export type ProviderFailureFamily = 'overload' | 'quota';
 
@@ -343,10 +349,10 @@ const REASON_OVERLOAD_GENERIC_RE =
   /\b(?:service\s+unavailable|temporarily\s+unavailable)\b/i;
 
 const RETRY_AFTER_SCALAR_RE =
-  /^(-?\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?$/i;
+  /^(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?$/i;
 
 const RETRY_AFTER_HEADER_IN_TEXT_RE =
-  /\bretry[-_ ]after["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)(?!\d|[-:])\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?\b/gi;
+  /\bretry[-_ ]after["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?!\d|[-:])\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?\b/gi;
 
 const RETRY_AFTER_DATE_IN_TEXT_RE =
   /\bretry[-_ ]after["']?\s*[:=]\s*["']?((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)/gi;
@@ -393,6 +399,40 @@ function clampCooldownMs(ms: number, maxCooldownMs: number): number | undefined 
   return Math.min(maxCooldownMs, Math.round(ms));
 }
 
+function normalizeSafeTimestamp(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return undefined;
+  return Math.min(raw, Number.MAX_SAFE_INTEGER);
+}
+
+function safeAddTimestamp(base: number, delta: number): number {
+  const safeBase = normalizeSafeTimestamp(base) ?? 0;
+  if (!Number.isFinite(delta) || delta <= 0) return safeBase;
+  const remaining = Number.MAX_SAFE_INTEGER - safeBase;
+  if (delta >= remaining) return Number.MAX_SAFE_INTEGER;
+  return safeBase + delta;
+}
+
+function saturatingIncrementSafeInt(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) return 1;
+  return value >= Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : value + 1;
+}
+
+function scaleFiniteDurationMs(amount: number, unitMs: number, maxCooldownMs: number): number | undefined {
+  if (!Number.isFinite(amount)) return undefined;
+  if (amount <= 0) return 0;
+  const scaled = amount * unitMs;
+  if (!Number.isFinite(scaled) || scaled >= maxCooldownMs) return maxCooldownMs;
+  return scaled;
+}
+
+function diffDurationMs(targetAtMs: number, now: number, maxCooldownMs: number): number | undefined {
+  if (!Number.isFinite(targetAtMs) || !Number.isFinite(now)) return undefined;
+  const diff = targetAtMs - now;
+  if (diff <= 0) return 0;
+  if (!Number.isFinite(diff) || diff >= maxCooldownMs) return maxCooldownMs;
+  return diff;
+}
+
 function resolveOptions(opts?: ProviderOverloadCircuitOptions): Required<ProviderOverloadCircuitOptions> {
   const tripThreshold =
     typeof opts?.tripThreshold === 'number' && Number.isSafeInteger(opts.tripThreshold) && opts.tripThreshold >= 1
@@ -400,11 +440,11 @@ function resolveOptions(opts?: ProviderOverloadCircuitOptions): Required<Provide
       : DEFAULT_TRIP_THRESHOLD;
   const rawMax =
     typeof opts?.maxCooldownMs === 'number' && Number.isFinite(opts.maxCooldownMs) && opts.maxCooldownMs >= 1
-      ? Math.round(opts.maxCooldownMs)
+      ? Math.min(MAX_SAFE_DURATION_MS, Math.round(opts.maxCooldownMs))
       : DEFAULT_MAX_COOLDOWN_MS;
   const rawBase =
     typeof opts?.baseCooldownMs === 'number' && Number.isFinite(opts.baseCooldownMs) && opts.baseCooldownMs >= 1
-      ? Math.round(opts.baseCooldownMs)
+      ? Math.min(MAX_SAFE_DURATION_MS, Math.round(opts.baseCooldownMs))
       : DEFAULT_BASE_COOLDOWN_MS;
   const maxCooldownMs = rawMax;
   const baseCooldownMs = Math.min(rawBase, maxCooldownMs);
@@ -412,13 +452,13 @@ function resolveOptions(opts?: ProviderOverloadCircuitOptions): Required<Provide
     typeof opts?.halfOpenProbeTimeoutMs === 'number'
     && Number.isFinite(opts.halfOpenProbeTimeoutMs)
     && opts.halfOpenProbeTimeoutMs >= 1
-      ? Math.round(opts.halfOpenProbeTimeoutMs)
+      ? Math.min(MAX_SAFE_DURATION_MS, Math.round(opts.halfOpenProbeTimeoutMs))
       : DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS;
   const cardPostPendingTimeoutMs =
     typeof opts?.cardPostPendingTimeoutMs === 'number'
     && Number.isFinite(opts.cardPostPendingTimeoutMs)
     && opts.cardPostPendingTimeoutMs >= 1
-      ? Math.round(opts.cardPostPendingTimeoutMs)
+      ? Math.min(MAX_SAFE_DURATION_MS, Math.round(opts.cardPostPendingTimeoutMs))
       : DEFAULT_CARD_POST_PENDING_TIMEOUT_MS;
   return { tripThreshold, baseCooldownMs, maxCooldownMs, halfOpenProbeTimeoutMs, cardPostPendingTimeoutMs };
 }
@@ -426,7 +466,8 @@ function resolveOptions(opts?: ProviderOverloadCircuitOptions): Required<Provide
 function computeExponentialBackoffMs(openCount: number, baseCooldownMs: number, maxCooldownMs: number): number {
   const exponent = Math.max(0, openCount - 1);
   const scaled = baseCooldownMs * (2 ** Math.min(exponent, 30));
-  return Math.min(maxCooldownMs, Math.max(0, Math.round(scaled)));
+  if (!Number.isFinite(scaled) || scaled >= maxCooldownMs) return maxCooldownMs;
+  return Math.max(0, Math.round(scaled));
 }
 
 function isExcludedErrorCode(normalizedCode: string): boolean {
@@ -524,66 +565,76 @@ export function extractProviderRetryAfterMs(
 
   const maxCooldownMs =
     typeof opts.maxCooldownMs === 'number' && Number.isFinite(opts.maxCooldownMs) && opts.maxCooldownMs >= 0
-      ? Math.round(opts.maxCooldownMs)
+      ? Math.min(MAX_SAFE_DURATION_MS, Math.round(opts.maxCooldownMs))
       : DEFAULT_MAX_COOLDOWN_MS;
   const now = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : Date.now();
 
-  const candidates: number[] = [];
-  const addCandidate = (ms: unknown): void => {
-    if (typeof ms === 'number' && Number.isFinite(ms)) candidates.push(ms);
+  let maxCandidateMs: number | undefined;
+  const considerCandidate = (ms: number | undefined): void => {
+    if (ms === undefined || !Number.isFinite(ms)) return;
+    const clamped = clampCooldownMs(ms, maxCooldownMs);
+    if (clamped === undefined) return;
+    if (maxCandidateMs === undefined || clamped > maxCandidateMs) {
+      maxCandidateMs = clamped;
+    }
   };
 
-  addCandidate(opts.retryAfterMs);
-  if (typeof opts.retryAfterSeconds === 'number') addCandidate(opts.retryAfterSeconds * 1_000);
+  if (typeof opts.retryAfterMs === 'number') {
+    considerCandidate(scaleFiniteDurationMs(opts.retryAfterMs, 1, maxCooldownMs));
+  }
+  if (typeof opts.retryAfterSeconds === 'number') {
+    considerCandidate(scaleFiniteDurationMs(opts.retryAfterSeconds, 1_000, maxCooldownMs));
+  }
 
   if (opts.retryAfter !== undefined && opts.retryAfter !== null) {
     if (typeof opts.retryAfter === 'number') {
-      addCandidate(opts.retryAfter * 1_000);
+      considerCandidate(scaleFiniteDurationMs(opts.retryAfter, 1_000, maxCooldownMs));
     } else if (typeof opts.retryAfter === 'string') {
-      const trimmed = opts.retryAfter.trim();
+      const bounded = opts.retryAfter.length > MAX_RETRY_AFTER_HEADER_CHARS
+        ? opts.retryAfter.slice(0, MAX_RETRY_AFTER_HEADER_CHARS)
+        : opts.retryAfter;
+      const trimmed = bounded.trim();
       if (trimmed) {
         const scalar = RETRY_AFTER_SCALAR_RE.exec(trimmed);
         if (scalar) {
-          const amount = Number(scalar[1]);
-          if (Number.isFinite(amount)) addCandidate(amount * unitToMs(scalar[2]));
+          considerCandidate(scaleFiniteDurationMs(Number(scalar[1]), unitToMs(scalar[2]), maxCooldownMs));
         } else {
           const parsedDate = Date.parse(trimmed);
-          if (Number.isFinite(parsedDate)) addCandidate(parsedDate - now);
+          considerCandidate(diffDurationMs(parsedDate, now, maxCooldownMs));
         }
       }
     }
   }
 
   if (typeof opts.providerRetryAtMs === 'number') {
-    addCandidate(opts.providerRetryAtMs - now);
+    considerCandidate(diffDurationMs(opts.providerRetryAtMs, now, maxCooldownMs));
   }
 
-  if (typeof opts.reason === 'string' && opts.reason.trim()) {
+  if (typeof opts.reason === 'string' && opts.reason.length > 0) {
     // Absolute/relative hints understood by the shared retry-hint parser. Its
     // forward window drops hints more than 6h out, so the raw header scan below
     // still contributes those (and they get clamped to maxCooldownMs).
     const parsedAt = parseProviderRetryAtMs(opts.reason, now);
-    if (parsedAt !== undefined) addCandidate(parsedAt - now);
+    if (parsedAt !== undefined) considerCandidate(diffDurationMs(parsedAt, now, maxCooldownMs));
 
     const scanned = opts.reason.length > REASON_SCAN_MAX_CHARS
       ? opts.reason.slice(0, REASON_SCAN_MAX_CHARS)
       : opts.reason;
-    for (const match of scanned.matchAll(RETRY_AFTER_HEADER_IN_TEXT_RE)) {
-      const amount = Number(match[1]);
-      if (!Number.isFinite(amount)) continue;
-      addCandidate(amount * unitToMs(match[2]));
-    }
-    // HTTP-date headers: the shared parser drops hints beyond its 6h forward
-    // window, but this layer clamps everything to maxCooldownMs anyway, so keep
-    // the raw date candidate here (a 9h-out date becomes the 30m cap).
-    for (const match of scanned.matchAll(RETRY_AFTER_DATE_IN_TEXT_RE)) {
-      const at = Date.parse(match[1]!);
-      if (Number.isFinite(at)) addCandidate(at - now);
+    if (scanned.trim()) {
+      for (const match of scanned.matchAll(RETRY_AFTER_HEADER_IN_TEXT_RE)) {
+        considerCandidate(scaleFiniteDurationMs(Number(match[1]), unitToMs(match[2]), maxCooldownMs));
+      }
+      // HTTP-date headers: the shared parser drops hints beyond its 6h forward
+      // window, but this layer clamps everything to maxCooldownMs anyway, so keep
+      // the raw date candidate here (a 9h-out date becomes the 30m cap).
+      for (const match of scanned.matchAll(RETRY_AFTER_DATE_IN_TEXT_RE)) {
+        const at = Date.parse(match[1]!);
+        considerCandidate(diffDurationMs(at, now, maxCooldownMs));
+      }
     }
   }
 
-  if (candidates.length === 0) return undefined;
-  return clampCooldownMs(Math.max(...candidates), maxCooldownMs);
+  return maxCandidateMs;
 }
 
 // ─── Circuit State Factory & Transitions ─────────────────────────────────────
@@ -622,11 +673,23 @@ export function recordProviderFailure(
   }
 
   const resolved = resolveOptions(opts);
-  const effectiveNow = Number.isFinite(now) && now >= 0 ? now : 0;
+  const fallbackNow = normalizeSafeTimestamp(prev.lastFailedAt) ?? 0;
+  const effectiveNow = normalizeSafeTimestamp(now) ?? fallbackNow;
 
-  const sameFamily = prev.family === family && prev.consecutiveCount > 0;
-  const consecutiveCount = sameFamily ? prev.consecutiveCount + 1 : 1;
-  const firstFailedAt = sameFamily && prev.firstFailedAt !== undefined ? prev.firstFailedAt : effectiveNow;
+  const prevConsecutiveCount =
+    typeof prev.consecutiveCount === 'number'
+    && Number.isSafeInteger(prev.consecutiveCount)
+    && prev.consecutiveCount > 0
+      ? prev.consecutiveCount
+      : 0;
+  const sameFamily = prev.family === family && prevConsecutiveCount > 0;
+  const consecutiveCount = sameFamily ? saturatingIncrementSafeInt(prevConsecutiveCount) : 1;
+  const prevFirstFailedAt = normalizeSafeTimestamp(prev.firstFailedAt);
+  // Preserve `firstFailedAt <= lastFailedAt` even across backwards NTP clock skew.
+  const firstFailedAt =
+    sameFamily && prevFirstFailedAt !== undefined
+      ? Math.min(prevFirstFailedAt, effectiveNow)
+      : effectiveNow;
   const lastErrorCode = sanitizeBoundedToken(input.errorCode, MAX_ERROR_CODE_CHARS);
   const lastTriggerSummary = sanitizeBoundedText(input.triggerSummary, MAX_TRIGGER_SUMMARY_CHARS);
 
@@ -642,8 +705,13 @@ export function recordProviderFailure(
 
   const wasHalfOpenProbe = prev.status === 'half_open' || prev.halfOpenProbeInFlight === true;
   const wasOpen = prev.status === 'open' || wasHalfOpenProbe;
+  const prevCooldownUntil = normalizeSafeTimestamp(prev.cooldownUntil);
   const cooldownElapsed =
-    prev.status === 'open' && (prev.cooldownUntil === undefined || effectiveNow >= prev.cooldownUntil);
+    prev.status === 'open' && (prevCooldownUntil === undefined || effectiveNow >= prevCooldownUntil);
+  const prevOpenCount =
+    typeof prev.openCount === 'number' && Number.isSafeInteger(prev.openCount) && prev.openCount >= 1
+      ? prev.openCount
+      : 1;
 
   let nextStatus: ProviderCircuitStatus;
   let nextOpenCount: number;
@@ -652,13 +720,13 @@ export function recordProviderFailure(
 
   if (wasHalfOpenProbe) {
     // Half-open probe failed: immediately re-enter open state with next exponential backoff step.
-    nextOpenCount = Math.max(1, prev.openCount) + 1;
+    nextOpenCount = saturatingIncrementSafeInt(prevOpenCount);
     const backoffMs = computeExponentialBackoffMs(nextOpenCount, resolved.baseCooldownMs, resolved.maxCooldownMs);
     const cooldownMs = retryAfterMs !== undefined
       ? Math.min(resolved.maxCooldownMs, Math.max(backoffMs, retryAfterMs))
       : backoffMs;
     nextStatus = 'open';
-    cooldownUntil = effectiveNow + cooldownMs;
+    cooldownUntil = safeAddTimestamp(effectiveNow, cooldownMs);
     newlyTripped = false;
   } else if (!wasOpen && consecutiveCount >= resolved.tripThreshold) {
     // Threshold reached from closed state: trip open.
@@ -668,24 +736,25 @@ export function recordProviderFailure(
       ? Math.min(resolved.maxCooldownMs, Math.max(backoffMs, retryAfterMs))
       : backoffMs;
     nextStatus = 'open';
-    cooldownUntil = effectiveNow + cooldownMs;
+    cooldownUntil = safeAddTimestamp(effectiveNow, cooldownMs);
     newlyTripped = true;
   } else if (prev.status === 'open') {
     // Already open (not an active half-open probe).
     if (cooldownElapsed) {
-      nextOpenCount = Math.max(1, prev.openCount) + 1;
+      nextOpenCount = saturatingIncrementSafeInt(prevOpenCount);
       const backoffMs = computeExponentialBackoffMs(nextOpenCount, resolved.baseCooldownMs, resolved.maxCooldownMs);
       const cooldownMs = retryAfterMs !== undefined
         ? Math.min(resolved.maxCooldownMs, Math.max(backoffMs, retryAfterMs))
         : backoffMs;
       nextStatus = 'open';
-      cooldownUntil = effectiveNow + cooldownMs;
+      cooldownUntil = safeAddTimestamp(effectiveNow, cooldownMs);
     } else {
-      nextOpenCount = Math.max(1, prev.openCount);
+      nextOpenCount = prevOpenCount;
       nextStatus = 'open';
-      const existingUntil = prev.cooldownUntil!;
+      const maxAllowedUntil = safeAddTimestamp(effectiveNow, resolved.maxCooldownMs);
+      const existingUntil = Math.min(prevCooldownUntil!, maxAllowedUntil);
       const retryUntil = retryAfterMs !== undefined
-        ? effectiveNow + Math.min(resolved.maxCooldownMs, retryAfterMs)
+        ? safeAddTimestamp(effectiveNow, Math.min(resolved.maxCooldownMs, retryAfterMs))
         : existingUntil;
       cooldownUntil = Math.max(existingUntil, retryUntil);
     }
@@ -697,9 +766,9 @@ export function recordProviderFailure(
     newlyTripped = false;
   }
 
-  const cardMessageId = sameFamily ? prev.cardMessageId : undefined;
-  const cardPostedAt = sameFamily ? prev.cardPostedAt : undefined;
-  const confirmedEverPosted = sameFamily ? (prev.episodeCardEverPosted === true || !!prev.cardMessageId) : false;
+  const cardMessageId = sameFamily ? sanitizeBoundedToken(prev.cardMessageId, MAX_ID_CHARS) : undefined;
+  const cardPostedAt = cardMessageId ? normalizeSafeTimestamp(prev.cardPostedAt) : undefined;
+  const confirmedEverPosted = sameFamily ? (prev.episodeCardEverPosted === true || !!cardMessageId) : false;
 
   // Card-post generation fencing. Every `post_new` mints a fresh monotonic
   // generation; async receipts must echo it. While a post is in flight the
@@ -708,16 +777,23 @@ export function recordProviderFailure(
     typeof prev.cardGeneration === 'number' && Number.isSafeInteger(prev.cardGeneration) && prev.cardGeneration >= 0
       ? prev.cardGeneration
       : 0;
-  const pendingGeneration = sameFamily ? prev.pendingCardGeneration : undefined;
-  const pendingAt = sameFamily ? prev.pendingCardAt : undefined;
+  const pendingGeneration =
+    sameFamily && typeof prev.pendingCardGeneration === 'number'
+      ? prev.pendingCardGeneration
+      : undefined;
+  const pendingAt = sameFamily ? normalizeSafeTimestamp(prev.pendingCardAt) : undefined;
   const pendingLive =
     pendingGeneration !== undefined
-    && (pendingAt === undefined
-      || !Number.isFinite(pendingAt)
-      || effectiveNow - pendingAt < resolved.cardPostPendingTimeoutMs);
-  // A pending post that aged out is an UNCERTAIN publish: the card may exist
-  // even though its receipt was lost. Its replacement must not re-@ the user.
-  const abandonedPending = pendingGeneration !== undefined && !pendingLive;
+    && Number.isSafeInteger(pendingGeneration)
+    && pendingGeneration >= 1
+    && (prevCardGeneration === 0 || pendingGeneration === prevCardGeneration)
+    && pendingAt !== undefined
+    && effectiveNow >= pendingAt
+    && effectiveNow - pendingAt < resolved.cardPostPendingTimeoutMs;
+  // A pending post that aged out, lost its timestamp, or predates a backwards
+  // clock skew is an UNCERTAIN publish: the card may exist even though its
+  // receipt was lost. Its replacement must not re-@ the user.
+  const abandonedPending = sameFamily && prev.pendingCardGeneration !== undefined && !pendingLive;
   const episodeCardEverPosted = confirmedEverPosted || abandonedPending;
 
   let cardGeneration = prevCardGeneration;
@@ -730,12 +806,13 @@ export function recordProviderFailure(
     cardAction = 'update_in_place';
   } else if (pendingLive) {
     cardAction = 'coalesce_pending';
+    cardGeneration = Math.max(prevCardGeneration, pendingGeneration!);
     decisionGeneration = pendingGeneration;
     nextPendingGeneration = pendingGeneration;
     nextPendingAt = pendingAt;
   } else {
     cardAction = 'post_new';
-    cardGeneration = prevCardGeneration + 1;
+    cardGeneration = saturatingIncrementSafeInt(prevCardGeneration);
     decisionGeneration = cardGeneration;
     nextPendingGeneration = cardGeneration;
     nextPendingAt = effectiveNow;
@@ -824,10 +901,10 @@ export function recordEpisodeCardPosted(
 ): ProviderOverloadCircuitState {
   const prev = state ?? createInitialProviderOverloadCircuitState();
   const cleanId = sanitizeBoundedToken(cardMessageId, MAX_ID_CHARS);
-  if (!cleanId || !prev.family || prev.consecutiveCount <= 0) {
+  if (!cleanId || !prev.family || !Number.isSafeInteger(prev.consecutiveCount) || prev.consecutiveCount <= 0) {
     return prev;
   }
-  if (!Number.isSafeInteger(cardGeneration) || cardGeneration < 0) return prev;
+  if (!Number.isSafeInteger(cardGeneration) || cardGeneration < 1) return prev;
   // A receipt can only settle a post that is currently in flight for this exact
   // generation. Once settled/withdrawn/reset there is no live pending, so a
   // late or duplicate receipt is rejected (idempotent duplicates no-op too).
@@ -835,7 +912,11 @@ export function recordEpisodeCardPosted(
     return prev;
   }
 
-  const postedAt = Number.isFinite(now) && now >= 0 ? now : prev.lastFailedAt;
+  const postedAt = normalizeSafeTimestamp(now) ?? normalizeSafeTimestamp(prev.lastFailedAt);
+  const prevCardGeneration =
+    typeof prev.cardGeneration === 'number' && Number.isSafeInteger(prev.cardGeneration) && prev.cardGeneration >= 0
+      ? prev.cardGeneration
+      : 0;
   const {
     pendingCardGeneration: _settledPending,
     pendingCardAt: _settledPendingAt,
@@ -846,7 +927,7 @@ export function recordEpisodeCardPosted(
     cardMessageId: cleanId,
     ...(postedAt !== undefined ? { cardPostedAt: postedAt } : {}),
     episodeCardEverPosted: true,
-    cardGeneration,
+    cardGeneration: Math.max(prevCardGeneration, cardGeneration),
   };
 }
 
@@ -930,7 +1011,7 @@ export function markEpisodeCardUneditable(
 export function evaluateAutomatedTriggerAdmission(
   state: ProviderOverloadCircuitState | undefined,
   now: number,
-  opts?: Pick<ProviderOverloadCircuitOptions, 'halfOpenProbeTimeoutMs'>,
+  opts?: Pick<ProviderOverloadCircuitOptions, 'halfOpenProbeTimeoutMs' | 'maxCooldownMs'>,
 ): AutomatedTriggerAdmissionResult {
   const prev = state ?? createInitialProviderOverloadCircuitState();
 
@@ -950,7 +1031,8 @@ export function evaluateAutomatedTriggerAdmission(
     };
   }
 
-  if (!Number.isFinite(now) || now < 0) {
+  const effectiveNow = normalizeSafeTimestamp(now);
+  if (effectiveNow === undefined) {
     return {
       decision: 'block_cooldown',
       allowed: false,
@@ -958,19 +1040,16 @@ export function evaluateAutomatedTriggerAdmission(
     };
   }
 
-  const probeTimeoutMs =
-    typeof opts?.halfOpenProbeTimeoutMs === 'number'
-    && Number.isFinite(opts.halfOpenProbeTimeoutMs)
-    && opts.halfOpenProbeTimeoutMs >= 1
-      ? Math.round(opts.halfOpenProbeTimeoutMs)
-      : DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS;
+  const resolved = resolveOptions(opts);
+  const probeTimeoutMs = resolved.halfOpenProbeTimeoutMs;
+  const maxCooldownMs = resolved.maxCooldownMs;
 
   if (prev.status === 'half_open' || prev.halfOpenProbeInFlight === true) {
-    const startedAt = prev.halfOpenProbeStartedAt;
-    if (startedAt !== undefined && Number.isFinite(startedAt)) {
-      const elapsed = now - startedAt;
-      if (elapsed < probeTimeoutMs) {
-        const remaining = Math.max(1, Math.ceil(probeTimeoutMs - Math.max(0, elapsed)));
+    const startedAt = normalizeSafeTimestamp(prev.halfOpenProbeStartedAt);
+    if (startedAt !== undefined) {
+      const elapsed = effectiveNow - startedAt;
+      if (elapsed >= 0 && elapsed < probeTimeoutMs) {
+        const remaining = Math.max(1, Math.ceil(probeTimeoutMs - elapsed));
         return {
           decision: 'block_probe_in_flight',
           allowed: false,
@@ -979,12 +1058,13 @@ export function evaluateAutomatedTriggerAdmission(
         };
       }
     }
-    // Previous probe hung past `halfOpenProbeTimeoutMs` (or lost its timestamp): allow a fresh probe.
+    // Previous probe hung past `halfOpenProbeTimeoutMs`, lost its timestamp,
+    // or predates a backwards clock skew (`effectiveNow < startedAt`): allow a fresh probe.
     const nextState: ProviderOverloadCircuitState = {
       ...prev,
       status: 'half_open',
       halfOpenProbeInFlight: true,
-      halfOpenProbeStartedAt: now,
+      halfOpenProbeStartedAt: effectiveNow,
     };
     return {
       decision: 'allow_half_open_probe',
@@ -994,11 +1074,27 @@ export function evaluateAutomatedTriggerAdmission(
   }
 
   // status === 'open'
-  if (prev.cooldownUntil !== undefined && Number.isFinite(prev.cooldownUntil) && now < prev.cooldownUntil) {
+  if (prev.cooldownUntil !== undefined && Number.isFinite(prev.cooldownUntil) && effectiveNow < prev.cooldownUntil) {
+    const remainingMs = prev.cooldownUntil - effectiveNow;
+    if (remainingMs > maxCooldownMs) {
+      // Backwards clock skew pushed the stored deadline beyond `maxCooldownMs`:
+      // re-anchor `cooldownUntil` so a single clock jump cannot lock the session indefinitely.
+      const clampedUntil = safeAddTimestamp(effectiveNow, maxCooldownMs);
+      const nextState: ProviderOverloadCircuitState = {
+        ...prev,
+        cooldownUntil: clampedUntil,
+      };
+      return {
+        decision: 'block_cooldown',
+        allowed: false,
+        retryAfterMs: Math.max(1, Math.ceil(clampedUntil - effectiveNow)),
+        state: nextState,
+      };
+    }
     return {
       decision: 'block_cooldown',
       allowed: false,
-      retryAfterMs: Math.max(1, Math.ceil(prev.cooldownUntil - now)),
+      retryAfterMs: Math.max(1, Math.ceil(remainingMs)),
       state: prev,
     };
   }
@@ -1007,7 +1103,7 @@ export function evaluateAutomatedTriggerAdmission(
     ...prev,
     status: 'half_open',
     halfOpenProbeInFlight: true,
-    halfOpenProbeStartedAt: now,
+    halfOpenProbeStartedAt: effectiveNow,
   };
   return {
     decision: 'allow_half_open_probe',
@@ -1027,7 +1123,7 @@ export function pauseAutomatedTriggers(
   reason?: string,
 ): ProviderOverloadCircuitState {
   const prev = state ?? createInitialProviderOverloadCircuitState();
-  const effectiveNow = Number.isFinite(now) && now >= 0 ? now : 0;
+  const effectiveNow = normalizeSafeTimestamp(now) ?? 0;
   const cleanActor = sanitizeBoundedToken(actorOpenId, MAX_ID_CHARS);
   const cleanReason = sanitizeBoundedText(reason, MAX_PAUSE_REASON_CHARS);
 
@@ -1037,16 +1133,72 @@ export function pauseAutomatedTriggers(
     ...rest
   } = prev;
 
+  const manualPause: ProviderManualPauseState = {
+    paused: true,
+    pausedAt: effectiveNow,
+    ...(cleanActor ? { actorOpenId: cleanActor } : {}),
+    ...(cleanReason ? { reason: cleanReason } : {}),
+  };
+
+  if (rest.status === 'half_open' || rest.status === 'open') {
+    const hasValidOpenCore =
+      (rest.family === 'overload' || rest.family === 'quota')
+      && typeof rest.consecutiveCount === 'number'
+      && Number.isSafeInteger(rest.consecutiveCount)
+      && rest.consecutiveCount > 0
+      && typeof rest.openCount === 'number'
+      && Number.isSafeInteger(rest.openCount)
+      && rest.openCount >= 1;
+
+    if (hasValidOpenCore) {
+      const validCooldownUntil = normalizeSafeTimestamp(rest.cooldownUntil) ?? effectiveNow;
+      return {
+        ...rest,
+        status: 'open',
+        cooldownUntil: validCooldownUntil,
+        manualPause,
+      };
+    }
+
+    const {
+      cooldownUntil: _droppedCooldown,
+      ...withoutCooldown
+    } = rest;
+    const hasActiveEpisode =
+      (withoutCooldown.family === 'overload' || withoutCooldown.family === 'quota')
+      && typeof withoutCooldown.consecutiveCount === 'number'
+      && Number.isSafeInteger(withoutCooldown.consecutiveCount)
+      && withoutCooldown.consecutiveCount > 0;
+    if (hasActiveEpisode) {
+      return {
+        ...withoutCooldown,
+        status: 'closed',
+        openCount: 0,
+        manualPause,
+      };
+    }
+    const {
+      family: _droppedFamily,
+      firstFailedAt: _droppedFirst,
+      lastFailedAt: _droppedLast,
+      cardMessageId: _droppedCardId,
+      cardPostedAt: _droppedCardPostedAt,
+      pendingCardGeneration: _droppedPendingGen,
+      pendingCardAt: _droppedPendingAt,
+      ...cleanBase
+    } = withoutCooldown;
+    return {
+      ...cleanBase,
+      status: 'closed',
+      consecutiveCount: 0,
+      openCount: 0,
+      manualPause,
+    };
+  }
+
   return {
     ...rest,
-    // If a half-open probe was in flight when paused, fold status back to open.
-    status: rest.status === 'half_open' ? 'open' : rest.status,
-    manualPause: {
-      paused: true,
-      pausedAt: effectiveNow,
-      ...(cleanActor ? { actorOpenId: cleanActor } : {}),
-      ...(cleanReason ? { reason: cleanReason } : {}),
-    },
+    manualPause,
   };
 }
 
@@ -1075,7 +1227,7 @@ export function resetProviderOverloadCircuit(
   now?: number,
 ): ProviderOverloadCircuitState {
   const validReason = VALID_RESET_REASONS.has(reason) ? reason : 'turn_succeeded';
-  const resetAt = typeof now === 'number' && Number.isFinite(now) && now >= 0 ? now : undefined;
+  const resetAt = normalizeSafeTimestamp(now);
   // The card-generation high-water is a monotonic fencing counter, not episode
   // content: keep it across resets so a receipt from a pre-reset episode can
   // never be re-accepted as generation 1 of the new episode.
@@ -1215,9 +1367,10 @@ export function sanitizeProviderOverloadCircuitState(
   if (!cardGeneration.ok || !pendingCardGeneration.ok) return undefined;
   const pendingCardAt = parseNonNegativeTimestamp(obj.pendingCardAt);
   if (!pendingCardAt.ok) return undefined;
-  // A pending post must carry its generation + timestamp and match the latest
-  // generation; a timestamp without a pending generation is inconsistent.
+  // A pending post must carry its generation (>= 1) + timestamp and match the
+  // latest generation; a timestamp without a pending generation is inconsistent.
   if (pendingCardGeneration.value !== undefined) {
+    if (pendingCardGeneration.value < 1) return undefined;
     if (pendingCardAt.value === undefined) return undefined;
     if (cardGeneration.value === undefined || cardGeneration.value !== pendingCardGeneration.value) {
       return undefined;
@@ -1271,8 +1424,25 @@ export function sanitizeProviderOverloadCircuitState(
     }
   } else {
     // status === 'closed'
+    if (obj.openCount !== 0) return undefined;
     if (obj.halfOpenProbeInFlight === true) return undefined;
     if (cooldownUntil.value !== undefined) return undefined;
+  }
+
+  // Without an active failure episode (`consecutiveCount === 0`), orphaned
+  // episode timestamps / card ids / pending posts are inconsistent (monotonic
+  // `cardGeneration` high-water, `manualPause`, and reset metadata remain valid).
+  if (obj.consecutiveCount === 0) {
+    if (
+      firstFailedAt.value !== undefined
+      || lastFailedAt.value !== undefined
+      || cardMessageId.value !== undefined
+      || cardPostedAt.value !== undefined
+      || pendingCardGeneration.value !== undefined
+      || pendingCardAt.value !== undefined
+    ) {
+      return undefined;
+    }
   }
 
   // A settled card id and an in-flight post are mutually exclusive.
