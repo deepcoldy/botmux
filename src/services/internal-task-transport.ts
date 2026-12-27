@@ -3,7 +3,7 @@ import { renderInternalTaskCard } from '../im/lark/internal-task-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark/turn-reply-card-size.js';
 import {validInternalHostUsageSummary,type InternalHostUsageSummary} from './internal-task-usage-summary.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, unlinkSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
@@ -37,6 +37,32 @@ export interface InternalTaskWireProvider {
   download?(input: { appId: string; chatId: string; rootId: string; messageId: string; key: string; type: 'image' | 'file'; savePath: string }): Promise<void>;
 }
 export interface InternalTaskArtifact { messageId: string; key: string; type: 'image' | 'file'; name: string }
+const MAX_OUTBOUND_ENVELOPE_BYTES = 256 * 1024;
+const MAX_ARTIFACT_BYTES = 50 * 1024 * 1024;
+const MAX_STOP_INTENT_BYTES = 16 * 1024;
+
+function readBoundedStopIntent(path: string): string {
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const fd = openSync(path, flags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_STOP_INTENT_BYTES) throw new Error('corrupt_internal_stop_intent');
+    const chunks: Buffer[] = [];
+    const buf = Buffer.alloc(Math.min(Math.max(st.size, 1), MAX_STOP_INTENT_BYTES) + 1);
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (!n) break;
+      total += n;
+      if (total > MAX_STOP_INTENT_BYTES) throw new Error('corrupt_internal_stop_intent');
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
 const artifactDigest = (type: string, name: string, bytes: Buffer) =>
   createHash('sha256').update(`${type}:${name}:`).update(bytes).digest('hex');
@@ -98,7 +124,17 @@ class TransportDatabase {
     } finally { db.close(); }
   }
   transaction<T>(callback: (db: DatabaseSyncLike) => T): T {
-    return this.use(db => { db.exec('BEGIN IMMEDIATE'); try { const result = callback(db); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; } });
+    return this.use(db => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = callback(db);
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* preserve original error if SQLite already rolled back */ }
+        throw error;
+      }
+    });
   }
 }
 
@@ -123,9 +159,10 @@ export class InternalTaskTransport {
       if (row.digest !== digest) throw new Error('internal transport event content conflict');
       if (row.message_id) return { messageId: row.message_id, uuid: row.uuid };
       if (row.lease_until > now) throw new Error('internal transport write already claimed');
-      if (row.first_at !== null && now - row.first_at >= 55 * 60_000) throw new Error('internal transport receipt uncertain; reconciliation required');
+      if (row.first_at !== null && (now - row.first_at >= 55 * 60_000 || row.first_at - now > 60_000)) throw new Error('internal transport receipt uncertain; reconciliation required');
+      const hadFirstAt = row.first_at !== null;
       db.prepare('UPDATE writes SET first_at=COALESCE(first_at,?),lease_until=?,token=? WHERE id=?').run(now, now + 120_000, token, id);
-      return { uuid: row.uuid };
+      return { uuid: row.uuid, hadFirstAt };
     });
     if (claimed.messageId) return claimed.messageId;
     try {
@@ -137,7 +174,16 @@ export class InternalTaskTransport {
       });
       return messageId;
     } catch (error) {
-      this.store.use(db => { db.prepare('UPDATE writes SET lease_until=0,token=NULL WHERE id=? AND token=?').run(id, token); });
+      const cancelledAtSend = error instanceof Error && error.message === 'internal_envelope_cancelled_at_send';
+      try {
+        this.store.use(db => {
+          if (cancelledAtSend && !claimed.hadFirstAt) {
+            db.prepare('UPDATE writes SET first_at=NULL,lease_until=0,token=NULL WHERE id=? AND token=? AND message_id IS NULL').run(id, token);
+          } else {
+            db.prepare('UPDATE writes SET lease_until=0,token=NULL WHERE id=? AND token=?').run(id, token);
+          }
+        });
+      } catch { /* preserve original provider error */ }
       throw error;
     }
   }
@@ -189,17 +235,38 @@ export class InternalTaskTransport {
     // JSON escapes prevent body text containing literal <at> from becoming extra
     // provider mentions. The receiver recovers exactly the original JSON values.
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_envelope_cancelled');
-    if(['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION','STOPPED'].includes(envelope.kind))this.store.transaction(db=>{
-      const id=internalTaskEventKey(envelope),fingerprint=internalTaskFingerprint(envelope);
-      const old=db.prepare('SELECT fingerprint FROM deliveries WHERE id=?').get(id) as {fingerprint:string}|undefined;
-      if(old&&old.fingerprint!==fingerprint)throw new Error('internal delivery content conflict');
-      db.prepare('INSERT OR IGNORE INTO deliveries(id,event_id,target_app,envelope,fingerprint,last_at) VALUES(?,?,?,?,?,?)').run(id,envelope.eventId,envelope.targetAppId,JSON.stringify(envelope),fingerprint,this.now());
-    });
     const body = JSON.stringify(envelope).replace(/</g, '\\u003c');
-    return this.write(JSON.stringify(['event', internalTaskEventKey(envelope)]), {
-      appId: this.config.appId, chatId: this.config.fixedChatId, rootId: envelope.executionRootId,
-      messageType: 'text', content: address + body,
-    },options.isCurrent);
+    if (Buffer.byteLength(INTERNAL_TASK_PREFIX + body, 'utf8') > MAX_OUTBOUND_ENVELOPE_BYTES) throw new Error('internal_envelope_too_large');
+    const eventKey = internalTaskEventKey(envelope);
+    const writeId = JSON.stringify(['event', eventKey]);
+    let createdDelivery = false;
+    if(['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION','STOPPED'].includes(envelope.kind)) {
+      createdDelivery = this.store.transaction(db=>{
+        const fingerprint=internalTaskFingerprint(envelope);
+        const old=db.prepare('SELECT fingerprint FROM deliveries WHERE id=?').get(eventKey) as {fingerprint:string}|undefined;
+        if(old&&old.fingerprint!==fingerprint)throw new Error('internal delivery content conflict');
+        const inserted = db.prepare('INSERT OR IGNORE INTO deliveries(id,event_id,target_app,envelope,fingerprint,last_at) VALUES(?,?,?,?,?,?)').run(eventKey,envelope.eventId,envelope.targetAppId,JSON.stringify(envelope),fingerprint,this.now());
+        return Number(inserted.changes) === 1;
+      });
+    }
+    try {
+      return await this.write(writeId, {
+        appId: this.config.appId, chatId: this.config.fixedChatId, rootId: envelope.executionRootId,
+        messageType: 'text', content: address + body,
+      },options.isCurrent);
+    } catch (error) {
+      if (createdDelivery && error instanceof Error && error.message === 'internal_envelope_cancelled_at_send') {
+        try {
+          this.store.transaction(db => {
+            const writeRow = db.prepare('SELECT message_id FROM writes WHERE id=?').get(writeId) as { message_id: string | null } | undefined;
+            if (!writeRow?.message_id) {
+              db.prepare('DELETE FROM deliveries WHERE id=? AND received_at IS NULL AND round=0').run(eventKey);
+            }
+          });
+        } catch { /* preserve original send-edge cancellation error */ }
+      }
+      throw error;
+    }
   }
   /** Bounded physical redelivery retains the exact logical event/fingerprint. */
   nextRedeliveryAt():number|undefined{return this.store.use(db=>{const row=db.prepare('SELECT MIN(last_at+CASE round WHEN 0 THEN 30000 WHEN 1 THEN 60000 WHEN 2 THEN 120000 WHEN 3 THEN 240000 ELSE 300000 END) AS at FROM deliveries WHERE received_at IS NULL AND round<5').get() as {at:number|null};return row.at??undefined;});}
@@ -216,17 +283,26 @@ export class InternalTaskTransport {
       let e:InternalTaskEnvelope;
       try{e=JSON.parse(row.envelope);if(!isInternalTaskEnvelope(e))throw new Error('invalid delivery');}
       catch{this.store.transaction(db=>{db.prepare('UPDATE deliveries SET round=5 WHERE id=?').run(row.id);db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('delivery',?,'corrupt_delivery')").run(row.id);});firstError??=new Error('internal_delivery_quarantined');continue;}
+      if (e.sourceAppId !== this.config.appId || e.executionChatId !== this.config.fixedChatId || e.targetAppId === this.config.appId) {
+        this.store.transaction(db => {
+          db.prepare('UPDATE deliveries SET round=5 WHERE id=?').run(row.id);
+          db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('delivery',?,'invalid_delivery_route')").run(row.id);
+        });
+        firstError ??= new Error('internal_delivery_quarantined');
+        continue;
+      }
       const peer=this.config.peers.find(p=>p.appId===e.targetAppId);
       if(!peer||!canSend(e))continue;
       const body=JSON.stringify(e).replace(/</g,'\\u003c');
-      try { await this.write(JSON.stringify(['redelivery',row.id,row.round+1]),{appId:this.config.appId,chatId:e.executionChatId,rootId:e.executionRootId,messageType:'text',content:`<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}${body}`},()=>canSend(e)); } catch(error){firstError??=error;}
+      try { await this.write(JSON.stringify(['redelivery',row.id,row.round+1]),{appId:this.config.appId,chatId:this.config.fixedChatId,rootId:e.executionRootId,messageType:'text',content:`<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}${body}`},()=>canSend(e)); } catch(error){firstError??=error;}
     }
     if(firstError)throw firstError;
     return due.length;
   }
   async publishArtifact(rootId: string, artifactId: string, input: { type: 'image' | 'file'; name: string; bytes: Buffer }, options: {isCurrent?:()=>boolean} = {}): Promise<InternalTaskArtifact> {
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_artifact_cancelled');
-    if (!validId(rootId) || !validId(artifactId) || !this.provider.upload || !['image', 'file'].includes(input.type) || !input.name) throw new Error('invalid internal artifact');
+    if (!validId(rootId) || !validId(artifactId) || !this.provider.upload || !['image', 'file'].includes(input.type) || !input.name || !Buffer.isBuffer(input.bytes)) throw new Error('invalid internal artifact');
+    if (input.bytes.length > MAX_ARTIFACT_BYTES) throw new Error('internal_artifact_too_large');
     const id = JSON.stringify(['artifact', rootId, artifactId]), digest = artifactDigest(input.type, input.name, input.bytes);
     let resourceKey = this.store.use(db => {
       const row = db.prepare('SELECT digest,resource_key FROM uploads WHERE id=?').get(id) as { digest: string; resource_key: string } | undefined;
@@ -325,7 +401,7 @@ export class InternalTaskWorkerInbox {
   }
   private key(e: InternalTaskEnvelope): string { return JSON.stringify([e.sourceAppId, e.parentTaskId, e.taskId, e.planRevision, e.attempt]); }
   acceptControl(envelope: InternalTaskEnvelope, fingerprint: string): 'processed' | 'duplicate' | 'deferred' | 'rejected' {
-    if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.appId || !/^[a-f0-9]{64}$/.test(fingerprint)) return 'rejected';
+    if (!isInternalTaskEnvelope(envelope) || envelope.targetAppId !== this.appId || envelope.sourceAppId === this.appId || !/^[a-f0-9]{64}$/.test(fingerprint)) return 'rejected';
     if (!['OFFER', 'CANCEL', 'RECEIPT', 'PRESENCE', 'CONFIRMATION'].includes(envelope.kind)) return 'deferred';
     return this.store.transaction(db => {
       const eventKey = internalTaskEventKey(envelope), previous = db.prepare('SELECT fingerprint FROM control_events WHERE id=?').get(eventKey) as { fingerprint: string } | undefined;
@@ -333,15 +409,32 @@ export class InternalTaskWorkerInbox {
       if(envelope.kind==='CONFIRMATION'){
         const p=envelope.payload;if(Object.keys(p).some(k=>!['blockId','outcome'].includes(k))||typeof p.blockId!=='string'||!/^[a-f0-9]{64}$/.test(p.blockId)||!['approved','denied'].includes(p.outcome as string))return 'rejected';
         const id=this.key(envelope),row=db.prepare('SELECT envelope,status FROM controls WHERE id=?').get(id) as {envelope:string|null;status:string}|undefined;
-        if(!row?.envelope)return 'deferred';const offer=JSON.parse(row.envelope) as InternalTaskEnvelope;
-        if(row.status==='cancelled'||offer.executionChatId!==envelope.executionChatId||offer.executionRootId!==envelope.executionRootId)return 'rejected';
+        if(!row)return 'deferred';
+        if(row.status==='cancelled'||row.status==='quarantined')return 'rejected';
+        if(!row.envelope)return 'deferred';
+        let offer:InternalTaskEnvelope;
+        try{
+          const parsed:unknown=JSON.parse(row.envelope);
+          if(!isInternalTaskEnvelope(parsed))return 'rejected';
+          offer=parsed;
+        }catch{return 'rejected';}
+        if(offer.executionChatId!==envelope.executionChatId||offer.executionRootId!==envelope.executionRootId)return 'rejected';
         const old=db.prepare('SELECT outcome FROM worker_confirmations WHERE execution_id=? AND block_id=?').get(id,p.blockId) as {outcome:string}|undefined;
         if(old&&old.outcome!==p.outcome)return 'rejected';
         db.prepare('INSERT OR IGNORE INTO worker_confirmations(execution_id,block_id,outcome) VALUES(?,?,?)').run(id,p.blockId,p.outcome);
       } else if(envelope.kind==='RECEIPT'){
         const p=envelope.payload;if(Object.keys(p).some(k=>!['eventId','fingerprint'].includes(k))||!isInternalTaskId(p.eventId)||typeof p.fingerprint!=='string'||!/^([a-f0-9]{64})$/.test(p.fingerprint))return 'rejected';
-        const row=db.prepare('SELECT id,envelope FROM deliveries WHERE event_id=? AND target_app=? AND fingerprint=?').get(p.eventId,envelope.sourceAppId,p.fingerprint) as {id:string;envelope:string}|undefined;
-        if(row){const original=JSON.parse(row.envelope) as InternalTaskEnvelope;
+        const deliveryId=JSON.stringify([envelope.sourceAppId,this.appId,p.eventId]);
+        const row=(db.prepare('SELECT id,envelope,fingerprint FROM deliveries WHERE id=?').get(deliveryId)
+          ?? db.prepare('SELECT id,envelope,fingerprint FROM deliveries WHERE event_id=? AND target_app=? AND fingerprint=?').get(p.eventId,envelope.sourceAppId,p.fingerprint)) as {id:string;envelope:string;fingerprint:string}|undefined;
+        if(row){
+          if(row.fingerprint!==p.fingerprint)return 'rejected';
+          let original:InternalTaskEnvelope;
+          try{
+            const parsed:unknown=JSON.parse(row.envelope);
+            if(!isInternalTaskEnvelope(parsed))return 'rejected';
+            original=parsed;
+          }catch{return 'rejected';}
           if(original.executionRootId!==envelope.executionRootId||original.executionChatId!==envelope.executionChatId||original.taskId!==envelope.taskId||original.parentTaskId!==envelope.parentTaskId||original.attempt!==envelope.attempt||original.planRevision!==envelope.planRevision)return 'rejected';
           db.prepare('UPDATE deliveries SET received_at=COALESCE(received_at,?) WHERE id=?').run(Date.now(),row.id);
         }
@@ -393,7 +486,7 @@ export class InternalTaskWorkerInbox {
   }
   queueReceipt(envelope:InternalTaskEnvelope,fingerprint:string):void {
     if(!['OFFER','RESULT','CANCEL','ACK','STARTED','BLOCKED','RESUMED','USAGE','CONFIRMATION','STOPPED'].includes(envelope.kind))return;
-    if(envelope.targetAppId!==this.appId||internalTaskFingerprint(envelope)!==fingerprint)throw new Error('invalid_receipt_source');
+    if(!isInternalTaskEnvelope(envelope)||envelope.targetAppId!==this.appId||envelope.sourceAppId===this.appId||internalTaskFingerprint(envelope)!==fingerprint)throw new Error('invalid_receipt_source');
     const eventId=hash(`receipt:${this.appId}:${envelope.sourceAppId}:${envelope.eventId}:${fingerprint}:${Math.floor(Date.now()/30_000)}`);
     const receipt:InternalTaskEnvelope={...envelope,eventId,kind:'RECEIPT',sourceAppId:this.appId,targetAppId:envelope.sourceAppId,payload:{eventId:envelope.eventId,fingerprint}};
     this.store.use(db=>{db.prepare('INSERT OR IGNORE INTO worker_reports(id,envelope) VALUES(?,?)').run(eventId,JSON.stringify(receipt));
@@ -438,7 +531,7 @@ export class InternalTaskWorkerInbox {
       this.restoreSlots(db);
       let occupied=Number((db.prepare('SELECT COUNT(*) AS n FROM worker_slots').get() as {n:number}).n);
       const capacity=this.options.capacity??1;
-      const rows = db.prepare("SELECT id,envelope,session_id FROM controls WHERE status IN ('offered','starting') AND lease_until<=? ORDER BY CASE status WHEN 'starting' THEN 0 ELSE 1 END,rowid LIMIT ?").all(now, limit) as Array<{ id: string; envelope: string; session_id: string | null }>;
+      const rows = db.prepare("SELECT id,envelope,session_id FROM controls WHERE status IN ('offered','starting') AND lease_until<=? AND NOT EXISTS (SELECT 1 FROM worker_stopped s WHERE s.control_id=controls.id) ORDER BY CASE status WHEN 'starting' THEN 0 ELSE 1 END,rowid LIMIT ?").all(now, limit) as Array<{ id: string; envelope: string; session_id: string | null }>;
       const claims:InternalTaskWorkerClaim[]=[];
       for(const row of rows){
         let envelope:InternalTaskEnvelope;try{envelope=JSON.parse(row.envelope);if(!isInternalTaskEnvelope(envelope)||envelope.kind!=='OFFER'||envelope.targetAppId!==this.appId)throw new Error('invalid offer');}
@@ -456,7 +549,7 @@ export class InternalTaskWorkerInbox {
   }
   completeStart(claim: InternalTaskWorkerClaim, sessionId: string = claim.sessionId): boolean {
     if (!validId(sessionId) || sessionId !== claim.sessionId) throw new Error('internal worker must reuse reserved session identity');
-    return this.store.transaction(db=>{const changed=Number(db.prepare("UPDATE controls SET status='started',session_id=?,token=NULL,lease_until=0 WHERE id=? AND token=? AND status='starting'").run(sessionId,claim.id,claim.token).changes)===1;if(changed)db.prepare('INSERT OR IGNORE INTO worker_active(session_id) VALUES(?)').run(sessionId);return changed;});
+    return this.store.transaction(db=>{const changed=Number(db.prepare("UPDATE controls SET status='started',session_id=?,token=NULL,lease_until=0 WHERE id=? AND token=? AND status='starting' AND NOT EXISTS (SELECT 1 FROM worker_stopped s WHERE s.control_id=controls.id)").run(sessionId,claim.id,claim.token).changes)===1;if(changed)db.prepare('INSERT OR IGNORE INTO worker_active(session_id) VALUES(?)').run(sessionId);return changed;});
   }
   /** Host recovery/report lookup, never a worker-supplied dispatch-root guess. */
   usesIndexedContinuations(sessionId:string):boolean {
@@ -656,6 +749,8 @@ export class InternalTaskWorkerInbox {
     const envelope:InternalTaskEnvelope={...offer,eventId:hash(`${row.control_id}:STOPPED`),kind:'STOPPED',seq:6,sourceAppId:this.appId,targetAppId:offer.sourceAppId,payload:{...proof}};
     db.prepare('INSERT OR IGNORE INTO worker_stopped(control_id,proof) VALUES(?,?)').run(row.control_id,row.proof);
     db.prepare('INSERT OR IGNORE INTO worker_reports(id,envelope) VALUES(?,?)').run(envelope.eventId,JSON.stringify(envelope));
+    db.prepare("UPDATE controls SET status='stopped',token=NULL,lease_until=0 WHERE id=? AND status IN ('offered','starting')").run(row.control_id);
+    db.prepare('DELETE FROM worker_active WHERE session_id=?').run(sessionId);
     db.prepare('DELETE FROM worker_retired_turns WHERE session_id=?').run(sessionId);
     db.prepare('DELETE FROM worker_slots WHERE control_id=?').run(row.control_id);
     db.prepare('DELETE FROM worker_slot_stop_pending WHERE session_id=?').run(sessionId);return true;
@@ -673,7 +768,7 @@ export class InternalTaskWorkerInbox {
       if(!/^[a-f0-9]{64}\.json$/.test(name))continue;
       const path=join(dir,name);
       try{
-        const raw=readFileSync(path,'utf8');
+        const raw=readBoundedStopIntent(path);
         const record=JSON.parse(raw) as {appId:string;sessionId:string;proof:InternalSlotStopProof;observed:boolean};
         const {sessionId,proof}=record;
         if(hash(raw)+'.json'!==name||record.appId!==this.appId||!validId(sessionId)||typeof record.observed!=='boolean'
@@ -731,7 +826,7 @@ export class InternalTaskWorkerInbox {
       if(!/^[a-f0-9]{64}\.json$/.test(name))continue;
       const path=join(this.stopDirectory,name);
       try{
-        const raw=readFileSync(path,'utf8');
+        const raw=readBoundedStopIntent(path);
         if(hash(raw)+'.json'!==name)continue;
         const record=JSON.parse(raw) as {appId?:string;sessionId?:string;proof?:unknown};
         if(record.appId!==this.appId||record.sessionId!==sessionId)continue;
@@ -796,7 +891,7 @@ export class InternalTaskWorkerInbox {
   dueUsageSessions(now=Date.now()):string[]{return this.store.use(db=>(db.prepare('SELECT session_id FROM worker_usage_pending WHERE next_at<=?').all(now) as Array<{session_id:string}>).map(r=>r.session_id));}
   nextWorkAt(now=Date.now()):number|undefined{return this.store.use(db=>{
     const due:number[]=[];
-    const offer=db.prepare("SELECT MIN(lease_until) AS at FROM controls WHERE status IN ('offered','starting')").get() as {at:number|null};if(offer.at!==null)due.push(offer.at);
+    const offer=db.prepare("SELECT MIN(lease_until) AS at FROM controls WHERE status IN ('offered','starting') AND NOT EXISTS (SELECT 1 FROM worker_stopped s WHERE s.control_id=controls.id)").get() as {at:number|null};if(offer.at!==null)due.push(offer.at);
     if(db.prepare('SELECT 1 FROM worker_reports WHERE sent=0 LIMIT 1').get())due.push(now);
     const cancellation=db.prepare('SELECT MIN(COALESCE(r.next_at,0)) AS at FROM worker_cancel_pending p LEFT JOIN worker_cancel_reconcile r ON r.session_id=p.session_id').get() as {at:number|null};if(cancellation.at!==null)due.push(Math.max(now,cancellation.at));
     if(db.prepare("SELECT 1 FROM worker_active LIMIT 1").get())due.push((Math.floor(now/60000)+1)*60000);
@@ -820,9 +915,20 @@ export function hasInternalTaskWorkerSession(dataDir: string, appId: string, ses
 
 /** Read-only discovery: a usage query must not create an empty worker database. */
 export function readInternalWorkerBindings(dataDir:string,appId:string,sourceAppId:string,parentTaskId:string):Array<{sessionId:string;status:string;offer:InternalTaskEnvelope}> {
+ if(!validId(appId)||!validId(sourceAppId)||!validId(parentTaskId))throw new Error('invalid_internal_execution_lookup');
  const path=join(dataDir,'internal-task-transport-v1',`${hash(appId)}.sqlite`);
  if(!existsSync(path))return [];
  const db=openDatabaseSyncOrThrow(path,{readOnly:true});
- try{return (db.prepare('SELECT session_id,status,envelope FROM controls WHERE source_app=? AND session_id IS NOT NULL AND envelope IS NOT NULL').all(sourceAppId) as Array<{session_id:string;status:string;envelope:string}>).map(r=>({sessionId:r.session_id,status:r.status,offer:JSON.parse(r.envelope) as InternalTaskEnvelope})).filter(r=>r.offer.parentTaskId===parentTaskId);}
- finally{db.close();}
+ try{
+  db.exec('PRAGMA busy_timeout=5000;');
+  const rows=db.prepare('SELECT session_id,status,envelope FROM controls WHERE source_app=? AND session_id IS NOT NULL AND envelope IS NOT NULL').all(sourceAppId) as Array<{session_id:string;status:string;envelope:string}>;
+  const bindings:Array<{sessionId:string;status:string;offer:InternalTaskEnvelope}>=[];
+  for(const r of rows){
+   try{
+    const offer:unknown=JSON.parse(r.envelope);
+    if(isInternalTaskEnvelope(offer)&&offer.parentTaskId===parentTaskId)bindings.push({sessionId:r.session_id,status:r.status,offer});
+   }catch{/* skip corrupt control row */}
+  }
+  return bindings;
+ } finally { db.close(); }
 }
