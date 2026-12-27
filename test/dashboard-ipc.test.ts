@@ -3579,6 +3579,44 @@ describe('PUT /api/bot-card-prefs — two reply modes', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+  it('persists the final reply format and rejects unknown values', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-final-reply-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-final-reply-format-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'codex',
+      }]));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const url = `http://127.0.0.1:${handle.port}/api/bot-card-prefs`;
+      for (const format of ['post', 'card']) {
+        const result = await fetch(url, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ finalReplyFormat: format }),
+        });
+        expect(result.status).toBe(200);
+        expect(await result.json()).toMatchObject({ ok: true, finalReplyFormat: format });
+        expect(getBot(appId).config.finalReplyFormat).toBe(format === 'post' ? 'post' : undefined);
+      }
+      const invalid = await fetch(url, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ finalReplyFormat: 'markdown' }),
+      });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: 'invalid_final_reply_format' });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].finalReplyFormat).toBeUndefined();
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('PUT /api/bot-card-prefs — streaming card buttons', () => {

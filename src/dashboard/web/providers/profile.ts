@@ -70,6 +70,7 @@ export function botProfileOwnSection(
  */
 export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, readonly string[]>> = {
   replyCardMode: ['botDefaults.replyCardMode'],
+  finalReplyFormat: ['botDefaults.finalReplyFormat'],
   disableStreamingCard: ['botDefaults.autoStreaming'],
   silentTurnReactions: ['botDefaults.silentTurnReactions'],
   receivedReactionEmoji: ['botDefaults.receivedReactionEmoji'],

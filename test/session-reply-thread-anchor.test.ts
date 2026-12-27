@@ -317,6 +317,29 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     expect(mocks.sendMessage).not.toHaveBeenCalled();
   });
 
+  it('preserves a frozen group target when private delivery policy is enabled', async () => {
+    const ds = seedSharedSession();
+    ds.scope = 'thread';
+    Object.assign(ds.session, {
+      larkAppId: APP, chatType: 'group', scope: 'thread', rootMessageId: 'om_topic',
+      replyTargets: { turn_a: { senderOpenId: 'ou_a', updatedAt: NOW } },
+    });
+    activeSessions.clear();
+    activeSessions.set(sessionKey('om_topic', APP), ds);
+    writeRoleReplyPrivately(APP, CHAT, true);
+    mocks.getMessageDetail.mockResolvedValue({ items: [{ message_id: 'om_topic', deleted: false }] });
+    const content = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: 'stored answer' }]] } });
+    const result = await sessionReply('om_topic', content, 'post', APP, 'turn_a', {
+      replyTarget: { mode: 'thread', rootMessageId: 'om_topic' },
+      preserveReplyTargetRoute: true,
+    });
+    expect(result).toBe('om_reply');
+    expect(mocks.sendUserMessage).not.toHaveBeenCalled();
+    expect(mocks.replyMessage).toHaveBeenCalledExactlyOnceWith(
+      APP, 'om_topic', content, 'post', true, undefined, expect.anything(),
+    );
+  });
+
   it.each([undefined, 'om_command', 'evicted_turn'])('keeps an unregistered %s reply in its topic instead of messaging the last user', async turnId => {
     const ds = seedSharedSession();
     ds.scope = 'thread';
