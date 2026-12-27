@@ -4849,7 +4849,7 @@ function pathEntryExists(path: string): boolean {
 /** stat(file) said ENOENT/ENOTDIR: true only when the file entry is absent
  *  and its nearest existing ancestor is a real directory. Read faults on the way
  *  (EACCES, EIO, …) throw. */
-function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
+export function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
   if (statCode !== 'ENOENT' || pathEntryExists(file)) return false;
   // Walk up to the nearest entry that exists: the file is absent only if that
   // entry resolves to a real directory (a dangling link anywhere on the way —

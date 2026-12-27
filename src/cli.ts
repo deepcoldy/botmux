@@ -11804,26 +11804,42 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
   // unsandboxed terminal (aggregate list / cross-store id lookup) reads it.
   // Text listing keeps the historical degrade-to-empty behavior; JSON listing
   // uses strict=true so a broken registry cannot look like an empty fleet.
+  const uniqueBotAppIds = (bots: readonly unknown[]): string[] => {
+    const seen = new Set<string>();
+    const appIds: string[] = [];
+    for (const bot of bots) {
+      const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+      if (typeof appId === 'string' && appId.length > 0 && !seen.has(appId)) {
+        seen.add(appId);
+        appIds.push(appId);
+      }
+    }
+    return appIds;
+  };
   const readBotAppIds = (strict: boolean): string[] => {
     const configPath = resolveBotsConfigFile();
+    let bots: unknown[];
     try {
-      const seen = new Set<string>();
-      const appIds: string[] = [];
-      for (const bot of parseBotConfigsJson(readFileSync(configPath, 'utf-8'), configPath)) {
-        const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
-        if (typeof appId === 'string' && appId.length > 0 && !seen.has(appId)) {
-          seen.add(appId);
-          appIds.push(appId);
-        }
-      }
-      return appIds;
+      bots = parseBotConfigsJson(readFileSync(configPath, 'utf-8'), configPath);
     } catch (error) {
+      if (!strict) return []; // absent OR sandbox-denied → own scope only
       const explicitConfig = process.env.BOTS_CONFIG?.trim();
       const defaultConfigAbsent = !explicitConfig
-        && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
-      if (strict && !defaultConfigAbsent) throw error;
-      return []; // absent default OR sandbox-denied → own scope only
+        && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+        && defaultConfigProvenAbsent(configPath, 'ENOENT');
+      if (defaultConfigAbsent) return [];
+      throw error;
     }
+
+    if (strict) {
+      for (const [index, bot] of bots.entries()) {
+        const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+        if (!bot || typeof bot !== 'object' || typeof appId !== 'string' || appId.length === 0) {
+          throw new Error(`Bot registry entry ${index} is missing a valid larkAppId`);
+        }
+      }
+    }
+    return uniqueBotAppIds(bots as readonly unknown[]);
   };
   const allBotAppIds = () => readBotAppIds(false);
   if (cliScopeAppId) scheduleStore.setScheduleScope(cliScopeAppId);
@@ -13472,6 +13488,7 @@ import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
+  defaultConfigProvenAbsent,
   effectiveDefaultWorkingDir,
   getBot,
   getBotBrand,

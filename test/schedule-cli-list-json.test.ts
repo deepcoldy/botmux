@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { scheduleListErrorJson, scheduleListJson } from '../src/cli/schedule-list.js';
@@ -87,6 +87,34 @@ describeBatched('schedule list JSON CLI', 2, test => {
     const result = await f.run(['list', '--json']);
     expect(result.code, result.output).toBe(1);
     expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'unknown' });
+  }));
+
+  test.each([
+    ['null member', [null]],
+    ['missing app id', [{ name: 'cli_b' }]],
+    ['empty app id', [{ larkAppId: '' }]],
+    ['non-string app id', [{ larkAppId: 42 }]],
+  ])('fails closed for an invalid registry member: %s', (_label, invalidEntry) => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([{ larkAppId: app }, invalidEntry]));
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(1);
+    expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'unknown' });
+  }));
+
+  test('treats a dangling default bots.json symlink as an unreadable registry', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    symlinkSync(join(f.root, 'missing-bots.json'), join(f.root, '.botmux', 'bots.json'));
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(1);
+    expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'ENOENT' });
+  }));
+
+  test('returns an empty aggregate when the default registry is absent', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(0);
+    expect(JSON.parse(result.output)).toMatchObject({ status: 'ok', tasks: [] });
   }));
 
   test('honors BOTS_CONFIG for JSON aggregate listing', () => withFixture(async f => {
