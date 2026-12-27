@@ -11,6 +11,7 @@ import {
 import { settleScheduledSend } from '../src/core/scheduled-send.js';
 import { recordScheduleResultRoute } from '../src/services/schedule-result-route-store.js';
 import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import {
   scheduleResultTargetSerializationTurnId,
   scheduleResultTargetTurnId,
@@ -811,4 +812,112 @@ describe('TurnSendLedger hardening: settlement consistency and reservation self-
       });
     },
   );
+});
+
+describe('TurnSendLedger hardening: round-3 state-overlap boundaries', () => {
+  const SETTLE_TURN = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+
+  it('writes a publication checkpoint when only the .im authority sidecar remains', async () => {
+    await withLedger(async (ledger) => {
+      const key = { ...baseKey, turnId: 'turn_im_only_checkpoint' };
+      mkdirSync(ledger.sessionDirectory(key.sessionId), { recursive: true });
+      ledger.enableHandoffFence(key, true);
+      // Crash/old-prune window: legacy main file gone, strong sidecar remains.
+      rmSync(handoffFencePathFor(ledger, key), { force: true });
+
+      let duringDispatch: unknown;
+      await ledger.execute(key, 'final', 'body', async () => {
+        duringDispatch = ledger.read(key);
+        return 'om_recovered';
+      });
+      expect((duringDispatch as { publication?: unknown }).publication).toBeDefined();
+      expect(ledger.read(key)?.final?.messageId).toBe('om_recovered');
+    });
+  });
+
+  it('rebuilds a saturated MAX-1 reservation instead of returning an unorderable event time', async () => {
+    await withLedger(async (ledger) => {
+      const target = { kind: 'user' as const, id: 'ou_sat' };
+      const serializationKey = {
+        ...baseKey,
+        turnId: scheduleResultTargetSerializationTurnId(SETTLE_TURN, target),
+      };
+      const resPath = reservationPathFor(ledger, serializationKey);
+      mkdirSync(ledger.sessionDirectory(serializationKey.sessionId), { recursive: true });
+      writeFileSync(resPath, JSON.stringify({ version: 1, lastEventMs: Number.MAX_SAFE_INTEGER - 1 }));
+
+      const eventAt = await ledger.reserveScheduleResultEventAtMs(serializationKey);
+      expect(eventAt).toBeLessThan(Number.MAX_SAFE_INTEGER);
+      expect(Number.isSafeInteger(eventAt)).toBe(true);
+
+      const finalKey = { ...baseKey, turnId: scheduleResultTargetTurnId(SETTLE_TURN, target, 'body') };
+      await ledger.execute(finalKey, 'final', 'body', async () => 'om_sat', {
+        scheduleResultEventAtMs: eventAt,
+      });
+      // The persisted final must remain readable (deliveredAtMs stays orderable).
+      expect(ledger.read(finalKey)?.final?.messageId).toBe('om_sat');
+
+      // The production write entry itself rejects a saturated event time.
+      await expect(ledger.execute(
+        { ...baseKey, turnId: scheduleResultTargetTurnId(SETTLE_TURN, target, 'other') },
+        'final', 'other', async () => 'om_sat2',
+        { scheduleResultEventAtMs: Number.MAX_SAFE_INTEGER },
+      )).rejects.toThrow('Invalid scheduled-result publication event time');
+    });
+  });
+
+  it('lets a confirmed protected primary receipt outrank an unreadable ordinary record', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      const key = { ...baseKey, turnId: SETTLE_TURN };
+      await ledger.execute(key, 'final', 'body', async () => 'om_old');
+      const path = ledger.recordPath(key);
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      record.final.deliveredAtMs = 1e25;
+      writeFileSync(path, JSON.stringify(record));
+
+      const session = {
+        sessionId: baseKey.sessionId, larkAppId: baseKey.larkAppId, chatId: 'oc_execution',
+        scheduledRun: { taskId: 'abcdef12', runId: 'run', turnId: SETTLE_TURN },
+      } as never;
+      // Protected store is independently tested; stub its confirmed boundary.
+      const spy = vi.spyOn(ProtectedResultStore.prototype, 'finalDeliveryStatus')
+        .mockReturnValue({ completed: ['om_protected'], uncertain: false });
+      try {
+        const result = settleScheduledSend(dataDir, session, SETTLE_TURN);
+        expect(result).toMatchObject({ state: 'delivered', messageId: 'om_protected' });
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  it('treats an ENOENT read race during non-expired delivering as in_flight, not failure', async () => {
+    await withLedger(async (ledger, dataDir) => {
+      const key = { ...baseKey, turnId: SETTLE_TURN };
+      await ledger.execute(key, 'final', 'body', async () => 'om_old');
+      const path = ledger.recordPath(key);
+      const session = {
+        sessionId: baseKey.sessionId, larkAppId: baseKey.larkAppId, chatId: 'oc_execution',
+        scheduledRun: { taskId: 'abcdef12', runId: 'run', turnId: SETTLE_TURN },
+      } as never;
+      // settleScheduledSend opens its own ledger instance, so spy on the prototype
+      // to reproduce the exists->read unlink TOCTOU.
+      const spy = vi.spyOn(TurnSendLedger.prototype as unknown as {
+        existingPath: (k: typeof key) => string | undefined;
+      }, 'existingPath').mockImplementationOnce(function (this: TurnSendLedger, k) {
+        rmSync(this.recordPath(k), { force: true });
+        return this.recordPath(k);
+      });
+      try {
+        const result = settleScheduledSend(dataDir, session, SETTLE_TURN, {
+          daemonDelivering: true,
+          expired: false,
+        });
+        expect(result.state).toBe('in_flight');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(path).toBeDefined();
+    });
+  });
 });

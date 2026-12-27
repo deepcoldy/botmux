@@ -168,7 +168,7 @@ export function turnSendLedgerSessionDir(dataDir: string, sessionId: string): st
 function normalizeSentAtMs(value: number | undefined): number | undefined {
   if (value === undefined || !Number.isFinite(value)) return undefined;
   const truncated = Math.trunc(value);
-  return Number.isSafeInteger(truncated) && truncated > 0 ? truncated : undefined;
+  return isOrderableMs(truncated) ? truncated : undefined;
 }
 
 /**
@@ -428,9 +428,18 @@ export class TurnSendLedger {
           observeTimestamp(record.publication.scheduleResultEventAtMs ?? record.publication.startedAtMs);
         }
       }
-      const eventAtMs = Math.max(Date.now(), reserved + 1, observed + 1);
-      if (!Number.isSafeInteger(eventAtMs) || eventAtMs <= 0) {
-        throw new Error('Invalid scheduled-result event reservation');
+      let eventAtMs = Math.max(Date.now(), reserved + 1, observed + 1);
+      if (!isOrderableMs(eventAtMs)) {
+        // The persisted counter is saturated/corrupt (real wall-clock events
+        // are far below MAX_SAFE_INTEGER). Discard the impossible reserved
+        // value and rebuild from wall clock + valid observed records so we
+        // never persist an unorderable timestamp that would make the final
+        // record unreadable.
+        reserved = 0;
+        eventAtMs = Math.max(Date.now(), observed + 1);
+        if (!isOrderableMs(eventAtMs)) {
+          throw new Error('Invalid scheduled-result event reservation');
+        }
       }
       atomicWriteFileSync(path, JSON.stringify({ version: 1, lastEventMs: eventAtMs }), {
         mode: 0o600, durable: true, followTargetSymlink: false,
@@ -618,7 +627,16 @@ export class TurnSendLedger {
 
   read(key: TurnSendLedgerKey): TurnSendLedgerRecord | undefined {
     const path = this.existingPath(key);
-    return path ? this.readPath(path) : undefined;
+    if (!path) return undefined;
+    try {
+      return this.readPath(path);
+    } catch (error) {
+      // A concurrent prune/delete between existence check and read means the
+      // record is gone; treat it as absent rather than surface a spurious
+      // verification failure (invalid/symlink records still throw).
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
   }
 
   readFinalForAttempt(key: TurnSendLedgerKey): TurnSendLedgerRecord['final'] {
@@ -1144,7 +1162,7 @@ export class TurnSendLedger {
     options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput; scheduleResultEventAtMs?: number } = {},
   ): Promise<TurnSendLedgerResult> {
     if (options.scheduleResultEventAtMs !== undefined
-      && (!Number.isSafeInteger(options.scheduleResultEventAtMs) || options.scheduleResultEventAtMs <= 0)) {
+      && !isOrderableMs(options.scheduleResultEventAtMs)) {
       throw new Error('Invalid scheduled-result publication event time');
     }
     this.ensureSessionDirectory(key);
@@ -1296,7 +1314,11 @@ export class TurnSendLedger {
         }
       }
       options.beforeDispatch?.();
-      if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
+      // The strong .im sidecar can exist without the legacy main file (crash
+      // window or old-version prune); it must still checkpoint publication so a
+      // lost provider response is recoverable.
+      if (kind === 'final' && (publication || options.fenced
+        || this.handoffFenced(key) || this.requiresOriginalImReply(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
         record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now(),
           ...(options.scheduleResultEventAtMs === undefined
