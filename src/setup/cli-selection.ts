@@ -313,12 +313,20 @@ export function parseWrapperCli(wrapperCli: string): string[] {
   return parseLauncherCommand(wrapperCli);
 }
 
+function tokenBasename(token: string): string {
+  const lastSlash = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
+  return token.slice(lastSlash + 1);
+}
+
+function identityFromTokens(tokens: ReadonlyArray<string>): string[] {
+  if (tokens.length === 0) return [];
+  return [tokenBasename(tokens[0]!), ...tokens.slice(1)];
+}
+
 /** 识别启动器用的前缀 token：首 token 只取文件名，写成绝对路径（`/opt/aiden/bin/aiden x claude`）
  *  与写成命令名一样识别为 aiden / cjadk / ttadk。只用于判断，spawn 仍用 {@link parseWrapperCli} 的原始首 token。 */
 export function wrapperIdentityTokens(wrapperCli: string | undefined): string[] {
-  const tokens = parseWrapperCli(wrapperCli ?? '');
-  if (tokens[0]) tokens[0] = tokens[0].slice(tokens[0].lastIndexOf('/') + 1);
-  return tokens;
+  return identityFromTokens(parseWrapperCli(wrapperCli ?? ''));
 }
 
 /** wrapper 前缀首 token 是否为 aiden 网关（`aiden x <cli>`）。aiden 会拦截底层 CLI
@@ -328,6 +336,29 @@ export function wrapperIdentityTokens(wrapperCli: string | undefined): string[] 
  *  （见 {@link stripWrapperUnsafeArgs}）。 */
 function isAidenWrapper(identity: ReadonlyArray<string>): boolean {
   return identity[0] === 'aiden';
+}
+
+/**
+ * Whether an Aiden wrapper prefix invokes Codex (standard `aiden x codex`, or
+ * with extra flags before `x` / before `codex`, or a path-qualified `codex`
+ * target such as `aiden x /usr/local/bin/codex`). Matching beyond rigid indices
+ * 1/2 prevents Aiden Codex launches from silently falling through to
+ * {@link stripWrapperUnsafeArgs} without the PATH shim.
+ */
+function isAidenCodexWrapper(identity: ReadonlyArray<string>): boolean {
+  if (!isAidenWrapper(identity)) return false;
+  const xIndex = identity.indexOf('x', 1);
+  if (xIndex === -1) return false;
+  for (let i = xIndex + 1; i < identity.length; i++) {
+    const token = identity[i]!;
+    if (token === '--') {
+      const next = identity[i + 1];
+      return !!next && tokenBasename(next) === 'codex';
+    }
+    if (token.startsWith('-')) continue;
+    return tokenBasename(token) === 'codex';
+  }
+  return false;
 }
 
 /** wrapper 前缀首 token 是否为 cjadk 装配启动器（`cjadk <agent>`）。cjadk 的 `code` 子命令
@@ -459,13 +490,34 @@ export function stripSettingsArgs(args: ReadonlyArray<string>): string[] {
  * 注意范围仅限上述两种 botmux 注入形态：coco 的 `--config model.name=…`（承载 model、非 session
  * 管线，且无内置 `aiden x coco` 选项）等不同形态的 config 覆盖**有意不在此剥离**。
  */
+function readCodexConfigArg(
+  args: ReadonlyArray<string>,
+  index: number,
+): { value: string | undefined; consumed: number } | undefined {
+  const arg = args[index]!;
+  if (arg === '-c' || arg === '--config') {
+    return { value: args[index + 1], consumed: 2 };
+  }
+  if (arg.startsWith('-c=')) {
+    return { value: arg.slice(3), consumed: 1 };
+  }
+  if (arg.startsWith('--config=')) {
+    return { value: arg.slice(9), consumed: 1 };
+  }
+  return undefined;
+}
+
 export function stripWrapperUnsafeArgs(args: ReadonlyArray<string>): string[] {
-  // 先剥 claude 的 --settings（单一事实源 stripSettingsArgs），再剥 codex 注入的 -c override。
+  // 先剥 claude 的 --settings（单一事实源 stripSettingsArgs），再剥 codex 注入的 -c/--config override。
   const afterSettings = stripSettingsArgs(args);
   const out: string[] = [];
   for (let i = 0; i < afterSettings.length; i++) {
     const a = afterSettings[i]!;
-    if (a === '-c' && isBotmuxCodexConfigValue(afterSettings[i + 1])) { i++; continue; }
+    const configArg = readCodexConfigArg(afterSettings, i);
+    if (configArg && isBotmuxCodexConfigValue(configArg.value)) {
+      i += configArg.consumed - 1;
+      continue;
+    }
     // aiden 网关自身已管理底层 codex 的 hook-trust；再透传 botmux 注入的这份
     // 会让 codex 收到两次 → clap 报 "cannot be used multiple times" 启动失败。
     if (a === '--dangerously-bypass-hook-trust') continue;
@@ -504,12 +556,13 @@ export function rewriteAidenCodexArgs(args: ReadonlyArray<string>): {
   for (let i = 0; i < afterSettings.length; i++) {
     const arg = afterSettings[i]!;
     if (arg === '--dangerously-bypass-hook-trust') continue;
-    if (arg === '-c') {
-      const next = afterSettings[i + 1];
+    const configArg = readCodexConfigArg(afterSettings, i);
+    if (configArg) {
+      const next = configArg.value;
       const effortMatch = next?.match(AIDEN_CODEX_REASONING_CONFIG);
       if (effortMatch) {
         reasoningEffort = effortMatch[1]!;
-        i++;
+        i += configArg.consumed - 1;
         continue;
       }
       // MUST precede the generic botmux-config check: the transported overrides
@@ -517,10 +570,13 @@ export function rewriteAidenCodexArgs(args: ReadonlyArray<string>): {
       // aiden path is the shim rather than drop.
       if (isBotmuxCodexTransportedConfigValue(next)) {
         shellConfigs.push(next!);
-        i++;
+        i += configArg.consumed - 1;
         continue;
       }
-      if (isBotmuxCodexConfigValue(next)) { i++; continue; }
+      if (isBotmuxCodexConfigValue(next)) {
+        i += configArg.consumed - 1;
+        continue;
+      }
     }
     forwardedArgs.push(arg);
   }
@@ -636,6 +692,67 @@ export interface WrappedLaunch {
   readonly env?: Record<string, string>;
 }
 
+const SHELL_CONTROL_CHAR_RE = /[\0\r\n]/;
+const SHELL_SAFE_BARE_ARG_RE = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+/**
+ * Quote a single literal argv token for safe inclusion in a POSIX shell command
+ * string. Tokens containing only safe bare characters stay unquoted to preserve
+ * card readability; tokens with whitespace or any shell metacharacter use POSIX
+ * single-quoting (`'` escaped as `'\''`). Rejects NUL / CR / LF control chars.
+ */
+export function shellQuoteArg(token: string): string {
+  if (SHELL_CONTROL_CHAR_RE.test(token)) {
+    throw new Error('Shell argument must not contain NUL or newline characters');
+  }
+  if (SHELL_SAFE_BARE_ARG_RE.test(token)) return token;
+  return `'${token.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Strip the leading shell token (executable path, including single/double-quoted
+ * or backslash-escaped paths with spaces) and following whitespace from a raw
+ * resume command, preserving the remainder verbatim.
+ */
+function stripLeadingShellToken(cmd: string): string {
+  let i = 0;
+  const len = cmd.length;
+  while (i < len && /\s/.test(cmd[i]!)) i++;
+  let quote: '' | "'" | '"' = '';
+  while (i < len) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = '';
+      i++;
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+      } else if (ch === '"') {
+        quote = '';
+        i++;
+      } else {
+        i++;
+      }
+    } else {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        i++;
+      } else if (/\s/.test(ch)) {
+        break;
+      } else {
+        i++;
+      }
+    }
+  }
+  if (quote) {
+    throw new Error('Resume command has an unclosed quote');
+  }
+  while (i < len && /\s/.test(cmd[i]!)) i++;
+  return cmd.slice(i);
+}
+
 /**
  * ttadk 前缀参数（不含 bin `ttadk` 本身）：`<子命令> [-m <model>] --skip-check`。
  *   - `-m <model>`：跳过 ttadk 交互式选模型菜单（CoCo 等 requiresManagedModel=false 的子命令不注入）
@@ -653,8 +770,15 @@ function ttadkPrefixArgs(
   const out: string[] = [];
   if (sub) out.push(sub);
   if (sub && !TTADK_NO_MODEL_SUBCOMMANDS.has(sub)) {
-    const explicit = (ttadkModel ?? '').trim();
+    const rawModel = ttadkModel ?? '';
+    if (SHELL_CONTROL_CHAR_RE.test(rawModel)) {
+      throw new Error('Invalid ttadk model: must not contain NUL or newline characters');
+    }
+    const explicit = rawModel.trim();
     if (explicit) {
+      if (explicit.startsWith('-')) {
+        throw new Error(`Invalid ttadk model "${explicit}": must not start with "-"`);
+      }
       out.push('-m', explicit);
     } else if (ttadkUseDefaultModelFlag) {
       out.push('--default-model');
@@ -726,13 +850,16 @@ export function buildWrappedLaunch(
   binResolver: (bin: string) => string = (b) => b,
   opts: WrappedLaunchOptions = {},
 ): WrappedLaunch {
+  if (SHELL_CONTROL_CHAR_RE.test(wrapperCli)) {
+    throw new Error('Wrapper command must not contain NUL or newline characters');
+  }
   const tokens = parseWrapperCli(wrapperCli);
   if (tokens.length === 0) return { bin: '', args: [...cliArgs] };
-  const identity = wrapperIdentityTokens(wrapperCli);
+  const identity = identityFromTokens(tokens);
   if (identity[0] === 'ttadk') {
     return buildTtadkLaunch(tokens, cliArgs, binResolver, opts.ttadkModel, opts.ttadkUseDefaultModelFlag);
   }
-  if (identity[0] === 'aiden' && identity[1] === 'x' && identity[2] === 'codex') {
+  if (isAidenCodexWrapper(identity)) {
     const { reasoningEffort, shellConfigs, forwardedArgs } = rewriteAidenCodexArgs(cliArgs);
     // The PATH shim is required whenever something must reach the REAL codex
     // past Aiden's argv gate: a per-session reasoning effort, or shell-env
@@ -741,19 +868,41 @@ export function buildWrappedLaunch(
     // codex does not forward to the shells it spawns, so it cannot replace
     // the shell_environment_policy channel.
     if (!reasoningEffort && shellConfigs.length === 0) {
-      return { bin: binResolver(tokens[0]), args: [...tokens.slice(1), ...forwardedArgs] };
+      return { bin: binResolver(tokens[0]!), args: [...tokens.slice(1), ...forwardedArgs] };
     }
-    const realCodexBin = opts.aidenCodexRealBin ?? binResolver('codex');
-    const shimDir = opts.aidenCodexShimDir;
-    if (!shimDir) {
-      if (opts.requireAidenCodexShim) {
+    const rawShimDir = opts.aidenCodexShimDir;
+    const shimDir = rawShimDir?.trim();
+    if (!shimDir || SHELL_CONTROL_CHAR_RE.test(rawShimDir ?? '')) {
+      if (opts.requireAidenCodexShim || (rawShimDir !== undefined && SHELL_CONTROL_CHAR_RE.test(rawShimDir))) {
         throw new Error(
           'aiden x codex launch refused: session identity (trigger-user auth / Lark tool '
           + 'binding) requires the PATH shim to forward shell_environment_policy overrides, '
           + 'but the shim is unavailable',
         );
       }
-      return { bin: binResolver(tokens[0]), args: [...tokens.slice(1), ...forwardedArgs] };
+      return { bin: binResolver(tokens[0]!), args: [...tokens.slice(1), ...forwardedArgs] };
+    }
+    const rawRealCodexBin = opts.aidenCodexRealBin !== undefined
+      ? opts.aidenCodexRealBin
+      : binResolver('codex');
+    const realCodexBin = rawRealCodexBin?.trim();
+    if (!realCodexBin || SHELL_CONTROL_CHAR_RE.test(rawRealCodexBin ?? '')) {
+      if (opts.requireAidenCodexShim || SHELL_CONTROL_CHAR_RE.test(rawRealCodexBin ?? '')) {
+        throw new Error(
+          'aiden x codex launch refused: session identity requires a valid real codex '
+          + 'executable path for the PATH shim, but none was resolved',
+        );
+      }
+      return { bin: binResolver(tokens[0]!), args: [...tokens.slice(1), ...forwardedArgs] };
+    }
+    const resolvedWrapperBin = binResolver(tokens[0]!);
+    if (!resolvedWrapperBin?.trim() || SHELL_CONTROL_CHAR_RE.test(resolvedWrapperBin)) {
+      if (opts.requireAidenCodexShim || SHELL_CONTROL_CHAR_RE.test(resolvedWrapperBin ?? '')) {
+        throw new Error(
+          'aiden x codex launch refused: wrapper executable could not be resolved',
+        );
+      }
+      return { bin: resolvedWrapperBin, args: [...tokens.slice(1), ...forwardedArgs] };
     }
     const shimEnv: Record<string, string> = {
       BOTMUX_AIDEN_CODEX_REAL_BIN: realCodexBin,
@@ -771,21 +920,43 @@ export function buildWrappedLaunch(
             + 'persistence hook, but none was supplied',
           );
         }
-        return { bin: binResolver(tokens[0]), args: [...tokens.slice(1), ...forwardedArgs] };
+        return { bin: resolvedWrapperBin, args: [...tokens.slice(1), ...forwardedArgs] };
       }
-      shimEnv[AIDEN_CODEX_SHELL_CONFIG_FILE_ENV] = opts.writeAidenShellConfigs(shellConfigs);
+      const shellConfigFile = opts.writeAidenShellConfigs(shellConfigs);
+      if (typeof shellConfigFile !== 'string' || !shellConfigFile.trim() || SHELL_CONTROL_CHAR_RE.test(shellConfigFile)) {
+        if (opts.requireAidenCodexShim || (typeof shellConfigFile === 'string' && SHELL_CONTROL_CHAR_RE.test(shellConfigFile))) {
+          throw new Error(
+            'aiden x codex launch refused: session identity requires a valid shim config-file '
+            + 'path, but the persistence hook returned an invalid path',
+          );
+        }
+        return { bin: resolvedWrapperBin, args: [...tokens.slice(1), ...forwardedArgs] };
+      }
+      shimEnv[AIDEN_CODEX_SHELL_CONFIG_FILE_ENV] = shellConfigFile;
     }
+    const launchBin = shimDir.endsWith('/') ? `${shimDir}launch` : `${shimDir}/launch`;
     return {
-      bin: `${shimDir}/launch`,
-      args: [binResolver(tokens[0]), ...tokens.slice(1), ...forwardedArgs],
+      bin: launchBin,
+      args: [resolvedWrapperBin, ...tokens.slice(1), ...forwardedArgs],
       env: shimEnv,
     };
   }
   let forwarded: string[];
-  if (isAidenWrapper(identity)) forwarded = stripWrapperUnsafeArgs(cliArgs);
-  else if (isCjadkWrapper(identity)) forwarded = rewriteCjadkCodexConfigArgs(cliArgs);
-  else forwarded = [...cliArgs];
-  return { bin: binResolver(tokens[0]), args: [...tokens.slice(1), ...forwarded] };
+  if (isAidenWrapper(identity)) {
+    if (opts.requireAidenCodexShim && rewriteAidenCodexArgs(cliArgs).shellConfigs.length > 0) {
+      throw new Error(
+        'aiden launch refused: session identity requires the Codex PATH shim to forward '
+        + 'shell_environment_policy overrides, but the wrapper prefix could not be routed '
+        + 'through the shim',
+      );
+    }
+    forwarded = stripWrapperUnsafeArgs(cliArgs);
+  } else if (isCjadkWrapper(identity)) {
+    forwarded = rewriteCjadkCodexConfigArgs(cliArgs);
+  } else {
+    forwarded = [...cliArgs];
+  }
+  return { bin: binResolver(tokens[0]!), args: [...tokens.slice(1), ...forwarded] };
 }
 
 /**
@@ -802,12 +973,18 @@ export function decorateResumeForWrapper(
   wrapperCli: string | undefined,
   opts: { ttadkModel?: string; ttadkUseDefaultModelFlag?: boolean } = {},
 ): string {
-  if (!wrapperCli || !wrapperCli.trim()) return cmd;
-  const rest = cmd.replace(/^\S+\s*/, ''); // 去掉首个 token（底层 bin 名）
-  if (isTtadkWrapper(wrapperCli)) {
-    const tokens = parseWrapperCli(wrapperCli);
-    const prefix = [tokens[0], ...ttadkPrefixArgs(tokens, opts.ttadkModel, opts.ttadkUseDefaultModelFlag)].join(' ');
-    return `${prefix} ${rest}`.trimEnd();
+  if (!wrapperCli) return cmd;
+  if (SHELL_CONTROL_CHAR_RE.test(wrapperCli)) {
+    throw new Error('Wrapper command must not contain NUL or newline characters');
   }
-  return `${wrapperCli.trim()} ${rest}`.trimEnd();
+  if (!wrapperCli.trim()) return cmd;
+  const tokens = parseWrapperCli(wrapperCli);
+  if (tokens.length === 0) return cmd;
+  const rest = stripLeadingShellToken(cmd);
+  const identity = identityFromTokens(tokens);
+  const prefixTokens = identity[0] === 'ttadk'
+    ? [tokens[0]!, ...ttadkPrefixArgs(tokens, opts.ttadkModel, opts.ttadkUseDefaultModelFlag)]
+    : tokens;
+  const prefix = prefixTokens.map(shellQuoteArg).join(' ');
+  return (rest ? `${prefix} ${rest}` : prefix).trimEnd();
 }

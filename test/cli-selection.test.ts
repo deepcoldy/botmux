@@ -14,6 +14,7 @@ import {
   rewriteAidenCodexArgs,
   buildWrappedLaunch,
   parseWrapperCli,
+  shellQuoteArg,
   decorateResumeForWrapper,
   isTtadkWrapper,
   ttadkAcceptsModel,
@@ -1202,4 +1203,198 @@ describe('wrapper launcher written as an absolute path', () => {
     }
     expect(isTtadkWrapper('/opt/bin/ttadk-dev claude')).toBe(false);
   });
+});
+
+describe('shellQuoteArg', () => {
+  it('keeps safe bare tokens unquoted for card readability', () => {
+    for (const token of ['aiden', 'glm-5.1', '--skip-check', '/opt/ttadk/bin/ttadk', 'a_b@c%d+e=f:g,h.i/j-k']) {
+      expect(shellQuoteArg(token)).toBe(token);
+    }
+  });
+
+  it('POSIX single-quotes empty string, whitespace, and shell metacharacters', () => {
+    expect(shellQuoteArg('')).toBe("''");
+    expect(shellQuoteArg('/opt/my cli/ttadk')).toBe("'/opt/my cli/ttadk'");
+    expect(shellQuoteArg('glm-5$(id)')).toBe("'glm-5$(id)'");
+    expect(shellQuoteArg('glm-5; touch /tmp/pwn')).toBe("'glm-5; touch /tmp/pwn'");
+    expect(shellQuoteArg('glm-5`id`')).toBe("'glm-5`id`'");
+    expect(shellQuoteArg("glm-5' || id #")).toBe("'glm-5'\\'' || id #'");
+  });
+
+  it.each(['foo\0bar', 'foo\nbar', 'foo\rbar', '\n'])('rejects NUL/CR/LF control characters (%j)', (bad) => {
+    expect(() => shellQuoteArg(bad)).toThrow(/NUL or newline/);
+  });
+});
+
+describe('decorateResumeForWrapper security & quoted-path handling', () => {
+  it('strips quoted or backslash-escaped leading executable paths containing spaces', () => {
+    expect(decorateResumeForWrapper("'/opt/my cli/claude' --resume id", 'aiden x claude'))
+      .toBe('aiden x claude --resume id');
+    expect(decorateResumeForWrapper('"/opt/my cli/claude" --resume id', 'aiden x claude'))
+      .toBe('aiden x claude --resume id');
+    expect(decorateResumeForWrapper("'/opt/bob'\\''s cli/claude' --resume id", 'aiden x claude'))
+      .toBe('aiden x claude --resume id');
+    expect(decorateResumeForWrapper('/opt/my\\ cli/claude --resume id', 'aiden x claude'))
+      .toBe('aiden x claude --resume id');
+    expect(decorateResumeForWrapper("'/opt/my cli/claude'", 'aiden x claude'))
+      .toBe('aiden x claude');
+  });
+
+  it('throws on an unclosed quote in the resume command executable token', () => {
+    expect(() => decorateResumeForWrapper("'/opt/my cli/claude --resume id", 'aiden x claude'))
+      .toThrow(/unclosed quote/);
+  });
+
+  it.each([
+    ['command substitution', 'glm-5$(id)', "'glm-5$(id)'"],
+    ['semicolon command chaining', 'glm-5; touch /tmp/pwn', "'glm-5; touch /tmp/pwn'"],
+    ['backtick substitution', 'glm-5`id`', "'glm-5`id`'"],
+    ['embedded single quote', "glm-5' || id #", "'glm-5'\\'' || id #'"],
+  ] as const)('quotes shell metacharacters in ttadkModel (%s)', (_label, model, expectedQuoted) => {
+    expect(decorateResumeForWrapper('claude --resume ID', 'ttadk claude', { ttadkModel: model }))
+      .toBe(`ttadk claude -m ${expectedQuoted} --skip-check --resume ID`);
+  });
+
+  it.each(['-x', '--exec=id', ' -m', 'glm-5\ntouch /tmp/pwn', 'glm-5\r', 'glm-5\0'])(
+    'rejects flag-injecting or control-char ttadkModel (%j) in both launch and resume',
+    (badModel) => {
+      expect(() => decorateResumeForWrapper('claude --resume ID', 'ttadk claude', { ttadkModel: badModel }))
+        .toThrow(/Invalid ttadk model/);
+      expect(() => buildWrappedLaunch('ttadk claude', ['--resume', 'ID'], (b) => b, { ttadkModel: badModel }))
+        .toThrow(/Invalid ttadk model/);
+    },
+  );
+
+  it('parses and shell-quotes both ttadk and non-ttadk wrapperCli tokens', () => {
+    expect(decorateResumeForWrapper('claude --resume ID', "'/opt/my cli/ttadk' claude", { ttadkModel: 'glm-5.1' }))
+      .toBe("'/opt/my cli/ttadk' claude -m glm-5.1 --skip-check --resume ID");
+    expect(decorateResumeForWrapper('claude --resume ID', "'/opt/my cli/aiden' x claude"))
+      .toBe("'/opt/my cli/aiden' x claude --resume ID");
+    expect(decorateResumeForWrapper('claude --resume ID', 'aiden x $(id)'))
+      .toBe("aiden x '$(id)' --resume ID");
+    expect(decorateResumeForWrapper('claude --resume ID', 'aiden x claude; touch /tmp/pwn'))
+      .toBe("aiden x 'claude;' touch /tmp/pwn --resume ID");
+    expect(decorateResumeForWrapper('claude --resume ID', 'aiden x `id`'))
+      .toBe("aiden x '`id`' --resume ID");
+    expect(decorateResumeForWrapper('claude --resume ID', "aiden x foo'bar"))
+      .toBe("aiden x 'foo'\\''bar' --resume ID");
+  });
+
+  it.each(['aiden x claude\ntouch /tmp/pwn', 'aiden x claude\r', 'aiden\0 x claude', "aiden x 'unclosed"])(
+    'rejects malformed or control-char wrapperCli (%j) in decorateResumeForWrapper',
+    (badWrapper) => {
+      expect(() => decorateResumeForWrapper('claude --resume ID', badWrapper)).toThrow();
+    },
+  );
+});
+
+describe('buildWrappedLaunch Aiden isolation fail-closed boundaries', () => {
+  const identityArgs = ['-c', 'shell_environment_policy.set.ZDOTDIR="/d/x"', 'resume', 'cid'];
+
+  it.each([
+    'aiden --profile prod x codex',
+    'aiden -v x codex',
+    'aiden x --verbose codex',
+    'aiden x /usr/local/bin/codex',
+    '/opt/aiden/bin/aiden --profile prod x codex',
+  ])('routes Aiden Codex variant %s through the shim and fails closed without shimDir', (wrapper) => {
+    expect(() => buildWrappedLaunch(wrapper, identityArgs, (b) => b, {
+      requireAidenCodexShim: true,
+    })).toThrow(/launch refused/);
+
+    const out = buildWrappedLaunch(wrapper, identityArgs, (b) => b, {
+      aidenCodexShimDir: '/botmux/shim',
+      aidenCodexRealBin: '/resolved/codex',
+      requireAidenCodexShim: true,
+      writeAidenShellConfigs: () => '/botmux/shim/shell-configs',
+    });
+    expect(out.bin).toBe('/botmux/shim/launch');
+    expect(out.env).toMatchObject({
+      BOTMUX_AIDEN_CODEX_REAL_BIN: '/resolved/codex',
+      BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE: '/botmux/shim/shell-configs',
+    });
+  });
+
+  it('fails closed when a non-x Aiden wrapper would strip identity shell configs', () => {
+    expect(() => buildWrappedLaunch('aiden run codex', identityArgs, (b) => b, {
+      requireAidenCodexShim: true,
+    })).toThrow(/launch refused/);
+  });
+
+  it('keeps aiden x claude working when requireAidenCodexShim is true and no codex shell configs exist', () => {
+    const out = buildWrappedLaunch('aiden x claude', ['--session-id', 'sid', '--settings', '{}'], (b) => b, {
+      requireAidenCodexShim: true,
+    });
+    expect(out.bin).toBe('aiden');
+    expect(out.args).toEqual(['x', 'claude', '--session-id', 'sid']);
+  });
+
+  it('fails closed when aidenCodexShimDir is blank whitespace or contains control chars', () => {
+    expect(() => buildWrappedLaunch('aiden x codex', identityArgs, (b) => b, {
+      aidenCodexShimDir: '   ',
+      requireAidenCodexShim: true,
+      writeAidenShellConfigs: () => '/cfg',
+    })).toThrow(/launch refused/);
+
+    expect(() => buildWrappedLaunch('aiden x codex', identityArgs, (b) => b, {
+      aidenCodexShimDir: '/botmux/shim\n/evil',
+      writeAidenShellConfigs: () => '/cfg',
+    })).toThrow(/launch refused/);
+  });
+
+  it('fails closed when real codex binary cannot be resolved under requireAidenCodexShim', () => {
+    expect(() => buildWrappedLaunch('aiden x codex', identityArgs, () => '', {
+      aidenCodexShimDir: '/botmux/shim',
+      aidenCodexRealBin: '   ',
+      requireAidenCodexShim: true,
+      writeAidenShellConfigs: () => '/cfg',
+    })).toThrow(/real codex executable/);
+  });
+
+  it('fails closed when writeAidenShellConfigs returns an empty/invalid path even with reasoning effort', () => {
+    expect(() => buildWrappedLaunch(
+      'aiden x codex',
+      ['-c', 'model_reasoning_effort="high"', ...identityArgs],
+      (b) => b,
+      {
+        aidenCodexShimDir: '/botmux/shim',
+        requireAidenCodexShim: true,
+        writeAidenShellConfigs: () => '   ',
+      },
+    )).toThrow(/invalid path/);
+  });
+
+  it.each([
+    ['--config', 'shell_environment_policy.set.ZDOTDIR="/d/x"'],
+    ['--config=shell_environment_policy.set.ZDOTDIR="/d/x"'],
+    ['-c=shell_environment_policy.set.ZDOTDIR="/d/x"'],
+  ])('handles alternate Codex config flag forms (%s) fail-closed under requireAidenCodexShim', (...configArgs) => {
+    expect(() => buildWrappedLaunch('aiden x codex', [...configArgs, 'resume', 'cid'], (b) => b, {
+      requireAidenCodexShim: true,
+    })).toThrow(/launch refused/);
+
+    const written: string[][] = [];
+    const out = buildWrappedLaunch('aiden x codex', [...configArgs, 'resume', 'cid'], (b) => b, {
+      aidenCodexShimDir: '/botmux/shim',
+      requireAidenCodexShim: true,
+      writeAidenShellConfigs: (configs) => {
+        written.push([...configs]);
+        return '/botmux/shim/shell-configs';
+      },
+    });
+    expect(out.bin).toBe('/botmux/shim/launch');
+    expect(out.args).toEqual(['aiden', 'x', 'codex', 'resume', 'cid']);
+    expect(written).toEqual([['shell_environment_policy.set.ZDOTDIR="/d/x"']]);
+  });
+
+  it.each(["aiden x 'codex", 'aiden x codex\n--extra', 'aiden\0 x codex'])(
+    'fails closed on malformed wrapperCli (%j) in buildWrappedLaunch',
+    (badWrapper) => {
+      expect(() => buildWrappedLaunch(badWrapper, identityArgs, (b) => b, {
+        aidenCodexShimDir: '/botmux/shim',
+        requireAidenCodexShim: true,
+        writeAidenShellConfigs: () => '/cfg',
+      })).toThrow();
+    },
+  );
 });
