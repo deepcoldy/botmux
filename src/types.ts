@@ -3686,6 +3686,7 @@ export type WorkerToDaemonBase =
   /** Per-session worker queue telemetry: count of queued entries (not raw
    *  coalesced message count) and earliest entry `enqueuedAt` (epoch ms, or
    *  null when empty / untimestamped). */
+  | { type: 'worker_watchdog_sample'; sequence: number; evidence?: import('./core/worker-watchdog.js').WorkerWatchdogEvidence }
   | { type: 'worker_queue_state'; pendingCount: number; oldestEnqueuedAt: number | null; queueHandoffId?: string }
   /** Native write observation, not an admission or completion receipt.
    * rawWithFollowUp marks the slash write before its bundled prompt, which may share the same id. */

@@ -14170,6 +14170,7 @@ function restoreQueuedTurnsFromMarkerDisk(markerPath: string): void {
  */
 function bindCliPidMarker(markerPath: string, pid: number): void {
   cliPidMarker = markerPath;
+  let previousLiveTurn: { turnId: string; dispatchAttempt?: number } | undefined;
   if (watchdogLocalHermes() && process.platform === 'linux') {
     const birth = readProcessStartIdentity(pid);
     watchdogCli = birth ? { pid, birth, generation: cliSpawnGeneration, backend } : undefined;
@@ -49654,7 +49655,7 @@ function watchdogLocalHermes(): boolean {
   return lastInitConfig?.cliId === 'hermes' && !lastInitConfig.adoptMode
     && lastInitConfig.cliRuntime?.source !== 'configured' && !lastInitConfig.existingAppServerEndpoint
     // Managed tmux also has a live renderer; isPipeMode is true for its backend.
-    && (effectiveBackendType === 'pty' || effectiveBackendType === 'tmux');
+    && ((effectiveBackendType as string) === 'pty' || effectiveBackendType === 'tmux');
 }
 
 function watchdogWorkerHold(): boolean {

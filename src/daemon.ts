@@ -46470,7 +46470,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       || ds.workerGeneration === undefined || ds.session.workerGeneration !== ds.workerGeneration
       || (ds.initConfig?.cliId ?? ds.session.cliId) !== 'hermes') return;
     const kind = ds.initConfig?.backendType ?? ds.session.backendType;
-    if (kind !== 'pty' && kind !== 'tmux') return;
+    if ((kind as string) !== 'pty' && (kind as string) !== 'tmux') return;
     const eligible = ds.workerReady === true && ds.cliReady === true
       && !isSessionTransferring(ds) && !isSessionLifecycleInFlight(ds)
       && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
