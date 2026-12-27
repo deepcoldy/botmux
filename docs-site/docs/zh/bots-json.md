@@ -659,7 +659,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
-| `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的上下文共享状态；私聊不显示 |
+| `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的漏读提示与历史查阅状态；仅 `/context-sharing` 为 on/strict 时渲染，off 自动隐藏；私聊不显示。该键只控制展示 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
 | `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，会话名或短会话 ID（开启 `replyFooterSession` 时）排在最前，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |

@@ -64,37 +64,44 @@ done
 # `cd -P` resolves any symlinked parent directory (pnpm's store links).
 pkg=$(cd "$(dirname "$target")/.." && pwd -P)
 
+# Cache `uname` once so normal startup and error paths avoid duplicate forks.
+sys=$(uname -s)
+machine=$(uname -m)
+
 # musl (Alpine and most slim images): npm/pnpm/bun select the -musl subpackage via
 # each subpackage's `libc` field, so we must look for that same name. Positive
 # evidence only — never claim musl on a glibc box.
 libc=''
-if [ "$(uname -s)" = Linux ]; then
-  # ⚠️ ONE `ls` PER DIRECTORY. `ls a/glob b/glob` exits non-zero when EITHER
-  # glob misses, i.e. it is an AND — and on real Alpine the loader lives only in
-  # /lib, so the combined form NEVER fired and only /etc/alpine-release saved it
-  # (MEASURED on alpine:3.20: combined → exit 1, per-dir OR → exit 0). That left
-  # a musl box without that file resolving to the glibc subpackage name. Same
-  # per-directory shape as install.sh, postinstall-bin.mjs and binary-self-update.ts.
-  if ls /lib/ld-musl-* >/dev/null 2>&1 \
-    || ls /usr/lib/ld-musl-* >/dev/null 2>&1 \
-    || [ -f /etc/alpine-release ]; then
+if [ "$sys" = Linux ]; then
+  # Use POSIX shell glob expansion instead of spawning `ls` subshells. Each
+  # directory pattern is expanded independently (OR semantics: an unmatched glob
+  # stays literal and fails `[ -e "$f" ]`, matching alpine:3.20 where the loader
+  # lives only in /lib).
+  if [ -f /etc/alpine-release ]; then
     libc='-musl'
+  else
+    for f in /lib/ld-musl-* /usr/lib/ld-musl-*; do
+      if [ -e "$f" ]; then
+        libc='-musl'
+        break
+      fi
+    done
   fi
 fi
 
-case $(uname -s) in
+case $sys in
   Linux)  os=linux ;;
   Darwin) os=darwin ;;
   *)      os='' ;;
 esac
-case $(uname -m) in
+case $machine in
   x86_64|amd64)  arch=x64 ;;
   aarch64|arm64) arch=arm64 ;;
   *)             arch='' ;;
 esac
 
 if [ -z "$os" ] || [ -z "$arch" ]; then
-  echo "botmux: unsupported platform $(uname -s)/$(uname -m)." >&2
+  echo "botmux: unsupported platform $sys/$machine." >&2
   echo "Supported: linux-x64, linux-arm64, darwin-x64, darwin-arm64. On Windows use WSL2." >&2
   exit 1
 fi

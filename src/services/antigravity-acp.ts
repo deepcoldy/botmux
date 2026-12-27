@@ -1,5 +1,6 @@
 /** ACP transport for one Antigravity turn, retaining the exact native session across turns. */
 import { StringDecoder } from 'node:string_decoder';
+import { homedir } from 'node:os';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { isNativeReasoningEffort } from './native-reasoning-observation.js';
@@ -7,6 +8,7 @@ import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
 import { createAntigravityAcpAdapter } from '../adapters/cli/antigravity-acp.js';
 import { ensureAntigravityGatewayForAcpTurn } from '../core/plugins/mcp/gateway-installer.js';
 import { withAntigravityAcpState } from './antigravity-acp-state.js';
+import { ensureAntigravityMcpConfigSafe } from './antigravity-mcp-config.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -83,6 +85,7 @@ async function runAntigravityAcpProcess(opts: AntigravityAcpOptions, signal: Abo
   };
   const env = { ...opts.env };
   applySessionOwnerEnv(env, opts.env.BOTMUX_OWNER_OPEN_ID);
+  ensureAntigravityMcpConfigSafe(env.HOME?.trim() ? env.HOME : homedir());
   const gatewayReport = ensureAntigravityGatewayForAcpTurn(
     createAntigravityAcpAdapter(opts.executable),
     env.HOME,

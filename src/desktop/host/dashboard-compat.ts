@@ -108,7 +108,7 @@ export async function validateDashboardCompat(
 }
 
 function authBlockedMessage(status: number): string {
-  return `控制台兼容协议入口 /__desktop/compat 返回 HTTP ${status}，该地址被登录鉴权拦截（常见于平台 SSO 入口或反代网关；本机直连的兼容探测本身无需登录）。这不是 CLI 协议不兼容，无需升级或切换 CLI；请改用本机直连地址（如 Tailscale/内网地址）后重试，或在浏览器完成该平台的登录。`;
+  return `控制台兼容协议入口 /__desktop/compat 返回 HTTP ${status}，该地址被登录鉴权拦截（常见于平台 SSO 入口或反代网关；本机直连的兼容探测本身无需登录）。这不是 CLI 协议不兼容，无需升级或切换 CLI；注意原生壳内的探测与重试不共享外部浏览器的登录态，外部浏览器登录仅适用于在浏览器中打开控制台。如需在原生壳内继续访问，请改用本机直连地址（如 Tailscale/内网地址）后重试，或由 Dashboard 自身的鉴权入口处理。`;
 }
 
 function validateCompatManifest(manifest: unknown): DashboardCompatResult {

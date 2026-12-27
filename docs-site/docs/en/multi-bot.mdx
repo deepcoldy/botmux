@@ -56,7 +56,7 @@ A plain `/group` or the Dashboard "New group" flow creates an ordinary group ins
 
 ## Let bots know how many messages they missed
 
-**Group context sharing** is off by default. When enabled, a bot gets a count and the earliest timestamp on its next mention, not the text of earlier messages.
+**Missed-message hints (group context sharing)** are off by default. When enabled, a bot gets a count and the earliest timestamp on its next mention, not the text of earlier messages.
 
 The owner or a human in `allowedUsers` @-mentions the bot to configure in the group and sends:
 
@@ -73,7 +73,7 @@ The owner or a human in `allowedUsers` @-mentions the bot to configure in the gr
 - A verified zero suppresses the hint but still advances progress on delivery confirmation. For new messages, the hint shows only the scope, count, earliest time and whether lookup is allowed.
 - Without a baseline, including on a new machine, the first hint is unverified. Confirmation establishes the baseline. After a restart the bot recounts. Timeouts, missing pages or missing boundaries never turn an unknown count into zero. If a boundary cannot be recovered, toggling off and on resets this bot's progress in the group.
 - With on-demand reads, the bot can check the recent session index for missing context and use `botmux quoted MESSAGE_ID --no-download` for relevant messages. Explicit quotes can skip the index. No messages are injected automatically, but the client may retain lookup results.
-- Reply-card footers and the live status card show this bot's status in the group: "Context sharing: on", "on (strict)" or "off". To hide it, turn off the context sharing item in the Dashboard footer settings.
+- Reply-card footers and the live status card show this bot's status in the group only while enabled: "Missed-msg hint: on" or "Missed-msg hint: on (no history)". When the feature is off, nothing is shown. You can also turn off the "Missed-message hint & history lookup status" item in the Dashboard reply-card footer settings.
 - Strict mode blocks `botmux history` and `botmux quoted`, including attachment downloads. This does not restrict the current request or independent tools.
 
 ![History and quoted reads in on-demand and strict modes with simulated Feishu data](/img/group-context-progress-cli.png)
