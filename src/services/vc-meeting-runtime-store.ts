@@ -1,6 +1,19 @@
 import { normalizeVcMeetingListenerPolicy, resolveVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './vc-meeting-listener-policy.js';
 import { isVcMeetingInviterGrant, type VcMeetingInviterGrant } from './vc-meeting-inviter-policy.js';
-import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+  type Stats,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { withFileLockSync } from '../utils/file-lock.js';
@@ -9,7 +22,6 @@ import {
   StoreFileUnavailableError,
   hasQuarantinedSibling,
   quarantineStoreFileIfUnchanged,
-  readStoreFileStrict,
   storeFileExistsStrict,
   type StoreFileRead,
 } from '../utils/json-file.js';
@@ -141,6 +153,7 @@ interface VcMeetingEndedTombstoneRecord {
 
 type ListenerAgentIndexCache = {
   fp: string;
+  dev: number;
   ino: number;
   mtimeMs: number;
   ctimeMs: number;
@@ -158,21 +171,172 @@ function endedTombstoneFilePath(dataDir: string): string {
   return join(dataDir, ENDED_TOMBSTONE_FILE_NAME);
 }
 
+function encodeSessionKeyPart(part: string): string {
+  return part.replace(/%/g, '%25').replace(/:/g, '%3A');
+}
+
 function sessionKey(larkAppId: string, meetingId: string): string {
+  return `${encodeSessionKeyPart(larkAppId)}:${encodeSessionKeyPart(meetingId)}`;
+}
+
+function legacyUnencodedSessionKey(larkAppId: string, meetingId: string): string {
   return `${larkAppId}:${meetingId}`;
 }
 
 function listenerAgentIndexKey(listenerChatId: string, selectedAgentAppId: string): string {
-  return `${selectedAgentAppId}:${listenerChatId}`;
+  return JSON.stringify([selectedAgentAppId, listenerChatId]);
 }
 
 function invalidateListenerAgentIndex(): void {
   listenerAgentIndexCache = undefined;
 }
 
+function errCode(err: unknown): string | undefined {
+  return err && typeof err === 'object' && 'code' in err
+    ? String((err as NodeJS.ErrnoException).code)
+    : undefined;
+}
+
+function isAbsentCode(code: string | undefined): boolean {
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function assertValidTimestamp(value: number, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`invalid vc meeting runtime ${name}`);
+  }
+  return value;
+}
+
+function assertValidTtl(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error('invalid vc meeting ended tombstone ttlMs');
+  }
+  return value;
+}
+
+function assertSafeRegularStorePath(
+  fp: string,
+  label: string,
+  opts?: { verifyStat?: boolean },
+): Stats | undefined {
+  let lst: Stats;
+  try {
+    lst = lstatSync(fp);
+  } catch (err) {
+    if (isAbsentCode(errCode(err))) return undefined;
+    throw new StoreFileUnavailableError(label, fp, 'lstat', err);
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new StoreFileUnavailableError(
+      label,
+      fp,
+      'lstat',
+      new Error('store path must be a regular file'),
+    );
+  }
+  if (opts?.verifyStat === false) return lst;
+  let st: Stats;
+  try {
+    st = statSync(fp);
+  } catch (err) {
+    if (isAbsentCode(errCode(err))) return undefined;
+    throw new StoreFileUnavailableError(label, fp, 'stat', err);
+  }
+  if (!st.isFile()) {
+    throw new StoreFileUnavailableError(
+      label,
+      fp,
+      'stat',
+      new Error('store path must be a regular file'),
+    );
+  }
+  return st;
+}
+
+interface RegularStoreFileRead extends StoreFileRead {
+  stats: Stats;
+}
+
+function readRegularStoreFileStrict(
+  fp: string,
+  label: string,
+): RegularStoreFileRead | undefined {
+  if (!assertSafeRegularStorePath(fp, label, { verifyStat: false })) return undefined;
+  let fd: number | undefined;
+  try {
+    const flags = constants.O_RDONLY
+      | (constants.O_NOFOLLOW ?? 0)
+      | (constants.O_NONBLOCK ?? 0);
+    fd = openSync(fp, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new StoreFileUnavailableError(
+        label,
+        fp,
+        'read',
+        new Error('store path must be a regular file'),
+      );
+    }
+    return {
+      text: readFileSync(fd, 'utf-8'),
+      ident: { dev: st.dev, ino: st.ino },
+      stats: st,
+    };
+  } catch (err) {
+    if (err instanceof StoreFileUnavailableError) throw err;
+    if (isAbsentCode(errCode(err))) return undefined;
+    throw new StoreFileUnavailableError(label, fp, 'read', err);
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+}
+
+function writeAllSync(fd: number, data: Buffer): void {
+  let offset = 0;
+  while (offset < data.length) {
+    const written = writeSync(fd, data, offset, data.length - offset);
+    if (written <= 0) {
+      throw new Error('short write while persisting store file');
+    }
+    offset += written;
+  }
+}
+
 function ensureLockParent(fp: string): void {
-  const dir = dirname(fp);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  mkdirSync(dirname(fp), { recursive: true, mode: 0o700 });
+}
+
+function atomicWriteStoreFile(fp: string, label: string, content: string): void {
+  assertSafeRegularStorePath(fp, label, { verifyStat: false });
+  ensureLockParent(fp);
+  const tmp = `${fp}.${process.pid}.${randomUUID()}.tmp`;
+  const flags = constants.O_WRONLY
+    | constants.O_CREAT
+    | constants.O_EXCL
+    | (constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  let createdTmp = false;
+  try {
+    fd = openSync(tmp, flags, 0o600);
+    createdTmp = true;
+    writeAllSync(fd, Buffer.from(content, 'utf-8'));
+    closeSync(fd);
+    fd = undefined;
+    assertSafeRegularStorePath(fp, label, { verifyStat: false });
+    renameSync(tmp, fp);
+    createdTmp = false;
+  } catch (err) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    if (createdTmp) {
+      try { unlinkSync(tmp); } catch { /* best effort */ }
+    }
+    throw err;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -193,14 +357,50 @@ function quarantineCorruptStore(
   err: unknown,
   ident: StoreFileRead['ident'],
 ): never {
-  const aside = `${fp}.corrupt.${Date.now()}.${process.pid}`;
+  const storeLabel = `vc meeting ${label} store`;
+  const aside = `${fp}.corrupt.${Date.now()}.${process.pid}.${randomUUID()}`;
   let moved = false;
-  try { moved = quarantineStoreFileIfUnchanged(fp, ident, aside); } catch { /* another process may already have quarantined it */ }
+  try {
+    const cur = assertSafeRegularStorePath(fp, storeLabel, { verifyStat: false });
+    if (cur && cur.dev === ident.dev && cur.ino === ident.ino) {
+      moved = quarantineStoreFileIfUnchanged(fp, ident, aside);
+    }
+  } catch (quarantineErr) {
+    invalidateListenerAgentIndex();
+    if (quarantineErr instanceof StoreFileUnavailableError) throw quarantineErr;
+    const code = errCode(quarantineErr);
+    if (!isAbsentCode(code)) {
+      throw new StoreFileUnavailableError(storeLabel, fp, 'quarantine', quarantineErr);
+    }
+  }
   invalidateListenerAgentIndex();
-  if (!moved && existsSync(fp)) {
-    // Replaced (e.g. repaired by an operator) after we judged it: never move the
-    // new file; let the next read judge it afresh.
-    throw new StoreFileUnavailableError(`vc meeting ${label} store`, fp, 'quarantine', new Error('file was replaced after it was read'));
+  if (!moved) {
+    let stillExists = false;
+    try {
+      stillExists = storeFileExistsStrict(fp, storeLabel);
+    } catch (statErr) {
+      if (statErr instanceof StoreFileUnavailableError) throw statErr;
+      throw new StoreFileUnavailableError(storeLabel, fp, 'quarantine', statErr);
+    }
+    if (stillExists) {
+      // Replaced (e.g. repaired by an operator) after we judged it: never move the
+      // new file; let the next read judge it afresh.
+      throw new StoreFileUnavailableError(
+        storeLabel,
+        fp,
+        'quarantine',
+        new Error('file was replaced after it was read'),
+      );
+    }
+    if (hasQuarantinedSibling(fp, '.corrupt.', storeLabel)) {
+      throw new Error(`vc meeting ${label} store has quarantined evidence for ${fp}`);
+    }
+    throw new StoreFileUnavailableError(
+      storeLabel,
+      fp,
+      'quarantine',
+      new Error('file disappeared before quarantine completed'),
+    );
   }
   logger.warn(
     `[vc-meeting-runtime-store] corrupt ${label} store at ${fp}, moved aside to ${aside}: `
@@ -209,14 +409,19 @@ function quarantineCorruptStore(
   throw new Error(`vc meeting ${label} store is corrupt: ${aside}`);
 }
 
-function readStore(dataDir: string): Record<string, VcMeetingRuntimeSessionRecord> {
+interface StoreReadWithStats {
+  store: Record<string, VcMeetingRuntimeSessionRecord>;
+  stats?: Stats;
+}
+
+function readStoreWithStats(dataDir: string): StoreReadWithStats {
   const fp = filePath(dataDir);
   // I/O failures (EMFILE, EIO, EACCES, …) say nothing about the bytes on disk:
   // they propagate as StoreFileUnavailableError and must never quarantine.
-  const read = readStoreFileStrict(fp, 'vc meeting runtime session store');
+  const read = readRegularStoreFileStrict(fp, 'vc meeting runtime session store');
   if (read === undefined) {
     assertNoQuarantinedEvidence(fp, 'runtime session');
-    return {};
+    return { store: Object.create(null) as Record<string, VcMeetingRuntimeSessionRecord> };
   }
   try {
     const raw: unknown = JSON.parse(read.text);
@@ -225,22 +430,31 @@ function readStore(dataDir: string): Record<string, VcMeetingRuntimeSessionRecor
     for (const [key, value] of Object.entries(raw)) {
       const record = normalizeRecord(value);
       if (!record) throw new Error(`invalid runtime session record at ${key}`);
-      if (key !== sessionKey(record.larkAppId, record.meeting.id)) {
+      const canonicalKey = sessionKey(record.larkAppId, record.meeting.id);
+      const legacyKey = legacyUnencodedSessionKey(record.larkAppId, record.meeting.id);
+      if (key !== canonicalKey && key !== legacyKey) {
         throw new Error(`runtime session key mismatch at ${key}`);
       }
-      out[key] = record;
+      if (hasOwnField(out, canonicalKey)) {
+        throw new Error(`duplicate runtime session key at ${key}`);
+      }
+      out[canonicalKey] = record;
     }
-    return out;
+    return { store: out, stats: read.stats };
   } catch (err) {
     return quarantineCorruptStore(fp, 'runtime session', err, read.ident);
   }
 }
 
+function readStore(dataDir: string): Record<string, VcMeetingRuntimeSessionRecord> {
+  return readStoreWithStats(dataDir).store;
+}
+
 function readStoreForAccess(dataDir: string): Record<string, VcMeetingRuntimeSessionRecord> {
   const fp = filePath(dataDir);
-  if (!storeFileExistsStrict(fp, 'vc meeting runtime session store')) {
+  if (!assertSafeRegularStorePath(fp, 'vc meeting runtime session store')) {
     assertNoQuarantinedEvidence(fp, 'runtime session');
-    return {};
+    return Object.create(null) as Record<string, VcMeetingRuntimeSessionRecord>;
   }
   ensureLockParent(fp);
   return withFileLockSync(fp, () => readStore(dataDir));
@@ -248,20 +462,16 @@ function readStoreForAccess(dataDir: string): Record<string, VcMeetingRuntimeSes
 
 function writeStore(dataDir: string, store: Record<string, VcMeetingRuntimeSessionRecord>): void {
   const fp = filePath(dataDir);
-  const dir = dirname(fp);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tmp = `${fp}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-  renameSync(tmp, fp);
+  atomicWriteStoreFile(fp, 'vc meeting runtime session store', JSON.stringify(store, null, 2) + '\n');
   invalidateListenerAgentIndex();
 }
 
 function readEndedTombstoneStore(dataDir: string): Record<string, VcMeetingEndedTombstoneRecord> {
   const fp = endedTombstoneFilePath(dataDir);
-  const read = readStoreFileStrict(fp, 'vc meeting ended tombstone store');
+  const read = readRegularStoreFileStrict(fp, 'vc meeting ended tombstone store');
   if (read === undefined) {
     assertNoQuarantinedEvidence(fp, 'ended tombstone');
-    return {};
+    return Object.create(null) as Record<string, VcMeetingEndedTombstoneRecord>;
   }
   try {
     const raw: unknown = JSON.parse(read.text);
@@ -270,10 +480,15 @@ function readEndedTombstoneStore(dataDir: string): Record<string, VcMeetingEnded
     for (const [key, value] of Object.entries(raw)) {
       const record = normalizeEndedTombstoneRecord(value);
       if (!record) throw new Error(`invalid ended tombstone record at ${key}`);
-      if (key !== sessionKey(record.larkAppId, record.meetingId)) {
+      const canonicalKey = sessionKey(record.larkAppId, record.meetingId);
+      const legacyKey = legacyUnencodedSessionKey(record.larkAppId, record.meetingId);
+      if (key !== canonicalKey && key !== legacyKey) {
         throw new Error(`ended tombstone key mismatch at ${key}`);
       }
-      out[key] = record;
+      if (hasOwnField(out, canonicalKey)) {
+        throw new Error(`duplicate ended tombstone key at ${key}`);
+      }
+      out[canonicalKey] = record;
     }
     return out;
   } catch (err) {
@@ -285,9 +500,9 @@ function readEndedTombstoneStoreForAccess(
   dataDir: string,
 ): Record<string, VcMeetingEndedTombstoneRecord> {
   const fp = endedTombstoneFilePath(dataDir);
-  if (!storeFileExistsStrict(fp, 'vc meeting ended tombstone store')) {
+  if (!assertSafeRegularStorePath(fp, 'vc meeting ended tombstone store')) {
     assertNoQuarantinedEvidence(fp, 'ended tombstone');
-    return {};
+    return Object.create(null) as Record<string, VcMeetingEndedTombstoneRecord>;
   }
   ensureLockParent(fp);
   return withFileLockSync(fp, () => readEndedTombstoneStore(dataDir));
@@ -295,11 +510,7 @@ function readEndedTombstoneStoreForAccess(
 
 function writeEndedTombstoneStore(dataDir: string, store: Record<string, VcMeetingEndedTombstoneRecord>): void {
   const fp = endedTombstoneFilePath(dataDir);
-  const dir = dirname(fp);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tmp = `${fp}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-  renameSync(tmp, fp);
+  atomicWriteStoreFile(fp, 'vc meeting ended tombstone store', JSON.stringify(store, null, 2) + '\n');
 }
 
 const SAFE_RUNTIME_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -398,6 +609,9 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
   if (!(['activating', 'active', 'failed', 'paused'] as const).includes(
     agent.status as VcMeetingRuntimeSelectedAgentStatus,
   )) return { ok: false };
+  if ((agent.removalPending === true || agent.disabledFrozen === true) && agent.status === 'active') {
+    return { ok: false };
+  }
   if (agent.responseMode !== 'silent' && agent.responseMode !== 'listener_thread') return { ok: false };
   if (agent.listenerPlacement !== undefined
     && agent.listenerPlacement !== 'auto'
@@ -509,6 +723,12 @@ function legacySelectedAgent(value: Record<string, unknown>): VcMeetingRuntimeSe
   };
 }
 
+function isDeliverableSelectedAgent(agent: VcMeetingRuntimeSelectedAgent): boolean {
+  return agent.status === 'active'
+    && agent.removalPending !== true
+    && agent.disabledFrozen !== true;
+}
+
 function singularSelectionAliases(
   selectedAgents: readonly VcMeetingRuntimeSelectedAgent[],
 ): Pick<VcMeetingRuntimeSessionRecord, 'selectedAgentAppId' | 'selectedAgentLabel' | 'consumerPaused'> {
@@ -519,7 +739,7 @@ function singularSelectionAliases(
     ...(selected.label ? { selectedAgentLabel: selected.label } : {}),
     // The legacy boolean cannot represent activating/failed. Fail closed so a
     // P0 reader never mistakes a non-active v2 member for an injectable one.
-    consumerPaused: selected.status !== 'active',
+    consumerPaused: !isDeliverableSelectedAgent(selected),
   };
 }
 
@@ -749,11 +969,79 @@ function normalizeIdList(value: unknown[]): string[] {
   return out;
 }
 
+function cloneSelectedAgent(agent: VcMeetingRuntimeSelectedAgent): VcMeetingRuntimeSelectedAgent {
+  return {
+    ...agent,
+    ...(agent.filter
+      ? {
+        filter: {
+          ...(agent.filter.activityTypes
+            ? { activityTypes: [...agent.filter.activityTypes] }
+            : {}),
+        },
+      }
+      : {}),
+    capabilities: [...agent.capabilities],
+    ownedSinks: [...agent.ownedSinks],
+  };
+}
+
+function cloneSessionRecord(record: VcMeetingRuntimeSessionRecord): VcMeetingRuntimeSessionRecord {
+  return {
+    ...record,
+    meeting: { ...record.meeting },
+    ...(record.listenerPolicy ? { listenerPolicy: { ...record.listenerPolicy } } : {}),
+    ...(record.inviterManagers ? { inviterManagers: record.inviterManagers.map(g => ({ ...g })) } : {}),
+    selectedAgents: record.selectedAgents.map(cloneSelectedAgent),
+    ...(record.temporaryInstructionOpenIds
+      ? { temporaryInstructionOpenIds: [...record.temporaryInstructionOpenIds] }
+      : {}),
+    ...(record.temporaryInstructionUnionIds
+      ? { temporaryInstructionUnionIds: [...record.temporaryInstructionUnionIds] }
+      : {}),
+    ...(record.qaRecentOutputHashes
+      ? { qaRecentOutputHashes: [...record.qaRecentOutputHashes] }
+      : {}),
+  };
+}
+
+function buildListenerAgentIndex(
+  store: Record<string, VcMeetingRuntimeSessionRecord>,
+): Map<string, VcMeetingRuntimeSessionRecord[]> {
+  const byListenerAgent = new Map<string, VcMeetingRuntimeSessionRecord[]>();
+  for (const record of Object.values(store)) {
+    if (record.consumerMode !== 'agent') continue;
+    for (const selected of record.selectedAgents) {
+      if (!isDeliverableSelectedAgent(selected)) continue;
+      const key = listenerAgentIndexKey(record.listenerChatId, selected.agentAppId);
+      const matches = byListenerAgent.get(key) ?? [];
+      matches.push(record);
+      byListenerAgent.set(key, matches);
+    }
+  }
+  for (const matches of byListenerAgent.values()) {
+    matches.sort((a, b) => b.updatedAt - a.updatedAt
+      || a.larkAppId.localeCompare(b.larkAppId)
+      || a.meeting.id.localeCompare(b.meeting.id));
+  }
+  return byListenerAgent;
+}
+
+function normalizeOptionalNonEmptyString(value: unknown, name: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`invalid vc meeting runtime ${name}`);
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 export function listVcMeetingRuntimeSessions(
   dataDir: string,
   larkAppId: string,
   now = Date.now(),
 ): VcMeetingRuntimeSessionRecord[] {
+  assertValidTimestamp(now, 'now');
   const store = readStoreForAccess(dataDir);
   const out: VcMeetingRuntimeSessionRecord[] = [];
   for (const record of Object.values(store)) {
@@ -764,7 +1052,12 @@ export function listVcMeetingRuntimeSessions(
 }
 
 export function pruneExpiredVcMeetingRuntimeSessions(dataDir: string, now = Date.now()): number {
+  assertValidTimestamp(now, 'now');
   const fp = filePath(dataDir);
+  if (!assertSafeRegularStorePath(fp, 'vc meeting runtime session store')) {
+    assertNoQuarantinedEvidence(fp, 'runtime session');
+    return 0;
+  }
   ensureLockParent(fp);
   return withFileLockSync(fp, () => {
     const store = readStore(dataDir);
@@ -787,20 +1080,21 @@ export function listVcMeetingRuntimeSessionsByListenerAndAgent(
   },
   now = Date.now(),
 ): VcMeetingRuntimeSessionRecord[] {
+  assertValidTimestamp(now, 'now');
   const listenerChatId = input.listenerChatId.trim();
   const agentAppId = input.agentAppId.trim();
   if (!listenerChatId || !agentAppId) return [];
 
   const fp = filePath(dataDir);
-  let stats: ReturnType<typeof statSync>;
+  let stats: Stats | undefined;
   try {
-    stats = statSync(fp);
+    stats = assertSafeRegularStorePath(fp, 'vc meeting runtime session store');
   } catch (err) {
     invalidateListenerAgentIndex();
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      throw new StoreFileUnavailableError('vc meeting runtime session store', fp, 'stat', err);
-    }
+    throw err;
+  }
+  if (!stats) {
+    invalidateListenerAgentIndex();
     assertNoQuarantinedEvidence(fp, 'runtime session');
     return [];
   }
@@ -810,6 +1104,7 @@ export function listVcMeetingRuntimeSessionsByListenerAndAgent(
   if (
     cached
     && cached.fp === fp
+    && cached.dev === stats.dev
     && cached.ino === stats.ino
     && cached.mtimeMs === stats.mtimeMs
     && cached.ctimeMs === stats.ctimeMs
@@ -817,37 +1112,34 @@ export function listVcMeetingRuntimeSessionsByListenerAndAgent(
   ) {
     byListenerAgent = cached.byListenerAgent;
   } else {
-    const store = readStoreForAccess(dataDir);
-    byListenerAgent = new Map<string, VcMeetingRuntimeSessionRecord[]>();
-    for (const record of Object.values(store)) {
-      if (record.consumerMode !== 'agent') continue;
-      for (const selected of record.selectedAgents) {
-        if (selected.status !== 'active') continue;
-        const key = listenerAgentIndexKey(record.listenerChatId, selected.agentAppId);
-        const matches = byListenerAgent.get(key) ?? [];
-        matches.push(record);
-        byListenerAgent.set(key, matches);
-      }
+    ensureLockParent(fp);
+    const loaded = withFileLockSync(fp, () => readStoreWithStats(dataDir));
+    byListenerAgent = buildListenerAgentIndex(loaded.store);
+    if (loaded.stats) {
+      listenerAgentIndexCache = {
+        fp,
+        dev: loaded.stats.dev,
+        ino: loaded.stats.ino,
+        mtimeMs: loaded.stats.mtimeMs,
+        ctimeMs: loaded.stats.ctimeMs,
+        size: loaded.stats.size,
+        byListenerAgent,
+      };
+    } else {
+      invalidateListenerAgentIndex();
     }
-    for (const matches of byListenerAgent.values()) {
-      matches.sort((a, b) => b.updatedAt - a.updatedAt
-        || a.larkAppId.localeCompare(b.larkAppId)
-        || a.meeting.id.localeCompare(b.meeting.id));
-    }
-    listenerAgentIndexCache = {
-      fp,
-      ino: stats.ino,
-      mtimeMs: stats.mtimeMs,
-      ctimeMs: stats.ctimeMs,
-      size: stats.size,
-      byListenerAgent,
-    };
   }
 
   const matches = byListenerAgent.get(listenerAgentIndexKey(listenerChatId, agentAppId)) ?? [];
-  const active = matches.filter(record => record.expiresAt > now);
-  if (active.length !== matches.length) {
-    invalidateListenerAgentIndex();
+  const active: VcMeetingRuntimeSessionRecord[] = [];
+  for (const record of matches) {
+    if (record.expiresAt <= now) continue;
+    if (record.listenerChatId !== listenerChatId) continue;
+    if (!record.selectedAgents.some(selected =>
+      isDeliverableSelectedAgent(selected) && selected.agentAppId === agentAppId)) {
+      continue;
+    }
+    active.push(cloneSessionRecord(record));
   }
   return active;
 }
@@ -910,44 +1202,167 @@ export function recordVcMeetingRuntimeSession(
   },
   now = Date.now(),
 ): void {
+  assertValidTimestamp(now, 'now');
+  const expiresAt = now + DEFAULT_TTL_MS;
+  if (!Number.isFinite(expiresAt)) {
+    throw new Error('invalid vc meeting runtime now');
+  }
   const larkAppId = input.larkAppId.trim();
   const meetingId = input.meeting.id.trim();
   const listenerChatId = input.listenerChatId.trim();
   if (!larkAppId || !meetingId || !listenerChatId) return;
+
+  const meetingNo = normalizeOptionalNonEmptyString(input.meeting.meetingNo, 'meeting.meetingNo');
+  const topic = normalizeOptionalNonEmptyString(input.meeting.topic, 'meeting.topic');
+  const attentionTargetOpenId = normalizeOptionalNonEmptyString(input.attentionTargetOpenId, 'attentionTargetOpenId');
+  const consumerCardMessageId = normalizeOptionalNonEmptyString(input.consumerCardMessageId, 'consumerCardMessageId');
+  const listenerRejoinNonce = normalizeOptionalNonEmptyString(input.listenerRejoinNonce, 'listenerRejoinNonce');
+  const listenerRejoinCardMessageId = normalizeOptionalNonEmptyString(
+    input.listenerRejoinCardMessageId,
+    'listenerRejoinCardMessageId',
+  );
+  const preparationMeetingNo = normalizeOptionalNonEmptyString(input.preparationMeetingNo, 'preparationMeetingNo');
+  const qaAgentAppId = normalizeOptionalNonEmptyString(input.qaAgentAppId, 'qaAgentAppId');
+
+  if (input.consumerMode !== undefined
+    && input.consumerMode !== 'pending'
+    && input.consumerMode !== 'listenOnly'
+    && input.consumerMode !== 'agent') {
+    throw new Error('invalid vc meeting runtime consumerMode');
+  }
+  if (input.consumerClosePhase !== undefined
+    && input.consumerClosePhase !== 'data_closing'
+    && input.consumerClosePhase !== 'finalizing') {
+    throw new Error('invalid vc meeting runtime consumerClosePhase');
+  }
+  if (input.textOutputPolicy !== undefined && !isOutputPolicy(input.textOutputPolicy)) {
+    throw new Error('invalid vc meeting runtime textOutputPolicy');
+  }
+  if (input.voiceOutputPolicy !== undefined && !isOutputPolicy(input.voiceOutputPolicy)) {
+    throw new Error('invalid vc meeting runtime voiceOutputPolicy');
+  }
+  if (input.qaMode !== undefined && input.qaMode !== 'auto' && input.qaMode !== 'off') {
+    throw new Error('invalid vc meeting runtime qaMode');
+  }
+  if (input.syncIntervalMs !== undefined
+    && (typeof input.syncIntervalMs !== 'number'
+      || !Number.isFinite(input.syncIntervalMs)
+      || input.syncIntervalMs <= 0)) {
+    throw new Error('invalid vc meeting runtime syncIntervalMs');
+  }
+  if (input.consumerFinalizationDeadlineAt !== undefined) {
+    assertValidTimestamp(input.consumerFinalizationDeadlineAt, 'consumerFinalizationDeadlineAt');
+  }
+  if (input.consumerCloseResolutionDeadlineAt !== undefined) {
+    assertValidTimestamp(input.consumerCloseResolutionDeadlineAt, 'consumerCloseResolutionDeadlineAt');
+  }
+  if (input.consumerSelectionExpiresAt !== undefined) {
+    assertValidTimestamp(input.consumerSelectionExpiresAt, 'consumerSelectionExpiresAt');
+  }
+  if (input.listenerPresenceChangedAtMs !== undefined) {
+    assertValidTimestamp(input.listenerPresenceChangedAtMs, 'listenerPresenceChangedAtMs');
+  }
+  if (input.listenerPresenceGeneration !== undefined
+    && (typeof input.listenerPresenceGeneration !== 'number'
+      || !Number.isInteger(input.listenerPresenceGeneration)
+      || input.listenerPresenceGeneration < 0)) {
+    throw new Error('invalid vc meeting runtime listenerPresenceGeneration');
+  }
+  if (input.listenerPresenceStale !== undefined && typeof input.listenerPresenceStale !== 'boolean') {
+    throw new Error('invalid vc meeting runtime listenerPresenceStale');
+  }
+  if (input.listenerChatCreatedForMeeting !== undefined
+    && typeof input.listenerChatCreatedForMeeting !== 'boolean') {
+    throw new Error('invalid vc meeting runtime listenerChatCreatedForMeeting');
+  }
+  if (input.inviterManagers !== undefined
+    && (!Array.isArray(input.inviterManagers) || !input.inviterManagers.every(isVcMeetingInviterGrant))) {
+    throw new Error('invalid vc meeting runtime inviterManagers');
+  }
+  if (input.temporaryInstructionOpenIds !== undefined && !Array.isArray(input.temporaryInstructionOpenIds)) {
+    throw new Error('invalid vc meeting runtime temporaryInstructionOpenIds');
+  }
+  if (input.temporaryInstructionUnionIds !== undefined && !Array.isArray(input.temporaryInstructionUnionIds)) {
+    throw new Error('invalid vc meeting runtime temporaryInstructionUnionIds');
+  }
+  if (input.qaRecentOutputHashes !== undefined && !Array.isArray(input.qaRecentOutputHashes)) {
+    throw new Error('invalid vc meeting runtime qaRecentOutputHashes');
+  }
+
+  let selectedAgents: VcMeetingRuntimeSelectedAgent[];
+  if (input.selectedAgents !== undefined) {
+    const normalized = normalizeSelectedAgents(input.selectedAgents);
+    if (!normalized.ok) throw new Error('invalid vc meeting runtime selectedAgents');
+    selectedAgents = normalized.agents;
+  } else {
+    const legacy = legacySelectedAgent({
+      selectedAgentAppId: input.selectedAgentAppId,
+      selectedAgentLabel: input.selectedAgentLabel,
+      consumerPaused: input.consumerPaused,
+    });
+    selectedAgents = legacy ? [legacy] : [];
+  }
+
   const fp = filePath(dataDir);
+  assertSafeRegularStorePath(fp, 'vc meeting runtime session store', { verifyStat: false });
   ensureLockParent(fp);
   withFileLockSync(fp, () => {
     const store = readStore(dataDir);
     const key = sessionKey(larkAppId, meetingId);
-    const prior = store[key];
-    let selectedAgents: VcMeetingRuntimeSelectedAgent[];
-    if (input.selectedAgents !== undefined) {
-      const normalized = normalizeSelectedAgents(input.selectedAgents);
-      if (!normalized.ok) throw new Error('invalid vc meeting runtime selectedAgents');
-      selectedAgents = normalized.agents;
-    } else {
-      const legacy = legacySelectedAgent({
-        selectedAgentAppId: input.selectedAgentAppId,
-        selectedAgentLabel: input.selectedAgentLabel,
-        consumerPaused: input.consumerPaused,
-      });
-      selectedAgents = legacy ? [legacy] : [];
-    }
+    const prior = hasOwnField(store, key) ? store[key] : undefined;
     const singularAliases = singularSelectionAliases(selectedAgents);
-    store[key] = {
+
+    // Fencing guard: listenerPresenceGeneration must never regress, and an older
+    // or generation-less write must never erase an existing higher-generation fence.
+    const priorGen = prior?.listenerPresenceGeneration;
+    const inputGen = input.listenerPresenceGeneration;
+    let resolvedPresenceStale = input.listenerPresenceStale === true ? true : undefined;
+    let resolvedPresenceChangedAtMs = input.listenerPresenceChangedAtMs;
+    let resolvedPresenceGeneration = inputGen;
+    let resolvedRejoinNonce = listenerRejoinNonce;
+    let resolvedRejoinCardMessageId = listenerRejoinCardMessageId;
+    if (priorGen !== undefined) {
+      if (inputGen === undefined || inputGen < priorGen) {
+        resolvedPresenceStale = prior?.listenerPresenceStale === true ? true : undefined;
+        resolvedPresenceChangedAtMs = prior?.listenerPresenceChangedAtMs;
+        resolvedPresenceGeneration = priorGen;
+        resolvedRejoinNonce = prior?.listenerRejoinNonce;
+        resolvedRejoinCardMessageId = prior?.listenerRejoinCardMessageId;
+      } else if (inputGen === priorGen && prior?.listenerPresenceStale === true && input.listenerPresenceStale !== true) {
+        resolvedPresenceStale = true;
+        resolvedPresenceChangedAtMs = resolvedPresenceChangedAtMs ?? prior.listenerPresenceChangedAtMs;
+        resolvedRejoinNonce = resolvedRejoinNonce ?? prior.listenerRejoinNonce;
+        resolvedRejoinCardMessageId = resolvedRejoinCardMessageId ?? prior.listenerRejoinCardMessageId;
+      }
+    }
+
+    // Hard-stop close resolution deadline must never be extended across writes/restarts.
+    let resolvedCloseResolutionDeadlineAt = input.consumerCloseResolutionDeadlineAt;
+    if (prior?.consumerCloseResolutionDeadlineAt !== undefined) {
+      if (resolvedCloseResolutionDeadlineAt !== undefined) {
+        resolvedCloseResolutionDeadlineAt = Math.min(
+          prior.consumerCloseResolutionDeadlineAt,
+          resolvedCloseResolutionDeadlineAt,
+        );
+      } else if (input.consumerClosePhase !== undefined) {
+        resolvedCloseResolutionDeadlineAt = prior.consumerCloseResolutionDeadlineAt;
+      }
+    }
+
+    const candidate: VcMeetingRuntimeSessionRecord = {
       schemaVersion: RUNTIME_SCHEMA_VERSION,
       larkAppId,
       meeting: {
         id: meetingId,
-        ...(input.meeting.meetingNo ? { meetingNo: input.meeting.meetingNo } : {}),
-        ...(input.meeting.topic ? { topic: input.meeting.topic } : {}),
+        ...(meetingNo ? { meetingNo } : {}),
+        ...(topic ? { topic } : {}),
       },
       listenerChatId,
       ...((prior ? prior.listenerPolicy : input.listenerPolicy) !== undefined
         ? { listenerPolicy: resolveVcMeetingListenerPolicy(prior ? prior.listenerPolicy : input.listenerPolicy) } : {}),
       ...(input.inviterManagers ? { inviterManagers: input.inviterManagers.map(g => ({ ...g })) } : {}),
       ...(input.listenerChatCreatedForMeeting === true ? { listenerChatCreatedForMeeting: true } : {}),
-      ...(input.attentionTargetOpenId ? { attentionTargetOpenId: input.attentionTargetOpenId } : {}),
+      ...(attentionTargetOpenId ? { attentionTargetOpenId } : {}),
       ...(input.consumerMode ? { consumerMode: input.consumerMode } : {}),
       selectedAgents,
       ...singularAliases,
@@ -955,24 +1370,24 @@ export function recordVcMeetingRuntimeSession(
       ...(input.consumerFinalizationDeadlineAt !== undefined
         ? { consumerFinalizationDeadlineAt: input.consumerFinalizationDeadlineAt }
         : {}),
-      ...(input.consumerCloseResolutionDeadlineAt !== undefined
-        ? { consumerCloseResolutionDeadlineAt: input.consumerCloseResolutionDeadlineAt }
+      ...(resolvedCloseResolutionDeadlineAt !== undefined
+        ? { consumerCloseResolutionDeadlineAt: resolvedCloseResolutionDeadlineAt }
         : {}),
       ...(input.textOutputPolicy ? { textOutputPolicy: input.textOutputPolicy } : {}),
       ...(input.voiceOutputPolicy ? { voiceOutputPolicy: input.voiceOutputPolicy } : {}),
       ...(input.syncIntervalMs !== undefined ? { syncIntervalMs: input.syncIntervalMs } : {}),
       ...(input.consumerSelectionExpiresAt !== undefined ? { consumerSelectionExpiresAt: input.consumerSelectionExpiresAt } : {}),
-      ...(input.consumerCardMessageId ? { consumerCardMessageId: input.consumerCardMessageId } : {}),
-      ...(input.listenerPresenceStale === true ? { listenerPresenceStale: true } : {}),
-      ...(input.listenerPresenceChangedAtMs !== undefined
-        ? { listenerPresenceChangedAtMs: input.listenerPresenceChangedAtMs }
+      ...(consumerCardMessageId ? { consumerCardMessageId } : {}),
+      ...(resolvedPresenceStale === true ? { listenerPresenceStale: true } : {}),
+      ...(resolvedPresenceChangedAtMs !== undefined
+        ? { listenerPresenceChangedAtMs: resolvedPresenceChangedAtMs }
         : {}),
-      ...(input.listenerPresenceGeneration !== undefined
-        ? { listenerPresenceGeneration: input.listenerPresenceGeneration }
+      ...(resolvedPresenceGeneration !== undefined
+        ? { listenerPresenceGeneration: resolvedPresenceGeneration }
         : {}),
-      ...(input.listenerRejoinNonce ? { listenerRejoinNonce: input.listenerRejoinNonce } : {}),
-      ...(input.listenerRejoinCardMessageId
-        ? { listenerRejoinCardMessageId: input.listenerRejoinCardMessageId }
+      ...(resolvedRejoinNonce ? { listenerRejoinNonce: resolvedRejoinNonce } : {}),
+      ...(resolvedRejoinCardMessageId
+        ? { listenerRejoinCardMessageId: resolvedRejoinCardMessageId }
         : {}),
       ...(input.temporaryInstructionOpenIds !== undefined
         ? { temporaryInstructionOpenIds: normalizeIdList(input.temporaryInstructionOpenIds) }
@@ -980,16 +1395,21 @@ export function recordVcMeetingRuntimeSession(
       ...(input.temporaryInstructionUnionIds !== undefined
         ? { temporaryInstructionUnionIds: normalizeIdList(input.temporaryInstructionUnionIds) }
         : {}),
-      ...(input.preparationMeetingNo ? { preparationMeetingNo: input.preparationMeetingNo } : {}),
+      ...(preparationMeetingNo ? { preparationMeetingNo } : {}),
       ...(input.qaMode ? { qaMode: input.qaMode } : {}),
-      ...(input.qaAgentAppId ? { qaAgentAppId: input.qaAgentAppId } : {}),
+      ...(qaAgentAppId ? { qaAgentAppId } : {}),
       ...(input.qaRecentOutputHashes !== undefined
         ? { qaRecentOutputHashes: normalizeIdList(input.qaRecentOutputHashes).slice(-20) }
         : {}),
       createdAt: prior?.createdAt ?? now,
       updatedAt: now,
-      expiresAt: now + DEFAULT_TTL_MS,
+      expiresAt,
     };
+    const verified = normalizeRecord(candidate);
+    if (!verified) {
+      throw new Error('invalid vc meeting runtime session record');
+    }
+    store[key] = verified;
     writeStore(dataDir, store);
   });
 }
@@ -1000,11 +1420,18 @@ export function removeVcMeetingRuntimeSession(
   meetingId: string,
 ): void {
   const fp = filePath(dataDir);
+  if (!assertSafeRegularStorePath(fp, 'vc meeting runtime session store')) {
+    assertNoQuarantinedEvidence(fp, 'runtime session');
+    return;
+  }
+  const normalizedLarkAppId = larkAppId.trim();
+  const normalizedMeetingId = meetingId.trim();
+  if (!normalizedLarkAppId || !normalizedMeetingId) return;
   ensureLockParent(fp);
   withFileLockSync(fp, () => {
     const store = readStore(dataDir);
-    const key = sessionKey(larkAppId, meetingId);
-    if (!store[key]) return;
+    const key = sessionKey(normalizedLarkAppId, normalizedMeetingId);
+    if (!hasOwnField(store, key)) return;
     delete store[key];
     writeStore(dataDir, store);
   });
@@ -1016,10 +1443,17 @@ export function recordVcMeetingEndedTombstone(
   now = Date.now(),
   ttlMs = DEFAULT_ENDED_TOMBSTONE_TTL_MS,
 ): void {
+  assertValidTimestamp(now, 'now');
+  assertValidTtl(ttlMs);
+  const expiresAt = now + ttlMs;
+  if (!Number.isFinite(expiresAt)) {
+    throw new Error('invalid vc meeting ended tombstone expiresAt');
+  }
   const larkAppId = input.larkAppId.trim();
   const meetingId = input.meetingId.trim();
   if (!larkAppId || !meetingId) return;
   const fp = endedTombstoneFilePath(dataDir);
+  assertSafeRegularStorePath(fp, 'vc meeting ended tombstone store', { verifyStat: false });
   ensureLockParent(fp);
   withFileLockSync(fp, () => {
     const store = readEndedTombstoneStore(dataDir);
@@ -1028,7 +1462,7 @@ export function recordVcMeetingEndedTombstone(
       larkAppId,
       meetingId,
       endedAt: now,
-      expiresAt: now + ttlMs,
+      expiresAt,
     };
     for (const [itemKey, record] of Object.entries(store)) {
       if (record.expiresAt <= now) delete store[itemKey];
@@ -1043,12 +1477,13 @@ export function hasVcMeetingEndedTombstone(
   meetingId: string,
   now = Date.now(),
 ): boolean {
+  assertValidTimestamp(now, 'now');
   const normalizedLarkAppId = larkAppId.trim();
   const normalizedMeetingId = meetingId.trim();
   if (!normalizedLarkAppId || !normalizedMeetingId) return false;
   const key = sessionKey(normalizedLarkAppId, normalizedMeetingId);
   const store = readEndedTombstoneStoreForAccess(dataDir);
-  const record = store[key];
+  const record = hasOwnField(store, key) ? store[key] : undefined;
   if (!record) return false;
   if (record.expiresAt > now) return true;
 
@@ -1056,10 +1491,14 @@ export function hasVcMeetingEndedTombstone(
   // so we cannot delete a concurrently refreshed tombstone or overwrite a
   // different daemon's newly appended meeting record.
   const fp = endedTombstoneFilePath(dataDir);
+  if (!assertSafeRegularStorePath(fp, 'vc meeting ended tombstone store')) {
+    assertNoQuarantinedEvidence(fp, 'ended tombstone');
+    return false;
+  }
   ensureLockParent(fp);
   return withFileLockSync(fp, () => {
     const currentStore = readEndedTombstoneStore(dataDir);
-    const current = currentStore[key];
+    const current = hasOwnField(currentStore, key) ? currentStore[key] : undefined;
     if (!current) return false;
     if (current.expiresAt > now) return true;
     delete currentStore[key];
