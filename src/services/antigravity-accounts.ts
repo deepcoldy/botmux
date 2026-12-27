@@ -674,6 +674,13 @@ function assertLiveTokenTargetRegularOrMissing(targetPath: string): void {
 
 function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
   const diskRaw = normalizeLiveTokenForSlot(paths, rawJson);
+  // The unified-slot stamp (and JSON re-serialization) can grow the bytes past
+  // the source/vault cap. Re-check the normalized payload BEFORE touching disk
+  // so a written live file is never immediately unreadable by the same
+  // no-follow, size-bounded reader that reconcile/inspect use.
+  if (Buffer.byteLength(diskRaw, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('live antigravity oauth token exceeds maximum allowed size after slot normalization');
+  }
   ensurePrivateDir(dirname(paths.liveTokenPath), { strictVaultDir: false });
   // Never follow or replace a symlink or non-regular file at the live token path.
   assertLiveTokenTargetRegularOrMissing(paths.liveTokenPath);

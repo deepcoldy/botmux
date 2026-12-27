@@ -679,4 +679,52 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       expect(existsSync(unifiedFlagPath)).toBe(true);
     });
   });
+
+  describe('live write/read size symmetry after the unified-slot stamp', () => {
+    const CAP = 1024 * 1024;
+    const unifiedLivePath = (): string => join(cliDir, 'antigravity-oauth-token-unified');
+
+    function writeSizedUnifiedSource(targetBytes: number): string {
+      mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+      const obj = JSON.parse(makeTokenJson({ email: 'big@example.com' })) as Record<string, unknown>;
+      const shell = JSON.stringify({ ...obj, padding: '' });
+      const padding = 'x'.repeat(Math.max(0, targetBytes - Buffer.byteLength(shell)));
+      const raw = JSON.stringify({ ...obj, padding });
+      const sourcePath = join(root, `sized-${targetBytes}.json`);
+      writeFileSync(sourcePath, raw, { mode: 0o600 });
+      return sourcePath;
+    }
+
+    it('rejects a cap-sized token whose stamp would overflow before replacing live', () => {
+      const sourcePath = writeSizedUnifiedSource(CAP);
+      const livePath = unifiedLivePath();
+      expect(() => saveAntigravityAccount('big', {
+        ...storeOpts,
+        liveTokenPath: livePath,
+        sourceTokenPath: sourcePath,
+        activate: true,
+      })).toThrow(/maximum allowed size|超出上限/);
+      // The pre-write rejection must not leave an oversized, unreadable live file.
+      expect(existsSync(livePath)).toBe(false);
+    });
+
+    it('stamps and reads back a near-cap token with headroom', () => {
+      const sourcePath = writeSizedUnifiedSource(CAP - 64);
+      const livePath = unifiedLivePath();
+      saveAntigravityAccount('big', {
+        ...storeOpts,
+        liveTokenPath: livePath,
+        sourceTokenPath: sourcePath,
+        activate: true,
+      });
+      expect(statSync(livePath).size).toBeLessThanOrEqual(CAP);
+      const opts = { ...storeOpts, liveTokenPath: livePath };
+      const inspection = inspectAntigravityAccounts(opts);
+      expect(inspection.liveTokenPresent).toBe(true);
+      expect(inspection.liveTokenMatchesActive).toBe(true);
+      const rec = reconcileActiveAntigravityToken(opts);
+      expect(rec.error).toBeUndefined();
+      expect(rec.restored).toBeUndefined();
+    });
+  });
 });
