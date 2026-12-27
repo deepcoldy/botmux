@@ -351,6 +351,32 @@ describe('FleetSupervisor restart timers, generation atomicity, and start() guar
     expect(current.pid).not.toBe(oldPid);
   });
 
+  it('invalidates an in-flight definition convergence when the next full start removes the member', async () => {
+    const root = tmp();
+    const marker = join(root, 'full-start-remove.log');
+    const v1 = externalSpec('full-start-remove', stayScript(marker, 'v1'), { configHash: 'h1' });
+    const v2 = externalSpec('full-start-remove', stayScript(marker, 'v2'), { configHash: 'h2' });
+    const { sup, statePath } = createSupervisor(root);
+    sup.start([v1]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    mutateFleetState(statePath, cur => {
+      const row = cur.procs.find(p => p.name === v1.name)!;
+      row.status = 'stopped';
+      row.pid = 0;
+      return cur;
+    });
+    expect(sup.start([v2])).toBe(true);
+    // Removing the member in a newer full start supersedes the old convergence,
+    // even though its resolved name is absent from the new spec set.
+    expect(sup.start([])).toBe(true);
+    await delay(150);
+
+    expect(readLines(marker)).toEqual(['v1']);
+    const children = (sup as unknown as { children: Map<string, ChildProcess> }).children;
+    expect(children.has(v1.name)).toBe(false);
+    expect(readFleetState(statePath)!.procs.find(p => p.name === v1.name)?.pid ?? 0).toBe(0);
+  });
+
   it('converges a changed definition in a deferred stagger slot', async () => {
     const root = tmp();
     const marker = join(root, 'stagger-definition.log');
