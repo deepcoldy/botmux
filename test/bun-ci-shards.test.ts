@@ -257,7 +257,7 @@ describe('Bun CI matrix and stable required check', () => {
     expect(checkout.with.ref).toBe('${{ inputs.base_sha || github.event.pull_request.base.sha || github.sha }}');
     const download = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/download-artifact@'));
     const merge = aggregate.steps.find((step: { run?: string }) => step.run?.includes('merge-bun-test-timings'));
-    expect(merge.run).toBe(`node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=${count} --output=artifacts/bun-shard-timings.json`);
+    expect(merge.run).toBe(`node .ci-trusted-scripts/scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=${count} --output=artifacts/bun-shard-timings.json`);
     const upload = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
     expect(upload.with.overwrite).toBe(true);
     // On docs-only or targeted PRs, shards skip full-suite timings so the
