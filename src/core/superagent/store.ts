@@ -10,13 +10,23 @@
  * 复用 `sqlite-compat.ts`（Node 22+ `node:sqlite` 与 Bun `bun:sqlite` 双引擎），
  * 仅在开启 Super-Agent 的 daemon 首次使用时懒创建文件。
  */
-import { chmodSync, mkdirSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+  type Stats,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../services/sqlite-compat.js';
 import {
   SUPERAGENT_LIMITS,
   isTicketActiveStatus,
-  isTicketReusableStatus,
   truncateField,
   type SuperAgentEventStatus,
   type SuperAgentExternalTurn,
@@ -32,6 +42,302 @@ import {
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
 const SCHEMA_VERSION = 12;
+const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+const JOURNAL_SIZE_LIMIT_BYTES = 16_777_216;
+const RECOVER_LOCK_STALE_MS = 30_000;
+const RECOVER_LOCK_WAIT_MS = 5_000;
+const RECOVER_LOCK_RETRY_MS = 25;
+const MAX_SUBSCRIPTION_TICKET_LIMIT = 200;
+const MAX_WORKER_BINDING_CANDIDATE_LIMIT = 200;
+const SQLITE_SIDE_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+export interface SuperAgentStoreOptions {
+  busyTimeoutMs?: number;
+}
+
+class SuperAgentStoreNonRecoverableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SuperAgentStoreNonRecoverableError';
+  }
+}
+
+class SuperAgentStoreCorruptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SuperAgentStoreCorruptError';
+  }
+}
+
+function isInMemoryDbPath(dbPath: string): boolean {
+  return dbPath === ':memory:';
+}
+
+function lstatOptional(filePath: string): Stats | undefined {
+  try {
+    return lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+function assertSafeDbDirectory(dbPath: string): void {
+  const dir = dirname(dbPath);
+  const existing = lstatOptional(dir);
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new SuperAgentStoreNonRecoverableError(
+        `Refusing to open SuperAgent store in symlink directory: ${dir}`,
+      );
+    }
+    if (!existing.isDirectory()) {
+      throw new SuperAgentStoreNonRecoverableError(
+        `Refusing to open SuperAgent store: parent path is not a directory: ${dir}`,
+      );
+    }
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const verified = lstatSync(dir);
+  if (verified.isSymbolicLink() || !verified.isDirectory()) {
+    throw new SuperAgentStoreNonRecoverableError(
+      `Refusing to open SuperAgent store: invalid or symlink parent directory: ${dir}`,
+    );
+  }
+}
+
+function assertSafeSqliteFiles(dbPath: string): void {
+  for (const suffix of SQLITE_SIDE_SUFFIXES) {
+    const filePath = `${dbPath}${suffix}`;
+    const st = lstatOptional(filePath);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      throw new SuperAgentStoreNonRecoverableError(
+        `Refusing to open SuperAgent store: symlink path rejected (${filePath})`,
+      );
+    }
+    if (!st.isFile()) {
+      throw new SuperAgentStoreNonRecoverableError(
+        `Refusing to open SuperAgent store: non-regular file rejected (${filePath})`,
+      );
+    }
+  }
+}
+
+function tightenSqliteFileModes(dbPath: string): void {
+  for (const suffix of SQLITE_SIDE_SUFFIXES) {
+    const filePath = `${dbPath}${suffix}`;
+    const st = lstatOptional(filePath);
+    if (!st) continue;
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new SuperAgentStoreNonRecoverableError(
+        `Refusing to chmod symlink or non-regular SQLite file (${filePath})`,
+      );
+    }
+    try { chmodSync(filePath, 0o600); } catch { /* Windows / 权限不可改时忽略 */ }
+  }
+}
+
+function isConfirmedSqliteCorruption(err: unknown): boolean {
+  if (err instanceof SuperAgentStoreCorruptError) return true;
+  if (err instanceof SuperAgentStoreNonRecoverableError) return false;
+  const record = (err && typeof err === 'object' ? err : {}) as {
+    name?: unknown;
+    code?: unknown;
+    errcode?: unknown;
+    errno?: unknown;
+    errstr?: unknown;
+    message?: unknown;
+  };
+  const code = typeof record.code === 'string' ? record.code : '';
+  const name = typeof record.name === 'string' ? record.name : '';
+  const message = typeof record.message === 'string' ? record.message : String(err ?? '');
+  const errstr = typeof record.errstr === 'string' ? record.errstr : '';
+  const text = `${message} ${errstr}`;
+
+  const nonCorruptCodes = new Set([
+    'EACCES',
+    'EPERM',
+    'EROFS',
+    'ENOSPC',
+    'ENOENT',
+    'EISDIR',
+    'ENOTDIR',
+    'ELOOP',
+    'EMFILE',
+    'ENFILE',
+    'SQLITE_BUSY',
+    'SQLITE_LOCKED',
+    'SQLITE_CANTOPEN',
+    'SQLITE_READONLY',
+    'SQLITE_PERM',
+    'SQLITE_IOERR',
+    'SQLITE_FULL',
+  ]);
+  if (nonCorruptCodes.has(code)) return false;
+
+  const primaryErrcode = typeof record.errcode === 'number' ? record.errcode & 0xff : undefined;
+  const sqliteErrno = name === 'SQLiteError' && typeof record.errno === 'number'
+    ? record.errno & 0xff
+    : undefined;
+  const nonCorruptNumeric = new Set([3, 5, 6, 8, 10, 13, 14]);
+  if (
+    (primaryErrcode !== undefined && nonCorruptNumeric.has(primaryErrcode))
+    || (sqliteErrno !== undefined && nonCorruptNumeric.has(sqliteErrno))
+  ) {
+    return false;
+  }
+  if (/\bSQLITE_BUSY\b|\bSQLITE_LOCKED\b|\bSQLITE_CANTOPEN\b|\bSQLITE_READONLY\b|\bSQLITE_PERM\b|\bSQLITE_IOERR\b|\bSQLITE_FULL\b|database is locked|database is busy|permission denied|unable to open database|attempt to write a readonly database/i.test(text)) {
+    return false;
+  }
+
+  if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB') return true;
+  if (primaryErrcode === 11 || primaryErrcode === 26) return true;
+  if (sqliteErrno === 11 || sqliteErrno === 26) return true;
+  return /\bSQLITE_CORRUPT\b|\bSQLITE_NOTADB\b|file is not a database|database disk image is malformed|database is malformed/i.test(text);
+}
+
+function isSqliteBusyError(err: unknown): boolean {
+  const record = (err && typeof err === 'object' ? err : {}) as {
+    name?: unknown;
+    code?: unknown;
+    errcode?: unknown;
+    errno?: unknown;
+    errstr?: unknown;
+    message?: unknown;
+  };
+  const code = typeof record.code === 'string' ? record.code : '';
+  if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return true;
+  const primaryErrcode = typeof record.errcode === 'number' ? record.errcode & 0xff : undefined;
+  if (primaryErrcode === 5 || primaryErrcode === 6) return true;
+  const sqliteErrno = record.name === 'SQLiteError' && typeof record.errno === 'number'
+    ? record.errno & 0xff
+    : undefined;
+  if (sqliteErrno === 5 || sqliteErrno === 6) return true;
+  const text = `${typeof record.message === 'string' ? record.message : ''} ${typeof record.errstr === 'string' ? record.errstr : ''}`;
+  return /\bSQLITE_BUSY\b|\bSQLITE_LOCKED\b|database is locked|database is busy/i.test(text);
+}
+
+function enableWalModeWithRetry(db: DatabaseSyncLike, busyTimeoutMs: number): void {
+  const deadline = Date.now() + busyTimeoutMs;
+  for (;;) {
+    try {
+      const current = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+      if (current?.journal_mode?.toLowerCase() === 'wal') return;
+      db.exec('PRAGMA journal_mode = WAL;');
+      return;
+    } catch (err) {
+      if (!isSqliteBusyError(err) || Date.now() >= deadline) throw err;
+      sleepSyncMs(10 + (process.pid % 15));
+    }
+  }
+}
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+}
+
+function pickQuarantinePath(filePath: string, stamp: string): string {
+  const base = `${filePath}.corrupt-${stamp}`;
+  if (!lstatOptional(base)) return base;
+  for (let i = 1; i <= 1000; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!lstatOptional(candidate)) return candidate;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+function withRecoveryLock<T>(dbPath: string, fn: () => T): T {
+  const lockPath = `${dbPath}.recover.lock`;
+  const openFlags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR
+    | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+  const deadline = Date.now() + RECOVER_LOCK_WAIT_MS;
+  let lockIdentity: { dev: number; ino: number } | undefined;
+
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, openFlags, 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      const acquired = lstatOptional(lockPath);
+      if (acquired && !acquired.isSymbolicLink() && acquired.isFile()) {
+        lockIdentity = { dev: acquired.dev, ino: acquired.ino };
+      }
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ELOOP') {
+        throw new SuperAgentStoreNonRecoverableError(`Refusing symlink recovery lock: ${lockPath}`);
+      }
+      if (code !== 'EEXIST') throw err;
+
+      const existing = lstatOptional(lockPath);
+      if (!existing) continue;
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        throw new SuperAgentStoreNonRecoverableError(
+          `Refusing non-regular or symlink recovery lock: ${lockPath}`,
+        );
+      }
+      if (Date.now() - existing.mtimeMs >= RECOVER_LOCK_STALE_MS) {
+        const recheck = lstatOptional(lockPath);
+        if (
+          recheck
+          && !recheck.isSymbolicLink()
+          && recheck.isFile()
+          && recheck.dev === existing.dev
+          && recheck.ino === existing.ino
+        ) {
+          try {
+            unlinkSync(lockPath);
+          } catch (unlinkErr) {
+            if ((unlinkErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw unlinkErr;
+          }
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new SuperAgentStoreNonRecoverableError(
+          `Timed out waiting for SuperAgent store recovery lock: ${lockPath}`,
+        );
+      }
+      sleepSyncMs(RECOVER_LOCK_RETRY_MS);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    const current = lstatOptional(lockPath);
+    if (
+      current
+      && !current.isSymbolicLink()
+      && current.isFile()
+      && (!lockIdentity || (current.dev === lockIdentity.dev && current.ino === lockIdentity.ino))
+    ) {
+      try { unlinkSync(lockPath); } catch { /* ignore */ }
+    }
+  }
+}
+
+function runInTxOn<T>(
+  db: DatabaseSyncLike,
+  fn: () => T,
+  shouldCommit: (result: T) => boolean = () => true,
+): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec(shouldCommit(result) ? 'COMMIT' : 'ROLLBACK');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
+}
 
 export interface SuperAgentRouterState {
   routerAppId: string;
@@ -391,24 +697,141 @@ export class SuperAgentStore {
   private readonly db: DatabaseSyncLike;
   private closed = false;
 
-  constructor(dbPath: string) {
-    mkdirSync(dirname(dbPath), { recursive: true });
-    this.db = openDatabaseSyncOrThrow(dbPath);
-    try { chmodSync(dbPath, 0o600); } catch { /* Windows / 权限不可改时忽略 */ }
-    this.initSchema();
+  constructor(dbPath: string, opts?: SuperAgentStoreOptions) {
+    const rawBusy = opts?.busyTimeoutMs;
+    const busyTimeoutMs = typeof rawBusy === 'number' && Number.isFinite(rawBusy) && rawBusy >= 0
+      ? Math.floor(rawBusy)
+      : DEFAULT_BUSY_TIMEOUT_MS;
+    const isMemory = isInMemoryDbPath(dbPath);
+    if (!isMemory) {
+      assertSafeDbDirectory(dbPath);
+      assertSafeSqliteFiles(dbPath);
+    }
+    this.db = this.openOrRecoverDatabase(dbPath, isMemory, busyTimeoutMs);
   }
 
-  private initSchema(): void {
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
+  private openOrRecoverDatabase(dbPath: string, isMemory: boolean, busyTimeoutMs: number): DatabaseSyncLike {
+    const preOpenStat = !isMemory ? lstatOptional(dbPath) : undefined;
+    try {
+      return this.openAndInitDatabase(dbPath, isMemory, busyTimeoutMs);
+    } catch (err) {
+      if (isMemory) {
+        throw err;
+      }
+      if (!isConfirmedSqliteCorruption(err)) {
+        // 并发恢复窗口下，对端可能在当前进程打开坏库后立刻原子 rename 隔离该 inode，
+        // 导致 macOS 等平台抛出 SQLITE_IOERR_VNODE；仅当确认目标路径 inode 已变化时
+        // 才在恢复锁后重开新库，绝不借此触发二次隔离，也不吞掉真实 I/O 或锁错误。
+        if (
+          !(err instanceof SuperAgentStoreNonRecoverableError)
+          && preOpenStat
+          && !preOpenStat.isSymbolicLink()
+          && preOpenStat.isFile()
+        ) {
+          const currentStat = lstatOptional(dbPath);
+          const replacedUnderfoot = !currentStat
+            || currentStat.dev !== preOpenStat.dev
+            || currentStat.ino !== preOpenStat.ino;
+          if (replacedUnderfoot) {
+            return withRecoveryLock(dbPath, () => {
+              assertSafeDbDirectory(dbPath);
+              assertSafeSqliteFiles(dbPath);
+              return this.openAndInitDatabase(dbPath, false, busyTimeoutMs);
+            });
+          }
+        }
+        throw err;
+      }
+      const preLockStat = lstatOptional(dbPath);
+      if (!preLockStat) {
+        return withRecoveryLock(dbPath, () => {
+          assertSafeDbDirectory(dbPath);
+          assertSafeSqliteFiles(dbPath);
+          return this.openAndInitDatabase(dbPath, false, busyTimeoutMs);
+        });
+      }
+      if (preLockStat.isSymbolicLink() || !preLockStat.isFile()) {
+        throw new SuperAgentStoreNonRecoverableError(
+          `Refusing to quarantine non-regular or symlink SQLite file: ${dbPath}`,
+        );
+      }
+      const corruptIdentity = { dev: preLockStat.dev, ino: preLockStat.ino };
+
+      return withRecoveryLock(dbPath, () => {
+        assertSafeDbDirectory(dbPath);
+        assertSafeSqliteFiles(dbPath);
+        const lockedStat = lstatOptional(dbPath);
+        if (lockedStat) {
+          if (lockedStat.isSymbolicLink() || !lockedStat.isFile()) {
+            throw new SuperAgentStoreNonRecoverableError(
+              `Refusing to quarantine non-regular or symlink SQLite file: ${dbPath}`,
+            );
+          }
+          if (lockedStat.dev === corruptIdentity.dev && lockedStat.ino === corruptIdentity.ino) {
+            const stamp = `${Date.now()}-${process.pid}`;
+            for (const suffix of SQLITE_SIDE_SUFFIXES) {
+              const file = `${dbPath}${suffix}`;
+              const st = lstatOptional(file);
+              if (!st) continue;
+              if (st.isSymbolicLink() || !st.isFile()) {
+                throw new SuperAgentStoreNonRecoverableError(
+                  `Refusing to quarantine non-regular or symlink SQLite sidecar: ${file}`,
+                );
+              }
+              renameSync(file, pickQuarantinePath(file, stamp));
+            }
+          }
+        }
+        return this.openAndInitDatabase(dbPath, false, busyTimeoutMs);
+      });
+    }
+  }
+
+  private openAndInitDatabase(dbPath: string, isMemory: boolean, busyTimeoutMs: number): DatabaseSyncLike {
+    const db = openDatabaseSyncOrThrow(dbPath);
+    try {
+      this.initSchema(db, isMemory, busyTimeoutMs);
+      if (!isMemory) {
+        tightenSqliteFileModes(dbPath);
+      }
+      return db;
+    } catch (err) {
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  private initSchema(db: DatabaseSyncLike, isMemory: boolean, busyTimeoutMs: number): void {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+    if (!isMemory) {
+      const checkRows = db.prepare('PRAGMA quick_check(1)').all() as Array<Record<string, unknown>>;
+      const checkVal = checkRows.length === 1 ? Object.values(checkRows[0] ?? {})[0] : undefined;
+      if (checkRows.length !== 1 || checkVal !== 'ok') {
+        const detail = checkRows.map(r => Object.values(r).map(String).join(' ')).join('; ') || 'empty result';
+        throw new SuperAgentStoreCorruptError(`PRAGMA quick_check(1) failed: ${detail}`);
+      }
+    }
+    enableWalModeWithRetry(db, busyTimeoutMs);
+    db.exec(`
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
+      PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES};
     `);
-    const versionRow = this.db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
-    const version = Number(versionRow?.user_version ?? 0);
-    if (version === 0) {
-      this.db.exec(`
+    runInTxOn(db, () => {
+      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+      const version = Number(versionRow?.user_version ?? 0);
+      if (!Number.isInteger(version) || version < 0) {
+        throw new SuperAgentStoreNonRecoverableError(
+          `Invalid SuperAgent store schema version: ${String(versionRow?.user_version)}`,
+        );
+      }
+      if (version > SCHEMA_VERSION) {
+        throw new SuperAgentStoreNonRecoverableError(
+          `SuperAgent store schema version ${version} is newer than supported version ${SCHEMA_VERSION}; refusing downgrade open`,
+        );
+      }
+      if (version === 0) {
+        db.exec(`
         CREATE TABLE IF NOT EXISTS sa_ticket_seq (
           router_app_id TEXT PRIMARY KEY,
           next_seq INTEGER NOT NULL
@@ -443,6 +866,8 @@ export class SuperAgentStore {
           ON sa_tickets (router_app_id, status, last_routed_at DESC);
         CREATE INDEX IF NOT EXISTS idx_sa_tickets_worker_thread
           ON sa_tickets (worker_app_id, worker_chat_id, worker_thread_root);
+        CREATE INDEX IF NOT EXISTS idx_sa_tickets_worker_session
+          ON sa_tickets (worker_app_id, worker_session_id);
 
         CREATE TABLE IF NOT EXISTS sa_subscriptions (
           sub_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -573,191 +998,197 @@ export class SuperAgentStore {
 
         PRAGMA user_version = ${SCHEMA_VERSION};
       `);
-    } else if (version < SCHEMA_VERSION) {
-      if (version < 2) {
-        const cols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
-        if (!cols.some(c => c.name === 'worker_thread_id')) {
-          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN worker_thread_id TEXT;');
+      } else if (version < SCHEMA_VERSION) {
+        if (version < 2) {
+          const cols = db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+          if (!cols.some(c => c.name === 'worker_thread_id')) {
+            db.exec('ALTER TABLE sa_tickets ADD COLUMN worker_thread_id TEXT;');
+          }
         }
-      }
-      if (version < 3) {
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS sa_router_state (
-            router_app_id TEXT PRIMARY KEY,
-            home_chat_id TEXT,
-            last_origin_chat_id TEXT,
-            last_origin_message_id TEXT,
-            updated_at INTEGER NOT NULL
+        if (version < 3) {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS sa_router_state (
+              router_app_id TEXT PRIMARY KEY,
+              home_chat_id TEXT,
+              last_origin_chat_id TEXT,
+              last_origin_message_id TEXT,
+              updated_at INTEGER NOT NULL
+            );
+          `);
+        }
+        if (version < 4) {
+          const cols = db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+          if (!cols.some(c => c.name === 'source_preview')) {
+            db.exec('ALTER TABLE sa_routing_events ADD COLUMN source_preview TEXT;');
+          }
+        }
+        if (version < 5) {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS sa_external_turns (
+              request_id TEXT PRIMARY KEY,
+              router_app_id TEXT NOT NULL,
+              external_chat_id TEXT NOT NULL,
+              external_thread_id TEXT NOT NULL,
+              external_message_id TEXT,
+              ticket_id TEXT,
+              path TEXT NOT NULL,
+              status TEXT NOT NULL,
+              reply_text TEXT,
+              error TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sa_ext_turns_ticket
+              ON sa_external_turns (router_app_id, ticket_id, status, created_at DESC);
+          `);
+        }
+        if (version < 6) {
+          const ticketCols = db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+          if (!ticketCols.some(c => c.name === 'handback_count')) {
+            db.exec('ALTER TABLE sa_tickets ADD COLUMN handback_count INTEGER NOT NULL DEFAULT 0;');
+          }
+          const eventCols = db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+          if (!eventCols.some(c => c.name === 'recovery_payload')) {
+            db.exec('ALTER TABLE sa_routing_events ADD COLUMN recovery_payload TEXT;');
+          }
+          if (!eventCols.some(c => c.name === 'delivered_ticket_ids')) {
+            db.exec('ALTER TABLE sa_routing_events ADD COLUMN delivered_ticket_ids TEXT;');
+          }
+          const externalCols = db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
+          if (!externalCols.some(c => c.name === 'delivery_state')) {
+            // 升级前的 pending 无法区分是否已交接，保守按 accepted 处理，绝不自动重放旧任务。
+            db.exec("ALTER TABLE sa_external_turns ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'accepted';");
+          }
+          if (!externalCols.some(c => c.name === 'delivery_attempts')) {
+            db.exec('ALTER TABLE sa_external_turns ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 1;');
+          }
+          if (!externalCols.some(c => c.name === 'request_payload')) {
+            db.exec('ALTER TABLE sa_external_turns ADD COLUMN request_payload TEXT;');
+          }
+        }
+        if (version < 7) {
+          const externalCols = db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
+          if (!externalCols.some(c => c.name === 'client_request_id')) {
+            db.exec('ALTER TABLE sa_external_turns ADD COLUMN client_request_id TEXT;');
+          }
+          if (!externalCols.some(c => c.name === 'worker_turn_id')) {
+            db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_turn_id TEXT;');
+          }
+          db.exec(`
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sa_ext_turns_client_request
+            ON sa_external_turns (router_app_id, client_request_id) WHERE client_request_id IS NOT NULL;
+          `);
+        }
+        if (version < 8) {
+          const eventCols = db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+          if (!eventCols.some(c => c.name === 'lease_owner')) {
+            db.exec('ALTER TABLE sa_routing_events ADD COLUMN lease_owner TEXT;');
+          }
+          if (!eventCols.some(c => c.name === 'lease_attempt')) {
+            db.exec('ALTER TABLE sa_routing_events ADD COLUMN lease_attempt INTEGER NOT NULL DEFAULT 0;');
+          }
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS sa_relay_receipts (
+              router_app_id TEXT NOT NULL,
+              session_id TEXT NOT NULL,
+              turn_id TEXT NOT NULL,
+              ticket_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              global_message_id TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              PRIMARY KEY (router_app_id, session_id, turn_id)
+            );
+          `);
+        }
+        if (version < 9) {
+          const ticketCols = db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+          if (!ticketCols.some(c => c.name === 'active_worker_generation')) {
+            db.exec('ALTER TABLE sa_tickets ADD COLUMN active_worker_generation INTEGER NOT NULL DEFAULT 0;');
+          }
+          if (!ticketCols.some(c => c.name === 'active_worker_turn_id')) {
+            db.exec('ALTER TABLE sa_tickets ADD COLUMN active_worker_turn_id TEXT;');
+          }
+          if (!ticketCols.some(c => c.name === 'completed_worker_generation')) {
+            db.exec('ALTER TABLE sa_tickets ADD COLUMN completed_worker_generation INTEGER;');
+          }
+          const eventCols = db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+          if (!eventCols.some(c => c.name === 'worker_turns')) {
+            db.exec('ALTER TABLE sa_routing_events ADD COLUMN worker_turns TEXT;');
+          }
+          const externalCols = db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
+          if (!externalCols.some(c => c.name === 'worker_generation')) {
+            db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_generation INTEGER;');
+          }
+        }
+        if (version < 10) {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS sa_internal_completions (
+              router_app_id TEXT NOT NULL,
+              turn_id TEXT NOT NULL,
+              ticket_id TEXT NOT NULL,
+              origin_chat_id TEXT NOT NULL,
+              target_chat_id TEXT NOT NULL,
+              prompt TEXT NOT NULL,
+              status TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              last_error TEXT,
+              stale INTEGER NOT NULL DEFAULT 0,
+              owner_open_id TEXT,
+              session_title TEXT,
+              worker_session_id TEXT,
+              worker_turn_id TEXT,
+              receipt_kind TEXT,
+              notified_at INTEGER,
+              next_attempt_at INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY (router_app_id, turn_id)
+            );
+          `);
+        }
+        if (version < 11) {
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS sa_failure_notices (
+              router_app_id TEXT NOT NULL,
+              notice_key TEXT NOT NULL,
+              content TEXT NOT NULL,
+              status TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              last_error TEXT,
+              next_attempt_at INTEGER NOT NULL,
+              claimed_at INTEGER,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY (router_app_id, notice_key)
+            );
+          `);
+        }
+        if (version < 12) {
+          const completionCols = db.prepare('PRAGMA table_info(sa_internal_completions)').all() as Array<{ name?: string }>;
+          if (!completionCols.some(c => c.name === 'corrective')) {
+            db.exec('ALTER TABLE sa_internal_completions ADD COLUMN corrective INTEGER NOT NULL DEFAULT 0;');
+          }
+        }
+        db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_sa_tickets_worker_session
+            ON sa_tickets (worker_app_id, worker_session_id);
+          PRAGMA user_version = ${SCHEMA_VERSION};
+        `);
+      } else {
+        const hasWorkerSessionIdx = db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_sa_tickets_worker_session'")
+          .get();
+        if (!hasWorkerSessionIdx) {
+          db.exec(
+            'CREATE INDEX IF NOT EXISTS idx_sa_tickets_worker_session ON sa_tickets (worker_app_id, worker_session_id);',
           );
-        `);
-      }
-      if (version < 4) {
-        const cols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
-        if (!cols.some(c => c.name === 'source_preview')) {
-          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN source_preview TEXT;');
         }
       }
-      if (version < 5) {
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS sa_external_turns (
-            request_id TEXT PRIMARY KEY,
-            router_app_id TEXT NOT NULL,
-            external_chat_id TEXT NOT NULL,
-            external_thread_id TEXT NOT NULL,
-            external_message_id TEXT,
-            ticket_id TEXT,
-            path TEXT NOT NULL,
-            status TEXT NOT NULL,
-            reply_text TEXT,
-            error TEXT,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-          );
-          CREATE INDEX IF NOT EXISTS idx_sa_ext_turns_ticket
-            ON sa_external_turns (router_app_id, ticket_id, status, created_at DESC);
-        `);
-      }
-      if (version < 6) {
-        const ticketCols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
-        if (!ticketCols.some(c => c.name === 'handback_count')) {
-          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN handback_count INTEGER NOT NULL DEFAULT 0;');
-        }
-        const eventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
-        if (!eventCols.some(c => c.name === 'recovery_payload')) {
-          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN recovery_payload TEXT;');
-        }
-        if (!eventCols.some(c => c.name === 'delivered_ticket_ids')) {
-          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN delivered_ticket_ids TEXT;');
-        }
-        const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
-        if (!externalCols.some(c => c.name === 'delivery_state')) {
-          // 升级前的 pending 无法区分是否已交接，保守按 accepted 处理，绝不自动重放旧任务。
-          this.db.exec("ALTER TABLE sa_external_turns ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'accepted';");
-        }
-        if (!externalCols.some(c => c.name === 'delivery_attempts')) {
-          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 1;');
-        }
-        if (!externalCols.some(c => c.name === 'request_payload')) {
-          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN request_payload TEXT;');
-        }
-      }
-      if (version < 7) {
-        const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
-        if (!externalCols.some(c => c.name === 'client_request_id')) {
-          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN client_request_id TEXT;');
-        }
-        if (!externalCols.some(c => c.name === 'worker_turn_id')) {
-          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_turn_id TEXT;');
-        }
-        this.db.exec(`
-          CREATE UNIQUE INDEX IF NOT EXISTS idx_sa_ext_turns_client_request
-          ON sa_external_turns (router_app_id, client_request_id) WHERE client_request_id IS NOT NULL;
-        `);
-      }
-      if (version < 8) {
-        const eventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
-        if (!eventCols.some(c => c.name === 'lease_owner')) {
-          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN lease_owner TEXT;');
-        }
-        if (!eventCols.some(c => c.name === 'lease_attempt')) {
-          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN lease_attempt INTEGER NOT NULL DEFAULT 0;');
-        }
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS sa_relay_receipts (
-            router_app_id TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            turn_id TEXT NOT NULL,
-            ticket_id TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            global_message_id TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            PRIMARY KEY (router_app_id, session_id, turn_id)
-          );
-        `);
-      }
-      if (version < 9) {
-        const ticketCols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
-        if (!ticketCols.some(c => c.name === 'active_worker_generation')) {
-          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN active_worker_generation INTEGER NOT NULL DEFAULT 0;');
-        }
-        if (!ticketCols.some(c => c.name === 'active_worker_turn_id')) {
-          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN active_worker_turn_id TEXT;');
-        }
-        if (!ticketCols.some(c => c.name === 'completed_worker_generation')) {
-          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN completed_worker_generation INTEGER;');
-        }
-        const eventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
-        if (!eventCols.some(c => c.name === 'worker_turns')) {
-          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN worker_turns TEXT;');
-        }
-        const externalCols = this.db.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name?: string }>;
-        if (!externalCols.some(c => c.name === 'worker_generation')) {
-          this.db.exec('ALTER TABLE sa_external_turns ADD COLUMN worker_generation INTEGER;');
-        }
-      }
-      if (version < 10) {
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS sa_internal_completions (
-            router_app_id TEXT NOT NULL,
-            turn_id TEXT NOT NULL,
-            ticket_id TEXT NOT NULL,
-            origin_chat_id TEXT NOT NULL,
-            target_chat_id TEXT NOT NULL,
-            prompt TEXT NOT NULL,
-            status TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT,
-            stale INTEGER NOT NULL DEFAULT 0,
-            owner_open_id TEXT,
-            session_title TEXT,
-            worker_session_id TEXT,
-            worker_turn_id TEXT,
-            receipt_kind TEXT,
-            notified_at INTEGER,
-            next_attempt_at INTEGER NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (router_app_id, turn_id)
-          );
-        `);
-      }
-      if (version < 11) {
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS sa_failure_notices (
-            router_app_id TEXT NOT NULL,
-            notice_key TEXT NOT NULL,
-            content TEXT NOT NULL,
-            status TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT,
-            next_attempt_at INTEGER NOT NULL,
-            claimed_at INTEGER,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (router_app_id, notice_key)
-          );
-        `);
-      }
-      if (version < 12) {
-        const completionCols = this.db.prepare('PRAGMA table_info(sa_internal_completions)').all() as Array<{ name?: string }>;
-        if (!completionCols.some(c => c.name === 'corrective')) {
-          this.db.exec('ALTER TABLE sa_internal_completions ADD COLUMN corrective INTEGER NOT NULL DEFAULT 0;');
-        }
-      }
-      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
-    }
+    });
   }
 
   private runInTx<T>(fn: () => T, shouldCommit: (result: T) => boolean = () => true): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.db.exec(shouldCommit(result) ? 'COMMIT' : 'ROLLBACK');
-      return result;
-    } catch (err) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
-    }
+    return runInTxOn(this.db, fn, shouldCommit);
   }
 
   close(): void {
@@ -968,9 +1399,10 @@ export class SuperAgentStore {
     workerChatId?: string;
     workerThreadRoot?: string;
     workerSessionId?: string;
+    limit?: number;
   }): SuperAgentTicket[] {
     const clauses: string[] = [];
-    const params: string[] = [input.workerAppId];
+    const params: Array<string | number> = [input.workerAppId];
     if (input.workerChatId && input.workerThreadRoot) {
       clauses.push('(worker_chat_id = ? AND worker_thread_root = ?)');
       params.push(input.workerChatId, input.workerThreadRoot);
@@ -980,8 +1412,15 @@ export class SuperAgentStore {
       params.push(input.workerSessionId);
     }
     if (clauses.length === 0) return [];
+    const limit = Math.max(1, Math.min(MAX_WORKER_BINDING_CANDIDATE_LIMIT, input.limit ?? MAX_WORKER_BINDING_CANDIDATE_LIMIT));
+    params.push(limit);
     const rows = this.db
-      .prepare(`SELECT * FROM sa_tickets WHERE worker_app_id = ? AND (${clauses.join(' OR ')}) ORDER BY updated_at DESC, seq DESC`)
+      .prepare(`
+        SELECT * FROM sa_tickets
+        WHERE worker_app_id = ? AND (${clauses.join(' OR ')})
+        ORDER BY CASE WHEN status != 'closed' THEN 0 ELSE 1 END, updated_at DESC, seq DESC
+        LIMIT ?
+      `)
       .all(...params) as TicketRow[];
     return rows.map(rowToTicket);
   }
@@ -1208,6 +1647,7 @@ export class SuperAgentStore {
         : isTicketActiveStatus(nextStatus)
           ? null
           : current.completedWorkerGeneration;
+      const nextSummary = truncateField(input.summary, SUPERAGENT_LIMITS.maxSummaryChars);
       this.db
         .prepare(`
           UPDATE sa_tickets
@@ -1218,7 +1658,7 @@ export class SuperAgentStore {
         `)
         .run(
           nextStatus,
-          input.summary,
+          nextSummary,
           input.workerThreadId ?? null,
           input.workerTurnId ?? null,
           nextCompletedGeneration ?? null,
@@ -1242,13 +1682,14 @@ export class SuperAgentStore {
     return this.runInTx(() => {
       const current = this.getTicket(routerAppId, ticketId);
       if (!current || current.activeWorkerTurnId !== workerTurnId || !isTicketActiveStatus(current.status)) return current;
+      const nextSummary = truncateField(summary, SUPERAGENT_LIMITS.maxSummaryChars);
       this.db
         .prepare(`
           UPDATE sa_tickets SET status = 'waiting', summary = ?, updated_at = ?
           WHERE router_app_id = ? AND ticket_id = ? AND active_worker_turn_id = ?
             AND status IN ('open', 'running', 'waiting')
         `)
-        .run(summary, now, routerAppId, ticketId, workerTurnId);
+        .run(nextSummary, now, routerAppId, ticketId, workerTurnId);
       return this.getTicket(routerAppId, ticketId);
     });
   }
@@ -1411,22 +1852,25 @@ export class SuperAgentStore {
     kind: SuperAgentSubscriptionKind,
     chatId: string,
     refId: string,
-    opts?: { includeClosed?: boolean; includeDone?: boolean },
+    opts?: { includeClosed?: boolean; includeDone?: boolean; limit?: number },
   ): SuperAgentTicket[] {
+    const limit = Math.max(1, Math.min(MAX_SUBSCRIPTION_TICKET_LIMIT, opts?.limit ?? MAX_SUBSCRIPTION_TICKET_LIMIT));
+    const statusClause = opts?.includeClosed
+      ? ''
+      : opts?.includeDone
+        ? " AND t.status != 'closed'"
+        : " AND t.status IN ('open', 'running', 'waiting')";
     const rows = this.db
       .prepare(`
         SELECT t.* FROM sa_tickets t
         INNER JOIN sa_subscriptions s
           ON s.router_app_id = t.router_app_id AND s.ticket_id = t.ticket_id
-        WHERE s.router_app_id = ? AND s.kind = ? AND s.chat_id = ? AND s.ref_id = ? AND s.active = 1
+        WHERE s.router_app_id = ? AND s.kind = ? AND s.chat_id = ? AND s.ref_id = ? AND s.active = 1${statusClause}
         ORDER BY t.last_routed_at DESC, t.seq DESC
+        LIMIT ?
       `)
-      .all(routerAppId, kind, chatId, refId) as TicketRow[];
-    const tickets = rows.map(rowToTicket);
-    if (opts?.includeClosed) return tickets;
-    return opts?.includeDone
-      ? tickets.filter(t => isTicketReusableStatus(t.status))
-      : tickets.filter(t => isTicketActiveStatus(t.status));
+      .all(routerAppId, kind, chatId, refId, limit) as TicketRow[];
+    return rows.map(rowToTicket);
   }
 
   listSubscriptionsForTicket(
@@ -1599,7 +2043,7 @@ export class SuperAgentStore {
               target_thread_root = COALESCE(?, target_thread_root),
               detail = ?,
               delivered_ticket_ids = COALESCE(?, delivered_ticket_ids),
-              recovery_payload = CASE WHEN ? = 'delivered' THEN NULL ELSE recovery_payload END,
+              recovery_payload = CASE WHEN ? IN ('delivered', 'handback') THEN NULL ELSE recovery_payload END,
               updated_at = ?
           WHERE router_app_id = ? AND source_message_id = ?
             AND (? IS NULL OR lease_owner = ?)
@@ -1699,7 +2143,7 @@ export class SuperAgentStore {
   ): SuperAgentRoutingEvent | undefined {
     const result = this.db
       .prepare(`
-        UPDATE sa_routing_events SET status = 'handback', updated_at = ?
+        UPDATE sa_routing_events SET status = 'handback', recovery_payload = NULL, updated_at = ?
         WHERE router_app_id = ? AND source_message_id = ?
           AND path = 'handback' AND status = 'admitted' AND updated_at = ?
       `)
@@ -2175,6 +2619,7 @@ export class SuperAgentStore {
               reply_text = COALESCE(?, reply_text),
               error = CASE WHEN ? = 'completed' THEN NULL ELSE ? END,
               delivery_state = CASE WHEN ? = 'completed' THEN 'accepted' ELSE delivery_state END,
+              request_payload = CASE WHEN ? = 'completed' THEN NULL ELSE request_payload END,
               updated_at = ?
           WHERE request_id = ?
         `)
@@ -2184,6 +2629,7 @@ export class SuperAgentStore {
           opts?.replyText ?? null,
           status,
           opts?.error ?? null,
+          status,
           status,
           now,
           storageId,
@@ -2636,7 +3082,7 @@ export class SuperAgentStore {
       .prepare(`
         UPDATE sa_external_turns
         SET status = 'completed', reply_text = ?, error = NULL,
-            delivery_state = 'accepted', updated_at = ?
+            delivery_state = 'accepted', request_payload = NULL, updated_at = ?
         WHERE router_app_id = ? AND ticket_id = ? AND worker_turn_id = ?
           AND (status = 'pending' OR (status = 'failed' AND delivery_state = 'accepted' AND error = 'external_result_timeout'))
       `)
