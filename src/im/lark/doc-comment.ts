@@ -345,6 +345,8 @@ export interface DocProviderEffectOptions {
 export type DocCommentReactionIdentity = 'tenant' | 'user';
 
 const DOC_SUBSCRIPTION_PERMISSION_CODE = 1069603;
+const DOC_REPLY_NOT_ALLOWED_CODE = 1069302;
+const REPLY_NOT_ALLOWED_MSG_RE = /\bdoes not allow replies\b|不允许回复/i;
 
 /**
  * User Token 有效但没有目标文档权限。它必须与 UserTokenMissingError 分开：
@@ -390,14 +392,25 @@ export class DocSubscriptionPermissionError extends Error {
 }
 
 function getLarkErrorCode(err: unknown): number | undefined {
-  if (err instanceof UserTokenForbiddenError) return err.larkCode;
+  if (err instanceof UserTokenForbiddenError || err instanceof DocProviderRejectedError) {
+    return err.larkCode;
+  }
   return structuredLarkCode(err);
 }
 
 function getLarkErrorMessage(err: unknown): string | undefined {
-  if (err instanceof UserTokenForbiddenError) return err.larkMessage;
+  if (err instanceof UserTokenForbiddenError || err instanceof DocProviderRejectedError) {
+    return err.larkMessage;
+  }
   const msg = (err as any)?.response?.data?.msg ?? (err as any)?.msg;
   return typeof msg === 'string' ? msg : undefined;
+}
+
+function providerResponseProvesRejection(error: unknown): boolean {
+  const status = (error as any)?.response?.status
+    ?? (error as any)?.status
+    ?? (error as any)?.httpStatus;
+  return Number.isInteger(status) && status >= 400 && status < 500;
 }
 
 function subscriptionPermissionSource(
@@ -488,6 +501,27 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
   const resolveActingUserToken = () =>
     resolveUserToken(bot.config.larkAppId, bot.config.larkAppSecret, brand, actingUserOpenId, undefined, bot.config.openApiBaseUrl);
 
+  let fenceAborted = false;
+  const runBeforeProviderEffect = async (): Promise<void> => {
+    if (!opts.beforeProviderEffect) return;
+    try {
+      await opts.beforeProviderEffect();
+    } catch (error) {
+      fenceAborted = true;
+      throw error;
+    }
+  };
+  const runProviderRequestStarted = async (onStarted?: () => void): Promise<void> => {
+    if (!opts.providerRequestStarted) return;
+    try {
+      await opts.providerRequestStarted();
+    } catch (error) {
+      fenceAborted = true;
+      throw error;
+    }
+    onStarted?.();
+  };
+
   // tenant（应用身份）：走 SDK client.request（带 token/缓存/GET 空 body 守卫）。
   const markRejectedResponse = async (res: any): Promise<any> => {
     if (res?.code !== undefined && res.code !== 0) {
@@ -495,12 +529,8 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
     }
     return res;
   };
-  const providerResponseProvesRejection = (error: unknown): boolean => {
-    const status = (error as any)?.response?.status
-      ?? (error as any)?.status
-      ?? (error as any)?.httpStatus;
-    return Number.isInteger(status) && status >= 400 && status < 500;
-  };
+  let tenantRequestStarted = false;
+  let tenantDispatched = false;
   const callTenant = async () => {
     const c = getBotClient(larkAppId);
     let requestOptions: ReturnType<typeof withPresetBearerToken> | undefined;
@@ -510,7 +540,7 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
     // cache it first, then pass the known bearer header into request(). Calls
     // outside the ledger lifecycle keep the original SDK-managed token path.
     if (opts.providerRequestStarted) {
-      await opts.beforeProviderEffect?.();
+      await runBeforeProviderEffect();
       const tenantAccessToken = await c.tokenManager.getTenantAccessToken();
       if (!tenantAccessToken) throw new Error('无法获取 Tenant Token，未发送文档请求');
       // The SDK's withTenantToken helper only adds a raw header; request()
@@ -521,8 +551,9 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
       // preserves tenant identity while making the effect boundary exact.
       requestOptions = withPresetBearerToken(tenantAccessToken);
     }
-    await opts.beforeProviderEffect?.();
-    await opts.providerRequestStarted?.();
+    await runBeforeProviderEffect();
+    await runProviderRequestStarted(() => { tenantRequestStarted = true; });
+    tenantDispatched = true;
     try {
       return await markRejectedResponse(await c.request({
         method: opts.method,
@@ -543,11 +574,11 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
     // Token resolution may refresh an expired user token over the network.
     // Fence both that refresh and the actual Drive request: revocation in
     // either interval must stop before the next provider-visible effect.
-    await opts.beforeProviderEffect?.();
+    await runBeforeProviderEffect();
     const userToken = await resolveActingUserToken();
     if (!userToken) throw new UserTokenMissingError('该操作需要 User Token（请在话题中 /login 授权）。');
-    await opts.beforeProviderEffect?.();
-    await opts.providerRequestStarted?.();
+    await runBeforeProviderEffect();
+    await runProviderRequestStarted();
     try {
       return await markRejectedResponse(await fetchWithUserToken(brand, userToken, opts, bot.config.openApiBaseUrl));
     } catch (error) {
@@ -582,27 +613,58 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
 
   // 发评论：优先应用身份（回复显示为 bot），bot 无访问权（抛错或 code!=0）时回退用户身份。
   if (opts.preferTenant) {
+    let tenantRes: any;
+    let tenantResolved = false;
+    let tenantPreRequestErr: unknown;
     try {
-      const res = await callTenant();
-      if (res?.code === 0) {
+      tenantRes = await callTenant();
+      tenantResolved = true;
+    } catch (err) {
+      // 撤销围栏或 checkpoint 权威校验失败必须立即硬中止，绝不能误判为 tenant 失败并回退 user。
+      if (fenceAborted) throw err;
+      if (!tenantDispatched) {
+        // 发生在发出 tenant 请求之前（如 getTenantAccessToken 失败），尚未触达 provider，
+        // 不属于 unknown delivery，允许按既有语义回退 user 身份。
+        tenantPreRequestErr = err;
+        opts.providerTenantAttempt?.('rejected');
+        logger.debug(`[doc-comment] tenant pre-request failed (${opts.path})；回退 user 身份：${err instanceof Error ? err.message : err}`);
+      } else {
+        const rejected = providerResponseProvesRejection(err);
+        if (tenantRequestStarted && !rejected) {
+          opts.providerTenantAttempt?.('unknown');
+          throw err;
+        }
+        opts.providerTenantAttempt?.(rejected ? 'rejected' : 'unknown');
+        logger.debug(`[doc-comment] tenant call threw (${opts.path})；回退 user 身份：${err instanceof Error ? err.message : err}`);
+      }
+    }
+    if (tenantResolved) {
+      if (tenantRes?.code === 0) {
         opts.providerIdentityUsed?.('tenant');
         opts.providerTenantAttempt?.('succeeded');
-        return res;
+        return tenantRes;
       }
-      opts.providerTenantAttempt?.('rejected');
-      logger.debug(`[doc-comment] tenant call code=${res?.code} (${opts.path})；回退 user 身份`);
-    } catch (err) {
-      const rejected = providerResponseProvesRejection(err);
-      if (opts.providerRequestStarted && !rejected) {
+      if (typeof tenantRes?.code !== 'number') {
         opts.providerTenantAttempt?.('unknown');
-        throw err;
+        if (tenantRequestStarted) {
+          throw new Error(`tenant drive call 返回缺少业务码的异常响应 (${opts.path})`);
+        }
+        logger.debug(`[doc-comment] tenant call missing code (${opts.path})；回退 user 身份`);
+      } else {
+        opts.providerTenantAttempt?.('rejected');
+        logger.debug(`[doc-comment] tenant call code=${tenantRes.code} (${opts.path})；回退 user 身份`);
       }
-      opts.providerTenantAttempt?.(rejected ? 'rejected' : 'unknown');
-      logger.debug(`[doc-comment] tenant call threw (${opts.path})；回退 user 身份：${err instanceof Error ? err.message : err}`);
     }
-    const res = await callUser();
-    if (res?.code === undefined || res.code === 0) opts.providerIdentityUsed?.('user');
-    return res;
+    try {
+      const res = await callUser();
+      if (res?.code === undefined || res.code === 0) opts.providerIdentityUsed?.('user');
+      return res;
+    } catch (userErr) {
+      if (tenantPreRequestErr !== undefined && userErr instanceof UserTokenMissingError) {
+        throw tenantPreRequestErr;
+      }
+      throw userErr;
+    }
   }
 
   // 默认：优先 user（有 token），凭据失效、失权或缺少 scope 时回退 tenant。
@@ -610,12 +672,12 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
   // Token resolution may refresh over the network, so retain the original
   // managed-origin fence even though reads do not participate in send-ledger
   // lifecycle callbacks.
-  await opts.beforeProviderEffect?.();
+  await runBeforeProviderEffect();
   const userToken = await resolveActingUserToken();
   if (userToken) {
     try {
-      await opts.beforeProviderEffect?.();
-      await opts.providerRequestStarted?.();
+      await runBeforeProviderEffect();
+      await runProviderRequestStarted();
       const userResult = await markRejectedResponse(await fetchWithUserToken(brand, userToken, opts, bot.config.openApiBaseUrl));
       if (
         opts.classifySubscriptionPermission
@@ -629,6 +691,7 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
         return userResult;
       }
     } catch (err) {
+      if (fenceAborted) throw err;
       if (err instanceof UserTokenMissingError
         || err instanceof UserTokenForbiddenError
         || (err instanceof DocProviderRejectedError && providerResponseProvesRejection(err))) {
@@ -681,7 +744,12 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
 }
 
 class DocProviderRejectedError extends Error {
-  constructor(message: string, readonly httpStatus: number) {
+  constructor(
+    message: string,
+    readonly httpStatus: number,
+    readonly larkCode?: number,
+    readonly larkMessage?: string,
+  ) {
     super(message);
     this.name = 'DocProviderRejectedError';
   }
@@ -713,13 +781,37 @@ async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCa
     signal,
   });
   let body: any;
-  try {
-    body = await res.json();
-  } catch (err) {
-    // 超时或外部取消可能发生在 headers 已到达、body 尚未读完时；不能把中止
-    // 当成空 JSON 响应，否则 reaction 等把缺省 code 视为成功的调用方会误报成功。
-    if (signal.aborted) throw err;
-    body = {};
+  if (typeof res.text === 'function') {
+    const rawText = await res.text();
+    if (rawText.trim() === '') {
+      body = {};
+    } else {
+      try {
+        const parsed = JSON.parse(rawText);
+        if (res.ok && (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))) {
+          throw new Error(`drive API ${opts.path} 返回非对象 JSON 响应 (HTTP ${res.status})`);
+        }
+        body = parsed;
+      } catch (err) {
+        if (signal.aborted) throw err;
+        if (res.ok) {
+          throw err instanceof SyntaxError
+            ? new Error(`drive API ${opts.path} 返回非 JSON 响应 (HTTP ${res.status}): ${err.message}`)
+            : err;
+        }
+        // 非 2xx（如网关 HTML 错误页）保留后续 HTTP 状态码错误分类，不用 JSON 解析错误覆盖。
+        body = {};
+      }
+    }
+  } else {
+    try {
+      body = await res.json();
+    } catch (err) {
+      // 超时或外部取消可能发生在 headers 已到达、body 尚未读完时；不能把中止
+      // 当成空 JSON 响应，否则 reaction 等把缺省 code 视为成功的调用方会误报成功。
+      if (signal.aborted) throw err;
+      body = {};
+    }
   }
   if (res.status === 401) {
     throw new UserTokenMissingError('User Token 已失效（HTTP 401）。请在话题中 /login 重新授权。');
@@ -737,6 +829,8 @@ async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCa
     throw new DocProviderRejectedError(
       `drive API ${opts.path} HTTP ${res.status}: ${body?.msg ?? ''}`,
       res.status,
+      typeof body?.code === 'number' ? body.code : undefined,
+      typeof body?.msg === 'string' ? body.msg : undefined,
     );
   }
   return body;
@@ -1082,8 +1176,8 @@ export async function replyToDocComment(
     });
   } catch (err) {
     // 有的评论不允许被回复（飞书 1069302：全文评论 / 已解决 / 文档评论设置受限）。
-    // 退回新建一条全文评论，保证 bot 的答复总能落到文档（不嵌套但仍在评论区）。
-    if (isReplyNotAllowed(err)) {
+    // 仅在明确 4xx 拒绝且确认为不允许回复时退回新建全文评论，5xx/未知投递严格 fail-closed。
+    if (isReplyNotAllowed(err, 'error')) {
       logger.warn(`[doc-comment] comment=${commentId.slice(0, 12)} 不允许回复，退回新建全文评论`);
       const c = await createDocComment(larkAppId, file, text, mentionOpenId, options);
       return { replyId: c.replyId, commentId: c.commentId };
@@ -1092,7 +1186,7 @@ export async function replyToDocComment(
   }
   // ensureOk 对 code!==0 抛错；同样要识别"不允许回复"并退回新建。
   if (res?.code !== 0) {
-    if (isReplyNotAllowed(res)) {
+    if (isReplyNotAllowed(res, 'response')) {
       logger.warn(`[doc-comment] comment=${commentId.slice(0, 12)} 不允许回复(code=${res?.code})，退回新建全文评论`);
       const c = await createDocComment(larkAppId, file, text, mentionOpenId, options);
       return { replyId: c.replyId, commentId: c.commentId };
@@ -1117,10 +1211,26 @@ function buildCommentElements(text: string, mentionOpenId?: string): CommentElem
   return els;
 }
 
-/** 识别飞书"该评论不允许回复"的错误（code 1069302 或消息含 does not allow replies）。 */
-function isReplyNotAllowed(errOrRes: unknown): boolean {
-  const s = errOrRes instanceof Error ? errOrRes.message : JSON.stringify(errOrRes ?? '');
-  return s.includes('1069302') || /does not allow replies|不允许回复/.test(s);
+/**
+ * 识别飞书「该评论不允许回复」的明确拒绝（业务码 1069302 或明确拒绝响应的结构化消息含受限短语）。
+ * 对 5xx、超时、网络错误、缺失状态码或循环引用对象严格 fail-closed 返回 false，
+ * 避免未知投递误降级新建全文评论导致重复落盘。
+ */
+function isReplyNotAllowed(errOrRes: unknown, source: 'error' | 'response'): boolean {
+  if (!errOrRes || typeof errOrRes !== 'object') return false;
+  if (source === 'error') {
+    if (!providerResponseProvesRejection(errOrRes)) return false;
+    if (getLarkErrorCode(errOrRes) === DOC_REPLY_NOT_ALLOWED_CODE) return true;
+    const larkMsg = getLarkErrorMessage(errOrRes);
+    return typeof larkMsg === 'string' && REPLY_NOT_ALLOWED_MSG_RE.test(larkMsg);
+  }
+  const code = getLarkErrorCode(errOrRes);
+  if (code === DOC_REPLY_NOT_ALLOWED_CODE) return true;
+  if (typeof code === 'number' && code !== 0) {
+    const larkMsg = getLarkErrorMessage(errOrRes);
+    return typeof larkMsg === 'string' && REPLY_NOT_ALLOWED_MSG_RE.test(larkMsg);
+  }
+  return false;
 }
 
 /**
