@@ -65,6 +65,13 @@ export const LARK_CODE_MESSAGE_CONTENT_TOO_LONG = 230025;
 export const LARK_CODE_MESSAGE_CONTENT_TOO_LARGE = LARK_CODE_MESSAGE_CONTENT_TOO_LONG;
 /** 群已解散。 */
 export const LARK_CODE_CHAT_DISBANDED = 232009;
+/** 外部群暂不支持下载消息资源文件（飞书原文 "Lack of necessary permissions."，
+ *  官方文档说明「暂不支持在外部群中进行本操作」）。重试或借用用户授权均无法解除。 */
+export const LARK_CODE_RESOURCE_EXTERNAL_GROUP = 234009;
+/** 保密消息或开启防泄密模式的群聊禁止下载消息资源文件
+ *  （"Do not allow downloading of message resources in restricted mode."）。
+ *  重试或借用用户授权均无法解除，且不得诱导绕过下载限制。 */
+export const LARK_CODE_RESOURCE_DOWNLOAD_RESTRICTED = 234038;
 /** ephemeral/v1/send 的目标是话题群 / thread 会话（临时卡片只支持普通 group）。 */
 export const LARK_CODE_EPHEMERAL_NOT_GROUP = 18053;
 /** ephemeral/v1/delete 的目标临时卡片已删除。 */
@@ -87,6 +94,44 @@ export function classifyContactErrorCode(code: number | undefined): DefinitiveCo
   if (code === LARK_CODE_CONTACT_NOT_VISIBLE) return 'not_visible';
   if (code === LARK_CODE_CONTACT_NO_SUCH_USER || code === LARK_CODE_CONTACT_INVALID_PARAM) return 'invalid_id';
   return undefined;
+}
+
+// ─── 入站消息资源下载策略拒绝分类 ────────────────────────────────────────────
+
+/** 飞书消息资源下载的确定性策略拒绝原因：
+ *  - `external_group` (234009): 外部群不支持 API 下载消息资源
+ *  - `restricted` (234038): 保密消息或群防泄密/限制模式禁止下载资源 */
+export type LarkResourceRefusalReason = 'external_group' | 'restricted';
+
+/** 仅映射明确、不可重试的飞书资源下载策略拒绝码；其余错误保持 undefined 以走原有路径。 */
+export function classifyLarkResourceRefusalCode(code: number | undefined): LarkResourceRefusalReason | undefined {
+  if (code === LARK_CODE_RESOURCE_EXTERNAL_GROUP) return 'external_group';
+  if (code === LARK_CODE_RESOURCE_DOWNLOAD_RESTRICTED) return 'restricted';
+  return undefined;
+}
+
+/**
+ * Thrown when Feishu deterministically refuses a message resource download due
+ * to external-group (`234009`) or confidential/restricted-mode (`234038`) policy.
+ * Retrying, trying merge-forward child IDs, or borrowing a user OAuth token
+ * cannot resolve these refusals; callers must explain the restriction without
+ * prompting `/login`, asking for a resend, or encouraging bypassing limits.
+ */
+export class ResourceDownloadRefusedError extends Error {
+  readonly reason: LarkResourceRefusalReason;
+  readonly code: number;
+
+  constructor(reason: LarkResourceRefusalReason, code: number, options?: { cause?: unknown }) {
+    super(
+      reason === 'external_group'
+        ? `Feishu does not allow downloading message resources in external groups (code: ${code})`
+        : `Feishu restricts downloading resources for this confidential message or group (code: ${code})`,
+      options,
+    );
+    this.name = 'ResourceDownloadRefusedError';
+    this.reason = reason;
+    this.code = code;
+  }
 }
 
 // ─── 带结构化 code 的错误类型 ────────────────────────────────────────────────

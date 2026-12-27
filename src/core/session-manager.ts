@@ -47,6 +47,7 @@ import {
 } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
+import { ResourceDownloadRefusedError, type LarkResourceRefusalReason } from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
@@ -895,6 +896,23 @@ export function getProjectScanDirs(ds?: DaemonSession): string[] {
 
 // ─── Attachment download ─────────────────────────────────────────────────────
 
+/** One inbound attachment refused by Feishu policy (`234009` external group or
+ *  `234038` confidential/restricted mode). Deliberately omits original file
+ *  names and keys so confidential metadata is never echoed into notices/logs. */
+export interface ResourceDownloadRefusal {
+  type: 'image' | 'file' | 'video';
+  /** 1-based ordinal within its type across the message's resources, matching `[图片 N]` / `[文件 N]` / `[视频 N]`. */
+  index: number;
+  reason: LarkResourceRefusalReason;
+  code: number;
+}
+
+export interface DownloadResourcesResult {
+  attachments: LarkAttachment[];
+  needLogin: boolean;
+  refusals?: ResourceDownloadRefusal[];
+}
+
 export async function downloadResources(
   larkAppId: string,
   messageId: string,
@@ -902,7 +920,7 @@ export async function downloadResources(
   senderOpenId?: string,
   assistantOwnerOpenId?: string,
   storage: 'host' | 'shared' = 'host',
-): Promise<{ attachments: LarkAttachment[]; needLogin: boolean }> {
+): Promise<DownloadResourcesResult> {
   if (resources.length === 0) return { attachments: [], needLogin: false };
 
   const attachments: LarkAttachment[] = [];
@@ -923,8 +941,11 @@ export async function downloadResources(
     return { attachments: [], needLogin: false };
   }
   let needLogin = false;
+  const refusals: ResourceDownloadRefusal[] = [];
+  let imgIndex = 0, fileIndex = 0, videoIndex = 0;
 
   for (const res of resources) {
+    const index = res.type === 'image' ? ++imgIndex : res.type === 'video' ? ++videoIndex : ++fileIndex;
     const savePath = join(dir, safeAttachmentFileName(res.name, res.key));
     try {
       const resMessageId = res.messageId ?? messageId;
@@ -957,11 +978,15 @@ export async function downloadResources(
       // — must NOT be misreported as "missing User Token". (Previously this was
       // a substring match on the error message, which caught downloadWithUserToken's
       // own "User Token download failed" text and produced a false /login prompt.)
-      if (err instanceof UserTokenMissingError) needLogin = true;
+      if (err instanceof UserTokenMissingError) {
+        needLogin = true;
+      } else if (err instanceof ResourceDownloadRefusedError) {
+        refusals.push({ type: res.type, index, reason: err.reason, code: err.code });
+      }
     }
   }
 
-  return { attachments, needLogin };
+  return refusals.length > 0 ? { attachments, needLogin, refusals } : { attachments, needLogin };
 }
 
 // ─── Prompts ─────────────────────────────────────────────────────────────────
@@ -1246,6 +1271,66 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
     ? `\n  <video_hint>${xmlEscape(t(cliId === 'kimi' ? 'ai.attach.videoHintKimi' : 'ai.attach.videoHint', undefined, locale))}</video_hint>`
     : '';
   return `<attachments hint="${xmlEscape(t('ai.attach.hint', undefined, locale))}">\n${items.join('\n')}${videoHint}\n</attachments>`;
+}
+
+/** Deduplicated user-facing notice for deterministic Feishu download refusals. */
+export function formatAttachmentRefusalsNotice(
+  refusals?: readonly ResourceDownloadRefusal[],
+  locale?: Locale,
+): string {
+  if (!refusals || refusals.length === 0) return '';
+  const seen = new Set<LarkResourceRefusalReason>();
+  const lines: string[] = [];
+  for (const r of refusals) {
+    if (seen.has(r.reason)) continue;
+    seen.add(r.reason);
+    lines.push(t(
+      r.reason === 'external_group'
+        ? 'daemon.download_refused_external_group'
+        : 'daemon.download_refused_restricted',
+      undefined,
+      locale,
+    ));
+  }
+  return lines.join('\n');
+}
+
+/** Structured CLI prompt note for attachments refused by Feishu policy so the
+ *  assistant neither asks the user to resend nor encourages bypassing restrictions. */
+export function formatAttachmentRefusalsHint(
+  refusals?: readonly ResourceDownloadRefusal[],
+  locale?: Locale,
+): string {
+  if (!refusals || refusals.length === 0) return '';
+  const items = refusals.map(r => {
+    const detail = t(
+      r.reason === 'external_group'
+        ? 'ai.attach.refused_external_group'
+        : 'ai.attach.refused_restricted',
+      undefined,
+      locale,
+    );
+    return `  <${r.type} n="${r.index}" reason="${xmlEscape(r.reason)}" code="${r.code}">${xmlEscape(detail)}</${r.type}>`;
+  });
+  return `<unavailable_attachments hint="${xmlEscape(t('ai.attach.unavailableHint', undefined, locale))}">\n${items.join('\n')}\n</unavailable_attachments>`;
+}
+
+/** Pure factual refusal lines for zero-prompt-injection mode (no instructions or file names). */
+export function formatZeroPromptAttachmentRefusals(
+  refusals?: readonly ResourceDownloadRefusal[],
+  locale?: Locale,
+): string {
+  if (!refusals || refusals.length === 0) return '';
+  return refusals.map(r => {
+    const detail = t(
+      r.reason === 'external_group'
+        ? 'ai.attach.refused_external_group'
+        : 'ai.attach.refused_restricted',
+      undefined,
+      locale,
+    );
+    return `[${r.type} ${r.index}: ${detail}]`;
+  }).join('\n');
 }
 
 interface RoleRenderOptions {

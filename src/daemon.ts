@@ -894,6 +894,26 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   }
 }
 
+/** Notify the user why Feishu deterministically refused inbound attachments
+ *  (external group 234009 / confidential restricted mode 234038) without
+ *  prompting `/login` or suggesting resending. Respects silent listener
+ *  suppression and turn currency just like authorization prompts. */
+async function notifyDaemonResourceDownloadRefusal(input: {
+  appId: string;
+  anchor: string;
+  refusals: readonly ResourceDownloadRefusal[];
+  silentMessageListener: boolean;
+  isCurrent?: () => boolean;
+}): Promise<boolean> {
+  if (input.refusals.length === 0) return false;
+  if (input.isCurrent?.() === false) return false;
+  if (resourceAuthReplySuppressed(input.appId, input.anchor, input.silentMessageListener)) return false;
+  const notice = formatAttachmentRefusalsNotice(input.refusals, localeForBot(input.appId));
+  if (!notice) return false;
+  await sessionReply(input.anchor, notice, 'text', input.appId).catch(() => undefined);
+  return true;
+}
+
 /** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚，含延迟附件下载透传）。 */
 async function tryDispatchSuperAgentInbound(
   ctx: Parameters<typeof markIngressAdmitted>[0],
@@ -910,25 +930,36 @@ async function tryDispatchSuperAgentInbound(
     senderOpenId?: string;
     resources?: MessageResource[];
     preDownloadedAttachments?: LarkAttachment[];
+    preDownloadedRefusals?: ResourceDownloadRefusal[];
   },
 ): Promise<boolean> {
   // 断线补收必须回到普通 CLI 的延迟提示路径；Super-Agent 一旦接管就会提前 return，
   // 原 createdAt 与「先核对情况变化」的上下文都会丢失。实时消息仍照常分流。
   if (ctx.ingressGapDelivery) return false;
   if (!activeSuperAgentService) return false;
-  const formatResolved = (attachments: LarkAttachment[]) => {
-    if (attachments.length === 0) return undefined;
-    const block = formatAttachmentsHint(attachments, localeForBot(input.larkAppId));
+  const formatResolved = (attachments: LarkAttachment[], refusals?: readonly ResourceDownloadRefusal[]) => {
+    const attachBlock = attachments.length > 0
+      ? formatAttachmentsHint(attachments, localeForBot(input.larkAppId))
+      : '';
+    const refusalBlock = refusals?.length
+      ? formatAttachmentRefusalsHint(refusals, localeForBot(input.larkAppId))
+      : '';
+    const block = [attachBlock, refusalBlock].filter(Boolean).join('\n\n');
     if (!block) return undefined;
-    const summary = attachments
-      .map(a => (a.type === 'image' ? '图片' : a.type === 'video' ? '视频' : (a.name || '文件')))
-      .join('、');
-    return { count: attachments.length, block, summary };
+    const summary = attachments.length > 0
+      ? attachments
+          .map(a => (a.type === 'image' ? '图片' : a.type === 'video' ? '视频' : (a.name || '文件')))
+          .join('、')
+      : undefined;
+    return { count: attachments.length, block, ...(summary ? { summary } : {}) };
   };
-  const hasPreDownloaded = Boolean(input.preDownloadedAttachments && input.preDownloadedAttachments.length > 0);
+  const hasPreDownloaded = Boolean(
+    (input.preDownloadedAttachments && input.preDownloadedAttachments.length > 0)
+    || (input.preDownloadedRefusals && input.preDownloadedRefusals.length > 0),
+  );
   const hasResources = Boolean(input.resources && input.resources.length > 0);
   const resolveAttachments = hasPreDownloaded
-    ? async () => formatResolved(input.preDownloadedAttachments!)
+    ? async () => formatResolved(input.preDownloadedAttachments ?? [], input.preDownloadedRefusals)
     : hasResources
       ? async () => {
           const assistantSpawn = resolveAssistantSpawn(input.larkAppId, input.chatId, input.chatType, input.senderOpenId);
@@ -955,7 +986,16 @@ async function tryDispatchSuperAgentInbound(
                 .catch(() => undefined);
             }
           }
-          return formatResolved(downloaded.attachments);
+          if (downloaded.refusals?.length) {
+            await notifyDaemonResourceDownloadRefusal({
+              appId: input.larkAppId,
+              anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
+              refusals: downloaded.refusals,
+              silentMessageListener: ctx.messageListener?.replyMode === 'none',
+              isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+            });
+          }
+          return formatResolved(downloaded.attachments, downloaded.refusals);
         }
       : undefined;
 
@@ -1099,6 +1139,10 @@ import {
   expandHome,
   downloadResources,
   formatAttachmentsHint,
+  formatAttachmentRefusalsHint,
+  formatAttachmentRefusalsNotice,
+  formatZeroPromptAttachmentRefusals,
+  type ResourceDownloadRefusal,
   buildNewTopicCliInput,
   buildFollowUpCliInput,
   traexRpcContextForSession,
@@ -33670,7 +33714,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // Download attachments
   // 个人助理模式：附件落主人的桶（只在助理模式下多传这一参）
-  const { attachments, needLogin } = assistantSpawn.kind === 'owner'
+  const { attachments, needLogin, refusals } = assistantSpawn.kind === 'owner'
     ? await downloadResources(larkAppId, messageId, resources, senderOpenId, assistantSpawn.openId)
     : await downloadResources(larkAppId, messageId, resources, senderOpenId);
   if (attachments.length > 0) {
@@ -33694,6 +33738,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       await sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(larkAppId)), 'text', larkAppId)
         .catch(() => undefined);
     }
+  }
+  if (refusals?.length) {
+    await notifyDaemonResourceDownloadRefusal({
+      appId: larkAppId,
+      anchor,
+      refusals,
+      silentMessageListener: messageListener?.replyMode === 'none',
+      isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+    });
   }
 
   // First-turn quote-reply: when the user @s the bot via Lark's "quote" UI as
@@ -33747,12 +33800,21 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   });
   const topicThreadContext = topicContextResult.topicHint;
   const bareMentionContext = topicContextResult.bareMentionHint;
+  const newTopicZeroInjection = zeroPromptInjectionForBot(larkAppId);
+  const newTopicRefusalHint = refusals?.length
+    ? (newTopicZeroInjection
+        ? formatZeroPromptAttachmentRefusals(refusals, localeForBot(larkAppId))
+        : formatAttachmentRefusalsHint(refusals, localeForBot(larkAppId)))
+    : '';
   // 话题 hint 与空 @ 引导同样前置到 codex-app 结构化 sidecar lane（与 quote hint
   // 一致双 lane 下发），否则 codex-app（clean input）bot 走 sidecar 时会静默丢失。
-  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + bareMentionContext + (workflowGrillPrompt ?? '');
-  const promptContent = zeroPromptInjectionForBot(larkAppId)
+  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + bareMentionContext
+    + (workflowGrillPrompt ?? '')
+    + (!newTopicZeroInjection && newTopicRefusalHint ? `${newTopicRefusalHint}\n` : '');
+  const basePromptContent = newTopicZeroInjection
     ? zeroPromptTaskContent(content, larkAppId, parsed.rootId ?? parsed.messageId)
     : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + content;
+  const promptContent = newTopicRefusalHint ? `${basePromptContent}\n\n${newTopicRefusalHint}` : basePromptContent;
 
   // Resolve sender identity for <sender> tag injection. The first call to
   // resolveSender for an unseen open_id may await contact.v3.user.get with a
@@ -34095,6 +34157,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
         parsed: forwardSeedContent ? { ...parsed, content } : parsed,
         resources,
         attachments,
+        ...(refusals?.length ? { downloadRefusals: refusals } : {}),
         quotaChecked: true,
         queueAlreadyAppended: false,
         senderResolved: true,
@@ -35616,6 +35679,7 @@ interface PreparedThreadReply {
   parsed: LarkMessage;
   resources: MessageResource[];
   attachments: LarkAttachment[];
+  downloadRefusals?: ResourceDownloadRefusal[];
   quotaChecked: true;
   /** Whether the inbound was already appended to the canonical anchor's queue.
    *  A registration-race loser reroutes to the canonical existing-owner, which
@@ -37205,6 +37269,7 @@ async function handleThreadReplyAdmittedInner(
       senderOpenId: quotaSenderOpenId,
       resources,
       ...(prepared?.attachments ? { preDownloadedAttachments: prepared.attachments } : {}),
+      ...(prepared?.downloadRefusals ? { preDownloadedRefusals: prepared.downloadRefusals } : {}),
     })
   ) {
     return;
@@ -37360,7 +37425,7 @@ async function handleThreadReplyAdmittedInner(
   const baseQuoteAndBotContext = threadTopicContextResult.topicHint + quoteHint + threadTopicContextResult.bareMentionHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
-  const promptContent = workflowPrompt !== undefined
+  let promptContent = workflowPrompt !== undefined
     ? initialCodexAppMessageContext + initialCodexAppApplicationContext + workflowPrompt
     : zeroInjection
       ? zeroPromptTaskContent(taskText, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
@@ -37421,7 +37486,7 @@ async function handleThreadReplyAdmittedInner(
   // keep the Lark-authored bytes visible and move the rewritten instruction
   // into hidden untrusted context. Simple quote/bot prefixes use only the
   // prefix as context, avoiding a duplicate copy of the user text.
-  const codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
+  let codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
   const codexAppApplicationContext = initialCodexAppApplicationContext;
 
   // 附件落盘也是一次跨 owner 写入，必须早于 download / prepared attachments 交接。
@@ -37440,8 +37505,10 @@ async function handleThreadReplyAdmittedInner(
   // user-token fallback for a download should use the SENDER's own credentials.
   const inboundSenderOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
   let attachments: LarkAttachment[];
+  let downloadRefusals: ResourceDownloadRefusal[] | undefined;
   if (prepared) {
     attachments = prepared.attachments;
+    downloadRefusals = prepared.downloadRefusals;
   } else {
     // 没有活会话（下面会自动建）时按当前归属解析 owner，附件才落进新会话读得到的 owner 桶。
     const attachmentOwner = ds?.session.assistantOwnerOpenId
@@ -37450,6 +37517,7 @@ async function handleThreadReplyAdmittedInner(
       ? await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId, attachmentOwner)
       : await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId);
     attachments = downloaded.attachments;
+    downloadRefusals = downloaded.refusals;
     if (workflowHandoff) attachments = [...attachments, ...workflowNodeDaemon.stageInbound(workflowHandoff, parsed.messageId)];
     if (attachments.length > 0) {
       parsed.attachments = attachments;
@@ -37471,6 +37539,28 @@ async function handleThreadReplyAdmittedInner(
       if (authorization === 'unavailable') {
         await sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(effectiveAppId)), 'text', effectiveAppId)
           .catch(() => undefined);
+      }
+    }
+    if (downloadRefusals?.length) {
+      await notifyDaemonResourceDownloadRefusal({
+        appId: effectiveAppId,
+        anchor,
+        refusals: downloadRefusals,
+        silentMessageListener: ctx.messageListener?.replyMode === 'none',
+        isCurrent: threadInboundAuthorizationCurrent,
+      });
+    }
+  }
+  if (downloadRefusals?.length) {
+    const refusalHint = zeroInjection
+      ? formatZeroPromptAttachmentRefusals(downloadRefusals, localeForBot(effectiveAppId))
+      : formatAttachmentRefusalsHint(downloadRefusals, localeForBot(effectiveAppId));
+    if (refusalHint) {
+      promptContent = `${promptContent}\n\n${refusalHint}`;
+      if (!zeroInjection) {
+        codexAppMessageContext = codexAppMessageContext
+          ? `${codexAppMessageContext}${refusalHint}\n`
+          : `${refusalHint}\n`;
       }
     }
   }
@@ -38193,6 +38283,7 @@ async function handleThreadReplyAdmittedInner(
           parsed,
           resources,
           attachments,
+          ...(downloadRefusals?.length ? { downloadRefusals } : {}),
           quotaChecked: true,
           queueAlreadyAppended: false,
           senderResolved: true,

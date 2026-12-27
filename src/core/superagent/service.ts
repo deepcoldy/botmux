@@ -430,7 +430,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (!message.resolveAttachments) return undefined;
     try {
       const resolved = await message.resolveAttachments();
-      if (!resolved || resolved.count <= 0 || !resolved.block.trim()) return undefined;
+      if (!resolved || !resolved.block.trim()) return undefined;
       return resolved;
     } catch (err) {
       log('warn', `resolveAttachments for ${message.messageId} failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -4984,4 +4984,38 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       h.service.close();
     }
   });
+
+  it('附件全部因飞书下载限制被拒（count=0 但携带 unavailable_attachments 块）仍透传原因给 Router，且不虚报附件数量', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      globalChatIds: ['oc_global_hub'],
+      routerHomeChatId: 'oc_home',
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      const refusalBlock = '<unavailable_attachments hint="test">\n  <image n="1" reason="restricted" code="234038">restricted</image>\n</unavailable_attachments>';
+      const res = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_global_hub',
+        chatType: 'group',
+        messageId: 'om_refused_only',
+        text: '请只基于正文说明处理方案',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+        resolveAttachments: async () => ({ count: 0, block: refusalBlock }),
+      });
+      expect(res.handled).toBe(true);
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.prompt).toContain('请只基于正文说明处理方案');
+      expect(h.localRouterTurns[0]!.prompt).toContain('<unavailable_attachments');
+      expect(h.localRouterTurns[0]!.prompt).toContain('code="234038"');
+    } finally {
+      h.service.close();
+    }
+  });
 });
