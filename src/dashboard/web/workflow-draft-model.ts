@@ -24,8 +24,63 @@ export type WorkflowsRoute =
   | { kind: 'template'; workflowId: string }
   | { kind: 'run'; runId: string };
 
-function decodeSegment(raw: string): string {
-  try { return decodeURIComponent(raw); } catch { return raw; }
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const DANGEROUS_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_LOOP_DEPTH = 64;
+const EMAIL_LOCAL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/;
+const EMAIL_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const EMAIL_TLD_RE = /^[A-Za-z]{2,63}$/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function own(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function safeJsonParse(raw: string): unknown {
+  return JSON.parse(raw, (key, value) => (DANGEROUS_JSON_KEYS.has(key) ? undefined : value));
+}
+
+function isSafeProjectPath(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
+}
+
+function parseIsoMs(value: string | undefined): number | undefined {
+  if (typeof value !== 'string' || value.trim().length === 0) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function decodeSegmentStrict(raw: string): string | null {
+  try { return decodeURIComponent(raw); } catch { return null; }
+}
+
+function isSafeRouteId(id: string): boolean {
+  if (!id || id.trim().length === 0) return false;
+  if (CONTROL_CHAR_RE.test(id) || id.includes('\\')) return false;
+  for (const part of id.split('/')) {
+    if (part === '' || part === '.' || part === '..') return false;
+  }
+  return true;
+}
+
+function isValidLaunchEmail(item: string): boolean {
+  if (item.length === 0 || item.length > 254 || CONTROL_CHAR_RE.test(item)) return false;
+  const atIndex = item.indexOf('@');
+  if (atIndex <= 0 || atIndex !== item.lastIndexOf('@')) return false;
+  const local = item.slice(0, atIndex);
+  const domain = item.slice(atIndex + 1);
+  if (!EMAIL_LOCAL_RE.test(local) || local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return false;
+  }
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!EMAIL_LABEL_RE.test(label)) return false;
+  }
+  return EMAIL_TLD_RE.test(labels[labels.length - 1]!);
 }
 
 /**
@@ -33,23 +88,27 @@ function decodeSegment(raw: string): string {
  * D5）、运行详情、列表。查询串（`?x=y`）不参与匹配。
  */
 export function parseWorkflowsRoute(hash: string): WorkflowsRoute {
+  if (typeof hash !== 'string') return { kind: 'list' };
   const m = hash.match(/^#\/workflows(?:\/([^?#]*))?(?:[?#].*)?$/);
   if (!m || !m[1]) return { kind: 'list' };
   const segments = m[1].split('/');
   const head = segments[0]!;
   if (head === 'new') return segments.length === 1 ? { kind: 'new' } : { kind: 'list' };
   if (head === 'drafts') {
-    const id = segments[1] ? decodeSegment(segments[1]) : '';
-    return id && segments.length === 2 ? { kind: 'draft', runId: id } : { kind: 'list' };
+    if (segments.length !== 2 || !segments[1]) return { kind: 'list' };
+    const id = decodeSegmentStrict(segments[1]);
+    return id !== null && isSafeRouteId(id) ? { kind: 'draft', runId: id } : { kind: 'list' };
   }
   if (head === 'library') {
     // D5: `library/<workflowId>` is one template; anything deeper is the list.
-    const id = segments[1] ? decodeSegment(segments[1]) : '';
-    return id && segments.length === 2 ? { kind: 'template', workflowId: id } : { kind: 'library' };
+    if (segments.length !== 2 || !segments[1]) return { kind: 'library' };
+    const id = decodeSegmentStrict(segments[1]);
+    return id !== null && isSafeRouteId(id) ? { kind: 'template', workflowId: id } : { kind: 'library' };
   }
   if (!head) return { kind: 'list' };
   // 运行详情：与原来的解析一致（整段都是 runId）。
-  return { kind: 'run', runId: decodeSegment(m[1]) };
+  const runId = decodeSegmentStrict(m[1]);
+  return runId !== null && isSafeRouteId(runId) ? { kind: 'run', runId } : { kind: 'list' };
 }
 
 export function workflowDraftHref(runId: string): string {
@@ -73,10 +132,15 @@ export function workflowEntryMode(switches: WorkflowSwitches | null): WorkflowEn
 
 /** /api/settings 的回应里取开关；读不出来按关处理（不出新入口）。 */
 export function readWorkflowSwitches(body: unknown): WorkflowSwitches | null {
-  const settings = (body as { settings?: { workflow?: unknown } } | null)?.settings;
-  const workflow = settings?.workflow as { enabled?: unknown; nodeExecutor?: unknown } | undefined;
-  if (!workflow || typeof workflow !== 'object') return null;
-  return { enabled: workflow.enabled === true, nodeExecutor: workflow.nodeExecutor === 'bot' ? 'bot' : 'ephemeral' };
+  if (!isPlainRecord(body)) return null;
+  const settings = own(body, 'settings');
+  if (!isPlainRecord(settings)) return null;
+  const workflow = own(settings, 'workflow');
+  if (!isPlainRecord(workflow)) return null;
+  return {
+    enabled: own(workflow, 'enabled') === true,
+    nodeExecutor: own(workflow, 'nodeExecutor') === 'bot' ? 'bot' : 'ephemeral',
+  };
 }
 
 // ─── 发起人（§7.1）───────────────────────────────────────────────────────
@@ -169,11 +233,30 @@ export type ProjectOptionsCheck =
 
 /** The projects answer, or `null` when it is not one (the form then cannot be sent). */
 export function readProjectOptions(value: unknown): WorkflowDraftProjectOptions | null {
-  const options = value as { kind?: unknown; dir?: unknown; candidates?: unknown } | null | undefined;
-  if (options?.kind === 'default' && typeof options.dir === 'string' && options.dir) return { kind: 'default', dir: options.dir };
-  if (options?.kind !== 'pick' || !Array.isArray(options.candidates)) return null;
-  const candidates = (options.candidates as Array<Partial<WorkflowDraftProjectCandidate> | null>)
-    .filter((candidate): candidate is WorkflowDraftProjectCandidate => typeof candidate?.path === 'string' && !!candidate.path && typeof candidate.name === 'string');
+  if (!isPlainRecord(value)) return null;
+  const kind = own(value, 'kind');
+  if (kind === 'default') {
+    const dir = own(value, 'dir');
+    return isSafeProjectPath(dir) ? { kind: 'default', dir } : null;
+  }
+  if (kind !== 'pick') return null;
+  const rawCandidates = own(value, 'candidates');
+  if (!Array.isArray(rawCandidates)) return null;
+  const candidates: WorkflowDraftProjectCandidate[] = [];
+  for (const entry of rawCandidates) {
+    if (!isPlainRecord(entry)) continue;
+    const path = own(entry, 'path');
+    const name = own(entry, 'name');
+    if (!isSafeProjectPath(path) || typeof name !== 'string') continue;
+    const rawType = own(entry, 'type');
+    const rawBranch = own(entry, 'branch');
+    candidates.push({
+      path,
+      name,
+      type: rawType === 'worktree' ? 'worktree' : 'repo',
+      ...(typeof rawBranch === 'string' && rawBranch.length > 0 && !CONTROL_CHAR_RE.test(rawBranch) ? { branch: rawBranch } : {}),
+    });
+  }
   return { kind: 'pick', candidates };
 }
 
@@ -203,18 +286,20 @@ export function projectOptionLabel(candidate: WorkflowDraftProjectCandidate): st
 
 // ─── 状态（§4.6）─────────────────────────────────────────────────────────
 
-export const DRAFT_PHASE_KEY: Record<WorkflowDraftPhase, string> = {
-  clarifying: 'workflow.draft.phase.clarifying',
-  spec_ready: 'workflow.draft.phase.spec_ready',
-  awaiting_architect: 'workflow.draft.phase.awaiting_architect',
-  architect_running: 'workflow.draft.phase.architect_running',
-  dag_ready: 'workflow.draft.phase.dag_ready',
-  flow_confirmed: 'workflow.draft.phase.flow_confirmed',
-  abandoned: 'workflow.draft.phase.abandoned',
-  committed: 'workflow.draft.phase.committed',
-  launching: 'workflow.draft.phase.launching',
-  started: 'workflow.draft.phase.started',
-};
+export const DRAFT_PHASE_KEY: Readonly<Record<WorkflowDraftPhase, string>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<WorkflowDraftPhase, string>, {
+    clarifying: 'workflow.draft.phase.clarifying',
+    spec_ready: 'workflow.draft.phase.spec_ready',
+    awaiting_architect: 'workflow.draft.phase.awaiting_architect',
+    architect_running: 'workflow.draft.phase.architect_running',
+    dag_ready: 'workflow.draft.phase.dag_ready',
+    flow_confirmed: 'workflow.draft.phase.flow_confirmed',
+    abandoned: 'workflow.draft.phase.abandoned',
+    committed: 'workflow.draft.phase.committed',
+    launching: 'workflow.draft.phase.launching',
+    started: 'workflow.draft.phase.started',
+  }),
+);
 
 /** 复制来的草稿已经开过澄清会话（有对话，或会话不是「未开」）。 */
 export function copyHasConversation(clarify: Pick<WorkflowDraftView['clarify'], 'turns' | 'state' | 'pending'>): boolean {
@@ -276,14 +361,34 @@ export function draftSections(
 /** 额外成员输入框：逗号、分号、空白分隔；只收完整邮箱或 union_id（on_…）。
  *  `ou_` 直接拒（它只对签发它的应用有效），与 daemon 同一规则。 */
 export function parseLaunchMembersInput(text: string): { members: string[]; invalid: string[]; openIds: string[] } {
-  const items = [...new Set(text.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean))];
+  const items = text.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean);
   const members: string[] = [];
   const invalid: string[] = [];
   const openIds: string[] = [];
+  const seenMembers = new Set<string>();
+  const seenOpenIds = new Set<string>();
+  const seenInvalid = new Set<string>();
   for (const item of items) {
-    if (/^on_[A-Za-z0-9_-]{1,128}$/.test(item) || /^[^\s@<>"']{1,128}@[^\s@<>"']{1,128}\.[^\s@<>"']{1,64}$/.test(item)) members.push(item);
-    else if (item.startsWith('ou_')) openIds.push(item);
-    else invalid.push(item);
+    if (/^on_[A-Za-z0-9_-]{1,128}$/.test(item)) {
+      if (!seenMembers.has(item)) {
+        seenMembers.add(item);
+        members.push(item);
+      }
+    } else if (isValidLaunchEmail(item)) {
+      const key = item.toLowerCase();
+      if (!seenMembers.has(key)) {
+        seenMembers.add(key);
+        members.push(item);
+      }
+    } else if (item.startsWith('ou_')) {
+      if (!seenOpenIds.has(item)) {
+        seenOpenIds.add(item);
+        openIds.push(item);
+      }
+    } else if (!seenInvalid.has(item)) {
+      seenInvalid.add(item);
+      invalid.push(item);
+    }
   }
   return { members, invalid, openIds };
 }
@@ -349,8 +454,17 @@ export function launchStepRows(launch: LaunchView): LaunchStepRow[] {
  *  swapped since makes them stale: the next 「继续」 checks again). */
 export function currentLaunchProblems(view: Pick<WorkflowDraftView, 'launch' | 'flowRevision'>): NonNullable<LaunchView['check']>['problems'] {
   const launch = view.launch;
-  if (!launch?.check || launch.check.ok || launch.nextStep !== 'check' || launch.check.flowRevision !== view.flowRevision) return [];
-  return launch.check.problems;
+  if (
+    !launch?.check
+    || launch.check.ok
+    || launch.nextStep !== 'check'
+    || typeof view.flowRevision !== 'number'
+    || !Number.isFinite(view.flowRevision)
+    || launch.check.flowRevision !== view.flowRevision
+  ) {
+    return [];
+  }
+  return launch.check.problems.map((problem) => ({ ...problem }));
 }
 
 export function launchControls(
@@ -359,12 +473,15 @@ export function launchControls(
 ): { canContinue: boolean; canAbandon: boolean; needsReconfirm: boolean; canSwapBots: boolean; canResendRoot: boolean; canResendSummary: boolean } {
   const launch = view.launch;
   if (!launch) return { canContinue: false, canAbandon: false, needsReconfirm: false, canSwapBots: false, canResendRoot: false, canResendSummary: false };
-  const idle = !launch.running && launch.state !== 'abandoned' && launch.state !== 'started';
+  const abandoned = launch.state === 'abandoned' || view.phase === 'abandoned';
+  const started = launch.state === 'started' || !!launch.start || view.phase === 'started';
+  const idle = !launch.running && !abandoned && !started;
+  const confirmationInvalid = !launch.commit && view.flowConfirmation?.valid === false;
   // A bot swapped at step 5 voids the second confirmation: confirm the flow
   // first (the flow panel), then 「继续」.
-  const needsReconfirm = idle && !launch.commit && view.phase === 'dag_ready';
+  const needsReconfirm = idle && !launch.commit && (view.phase === 'dag_ready' || confirmationInvalid);
   return {
-    canContinue: isInitiator && idle && view.phase === 'launching',
+    canContinue: isInitiator && idle && view.phase === 'launching' && !confirmationInvalid,
     canAbandon: isInitiator && idle && !launch.commit,
     needsReconfirm,
     canSwapBots: isInitiator && idle && !launch.commit && currentLaunchProblems(view).length > 0,
@@ -372,7 +489,7 @@ export function launchControls(
     // dedup window: a person checked the group and found none.
     canResendRoot: isInitiator && idle && !launch.root && launch.error?.code === 'root_unverified',
     // The summary went unconfirmed (the launch went on, possibly started).
-    canResendSummary: isInitiator && !launch.running && launch.state !== 'abandoned'
+    canResendSummary: isInitiator && !launch.running && !abandoned
       && !!launch.migrate?.summaryUnverified && !launch.migrate.summaryMessageId,
   };
 }
@@ -433,9 +550,14 @@ export function autoFinalizeCandidate(
   consecutiveFailures: number,
 ): string | undefined {
   if (view.phase !== 'clarifying' && view.phase !== 'spec_ready') return undefined;
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures < 0 || consecutiveFailures >= DRAFT_AUTO_FINALIZE_LIMIT) {
+    return undefined;
+  }
   const candidate = view.clarify.specCandidate;
-  if (!candidate?.triggerId || view.clarify.pending) return undefined;
-  if (attempted.has(candidate.triggerId) || consecutiveFailures >= DRAFT_AUTO_FINALIZE_LIMIT) return undefined;
+  if (!candidate || view.clarify.pending) return undefined;
+  if (typeof candidate.triggerId !== 'string' || candidate.triggerId.trim().length === 0) return undefined;
+  if (typeof candidate.markdown !== 'string' || candidate.markdown.trim().length === 0) return undefined;
+  if (attempted.has(candidate.triggerId)) return undefined;
   // 已经定稿过同一份文本（例如刷新页面后）不再校验。
   if (view.phase === 'spec_ready' && view.spec?.markdown?.trim() === candidate.markdown.trim()) return undefined;
   return candidate.triggerId;
@@ -475,29 +597,33 @@ const str = (value: unknown): string => typeof value === 'string' ? value : '';
 /** 从 spec.json 或 spec.md 里唯一的 ```json 块读预览；读不出来返回 undefined。 */
 export function specPreview(source: { json?: unknown; markdown?: string }): SpecPreview | undefined {
   let raw = source.json;
-  if (raw === undefined && source.markdown) {
+  if (raw === undefined && typeof source.markdown === 'string' && source.markdown) {
     const blocks = [...source.markdown.matchAll(/```json\s*\n([\s\S]*?)\n```/g)];
     if (blocks.length !== 1) return undefined;
-    try { raw = JSON.parse(blocks[0]![1]!); } catch { return undefined; }
+    try { raw = safeJsonParse(blocks[0]![1]!); } catch { return undefined; }
   }
-  if (!raw || typeof raw !== 'object') return undefined;
-  const spec = raw as Record<string, unknown>;
-  const nodes = Array.isArray(spec.nodes) ? spec.nodes : [];
+  if (!isPlainRecord(raw)) return undefined;
+  const rawNodes = own(raw, 'nodes');
+  const nodes = Array.isArray(rawNodes) ? rawNodes : [];
+  const acceptance = str(own(raw, 'acceptance'));
   return {
-    title: str(spec.title),
-    requirement: str(spec.requirement),
-    ...(str(spec.acceptance) ? { acceptance: str(spec.acceptance) } : {}),
-    nonGoals: strings(spec.nonGoals),
-    nodes: nodes.filter((n): n is Record<string, unknown> => !!n && typeof n === 'object').map((n) => ({
-      sketchId: str(n.sketchId),
-      goal: str(n.goal),
-      inputNeeds: strings(n.input_needs),
-      expectedOutputs: strings(n.expected_outputs),
-      acceptance: str(n.acceptance),
-      riskGate: n.risk_gate === true,
-      unknowns: strings(n.unknowns),
-      ...(str(n.assignee) ? { assignee: str(n.assignee) } : {}),
-    })),
+    title: str(own(raw, 'title')),
+    requirement: str(own(raw, 'requirement')),
+    ...(acceptance ? { acceptance } : {}),
+    nonGoals: strings(own(raw, 'nonGoals')),
+    nodes: nodes.filter(isPlainRecord).map((n) => {
+      const assignee = str(own(n, 'assignee'));
+      return {
+        sketchId: str(own(n, 'sketchId')),
+        goal: str(own(n, 'goal')),
+        inputNeeds: strings(own(n, 'input_needs')),
+        expectedOutputs: strings(own(n, 'expected_outputs')),
+        acceptance: str(own(n, 'acceptance')),
+        riskGate: own(n, 'risk_gate') === true,
+        unknowns: strings(own(n, 'unknowns')),
+        ...(assignee ? { assignee } : {}),
+      };
+    }),
   };
 }
 
@@ -506,12 +632,72 @@ export function specPreview(source: { json?: unknown; markdown?: string }): Spec
 /** 草稿的 DAG 投影成运行详情页流程图组件吃的 RunView（全部待机）。 */
 export function draftGraphView(dag: V3Dag, rows: readonly V3Gate2BotPlanRow[]): RunView {
   const rowOf = new Map(rows.map((row) => [row.nodeId, row]));
-  const nodes: RunNodeView[] = dag.nodes.map((node) => {
+  const rawNodes = Array.isArray(dag.nodes) ? dag.nodes : [];
+  const uniqueNodes: V3Node[] = [];
+  const validIds = new Set<string>();
+  for (const node of rawNodes) {
+    if (!isPlainRecord(node) || typeof node.id !== 'string' || node.id.trim().length === 0 || CONTROL_CHAR_RE.test(node.id)) {
+      continue;
+    }
+    if (validIds.has(node.id)) continue;
+    validIds.add(node.id);
+    uniqueNodes.push(node as unknown as V3Node);
+  }
+
+  const rawDepends = new Map<string, string[]>();
+  for (const node of uniqueNodes) {
+    const deps = Array.isArray(node.depends) ? node.depends : [];
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const dep of deps) {
+      let depId: string | undefined;
+      if (typeof dep === 'string') {
+        depId = dep;
+      } else if (isPlainRecord(dep) && typeof own(dep, 'from') === 'string') {
+        depId = own(dep, 'from') as string;
+      }
+      if (!depId || depId === node.id || !validIds.has(depId) || seen.has(depId)) continue;
+      seen.add(depId);
+      cleaned.push(depId);
+    }
+    rawDepends.set(node.id, cleaned);
+  }
+
+  // O(V+E) three-color DFS: drop back-edges so cyclic graphs never corrupt layout,
+  // while leaving every valid DAG's edge set untouched.
+  const color = new Map<string, 0 | 1 | 2>();
+  const safeDepends = new Map<string, string[]>();
+  for (const node of uniqueNodes) {
+    if ((color.get(node.id) ?? 0) !== 0) continue;
+    const stack: Array<{ id: string; deps: string[]; idx: number; kept: string[] }> = [
+      { id: node.id, deps: rawDepends.get(node.id) ?? [], idx: 0, kept: [] },
+    ];
+    color.set(node.id, 1);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.idx < frame.deps.length) {
+        const depId = frame.deps[frame.idx++]!;
+        const depColor = color.get(depId) ?? 0;
+        if (depColor === 1) continue;
+        frame.kept.push(depId);
+        if (depColor === 0) {
+          color.set(depId, 1);
+          stack.push({ id: depId, deps: rawDepends.get(depId) ?? [], idx: 0, kept: [] });
+        }
+      } else {
+        color.set(frame.id, 2);
+        safeDepends.set(frame.id, frame.kept);
+        stack.pop();
+      }
+    }
+  }
+
+  const nodes: RunNodeView[] = uniqueNodes.map((node) => {
     const row = rowOf.get(node.id);
     return {
       id: node.id,
       status: 'pending',
-      depends: (node.depends ?? []).map((dep) => typeof dep === 'string' ? dep : dep.from),
+      depends: safeDepends.get(node.id) ?? [],
       ...(node.goal ? { goal: node.goal } : {}),
       hasPtyLog: false,
       hasManifest: false,
@@ -576,18 +762,33 @@ export interface FlowSummarySections {
   gates: FlowSummaryGate[];
 }
 
-function gatesOf(nodes: readonly V3Node[], prefix = ''): FlowSummaryGate[] {
+function gatesOf(
+  nodes: readonly V3Node[],
+  prefix = '',
+  visited = new WeakSet<object>(),
+  depth = 0,
+): FlowSummaryGate[] {
+  if (depth > MAX_LOOP_DEPTH || !Array.isArray(nodes)) return [];
   const out: FlowSummaryGate[] = [];
   for (const node of nodes) {
-    if (node.humanGate) {
+    if (!isPlainRecord(node)) continue;
+    if (visited.has(node)) continue;
+    visited.add(node);
+    const nodeId = typeof node.id === 'string' ? node.id : '';
+    if (node.humanGate && isPlainRecord(node.humanGate)) {
+      const rawOptions = Array.isArray(node.humanGate.options)
+        ? node.humanGate.options.filter((opt): opt is string => typeof opt === 'string')
+        : ['approve', 'reject'];
       out.push({
-        nodeId: `${prefix}${node.id}`,
-        prompt: node.humanGate.prompt,
-        approverCount: node.humanGate.approvers?.length ?? 0,
-        options: node.humanGate.options ?? ['approve', 'reject'],
+        nodeId: `${prefix}${nodeId}`,
+        prompt: typeof node.humanGate.prompt === 'string' ? node.humanGate.prompt : '',
+        approverCount: Array.isArray(node.humanGate.approvers) ? node.humanGate.approvers.length : 0,
+        options: [...rawOptions],
       });
     }
-    if (node.type === 'loop' && node.body?.nodes) out.push(...gatesOf(node.body.nodes, `${node.id}.`));
+    if (node.type === 'loop' && isPlainRecord(node.body) && Array.isArray(node.body.nodes)) {
+      out.push(...gatesOf(node.body.nodes as readonly V3Node[], `${prefix}${nodeId}.`, visited, depth + 1));
+    }
   }
   return out;
 }
@@ -607,7 +808,7 @@ export function flowSummarySections(flow: NonNullable<WorkflowDraftView['flow']>
       ...(row.missedAssignee ? { warning: row.missedAssignee.why ? `${row.missedAssignee.assignee}：${row.missedAssignee.why}` : row.missedAssignee.assignee } : {}),
     })),
     unplaced: flow.plan.unplaced.map((entry) => `${entry.sketchId} → ${entry.assignee}${entry.why ? `：${entry.why}` : ''}`),
-    sideEffects: flow.flowSummary.sideEffects,
+    sideEffects: flow.flowSummary.sideEffects.map((item) => ({ nodeId: item.nodeId, kind: item.kind })),
     gates: gatesOf(flow.dag.nodes),
   };
 }
@@ -705,8 +906,23 @@ export function draftFailureOf(
   if (view.phase === 'awaiting_architect') {
     const state = view.architect?.state;
     if (state !== 'failed' && state !== 'timed_out') return undefined;
-    const movedAt = view.handoffs?.at(-1)?.at;
-    if (movedAt && view.architect!.startedAt <= movedAt) return undefined;
+    const handoffs = view.handoffs ?? [];
+    if (handoffs.length > 0) {
+      let latestHandoffMs: number | undefined;
+      for (const entry of handoffs) {
+        const ms = parseIsoMs(entry.at);
+        if (ms !== undefined && (latestHandoffMs === undefined || ms > latestHandoffMs)) {
+          latestHandoffMs = ms;
+        }
+      }
+      const architectStartedMs = parseIsoMs(view.architect!.startedAt);
+      if (architectStartedMs !== undefined && latestHandoffMs !== undefined) {
+        if (architectStartedMs <= latestHandoffMs) return undefined;
+      } else {
+        const movedAt = handoffs.at(-1)?.at;
+        if (movedAt && view.architect!.startedAt <= movedAt) return undefined;
+      }
+    }
     const problems = view.architect?.problems ?? [];
     const code = problems.map((problem) => extractFailureCode(problem)).find((found) => !!found);
     const detail = legacyDetail(problems.join('\n'));
@@ -775,7 +991,7 @@ export function canSwitchOrchestrator(
   view: Pick<WorkflowDraftView, 'phase' | 'architect' | 'template' | 'launch' | 'clarify' | 'handoff'>,
 ): boolean {
   // 平台登录和本机令牌登录都可以换（本机令牌登录：新发起人 = 新 Bot 的 owner）。
-  if (view.template || view.launch || view.clarify.pending) return false;
+  if (view.handoff || view.template || view.launch || view.clarify.pending) return false;
   if (view.phase === 'clarifying' || view.phase === 'spec_ready') return true;
   return view.phase === 'awaiting_architect'
     && !!view.architect && ['failed', 'timed_out', 'interrupted', 'cancelled'].includes(view.architect.state);
