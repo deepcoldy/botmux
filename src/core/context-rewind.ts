@@ -12,8 +12,8 @@
  * （groupContextEpoch），换新 id 会让整段群历史——包括想丢掉的那条——重新注入。
  */
 
-import { closeSync, constants as fsConstants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, readlinkSync, realpathSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { closeSync, constants as fsConstants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, readlinkSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   extractTurnStartText,
   isMeaningfulQueuedCommand,
@@ -62,7 +62,93 @@ export interface TranscriptTreeScope {
 
 const CHUNK_BYTES = 1 << 20;
 const BACKUP_COPY_CHUNK_BYTES = 1 << 20;
+const MAX_SCAN_LINE_BYTES = 16 << 20;
+const INSPECT_BOUNDARY_SAMPLE_BYTES = 4096;
 const PREVIEW_CHARS = 60;
+
+const ASSISTANT_TYPE_RE = /"type"\s*:\s*"assistant"/;
+const SCAN_CANDIDATE_TYPE_RE = /"type"\s*:\s*"(?:user|attachment)"/;
+const CONVERSATION_TYPE_RE = /"type"\s*:\s*"(?:user|assistant)"/;
+
+interface StatSnapshot {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+const snapshotOf = (st: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }): StatSnapshot => ({
+  dev: st.dev,
+  ino: st.ino,
+  size: st.size,
+  mtimeMs: st.mtimeMs,
+  ctimeMs: st.ctimeMs,
+});
+
+const sameSnapshot = (a: StatSnapshot, b: StatSnapshot): boolean =>
+  a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+function readExactRange(fd: number, position: number, length: number): Buffer | undefined {
+  const buf = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const n = readSync(fd, buf, offset, length - offset, position + offset);
+    if (n <= 0) return undefined;
+    offset += n;
+  }
+  return buf;
+}
+
+function resolveDeepestExistingRealpath(targetPath: string): string {
+  let current = resolve(targetPath);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return missing.length > 0 ? join(real, ...missing.reverse()) : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+      const parent = dirname(current);
+      if (parent === current) {
+        return missing.length > 0 ? join(current, ...missing.reverse()) : current;
+      }
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function assertBackupDirSafe(
+  backupDir: string,
+  transcriptPath: string,
+  writableTreeRoot?: string,
+  allowMissing = true,
+): void {
+  const resolvedBackup = resolve(backupDir);
+  let st;
+  try {
+    st = lstatSync(resolvedBackup);
+  } catch (err) {
+    if (!allowMissing || (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (st && !st.isDirectory()) {
+    throw new Error(`refusing to rewind ${transcriptPath}: backup directory ${backupDir} is not a directory`);
+  }
+  if (!writableTreeRoot) return;
+  const resolvedRoot = resolve(writableTreeRoot);
+  const resolvedTranscriptDir = resolve(dirname(transcriptPath));
+  if (resolvedBackup === resolvedRoot || resolvedBackup === resolvedTranscriptDir) {
+    throw new Error(`refusing to rewind ${transcriptPath}: backup directory ${backupDir} cannot be the CLI-writable root or transcript directory`);
+  }
+  const canonicalBackup = resolveDeepestExistingRealpath(resolvedBackup);
+  const canonicalRoot = resolveDeepestExistingRealpath(resolvedRoot);
+  const canonicalTranscriptDir = resolveDeepestExistingRealpath(resolvedTranscriptDir);
+  if (canonicalBackup === canonicalRoot || canonicalBackup === canonicalTranscriptDir) {
+    throw new Error(`refusing to rewind ${transcriptPath}: backup directory ${backupDir} resolves to the CLI-writable root or transcript directory`);
+  }
+}
 
 /** `/rewind` 列表展示、也唯一接受的序号范围（新的在前，1 = 最近一轮）。
  *  confirm 时另有更深的内部重扫，用来在序号漂移后按身份找回预览的轮次。 */
@@ -137,12 +223,22 @@ export function assertOpenedInsideTree(
   if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`refusing to use ${path}: not under ${root}`);
   }
-  if (pin) assertPinnedRootIdentity(rootAnchor, pin, path);
+  if (pin) {
+    assertPinnedRootIdentity(rootAnchor, pin, path);
+  } else {
+    let rootSt;
+    try { rootSt = lstatSync(rootAnchor); } catch {
+      throw new Error(`refusing to use ${path}: root ${root} does not exist`);
+    }
+    if (!rootSt.isDirectory()) {
+      throw new Error(`refusing to use ${path}: ${root} is not a directory`);
+    }
+  }
   let opened: string | undefined;
   try { opened = openedPath(fd); } catch { opened = undefined; }
   if (opened !== undefined) {
     // With a pin, join the verbatim captured root: never re-realpath it.
-    const expected = pin ? join(rootAnchor, rel) : join(realpathSync(root), rel);
+    const expected = pin ? join(rootAnchor, rel) : join(realpathSync(rootAnchor), rel);
     if (opened !== expected) {
       throw new Error(`refusing to use ${path}: the opened file is not the one under ${root}`);
     }
@@ -217,50 +313,99 @@ export interface OpenTranscript {
  *  之间被换成别的文件也碰不到它，inode 号也不会在持有期间被别的文件复用。 */
 export function withOpenTranscript<T>(path: string, scope: TranscriptTreeScope, use: (transcript: OpenTranscript) => T): T {
   const fd = openTranscript(path, scope, fsConstants.O_RDWR);
-  let lastRead: ReturnType<typeof fstatSync> | undefined;
+  let lastRead: StatSnapshot | undefined;
   let lastReadBytes: Buffer | undefined;
+  let lastInspect: { stat: StatSnapshot; head: Buffer; tail: Buffer } | undefined;
   const readExact = (size: number): Buffer => {
-    const bytes = Buffer.alloc(size);
-    let offset = 0;
-    while (offset < size) {
-      const count = readSync(fd, bytes, offset, size - offset, offset);
-      if (!count) throw new Error('transcript changed during read');
-      offset += count;
-    }
+    const bytes = readExactRange(fd, 0, size);
+    if (!bytes) throw new Error('transcript changed during read');
     return bytes;
   };
-  const verifyRead = (): void => {
-    if (!lastRead) return;
-    const current = fstatSync(fd);
-    if (current.size !== lastRead.size || current.mtimeMs !== lastRead.mtimeMs || current.ctimeMs !== lastRead.ctimeMs) {
-      throw new Error('transcript changed after inspection');
+  const captureInspectAnchor = (stat: StatSnapshot): { stat: StatSnapshot; head: Buffer; tail: Buffer } => {
+    const headLen = Math.min(stat.size, INSPECT_BOUNDARY_SAMPLE_BYTES);
+    const tailLen = Math.min(stat.size, INSPECT_BOUNDARY_SAMPLE_BYTES);
+    const head = headLen > 0 ? readExactRange(fd, 0, headLen) : Buffer.alloc(0);
+    const tail = tailLen > 0 ? readExactRange(fd, stat.size - tailLen, tailLen) : Buffer.alloc(0);
+    if (!head || !tail) throw new Error('transcript changed during inspection');
+    return { stat, head, tail };
+  };
+  const verifyUnchanged = (): void => {
+    if (!lastRead && !lastInspect) return;
+    const current = snapshotOf(fstatSync(fd));
+    if (lastRead) {
+      if (!sameSnapshot(current, lastRead)) {
+        throw new Error('transcript changed after inspection');
+      }
+      assertSameInode(lstatSync(path), current, path);
+      // Filesystems with coarse timestamp resolution can keep every checked stat
+      // unchanged for a same-size write. Compare the inspected bytes as well.
+      if (lastReadBytes && !readExact(current.size).equals(lastReadBytes)) {
+        throw new Error('transcript changed after inspection');
+      }
     }
-    assertSameInode(lstatSync(path), current, path);
-    // Filesystems with coarse timestamp resolution can keep every checked stat
-    // unchanged for a same-size write. Compare the inspected bytes as well.
-    if (lastReadBytes && !readExact(current.size).equals(lastReadBytes)) {
-      throw new Error('transcript changed after inspection');
+    if (lastInspect) {
+      if (!sameSnapshot(current, lastInspect.stat)) {
+        throw new Error('transcript changed after inspection');
+      }
+      assertSameInode(lstatSync(path), current, path);
+      const headLen = lastInspect.head.length;
+      const tailLen = lastInspect.tail.length;
+      const head = headLen > 0 ? readExactRange(fd, 0, headLen) : Buffer.alloc(0);
+      const tail = tailLen > 0 ? readExactRange(fd, current.size - tailLen, tailLen) : Buffer.alloc(0);
+      if (!head || !tail || !head.equals(lastInspect.head) || !tail.equals(lastInspect.tail)) {
+        throw new Error('transcript changed after inspection');
+      }
     }
   };
   try {
     return use({
       read: maxBytes => {
-        lastRead = fstatSync(fd);
+        if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+          throw new RangeError(`invalid read budget: ${maxBytes}`);
+        }
+        lastRead = snapshotOf(fstatSync(fd));
         const size = lastRead.size;
         if (size > maxBytes) throw new Error('transcript exceeds read budget');
         const bytes = readExact(size);
-        verifyRead();
+        verifyUnchanged();
         lastReadBytes = bytes;
         return bytes;
       },
-      scan: (limit = 20) => scanDescriptor(fd, limit),
-      lastTurn: (limit = LAST_TURN_SCAN_LIMIT_BYTES) => lastTurnOfDescriptor(fd, limit),
+      scan: (limit = 20) => {
+        const before = snapshotOf(fstatSync(fd));
+        const checkpoints = scanDescriptor(fd, limit);
+        const after = snapshotOf(fstatSync(fd));
+        if (!sameSnapshot(before, after)) {
+          throw new Error('transcript changed during inspection');
+        }
+        lastInspect = captureInspectAnchor(after);
+        return checkpoints;
+      },
+      lastTurn: (limit = LAST_TURN_SCAN_LIMIT_BYTES) => {
+        const before = snapshotOf(fstatSync(fd));
+        const inspection = lastTurnOfDescriptor(fd, limit);
+        const after = snapshotOf(fstatSync(fd));
+        if (!sameSnapshot(before, after)) {
+          throw new Error('transcript changed during inspection');
+        }
+        lastInspect = captureInspectAnchor(after);
+        return inspection;
+      },
       cut: (offset, now = Date.now(), opts = {}) => {
         // The backup is created next to the path: it must still name the
         // file held here (held open, its inode cannot have been reused).
         assertSameInode(lstatSync(path), fstatSync(fd), path);
-        verifyRead();
-        return rewindOpenTranscript(fd, path, offset, now, { ...scope, ...opts, ...(lastRead ? { beforeCut: verifyRead } : {}) });
+        verifyUnchanged();
+        const hasBaseline = Boolean(lastRead || lastInspect);
+        const result = rewindOpenTranscript(fd, path, offset, now, {
+          ...scope,
+          ...opts,
+          ...(hasBaseline ? { beforeCut: verifyUnchanged } : {}),
+        });
+        lastRead = undefined;
+        lastReadBytes = undefined;
+        lastInspect = undefined;
+        return result;
       },
     });
   } finally {
@@ -269,41 +414,47 @@ export function withOpenTranscript<T>(path: string, scope: TranscriptTreeScope, 
 }
 
 function scanDescriptor(fd: number, limit: number): RewindCheckpoint[] {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(`invalid checkpoint limit: ${limit}`);
+  }
   const buf = Buffer.allocUnsafe(CHUNK_BYTES);
-  let pending: Buffer = Buffer.alloc(0);
-  let pendingStart = 0;
-  const found: Omit<RewindCheckpoint, 'index' | 'beforeCompaction' | 'removedBytes'>[] = [];
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
+  let lineStart = 0;
+  let oversizedLine = false;
+  type FoundCheckpoint = Omit<RewindCheckpoint, 'index' | 'beforeCompaction' | 'removedBytes'>;
+  const ring: FoundCheckpoint[] = [];
+  let ringHead = 0;
+  const pushFound = (cp: FoundCheckpoint): void => {
+    if (ring.length < limit) {
+      ring.push(cp);
+    } else {
+      ring[ringHead] = cp;
+      ringHead = (ringHead + 1) % limit;
+    }
+  };
   let lastCompactionOffset = -1;
   let sawConversation = false;
 
   const handleLine = (line: Buffer, offset: number) => {
-    // Fail-CLOSED conversation gate. The substring match is only a cheap
-    // prefilter: a nested record such as
+    // Fail-CLOSED conversation gate. The substring/regex checks are only cheap
+    // prefilters: a nested record such as
     // `{"type":"attachment",...,"attachment":{"type":"assistant"}}` contains
-    // the same bytes without being a top-level assistant record. Flipping on
-    // the substring alone would mark a pre-conversation prefix as resumable,
-    // allowing a rewind that leaves only metadata rows — `claude --resume`
-    // then answers "No conversation found" and the worker mints a fresh native
-    // id, which re-injects the entire group context (the failure this command
-    // exists to avoid). Only a parsed top-level `assistant` record counts.
-    if (!sawConversation && line.includes('"type":"assistant"')) {
-      try {
-        const early: unknown = JSON.parse(line.toString('utf8'));
-        if (early && typeof early === 'object' && (early as TranscriptEvent).type === 'assistant') {
-          sawConversation = true;
-        }
-      } catch {
-        // Malformed line: leave the gate false — offering one checkpoint too
-        // few is safe; offering a non-resumable one is not.
-      }
-    }
-    // Cheap gate: most lines are assistant/tool records.
-    if (!line.includes('"type":"user"') && !line.includes('"type":"attachment"')
-      && !line.includes('compact_boundary')) return;
+    // the same bytes without being a top-level assistant record. Only a parsed
+    // top-level `assistant` (or `user`) object counts.
+    if (!line.includes('"type"')) return;
+    const maybeAssistant = !sawConversation && line.includes('"assistant"');
+    const maybeCandidate = line.includes('"user"') || line.includes('"attachment"')
+      || line.includes('compact_boundary');
+    if (!maybeAssistant && !maybeCandidate) return;
+    const text = line.toString('utf8');
+    const isAssistantCandidate = maybeAssistant && ASSISTANT_TYPE_RE.test(text);
+    const isTurnOrCompactCandidate = SCAN_CANDIDATE_TYPE_RE.test(text) || text.includes('compact_boundary');
+    if (!isAssistantCandidate && !isTurnOrCompactCandidate) return;
     let ev: TranscriptEvent;
     try {
-      const parsed: unknown = JSON.parse(line.toString('utf8'));
-      if (!parsed || typeof parsed !== 'object') return;
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
       ev = parsed as TranscriptEvent;
     } catch {
       return;
@@ -317,7 +468,7 @@ function scanDescriptor(fd: number, limit: number): RewindCheckpoint[] {
     if (!isTurnStart(ev)) return;
     // Empty preview = no text; the caller renders a localized placeholder.
     const preview = summarizeUserText(extractTurnStartText(ev));
-    found.push({
+    pushFound({
       offset,
       resumable,
       ...(typeof ev.timestamp === 'string' ? { at: ev.timestamp } : {}),
@@ -327,32 +478,59 @@ function scanDescriptor(fd: number, limit: number): RewindCheckpoint[] {
   };
 
   let readPos = 0;
-  {
+  for (;;) {
+    // Positional: a descriptor shared with a later cut keeps no file offset.
+    const n = readSync(fd, buf, 0, CHUNK_BYTES, readPos);
+    if (n <= 0) break;
+    const chunkBase = readPos;
+    readPos += n;
+    const chunk = buf.subarray(0, n);
+    let pos = 0;
     for (;;) {
-      // Positional: a descriptor shared with a later cut keeps no file offset.
-      const n = readSync(fd, buf, 0, CHUNK_BYTES, readPos);
-      if (n <= 0) break;
-      readPos += n;
-      const chunk = buf.subarray(0, n);
-      const data = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
-      const base = pendingStart;
-      let pos = 0;
-      for (;;) {
-        const nl = data.indexOf(10, pos);
-        if (nl < 0) break;
-        handleLine(data.subarray(pos, nl), base + pos);
-        pos = nl + 1;
+      const nl = chunk.indexOf(10, pos);
+      if (nl < 0) break;
+      const slice = chunk.subarray(pos, nl);
+      if (!oversizedLine) {
+        if (pendingBytes + slice.length > MAX_SCAN_LINE_BYTES) {
+          // Single line exceeded memory cap: skip fail-closed without parsing.
+          pendingChunks = [];
+          pendingBytes = 0;
+        } else {
+          const line = pendingChunks.length === 0
+            ? slice
+            : Buffer.concat([...pendingChunks, slice], pendingBytes + slice.length);
+          pendingChunks = [];
+          pendingBytes = 0;
+          handleLine(line, lineStart);
+        }
+      } else {
+        oversizedLine = false;
       }
-      pending = Buffer.from(data.subarray(pos));
-      pendingStart = base + pos;
+      pos = nl + 1;
+      lineStart = chunkBase + pos;
     }
-    // A trailing line without '\n' is a write in progress, not a checkpoint.
+    if (pos < n) {
+      const tailLen = n - pos;
+      if (!oversizedLine) {
+        if (pendingBytes + tailLen > MAX_SCAN_LINE_BYTES) {
+          oversizedLine = true;
+          pendingChunks = [];
+          pendingBytes = 0;
+        } else {
+          pendingChunks.push(Buffer.from(chunk.subarray(pos, n)));
+          pendingBytes += tailLen;
+        }
+      }
+    }
   }
+  // A trailing line without '\n' is a write in progress, not a checkpoint.
 
-  // Everything read, including a trailing partial line: that is what a cut at
-  // any checkpoint would remove right now.
-  const scannedBytes = pendingStart + pending.length;
-  const tail = found.slice(-Math.max(1, limit));
+  // Everything read, including oversized lines and a trailing partial line:
+  // that is what a cut at any checkpoint would remove right now.
+  const scannedBytes = readPos;
+  const tail = ring.length < limit || ringHead === 0
+    ? ring
+    : [...ring.slice(ringHead), ...ring.slice(0, ringHead)];
   return tail
     .map((c, i) => ({
       ...c,
@@ -423,12 +601,16 @@ const CONTENT_ATTACHMENT_RE = /queued_command|edited_/;
  *  `limit` bytes were read (the caller then sees the generator end early and
  *  treats the region as unread). */
 function* linesFromEnd(fd: number, size: number, limit: number): Generator<{ line: Buffer; offset: number }, boolean> {
+  if (!Number.isFinite(limit) || limit <= 0) return false;
+  const budget = Math.floor(limit);
+  if (budget <= 0) return false;
   let pos = size;
   let pending: Buffer = Buffer.alloc(0);
   let read = 0;
   while (pos > 0) {
-    if (read >= limit) return false;
-    const n = Math.min(CHUNK_BYTES, pos);
+    const remaining = budget - read;
+    if (remaining <= 0) return false;
+    const n = Math.min(CHUNK_BYTES, pos, remaining);
     pos -= n;
     const chunk = Buffer.allocUnsafe(n);
     let got = 0;
@@ -465,10 +647,13 @@ function assistantMadeProgress(content: unknown): boolean {
 }
 
 function isTopLevelConversationLine(line: Buffer): boolean {
-  if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) return false;
+  if (!line.includes('"type"') || (!line.includes('"user"') && !line.includes('"assistant"'))) return false;
+  const text = line.toString('utf8');
+  if (!CONVERSATION_TYPE_RE.test(text)) return false;
   try {
-    const ev: unknown = JSON.parse(line.toString('utf8'));
-    const type = ev && typeof ev === 'object' ? (ev as TranscriptEvent).type : undefined;
+    const ev: unknown = JSON.parse(text);
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return false;
+    const type = (ev as TranscriptEvent).type;
     return type === 'user' || type === 'assistant';
   } catch {
     return false;
@@ -519,7 +704,9 @@ function lastTurnOfDescriptor(fd: number, limit: number): LastTurnInspection {
     let ev: TranscriptEvent;
     try {
       const parsed: unknown = JSON.parse(line.toString('utf8'));
-      if (!parsed || typeof parsed !== 'object') return { outcome: 'other' };
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { outcome: 'other' };
+      const recordType = (parsed as Record<string, unknown>).type;
+      if (typeof recordType !== 'string' || recordType.length === 0) return { outcome: 'other' };
       ev = parsed as TranscriptEvent;
     } catch {
       return { outcome: 'other' };
@@ -667,13 +854,25 @@ export function rewindClaudeTranscript(
  *  the caller closes it once the cut is done, so its inode number cannot be
  *  handed to another file meanwhile (see {@link cutWhileBackupHeld}). */
 function copyBackupFromDescriptor(
-  srcFd: number, backupPath: string, size: number, from = 0, keep = false, backupDir?: string,
+  srcFd: number,
+  backupPath: string,
+  size: number,
+  from = 0,
+  keep = false,
+  backupDir?: string,
+  writableTreeRoot?: string,
+  transcriptPath = backupPath,
 ): { fd: number; removed?: Buffer } {
+  const verifyBackupDir = (allowMissing: boolean): void => {
+    if (!backupDir) return;
+    assertBackupDirSafe(backupDir, transcriptPath, writableTreeRoot, allowMissing);
+  };
   const create = () => openSync(
     backupPath,
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
     0o600,
   );
+  verifyBackupDir(true);
   let dstFd: number;
   try {
     dstFd = create();
@@ -683,6 +882,7 @@ function copyBackupFromDescriptor(
     // caller creating it and this. Made anew, its fresh mtime keeps it.
     if (!backupDir || (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    verifyBackupDir(false);
     dstFd = create();
   }
   try {
@@ -767,12 +967,24 @@ function rewindOpenTranscript(
   if (opts.writableTreeRoot && !opts.backupDir) {
     throw new Error(`refusing to rewind ${path}: no backup directory outside the CLI-writable tree`);
   }
+  if (opts.backupDir) {
+    assertBackupDirSafe(opts.backupDir, path, opts.writableTreeRoot, true);
+  }
   const removedOnly = opts.backup === 'removed';
   // Named so the retention sweep recognises it (rewind-backup-retention.ts).
   const backupSuffix = rewindBackupSuffix(now, removedOnly ? 'removed' : 'full');
   const backupPath = opts.backupDir ? join(opts.backupDir, `${basename(path)}${backupSuffix}`) : `${path}${backupSuffix}`;
   opts.beforeBackup?.();
-  const backup = copyBackupFromDescriptor(fd, backupPath, st.size, removedOnly ? offset : 0, removedOnly, opts.backupDir);
+  const backup = copyBackupFromDescriptor(
+    fd,
+    backupPath,
+    st.size,
+    removedOnly ? offset : 0,
+    removedOnly,
+    opts.backupDir,
+    opts.writableTreeRoot,
+    path,
+  );
   cutWhileBackupHeld(fd, offset, backup.fd, backupPath, () => {
     opts.onBackupWritten?.(backupPath);
     opts.beforeCut?.();
@@ -794,8 +1006,11 @@ const RESTORE_TAIL_LIMIT_BYTES = 1 << 20;
  *  message. Claude Code writes `cost-state` when it exits, even a resumed CLI
  *  that never got an input (2.1.326). */
 function isMetadataLine(record: Record<string, unknown>): boolean {
-  return record.type !== 'user' && record.type !== 'assistant' && record.type !== 'system'
-    && record.type !== 'attachment' && record.uuid === undefined && record.parentUuid === undefined;
+  return typeof record.type === 'string' && record.type.length > 0
+    && record.type !== 'user' && record.type !== 'assistant' && record.type !== 'system'
+    && record.type !== 'attachment'
+    && !Object.prototype.hasOwnProperty.call(record, 'uuid')
+    && !Object.prototype.hasOwnProperty.call(record, 'parentUuid');
 }
 
 /** What Claude Code records for a local slash command (a bot's startup
@@ -822,7 +1037,7 @@ function isLocalCommandRecord(record: Record<string, unknown>): boolean {
 function mayFollowRestoredTurn(line: string): boolean {
   try {
     const ev: unknown = JSON.parse(line);
-    if (!ev || typeof ev !== 'object') return false;
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return false;
     const record = ev as Record<string, unknown>;
     return isMetadataLine(record) || isLocalCommandRecord(record);
   } catch {
@@ -849,13 +1064,14 @@ function mayFollowRestoredTurn(line: string): boolean {
 export function restoreRewoundTranscript(
   path: string,
   cut: { offset: number; transcript: FileIdentity; removed: Buffer },
-  scope: TranscriptTreeScope & { requireUnchangedTail?: boolean } = {},
+  scope: TranscriptTreeScope & { requireUnchangedTail?: boolean; beforeWrite?: () => void } = {},
 ): boolean {
   // The transcript sits in a directory the sandboxed CLI can write: opened the
   // way every transcript read here is (no link, no FIFO, inside that tree),
   // it must still be the inode the cut cut. The bytes come from the cut
   // itself; a cut always removes some (it starts at a turn).
   if (cut.removed.length === 0) return false;
+  if (!Number.isSafeInteger(cut.offset) || cut.offset <= 0) return false;
   const pre = lstatSync(path);
   if (!pre.isFile()) return false;
   const fd = openTranscript(path, scope, fsConstants.O_RDWR);
@@ -867,11 +1083,36 @@ export function restoreRewoundTranscript(
     // messages must never reuse Claude's permissive metadata-tail predicate.
     if (scope.requireUnchangedTail && size !== cut.offset) return false;
     if (size < cut.offset || size - cut.offset > RESTORE_TAIL_LIMIT_BYTES) return false;
-    const tail = Buffer.alloc(size - cut.offset);
-    if (tail.length > 0 && readSync(fd, tail, 0, tail.length, cut.offset) !== tail.length) return false;
+    // Verify the kept prefix still ends cleanly on a newline right before cut.offset.
+    const prevByte = readExactRange(fd, cut.offset - 1, 1);
+    if (!prevByte || prevByte[0] !== 10) return false;
+    const tailLen = size - cut.offset;
+    const tail = tailLen > 0 ? readExactRange(fd, cut.offset, tailLen) : Buffer.alloc(0);
+    if (!tail) return false;
     // Whole lines only: the text after the last newline must be empty.
-    const lines = tail.toString('utf8').split('\n');
-    if (lines.pop() !== '' || !lines.every(mayFollowRestoredTurn)) return false;
+    if (tail.length > 0) {
+      const lines = tail.toString('utf8').split('\n');
+      if (lines.pop() !== '' || !lines.every(mayFollowRestoredTurn)) return false;
+    }
+    scope.beforeWrite?.();
+    // Re-verify descriptor state and pathname identity right before writing so
+    // a concurrent append (even shorter than cut.removed.length) or swap is
+    // never silently overwritten at the stale `size` offset.
+    const beforeWriteSt = fstatSync(fd);
+    if (
+      beforeWriteSt.size !== st.size
+      || beforeWriteSt.mtimeMs !== st.mtimeMs
+      || beforeWriteSt.ctimeMs !== st.ctimeMs
+    ) {
+      return false;
+    }
+    let pathSt;
+    try { pathSt = lstatSync(path); } catch { return false; }
+    if (!pathSt.isFile() || !sameFile(pathSt, beforeWriteSt)) return false;
+    const verifiedSuffix = readExactRange(fd, cut.offset - 1, 1 + tailLen);
+    if (!verifiedSuffix || verifiedSuffix[0] !== 10 || !verifiedSuffix.subarray(1).equals(tail)) {
+      return false;
+    }
     let written = 0;
     while (written < cut.removed.length) {
       const w = writeSync(fd, cut.removed, written, cut.removed.length - written, size + written);
@@ -885,7 +1126,7 @@ export function restoreRewoundTranscript(
 }
 
 /**
- * 等 transcript 停止增长：连续 `quietMs` 内大小不变才算 CLI 真的不再写。
+ * 等 transcript 停止增长：连续 `quietMs` 内大小与元数据快照不变才算 CLI 真的不再写。
  * suspend/kill 是异步退出的，worker 退出后 Claude 还可能 flush 最后一行；
  * 在它还在写的时候截断，会让晚到的半行接在截断点后面。超时返回 false，调用方拒绝回退。
  */
@@ -896,17 +1137,33 @@ export async function waitForTranscriptQuiet(
   const quietMs = opts.quietMs ?? 500;
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const pollMs = opts.pollMs ?? 100;
+  if (!Number.isFinite(quietMs) || quietMs <= 0) {
+    throw new RangeError(`invalid quietMs: ${quietMs}`);
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(`invalid timeoutMs: ${timeoutMs}`);
+  }
+  if (!Number.isFinite(pollMs) || pollMs <= 0) {
+    throw new RangeError(`invalid pollMs: ${pollMs}`);
+  }
   const sleep = opts.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
-  let lastSize = statSync(path).size;
+  const readSnapshot = (): StatSnapshot => {
+    const st = lstatSync(path);
+    if (!st.isFile()) {
+      throw new Error(`refusing to wait on non-regular file ${path}`);
+    }
+    return snapshotOf(st);
+  };
+  let last = readSnapshot();
   let stableFor = 0;
   for (let waited = 0; waited < timeoutMs; waited += pollMs) {
     await sleep(pollMs);
-    const size = statSync(path).size;
-    if (size === lastSize) {
+    const current = readSnapshot();
+    if (sameSnapshot(current, last)) {
       stableFor += pollMs;
       if (stableFor >= quietMs) return true;
     } else {
-      lastSize = size;
+      last = current;
       stableFor = 0;
     }
   }
