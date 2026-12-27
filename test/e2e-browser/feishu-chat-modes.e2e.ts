@@ -344,26 +344,47 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
  */
 export async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
   const opened = `右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`;
-  // The bot's share_chat card is a real link. Try visible link-role matches
-  // only: a same-named user prompt or a hidden cached card is not a candidate.
+  const cardPrompt = `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`;
+  // The bot creates the group and posts the share_chat card asynchronously
+  // after Enter (typeChatMessage only waits 1s), so the link may not exist on
+  // the first query. Poll within the same 90s card-wait budget the vision path
+  // used; do not stack a second full window on top of it.
+  const CARD_WAIT_MS = 90_000;
+  const LINK_POLL_INTERVAL_MS = 3_000;
+  const deadline = Date.now() + CARD_WAIT_MS;
   const links = page.getByRole('link', { name: groupName, exact: false });
-  const linkCount = await links.count().catch(() => 0);
-  for (let i = linkCount - 1; i >= 0; i--) {
-    const link = links.nth(i);
-    if (!(await link.isVisible().catch(() => false))) continue;
-    try {
-      await link.click({ timeout: 10_000 });
-      await agent.aiWaitFor(opened, { timeoutMs: 20_000, checkIntervalMs: 3_000 });
-      return;
-    } catch {
-      // Try the previous visible link, then use the original fallbacks below.
+  let visibleCandidateFailed = false;
+  while (Date.now() < deadline) {
+    const linkCount = await links.count().catch(() => 0);
+    let sawVisibleLink = false;
+    for (let i = linkCount - 1; i >= 0; i--) {
+      const link = links.nth(i);
+      if (!(await link.isVisible().catch(() => false))) continue;
+      sawVisibleLink = true;
+      try {
+        await link.click({ timeout: 10_000 });
+        await agent.aiWaitFor(opened, { timeoutMs: 20_000, checkIntervalMs: 3_000 });
+        return;
+      } catch {
+        // Try the previous visible link, then use the original fallbacks below.
+      }
     }
+    if (sawVisibleLink) {
+      // A visible card did not open the group; re-clicking the same candidates
+      // will not help, so hand the remaining budget to the vision path.
+      visibleCandidateFailed = true;
+      break;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await page.waitForTimeout(Math.min(LINK_POLL_INTERVAL_MS, remaining));
   }
   try {
-    await agent.aiWaitFor(
-      `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`,
-      { timeoutMs: 90_000, checkIntervalMs: 5_000 },
-    );
+    const visionTimeoutMs = deadline - Date.now();
+    if (visionTimeoutMs <= 0) {
+      throw new Error(`timed out waiting for the group card (${visibleCandidateFailed ? 'visible link did not open' : 'no link appeared'})`);
+    }
+    await agent.aiWaitFor(cardPrompt, { timeoutMs: visionTimeoutMs, checkIntervalMs: 5_000 });
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
     await agent.aiWaitFor(opened, {
       timeoutMs: 20_000,
