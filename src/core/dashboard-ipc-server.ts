@@ -700,6 +700,10 @@ import {
   handleSessionHistoryReactionsGet,
   type SessionHistoryRouteDeps,
 } from '../dashboard/session-history-structured.js';
+import {
+  handleSessionMembersGet,
+  type SessionMembersRouteDeps,
+} from '../dashboard/session-members.js';
 import { getDaemonSessionHistoryCache } from '../dashboard/session-history-cache.js';
 import { SessionHistoryLiveWriter } from '../dashboard/session-history-live-cache.js';
 import { setSessionHistoryLiveObserver } from '../dashboard/session-history-live-bridge.js';
@@ -12309,6 +12313,10 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   },
 };
 
+// The members reader uses the same owned-session, app-binding and transport
+// decisions as history; its response is an independently whitelisted projection.
+const sessionMembersRouteDeps: SessionMembersRouteDeps = sessionHistoryRouteDeps;
+
 const STEWARD_HISTORY_RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 
 async function readStewardDaemonJson(response: Response): Promise<unknown> {
@@ -12593,6 +12601,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/private-guidance-v2', handleGuidanceI
 
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/members', (req, res, params) =>
+  handleSessionMembersGet(req, res, params.sessionId, sessionMembersRouteDeps),
 );
 
 ipcRoute('GET', '/api/sessions/:sessionId/history/reactions', (req, res, params) =>

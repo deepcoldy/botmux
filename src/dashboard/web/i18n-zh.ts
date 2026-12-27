@@ -5014,7 +5014,8 @@ export const zh = {
 
   'botDefaults.replyFooterRecipients': '收件人及其 @ 通知',
   'botDefaults.replyFooterSession': '会话名（没有会话名时显示短会话 ID 前 8 位）',
-  'botDefaults.replyFooterContextSharing': '本群上下文共享状态（同时控制实时状态卡）',
+  'botDefaults.replyFooterContextSharing': '本群漏读提示与历史查阅状态',
+  'botDefaults.replyFooterContextSharingHelp': '控制是否在回复页脚和实时状态卡显示本机器人在本群的漏读提示与历史查阅状态（/context-sharing 为 on/strict 时）。群功能为 off 时状态本来就不显示；关闭此开关则无论群设置如何都不显示。仅控制展示，不改变 /context-sharing 设置。',
   'botDefaults.replyFooterVoice': '语音总结按钮',
   'botDefaults.footerGroup': '回复卡片页脚',
   'botDefaults.footerHelp': '总开关关闭时隐藏整个页脚及分隔线，保留以下各项设置。重新开启后按已保存的设置恢复。子项可随时编辑；品牌和用量仍受原有配置限制。关闭页脚收件人会同时关闭该处的 @ 通知，正文显式 @ 不受影响。',

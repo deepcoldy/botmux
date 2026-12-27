@@ -101,7 +101,8 @@ import {
 } from '../../setup/verify-permissions.js';
 import { buildApprovalConsoleUrl, type ApprovalDeferredScopeBuckets, type DeferredApprovalScope } from '../../setup/approval-scope-resolver.js';
 import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from '../../services/approval-deferred-scopes-store.js';
-import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
+import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, BOT_MENU_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
+import { botMenuEventDedupeKey, parseBotMenuEvent, type BotMenuClickEvent } from './bot-menu.js';
 import { tryRegisterApp } from '../../setup/register-app.js';
 import { describeMissingScopes, diffScopeBuckets, readRegistrationScopes, registrationScopeBuckets, scopeBucketCount } from '../../setup/registration-manifest.js';
 import { type Brand, normalizeBrand } from './lark-runtime-hosts.js';
@@ -1645,6 +1646,33 @@ export async function ensureChatDisbandedEventSubscribed(larkAppId: string): Pro
     );
   } catch (err: any) {
     logger.debug(`[${larkAppId}] chat-disbanded event subscription check errored: ${err?.message ?? err}`);
+  }
+}
+
+/**
+ * Startup repair for the private-chat custom menu event. Like the edit and
+ * recall repairs it only adds the missing event over the cached Open Platform
+ * web session and never publishes the app version; failure only disables menu
+ * clicks, so log without notifying the owner.
+ */
+export async function ensureBotMenuEventSubscribed(larkAppId: string): Promise<void> {
+  const bot = getBot(larkAppId);
+  if (normalizeBrand(bot.config.brand) !== 'feishu') return;
+  try {
+    const result = await ensureAppEventSubscriptions(larkAppId, [BOT_MENU_EVENT]);
+    if (!result.ok) {
+      logger.info(
+        `[${larkAppId}] ${BOT_MENU_EVENT} 配置检查未完成（${result.reason}）：机器人私聊自定义菜单点击不会触发。`,
+      );
+      return;
+    }
+    const complete = result.eventModeReady && result.missingEvents.length === 0;
+    logger.info(
+      `[${larkAppId}] ${BOT_MENU_EVENT} ${complete ? '配置回读包含事件且为长连接' : `配置回读不完整（longConnection=${result.eventModeReady}）`}`
+      + `，${result.updateSubmitted ? '本次已提交更新，启动流程不会自动发布应用版本' : '本次未更新'}；发布生效及实际推送未验证。`,
+    );
+  } catch (err: any) {
+    logger.debug(`[${larkAppId}] bot-menu event subscription check errored: ${err?.message ?? err}`);
   }
 }
 
@@ -7173,6 +7201,8 @@ export interface EventHandlers {
   /** 会话库里本 bot 已知的私聊容器，单机断线补收用来覆盖私聊。 */
   listKnownP2pChats?: () => string[];
   handleCardAction: (data: any, larkAppId: string) => Promise<any>;
+  /** 飞书机器人自定义菜单点击（application.bot.menu_v6，仅单聊菜单可用）。 */
+  handleBotMenu?: (event: BotMenuClickEvent, larkAppId: string) => Promise<void>;
   handleNewTopic: (data: any, ctx: RoutingContext) => Promise<void>;
   handleThreadReply: (data: any, ctx: RoutingContext) => Promise<void>;
   /** Validate a syntactically valid topic header before routing mutates scope.
@@ -12281,6 +12311,26 @@ export function createLarkEventDispatcherRuntime(
 
   let receiveMessageEntry: ((rawData: any) => any) | undefined;
   const eventDispatcher = new Lark.EventDispatcher({}).register({
+    // 机器人自定义菜单点击（单聊菜单项「推送事件」）。事件不带 chat_id，
+    // 由 daemon 按 operator.open_id 解析私聊目标并复用斜杠命令路由。
+    [BOT_MENU_EVENT]: (data: any) => {
+      const event = parseBotMenuEvent(data);
+      if (!event) {
+        logger.warn(`[bot-menu:${larkAppId}] ignored malformed menu event payload`);
+        return;
+      }
+      const handleBotMenu = handlers.handleBotMenu;
+      if (!handleBotMenu) return;
+      const dedupeKey = botMenuEventDedupeKey(event);
+      const eventKey = `${BOT_MENU_EVENT}:${larkAppId}:${dedupeKey || unkeyableEventKey()}`;
+      scheduleAckSafeEvent(eventKey, async () => {
+        try {
+          await handleBotMenu(event, larkAppId);
+        } catch (err) {
+          logger.error(`Error handling bot menu event: ${err}`);
+        }
+      }, 'bot-menu event');
+    },
     // 主动开工 — 场景①: the bot was added to a chat. Hand off to the daemon,
     // which gates on the autoStartOnGroupJoin toggle + allowedUser membership.
     // Requires this event to be subscribed for the app in the Feishu console.

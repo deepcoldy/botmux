@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decideDashboardAuth, decideWorkbenchH5Auth } from '../src/dashboard/auth.js';
 import { ResourceTooLargeError } from '../src/im/lark/resource-range-download.js';
 import { InvalidSessionHistoryCursorError } from '../src/im/lark/client.js';
+import { resolveMergedCardContent as resolveMergedCardContentWithDetail } from '../src/im/lark/message-parser.js';
 import {
   SessionHistoryCardCache,
   deleteCardSnapshot,
@@ -1763,6 +1764,80 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(resolveSpy).toHaveBeenCalledTimes(1);
     expect(getCardSnapshotEntry('om_card_ok')).toBeDefined();
     deleteCardSnapshot('om_card_ok');
+  });
+
+  it('marks private schedule card history local before app or transport resolution', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards-private', chatId: 'schedule-private:local', scope: 'chat',
+    };
+    const deps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => { throw new Error('must not resolve an app for a private schedule session'); },
+      isTransportEnabled: () => { throw new Error('must not check transport for a private schedule session'); },
+    } as any;
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq(`/api/sessions/${session.sessionId}/history/cards?messageIds=om_1`),
+      res.res, session.sessionId, deps,
+    );
+    expect(res.status).toBe(200);
+    expect(res.json()).toEqual({ ok: true, source: 'local', cardsByMessageId: {} });
+  });
+
+  it('restores an edited cross-bot Card 2.0 with an image through both live representations', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards-edited', chatId: 'oc_cards_edited', scope: 'chat', larkAppId: 'cli_observer',
+    };
+    const id = 'om_cross_bot_edited';
+    const registry = new SessionHistoryAccessRegistry();
+    registry.recordMessages(session.sessionId, session.chatId, [id]);
+    const simplified = JSON.stringify({
+      title: '', elements: [[{ tag: 'text', text: '[图片]请升级至最新版本客户端，以查看内容' }]],
+    });
+    const edited = JSON.stringify({
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: 'Edited answer' }, template: 'green' },
+      body: { elements: [
+        { tag: 'markdown', content: 'Final edited text' },
+        { tag: 'img', img_key: 'img_v3_edited_image', alt: { tag: 'plain_text', content: 'Edited diagram' } },
+      ] },
+    });
+    const readDetail = vi.fn(async (_appId: string, mid: string, options?: { userCardContent?: boolean }) => ({
+      items: [{
+        message_id: mid,
+        chat_id: session.chatId,
+        update_time: '2000',
+        sender: { id: 'ou_other_bot', sender_type: 'app' },
+        body: { content: options?.userCardContent === false ? simplified : edited },
+      }],
+    }));
+    const deps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      resolveMergedCardContent: (appId: string, mid: string, numberer?: unknown, options?: unknown) =>
+        resolveMergedCardContentWithDetail(appId, mid, numberer as any, options as any, readDetail as any),
+      accessRegistry: registry,
+    } as any;
+    try {
+      const res = makeMockRes();
+      await handleSessionHistoryCardsGet(
+        makeMockReq(`/api/sessions/${session.sessionId}/history/cards?messageIds=${id}`),
+        res.res, session.sessionId, deps,
+      );
+      expect(res.status).toBe(200);
+      expect(readDetail.mock.calls.map(call => call[2]?.userCardContent)).toEqual([false, true]);
+      const restored = res.json().cardsByMessageId[id];
+      expect(restored.card).toMatchObject({
+        schema: '2.0', source: 'merged', header: { title: 'Edited answer', template: 'green' },
+      });
+      expect(JSON.stringify(restored.card.elements)).toContain('img_v3_edited_image');
+      expect(restored.content).toContain('Final edited text');
+      expect(JSON.stringify(restored)).not.toContain('请升级至最新版本客户端');
+      expect(JSON.stringify(getCardSnapshotEntry(id)?.card)).toContain('Final edited text');
+    } finally {
+      deleteCardSnapshot(id);
+    }
   });
 
   it('omits a protected card from background hydration and fails closed when the redactor throws', async () => {
