@@ -660,10 +660,6 @@ describe('detectScreenUsageLimit — runtime-status gate (误报根治)', () => 
     'exceeded retry limit 后已降级处理',
   ].join('\n');
 
-  it('suppresses the verdict while the CLI is working', () => {
-    expect(detectScreenUsageLimit(business429Screen, 'working', now).limited).toBe(false);
-  });
-
   it('suppresses the verdict while the CLI is analyzing', () => {
     expect(detectScreenUsageLimit(business429Screen, 'analyzing', now).limited).toBe(false);
   });

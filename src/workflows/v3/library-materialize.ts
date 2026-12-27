@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { freezeOwnedRunBirthReference } from './botmux-run-birth.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import type { BotConfig } from '../../bot-registry.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
@@ -867,14 +867,4 @@ export function materializeSavedWorkflowRun(
       throw err;
     }
   });
-}
-
-/** Convenience for tests/command responses. */
-export function savedWorkflowRunIdFromDir(runDir: string): string {
-  return basename(runDir);
-}
-
-/** Convenience for callers that need to derive the runs root from a runDir. */
-export function savedWorkflowRunsRoot(runDir: string): string {
-  return dirname(runDir);
 }

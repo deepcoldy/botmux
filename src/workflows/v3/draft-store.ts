@@ -533,11 +533,8 @@ export type WorkflowDraftRecord = z.infer<typeof WorkflowDraftRecordSchema>;
 export type WorkflowDraftInitiator = z.infer<typeof initiatorSchema>;
 export type WorkflowDraftTurn = z.infer<typeof turnSchema>;
 export type WorkflowDraftQuestion = z.infer<typeof questionSchema>;
-export type WorkflowDraftArchitect = z.infer<typeof architectSchema>;
-export type WorkflowDraftFlowConfirmation = z.infer<typeof flowConfirmationSchema>;
 export type WorkflowDraftLaunch = z.infer<typeof launchSchema>;
 export type WorkflowDraftLaunchProblem = z.infer<typeof launchProblemSchema>;
-export type WorkflowDraftHandoff = z.infer<typeof handoffSchema>;
 
 export class WorkflowDraftBusyError extends Error {
   constructor(runId: string) {

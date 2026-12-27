@@ -1,0 +1,95 @@
+name: Build darwin CLI binaries
+description: Build and validate both darwin standalone binaries on one macOS runner
+
+inputs:
+  release_tag:
+    description: Release tag whose version is baked into the binaries
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Sync version from git tag to package.json
+      shell: bash
+      env:
+        RELEASE_TAG: ${{ inputs.release_tag }}
+      run: npm version "${RELEASE_TAG#v}" --no-git-tag-version --allow-same-version
+
+    # macOS hosted runners have 7 GB RAM. Keep the whole-repo TypeScript build
+    # below the runner limit rather than relying on Node's smaller default heap.
+    - name: Build TypeScript sources
+      shell: bash
+      env:
+        NODE_OPTIONS: --max-old-space-size=6144
+      run: bun run build
+
+    - name: Compile both darwin binaries
+      shell: bash
+      run: |
+        mkdir -p dist-bin
+        host_arch="$(node -p 'process.arch')"
+        for t in bun-darwin-x64 bun-darwin-arm64; do
+          if [ "$t" = "bun-darwin-${host_arch}" ]; then
+            # Avoid empty-array expansion so this block remains safe when reused
+            # under nounset with macOS's Bash 3.2.
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+          else
+            # Bun 1.5 AOT only supports the native OS/arch. Keep the
+            # cross-compiled cell on the legacy JIT runtime explicitly.
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" --no-aot
+          fi
+        done
+
+    - name: Prove each binary really is the arch it is named after
+      shell: bash
+      run: |
+        set -e
+        for pair in "x64:x86_64" "arm64:arm64"; do
+          name="${pair%%:*}"; want="${pair##*:}"
+          f="dist-bin/botmux-darwin-$name"
+          test -f "$f" || { echo "REFUSING: $f was not produced"; exit 1; }
+          got="$(lipo -archs "$f" | tr -d '[:space:]')"
+          echo "$f: lipo -archs → $got (want $want)"
+          [ "$got" = "$want" ] || { echo "REFUSING: $f is $got, not $want"; exit 1; }
+        done
+
+    - name: Verify Mach-O signatures on every darwin binary
+      shell: bash
+      # The smoke step only executes the host arch. Strictly verify BOTH outputs,
+      # including the cross-built one, before any signing or upload step.
+      run: |
+        shopt -s nullglob
+        found=0
+        for f in dist-bin/botmux-darwin-*; do
+          case "$f" in *.map|*.sha256) continue;; esac
+          found=1
+          echo "verifying signature: $f"
+          codesign --verify --strict --verbose=2 "$f"
+        done
+        if [ "$found" = 0 ]; then echo "no darwin binaries in dist-bin"; exit 1; fi
+
+    - name: Verify the canvas skia native is embedded in every darwin binary
+      shell: bash
+      # SkBitmap is present in the pinned skia native and absent from the other
+      # embedded natives. A missing cross-arch canvas must fail before upload.
+      run: |
+        shopt -s nullglob
+        found=0
+        for f in dist-bin/botmux-darwin-*; do
+          case "$f" in *.map|*.sha256) continue;; esac
+          found=1
+          if ! grep -aq "SkBitmap" "$f"; then
+            echo "::error::skia native missing from $f"
+            exit 1
+          fi
+          echo "skia native present: $f"
+        done
+        if [ "$found" = 0 ]; then echo "no darwin binaries in dist-bin"; exit 1; fi
+
+    - name: Smoke-test the host-arch binary
+      shell: bash
+      run: |
+        HOST_ARCH="$(node -e 'process.stdout.write(process.arch)')"
+        BIN="dist-bin/botmux-darwin-${HOST_ARCH}"
+        if [ ! -x "$BIN" ]; then echo "host-arch binary $BIN not built on this runner"; exit 1; fi
+        node scripts/smoke-bun-binary.mjs "$BIN"

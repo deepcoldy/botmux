@@ -339,11 +339,42 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     dir = '';
   });
 
-  async function runInPane(paneArgv: string[], resultFile: string): Promise<{ order: string[]; piped: string }> {
-    const pipeLog = join(dir, 'pipe.log');
-    const created = tmux('new-session', '-d', '-s', 'p', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--', ...paneArgv);
+  // tmux pipe-pane streams only output produced AFTER the pipe is attached and
+  // never replays pane history. The direct-Node fallback writes its
+  // `Bun.Terminal` marker at startup, before the wrapped CLI creates its pid
+  // file, so attaching pipe-pane in a second tmux client call raced that marker
+  // under load (#6071): the marker sat on the pane screen but never reached the
+  // pipe log. Every pane therefore starts behind a release file: the gate shell
+  // waits, pipe-pane is attached, and only then is the real command exec'd —
+  // subscribe-before-output is deterministic rather than a sleep margin.
+  const GATE_SCRIPT = 'while [ ! -f "$1" ]; do sleep 0.01; done; shift; exec "$@"';
+  function startGatedPane(name: string, paneArgv: string[]): { release: () => void; pipeLog: string } {
+    const releaseFile = join(dir, `release-${name}`);
+    const pipeLog = join(dir, `pipe-${name}.log`);
+    const created = tmux('new-session', '-d', '-s', name, '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
+      '/bin/sh', '-c', GATE_SCRIPT, 'sh', releaseFile, ...paneArgv);
     expect(created.status, created.stderr).toBe(0);
-    tmux('pipe-pane', '-O', '-t', 'p', `cat >> '${pipeLog}'`);
+    const piped = tmux('pipe-pane', '-O', '-t', name, `cat >> '${pipeLog}'`);
+    expect(piped.status, piped.stderr).toBe(0);
+    return { pipeLog, release: () => writeFileSync(releaseFile, 'go') };
+  }
+
+  /** Poll pipe content to a bounded deadline: pipe-pane → cat → file delivery
+   *  is itself asynchronous, so a single read can still land before bytes flush. */
+  async function readPipeUntil(pipeLog: string, needle: string, timeoutMs = 15_000): Promise<string> {
+    const deadline = Date.now() + timeoutMs;
+    let content = '';
+    while (Date.now() < deadline) {
+      content = existsSync(pipeLog) ? readFileSync(pipeLog, 'utf8') : '';
+      if (content.includes(needle)) return content;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return content;
+  }
+
+  async function runInPane(paneArgv: string[], resultFile: string): Promise<{ order: string[]; piped: string }> {
+    const pane = startGatedPane('p', paneArgv);
+    pane.release();
     // Poll for the report's CONTENT, not its existence: the fake CLI publishes it
     // with one writeFileSync, which truncate-creates the file a beat before the
     // bytes land, so an existence check can read the empty window under load.
@@ -355,7 +386,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
       catch { await new Promise(r => setTimeout(r, 50)); }
     }
     expect(seen, 'fake CLI never reported').toBeDefined();
-    return { order: seen!.map(([name]) => name), piped: existsSync(pipeLog) ? readFileSync(pipeLog, 'latin1') : '' };
+    return { order: seen!.map(([name]) => name), piped: existsSync(pane.pipeLog) ? readFileSync(pane.pipeLog, 'latin1') : '' };
   }
 
   it.skipIf(!hasTmux)('premise: without the relay tmux answers DA1 and nobody answers 7501 in time', async () => {
@@ -371,7 +402,6 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
   it.skipIf(!hasTmux || !BUN_BIN)('is byte-transparent: the pane does not re-translate output the inner PTY already processed', async () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
     const done = join(dir, 'done');
-    const pipeLog = join(dir, 'pipe.log');
     // The app disables its own output processing and moves the cursor with a
     // bare LF; libuv raw mode alone would turn that into CRLF and \r\n into \r\r\n.
     const script = `sleep 0.5; stty -opost; printf 'A\\nB\\r\\nC'; sleep 0.3; : > '${done}'`;
@@ -379,14 +409,14 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     const plan = join(planDir, 'plan.json');
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', script] });
     const { command, prefixArgs } = bunRelayPrefix();
-    const created = tmux('new-session', '-d', '-s', 'b', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
-      command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan);
-    expect(created.status, created.stderr).toBe(0);
-    tmux('pipe-pane', '-O', '-t', 'b', `cat >> '${pipeLog}'`);
+    const pane = startGatedPane('b', [
+      command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan,
+    ]);
+    pane.release();
     const deadline = Date.now() + 15_000;
     while (!existsSync(done) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
     await new Promise(r => setTimeout(r, 200));
-    const piped = readFileSync(pipeLog, 'latin1');
+    const piped = readFileSync(pane.pipeLog, 'latin1');
     expect(piped.slice(piped.indexOf('A'), piped.indexOf('C') + 1)).toBe('A\nB\r\nC');
   }, 30_000);
 
@@ -394,22 +424,21 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
     const done = join(dir, 'done');
     const modes = join(dir, 'modes');
-    const pipeLog = join(dir, 'pipe.log');
     // 你 = e4 bd a0, 🙂 = f0 9f 99 82 — emitted a byte or two at a time.
     const script = `stty -a > '${modes}'; sleep 0.5; printf '<\\344'; sleep 0.1; printf '\\275\\240\\360\\237'; sleep 0.1; printf '\\231\\202>'; sleep 0.3; : > '${done}'`;
     const planDir = mkdtempSync(join(dir, 'botmux-psr-'));
     const plan = join(planDir, 'plan.json');
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', script] });
     const { command, prefixArgs } = bunRelayPrefix();
-    const created = tmux('new-session', '-d', '-s', 'u', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
-      command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan);
-    expect(created.status, created.stderr).toBe(0);
-    tmux('pipe-pane', '-O', '-t', 'u', `cat >> '${pipeLog}'`);
+    const pane = startGatedPane('u', [
+      command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan,
+    ]);
+    pane.release();
     const deadline = Date.now() + 15_000;
     while (!existsSync(done) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
     await new Promise(r => setTimeout(r, 200));
     expect(readFileSync(modes, 'utf8')).toMatch(/(^|\s)iutf8(\s|$)/);
-    const piped = readFileSync(pipeLog, 'utf8');
+    const piped = readFileSync(pane.pipeLog, 'utf8');
     expect(piped.slice(piped.indexOf('<'), piped.indexOf('>') + 1)).toBe('<你🙂>');
   }, 30_000);
 
@@ -425,9 +454,11 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', `: > '${done}'; sleep 0.3`] });
     const { command, prefixArgs } = bunRelayPrefix();
     // (tmux's own `-e PATH=` does not reach the first pane command on 3.3a.)
-    const created = tmux('new-session', '-d', '-s', 's', '-c', REPO_ROOT, '--',
-      '/usr/bin/env', `PATH=${bin}:${process.env.PATH}`, command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan);
-    expect(created.status, created.stderr).toBe(0);
+    const pane = startGatedPane('s', [
+      '/usr/bin/env', `PATH=${bin}:${process.env.PATH}`,
+      command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan,
+    ]);
+    pane.release();
     const deadline = Date.now() + 15_000;
     while (!existsSync(done) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
     expect(existsSync(done)).toBe(true);
@@ -464,18 +495,19 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
         entryPoints: [join(REPO_ROOT, 'src/program-status-relay.ts')],
         outfile: relayJs, bundle: true, platform: 'node', format: 'esm', packages: 'external', logLevel: 'silent',
       });
-      const created = tmux('new-session', '-d', '-s', 'h', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
-        NODE_BIN!, relayJs, digest, plan);
-      expect(created.status, created.stderr).toBe(0);
-      const pipeLog = join(dir, 'pipe.log');
-      tmux('pipe-pane', '-O', '-t', 'h', `cat >> '${pipeLog}'`);
+      const pane = startGatedPane('h', [NODE_BIN!, relayJs, digest, plan]);
+      pane.release();
       relayPid = Number(tmux('display-message', '-p', '-t', 'h', '#{pane_pid}').stdout.trim());
       expect(relayPid).toBeGreaterThan(1);
       let deadline = Date.now() + 15_000;
       while (!existsSync(childPid) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
       cliPid = Number(readFileSync(childPid, 'utf8').trim());
       expect(alive(cliPid)).toBe(true);
-      expect(readFileSync(pipeLog, 'utf8')).toContain('Bun.Terminal');
+      // The fallback marker is written before the CLI's pid file appears. The
+      // gate guarantees pipe-pane is attached first; the bounded poll then
+      // waits for the pipe→cat→file flush instead of reading an empty window.
+      const piped = await readPipeUntil(pane.pipeLog, 'Bun.Terminal');
+      expect(piped).toContain('Bun.Terminal');
       tmux('kill-session', '-t', 'h');
       // SIGNAL_EXIT_GRACE_MS (5 s) + FINAL_KILL_MS (2 s) + slack.
       deadline = Date.now() + 12_000;

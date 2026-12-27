@@ -59,7 +59,6 @@ export function botmuxExecutionCapacityPort(receiverBot?: string): ExecutionCapa
   }
   return port;
 }
-export { prepareExecutionCapacityRequest as prepareV3ExecutionCapacity } from './execution-capacity-preparation.js';
 /** Routing only: all counters, queues and proofs stay at each receiving daemon. */
 export function routeExecutionCapacityPorts(targets: ReadonlyMap<string, ExecutionCapacityPort>): ExecutionCapacityPort {
   const target = (app: string): ExecutionCapacityPort => { const port = targets.get(app); if (!port) throw new Error('receiving capacity adapter was not installed'); return port; };

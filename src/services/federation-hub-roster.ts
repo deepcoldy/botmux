@@ -38,15 +38,6 @@ export function cachedFederationHubRosters(
     return [{ ...known, bots: known.bots.map(bot => ({ ...bot, stale: true })) }];
   });
 }
-/** 本机所属的每个 hub 是否都有新鲜名单：任何一个缺失或过期都算需要刷新。 */
-export function federationHubRostersStale(dataDir: string, maxAgeMs: number): boolean {
-  const selfId = getDeploymentIdentity(dataDir).deploymentId;
-  return listMemberships(dataDir).some(membership => {
-    if (membership.deploymentId !== selfId || membership.hubIdentityConflict) return false; // 刷新也不会取这些
-    const cached = rosterCache.get(JSON.stringify([dataDir, membership.hubUrl, membership.teamId]));
-    return !cached || cached.receivedAt + maxAgeMs <= Date.now() || !currentHubMembership(dataDir, cached.roster.membership);
-  });
-}
 /**
  * 每个 hub 最后一次通过验证的名单：刷新失败不删，直到新的可信名单替换它，或成员资格 / 凭据变了。
  * 只用于 keepLastKnown 的回退，不算"新鲜"（新鲜度只看 rosterCache）。

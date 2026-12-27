@@ -154,6 +154,4 @@ export function BotSettingSection(props: { title: ReactNode; children: ReactNode
   );
 }
 
-export function BotAgentSettings(props:{cli:ComponentProps<typeof BotCliField>;model:ComponentProps<typeof BotModelField>;actions:ComponentProps<typeof BotSettingActions>}){const tr=useT();return <BotSettingSection title={tr('botDefaults.sectionAgent')}><BotCliField {...props.cli}/><BotModelField {...props.model}/><BotSettingActions {...props.actions}/></BotSettingSection>;}
-
 export function botCliDisplayOptions(options:readonly CliOption[],currentId:string,status:ReturnType<typeof cliAvailabilityStatus>,alternativeExecutable:boolean,tr:(key:string,values?:Record<string,string|number>)=>string){return [...options].sort((a,b)=>a.label.localeCompare(b.label,'en',{sensitivity:'base'})).map(option=>({value:option.id,searchTerms:cliSearchTerms(option),label:(option.id===currentId?status:cliAvailabilityStatus(option))==='unavailable'&&!(option.id==='codex'&&alternativeExecutable)?tr('botDefaults.agentMissingOption',{label:option.label,command:option.command??option.id}):`${option.label}（${option.id}）`}));}

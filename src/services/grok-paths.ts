@@ -41,9 +41,6 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-/** Grok's documented max length for an encoded cwd bucket name (bytes). */
-export const GROK_ENCODED_CWD_MAX_BYTES = 255;
-
 /** Resolve GROK_HOME (env override, else `~/.grok`). Only a supplied probe
  *  environment consults its own HOME; callers without one keep os.homedir(). */
 export function grokHome(env?: NodeJS.ProcessEnv): string {
