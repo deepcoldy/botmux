@@ -240,11 +240,11 @@ describe('device-isolation daemon hardening: process liveness & orphan protectio
 
     const exitedRowRuntime = toDeviceIsolationRuntimeSession(exitedWithRowPid);
     expect(exitedRowRuntime.workerPresent).toBe(false);
-    expect(exitedRowRuntime.unregisteredPid).toBe(54003);
+    expect(exitedRowRuntime.unregisteredPids).toEqual([54003]);
 
     const exitedCliRuntime = toDeviceIsolationRuntimeSession(exitedWithUnattestedCliPid);
     expect(exitedCliRuntime.workerPresent).toBe(false);
-    expect(exitedCliRuntime.unregisteredPid).toBe(54004);
+    expect(exitedCliRuntime.unregisteredPids).toEqual([54004]);
 
     setDeviceIsolationDaemonDependenciesForTest({
       listSessions: () => [dyingRuntime, exitedRowRuntime, exitedCliRuntime],
@@ -266,6 +266,37 @@ describe('device-isolation daemon hardening: process liveness & orphan protectio
       disposition: 'blocked',
       blocker: 'process_identity_unavailable',
     });
+  });
+
+  it('checks both the durable row PID and an unattested CLI PID after worker exit', () => {
+    const exitedWithBothPids = {
+      larkAppId: 'cli_hardening',
+      worker: { pid: 54098, killed: true, exitCode: 0, signalCode: null },
+      workerGeneration: 5,
+      localProcessAttestation: {
+        backendType: 'pty',
+        credentialIsolated: false,
+        cliPid: 54004,
+        workerGeneration: 5,
+      },
+      session: { sessionId: 'exited-row-and-cli', backendType: 'pty', pid: 54003 },
+    } as unknown as DaemonSession;
+
+    const runtime = toDeviceIsolationRuntimeSession(exitedWithBothPids);
+    expect(runtime.workerPresent).toBe(false);
+    expect(runtime.unregisteredPids).toEqual([54003, 54004]);
+
+    setDeviceIsolationDaemonDependenciesForTest({
+      listSessions: () => [runtime],
+      processStart: () => undefined,
+      attestedProcessStart: () => undefined,
+      processExists: pid => pid === 54004,
+    });
+
+    const inventory = buildDeviceIsolationInventory();
+    expect(inventory.blockers).toEqual([
+      { sessionId: 'exited-row-and-cli', blocker: 'process_identity_unavailable' },
+    ]);
   });
 });
 
@@ -582,13 +613,42 @@ describe('device-isolation daemon hardening: commit state machine & concurrency'
     expect(prepareDeviceIsolationActivation({ activationVersion: 1, nonce: NONCE_B }))
       .toMatchObject({ status: 200, body: { ok: true, phase: 'prepared' } });
   });
+
+  it('releases the lease when dataDir becomes unavailable while building the response', () => {
+    let dataDirCalls = 0;
+    setDeviceIsolationDaemonDependenciesForTest({
+      now: () => NOW,
+      dataDir: () => {
+        dataDirCalls += 1;
+        // Entry pre-check is call 1; baseResponse is call 2.
+        if (dataDirCalls === 2) throw new Error('data dir unavailable');
+        return '/tmp/botmux-hardening-data';
+      },
+      listSessions: () => [],
+      processStart: () => 'daemon-start',
+      processExists: () => false,
+    });
+
+    const failed = prepareDeviceIsolationActivation({ activationVersion: 1, nonce: NONCE_A });
+    expect(failed).toEqual({ status: 503, body: { ok: false, error: 'daemon_identity_unavailable' } });
+    expect(currentDeviceIsolationFreezeLease(NOW)).toBeNull();
+
+    const recovered = prepareDeviceIsolationActivation({ activationVersion: 1, nonce: NONCE_B });
+    expect(recovered).toMatchObject({ status: 200, body: { ok: true, phase: 'prepared' } });
+    expect(releaseDeviceIsolationActivation({
+      activationVersion: 1,
+      nonce: NONCE_B,
+      leaseId: recovered.body.leaseId as string,
+      abort: true,
+    }).status).toBe(200);
+  });
 });
 
 describe('device-isolation daemon hardening: PID validation & self-signal protection', () => {
   const invalidPids = [0, -1, -999, Number.NaN, 1.5, Number.POSITIVE_INFINITY, process.pid];
 
   it.each(invalidPids)(
-    'fails closed on invalid or self PID (%s) across worker, cli, and unregisteredPid without probing or signaling',
+    'fails closed on invalid or self PID (%s) across worker, cli, and unregisteredPids without probing or signaling',
     (badPid) => {
       const existsCalls: number[] = [];
       const signalCalls: Array<{ pid: number; signal: NodeJS.Signals }> = [];
@@ -601,7 +661,7 @@ describe('device-isolation daemon hardening: PID validation & self-signal protec
           adopted: false,
           frozenBackend: 'pty',
           workerPresent: false,
-          unregisteredPid: badPid,
+          unregisteredPids: [badPid],
         },
         {
           sessionId: 'bad-live-cli',

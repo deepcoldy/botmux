@@ -116,10 +116,11 @@ export interface DeviceIsolationRuntimeSession {
   /** Exact worker-selected persistent resource. Shared Herdr carries both the
    * host session and the one Botmux-owned agent inside it. */
   persistentBackendTarget?: PersistentBackendTarget;
-  /** PID carried only by an unregistered persisted row. It has no process-start
-   * identity or worker-generation attestation, so a still-live/reused PID must
-   * block activation instead of being mistaken for a quiescent PTY session. */
-  unregisteredPid?: number;
+  /** PIDs without process-start identity or worker-generation attestation.
+   *  They can come from the durable row or an unattested CLI record; a
+   *  still-live or reused PID must block activation instead of being mistaken
+   *  for a quiescent session. */
+  unregisteredPids?: number[];
   workerPresent: boolean;
   workerGeneration?: number;
   worker?: ProcessIdentity;
@@ -427,7 +428,8 @@ export function mergePersistedDeviceIsolationSessions(
     const adopted = !!session.adoptedFrom;
     const frozenBackend =
       session.backendType ?? session.persistentBackendTarget?.backendType;
-    const hasPersistedPid = typeof session.pid === 'number';
+    const persistedPid = typeof session.pid === 'number' ? session.pid : undefined;
+    const hasPersistedPid = persistedPid !== undefined;
     const hasDurableLocalEvidence =
       adopted
       || !!session.persistentBackendTarget
@@ -456,7 +458,7 @@ export function mergePersistedDeviceIsolationSessions(
         ? { persistentBackendTarget: session.persistentBackendTarget }
         : {}),
       ...(hasPersistedPid
-        ? { unregisteredPid: session.pid }
+        ? { unregisteredPids: [persistedPid] }
         : {}),
       workerPresent: false,
     });
@@ -502,22 +504,23 @@ export function toDeviceIsolationRuntimeSession(
   }
   const persistentBackendTarget =
     ds.session.persistentBackendTarget ?? ds.initConfig?.persistentBackendTarget;
-  // When a registered runtime row has no live worker, preserve any durable row
-  // PID (or unattested CLI PID without procStart) so classifySession checks
-  // liveness instead of dropping the PID when mergePersisted skips the row.
-  const unregisteredPid = !workerPresent
-    ? (typeof ds.session.pid === 'number'
-      ? ds.session.pid
-      : (attestation && attestation.cliPid !== undefined && !cli
-        ? attestation.cliPid
-        : undefined))
-    : undefined;
+  // When a registered runtime row has no live worker, preserve every PID that
+  // lacks a process-start identity or worker-generation attestation: the
+  // durable worker/row PID and an unattested CLI PID can belong to different
+  // processes. mergePersisted skips this runtime id, so this is the only place
+  // those PIDs survive into the inventory.
+  const unregisteredPids = !workerPresent
+    ? [...new Set([
+      typeof ds.session.pid === 'number' ? ds.session.pid : undefined,
+      attestation?.cliPid !== undefined && !cli ? attestation.cliPid : undefined,
+    ].filter((pid): pid is number => pid !== undefined))]
+    : [];
   return {
     sessionId: ds.session.sessionId,
     adopted: !!(ds.adoptedFrom || ds.initConfig?.adoptMode || ds.session.adoptedFrom),
     frozenBackend: ds.initConfig?.backendType ?? ds.session.backendType,
     ...(persistentBackendTarget ? { persistentBackendTarget } : {}),
-    ...(unregisteredPid !== undefined ? { unregisteredPid } : {}),
+    ...(unregisteredPids.length > 0 ? { unregisteredPids } : {}),
     remoteExecutionProven: resolveRemoteExecutionProven(ds),
     workerPresent,
     ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
@@ -771,13 +774,13 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
   ) {
     return blockerEntry(session, backendType, 'backend_inconsistent');
   }
-  if (session.unregisteredPid !== undefined) {
-    if (!isValidTargetPid(session.unregisteredPid)) {
+  for (const pid of session.unregisteredPids ?? []) {
+    if (!isValidTargetPid(pid)) {
       return blockerEntry(session, backendType, 'process_identity_unavailable');
     }
     let processMayStillExist = true;
     try {
-      processMayStillExist = dependencies.processExists(session.unregisteredPid);
+      processMayStillExist = dependencies.processExists(pid);
     } catch {
       // Process inspection is itself part of the safety proof. An unavailable
       // probe cannot authorize activation around an unregistered local PID.
@@ -998,13 +1001,21 @@ function safeReadDaemonProcessStart(): string | undefined {
   }
 }
 
+function safeReadDataDir(): string | undefined {
+  try {
+    return dependencies.dataDir();
+  } catch {
+    return undefined;
+  }
+}
+
 function baseResponse(
   lease: DeviceIsolationFreezeLease,
   inventoryGeneration: string,
 ): DeviceIsolationDaemonResult {
   if (!daemonIdentity) return stableError(503, 'daemon_identity_unavailable');
   const procStart = safeReadDaemonProcessStart();
-  const dataDir = dependencies.dataDir();
+  const dataDir = safeReadDataDir();
   if (!procStart || !dataDir) return stableError(503, 'daemon_identity_unavailable');
   return {
     status: 200,
@@ -1223,7 +1234,7 @@ export function prepareDeviceIsolationActivation(body: unknown): DeviceIsolation
     return stableError(409, 'invalid_request');
   }
   const nonce = input.nonce;
-  if (!daemonIdentity || !safeReadDaemonProcessStart() || !dependencies.dataDir()) {
+  if (!daemonIdentity || !safeReadDaemonProcessStart() || !safeReadDataDir()) {
     return stableError(503, 'daemon_identity_unavailable');
   }
 
@@ -1357,7 +1368,7 @@ export async function commitDeviceIsolationActivation(body: unknown): Promise<De
       || after.entries.some(entry => entry.disposition === 'owned_local')
     ) return stableError(409, 'unsafe_local_process');
 
-    if (!daemonIdentity || !safeReadDaemonProcessStart() || !dependencies.dataDir()) {
+    if (!daemonIdentity || !safeReadDaemonProcessStart() || !safeReadDataDir()) {
       return stableError(503, 'daemon_identity_unavailable');
     }
 
