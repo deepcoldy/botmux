@@ -1924,6 +1924,26 @@ describe('/context-sharing live card refresh', () => {
 
     expect(vi.mocked(scheduleActiveRuntimePatch).mock.calls.map(call => call[0])).toEqual([target, sameGroup]);
   });
+
+  it('uses direct missed-message wording and states that off hides the card segment', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id), resolvedAllowedUsers: ['ou_sender'],
+    })) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    vi.mocked(runGroupContextSlashCommand).mockResolvedValueOnce({
+      kind: 'updated', enabled: false, changed: true, settings: { enabled: false },
+    } as any);
+    onTestFinished(() => { vi.mocked(runGroupContextSlashCommand).mockReset(); });
+
+    const deps = makeDeps();
+    await handleCommand('/context-sharing', ROOT_ID,
+      makeLarkMessage('/context-sharing off', { chatId: CHAT_ID }), deps, LARK_APP_ID);
+
+    const reply = vi.mocked(deps.sessionReply).mock.calls[0]![1] as string;
+    expect(reply).toContain('漏读提示');
+    expect(reply).toContain('不再显示');
+    expect(reply).not.toContain('上下文共享');
+  });
 });
 
 describe('/botconfig text snapshot path privacy', () => {
