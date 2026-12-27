@@ -346,48 +346,54 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
   const opened = `右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`;
   const cardPrompt = `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`;
   // The bot creates the group and posts the share_chat card asynchronously
-  // after Enter (typeChatMessage only waits 1s), so the link may not exist on
-  // the first query. Poll within the same 90s card-wait budget the vision path
-  // used; do not stack a second full window on top of it.
+  // after Enter (typeChatMessage only waits 1s); in the live lane the receipt
+  // is sent ~1.5s after the DM reaches the server, so a short render grace
+  // catches a link that misses the first query. This grace spends the same 90s
+  // card-wait budget the vision path used; the vision path always remains for
+  // the plain-text receipt sent when share_chat is rejected (no group-name
+  // link), and every candidate click/confirmation is capped by the deadline.
   const CARD_WAIT_MS = 90_000;
+  const LINK_GRACE_MS = 20_000;
   const LINK_POLL_INTERVAL_MS = 3_000;
-  const deadline = Date.now() + CARD_WAIT_MS;
+  const CLICK_TIMEOUT_MS = 10_000;
+  const TITLE_TIMEOUT_MS = 20_000;
+  const cardDeadline = Date.now() + CARD_WAIT_MS;
+  const linkDeadline = Math.min(cardDeadline, Date.now() + LINK_GRACE_MS);
   const links = page.getByRole('link', { name: groupName, exact: false });
-  let visibleCandidateFailed = false;
-  while (Date.now() < deadline) {
+  let sawVisibleLink = false;
+  while (Date.now() < linkDeadline) {
     const linkCount = await links.count().catch(() => 0);
-    let sawVisibleLink = false;
     for (let i = linkCount - 1; i >= 0; i--) {
+      if (Date.now() >= linkDeadline) break;
       const link = links.nth(i);
       if (!(await link.isVisible().catch(() => false))) continue;
       sawVisibleLink = true;
+      const clickMs = Math.min(CLICK_TIMEOUT_MS, linkDeadline - Date.now());
+      if (clickMs <= 0) break;
       try {
-        await link.click({ timeout: 10_000 });
-        await agent.aiWaitFor(opened, { timeoutMs: 20_000, checkIntervalMs: 3_000 });
+        await link.click({ timeout: clickMs });
+        const confirmMs = Math.min(TITLE_TIMEOUT_MS, linkDeadline - Date.now());
+        if (confirmMs <= 0) throw new Error('link window expired before title confirmation');
+        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
         return;
       } catch {
-        // Try the previous visible link, then use the original fallbacks below.
+        // Try the previous visible link, then use the vision fallbacks below.
       }
     }
-    if (sawVisibleLink) {
-      // A visible card did not open the group; re-clicking the same candidates
-      // will not help, so hand the remaining budget to the vision path.
-      visibleCandidateFailed = true;
-      break;
-    }
-    const remaining = deadline - Date.now();
+    if (sawVisibleLink) break;
+    const remaining = linkDeadline - Date.now();
     if (remaining <= 0) break;
     await page.waitForTimeout(Math.min(LINK_POLL_INTERVAL_MS, remaining));
   }
   try {
-    const visionTimeoutMs = deadline - Date.now();
+    const visionTimeoutMs = cardDeadline - Date.now();
     if (visionTimeoutMs <= 0) {
-      throw new Error(`timed out waiting for the group card (${visibleCandidateFailed ? 'visible link did not open' : 'no link appeared'})`);
+      throw new Error('card-wait budget exhausted before the vision fallback');
     }
     await agent.aiWaitFor(cardPrompt, { timeoutMs: visionTimeoutMs, checkIntervalMs: 5_000 });
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
     await agent.aiWaitFor(opened, {
-      timeoutMs: 20_000,
+      timeoutMs: TITLE_TIMEOUT_MS,
       checkIntervalMs: 3_000,
     });
     return;

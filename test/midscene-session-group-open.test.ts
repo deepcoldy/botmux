@@ -123,26 +123,70 @@ describe('session-group card opening', () => {
     expect(firstClick).not.toHaveBeenCalled();
   });
 
-  it('shares the card-wait budget with vision instead of stacking another full window', async () => {
+  it('keeps the vision fallback for the plain-text receipt when no group-name link exists', async () => {
     let now = 0;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const page = {
       getByText: vi.fn(),
-      waitForTimeout: vi.fn(async () => { now = 100_000; }),
+      waitForTimeout: vi.fn(async () => { now += 20_000; }),
       getByRole: vi.fn(() => ({
         count: vi.fn(async () => 0),
         nth: () => ({ click: vi.fn(), isVisible: async () => false }),
       })),
     };
-    const agent = { aiWaitFor: vi.fn(async () => {}), aiAct: vi.fn(async () => {}) };
+    const agent = {
+      aiWaitFor: vi.fn(async (_prompt: string, _options?: { timeoutMs?: number }) => {}),
+      aiAct: vi.fn(async () => {}),
+    };
 
     try {
       await openSessionGroup({ page, agent } as any, GROUP_NAME);
 
-      expect(page.waitForTimeout).toHaveBeenCalledOnce();
-      // Budget exhausted: no second 90s vision wait is started.
-      expect(agent.aiWaitFor).not.toHaveBeenCalled();
-      expect(agent.aiAct).not.toHaveBeenCalled();
+      // The link grace is spent, but the shared 90s budget still leaves time
+      // for the vision path, which handles the text receipt applink.
+      const cardWait = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes('专属群'));
+      expect(cardWait).toBeDefined();
+      const visionTimeoutMs = cardWait?.[1]?.timeoutMs ?? 0;
+      expect(visionTimeoutMs).toBeGreaterThan(0);
+      expect(visionTimeoutMs).toBeLessThan(90_000);
+      expect(agent.aiAct).toHaveBeenCalledOnce();
+      expect(fake.openGroupChat).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('stops trying later candidates once the link window budget is spent', async () => {
+    let now = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const firstClick = vi.fn(async () => { now = 10_000; });
+    const secondClick = vi.fn(async () => { now = 11_000; });
+    const first = { click: firstClick, isVisible: async () => true };
+    const second = { click: secondClick, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => { now += 3_000; }),
+      getByRole: vi.fn(() => ({
+        count: async () => 2,
+        nth: (index: number) => index === 0 ? second : first,
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string) => {
+        if (prompt.includes('标题栏')) {
+          now = 20_001;
+          throw new Error('title did not switch');
+        }
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      expect(firstClick).toHaveBeenCalledWith({ timeout: 10_000 });
+      expect(secondClick).not.toHaveBeenCalled();
+      // Vision also fails on the title, so the list/search recovery still runs.
       expect(fake.openGroupChat).toHaveBeenCalledOnce();
     } finally {
       nowSpy.mockRestore();
