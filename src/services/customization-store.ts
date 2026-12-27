@@ -48,9 +48,11 @@
  * CLI sessions of that core (core/native-gateway-session.ts).
  */
 import {
-  existsSync, mkdirSync, readFileSync, rmSync, cpSync, renameSync,
+  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync,
+  openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync,
+  type Stats,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -144,6 +146,15 @@ export const MAX_SKILL_BODY_BYTES = 64 * 1024;
 /** Per prompt-override value cap. Individual fragments are short; this is a
  *  generous ceiling that still stops a paste-bomb from bloating every prompt. */
 export const MAX_PROMPT_OVERRIDE_BYTES = 16 * 1024;
+/** Bounded file-read ceilings to prevent OOM or blocking on special files. */
+const MAX_STATE_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_HISTORY_INDEX_BYTES = 1 * 1024 * 1024;
+const MAX_SWAP_MARKER_BYTES = 64 * 1024;
+/** Upper bound for the per-root short-TTL read cache. */
+const MAX_READ_CACHE_ENTRIES = 64;
+const SYMLINK_NOT_ALLOWED = 'symlink_not_allowed';
+const DANGEROUS_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_SWAP_PHASES = new Set<string>(['prepared', 'moved', 'activated', 'committed']);
 
 /** Root of `scope`'s store: the Feishu one under this process's data dir
  *  (exactly as before scopes existed), the WeCom one by its single resolution
@@ -170,20 +181,293 @@ function snapshotDir(root: string, id: string): string {
   return join(historyDir(root), safeSnapshotId(id));
 }
 
-// ─── Validation helpers ──────────────────────────────────────────────────────
+// ─── Validation & filesystem safety helpers ──────────────────────────────────
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function isSafeRecordKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length > 0 && !DANGEROUS_RECORD_KEYS.has(key);
+}
+
+function isSafeSkillName(name: unknown): name is string {
+  return typeof name === 'string'
+    && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name)
+    && !DANGEROUS_RECORD_KEYS.has(name);
+}
 
 /** Built-in skill names are the fixed `botmux-*` set; this guards path building
  *  against traversal even though callers pass known names. */
 function safeSkillName(name: string): string {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new Error('invalid_skill_name');
+  if (!isSafeSkillName(name)) throw new Error('invalid_skill_name');
   return name;
 }
+
+function isSafeSnapshotId(id: unknown): id is string {
+  return typeof id === 'string' && /^snap_[a-zA-Z0-9]{1,40}$/.test(id);
+}
+
 function safeSnapshotId(id: string): string {
-  if (!/^snap_[a-zA-Z0-9]{1,40}$/.test(id)) throw new Error('invalid_snapshot_id');
+  if (!isSafeSnapshotId(id)) throw new Error('invalid_snapshot_id');
   return id;
 }
+
 function isLocaleKey(v: string): v is Locale {
   return (SUPPORTED_LOCALES as readonly string[]).includes(v);
+}
+
+function pathExistsRaw(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+}
+
+function isWithinDir(parentDir: string, childPath: string): boolean {
+  const rel = relative(parentDir, childPath);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** Verify that `root` itself (when present) and every existing path segment
+ *  inside `root` leading to `targetPath` (inclusive) is not a symlink, and that
+ *  the canonicalized deepest existing directory stays within `realpath(root)`.
+ *  Ancestor symlinks above `root` (e.g. macOS `/var -> /private/var`) remain allowed. */
+function assertNoSymlinkInsideRoot(root: string, targetPath: string): void {
+  const resolvedRoot = resolve(root);
+  const resolvedTarget = resolve(targetPath);
+  if (!isWithinDir(resolvedRoot, resolvedTarget)) {
+    throw new Error(SYMLINK_NOT_ALLOWED);
+  }
+  let rootStat: Stats;
+  try {
+    rootStat = lstatSync(resolvedRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(SYMLINK_NOT_ALLOWED);
+  }
+  const realRoot = realpathSync(resolvedRoot);
+  const rel = relative(resolvedRoot, resolvedTarget);
+  if (!rel) return;
+
+  const segments = rel.split(sep).filter((s) => s.length > 0 && s !== '.');
+  let cur = realRoot;
+  let deepestExistingDir = realRoot;
+  for (let i = 0; i < segments.length; i++) {
+    cur = join(cur, segments[i]);
+    let st: Stats;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(SYMLINK_NOT_ALLOWED);
+    }
+    const isLast = i === segments.length - 1;
+    if (!isLast) {
+      if (!st.isDirectory()) throw new Error(SYMLINK_NOT_ALLOWED);
+      deepestExistingDir = cur;
+    } else if (st.isDirectory()) {
+      deepestExistingDir = cur;
+    }
+  }
+  const realDeepest = realpathSync(deepestExistingDir);
+  if (!isWithinDir(realRoot, realDeepest)) {
+    throw new Error(SYMLINK_NOT_ALLOWED);
+  }
+}
+
+/** Ensure `dir` (inside `root`) exists as a non-symlink directory with owner-only
+ *  POSIX permissions (0o700 on creation, tightening group/other bits on existing
+ *  directories without loosening intentionally read-only owner modes like 0o500). */
+function ensureDirSecure(root: string, dir: string): void {
+  const resolvedRoot = resolve(root);
+  const resolvedDir = resolve(dir);
+  if (!isWithinDir(resolvedRoot, resolvedDir)) {
+    throw new Error(SYMLINK_NOT_ALLOWED);
+  }
+
+  let rootStat: Stats | undefined;
+  try {
+    rootStat = lstatSync(resolvedRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  if (rootStat) {
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(SYMLINK_NOT_ALLOWED);
+    }
+    if (process.platform !== 'win32' && (rootStat.mode & 0o077) !== 0) {
+      chmodSync(resolvedRoot, rootStat.mode & 0o700);
+    }
+  } else {
+    mkdirSync(resolvedRoot, { recursive: true, mode: 0o700 });
+    const created = lstatSync(resolvedRoot);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error(SYMLINK_NOT_ALLOWED);
+    }
+    if (process.platform !== 'win32') {
+      chmodSync(resolvedRoot, 0o700);
+    }
+  }
+
+  if (resolvedDir === resolvedRoot) return;
+  assertNoSymlinkInsideRoot(resolvedRoot, resolvedDir);
+  const realRoot = realpathSync(resolvedRoot);
+  const rel = relative(resolvedRoot, resolvedDir);
+  const segments = rel.split(sep).filter((s) => s.length > 0 && s !== '.');
+  let cur = realRoot;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    let st: Stats | undefined;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(SYMLINK_NOT_ALLOWED);
+      }
+      if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+        chmodSync(cur, st.mode & 0o700);
+      }
+    } else {
+      try {
+        mkdirSync(cur, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      }
+      const created = lstatSync(cur);
+      if (created.isSymbolicLink() || !created.isDirectory()) {
+        throw new Error(SYMLINK_NOT_ALLOWED);
+      }
+      if (process.platform !== 'win32') {
+        chmodSync(cur, 0o700);
+      }
+    }
+  }
+}
+
+function atomicWriteSecure(
+  root: string,
+  filePath: string,
+  data: string,
+  opts: { durable?: boolean } = {},
+): void {
+  ensureDirSecure(root, dirname(filePath));
+  assertNoSymlinkInsideRoot(root, filePath);
+  atomicWriteFileSync(filePath, data, {
+    followTargetSymlink: false,
+    mode: 0o600,
+    durable: opts.durable,
+    preRename: (target) => {
+      try {
+        if (lstatSync(target).isSymbolicLink()) throw new Error(SYMLINK_NOT_ALLOWED);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      }
+    },
+  });
+}
+
+type SafeReadResult =
+  | { status: 'ok'; content: string }
+  | { status: 'missing' }
+  | { status: 'invalid'; error: Error };
+
+/** Read a regular file inside `root` without following symlinks and with a hard
+ *  byte ceiling (blocks symlink leaks, FIFOs/device nodes, and OOM reads). */
+function readRegularFileSafe(root: string, filePath: string, maxBytes: number): SafeReadResult {
+  try {
+    assertNoSymlinkInsideRoot(root, filePath);
+  } catch (err) {
+    return { status: 'invalid', error: err as Error };
+  }
+  const flags = constants.O_RDONLY
+    | (process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'missing' };
+    return { status: 'invalid', error: err as Error };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { status: 'invalid', error: new Error('not_regular_file') };
+    if (st.size > maxBytes) return { status: 'invalid', error: new Error('file_too_large') };
+    const chunkSize = Math.min(Math.max(st.size, 4096), 64 * 1024);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return { status: 'invalid', error: new Error('file_too_large') };
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return { status: 'ok', content: Buffer.concat(chunks, total).toString('utf-8') };
+  } catch (err) {
+    return { status: 'invalid', error: err as Error };
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+/** Copy validated `.md` skill override files from `srcDir` to `dstDir` without
+ *  following or propagating symlinks. Returns true if at least one file was copied. */
+function copySkillsDirNoSymlinks(
+  root: string,
+  srcDir: string,
+  dstDir: string,
+  opts: { strict: boolean },
+): boolean {
+  assertNoSymlinkInsideRoot(root, srcDir);
+  assertNoSymlinkInsideRoot(root, dstDir);
+  const srcStat = lstatSync(srcDir);
+  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+    throw new Error(SYMLINK_NOT_ALLOWED);
+  }
+  const entries = readdirSync(srcDir, { withFileTypes: true });
+  let copied = 0;
+  for (const entry of entries) {
+    const srcFile = join(srcDir, entry.name);
+    let st: Stats;
+    try {
+      st = lstatSync(srcFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (entry.isSymbolicLink() || st.isSymbolicLink()) {
+      if (opts.strict) throw new Error(SYMLINK_NOT_ALLOWED);
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (!entry.name.endsWith('.md')) continue;
+    const skillName = entry.name.slice(0, -3);
+    if (!isSafeSkillName(skillName)) continue;
+    const read = readRegularFileSafe(root, srcFile, MAX_SKILL_BODY_BYTES);
+    if (read.status !== 'ok') {
+      if (opts.strict) throw read.status === 'invalid' ? read.error : new Error('skill_body_unreadable');
+      continue;
+    }
+    atomicWriteSecure(root, join(dstDir, `${skillName}.md`), read.content);
+    copied += 1;
+  }
+  return copied > 0;
 }
 
 // ─── State read/write ────────────────────────────────────────────────────────
@@ -192,11 +476,34 @@ const LOCK_TIMEOUT_MS = 5_000;
 // Short TTL so dashboard/CLI writes are picked up by the next session without a
 // restart, but hot prompt-build paths don't re-parse the file on every t() call.
 const READ_CACHE_TTL_MS = 2_000;
-/** Per store root, so scopes (and explicit roots) never share an entry. */
+/** Per canonical store root, bounded so dynamic roots cannot leak memory. */
 const readCache = new Map<string, { at: number; state: CustomizationState }>();
 
+function cacheKey(root: string): string {
+  return resolve(root);
+}
+
+function deleteReadCache(root: string): void {
+  readCache.delete(cacheKey(root));
+}
+
+function setReadCache(key: string, at: number, state: CustomizationState): void {
+  readCache.delete(key);
+  if (readCache.size >= MAX_READ_CACHE_ENTRIES) {
+    for (const [k, entry] of readCache) {
+      if (at - entry.at >= READ_CACHE_TTL_MS) readCache.delete(k);
+    }
+    while (readCache.size >= MAX_READ_CACHE_ENTRIES) {
+      const oldest = readCache.keys().next().value;
+      if (oldest === undefined) break;
+      readCache.delete(oldest);
+    }
+  }
+  readCache.set(key, { at, state: structuredClone(state) });
+}
+
 function ensureRoot(root: string): void {
-  mkdirSync(root, { recursive: true });
+  ensureDirSecure(root, root);
 }
 
 function emptyState(): CustomizationState {
@@ -206,51 +513,50 @@ function emptyState(): CustomizationState {
 /** Coerce arbitrary parsed JSON into a valid CustomizationState, dropping
  *  anything malformed (same defensive spirit as global-config's readX). */
 function coerceState(raw: unknown): CustomizationState {
-  if (!raw || typeof raw !== 'object') return emptyState();
-  const r = raw as Record<string, unknown>;
+  if (!isPlainObject(raw)) return emptyState();
+  const r = raw;
   const out: CustomizationState = { schemaVersion: SCHEMA_VERSION };
   if (typeof r.enabled === 'boolean') out.enabled = r.enabled;
   if (typeof r.updatedAt === 'string') out.updatedAt = r.updatedAt;
 
-  if (r.promptOverrides && typeof r.promptOverrides === 'object') {
+  if (isPlainObject(r.promptOverrides)) {
     const po: Partial<Record<Locale, Record<string, string>>> = {};
-    for (const [loc, map] of Object.entries(r.promptOverrides as Record<string, unknown>)) {
-      if (!isLocaleKey(loc) || !map || typeof map !== 'object') continue;
+    for (const [loc, map] of Object.entries(r.promptOverrides)) {
+      if (!isLocaleKey(loc) || !isPlainObject(map)) continue;
       const clean: Record<string, string> = {};
-      for (const [k, v] of Object.entries(map as Record<string, unknown>)) {
-        if (typeof v === 'string' && k) clean[k] = v;
+      for (const [k, v] of Object.entries(map)) {
+        if (typeof v === 'string' && isSafeRecordKey(k)) clean[k] = v;
       }
       if (Object.keys(clean).length) po[loc] = clean;
     }
     if (Object.keys(po).length) out.promptOverrides = po;
   }
 
-  if (r.conditionalLines && typeof r.conditionalLines === 'object') {
+  if (isPlainObject(r.conditionalLines)) {
     const cl: Record<string, boolean> = {};
-    for (const [k, v] of Object.entries(r.conditionalLines as Record<string, unknown>)) {
-      if (typeof v === 'boolean' && k) cl[k] = v;
+    for (const [k, v] of Object.entries(r.conditionalLines)) {
+      if (typeof v === 'boolean' && isSafeRecordKey(k)) cl[k] = v;
     }
     if (Object.keys(cl).length) out.conditionalLines = cl;
   }
 
-  if (r.responseStyle && typeof r.responseStyle === 'object') {
+  if (isPlainObject(r.responseStyle)) {
     const rs: Partial<Record<Locale, string>> = {};
-    for (const [loc, v] of Object.entries(r.responseStyle as Record<string, unknown>)) {
+    for (const [loc, v] of Object.entries(r.responseStyle)) {
       // Blank is the same as absent: it must not inject an empty envelope.
       if (isLocaleKey(loc) && typeof v === 'string' && v.trim()) rs[loc] = v;
     }
     if (Object.keys(rs).length) out.responseStyle = rs;
   }
 
-  if (r.builtinSkills && typeof r.builtinSkills === 'object') {
+  if (isPlainObject(r.builtinSkills)) {
     const bs: Record<string, BuiltinSkillOverride> = {};
-    for (const [name, ov] of Object.entries(r.builtinSkills as Record<string, unknown>)) {
-      if (!ov || typeof ov !== 'object') continue;
-      const o = ov as Record<string, unknown>;
+    for (const [name, ov] of Object.entries(r.builtinSkills)) {
+      if (!isSafeSkillName(name) || !isPlainObject(ov)) continue;
       const entry: BuiltinSkillOverride = {};
-      if (typeof o.body === 'string') entry.body = o.body;
-      if (o.disabled === true) entry.disabled = true;
-      if (typeof o.updatedAt === 'string') entry.updatedAt = o.updatedAt;
+      if (typeof ov.body === 'string') entry.body = ov.body;
+      if (ov.disabled === true) entry.disabled = true;
+      if (typeof ov.updatedAt === 'string') entry.updatedAt = ov.updatedAt;
       // Skip no-op entries (neither a body nor a disable) so an empty override
       // never counts as "modified".
       if (entry.body !== undefined || entry.disabled) bs[name] = entry;
@@ -274,17 +580,18 @@ export function readCustomizationState(scope: CustomizationScope = DEFAULT_CUSTO
  * a store addressed by an explicit root is only ever read.
  */
 export function readCustomizationStateAt(root: string): CustomizationState {
+  const key = cacheKey(root);
   const now = Date.now();
-  const cached = readCache.get(root);
-  if (cached && now - cached.at < READ_CACHE_TTL_MS) return cached.state;
+  const cached = readCache.get(key);
+  if (cached && now - cached.at < READ_CACHE_TTL_MS) return structuredClone(cached.state);
   let state = emptyState();
-  const fp = statePath(root);
-  if (existsSync(fp)) {
-    try { state = coerceState(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  const read = readRegularFileSafe(root, statePath(root), MAX_STATE_FILE_BYTES);
+  if (read.status === 'ok') {
+    try { state = coerceState(JSON.parse(read.content)); }
     catch { state = emptyState(); }
   }
-  readCache.set(root, { at: now, state });
-  return state;
+  setReadCache(key, now, state);
+  return structuredClone(state);
 }
 
 /** Drop every cached read (all scopes / roots). */
@@ -302,8 +609,8 @@ function writeStateUnlocked(root: string, state: CustomizationState, commitToken
     updatedAt: nowIso(),
     ...(commitToken ? { __rollbackTx: commitToken } : {}),
   };
-  atomicWriteFileSync(statePath(root), JSON.stringify(next, null, 2) + '\n');
-  readCache.delete(root);
+  atomicWriteSecure(root, statePath(root), JSON.stringify(next, null, 2) + '\n', { durable: true });
+  deleteReadCache(root);
 }
 
 /** Read the raw rollback correlation token from state.json without coercion.
@@ -311,14 +618,51 @@ function writeStateUnlocked(root: string, state: CustomizationState, commitToken
  *  unreadable/unparseable state (caller must fail closed). */
 function readRawRollbackToken(root: string): { status: 'ok'; token?: string } | { status: 'unreadable' } {
   const fp = statePath(root);
+  try {
+    assertNoSymlinkInsideRoot(root, fp);
+  } catch {
+    return { status: 'unreadable' };
+  }
+  const openFlags = constants.O_RDONLY
+    | (process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  let pinnedStat: Stats;
+  let fd: number | undefined;
+  try {
+    fd = openSync(fp, openFlags);
+    pinnedStat = fstatSync(fd);
+  } catch (err) {
+    // ENOENT is the natural state before the first commit (a rollback can be
+    // interrupted before state.json is created): treat it as "no token". Other
+    // read failures (EIO/EACCES/ELOOP) are ambiguous and must fail closed.
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'ok', token: undefined };
+    return { status: 'unreadable' };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  if (!pinnedStat.isFile() || pinnedStat.size > MAX_STATE_FILE_BYTES) {
+    return { status: 'unreadable' };
+  }
   let raw: string;
   try {
     raw = readFileSync(fp, 'utf-8');
   } catch (err) {
-    // ENOENT is the natural state before the first commit (a rollback can be
-    // interrupted before state.json is created): treat it as "no token". Other
-    // read failures (EIO/EACCES) are ambiguous and must fail closed.
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'ok', token: undefined };
+    return { status: 'unreadable' };
+  }
+  try {
+    const afterStat = lstatSync(fp);
+    if (
+      afterStat.isSymbolicLink()
+      || !afterStat.isFile()
+      || afterStat.dev !== pinnedStat.dev
+      || afterStat.ino !== pinnedStat.ino
+      || Buffer.byteLength(raw, 'utf-8') > MAX_STATE_FILE_BYTES
+    ) {
+      return { status: 'unreadable' };
+    }
+  } catch {
     return { status: 'unreadable' };
   }
   try {
@@ -365,6 +709,8 @@ function assertSkillsScope(scope: CustomizationScope): void {
 function withStateLock<T>(root: string, fn: () => T): T {
   assertWritable();
   ensureRoot(root);
+  assertNoSymlinkInsideRoot(root, statePath(root));
+  assertNoSymlinkInsideRoot(root, `${statePath(root)}.lock`);
   return withFileLockSync(statePath(root), () => {
     // Recover a body swap interrupted between the two renames (live dir moved
     // to skills.pre-rollback but the replacement never landed). Without this,
@@ -384,7 +730,7 @@ const SKILLS_SWAP_MARKER = 'skills-swap.json';
  *  complete live dir was atomically renamed to backup; `activated` = the
  *  staged target was renamed into live. Phase updates are best-effort and may
  *  lag, so recovery always cross-checks the actual directories. */
-type SkillsSwapPhase = 'prepared' | 'moved' | 'activated';
+type SkillsSwapPhase = 'prepared' | 'moved' | 'activated' | 'committed';
 interface SkillsSwapMarker {
   tx: string;
   targetId: string;
@@ -399,7 +745,7 @@ function skillsSwapMarkerPath(root: string): string {
   return join(root, SKILLS_SWAP_MARKER);
 }
 function writeSkillsSwapMarker(root: string, marker: SkillsSwapMarker): void {
-  atomicWriteFileSync(skillsSwapMarkerPath(root), JSON.stringify(marker) + '\n');
+  atomicWriteSecure(root, skillsSwapMarkerPath(root), JSON.stringify(marker) + '\n', { durable: true });
 }
 function updateSkillsSwapPhase(root: string, marker: SkillsSwapMarker, phase: SkillsSwapPhase): void {
   try {
@@ -409,12 +755,25 @@ function updateSkillsSwapPhase(root: string, marker: SkillsSwapMarker, phase: Sk
   }
 }
 function readSkillsSwapMarker(root: string): SkillsSwapMarker | undefined {
-  const fp = skillsSwapMarkerPath(root);
-  if (!existsSync(fp)) return undefined;
+  const read = readRegularFileSafe(root, skillsSwapMarkerPath(root), MAX_SWAP_MARKER_BYTES);
+  if (read.status !== 'ok') return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as Partial<SkillsSwapMarker>;
-    if (typeof parsed.tx !== 'string' || typeof parsed.targetId !== 'string' || typeof parsed.hadLive !== 'boolean') return undefined;
-    return { tx: parsed.tx, targetId: parsed.targetId, undoId: parsed.undoId, hadLive: parsed.hadLive, phase: parsed.phase };
+    const parsed: unknown = JSON.parse(read.content);
+    if (!isPlainObject(parsed)) return undefined;
+    if (typeof parsed.tx !== 'string' || parsed.tx.length === 0 || parsed.tx.length > 128) return undefined;
+    if (typeof parsed.targetId !== 'string' || !isSafeSnapshotId(parsed.targetId)) return undefined;
+    if (parsed.undoId !== undefined && !isSafeSnapshotId(parsed.undoId)) return undefined;
+    if (typeof parsed.hadLive !== 'boolean') return undefined;
+    if (parsed.phase !== undefined && (typeof parsed.phase !== 'string' || !VALID_SWAP_PHASES.has(parsed.phase))) {
+      return undefined;
+    }
+    return {
+      tx: parsed.tx,
+      targetId: parsed.targetId,
+      undoId: parsed.undoId as string | undefined,
+      hadLive: parsed.hadLive,
+      phase: parsed.phase as SkillsSwapPhase | undefined,
+    };
   } catch {
     return undefined;
   }
@@ -442,6 +801,8 @@ function removeSkillsSwapMarkerRequired(root: string): void {
 function resolveUncommittedSwap(root: string, marker: SkillsSwapMarker): string {
   const skills = skillsDir(root);
   const backup = skillsBackupDir(root);
+  assertNoSymlinkInsideRoot(root, skills);
+  assertNoSymlinkInsideRoot(root, backup);
   const liveExists = existsSync(skills);
   const backupExists = existsSync(backup);
 
@@ -485,14 +846,18 @@ function recoverInterruptedSkillsSwap(root: string): void {
   const markerPath = skillsSwapMarkerPath(root);
   const backup = skillsBackupDir(root);
 
-  if (!existsSync(markerPath)) {
+  if (!pathExistsRaw(markerPath)) {
     // No transaction marker: a backup can only be a stale leftover from a
     // committed rollback whose cleanup failed (marker cleared after commit).
     // It must be removed BEFORE any new transaction publishes a marker, or a
     // later interrupted rollback could mistake this unrelated backup for its
     // own old bodies. Removal is strict: a failure aborts the mutation rather
     // than proceeding into an ambiguous state.
-    if (existsSync(backup)) rmSync(backup, { recursive: true, force: true });
+    if (pathExistsRaw(backup)) {
+      assertNoSymlinkInsideRoot(root, backup);
+      rmSync(backup, { recursive: true, force: true });
+      deleteReadCache(root);
+    }
     return;
   }
 
@@ -512,8 +877,10 @@ function recoverInterruptedSkillsSwap(root: string): void {
     // removed before the marker is cleared: otherwise a later transaction could
     // mistake this unrelated backup for its own old bodies. A removal failure
     // aborts before clearing the marker so the pair stays linked and is retried.
+    assertNoSymlinkInsideRoot(root, backup);
     rmSync(backup, { recursive: true, force: true });
     removeSkillsSwapMarkerRequired(root);
+    deleteReadCache(root);
     return;
   }
 
@@ -524,6 +891,7 @@ function recoverInterruptedSkillsSwap(root: string): void {
   // re-resolve and overwrite whatever this mutation writes.
   resolveUncommittedSwap(root, marker);
   removeSkillsSwapMarkerRequired(root);
+  deleteReadCache(root);
 }
 
 // ─── Master enabled flag ─────────────────────────────────────────────────────
@@ -538,22 +906,37 @@ export function customizationEnabled(scope: CustomizationScope = DEFAULT_CUSTOMI
 // ─── Snapshot / history ──────────────────────────────────────────────────────
 
 function readHistoryIndex(root: string): HistoryIndex {
-  const fp = historyIndexPath(root);
-  if (!existsSync(fp)) return { schemaVersion: SCHEMA_VERSION, snapshots: [] };
+  const read = readRegularFileSafe(root, historyIndexPath(root), MAX_HISTORY_INDEX_BYTES);
+  if (read.status !== 'ok') return { schemaVersion: SCHEMA_VERSION, snapshots: [] };
   try {
-    const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as Partial<HistoryIndex>;
-    return {
-      schemaVersion: SCHEMA_VERSION,
-      snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots as CustomizationSnapshot[] : [],
-    };
+    const parsed: unknown = JSON.parse(read.content);
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.snapshots)) {
+      return { schemaVersion: SCHEMA_VERSION, snapshots: [] };
+    }
+    const snapshots: CustomizationSnapshot[] = [];
+    for (const item of parsed.snapshots) {
+      if (!isPlainObject(item)) continue;
+      if (!isSafeSnapshotId(item.id)) continue;
+      if (typeof item.at !== 'string' || typeof item.label !== 'string') continue;
+      const sum = isPlainObject(item.summary) ? item.summary : undefined;
+      const promptKeys = typeof sum?.promptKeys === 'number' && Number.isFinite(sum.promptKeys) ? sum.promptKeys : 0;
+      const skills = typeof sum?.skills === 'number' && Number.isFinite(sum.skills) ? sum.skills : 0;
+      const enabled = typeof sum?.enabled === 'boolean' ? sum.enabled : true;
+      snapshots.push({
+        id: item.id,
+        at: item.at,
+        label: item.label,
+        summary: { promptKeys, skills, enabled },
+      });
+    }
+    return { schemaVersion: SCHEMA_VERSION, snapshots };
   } catch {
     return { schemaVersion: SCHEMA_VERSION, snapshots: [] };
   }
 }
 
 function writeHistoryIndex(root: string, index: HistoryIndex): void {
-  mkdirSync(historyDir(root), { recursive: true });
-  atomicWriteFileSync(historyIndexPath(root), JSON.stringify(index, null, 2) + '\n');
+  atomicWriteSecure(root, historyIndexPath(root), JSON.stringify(index, null, 2) + '\n');
 }
 
 function summarize(state: CustomizationState): CustomizationSnapshot['summary'] {
@@ -590,12 +973,14 @@ function captureSnapshotUnlocked(root: string, label: string): CustomizationSnap
   const current = existsSync(statePath(root)) ? readStateFromDisk(root) : emptyState();
   const id = `snap_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const dir = snapshotDir(root, id);
-  mkdirSync(dir, { recursive: true });
-  atomicWriteFileSync(join(dir, 'state.json'), JSON.stringify(current, null, 2) + '\n');
+  ensureDirSecure(root, dir);
+  atomicWriteSecure(root, join(dir, 'state.json'), JSON.stringify(current, null, 2) + '\n');
   // Copy the skill override bodies so a rollback restores exact SKILL.md text,
-  // not just the state.json pointers.
-  if (existsSync(skillsDir(root))) {
-    try { cpSync(skillsDir(root), join(dir, 'skills'), { recursive: true }); } catch { /* best-effort */ }
+  // not just the state.json pointers. Symlinks are never followed or copied.
+  if (pathExistsRaw(skillsDir(root))) {
+    try {
+      copySkillsDirNoSymlinks(root, skillsDir(root), join(dir, 'skills'), { strict: false });
+    } catch { /* best-effort */ }
   }
   return { id, at: nowIso(), label: label.slice(0, 200), summary: summarize(current) };
 }
@@ -642,9 +1027,9 @@ function releaseRestoredFailedSwap(root: string, undoId: string | undefined, sta
 /** Uncached direct disk read — used inside locked sections where the TTL cache
  *  could be stale relative to a sibling process's just-committed write. */
 function readStateFromDisk(root: string): CustomizationState {
-  const fp = statePath(root);
-  if (!existsSync(fp)) return emptyState();
-  try { return coerceState(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  const read = readRegularFileSafe(root, statePath(root), MAX_STATE_FILE_BYTES);
+  if (read.status !== 'ok') return emptyState();
+  try { return coerceState(JSON.parse(read.content)); }
   catch { return emptyState(); }
 }
 
@@ -654,17 +1039,20 @@ export function listSnapshots(scope: CustomizationScope = DEFAULT_CUSTOMIZATION_
 
 /** Read the full state stored in a snapshot (for diff preview before rollback). */
 export function readSnapshotState(id: string, scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE): CustomizationState | undefined {
-  const fp = join(snapshotDir(customizationsRoot(scope), id), 'state.json');
-  if (!existsSync(fp)) return undefined;
-  try { return coerceState(JSON.parse(readFileSync(fp, 'utf-8'))); }
+  const root = customizationsRoot(scope);
+  const fp = join(snapshotDir(root, id), 'state.json');
+  const read = readRegularFileSafe(root, fp, MAX_STATE_FILE_BYTES);
+  if (read.status !== 'ok') return undefined;
+  try { return coerceState(JSON.parse(read.content)); }
   catch { return undefined; }
 }
 
 /** Read a skill body as it existed in a snapshot (mirrors {@link readSkillOverrideBody}). */
 export function readSnapshotSkillBody(id: string, name: string, scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE): string | undefined {
-  const fp = join(snapshotDir(customizationsRoot(scope), id), 'skills', `${safeSkillName(name)}.md`);
-  if (!existsSync(fp)) return undefined;
-  try { return readFileSync(fp, 'utf-8'); } catch { return undefined; }
+  const root = customizationsRoot(scope);
+  const fp = join(snapshotDir(root, id), 'skills', `${safeSkillName(name)}.md`);
+  const read = readRegularFileSafe(root, fp, MAX_SKILL_BODY_BYTES);
+  return read.status === 'ok' ? read.content : undefined;
 }
 
 // ─── Skill override bodies (stored as .md files, referenced by state) ─────────
@@ -679,8 +1067,8 @@ export function readSkillOverrideBody(name: string, scope: CustomizationScope = 
 /** {@link readSkillOverrideBody} for the store rooted at `root` (read-only, like {@link readCustomizationStateAt}). */
 export function readSkillOverrideBodyAt(root: string, name: string): string | undefined {
   const fp = skillOverridePath(root, name);
-  if (!existsSync(fp)) return undefined;
-  try { return readFileSync(fp, 'utf-8'); } catch { return undefined; }
+  const read = readRegularFileSafe(root, fp, MAX_SKILL_BODY_BYTES);
+  return read.status === 'ok' ? read.content : undefined;
 }
 
 // ─── Mutations (each snapshots the prior state first) ─────────────────────────
@@ -704,6 +1092,8 @@ export function setPromptOverride(
   value: string | null,
   scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE,
 ): CustomizationState {
+  if (!isLocaleKey(locale)) throw new Error('invalid_locale');
+  if (!isSafeRecordKey(key)) throw new Error('invalid_key');
   if (value !== null && Buffer.byteLength(value, 'utf-8') > MAX_PROMPT_OVERRIDE_BYTES) {
     throw new Error('prompt_override_too_large');
   }
@@ -730,6 +1120,7 @@ export function setConditionalLine(
   value: boolean | null,
   scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE,
 ): CustomizationState {
+  if (!isSafeRecordKey(key)) throw new Error('invalid_key');
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
     try { snapshotCurrentUnlocked(root, `${value === null ? 'reset' : 'set'} condition ${key}`); } catch { /* best-effort */ }
@@ -751,6 +1142,7 @@ export function setResponseStyle(
   value: string | null,
   scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE,
 ): CustomizationState {
+  if (!isLocaleKey(locale)) throw new Error('invalid_locale');
   if (value !== null && Buffer.byteLength(value, 'utf-8') > MAX_PROMPT_OVERRIDE_BYTES) {
     throw new Error('prompt_override_too_large');
   }
@@ -782,24 +1174,50 @@ export function setSkillOverrideBody(
   assertSkillsScope(scope);
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
+    const targetFile = skillOverridePath(root, clean);
+    assertNoSymlinkInsideRoot(root, skillsDir(root));
+    assertNoSymlinkInsideRoot(root, targetFile);
     try { snapshotCurrentUnlocked(root, `${body === null ? 'reset body' : 'override body'} ${clean}`); } catch { /* best-effort */ }
     const state = readStateFromDisk(root);
     const bs = { ...(state.builtinSkills ?? {}) };
     const entry: BuiltinSkillOverride = { ...(bs[clean] ?? {}) };
     if (body === null) {
       delete entry.body;
-      try { rmSync(skillOverridePath(root, clean), { force: true }); } catch { /* ignore */ }
-    } else {
-      entry.body = body;
-      entry.updatedAt = nowIso();
-      mkdirSync(skillsDir(root), { recursive: true });
-      atomicWriteFileSync(skillOverridePath(root, clean), body);
+      if (entry.body !== undefined || entry.disabled) bs[clean] = entry;
+      else delete bs[clean];
+      if (Object.keys(bs).length) state.builtinSkills = bs;
+      else delete state.builtinSkills;
+      // Commit state.json before unlinking the old .md so a state write failure
+      // never leaves state.json pointing at a deleted file.
+      writeStateUnlocked(root, state);
+      try {
+        assertNoSymlinkInsideRoot(root, targetFile);
+        rmSync(targetFile, { force: true });
+      } catch { /* best-effort after state commit */ }
+      return state;
     }
+
+    const prevRead = readRegularFileSafe(root, targetFile, MAX_SKILL_BODY_BYTES);
+    const hadPrev = prevRead.status === 'ok';
+    const prevBody = hadPrev ? prevRead.content : undefined;
+    entry.body = body;
+    entry.updatedAt = nowIso();
+    atomicWriteSecure(root, targetFile, body);
     if (entry.body !== undefined || entry.disabled) bs[clean] = entry;
     else delete bs[clean];
     if (Object.keys(bs).length) state.builtinSkills = bs;
     else delete state.builtinSkills;
-    writeStateUnlocked(root, state);
+    try {
+      writeStateUnlocked(root, state);
+    } catch (err) {
+      // Restore the previous .md file (or remove the newly created one) so disk
+      // and state.json never diverge on a failed state commit.
+      try {
+        if (hadPrev && prevBody !== undefined) atomicWriteSecure(root, targetFile, prevBody);
+        else rmSync(targetFile, { force: true });
+      } catch { /* best-effort rollback */ }
+      throw err;
+    }
     return state;
   });
 }
@@ -830,20 +1248,131 @@ export function setSkillDisabled(
   });
 }
 
+interface CommitSkillsSwapParams {
+  root: string;
+  stagedDir: string;
+  hasBodies: boolean;
+  nextState: CustomizationState;
+  txPrefix: string;
+  targetId: string;
+  undoId?: string;
+  onCommitted?: () => void;
+}
+
+/** Two-phase WAL-protected directory swap shared by rollback, reset-to-factory,
+ *  and bulk replaceState. Never deletes live `skills/` in place before the new
+ *  state commits: renames live aside to `skills.pre-rollback`, activates staged
+ *  (when present), and commits `state.json` durably with a correlation token. */
+function commitSkillsSwapUnlocked(params: CommitSkillsSwapParams): void {
+  const { root, stagedDir, hasBodies, nextState, txPrefix, targetId, undoId, onCommitted } = params;
+  const liveDir = skillsDir(root);
+  const backup = skillsBackupDir(root);
+
+  assertNoSymlinkInsideRoot(root, liveDir);
+  assertNoSymlinkInsideRoot(root, backup);
+  assertNoSymlinkInsideRoot(root, stagedDir);
+  assertNoSymlinkInsideRoot(root, statePath(root));
+  assertNoSymlinkInsideRoot(root, skillsSwapMarkerPath(root));
+
+  // Persist the transaction record before moving anything. Its `tx` is also
+  // embedded in state.json at commit, so recovery can authoritatively tell
+  // whether the state commit landed even across a crash.
+  const tx = `${txPrefix}_${randomUUID().replace(/-/g, '')}`;
+  const hadLive = existsSync(liveDir);
+  const marker: SkillsSwapMarker = { tx, targetId, undoId, hadLive, phase: 'prepared' };
+  writeSkillsSwapMarker(root, marker);
+
+  // Swap via two renames. Moving the live directory aside first means a
+  // failed activation can rename it back instead of leaving bodies deleted.
+  let movedCurrent = false;
+  try {
+    rmSync(backup, { recursive: true, force: true });
+    if (existsSync(liveDir)) {
+      renameSync(liveDir, backup);
+      movedCurrent = true;
+      updateSkillsSwapPhase(root, marker, 'moved');
+    }
+    if (hasBodies) {
+      renameSync(stagedDir, liveDir);
+      updateSkillsSwapPhase(root, marker, 'activated');
+    }
+  } catch (err) {
+    // Restore the previous bodies. Only when that is confirmed may we drop
+    // the unindexed undo directory and the marker; otherwise leave both so
+    // the next locked mutation recovers the backup and the bodies stay reachable.
+    let restored = !movedCurrent;
+    if (movedCurrent) {
+      try {
+        if (!existsSync(liveDir)) renameSync(backup, liveDir);
+        restored = existsSync(liveDir);
+      } catch { restored = false; }
+    }
+    if (restored) {
+      // Only discard the undo after the marker is durably removed; otherwise
+      // keep both for the next lock entry's undo-snapshot recovery.
+      releaseRestoredFailedSwap(root, undoId, stagedDir);
+    }
+    throw err;
+  }
+
+  // State write is atomic (temp + rename). If it fails, the activation rename
+  // has already landed (skills = target), even when there was no previous
+  // live directory (movedCurrent=false). Undo it to match the unchanged prior
+  // state: always remove the activated directory first, then restore the
+  // moved-aside previous bodies if there was one.
+  try {
+    writeStateUnlocked(root, nextState, tx);
+  } catch (err) {
+    let restored = false;
+    try {
+      rmSync(liveDir, { recursive: true, force: true });
+      if (movedCurrent && existsSync(backup)) renameSync(backup, liveDir);
+      // With a backup the previous dir is back; without one the prior state
+      // had no live skills dir, so removal itself is the restore.
+      restored = movedCurrent ? existsSync(liveDir) : !existsSync(liveDir);
+    } catch { restored = false; }
+    if (restored) {
+      // Marker-first release so a failed marker deletion leaves the undo in
+      // place for recovery instead of a dangling marker.
+      releaseRestoredFailedSwap(root, undoId, stagedDir);
+    }
+    throw err;
+  }
+
+  onCommitted?.();
+
+  // State now carries the commit token, so even if the marker is left behind
+  // the next recovery recognizes the swap as committed and only removes the
+  // stale backup. Clean up best-effort and clear the marker.
+  try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry at next lock entry */ }
+  try { rmSync(stagedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  clearSkillsSwapMarker(root);
+}
+
 /** Reset EVERYTHING to factory: clears all overrides + skill bodies. Snapshots
  *  first, so this is fully reversible via rollback. Keeps the master enabled
  *  flag (resetting content is orthogonal to the on/off switch). */
 export function resetAllToFactory(scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE): CustomizationState {
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
+    assertNoSymlinkInsideRoot(root, skillsDir(root));
     try { snapshotCurrentUnlocked(root, 'reset all to factory'); } catch { /* best-effort */ }
     const prior = readStateFromDisk(root);
-    // Wipe the skill body files.
-    try { rmSync(skillsDir(root), { recursive: true, force: true }); } catch { /* ignore */ }
     const next: CustomizationState = { schemaVersion: SCHEMA_VERSION };
     // Preserve the master switch across a content reset.
     if (prior.enabled !== undefined) next.enabled = prior.enabled;
-    writeStateUnlocked(root, next);
+    if (pathExistsRaw(skillsDir(root))) {
+      commitSkillsSwapUnlocked({
+        root,
+        stagedDir: join(root, 'skills.staging'),
+        hasBodies: false,
+        nextState: next,
+        txPrefix: 'reset',
+        targetId: 'snap_reset',
+      });
+    } else {
+      writeStateUnlocked(root, next);
+    }
     return next;
   });
 }
@@ -873,13 +1402,13 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
     // target snapshot stays on disk until commit, so the staged copy is always
     // re-derivable if a prior attempt left one behind.
     const staged = join(root, 'skills.rollback');
-    const backup = skillsBackupDir(root);
     const snapSkills = join(snapshotDir(root, id), 'skills');
-    const hasBodies = existsSync(snapSkills);
+    assertNoSymlinkInsideRoot(root, staged);
     rmSync(staged, { recursive: true, force: true });
-    if (hasBodies) {
+    let hasBodies = false;
+    if (pathExistsRaw(snapSkills)) {
       try {
-        cpSync(snapSkills, staged, { recursive: true });
+        hasBodies = copySkillsDirNoSymlinks(root, snapSkills, staged, { strict: true });
       } catch (err) {
         try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
         throw err;
@@ -893,92 +1422,76 @@ export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAU
     try {
       undo = captureSnapshotUnlocked(root, `rollback to ${id}`);
     } catch { /* best-effort: the backup still protects the swap window */ }
-    const undoId = undo?.id;
 
-    // Persist the transaction record before moving anything. Its `tx` is also
-    // embedded in state.json at commit, so recovery can authoritatively tell
-    // whether the state commit landed even across a crash.
-    const tx = `rollback_${randomUUID().replace(/-/g, '')}`;
-    const hadLive = existsSync(skillsDir(root));
-    const marker: SkillsSwapMarker = { tx, targetId: id, undoId, hadLive, phase: 'prepared' };
-    writeSkillsSwapMarker(root, marker);
-
-    // Swap via two renames. Moving the live directory aside first means a
-    // failed activation can rename it back instead of leaving bodies deleted.
-    let movedCurrent = false;
-    try {
-      rmSync(backup, { recursive: true, force: true });
-      if (existsSync(skillsDir(root))) {
-        renameSync(skillsDir(root), backup);
-        movedCurrent = true;
-        updateSkillsSwapPhase(root, marker, 'moved');
-      }
-      if (hasBodies) {
-        renameSync(staged, skillsDir(root));
-        updateSkillsSwapPhase(root, marker, 'activated');
-      }
-    } catch (err) {
-      // Restore the previous bodies. Only when that is confirmed may we drop
-      // the unindexed undo directory and the marker; otherwise leave both so
-      // the next locked mutation recovers the backup and the bodies stay reachable.
-      let restored = !movedCurrent;
-      if (movedCurrent) {
+    commitSkillsSwapUnlocked({
+      root,
+      stagedDir: staged,
+      hasBodies,
+      nextState: target,
+      txPrefix: 'rollback',
+      targetId: id,
+      undoId: undo?.id,
+      onCommitted: () => {
+        // Committed: state and bodies are the target. Commit the undo entry and
+        // cap in a single atomic index write (add undo, drop target). Retention
+        // is housekeeping: a failure here must not turn a successful rollback
+        // into an error, and commitHistoryIndexUnlocked writes the index before
+        // deleting dirs so there is never a dangling entry.
         try {
-          if (!existsSync(skillsDir(root))) renameSync(backup, skillsDir(root));
-          restored = existsSync(skillsDir(root));
-        } catch { restored = false; }
-      }
-      if (restored) {
-        // Only discard the undo after the marker is durably removed; otherwise
-        // keep both for the next lock entry's undo-snapshot recovery.
-        releaseRestoredFailedSwap(root, undoId, staged);
-      }
-      throw err;
-    }
-
-    // State write is atomic (temp + rename). If it fails, the activation rename
-    // has already landed (skills = target), even when there was no previous
-    // live directory (movedCurrent=false). Undo it to match the unchanged prior
-    // state: always remove the activated directory first, then restore the
-    // moved-aside previous bodies if there was one.
-    try {
-      writeStateUnlocked(root, target, tx);
-    } catch (err) {
-      let restored = false;
-      try {
-        rmSync(skillsDir(root), { recursive: true, force: true });
-        if (movedCurrent && existsSync(backup)) renameSync(backup, skillsDir(root));
-        // With a backup the previous dir is back; without one the prior state
-        // had no live skills dir, so removal itself is the restore.
-        restored = movedCurrent ? existsSync(skillsDir(root)) : !existsSync(skillsDir(root));
-      } catch { restored = false; }
-      if (restored) {
-        // Marker-first release so a failed marker deletion leaves the undo in
-        // place for recovery instead of a dangling marker.
-        releaseRestoredFailedSwap(root, undoId, staged);
-      }
-      throw err;
-    }
-
-    // Committed: state and bodies are the target. Commit the undo entry and cap
-    // in a single atomic index write (add undo, drop target). Retention is
-    // housekeeping: a failure here must not turn a successful rollback into an
-    // error, and commitHistoryIndexUnlocked writes the index before deleting
-    // dirs so there is never a dangling entry.
-    try {
-      const index = readHistoryIndex(root);
-      if (undo) index.snapshots.unshift(undo);
-      commitHistoryIndexUnlocked(root, index);
-    } catch { /* retention best-effort; the unindexed undo dir is an orphan */ }
-
-    // State now carries the commit token, so even if the marker is left behind
-    // the next recovery recognizes the rollback as committed and only removes
-    // the stale backup. Clean up best-effort and clear the marker.
-    try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry at next lock entry */ }
-    try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
-    clearSkillsSwapMarker(root);
+          const index = readHistoryIndex(root);
+          if (undo) index.snapshots.unshift(undo);
+          commitHistoryIndexUnlocked(root, index);
+        } catch { /* retention best-effort; the unindexed undo dir is an orphan */ }
+      },
+    });
     return target;
   });
+}
+
+function validateReplaceStateInput(
+  next: CustomizationState,
+  skillBodies: Record<string, string>,
+  scope: CustomizationScope,
+): void {
+  if (!isPlainObject(next)) throw new Error('invalid_state');
+  if (next.builtinSkills !== undefined) {
+    if (!isPlainObject(next.builtinSkills)) throw new Error('invalid_state');
+    const entries = Object.entries(next.builtinSkills);
+    if (entries.length > 0) assertSkillsScope(scope);
+    const hasBodiesObj = skillBodies !== null && typeof skillBodies === 'object';
+    for (const [name, ov] of entries) {
+      safeSkillName(name);
+      if (!isPlainObject(ov)) continue;
+      if (typeof ov.body === 'string' && Buffer.byteLength(ov.body, 'utf-8') > MAX_SKILL_BODY_BYTES) {
+        throw new Error('skill_body_too_large');
+      }
+      if (ov.body !== undefined && hasBodiesObj && Object.prototype.hasOwnProperty.call(skillBodies, name)) {
+        const body = skillBodies[name];
+        if (typeof body === 'string' && Buffer.byteLength(body, 'utf-8') > MAX_SKILL_BODY_BYTES) {
+          throw new Error('skill_body_too_large');
+        }
+      }
+    }
+  }
+  if (isPlainObject(next.promptOverrides)) {
+    for (const [loc, map] of Object.entries(next.promptOverrides)) {
+      if (!isLocaleKey(loc) || !isPlainObject(map)) continue;
+      for (const [k, v] of Object.entries(map)) {
+        if (!isSafeRecordKey(k) || typeof v !== 'string') continue;
+        if (Buffer.byteLength(v, 'utf-8') > MAX_PROMPT_OVERRIDE_BYTES) {
+          throw new Error('prompt_override_too_large');
+        }
+      }
+    }
+  }
+  if (isPlainObject(next.responseStyle)) {
+    for (const [loc, v] of Object.entries(next.responseStyle)) {
+      if (!isLocaleKey(loc) || typeof v !== 'string' || !v.trim()) continue;
+      if (Buffer.byteLength(v, 'utf-8') > MAX_PROMPT_OVERRIDE_BYTES) {
+        throw new Error('prompt_override_too_large');
+      }
+    }
+  }
 }
 
 /** Replace the entire state atomically (used by bundle import after diff
@@ -990,33 +1503,60 @@ export function replaceState(
   label: string,
   scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE,
 ): CustomizationState {
-  if (next.builtinSkills && Object.keys(next.builtinSkills).length) assertSkillsScope(scope);
+  validateReplaceStateInput(next, skillBodies, scope);
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
+    assertNoSymlinkInsideRoot(root, skillsDir(root));
     try { snapshotCurrentUnlocked(root, label); } catch { /* best-effort */ }
     const prior = readStateFromDisk(root);
     const clean = coerceState(next);
     // A bundle carries content only; keep the master switch as reset-all does.
     if (prior.enabled !== undefined) clean.enabled = prior.enabled;
-    // Rewrite skill body files to exactly match the incoming set.
-    try { rmSync(skillsDir(root), { recursive: true, force: true }); } catch { /* ignore */ }
+
+    // Stage incoming skill body files into a separate directory before touching
+    // the live skills/ tree so any failure leaves live content intact.
+    const staged = join(root, 'skills.staging');
+    assertNoSymlinkInsideRoot(root, staged);
+    rmSync(staged, { recursive: true, force: true });
+
+    let hasBodies = false;
+    const hasBodiesObj = skillBodies !== null && typeof skillBodies === 'object';
     if (clean.builtinSkills) {
-      mkdirSync(skillsDir(root), { recursive: true });
-      for (const [name, entry] of Object.entries(clean.builtinSkills)) {
-        if (entry.body === undefined) continue;
-        const body = skillBodies[name];
-        if (typeof body === 'string') {
-          atomicWriteFileSync(skillOverridePath(root, name), body);
-        } else {
-          // Body marked present but no text supplied — drop the marker so state
-          // never references a missing file.
-          delete entry.body;
-          if (entry.body === undefined && !entry.disabled) delete clean.builtinSkills[name];
+      try {
+        for (const [name, entry] of Object.entries(clean.builtinSkills)) {
+          if (entry.body === undefined) continue;
+          const body = hasBodiesObj && Object.prototype.hasOwnProperty.call(skillBodies, name)
+            ? skillBodies[name]
+            : undefined;
+          if (typeof body === 'string') {
+            atomicWriteSecure(root, join(staged, `${safeSkillName(name)}.md`), body);
+            hasBodies = true;
+          } else {
+            // Body marked present but no text supplied — drop the marker so state
+            // never references a missing file.
+            delete entry.body;
+            if (entry.body === undefined && !entry.disabled) delete clean.builtinSkills[name];
+          }
         }
+      } catch (err) {
+        try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw err;
       }
       if (clean.builtinSkills && !Object.keys(clean.builtinSkills).length) delete clean.builtinSkills;
     }
-    writeStateUnlocked(root, clean);
+
+    if (hasBodies || pathExistsRaw(skillsDir(root))) {
+      commitSkillsSwapUnlocked({
+        root,
+        stagedDir: staged,
+        hasBodies,
+        nextState: clean,
+        txPrefix: 'replace',
+        targetId: 'snap_replace',
+      });
+    } else {
+      writeStateUnlocked(root, clean);
+    }
     return clean;
   });
 }
