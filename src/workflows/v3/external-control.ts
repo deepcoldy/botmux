@@ -14,9 +14,13 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmdirSync,
@@ -337,9 +341,9 @@ export function recordExternalAccepted(
   input: { attemptId: string; instanceId?: string; sessionId: string; acceptedAt?: number; startedAt?: number },
   ctx?: V3ExternalEngineContext,
 ): { ok: true; deadlineAt: number; alreadyAccepted: boolean } | { ok: false; reason: V3ExternalAttemptRejection } {
-  const dag = dagFor(runDir, ctx);
-  const now = clockOf(ctx)();
   return withJournalMutationSync(journalPathOf(runDir), ({ events, append }) => {
+    const dag = dagFor(runDir, ctx, events);
+    const now = clockOf(ctx)();
     return appendAcceptedLocked(events, append, dag, input, now);
   });
 }
@@ -353,6 +357,9 @@ export function appendAcceptedLocked(
   input: { attemptId: string; instanceId?: string; sessionId: string; acceptedAt?: number; startedAt?: number },
   now: number,
 ): { ok: true; deadlineAt: number; alreadyAccepted: boolean } | { ok: false; reason: V3ExternalAttemptRejection } {
+  if (typeof input.sessionId !== 'string' || input.sessionId.trim().length === 0) {
+    return { ok: false, reason: 'session-mismatch' };
+  }
   const current = classifyExternalAttempt(events, input.attemptId, {
     ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
     sessionId: input.sessionId,
@@ -366,7 +373,10 @@ export function appendAcceptedLocked(
   if (attempt.phase === 'accepted') {
     if (attempt.startPending && startedAt !== undefined) {
       // The queued handoff's own turn started: its timeout counts from now on.
-      const started = Math.max(startedAt, attempt.acceptedAt ?? startedAt);
+      const priorAcceptedAt = attempt.acceptedAt !== undefined && Number.isFinite(attempt.acceptedAt)
+        ? attempt.acceptedAt
+        : now;
+      const started = Math.max(startedAt, priorAcceptedAt);
       const deadlineAt = started + nodeTimeoutMs(externalAttemptNode(dag, attempt));
       append({
         type: 'nodeHandoffStarted',
@@ -381,7 +391,9 @@ export function appendAcceptedLocked(
     return { ok: true, deadlineAt: attempt.deadlineAt!, alreadyAccepted: true };
   }
   if (attempt.phase === 'dispatched') return { ok: false, reason: 'unknown-attempt' };
-  const acceptedAt = Math.min(input.acceptedAt ?? now, now);
+  const acceptedAt = input.acceptedAt !== undefined && Number.isFinite(input.acceptedAt)
+    ? Math.min(input.acceptedAt, now)
+    : now;
   // A main-topic turn already seen to start counts from its start; one only
   // queued counts from acceptance plus a queue grace as a backstop until it
   // starts (the turn ahead of it may be long).
@@ -408,7 +420,8 @@ export function recordExternalStalled(
   input: { attemptId: string; instanceId?: string; sessionId?: string; at?: number },
   ctx?: V3ExternalEngineContext,
 ): V3ExternalRecordOutcome {
-  const at = input.at ?? clockOf(ctx)();
+  const now = clockOf(ctx)();
+  const at = input.at !== undefined && Number.isFinite(input.at) ? Math.min(input.at, now) : now;
   return withJournalMutationSync(journalPathOf(runDir), ({ events, append }) => {
     const current = classifyExternalAttempt(events, input.attemptId, callerExpectation(input));
     if (!current.ok) return { ok: false, reason: current.reason };
@@ -520,6 +533,52 @@ function isSafeSegment(value: string): boolean {
     !value.includes('/') && !value.includes('\\') && !value.includes('\0');
 }
 
+const VIRTUAL_WORK_DIR = resolve(sep, 'v3-work', 'root');
+
+/** Resolve a relative output path inside `workDir`, refusing NUL bytes,
+ *  absolute paths, `.`, `..`, and any traversal outside `workDir` while
+ *  allowing ordinary dot-prefixed names such as `..notes.md`. */
+function resolveOutputPathWithin(workDir: string, outputPath: string): string | undefined {
+  if (
+    typeof outputPath !== 'string' ||
+    outputPath.length === 0 ||
+    outputPath.includes('\0') ||
+    isAbsolute(outputPath)
+  ) {
+    return undefined;
+  }
+  const root = resolve(workDir);
+  const target = resolve(root, outputPath);
+  const rel = relative(root, target);
+  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
+    return undefined;
+  }
+  return target;
+}
+
+const OPEN_REGULAR_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+
+/** Atomically open without following symlinks, verify the opened fd is a
+ *  regular file, and read from that same fd (eliminating lstat/read TOCTOU).
+ *  Returns `undefined` when the path is a symlink or non-regular file. */
+function readRegularFileNoFollowSync(filePath: string): Buffer | undefined {
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(filePath, OPEN_REGULAR_FLAGS);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP' || code === 'EISDIR') return undefined;
+      throw err;
+    }
+    const st = fstatSync(fd);
+    if (!st.isFile()) return undefined;
+    return readFileSync(fd);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 interface StagedFile {
   key: string;
   path: string;
@@ -552,6 +611,10 @@ function planSubmissionFiles(
         problems.push(`${where}: output key is not declared by node "${node.id}" (declared: ${Object.keys(declared).join(', ')})`);
         continue;
       }
+      if (!resolveOutputPathWithin(VIRTUAL_WORK_DIR, declaration.path)) {
+        problems.push(`${where}: declared output path ${JSON.stringify(declaration.path)} is unsafe`);
+        continue;
+      }
       path = declaration.path;
       kind = declaration.kind;
     } else {
@@ -576,14 +639,14 @@ function planSubmissionFiles(
       if (Buffer.isBuffer(file.data)) {
         bytes = file.data;
       } else {
-        // lstat: a symlink is refused rather than followed, so a submission
-        // can never pull bytes from outside the place it was staged.
-        const st = lstatSync(file.data.path);
-        if (!st.isFile()) {
+        // O_NOFOLLOW + fstat(fd) + read(fd): a symlink is refused rather than
+        // followed, and the checked inode is the exact fd we read from.
+        const read = readRegularFileNoFollowSync(file.data.path);
+        if (read === undefined) {
           problems.push(`${where}: ${file.data.path} is not a regular file`);
           continue;
         }
-        bytes = readFileSync(file.data.path);
+        bytes = read;
       }
     } catch (err) {
       problems.push(`${where}: unreadable (${err instanceof Error ? err.message : String(err)})`);
@@ -621,7 +684,10 @@ function stageSubmission(stageDir: string, files: StagedFile[], summary: string)
   mkdirSync(workDir, { recursive: true });
   const entries: ManifestFile[] = [];
   for (const file of files) {
-    const target = join(workDir, file.path);
+    const target = resolveOutputPathWithin(workDir, file.path);
+    if (!target) {
+      throw new Error(`v3 external: output path escapes work dir (${file.path})`);
+    }
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, file.bytes, { flag: 'wx', mode: 0o600 });
     entries.push({
@@ -691,6 +757,8 @@ interface SubmissionIntent {
   schemaVersion: 1;
   attemptId: string;
   stageTag: string;
+  instanceId?: string;
+  sessionId?: string | null;
 }
 
 function submissionIntentPath(attemptDir: string): string {
@@ -717,12 +785,23 @@ function readSubmissionIntent(attemptDir: string): SubmissionIntent | 'corrupt' 
   const path = submissionIntentPath(attemptDir);
   if (!existsSync(path)) return undefined;
   try {
-    const raw = JSON.parse(readFileSync(path, 'utf-8')) as Partial<SubmissionIntent>;
+    const raw = JSON.parse(readFileSync(path, 'utf-8')) as Partial<SubmissionIntent> | null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'corrupt';
     if (raw.schemaVersion !== 1 || typeof raw.attemptId !== 'string' || typeof raw.stageTag !== 'string') {
       return 'corrupt';
     }
     if (!/^[0-9a-f-]{36}$/.test(raw.stageTag)) return 'corrupt';
-    return { schemaVersion: 1, attemptId: raw.attemptId, stageTag: raw.stageTag };
+    if (raw.instanceId !== undefined && typeof raw.instanceId !== 'string') return 'corrupt';
+    if (raw.sessionId !== undefined && raw.sessionId !== null && typeof raw.sessionId !== 'string') {
+      return 'corrupt';
+    }
+    return {
+      schemaVersion: 1,
+      attemptId: raw.attemptId,
+      stageTag: raw.stageTag,
+      ...(raw.instanceId !== undefined ? { instanceId: raw.instanceId } : {}),
+      ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId } : {}),
+    };
   } catch {
     return 'corrupt';
   }
@@ -740,24 +819,48 @@ function verifyInstalledSubmissionSync(
   } catch (err) {
     return { ok: false, problems: [`manifest unreadable: ${err instanceof Error ? err.message : String(err)}`] };
   }
-  if (manifest?.schemaVersion !== MANIFEST_SCHEMA_VERSION || manifest.status !== 'ok' || !Array.isArray(manifest.files) || manifest.files.length === 0) {
+  if (
+    !manifest ||
+    typeof manifest !== 'object' ||
+    Array.isArray(manifest) ||
+    manifest.schemaVersion !== MANIFEST_SCHEMA_VERSION ||
+    manifest.status !== 'ok' ||
+    !Array.isArray(manifest.files) ||
+    manifest.files.length === 0
+  ) {
     return { ok: false, problems: ['manifest is not an engine-generated success manifest'] };
   }
   const root = resolve(workDir);
   const problems: string[] = [];
-  for (const file of manifest.files) {
-    const target = resolve(root, file.path);
-    const rel = relative(root, target);
-    if (!rel || isAbsolute(rel) || rel.startsWith('..')) {
+  for (const [index, rawFile] of manifest.files.entries()) {
+    if (!rawFile || typeof rawFile !== 'object' || Array.isArray(rawFile)) {
+      problems.push(`files[${index}]: entry is not an object`);
+      continue;
+    }
+    const file = rawFile as Partial<ManifestFile>;
+    if (typeof file.path !== 'string' || file.path.length === 0 || file.path.includes('\0')) {
+      problems.push(`files[${index}]: invalid path`);
+      continue;
+    }
+    if (typeof file.bytes !== 'number' || !Number.isSafeInteger(file.bytes) || file.bytes < 0) {
+      problems.push(`${file.path}: invalid bytes`);
+      continue;
+    }
+    if (typeof file.sha256 !== 'string' || file.sha256.length === 0) {
+      problems.push(`${file.path}: invalid sha256`);
+      continue;
+    }
+    const target = resolveOutputPathWithin(root, file.path);
+    if (!target) {
       problems.push(`${file.path}: escapes the output directory`);
       continue;
     }
     try {
-      if (!lstatSync(target).isFile()) {
+      const bytes = readRegularFileNoFollowSync(target);
+      if (bytes === undefined) {
         problems.push(`${file.path}: not a regular file`);
         continue;
       }
-      const bytes = readFileSync(target);
       if (bytes.length !== file.bytes || createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
         problems.push(`${file.path}: bytes do not match the manifest`);
       }
@@ -865,8 +968,11 @@ function settleInstallIntentLocked(
     removeSubmissionIntent(attemptDir, intent.stageTag);
     return { kind: 'cleaned' };
   }
-  const current = classifyExternalAttempt(events, attemptId);
-  if (!current.ok) return discard();
+  const current = classifyExternalAttempt(events, attemptId, {
+    ...(intent.instanceId !== undefined ? { instanceId: intent.instanceId } : {}),
+    ...(intent.sessionId !== undefined ? { sessionId: intent.sessionId } : {}),
+  });
+  if (!current.ok || current.attempt.handedToHuman) return discard();
   const node = externalAttemptNode(dag, current.attempt);
   if (!node || !isGoalNode(node)) return discard();
   // Finish whatever part of the install the crash interrupted.
@@ -927,10 +1033,11 @@ export async function ingestExternalSubmission(
   const journalPath = journalPathOf(runDir);
   const expect = callerExpectation(submission);
   // Cheap pre-check so a late/duplicate submission never stages files.
-  const pre = classifyExternalAttempt(readJournal(journalPath), submission.attemptId, expect);
+  const preEvents = readJournal(journalPath);
+  const pre = classifyExternalAttempt(preEvents, submission.attemptId, expect);
   if (!pre.ok) return { ok: false, reason: pre.reason };
 
-  const dag = dagFor(runDir, ctx);
+  const dag = dagFor(runDir, ctx, preEvents);
   const node = externalAttemptNode(dag, pre.attempt);
   if (!node || !isGoalNode(node)) return { ok: false, reason: 'unknown-attempt' };
 
@@ -958,14 +1065,15 @@ export async function ingestExternalSubmission(
       const problems = err instanceof ManifestValidationError ? err.problems : [String(err)];
       return { ok: false, reason: 'invalid', problems };
     }
-    const verdict = judgeStagedSubmission(node, manifest, stagedWorkDir);
-    if (verdict.kind === 'invalid') return { ok: false, reason: 'invalid', problems: verdict.problems };
+    const preVerdict = judgeStagedSubmission(node, manifest, stagedWorkDir);
+    if (preVerdict.kind === 'invalid') return { ok: false, reason: 'invalid', problems: preVerdict.problems };
 
     const manifestPath = join(attemptDir, 'manifest.json');
     return withJournalMutationSync(journalPath, ({ events, append }): V3ExternalSubmissionOutcome => {
+      const lockedDag = dagFor(runDir, ctx, events);
       // A crash-left install for this attempt is settled first: if it
       // commits, this later submission is the duplicate.
-      const recovered = settleInstallIntentLocked(runDir, dag, events, append, submission.attemptId);
+      const recovered = settleInstallIntentLocked(runDir, lockedDag, events, append, submission.attemptId);
       if (recovered.kind === 'committed') {
         return {
           ok: false,
@@ -976,22 +1084,34 @@ export async function ingestExternalSubmission(
       }
       const current = classifyExternalAttempt(events, submission.attemptId, expect);
       if (!current.ok) return { ok: false, reason: current.reason };
+      const lockedNode = externalAttemptNode(lockedDag, current.attempt);
+      if (!lockedNode || !isGoalNode(lockedNode)) return { ok: false, reason: 'unknown-attempt' };
+      const verdict = judgeStagedSubmission(lockedNode, manifest, stagedWorkDir);
+      if (verdict.kind === 'invalid') return { ok: false, reason: 'invalid', problems: verdict.problems };
 
       // Durable intent first: a crash after any rename below is recoverable.
-      writeSubmissionIntent(attemptDir, { schemaVersion: 1, attemptId: submission.attemptId, stageTag });
+      writeSubmissionIntent(attemptDir, {
+        schemaVersion: 1,
+        attemptId: submission.attemptId,
+        stageTag,
+        ...(expect.instanceId !== undefined ? { instanceId: expect.instanceId } : {}),
+        sessionId: expect.sessionId,
+      });
       moveAsideIfPresent(join(attemptDir, 'work'), stageTag);
       renameSync(stagedWorkDir, join(attemptDir, 'work'));
       renameSync(stagedManifestPath, manifestPath);
       const outcome = appendInstalledVerdictLocked({
-        runDir, dag, events, append, attempt: current.attempt, verdict, manifestPath,
+        runDir, dag: lockedDag, events, append, attempt: current.attempt, verdict, manifestPath,
       });
       removeSubmissionIntent(attemptDir, stageTag);
       return outcome;
     });
   } finally {
-    // Losers and invalid submissions leave nothing behind. A crash-left
-    // intent keeps its own staging dir until recovery settles it.
-    if (!existsSync(submissionIntentPath(attemptDir))) {
+    // Losers and invalid submissions leave nothing behind. Only a valid intent
+    // belonging to THIS submission keeps its staging dir until recovery settles it.
+    const intent = readSubmissionIntent(attemptDir);
+    const keepForRecovery = intent !== undefined && intent !== 'corrupt' && intent.stageTag === stageTag;
+    if (!keepForRecovery) {
       rmSync(stageDir, { recursive: true, force: true });
     }
   }
@@ -1021,9 +1141,10 @@ export async function stageExternalSubmissionForInstall(
 ): Promise<V3ExternalStageOutcome> {
   const journalPath = journalPathOf(runDir);
   const expect = callerExpectation(submission);
-  const pre = classifyExternalAttempt(readJournal(journalPath), submission.attemptId, expect);
+  const preEvents = readJournal(journalPath);
+  const pre = classifyExternalAttempt(preEvents, submission.attemptId, expect);
   if (!pre.ok) return { ok: false, reason: pre.reason };
-  const dag = dagFor(runDir, ctx);
+  const dag = dagFor(runDir, ctx, preEvents);
   const node = externalAttemptNode(dag, pre.attempt);
   if (!node || !isGoalNode(node)) return { ok: false, reason: 'unknown-attempt' };
   const planned = planSubmissionFiles(node, submission);
@@ -1036,19 +1157,31 @@ export async function stageExternalSubmissionForInstall(
   let staged = false;
   try {
     const stagedManifestPath = stageSubmission(stageDir, planned.files, submission.summary);
+    const stagedWorkDir = join(stageDir, 'work');
     let manifest: Manifest;
     try {
-      manifest = await readAndValidateManifest(stagedManifestPath, join(stageDir, 'work'));
+      manifest = await readAndValidateManifest(stagedManifestPath, stagedWorkDir);
     } catch (err) {
       return { ok: false, reason: 'invalid', problems: err instanceof ManifestValidationError ? err.problems : [String(err)] };
     }
-    const verdict = judgeStagedSubmission(node, manifest, join(stageDir, 'work'));
-    if (verdict.kind === 'invalid') return { ok: false, reason: 'invalid', problems: verdict.problems };
+    const preVerdict = judgeStagedSubmission(node, manifest, stagedWorkDir);
+    if (preVerdict.kind === 'invalid') return { ok: false, reason: 'invalid', problems: preVerdict.problems };
     return withJournalMutationSync(journalPath, ({ events }): V3ExternalStageOutcome => {
       const current = classifyExternalAttempt(events, submission.attemptId, expect);
       if (!current.ok) return { ok: false, reason: current.reason };
+      const lockedDag = dagFor(runDir, ctx, events);
+      const lockedNode = externalAttemptNode(lockedDag, current.attempt);
+      if (!lockedNode || !isGoalNode(lockedNode)) return { ok: false, reason: 'unknown-attempt' };
+      const verdict = judgeStagedSubmission(lockedNode, manifest, stagedWorkDir);
+      if (verdict.kind === 'invalid') return { ok: false, reason: 'invalid', problems: verdict.problems };
       if (existsSync(submissionIntentPath(attemptDir))) return { ok: false, reason: 'pending' };
-      writeSubmissionIntent(attemptDir, { schemaVersion: 1, attemptId: submission.attemptId, stageTag });
+      writeSubmissionIntent(attemptDir, {
+        schemaVersion: 1,
+        attemptId: submission.attemptId,
+        stageTag,
+        ...(expect.instanceId !== undefined ? { instanceId: expect.instanceId } : {}),
+        sessionId: expect.sessionId,
+      });
       staged = true;
       return { ok: true, kind: 'staged' };
     });
@@ -1135,13 +1268,17 @@ export interface V3ReassignContext extends V3ExternalEngineContext {
   nodeExecutor?: 'bot' | null;
 }
 
-function botSnapshotsFor(runDir: string, ctx: V3ReassignContext): ReadonlyMap<string, BotSnapshot> {
+function botSnapshotsFor(
+  runDir: string,
+  ctx: V3ReassignContext,
+  events: readonly StoredEvent[] = readJournal(journalPathOf(runDir)),
+): ReadonlyMap<string, BotSnapshot> {
   const frozen = ctx.botSnapshots ?? new Map(Object.entries(
     JSON.parse(readFileSync(join(runDir, 'bots.snapshot.json'), 'utf-8')) as Record<string, BotSnapshot>,
   ));
   // Bots an applied runtime revision brought in are part of the run's set.
   const base = ctx.dag ?? loadDag(join(runDir, 'dag.json'));
-  const additions = loadEffectiveV3Dag(runDir, base, readJournal(journalPathOf(runDir))).botAdditions;
+  const additions = loadEffectiveV3Dag(runDir, base, events).botAdditions;
   // No revision brought a bot in: the caller's map is the scope as-is.
   return additions.size === 0 ? frozen : v3ApprovedBotScope(frozen, additions);
 }
@@ -1235,22 +1372,23 @@ export async function reassignNode(
 ): Promise<V3ReassignOutcome> {
   const journalPath = journalPathOf(runDir);
   if (!existsSync(journalPath)) return { kind: 'rejected', reason: 'missing' };
+  const before = readJournal(journalPath);
   // Only bot-executed runs read assignments; elsewhere a reassignment would
   // be recorded while the original worker keeps running.
-  if (!isBotExecutedRun(runDir, readJournal(journalPath), ctx.nodeExecutor)) return { kind: 'rejected', reason: 'not-bot-run' };
-  const dag = dagFor(runDir, ctx);
-  const snapshots = botSnapshotsFor(runDir, ctx);
+  if (!isBotExecutedRun(runDir, before, ctx.nodeExecutor)) return { kind: 'rejected', reason: 'not-bot-run' };
+  const dag = dagFor(runDir, ctx, before);
+  const snapshots = botSnapshotsFor(runDir, ctx, before);
   const botSet = new Set([...snapshots.values()].map((snapshot) => snapshot.larkAppId));
   if (!botSet.has(input.toLarkAppId)) return { kind: 'rejected', reason: 'not-in-bot-set' };
 
-  const before = readJournal(journalPath);
   if (v3PendingProposalHolds(before, input.nodeId)) return { kind: 'rejected', reason: 'revision-pending' };
   const selector = reassignTargetSelector(dag, before, input.nodeId);
   if (selector === undefined) return { kind: 'rejected', reason: 'unknown-node' };
   const frozenTarget = snapshotForSelector(snapshots, selector)?.larkAppId;
   if (!frozenTarget) return { kind: 'rejected', reason: 'unknown-node' };
 
-  const currentTarget = materialize(before).assignments.get(input.nodeId) ?? frozenTarget;
+  const beforeSnap = materialize(before);
+  const currentTarget = beforeSnap.assignments.get(input.nodeId) ?? frozenTarget;
   if (currentTarget === input.toLarkAppId) return { kind: 'rejected', reason: 'same-bot' };
   const plan = planReassign(before, input.nodeId, input.expectedAttemptId);
   if (plan.kind === 'rejected') return plan;
@@ -1258,6 +1396,10 @@ export async function reassignNode(
   if (plan.kind === 'blocked' && plan.reviseRequired) {
     return { kind: 'rejected', reason: 'revise-workflow-required' };
   }
+  // Check §5.2 placement conflicts before stopping the running bot turn so a
+  // rejected reassignment never interrupts an active turn.
+  const preConflict = reassignPlacementConflict(dag, snapshots, beforeSnap, input.nodeId, input.toLarkAppId);
+  if (preConflict) return { kind: 'rejected', reason: 'placement-conflict', detail: preConflict };
 
   // Stop first (idempotent), then close under the lock: a submission that
   // lands in between wins and the reassignment is reported stale.
@@ -1271,8 +1413,16 @@ export async function reassignNode(
   return withJournalMutationSync(journalPath, ({ events, append }): V3ReassignOutcome => {
     // A proposal that touches the node may have been filed meanwhile.
     if (v3PendingProposalHolds(events, input.nodeId)) return { kind: 'rejected', reason: 'revision-pending' };
+    const lockedDag = dagFor(runDir, ctx, events);
+    const lockedSnapshots = botSnapshotsFor(runDir, ctx, events);
+    const lockedBotSet = new Set([...lockedSnapshots.values()].map((snapshot) => snapshot.larkAppId));
+    if (!lockedBotSet.has(input.toLarkAppId)) return { kind: 'rejected', reason: 'not-in-bot-set' };
+    const lockedSelector = reassignTargetSelector(lockedDag, events, input.nodeId);
+    if (lockedSelector === undefined) return { kind: 'rejected', reason: 'unknown-node' };
+    const lockedFrozenTarget = snapshotForSelector(lockedSnapshots, lockedSelector)?.larkAppId;
+    if (!lockedFrozenTarget) return { kind: 'rejected', reason: 'unknown-node' };
     const snap = materialize([...events]);
-    const from = snap.assignments.get(input.nodeId) ?? frozenTarget;
+    const from = snap.assignments.get(input.nodeId) ?? lockedFrozenTarget;
     if (from === input.toLarkAppId) return { kind: 'rejected', reason: 'same-bot' };
     const locked = planReassign(events, input.nodeId, input.expectedAttemptId);
     if (locked.kind === 'rejected') return locked;
@@ -1285,7 +1435,7 @@ export async function reassignNode(
     }
     // §5.2 / §9.2: a main-topic node may only move to a bot that has no
     // other main-topic node able to run at the same time (rules 1–2).
-    const conflict = reassignPlacementConflict(dagFor(runDir, ctx, events), snapshots, snap, input.nodeId, input.toLarkAppId);
+    const conflict = reassignPlacementConflict(lockedDag, lockedSnapshots, snap, input.nodeId, input.toLarkAppId);
     if (conflict) return { kind: 'rejected', reason: 'placement-conflict', detail: conflict };
     const nodeState = snap.nodes.get(input.nodeId);
     const instanceId = nodeState?.effectiveInstanceId;
