@@ -1,15 +1,22 @@
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, type Stats } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { config } from '../config.js';
 import type { LarkAttachment } from '../types.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
-import { confirmGroupProgress, isVerifiedEmptyMarker, type ProgressSnapshot } from './group-context-progress.js';
+import { confirmGroupProgress, isVerifiedEmptyMarker, type ProgressCursor, type ProgressSnapshot } from './group-context-progress.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
 
 const RETENTION_MS = 30 * 86_400_000;
 const MAX_BUNDLES = 1_000;
 const MAX_PAYLOAD_BYTES = 512_000;
 const MAX_INCLUDED_SEQS = 10_000;
+const MAX_ATTACHMENTS = 128;
+const MAX_CONFIRMED_SOURCES = 200_000;
+const MAX_TRANSIENT_STORES = 64;
+const ALLOWED_ATTACHMENT_KEYS = new Set(['type', 'path', 'name', 'resourceKey', 'mimeType']);
+const ALLOWED_DISPATCH_KEYS = new Set(['at', 'body', 'includedSeqs', 'attachments']);
+const ALLOWED_PROGRESS_KEYS = new Set(['generation', 'advance', 'verifiedEmpty', 'scope', 'base', 'time']);
+const SQLITE_SIDECAR_SUFFIXES = ['-journal', '-wal', '-shm'] as const;
 
 /** Frozen input that was prepared for one turn. Sources may be excerpts;
  * coverage means provided to a completed turn, never read or understood. */
@@ -201,31 +208,81 @@ function validStoredProof(row: StoredContext): boolean {
   try { return validProof(JSON.parse(row.native_consumed_proof)); } catch { return false; }
 }
 
+function cloneAttachment(attachment: LarkAttachment): LarkAttachment {
+  return {
+    type: attachment.type,
+    path: attachment.path,
+    name: attachment.name,
+    ...(attachment.resourceKey !== undefined ? { resourceKey: attachment.resourceKey } : {}),
+    ...(attachment.mimeType !== undefined ? { mimeType: attachment.mimeType } : {}),
+  };
+}
+
+function normalizeDispatchAttachments(
+  value: unknown,
+  prepared: PreparedGroupContext,
+): LarkAttachment[] | undefined | null {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) return null;
+  const frozenByPath = new Map<string, LarkAttachment>();
+  for (const attachment of prepared.attachments ?? []) {
+    if (!frozenByPath.has(attachment.path)) frozenByPath.set(attachment.path, attachment);
+  }
+  const seenPaths = new Set<string>();
+  const normalized: LarkAttachment[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const raw = item as Record<string, unknown>;
+    if (!Object.keys(raw).every(key => ALLOWED_ATTACHMENT_KEYS.has(key))) return null;
+    if (typeof raw.path !== 'string' || seenPaths.has(raw.path)) return null;
+    const frozen = frozenByPath.get(raw.path);
+    if (!frozen) return null;
+    if (raw.type !== frozen.type || raw.name !== frozen.name
+      || raw.resourceKey !== frozen.resourceKey || raw.mimeType !== frozen.mimeType) {
+      return null;
+    }
+    seenPaths.add(raw.path);
+    normalized.push(cloneAttachment(frozen));
+  }
+  return normalized;
+}
+
 /** Sources become covered at the first reliable receipt: proven native input
  * consumption, or the completed terminal fallback. */
 function validDispatch(value: unknown, prepared: PreparedGroupContext): value is PreparedGroupContextDispatch {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  if (!Object.keys(raw).every(key => ALLOWED_DISPATCH_KEYS.has(key))) return false;
   const dispatch = value as PreparedGroupContextDispatch;
   const frozen = new Set(prepared.includedSeqs);
-  const frozenPaths = new Set((prepared.attachments ?? []).map(attachment => attachment.path));
-  return validInteger(dispatch.at, 0) && typeof dispatch.body === 'string' && dispatch.body.length <= prepared.body.length
-    && Array.isArray(dispatch.includedSeqs) && dispatch.includedSeqs.every(seq => frozen.has(seq))
-    && new Set(dispatch.includedSeqs).size === dispatch.includedSeqs.length
-    && (dispatch.attachments === undefined || (Array.isArray(dispatch.attachments)
-      && dispatch.attachments.every(attachment => !!attachment && typeof attachment === 'object' && frozenPaths.has(attachment.path))));
+  if (!validInteger(dispatch.at, 0) || typeof dispatch.body !== 'string' || dispatch.body.length > prepared.body.length) {
+    return false;
+  }
+  if (!Array.isArray(dispatch.includedSeqs) || dispatch.includedSeqs.length > MAX_INCLUDED_SEQS
+    || !dispatch.includedSeqs.every(seq => frozen.has(seq))
+    || new Set(dispatch.includedSeqs).size !== dispatch.includedSeqs.length) {
+    return false;
+  }
+  if (normalizeDispatchAttachments(dispatch.attachments, prepared) === null) return false;
+  return Buffer.byteLength(JSON.stringify(value), 'utf8') <= MAX_PAYLOAD_BYTES;
 }
 
 function storedDispatch(row: StoredContext, prepared: PreparedGroupContext): PreparedGroupContextDispatch | undefined {
   if (row.dispatched_at === null && row.dispatched_payload === null) return undefined;
-  if (!validInteger(row.dispatched_at, 0) || row.session_id === null || typeof row.dispatched_payload !== 'string') {
+  if (!validInteger(row.dispatched_at, 0) || row.session_id === null || typeof row.dispatched_payload !== 'string'
+    || Buffer.byteLength(row.dispatched_payload, 'utf8') > MAX_PAYLOAD_BYTES) {
     throw new Error('Invalid stored group context dispatch');
   }
   const parsed: unknown = JSON.parse(row.dispatched_payload);
   if (!validDispatch(parsed, prepared) || parsed.at !== row.dispatched_at) throw new Error('Invalid stored group context dispatch');
-  const kept = new Set((parsed.attachments ?? []).map(attachment => attachment.path));
-  const attachments = (prepared.attachments ?? []).filter(attachment => kept.has(attachment.path));
-  return { at: parsed.at, body: parsed.body, includedSeqs: [...parsed.includedSeqs].sort((a, b) => a - b),
-    ...(parsed.attachments !== undefined ? { attachments } : {}) };
+  const attachments = normalizeDispatchAttachments(parsed.attachments, prepared);
+  if (attachments === null) throw new Error('Invalid stored group context dispatch');
+  return {
+    at: parsed.at,
+    body: parsed.body,
+    includedSeqs: [...parsed.includedSeqs].sort((a, b) => a - b),
+    ...(attachments !== undefined ? { attachments } : {}),
+  };
 }
 
 /** The sources a receipt for this row may cover: exactly what the recorded
@@ -309,24 +366,43 @@ export function recordGroupContextDispatch(
 ): PreparedGroupContextDispatch | undefined {
   try {
     validateBinding(input);
+    if (!dispatch || typeof dispatch !== 'object' || Array.isArray(dispatch)) return undefined;
+    if (!Object.keys(dispatch as unknown as Record<string, unknown>).every(key => ALLOWED_DISPATCH_KEYS.has(key))) {
+      return undefined;
+    }
+    if (typeof dispatch.body !== 'string' || !Array.isArray(dispatch.includedSeqs)
+      || dispatch.includedSeqs.length > MAX_INCLUDED_SEQS) {
+      return undefined;
+    }
     return withStore(dataDir, input, false, (db, now) => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row) return undefined;
       const prepared = decodeRow(row);
-      if (!bindingMatches(row, input)) return undefined;
+      if (!bindingMatches(row, input) || rowCovers(row)) return undefined;
       const existing = storedDispatch(row, prepared);
       if (existing) return existing;
+      const normalizedAttachments = normalizeDispatchAttachments(dispatch.attachments, prepared);
+      if (normalizedAttachments === null) throw new Error('Invalid dispatch attachments');
       const snapshot: PreparedGroupContextDispatch = {
-        at: now, body: dispatch.body, includedSeqs: [...new Set(dispatch.includedSeqs)].sort((a, b) => a - b),
-        attachments: (dispatch.attachments ?? []).map(attachment => ({ ...attachment })),
+        at: now,
+        body: dispatch.body,
+        includedSeqs: [...new Set(dispatch.includedSeqs)].sort((a, b) => a - b),
+        attachments: normalizedAttachments ?? [],
       };
-      if (!validDispatch(snapshot, prepared)) throw new Error('Dispatch snapshot does not derive from the frozen bundle');
+      const serialized = JSON.stringify(snapshot);
+      if (Buffer.byteLength(serialized, 'utf8') > MAX_PAYLOAD_BYTES || !validDispatch(snapshot, prepared)) {
+        throw new Error('Dispatch snapshot does not derive from the frozen bundle');
+      }
       const result = db.prepare(`UPDATE prepared_contexts SET dispatched_at = ?, dispatched_payload = ?
-        WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ? AND dispatched_at IS NULL`)
-        .run(now, JSON.stringify(snapshot), input.appId, input.chatId, input.turnId, row.snapshot_epoch, input.sessionId, input.epoch);
+        WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ?
+          AND session_id = ? AND epoch = ? AND worker_generation IS ?
+          AND dispatched_at IS NULL AND confirmed_at IS NULL AND native_consumed_at IS NULL`)
+        .run(now, serialized, input.appId, input.chatId, input.turnId, row.snapshot_epoch,
+          input.sessionId, input.epoch, input.workerGeneration ?? null);
       if (Number(result.changes) !== 1) {
         const current = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
-        return current ? storedDispatch(current, decodeRow(current)) : undefined;
+        if (!current || !bindingMatches(current, input) || rowCovers(current)) return undefined;
+        return storedDispatch(current, decodeRow(current));
       }
       return snapshot;
     });
@@ -375,17 +451,53 @@ function validPromotionProvenance(row: StoredContext): boolean {
       || (row.promoted_from_worker_generation === 0 && row.worker_generation === 1));
 }
 
+function normalizeProgressSnapshot(value: unknown): ProgressSnapshot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid prepared group context progress');
+  }
+  const raw = value as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(raw, 'verifiedEmpty') && raw.verifiedEmpty !== true) {
+    throw new Error('Invalid verifiedEmpty marker');
+  }
+  if (!Object.keys(raw).every(key => ALLOWED_PROGRESS_KEYS.has(key))) {
+    throw new Error('Invalid prepared group context progress');
+  }
+  if (typeof raw.generation !== 'string' || raw.generation.length > 1_024 || raw.generation.includes('\0')
+    || typeof raw.advance !== 'boolean'
+    || !validIdentity(raw.scope)
+    || !validInteger(raw.time, 0)) {
+    throw new Error('Invalid prepared group context progress');
+  }
+  let base: ProgressCursor | null;
+  if (raw.base === null) {
+    base = null;
+  } else {
+    if (!raw.base || typeof raw.base !== 'object' || Array.isArray(raw.base)) {
+      throw new Error('Invalid prepared group context progress');
+    }
+    const rawBase = raw.base as Record<string, unknown>;
+    const baseKeys = Object.keys(rawBase);
+    if (baseKeys.length !== 2 || !validIdentity(rawBase.id) || !validInteger(rawBase.time, 0)) {
+      throw new Error('Invalid prepared group context progress');
+    }
+    base = { id: rawBase.id, time: rawBase.time };
+  }
+  return {
+    generation: raw.generation,
+    advance: raw.advance,
+    scope: raw.scope,
+    base,
+    time: raw.time,
+    ...(raw.verifiedEmpty === true ? { verifiedEmpty: true as const } : {}),
+  };
+}
+
 function normalizePrepared(value: unknown): PreparedGroupContext {
   if (!value || typeof value !== 'object') throw new Error('Invalid prepared group context');
   const input = value as PreparedGroupContext;
   validateIdentity(input.appId, input.chatId, input.turnId);
   if (input.epoch !== undefined) validateIdentity(input.epoch);
-  const progressMarker = input.progress as { verifiedEmpty?: unknown } | undefined;
-  if (progressMarker && typeof progressMarker === 'object'
-    && Object.prototype.hasOwnProperty.call(progressMarker, 'verifiedEmpty')
-    && progressMarker.verifiedEmpty !== true) {
-    throw new Error('Invalid verifiedEmpty marker');
-  }
+  const progress = input.progress !== undefined ? normalizeProgressSnapshot(input.progress) : undefined;
   if (!validInteger(input.createdAt, 0)
     || typeof input.body !== 'string' || input.body.length > 100_000
     || typeof input.incomplete !== 'boolean'
@@ -396,7 +508,7 @@ function normalizePrepared(value: unknown): PreparedGroupContext {
   }
   let attachments: LarkAttachment[] | undefined;
   if (input.attachments !== undefined) {
-    if (!Array.isArray(input.attachments) || input.attachments.length > 128) {
+    if (!Array.isArray(input.attachments) || input.attachments.length > MAX_ATTACHMENTS) {
       throw new Error('Invalid prepared group context attachments');
     }
     attachments = input.attachments.map(attachment => {
@@ -430,7 +542,7 @@ function normalizePrepared(value: unknown): PreparedGroupContext {
     }));
   }
   const prepared: PreparedGroupContext = {
-    ...(input.progress ? { progress: input.progress } : {}),
+    ...(progress !== undefined ? { progress } : {}),
     appId: input.appId, chatId: input.chatId, turnId: input.turnId,
     createdAt: input.createdAt, body: input.body,
     includedSeqs,
@@ -500,8 +612,8 @@ function ensureSchema(db: DatabaseSyncLike): void {
   const insert = db.prepare(`INSERT INTO prepared_contexts
     (app_id, chat_id, turn_id, snapshot_epoch, created_at, expires_at, payload, session_id, epoch,
       worker_generation, promoted_from_epoch, promoted_from_worker_generation, confirmed_at,
-      native_consumed_at, native_consumed_proof)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      native_consumed_at, native_consumed_proof, dispatched_at, dispatched_payload)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   for (const row of oldRows) {
     let snapshotEpoch = row.epoch ?? '';
     try {
@@ -510,7 +622,8 @@ function ensureSchema(db: DatabaseSyncLike): void {
     } catch { /* Preserve corrupted payload bytes; normal decode remains fail-closed. */ }
     insert.run(row.app_id, row.chat_id, row.turn_id, snapshotEpoch, row.created_at, row.expires_at,
       row.payload, row.session_id, row.epoch, row.worker_generation, row.promoted_from_epoch,
-      row.promoted_from_worker_generation, row.confirmed_at, row.native_consumed_at ?? null, row.native_consumed_proof ?? null);
+      row.promoted_from_worker_generation, row.confirmed_at, row.native_consumed_at ?? null,
+      row.native_consumed_proof ?? null, row.dispatched_at ?? null, row.dispatched_payload ?? null);
   }
   if (outputsExist) {
     db.exec(`INSERT INTO native_output_sequences (app_id, chat_id, turn_id, snapshot_epoch, seq)
@@ -531,11 +644,25 @@ function nativeOutputSeqs(db: DatabaseSyncLike, row: StoredContext): number[] {
 
 function recordConfirmedSources(db: DatabaseSyncLike, row: StoredContext, seqs: readonly number[]): void {
   if (row.session_id === null || row.epoch === null) throw new Error('Missing confirmed source consumer');
+  const uniqueSeqs = new Set(seqs);
+  if (!uniqueSeqs.size) return;
   const insert = db.prepare(`INSERT OR IGNORE INTO confirmed_source_sequences
     (app_id, chat_id, session_id, epoch, seq, expires_at) VALUES (?, ?, ?, ?, ?, ?)`);
-  for (const seq of new Set(seqs)) {
+  let inserted = 0;
+  for (const seq of uniqueSeqs) {
     if (!validInteger(seq, 1)) throw new Error('Invalid confirmed source sequence');
-    insert.run(row.app_id, row.chat_id, row.session_id, row.epoch, seq, row.expires_at);
+    const result = insert.run(row.app_id, row.chat_id, row.session_id, row.epoch, seq, row.expires_at);
+    inserted += Number(result.changes);
+  }
+  if (inserted > 0) {
+    const countRow = db.prepare('SELECT COUNT(*) AS count FROM confirmed_source_sequences').get() as { count: number } | undefined;
+    if (countRow && countRow.count > MAX_CONFIRMED_SOURCES) {
+      db.prepare(`DELETE FROM confirmed_source_sequences WHERE rowid IN (
+        SELECT rowid FROM confirmed_source_sequences
+        ORDER BY expires_at DESC, app_id, chat_id, session_id, epoch, seq DESC
+        LIMIT -1 OFFSET ?
+      )`).run(MAX_CONFIRMED_SOURCES);
+    }
   }
 }
 
@@ -544,64 +671,228 @@ function seedConfirmedSources(db: DatabaseSyncLike): void {
   // Earliest source expiry wins; retries and duplicate coverage never extend it.
   rows.sort((left, right) => left.expires_at - right.expires_at);
   for (const row of rows) {
-    const input = decodeRow(row);
-    recordConfirmedSources(db, row, [...input.includedSeqs, ...(input.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
+    try {
+      const input = decodeRow(row);
+      const seqs = [...deliveredSeqs(row, input), ...(input.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)];
+      if (seqs.length) recordConfirmedSources(db, row, seqs);
+    } catch {
+      // Isolate corrupted historical rows during migration so one poisoned row
+      // cannot brick healthy tenants; the raw row stays in prepared_contexts
+      // and its own reads/coverage queries continue to fail closed.
+    }
   }
 }
 
-const transientStores = new Map<string, { db: DatabaseSyncLike; generations: Map<string, string>; retired: Set<string> }>();
+function canonicalizeStoreDataDir(dataDir: string): string {
+  if (typeof dataDir !== 'string' || dataDir.trim().length === 0 || dataDir.includes('\0')) {
+    throw new Error('Invalid group context data directory');
+  }
+  let current = resolve(dataDir);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      const parent = dirname(current);
+      if (parent === current) {
+        return tail.length ? join(current, ...tail.reverse()) : current;
+      }
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function lstatIfExists(targetPath: string): Stats | undefined {
+  try {
+    return lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function assertSafeRegularFileIfExists(targetPath: string, label: string): boolean {
+  const stat = lstatIfExists(targetPath);
+  if (!stat) return false;
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Unsafe group context delivery ${label}`);
+  }
+  return true;
+}
+
+function assertSafeStoragePath(dir: string, dbPath: string, create: boolean): boolean {
+  const dirStat = lstatIfExists(dir);
+  if (dirStat) {
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error('Unsafe group context delivery directory');
+    }
+    if (create && (dirStat.mode & 0o777) !== 0o700) {
+      chmodSync(dir, 0o700);
+    }
+  } else {
+    if (!create) return false;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const createdStat = lstatSync(dir);
+    if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new Error('Unsafe group context delivery directory');
+    }
+    if ((createdStat.mode & 0o777) !== 0o700) {
+      chmodSync(dir, 0o700);
+    }
+  }
+
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    assertSafeRegularFileIfExists(`${dbPath}${suffix}`, 'sidecar file');
+  }
+
+  const dbExists = assertSafeRegularFileIfExists(dbPath, 'database path');
+  if (!dbExists) {
+    if (!create) return false;
+    const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR
+      | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+    try {
+      const fd = openSync(dbPath, flags, 0o600);
+      try {
+        fchmodSync(fd, 0o600);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (!assertSafeRegularFileIfExists(dbPath, 'database path')) {
+        throw new Error('Unsafe group context delivery database path');
+      }
+    }
+  }
+  return true;
+}
+
+interface TransientStore {
+  db: DatabaseSyncLike;
+  generations: Map<string, string>;
+  retired: Set<string>;
+}
+
+const transientStores = new Map<string, TransientStore>();
+
+function touchTransientStore(canonicalDir: string, store: TransientStore): void {
+  transientStores.delete(canonicalDir);
+  transientStores.set(canonicalDir, store);
+  while (transientStores.size > MAX_TRANSIENT_STORES) {
+    const oldest = transientStores.entries().next().value;
+    if (!oldest) break;
+    const [oldestKey, oldestStore] = oldest;
+    transientStores.delete(oldestKey);
+    try {
+      oldestStore.db.close();
+    } catch { /* Ignore close errors during bounded cache eviction. */ }
+  }
+}
+
+function setTransientGeneration(store: TransientStore, scopeKey: string, generation: string): void {
+  store.generations.delete(scopeKey);
+  store.generations.set(scopeKey, generation);
+  while (store.generations.size > MAX_BUNDLES) {
+    const oldestKey = store.generations.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.generations.delete(oldestKey);
+  }
+}
+
+function getOrCreateTransientStore(canonicalDir: string, create: boolean): TransientStore | undefined {
+  const existing = transientStores.get(canonicalDir);
+  if (existing) {
+    touchTransientStore(canonicalDir, existing);
+    return existing;
+  }
+  if (!create) return undefined;
+  const db = openDatabaseSyncOrThrow(':memory:');
+  try {
+    db.exec('PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;');
+    ensureSchema(db);
+  } catch (error) {
+    try { db.close(); } catch { /* Ignore close error on failed init. */ }
+    throw error;
+  }
+  const store: TransientStore = { db, generations: new Map(), retired: new Set() };
+  touchTransientStore(canonicalDir, store);
+  return store;
+}
 
 export function isRetiredProgressTurn(dataDir: string, appId: string, chatId: string, turnId: string): boolean {
-  return transientStores.get(dataDir)?.retired.has(JSON.stringify([appId, chatId, turnId])) ?? false;
+  try {
+    const canonicalDir = canonicalizeStoreDataDir(dataDir);
+    const store = transientStores.get(canonicalDir);
+    if (!store) return false;
+    touchTransientStore(canonicalDir, store);
+    return store.retired.has(JSON.stringify([appId, chatId, turnId]));
+  } catch {
+    return false;
+  }
 }
 
 export function resetTransientGroupContextForTest(dataDir: string): void {
-  transientStores.get(dataDir)?.db.close();
-  transientStores.delete(dataDir);
+  try {
+    const canonicalDir = canonicalizeStoreDataDir(dataDir);
+    const store = transientStores.get(canonicalDir);
+    if (!store) return;
+    transientStores.delete(canonicalDir);
+    store.db.close();
+  } catch {
+    // Ignore invalid paths during test cleanup.
+  }
 }
 
 function withStore<T>(dataDir: string, key: { appId: string; chatId: string }, create: boolean,
   operation: (db: DatabaseSyncLike, now: number) => T): T | undefined {
+  const canonicalDir = canonicalizeStoreDataDir(dataDir);
   const settings = getGroupContextSettings(key.appId, key.chatId, dataDir);
   if (settings.enabled && settings.mode === 'progress') {
-    let store = transientStores.get(dataDir);
-    if (!store) {
-      if (!create) return undefined;
-      const db = openDatabaseSyncOrThrow(':memory:');
-      db.exec('PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;');
-      ensureSchema(db);
-      store = { db, generations: new Map(), retired: new Set() };
-      transientStores.set(dataDir, store);
-    }
+    const store = getOrCreateTransientStore(canonicalDir, create);
+    if (!store) return undefined;
     const transient = store.db;
+    const scopeKey = JSON.stringify([key.appId, key.chatId]);
     const generation = JSON.stringify([settings.progressGeneration ?? '', settings.allowHistoryLookup === true]);
-    if (store.generations.get(key.chatId) !== generation) {
-      const retired = transient.prepare('SELECT app_id, turn_id FROM prepared_contexts WHERE chat_id=? ORDER BY created_at')
-        .all(key.chatId) as Array<{ app_id: string; turn_id: string }>;
-      for (const row of retired) store.retired.add(JSON.stringify([row.app_id, key.chatId, row.turn_id]));
-      for (const identity of store.retired) {
-        if (store.retired.size <= MAX_BUNDLES) break;
-        store.retired.delete(identity);
-      }
-      transient.prepare('DELETE FROM prepared_contexts WHERE chat_id=?').run(key.chatId);
-      store.generations.set(key.chatId, generation);
-    }
+    const generationChanged = store.generations.get(scopeKey) !== generation;
+    let retiredTurnIds: string[] = [];
     transient.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
       transient.prepare('DELETE FROM prepared_contexts WHERE expires_at <= ?').run(now);
+      transient.prepare('DELETE FROM confirmed_source_sequences WHERE expires_at <= ?').run(now);
+      if (generationChanged) {
+        const retired = transient.prepare(
+          'SELECT turn_id FROM prepared_contexts WHERE app_id = ? AND chat_id = ? ORDER BY created_at',
+        ).all(key.appId, key.chatId) as Array<{ turn_id: string }>;
+        retiredTurnIds = retired.map(row => row.turn_id);
+        transient.prepare('DELETE FROM prepared_contexts WHERE app_id = ? AND chat_id = ?').run(key.appId, key.chatId);
+        transient.prepare('DELETE FROM confirmed_source_sequences WHERE app_id = ? AND chat_id = ?').run(key.appId, key.chatId);
+      }
       const result = operation(transient, now);
       transient.exec('COMMIT');
+      if (generationChanged) {
+        for (const turnId of retiredTurnIds) {
+          store.retired.add(JSON.stringify([key.appId, key.chatId, turnId]));
+        }
+        for (const identity of store.retired) {
+          if (store.retired.size <= MAX_BUNDLES) break;
+          store.retired.delete(identity);
+        }
+      }
+      setTransientGeneration(store, scopeKey, generation);
       return result;
     } catch (error) {
       transient.exec('ROLLBACK');
       throw error;
     }
   }
-  const dir = join(dataDir, 'group-context-delivery');
+  const dir = join(canonicalDir, 'group-context-delivery');
   const path = join(dir, 'store.db');
-  if (!create && !existsSync(path)) return undefined;
-  if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!assertSafeStoragePath(dir, path, create)) return undefined;
   const db = openDatabaseSyncOrThrow(path);
   let transaction = false;
   try {
@@ -614,7 +905,10 @@ function withStore<T>(dataDir: string, key: { appId: string; chatId: string }, c
     const hadConfirmedLedger = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'confirmed_source_sequences'").get();
     ensureSchema(db);
     if (!hadConfirmedLedger) seedConfirmedSources(db);
-    if (create) chmodSync(path, 0o600);
+    if (create && assertSafeRegularFileIfExists(path, 'database path')) {
+      const dbStat = lstatSync(path);
+      if ((dbStat.mode & 0o777) !== 0o600) chmodSync(path, 0o600);
+    }
     const now = Date.now();
     db.prepare('DELETE FROM prepared_contexts WHERE expires_at <= ?').run(now);
     db.prepare('DELETE FROM confirmed_source_sequences WHERE expires_at <= ?').run(now);
@@ -750,25 +1044,32 @@ function confirmPreparedProgress(dataDir: string, input: GroupContextDeliveryBin
 export function confirmGroupContextDelivery(input: GroupContextDeliveryBinding, dataDir: string = config.session.dataDir): boolean {
   try {
     validateBinding(input);
-    return withStore(dataDir, input, false, (db, now) => {
+    const canonicalDir = canonicalizeStoreDataDir(dataDir);
+    const outcome = withStore(dataDir, input, false, (db, now): { confirmed: boolean; progressTarget?: PreparedGroupContext } => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
-      if (!row) return false;
+      if (!row) return { confirmed: false };
       const prepared = decodeRow(row);
-      if (!bindingMatches(row, input)) return false;
-            const claimsVerifiedEmpty = isVerifiedEmptyMarker(prepared.progress);
+      if (!bindingMatches(row, input)) return { confirmed: false };
+      const claimsVerifiedEmpty = isVerifiedEmptyMarker(prepared.progress);
       const silentVerifiedEmpty = isSilentVerifiedEmpty(prepared);
-      if (claimsVerifiedEmpty && !silentVerifiedEmpty) return false;
-      if (silentVerifiedEmpty && !validInteger(input.workerGeneration, 1)) return false;
+      if (claimsVerifiedEmpty && !silentVerifiedEmpty) return { confirmed: false };
+      if (silentVerifiedEmpty && !validInteger(input.workerGeneration, 1)) return { confirmed: false };
       if (row.confirmed_at === null) {
-        db.prepare(`UPDATE prepared_contexts SET confirmed_at = ?
-          WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?`)
-          .run(now, input.appId, input.chatId, input.turnId, row.snapshot_epoch, input.sessionId, input.epoch);
-        confirmPreparedProgress(dataDir, input, prepared);
+        const result = db.prepare(`UPDATE prepared_contexts SET confirmed_at = ?
+          WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ?
+            AND session_id = ? AND epoch = ? AND worker_generation IS ? AND confirmed_at IS NULL`)
+          .run(now, input.appId, input.chatId, input.turnId, row.snapshot_epoch,
+            input.sessionId, input.epoch, input.workerGeneration ?? null);
+        if (Number(result.changes) !== 1) return { confirmed: false };
         // Repeated coverage of an already consumed input is idempotent.
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
+        return { confirmed: true, progressTarget: prepared };
       }
-      return true;
-    }) ?? false;
+      return { confirmed: true };
+    });
+    if (!outcome?.confirmed) return false;
+    if (outcome.progressTarget) confirmPreparedProgress(canonicalDir, input, outcome.progressTarget);
+    return true;
   } catch {
     return false;
   }
@@ -788,29 +1089,32 @@ export function confirmGroupContextNativeInput(
     validateBinding(input);
     if (!validInteger(input.workerGeneration, 1)) return false;
     const normalizedProof = normalizeProof(proof);
-    return withStore(dataDir, input, false, (db, now) => {
+    const canonicalDir = canonicalizeStoreDataDir(dataDir);
+    const outcome = withStore(dataDir, input, false, (db, now): { confirmed: boolean; progressTarget?: PreparedGroupContext } => {
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
-      if (!row) return false;
+      if (!row) return { confirmed: false };
       const prepared = decodeRow(row);
-      if (!bindingMatches(row, input)) return false;
+      if (!bindingMatches(row, input)) return { confirmed: false };
       // The native-input receipt must not bypass the silent-empty invariant: a
       // contradictory verifiedEmpty snapshot fails closed before any ledger
       // write (no native_consumed_at, no source coverage, no cursor advance).
       const claimsVerifiedEmpty = isVerifiedEmptyMarker(prepared.progress);
-      if (claimsVerifiedEmpty && !isSilentVerifiedEmpty(prepared)) return false;
+      if (claimsVerifiedEmpty && !isSilentVerifiedEmpty(prepared)) return { confirmed: false };
       if (row.native_consumed_at === null) {
         const result = db.prepare(`UPDATE prepared_contexts SET native_consumed_at = ?, native_consumed_proof = ?
           WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?
             AND worker_generation = ? AND native_consumed_at IS NULL`)
           .run(now, JSON.stringify(normalizedProof), input.appId, input.chatId, input.turnId, row.snapshot_epoch,
             input.sessionId, input.epoch, input.workerGeneration);
-        if (Number(result.changes) !== 1) return false;
-        const prepared = decodeRow(row);
-        confirmPreparedProgress(dataDir, input, prepared);
+        if (Number(result.changes) !== 1) return { confirmed: false };
         recordConfirmedSources(db, row, [...deliveredSeqs(row, prepared), ...(prepared.nativeInputSeqs ?? []), ...nativeOutputSeqs(db, row)]);
+        return { confirmed: true, progressTarget: prepared };
       }
-      return true;
-    }) ?? false;
+      return { confirmed: true };
+    });
+    if (!outcome?.confirmed) return false;
+    if (outcome.progressTarget) confirmPreparedProgress(canonicalDir, input, outcome.progressTarget);
+    return true;
   } catch {
     return false;
   }
@@ -889,6 +1193,11 @@ export function promoteGroupContextDeliveryEpoch(
       const row = selectPrepared(db, input.appId, input.chatId, input.turnId, input.epoch);
       if (!row || !bindingMatches(row, input) || rowCovers(row)) return undefined;
       decodeRow(row);
+      const conflict = db.prepare(`SELECT 1 FROM prepared_contexts
+        WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch != ?
+          AND (snapshot_epoch = ? OR epoch = ?) LIMIT 1`)
+        .get(input.appId, input.chatId, input.turnId, row.snapshot_epoch, epoch, epoch);
+      if (conflict) return undefined;
       const result = db.prepare(`UPDATE prepared_contexts SET epoch = ?, worker_generation = ?, promoted_from_epoch = ?, promoted_from_worker_generation = ?
         WHERE app_id = ? AND chat_id = ? AND turn_id = ? AND snapshot_epoch = ? AND session_id = ? AND epoch = ?
           AND worker_generation = ? AND confirmed_at IS NULL AND native_consumed_at IS NULL`)
