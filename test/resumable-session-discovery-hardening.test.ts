@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsPromises,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -117,6 +121,56 @@ describe('resumable-session-discovery hardening', () => {
         customTitle: '',
         aiTitle: '',
       });
+    });
+
+    it('pins the writable tree root across a deterministic root-to-symlink swap', async () => {
+      const parent = makeTempDir('bmx-hard-root-swap-');
+      const root = join(parent, 'projects');
+      const movedRoot = join(parent, 'projects-moved');
+      const outside = join(parent, 'outside');
+      const relativeFile = join('hash', 'session.jsonl');
+      mkdirSync(join(root, 'hash'), { recursive: true });
+      mkdirSync(join(outside, 'hash'), { recursive: true });
+      writeFileSync(join(root, relativeFile), jsonl({ customTitle: 'inside-title' }));
+      writeFileSync(join(outside, relativeFile), jsonl({ customTitle: 'outside-secret-title' }));
+
+      type Lstat = typeof fsPromises.lstat;
+      type Realpath = typeof fsPromises.realpath;
+      const mutableFs = fsPromises as unknown as { lstat: Lstat; realpath: Realpath };
+      const originalLstat = mutableFs.lstat;
+      const originalRealpath = mutableFs.realpath;
+      let swapped = false;
+      const swapRoot = () => {
+        if (swapped) return;
+        swapped = true;
+        renameSync(root, movedRoot);
+        symlinkSync(outside, root, 'dir');
+      };
+      try {
+        // Hook both sides of the fix boundary: the old implementation reaches
+        // lstat before opening the leaf; the pinned implementation reaches
+        // realpath after opening the root descriptor. The swap is deterministic
+        // in either version, so this test fails if the pin is removed.
+        mutableFs.lstat = (async (path: Parameters<Lstat>[0], options?: Parameters<Lstat>[1]) => {
+          const stat = await originalLstat(path, options as never);
+          if (String(path) === root) swapRoot();
+          return stat;
+        }) as Lstat;
+        mutableFs.realpath = (async (path: Parameters<Realpath>[0], options?: Parameters<Realpath>[1]) => {
+          const real = await originalRealpath(path, options as never);
+          if (String(path) === root) swapRoot();
+          return real;
+        }) as Realpath;
+
+        expect(await findLatestClaudeTitles(join(root, relativeFile), { writableTreeRoot: root })).toEqual({
+          customTitle: '',
+          aiTitle: '',
+        });
+        expect(swapped).toBe(true);
+      } finally {
+        mutableFs.lstat = originalLstat;
+        mutableFs.realpath = originalRealpath;
+      }
     });
 
     it('Rollout (Codex & TraeX): skips leaf symlinks, symlinked subdirs, and symlinked sessionsRoot', async () => {
@@ -278,6 +332,70 @@ describe('resumable-session-discovery hardening', () => {
       ]);
     });
 
+    it('Antigravity: reads the newest tail beyond 64 MiB without forgetting an earlier botmux marker', async () => {
+      const agyDir = makeTempDir('bmx-hard-agy-large-log-');
+      const historyPath = join(agyDir, 'history.jsonl');
+      writeFileSync(historyPath, jsonl(
+        { display: 'old one', timestamp: 1000, workspace: '/work/old', conversationId: 'conv-old' },
+        {
+          display: '<user_message>@agy hi</user_message>\n<sender type="user" open_id="ou_z" />',
+          timestamp: 1001,
+          workspace: '/work/bmx',
+          conversationId: 'conv-bmx',
+        },
+      ));
+      const paddingLine = jsonl({
+        display: `padding ${'p'.repeat(2 * 1024 * 1024 - 1024)}`,
+        timestamp: 2000,
+        workspace: '/work/pad',
+        conversationId: 'conv-pad',
+      });
+      for (let i = 0; i < 34; i++) appendFileSync(historyPath, paddingLine);
+      appendFileSync(historyPath, jsonl(
+        {
+          display: 'external use after an old botmux submit',
+          timestamp: 8_000_000,
+          workspace: '/work/bmx',
+          conversationId: 'conv-bmx',
+        },
+        { display: 'brand new', timestamp: 9_000_000, workspace: '/work/new', conversationId: 'conv-new' },
+      ));
+      expect(statSync(historyPath).size).toBeGreaterThan(64 * 1024 * 1024);
+
+      const out = await discoverAntigravitySessions(historyPath, 10);
+      expect(out.map((s) => s.cliSessionId)).toEqual(['conv-new', 'conv-pad', 'conv-old']);
+      expect(out[0]).toMatchObject({ cwd: '/work/new', title: 'brand new', lastActivityAt: 9_000_000 });
+    });
+
+    it('Antigravity: fails closed instead of evicting a botmux taint at conversation capacity', async () => {
+      const agyDir = makeTempDir('bmx-hard-agy-taint-cap-');
+      const historyPath = join(agyDir, 'history.jsonl');
+      const display = '<user_message>@agy hi</user_message>\n<sender type="user" open_id="ou_z" />';
+      const lines = [JSON.stringify({
+        display,
+        timestamp: 1,
+        workspace: '/work/victim',
+        conversationId: 'conv-victim',
+      })];
+      for (let i = 0; i < 50_000; i++) {
+        lines.push(JSON.stringify({
+          display,
+          timestamp: 2 + i,
+          workspace: '/work/bmx',
+          conversationId: `conv-bmx-${i}`,
+        }));
+      }
+      lines.push(JSON.stringify({
+        display: 'later external submit',
+        timestamp: 100_000,
+        workspace: '/work/victim',
+        conversationId: 'conv-victim',
+      }));
+      writeFileSync(historyPath, `${lines.join('\n')}\n`);
+
+      expect(await discoverAntigravitySessions(historyPath, 10)).toEqual([]);
+    });
+
     it('clamps excessive finite limits to the upper discovery cap and preserves mtime order under concurrency', async () => {
       const agyDir = makeTempDir('bmx-hard-cap-agy-');
       const historyPath = join(agyDir, 'history.jsonl');
@@ -377,7 +495,7 @@ describe('resumable-session-discovery hardening', () => {
   // ─── 5. State machine & metadata injection hardening ──────────────────────
 
   describe('session state machine and metadata validation', () => {
-    it('rejects dangerous cliSessionId values (leading dash, path separators, control chars, whitespace)', async () => {
+    it('rejects dangerous cliSessionId values (flags, path separators, control chars, whitespace, shell metachars)', async () => {
       // Claude filenames become cliSessionId
       const claudeDir = makeTempDir('bmx-hard-id-claude-');
       const projDir = join(claudeDir, 'projects', '-work-id');
@@ -414,6 +532,10 @@ describe('resumable-session-discovery hardening', () => {
         'id\nnewline',
         ' leading',
         'trailing ',
+        'codex$(touch pwned)',
+        'codex`touch pwned`',
+        'codex;touch pwned',
+        'codex with spaces',
       ];
       badIds.forEach((id, idx) => {
         writeFileSync(join(dayDir, `rollout-bad-${idx}.jsonl`), jsonl(

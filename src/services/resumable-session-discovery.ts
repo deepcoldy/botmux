@@ -17,8 +17,8 @@
  * early once metadata is in hand where possible.
  */
 import { promises as fs, constants as fsConstants } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
-import { assertOpenedInsideTree } from '../core/context-rewind.js';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { assertOpenedInsideTree, type OpenedTreeRootPin } from '../core/context-rewind.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import { sessionRulesIn } from './codex-session-rules.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
@@ -29,7 +29,8 @@ import { stripBotmuxDisplayBlocks, unwrapClaudePastedContent } from '../utils/pr
 const TITLE_MAX = 80;
 
 /** Forward/head cap for transcript metadata; Claude custom / AI titles use the
- *  separate bounded tail read below. Antigravity has its own higher cap. */
+ *  separate bounded tail read below. Antigravity streams its whole flat log
+ *  under line and entry bounds so tail entries and earlier origin markers stay visible. */
 const MAX_HEAD_LINES_PER_FILE = 5_000;
 /** Maximum bytes inspected from the end for the latest valid customTitle / aiTitle. */
 const CLAUDE_TITLE_TAIL_BYTES = 4 * 1024 * 1024;
@@ -38,9 +39,9 @@ const CLAUDE_TITLE_TAIL_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
 /** Maximum total bytes scanned during the head pass of a transcript file. */
 const MAX_HEAD_BYTES_PER_FILE = 32 * 1024 * 1024;
-/** Maximum lines and bytes scanned in Antigravity's flat history log. */
+/** Maximum lines scanned in Antigravity's flat history log and maximum
+ *  conversations retained in memory. */
 const MAX_ANTIGRAVITY_LINES = 1_000_000;
-const MAX_ANTIGRAVITY_BYTES = 64 * 1024 * 1024;
 const MAX_ANTIGRAVITY_CONVERSATIONS = 50_000;
 /** Upper bounds for discovery limit, directory scan volume, and I/O concurrency. */
 const MAX_DISCOVERY_LIMIT = 500;
@@ -49,7 +50,7 @@ const MAX_SCANNED_ENTRIES = 50_000;
 const COLLECT_CONCURRENCY = 16;
 const CLAUDE_PARSE_CONCURRENCY = 8;
 const STREAM_HIGH_WATER_MARK = 64 * 1024;
-const MAX_CLI_SESSION_ID_LENGTH = 256;
+const SAFE_CLI_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WINDOWS_ABS_PATH_RE = /^[a-zA-Z]:[\\/]/;
 
@@ -59,13 +60,7 @@ function normalizeLimit(limit: number, maxCap = MAX_DISCOVERY_LIMIT): number {
 }
 
 function isSafeCliSessionId(id: string): boolean {
-  if (!id || id.length > MAX_CLI_SESSION_ID_LENGTH) return false;
-  if (id.trim() !== id) return false;
-  if (CONTROL_CHAR_RE.test(id)) return false;
-  if (id.startsWith('-')) return false;
-  if (id === '.' || id === '..') return false;
-  if (id.includes('/') || id.includes('\\')) return false;
-  return true;
+  return SAFE_CLI_SESSION_ID_RE.test(id);
 }
 
 function normalizeSafeCwd(cwd: string): string | null {
@@ -136,37 +131,50 @@ interface SafeOpenResult {
 
 /** Open a transcript/history file without following leaf symlinks or blocking
  *  on FIFOs/special files, verify it is a regular file, and when a writable
- *  tree root is provided verify both the root (real directory) and the opened
- *  descriptor stay strictly inside that tree. Callers MUST reuse the returned
- *  handle and close it in a `finally` block. */
+ *  tree root is provided pin its canonical identity before opening the leaf.
+ *  The opened descriptor must remain strictly inside that pinned tree. Callers
+ *  MUST reuse the returned handle and close it in a `finally` block. */
 async function openSafeTranscriptFile(
   path: string,
   writableTreeRoot?: string,
 ): Promise<SafeOpenResult | null> {
-  if (writableTreeRoot) {
-    try {
-      const rootStat = await fs.lstat(writableTreeRoot);
-      if (!rootStat.isDirectory()) return null;
-    } catch {
-      return null;
-    }
-  }
   const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  let rootHandle: Awaited<ReturnType<typeof fs.open>> | undefined;
   try {
-    handle = await fs.open(path, flags);
+    let openedPath = path;
+    let rootPin: OpenedTreeRootPin | undefined;
+    if (writableTreeRoot) {
+      rootHandle = await fs.open(
+        writableTreeRoot,
+        fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+      );
+      const rootStat = await rootHandle.stat();
+      if (!rootStat.isDirectory()) return null;
+      // Capture the canonical path while the directory descriptor pins dev/ino.
+      // Later root replacement must not move the verification target with it.
+      const rootReal = await fs.realpath(writableTreeRoot);
+      const rootRelative = relative(resolve(writableTreeRoot), resolve(path));
+      if (!rootRelative || rootRelative === '..'
+        || rootRelative.startsWith(`..${sep}`) || isAbsolute(rootRelative)) return null;
+      openedPath = join(rootReal, rootRelative);
+      rootPin = { rootReal, dev: rootStat.dev, ino: rootStat.ino };
+    }
+    handle = await fs.open(openedPath, flags);
     const stat = await handle.stat();
     if (!stat.isFile()) {
       await handle.close().catch(() => {});
       return null;
     }
-    if (writableTreeRoot) {
-      assertOpenedInsideTree(handle.fd, path, writableTreeRoot);
+    if (rootPin) {
+      assertOpenedInsideTree(handle.fd, openedPath, rootPin.rootReal, undefined, rootPin);
     }
     return { handle, size: stat.size };
   } catch {
     await handle?.close().catch(() => {});
     return null;
+  } finally {
+    await rootHandle?.close().catch(() => {});
   }
 }
 
@@ -1325,9 +1333,10 @@ export async function discoverRolloutSessions(
 
 /** Antigravity appends one line per submit: `{display, timestamp, workspace,
  *  conversationId}`. This is an append-only log — the freshest conversations
- *  live at the TAIL — so we stream the file up to a generous byte/line bound
- *  rather than a small prefix that would hide recent sessions once the file
- *  grows. Dedup by conversationId, keeping the latest timestamp and cwd; the
+ *  live at the TAIL — so stream the WHOLE file with bounded line size, line
+ *  count and retained conversations. A bounded byte prefix would hide recent
+ *  sessions, while a tail-only window could lose an earlier botmux-origin
+ *  marker. Dedup by conversationId, keeping the latest timestamp and cwd; the
  *  first display seen for a conversation is its title. */
 export async function discoverAntigravitySessions(
   historyPath: string,
@@ -1338,8 +1347,9 @@ export async function discoverAntigravitySessions(
   if (safeLimit === 0) return [];
   const byConversation = new Map<string, ResumableSession>();
   const botmuxConversations = new Set<string>(); // conversations with any botmux-injected submit
-  // Read the log with bounded line/byte/entry caps so tail entries are seen
-  // without permitting unbounded memory growth on hostile logs.
+  let botmuxTaintOverflow = false;
+  // Stream the whole log: per-line and entry caps bound memory without turning
+  // the read into a prefix that would hide tail entries or earlier origin markers.
   await forEachJsonLine(
     historyPath,
     (rec) => {
@@ -1358,8 +1368,11 @@ export async function discoverAntigravitySessions(
         if (botmuxConversations.has(conversationId)) {
           botmuxConversations.delete(conversationId);
         } else if (botmuxConversations.size >= MAX_ANTIGRAVITY_CONVERSATIONS) {
-          const oldest = botmuxConversations.keys().next().value;
-          if (oldest !== undefined) botmuxConversations.delete(oldest);
+          // Forgetting a tainted id would let a later ordinary submit resurrect
+          // the conversation as external. Exact provenance is no longer
+          // representable within the memory bound, so stop and fail closed.
+          botmuxTaintOverflow = true;
+          return true;
         }
         botmuxConversations.add(conversationId);
         return;
@@ -1394,8 +1407,9 @@ export async function discoverAntigravitySessions(
       }
     },
     MAX_ANTIGRAVITY_LINES,
-    { maxTotalBytes: MAX_ANTIGRAVITY_BYTES },
+    { maxTotalBytes: Number.POSITIVE_INFINITY },
   );
+  if (botmuxTaintOverflow) return [];
   return [...byConversation.values()]
     .filter((s) => Boolean(s.title))
     .filter((s) => !exclude?.has(s.cliSessionId) && !botmuxConversations.has(s.cliSessionId))
