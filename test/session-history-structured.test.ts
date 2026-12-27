@@ -1766,6 +1766,24 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     deleteCardSnapshot('om_card_ok');
   });
 
+  it('marks private schedule card history local before app or transport resolution', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-cards-private', chatId: 'schedule-private:local', scope: 'chat',
+    };
+    const deps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => { throw new Error('must not resolve an app for a private schedule session'); },
+      isTransportEnabled: () => { throw new Error('must not check transport for a private schedule session'); },
+    } as any;
+    const res = makeMockRes();
+    await handleSessionHistoryCardsGet(
+      makeMockReq(`/api/sessions/${session.sessionId}/history/cards?messageIds=om_1`),
+      res.res, session.sessionId, deps,
+    );
+    expect(res.status).toBe(200);
+    expect(res.json()).toEqual({ ok: true, source: 'local', cardsByMessageId: {} });
+  });
+
   it('restores an edited cross-bot Card 2.0 with an image through both live representations', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-cards-edited', chatId: 'oc_cards_edited', scope: 'chat', larkAppId: 'cli_observer',

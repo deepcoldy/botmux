@@ -364,9 +364,12 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
       res.end(JSON.stringify(url.pathname.endsWith('/members') ? members : restoredCards));
       return;
     }
-    if (url.pathname === '/api/sessions/sess-stale-local/members') {
+    if (url.pathname === '/api/sessions/sess-stale-local/members'
+      || url.pathname === '/api/sessions/sess-stale-local/history/cards') {
       upstreamCalls.push(req.url!);
-      res.end(JSON.stringify({ ok: true, source: 'local', members: [], total: 0, hasMore: false }));
+      res.end(JSON.stringify(url.pathname.endsWith('/members')
+        ? { ok: true, source: 'local', members: [], total: 0, hasMore: false }
+        : { ok: true, source: 'local', cardsByMessageId: {} }));
       return;
     }
     res.end('{"schedules":[]}');
@@ -412,6 +415,11 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
     expect(staleLocalMembers).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
     const staleLocalAdmin = await send(base, 'GET', '/api/sessions/sess-stale-local/members', admin);
     expect(staleLocalAdmin).toMatchObject({ status: 200, body: { source: 'local' } });
+
+    const staleLocalCards = await send(base, 'GET', '/api/sessions/sess-stale-local/history/cards?messageIds=om_1', manager);
+    expect(staleLocalCards).toEqual({ status: 403, body: { ok: false, error: 'local_history_requires_host_auth' } });
+    const staleLocalCardsAdmin = await send(base, 'GET', '/api/sessions/sess-stale-local/history/cards?messageIds=om_1', admin);
+    expect(staleLocalCardsAdmin).toMatchObject({ status: 200, body: { source: 'local', cardsByMessageId: {} } });
   } finally {
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));
