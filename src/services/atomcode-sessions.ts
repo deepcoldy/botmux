@@ -35,6 +35,9 @@ const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 /** Bounded LRU cache ceilings for parsed `.index` metadata and `.events` inspections. */
 const INDEX_META_CACHE_MAX_ENTRIES = 1024;
 const EVENTS_INSPECT_CACHE_MAX_ENTRIES = 512;
+/** Bounded Phase-1 concurrency ceilings for bucket enumeration and per-file lstat. */
+const PHASE1_BUCKET_CONCURRENCY = 8;
+const PHASE1_STAT_CONCURRENCY = 16;
 /** Minimum mtime age before a file stat signature is eligible for cache reuse.
  *  Prevents caching brand-new writes within coarse filesystem mtime granularity
  *  windows (e.g. 1s/2s FAT/HFS+/ext3/NFS ticks) where a same-timestamp overwrite
@@ -307,13 +310,56 @@ function normalizePath(value: string): string {
   return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
 }
 
+function isTitleWhitespaceOrControl(cp: number): boolean {
+  if (cp <= 0x20) return true;
+  if (cp < 0x7f) return false;
+  return (
+    cp === 0x7f
+    || cp === 0x00a0
+    || cp === 0x1680
+    || (cp >= 0x2000 && cp <= 0x200a)
+    || cp === 0x2028
+    || cp === 0x2029
+    || cp === 0x202f
+    || cp === 0x205f
+    || cp === 0x3000
+    || cp === 0xfeff
+  );
+}
+
 function truncateTitle(text: string): string {
-  const norm = text.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
-  if (!norm) return '';
-  // Slice by Unicode code point: a UTF-16 unit slice can split a surrogate pair
-  // (e.g. an emoji at the boundary) and leave a lone surrogate in the card title.
-  const chars = Array.from(norm);
-  return chars.length > TITLE_MAX ? `${chars.slice(0, TITLE_MAX - 1).join('')}…` : norm;
+  // Single-pass streaming Unicode code-point collapse and truncation.
+  // Avoids full-string regex copies and multi-million-element Array.from()
+  // allocations on near-4 MiB names/prompts, and builds an independent short
+  // flat string so V8 sliced strings cannot retain the multi-MB backing buffer.
+  const out: string[] = [];
+  let pendingSpace = false;
+
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+
+    if (isTitleWhitespaceOrControl(cp)) {
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+
+    if (pendingSpace) {
+      pendingSpace = false;
+      if (out.length >= TITLE_MAX) {
+        return `${out.slice(0, TITLE_MAX - 1).join('')}…`;
+      }
+      out.push(' ');
+    }
+
+    if (out.length >= TITLE_MAX) {
+      return `${out.slice(0, TITLE_MAX - 1).join('')}…`;
+    }
+
+    out.push(String.fromCodePoint(cp));
+  }
+
+  return out.length === 0 ? '' : out.join('');
 }
 
 /** Normalize a direct `/adopt <id>` target — the strict `acp-<nativeId>` wire
@@ -394,14 +440,56 @@ type ReadIndexSyncResult =
   | { kind: 'invalid' }
   | { kind: 'inconclusive' };
 
-function isRealDirectorySync(path: string): 'dir' | 'missing' | 'symlink' | 'not_dir' | 'error' {
+interface DirIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+type RealDirSyncCheck =
+  | { readonly kind: 'dir'; readonly id: DirIdentity }
+  | { readonly kind: 'missing' | 'symlink' | 'not_dir' | 'error' };
+
+function sameDirIdentity(a: DirIdentity, b: DirIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function inspectRealDirectorySync(path: string): RealDirSyncCheck {
   try {
-    const st = lstatSync(path);
-    if (st.isSymbolicLink()) return 'symlink';
-    return st.isDirectory() ? 'dir' : 'not_dir';
+    const st = lstatSync(path, { bigint: true });
+    if (st.isSymbolicLink()) return { kind: 'symlink' };
+    return st.isDirectory()
+      ? { kind: 'dir', id: { dev: st.dev, ino: st.ino } }
+      : { kind: 'not_dir' };
   } catch (err) {
-    return isMissingFsError(err) ? 'missing' : 'error';
+    return isMissingFsError(err) ? { kind: 'missing' } : { kind: 'error' };
   }
+}
+
+function verifyParentDirsUnchangedSync(
+  sessionsDir: string,
+  bucketDir: string,
+  expectedSessionsId: DirIdentity,
+  expectedBucketId: DirIdentity,
+): 'ok' | 'invalid' | 'inconclusive' {
+  const sessionsCheck = inspectRealDirectorySync(sessionsDir);
+  if (sessionsCheck.kind === 'error') return 'inconclusive';
+  if (sessionsCheck.kind === 'symlink') {
+    evictCacheEntriesUnderDir(sessionsDir);
+    return 'inconclusive';
+  }
+  if (sessionsCheck.kind !== 'dir' || !sameDirIdentity(sessionsCheck.id, expectedSessionsId)) {
+    evictCacheEntriesUnderDir(sessionsDir);
+    return 'invalid';
+  }
+
+  const bucketCheck = inspectRealDirectorySync(bucketDir);
+  if (bucketCheck.kind === 'error') return 'inconclusive';
+  if (bucketCheck.kind !== 'dir' || !sameDirIdentity(bucketCheck.id, expectedBucketId)) {
+    evictCacheEntriesUnderDir(bucketDir);
+    return 'invalid';
+  }
+
+  return 'ok';
 }
 
 function parseAtomcodeIndexSummary(raw: string): CachedAtomcodeIndexSummary {
@@ -464,10 +552,16 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
   const cacheKey = resolve(indexPath);
   const bucketDir = dirname(indexPath);
   const sessionsDir = dirname(bucketDir);
-  const sessionsKind = isRealDirectorySync(sessionsDir);
-  const bucketKind = isRealDirectorySync(bucketDir);
-  if (sessionsKind === 'error' || bucketKind === 'error') return { kind: 'inconclusive' };
-  if (sessionsKind !== 'dir' || bucketKind !== 'dir') {
+  const sessionsCheck = inspectRealDirectorySync(sessionsDir);
+  const bucketCheck = inspectRealDirectorySync(bucketDir);
+  if (sessionsCheck.kind === 'error' || bucketCheck.kind === 'error') return { kind: 'inconclusive' };
+  if (sessionsCheck.kind === 'symlink') {
+    evictCacheEntriesUnderDir(sessionsDir);
+    return { kind: 'inconclusive' };
+  }
+  if (sessionsCheck.kind !== 'dir' || bucketCheck.kind !== 'dir') {
+    if (sessionsCheck.kind !== 'dir') evictCacheEntriesUnderDir(sessionsDir);
+    else evictCacheEntriesUnderDir(bucketDir);
     indexMetaCache.delete(cacheKey);
     return { kind: 'invalid' };
   }
@@ -511,14 +605,27 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
   let fd: number | undefined;
   try {
     fd = openSync(indexPath, openNoFollowFlags());
+    const postOpenParentStatus = verifyParentDirsUnchangedSync(
+      sessionsDir,
+      bucketDir,
+      sessionsCheck.id,
+      bucketCheck.id,
+    );
+    if (postOpenParentStatus !== 'ok') {
+      indexMetaCache.delete(cacheKey);
+      return { kind: postOpenParentStatus };
+    }
+
     const stBefore = fstatSync(fd, { bigint: true });
-    if (
-      !stBefore.isFile()
-      || stBefore.size <= 0n
-      || stBefore.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
-    ) {
+    if (!stBefore.isFile() || stBefore.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)) {
       indexMetaCache.delete(cacheKey);
       return { kind: 'invalid' };
+    }
+    if (stBefore.size <= 0n) {
+      // lstatSync just observed a non-empty regular file; a zero size right
+      // after open points to a concurrent in-place truncate/rewrite.
+      indexMetaCache.delete(cacheKey);
+      return { kind: 'inconclusive' };
     }
     const fileSize = Number(stBefore.size);
     const chunks: Buffer[] = [];
@@ -535,8 +642,9 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
       chunks.push(Buffer.from(buf.subarray(0, read)));
     }
     if (total <= 0) {
+      // stBefore.size > 0n yet readSync hit immediate EOF (concurrent truncate).
       indexMetaCache.delete(cacheKey);
-      return { kind: 'invalid' };
+      return { kind: 'inconclusive' };
     }
 
     const summary = parseAtomcodeIndexSummary(Buffer.concat(chunks, total).toString('utf8'));
@@ -544,12 +652,23 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
       atomcodeSessionsReadHookForTest('index-sync', indexPath);
     }
 
+    const postReadParentStatus = verifyParentDirsUnchangedSync(
+      sessionsDir,
+      bucketDir,
+      sessionsCheck.id,
+      bucketCheck.id,
+    );
+    if (postReadParentStatus !== 'ok') {
+      indexMetaCache.delete(cacheKey);
+      return { kind: postReadParentStatus };
+    }
+
     const stAfter = fstatSync(fd, { bigint: true });
     const sigBefore = fileStatSignature(stBefore);
     const sigAfter = fileStatSignature(stAfter);
+    const stableRead = stAfter.isFile() && sameFileStatSignature(sigBefore, sigAfter);
     if (
-      stAfter.isFile()
-      && sameFileStatSignature(sigBefore, sigAfter)
+      stableRead
       && isStatPastStabilityHorizon(stAfter)
       && !hasCoarseTimestampQuantum(stAfter)
       && isIndexSummaryCacheable(summary)
@@ -563,7 +682,9 @@ function readAtomcodeIndexSync(indexPath: string, expectedNativeId: string): Rea
     }
 
     const matched = matchExpectedIndexSummary(summary, expectedNativeId);
-    return matched ? { kind: 'ok', summary: matched } : { kind: 'invalid' };
+    if (matched) return { kind: 'ok', summary: matched };
+    const tornRead = !stableRead || !sameFileStatSignature(lstatSig, sigBefore);
+    return tornRead ? { kind: 'inconclusive' } : { kind: 'invalid' };
   } catch (err) {
     indexMetaCache.delete(cacheKey);
     if (isNonRegularOrMissingFsError(err)) return { kind: 'invalid' };
@@ -614,10 +735,16 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
   const cacheKey = resolve(eventsPath);
   const bucketDir = dirname(eventsPath);
   const sessionsDir = dirname(bucketDir);
-  const sessionsKind = isRealDirectorySync(sessionsDir);
-  const bucketKind = isRealDirectorySync(bucketDir);
-  if (sessionsKind === 'error' || bucketKind === 'error') return 'inconclusive';
-  if (sessionsKind !== 'dir' || bucketKind !== 'dir') {
+  const sessionsCheck = inspectRealDirectorySync(sessionsDir);
+  const bucketCheck = inspectRealDirectorySync(bucketDir);
+  if (sessionsCheck.kind === 'error' || bucketCheck.kind === 'error') return 'inconclusive';
+  if (sessionsCheck.kind === 'symlink') {
+    evictCacheEntriesUnderDir(sessionsDir);
+    return 'inconclusive';
+  }
+  if (sessionsCheck.kind !== 'dir' || bucketCheck.kind !== 'dir') {
+    if (sessionsCheck.kind !== 'dir') evictCacheEntriesUnderDir(sessionsDir);
+    else evictCacheEntriesUnderDir(bucketDir);
     eventsInspectCache.delete(cacheKey);
     return 'invalid';
   }
@@ -656,15 +783,33 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
   let fd: number | undefined;
   try {
     fd = openSync(eventsPath, openNoFollowFlags());
+    const postOpenParentStatus = verifyParentDirsUnchangedSync(
+      sessionsDir,
+      bucketDir,
+      sessionsCheck.id,
+      bucketCheck.id,
+    );
+    if (postOpenParentStatus !== 'ok') {
+      eventsInspectCache.delete(cacheKey);
+      return postOpenParentStatus;
+    }
+
     const stBefore = fstatSync(fd, { bigint: true });
-    if (!stBefore.isFile() || stBefore.size <= 0n) {
+    if (!stBefore.isFile()) {
       eventsInspectCache.delete(cacheKey);
       return 'invalid';
+    }
+    if (stBefore.size <= 0n) {
+      // lstatSync just observed a non-empty regular file; a zero size right
+      // after open points to a concurrent in-place truncate/rewrite.
+      eventsInspectCache.delete(cacheKey);
+      return 'inconclusive';
     }
 
     const sizeHint = stBefore.size > 16_384n ? 16_384 : Number(stBefore.size);
     const chunks: Buffer[] = [];
     let total = 0;
+    let bytesReadAny = 0;
     let foundNewline = false;
     const buf = Buffer.allocUnsafe(Math.min(Math.max(sizeHint, MIN_READ_CHUNK_BYTES), 16 * 1024));
     while (total < MAX_ATOMCODE_EVENTS_HEADER_BYTES) {
@@ -672,6 +817,7 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
       const toRead = Math.min(buf.length, remaining);
       const read = readSync(fd, buf, 0, toRead, null);
       if (read <= 0) break;
+      bytesReadAny += read;
       const slice = buf.subarray(0, read);
       const nl = slice.indexOf(0x0a);
       if (nl !== -1) {
@@ -682,6 +828,11 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
       }
       chunks.push(Buffer.from(slice));
       total += read;
+    }
+    if (bytesReadAny <= 0) {
+      // stBefore.size > 0n yet readSync hit immediate EOF (concurrent truncate).
+      eventsInspectCache.delete(cacheKey);
+      return 'inconclusive';
     }
 
     let status: EventsHeaderStatus;
@@ -698,12 +849,23 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
       atomcodeSessionsReadHookForTest('events-sync', eventsPath);
     }
 
+    const postReadParentStatus = verifyParentDirsUnchangedSync(
+      sessionsDir,
+      bucketDir,
+      sessionsCheck.id,
+      bucketCheck.id,
+    );
+    if (postReadParentStatus !== 'ok') {
+      eventsInspectCache.delete(cacheKey);
+      return postReadParentStatus;
+    }
+
     const stAfter = fstatSync(fd, { bigint: true });
     const sigBefore = fileStatSignature(stBefore);
     const sigAfter = fileStatSignature(stAfter);
+    const stableRead = stAfter.isFile() && sameFileStatSignature(sigBefore, sigAfter);
     if (
-      stAfter.isFile()
-      && sameFileStatSignature(sigBefore, sigAfter)
+      stableRead
       && isStatPastStabilityHorizon(stAfter)
       && !hasCoarseTimestampQuantum(stAfter)
     ) {
@@ -721,7 +883,9 @@ function checkAtomcodeEventsHeaderSync(eventsPath: string): EventsHeaderStatus {
       eventsInspectCache.delete(cacheKey);
     }
 
-    return status;
+    if (status !== 'invalid') return status;
+    const tornRead = !stableRead || !sameFileStatSignature(lstatSig, sigBefore);
+    return tornRead ? 'inconclusive' : 'invalid';
   } catch (err) {
     eventsInspectCache.delete(cacheKey);
     if (isNonRegularOrMissingFsError(err)) return 'invalid';
@@ -758,16 +922,16 @@ export function atomcodeResumeTargetExists(opts: {
     : atomcodeDataDir(effectiveEnv);
   const sessionsRoot = join(effectiveDataDir, 'sessions');
 
-  const rootKind = isRealDirectorySync(sessionsRoot);
-  if (rootKind === 'missing' || rootKind === 'not_dir') {
+  const rootCheck = inspectRealDirectorySync(sessionsRoot);
+  if (rootCheck.kind === 'missing' || rootCheck.kind === 'not_dir') {
     evictCacheEntriesUnderDir(sessionsRoot);
     return false;
   }
-  if (rootKind === 'symlink') {
+  if (rootCheck.kind === 'symlink') {
     evictCacheEntriesUnderDir(sessionsRoot);
     return undefined;
   }
-  if (rootKind === 'error') return undefined;
+  if (rootCheck.kind === 'error') return undefined;
 
   let entries;
   try {
@@ -844,28 +1008,77 @@ interface RawIndexEntry {
   mtimeMs: number;
 }
 
-async function isRealDirectoryAsync(path: string): Promise<boolean> {
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) return;
+      await worker(items[idx]!);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+}
+
+async function inspectRealDirectoryAsync(path: string): Promise<DirIdentity | null> {
   try {
-    const st = await fs.lstat(path);
-    return !st.isSymbolicLink() && st.isDirectory();
+    const st = await fs.lstat(path, { bigint: true });
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    return { dev: st.dev, ino: st.ino };
   } catch {
-    return false;
+    return null;
   }
 }
+
+async function verifyParentDirsUnchangedAsync(
+  sessionsDir: string,
+  bucketDir: string,
+  expectedSessionsId: DirIdentity,
+  expectedBucketId: DirIdentity,
+): Promise<boolean> {
+  const sessionsId = await inspectRealDirectoryAsync(sessionsDir);
+  if (!sessionsId || !sameDirIdentity(sessionsId, expectedSessionsId)) {
+    evictCacheEntriesUnderDir(sessionsDir);
+    return false;
+  }
+  const bucketId = await inspectRealDirectoryAsync(bucketDir);
+  if (!bucketId || !sameDirIdentity(bucketId, expectedBucketId)) {
+    evictCacheEntriesUnderDir(bucketDir);
+    return false;
+  }
+  return true;
+}
+
+type ReadIndexAsyncResult =
+  | { readonly kind: 'ok'; readonly summary: ValidAtomcodeIndexSummary }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'inconclusive' };
 
 async function readAtomcodeIndexAsync(
   indexPath: string,
   expectedNativeId: string,
-): Promise<ValidAtomcodeIndexSummary | null> {
+): Promise<ReadIndexAsyncResult> {
   const cacheKey = resolve(indexPath);
   // Re-validate the path's directory components immediately before cache lookup
-  // or open on EVERY read: a bucket directory swapped to a symlink after an
-  // earlier check must not be trusted (O_NOFOLLOW only guards the final file component).
+  // or open on EVERY read, and re-verify their (dev, ino) identities after open
+  // and after read: O_NOFOLLOW only guards the final file component, so a parent
+  // symlink swap across an await boundary must fail closed and never poison cache.
   const bucketDir = dirname(indexPath);
   const sessionsDir = dirname(bucketDir);
-  if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+  const sessionsId = await inspectRealDirectoryAsync(sessionsDir);
+  const bucketId = sessionsId ? await inspectRealDirectoryAsync(bucketDir) : null;
+  if (!sessionsId || !bucketId) {
+    if (!sessionsId) evictCacheEntriesUnderDir(sessionsDir);
+    else evictCacheEntriesUnderDir(bucketDir);
     indexMetaCache.delete(cacheKey);
-    return null;
+    return { kind: 'invalid' };
   }
 
   // Symlink-safe lstat pre-check BEFORE consulting the cache: replacing a
@@ -874,9 +1087,9 @@ async function readAtomcodeIndexAsync(
   let lst: BigIntStats;
   try {
     lst = await fs.lstat(indexPath, { bigint: true });
-  } catch {
+  } catch (err) {
     indexMetaCache.delete(cacheKey);
-    return null;
+    return isNonRegularOrMissingFsError(err) ? { kind: 'invalid' } : { kind: 'inconclusive' };
   }
   if (
     lst.isSymbolicLink()
@@ -885,7 +1098,7 @@ async function readAtomcodeIndexAsync(
     || lst.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
   ) {
     indexMetaCache.delete(cacheKey);
-    return null;
+    return { kind: 'invalid' };
   }
 
   const lstatSig = fileStatSignature(lst);
@@ -898,13 +1111,19 @@ async function readAtomcodeIndexAsync(
   ) {
     touchCacheEntry(indexMetaCache, cacheKey, cached);
     indexCacheHits += 1;
-    return matchExpectedIndexSummary(cached.summary, expectedNativeId);
+    const matched = matchExpectedIndexSummary(cached.summary, expectedNativeId);
+    return matched ? { kind: 'ok', summary: matched } : { kind: 'invalid' };
   }
 
   indexCacheMisses += 1;
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(indexPath, openNoFollowFlags());
+    if (!(await verifyParentDirsUnchangedAsync(sessionsDir, bucketDir, sessionsId, bucketId))) {
+      indexMetaCache.delete(cacheKey);
+      return { kind: 'invalid' };
+    }
+
     const stBefore = await handle.stat({ bigint: true });
     if (
       !stBefore.isFile()
@@ -912,7 +1131,7 @@ async function readAtomcodeIndexAsync(
       || stBefore.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
     ) {
       indexMetaCache.delete(cacheKey);
-      return null;
+      return { kind: 'invalid' };
     }
     const fileSize = Number(stBefore.size);
     const chunks: Buffer[] = [];
@@ -924,18 +1143,23 @@ async function readAtomcodeIndexAsync(
       total += bytesRead;
       if (total > MAX_ATOMCODE_INDEX_BYTES) {
         indexMetaCache.delete(cacheKey);
-        return null;
+        return { kind: 'invalid' };
       }
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
     if (total <= 0) {
       indexMetaCache.delete(cacheKey);
-      return null;
+      return { kind: 'invalid' };
     }
 
     const summary = parseAtomcodeIndexSummary(Buffer.concat(chunks, total).toString('utf8'));
     if (atomcodeSessionsReadHookForTest) {
       await atomcodeSessionsReadHookForTest('index-async', indexPath);
+    }
+
+    if (!(await verifyParentDirsUnchangedAsync(sessionsDir, bucketDir, sessionsId, bucketId))) {
+      indexMetaCache.delete(cacheKey);
+      return { kind: 'invalid' };
     }
 
     const stAfter = await handle.stat({ bigint: true });
@@ -956,10 +1180,11 @@ async function readAtomcodeIndexAsync(
       indexMetaCache.delete(cacheKey);
     }
 
-    return matchExpectedIndexSummary(summary, expectedNativeId);
-  } catch {
+    const matched = matchExpectedIndexSummary(summary, expectedNativeId);
+    return matched ? { kind: 'ok', summary: matched } : { kind: 'invalid' };
+  } catch (err) {
     indexMetaCache.delete(cacheKey);
-    return null;
+    return isNonRegularOrMissingFsError(err) ? { kind: 'invalid' } : { kind: 'inconclusive' };
   } finally {
     await handle?.close().catch(() => {});
   }
@@ -974,11 +1199,16 @@ async function inspectAtomcodeEventsForAdopt(
 ): Promise<EventsAdoptInspection> {
   const cacheKey = resolve(eventsPath);
   // Re-validate the directory components immediately before cache lookup or
-  // open on EVERY events read, so a bucket swapped to a parent symlink after
-  // the index read is rejected instead of escaping the sessions tree.
+  // open on EVERY events read, and re-verify their (dev, ino) identities after
+  // open and after read so a bucket/sessions parent symlink swap cannot escape
+  // the sessions tree or poison the cache.
   const bucketDir = dirname(eventsPath);
   const sessionsDir = dirname(bucketDir);
-  if (!(await isRealDirectoryAsync(sessionsDir)) || !(await isRealDirectoryAsync(bucketDir))) {
+  const sessionsId = await inspectRealDirectoryAsync(sessionsDir);
+  const bucketId = sessionsId ? await inspectRealDirectoryAsync(bucketDir) : null;
+  if (!sessionsId || !bucketId) {
+    if (!sessionsId) evictCacheEntriesUnderDir(sessionsDir);
+    else evictCacheEntriesUnderDir(bucketDir);
     eventsInspectCache.delete(cacheKey);
     return { kind: 'skip' };
   }
@@ -1013,6 +1243,11 @@ async function inspectAtomcodeEventsForAdopt(
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(eventsPath, openNoFollowFlags());
+    if (!(await verifyParentDirsUnchangedAsync(sessionsDir, bucketDir, sessionsId, bucketId))) {
+      eventsInspectCache.delete(cacheKey);
+      return { kind: 'skip' };
+    }
+
     const stBefore = await handle.stat({ bigint: true });
     if (!stBefore.isFile() || stBefore.size <= 0n) {
       eventsInspectCache.delete(cacheKey);
@@ -1146,6 +1381,11 @@ async function inspectAtomcodeEventsForAdopt(
       await atomcodeSessionsReadHookForTest('events-async', eventsPath);
     }
 
+    if (!(await verifyParentDirsUnchangedAsync(sessionsDir, bucketDir, sessionsId, bucketId))) {
+      eventsInspectCache.delete(cacheKey);
+      return { kind: 'skip' };
+    }
+
     const stAfter = await handle.stat({ bigint: true });
     const sigBefore = fileStatSignature(stBefore);
     const sigAfter = fileStatSignature(stAfter);
@@ -1255,7 +1495,7 @@ export async function discoverAtomcodeSessions(opts: {
     : atomcodeDataDir(effectiveEnv);
   const sessionsRoot = join(effectiveDataDir, 'sessions');
 
-  if (!(await isRealDirectoryAsync(sessionsRoot))) {
+  if (!(await inspectRealDirectoryAsync(sessionsRoot))) {
     evictCacheEntriesUnderDir(sessionsRoot);
     return [];
   }
@@ -1293,9 +1533,10 @@ export async function discoverAtomcodeSessions(opts: {
         || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   // Direct-ID sweep for one native id: lstat `<bucket>/<nativeId>.index` in
-  // every valid bucket (no per-bucket readdir), keeping the symlink/FIFO/size
-  // guards and multi-bucket grouping. Exclude is decided by the caller per
-  // interpretation.
+  // every valid bucket (no per-bucket readdir) with bounded concurrency,
+  // keeping symlink/FIFO/size guards and multi-bucket grouping. If any bucket
+  // lstat fails with a non-missing error (e.g. EACCES/EMFILE/EIO), uniqueness
+  // across buckets cannot be proven so fail closed for this candidate.
   const sweepTargetNative = async (
     nativeId: string,
     map: Map<string, RawIndexEntry[]>,
@@ -1303,15 +1544,20 @@ export async function discoverAtomcodeSessions(opts: {
     const targetWireId = `acp-${nativeId}`;
     const targetIndexName = `${nativeId}.index`;
     const targetEventsName = `${nativeId}.events`;
-    await Promise.all(validBuckets.map(async (bucket) => {
+    let sawUncertain = false;
+
+    await runWithConcurrency(validBuckets, PHASE1_STAT_CONCURRENCY, async (bucket) => {
       const bucketDir = join(sessionsRoot, bucket.name);
       const indexPath = join(bucketDir, targetIndexName);
       const indexCacheKey = resolve(indexPath);
       let indexStat: BigIntStats;
       try {
         indexStat = await fs.lstat(indexPath, { bigint: true });
-      } catch {
+      } catch (err) {
         indexMetaCache.delete(indexCacheKey);
+        if (!isNonRegularOrMissingFsError(err)) {
+          sawUncertain = true;
+        }
         return;
       }
       if (
@@ -1334,7 +1580,11 @@ export async function discoverAtomcodeSessions(opts: {
       const group = map.get(nativeId);
       if (group) group.push(entry);
       else map.set(nativeId, [entry]);
-    }));
+    });
+
+    if (sawUncertain) {
+      map.delete(nativeId);
+    }
   };
 
   // Phase 2: bounded lazy inspection in ordered parallel batches. Keep a wide
@@ -1360,9 +1610,14 @@ export async function discoverAtomcodeSessions(opts: {
   ): Promise<{ inspectedEvents: boolean; session: ResumableSession | null }> => {
     const parsedValid: Array<{ entry: RawIndexEntry; summary: ValidAtomcodeIndexSummary }> = [];
     for (const entry of entries) {
-      const summary = await readAtomcodeIndexAsync(entry.indexPath, entry.nativeId);
-      if (!summary) continue;
-      parsedValid.push({ entry, summary });
+      const indexRes = await readAtomcodeIndexAsync(entry.indexPath, entry.nativeId);
+      if (indexRes.kind === 'inconclusive') {
+        // Multi-bucket ambiguity cannot be ruled out when another copy failed
+        // with a non-missing IO/permission error; fail closed for this group.
+        return { inspectedEvents: false, session: null };
+      }
+      if (indexRes.kind !== 'ok') continue;
+      parsedValid.push({ entry, summary: indexRes.summary });
       // AtomCode 5.2.9 rejects any native ID with >= 2 deserializable `.index`
       // locations as ambiguous, so drop it unconditionally.
       if (parsedValid.length >= 2) break;
@@ -1455,9 +1710,18 @@ export async function discoverAtomcodeSessions(opts: {
     return [];
   }
 
-  // Full store scan (no explicit target): enumerate every bucket's `.index`.
-  const rawByNativeId = new Map<string, RawIndexEntry[]>();
-  await Promise.all(validBuckets.map(async (bucket) => {
+  // Full store scan (no explicit target): enumerate every bucket's `.index`
+  // with bounded readdir and lstat concurrency so large hosts never exhaust
+  // directory/file descriptors (EMFILE).
+  interface PendingIndexStat {
+    nativeId: string;
+    wireId: string;
+    bucketDir: string;
+    indexPath: string;
+  }
+  const pendingStats: PendingIndexStat[] = [];
+
+  await runWithConcurrency(validBuckets, PHASE1_BUCKET_CONCURRENCY, async (bucket) => {
     const bucketDir = join(sessionsRoot, bucket.name);
     let fileDirents;
     try {
@@ -1466,7 +1730,7 @@ export async function discoverAtomcodeSessions(opts: {
       return;
     }
 
-    await Promise.all(fileDirents.map(async (file) => {
+    for (const file of fileDirents) {
       // Dirent.isFile() returns false for symlinks. Eagerly evict any stale
       // cache entry if a previously regular file was swapped to a symlink, FIFO, or dir.
       if (!file.isFile()) {
@@ -1475,45 +1739,63 @@ export async function discoverAtomcodeSessions(opts: {
         } else if (file.name.endsWith('.events')) {
           eventsInspectCache.delete(resolve(join(bucketDir, file.name)));
         }
-        return;
+        continue;
       }
-      if (!file.name.endsWith('.index')) return;
+      if (!file.name.endsWith('.index')) continue;
       const nativeId = file.name.slice(0, -'.index'.length);
-      if (!NATIVE_SESSION_ID_RE.test(nativeId)) return;
+      if (!NATIVE_SESSION_ID_RE.test(nativeId)) continue;
       const wireId = `acp-${nativeId}`;
-      if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) return;
+      if (opts.exclude?.has(wireId) || opts.exclude?.has(nativeId)) continue;
 
-      const indexPath = join(bucketDir, file.name);
-      const indexCacheKey = resolve(indexPath);
-      let indexStat: BigIntStats;
-      try {
-        indexStat = await fs.lstat(indexPath, { bigint: true });
-      } catch {
-        indexMetaCache.delete(indexCacheKey);
-        return;
-      }
-      if (
-        indexStat.isSymbolicLink()
-        || !indexStat.isFile()
-        || indexStat.size <= 0n
-        || indexStat.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
-      ) {
-        indexMetaCache.delete(indexCacheKey);
-        return;
-      }
-      const entry: RawIndexEntry = {
+      pendingStats.push({
         nativeId,
         wireId,
         bucketDir,
-        indexPath,
-        eventsPath: join(bucketDir, `${nativeId}.events`),
-        mtimeMs: bigintNsToMs(indexStat.mtimeNs),
-      };
-      const group = rawByNativeId.get(nativeId);
-      if (group) group.push(entry);
-      else rawByNativeId.set(nativeId, [entry]);
-    }));
-  }));
+        indexPath: join(bucketDir, file.name),
+      });
+    }
+  });
+
+  const rawByNativeId = new Map<string, RawIndexEntry[]>();
+  const uncertainNativeIds = new Set<string>();
+
+  await runWithConcurrency(pendingStats, PHASE1_STAT_CONCURRENCY, async (item) => {
+    const indexCacheKey = resolve(item.indexPath);
+    let indexStat: BigIntStats;
+    try {
+      indexStat = await fs.lstat(item.indexPath, { bigint: true });
+    } catch (err) {
+      indexMetaCache.delete(indexCacheKey);
+      if (!isNonRegularOrMissingFsError(err)) {
+        uncertainNativeIds.add(item.nativeId);
+      }
+      return;
+    }
+    if (
+      indexStat.isSymbolicLink()
+      || !indexStat.isFile()
+      || indexStat.size <= 0n
+      || indexStat.size > BigInt(MAX_ATOMCODE_INDEX_BYTES)
+    ) {
+      indexMetaCache.delete(indexCacheKey);
+      return;
+    }
+    const entry: RawIndexEntry = {
+      nativeId: item.nativeId,
+      wireId: item.wireId,
+      bucketDir: item.bucketDir,
+      indexPath: item.indexPath,
+      eventsPath: join(item.bucketDir, `${item.nativeId}.events`),
+      mtimeMs: bigintNsToMs(indexStat.mtimeNs),
+    };
+    const group = rawByNativeId.get(item.nativeId);
+    if (group) group.push(entry);
+    else rawByNativeId.set(item.nativeId, [entry]);
+  });
+
+  for (const nativeId of uncertainNativeIds) {
+    rawByNativeId.delete(nativeId);
+  }
 
   return inspectOrderedGroups(orderRawGroups(rawByNativeId));
 }
