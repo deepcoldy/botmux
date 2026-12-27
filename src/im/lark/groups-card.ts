@@ -842,9 +842,15 @@ function formValue(data: CardActionData, key: string): string {
 }
 
 // Feishu form names must be unique per card; the detail card renders one
-// oncall form per member. App IDs are stable (cli_<alnum>); sanitize defensively.
+// oncall form per member. App IDs may contain both '-' and '_' (config
+// validation allows [A-Za-z0-9_-]), so a lossy char replacement would make
+// cli_a-b and cli_a_b collide. Hex encoding is injective and charset-safe;
+// render and callback both derive the key from the same appId.
 function oncallFormNameSuffix(appId: string): string {
-  return appId.replace(/[^A-Za-z0-9_]/g, '_');
+  const hex = Array.from(new TextEncoder().encode(appId), byte =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+  return `id_${hex}`;
 }
 
 function actionFailureReason(body: unknown, status: number): string {

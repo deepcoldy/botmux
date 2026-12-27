@@ -73,12 +73,17 @@ const larkAppId = 'cli_test';
 // Two in-chat bots without Oncall bound: the detail card renders one bind form
 // per member, so names must stay unique across the whole card (200530).
 const secondLarkAppId = 'cli_second';
+// '-' and '_' must not collapse into the same encoded suffix (injectivity).
+const hyphenAppId = 'cli_a-b';
+const underscoreAppId = 'cli_a_b';
 const groupChat = {
   chatId: 'oc_detail',
   name: 'detail-room',
   memberBots: [
     { larkAppId, botName: 'self-bot', inChat: true, oncallChat: null },
     { larkAppId: secondLarkAppId, botName: 'other-bot', inChat: true, oncallChat: null },
+    { larkAppId: hyphenAppId, botName: 'hyphen-bot', inChat: true, oncallChat: null },
+    { larkAppId: underscoreAppId, botName: 'underscore-bot', inChat: true, oncallChat: null },
   ],
 } as any;
 const groupMatrix = {
@@ -86,6 +91,8 @@ const groupMatrix = {
   bots: [
     { larkAppId, botName: 'self-bot' },
     { larkAppId: secondLarkAppId, botName: 'other-bot' },
+    { larkAppId: hyphenAppId, botName: 'hyphen-bot' },
+    { larkAppId: underscoreAppId, botName: 'underscore-bot' },
   ],
 };
 
