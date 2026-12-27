@@ -4,10 +4,23 @@ import { DropdownMenu } from './dashboard-components.js';
 import { catalogModelLabels, cliSearchTerms, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, type ModelCapabilities } from './bot-defaults.js';
 import { ModelPickerField } from './field-controls.js';
 import { confirm } from './confirm-modal.js';
-import { t } from './ui.js';
+import { t, ui } from './ui.js';
+import { useDashboardLocale } from './react-hooks.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
+import {
+  FEISHU_POLL_INTERVAL_MS,
+  canBackToOnboardingForm,
+  canCloseFeishuOnboardingDialog,
+  needsServerCancelOnExit,
+  onboardingPollCopy,
+  requiresCancelConfirmation,
+  resolveFeishuPollHttpResponse,
+  resolveFeishuPollNetworkError,
+  shouldStopFeishuPolling,
+  type FeishuOnboardingStatus,
+} from './bot-onboarding-poll.js';
 // DingTalk setup/identify is provided by the official plugin UI and host CLI.
 export type OnboardingPlatform = 'lark' | 'wecom';
 
@@ -26,16 +39,7 @@ export type CloneSourceDefaults = {
 let cloneSourceAppId: string | undefined;
 let cloneSourceDefaults: CloneSourceDefaults | undefined;
 
-type OnboardingStatus =
-  | 'starting'
-  | 'waiting_for_scan'
-  | 'verifying'
-  | 'configuring_permissions'
-  | 'waiting_for_platform_scan'
-  | 'needs_owner'
-  | 'needs_hosted_enrollment'
-  | 'completed'
-  | 'failed';
+type OnboardingStatus = FeishuOnboardingStatus;
 
 type DeferredApprovalScopeView = {
   bucket: 'tenant' | 'user';
@@ -173,7 +177,14 @@ type OnboardingFormState = {
 
 type ViewState =
   | { kind: 'form'; error?: string }
-  | { kind: 'job'; job: OnboardingJob; ownerError?: string; cancelError?: string }
+  | {
+      kind: 'job';
+      job: OnboardingJob;
+      ownerError?: string;
+      cancelError?: string;
+      pollError?: string;
+      pollRetryCount?: number;
+    }
   | { kind: 'wecom-job'; job: WecomOnboardingSnapshot; actionError?: string };
 
 const DEFAULT_CLI_OPTION: CliOption = { id: 'claude-code', label: 'Claude' };
@@ -247,7 +258,7 @@ function caughtErrorText(error: unknown): string {
 }
 
 function shouldStopPolling(job: OnboardingJob): boolean {
-  return job.status === 'completed' || job.status === 'failed' || job.status === 'needs_owner';
+  return shouldStopFeishuPolling(job);
 }
 
 /** 企业微信接入轮询连续失败时的重试间隔：从 2.4s 起逐次翻倍，封顶 30s。 */
@@ -255,8 +266,7 @@ const WECOM_POLL_RETRY_BASE_MS = 2_400;
 const WECOM_POLL_RETRY_MAX_MS = 30_000;
 
 /**
- * 企业微信接入任务轮询失败后的下一次检查间隔：保留当前任务视图并显示错误，按指数退避继续检查
- * （飞书的轮询失败照旧停在带「重试 / 兼容模式」的失败视图，见 BotOnboardingDialog 的 startPolling）。
+ * 企业微信接入任务轮询失败后的下一次检查间隔：保留当前任务视图并显示错误，按指数退避继续检查。
  */
 function wecomPollRetryDelayMs(consecutiveFailures: number): number {
   const exponent = Math.max(0, consecutiveFailures - 1);
@@ -306,6 +316,9 @@ export function statusText(job: OnboardingJob): string {
       return t('botOnboarding.completedVersionWarning', { name: job.appName ?? t('botOnboarding.botFallback') });
     }
     return t('botOnboarding.completed', { name: job.appName ?? t('botOnboarding.botFallback') });
+  }
+  if (job.status === 'cancelled') {
+    return job.message ?? onboardingPollCopy(ui.locale).statusCancelled;
   }
   if (job.status === 'failed') {
     if (job.registrationMode === 'manual') return t('botOnboarding.createFailedTitle');
@@ -694,8 +707,10 @@ export function onboardingRetryMode(job: {
 
 function OnboardingJobView(props: {
   view: Extract<ViewState, { kind: 'job' }>;
+  locale: 'zh' | 'en';
   allowManual: boolean;
   cancelling: boolean;
+  pollChecking: boolean;
   ownerInput: string;
   ownerIdInput: string;
   onOwnerInputChange(value: string): void;
@@ -703,17 +718,43 @@ function OnboardingJobView(props: {
   onSubmitOwner(job: OnboardingJob, owner: string, ownerId: string): void;
   onRetry(mode: 'web' | 'compat' | 'local'): void;
   onRetryHosted(job: OnboardingJob): void;
+  onRetryPollNow(): void;
   retryingHosted: boolean;
+  onBackToForm(): void;
   onBackToManualForm(prefill?: { appId?: string; brand?: 'feishu' | 'lark' }): void;
   onClose(): void;
 }): React.JSX.Element {
-  const { job, ownerError, cancelError } = props.view;
+  const { job, ownerError, cancelError, pollError, pollRetryCount } = props.view;
+  const copy = onboardingPollCopy(props.locale);
+  const canBackToEdit = canBackToOnboardingForm(job);
   const manualSteps = job.status === 'completed' && job.registrationMode === 'manual'
     ? (job.remainingSteps ?? [])
     : [];
   return (
     <>
       <p className={`onboarding-status status-${job.status}`}>{statusText(job)}</p>
+      {pollError ? (
+        <div
+          className="onboarding-cli-missing-row"
+          role="status"
+          aria-live="polite"
+          data-onboarding-poll-error=""
+          data-onboarding-poll-retries={String(pollRetryCount ?? 1)}
+        >
+          <p className="hint-warn" style={{ margin: 0 }}>
+            {copy.pollTransientHint(pollRetryCount ?? 1, pollError, Boolean(job.appId))}
+          </p>
+          <button
+            type="button"
+            className="onboarding-session-action"
+            data-onboarding-poll-retry=""
+            disabled={props.pollChecking || props.cancelling}
+            onClick={props.onRetryPollNow}
+          >
+            {props.pollChecking ? copy.retryingLabel : copy.retryCheckLabel}
+          </button>
+        </div>
+      ) : null}
       {job.status === 'waiting_for_scan' && job.qrDataUrl ? (
         <QrCard dataUrl={job.qrDataUrl} alt={t('botOnboarding.qrAlt')} link={job.qrUrl} />
       ) : null}
@@ -722,6 +763,14 @@ function OnboardingJobView(props: {
         <div className="actions onboarding-actions">
           <button type="button" disabled={props.cancelling} onClick={props.onClose}>
             {t('botOnboarding.cancel')}
+          </button>
+          <button
+            type="button"
+            disabled={props.cancelling}
+            data-onboarding-back-to-form=""
+            onClick={props.onBackToForm}
+          >
+            {copy.backToEditLabel}
           </button>
           {props.allowManual ? (
             <button type="button" disabled={props.cancelling} onClick={() => props.onBackToManualForm()}>
@@ -783,7 +832,17 @@ function OnboardingJobView(props: {
           </details>
           {ownerError ? <p className="form-error">{ownerError}</p> : null}
           <div className="actions onboarding-actions">
-            <button type="submit" className="primary onboarding-submit">{t('botOnboarding.ownerSubmit')}</button>
+            <button
+              type="button"
+              disabled={props.cancelling}
+              data-onboarding-cancel-owner=""
+              onClick={props.onClose}
+            >
+              {t('botOnboarding.cancel')}
+            </button>
+            <button type="submit" className="primary onboarding-submit" disabled={props.cancelling}>
+              {t('botOnboarding.ownerSubmit')}
+            </button>
           </div>
         </form>
       ) : null}
@@ -839,6 +898,15 @@ function OnboardingJobView(props: {
           </details>
           <div className="actions onboarding-actions">
             <button type="button" onClick={props.onClose}>{t('botOnboarding.close')}</button>
+            {canBackToEdit ? (
+              <button
+                type="button"
+                data-onboarding-back-to-form=""
+                onClick={props.onBackToForm}
+              >
+                {copy.backToEditLabel}
+              </button>
+            ) : null}
             {job.registrationMode === 'manual' ? (
               <button
                 type="button"
@@ -885,7 +953,7 @@ function OnboardingJobView(props: {
           </div>
         </>
       ) : null}
-      {job.status === 'completed' ? <div className="actions onboarding-actions">
+      {job.status === 'completed' || job.status === 'cancelled' ? <div className="actions onboarding-actions">
         <button type="button" onClick={props.onClose}>{t('botOnboarding.close')}</button>
       </div> : null}
     </>
@@ -1470,15 +1538,19 @@ function WecomOnboardingJobView(props: {
 }
 
 export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): React.JSX.Element {
+  const locale = useDashboardLocale();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const pollSeqRef = useRef(0);
+  const pollFailuresRef = useRef(0);
   const pollAbortRef = useRef<AbortController | null>(null);
+  const latestJobRef = useRef<OnboardingJob | null>(null);
   const loadSeqRef = useRef(0);
   const startSeqRef = useRef(0);
   const cliTouchedRef = useRef(false);
   const completedNotifiedJobIdRef = useRef<string | null>(null);
   const cancellingRef = useRef(false);
+  const confirmingCancelRef = useRef(false);
   // 企业微信流程（旁路入口）自己的轮询计时器、请求代号与忙标记；飞书流程的那几个在上面，互不复用。
   const wecomPollTimerRef = useRef<number | null>(null);
   const wecomSeqRef = useRef(0);
@@ -1502,6 +1574,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   viewRef.current = view;
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [pollChecking, setPollChecking] = useState(false);
   const [ownerInput, setOwnerInput] = useState('');
   const [ownerIdInput, setOwnerIdInput] = useState('');
 
@@ -1510,9 +1583,10 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
     pollAbortRef.current?.abort();
     pollAbortRef.current = null;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    setPollChecking(false);
   }, []);
 
   const stopWecomPolling = useCallback(() => {
@@ -1538,6 +1612,9 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   const finishClose = useCallback(() => {
     startSeqRef.current += 1;
     stopPolling();
+    pollFailuresRef.current = 0;
+    latestJobRef.current = null;
+    confirmingCancelRef.current = false;
     releaseWecomJob();
     cloneSourceAppId = undefined;
     cloneSourceDefaults = undefined;
@@ -1548,6 +1625,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   }, [props, stopPolling, releaseWecomJob]);
 
   const applyJob = useCallback((job: OnboardingJob) => {
+    latestJobRef.current = job;
     setView({ kind: 'job', job });
     if (job.status === 'needs_owner') {
       // 预填创建账号的邮箱（后端自动确认失败时给出），用户复核/修改后提交。
@@ -1572,28 +1650,100 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
     if (job.status === 'completed' && job.connectionId) window.dispatchEvent(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT, {detail:{platform:'wecom',connectionId:job.connectionId}}));
   }, []);
 
-  const pollJob = useCallback(async (id: string, seq: number, signal?: AbortSignal) => {
-    const res = await fetch(`/api/bot-onboarding/${encodeURIComponent(id)}`, signal ? { signal } : undefined);
-    if (pollSeqRef.current !== seq) return;
-    const body = await res.json();
-    if (pollSeqRef.current !== seq) return;
-    if (!res.ok || !body?.job) throw new Error(body?.error ?? `http_${res.status}`);
-    applyJob(body.job as OnboardingJob);
-  }, [applyJob]);
-
-  const startPolling = useCallback((id: string, registrationMode?: OnboardingJob['registrationMode']) => {
+  // 飞书轮询：串行 setTimeout + 有界指数退避（1.5s -> 3s -> 6s -> 10s）。
+  // 瞬时网络/5xx 失败时保留当前快照与已获取 appId，不覆写为终态 failed；
+  // 仅在 404 或服务端返回确定终态/等待管理员输入时停止轮询。
+  const startPolling = useCallback((
+    id: string,
+    options?: { immediate?: boolean; preserveFailures?: boolean },
+  ) => {
     stopPolling();
     const seq = pollSeqRef.current;
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    pollAbortRef.current = controller;
-    pollTimerRef.current = window.setInterval(() => {
-      void pollJob(id, seq, controller?.signal).catch(error => {
+    if (!options?.preserveFailures) {
+      pollFailuresRef.current = 0;
+    }
+    const schedule = (delayMs: number) => {
+      if (pollSeqRef.current !== seq) return;
+      pollTimerRef.current = window.setTimeout(() => {
+        pollTimerRef.current = null;
+        void runPoll();
+      }, delayMs);
+    };
+    const runPoll = async () => {
+      if (pollSeqRef.current !== seq) return;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      pollAbortRef.current = controller;
+      try {
+        const res = await fetch(
+          `/api/bot-onboarding/${encodeURIComponent(id)}`,
+          controller ? { signal: controller.signal } : undefined,
+        );
         if (pollSeqRef.current !== seq) return;
-        stopPolling();
-        setView({ kind: 'job', job: { id, status: 'failed', message: caughtErrorText(error), registrationMode } });
-      });
-    }, 1200);
-  }, [pollJob, stopPolling]);
+        const body = await res.json().catch(() => null);
+        if (pollSeqRef.current !== seq) return;
+        const currentView = viewRef.current;
+        const previousJob: OnboardingJob = currentView.kind === 'job' && currentView.job.id === id
+          ? currentView.job
+          : latestJobRef.current?.id === id
+            ? latestJobRef.current
+            : { id, status: 'starting' };
+        const outcome = resolveFeishuPollHttpResponse({
+          status: res.status,
+          ok: res.ok,
+          body,
+          previousJob,
+          consecutiveFailures: pollFailuresRef.current,
+        });
+        if (outcome.kind === 'updated') {
+          pollFailuresRef.current = 0;
+          setPollChecking(false);
+          applyJob(outcome.job);
+          if (!outcome.terminal && outcome.nextDelayMs !== null) {
+            schedule(outcome.nextDelayMs);
+          }
+          return;
+        }
+        if (outcome.kind === 'not_found') {
+          pollFailuresRef.current = 0;
+          latestJobRef.current = outcome.job;
+          stopPolling();
+          setView({ kind: 'job', job: outcome.job });
+          return;
+        }
+        pollFailuresRef.current = outcome.retryCount;
+        setPollChecking(false);
+        setView(current => current.kind === 'job' && current.job.id === id
+          ? { ...current, pollError: outcome.error, pollRetryCount: outcome.retryCount }
+          : current);
+        schedule(outcome.nextDelayMs);
+      } catch (error) {
+        if (pollSeqRef.current !== seq) return;
+        const outcome = resolveFeishuPollNetworkError(error, pollFailuresRef.current);
+        pollFailuresRef.current = outcome.retryCount;
+        setPollChecking(false);
+        setView(current => current.kind === 'job' && current.job.id === id
+          ? { ...current, pollError: outcome.error, pollRetryCount: outcome.retryCount }
+          : current);
+        schedule(outcome.nextDelayMs);
+      } finally {
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
+      }
+    };
+    if (options?.immediate) {
+      setPollChecking(true);
+      void runPoll();
+    } else {
+      schedule(FEISHU_POLL_INTERVAL_MS);
+    }
+  }, [applyJob, stopPolling]);
+
+  const retryPollNow = useCallback(() => {
+    const currentView = viewRef.current;
+    if (currentView.kind !== 'job' || !currentView.job.id || shouldStopPolling(currentView.job)) return;
+    startPolling(currentView.job.id, { immediate: true, preserveFailures: true });
+  }, [startPolling]);
 
   // 企业微信：每代只有一个在途轮询。关闭、切换平台或刷新都会先作废在途请求和下一次计时，再动状态。
   const startWecomPolling = useCallback((id: string, seq: number) => {
@@ -1646,6 +1796,9 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
 
   const resetToForm = useCallback(() => {
     stopPolling();
+    pollFailuresRef.current = 0;
+    latestJobRef.current = null;
+    confirmingCancelRef.current = false;
     // 每次打开都从干净的飞书表单开局；企业微信入口等 cli-options 回来、按服务端声明再露出。
     releaseWecomJob();
     wecomAllowedRef.current = false;
@@ -1756,7 +1909,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
       if (!res.ok || !body?.job?.id) throw new Error(body?.error ?? `http_${res.status}`);
       const job = body.job as OnboardingJob;
       applyJob(job);
-      if (!shouldStopPolling(job)) startPolling(job.id, job.registrationMode);
+      if (!shouldStopPolling(job)) startPolling(job.id);
     } catch (error) {
       if (startSeqRef.current !== startSeq) return;
       setView({ kind: 'job', job: { id: '', status: 'failed', message: caughtErrorText(error), registrationMode } });
@@ -1805,14 +1958,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   const ensureActiveJobCancelled = useCallback(async (): Promise<boolean> => {
     if (cancellingRef.current) return false;
     const currentView = viewRef.current;
-    if (currentView.kind !== 'job' || !currentView.job.id || shouldStopPolling(currentView.job)) {
-      stopPolling();
-      return true;
-    }
-    if (currentView.job.status === 'needs_hosted_enrollment') {
-      // Closing the dialog must not discard the already-created app or its
-      // owner-bearing private draft. Stop only this view's polling; platform
-      // apply remains safe and idempotent.
+    if (currentView.kind !== 'job' || !needsServerCancelOnExit(currentView.job)) {
       stopPolling();
       return true;
     }
@@ -1831,7 +1977,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
       if (res.status === 409 && body?.job) {
         const latestJob = body.job as OnboardingJob;
         applyJob(latestJob);
-        if (!shouldStopPolling(latestJob)) startPolling(latestJob.id, latestJob.registrationMode);
+        if (!shouldStopPolling(latestJob)) startPolling(latestJob.id);
         return false;
       }
       setView({
@@ -1839,7 +1985,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
         job: activeJob,
         cancelError: body?.message ?? body?.error ?? `http_${res.status}`,
       });
-      startPolling(activeJob.id, activeJob.registrationMode);
+      if (!shouldStopPolling(activeJob)) startPolling(activeJob.id);
       return false;
     } catch (error) {
       setView({
@@ -1847,7 +1993,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
         job: activeJob,
         cancelError: caughtErrorText(error),
       });
-      startPolling(activeJob.id, activeJob.registrationMode);
+      if (!shouldStopPolling(activeJob)) startPolling(activeJob.id);
       return false;
     } finally {
       cancellingRef.current = false;
@@ -1856,10 +2002,45 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
   }, [applyJob, startPolling, stopPolling]);
 
   const close = useCallback(() => {
+    const currentView = viewRef.current;
+    if (currentView.kind === 'job' && requiresCancelConfirmation(currentView.job)) {
+      if (confirmingCancelRef.current || cancellingRef.current) return;
+      const expectedJobId = currentView.job.id;
+      const copy = onboardingPollCopy(ui.locale);
+      confirmingCancelRef.current = true;
+      void confirm({
+        title: copy.cancelNeedsOwnerConfirmTitle,
+        message: copy.cancelNeedsOwnerConfirmMessage(currentView.job.appId),
+        danger: true,
+        confirmLabel: copy.cancelNeedsOwnerConfirmButton,
+        cancelLabel: copy.cancelNeedsOwnerKeepButton,
+      })
+        .then(accepted => {
+          if (!accepted) return false;
+          const latestView = viewRef.current;
+          if (latestView.kind === 'job' && latestView.job.id !== expectedJobId) return false;
+          return ensureActiveJobCancelled();
+        })
+        .then(cancelled => {
+          if (cancelled) finishClose();
+        })
+        .finally(() => {
+          confirmingCancelRef.current = false;
+        });
+      return;
+    }
     void ensureActiveJobCancelled().then(cancelled => {
       if (cancelled) finishClose();
     });
   }, [ensureActiveJobCancelled, finishClose]);
+
+  const backToForm = useCallback(() => {
+    void ensureActiveJobCancelled().then(cancelled => {
+      if (!cancelled) return;
+      startSeqRef.current += 1;
+      setView({ kind: 'form' });
+    });
+  }, [ensureActiveJobCancelled]);
 
   const submitForm = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -1912,7 +2093,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
       if (body?.job) {
         const next = body.job as OnboardingJob;
         applyJob(next);
-        if (!shouldStopPolling(next)) startPolling(next.id, next.registrationMode);
+        if (!shouldStopPolling(next)) startPolling(next.id);
       } else {
         setView({ kind: 'job', job: { ...job, message: body?.message ?? body?.error ?? `http_${res.status}` } });
       }
@@ -2003,7 +2184,7 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
       if (body?.job) {
         const next = body.job as OnboardingJob;
         applyJob(next);
-        if (!shouldStopPolling(next)) startPolling(next.id, next.registrationMode);
+        if (!shouldStopPolling(next)) startPolling(next.id);
       }
     } catch (error) {
       setView({ kind: 'job', job, ownerError: caughtErrorText(error) });
@@ -2068,8 +2249,10 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
     return (
       <OnboardingJobView
         view={view}
+        locale={locale}
         allowManual={cloneSourceAppId === undefined}
         cancelling={cancelling}
+        pollChecking={pollChecking}
         ownerInput={ownerInput}
         ownerIdInput={ownerIdInput}
         onOwnerInputChange={setOwnerInput}
@@ -2077,14 +2260,20 @@ export function BotOnboardingDialog(props: { open: boolean; onClose(): void }): 
         onSubmitOwner={submitOwner}
         onRetry={retry}
         onRetryHosted={retryHosted}
+        onRetryPollNow={retryPollNow}
         retryingHosted={submitting}
+        onBackToForm={backToForm}
         onBackToManualForm={switchToManualForm}
         onClose={close}
       />
     );
-  }, [backend, botId, cancelling, cliRecheckSeq, cliState, close, form, handleCliChange, handleRecheckCli, ownerIdInput, ownerInput, platform, props.open, retry, retryHosted, secret, selectPlatform, sessionMode, submitForm, submitOwner, submitting, switchToManualForm, view, wecomAction, wecomMode]);
+  }, [backToForm, backend, botId, cancelling, cliRecheckSeq, cliState, close, form, handleCliChange, handleRecheckCli, locale, ownerIdInput, ownerInput, platform, pollChecking, props.open, retry, retryHosted, retryPollNow, secret, selectPlatform, sessionMode, submitForm, submitOwner, submitting, switchToManualForm, view, wecomAction, wecomMode]);
 
-  const canClose = platform !== 'lark' || (!cancelling && (view.kind === 'form' || (view.kind === 'job' && (view.job.status === 'completed' || view.job.status === 'failed' || view.job.status === 'waiting_for_scan' || view.job.status === 'needs_hosted_enrollment'))));
+  const canClose = platform !== 'lark' || canCloseFeishuOnboardingDialog({
+    cancelling,
+    viewKind: view.kind,
+    jobStatus: view.kind === 'job' ? view.job.status : undefined,
+  });
 
   // 企业微信是旁路入口，不占飞书流程的步骤：飞书表单首屏最下方一条次要链接，只在服务端声明
   // 可创建企业微信机器人时出现（克隆是飞书概念，克隆模式下不出现）。放在表单之后，打开弹窗时的
