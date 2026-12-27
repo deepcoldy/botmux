@@ -32,11 +32,12 @@ export function cjkToken(term: string): string {
   return 'x' + Array.from(term, point => point.codePointAt(0)!.toString(16).padStart(6, '0')).join('');
 }
 function shortTokens(text: string): string {
+  // SQLite LIKE stops at NUL, even when Bun exposes subsequent text; every
+  // token family must follow the same visible prefix as the LIKE predicates.
+  const visible = text.split('\u0000')[0];
   const tokens: string[] = [];
   let previous = '';
-  for (const point of text) {
-    // SQLite LIKE stops at NUL, even when Bun exposes subsequent text.
-    if (point === '\u0000') break;
+  for (const point of visible) {
     if (CJK_POINT.test(point)) {
       if (previous) tokens.push(cjkToken(previous + point));
       previous = point;
@@ -47,7 +48,7 @@ function shortTokens(text: string): string {
   }
   if (previous) tokens.push(cjkToken(previous));
   const words = new Set<string>();
-  for (const match of text.matchAll(/[A-Za-z0-9_]+/g)) {
+  for (const match of visible.matchAll(/[A-Za-z0-9_]+/g)) {
     if (/^[A-Za-z0-9]{1,2}$/.test(match[0])) words.add('w' + match[0].toLowerCase());
   }
   return [...tokens, ...words].join(' ');

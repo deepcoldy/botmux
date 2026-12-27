@@ -647,6 +647,23 @@ describe('short-word index and v6 migration', () => {
     } finally { db.close(); }
   });
 
+  it('does not index ASCII words after the NUL byte that stops LIKE matching', async () => {
+    jsonl('queues/om_nul.jsonl', [
+      inbound('om_after_nul', 'zzz\u0000AI'),
+      inbound('om_before_nul', 'AI\u0000zzz'),
+    ]);
+    await syncTopicIndex(dataDir);
+    const db = openTopicIndex(dataDir, { readOnly: true });
+    try {
+      const ids = z.array(z.object({ id: z.number(), message_id: z.string() }))
+        .parse(db.prepare('SELECT id,message_id FROM docs ORDER BY id').all());
+      const wai = db.prepare('SELECT rowid AS id FROM docs_short WHERE docs_short MATCH ? ORDER BY rowid').all('wai');
+      const before = ids.find(row => row.message_id === 'om_before_nul')!;
+      expect(wai.map(row => row.id)).toEqual([before.id]);
+    } finally { db.close(); }
+    expect(searchTopics(dataDir, { query: 'AI' }).results.flatMap(result => result.hits.items.map(hit => hit.messageId))).toEqual(['om_before_nul']);
+  });
+
   it('removes originally indexed tokens by rowid after tokenizer changes, including edits and deletes', async () => {
     const path = jsonl('queues/om_short.jsonl', [inbound('om_short', '旧词 AI')]);
     await syncTopicIndex(dataDir);
