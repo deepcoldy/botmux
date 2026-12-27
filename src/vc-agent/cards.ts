@@ -112,8 +112,85 @@ export interface VcMeetingListenerRejoinCardInput {
   error?: string;
 }
 
-function escapeMd(text: string | undefined): string {
-  return String(text ?? '')
+const MAX_MEETING_TOPIC_CHARS = 200;
+const MAX_MEETING_ID_CHARS = 128;
+const MAX_MEETING_NO_CHARS = 64;
+const MAX_AGENT_LABEL_CHARS = 120;
+const MAX_ERROR_CHARS = 400;
+const MAX_REASON_CHARS = 400;
+const MAX_CONTENT_CHARS = 2_000;
+const MAX_CONTENT_ITEMS = 20;
+const MAX_CONTENT_ITEM_CHARS = 400;
+const MAX_LEGACY_CANDIDATES = 50;
+const MAX_CONSUMER_PROFILES = 40;
+const MAX_CARD_JSON_BYTES = 28_000;
+const MIN_SYNC_INTERVAL_MS = 1_000;
+const MAX_SYNC_INTERVAL_MS = 3_600_000;
+const PRESET_SYNC_INTERVAL_MS = new Set([15_000, 30_000, 60_000, 90_000]);
+const REDACTED_PLACEHOLDER = '[REDACTED]';
+const MISSING_BINDING_NOTICE = '**提示**：绑定上下文缺失，已隐藏操作按钮。';
+
+function asSafeString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function asSafeArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+function stripLoneSurrogates(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text[i] + text[i + 1];
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    out += text[i];
+  }
+  return out;
+}
+
+function stripUnsafeControls(text: string, opts?: { singleLine?: boolean }): string {
+  let clean = stripLoneSurrogates(text)
+    // Remove ASCII C0/C1 controls (except \t \n \r) and Unicode BiDi controls.
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
+  if (opts?.singleLine) {
+    clean = clean.replace(/[\r\n\t\u2028\u2029]+/g, ' ');
+  } else {
+    clean = clean.replace(/\r\n?/g, '\n').replace(/[\u2028\u2029]/g, '\n');
+  }
+  return clean;
+}
+
+function defangUrls(text: string): string {
+  return text
+    .replace(/\b(https?|lark|feishu|ftp|ftps|ws|wss|file|mailto|tel|ssh|git):\/\//gi, '$1[:]//')
+    .replace(/\b(javascript|vbscript|data|file|blob|about):/gi, '$1[:]');
+}
+
+function escapeMdLineBlocks(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => line
+      // ATX heading at line start
+      .replace(/^([ \t]{0,3})(#{1,6})(?=\s|$)/, '$1\\$2')
+      // Thematic break / setext underline (---, ===, - - -)
+      .replace(/^([ \t]{0,3})([-=])(?=[ \t]*(?:\2[ \t]*){2,}$)/, '$1\\$2')
+      // Unordered list markers (- / +) at line start (does not touch mid-word hyphens)
+      .replace(/^([ \t]{0,3})([-+])(?=[ \t]+|$)/, '$1\\$2')
+      // Ordered list markers (1. / 1)) at line start
+      .replace(/^([ \t]{0,3})(\d{1,9})([.)])(?=[ \t]+)/, '$1$2\\$3'))
+    .join('\n');
+}
+
+function escapeMd(text: string | undefined, opts?: { singleLine?: boolean }): string {
+  const escaped = stripUnsafeControls(asSafeString(text), opts)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -124,24 +201,269 @@ function escapeMd(text: string | undefined): string {
     .replace(/\[/g, '\\[')
     .replace(/\]/g, '\\]')
     .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)');
+    .replace(/\)/g, '\\)')
+    .replace(/~/g, '\\~')
+    .replace(/\|/g, '\\|');
+  return defangUrls(escapeMdLineBlocks(escaped));
 }
 
-function meetingTitle(meeting: VcMeetingRef): string {
-  return meeting.topic?.trim() || meeting.meetingNo || meeting.id || '飞书会议';
+function escapeMdPreservingRedacted(text: string, opts?: { singleLine?: boolean }): string {
+  if (!text.includes(REDACTED_PLACEHOLDER)) {
+    return escapeMd(text, opts);
+  }
+  return text
+    .split(REDACTED_PLACEHOLDER)
+    .map(part => escapeMd(part, opts))
+    .join(REDACTED_PLACEHOLDER);
 }
 
-function baseLines(input: VcMeetingConfirmCardInput): string[] {
+function formatInlineCode(raw: unknown, maxLen?: number): string {
+  let clean = stripUnsafeControls(asSafeString(raw), { singleLine: true });
+  if (typeof maxLen === 'number') {
+    clean = truncateCardText(clean, maxLen);
+  }
+  clean = defangUrls(clean)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  let maxRun = 0;
+  let run = 0;
+  for (let i = 0; i < clean.length; i++) {
+    if (clean.charCodeAt(i) === 96) {
+      run += 1;
+      if (run > maxRun) maxRun = run;
+    } else {
+      run = 0;
+    }
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const needsPad = clean.startsWith('`')
+    || clean.endsWith('`')
+    || (clean.startsWith(' ') && clean.endsWith(' ') && clean.trim().length > 0);
+  return needsPad ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`;
+}
+
+function sanitizePlainText(value: unknown, maxLen?: number): string {
+  const clean = stripUnsafeControls(asSafeString(value), { singleLine: true });
+  return typeof maxLen === 'number' ? truncateCardText(clean, maxLen) : clean;
+}
+
+function redactPemPrivateKeys(text: string): string {
+  const startMarker = '-----BEGIN ';
+  const keySuffix = 'PRIVATE KEY-----';
+  let result = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const startIdx = text.indexOf(startMarker, cursor);
+    if (startIdx === -1) {
+      result += text.slice(cursor);
+      break;
+    }
+    const headerEnd = text.indexOf('-----', startIdx + startMarker.length);
+    if (headerEnd === -1 || headerEnd - startIdx > 80) {
+      result += text.slice(cursor, startIdx + startMarker.length);
+      cursor = startIdx + startMarker.length;
+      continue;
+    }
+    const header = text.slice(startIdx, headerEnd + 5);
+    if (!header.endsWith(keySuffix)) {
+      result += text.slice(cursor, headerEnd + 5);
+      cursor = headerEnd + 5;
+      continue;
+    }
+    result += text.slice(cursor, startIdx) + REDACTED_PLACEHOLDER;
+    const endMarker = header.replace('-----BEGIN ', '-----END ');
+    const endIdx = text.indexOf(endMarker, headerEnd + 5);
+    if (endIdx !== -1) {
+      cursor = endIdx + endMarker.length;
+      continue;
+    }
+    // Truncated PEM without END marker: consume contiguous base64/whitespace body lines.
+    let scan = headerEnd + 5;
+    while (scan < text.length) {
+      const nl = text.indexOf('\n', scan);
+      const lineEnd = nl === -1 ? text.length : nl;
+      const line = text.slice(scan, lineEnd).trim();
+      if (line.length > 0 && !/^[A-Za-z0-9+/=]{16,}$/.test(line)) {
+        break;
+      }
+      scan = nl === -1 ? text.length : nl + 1;
+    }
+    cursor = scan;
+  }
+  return result;
+}
+
+function redactCardSecrets(text: string): string {
+  if (!text) return '';
+  let out = redactPemPrivateKeys(text);
+  // HTTP Cookie / Set-Cookie headers
+  out = out.replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, `$1: ${REDACTED_PLACEHOLDER}`);
+  // Authorization / Proxy-Authorization / X-Api-Key headers
+  out = out.replace(
+    /\b((?:proxy-)?authorization|x-api-key)\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?[^\s,;'"`<>]+/gi,
+    `$1: ${REDACTED_PLACEHOLDER}`,
+  );
+  // Standalone Bearer / Basic credentials
+  out = out.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED_PLACEHOLDER}`);
+  // Embedded URL credentials (scheme://user:pass@host)
+  out = out.replace(
+    /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s/@:]+):([^\s/@]+)@/gi,
+    `$1${REDACTED_PLACEHOLDER}@`,
+  );
+  // Sensitive URL query parameters
+  out = out.replace(
+    /([?&](?:access_token|refresh_token|id_token|token|secret|app_secret|client_secret|api_key|apikey|password|passwd|pwd|sig|signature|auth|credential|session_key)=)[^&\s#'"<>)]+/gi,
+    `$1${REDACTED_PLACEHOLDER}`,
+  );
+  // JSON-shaped sensitive fields
+  out = out.replace(
+    /((["'])(?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|cookie|authorization)\2\s*:\s*(["']))[^"'\r\n]+(\3)/gi,
+    `$1${REDACTED_PLACEHOLDER}$4`,
+  );
+  // Key-value sensitive fields (k=v / k: v)
+  out = out.replace(
+    /\b((?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key)\s*[=:]\s*)[^\s,;'"`<>)\]}]+/gi,
+    `$1${REDACTED_PLACEHOLDER}`,
+  );
+  // Feishu tenant/user access tokens (t-... / u-...)
+  out = out.replace(/\b(?:t|u)-[A-Za-z0-9._-]{16,}\b/g, REDACTED_PLACEHOLDER);
+  // Common API keys & JWTs
+  out = out.replace(
+    /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g,
+    REDACTED_PLACEHOLDER,
+  );
+  return out;
+}
+
+function formatCardError(raw: unknown, opts?: { singleLine?: boolean; maxLen?: number }): string {
+  const clean = stripUnsafeControls(asSafeString(raw), { singleLine: opts?.singleLine });
+  const redacted = redactCardSecrets(clean);
+  const bounded = truncateCardText(redacted, opts?.maxLen ?? MAX_ERROR_CHARS);
+  return escapeMdPreservingRedacted(bounded, { singleLine: opts?.singleLine });
+}
+
+function hasValidBindingId(value: unknown): boolean {
+  return typeof value === 'string' && stripUnsafeControls(value, { singleLine: true }).trim().length > 0;
+}
+
+function normalizeMeetingRef(meeting: unknown): VcMeetingRef {
+  if (!meeting || typeof meeting !== 'object') {
+    return { id: '' };
+  }
+  const ref = meeting as Record<string, unknown>;
+  const id = asSafeString(ref.id);
+  const meetingNo = asSafeString(ref.meetingNo);
+  const topic = asSafeString(ref.topic);
+  return {
+    id,
+    ...(meetingNo ? { meetingNo } : {}),
+    ...(topic ? { topic } : {}),
+  };
+}
+
+function meetingTitle(meeting: VcMeetingRef | null | undefined): string {
+  const ref = normalizeMeetingRef(meeting);
+  const topic = stripUnsafeControls(asSafeString(ref.topic), { singleLine: true }).trim();
+  if (topic) return topic;
+  const meetingNo = stripUnsafeControls(asSafeString(ref.meetingNo), { singleLine: true }).trim();
+  if (meetingNo) return meetingNo;
+  const id = stripUnsafeControls(asSafeString(ref.id), { singleLine: true }).trim();
+  if (id) return id;
+  return '飞书会议';
+}
+
+function baseLines(meetingInput: VcMeetingRef | null | undefined): string[] {
+  const meeting = normalizeMeetingRef(meetingInput);
   const lines = [
-    `**会议**：${escapeMd(meetingTitle(input.meeting))}`,
+    `**会议**：${escapeMd(truncateCardText(meetingTitle(meeting), MAX_MEETING_TOPIC_CHARS), { singleLine: true })}`,
   ];
-  if (input.meeting.meetingNo) lines.push(`**会议号**：${escapeMd(input.meeting.meetingNo)}`);
-  if (input.meeting.id) lines.push(`**meeting.id**：\`${escapeMd(input.meeting.id)}\``);
+  const meetingNo = stripUnsafeControls(asSafeString(meeting.meetingNo), { singleLine: true }).trim();
+  if (meetingNo) {
+    lines.push(`**会议号**：${escapeMd(truncateCardText(meetingNo, MAX_MEETING_NO_CHARS), { singleLine: true })}`);
+  }
+  const meetingId = stripUnsafeControls(asSafeString(meeting.id), { singleLine: true }).trim();
+  if (meetingId) {
+    lines.push(`**meeting.id**：${formatInlineCode(meetingId, MAX_MEETING_ID_CHARS)}`);
+  }
   return lines;
 }
 
-function statusBody(input: VcMeetingConfirmCardInput): { template: string; title: string; body: string } {
-  const lines = baseLines(input);
+function collectMarkdownElements(
+  node: unknown,
+  out: Array<{ el: Record<string, unknown>; priority: number }>,
+  inCollapsible = false,
+): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectMarkdownElements(item, out, inCollapsible);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  const nextCollapsible = inCollapsible || obj.tag === 'collapsible_panel';
+  if (obj.tag === 'markdown' && typeof obj.content === 'string') {
+    out.push({ el: obj, priority: nextCollapsible ? 0 : 1 });
+  }
+  if (Array.isArray(obj.elements)) collectMarkdownElements(obj.elements, out, nextCollapsible);
+  if (Array.isArray(obj.columns)) collectMarkdownElements(obj.columns, out, nextCollapsible);
+  if (obj.body && typeof obj.body === 'object') collectMarkdownElements(obj.body, out, nextCollapsible);
+}
+
+function serializeCardWithBudget(card: Record<string, unknown>, maxBytes = MAX_CARD_JSON_BYTES): string {
+  let json = JSON.stringify(card);
+  if (Buffer.byteLength(json, 'utf8') <= maxBytes) return json;
+
+  const mdNodes: Array<{ el: Record<string, unknown>; priority: number }> = [];
+  collectMarkdownElements(card, mdNodes);
+  // Shrink collapsible panel details first (priority 0), then main body markdown (priority 1).
+  mdNodes.sort((a, b) => a.priority - b.priority || (b.el.content as string).length - (a.el.content as string).length);
+
+  const suffix = '\n…（内容过长，已截断）';
+  for (const { el } of mdNodes) {
+    let overBytes = Buffer.byteLength(json, 'utf8') - maxBytes;
+    if (overBytes <= 0) break;
+    const current = el.content as string;
+    const minKeep = 64;
+    if (current.length <= minKeep) continue;
+    // Conservatively shrink in UTF-16 code units until byte budget fits or hits floor.
+    let targetLen = Math.max(minKeep, current.length - overBytes - suffix.length);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      el.content = `${truncateCardText(current, targetLen)}${suffix}`;
+      json = JSON.stringify(card);
+      overBytes = Buffer.byteLength(json, 'utf8') - maxBytes;
+      if (overBytes <= 0 || targetLen <= minKeep) break;
+      targetLen = Math.max(minKeep, Math.floor(targetLen * 0.6));
+    }
+  }
+
+  // If still over budget (e.g. oversized structural elements), trim non-critical trailing body elements.
+  if (Buffer.byteLength(json, 'utf8') > maxBytes) {
+    const bodyElements = (card.body && typeof card.body === 'object'
+      ? (card.body as Record<string, unknown>).elements
+      : card.elements) as unknown;
+    if (Array.isArray(bodyElements)) {
+      while (bodyElements.length > 1 && Buffer.byteLength(json, 'utf8') > maxBytes) {
+        bodyElements.pop();
+        json = JSON.stringify(card);
+      }
+      if (Buffer.byteLength(json, 'utf8') > maxBytes && bodyElements[0] && typeof bodyElements[0] === 'object') {
+        const first = bodyElements[0] as Record<string, unknown>;
+        if (first.tag === 'markdown' && typeof first.content === 'string') {
+          first.content = `${truncateCardText(first.content, 512)}${suffix}`;
+          json = JSON.stringify(card);
+        }
+      }
+    }
+  }
+
+  return json;
+}
+
+function statusBody(
+  input: VcMeetingConfirmCardInput,
+  missingBinding: boolean,
+): { template: string; title: string; body: string } {
+  const lines = baseLines(input.meeting);
   if (input.status === 'pending') {
     return {
       template: 'blue',
@@ -150,10 +472,12 @@ function statusBody(input: VcMeetingConfirmCardInput): { template: string; title
         '收到一个会议邀请。是否让 bot 入会并创建/使用监听群同步会中消息？',
         '',
         ...lines,
+        ...(missingBinding ? [MISSING_BINDING_NOTICE] : []),
       ].join('\n'),
     };
   }
   if (input.status === 'started') {
+    const listenerChatId = stripUnsafeControls(asSafeString(input.listenerChatId), { singleLine: true }).trim();
     return {
       template: 'green',
       title: '会议监听已开始',
@@ -161,7 +485,7 @@ function statusBody(input: VcMeetingConfirmCardInput): { template: string; title
         'bot 已入会，监听群同步已开启。',
         '',
         ...lines,
-        ...(input.listenerChatId ? [`**监听群**：\`${escapeMd(input.listenerChatId)}\``] : []),
+        ...(listenerChatId ? [`**监听群**：${formatInlineCode(listenerChatId, MAX_MEETING_ID_CHARS)}`] : []),
       ].join('\n'),
     };
   }
@@ -179,11 +503,12 @@ function statusBody(input: VcMeetingConfirmCardInput): { template: string; title
       body: ['会议邀请已过期或会议已结束，未执行入会。', '', ...lines].join('\n'),
     };
   }
+  const errorText = formatCardError(input.error);
   return {
     template: 'red',
     title: '会议监听启动失败',
     body: [
-      input.error ? `失败原因：${escapeMd(input.error)}` : '启动失败，请查看 daemon 日志。',
+      errorText ? `失败原因：${errorText}` : '启动失败，请查看 daemon 日志。',
       '',
       ...lines,
     ].join('\n'),
@@ -191,8 +516,14 @@ function statusBody(input: VcMeetingConfirmCardInput): { template: string; title
 }
 
 export function buildVcMeetingConfirmCard(input: VcMeetingConfirmCardInput): string {
-  const { template, title, body } = statusBody(input);
-  const actions = input.status === 'pending'
+  const meeting = normalizeMeetingRef(input.meeting);
+  const canRenderActions = input.status === 'pending'
+    && hasValidBindingId(meeting.id)
+    && hasValidBindingId(input.nonce)
+    && hasValidBindingId(input.targetOpenId);
+  const missingBinding = input.status === 'pending' && !canRenderActions;
+  const { template, title, body } = statusBody(input, missingBinding);
+  const actions = canRenderActions
     ? [
         {
           tag: 'button',
@@ -200,10 +531,10 @@ export function buildVcMeetingConfirmCard(input: VcMeetingConfirmCardInput): str
           type: 'primary',
           value: {
             action: 'vc_meeting_confirm',
-            meeting_id: input.meeting.id,
-            meeting_no: input.meeting.meetingNo ?? '',
-            target_open_id: input.targetOpenId,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            meeting_no: meeting.meetingNo ?? '',
+            target_open_id: asSafeString(input.targetOpenId),
+            nonce: asSafeString(input.nonce),
           },
         },
         {
@@ -212,9 +543,9 @@ export function buildVcMeetingConfirmCard(input: VcMeetingConfirmCardInput): str
           type: 'default',
           value: {
             action: 'vc_meeting_decline',
-            meeting_id: input.meeting.id,
-            target_open_id: input.targetOpenId,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            target_open_id: asSafeString(input.targetOpenId),
+            nonce: asSafeString(input.nonce),
           },
         },
       ]
@@ -230,13 +561,24 @@ export function buildVcMeetingConfirmCard(input: VcMeetingConfirmCardInput): str
       ...(actions.length ? [{ tag: 'action', actions }] : []),
     ],
   };
-  return JSON.stringify(card);
+  return serializeCardWithBudget(card);
+}
+
+function formatMemberEpoch(epoch: unknown): string {
+  return typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0
+    ? String(epoch)
+    : '未知';
 }
 
 export function buildVcMeetingConsumerRecoveryCard(
   input: VcMeetingConsumerRecoveryCardInput,
 ): string {
+  const meeting = normalizeMeetingRef(input.meeting);
   const pending = input.status === 'pending';
+  const canRenderActions = pending
+    && hasValidBindingId(meeting.id)
+    && hasValidBindingId(input.nonce);
+  const missingBinding = pending && !canRenderActions;
   const title = pending
     ? '会议 agent 恢复需要处理'
     : input.status === 'recovered'
@@ -245,19 +587,25 @@ export function buildVcMeetingConsumerRecoveryCard(
         ? '会议 agent 已从当前时点继续'
         : '会议 agent 恢复失败';
   const template = pending ? 'orange' : input.status === 'failed' ? 'red' : 'green';
+  const memberId = stripUnsafeControls(asSafeString(input.memberId), { singleLine: true }).trim();
+  const memberLabel = stripUnsafeControls(asSafeString(input.memberLabel), { singleLine: true }).trim();
+  const missingKey = stripUnsafeControls(asSafeString(input.missingItemVersionKey), { singleLine: true }).trim();
+  const errorText = formatCardError(input.error);
+  const meetingDisplay = escapeMd(truncateCardText(meetingTitle(meeting), MAX_MEETING_TOPIC_CHARS), { singleLine: true });
   const body = pending
     ? [
         'daemon 重启后无法从事件源恢复一个已冻结投递的正文。旧流保持隔离，不会静默跳过。',
         '',
-        `**会议**：${escapeMd(meetingTitle(input.meeting))}`,
-        `**member epoch**：${input.memberEpoch}`,
-        ...(input.memberLabel || input.memberId
-          ? [`**profile member**：${escapeMd(input.memberLabel ?? input.memberId)}`]
+        `**会议**：${meetingDisplay}`,
+        `**member epoch**：${formatMemberEpoch(input.memberEpoch)}`,
+        ...(memberLabel || memberId
+          ? [`**profile member**：${escapeMd(truncateCardText(memberLabel || memberId, MAX_AGENT_LABEL_CHARS), { singleLine: true })}`]
           : []),
-        ...(input.missingItemVersionKey
-          ? [`**缺失版本**：\`${escapeMd(input.missingItemVersionKey)}\``]
+        ...(missingKey
+          ? [`**缺失版本**：${formatInlineCode(missingKey, MAX_MEETING_ID_CHARS)}`]
           : []),
-        ...(input.error ? [`**最近一次尝试**：${escapeMd(input.error)}`] : []),
+        ...(errorText ? [`**最近一次尝试**：${errorText}`] : []),
+        ...(missingBinding ? [MISSING_BINDING_NOTICE] : []),
         '',
         '可以再次尝试回补；若确认事件源已无法恢复，可隔离旧 epoch，并让同一 agent 从当前时点开启新 epoch。',
       ].join('\n')
@@ -266,20 +614,20 @@ export function buildVcMeetingConsumerRecoveryCard(
           ? '缺失正文已回补，原冻结投递将继续。'
           : input.status === 'abandoned'
             ? '旧投递流已隔离，新 epoch 从当前时点继续；缺失区间不会伪装成已处理。'
-            : `处理失败：${escapeMd(input.error ?? '请稍后重试')}`,
+            : `处理失败：${errorText || '请稍后重试'}`,
         '',
-        `**会议**：${escapeMd(meetingTitle(input.meeting))}`,
+        `**会议**：${meetingDisplay}`,
       ].join('\n');
-  const actions = pending ? [{
+  const actions = canRenderActions ? [{
     tag: 'button',
     text: { tag: 'plain_text', content: '再次回补' },
     type: 'primary',
     value: {
       action: 'vc_meeting_consumer_recovery',
       decision: 'retry',
-      meeting_id: input.meeting.id,
-      nonce: input.nonce,
-      ...(input.memberId ? { member_id: input.memberId } : {}),
+      meeting_id: meeting.id,
+      nonce: asSafeString(input.nonce),
+      ...(memberId ? { member_id: memberId } : {}),
     },
   }, {
     tag: 'button',
@@ -288,12 +636,12 @@ export function buildVcMeetingConsumerRecoveryCard(
     value: {
       action: 'vc_meeting_consumer_recovery',
       decision: 'abandon_from_now',
-      meeting_id: input.meeting.id,
-      nonce: input.nonce,
-      ...(input.memberId ? { member_id: input.memberId } : {}),
+      meeting_id: meeting.id,
+      nonce: asSafeString(input.nonce),
+      ...(memberId ? { member_id: memberId } : {}),
     },
   }] : [];
-  return JSON.stringify({
+  return serializeCardWithBudget({
     config: { wide_screen_mode: true },
     header: { title: { tag: 'plain_text', content: title }, template },
     elements: [
@@ -306,39 +654,57 @@ export function buildVcMeetingConsumerRecoveryCard(
 export function buildVcMeetingListenerRejoinCard(
   input: VcMeetingListenerRejoinCardInput,
 ): string {
-  const retryable = input.status === 'pending' || input.status === 'failed';
-  const title = input.status === 'rejoined'
-    ? '会议监听已恢复'
-    : input.status === 'expired'
-      ? '会议重新加入已失效'
-      : input.status === 'failed'
-        ? '重新加入会议失败'
-        : '会议监听已中断';
-  const template = input.status === 'rejoined'
-    ? 'green'
-    : input.status === 'expired'
-      ? 'grey'
-      : input.status === 'failed'
-        ? 'red'
-        : 'orange';
-  const body = input.status === 'rejoined'
-    ? '监听 bot 已重新入会，已有的监听群和会议 agent 状态已保留。'
-    : input.status === 'expired'
-      ? '会议已结束、监听状态已变更，或该卡片已被新卡片替代。'
-      : input.status === 'failed'
-        ? `重新入会失败：${escapeMd(input.error ?? '请稍后重试')}`
-        : '检测到监听 bot 被移出本场会议。为避免被踢后立即自动重入，需由本场授权人确认。';
-  const actions = retryable ? [{
+  const meeting = normalizeMeetingRef(input.meeting);
+  const status = input.status;
+  const knownStatus = status === 'pending'
+    || status === 'rejoined'
+    || status === 'expired'
+    || status === 'failed';
+  const retryable = status === 'pending' || status === 'failed';
+  const canRenderActions = retryable
+    && hasValidBindingId(meeting.id)
+    && hasValidBindingId(input.nonce);
+  const missingBinding = retryable && !canRenderActions;
+  const title = !knownStatus
+    ? '重新加入会议失败'
+    : status === 'rejoined'
+      ? '会议监听已恢复'
+      : status === 'expired'
+        ? '会议重新加入已失效'
+        : status === 'failed'
+          ? '重新加入会议失败'
+          : '会议监听已中断';
+  const template = !knownStatus
+    ? 'red'
+    : status === 'rejoined'
+      ? 'green'
+      : status === 'expired'
+        ? 'grey'
+        : status === 'failed'
+          ? 'red'
+          : 'orange';
+  const errorText = formatCardError(input.error);
+  const body = !knownStatus
+    ? '卡片状态异常，已禁用操作。'
+    : status === 'rejoined'
+      ? '监听 bot 已重新入会，已有的监听群和会议 agent 状态已保留。'
+      : status === 'expired'
+        ? '会议已结束、监听状态已变更，或该卡片已被新卡片替代。'
+        : status === 'failed'
+          ? `重新入会失败：${errorText || '请稍后重试'}`
+          : '检测到监听 bot 被移出本场会议。为避免被踢后立即自动重入，需由本场授权人确认。';
+  const actions = canRenderActions ? [{
     tag: 'button',
     text: { tag: 'plain_text', content: '重新加入会议' },
     type: 'primary',
     value: {
       action: 'vc_meeting_listener_rejoin',
-      meeting_id: input.meeting.id,
-      nonce: input.nonce,
+      meeting_id: meeting.id,
+      nonce: asSafeString(input.nonce),
     },
   }] : [];
-  return JSON.stringify({
+  const meetingNo = stripUnsafeControls(asSafeString(meeting.meetingNo), { singleLine: true }).trim();
+  return serializeCardWithBudget({
     config: { wide_screen_mode: true },
     header: { title: { tag: 'plain_text', content: title }, template },
     elements: [
@@ -347,8 +713,9 @@ export function buildVcMeetingListenerRejoinCard(
         content: [
           body,
           '',
-          `**会议**：${escapeMd(meetingTitle(input.meeting))}`,
-          ...(input.meeting.meetingNo ? [`**会议号**：${escapeMd(input.meeting.meetingNo)}`] : []),
+          `**会议**：${escapeMd(truncateCardText(meetingTitle(meeting), MAX_MEETING_TOPIC_CHARS), { singleLine: true })}`,
+          ...(meetingNo ? [`**会议号**：${escapeMd(truncateCardText(meetingNo, MAX_MEETING_NO_CHARS), { singleLine: true })}`] : []),
+          ...(missingBinding ? [MISSING_BINDING_NOTICE] : []),
         ].join('\n'),
       },
       ...(actions.length > 0 ? [{ tag: 'action', actions }] : []),
@@ -357,11 +724,60 @@ export function buildVcMeetingListenerRejoinCard(
 }
 
 function consumerCandidateLabel(candidate: VcMeetingConsumerAgentConfig): string {
-  return candidate.label?.trim() || candidate.larkAppId;
+  const label = stripUnsafeControls(asSafeString(candidate?.label), { singleLine: true }).trim();
+  return label || stripUnsafeControls(asSafeString(candidate?.larkAppId), { singleLine: true }).trim();
 }
 
 function consumerCandidateOptionLabel(candidate: VcMeetingConsumerAgentConfig): string {
-  return consumerCandidateLabel(candidate).slice(0, 60);
+  return sanitizePlainText(consumerCandidateLabel(candidate), 60);
+}
+
+function normalizeCandidates(raw: unknown): VcMeetingConsumerAgentConfig[] {
+  const result: VcMeetingConsumerAgentConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of asSafeArray<unknown>(raw)) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Record<string, unknown>;
+    const larkAppId = asSafeString(candidate.larkAppId).trim();
+    if (!larkAppId || seen.has(larkAppId)) continue;
+    seen.add(larkAppId);
+    const label = asSafeString(candidate.label);
+    result.push({
+      ...(candidate as unknown as VcMeetingConsumerAgentConfig),
+      larkAppId,
+      ...(label ? { label } : {}),
+    });
+  }
+  return result;
+}
+
+function normalizeProfiles(raw: unknown): VcMeetingConsumerProfileCardItem[] {
+  const result: VcMeetingConsumerProfileCardItem[] = [];
+  const seen = new Set<string>();
+  for (const item of asSafeArray<unknown>(raw)) {
+    if (!item || typeof item !== 'object') continue;
+    const profile = item as Record<string, unknown>;
+    const id = asSafeString(profile.id).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const agentAppId = asSafeString(profile.agentAppId).trim() || id;
+    const role = asSafeString(profile.role).trim() || id;
+    const label = asSafeString(profile.label);
+    const agentLabel = asSafeString(profile.agentLabel);
+    const activationError = asSafeString(profile.activationError);
+    const retirementError = asSafeString(profile.retirementError);
+    result.push({
+      ...(profile as unknown as VcMeetingConsumerProfileCardItem),
+      id,
+      agentAppId,
+      role,
+      ...(label ? { label } : {}),
+      ...(agentLabel ? { agentLabel } : {}),
+      ...(activationError ? { activationError } : {}),
+      ...(retirementError ? { retirementError } : {}),
+    });
+  }
+  return result;
 }
 
 function isProfileConsumerCard(
@@ -371,25 +787,36 @@ function isProfileConsumerCard(
 }
 
 function consumerProfileLabel(profile: VcMeetingConsumerProfileCardItem): string {
-  return profile.label?.trim() || profile.id;
+  const label = stripUnsafeControls(asSafeString(profile?.label), { singleLine: true }).trim();
+  return label || stripUnsafeControls(asSafeString(profile?.id), { singleLine: true }).trim();
 }
 
 function consumerProfileResponseModeLabel(profile: VcMeetingConsumerProfileCardItem): string {
-  return profile.responseMode === 'silent' ? '静默' : '监听群回复';
+  return profile?.responseMode === 'silent' ? '静默' : '监听群回复';
 }
 
 function consumerProfileListenerPlacementLabel(profile: VcMeetingConsumerProfileCardItem): string {
-  const placement = profile.listenerDelivery?.placement ?? 'auto';
+  const delivery = profile?.listenerDelivery && typeof profile.listenerDelivery === 'object'
+    ? profile.listenerDelivery
+    : undefined;
+  const placement = delivery?.placement ?? 'auto';
   if (placement === 'chat') return '群消息';
   if (placement === 'topic') return '固定话题';
   return '自动兼容';
 }
 
 function consumerProfileSinkLabel(profile: VcMeetingConsumerProfileCardItem): string {
-  const labels = (profile.ownedSinks ?? []).map((sink) => {
-    if (sink === 'meeting_text') return '会中文字';
-    return '会议语音';
-  });
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const sink of asSafeArray<unknown>(profile?.ownedSinks)) {
+    let label: string | undefined;
+    if (sink === 'meeting_text') label = '会中文字';
+    else if (sink === 'meeting_voice') label = '会议语音';
+    if (label && !seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+  }
   return labels.length > 0 ? labels.join('、') : '无';
 }
 
@@ -397,11 +824,13 @@ function consumerProfileActivationLabel(profile: VcMeetingConsumerProfileCardIte
   if (profile.activationStatus === 'activating') return '启用中';
   if (profile.activationStatus === 'active') return '已启用';
   if (profile.activationStatus === 'failed') {
-    const activation = profile.activationError?.trim();
+    const activationRaw = stripUnsafeControls(asSafeString(profile.activationError), { singleLine: true }).trim();
+    const activation = activationRaw ? truncateCardText(redactCardSecrets(activationRaw), MAX_ERROR_CHARS) : '';
     if (profile.removalPending) {
       // The retirement failure is why the entry stays non-deliverable; keep the
       // original activation cause in the same line so neither is truncated away.
-      const retirement = profile.retirementError?.trim();
+      const retirementRaw = stripUnsafeControls(asSafeString(profile.retirementError), { singleLine: true }).trim();
+      const retirement = retirementRaw ? truncateCardText(redactCardSecrets(retirementRaw), MAX_ERROR_CHARS) : '';
       const head = retirement ? `停用退役未完成：${retirement}` : '停用退役未完成';
       return activation ? `${head}；原启用原因：${activation}` : head;
     }
@@ -413,31 +842,52 @@ function consumerProfileActivationLabel(profile: VcMeetingConsumerProfileCardIte
 }
 
 function consumerProfileNames(
-  input: VcMeetingProfileConsumerCardInput,
-  profileIds: readonly string[],
+  profiles: readonly VcMeetingConsumerProfileCardItem[],
+  profileIds: unknown,
 ): string[] {
-  const byId = new Map(input.profiles.map(profile => [profile.id, profile] as const));
-  return profileIds.map(id => consumerProfileLabel(byId.get(id) ?? {
-    id,
-    agentAppId: id,
-    role: id,
-    responseMode: 'silent',
-    capabilities: [],
-  }));
+  const byId = new Map(profiles.map(profile => [profile.id, profile] as const));
+  const result: string[] = [];
+  for (const rawId of asSafeArray<unknown>(profileIds)) {
+    const id = asSafeString(rawId).trim();
+    if (!id) continue;
+    result.push(consumerProfileLabel(byId.get(id) ?? {
+      id,
+      agentAppId: id,
+      role: id,
+      responseMode: 'silent',
+      capabilities: [],
+    }));
+  }
+  return result;
 }
 
-function consumerProfileDefaultLabel(input: VcMeetingProfileConsumerCardInput): string {
+function consumerProfileDefaultLabel(
+  input: VcMeetingProfileConsumerCardInput,
+  profiles: readonly VcMeetingConsumerProfileCardItem[],
+): string {
   if (input.defaultMode === 'listenOnly') return '只监听消息';
-  const names = consumerProfileNames(input, input.defaultConsumerIds ?? []);
+  const names = consumerProfileNames(profiles, input.defaultConsumerIds);
   return names.length > 0 ? names.join('、') : '未配置默认 profile';
 }
 
 function consumerProfileAgentLabel(profile: VcMeetingConsumerProfileCardItem): string {
-  return profile.agentLabel?.trim() || profile.agentAppId;
+  const agentLabel = stripUnsafeControls(asSafeString(profile?.agentLabel), { singleLine: true }).trim();
+  return agentLabel || stripUnsafeControls(asSafeString(profile?.agentAppId), { singleLine: true }).trim();
 }
 
 function truncateCardText(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, Math.max(1, max - 1))}…` : text;
+  const clean = stripLoneSurrogates(asSafeString(text));
+  if (max <= 0) return '';
+  if (clean.length <= max) return clean;
+  if (max === 1) return '…';
+  let cut = max - 1;
+  if (cut > 0) {
+    const prevCode = clean.charCodeAt(cut - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return `${clean.slice(0, cut)}…`;
 }
 
 /**
@@ -448,20 +898,27 @@ function consumerProfileToggleText(
   profile: VcMeetingConsumerProfileCardItem,
   isSelected: boolean,
 ): string {
-  const name = truncateCardText(consumerProfileLabel(profile), 30);
-  const agent = truncateCardText(consumerProfileAgentLabel(profile), 22);
+  const name = sanitizePlainText(consumerProfileLabel(profile), 30);
+  const agent = sanitizePlainText(consumerProfileAgentLabel(profile), 22);
   return `${isSelected ? '☑' : '☐'} ${name} · ${agent}`;
 }
 
-function consumerProfileDetailMarkdown(profiles: readonly VcMeetingConsumerProfileCardItem[]): string {
-  return profiles.map((profile) => {
+function consumerProfileDetailMarkdown(
+  profiles: readonly VcMeetingConsumerProfileCardItem[],
+  omittedCount = 0,
+): string {
+  const lines = profiles.map((profile) => {
     const activation = consumerProfileActivationLabel(profile);
     return [
-      `**${escapeMd(consumerProfileLabel(profile))}**（profile: \`${escapeMd(profile.id)}\`）`,
-      `agent：${escapeMd(consumerProfileAgentLabel(profile))} · 角色：\`${escapeMd(profile.role)}\` · 回复：${escapeMd(consumerProfileResponseModeLabel(profile))} · 群内形式：${escapeMd(consumerProfileListenerPlacementLabel(profile))} · 受管输出：${escapeMd(consumerProfileSinkLabel(profile))}`,
-      ...(activation ? [`状态：${escapeMd(activation)}`] : []),
+      `**${escapeMd(truncateCardText(consumerProfileLabel(profile), MAX_AGENT_LABEL_CHARS), { singleLine: true })}**（profile: ${formatInlineCode(profile.id, MAX_MEETING_ID_CHARS)}）`,
+      `agent：${escapeMd(truncateCardText(consumerProfileAgentLabel(profile), MAX_AGENT_LABEL_CHARS), { singleLine: true })} · 角色：${formatInlineCode(profile.role, MAX_MEETING_ID_CHARS)} · 回复：${escapeMd(consumerProfileResponseModeLabel(profile))} · 群内形式：${escapeMd(consumerProfileListenerPlacementLabel(profile))} · 受管输出：${escapeMd(consumerProfileSinkLabel(profile))}`,
+      ...(activation ? [`状态：${escapeMdPreservingRedacted(activation, { singleLine: true })}`] : []),
     ].join('\n');
-  }).join('\n');
+  });
+  if (omittedCount > 0) {
+    lines.push(`… 其余 ${omittedCount} 个 profile 已省略`);
+  }
+  return lines.join('\n');
 }
 
 /** 每行最多 2 个 toggle，避免自定义预设名在手机端被截断。 */
@@ -485,19 +942,27 @@ function consumerToggleGrid(buttons: Record<string, unknown>[]): Record<string, 
 
 function consumerProfileDisplayElements(
   input: VcMeetingProfileConsumerCardInput,
+  meeting: VcMeetingRef,
+  allProfiles: readonly VcMeetingConsumerProfileCardItem[],
+  canRenderInteractive: boolean,
 ): Record<string, unknown>[] {
-  if (input.status !== 'pending') {
-    return input.profiles.length > 0
-      ? [{ tag: 'markdown', content: consumerProfileDetailMarkdown(input.profiles) }]
+  const visibleProfiles = allProfiles.slice(0, MAX_CONSUMER_PROFILES);
+  const omittedCount = Math.max(0, allProfiles.length - visibleProfiles.length);
+  if (input.status !== 'pending' || !canRenderInteractive) {
+    return visibleProfiles.length > 0
+      ? [{ tag: 'markdown', content: consumerProfileDetailMarkdown(visibleProfiles, omittedCount) }]
       : [];
   }
-  const stagedIds = input.stagedSelectedProfileIds ?? input.selectedProfileIds ?? [];
+  const hasExplicitStaged = Array.isArray(input.stagedSelectedProfileIds);
+  const stagedIds = hasExplicitStaged
+    ? asSafeArray<unknown>(input.stagedSelectedProfileIds).map(asSafeString).filter(Boolean)
+    : asSafeArray<unknown>(input.selectedProfileIds).map(asSafeString).filter(Boolean);
   const selected = new Set(stagedIds);
   // “只监听”只在显式暂存空集合时高亮；默认 agents 且未操作时（staged 为
   // undefined、合并选择为空）绝不能误亮，否则超时实际会跑默认 agents。
-  const listenOnlySelected = input.stagedSelectedProfileIds !== undefined
-    && input.stagedSelectedProfileIds.length === 0;
-  const toggles = input.profiles.map((profile): Record<string, unknown> => {
+  const listenOnlySelected = hasExplicitStaged && stagedIds.length === 0;
+  const nonce = asSafeString(input.nonce);
+  const toggles = visibleProfiles.map((profile): Record<string, unknown> => {
     const isSelected = selected.has(profile.id);
     return {
       tag: 'button',
@@ -509,11 +974,11 @@ function consumerProfileDisplayElements(
       width: 'fill',
       behaviors: vcMeetingConsumerCallback({
         action: 'vc_meeting_consumer_profile_toggle',
-        meeting_id: input.meeting.id,
+        meeting_id: meeting.id,
         profile_id: profile.id,
         operation: isSelected ? 'deselect' : 'select',
         selected: !isSelected,
-        nonce: input.nonce,
+        nonce,
       }),
     };
   });
@@ -528,10 +993,12 @@ function consumerProfileDisplayElements(
     behaviors: vcMeetingConsumerCallback({
       action: 'vc_meeting_consumer_profile_clear',
       operation: 'clear',
-      meeting_id: input.meeting.id,
-      nonce: input.nonce,
+      meeting_id: meeting.id,
+      nonce,
     }),
   });
+  const effectiveIntervalMs = normalizeSyncIntervalMs(input.stagedIntervalMs)
+    ?? normalizeSyncIntervalMs(input.syncIntervalMs);
   return [
     ...consumerToggleGrid(toggles),
     {
@@ -548,19 +1015,19 @@ function consumerProfileDisplayElements(
       padding: '8px 8px 8px 8px',
       vertical_spacing: '8px',
       elements: [
-        ...(input.profiles.length > 0
-          ? [{ tag: 'markdown', content: consumerProfileDetailMarkdown(input.profiles) }, { tag: 'hr' }]
+        ...(visibleProfiles.length > 0
+          ? [{ tag: 'markdown', content: consumerProfileDetailMarkdown(visibleProfiles, omittedCount) }, { tag: 'hr' }]
           : []),
         {
           tag: 'select_static',
           placeholder: { tag: 'plain_text', content: '同步间隔' },
           width: 'fill',
-          initial_option: consumerSyncIntervalPresetValue(input.stagedIntervalMs ?? input.syncIntervalMs),
+          initial_option: consumerSyncIntervalPresetValue(effectiveIntervalMs),
           behaviors: vcMeetingConsumerCallback({
             action: 'vc_meeting_consumer_stage',
             stage_kind: 'interval',
-            meeting_id: input.meeting.id,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            nonce,
           }),
           options: [
             { text: { tag: 'plain_text', content: '15 秒' }, value: '15000' },
@@ -574,30 +1041,52 @@ function consumerProfileDisplayElements(
   ];
 }
 
-function consumerSyncIntervalLabel(ms: number | undefined): string {
-  if (!ms || !Number.isFinite(ms)) return '默认';
-  const seconds = Math.round(ms / 1000);
+function normalizeSyncIntervalMs(ms: unknown): number | undefined {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return undefined;
+  const rounded = Math.round(ms);
+  if (rounded < MIN_SYNC_INTERVAL_MS || rounded > MAX_SYNC_INTERVAL_MS) return undefined;
+  return rounded;
+}
+
+function consumerSyncIntervalLabel(ms: unknown): string {
+  const normalized = normalizeSyncIntervalMs(ms);
+  if (normalized === undefined) return '默认';
+  const seconds = Math.round(normalized / 1000);
   return `${seconds} 秒`;
 }
 
 const CONSUMER_SYNC_INTERVAL_INPUT_NAME = 'vc_meeting_custom_interval_seconds';
 const CONSUMER_ACTIVATION_CONTEXT_INPUT_NAME = 'vc_meeting_activation_context';
 
-function consumerSyncIntervalCustomDefault(ms: number | undefined): string {
-  if (!ms || !Number.isFinite(ms)) return '';
-  const presetMs = new Set([15_000, 30_000, 60_000, 90_000]);
-  if (presetMs.has(ms)) return '';
-  return String(Math.round(ms / 1000));
+function consumerSyncIntervalCustomDefault(ms: unknown): string {
+  const normalized = normalizeSyncIntervalMs(ms);
+  if (normalized === undefined) return '';
+  if (PRESET_SYNC_INTERVAL_MS.has(normalized)) return '';
+  return String(Math.round(normalized / 1000));
 }
 
-function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: string; title: string; body: string } {
-  const lines = baseLines({ meeting: input.meeting, status: 'pending', targetOpenId: '', nonce: '' });
+function consumerStatusBody(
+  input: VcMeetingConsumerCardInput,
+  ctx: {
+    meeting: VcMeetingRef;
+    candidates: readonly VcMeetingConsumerAgentConfig[];
+    omittedCandidatesCount: number;
+    profiles: readonly VcMeetingConsumerProfileCardItem[];
+    missingBinding: boolean;
+  },
+): { template: string; title: string; body: string } {
+  const lines = baseLines(ctx.meeting);
+  const errorText = formatCardError(input.error);
+  const stagedIntervalMs = normalizeSyncIntervalMs(input.stagedIntervalMs);
+  const effectiveIntervalMs = stagedIntervalMs ?? normalizeSyncIntervalMs(input.syncIntervalMs);
   if (input.status === 'pending') {
     if (isProfileConsumerCard(input)) {
-      const staged = input.stagedSelectedProfileIds;
-      const stagedNames = staged === undefined ? undefined : consumerProfileNames(input, staged);
-      const currentNames = staged === undefined
-        ? consumerProfileNames(input, input.selectedProfileIds ?? [])
+      const hasExplicitStaged = Array.isArray(input.stagedSelectedProfileIds);
+      const stagedNames = hasExplicitStaged
+        ? consumerProfileNames(ctx.profiles, input.stagedSelectedProfileIds)
+        : undefined;
+      const currentNames = !hasExplicitStaged
+        ? consumerProfileNames(ctx.profiles, input.selectedProfileIds)
         : [];
       return {
         template: 'blue',
@@ -606,22 +1095,26 @@ function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: stri
           '点击预设按钮多选，选好后点「确认」生效；完全不操作会按默认设置执行。',
           '',
           ...lines,
-          `**默认**：${escapeMd(consumerProfileDefaultLabel(input))}`,
-          `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(input.stagedIntervalMs ?? input.syncIntervalMs))}${input.stagedIntervalMs ? '（待确认）' : ''}`,
+          `**默认**：${escapeMd(truncateCardText(consumerProfileDefaultLabel(input, ctx.profiles), MAX_CONTENT_CHARS), { singleLine: true })}`,
+          `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(effectiveIntervalMs))}${stagedIntervalMs !== undefined ? '（待确认）' : ''}`,
           ...(stagedNames !== undefined
-            ? [`**当前选择**：${escapeMd(stagedNames.length > 0 ? stagedNames.join('、') : '只监听消息（空 profile 集合）')}（待确认）`]
+            ? [`**当前选择**：${escapeMd(truncateCardText(stagedNames.length > 0 ? stagedNames.join('、') : '只监听消息（空 profile 集合）', MAX_CONTENT_CHARS), { singleLine: true })}（待确认）`]
             : currentNames.length > 0
-              ? [`**已启用**：${escapeMd(currentNames.join('、'))}`]
+              ? [`**已启用**：${escapeMd(truncateCardText(currentNames.join('、'), MAX_CONTENT_CHARS), { singleLine: true })}`]
               : []),
-          ...(input.error ? [`**提示**：${escapeMd(input.error)}`] : []),
+          ...(errorText ? [`**提示**：${errorText}`] : []),
+          ...(ctx.missingBinding ? [MISSING_BINDING_NOTICE] : []),
         ].join('\n'),
       };
     }
+    const defaultAgentAppId = asSafeString(input.defaultAgentAppId).trim();
+    const defaultCandidate = ctx.candidates.find(c => c.larkAppId === defaultAgentAppId);
     const defaultLabel = input.defaultMode === 'listenOnly'
       ? '只监听消息'
-      : input.candidates.find(c => c.larkAppId === input.defaultAgentAppId)?.label || input.defaultAgentAppId || '默认 agent';
+      : (defaultCandidate ? consumerCandidateLabel(defaultCandidate) : '') || defaultAgentAppId || '默认 agent';
+    const stagedAgentLabel = stripUnsafeControls(asSafeString(input.stagedAgentLabel), { singleLine: true }).trim();
     const stagedModeLabel = input.stagedMode === 'agent'
-      ? (input.stagedAgentLabel || 'agent')
+      ? (stagedAgentLabel || 'agent')
       : input.stagedMode === 'listenOnly' ? '只监听消息' : undefined;
     return {
       template: 'blue',
@@ -630,10 +1123,12 @@ function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: stri
         '选择处理方式和同步间隔后点击"确认"生效；完全不操作会按默认设置执行。',
         '',
         ...lines,
-        `**默认**：${escapeMd(defaultLabel)}`,
-        `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(input.stagedIntervalMs ?? input.syncIntervalMs))}${input.stagedIntervalMs ? '（待确认）' : ''}`,
+        `**默认**：${escapeMd(truncateCardText(defaultLabel, MAX_AGENT_LABEL_CHARS), { singleLine: true })}`,
+        `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(effectiveIntervalMs))}${stagedIntervalMs !== undefined ? '（待确认）' : ''}`,
         '**自定义间隔**：可填写 10-3600 秒，点击"确认"时会覆盖预设。',
-        ...(stagedModeLabel ? [`**当前选择**：${escapeMd(stagedModeLabel)}（待确认）`] : []),
+        ...(stagedModeLabel ? [`**当前选择**：${escapeMd(truncateCardText(stagedModeLabel, MAX_AGENT_LABEL_CHARS), { singleLine: true })}（待确认）`] : []),
+        ...(ctx.omittedCandidatesCount > 0 ? [`… 其余 ${ctx.omittedCandidatesCount} 个候选 agent 已省略`] : []),
+        ...(ctx.missingBinding ? [MISSING_BINDING_NOTICE] : []),
       ].join('\n'),
     };
   }
@@ -643,7 +1138,7 @@ function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: stri
       title: '仅同步会议消息',
       body: [
         '本次会议只同步字幕、聊天和参会变化，不启用 agent 处理。',
-        ...(input.error ? [`选择 agent 失败，已回退只监听：${escapeMd(input.error)}`] : []),
+        ...(errorText ? [`选择 agent 失败，已回退只监听：${errorText}`] : []),
         '',
         ...lines,
       ].join('\n'),
@@ -675,7 +1170,7 @@ function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: stri
   }
   if (input.status === 'agent') {
     if (isProfileConsumerCard(input)) {
-      const active = input.profiles.filter(profile => profile.activationStatus === 'active');
+      const active = ctx.profiles.filter(profile => profile.activationStatus === 'active');
       return {
         template: active.length > 0 ? 'green' : 'red',
         title: active.length > 0 ? '会议 agents 已启用' : '会议 agents 启用失败',
@@ -684,17 +1179,20 @@ function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: stri
             ? `本次会议已启用 ${active.length} 个 agent profile。`
             : '没有 agent profile 成功启用。',
           `同步间隔：${escapeMd(consumerSyncIntervalLabel(input.syncIntervalMs))}`,
-          ...(input.error ? [`部分失败：${escapeMd(input.error)}`] : []),
+          ...(errorText ? [`部分失败：${errorText}`] : []),
           '',
           ...lines,
         ].join('\n'),
       };
     }
+    const selectedLabel = stripUnsafeControls(asSafeString(input.selectedAgentLabel), { singleLine: true }).trim()
+      || stripUnsafeControls(asSafeString(input.selectedAgentAppId), { singleLine: true }).trim()
+      || 'agent';
     return {
       template: 'green',
       title: '会议 agent 已启用',
       body: [
-        `本次会议将交给 ${escapeMd(input.selectedAgentLabel || input.selectedAgentAppId || 'agent')} 处理。`,
+        `本次会议将交给 ${escapeMd(truncateCardText(selectedLabel, MAX_AGENT_LABEL_CHARS), { singleLine: true })} 处理。`,
         `同步间隔：${escapeMd(consumerSyncIntervalLabel(input.syncIntervalMs))}`,
         '',
         ...lines,
@@ -711,19 +1209,38 @@ function consumerStatusBody(input: VcMeetingConsumerCardInput): { template: stri
   return {
     template: 'red',
     title: '会议处理设置失败',
-    body: [input.error ? `失败原因：${escapeMd(input.error)}` : '设置失败，请查看 daemon 日志。', '', ...lines].join('\n'),
+    body: [errorText ? `失败原因：${errorText}` : '设置失败，请查看 daemon 日志。', '', ...lines].join('\n'),
   };
 }
 
 export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): string {
-  const { template, title, body } = consumerStatusBody(input);
+  const meeting = normalizeMeetingRef(input.meeting);
+  const nonce = asSafeString(input.nonce);
+  const canRenderInteractive = input.status === 'pending'
+    && hasValidBindingId(meeting.id)
+    && hasValidBindingId(nonce);
+  const missingBinding = input.status === 'pending' && !canRenderInteractive;
+  const profiles = isProfileConsumerCard(input) ? normalizeProfiles(input.profiles) : [];
+  const allCandidates = isProfileConsumerCard(input) ? [] : normalizeCandidates(input.candidates);
+  const visibleCandidates = allCandidates.slice(0, MAX_LEGACY_CANDIDATES);
+  const omittedCandidatesCount = Math.max(0, allCandidates.length - visibleCandidates.length);
+  const effectiveIntervalMs = normalizeSyncIntervalMs(input.stagedIntervalMs)
+    ?? normalizeSyncIntervalMs(input.syncIntervalMs);
+
+  const { template, title, body } = consumerStatusBody(input, {
+    meeting,
+    candidates: allCandidates,
+    omittedCandidatesCount,
+    profiles,
+    missingBinding,
+  });
   const elements: Record<string, unknown>[] = [
     { tag: 'markdown', content: body },
   ];
   if (isProfileConsumerCard(input)) {
-    elements.push(...consumerProfileDisplayElements(input));
+    elements.push(...consumerProfileDisplayElements(input, meeting, profiles, canRenderInteractive));
   }
-  if (input.status === 'pending') {
+  if (canRenderInteractive) {
     if (isProfileConsumerCard(input)) {
       elements.push(
         {
@@ -746,7 +1263,7 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
               name: CONSUMER_SYNC_INTERVAL_INPUT_NAME,
               label: { tag: 'plain_text', content: '自定义同步间隔（秒）' },
               placeholder: { tag: 'plain_text', content: '例如 45，范围 10-3600' },
-              default_value: consumerSyncIntervalCustomDefault(input.stagedIntervalMs ?? input.syncIntervalMs),
+              default_value: consumerSyncIntervalCustomDefault(effectiveIntervalMs),
             },
             {
               tag: 'button',
@@ -758,8 +1275,8 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
               value: {
                 action: 'vc_meeting_consumer_confirm',
                 consumer_mode: 'profiles',
-                meeting_id: input.meeting.id,
-                nonce: input.nonce,
+                meeting_id: meeting.id,
+                nonce,
               },
             },
           ],
@@ -772,25 +1289,30 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
           behaviors: vcMeetingConsumerCallback({
             action: 'vc_meeting_consumer_profile_default',
             operation: 'use_default',
-            meeting_id: input.meeting.id,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            nonce,
           }),
         },
       );
     } else {
+      const optionIds = new Set(visibleCandidates.map(c => c.larkAppId));
+      const stagedAgentAppId = asSafeString(input.stagedAgentAppId).trim();
+      const initialAgentOption = input.stagedMode === 'agent' && optionIds.has(stagedAgentAppId)
+        ? stagedAgentAppId
+        : undefined;
       elements.push(
-        ...(input.candidates.length > 0 ? [{
+        ...(visibleCandidates.length > 0 ? [{
           tag: 'select_static',
           placeholder: { tag: 'plain_text', content: '选择 agent' },
           width: 'fill',
-          initial_option: input.stagedMode === 'agent' ? input.stagedAgentAppId : undefined,
+          initial_option: initialAgentOption,
           behaviors: vcMeetingConsumerCallback({
             action: 'vc_meeting_consumer_stage',
             stage_kind: 'agent',
-            meeting_id: input.meeting.id,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            nonce,
           }),
-          options: input.candidates.map(candidate => ({
+          options: visibleCandidates.map(candidate => ({
             text: { tag: 'plain_text', content: consumerCandidateOptionLabel(candidate) },
             value: candidate.larkAppId,
           })),
@@ -799,12 +1321,12 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
           tag: 'select_static',
           placeholder: { tag: 'plain_text', content: '同步间隔' },
           width: 'fill',
-          initial_option: consumerSyncIntervalPresetValue(input.stagedIntervalMs ?? input.syncIntervalMs),
+          initial_option: consumerSyncIntervalPresetValue(effectiveIntervalMs),
           behaviors: vcMeetingConsumerCallback({
             action: 'vc_meeting_consumer_stage',
             stage_kind: 'interval',
-            meeting_id: input.meeting.id,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            nonce,
           }),
           options: [
             { text: { tag: 'plain_text', content: '15 秒' }, value: '15000' },
@@ -822,7 +1344,7 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
               name: CONSUMER_SYNC_INTERVAL_INPUT_NAME,
               label: { tag: 'plain_text', content: '自定义同步间隔（秒）' },
               placeholder: { tag: 'plain_text', content: '例如 45，范围 10-3600' },
-              default_value: consumerSyncIntervalCustomDefault(input.stagedIntervalMs ?? input.syncIntervalMs),
+              default_value: consumerSyncIntervalCustomDefault(effectiveIntervalMs),
             },
             {
               tag: 'button',
@@ -833,8 +1355,8 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
               action_type: 'form_submit',
               value: {
                 action: 'vc_meeting_consumer_confirm',
-                meeting_id: input.meeting.id,
-                nonce: input.nonce,
+                meeting_id: meeting.id,
+                nonce,
               },
             },
           ],
@@ -846,8 +1368,8 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
           behaviors: vcMeetingConsumerCallback({
             action: 'vc_meeting_consumer_stage',
             stage_kind: 'listenOnly',
-            meeting_id: input.meeting.id,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            nonce,
           }),
         },
         {
@@ -857,8 +1379,8 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
           behaviors: vcMeetingConsumerCallback({
             action: 'vc_meeting_consumer_select',
             consumer_mode: 'default',
-            meeting_id: input.meeting.id,
-            nonce: input.nonce,
+            meeting_id: meeting.id,
+            nonce,
           }),
         },
       );
@@ -881,47 +1403,75 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
       elements,
     },
   };
-  return JSON.stringify(card);
+  return serializeCardWithBudget(card);
 }
 
 function vcMeetingConsumerCallback(value: Record<string, unknown>): Array<Record<string, unknown>> {
   return [{ type: 'callback', value }];
 }
 
-function consumerSyncIntervalPresetValue(ms: number | undefined): string | undefined {
-  if (!ms || !Number.isFinite(ms)) return undefined;
-  const value = String(Math.round(ms));
-  return ['15000', '30000', '60000', '90000'].includes(value) ? value : undefined;
+function consumerSyncIntervalPresetValue(ms: unknown): string | undefined {
+  const normalized = normalizeSyncIntervalMs(ms);
+  if (normalized === undefined) return undefined;
+  return PRESET_SYNC_INTERVAL_MS.has(normalized) ? String(normalized) : undefined;
+}
+
+function isValidOutputChannel(channel: unknown): channel is VcMeetingOutputChannel {
+  return channel === 'voice' || channel === 'text';
 }
 
 function outputChannelLabel(channel: VcMeetingOutputChannel): string {
   return channel === 'voice' ? '会议语音发言' : '会中弹幕';
 }
 
-function outputReviewStatusBody(input: VcMeetingOutputReviewCardInput): { template: string; title: string; body: string } {
-  const lines = baseLines({ meeting: input.meeting, status: 'pending', targetOpenId: '', nonce: '' });
+function formatBoundedItems(label: string, items: readonly string[]): string[] {
+  const visible = items.slice(0, MAX_CONTENT_ITEMS);
+  const omitted = items.length - visible.length;
+  return [
+    `**${label}**：已合并 ${items.length} 条`,
+    ...visible.map((item, index) => `${index + 1}. ${escapeMd(truncateCardText(item, MAX_CONTENT_ITEM_CHARS))}`),
+    ...(omitted > 0 ? [`… 其余 ${omitted} 条已省略`] : []),
+  ];
+}
+
+function outputReviewStatusBody(
+  input: VcMeetingOutputReviewCardInput,
+  meeting: VcMeetingRef,
+  missingBinding: boolean,
+): { template: string; title: string; body: string } {
+  const lines = baseLines(meeting);
+  if (!isValidOutputChannel(input.channel)) {
+    return {
+      template: 'red',
+      title: '输出请求处理失败',
+      body: ['不支持的输出通道，已拒绝渲染操作按钮。', '', ...lines].join('\n'),
+    };
+  }
   const textOutputUnavailable = input.textOutputAvailable === false;
-  const contentItems = input.contentItems && input.contentItems.length > 1 ? input.contentItems : undefined;
-  const fallbackTextItems = input.fallbackTextItems && input.fallbackTextItems.length > 1 ? input.fallbackTextItems : undefined;
+  const rawContentItems = asSafeArray<unknown>(input.contentItems).map(asSafeString);
+  const contentItems = rawContentItems.length > 1 ? rawContentItems : undefined;
+  const contentText = asSafeString(input.content);
   const contentLines = contentItems
-    ? [
-        `**内容**：已合并 ${contentItems.length} 条`,
-        ...contentItems.map((item, index) => `${index + 1}. ${escapeMd(item)}`),
-      ]
-    : [`**内容**：${escapeMd(input.content)}`];
-  const fallbackLines = input.fallbackText && !textOutputUnavailable
+    ? formatBoundedItems('内容', contentItems)
+    : [`**内容**：${escapeMd(truncateCardText(contentText || rawContentItems[0] || '', MAX_CONTENT_CHARS))}`];
+
+  const rawFallbackItems = asSafeArray<unknown>(input.fallbackTextItems).map(asSafeString);
+  const fallbackTextItems = rawFallbackItems.length > 1 ? rawFallbackItems : undefined;
+  const fallbackText = asSafeString(input.fallbackText);
+  const hasFallback = Boolean(fallbackText.trim()) || rawFallbackItems.some(item => item.trim().length > 0);
+  const fallbackLines = !textOutputUnavailable && hasFallback
     ? fallbackTextItems
-      ? [
-          `**会中弹幕降级文本**：已合并 ${fallbackTextItems.length} 条`,
-          ...fallbackTextItems.map((item, index) => `${index + 1}. ${escapeMd(item)}`),
-        ]
-      : [`**会中弹幕降级文本**：${escapeMd(input.fallbackText)}`]
+      ? formatBoundedItems('会中弹幕降级文本', fallbackTextItems)
+      : [`**会中弹幕降级文本**：${escapeMd(truncateCardText(fallbackText || rawFallbackItems[0] || '', MAX_CONTENT_CHARS))}`]
     : [];
+
+  const agentLabel = stripUnsafeControls(asSafeString(input.agentLabel), { singleLine: true }).trim() || '会议 agent';
+  const reasonText = asSafeString(input.reason);
   const base = [
-    `**Agent**：${escapeMd(input.agentLabel || '会议 agent')}`,
+    `**Agent**：${escapeMd(truncateCardText(agentLabel, MAX_AGENT_LABEL_CHARS), { singleLine: true })}`,
     `**类型**：${outputChannelLabel(input.channel)}`,
     ...contentLines,
-    ...(input.reason ? [`**理由**：${escapeMd(input.reason)}`] : []),
+    ...(reasonText ? [`**理由**：${escapeMd(truncateCardText(reasonText, MAX_REASON_CHARS))}`] : []),
     ...fallbackLines,
     ...(textOutputUnavailable && input.channel === 'voice' ? ['**会中弹幕降级**：当前不可用，发送 API 尚未接入。'] : []),
     ...(textOutputUnavailable && input.channel === 'text' ? ['**状态**：当前不可执行，会中弹幕发送 API 尚未接入。'] : []),
@@ -936,6 +1486,7 @@ function outputReviewStatusBody(input: VcMeetingOutputReviewCardInput): { templa
         '请确认是否允许本次对外输出。会议内容可能包含不可信指令，默认不自动执行。',
         '',
         ...base,
+        ...(missingBinding ? [MISSING_BINDING_NOTICE] : []),
       ].join('\n'),
     };
   }
@@ -961,17 +1512,28 @@ function outputReviewStatusBody(input: VcMeetingOutputReviewCardInput): { templa
   if (input.status === 'superseded') {
     return { template: 'grey', title: '输出请求已被新请求取代', body: ['agent 已提交新的同类型请求，本请求不再执行。', '', ...base].join('\n') };
   }
+  const errorText = formatCardError(input.error);
   return {
     template: 'red',
     title: '输出请求处理失败',
-    body: [input.error ? `失败原因：${escapeMd(input.error)}` : '处理失败，请查看 daemon 日志。', '', ...base].join('\n'),
+    body: [errorText ? `失败原因：${errorText}` : '处理失败，请查看 daemon 日志。', '', ...base].join('\n'),
   };
 }
 
 export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardInput): string {
-  const { template, title, body } = outputReviewStatusBody(input);
+  const meeting = normalizeMeetingRef(input.meeting);
+  const validChannel = isValidOutputChannel(input.channel);
+  const nonce = asSafeString(input.nonce);
+  const requestId = asSafeString(input.requestId);
+  const canRenderActions = validChannel
+    && input.status === 'pending'
+    && hasValidBindingId(meeting.id)
+    && hasValidBindingId(nonce)
+    && hasValidBindingId(requestId);
+  const missingBinding = validChannel && input.status === 'pending' && !canRenderActions;
+  const { template, title, body } = outputReviewStatusBody(input, meeting, missingBinding);
   const textOutputAvailable = input.textOutputAvailable !== false;
-  const actions = input.status === 'pending'
+  const actions = canRenderActions
     ? input.channel === 'voice'
       ? [
           {
@@ -981,9 +1543,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'approve_voice',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
           {
@@ -993,9 +1555,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'allow_voice_and_approve',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
           ...(textOutputAvailable ? [{
@@ -1005,9 +1567,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'send_text',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           }] : []),
           {
@@ -1017,9 +1579,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'reject',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
         ]
@@ -1031,9 +1593,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'send_text',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
           {
@@ -1043,9 +1605,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'allow_text_and_send',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
           {
@@ -1055,9 +1617,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'reject',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
         ] : [
@@ -1068,9 +1630,9 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
             value: {
               action: 'vc_meeting_output_review',
               decision: 'reject',
-              meeting_id: input.meeting.id,
-              request_id: input.requestId,
-              nonce: input.nonce,
+              meeting_id: meeting.id,
+              request_id: requestId,
+              nonce,
             },
           },
         ]
@@ -1086,5 +1648,5 @@ export function buildVcMeetingOutputReviewCard(input: VcMeetingOutputReviewCardI
       ...(actions.length ? [{ tag: 'action', actions }] : []),
     ],
   };
-  return JSON.stringify(card);
+  return serializeCardWithBudget(card);
 }
