@@ -1,11 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { cmdHeadless, parseHeadlessArgs } from '../src/cli/headless-command.js';
+import {
+  cmdHeadless,
+  MAX_HEADLESS_PROMPT_BYTES,
+  parseHeadlessArgs,
+} from '../src/cli/headless-command.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import {
   createHeadlessRecord,
   headlessChatId,
@@ -98,6 +105,271 @@ describe('headless command parsing', () => {
       json: true,
     });
   });
+
+  it('rejects duplicate value flags, conflicting prompt sources, valued bool flags, and missing values', () => {
+    expect(parseHeadlessArgs(['list', '--bot', 'a', '--bot', 'b'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('duplicate option: --bot'),
+    });
+    expect(parseHeadlessArgs(['run', '--session', 's1', '--session', 's2', '--prompt', 'hi'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('duplicate option: --session'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt', 'a', '--prompt', 'b'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('duplicate option: --prompt'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt-file', 'a', '--prompt-file', 'b'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('duplicate option: --prompt-file'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt', 'hi', '--prompt-file', 'a'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('cannot be used together'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt', 'hi', 'extra', 'words'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('positional prompt'),
+    });
+    expect(parseHeadlessArgs(['run', '--json=false', '--prompt', 'hi'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('--json does not accept a value'),
+    });
+    expect(parseHeadlessArgs(['run', '--wait=1', '--prompt', 'hi'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('--wait does not accept a value'),
+    });
+    expect(parseHeadlessArgs(['list', '--bot', '-'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('--bot requires a value'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt-file'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('--prompt-file requires a value'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt-file='])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('--prompt-file requires a value'),
+    });
+    expect(parseHeadlessArgs(['run', '--prompt-file', '   '])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('--prompt-file requires a value'),
+    });
+  });
+
+  it('supports -- option terminator for prompts starting with a dash', () => {
+    expect(parseHeadlessArgs(['run', '--', '--literal-flag', 'text'])).toMatchObject({
+      ok: true,
+      kind: 'run',
+      prompt: '--literal-flag text',
+    });
+  });
+});
+
+describe('headless prompt-file and stdin bounded reads', () => {
+  let dir: string;
+  let stdoutText: string;
+  let stderrText: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-headless-prompt-'));
+    stdoutText = '';
+    stderrText = '';
+    vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stdoutText += String(chunk);
+      return true;
+    }) as typeof process.stdout.write);
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      stderrText += String(chunk);
+      return true;
+    }) as typeof process.stderr.write);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('exports a 2 MiB default prompt byte limit', () => {
+    expect(MAX_HEADLESS_PROMPT_BYTES).toBe(2 * 1024 * 1024);
+  });
+
+  it('reads regular prompt files up to the byte limit, including with session prefix', () => {
+    const file = join(dir, 'prompt.txt');
+    const content = '你好 headless prompt 🚀';
+    writeFileSync(file, content, 'utf8');
+    const exactBytes = Buffer.byteLength(content, 'utf8');
+
+    expect(parseHeadlessArgs(['run', 'hl_abc', '--prompt-file', file], { maxPromptBytes: exactBytes })).toMatchObject({
+      ok: true,
+      kind: 'run',
+      session: 'hl_abc',
+      prompt: content,
+    });
+    expect(parseHeadlessArgs(['run', `--prompt-file=${file}`], { maxPromptBytes: exactBytes })).toMatchObject({
+      ok: true,
+      kind: 'run',
+      prompt: content,
+    });
+  });
+
+  it('rejects --prompt-file combined with positional prompt text', () => {
+    const file = join(dir, 'prompt.txt');
+    writeFileSync(file, 'from file', 'utf8');
+    expect(parseHeadlessArgs(['run', '--prompt-file', file, 'extra'])).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('positional prompt'),
+    });
+  });
+
+  it('returns exit code 2 and structured JSON when --prompt-file does not exist', async () => {
+    const missing = join(dir, 'does-not-exist.txt');
+    const code = await cmdHeadless(['run', '--prompt-file', missing, '--json']);
+    expect(code).toBe(2);
+    expect(JSON.parse(stdoutText)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('failed to read prompt file'),
+    });
+
+    stdoutText = '';
+    stderrText = '';
+    const plainCode = await cmdHeadless(['run', '--prompt-file', missing]);
+    expect(plainCode).toBe(2);
+    expect(stderrText).toContain('failed to read prompt file');
+  });
+
+  it('returns exit code 2 and structured JSON when --prompt-file points to a directory', async () => {
+    const subdir = join(dir, 'a-dir');
+    mkdirSync(subdir);
+    const code = await cmdHeadless(['run', '--prompt-file', subdir, '--json']);
+    expect(code).toBe(2);
+    expect(JSON.parse(stdoutText)).toMatchObject({
+      ok: false,
+      error: expect.any(String),
+    });
+  });
+
+  it('returns exit code 2 and structured JSON when --prompt-file exceeds maxPromptBytes', async () => {
+    const bigFile = join(dir, 'too-big.txt');
+    writeFileSync(bigFile, 'x'.repeat(1025), 'utf8');
+    const code = await cmdHeadless(['run', '--prompt-file', bigFile, '--json'], { maxPromptBytes: 1024 });
+    expect(code).toBe(2);
+    expect(JSON.parse(stdoutText)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('exceeds maximum size of 1024 bytes'),
+    });
+  });
+
+  it('returns exit code 2 without hanging when --prompt-file points to a FIFO or device', async () => {
+    if (process.platform === 'win32') return;
+    const fifo = join(dir, 'prompt.fifo');
+    execFileSync('mkfifo', [fifo]);
+
+    const started = performance.now();
+    const fifoCode = await cmdHeadless(['run', '--prompt-file', fifo, '--json']);
+    const elapsed = performance.now() - started;
+    expect(fifoCode).toBe(2);
+    expect(elapsed).toBeLessThan(1000);
+    expect(JSON.parse(stdoutText)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('regular file'),
+    });
+
+    if (existsSync('/dev/zero')) {
+      stdoutText = '';
+      const devStarted = performance.now();
+      const devCode = await cmdHeadless(['run', '--prompt-file', '/dev/zero', '--json']);
+      expect(devCode).toBe(2);
+      expect(performance.now() - devStarted).toBeLessThan(1000);
+      expect(JSON.parse(stdoutText)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('regular file'),
+      });
+    }
+  });
+
+  it('returns exit code 2 and structured JSON when --prompt-file is unreadable', async () => {
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) return;
+    const locked = join(dir, 'locked.txt');
+    writeFileSync(locked, 'secret', 'utf8');
+    chmodSync(locked, 0o000);
+    try {
+      const code = await cmdHeadless(['run', '--prompt-file', locked, '--json']);
+      expect(code).toBe(2);
+      expect(JSON.parse(stdoutText)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('failed to read prompt file'),
+      });
+    } finally {
+      chmodSync(locked, 0o600);
+    }
+  });
+
+  it('reads chunked UTF-8 stdin via --prompt-file - and implicit stdin up to the limit and rejects oversized input', async () => {
+    // Multi-byte UTF-8 crossing the 64 KiB chunk boundary.
+    const multiChunkPrompt = '古茗测试'.repeat(6_000); // 72,000 bytes (> 64 KiB)
+    const exactSize = Buffer.byteLength(multiChunkPrompt, 'utf8');
+    const promptPath = join(dir, 'stdin-multi.txt');
+    writeFileSync(promptPath, multiChunkPrompt, 'utf8');
+
+    for (const argv of [['run', '--prompt-file', '-'], ['run', '--prompt-file=-'], ['run']] as const) {
+      const fd = openSync(promptPath, 'r');
+      try {
+        expect(parseHeadlessArgs(argv, {
+          maxPromptBytes: exactSize,
+          stdinFd: fd,
+          stdinIsTTY: false,
+        })).toMatchObject({
+          ok: true,
+          kind: 'run',
+          prompt: multiChunkPrompt,
+        });
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    const overFd = openSync(promptPath, 'r');
+    try {
+      const code = await cmdHeadless(['run', '--prompt-file', '-', '--json'], {
+        maxPromptBytes: exactSize - 1,
+        stdinFd: overFd,
+        stdinIsTTY: false,
+      });
+      expect(code).toBe(2);
+      expect(JSON.parse(stdoutText)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(`exceeds maximum size of ${exactSize - 1} bytes`),
+      });
+    } finally {
+      closeSync(overFd);
+    }
+  });
+
+  it('aborts oversized piped stdin quickly via real CLI subprocess for both --prompt-file - and implicit pipe', async () => {
+    const oversized = Buffer.alloc(MAX_HEADLESS_PROMPT_BYTES + 128 * 1024, 0x61);
+
+    for (const cliArgs of [
+      ['headless', 'run', '--prompt-file', '-', '--json'],
+      ['headless', 'run', '--json'],
+    ]) {
+      const child = spawnTsScript('src/cli.ts', cliArgs, {
+        env: { ...process.env, HOME: dir, USERPROFILE: dir, SESSION_DATA_DIR: dir },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let out = '';
+      child.stdout!.on('data', chunk => { out += chunk.toString(); });
+      child.stdin!.on('error', () => { /* expected EPIPE once child exits early */ });
+      child.stdin!.end(oversized);
+
+      const [code] = await once(child, 'close');
+      expect(code).toBe(2);
+      expect(JSON.parse(out)).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(`exceeds maximum size of ${MAX_HEADLESS_PROMPT_BYTES} bytes`),
+      });
+    }
+  }, 30_000);
 });
 
 describe('headless command waits over daemon HTTP', () => {

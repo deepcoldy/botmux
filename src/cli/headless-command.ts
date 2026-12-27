@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
 import {
@@ -6,6 +6,7 @@ import {
   findOnlineDaemon,
   type OnlineDaemonInfo,
 } from '../utils/daemon-discovery.js';
+import { readBoundedFileSync } from '../utils/bounded-file.js';
 import {
   listHeadlessSessions,
   readHeadlessInventory,
@@ -17,6 +18,21 @@ import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.
 type ReasoningEffort = NonNullable<HeadlessSessionRecord['reasoningEffort']>;
 
 const REASONING_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+
+/** Maximum size in bytes accepted for headless prompts loaded from a file or stdin. */
+export const MAX_HEADLESS_PROMPT_BYTES = 2 * 1024 * 1024;
+const STDIN_CHUNK_BYTES = 64 * 1024;
+const MAX_STDIN_EAGAIN_RETRIES = 200;
+const STDIN_EAGAIN_RETRY_DELAY_MS = 5;
+
+export interface ParseHeadlessArgsOptions {
+  /** Override the maximum byte limit for `--prompt-file` and `stdin` reads. */
+  maxPromptBytes?: number;
+  /** Override the file descriptor used when reading from stdin (defaults to `0`). */
+  stdinFd?: number;
+  /** Override TTY detection for stdin reads (defaults to `Boolean(process.stdin.isTTY)`). */
+  stdinIsTTY?: boolean;
+}
 
 const USAGE = `botmux headless
 
@@ -47,67 +63,103 @@ export type HeadlessParsedCommand =
   | { ok: true; kind: 'bind'; session: string; chatId: string; rootMessageId?: string; scope?: 'thread' | 'chat'; title?: string; replay: 'latest' | 'none'; triggerId?: string; json: boolean }
   | { ok: false; error: string };
 
-function one(args: readonly string[], flag: string): string | undefined {
+type ParsedFlagsResult =
+  | { ok: true; values: Map<string, string>; bools: Set<string>; positionals: string[] }
+  | { ok: false; error: string };
+
+type PromptReadResult =
+  | { ok: true; text: string }
+  | { ok: false; error: string };
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function normalizeMaxPromptBytes(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return MAX_HEADLESS_PROMPT_BYTES;
+  }
+  return Math.floor(value);
+}
+
+function hasJsonIntent(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
-    if (token === flag) return args[i + 1];
-    if (token.startsWith(`${flag}=`)) return token.slice(flag.length + 1);
+    if (token === '--') break;
+    if (token === '--json') return true;
   }
-  return undefined;
+  return false;
 }
 
-function has(args: readonly string[], flag: string): boolean {
-  return args.some(token => token === flag);
-}
-
-function unknownFlags(
+function parseFlags(
   args: readonly string[],
   valueFlags: readonly string[],
   boolFlags: readonly string[],
-): string[] {
-  const out: string[] = [];
+): ParsedFlagsResult {
+  const valueFlagSet = new Set(valueFlags);
+  const boolFlagSet = new Set(boolFlags);
+  const values = new Map<string, string>();
+  const bools = new Set<string>();
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
-    if (!token.startsWith('-')) continue;
-    const flag = token.includes('=') ? token.slice(0, token.indexOf('=')) : token;
-    if (valueFlags.includes(flag)) {
-      if (!token.includes('=')) i += 1;
+    if (afterDoubleDash) {
+      positionals.push(token);
       continue;
     }
-    if (boolFlags.includes(flag)) continue;
-    out.push(flag);
-  }
-  return [...new Set(out)];
-}
-
-function missingValue(args: readonly string[], flag: string): boolean {
-  const index = args.findIndex(token => token === flag || token.startsWith(`${flag}=`));
-  if (index < 0) return false;
-  const token = args[index]!;
-  if (token.startsWith(`${flag}=`)) return token.slice(flag.length + 1).trim() === '';
-  const next = args[index + 1];
-  return next === undefined || (next.startsWith('-') && next !== '-');
-}
-
-function positionals(
-  args: readonly string[],
-  valueFlags: readonly string[],
-  boolFlags: readonly string[],
-): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const token = args[i]!;
-    if (!token.startsWith('-')) {
-      out.push(token);
+    if (token === '--') {
+      afterDoubleDash = true;
       continue;
     }
-    const flag = token.includes('=') ? token.slice(0, token.indexOf('=')) : token;
-    if (valueFlags.includes(flag) && !token.includes('=')) i += 1;
-    if (!valueFlags.includes(flag) && !boolFlags.includes(flag)) {
-      // Unknown flags are reported earlier; keep walking deterministically.
+    if (!token.startsWith('-') || token === '-') {
+      positionals.push(token);
+      continue;
     }
+
+    const eqIndex = token.indexOf('=');
+    const flag = eqIndex >= 0 ? token.slice(0, eqIndex) : token;
+
+    if (boolFlagSet.has(flag)) {
+      if (eqIndex >= 0) {
+        return { ok: false, error: `${flag} does not accept a value` };
+      }
+      bools.add(flag);
+      continue;
+    }
+
+    if (valueFlagSet.has(flag)) {
+      if (values.has(flag)) {
+        return { ok: false, error: `duplicate option: ${flag}` };
+      }
+      let rawValue: string;
+      if (eqIndex >= 0) {
+        rawValue = token.slice(eqIndex + 1);
+        if (rawValue.trim() === '') {
+          return { ok: false, error: `${flag} requires a value` };
+        }
+      } else {
+        const next = args[i + 1];
+        const allowStdinDash = flag === '--prompt-file' && next === '-';
+        if (
+          next === undefined
+          || next.trim() === ''
+          || (next.startsWith('-') && !allowStdinDash)
+        ) {
+          return { ok: false, error: `${flag} requires a value` };
+        }
+        rawValue = next;
+        i += 1;
+      }
+      values.set(flag, rawValue);
+      continue;
+    }
+
+    return { ok: false, error: `unknown option: ${flag}` };
   }
-  return out;
+
+  return { ok: true, values, bools, positionals };
 }
 
 function parseReasoningEffort(raw: string | undefined): ReasoningEffort | undefined | 'invalid' {
@@ -123,20 +175,160 @@ function parseTimeoutMs(raw: string | undefined, fallbackMs: number): number | '
   return seconds * 1000;
 }
 
-function stdinText(): string {
-  if (process.stdin.isTTY) return '';
-  try { return readFileSync(0, 'utf8'); } catch { return ''; }
+const stdinWaitSignal = new Int32Array(new SharedArrayBuffer(4));
+
+function waitSyncMs(ms: number): void {
+  try {
+    Atomics.wait(stdinWaitSignal, 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) { /* fallback wait */ }
+  }
 }
 
-function promptFromArgs(args: readonly string[], positionalPrompt: readonly string[]): string {
-  const promptFile = one(args, '--prompt-file');
-  if (promptFile) {
-    return promptFile === '-' ? stdinText() : readFileSync(promptFile, 'utf8');
+function readPromptFileBounded(filePath: string, maxBytes: number): PromptReadResult {
+  let fd: number | undefined;
+  try {
+    const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+    fd = openSync(filePath, openFlags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      return { ok: false, error: `prompt file must be a regular file: ${filePath}` };
+    }
+    if (stat.size > maxBytes) {
+      return {
+        ok: false,
+        error: `prompt file exceeds maximum size of ${maxBytes} bytes (${stat.size} bytes): ${filePath}`,
+      };
+    }
+    const content = readBoundedFileSync(fd, maxBytes);
+    if (content === undefined) {
+      return {
+        ok: false,
+        error: `prompt file exceeds maximum size of ${maxBytes} bytes or changed while reading: ${filePath}`,
+      };
+    }
+    return { ok: true, text: content.toString('utf8') };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `failed to read prompt file ${filePath}: ${formatErrorMessage(error)}`,
+    };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
   }
-  const explicit = one(args, '--prompt');
-  if (explicit !== undefined) return explicit;
-  const joined = positionalPrompt.join(' ').trim();
-  return joined || stdinText();
+}
+
+function readStdinBounded(
+  maxBytes: number,
+  stdin: { fd: number; isTTY: boolean; explicit: boolean },
+): PromptReadResult {
+  if (stdin.isTTY) return { ok: true, text: '' };
+  const { fd } = stdin;
+
+  try {
+    const stat = fstatSync(fd);
+    if (stat.isDirectory()) {
+      return { ok: false, error: 'failed to read prompt from stdin: stdin is a directory' };
+    }
+    if (stat.isFile() && stat.size > maxBytes) {
+      return {
+        ok: false,
+        error: `stdin prompt exceeds maximum size of ${maxBytes} bytes (${stat.size} bytes)`,
+      };
+    }
+  } catch {
+    // Some descriptors may not support fstat; proceed to bounded chunk reads.
+  }
+
+  const chunkSize = Math.min(STDIN_CHUNK_BYTES, Math.max(1, maxBytes + 1));
+  const chunkBuf = Buffer.allocUnsafe(chunkSize);
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let eagainRetries = 0;
+
+  for (;;) {
+    const remainingAllowance = maxBytes - totalBytes + 1;
+    const toRead = Math.min(chunkBuf.length, remainingAllowance);
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, chunkBuf, 0, toRead, null);
+      eagainRetries = 0;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EINTR') continue;
+      if (code === 'EAGAIN' || code === 'EWOULDBLOCK') {
+        if (eagainRetries >= MAX_STDIN_EAGAIN_RETRIES) {
+          return {
+            ok: false,
+            error: `failed to read prompt from stdin: ${formatErrorMessage(error)}`,
+          };
+        }
+        eagainRetries += 1;
+        waitSyncMs(STDIN_EAGAIN_RETRY_DELAY_MS);
+        continue;
+      }
+      if (!stdin.explicit && (code === 'EBADF' || code === 'EINVAL' || code === 'ENXIO')) {
+        return { ok: true, text: '' };
+      }
+      return {
+        ok: false,
+        error: `failed to read prompt from stdin: ${formatErrorMessage(error)}`,
+      };
+    }
+
+    if (bytesRead === 0) break;
+    if (totalBytes + bytesRead > maxBytes) {
+      return {
+        ok: false,
+        error: `stdin prompt exceeds maximum size of ${maxBytes} bytes`,
+      };
+    }
+    chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    totalBytes += bytesRead;
+  }
+
+  return {
+    ok: true,
+    text: totalBytes === 0 ? '' : Buffer.concat(chunks, totalBytes).toString('utf8'),
+  };
+}
+
+function promptFromParsedFlags(
+  values: ReadonlyMap<string, string>,
+  positionalPrompt: readonly string[],
+  options: ParseHeadlessArgsOptions | undefined,
+): PromptReadResult {
+  const maxBytes = normalizeMaxPromptBytes(options?.maxPromptBytes);
+  const stdinFd = options?.stdinFd ?? 0;
+  const stdinIsTTY = options?.stdinIsTTY ?? Boolean(process.stdin.isTTY);
+
+  const promptFile = values.get('--prompt-file');
+  const explicitPrompt = values.get('--prompt');
+  const joinedPositional = positionalPrompt.join(' ').trim();
+
+  if (promptFile !== undefined && explicitPrompt !== undefined) {
+    return { ok: false, error: '--prompt and --prompt-file cannot be used together' };
+  }
+  if ((promptFile !== undefined || explicitPrompt !== undefined) && joinedPositional.length > 0) {
+    return { ok: false, error: 'cannot combine --prompt or --prompt-file with positional prompt text' };
+  }
+
+  if (promptFile !== undefined) {
+    if (promptFile === '-') {
+      return readStdinBounded(maxBytes, { fd: stdinFd, isTTY: stdinIsTTY, explicit: true });
+    }
+    return readPromptFileBounded(promptFile, maxBytes);
+  }
+  if (explicitPrompt !== undefined) {
+    return { ok: true, text: explicitPrompt };
+  }
+  if (joinedPositional.length > 0) {
+    return { ok: true, text: joinedPositional };
+  }
+  return readStdinBounded(maxBytes, { fd: stdinFd, isTTY: stdinIsTTY, explicit: false });
 }
 
 function looksLikeHeadlessTarget(value: string | undefined): boolean {
@@ -146,139 +338,128 @@ function looksLikeHeadlessTarget(value: string | undefined): boolean {
   );
 }
 
-export function parseHeadlessArgs(args: readonly string[]): HeadlessParsedCommand {
+export function parseHeadlessArgs(
+  args: readonly string[],
+  options?: ParseHeadlessArgsOptions,
+): HeadlessParsedCommand {
   const sub = args[0] ?? 'help';
   const rest = args.slice(1);
   if (sub === 'help' || sub === '--help' || sub === '-h') return { ok: true, kind: 'help' };
 
   if (sub === 'list' || sub === 'ls') {
-    const bad = unknownFlags(rest, ['--bot'], ['--json']);
-    if (bad.length > 0) return { ok: false, error: `unknown option: ${bad.join(', ')}` };
-    if (missingValue(rest, '--bot')) return { ok: false, error: '--bot requires a value' };
-    return { ok: true, kind: 'list', bot: one(rest, '--bot'), json: has(rest, '--json') };
+    const flags = parseFlags(rest, ['--bot'], ['--json']);
+    if (!flags.ok) return flags;
+    return { ok: true, kind: 'list', bot: flags.values.get('--bot'), json: flags.bools.has('--json') };
   }
 
   if (sub === 'create') {
     const valueFlags = ['--bot', '--title', '--working-dir', '--model', '--reasoning-effort'];
-    const bad = unknownFlags(rest, valueFlags, ['--json']);
-    if (bad.length > 0) return { ok: false, error: `unknown option: ${bad.join(', ')}` };
-    for (const flag of valueFlags) {
-      if (missingValue(rest, flag)) return { ok: false, error: `${flag} requires a value` };
-    }
-    const reasoningEffort = parseReasoningEffort(one(rest, '--reasoning-effort'));
+    const flags = parseFlags(rest, valueFlags, ['--json']);
+    if (!flags.ok) return flags;
+    const reasoningEffort = parseReasoningEffort(flags.values.get('--reasoning-effort'));
     if (reasoningEffort === 'invalid') return { ok: false, error: 'invalid --reasoning-effort' };
     return {
       ok: true,
       kind: 'create',
-      bot: one(rest, '--bot'),
-      title: one(rest, '--title')?.trim(),
-      workingDir: one(rest, '--working-dir')?.trim(),
-      model: one(rest, '--model')?.trim(),
+      bot: flags.values.get('--bot'),
+      title: flags.values.get('--title')?.trim(),
+      workingDir: flags.values.get('--working-dir')?.trim(),
+      model: flags.values.get('--model')?.trim(),
       reasoningEffort,
-      json: has(rest, '--json'),
+      json: flags.bools.has('--json'),
     };
   }
 
   if (sub === 'run' || sub === 'send') {
     const valueFlags = ['--session', '--bot', '--title', '--working-dir', '--model', '--reasoning-effort', '--prompt', '--prompt-file', '--timeout'];
-    const bad = unknownFlags(rest, valueFlags, ['--wait', '--json']);
-    if (bad.length > 0) return { ok: false, error: `unknown option: ${bad.join(', ')}` };
-    for (const flag of valueFlags) {
-      if (missingValue(rest, flag)) return { ok: false, error: `${flag} requires a value` };
-    }
-    const reasoningEffort = parseReasoningEffort(one(rest, '--reasoning-effort'));
+    const flags = parseFlags(rest, valueFlags, ['--wait', '--json']);
+    if (!flags.ok) return flags;
+    const reasoningEffort = parseReasoningEffort(flags.values.get('--reasoning-effort'));
     if (reasoningEffort === 'invalid') return { ok: false, error: 'invalid --reasoning-effort' };
-    const timeoutMs = parseTimeoutMs(one(rest, '--timeout'), 300_000);
+    const timeoutMs = parseTimeoutMs(flags.values.get('--timeout'), 300_000);
     if (timeoutMs === 'invalid') return { ok: false, error: '--timeout must be 1..86400 seconds' };
-    const positional = positionals(rest, valueFlags, ['--wait', '--json']);
-    let session = one(rest, '--session')?.trim();
-    let promptParts = positional;
+
+    let session = flags.values.get('--session')?.trim();
+    let promptParts = flags.positionals;
     if (!session && sub === 'send') {
-      session = positional[0]?.trim();
-      promptParts = positional.slice(1);
-    } else if (!session && looksLikeHeadlessTarget(positional[0])) {
-      session = positional[0]!.trim();
-      promptParts = positional.slice(1);
+      session = flags.positionals[0]?.trim();
+      promptParts = flags.positionals.slice(1);
+    } else if (!session && looksLikeHeadlessTarget(flags.positionals[0])) {
+      session = flags.positionals[0]!.trim();
+      promptParts = flags.positionals.slice(1);
     }
-    const prompt = promptFromArgs(rest, promptParts);
+    if (sub === 'send' && !session) {
+      return { ok: false, error: 'headless send requires --session <id> or a leading session id' };
+    }
+
+    const promptResult = promptFromParsedFlags(flags.values, promptParts, options);
+    if (!promptResult.ok) return promptResult;
+    const prompt = promptResult.text;
     if (!prompt.trim()) return { ok: false, error: 'empty prompt; pass prompt text, --prompt, --prompt-file, or stdin' };
-    if (sub === 'send' && !session) return { ok: false, error: 'headless send requires --session <id> or a leading session id' };
     return {
       ok: true,
       kind: 'run',
       session,
       prompt,
-      bot: one(rest, '--bot')?.trim(),
-      title: one(rest, '--title')?.trim(),
-      workingDir: one(rest, '--working-dir')?.trim(),
-      model: one(rest, '--model')?.trim(),
+      bot: flags.values.get('--bot')?.trim(),
+      title: flags.values.get('--title')?.trim(),
+      workingDir: flags.values.get('--working-dir')?.trim(),
+      model: flags.values.get('--model')?.trim(),
       reasoningEffort,
-      wait: has(rest, '--wait'),
+      wait: flags.bools.has('--wait'),
       timeoutMs,
-      json: has(rest, '--json'),
+      json: flags.bools.has('--json'),
     };
   }
 
   if (sub === 'wait' || sub === 'result') {
     const valueFlags = ['--trigger-id', '--timeout'];
-    const bad = unknownFlags(rest, valueFlags, ['--json']);
-    if (bad.length > 0) return { ok: false, error: `unknown option: ${bad.join(', ')}` };
-    for (const flag of valueFlags) {
-      if (missingValue(rest, flag)) return { ok: false, error: `${flag} requires a value` };
-    }
-    const timeoutMs = parseTimeoutMs(one(rest, '--timeout'), sub === 'wait' ? 300_000 : 0);
+    const flags = parseFlags(rest, valueFlags, ['--json']);
+    if (!flags.ok) return flags;
+    const timeoutMs = parseTimeoutMs(flags.values.get('--timeout'), sub === 'wait' ? 300_000 : 0);
     if (timeoutMs === 'invalid') return { ok: false, error: '--timeout must be 1..86400 seconds' };
-    const positional = positionals(rest, valueFlags, ['--json']);
-    const session = positional[0]?.trim();
+    const session = flags.positionals[0]?.trim();
     if (!session) return { ok: false, error: `${sub} requires a headless id or session id` };
     return {
       ok: true,
       kind: 'result',
       session,
-      triggerId: one(rest, '--trigger-id')?.trim(),
+      triggerId: flags.values.get('--trigger-id')?.trim(),
       wait: sub === 'wait',
       timeoutMs,
-      json: has(rest, '--json'),
+      json: flags.bools.has('--json'),
     };
   }
 
   if (sub === 'publish') {
     const valueFlags = ['--chat-id', '--into', '--trigger-id'];
-    const bad = unknownFlags(rest, valueFlags, ['--json']);
-    if (bad.length > 0) return { ok: false, error: `unknown option: ${bad.join(', ')}` };
-    for (const flag of valueFlags) {
-      if (missingValue(rest, flag)) return { ok: false, error: `${flag} requires a value` };
-    }
-    const positional = positionals(rest, valueFlags, ['--json']);
-    const session = positional[0]?.trim();
-    const chatId = one(rest, '--chat-id')?.trim();
+    const flags = parseFlags(rest, valueFlags, ['--json']);
+    if (!flags.ok) return flags;
+    const session = flags.positionals[0]?.trim();
+    const chatId = flags.values.get('--chat-id')?.trim();
     if (!session) return { ok: false, error: 'publish requires a headless id or session id' };
     return {
       ok: true,
       kind: 'publish',
       session,
       chatId,
-      rootMessageId: one(rest, '--into')?.trim(),
-      triggerId: one(rest, '--trigger-id')?.trim(),
-      json: has(rest, '--json'),
+      rootMessageId: flags.values.get('--into')?.trim(),
+      triggerId: flags.values.get('--trigger-id')?.trim(),
+      json: flags.bools.has('--json'),
     };
   }
 
   if (sub === 'bind') {
     const valueFlags = ['--chat-id', '--into', '--scope', '--title', '--replay', '--trigger-id'];
-    const bad = unknownFlags(rest, valueFlags, ['--json']);
-    if (bad.length > 0) return { ok: false, error: `unknown option: ${bad.join(', ')}` };
-    for (const flag of valueFlags) {
-      if (missingValue(rest, flag)) return { ok: false, error: `${flag} requires a value` };
-    }
-    const positional = positionals(rest, valueFlags, ['--json']);
-    const session = positional[0]?.trim();
-    const chatId = one(rest, '--chat-id')?.trim();
-    const rootMessageId = one(rest, '--into')?.trim();
-    const scopeRaw = one(rest, '--scope')?.trim();
-    const title = one(rest, '--title')?.trim();
-    const replayRaw = one(rest, '--replay')?.trim() ?? 'latest';
-    const triggerId = one(rest, '--trigger-id')?.trim();
+    const flags = parseFlags(rest, valueFlags, ['--json']);
+    if (!flags.ok) return flags;
+    const session = flags.positionals[0]?.trim();
+    const chatId = flags.values.get('--chat-id')?.trim();
+    const rootMessageId = flags.values.get('--into')?.trim();
+    const scopeRaw = flags.values.get('--scope')?.trim();
+    const title = flags.values.get('--title')?.trim();
+    const replayRaw = flags.values.get('--replay')?.trim() ?? 'latest';
+    const triggerId = flags.values.get('--trigger-id')?.trim();
     if (!session) return { ok: false, error: 'bind requires a headless id or session id' };
     if (!chatId) return { ok: false, error: 'bind requires --chat-id <oc_...>' };
     if (scopeRaw && scopeRaw !== 'thread' && scopeRaw !== 'chat') return { ok: false, error: '--scope must be chat or thread' };
@@ -296,7 +477,7 @@ export function parseHeadlessArgs(args: readonly string[]): HeadlessParsedComman
       title,
       replay: replayRaw,
       triggerId,
-      json: has(rest, '--json'),
+      json: flags.bools.has('--json'),
     };
   }
 
@@ -574,16 +755,25 @@ function printResult(result: TriggerResponse, json: boolean): void {
   if (result.error) process.stderr.write(`${result.error}\n`);
 }
 
-export async function cmdHeadless(args: readonly string[]): Promise<number> {
-  const parsed = parseHeadlessArgs(args);
-  if (!parsed.ok) return fail(parsed.error, args.includes('--json'), 2);
+export async function cmdHeadless(
+  args: readonly string[],
+  options?: ParseHeadlessArgsOptions,
+): Promise<number> {
+  const jsonIntent = hasJsonIntent(args);
+  let parsed: HeadlessParsedCommand;
+  try {
+    parsed = parseHeadlessArgs(args, options);
+  } catch (error) {
+    return fail(formatErrorMessage(error), jsonIntent, 2);
+  }
+  if (!parsed.ok) return fail(parsed.error, jsonIntent, 2);
   if (parsed.kind === 'help') {
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
-  dataDir();
 
   try {
+    dataDir();
     if (parsed.kind === 'list') {
       const { sessions, error } = readHeadlessInventory(parsed.bot);
       const records = sessions.map(compactSession);
