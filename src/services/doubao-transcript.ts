@@ -194,6 +194,10 @@ function scanRawLinesFromFd(fd: number, opts: RawLineScanOptions): RawLineScanRe
       if ((lineOversized || skippingFirst) && bytesScanned >= DOUBAO_OVERSIZED_SKIP_MAX_BYTES) {
         hadOversizedLine = true;
         oversizedTruncatedMidLine = true;
+        // A mid-line budget stop is still positive oversized-record evidence.
+        // Propagate it before advancing so trajectory pairing can install its
+        // barrier and assignment parsing can retain the dropped section start.
+        opts.onOversizedLine?.(lineStart, readCursor, lineBytes);
         lastCompleteEnd = readCursor;
         truncatedByWindow = readCursor < opts.fileSize;
         break;
@@ -2061,11 +2065,18 @@ export function drainDoubaoTranscript(
   // Park assignment bytes at a torn trailing heading, if any; every complete
   // section above has been emitted and its bytes may be committed. A section
   // held back for its request row is re-read from its own start.
+  const pendingReanchorStart = pairingBlocked
+    ? orderedSections.slice(nextUser).reduce<number | undefined>((earliest, section) => {
+      if (section.start <= assignmentPairingBarrier) return earliest;
+      return earliest === undefined || section.start < earliest ? section.start : earliest;
+    }, undefined)
+    : undefined;
   if (pairingBlocked) {
-    // Complete sections consumed under a barrier must not be replayed as fresh
-    // prompts on the next tick. Only a genuinely torn trailing heading remains
-    // pending; a future matched request row can then re-anchor it safely.
-    assignmentOffset = trailingIncomplete ? trailingIncomplete.start : assignmentWindowEnd;
+    // Preserve the first still-unmatched section after the barrier without
+    // replaying the oversized prefix. A request row arriving on a later tick
+    // can then re-anchor this exact section instead of finding its bytes gone.
+    assignmentOffset = pendingReanchorStart
+      ?? (trailingIncomplete ? trailingIncomplete.start : assignmentWindowEnd);
   } else if (holdSectionsFrom !== undefined) assignmentOffset = orderedSections[holdSectionsFrom]!.start;
   else if (trailingIncomplete) assignmentOffset = trailingIncomplete.start;
   else assignmentOffset = assignmentWindowEnd;
