@@ -52,6 +52,24 @@ import { hasReason, NOT_AUTHORIZED_REASONS } from './refusal-reasons.js';
 
 type SendDirect = (openId: string, text: string, linkCurrent?: () => boolean) => Promise<unknown>;
 
+/** Tracks senders created by {@link privateCardSender} and {@link privateNoticeSender}
+ *  so per-provider generation fences reach their underlying beforeWrite hooks without
+ *  altering the 2-argument call signature expected by arbitrary external callbacks. */
+const privateSenders = new WeakSet<SendDirect>();
+
+function invokePrivateSender(
+  sender: SendDirect,
+  openId: string,
+  payload: string,
+  current: () => boolean,
+  explicitGuard?: () => boolean,
+): Promise<unknown> {
+  if (!current()) return Promise.reject(new AuthLinkWriteCancelledError());
+  return explicitGuard || privateSenders.has(sender)
+    ? sender(openId, payload, current)
+    : sender(openId, payload);
+}
+
 /** Provider errors may quote the entire submitted card, including its OAuth URL. */
 function authorizationErrorLabel(error: unknown): string {
   if (error instanceof AuthLinkWriteCancelledError) return 'AuthLinkWriteCancelledError';
@@ -65,12 +83,18 @@ function authorizationErrorLabel(error: unknown): string {
 /** Like {@link privateNoticeSender}, for an interactive card. */
 export function privateCardSender(appId: string, chat: { chatId?: string; chatType?: string }, isCurrent?: () => boolean): SendDirect {
   const { chatId } = chat;
-  const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
-  return async (to, card) => {
+  const sender: SendDirect = async (to, card, linkCurrent) => {
+    const stillCurrent = () => isCurrent?.() !== false && linkCurrent?.() !== false;
+    const beforeWrite = () => { if (!stillCurrent()) throw new AuthLinkWriteCancelledError(); };
     try {
       return await sendUserMessage(appId, to, card, 'interactive', undefined, undefined, { beforeWrite });
     } catch (error) {
       if (error instanceof AuthLinkWriteCancelledError || !chatId || chat.chatType === 'p2p') throw error;
+      if (!stillCurrent()) {
+        const cancelled = new AuthLinkWriteCancelledError();
+        if (authorizationAttemptMayHaveCommitted(error)) markErrorWithPriorUncertainCardAttempt(cancelled);
+        throw cancelled;
+      }
       try {
         return await sendEphemeralCard(appId, chatId, to, card, { beforeWrite });
       } catch (fallbackError) {
@@ -81,6 +105,8 @@ export function privateCardSender(appId: string, chat: { chatId?: string; chatTy
       }
     }
   };
+  privateSenders.add(sender);
+  return sender;
 }
 
 export function privateNoticeSender(appId: string, chat: { chatId?: string; chatType?: string }, isCurrent?: () => boolean): SendDirect {
@@ -104,8 +130,10 @@ export function privateNoticeSender(appId: string, chat: { chatId?: string; chat
         })
       : undefined,
   );
-  return (to, text, linkCurrent) => sender(to, text, () =>
+  const wrapped: SendDirect = (to, text, linkCurrent) => sender(to, text, () =>
     isCurrent?.() !== false && linkCurrent?.() !== false);
+  privateSenders.add(wrapped);
+  return wrapped;
 }
 
 /** What an unattended refusal can ask botmux to notify about. */
@@ -235,25 +263,40 @@ async function deliverPlatformEntries(args: {
   requestContext?: Pick<PlatformAuthorizationRequestArgs, 'sessionId' | 'turnId' | 'replyAnchor' | 'inPlaceDelivery'>;
 }): Promise<{ rest: AuthorizationEntry[]; platform: 'none' | 'sent' | 'ready' | 'failed' }> {
   const rest = args.entries.filter(e => !e.platform);
-  if (rest.length === args.entries.length) return { rest, platform: 'none' };
+  const platformEntries = args.entries.filter(e => e.platform);
+  if (!platformEntries.length) return { rest, platform: 'none' };
+  const requestedTools = [...new Set(
+    platformEntries.map(e => e.provider).filter((p): p is TriggerUserAuthTool => p !== 'meego'),
+  )];
+  if (!requestedTools.length) return { rest, platform: 'none' };
   const result = await askPlatformToAuthorize({
-    botConfig: args.botConfig, openId: args.openId, scopes: args.scopes, isCurrent: args.isCurrent,
+    botConfig: args.botConfig, openId: args.openId, tools: requestedTools, scopes: args.scopes, isCurrent: args.isCurrent,
     ...args.requestContext,
   });
+  const bindingUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
   if (result.kind === 'legacy') {
-    const url = platformAuthorizeUrl(platformBindingUrlForTransport(args.botConfig.larkTransport)) ?? undefined;
-    return { rest: [...args.entries.filter(e => e.platform).map(({ provider }) => ({ provider, url, platformLegacy: true as const })), ...rest], platform: 'none' };
+    const url = platformAuthorizeUrl(bindingUrl) ?? undefined;
+    return { rest: [...platformEntries.map(({ provider }) => ({ provider, url, platformLegacy: true as const })), ...rest], platform: 'none' };
   }
   if (result.kind === 'scope_not_enabled') {
     const other = result.otherToolsResult;
     const otherRest = other?.kind === 'legacy'
-      ? args.entries.filter(e => e.platform && e.provider !== 'lark-cli')
-        .map(({ provider }): AuthorizationEntry => ({ provider, url: platformAuthorizeUrl() ?? undefined, platformLegacy: true }))
+      ? platformEntries.filter(e => e.provider !== 'lark-cli')
+        .map(({ provider }): AuthorizationEntry => ({ provider, url: platformAuthorizeUrl(bindingUrl) ?? undefined, platformLegacy: true }))
       : [];
     let platform: 'none' | 'sent' | 'ready' | 'failed' = other?.kind === 'sent' || other?.kind === 'ready'
-      ? other.kind : other ? 'failed' : 'none';
-    if (credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto'
-      && botAppUserOAuthConfigured(args.botConfig)) {
+      ? other.kind
+      : !other || other.kind === 'legacy'
+        ? 'none'
+        : 'failed';
+    const larkFallbackAllowed = requestedTools.includes('lark-cli')
+      && capabilityOn(args.botConfig.triggerUserAuth, 'lark-user')
+      && credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto'
+      && botAppUserOAuthConfigured(args.botConfig);
+    if (larkFallbackAllowed) {
+      if (args.isCurrent?.() === false || args.isEntryCurrent?.('lark-cli') === false) {
+        return { rest: [...otherRest, ...rest], platform: 'failed' };
+      }
       try {
         // This unattended entry needs the exact requested scopes, so use the
         // existing Bot-app authorization-code flow rather than lark-cli's fixed
@@ -347,6 +390,10 @@ function bumpNoticeGeneration(openId: string, provider?: UnattendedProvider, ten
 interface OfferRecord {
   at: number;
   url?: string;
+  /** The provider may have accepted the card/text, but its response was lost. */
+  outcomeUnknown?: boolean;
+  /** Settlement time of that uncertain outcome, not the claim's start time. */
+  unknownAt?: number;
   openId: string;
   provider: UnattendedProvider;
   tenant: NoticeTenantKey;
@@ -356,6 +403,8 @@ interface LastSentRecord {
   at: number;
   /** Actual local OAuth challenge expiry, when a platform entry was converted. */
   expiresAt?: number;
+  /** Requested scopes for a scopeFallback entry so a different scope refusal is never suppressed. */
+  scopesMarker?: string;
   /** Revalidate immediately when the credential-source policy changes. */
   policyKey?: string;
   /** The provider may have accepted the card/text, but its response was lost. */
@@ -380,6 +429,70 @@ const CREATION_OFFER_COOLDOWN_MS: Readonly<Partial<Record<UnattendedProvider, nu
 /** Longer than either creation device-login challenge TTL (lark-cli 9m, ByteCloud 50m)
  *  so live-URL dedup holds for the full challenge lifetime while bounding memory. */
 const CREATION_OFFER_RETENTION_MS = 60 * 60_000;
+const DAY_MS = 86_400_000;
+const LINK_NOTICE_INTERVAL_MS = 60 * 60_000;
+// Unknown writes retain the claim for a full existing notice cadence, then may
+// retry. One hour bounds duplicates while preventing permanent silent lapses.
+const UNKNOWN_OUTCOME_RETRY_MS = LINK_NOTICE_INTERVAL_MS;
+const LAST_SENT_RETENTION_MS = 2 * DAY_MS;
+const MAX_LAST_SENT_ENTRIES = 10_000;
+const MAX_OFFERED_AT_ENTRIES = 10_000;
+const PRUNE_SWEEP_INTERVAL_MS = 60_000;
+let lastSentPrunedAt = 0;
+
+function pruneOfferedAt(now: number): void {
+  for (const [key, rec] of offeredAt) {
+    const expiry = Math.max(
+      rec.at + CREATION_OFFER_RETENTION_MS,
+      rec.unknownAt !== undefined ? rec.unknownAt + UNKNOWN_OUTCOME_RETRY_MS : 0,
+    );
+    if (now >= expiry) offeredAt.delete(key);
+  }
+  while (offeredAt.size > MAX_OFFERED_AT_ENTRIES) {
+    const oldestKey = offeredAt.keys().next().value;
+    if (oldestKey === undefined) break;
+    offeredAt.delete(oldestKey);
+  }
+}
+
+function setOfferedAt(key: string, record: OfferRecord): void {
+  offeredAt.delete(key);
+  offeredAt.set(key, record);
+  while (offeredAt.size > MAX_OFFERED_AT_ENTRIES) {
+    const oldestKey = offeredAt.keys().next().value;
+    if (oldestKey === undefined) break;
+    offeredAt.delete(oldestKey);
+  }
+}
+
+function pruneLastSent(now: number): void {
+  if (now - lastSentPrunedAt >= PRUNE_SWEEP_INTERVAL_MS || now < lastSentPrunedAt) {
+    lastSentPrunedAt = now;
+    for (const [key, rec] of lastSent) {
+      const expiry = Math.max(
+        rec.at + LAST_SENT_RETENTION_MS,
+        rec.expiresAt ?? 0,
+        rec.unknownAt !== undefined ? rec.unknownAt + UNKNOWN_OUTCOME_RETRY_MS : 0,
+      );
+      if (now >= expiry) lastSent.delete(key);
+    }
+  }
+  while (lastSent.size > MAX_LAST_SENT_ENTRIES) {
+    const oldestKey = lastSent.keys().next().value;
+    if (oldestKey === undefined) break;
+    lastSent.delete(oldestKey);
+  }
+}
+
+function setLastSent(key: string, record: LastSentRecord): void {
+  lastSent.delete(key);
+  lastSent.set(key, record);
+  while (lastSent.size > MAX_LAST_SENT_ENTRIES) {
+    const oldestKey = lastSent.keys().next().value;
+    if (oldestKey === undefined) break;
+    lastSent.delete(oldestKey);
+  }
+}
 
 /**
  * A person already logged in to Meego through another bot, creating a task on a
@@ -389,21 +502,46 @@ const CREATION_OFFER_RETENTION_MS = 60 * 60_000;
  */
 async function offerMeegoConsentAtCreation(args: {
   botConfig: BotConfig; openId: string; locale: Locale | undefined; sendCard: SendDirect;
+  isCurrent?: () => boolean;
+  generation: NoticeGenerationSnapshot;
 }): Promise<void> {
-  const { botConfig, openId } = args;
+  const { botConfig, openId, generation } = args;
+  const current = () => args.isCurrent?.() !== false && noticeGenerationCurrent(generation, 'meego', '');
+  if (!current()) return;
   if (!capabilityOn(botConfig.triggerUserAuth, 'meego') || sharedLoginConsented(botConfig.larkAppId, openId)
     || sharedLoginDeclined(botConfig.larkAppId, openId) || !hasMeegoLogin(openId)) return;
   const key = JSON.stringify([botConfig.larkAppId, openId, SHARED_LOGIN_CONSENT_ACTION]);
   const now = Date.now();
+  pruneOfferedAt(now);
   const last = offeredAt.get(key);
-  if (last && now - last.at < CREATION_OFFER_RETENTION_MS) return;
+  if (last) {
+    if (last.outcomeUnknown) {
+      if (now - (last.unknownAt ?? last.at) < UNKNOWN_OUTCOME_RETRY_MS) return;
+    } else if (now - last.at < CREATION_OFFER_RETENTION_MS) {
+      return;
+    }
+  }
+  if (!current()) return;
   const record: OfferRecord = { at: now, openId, provider: 'meego', tenant: '' };
-  offeredAt.set(key, record);
+  setOfferedAt(key, record);
+  const rollback = () => { if (offeredAt.get(key) === record) offeredAt.delete(key); };
   try {
-    await args.sendCard(openId, sharedLoginConsentCard({ openId, provider: 'Meego', locale: args.locale }));
-    logger.info(`[unattended-auth] creation offer for ${openId} on ${botConfig.larkAppId}: Meego consent`);
+    await invokePrivateSender(
+      args.sendCard, openId,
+      sharedLoginConsentCard({ openId, provider: 'Meego', locale: args.locale }),
+      current,
+    );
+    if (!noticeGenerationCurrent(generation, 'meego', '')) rollback();
+    else logger.info(`[unattended-auth] creation offer for ${openId} on ${botConfig.larkAppId}: Meego consent`);
   } catch (error) {
-    if (offeredAt.get(key) === record) offeredAt.delete(key);
+    if (authorizationWriteErrorOutcome(error) === 'unknown') {
+      if (offeredAt.get(key) === record) {
+        record.outcomeUnknown = true;
+        record.unknownAt = Date.now();
+      }
+    } else {
+      rollback();
+    }
     logger.warn(`[unattended-auth] Meego consent card not delivered at creation: ${authorizationErrorLabel(error)}`);
   }
 }
@@ -461,8 +599,15 @@ export async function offerAuthorizationAtCreation(args: {
 }): Promise<void> {
   const { botConfig, openId, locale } = args;
   if (args.isCurrent?.() === false) return;
-  if (args.sendCard) await offerMeegoConsentAtCreation({ botConfig, openId, locale, sendCard: args.sendCard });
   const generation = snapshotNoticeGeneration(openId);
+  if (args.sendCard) {
+    await offerMeegoConsentAtCreation({
+      botConfig, openId, locale, sendCard: args.sendCard,
+      ...(args.isCurrent ? { isCurrent: args.isCurrent } : {}),
+      generation,
+    });
+    if (args.isCurrent?.() === false) return;
+  }
   const keyFor = (provider: UnattendedProvider) => JSON.stringify([botConfig.larkAppId, openId, provider, noticeTenantKey(provider)]);
   const keyOf = (e: AuthorizationEntry) => keyFor(e.provider);
   try {
@@ -480,10 +625,9 @@ export async function offerAuthorizationAtCreation(args: {
     const missing = await missingAuthorizationEntries(botConfig, openId, {
       published: args.published, skipProviders, probePlatform: true,
     });
+    if (args.isCurrent?.() === false) return;
     const now = Date.now();
-    for (const [key, rec] of offeredAt) {
-      if (now - rec.at >= CREATION_OFFER_RETENTION_MS) offeredAt.delete(key);
-    }
+    pruneOfferedAt(now);
     const due = missing.filter(e => {
       const tenant = noticeTenantKey(e.provider);
       if (!noticeGenerationCurrent(generation, e.provider, tenant)) return false;
@@ -503,7 +647,7 @@ export async function offerAuthorizationAtCreation(args: {
         ...(e.url !== undefined ? { url: e.url } : {}),
       };
       claimed.set(key, record);
-      offeredAt.set(key, record);
+      setOfferedAt(key, record);
     }
     const rollback = (key: string) => {
       const rec = claimed.get(key);
@@ -520,11 +664,19 @@ export async function offerAuthorizationAtCreation(args: {
       for (const key of claimed.keys()) rollback(key);
       throw e;
     }
+    for (const e of entries) {
+      if (!e.scopeFallback || !e.url) continue;
+      const rec = claimed.get(keyOf(e));
+      if (rec) rec.url = e.url;
+    }
     for (const e of due) {
       if (!noticeGenerationCurrent(generation, e.provider, noticeTenantKey(e.provider))) rollback(keyOf(e));
     }
+    const directRestKeys = new Set(entries.filter(e => !!e.url).map(e => keyOf(e)));
     if (platform === 'ready' || platform === 'failed') {
-      for (const e of due.filter(entry => entry.platform)) rollback(keyOf(e));
+      for (const e of due.filter(entry => entry.platform)) {
+        if (!directRestKeys.has(keyOf(e))) rollback(keyOf(e));
+      }
     }
     for (const e of entries) {
       if (!e.url) rollback(keyOf(e));
@@ -701,7 +853,11 @@ async function deliverAuthorizationEntries(
         buttonText: t(primary.platformLegacy ? 'auth_link.platform_action_button' : 'auth_link.action_button', undefined, args.locale),
         footer: [t('auth_link.action_completion_hint', undefined, args.locale), meegoHint].filter(Boolean).join('\n'),
       }), additionalAuthorizationLinks(args, currentEntries, primary));
-      await args.sendCard(args.openId, card);
+      await invokePrivateSender(args.sendCard, args.openId, card, current, args.meegoLinkCurrent);
+      if (args.meegoLinkCurrent?.() === false) {
+        settle('confirmed_undelivered');
+        return result;
+      }
       settle('delivered');
       return result;
     }
@@ -719,9 +875,7 @@ async function deliverAuthorizationEntries(
   }
   try {
     const text = authorizationEntriesText(args, currentEntries);
-    await (args.meegoLinkCurrent
-      ? args.sendDirect(args.openId, text, args.meegoLinkCurrent)
-      : args.sendDirect(args.openId, text));
+    await invokePrivateSender(args.sendDirect, args.openId, text, current, args.meegoLinkCurrent);
     if (args.meegoLinkCurrent?.() === false) {
       settle('confirmed_undelivered');
       return result;
@@ -734,12 +888,6 @@ async function deliverAuthorizationEntries(
   }
   return result;
 }
-
-const DAY_MS = 86_400_000;
-const LINK_NOTICE_INTERVAL_MS = 60 * 60_000;
-// Unknown writes retain the claim for a full existing notice cadence, then may
-// retry. One hour bounds duplicates while preventing permanent silent lapses.
-const UNKNOWN_OUTCOME_RETRY_MS = LINK_NOTICE_INTERVAL_MS;
 
 /** Invalidate first, then delete matching durable-in-this-process dedup records.
  *  Invalidation also stops an older asynchronous assembly from writing a record
@@ -788,6 +936,7 @@ export function __resetUnattendedNoticesForTest(): void {
   lastSent.clear();
   offeredAt.clear();
   noticeGenerations.clear();
+  lastSentPrunedAt = 0;
 }
 
 const lapseKey = (
@@ -859,8 +1008,10 @@ export async function deliverUnattendedLapse(args: {
 }): Promise<UnattendedNoticeOutcome> {
   if (args.isCurrent?.() === false || args.meegoLinkCurrent?.() === false) return 'undelivered';
   const { appId, taskId, openId, locale, entries } = args;
+  if (!entries.length) return 'undelivered';
   const generation = args.noticeGeneration ?? snapshotNoticeGeneration(openId);
   const now = Date.now();
+  pruneLastSent(now);
   const scopesMarker = [...(args.scopes ?? [])].sort().join(',');
   const policyKey = args.botConfig?.triggerUserAuth ? JSON.stringify(args.botConfig.triggerUserAuth) : undefined;
   const marker = (e: AuthorizationEntry) => e.platform ? `platform:${Math.floor(now / DAY_MS)}:${scopesMarker}` : e.url ?? '';
@@ -875,7 +1026,9 @@ export async function deliverUnattendedLapse(args: {
     const last = lastSent.get(keyOf(e));
     if (!last) return true;
     if (last.policyKey !== policyKey) return true;
-    if (last.expiresAt !== undefined) return last.expiresAt <= now;
+    if (last.expiresAt !== undefined) {
+      return last.expiresAt <= now || (last.scopesMarker !== undefined && last.scopesMarker !== scopesMarker);
+    }
     if (last.outcomeUnknown) return now - (last.unknownAt ?? last.at) >= UNKNOWN_OUTCOME_RETRY_MS;
     return last.marker !== marker(e) && (e.platform || now - last.at >= LINK_NOTICE_INTERVAL_MS);
   });
@@ -884,10 +1037,14 @@ export async function deliverUnattendedLapse(args: {
   const claimed = new Map<string, LastSentRecord>();
   for (const e of due) {
     const key = keyOf(e);
-    const record: LastSentRecord = { marker: marker(e), at: now, openId, provider: e.provider, tenant: tenantOf(e),
-      policyKey, ...(e.expiresAt !== undefined ? { expiresAt: e.expiresAt } : {}) };
+    const record: LastSentRecord = {
+      marker: marker(e), at: now, openId, provider: e.provider, tenant: tenantOf(e),
+      policyKey,
+      ...(e.expiresAt !== undefined ? { expiresAt: e.expiresAt } : {}),
+      ...(e.scopeFallback || e.expiresAt !== undefined ? { scopesMarker } : {}),
+    };
     claimed.set(key, record);
-    lastSent.set(key, record);
+    setLastSent(key, record);
   }
   const rollback = (e: AuthorizationEntry) => {
     const key = keyOf(e);
@@ -915,6 +1072,7 @@ export async function deliverUnattendedLapse(args: {
     if (!rec) continue;
     rec.marker = marker(e);
     rec.policyKey = policyKey;
+    rec.scopesMarker = scopesMarker;
     if (e.expiresAt === undefined) delete rec.expiresAt;
     else rec.expiresAt = e.expiresAt;
   }
@@ -931,7 +1089,11 @@ export async function deliverUnattendedLapse(args: {
     if (noticeGenerationCurrent(generation, e.provider, tenantOf(e))) currentRest.push(e);
     else rollback(e);
   }
-  if (!currentRest.length) return outcome;
+  const droppedStaleRest = rest.length > currentRest.length;
+  if (!currentRest.length) {
+    if (droppedStaleRest && platform !== 'failed') return 'undelivered';
+    return outcome;
+  }
   if (args.isCurrent?.() === false || args.meegoLinkCurrent?.() === false) {
     for (const e of currentRest) rollback(e);
     return 'undelivered';
@@ -995,17 +1157,27 @@ async function offerUnattendedNotSaved(args: {
   appId: string; taskId: string; taskName: string; openId: string; locale: Locale | undefined;
   tenant?: MeegoTenant; sendDirect: SendDirect; isCurrent?: () => boolean;
 }): Promise<UnattendedNoticeOutcome> {
+  if (args.isCurrent?.() === false) return 'undelivered';
   const { appId, taskId, openId } = args;
   const tenant = noticeTenantKey('meego', args.tenant);
   const generation = snapshotNoticeGeneration(openId);
+  const current = () => args.isCurrent?.() !== false && noticeGenerationCurrent(generation, 'meego', tenant);
+  if (!current()) return 'undelivered';
   const key = lapseKey(appId, taskId, openId, 'meego', tenant);
   const now = Date.now();
+  pruneLastSent(now);
   const last = lastSent.get(key);
-  if (last?.marker === MEEGO_NOT_SAVED_NOTICE && now - last.at < LINK_NOTICE_INTERVAL_MS) return 'delivered';
+  if (last?.marker === MEEGO_NOT_SAVED_NOTICE) {
+    if (last.outcomeUnknown) {
+      if (now - (last.unknownAt ?? last.at) < UNKNOWN_OUTCOME_RETRY_MS) return 'undelivered';
+    } else if (now - last.at < LINK_NOTICE_INTERVAL_MS) {
+      return 'delivered';
+    }
+  }
   const record: LastSentRecord = { marker: MEEGO_NOT_SAVED_NOTICE, at: now, openId, provider: 'meego', tenant };
-  lastSent.set(key, record);
+  setLastSent(key, record);
   const rollback = () => { if (lastSent.get(key) === record) lastSent.delete(key); };
-  if (args.isCurrent?.() === false || !noticeGenerationCurrent(generation, 'meego', tenant)) {
+  if (!current()) {
     rollback();
     return 'undelivered';
   }
@@ -1013,12 +1185,19 @@ async function offerUnattendedNotSaved(args: {
     task: args.taskName, command: meegoLoginCommand(args.tenant),
   }, args.locale);
   try {
-    await args.sendDirect(openId, text);
+    await invokePrivateSender(args.sendDirect, openId, text, current);
     if (!noticeGenerationCurrent(generation, 'meego', tenant)) rollback();
     return 'delivered';
   } catch (error) {
-    rollback();
-    logger.warn(`[unattended-auth] Meego not-saved notice not delivered: ${error instanceof Error ? error.message : String(error)}`);
+    if (authorizationWriteErrorOutcome(error) === 'unknown') {
+      if (lastSent.get(key) === record) {
+        record.outcomeUnknown = true;
+        record.unknownAt = Date.now();
+      }
+    } else {
+      rollback();
+    }
+    logger.warn(`[unattended-auth] Meego not-saved notice not delivered: ${authorizationErrorLabel(error)}`);
     return 'undelivered';
   }
 }
@@ -1038,24 +1217,32 @@ export async function requestUnattendedAuthorization(args: {
   botName?: string;
   isCurrent?: () => boolean;
 }): Promise<'ready' | 'unavailable' | UnattendedNoticeOutcome> {
+  if (args.isCurrent?.() === false) return 'undelivered';
   const { provider, botConfig, openId } = args;
+  if (!capabilityOn(botConfig.triggerUserAuth, capabilityOfProvider(provider))) return 'undelivered';
+  const noticeGeneration = snapshotNoticeGeneration(openId);
   let url: string | undefined;
   let meegoDeliveryId: string | undefined;
   if (provider === 'meego') {
     const login = await requestMeegoLogin(openId, args.tenant, args.appId);
+    if (args.isCurrent?.() === false) return 'undelivered';
     if (login.state === 'unavailable') return 'unavailable';
     if (login.state === 'not_saved') return await offerUnattendedNotSaved(args);
-    if (login.state === 'ready' && !sharedLoginConsented(args.appId, openId)) return await offerUnattendedConsent(args);
+    if (login.state === 'ready' && !sharedLoginConsented(args.appId, openId)) {
+      return await offerUnattendedConsent({ ...args, noticeGeneration });
+    }
     if (login.state === 'ready') { clearUnattendedLapse(args.appId, args.taskId, openId, provider, args.tenant); return 'ready'; }
     url = login.authUrl;
     meegoDeliveryId = login.deliveryId;
   } else if (credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(provider)) !== 'platform'
     && !platformBacked(botConfig, provider)
     && await localLoginState(provider, botConfig, openId) === 'authorized') {
+    if (args.isCurrent?.() === false) return 'undelivered';
     // The refusal that led here is the evidence of a lapse; a login that has appeared since ends it.
     clearUnattendedLapse(args.appId, args.taskId, openId, provider);
     return 'ready';
   }
+  if (args.isCurrent?.() === false) return 'undelivered';
   const meegoLinkCurrent = provider === 'meego'
     ? () => meegoDeliveryId
       ? meegoLoginLinkStillCurrent(meegoDeliveryId)
@@ -1067,28 +1254,61 @@ export async function requestUnattendedAuthorization(args: {
       onMeegoLinkDelivered: () => confirmMeegoLoginLinkDelivery(meegoDeliveryId),
     } : {}),
   });
-  if (meegoLinkCurrent?.() === false) return await offerUnattendedNotSaved(args);
+  if (meegoLinkCurrent?.() === false) {
+    if (args.isCurrent?.() === false) return 'undelivered';
+    return await offerUnattendedNotSaved(args);
+  }
   return outcome;
 }
 
 /** The person is logged in to Meego through another bot but has not let this one use it: ask them, at most hourly per task. */
 async function offerUnattendedConsent(args: {
   appId: string; taskId: string; openId: string; locale: Locale | undefined; tenant?: MeegoTenant; sendCard?: SendDirect;
+  isCurrent?: () => boolean;
+  noticeGeneration?: NoticeGenerationSnapshot;
 }): Promise<UnattendedNoticeOutcome> {
+  if (args.isCurrent?.() === false) return 'undelivered';
+  const tenant = noticeTenantKey('meego', args.tenant);
+  const generation = args.noticeGeneration ?? snapshotNoticeGeneration(args.openId);
+  const current = () => args.isCurrent?.() !== false && noticeGenerationCurrent(generation, 'meego', tenant);
+  if (!current()) return 'undelivered';
   if (sharedLoginDeclined(args.appId, args.openId)) return 'delivered';
   if (!args.sendCard) return 'undelivered';
-  const tenant = noticeTenantKey('meego', args.tenant);
   const key = lapseKey(args.appId, args.taskId, args.openId, 'meego', tenant);
   const now = Date.now();
+  pruneLastSent(now);
   const last = lastSent.get(key);
-  if (last?.marker === SHARED_LOGIN_CONSENT_ACTION && now - last.at < LINK_NOTICE_INTERVAL_MS) return 'delivered';
+  if (last?.marker === SHARED_LOGIN_CONSENT_ACTION) {
+    if (last.outcomeUnknown) {
+      if (now - (last.unknownAt ?? last.at) < UNKNOWN_OUTCOME_RETRY_MS) return 'undelivered';
+    } else if (now - last.at < LINK_NOTICE_INTERVAL_MS) {
+      return 'delivered';
+    }
+  }
   const record: LastSentRecord = { marker: SHARED_LOGIN_CONSENT_ACTION, at: now, openId: args.openId, provider: 'meego', tenant };
-  lastSent.set(key, record);
+  setLastSent(key, record);
+  const rollback = () => { if (lastSent.get(key) === record) lastSent.delete(key); };
+  if (!current()) {
+    rollback();
+    return 'undelivered';
+  }
   try {
-    await args.sendCard(args.openId, sharedLoginConsentCard({ openId: args.openId, provider: 'Meego', locale: args.locale }));
+    await invokePrivateSender(
+      args.sendCard, args.openId,
+      sharedLoginConsentCard({ openId: args.openId, provider: 'Meego', locale: args.locale }),
+      current,
+    );
+    if (!noticeGenerationCurrent(generation, 'meego', tenant)) rollback();
     return 'delivered';
   } catch (error) {
-    if (lastSent.get(key) === record) lastSent.delete(key);
+    if (authorizationWriteErrorOutcome(error) === 'unknown') {
+      if (lastSent.get(key) === record) {
+        record.outcomeUnknown = true;
+        record.unknownAt = Date.now();
+      }
+    } else {
+      rollback();
+    }
     logger.warn(`[unattended-auth] shared-login consent card not delivered: ${authorizationErrorLabel(error)}`);
     return 'undelivered';
   }
@@ -1111,6 +1331,7 @@ export async function noticeUnattendedLapse(args: {
   onMeegoLinkDelivered?: () => void;
   meegoLinkCurrent?: () => boolean;
 }): Promise<UnattendedNoticeOutcome> {
+  if (args.isCurrent?.() === false || args.meegoLinkCurrent?.() === false) return 'undelivered';
   const noticeGeneration = snapshotNoticeGeneration(args.openId);
   const entries = await missingAuthorizationEntries(args.botConfig, args.openId, {
     known: { provider: args.provider, url: args.url },
