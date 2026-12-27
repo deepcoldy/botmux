@@ -1,29 +1,28 @@
 /**
- * Live receiver-side re-verification and automatic recovery for co-hosted
- * approved held messages (`bot_round_held_messages.approved = 1`).
+ * Live receiver-side re-verification, non-destructive lease/ACK replay,
+ * in-flight burst draining, and outbound confirm-card / pause-notice crash
+ * recovery for unattended bot-to-bot round governance.
  *
- * Shared by BOTH:
- *  - daemon startup recovery (`src/daemon.ts`, immediately after the event
- *    dispatcher wires `handlers.replayMessageEvent`), and
- *  - live cross-daemon IPC wakeup (`POST /api/bot-round-replay`).
- *
- * Because SQLite `BEGIN IMMEDIATE` serializes `claimApprovedHeldMessages`,
- * concurrent startup recovery, IPC wakeups, and repeated restarts deliver each
- * still-valid approved message strictly at-most-once while rejecting expired,
- * revoked, blocked, paused, stopped, or human-reset rows.
+ * Shared across BOTH `durable-primary` (via `resumeBotRoundMessage` ->
+ * `enqueuePrimary` with deterministic event IDs) and single-process standalone
+ * mode (awaiting `processMessageEvent` before ACKing the SQLite outbox row).
  */
 import { getBot } from '../../bot-registry.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
+import { localeForBot } from '../../i18n/index.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import {
   getBotRoundGuardStore,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundGuardStore,
+  type PendingOutboundNotification,
 } from '../../services/bot-round-guard.js';
 import { getSessionGroup } from '../../services/session-groups-store.js';
 import { logger } from '../../utils/logger.js';
+import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
+import { replyMessage } from './client.js';
 import { evaluateBotTalk } from './event-dispatcher.js';
 
 export interface EvaluateApprovedBotRoundRowDeps {
@@ -32,7 +31,7 @@ export interface EvaluateApprovedBotRoundRowDeps {
 
 /**
  * Re-verify live receiver authorization, policy, and payload isolation for an
- * `approved = 1` peer held message before allowing replay.
+ * `approved = 1` held message before allowing replay.
  */
 export function evaluateApprovedBotRoundReplayRow(
   meta: ApprovedHeldMessageMeta,
@@ -64,15 +63,15 @@ export function evaluateApprovedBotRoundReplayRow(
 
   const policy = resolveGroupChatPolicy(bot.config, meta.chatId);
   const roundMode = policy.botRounds.effective.mode;
-  // Policy switched to `pause` while offline -> never replay & revert offline budget/exempt bump.
+  // Policy switched to `pause` while offline -> never replay (& revert sibling grant).
   if (roundMode === 'pause') {
-    return 'drop_and_revert_grant';
+    return meta.isLocalApproval ? 'drop' : 'drop_and_revert_grant';
   }
 
-  // In `confirm` mode, re-verify that the human who approved on the sibling bot
-  // is STILL authorized on THIS receiver bot right now (catches revoked admin,
-  // newly added blockedUsers, or per-chat reverse override to humans='restricted').
-  if (roundMode === 'confirm') {
+  // For sibling-approved rows in `confirm` mode, re-verify that the human who
+  // approved on the sibling bot is STILL authorized on THIS receiver bot right
+  // now (catches revoked admin, newly added blockedUsers, or reverse chat override).
+  if (!meta.isLocalApproval && roundMode === 'confirm') {
     const hasBlockedUsers = Boolean(bot.config.blockedUsers?.length || bot.resolvedBlockedUsers?.length);
     let approverStillAuthorized = false;
     if (meta.approvedByUnionId) {
@@ -116,45 +115,306 @@ export interface RecoverApprovedBotRoundHeldMessagesInput {
   dataDir: string;
   nonce?: string;
   store?: BotRoundGuardStore;
-  /** Must return true only when the receiver can genuinely dispatch `replayMessageEvent`. */
+  /** Must return true only when the receiver can genuinely accept/dispatch replayed messages. */
   isReady: () => boolean;
-  replayMessageEvent: (payload: unknown) => void;
+  /**
+   * Deliver one approved held message durably.
+   * Rows are ACKed (`DELETE`) ONLY after this callback resolves; throwing or
+   * rejecting releases the SQLite lease so retries or restarts reclaim the row.
+   */
+  replayMessageEvent: (
+    payload: unknown,
+    meta: { larkAppId: string; messageId: string },
+  ) => void | Promise<void>;
   now?: number;
+  ownerId?: string;
 }
 
 export interface RecoverApprovedBotRoundHeldMessagesResult {
   ready: boolean;
   claimed: number;
   replayed: number;
+  failed: number;
 }
 
 /**
- * Atomically validate, claim, and dispatch approved held messages for `appId`.
- * Leaves rows untouched in SQLite when `isReady()` is false so early IPC calls
- * or unready boot phases never drop approved messages.
+ * Atomically validate, lease, durably dispatch, and ACK approved held messages
+ * for `appId`. Leaves rows untouched in SQLite when `isReady()` is false or when
+ * delivery throws/crashes before ACK.
  */
-export function recoverApprovedBotRoundHeldMessages(
+export async function recoverApprovedBotRoundHeldMessages(
   input: RecoverApprovedBotRoundHeldMessagesInput,
-): RecoverApprovedBotRoundHeldMessagesResult {
+): Promise<RecoverApprovedBotRoundHeldMessagesResult> {
   if (!input.isReady()) {
-    return { ready: false, claimed: 0, replayed: 0 };
+    return { ready: false, claimed: 0, replayed: 0, failed: 0 };
   }
   const store = input.store ?? getBotRoundGuardStore(input.dataDir);
-  const payloads = store.claimApprovedHeldMessages(input.appId, input.nonce, {
+  const leased = store.leaseApprovedHeldMessages(input.appId, input.nonce, {
     now: input.now,
+    ownerId: input.ownerId,
     evaluateRow: meta => evaluateApprovedBotRoundReplayRow(meta, { dataDir: input.dataDir }),
   });
   let replayed = 0;
-  for (const payload of payloads) {
+  let failed = 0;
+  for (const item of leased) {
     try {
-      input.replayMessageEvent(payload);
+      await input.replayMessageEvent(item.payload, {
+        larkAppId: input.appId,
+        messageId: item.messageId,
+      });
+      store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
       replayed += 1;
     } catch (err) {
+      store.releaseApprovedHeldMessageClaim(input.appId, item.nonce, item.messageId, item.claimToken);
+      failed += 1;
       logger.warn(
-        `[bot-round:${input.appId}] approved held message replay failed: `
+        `[bot-round:${input.appId}] approved held message replay failed (retained for retry): `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
-  return { ready: true, claimed: payloads.length, replayed };
+  return { ready: true, claimed: leased.length, replayed, failed };
+}
+
+export interface DeliverOutboundNotificationDeps {
+  appId: string;
+  store: BotRoundGuardStore;
+  notification: PendingOutboundNotification;
+  reply?: typeof replyMessage;
+}
+
+/**
+ * Deliver a claimed confirm card or pause notice with a deterministic Feishu
+ * idempotency UUID, marking `'sent'` on success and `'pending'` (retryable)
+ * on failure without discarding held payloads.
+ */
+export async function deliverBotRoundOutboundNotification(
+  deps: DeliverOutboundNotificationDeps,
+): Promise<boolean> {
+  const sendReply = deps.reply ?? replyMessage;
+  const n = deps.notification;
+  if (n.kind === 'confirm_card') {
+    const cardJson = buildBotRoundConfirmCard({
+      appId: deps.appId,
+      chatId: n.chatId,
+      topicKey: n.topicKey,
+      peerKey: n.peerKey,
+      peerName: n.peerName,
+      nonce: n.nonce,
+      completedRounds: n.completedRounds,
+      budgetRounds: n.budgetRounds,
+      continueStep: n.continueStep,
+      heldCount: n.heldCount,
+      locale: localeForBot(deps.appId),
+    });
+    const uuid = `bot-round-card:${deps.appId}:${n.nonce}`;
+    try {
+      const cardMsgId = await sendReply(deps.appId, n.targetMessageId, cardJson, 'interactive', n.replyInThread, uuid);
+      if (cardMsgId) {
+        deps.store.attachPendingCardMessageId(deps.appId, n.chatId, n.topicKey, n.peerKey, n.nonce, cardMsgId);
+        return true;
+      }
+      deps.store.markPendingCardSendFailed(deps.appId, n.chatId, n.topicKey, n.peerKey, n.nonce);
+      return false;
+    } catch (err) {
+      logger.warn(`[bot-round:${deps.appId}] confirm card send failed (kept pending for recovery): ${err}`);
+      deps.store.markPendingCardSendFailed(deps.appId, n.chatId, n.topicKey, n.peerKey, n.nonce);
+      return false;
+    }
+  }
+
+  const notice = buildBotRoundPauseNoticeText({
+    peerName: n.peerName,
+    peerKey: n.peerKey,
+    limit: n.limit,
+    locale: localeForBot(deps.appId),
+  });
+  const uuid = `bot-round-pause:${deps.appId}:${n.chatId}:${n.topicKey}:${n.peerKey}:${n.pauseSeq}`;
+  try {
+    await sendReply(deps.appId, n.targetMessageId, notice, 'text', n.replyInThread, uuid);
+    deps.store.markPauseNoticeSent(deps.appId, n.chatId, n.topicKey, n.peerKey);
+    return true;
+  } catch (err) {
+    logger.warn(`[bot-round:${deps.appId}] pause notice send failed (kept pending for recovery): ${err}`);
+    deps.store.rollbackPauseNotice(deps.appId, n.chatId, n.topicKey, n.peerKey);
+    return false;
+  }
+}
+
+export interface DrainDeferredBotRoundInFlightInput {
+  appId: string;
+  dataDir: string;
+  chatId: string;
+  topicKey: string;
+  peerKey: string;
+  store?: BotRoundGuardStore;
+  isReady: () => boolean;
+  replayMessageEvent: (
+    payload: unknown,
+    meta: { larkAppId: string; messageId: string },
+  ) => void | Promise<void>;
+  reply?: typeof replyMessage;
+  now?: number;
+  ownerId?: string;
+}
+
+/**
+ * Promote and settle any burst-deferred in-flight messages on a bucket after an
+ * admitted turn completes, releases without reply, or is reclaimed on startup.
+ */
+export async function drainDeferredBotRoundInFlight(
+  input: DrainDeferredBotRoundInFlightInput,
+): Promise<{ replayed: number; notificationsSent: number }> {
+  let bot: ReturnType<typeof getBot>;
+  try {
+    bot = getBot(input.appId);
+  } catch {
+    return { replayed: 0, notificationsSent: 0 };
+  }
+  const store = input.store ?? getBotRoundGuardStore(input.dataDir);
+  const policy = resolveGroupChatPolicy(bot.config, input.chatId).botRounds.effective;
+  const promoted = store.promoteDeferredInFlight({
+    appId: input.appId,
+    chatId: input.chatId,
+    topicKey: input.topicKey,
+    peerKey: input.peerKey,
+    policy,
+    ownerId: input.ownerId,
+    now: input.now,
+  });
+
+  if (promoted.kind === 'replay') {
+    const rec = await recoverApprovedBotRoundHeldMessages({
+      appId: input.appId,
+      dataDir: input.dataDir,
+      nonce: promoted.nonce,
+      store,
+      isReady: input.isReady,
+      replayMessageEvent: input.replayMessageEvent,
+      now: input.now,
+      ownerId: input.ownerId,
+    });
+    return { replayed: rec.replayed, notificationsSent: 0 };
+  }
+  if (promoted.kind === 'confirm_card' || promoted.kind === 'pause_notice') {
+    const ok = await deliverBotRoundOutboundNotification({
+      appId: input.appId,
+      store,
+      notification: promoted,
+      reply: input.reply,
+    });
+    return { replayed: 0, notificationsSent: ok ? 1 : 0 };
+  }
+  return { replayed: 0, notificationsSent: 0 };
+}
+
+export interface RecoverPendingBotRoundStateOnStartupInput {
+  appId: string;
+  dataDir: string;
+  store?: BotRoundGuardStore;
+  isReady: () => boolean;
+  replayMessageEvent: (
+    payload: unknown,
+    meta: { larkAppId: string; messageId: string },
+  ) => void | Promise<void>;
+  reply?: typeof replyMessage;
+  now?: number;
+  ownerId?: string;
+}
+
+export interface RecoverPendingBotRoundStateOnStartupResult {
+  ready: boolean;
+  replayed: number;
+  failed: number;
+  notificationsSent: number;
+}
+
+/**
+ * Full daemon startup recovery for bot-round-guard (safe for BOTH durable-primary
+ * and standalone modes):
+ *  1. Releases orphaned `in_flight` turns from dead prior boots and drains any
+ *     deferred burst triggers (`wait_kind = 'in_flight'`).
+ *  2. Resends any pending or crash-orphaned confirm cards and pause notices.
+ *  3. Leases, re-verifies, replays, and ACKs all `approved = 1` local + peer
+ *     held messages.
+ */
+export async function recoverPendingBotRoundStateOnStartup(
+  input: RecoverPendingBotRoundStateOnStartupInput,
+): Promise<RecoverPendingBotRoundStateOnStartupResult> {
+  if (!input.isReady()) {
+    return { ready: false, replayed: 0, failed: 0, notificationsSent: 0 };
+  }
+  const store = input.store ?? getBotRoundGuardStore(input.dataDir);
+  let notificationsSent = 0;
+  let replayed = 0;
+
+  // 1) Release dead-boot in-flight turns first so stale leases never block replays.
+  const deferredBuckets = store.releaseOrphanedInFlightTurns({
+    appId: input.appId,
+    ownerId: input.ownerId,
+    now: input.now,
+  });
+
+  // 2) Recover any pending/crash-orphaned confirm cards and pause notices.
+  const pendingOutbound = store.claimPendingOutboundNotifications({
+    appId: input.appId,
+    ownerId: input.ownerId,
+    now: input.now,
+    getPolicyMode: chatId => {
+      try {
+        return resolveGroupChatPolicy(getBot(input.appId).config, chatId).botRounds.effective.mode;
+      } catch {
+        return undefined;
+      }
+    },
+  });
+  for (const notification of pendingOutbound) {
+    const ok = await deliverBotRoundOutboundNotification({
+      appId: input.appId,
+      store,
+      notification,
+      reply: input.reply,
+    });
+    if (ok) notificationsSent += 1;
+  }
+
+  // 3) Recover all already-approved held messages (both local and co-hosted peer)
+  // BEFORE draining remaining deferred in-flight rows so FIFO order is preserved
+  // even after a crash mid-promotion.
+  const rec = await recoverApprovedBotRoundHeldMessages({
+    appId: input.appId,
+    dataDir: input.dataDir,
+    store,
+    isReady: input.isReady,
+    replayMessageEvent: input.replayMessageEvent,
+    now: input.now,
+    ownerId: input.ownerId,
+  });
+  replayed += rec.replayed;
+
+  // 4) Drain any remaining deferred burst buckets (promotions/cards/pause).
+  for (const b of deferredBuckets) {
+    const drained = await drainDeferredBotRoundInFlight({
+      appId: input.appId,
+      dataDir: input.dataDir,
+      chatId: b.chatId,
+      topicKey: b.topicKey,
+      peerKey: b.peerKey,
+      store,
+      isReady: input.isReady,
+      replayMessageEvent: input.replayMessageEvent,
+      reply: input.reply,
+      now: input.now,
+      ownerId: input.ownerId,
+    });
+    replayed += drained.replayed;
+    notificationsSent += drained.notificationsSent;
+  }
+
+  return {
+    ready: true,
+    replayed,
+    failed: rec.failed,
+    notificationsSent,
+  };
 }

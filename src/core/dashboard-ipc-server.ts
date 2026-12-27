@@ -20393,7 +20393,9 @@ botConfigPutRoute<{ botLoopBreaker?: unknown }>('/api/bot-bot-loop-breaker', 'bo
 export type BotRoundReplayHandler = (
   larkAppId: string,
   nonce?: string,
-) => { ready: boolean; replayed: number };
+) =>
+  | { ready: boolean; replayed: number; failed?: number }
+  | Promise<{ ready: boolean; replayed: number; failed?: number }>;
 
 let botRoundReplayHandler: BotRoundReplayHandler | undefined;
 
@@ -20405,7 +20407,8 @@ export function setBotRoundReplayHandler(fn: BotRoundReplayHandler): void {
 // were approved by a sibling bot's round confirmation card. Delegates to the
 // daemon's ready-checked recovery handler so unready receivers return 503
 // WITHOUT deleting approved rows from SQLite, while ready receivers re-verify
-// live auth/policy/TTL and claim atomically via BEGIN IMMEDIATE.
+// live auth/policy/TTL, lease atomically, await durable delivery, and ACK ONLY
+// after delivery succeeds.
 ipcRoute('POST', '/api/bot-round-replay', requireBoundBot(async (req, res) => {
   let body: unknown = {};
   try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
@@ -20415,9 +20418,12 @@ ipcRoute('POST', '/api/bot-round-replay', requireBoundBot(async (req, res) => {
   if (!botRoundReplayHandler) {
     return jsonRes(res, 503, { ok: false, error: 'replay_handler_not_ready' });
   }
-  const result = botRoundReplayHandler(cachedLarkAppId, nonce);
+  const result = await botRoundReplayHandler(cachedLarkAppId, nonce);
   if (!result.ready) {
     return jsonRes(res, 503, { ok: false, error: 'replay_handler_not_ready' });
+  }
+  if (result.failed && result.failed > 0) {
+    return jsonRes(res, 503, { ok: false, error: 'replay_delivery_failed', replayed: result.replayed, failed: result.failed });
   }
   return jsonRes(res, 200, { ok: true, replayed: result.replayed });
 }, NOT_BOUND_BODY.okFalse));

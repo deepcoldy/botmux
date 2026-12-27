@@ -31,6 +31,7 @@ import {
   humanCanRunDaemonCommand,
 } from '../src/im/lark/event-dispatcher.js';
 import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
+import { evaluatePrivateOncallAccess } from '../src/services/oncall-private-access.js';
 
 function registerConfiguredBot(overrides: Partial<BotConfig> = {}): void {
   const cfg: BotConfig = {
@@ -227,5 +228,72 @@ describe('group free-talk permission gates, precedence & security boundaries', (
     });
     expect(grantCommandRestriction('cli_g_restrict_cmd', 'oc_strict', 'ou_guest', 'group', false).blocked).toBe(true);
     expect(grantCommandRestriction('cli_g_restrict_cmd', 'oc_free', 'ou_guest', 'group', false).blocked).toBe(false);
+  });
+
+  it('requires live source-group membership recheck for private-oncall consultations opened via groupFreeTalk even when p2pOpen is enabled', async () => {
+    registerConfiguredBot({
+      larkAppId: 'cli_g_oncall_free',
+      p2pOpen: true,
+      oncallGroup: { chatIds: ['oc_src_oncall'] },
+      chatGroupChatPolicies: {
+        oc_src_oncall: { humans: 'open', bots: 'restricted' },
+      },
+    });
+
+    const policy = { chatIds: ['oc_src_oncall'] };
+    const makeSource = (ownerOpenId: string) => ({
+      appId: 'cli_g_oncall_free',
+      chatId: 'oc_dm_thread',
+      privateIntake: {
+        appId: 'cli_g_oncall_free',
+        chatId: 'oc_dm_thread',
+        rootMessageId: 'om_dm_root',
+        groupChatId: 'oc_src_oncall',
+        groupMessageId: 'om_grp_root',
+        ownerOpenId,
+        createdAtMs: Date.now(),
+      },
+    });
+    const evalTalk = (
+      appId: string,
+      chatId: string,
+      openId: string,
+      _u: undefined,
+      memberUnionId: string | undefined,
+      chatType: 'p2p' | 'group',
+    ) => evaluateTalk(appId, chatId, openId, undefined, memberUnionId, chatType);
+
+    // 1) User left source group -> DENIED even though p2pOpen allows DM talk!
+    const lookupLeft = vi.fn(async () => new Set<string>(['ou_still_member']));
+    const leftRes = await evaluatePrivateOncallAccess(
+      makeSource('ou_former_member'),
+      { openId: 'ou_former_member' },
+      { policy, evaluateTalk: evalTalk, findCurrentChatUserMembers: lookupLeft },
+    );
+    expect(leftRes).toEqual({ allowed: false, reason: 'membership' });
+    expect(lookupLeft).toHaveBeenCalledTimes(1);
+    expect(lookupLeft).toHaveBeenCalledWith('cli_g_oncall_free', 'oc_src_oncall', ['ou_former_member']);
+
+    // 2) User is still in source group -> ALLOWED after live membership verification
+    const lookupMember = vi.fn(async () => new Set<string>(['ou_still_member']));
+    const memberRes = await evaluatePrivateOncallAccess(
+      makeSource('ou_still_member'),
+      { openId: 'ou_still_member' },
+      { policy, evaluateTalk: evalTalk, findCurrentChatUserMembers: lookupMember },
+    );
+    expect(memberRes).toEqual({ allowed: true });
+    expect(lookupMember).toHaveBeenCalledTimes(1);
+
+    // 3) Membership API lookup throws -> fail closed (never reuse stale groupFreeTalk access)
+    const lookupFail = vi.fn(async (): Promise<Set<string>> => {
+      throw new Error('lark_roster_unavailable');
+    });
+    const failRes = await evaluatePrivateOncallAccess(
+      makeSource('ou_still_member'),
+      { openId: 'ou_still_member' },
+      { policy, evaluateTalk: evalTalk, findCurrentChatUserMembers: lookupFail },
+    );
+    expect(failRes).toEqual({ allowed: false, reason: 'membership' });
+    expect(lookupFail).toHaveBeenCalledTimes(1);
   });
 });

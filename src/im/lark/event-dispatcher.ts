@@ -35,7 +35,7 @@ import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
-import { getBotRoundGuardStore } from '../../services/bot-round-guard.js';
+import { getBotRoundGuardStore, releaseBotRoundAdmittedTurnIfTracked } from '../../services/bot-round-guard.js';
 import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
 import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
@@ -4514,6 +4514,55 @@ export function resolveBotRoundPeerAppId(
  * and never revokes talk authorization. Returns `true` to continue dispatching
  * this bot turn, or `false` when held / paused / stopped.
  */
+export type BotRoundGuardOutcome = {
+  kind: 'allowed' | 'held' | 'paused' | 'stopped' | 'deferred_in_flight' | 'retry';
+  reason: string;
+};
+
+/**
+ * Resolve the exact topic scope that a human message in a group should reset
+ * for unattended bot-to-bot round governance.
+ *
+ *  - Explicit native thread reply (`root_id` + `thread_id`) → resets that topic root.
+ *  - Rootless thin native-topic reply (`thread_id` without `root_id`) → resolves
+ *    via `resolveRootless`; resets ONLY the recovered `messageRootId`, and fails
+ *    closed (`shouldReset: false`) when root recovery is unavailable so neither
+ *    the main timeline (`chat:<chatId>`) nor any other topic is ever wiped.
+ *  - Plain message or main-timeline quote reply (no native `thread_id`) → resets
+ *    the main timeline (`rootId: undefined` -> `chat:<chatId>`).
+ */
+export function resolveHumanBotRoundResetTarget(
+  message: { chat_id?: string; chat_type?: string; root_id?: string; thread_id?: string; parent_id?: string },
+  resolveRootless?: () => RootlessTopicRoute | null | undefined,
+): { shouldReset: true; rootId: string | undefined } | { shouldReset: false } {
+  const threadReply = larkThreadReply(message);
+  if (threadReply) {
+    return { shouldReset: true, rootId: threadReply.rootMessageId };
+  }
+  if (!message.root_id && isNativeTopicId(message.thread_id)) {
+    const recovered = resolveRootless?.();
+    if (recovered?.messageRootId) {
+      return { shouldReset: true, rootId: recovered.messageRootId };
+    }
+    return { shouldReset: false };
+  }
+  return { shouldReset: true, rootId: undefined };
+}
+
+/**
+ * Evaluate and enforce the soft per-(receiver × chat × topic × sender bot)
+ * unattended round guard (`botRounds.mode === 'confirm' | 'pause'`).
+ *
+ * Works across BOTH `durable-primary` and standalone modes:
+ *  - Live `confirm` / `pause` / `defer_in_flight` persist held payloads &
+ *    outbound notification states durably in SQLite (never rolling back and
+ *    silently dropping unique messages on `primary`).
+ *  - Outbound confirm cards and pause notices use deterministic Feishu
+ *    idempotency UUIDs and keep state retryable on transient send failure
+ *    (signaling `{ kind: 'retry' }` to `durable-primary`).
+ *  - Historical `ingressGap` backfill suppresses new confirm/pause side effects
+ *    without dropping live traffic.
+ */
 export async function admitBotRoundGuardIfNeeded(input: {
   larkAppId: string;
   chatId: string;
@@ -4526,10 +4575,18 @@ export async function admitBotRoundGuardIfNeeded(input: {
   data: any;
   primary: boolean;
   replyInThread: boolean;
+  ownerId?: string;
+  onOutcome?: (outcome: BotRoundGuardOutcome) => void;
 }): Promise<boolean> {
-  if (input.chatType !== 'group' || !input.chatId || getSessionGroup(input.chatId)) return true;
+  if (input.chatType !== 'group' || !input.chatId || getSessionGroup(input.chatId)) {
+    input.onOutcome?.({ kind: 'allowed', reason: 'not_applicable' });
+    return true;
+  }
   const policy = resolveGroupChatPolicy(getBot(input.larkAppId).config, input.chatId).botRounds.effective;
-  if (policy.mode === 'unlimited') return true;
+  if (policy.mode === 'unlimited') {
+    input.onOutcome?.({ kind: 'allowed', reason: 'unlimited' });
+    return true;
+  }
 
   let store: ReturnType<typeof getBotRoundGuardStore>;
   let result: ReturnType<ReturnType<typeof getBotRoundGuardStore>['evaluateInboundBotTrigger']>;
@@ -4545,18 +4602,33 @@ export async function admitBotRoundGuardIfNeeded(input: {
       messageId: input.messageId,
       policy,
       payload: input.data,
+      replyInThread: input.replyInThread,
+      ownerId: input.ownerId,
     });
   } catch (err) {
     logger.warn(`[bot-round:${input.larkAppId}] guard unavailable: ${err}`);
+    input.onOutcome?.({ kind: 'allowed', reason: 'guard_unavailable' });
     return true;
   }
 
-  if (result.decision === 'allow') return true;
+  if (result.decision === 'allow') {
+    input.onOutcome?.({ kind: 'allowed', reason: result.reason });
+    return true;
+  }
+  if (result.decision === 'defer_in_flight') {
+    logger.info(
+      `[bot-round:${input.larkAppId}] deferred burst bot msg=${input.messageId.substring(0, 12)} `
+      + `topic=${result.topicKey.substring(0, 12)} completed=${result.completedRounds} inFlight=${result.inFlightRounds}/${result.budgetRounds} held=${result.heldCount}`,
+    );
+    input.onOutcome?.({ kind: 'deferred_in_flight', reason: 'bot_round_deferred_in_flight' });
+    return false;
+  }
   if (result.decision === 'drop_stopped') {
     logger.info(
       `[bot-round:${input.larkAppId}] dropped bot msg=${input.messageId.substring(0, 12)} `
       + `(topic=${result.topicKey.substring(0, 12)} stopped until human speaks)`,
     );
+    input.onOutcome?.({ kind: 'stopped', reason: 'bot_round_stopped_until_human' });
     return false;
   }
   if (result.decision === 'pause') {
@@ -4565,23 +4637,30 @@ export async function admitBotRoundGuardIfNeeded(input: {
       + `after ${result.completedRounds}/${result.budgetRounds} rounds msg=${input.messageId.substring(0, 12)}`,
     );
     if (result.sendPauseNotice) {
-      if (input.primary || input.data?.__durableRecovery?.ingressGap === true) {
+      if (input.data?.__durableRecovery?.ingressGap === true) {
         store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
       } else {
         const notice = buildBotRoundPauseNoticeText({
-          peerName: input.peerName,
+          peerName: result.peerName ?? input.peerName,
           peerKey: input.peerKey,
           limit: result.budgetRounds,
           locale: localeForBot(input.larkAppId),
         });
+        const uuid = `bot-round-pause:${input.larkAppId}:${input.chatId}:${result.topicKey}:${input.peerKey}:${result.pauseSeq}`;
         try {
-          await replyMessage(input.larkAppId, input.messageId, notice, 'text', input.replyInThread);
+          await replyMessage(input.larkAppId, result.targetMessageId, notice, 'text', result.replyInThread, uuid);
+          store.markPauseNoticeSent(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
         } catch (err) {
           logger.warn(`[bot-round:${input.larkAppId}] pause notice failed: ${err}`);
           store.rollbackPauseNotice(input.larkAppId, input.chatId, result.topicKey, input.peerKey);
+          if (input.primary) {
+            input.onOutcome?.({ kind: 'retry', reason: 'bot_round_pause_notice_send_failed' });
+            return false;
+          }
         }
       }
     }
+    input.onOutcome?.({ kind: 'paused', reason: 'bot_round_paused_until_human' });
     return false;
   }
   if (result.decision === 'confirm_held') {
@@ -4589,12 +4668,15 @@ export async function admitBotRoundGuardIfNeeded(input: {
       `[bot-round:${input.larkAppId}] held bot msg=${input.messageId.substring(0, 12)} `
       + `topic=${result.topicKey.substring(0, 12)} held=${result.heldCount} overflow=${result.overflow} dup=${result.duplicate}`,
     );
+    input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_confirmation' });
     return false;
   }
 
   // decision === 'confirm_new'
-  if (input.primary || input.data?.__durableRecovery?.ingressGap === true) {
+  // Only historical non-primary ingress-gap backfill skips emitting new confirm cards.
+  if (input.data?.__durableRecovery?.ingressGap === true) {
     store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    input.onOutcome?.({ kind: 'held', reason: 'bot_round_ingress_gap_suppressed' });
     return false;
   }
   if (result.coalescedWithLocalPeerCard) {
@@ -4602,6 +4684,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
       `[bot-round:${input.larkAppId}] coalesced confirm card with active local peer card `
       + `chat=${input.chatId.substring(0, 12)} topic=${result.topicKey.substring(0, 12)}`,
     );
+    input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_coalesced' });
     return false;
   }
   const cardJson = buildBotRoundConfirmCard({
@@ -4609,7 +4692,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
     chatId: input.chatId,
     topicKey: result.topicKey,
     peerKey: input.peerKey,
-    peerName: input.peerName,
+    peerName: result.peerName ?? input.peerName,
     nonce: result.nonce,
     completedRounds: result.completedRounds,
     budgetRounds: result.budgetRounds,
@@ -4617,15 +4700,28 @@ export async function admitBotRoundGuardIfNeeded(input: {
     heldCount: result.heldCount,
     locale: localeForBot(input.larkAppId),
   });
+  const uuid = `bot-round-card:${input.larkAppId}:${result.nonce}`;
   try {
-    const cardMsgId = await replyMessage(input.larkAppId, input.messageId, cardJson, 'interactive', input.replyInThread);
+    const cardMsgId = await replyMessage(input.larkAppId, result.targetMessageId, cardJson, 'interactive', result.replyInThread, uuid);
     if (cardMsgId) {
       store.attachPendingCardMessageId(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce, cardMsgId);
+      input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_confirmation' });
+      return false;
+    }
+    store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    if (input.primary) {
+      input.onOutcome?.({ kind: 'retry', reason: 'bot_round_confirm_card_missing_receipt' });
+      return false;
     }
   } catch (err) {
-    logger.warn(`[bot-round:${input.larkAppId}] confirm card send failed; rolling back pending state: ${err}`);
-    store.rollbackPendingCard(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    logger.warn(`[bot-round:${input.larkAppId}] confirm card send failed (retained pending for recovery): ${err}`);
+    store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, input.peerKey, result.nonce);
+    if (input.primary) {
+      input.onOutcome?.({ kind: 'retry', reason: 'bot_round_confirm_card_send_failed' });
+      return false;
+    }
   }
+  input.onOutcome?.({ kind: 'held', reason: 'bot_round_held_pending_card_retry' });
   return false;
 }
 
@@ -7536,6 +7632,18 @@ export interface EventHandlers {
     data: any,
     input: { larkAppId: string; messageId: string },
   ) => Promise<void>;
+  /** Replay an approved bot-round held message (primary enqueues into Durable Inbox; standalone awaits delivery). */
+  resumeBotRoundMessage?: (
+    data: any,
+    input: { larkAppId: string; messageId: string },
+  ) => Promise<void>;
+  /** Triggered when an admitted bot-round turn releases without admission/reply while burst triggers are deferred. */
+  onBotRoundBucketReleased?: (input: {
+    appId: string;
+    chatId: string;
+    topicKey: string;
+    peerKey: string;
+  }) => void | Promise<void>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。
    *  由 startLarkEventDispatcher 内部注入，daemon 的 cardDeps.replayGrantedMessage 调用。 */
   replayMessageEvent?: (data: any) => void;
@@ -9170,6 +9278,25 @@ export function createLarkEventDispatcherRuntime(
     }
   };
 
+  const releaseBotRoundAdmittedTurnAndDrain = (triggerMessageId: string): void => {
+    try {
+      const released = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
+        appId: larkAppId,
+        triggerMessageId,
+      });
+      if (released.released && released.hasDeferredInFlight && released.chatId && released.topicKey && released.peerKey) {
+        void Promise.resolve(handlers.onBotRoundBucketReleased?.({
+          appId: larkAppId,
+          chatId: released.chatId,
+          topicKey: released.topicKey,
+          peerKey: released.peerKey,
+        })).catch(err => logger.warn(`[bot-round:${larkAppId}] deferred burst drain failed: ${err}`));
+      }
+    } catch (err) {
+      logger.warn(`[bot-round:${larkAppId}] release admitted turn failed: ${err}`);
+    }
+  };
+
   const primaryResult = (
     ctx: RoutingContext,
     primary: PrimaryProcessContext,
@@ -9409,6 +9536,7 @@ export function createLarkEventDispatcherRuntime(
     primary?: PrimaryProcessContext,
     source?: 'edit',
     internalChecked = false,
+    awaitBotDispatch = false,
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
     let pairedForwardSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let pairedForwardSeedDispatched = false;
@@ -9941,7 +10069,10 @@ export function createLarkEventDispatcherRuntime(
                   .catch(err => logger.error(`Error sending grant card for foreign-bot new topic: ${err}`));
                 return;
               }
+              let roundGuardOutcome: BotRoundGuardOutcome | undefined;
+              let roundGuardChecked = false;
               if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
+                roundGuardChecked = true;
                 const roundAdmitted = await admitBotRoundGuardIfNeeded({
                   larkAppId,
                   chatId,
@@ -9954,8 +10085,16 @@ export function createLarkEventDispatcherRuntime(
                   data,
                   primary: Boolean(primary),
                   replyInThread: true,
+                  onOutcome: o => { roundGuardOutcome = o; },
                 });
-                if (!roundAdmitted) return;
+                if (!roundAdmitted) {
+                  if (primary) {
+                    return roundGuardOutcome?.kind === 'retry'
+                      ? { kind: 'retry', reason: roundGuardOutcome.reason }
+                      : { kind: 'ignored', reason: roundGuardOutcome?.reason ?? 'bot_round_held' };
+                  }
+                  return;
+                }
               }
               logger.info(
                 `[auto-start:新话题] ${chatId.substring(0, 12)} 其他机器人开新话题免@自动开工 ` +
@@ -9969,15 +10108,32 @@ export function createLarkEventDispatcherRuntime(
               if (primary) {
                 preparePrimaryRoutingContext(seedCtx, primary);
                 const owner = await assertPrimaryRouteOwner(seedCtx, primary);
-                if (owner === 'retry') return primaryResult(seedCtx, primary);
-                await dispatchHumanMessage({
-                  ...seedPayload,
-                  ownsSession: seedPayload.ownsSession || owner === 'owned',
-                });
-                return primaryResult(seedCtx, primary);
+                if (owner === 'retry') {
+                  if (roundGuardChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+                  return primaryResult(seedCtx, primary);
+                }
+                try {
+                  await dispatchHumanMessage({
+                    ...seedPayload,
+                    ownsSession: seedPayload.ownsSession || owner === 'owned',
+                  });
+                } catch (err) {
+                  if (roundGuardChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+                  throw err;
+                }
+                const res = primaryResult(seedCtx, primary);
+                if (roundGuardChecked && res.kind !== 'admitted') {
+                  releaseBotRoundAdmittedTurnAndDrain(messageId);
+                }
+                return res;
               }
-              await dispatchHumanMessage(seedPayload)
-                .catch(err => logger.error(`Error auto-starting on foreign-bot new topic: ${err}`));
+              try {
+                await dispatchHumanMessage(seedPayload);
+              } catch (err) {
+                if (roundGuardChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+                if (awaitBotDispatch) throw err;
+                logger.error(`Error auto-starting on foreign-bot new topic: ${err}`);
+              }
               return;
             }
             if (seedChatModeFallback) {
@@ -10056,7 +10212,10 @@ export function createLarkEventDispatcherRuntime(
         if (botCrossChatFollowUp) {
           // 跨群提前返回也计入 ingress-gap 上限；实时跨群及 source-only 的既有路径不变。
           if (data.__durableRecovery?.ingressGap === true && !admitBotMessageWithLoopBreaker(false)) return;
+          let crossRoundOutcome: BotRoundGuardOutcome | undefined;
+          let crossRoundChecked = false;
           if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
+            crossRoundChecked = true;
             const roundAdmitted = await admitBotRoundGuardIfNeeded({
               larkAppId,
               chatId,
@@ -10069,8 +10228,16 @@ export function createLarkEventDispatcherRuntime(
               data,
               primary: Boolean(primary),
               replyInThread: true,
+              onOutcome: o => { crossRoundOutcome = o; },
             });
-            if (!roundAdmitted) return;
+            if (!roundAdmitted) {
+              if (primary) {
+                return crossRoundOutcome?.kind === 'retry'
+                  ? { kind: 'retry', reason: crossRoundOutcome.reason }
+                  : { kind: 'ignored', reason: crossRoundOutcome?.reason ?? 'bot_round_held' };
+              }
+              return;
+            }
           }
           logger.info(
             `[cross-chat-thread:${larkAppId}] bot @mention in chat=${chatId.substring(0, 12)} `
@@ -10092,15 +10259,32 @@ export function createLarkEventDispatcherRuntime(
             ...ingressGapDeliveryContext(data, message),
           };
           const targetAnchor = routedCtx.runtimeRoutingAnchor ?? routedCtx.anchor;
+          const runCrossChatDispatch = async () => {
+            try {
+              await handlers.handleThreadReply(data, routedCtx);
+            } catch (err) {
+              if (crossRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+              throw err;
+            }
+          };
           if (primary) {
             preparePrimaryRoutingContext(routedCtx, primary);
             if (await assertPrimaryRouteOwner(routedCtx, primary) === 'retry') {
+              if (crossRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
               return primaryResult(routedCtx, primary);
             }
-            await serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(data, routedCtx), 0);
-            return primaryResult(routedCtx, primary);
+            await serializeByAnchor(targetAnchor, runCrossChatDispatch, 0);
+            const res = primaryResult(routedCtx, primary);
+            if (crossRoundChecked && res.kind !== 'admitted') {
+              releaseBotRoundAdmittedTurnAndDrain(messageId);
+            }
+            return res;
           }
-          void serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(data, routedCtx), 0)
+          if (awaitBotDispatch) {
+            await serializeByAnchor(targetAnchor, runCrossChatDispatch, 0);
+            return;
+          }
+          void serializeByAnchor(targetAnchor, runCrossChatDispatch, 0)
             .catch(err => logger.error(`Error handling cross-chat bot @mention: ${err}`));
           return;
         }
@@ -10199,8 +10383,11 @@ export function createLarkEventDispatcherRuntime(
         // 按 (接收 Bot × 群 × 话题 × 发送方) 计数有效完整往返并在第 N+1 轮前弹卡或暂停。
         // 注意：普通群主时间线的引用回复也会带 root_id（但无 thread_id），必须用
         // larkThreadReply(message)?.rootMessageId 区分真正话题内回复与主时间线平铺回复。
+        let directRoundOutcome: BotRoundGuardOutcome | undefined;
+        let directRoundChecked = false;
         if (!substituteTrigger && (!data.__durableRecovery || data.__durableRecovery.ingressGap === true)
             && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
+          directRoundChecked = true;
           const threadReplyRoot = larkThreadReply(message)?.rootMessageId;
           const roundRootId = ctx.scope === 'thread' ? ctx.anchor : (replyRootId ?? threadReplyRoot);
           const roundAdmitted = await admitBotRoundGuardIfNeeded({
@@ -10215,8 +10402,16 @@ export function createLarkEventDispatcherRuntime(
             data,
             primary: Boolean(primary),
             replyInThread: ctx.scope === 'thread' || Boolean(replyRootId || threadReplyRoot),
+            onOutcome: o => { directRoundOutcome = o; },
           });
-          if (!roundAdmitted) return;
+          if (!roundAdmitted) {
+            if (primary) {
+              return directRoundOutcome?.kind === 'retry'
+                ? { kind: 'retry', reason: directRoundOutcome.reason }
+                : { kind: 'ignored', reason: directRoundOutcome?.reason ?? 'bot_round_held' };
+            }
+            return;
+          }
         }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
         // A substitute handoff must not be preempted by the recovered ask root,
@@ -10259,15 +10454,29 @@ export function createLarkEventDispatcherRuntime(
             }
             routedCtx.substituteTrigger = current.trigger;
           }
-          await handlers.handleThreadReply(data, routedCtx);
+          try {
+            await handlers.handleThreadReply(data, routedCtx);
+          } catch (err) {
+            if (directRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+            throw err;
+          }
         };
         if (primary) {
           preparePrimaryRoutingContext(routedCtx, primary);
           if (await assertPrimaryRouteOwner(routedCtx, primary) === 'retry') {
+            if (directRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
             return primaryResult(routedCtx, primary);
           }
           await serializeByAnchor(ctx.anchor, deliverBotMessage, 0);
-          return primaryResult(routedCtx, primary);
+          const res = primaryResult(routedCtx, primary);
+          if (directRoundChecked && res.kind !== 'admitted') {
+            releaseBotRoundAdmittedTurnAndDrain(messageId);
+          }
+          return res;
+        }
+        if (awaitBotDispatch) {
+          await serializeByAnchor(ctx.anchor, deliverBotMessage, 0);
+          return;
         }
         void serializeByAnchor(ctx.anchor, deliverBotMessage, 0)
           .catch(err => logger.error(`Error handling bot @mention: ${err}`));
@@ -10318,11 +10527,26 @@ export function createLarkEventDispatcherRuntime(
         && !getSessionGroup(chatId);
       if (humanBotRoundResetEligible) {
         try {
-          getBotRoundGuardStore(config.session.dataDir).resetTopicOnHumanMessage({
-            appId: larkAppId,
-            chatId,
-            rootId: larkThreadReply(message)?.rootMessageId,
+          const resetTarget = resolveHumanBotRoundResetTarget(message, () => {
+            const parentMessageId = typeof message.parent_id === 'string' && message.parent_id.length > 0
+              ? message.parent_id
+              : undefined;
+            try {
+              return handlers.resolveRootlessTopicReply?.({
+                threadId: message.thread_id,
+                ...(parentMessageId ? { parentMessageId } : {}),
+              }, chatId, larkAppId) ?? null;
+            } catch {
+              return null;
+            }
           });
+          if (resetTarget.shouldReset) {
+            getBotRoundGuardStore(config.session.dataDir).resetTopicOnHumanMessage({
+              appId: larkAppId,
+              chatId,
+              rootId: resetTarget.rootId,
+            });
+          }
         } catch (err) {
           logger.warn(`[bot-round:${larkAppId}] human reset failed: ${err}`);
         }
@@ -10483,17 +10707,6 @@ export function createLarkEventDispatcherRuntime(
       const rootlessTopicRecovery = isAllowed
         ? recoverRootlessTopicRouting(handlers, larkAppId, message, routing)
         : null;
-      if (humanBotRoundResetEligible && rootlessTopicRecovery?.messageRootId) {
-        try {
-          getBotRoundGuardStore(config.session.dataDir).resetTopicOnHumanMessage({
-            appId: larkAppId,
-            chatId,
-            rootId: rootlessTopicRecovery.messageRootId,
-          });
-        } catch (err) {
-          logger.warn(`[bot-round:${larkAppId}] recovered-topic human reset failed: ${err}`);
-        }
-      }
       const rootlessTopicRecoveryIsCurrent = () => !!rootlessTopicRecovery
         && routing.scope === rootlessTopicRecovery.scope
         && routing.anchor === rootlessTopicRecovery.anchor;
@@ -12209,6 +12422,27 @@ export function createLarkEventDispatcherRuntime(
     await serializeByAnchor(partitionKey, () => processMessageEvent(data));
   }
   handlers.resumeExternalAuthorizedMessage = resumeExternalAuthorizedMessage;
+
+  async function resumeBotRoundMessage(
+    data: any,
+    input: { larkAppId: string; messageId: string },
+  ): Promise<void> {
+    const partitionKey = rawMessageIngressAnchor(larkAppId, data?.message);
+    if (runtimeOptions.enqueuePrimary) {
+      // Deterministic eventId makes retries after enqueue idempotent in the
+      // Durable Inbox while preserving full primary ownership, dedup & auth.
+      await runtimeOptions.enqueuePrimary({
+        eventId: `im.message.receive_v1:bot-round-resume:${input.larkAppId}:${input.messageId}`,
+        partitionKey,
+        data,
+      });
+      return;
+    }
+    await runOutsideHostedIngress(() =>
+      serializeByAnchor(partitionKey, () => processMessageEvent(data, undefined, undefined, undefined, false, true)),
+    );
+  }
+  handlers.resumeBotRoundMessage = resumeBotRoundMessage;
 
   // 群成员可能在应用通讯录可见范围外（41050）。只从本条消息取真人发送者身份，
   // 不使用编辑操作者或话题根的身份；消息接口未返回 union_id 时沿用通讯录查询。

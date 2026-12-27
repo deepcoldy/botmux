@@ -18,6 +18,7 @@ const sentReplies = vi.hoisted(() => [] as Array<{
   content: string;
   msgType: string;
   replyInThread: boolean;
+  uuid?: string;
 }>);
 const replyControl = vi.hoisted(() => ({
   failNext: false,
@@ -25,8 +26,29 @@ const replyControl = vi.hoisted(() => ({
 }));
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
-  class FakeClient { constructor(public opts: Record<string, unknown>) {} }
-  return { Client: FakeClient };
+  class FakeClient {
+    constructor(public opts: Record<string, unknown>) {}
+    request = async () => ({ code: 0, data: { chat_mode: 'topic', name: 'E2E Topic Group' } });
+    im = {
+      v1: {
+        chat: {
+          get: async (req: { path: { chat_id: string } }) => ({
+            code: 0,
+            data: { chat_id: req.path.chat_id, chat_mode: 'topic', name: 'E2E Topic Group' },
+          }),
+        },
+        message: {
+          get: async () => ({ code: 0, data: { items: [] } }),
+        },
+      },
+    };
+    contact = { v3: { user: { get: async () => ({ code: 0, data: {} }) } } };
+  }
+  class FakeEventDispatcher {
+    constructor(public opts?: Record<string, unknown>) {}
+    register() { return this; }
+  }
+  return { Client: FakeClient, EventDispatcher: FakeEventDispatcher };
 });
 vi.mock('../src/config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/config.js')>();
@@ -42,19 +64,23 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/im/lark/client.js')>();
   return {
     ...actual,
-    replyMessage: vi.fn(async (appId: string, messageId: string, content: string, msgType = 'text', replyInThread = false) => {
+    replyMessage: vi.fn(async (appId: string, messageId: string, content: string, msgType = 'text', replyInThread = false, uuid?: string) => {
       if (replyControl.failNext) {
         replyControl.failNext = false;
         throw new Error('simulated_feishu_network_error');
       }
-      sentReplies.push({ appId, messageId, content, msgType, replyInThread });
+      sentReplies.push({ appId, messageId, content, msgType, replyInThread, uuid });
       return `om_sent_card_${++replyControl.seq}`;
     }),
   };
 });
 
 import { getBot, registerBot, type BotConfig } from '../src/bot-registry.js';
-import { admitBotRoundGuardIfNeeded } from '../src/im/lark/event-dispatcher.js';
+import {
+  admitBotRoundGuardIfNeeded,
+  createLarkEventDispatcherRuntime,
+  resolveHumanBotRoundResetTarget,
+} from '../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
@@ -132,7 +158,10 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
     expect(sentReplies).toHaveLength(0);
 
     // 11th message arrives -> blocked from CLI, held, ONE interactive confirm card posted
-    const heldPayload = { message: { message_id: 'om_e2e_msg_11', content: '{"text":"round 11"}' } };
+    const heldPayload = {
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_bot' } },
+      message: { message_id: 'om_e2e_msg_11', chat_id: 'oc_e2e_grp', root_id: 'om_e2e_topic', content: '{"text":"round 11"}' },
+    };
     const r11 = await admitBotRoundGuardIfNeeded({
       larkAppId: 'cli_e2e_b',
       chatId: 'oc_e2e_grp',
@@ -220,7 +249,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
     expect(replayAdmit).toBe(true);
   });
 
-  it('rolls back pending card on Feishu send failure so next trigger recovers without deadlock', async () => {
+  it('retains pending card and held message on Feishu send failure so next trigger recovers without deadlock or message loss', async () => {
     setupBot('cli_e2e_fail', {
       groupChatPolicy: { bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
     });
@@ -228,26 +257,32 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
 
     expect(await admitBotRoundGuardIfNeeded({
       larkAppId: 'cli_e2e_fail', chatId: 'oc_f', chatType: 'group', rootId: 'om_t',
-      peerKey: 'ou_peer', messageId: 'om_f1', data: {}, primary: false, replyInThread: true,
+      peerKey: 'ou_peer', messageId: 'om_f1', data: { f: 1 }, primary: false, replyInThread: true,
     })).toBe(true);
     store.recordEffectiveReply({ appId: 'cli_e2e_fail', triggerMessageId: 'om_f1', replyMessageId: 'om_fr1' });
 
-    // Send fails on round 2 trigger -> rollback happens automatically
+    // Send fails on round 2 trigger -> kept durably as pending (held msg om_f2 is NOT lost!)
     replyControl.failNext = true;
     expect(await admitBotRoundGuardIfNeeded({
       larkAppId: 'cli_e2e_fail', chatId: 'oc_f', chatType: 'group', rootId: 'om_t',
       peerKey: 'ou_peer', messageId: 'om_f2', data: { f: 2 }, primary: false, replyInThread: true,
     })).toBe(false);
     expect(sentReplies).toHaveLength(0);
-    expect(store.inspectBucket('cli_e2e_fail', 'oc_f', 'om_t', 'ou_peer')?.pendingNonce).toBeNull();
+    const pendingBucket = store.inspectBucket('cli_e2e_fail', 'oc_f', 'om_t', 'ou_peer');
+    expect(pendingBucket?.pendingNonce).not.toBeNull();
+    expect(pendingBucket?.pendingCardState).toBe('pending');
+    expect(store.countHeldMessages('cli_e2e_fail', pendingBucket!.pendingNonce!)).toBe(1);
 
-    // Next trigger cleanly sends card without being deadlocked!
+    // Next trigger cleanly re-claims and sends the confirm card while keeping BOTH om_f2 and om_f3 held!
     expect(await admitBotRoundGuardIfNeeded({
       larkAppId: 'cli_e2e_fail', chatId: 'oc_f', chatType: 'group', rootId: 'om_t',
       peerKey: 'ou_peer', messageId: 'om_f3', data: { f: 3 }, primary: false, replyInThread: true,
     })).toBe(false);
     expect(sentReplies).toHaveLength(1);
+    expect(sentReplies[0].uuid).toBe(`bot-round-card:cli_e2e_fail:${pendingBucket!.pendingNonce!}`);
     expect(store.inspectBucket('cli_e2e_fail', 'oc_f', 'om_t', 'ou_peer')?.pendingCardMessageId).toBe('om_sent_card_1');
+    expect(store.inspectBucket('cli_e2e_fail', 'oc_f', 'om_t', 'ou_peer')?.pendingCardState).toBe('sent');
+    expect(store.countHeldMessages('cli_e2e_fail', pendingBucket!.pendingNonce!)).toBe(2);
   });
 
   it('sends pause notice once in pause mode and skips round guard on session groups', async () => {
@@ -323,5 +358,240 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
     }, cardDeps, 'cli_e2e_free_h');
     expect(res.header.template).toBe('grey');
     expect(store.inspectBucket('cli_e2e_free_h', 'oc_fh', 'om_t', 'ou_peer')?.stoppedUntilHuman).toBe(true);
+  });
+
+  it('enforces confirm & pause safely on durable-primary: never drops N+1/N+2, retries card failure, and resumes via enqueuePrimary with deterministic eventId', async () => {
+    setupBot('cli_e2e_pri', {
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    const bot = getBot('cli_e2e_pri');
+    bot.botOpenId = 'ou_self_pri';
+    const store = getBotRoundGuardStore(tempDir);
+
+    const enqueuedPrimary: Array<{ eventId: string; partitionKey: string; data: any }> = [];
+    const handledMsgs: string[] = [];
+    const handlers: any = {
+      handleNewTopic: vi.fn(async () => {}),
+      handleThreadReply: vi.fn(async (data: any, ctx: any) => {
+        if (ctx?.ingressAdmission) ctx.ingressAdmission.admitted = true;
+        const msgId = String(data?.message?.message_id ?? '');
+        handledMsgs.push(msgId);
+        store.recordEffectiveReply({
+          appId: 'cli_e2e_pri',
+          triggerMessageId: msgId,
+          replyMessageId: `om_pri_rep_${msgId}`,
+        });
+      }),
+      handleReaction: vi.fn(async () => {}),
+      handleCardAction: vi.fn(async () => ({})),
+      handleBotAddedToChat: vi.fn(async () => {}),
+      handleChatDisbanded: vi.fn(async () => {}),
+      handleMessageRecalled: vi.fn(async () => {}),
+      handleMessageUpdated: vi.fn(async () => {}),
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+      resolveDurableSession: (ctx: any) => ({
+        sessionId: 'sess_pri_1',
+        larkAppId: 'cli_e2e_pri',
+        chatId: ctx.chatId,
+        anchor: ctx.anchor,
+        scope: ctx.scope,
+        status: 'active',
+      }),
+    };
+
+    const runtime = createLarkEventDispatcherRuntime('cli_e2e_pri', 'sec', handlers, 'feishu', undefined, {
+      enqueuePrimary: async item => {
+        if (enqueuedPrimary.some(e => e.eventId === item.eventId)) return false;
+        enqueuedPrimary.push(item);
+        return true;
+      },
+    });
+    try {
+      const makeBotEvt = (messageId: string, rootId = 'om_pri_topic') => ({
+        sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_pri', union_id: 'on_peer_pri' } },
+        message: {
+          message_id: messageId,
+          chat_id: 'oc_pri',
+          chat_type: 'group',
+          root_id: rootId,
+          thread_id: `omt_${rootId}`,
+          message_type: 'text',
+          content: JSON.stringify({ text: `@_user_1 ping ${messageId}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_self_pri' }, name: 'cli_e2e_pri' }],
+          create_time: String(Date.now()),
+        },
+      });
+      const runPrimary = (eventId: string, data: any) => runtime.processDurableMessage(
+        { larkAppId: 'cli_e2e_pri', eventId, eventType: 'lark.im.message.receive_v1', partitionKey: 'thread:oc_pri:om_pri_topic', data },
+        { claim: { event: { eventId, partitionKey: 'thread:oc_pri:om_pri_topic', createdAt: Date.now() }, attempts: 1 }, signal: new AbortController().signal } as any,
+      );
+
+      // Round 1 admitted & replied
+      const r1 = await runPrimary('evt_1', makeBotEvt('om_pri_1'));
+      expect(r1.kind).toBe('admitted');
+      expect(handledMsgs).toEqual(['om_pri_1']);
+
+      // Round 2 (N+1) when Feishu card send fails transiently -> returns 'retry' AND retains om_pri_2 durably!
+      replyControl.failNext = true;
+      const r2Fail = await runPrimary('evt_2', makeBotEvt('om_pri_2'));
+      expect(r2Fail).toMatchObject({ kind: 'retry', reason: 'bot_round_confirm_card_send_failed' });
+      const bAfterFail = store.inspectBucket('cli_e2e_pri', 'oc_pri', 'om_pri_topic', 'ou_peer_pri');
+      expect(bAfterFail?.pendingNonce).not.toBeNull();
+      expect(bAfterFail?.pendingCardState).toBe('pending');
+      expect(store.countHeldMessages('cli_e2e_pri', bAfterFail!.pendingNonce!)).toBe(1);
+
+      // Retry of Round 2 succeeds -> emits 1 confirm card with deterministic UUID and holds om_pri_2
+      const r2Retry = await runPrimary('evt_2', makeBotEvt('om_pri_2'));
+      expect(r2Retry).toMatchObject({ kind: 'ignored', reason: 'bot_round_held_pending_confirmation' });
+      expect(sentReplies).toHaveLength(1);
+      expect(sentReplies[0].msgType).toBe('interactive');
+      expect(sentReplies[0].uuid).toBe(`bot-round-card:cli_e2e_pri:${bAfterFail!.pendingNonce!}`);
+
+      // Round 3 (N+2) held under same pending card (NO second card, NO drop!)
+      const r3 = await runPrimary('evt_3', makeBotEvt('om_pri_3'));
+      expect(r3).toMatchObject({ kind: 'ignored', reason: 'bot_round_held_pending_confirmation' });
+      expect(sentReplies).toHaveLength(1);
+      expect(store.countHeldMessages('cli_e2e_pri', bAfterFail!.pendingNonce!)).toBe(2);
+
+      // Admin clicks Continue -> card-handler routes via resumeBotRoundMessage -> enqueuePrimary with deterministic eventId!
+      const card = JSON.parse(sentReplies[0].content);
+      const continueBtn = card.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_CONTINUE_ACTION);
+      const cardDeps = {
+        activeSessions: new Map(),
+        sessionReply: vi.fn(async () => 'om_x'),
+        lastRepoScan: new Map(),
+        resumeBotRoundMessage: async (payload: unknown, meta: { larkAppId: string; messageId: string }) => {
+          await handlers.resumeBotRoundMessage(payload, meta);
+        },
+        replayGrantedMessage: vi.fn(),
+      } as unknown as CardHandlerDeps;
+
+      const clickRes = await handleCardAction({
+        operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+        context: { open_chat_id: 'oc_pri', open_message_id: 'om_sent_card_1' },
+        open_message_id: 'om_sent_card_1',
+        action: { value: continueBtn.value },
+      }, cardDeps, 'cli_e2e_pri');
+      expect(clickRes.header.template).toBe('green');
+      // Continue step=1 kept om_pri_2 and enqueued it durably into primary inbox!
+      expect(enqueuedPrimary).toHaveLength(1);
+      expect(enqueuedPrimary[0].eventId).toBe('im.message.receive_v1:bot-round-resume:cli_e2e_pri:om_pri_2');
+      // Drain the enqueued resume event through processDurableMessage -> admitted and handled cleanly!
+      const resumed = await runPrimary(enqueuedPrimary[0].eventId, enqueuedPrimary[0].data);
+      expect(resumed.kind).toBe('admitted');
+      expect(handledMsgs).toEqual(['om_pri_1', 'om_pri_2']);
+
+      // Pause mode on durable-primary: sends pause notice once (retries on transient error) and stays stopped!
+      getBot('cli_e2e_pri').config = {
+        ...getBot('cli_e2e_pri').config,
+        chatGroupChatPolicies: { oc_pri_pause: { bots: 'open', botRounds: { mode: 'pause', maxRounds: 1 } } },
+      };
+      const pauseEvt = (id: string) => ({
+        ...makeBotEvt(id, 'om_p_topic'),
+        message: { ...makeBotEvt(id, 'om_p_topic').message, chat_id: 'oc_pri_pause' },
+      });
+      expect((await runPrimary('evt_p1', pauseEvt('om_p1'))).kind).toBe('admitted');
+      replyControl.failNext = true;
+      expect(await runPrimary('evt_p2', pauseEvt('om_p2'))).toMatchObject({ kind: 'retry', reason: 'bot_round_pause_notice_send_failed' });
+      expect(await runPrimary('evt_p2', pauseEvt('om_p2'))).toMatchObject({ kind: 'ignored', reason: 'bot_round_paused_until_human' });
+      expect(sentReplies).toHaveLength(2);
+      expect(sentReplies[1].msgType).toBe('text');
+      expect(await runPrimary('evt_p3', pauseEvt('om_p3'))).toMatchObject({ kind: 'ignored', reason: 'bot_round_stopped_until_human' });
+      expect(sentReplies).toHaveLength(2);
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it('scopes human bot-round reset accurately for rootless native topics (recovered root vs missing root) without wiping main timeline or sibling topics', async () => {
+    // 1) Pure target resolver contract
+    expect(resolveHumanBotRoundResetTarget({ chat_id: 'oc_r', thread_id: 'omt_1', root_id: 'om_root_a' }))
+      .toEqual({ shouldReset: true, rootId: 'om_root_a' });
+    expect(resolveHumanBotRoundResetTarget({ chat_id: 'oc_r', thread_id: 'omt_1' }, () => ({
+      scope: 'thread', anchor: 'om_recovered', messageRootId: 'om_recovered',
+    }))).toEqual({ shouldReset: true, rootId: 'om_recovered' });
+    expect(resolveHumanBotRoundResetTarget({ chat_id: 'oc_r', thread_id: 'omt_missing' }, () => null))
+      .toEqual({ shouldReset: false });
+    expect(resolveHumanBotRoundResetTarget({ chat_id: 'oc_r', root_id: 'om_quote_no_thread' }))
+      .toEqual({ shouldReset: true, rootId: undefined });
+
+    // 2) Full production dispatcher path
+    setupBot('cli_e2e_rless', {
+      groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 5 } },
+    });
+    const bot = getBot('cli_e2e_rless');
+    bot.botOpenId = 'ou_self_rless';
+    const store = getBotRoundGuardStore(tempDir);
+
+    const seedBucket = (rootId: string | undefined, tag: string) => {
+      store.evaluateInboundBotTrigger({
+        appId: 'cli_e2e_rless', chatId: 'oc_rless', rootId, peerKey: 'ou_peer',
+        messageId: `om_seed_${tag}`, policy: { mode: 'confirm', maxRounds: 5 },
+      });
+      store.recordEffectiveReply({
+        appId: 'cli_e2e_rless', triggerMessageId: `om_seed_${tag}`, replyMessageId: `om_rep_${tag}`,
+      });
+    };
+    seedBucket(undefined, 'main');
+    seedBucket('om_topic_a', 'topicA');
+    seedBucket('om_topic_b', 'topicB');
+
+    let recoveredRoute: { scope: 'thread'; anchor: string; messageRootId: string } | null = null;
+    const handlers: any = {
+      handleNewTopic: vi.fn(async () => {}),
+      handleThreadReply: vi.fn(async () => {}),
+      handleReaction: vi.fn(async () => {}),
+      handleCardAction: vi.fn(async () => ({})),
+      handleBotAddedToChat: vi.fn(async () => {}),
+      handleChatDisbanded: vi.fn(async () => {}),
+      handleMessageRecalled: vi.fn(async () => {}),
+      handleMessageUpdated: vi.fn(async () => {}),
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+      resolveRootlessTopicReply: () => recoveredRoute,
+    };
+    const runtime = createLarkEventDispatcherRuntime('cli_e2e_rless', 'sec', handlers, 'feishu');
+    try {
+      // Branch A: Rootless native topic whose root cannot be recovered -> MUST reset NOTHING!
+      recoveredRoute = null;
+      handlers.replayMessageEvent({
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin' } },
+        message: {
+          message_id: 'om_h_missing',
+          chat_id: 'oc_rless',
+          chat_type: 'group',
+          thread_id: 'omt_unknown_thread',
+          message_type: 'text',
+          content: JSON.stringify({ text: 'human interjection without root' }),
+          create_time: String(Date.now()),
+        },
+      });
+      await new Promise(r => setTimeout(r, 80));
+      expect(store.inspectBucket('cli_e2e_rless', 'oc_rless', undefined, 'ou_peer')?.completedRounds).toBe(1);
+      expect(store.inspectBucket('cli_e2e_rless', 'oc_rless', 'om_topic_a', 'ou_peer')?.completedRounds).toBe(1);
+      expect(store.inspectBucket('cli_e2e_rless', 'oc_rless', 'om_topic_b', 'ou_peer')?.completedRounds).toBe(1);
+
+      // Branch B: Rootless native topic recovered to om_topic_a -> resets ONLY om_topic_a!
+      recoveredRoute = { scope: 'thread', anchor: 'om_topic_a', messageRootId: 'om_topic_a' };
+      handlers.replayMessageEvent({
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_admin' } },
+        message: {
+          message_id: 'om_h_recovered',
+          chat_id: 'oc_rless',
+          chat_type: 'group',
+          thread_id: 'omt_known_thread',
+          message_type: 'text',
+          content: JSON.stringify({ text: 'human interjection recovered root' }),
+          create_time: String(Date.now()),
+        },
+      });
+      await new Promise(r => setTimeout(r, 80));
+      expect(store.inspectBucket('cli_e2e_rless', 'oc_rless', undefined, 'ou_peer')?.completedRounds).toBe(1);
+      expect(store.inspectBucket('cli_e2e_rless', 'oc_rless', 'om_topic_a', 'ou_peer')?.completedRounds).toBe(0);
+      expect(store.inspectBucket('cli_e2e_rless', 'oc_rless', 'om_topic_b', 'ou_peer')?.completedRounds).toBe(1);
+    } finally {
+      runtime.close();
+    }
   });
 });

@@ -39,7 +39,10 @@ import { nativeFinalPublicationContent } from '../../src/services/output-deliver
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
-import { recordBotRoundEffectiveReplyIfTracked } from '../../src/services/bot-round-guard.js';
+import {
+  recordBotRoundEffectiveReplyIfTracked,
+  releaseBotRoundAdmittedTurnIfTracked,
+} from '../../src/services/bot-round-guard.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
@@ -167,11 +170,16 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'recordSubstituteRouteReply') return recordSubstituteRouteReply;
   // Unattended bot-to-bot round accounting called beside recordSubstituteRouteReply
   // inside sliced settlement/recovery/delivery closures; wire both the real
-  // module-local wrapper and its store helper so fixtures execute production
+  // module-local wrappers and their store helpers so fixtures execute production
   // round tracking against their isolated dataDir (no-op when no DB exists).
   if (key === 'recordBotRoundEffectiveReplyIfTracked') return recordBotRoundEffectiveReplyIfTracked;
+  if (key === 'releaseBotRoundAdmittedTurnIfTracked') return releaseBotRoundAdmittedTurnIfTracked;
+  if (key === 'botRoundBucketDrainHandler') return scope[key];
   if (key === 'recordBotRoundEffectiveReply') {
     return scope[key] ??= loadWorkerPoolFunction('recordBotRoundEffectiveReply', scope);
+  }
+  if (key === 'releaseBotRoundAdmittedTurn') {
+    return scope[key] ??= loadWorkerPoolFunction('releaseBotRoundAdmittedTurn', scope);
   }
   // PR #5546 owner-identity final delivery: sliced deliverFinalOutput erases the
   // module imports, so wire the real decision/transport/error bindings. Fixtures

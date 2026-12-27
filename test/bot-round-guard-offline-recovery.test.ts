@@ -35,6 +35,7 @@ import {
 } from '../src/services/bot-round-guard.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
+import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -48,6 +49,7 @@ interface MockFeishuReply {
   msgType: string;
   content: string;
   replyInThread: boolean;
+  uuid?: string;
 }
 
 class RecoveryDaemonClient {
@@ -92,6 +94,7 @@ class RecoveryDaemonClient {
     botsConfigPath: string;
     mockFeishuUrl: string;
     delayDispatcherReadyMs?: number;
+    primaryMode?: boolean;
   }): Promise<RecoveryDaemonClient> {
     const child = spawnTsScript(WORKER_SCRIPT, [], {
       cwd: REPO_ROOT,
@@ -106,6 +109,7 @@ class RecoveryDaemonClient {
         BOT_UNION_ID: opts.botUnionId,
         MOCK_FEISHU_URL: opts.mockFeishuUrl,
         BOT_ROUND_FULL_DISPATCHER: '1',
+        ...(opts.primaryMode ? { BOT_ROUND_PRIMARY_MODE: '1' } : {}),
         ...(opts.delayDispatcherReadyMs
           ? { BOT_ROUND_DELAY_DISPATCHER_MS: String(opts.delayDispatcherReadyMs) }
           : {}),
@@ -219,25 +223,61 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
   let mockServer: Server;
   let mockFeishuUrl: string;
   let feishuReplies: MockFeishuReply[];
+  let failNextMockReplies = 0;
   let nodes: RecoveryDaemonClient[];
 
   async function startMockFeishuServer(): Promise<string> {
     feishuReplies = [];
+    failNextMockReplies = 0;
     let seq = 0;
     mockServer = createServer((req, res) => {
+      const path = (req.url ?? '').split('?')[0];
+      if (req.method !== 'POST' || path !== '/reply') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_found' }));
+        return;
+      }
       let raw = '';
       req.on('data', chunk => { raw += String(chunk); });
       req.on('end', () => {
-        const parsed = JSON.parse(raw);
+        if (!raw.trim()) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'empty_body' }));
+          return;
+        }
+        let parsed: Record<string, unknown>;
+        try {
+          const obj = JSON.parse(raw);
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+            throw new Error('json_not_object');
+          }
+          parsed = obj as Record<string, unknown>;
+        } catch (err) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: String(err) }));
+          return;
+        }
+        if (typeof parsed.appId !== 'string' || !parsed.appId || typeof parsed.targetMessageId !== 'string' || !parsed.targetMessageId) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'missing_required_fields' }));
+          return;
+        }
+        if (failNextMockReplies > 0) {
+          failNextMockReplies -= 1;
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'simulated_feishu_unavailable' }));
+          return;
+        }
         const messageId = `om_rec_card_${++seq}`;
         feishuReplies.push({
           messageId,
-          appId: String(parsed.appId),
+          appId: parsed.appId,
           pid: Number(parsed.pid),
-          targetMessageId: String(parsed.targetMessageId),
-          msgType: String(parsed.msgType),
-          content: String(parsed.content),
+          targetMessageId: parsed.targetMessageId,
+          msgType: String(parsed.msgType ?? ''),
+          content: String(parsed.content ?? ''),
           replyInThread: Boolean(parsed.replyInThread),
+          ...(typeof parsed.uuid === 'string' ? { uuid: parsed.uuid } : {}),
         });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ message_id: messageId }));
@@ -275,19 +315,25 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     ];
   }
 
-  async function spawnA(delayDispatcherReadyMs?: number): Promise<RecoveryDaemonClient> {
+  async function spawnA(opts?: number | { delayDispatcherReadyMs?: number; primaryMode?: boolean }): Promise<RecoveryDaemonClient> {
+    const resolved = typeof opts === 'number' ? { delayDispatcherReadyMs: opts } : (opts ?? {});
     const n = await RecoveryDaemonClient.spawn({
       appId: 'cli_rec_a', botOpenId: 'ou_self_a', botUnionId: 'on_rec_bot_a',
-      homeDir, dataDir, botsConfigPath, mockFeishuUrl, delayDispatcherReadyMs,
+      homeDir, dataDir, botsConfigPath, mockFeishuUrl,
+      delayDispatcherReadyMs: resolved.delayDispatcherReadyMs,
+      primaryMode: resolved.primaryMode,
     });
     nodes.push(n);
     return n;
   }
 
-  async function spawnB(delayDispatcherReadyMs?: number): Promise<RecoveryDaemonClient> {
+  async function spawnB(opts?: number | { delayDispatcherReadyMs?: number; primaryMode?: boolean }): Promise<RecoveryDaemonClient> {
+    const resolved = typeof opts === 'number' ? { delayDispatcherReadyMs: opts } : (opts ?? {});
     const n = await RecoveryDaemonClient.spawn({
       appId: 'cli_rec_b', botOpenId: 'ou_self_b', botUnionId: 'on_rec_bot_b',
-      homeDir, dataDir, botsConfigPath, mockFeishuUrl, delayDispatcherReadyMs,
+      homeDir, dataDir, botsConfigPath, mockFeishuUrl,
+      delayDispatcherReadyMs: resolved.delayDispatcherReadyMs,
+      primaryMode: resolved.primaryMode,
     });
     nodes.push(n);
     return n;
@@ -735,4 +781,207 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       expect(stateAfterFollow.processedDeliveries).toHaveLength(0);
     }
   }, 60_000);
+
+  it('preserves approved local and peer messages across replay throws and mid-delivery crashes until durable ACK, with accurate card feedback', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    let procA = await spawnA();
+    let procB = await spawnB();
+
+    // ── Sub-case 1: Local replay throws + Peer replay throws -> both rows stay durable, card reports orange deferred, restarts deliver strictly once ──
+    const chatErr = 'oc_err_both';
+    const topicErr = 'om_t_err';
+    await runRounds(procA, procB, chatErr, topicErr, 'om_eb', 1);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatErr, rootId: topicErr, messageId: 'om_eb_toA_2', settleMs: 60,
+    });
+    await procB.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatErr, rootId: topicErr, messageId: 'om_eb_toB_2', settleMs: 60,
+    });
+    const cardErr = feishuReplies[feishuReplies.length - 1];
+    await procA.rpc('set_faults', { failReplayCount: 1 });
+    await procB.rpc('set_faults', { failReplayCount: 1 });
+
+    const clickErr = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatErr, cardMessageId: cardErr.messageId,
+      actionValue: findCardActionValue(cardErr.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(clickErr.response?.header?.template).toBe('orange');
+    // Both approved rows MUST remain durable in SQLite (NOT deleted on failed replay!)
+    expect(queryHeldRows(dataDir, 'cli_rec_a')).toEqual([
+      expect.objectContaining({ message_id: 'om_eb_toA_2', approved: 1 }),
+    ]);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toEqual([
+      expect.objectContaining({ message_id: 'om_eb_toB_2', approved: 1 }),
+    ]);
+
+    // Restart both A and B -> each auto-recovers its own row strictly ONCE and ACKs!
+    await procA.gracefulShutdown();
+    await procB.gracefulShutdown();
+    procA = await spawnA();
+    procB = await spawnB();
+    const stateARec = await waitFor(
+      () => procA.rpc('get_state', { chatId: chatErr, rootId: topicErr, peerKey: 'ou_b_in_a' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_eb_toA_2'),
+    );
+    const stateBRec = await waitFor(
+      () => procB.rpc('get_state', { chatId: chatErr, rootId: topicErr, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_eb_toB_2'),
+    );
+    expect(stateARec.processedDeliveries.filter((d: any) => d.messageId === 'om_eb_toA_2')).toHaveLength(1);
+    expect(stateBRec.processedDeliveries.filter((d: any) => d.messageId === 'om_eb_toB_2')).toHaveLength(1);
+    expect(queryHeldRows(dataDir)).toHaveLength(0);
+
+    // ── Sub-case 2: Crash AFTER acquiring delivery lease and BEFORE ACK (both peer crash AND local crash) ──
+    const chatCrash = 'oc_crash_ack';
+    const topicCrash = 'om_t_cack';
+    await runRounds(procA, procB, chatCrash, topicCrash, 'om_ca', 1);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatCrash, rootId: topicCrash, messageId: 'om_ca_toA_2', settleMs: 60,
+    });
+    await procB.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatCrash, rootId: topicCrash, messageId: 'om_ca_toB_2', settleMs: 60,
+    });
+    const cardCrash = feishuReplies[feishuReplies.length - 1];
+    // Crash B right after leasing its approved row before ACK, AND crash A right after committing approval & leasing local row!
+    await procB.rpc('set_faults', { crashBeforeAck: true });
+    await procA.rpc('set_faults', { crashBeforeAck: true });
+    await expect(procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatCrash, cardMessageId: cardCrash.messageId,
+      actionValue: findCardActionValue(cardCrash.content, BOT_ROUND_CONTINUE_ACTION),
+    })).rejects.toThrow();
+
+    // Both rows survived crash in SQLite (approved = 1)
+    expect(queryHeldRows(dataDir, 'cli_rec_a')).toEqual([
+      expect.objectContaining({ message_id: 'om_ca_toA_2', approved: 1 }),
+    ]);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toEqual([
+      expect.objectContaining({ message_id: 'om_ca_toB_2', approved: 1 }),
+    ]);
+
+    // Restart both A and B -> dead owner leases are reclaimed automatically and each message delivers ONCE!
+    await procB.gracefulShutdown();
+    const procA2 = await spawnA();
+    const procB2 = await spawnB();
+    const stA2 = await waitFor(
+      () => procA2.rpc('get_state', { chatId: chatCrash, rootId: topicCrash, peerKey: 'ou_b_in_a' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_ca_toA_2'),
+    );
+    const stB2 = await waitFor(
+      () => procB2.rpc('get_state', { chatId: chatCrash, rootId: topicCrash, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_ca_toB_2'),
+    );
+    expect(stA2.processedDeliveries.filter((d: any) => d.messageId === 'om_ca_toA_2')).toHaveLength(1);
+    expect(stB2.processedDeliveries.filter((d: any) => d.messageId === 'om_ca_toB_2')).toHaveLength(1);
+    expect(queryHeldRows(dataDir)).toHaveLength(0);
+  }, 60_000);
+
+  it('recovers crash-interrupted confirm card and durable-primary resume across two real OS processes', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    const procA1 = await spawnA({ primaryMode: true });
+    const procB1 = await spawnB({ primaryMode: true });
+
+    const chatPri = 'oc_pri_mp';
+    const topicPri = 'om_t_pri';
+    await runRounds(procA1, procB1, chatPri, topicPri, 'om_pm', 1);
+
+    // Inject transient Feishu 503 right before A emits its round-2 confirm card in durable-primary mode
+    failNextMockReplies = 1;
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatPri, rootId: topicPri, messageId: 'om_pm_toA_2', settleMs: 60,
+    });
+    expect(feishuReplies).toHaveLength(0);
+    // Hard-crash A BEFORE any retry runs!
+    await procA1.hardCrash();
+
+    // Restart A in durable-primary mode -> startup recovery emits confirm card ONCE without needing new messages!
+    const procA2 = await spawnA({ primaryMode: true });
+    await waitFor(async () => feishuReplies.length, len => len >= 1);
+    expect(feishuReplies).toHaveLength(1);
+    expect(feishuReplies[0].appId).toBe('cli_rec_a');
+    expect(feishuReplies[0].uuid).toMatch(/^u_[0-9a-f]{32}$/);
+
+    // Now B receives round-2 trigger -> coalesces cleanly under A's confirmed-sent card (still only 1 card!)
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatPri, rootId: topicPri, messageId: 'om_pm_toB_2', settleMs: 60,
+    });
+    expect(feishuReplies).toHaveLength(1);
+
+    // Take B offline, click Continue on A -> A resumes om_pm_toA_2 via durable primary inbox; restarting B resumes om_pm_toB_2 ONCE!
+    await procB1.gracefulShutdown();
+    const cardPri = feishuReplies[0];
+    const clickPri = await procA2.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatPri, cardMessageId: cardPri.messageId,
+      actionValue: findCardActionValue(cardPri.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(clickPri.response?.header?.template).toBe('green');
+    const stA = await waitFor(
+      () => procA2.rpc('get_state', { chatId: chatPri, rootId: topicPri, peerKey: 'ou_b_in_a' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_pm_toA_2'),
+    );
+    expect(stA.processedDeliveries.filter((d: any) => d.messageId === 'om_pm_toA_2')).toHaveLength(1);
+
+    const procB2 = await spawnB({ primaryMode: true });
+    const stB = await waitFor(
+      () => procB2.rpc('get_state', { chatId: chatPri, rootId: topicPri, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_pm_toB_2'),
+    );
+    expect(stB.processedDeliveries.filter((d: any) => d.messageId === 'om_pm_toB_2')).toHaveLength(1);
+    expect(queryHeldRows(dataDir)).toHaveLength(0);
+  }, 60_000);
+
+  it('rejects stray HTTP probes, wrong paths, empty bodies, and malformed JSON cleanly on mock Feishu server while keeping strict valid-request assertions', async () => {
+    const baseUrl = mockFeishuUrl.replace(/\/reply$/, '');
+    const getRoot = await loopbackFetch(`${baseUrl}/`, { method: 'GET' });
+    expect(getRoot.status).toBe(404);
+    const getReply = await loopbackFetch(mockFeishuUrl, { method: 'GET' });
+    expect(getReply.status).toBe(404);
+    const postWrongPath = await loopbackFetch(`${baseUrl}/other`, { method: 'POST', body: '{}' });
+    expect(postWrongPath.status).toBe(404);
+    const postEmpty = await loopbackFetch(mockFeishuUrl, { method: 'POST', body: '' });
+    expect(postEmpty.status).toBe(400);
+    const postBadJson = await loopbackFetch(mockFeishuUrl, { method: 'POST', body: '{not-valid-json' });
+    expect(postBadJson.status).toBe(400);
+    const postMissingFields = await loopbackFetch(mockFeishuUrl, { method: 'POST', body: JSON.stringify({ foo: 'bar' }) });
+    expect(postMissingFields.status).toBe(400);
+    expect(feishuReplies).toHaveLength(0);
+
+    // Valid POST still succeeds and records strictly structured fields
+    const valid = await loopbackFetch(mockFeishuUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        appId: 'cli_valid',
+        pid: 1234,
+        targetMessageId: 'om_target_1',
+        msgType: 'interactive',
+        content: '{"ok":true}',
+        replyInThread: true,
+      }),
+    });
+    expect(valid.status).toBe(200);
+    const validBody = await valid.json() as { message_id: string };
+    expect(validBody.message_id).toMatch(/^om_rec_card_/);
+    expect(feishuReplies).toHaveLength(1);
+    expect(feishuReplies[0]).toMatchObject({
+      appId: 'cli_valid',
+      targetMessageId: 'om_target_1',
+      msgType: 'interactive',
+      replyInThread: true,
+    });
+  });
 });

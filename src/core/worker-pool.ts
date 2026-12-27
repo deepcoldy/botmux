@@ -625,7 +625,10 @@ import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
-import { recordBotRoundEffectiveReplyIfTracked } from '../services/bot-round-guard.js';
+import {
+  recordBotRoundEffectiveReplyIfTracked,
+  releaseBotRoundAdmittedTurnIfTracked,
+} from '../services/bot-round-guard.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
@@ -633,6 +636,19 @@ import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-run
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
 import { turnResultEnabled, turnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
+
+type BotRoundBucketDrainHandler = (input: {
+  appId: string;
+  chatId: string;
+  topicKey: string;
+  peerKey: string;
+}) => void;
+
+let botRoundBucketDrainHandler: BotRoundBucketDrainHandler | undefined;
+
+export function setBotRoundBucketDrainHandler(fn: BotRoundBucketDrainHandler | undefined): void {
+  botRoundBucketDrainHandler = fn;
+}
 
 /**
  * Record an effective final reply for unattended bot-to-bot round governance.
@@ -648,20 +664,63 @@ function recordBotRoundEffectiveReply(
   if (!turnId || !replyMessageId) return;
   const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
   try {
-    const res = recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
+    let res = recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
       appId: ds.larkAppId,
       triggerMessageId: triggerId,
       replyMessageId,
     });
     if (!res.recorded && res.reason === 'not_tracked' && triggerId !== turnId) {
-      recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
+      res = recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
         appId: ds.larkAppId,
         triggerMessageId: turnId,
         replyMessageId,
       });
     }
+    if (res.hasDeferredInFlight && res.chatId && res.topicKey && res.peerKey) {
+      botRoundBucketDrainHandler?.({
+        appId: ds.larkAppId,
+        chatId: res.chatId,
+        topicKey: res.topicKey,
+        peerKey: res.peerKey,
+      });
+    }
   } catch (err) {
     logger.warn(`[bot-round:${ds.larkAppId}] recordEffectiveReply failed: ${err}`);
+  }
+}
+
+/**
+ * Release an admitted in-flight bot-round slot when a turn terminates without
+ * producing an effective final reply (failed, empty, cancelled, or rejected),
+ * without incrementing `completed_rounds` or inflating `budget_rounds`.
+ */
+function releaseBotRoundAdmittedTurn(
+  ds: DaemonSession,
+  turnId: string | undefined,
+): void {
+  if (!turnId) return;
+  const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+  try {
+    let res = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
+      appId: ds.larkAppId,
+      triggerMessageId: triggerId,
+    });
+    if (!res.released && triggerId !== turnId) {
+      res = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
+        appId: ds.larkAppId,
+        triggerMessageId: turnId,
+      });
+    }
+    if (res.hasDeferredInFlight && res.chatId && res.topicKey && res.peerKey) {
+      botRoundBucketDrainHandler?.({
+        appId: ds.larkAppId,
+        chatId: res.chatId,
+        topicKey: res.topicKey,
+        peerKey: res.peerKey,
+      });
+    }
+  } catch (err) {
+    logger.warn(`[bot-round:${ds.larkAppId}] releaseAdmittedTurn failed: ${err}`);
   }
 }
 
@@ -3078,6 +3137,8 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
             // Missing background state is not proof of background-zero, so do
             // not settle that half or invent a completed CoT on this path.
             settleRequiredReplyCotMessage(ds, turnId, dispatchAttempt);
+          } else if (settled.output.turnFailed || settled.output.emptyCompletedNotice) {
+            releaseBotRoundAdmittedTurn(ds, settled.output.turnId);
           }
         } catch (error) {
           // Delivery is already settled. UI reconciliation must never retain
@@ -35812,6 +35873,8 @@ function setupWorkerHandlers(
           if (cotSettled || hasCompletedTurn(ds, turnId, record.output.dispatchAttempt)) {
             void finishTurnReactions(ds, { turnId, delivered: true, owns: authority });
           }
+        } else if (authority() && (record.output.turnFailed || record.output.emptyCompletedNotice)) {
+          releaseBotRoundAdmittedTurn(ds, record.output.turnId);
         }
         if (authority()) { try {
           if (record.output.codexAppSettlement && record.receipt?.owner === 'codex_app_dispatch_persisted') worker.send({ type: 'codex_app_dispatch_persisted', requestId: record.output.codexAppSettlement.requestId, ok: true });
@@ -50657,6 +50720,8 @@ function deliverFinalOutput(
       if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
         recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
         recordBotRoundEffectiveReply(ds, msg.turnId, messageId);
+      } else if (!managedReceiver && (msg.turnFailed || msg.emptyCompletedNotice)) {
+        releaseBotRoundAdmittedTurn(ds, msg.turnId);
       }
       if (!isStillOwned()) {
         // The provider already returned its stable message id. Ownership loss

@@ -70,7 +70,7 @@ import { isBotAdmin } from './grant-owner.js';
 import { hasConfiguredGroupFreeTalk, resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { handleBotRoundConfirmCardActionAsync, isBotRoundConfirmAction } from './bot-round-confirm-card.js';
-import { recoverApprovedBotRoundHeldMessages } from './bot-round-recovery.js';
+import { evaluateApprovedBotRoundReplayRow, recoverApprovedBotRoundHeldMessages } from './bot-round-recovery.js';
 import type { CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
@@ -287,6 +287,8 @@ export interface CardHandlerDeps {
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
+  /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent). */
+  resumeBotRoundMessage?: (data: any, input: { larkAppId: string; messageId: string }) => Promise<void>;
   /** Returns true when `larkAppId` owns a live in-process message dispatcher (for local vs IPC peer replay). */
   canReplayLocally?: (larkAppId: string) => boolean;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
@@ -3215,22 +3217,28 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         return peers;
       },
+      validateLocalReplayRow: meta => evaluateApprovedBotRoundReplayRow(meta, { dataDir: config.session.dataDir }),
       notifyPeerReplay: async (peerAppId, nonce) => {
-        // Same-process (tests or multi-bot process): validate, claim, and replay directly.
-        if (deps.canReplayLocally?.(peerAppId) && deps.replayGrantedMessage) {
-          recoverApprovedBotRoundHeldMessages({
+        // Same-process (tests or multi-bot process): validate, lease, durably replay, and ACK directly.
+        const localReplayFn = deps.resumeBotRoundMessage
+          ? (payload: unknown, meta: { larkAppId: string; messageId: string }) => deps.resumeBotRoundMessage!(payload, meta)
+          : deps.replayGrantedMessage
+            ? (payload: unknown) => deps.replayGrantedMessage!(payload, peerAppId)
+            : undefined;
+        if (deps.canReplayLocally?.(peerAppId) && localReplayFn) {
+          const rec = await recoverApprovedBotRoundHeldMessages({
             appId: peerAppId,
             dataDir: config.session.dataDir,
             nonce,
             isReady: () => true,
-            replayMessageEvent: payload => deps.replayGrantedMessage!(payload, peerAppId),
+            replayMessageEvent: localReplayFn,
           });
-          return 'replayed';
+          return rec.ready && rec.failed === 0 ? 'replayed' : 'deferred_offline';
         }
         // Separate daemon process: trigger the owning peer daemon via authenticated
-        // loopback IPC (bounded 500ms timeout to preserve Feishu's 3s card SLA).
-        // If offline/unready, approved rows remain durable in SQLite for automatic
-        // re-verified recovery when the peer comes back online.
+        // loopback IPC (bounded 1200ms timeout to preserve Feishu's 3s card SLA).
+        // If offline/unready or replay failed, approved rows remain durable in SQLite
+        // for automatic re-verified recovery when the peer comes back online.
         const peerDaemon = listOnlineDaemons(config.session.dataDir).find(d => d.larkAppId === peerAppId);
         if (!peerDaemon) {
           logger.info(
@@ -3244,7 +3252,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ nonce }),
-            signal: AbortSignal.timeout(500),
+            signal: AbortSignal.timeout(1_200),
           });
           if (res.ok) return 'replayed';
           logger.warn(`[bot-round:${larkAppId}] peer replay IPC returned HTTP ${res.status} for ${peerAppId}; deferred for automatic recovery`);
@@ -3254,7 +3262,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           return 'deferred_offline';
         }
       },
-      replayHeldMessage: deps.replayGrantedMessage,
+      replayHeldMessage: deps.resumeBotRoundMessage
+        ? (payload, targetAppId, meta) => deps.resumeBotRoundMessage!(payload, {
+            larkAppId: targetAppId,
+            messageId: meta?.messageId ?? String((payload as any)?.message?.message_id ?? ''),
+          })
+        : deps.replayGrantedMessage,
     });
   }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────

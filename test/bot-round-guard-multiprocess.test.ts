@@ -189,27 +189,49 @@ describe('Multi-process co-hosted bot-round-guard & authenticated loopback IPC',
     feishuReplies = [];
     let seq = 0;
     mockServer = createServer((req, res) => {
+      const path = (req.url ?? '').split('?')[0];
+      if (req.method !== 'POST' || path !== '/reply') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not_found' }));
+        return;
+      }
       let raw = '';
       req.on('data', chunk => { raw += String(chunk); });
       req.on('end', () => {
+        if (!raw.trim()) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'empty_body' }));
+          return;
+        }
+        let parsed: Record<string, unknown>;
         try {
-          const parsed = JSON.parse(raw);
-          const messageId = `om_mock_reply_${++seq}`;
-          feishuReplies.push({
-            messageId,
-            appId: String(parsed.appId),
-            pid: Number(parsed.pid),
-            targetMessageId: String(parsed.targetMessageId),
-            msgType: String(parsed.msgType),
-            content: String(parsed.content),
-            replyInThread: Boolean(parsed.replyInThread),
-          });
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ message_id: messageId }));
+          const obj = JSON.parse(raw);
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+            throw new Error('json_not_object');
+          }
+          parsed = obj as Record<string, unknown>;
         } catch (err) {
           res.writeHead(400, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: String(err) }));
+          return;
         }
+        if (typeof parsed.appId !== 'string' || typeof parsed.targetMessageId !== 'string') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'missing_required_fields' }));
+          return;
+        }
+        const messageId = `om_mock_reply_${++seq}`;
+        feishuReplies.push({
+          messageId,
+          appId: parsed.appId,
+          pid: Number(parsed.pid),
+          targetMessageId: parsed.targetMessageId,
+          msgType: String(parsed.msgType ?? ''),
+          content: String(parsed.content ?? ''),
+          replyInThread: Boolean(parsed.replyInThread),
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message_id: messageId }));
       });
     });
     await new Promise<void>(resolveListen => mockServer.listen(0, '127.0.0.1', resolveListen));
@@ -340,7 +362,10 @@ describe('Multi-process co-hosted bot-round-guard & authenticated loopback IPC',
 
     // Round 11 simultaneous duplex burst across the 2 processes:
     // Process B receives round 11 -> holds message and posts ONE interactive confirm card.
-    const heldForB = { message: { message_id: 'om_ab_11', content: '{"text":"round 11 -> B"}' } };
+    const heldForB = {
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_alpha_in_b', union_id: 'on_bot_alpha' } },
+      message: { message_id: 'om_ab_11', chat_id: chatId, root_id: rootId, content: '{"text":"round 11 -> B"}' },
+    };
     const hitB = await procB.rpc('inbound_bot_trigger', {
       chatId, rootId,
       senderOpenId: 'ou_alpha_in_b',
@@ -571,12 +596,20 @@ describe('Multi-process co-hosted bot-round-guard & authenticated loopback IPC',
       const countBefore = feishuReplies.length;
       expect((await procB.rpc('inbound_bot_trigger', {
         chatId: chat, rootId: topic, senderOpenId: 'ou_a_in_b', senderUnionId: 'on_asym_a',
-        messageId: 'om_r_ab2', payload: { side: 'B_restr' },
+        messageId: 'om_r_ab2',
+        payload: {
+          sender: { sender_type: 'app', sender_id: { open_id: 'ou_a_in_b', union_id: 'on_asym_a' } },
+          message: { message_id: 'om_r_ab2', chat_id: chat, root_id: topic, content: '{"text":"B_restr"}' },
+        },
       })).admitted).toBe(false);
       // Process A coalesces against Process B's card
       expect((await procA.rpc('inbound_bot_trigger', {
         chatId: chat, rootId: topic, senderOpenId: 'ou_b_in_a', senderUnionId: 'on_asym_b',
-        messageId: 'om_r_ba2', payload: { side: 'A_restr' },
+        messageId: 'om_r_ba2',
+        payload: {
+          sender: { sender_type: 'app', sender_id: { open_id: 'ou_b_in_a', union_id: 'on_asym_b' } },
+          message: { message_id: 'om_r_ba2', chat_id: chat, root_id: topic, content: '{"text":"A_restr"}' },
+        },
       })).admitted).toBe(false);
       expect(feishuReplies.length - countBefore).toBe(1);
 

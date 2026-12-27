@@ -11,7 +11,7 @@
  *  - Mocked Feishu SDK client forwarding outbound replies to a local loopback
  *    HTTP capture server (ZERO real Feishu traffic)
  */
-import { mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../src/utils/atomic-write.js';
 import { config } from '../../src/config.js';
@@ -30,7 +30,11 @@ import {
   resolveBotRoundPeerAppId,
 } from '../../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../../src/im/lark/card-handler.js';
-import { recoverApprovedBotRoundHeldMessages } from '../../src/im/lark/bot-round-recovery.js';
+import {
+  recoverApprovedBotRoundHeldMessages,
+  recoverPendingBotRoundStateOnStartup,
+  drainDeferredBotRoundInFlight,
+} from '../../src/im/lark/bot-round-recovery.js';
 import {
   __resetBotRoundGuardStoresForTest,
   getBotRoundGuardStore,
@@ -39,6 +43,7 @@ import {
 const appId = process.env.BOT_APP_ID ?? '';
 const mockFeishuUrl = process.env.MOCK_FEISHU_URL ?? '';
 const fullDispatcherMode = process.env.BOT_ROUND_FULL_DISPATCHER === '1';
+const primaryMode = process.env.BOT_ROUND_PRIMARY_MODE === '1';
 const delayDispatcherMs = Number(process.env.BOT_ROUND_DELAY_DISPATCHER_MS ?? '0') || 0;
 const botOpenId = process.env.BOT_OPEN_ID ?? `ou_self_${appId}`;
 const botUnionId = process.env.BOT_UNION_ID ?? '';
@@ -78,8 +83,12 @@ function hydrateBot(cfg: BotConfig): void {
                 msgType: req.data.msg_type,
                 content: req.data.content,
                 replyInThread: Boolean(req.data.reply_in_thread),
+                ...(req.data.uuid ? { uuid: String(req.data.uuid) } : {}),
               }),
             });
+            if (res.status >= 400) {
+              throw new Error(`mock_feishu_http_${res.status}`);
+            }
             const body = await res.json() as { message_id: string };
             return { code: 0, data: { message_id: body.message_id } };
           },
@@ -120,19 +129,122 @@ async function main(): Promise<void> {
   setBotName(initialCfg.name);
 
   let dispatcherReady = !fullDispatcherMode;
+  let failReplayCount = Number(process.env.BOT_ROUND_FAIL_REPLAY_COUNT ?? '0') || 0;
+  let crashBeforeAck = process.env.BOT_ROUND_CRASH_BEFORE_ACK === '1';
+  let throwHandleThreadReplyCount = Number(process.env.BOT_ROUND_THROW_HANDLE_COUNT ?? '0') || 0;
+  const primaryOutcomes: Array<{ eventId: string; result: unknown }> = [];
 
-  const recoverForNode = (targetAppId: string, nonce?: string) => {
+  // Durable JSON-backed primary inbox for BOT_ROUND_PRIMARY_MODE=1 so tests
+  // can exercise real `enqueuePrimary` + `processDurableMessage` across restarts.
+  const primaryInboxPath = join(config.session.dataDir, `test-primary-inbox-${appId}.json`);
+  type PrimaryInboxEntry = { eventId: string; partitionKey: string; data: unknown; attempts: number; status: 'pending' | 'done' };
+  const readPrimaryInbox = (): PrimaryInboxEntry[] => {
+    if (!existsSync(primaryInboxPath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(primaryInboxPath, 'utf-8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+  const writePrimaryInbox = (entries: PrimaryInboxEntry[]): void => {
+    atomicWriteFileSync(primaryInboxPath, JSON.stringify(entries, null, 2));
+  };
+  let drainingPrimary = false;
+  const drainPrimaryInbox = async (): Promise<void> => {
+    if (!primaryMode || drainingPrimary || !dispatcherRuntime || !dispatcherReady) return;
+    drainingPrimary = true;
+    try {
+      for (let guard = 0; guard < 100; guard++) {
+        const entries = readPrimaryInbox();
+        const idx = entries.findIndex(e => e.status === 'pending');
+        if (idx === -1) break;
+        const entry = entries[idx]!;
+        entry.attempts += 1;
+        writePrimaryInbox(entries);
+        const result = await dispatcherRuntime.processDurableMessage(
+          {
+            larkAppId: appId,
+            eventId: entry.eventId,
+            eventType: 'lark.im.message.receive_v1',
+            partitionKey: entry.partitionKey,
+            data: entry.data,
+          },
+          {
+            claim: {
+              event: {
+                eventId: entry.eventId,
+                partitionKey: entry.partitionKey,
+                createdAt: Date.now(),
+              },
+              attempts: entry.attempts,
+            } as any,
+            signal: new AbortController().signal,
+          } as any,
+        );
+        primaryOutcomes.push({ eventId: entry.eventId, result });
+        const latest = readPrimaryInbox();
+        const target = latest.find(e => e.eventId === entry.eventId);
+        if (target) {
+          if (result.kind === 'retry') {
+            // Leave pending for next drain/restart!
+            break;
+          }
+          target.status = 'done';
+          writePrimaryInbox(latest);
+        }
+      }
+    } finally {
+      drainingPrimary = false;
+    }
+  };
+
+  const enqueuePrimaryItem = async (input: { eventId: string; partitionKey: string; data: unknown }): Promise<boolean> => {
+    const entries = readPrimaryInbox();
+    if (entries.some(e => e.eventId === input.eventId)) return false;
+    entries.push({ eventId: input.eventId, partitionKey: input.partitionKey, data: input.data, attempts: 0, status: 'pending' });
+    writePrimaryInbox(entries);
+    void drainPrimaryInbox();
+    return true;
+  };
+
+  const isNodeReady = (targetAppId: string): boolean => (
+    fullDispatcherMode
+      ? (dispatcherReady && Boolean(botHandlers.get(targetAppId)?.resumeBotRoundMessage ?? botHandlers.get(targetAppId)?.replayMessageEvent))
+      : true
+  );
+
+  const dispatchReplayForNode = async (payload: unknown, meta: { larkAppId: string; messageId: string }, recordTarget: 'ipc' | 'local'): Promise<void> => {
+    if (recordTarget === 'ipc') {
+      ipcReplays.push({ appId: meta.larkAppId, pid: process.pid, payload });
+    } else {
+      localReplays.push({ appId: meta.larkAppId, pid: process.pid, payload });
+    }
+    if (crashBeforeAck) {
+      // Simulate process crash AFTER acquiring lease & BEFORE durable ACK!
+      process.exit(99);
+    }
+    if (failReplayCount > 0) {
+      failReplayCount -= 1;
+      throw new Error('simulated_replay_delivery_failure');
+    }
+    if (fullDispatcherMode) {
+      const h = botHandlers.get(meta.larkAppId);
+      if (h?.resumeBotRoundMessage) {
+        await h.resumeBotRoundMessage(payload, meta);
+      } else {
+        h?.replayMessageEvent?.(payload);
+      }
+    }
+  };
+
+  const recoverForNode = async (targetAppId: string, nonce?: string) => {
     return recoverApprovedBotRoundHeldMessages({
       appId: targetAppId,
       dataDir: config.session.dataDir,
       nonce,
-      isReady: () => (fullDispatcherMode ? (dispatcherReady && Boolean(botHandlers.get(targetAppId)?.replayMessageEvent)) : true),
-      replayMessageEvent: payload => {
-        ipcReplays.push({ appId: targetAppId, pid: process.pid, payload });
-        if (fullDispatcherMode) {
-          botHandlers.get(targetAppId)?.replayMessageEvent?.(payload);
-        }
-      },
+      isReady: () => isNodeReady(targetAppId),
+      replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
     });
   };
 
@@ -159,6 +271,7 @@ async function main(): Promise<void> {
   const botEventHandlers: any = {
     handleNewTopic: async (data: any, ctx: any) => {
       const messageId = String(ctx?.messageId ?? data?.message?.message_id ?? '');
+      if (ctx?.ingressAdmission) ctx.ingressAdmission.admitted = true;
       processedDeliveries.push({
         kind: 'new_topic',
         messageId,
@@ -167,15 +280,31 @@ async function main(): Promise<void> {
         pid: process.pid,
       });
       if (data?.sender?.sender_type === 'app') {
-        getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
+        const rec = getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
           appId,
           triggerMessageId: messageId,
           replyMessageId: `om_eff_${appId}_${process.pid}_${++replySeq}`,
         });
+        if (rec.hasDeferredInFlight && rec.chatId && rec.topicKey && rec.peerKey) {
+          await drainDeferredBotRoundInFlight({
+            appId,
+            dataDir: config.session.dataDir,
+            chatId: rec.chatId,
+            topicKey: rec.topicKey,
+            peerKey: rec.peerKey,
+            isReady: () => isNodeReady(appId),
+            replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+          });
+        }
       }
     },
     handleThreadReply: async (data: any, ctx: any) => {
+      if (throwHandleThreadReplyCount > 0) {
+        throwHandleThreadReplyCount -= 1;
+        throw new Error('simulated_handle_thread_reply_error');
+      }
       const messageId = String(ctx?.messageId ?? data?.message?.message_id ?? '');
+      if (ctx?.ingressAdmission) ctx.ingressAdmission.admitted = true;
       processedDeliveries.push({
         kind: 'thread_reply',
         messageId,
@@ -184,11 +313,22 @@ async function main(): Promise<void> {
         pid: process.pid,
       });
       if (data?.sender?.sender_type === 'app') {
-        getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
+        const rec = getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
           appId,
           triggerMessageId: messageId,
           replyMessageId: `om_eff_${appId}_${process.pid}_${++replySeq}`,
         });
+        if (rec.hasDeferredInFlight && rec.chatId && rec.topicKey && rec.peerKey) {
+          await drainDeferredBotRoundInFlight({
+            appId,
+            dataDir: config.session.dataDir,
+            chatId: rec.chatId,
+            topicKey: rec.topicKey,
+            peerKey: rec.peerKey,
+            isReady: () => isNodeReady(appId),
+            replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+          });
+        }
       }
     },
     handleReaction: async () => {},
@@ -199,25 +339,64 @@ async function main(): Promise<void> {
     handleMessageUpdated: async () => {},
     isSessionOwner: () => false,
     getSessionChatId: () => undefined,
+    resolveDurableSession: (ctx: any) => ({
+      sessionId: `sess_${appId}_${ctx?.anchor ?? 'default'}`,
+      larkAppId: appId,
+      chatId: ctx?.chatId ?? 'oc_default',
+      anchor: ctx?.anchor ?? 'default',
+      scope: ctx?.scope ?? 'thread',
+      status: 'active',
+    }),
+    onBotRoundBucketReleased: async ({ appId: bAppId, chatId, topicKey, peerKey }: any) => {
+      await drainDeferredBotRoundInFlight({
+        appId: bAppId,
+        dataDir: config.session.dataDir,
+        chatId,
+        topicKey,
+        peerKey,
+        isReady: () => isNodeReady(bAppId),
+        replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+      });
+    },
   };
 
-  const finishDispatcherInitAndRecover = (): void => {
+  const finishDispatcherInitAndRecover = async (): Promise<void> => {
     botHandlers.set(appId, botEventHandlers);
-    dispatcherRuntime = createLarkEventDispatcherRuntime(appId, initialCfg.larkAppSecret, botEventHandlers, 'feishu');
+    dispatcherRuntime = createLarkEventDispatcherRuntime(
+      appId,
+      initialCfg.larkAppSecret,
+      botEventHandlers,
+      'feishu',
+      undefined,
+      primaryMode ? { enqueuePrimary: enqueuePrimaryItem } : undefined,
+    );
     dispatcherReady = true;
     // Mirrors src/daemon.ts startup recovery right after startEventDispatchers!
-    recoverForNode(appId);
+    await recoverPendingBotRoundStateOnStartup({
+      appId,
+      dataDir: config.session.dataDir,
+      isReady: () => isNodeReady(appId),
+      replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
+    });
+    if (primaryMode) {
+      await drainPrimaryInbox();
+    }
   };
 
   if (fullDispatcherMode) {
     if (delayDispatcherMs > 0) {
       // Simulate the narrow window where IPC is listening before dispatcher is ready (returns 503 without deleting rows).
-      setTimeout(() => finishDispatcherInitAndRecover(), delayDispatcherMs);
+      setTimeout(() => { void finishDispatcherInitAndRecover(); }, delayDispatcherMs);
     } else {
-      finishDispatcherInitAndRecover();
+      await finishDispatcherInitAndRecover();
     }
   } else {
-    recoverForNode(appId);
+    await recoverPendingBotRoundStateOnStartup({
+      appId,
+      dataDir: config.session.dataDir,
+      isReady: () => isNodeReady(appId),
+      replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
+    });
   }
 
   const cardDeps = {
@@ -226,6 +405,9 @@ async function main(): Promise<void> {
     lastRepoScan: new Map(),
     // Strictly force cross-process loopback IPC for every sibling bot!
     canReplayLocally: (targetAppId: string) => targetAppId === appId,
+    resumeBotRoundMessage: async (payload: unknown, meta: { larkAppId: string; messageId: string }) => {
+      await dispatchReplayForNode(payload, meta, 'local');
+    },
     replayGrantedMessage: (payload: unknown, targetAppId: string) => {
       localReplays.push({ appId: targetAppId, pid: process.pid, payload });
       if (fullDispatcherMode) {
@@ -247,10 +429,30 @@ async function main(): Promise<void> {
           reply({ ok: true });
           break;
         }
+        case 'set_faults': {
+          if (typeof raw.failReplayCount === 'number') failReplayCount = raw.failReplayCount;
+          if (typeof raw.crashBeforeAck === 'boolean') crashBeforeAck = raw.crashBeforeAck;
+          if (typeof raw.throwHandleThreadReplyCount === 'number') throwHandleThreadReplyCount = raw.throwHandleThreadReplyCount;
+          reply({ ok: true });
+          break;
+        }
         case 'trigger_startup_recovery': {
-          const result = recoverForNode(appId, raw.nonce);
+          const result = raw.full === true
+            ? await recoverPendingBotRoundStateOnStartup({
+                appId,
+                dataDir: config.session.dataDir,
+                isReady: () => isNodeReady(appId),
+                replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
+              })
+            : await recoverForNode(appId, raw.nonce);
+          if (primaryMode) await drainPrimaryInbox();
           await new Promise(r => setTimeout(r, 80));
           reply({ ok: true, result });
+          break;
+        }
+        case 'drain_primary': {
+          await drainPrimaryInbox();
+          reply({ ok: true, primaryOutcomes: [...primaryOutcomes] });
           break;
         }
         case 'deliver_event': {
@@ -282,7 +484,16 @@ async function main(): Promise<void> {
               create_time: String(Date.now()),
             },
           };
-          botEventHandlers.replayMessageEvent(eventPayload);
+          if (primaryMode) {
+            await enqueuePrimaryItem({
+              eventId: `im.message.receive_v1:live:${appId}:${raw.messageId}`,
+              partitionKey: raw.rootId ? `thread:${raw.chatId}:${raw.rootId}` : `chat:${raw.chatId}`,
+              data: eventPayload,
+            });
+            await drainPrimaryInbox();
+          } else {
+            botEventHandlers.replayMessageEvent(eventPayload);
+          }
           await new Promise(r => setTimeout(r, raw.settleMs ?? 80));
           reply({ ok: true, messageId: raw.messageId });
           break;
@@ -333,6 +544,7 @@ async function main(): Promise<void> {
             ...(raw.cardMessageId ? { open_message_id: raw.cardMessageId } : {}),
             action: { value: raw.actionValue },
           }, cardDeps, appId);
+          if (primaryMode) await drainPrimaryInbox();
           reply({ ok: true, response });
           break;
         }
@@ -347,6 +559,7 @@ async function main(): Promise<void> {
             localReplays: [...localReplays],
             ipcReplays: [...ipcReplays],
             processedDeliveries: [...processedDeliveries],
+            primaryOutcomes: [...primaryOutcomes],
             bucket,
           });
           break;
