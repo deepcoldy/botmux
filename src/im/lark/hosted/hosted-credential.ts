@@ -43,8 +43,12 @@ function optionalToken(value: unknown, field: string): string | undefined {
   return value === undefined ? undefined : requiredToken(value, field);
 }
 
-function optionalFence(value: unknown, field: string): number | string | undefined {
-  if (value === undefined) return undefined;
+/**
+ * Normalize a hosted runtime fence (`generation` / `incarnation`) to its
+ * canonical positive safe integer. Accepts positive safe integers or canonical
+ * base-10 strings (`^[1-9][0-9]*$`) within `Number.MAX_SAFE_INTEGER`.
+ */
+export function normalizeHostedFenceNumber(value: unknown, field = 'fence'): number {
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value) || value <= 0) {
       throw new Error(`Hosted credential ${field} must be a positive safe integer`);
@@ -56,9 +60,26 @@ function optionalFence(value: unknown, field: string): number | string | undefin
     if (!Number.isSafeInteger(parsed)) {
       throw new Error(`Hosted credential ${field} exceeds the safe integer range`);
     }
-    return value;
+    return parsed;
   }
   throw new Error(`Hosted credential ${field} must be a positive safe integer`);
+}
+
+/**
+ * Compare two hosted runtime fences by canonical positive safe integer value.
+ * Returns false whenever either operand is not a valid positive safe integer fence.
+ */
+export function hostedFenceEquals(left: unknown, right: unknown): boolean {
+  try {
+    return normalizeHostedFenceNumber(left) === normalizeHostedFenceNumber(right);
+  } catch {
+    return false;
+  }
+}
+
+function optionalFence(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  return normalizeHostedFenceNumber(value, field);
 }
 
 /** Validate and copy provider output so malformed values never reach a header. */

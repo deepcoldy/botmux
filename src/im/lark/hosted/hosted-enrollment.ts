@@ -25,7 +25,9 @@ import { validateCredentials } from '../../../setup/verify-permissions.js';
 import { parseBotConfigsFromText } from '../../../bot-registry.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import {
+  hostedFenceEquals,
   normalizeHostedCredential,
+  normalizeHostedFenceNumber,
   normalizeHostedGenerationState,
 } from './hosted-credential.js';
 import {
@@ -225,12 +227,9 @@ function token(value: unknown, field: string, maxLength = HOSTED_ID_MAX_LENGTH):
   return value;
 }
 
-function fence(value: unknown, field: string): number | string {
+function fence(value: unknown, field: string): number {
   try {
-    // Reuse the runtime's positive-safe-integer grammar without accepting a
-    // partial credential object or defaulting either fence.
-    const normalized = normalizeHostedGenerationState({ generation: value, incarnation: value });
-    return normalized[field === 'generation' ? 'generation' : 'incarnation'];
+    return normalizeHostedFenceNumber(value, field);
   } catch {
     throw new HostedEnrollmentError('invalid_enrollment_request', `${field} 格式无效`);
   }
@@ -597,8 +596,8 @@ function crossPlatformOperationId(
     request.appId,
     previous.hostedBotId ?? null,
     request.hostedBotId,
-    request.generation,
-    request.incarnation,
+    normalizeHostedFenceNumber(request.generation, 'generation'),
+    normalizeHostedFenceNumber(request.incarnation, 'incarnation'),
   ])).digest('base64url');
   return `hosted-cross-platform-${digest}`;
 }
@@ -622,6 +621,84 @@ function hasActivationConflict(row: Record<string, unknown>): boolean {
   return row.activationPending === true || Boolean(
     row.activationStarting || row.activationDeactivating || row.activationCommitted,
   );
+}
+
+interface PreparedHostedEnrollmentMutation {
+  existing: Record<string, unknown> | undefined;
+  previousRecord: Record<string, unknown> | null;
+  nextRecord: Record<string, unknown>;
+  next: Record<string, unknown>[];
+  created: boolean;
+  activationPending: boolean;
+}
+
+/**
+ * Pure read-only validation and next-state builder for hosted enrollment.
+ * Executed both before irreversible side effects (remote unbind, one-time code
+ * exchange, 0600 credential write) and again inside the atomic bots.json lock
+ * to prevent TOCTOU drift.
+ */
+function prepareHostedEnrollmentMutation(
+  previous: readonly unknown[],
+  request: HostedBotEnrollmentRequest,
+  local: HostedEnrollmentLocalOptions,
+  transport: LarkTransportConfig,
+): PreparedHostedEnrollmentMutation {
+  const index = previous.findIndex(
+    entry => entry && typeof entry === 'object' && !Array.isArray(entry)
+      && (entry as Record<string, unknown>).larkAppId === request.appId,
+  );
+  const existing = index >= 0 ? previous[index] as Record<string, unknown> : undefined;
+  if (!existing && !local.createBot) {
+    throw new HostedEnrollmentError('bot_not_found', '目标 Bot 不存在，请先完成本机 Bot 配置', 404);
+  }
+  if (existing && local.createBot) {
+    throw new HostedEnrollmentError('bot_already_exists', '目标 Bot 已存在，已拒绝覆盖', 409);
+  }
+  if (!existing && (!Array.isArray(local.createBot?.allowedUsers) || !hasOwnerEntry(local.createBot.allowedUsers as string[]))) {
+    throw new HostedEnrollmentError('bot_owner_required', '新托管 Bot 必须先确认 owner');
+  }
+  if (!existing && request.authMode === 'client_assertion'
+    && (local.createBot?.allowedUsers as unknown[]).some(entry => typeof entry === 'string' && /^ou_/.test(entry))) {
+    throw new HostedEnrollmentError('bot_owner_required', '新无密钥 Bot 的 owner 不能使用未经目标应用验证的 open_id');
+  }
+  if (existing && (existing.activationStarting || existing.activationDeactivating || existing.activationCommitted)) {
+    throw new HostedEnrollmentError('enrollment_conflict', '目标 Bot 正在进行其它激活变更', 409);
+  }
+  const source = existing ?? local.createBot!;
+  if (source.larkAppId !== request.appId) {
+    throw new HostedEnrollmentError('invalid_enrollment_request', '新 Bot 的 appId 与托管身份不一致');
+  }
+  const sourceBrand = source.brand === 'lark' ? 'lark' : 'feishu';
+  if (sourceBrand !== request.brand) {
+    throw new HostedEnrollmentError('enrollment_brand_conflict', '目标 Bot 的飞书品牌与托管身份不一致', 409);
+  }
+  const nextRecord: Record<string, unknown> = {
+    ...source,
+    larkAppId: request.appId,
+    larkTransport: transport,
+    ...(request.brand === 'lark' ? { brand: 'lark' } : {}),
+    ...(request.openApiBaseUrl ? { openApiBaseUrl: request.openApiBaseUrl } : {}),
+  };
+  // Hosted runtime never consumes direct credentials. Remove them from the
+  // committed hosted row rather than carrying old secrets into the new mode.
+  delete nextRecord.larkAppSecret;
+  delete nextRecord.clientAssertion;
+  // A new hosted generation supersedes any interrupted direct recovery.
+  delete nextRecord[HOSTED_REVERT_PENDING_FIELD];
+  const next = [...previous] as Record<string, unknown>[];
+  if (existing) next[index] = nextRecord;
+  else next.push(nextRecord);
+  assertUniqueBotProcessNames(next);
+  parseBotConfigsFromText(JSON.stringify(next));
+  return {
+    existing,
+    previousRecord: existing ? { ...existing } : null,
+    nextRecord,
+    next,
+    created: !existing,
+    activationPending: nextRecord.activationPending === true,
+  };
 }
 
 const HOSTED_REVERT_PENDING_FIELD = 'hostedRevertPending';
@@ -754,11 +831,28 @@ export class HostedEnrollmentService {
       throw new HostedEnrollmentError('platform_not_bound', '本机未绑定该平台，请先执行 botmux bind <平台地址>', 403);
     }
     const credentialRef = credentialPath(this.options.botsJsonPath, request.appId);
-    const initialRow = this.currentRow(request.appId);
+    const transport: LarkTransportConfig = {
+      mode: 'hosted', platformUrl: request.platformUrl, hostedBotId: request.hostedBotId, credentialRef,
+    };
+    const initialRows = this.readCurrentRows();
+    const initialRow = initialRows.find(
+      row => row && typeof row === 'object' && !Array.isArray(row)
+        && (row as Record<string, unknown>).larkAppId === request.appId,
+    ) as Record<string, unknown> | undefined;
     const initialTransport = initialRow?.larkTransport;
     const previousHostedPlatform = existingHostedPlatform(initialRow);
     const differentOrigin = previousHostedPlatform?.platformUrl !== undefined
       && previousHostedPlatform.platformUrl !== request.platformUrl;
+    if (differentOrigin || !this.isAlreadyApplied(request, credentialRef)) {
+      local.beforeCommit?.();
+      try {
+        // The parser is the single config validator for this new transport object.
+        parseLarkTransportConfig(transport, 'hosted enrollment');
+        prepareHostedEnrollmentMutation(initialRows, request, local, transport);
+      } catch (error) {
+        throw publicError(error);
+      }
+    }
     let samePlatformAlias: SamePlatformAliasProof | null = null;
     let previousPlatformReleased: string | undefined;
     if (previousHostedPlatform && differentOrigin) {
@@ -816,6 +910,13 @@ export class HostedEnrollmentService {
         transportMode: 'hosted', restarted: false,
       };
     }
+    if (!previousPlatformReleased) {
+      try {
+        readSecureHostFileSync(credentialRef);
+      } catch {
+        throw new HostedEnrollmentError('credential_write_failed', '现有托管凭证文件不安全，已拒绝覆盖', 500);
+      }
+    }
     let exchanged: ExchangeResult;
     try {
       if (samePlatformAlias) this.assertSamePlatformAliasCurrent(samePlatformAlias);
@@ -823,8 +924,8 @@ export class HostedEnrollmentService {
       if ((exchanged.hostedBotId !== undefined && exchanged.hostedBotId !== request.hostedBotId)
         || (exchanged.appId !== undefined && exchanged.appId !== request.appId)
         || (exchanged.machineId !== undefined && exchanged.machineId !== binding.machineId)
-        || (exchanged.generation !== undefined && exchanged.generation !== request.generation)
-        || (exchanged.incarnation !== undefined && exchanged.incarnation !== request.incarnation)) {
+        || (exchanged.generation !== undefined && !hostedFenceEquals(exchanged.generation, request.generation))
+        || (exchanged.incarnation !== undefined && !hostedFenceEquals(exchanged.incarnation, request.incarnation))) {
         throw new HostedEnrollmentError('invalid_enrollment_response', '平台托管凭证与请求身份不一致', 502);
       }
       if (samePlatformAlias) this.assertSamePlatformAliasCurrent(samePlatformAlias);
@@ -888,9 +989,6 @@ export class HostedEnrollmentService {
     let committedRecord: Record<string, unknown> | undefined;
     let created = false;
     let activationPending = false;
-    const transport: LarkTransportConfig = {
-      mode: 'hosted', platformUrl: request.platformUrl, hostedBotId: request.hostedBotId, credentialRef,
-    };
     // The parser is the single config validator for this new transport object.
     parseLarkTransportConfig(transport, 'hosted enrollment');
 
@@ -898,56 +996,18 @@ export class HostedEnrollmentService {
       const result = mutateBotsJsonAtomic(this.options.botsJsonPath, previous => {
       local.beforeCommit?.();
       if (samePlatformAlias) this.assertSamePlatformAliasCurrent(samePlatformAlias);
-      const index = previous.findIndex(entry => entry?.larkAppId === request.appId);
+      const index = previous.findIndex(
+        entry => entry && typeof entry === 'object' && !Array.isArray(entry)
+          && (entry as Record<string, unknown>).larkAppId === request.appId,
+      );
       const existing = index >= 0 ? previous[index] as Record<string, unknown> : undefined;
       this.assertEnrollmentTransportUnchanged(initialTransport, existing, request, previousHostedPlatform);
-      if (!existing && !local.createBot) {
-        throw new HostedEnrollmentError('bot_not_found', '目标 Bot 不存在，请先完成本机 Bot 配置', 404);
-      }
-      if (existing && local.createBot) {
-        throw new HostedEnrollmentError('bot_already_exists', '目标 Bot 已存在，已拒绝覆盖', 409);
-      }
-      if (!existing && (!Array.isArray(local.createBot?.allowedUsers) || !hasOwnerEntry(local.createBot.allowedUsers as string[]))) {
-        throw new HostedEnrollmentError('bot_owner_required', '新托管 Bot 必须先确认 owner');
-      }
-      if (!existing && request.authMode === 'client_assertion'
-        && (local.createBot?.allowedUsers as string[]).some(entry => /^ou_/.test(entry))) {
-        throw new HostedEnrollmentError('bot_owner_required', '新无密钥 Bot 的 owner 不能使用未经目标应用验证的 open_id');
-      }
-      if (existing && (existing.activationStarting || existing.activationDeactivating || existing.activationCommitted)) {
-        throw new HostedEnrollmentError('enrollment_conflict', '目标 Bot 正在进行其它激活变更', 409);
-      }
-      previousRecord = existing ? { ...existing } : null;
-      created = !existing;
-      const source = existing ?? local.createBot!;
-      if (source.larkAppId !== request.appId) {
-        throw new HostedEnrollmentError('invalid_enrollment_request', '新 Bot 的 appId 与托管身份不一致');
-      }
-      const sourceBrand = source.brand === 'lark' ? 'lark' : 'feishu';
-      if (sourceBrand !== request.brand) {
-        throw new HostedEnrollmentError('enrollment_brand_conflict', '目标 Bot 的飞书品牌与托管身份不一致', 409);
-      }
-      const nextRecord: Record<string, unknown> = {
-        ...source,
-        larkAppId: request.appId,
-        larkTransport: transport,
-        ...(request.brand === 'lark' ? { brand: 'lark' } : {}),
-        ...(request.openApiBaseUrl ? { openApiBaseUrl: request.openApiBaseUrl } : {}),
-      };
-      // Hosted runtime never consumes direct credentials. Remove them from the
-      // committed hosted row rather than carrying old secrets into the new mode.
-      delete nextRecord.larkAppSecret;
-      delete nextRecord.clientAssertion;
-      // A new hosted generation supersedes any interrupted direct recovery.
-      delete nextRecord[HOSTED_REVERT_PENDING_FIELD];
-      activationPending = nextRecord.activationPending === true;
-      const next = [...previous];
-      if (existing) next[index] = nextRecord;
-      else next.push(nextRecord);
-      assertUniqueBotProcessNames(next);
-      parseBotConfigsFromText(JSON.stringify(next));
-      committedRecord = nextRecord;
-      return { bots: next, result: undefined };
+      const prepared = prepareHostedEnrollmentMutation(previous, request, local, transport);
+      previousRecord = prepared.previousRecord;
+      created = prepared.created;
+      activationPending = prepared.activationPending;
+      committedRecord = prepared.nextRecord;
+      return { bots: prepared.next, result: undefined };
       });
       // Commit before the durable coordinator's first post-rename await. This
       // closes the cancellation window without treating another writer's drifted
@@ -1862,23 +1922,46 @@ export class HostedEnrollmentService {
   private isAlreadyApplied(request: HostedBotEnrollmentRequest, credentialRef: string): boolean {
     const row = this.currentRow(request.appId);
     const transport = row?.larkTransport as Record<string, unknown> | undefined;
+    const rowBrand = row?.brand === 'lark' ? 'lark' : 'feishu';
     if (!transport || typeof transport !== 'object'
       || transport.mode !== 'hosted'
       || transport.platformUrl !== request.platformUrl
       || transport.hostedBotId !== request.hostedBotId
       || transport.credentialRef !== credentialRef
-      || row?.[HOSTED_REVERT_PENDING_FIELD] !== undefined) return false;
+      || rowBrand !== request.brand
+      || row?.[HOSTED_REVERT_PENDING_FIELD] !== undefined
+      || row?.activationStarting || row?.activationDeactivating || row?.activationCommitted) return false;
     try {
       const raw = readSecureHostFileSync(credentialRef);
       if (raw === null) return false;
       const credential = normalizeHostedCredential(JSON.parse(raw));
       normalizeHostedGenerationState(credential);
       return credential.hostedBotId === request.hostedBotId
-        && credential.generation === request.generation
-        && credential.incarnation === request.incarnation;
+        && hostedFenceEquals(credential.generation, request.generation)
+        && hostedFenceEquals(credential.incarnation, request.incarnation);
     } catch {
       return false;
     }
+  }
+
+  private readCurrentRows(): unknown[] {
+    let raw: string;
+    try {
+      raw = readFileSync(this.options.botsJsonPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
+      throw new HostedEnrollmentError('config_write_failed', '托管配置读取失败', 500);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new HostedEnrollmentError('config_write_failed', '托管配置读取失败', 500);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new HostedEnrollmentError('config_write_failed', '托管配置读取失败', 500);
+    }
+    return parsed;
   }
 
   private currentRow(appId: string): Record<string, unknown> | undefined {

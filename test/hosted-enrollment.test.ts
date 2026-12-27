@@ -4,6 +4,10 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  hostedFenceEquals,
+  normalizeHostedFenceNumber,
+} from '../src/im/lark/hosted/hosted-credential.js';
+import {
   exchangeHostedEnrollmentCode,
   HostedEnrollmentError,
   HostedEnrollmentService,
@@ -58,7 +62,14 @@ describe('hosted enrollment service', () => {
   });
 
   function service(overrides: {
-    exchange?: (request: HostedBotEnrollmentRequest) => Promise<{ hbt: string }>;
+    exchange?: (request: HostedBotEnrollmentRequest) => Promise<{
+      hbt: string;
+      hostedBotId?: string;
+      appId?: string;
+      machineId?: string;
+      generation?: number | string;
+      incarnation?: number | string;
+    }>;
     unbindPost?: ReturnType<typeof vi.fn>;
     readBinding?: (platformUrl: string) => PlatformBinding | null;
     log?: ReturnType<typeof vi.fn>;
@@ -90,8 +101,12 @@ describe('hosted enrollment service', () => {
   function writeExistingHosted(options: {
     platformUrl?: string;
     hostedBotId?: string;
-    generation?: number;
-    incarnation?: number;
+    generation?: number | string;
+    incarnation?: number | string;
+    brand?: 'feishu' | 'lark';
+    activationStarting?: boolean;
+    activationDeactivating?: boolean;
+    activationCommitted?: boolean;
     omitTransportHostedBotId?: boolean;
     omitCredentialHostedBotId?: boolean;
   } = {}) {
@@ -104,6 +119,10 @@ describe('hosted enrollment service', () => {
       cliId: 'claude-code',
       workingDir: '~',
       allowedUsers: ['owner@example.com'],
+      ...(options.brand ? { brand: options.brand } : {}),
+      ...(options.activationStarting ? { activationStarting: true } : {}),
+      ...(options.activationDeactivating ? { activationDeactivating: true } : {}),
+      ...(options.activationCommitted ? { activationCommitted: true } : {}),
       larkTransport: {
         mode: 'hosted',
         platformUrl: options.platformUrl ?? PREVIOUS_PLATFORM_URL,
@@ -883,10 +902,207 @@ describe('hosted enrollment service', () => {
     const directory = join(root, 'hosted-creds');
     mkdirSync(directory, { mode: 0o700 });
     symlinkSync(destination, credentialRef);
-    const { instance } = service();
-    await expect(instance.apply(request())).rejects.toMatchObject({ code: 'credential_write_failed' });
+    const exchange = vi.fn(async () => ({ hbt: 'hbt-must-not-be-written' }));
+    const { instance } = service({ exchange });
+    await expect(instance.apply(request(), {
+      createBot: {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['owner@example.com'],
+      },
+    })).rejects.toMatchObject({ code: 'credential_write_failed' });
+    expect(exchange).not.toHaveBeenCalled();
     expect(readFileSync(destination, 'utf8')).toBe('do-not-overwrite');
     expect(existsSync(botsJsonPath)).toBe(false);
+  });
+
+  it('fails fast on local preconditions before unbinding the previous platform or consuming the enrollment code', async () => {
+    // 1. bot_not_found: no bots.json row and no createBot -> no exchange, no credential dir.
+    const exchangeMissing = vi.fn(async () => ({ hbt: 'must-not-run' }));
+    const missingSvc = service({ exchange: exchangeMissing });
+    await expect(missingSvc.instance.apply(request())).rejects.toMatchObject({
+      code: 'bot_not_found', statusCode: 404,
+    });
+    expect(exchangeMissing).not.toHaveBeenCalled();
+    expect(missingSvc.unbindPost).not.toHaveBeenCalled();
+    expect(existsSync(join(root, 'hosted-creds'))).toBe(false);
+
+    // 2. bot_owner_required (empty & unverifiable ou_) -> no exchange, no credential dir.
+    const exchangeOwner = vi.fn(async () => ({ hbt: 'must-not-run' }));
+    const ownerSvc = service({ exchange: exchangeOwner });
+    await expect(ownerSvc.instance.apply(request(), {
+      createBot: { larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: [] },
+    })).rejects.toMatchObject({ code: 'bot_owner_required', statusCode: 400 });
+    await expect(ownerSvc.instance.apply(request(), {
+      createBot: {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['ou_unverified_owner'],
+      },
+    })).rejects.toMatchObject({ code: 'bot_owner_required', statusCode: 400 });
+    await expect(ownerSvc.instance.apply(request(), {
+      createBot: {
+        larkAppId: 'cli_other_app',
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['owner@example.com'],
+      },
+    })).rejects.toMatchObject({ code: 'invalid_enrollment_request', statusCode: 400 });
+    expect(exchangeOwner).not.toHaveBeenCalled();
+    expect(existsSync(join(root, 'hosted-creds'))).toBe(false);
+
+    // 3. Cross-platform override with local conflicts: brand mismatch, activation conflict, bot_already_exists.
+    const brandPrevious = writeExistingHosted({ brand: 'lark' });
+    const exchangeBrand = vi.fn(async () => ({ hbt: 'must-not-run' }));
+    const brandSvc = service({ exchange: exchangeBrand });
+    await expect(brandSvc.instance.apply(request({
+      brand: 'feishu',
+      allowCrossPlatformOverride: true,
+    }))).rejects.toMatchObject({ code: 'enrollment_brand_conflict', statusCode: 409 });
+    expect(brandSvc.unbindPost).not.toHaveBeenCalled();
+    expect(exchangeBrand).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(brandPrevious.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(brandPrevious.credential);
+
+    rmSync(join(root, 'hosted-creds'), { recursive: true, force: true });
+    const activationPrevious = writeExistingHosted({ activationStarting: true });
+    const exchangeActivation = vi.fn(async () => ({ hbt: 'must-not-run' }));
+    const activationSvc = service({ exchange: exchangeActivation });
+    await expect(activationSvc.instance.apply(request({
+      allowCrossPlatformOverride: true,
+    }))).rejects.toMatchObject({ code: 'enrollment_conflict', statusCode: 409 });
+    expect(activationSvc.unbindPost).not.toHaveBeenCalled();
+    expect(exchangeActivation).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(activationPrevious.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(activationPrevious.credential);
+
+    rmSync(join(root, 'hosted-creds'), { recursive: true, force: true });
+    const existsPrevious = writeExistingHosted();
+    const exchangeExists = vi.fn(async () => ({ hbt: 'must-not-run' }));
+    const existsSvc = service({ exchange: exchangeExists });
+    await expect(existsSvc.instance.apply(request({
+      allowCrossPlatformOverride: true,
+    }), {
+      createBot: {
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['owner@example.com'],
+      },
+    })).rejects.toMatchObject({ code: 'bot_already_exists', statusCode: 409 });
+    expect(existsSvc.unbindPost).not.toHaveBeenCalled();
+    expect(exchangeExists).not.toHaveBeenCalled();
+    expect(readFileSync(botsJsonPath, 'utf8')).toBe(existsPrevious.bots);
+    expect(readFileSync(credentialRef, 'utf8')).toBe(existsPrevious.credential);
+  });
+
+  it('re-validates local preconditions inside the atomic lock to prevent TOCTOU drift', async () => {
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID,
+      cliId: 'claude-code',
+      workingDir: '~',
+      allowedUsers: ['owner@example.com'],
+    }]), { mode: 0o600 });
+    const exchange = vi.fn(async () => {
+      // Drift occurs between the read-only precheck and the atomic commit lock.
+      writeFileSync(botsJsonPath, JSON.stringify([{
+        larkAppId: APP_ID,
+        brand: 'lark',
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['owner@example.com'],
+      }]), { mode: 0o600 });
+      return { hbt: 'hbt-toctou-canary' };
+    });
+    const { instance } = service({ exchange, isRunning: false });
+    await expect(instance.apply(request({ brand: 'feishu' }))).rejects.toMatchObject({
+      code: 'enrollment_brand_conflict', statusCode: 409,
+    });
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(existsSync(credentialRef)).toBe(false);
+    expect(JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0].brand).toBe('lark');
+  });
+
+  it('treats equivalent number and decimal-string fences identically across exchange, idempotency, and operationId', async () => {
+    expect(normalizeHostedFenceNumber(7)).toBe(7);
+    expect(normalizeHostedFenceNumber('7')).toBe(7);
+    expect(normalizeHostedFenceNumber(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() => normalizeHostedFenceNumber(0)).toThrow();
+    expect(() => normalizeHostedFenceNumber(-1)).toThrow();
+    expect(() => normalizeHostedFenceNumber(1.5)).toThrow();
+    expect(() => normalizeHostedFenceNumber('07')).toThrow();
+    expect(() => normalizeHostedFenceNumber(' 7')).toThrow();
+    expect(() => normalizeHostedFenceNumber('9007199254740992')).toThrow();
+    expect(hostedFenceEquals(7, '7')).toBe(true);
+    expect(hostedFenceEquals('7', 7)).toBe(true);
+    expect(hostedFenceEquals(7, 8)).toBe(false);
+    expect(hostedFenceEquals('07', 7)).toBe(false);
+    expect(hostedFenceEquals(0, 0)).toBe(false);
+
+    // 1. Exchange returning decimal strings matches numeric request and rejects non-canonical strings.
+    writeFileSync(botsJsonPath, JSON.stringify([{
+      larkAppId: APP_ID, cliId: 'claude-code', workingDir: '~', allowedUsers: ['owner@example.com'],
+    }]), { mode: 0o600 });
+    const badExchange = vi.fn(async () => ({
+      hbt: 'hbt-bad-fence',
+      generation: '07',
+      incarnation: '3',
+    }));
+    const badSvc = service({ exchange: badExchange, isRunning: false });
+    await expect(badSvc.instance.apply(request({ generation: 7, incarnation: 3 }))).rejects.toMatchObject({
+      code: 'invalid_enrollment_response', statusCode: 502,
+    });
+
+    const stringExchange = vi.fn(async () => ({
+      hbt: 'hbt-fence-ok',
+      generation: '7',
+      incarnation: '3',
+    }));
+    const { instance, stopBot, startBot } = service({ exchange: stringExchange, isRunning: true });
+    await expect(instance.apply(request({ generation: 7, incarnation: 3 }))).resolves.toMatchObject({
+      ok: true, transportMode: 'hosted', restarted: true,
+    });
+    expect(JSON.parse(readFileSync(credentialRef, 'utf8'))).toEqual({
+      hbt: 'hbt-fence-ok', hostedBotId: 'hb_enrollment', generation: 7, incarnation: 3,
+    });
+
+    // 2. isAlreadyApplied matches string-typed fences on disk against numeric request (and vice versa).
+    writeFileSync(credentialRef, JSON.stringify({
+      hbt: 'hbt-fence-ok', hostedBotId: 'hb_enrollment', generation: '7', incarnation: '3',
+    }), { mode: 0o600 });
+    await expect(instance.apply(request({ generation: 7, incarnation: 3 }))).resolves.toMatchObject({
+      ok: true, transportMode: 'hosted', restarted: false,
+    });
+    await expect(instance.apply(request({ generation: '7', incarnation: '3' }))).resolves.toMatchObject({
+      ok: true, transportMode: 'hosted', restarted: false,
+    });
+    expect(stringExchange).toHaveBeenCalledTimes(1);
+    expect(stopBot).toHaveBeenCalledTimes(1);
+    expect(startBot).toHaveBeenCalledTimes(1);
+
+    // 3. crossPlatformOperationId is invariant across string vs number fence representations.
+    rmSync(join(root, 'hosted-creds'), { recursive: true, force: true });
+    writeExistingHosted();
+    const retryExchange = vi.fn(async () => ({ hbt: 'hbt-retry-ok' }));
+    retryExchange.mockRejectedValueOnce(new HostedEnrollmentError(
+      'invalid_enrollment_code', 'controlled first failure', 400,
+    ));
+    const crossSvc = service({ exchange: retryExchange, isRunning: false });
+    await expect(crossSvc.instance.apply(request({
+      allowCrossPlatformOverride: true,
+      generation: '7',
+      incarnation: '3',
+    }))).rejects.toMatchObject({ code: 'cross_platform_handoff_incomplete', statusCode: 409 });
+    await expect(crossSvc.instance.apply(request({
+      allowCrossPlatformOverride: true,
+      generation: 7,
+      incarnation: 3,
+    }))).resolves.toMatchObject({ ok: true, transportMode: 'hosted' });
+    expect(crossSvc.unbindPost).toHaveBeenCalledTimes(2);
+    expect(crossSvc.unbindPost.mock.calls[0]![1].operationId)
+      .toBe(crossSvc.unbindPost.mock.calls[1]![1].operationId);
   });
 });
 

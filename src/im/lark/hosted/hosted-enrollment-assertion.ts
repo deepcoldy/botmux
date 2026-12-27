@@ -9,9 +9,11 @@ import {
   HostedEnrollmentError,
   type HostedBotEnrollmentRequest,
 } from './hosted-enrollment.js';
+import { hostedFenceEquals } from './hosted-credential.js';
 
 export const HOSTED_ENROLLMENT_TOKEN_TYPE = 'botmux-hosted-enrollment+jwt';
 const MAX_TOKEN_LENGTH = 16_384;
+const MAX_HEADER_BYTES = 512;
 const MAX_TTL_SECONDS = 60;
 const CLOCK_SKEW_SECONDS = 5;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -34,11 +36,12 @@ function invalid(): never {
   throw new HostedEnrollmentError('invalid_enrollment_request', '托管接入平台签名无效', 401);
 }
 
-function decodeJson(part: string): unknown {
+function decodeJson(part: string, maxBytes?: number): unknown {
   if (!/^[A-Za-z0-9_-]+$/.test(part)) return invalid();
   let bytes: Buffer;
   try { bytes = Buffer.from(part, 'base64url'); } catch { return invalid(); }
   if (bytes.toString('base64url') !== part) return invalid();
+  if (maxBytes !== undefined && bytes.byteLength > maxBytes) return invalid();
   try { return JSON.parse(bytes.toString('utf8')); } catch { return invalid(); }
 }
 
@@ -66,6 +69,7 @@ export function verifyHostedEnrollmentAssertion(input: {
   token: string;
   identityKey: string;
   expectedMachineId: string;
+  expectedPlatformId?: string;
   body: Buffer;
   request: HostedBotEnrollmentRequest;
   now?: Date;
@@ -78,10 +82,13 @@ export function verifyHostedEnrollmentAssertion(input: {
   try { keyBytes = Buffer.from(input.identityKey, 'base64url'); } catch { return invalid(); }
   if (keyBytes.length !== 32 || keyBytes.toString('base64url') !== input.identityKey) invalid();
   const keyId = createHash('sha256').update(keyBytes).digest().subarray(0, 12).toString('base64url');
-  const header = decodeJson(parts[0]!);
+  const header = decodeJson(parts[0]!, MAX_HEADER_BYTES);
   if (!header || typeof header !== 'object' || Array.isArray(header)) invalid();
   const h = header as Record<string, unknown>;
-  if (h.alg !== 'EdDSA' || h.typ !== HOSTED_ENROLLMENT_TOKEN_TYPE || h.kid !== keyId) invalid();
+  if (Object.keys(h).length !== 3
+    || h.alg !== 'EdDSA'
+    || h.typ !== HOSTED_ENROLLMENT_TOKEN_TYPE
+    || h.kid !== keyId) invalid();
   let signature: Buffer;
   try { signature = Buffer.from(parts[2]!, 'base64url'); } catch { return invalid(); }
   const key = createPublicKey({
@@ -96,12 +103,13 @@ export function verifyHostedEnrollmentAssertion(input: {
   const nowSeconds = Math.floor((input.now ?? new Date()).getTime() / 1000);
   if (claims.v !== 1
     || !validId(claims.iss)
+    || (input.expectedPlatformId !== undefined && claims.iss !== input.expectedPlatformId)
     || claims.aud !== input.expectedMachineId
     || !validId(claims.requestId)
     || claims.appId !== input.request.appId
     || claims.hostedBotId !== input.request.hostedBotId
-    || claims.generation !== input.request.generation
-    || claims.incarnation !== input.request.incarnation
+    || !hostedFenceEquals(claims.generation, input.request.generation)
+    || !hostedFenceEquals(claims.incarnation, input.request.incarnation)
     || !Number.isSafeInteger(claims.iat)
     || !Number.isSafeInteger(claims.exp)
     || claims.exp <= nowSeconds
