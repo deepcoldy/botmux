@@ -21,6 +21,9 @@ export interface JsonlScanOptions {
   expectedStat?: Stats;
   /** Reject malformed complete lines before decoding. A pending tail may end mid-codepoint. */
   strictUtf8?: boolean;
+  /** Raw read callback for each chunk [chunkOffset, chunkOffset + chunk.length).
+   *  The buffer view is reused on subsequent reads; callers must copy if retaining. */
+  onChunk?: (chunk: Buffer, chunkOffset: number) => void;
   onLine?: (line: string, lineStart: number) => void;
   onError?: (error: unknown) => void;
 }
@@ -44,6 +47,7 @@ function scanJsonlFromOpenFd(fd: number, fromOffset: number, opts: JsonlScanOpti
       const toRead = Math.min(chunkSize, remaining);
       const bytesRead = readSync(fd, buf, 0, toRead, nextReadOffset);
       if (bytesRead <= 0) break;
+      opts.onChunk?.(buf.subarray(0, bytesRead), nextReadOffset);
       nextReadOffset += bytesRead;
 
       let searchFrom = 0;

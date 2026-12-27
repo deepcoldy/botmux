@@ -460,6 +460,10 @@ type UsageKind = 'claude' | 'codex' | 'coco' | 'pi' | 'grok' | 'kimi' | 'generic
 interface UsageSourceRecord {
   offset: number;
   checkpoint: string;
+  /** UTF-8 byte length of the source line; paired with `rawByteExact` so the
+   *  already-hashed line can double as an O(1) content-fingerprint anchor. */
+  byteLength?: number;
+  rawByteExact?: boolean;
 }
 
 function checkpointHash(line: string): string {
@@ -470,10 +474,13 @@ const CODEX_USAGE_SOURCE_RECORD_MAX_BYTES = 64 * 1024;
 
 function sourceRecordForLine(line: string, lineStart: number | undefined): UsageSourceRecord | null {
   if (lineStart === undefined || lineStart < 0) return null;
-  if (Buffer.byteLength(line, 'utf8') > CODEX_USAGE_SOURCE_RECORD_MAX_BYTES) return null;
+  const byteLength = Buffer.byteLength(line, 'utf8');
+  if (byteLength > CODEX_USAGE_SOURCE_RECORD_MAX_BYTES) return null;
   return {
     offset: lineStart,
     checkpoint: checkpointHash(line),
+    byteLength,
+    rawByteExact: !line.includes('\uFFFD'),
   };
 }
 
@@ -1273,6 +1280,20 @@ function setInternalUsageField(
 
 type CachedUsageKind = UsageKind | 'aiden';
 
+interface CodexFingerprintSample {
+  offset: number;
+  length: number;
+  sha256: string;
+}
+
+interface CodexContentFingerprint {
+  /** Durable byte frontier (`cached.offset`) at which this fingerprint was taken. */
+  anchorOffset: number;
+  /** Bounded content samples within `[0, anchorOffset)` used to reject same-inode
+   *  rewrites whose new size stays `>= anchorOffset` without full-file hashing. */
+  samples: CodexFingerprintSample[];
+}
+
 interface UsageFileCacheEntry {
   mtimeMs: number;
   ctimeMs: number;
@@ -1286,6 +1307,9 @@ interface UsageFileCacheEntry {
   /** SHA-256 of the exact consumed prefix, present only after a boundary-
    * identity read. Other usage readers need not pay the verification I/O. */
   contentPrefixHash?: string;
+  /** Bounded multi-anchor content fingerprint for Codex/TraeX cache reuse and
+   *  generation continuity across same-inode rewrites with `size >= offset`. */
+  codexContentFingerprint?: CodexContentFingerprint;
   state: TokenUsageAggregate;
   seenMessageIds: Set<string>;
   previewAgg: TokenUsageAggregate;
@@ -1333,6 +1357,14 @@ const CODEX_USAGE_REPLAY_BYTES = 4 * 1024 * 1024;
  *  the widened window found, never inheriting a possibly-stale value across an
  *  unverifiable generation boundary). */
 export const CODEX_USAGE_MAX_BACKSCAN_BYTES = 32 * 1024 * 1024;
+/** Bounded head/frontier sample sizes for Codex same-inode rewrite detection.
+ *  Files <= 64KiB get an exact full-prefix SHA-256; oversized rollouts stay O(1). */
+export const CODEX_USAGE_FINGERPRINT_HEAD_BYTES = 64 * 1024;
+export const CODEX_USAGE_FINGERPRINT_TAIL_BYTES = 4 * 1024;
+/** Worst-case bytes read when verifying a cached Codex content fingerprint
+ *  (head <= 64KiB + window-start <= 4KiB + frontier <= 4KiB + source <= 4KiB). */
+export const CODEX_USAGE_FINGERPRINT_MAX_BYTES =
+  CODEX_USAGE_FINGERPRINT_HEAD_BYTES + 3 * CODEX_USAGE_FINGERPRINT_TAIL_BYTES;
 
 /** Aiden checkpoint paths move as the session progresses (latest.json points
  *  at a new checkpoint id per turn), so positive hits expire quickly too. */
@@ -1409,6 +1441,187 @@ function isJsonlLineBoundaryFd(fd: number, offset: number): boolean {
   if (offset <= 0) return true;
   const probe = readFdProbe(fd, offset - 1, 1);
   return !!probe && probe.length === 1 && probe[0] === 0x0a;
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function hashFdSlice(fd: number, offset: number, length: number): string | null {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0) {
+    return null;
+  }
+  const hash = createHash('sha256');
+  const buf = Buffer.alloc(Math.min(CODEX_USAGE_FINGERPRINT_HEAD_BYTES, length));
+  let remaining = length;
+  let pos = offset;
+  while (remaining > 0) {
+    const wanted = Math.min(buf.length, remaining);
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, buf, 0, wanted, pos);
+    } catch {
+      return null;
+    }
+    if (bytesRead <= 0) return null;
+    hash.update(buf.subarray(0, bytesRead));
+    pos += bytesRead;
+    remaining -= bytesRead;
+  }
+  return hash.digest('hex');
+}
+
+function isValidCodexFingerprint(
+  expectedOffset: number,
+  fingerprint: CodexContentFingerprint | undefined,
+): fingerprint is CodexContentFingerprint {
+  if (!fingerprint || fingerprint.anchorOffset !== expectedOffset || fingerprint.samples.length === 0) {
+    return false;
+  }
+  for (const sample of fingerprint.samples) {
+    if (
+      !Number.isSafeInteger(sample.offset)
+      || !Number.isSafeInteger(sample.length)
+      || sample.offset < 0
+      || sample.length <= 0
+      || sample.offset + sample.length > expectedOffset
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verifyCodexContentFingerprintFd(
+  fd: number,
+  expectedOffset: number,
+  fingerprint: CodexContentFingerprint | undefined,
+): boolean {
+  if (!isValidCodexFingerprint(expectedOffset, fingerprint)) return false;
+  for (const sample of fingerprint.samples) {
+    const actual = hashFdSlice(fd, sample.offset, sample.length);
+    if (actual === null || actual !== sample.sha256) return false;
+  }
+  return true;
+}
+
+function earliestCompleteCodexSourceRecord(
+  agg: TokenUsageAggregate,
+  maxEndOffset: number,
+): UsageSourceRecord | null {
+  const candidates = [
+    agg.latestCodexUsageSource,
+    agg.latestContextUsageSource,
+    agg.modelSource,
+    agg.codexUsageModelSource,
+    agg.latestContextModelSource,
+  ];
+  let earliest: UsageSourceRecord | null = null;
+  for (const rec of candidates) {
+    if (
+      !rec
+      || !rec.rawByteExact
+      || typeof rec.byteLength !== 'number'
+      || rec.byteLength <= 0
+      || rec.byteLength > CODEX_USAGE_FINGERPRINT_TAIL_BYTES
+      || rec.offset < 0
+      || rec.offset + rec.byteLength > maxEndOffset
+    ) {
+      continue;
+    }
+    if (!earliest || rec.offset < earliest.offset) {
+      earliest = rec;
+    }
+  }
+  return earliest;
+}
+
+function buildCodexContentFingerprint(
+  fd: number,
+  baseOffset: number,
+  nextOffset: number,
+  fdSize: number,
+  capture: {
+    startBuf: Buffer;
+    startCollected: number;
+    tailBuf: Buffer;
+    tailLen: number;
+    previewAgg: TokenUsageAggregate;
+  },
+  carriedFingerprint: CodexContentFingerprint | undefined,
+): CodexContentFingerprint | undefined {
+  if (nextOffset <= 0) return undefined;
+  const samples: CodexFingerprintSample[] = [];
+  const isCovered = (offset: number, length: number): boolean =>
+    samples.some((s) => s.offset <= offset && s.offset + s.length >= offset + length);
+
+  if (baseOffset === 0) {
+    const headLen = Math.min(capture.startCollected, nextOffset);
+    if (headLen > 0) {
+      samples.push({
+        offset: 0,
+        length: headLen,
+        sha256: sha256Buffer(capture.startBuf.subarray(0, headLen)),
+      });
+    }
+  } else if (carriedFingerprint) {
+    const carriedHead = carriedFingerprint.samples.find(
+      (s) => s.offset === 0 && s.length > 0 && s.offset + s.length <= nextOffset,
+    );
+    if (carriedHead) samples.push(carriedHead);
+  }
+
+  if (baseOffset > 0 && nextOffset > baseOffset) {
+    const winStartLen = Math.min(capture.startCollected, nextOffset - baseOffset);
+    if (winStartLen > 0 && !isCovered(baseOffset, winStartLen)) {
+      samples.push({
+        offset: baseOffset,
+        length: winStartLen,
+        sha256: sha256Buffer(capture.startBuf.subarray(0, winStartLen)),
+      });
+    }
+  }
+
+  if (nextOffset > baseOffset) {
+    const headEnd = samples.find((s) => s.offset === 0)?.length ?? 0;
+    const frontierStart = Math.max(baseOffset, nextOffset - CODEX_USAGE_FINGERPRINT_TAIL_BYTES, headEnd);
+    const frontierLen = nextOffset - frontierStart;
+    if (frontierLen > 0 && !isCovered(frontierStart, frontierLen)) {
+      let frontierHash: string | null = null;
+      if (frontierStart + frontierLen === fdSize && frontierLen <= capture.tailLen) {
+        frontierHash = sha256Buffer(
+          capture.tailBuf.subarray(capture.tailLen - frontierLen, capture.tailLen),
+        );
+      } else if (frontierStart >= baseOffset && frontierStart + frontierLen <= baseOffset + capture.startCollected) {
+        const rel = frontierStart - baseOffset;
+        frontierHash = sha256Buffer(capture.startBuf.subarray(rel, rel + frontierLen));
+      } else {
+        frontierHash = hashFdSlice(fd, frontierStart, frontierLen);
+      }
+      if (frontierHash !== null) {
+        samples.push({ offset: frontierStart, length: frontierLen, sha256: frontierHash });
+      }
+    }
+  }
+
+  const earliestSource = earliestCompleteCodexSourceRecord(capture.previewAgg, nextOffset);
+  if (earliestSource && earliestSource.byteLength && !isCovered(earliestSource.offset, earliestSource.byteLength)) {
+    samples.push({
+      offset: earliestSource.offset,
+      length: earliestSource.byteLength,
+      sha256: earliestSource.checkpoint,
+    });
+  }
+
+  if (samples.length === 0 && carriedFingerprint) {
+    for (const s of carriedFingerprint.samples) {
+      if (s.offset >= 0 && s.length > 0 && s.offset + s.length <= nextOffset) {
+        samples.push(s);
+      }
+    }
+  }
+
+  return samples.length > 0 ? { anchorOffset: nextOffset, samples } : undefined;
 }
 
 function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
@@ -1534,64 +1747,58 @@ function readCodexTokenAggregateCached(
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
+  // Candidate generation continuity: same dev/ino and file has not shrunk
+  // below a positive recorded frontier. A same-inode truncate+rewrite that ends
+  // at `size >= cached.offset` still passes this stat check, so any reuse of
+  // replay offsets or attribution history MUST additionally verify the bounded
+  // content fingerprint (`codexContentFingerprint`).
+  const candidateContinuous = sameOpenFileAsCache
+    && typeof cached?.offset === 'number'
+    && cached.offset > 0
+    && fdStat.size >= cached.offset;
+  let cachedFingerprintResult: boolean | undefined;
+  const verifyCachedFingerprintFromFd = (): boolean => {
+    if (cachedFingerprintResult !== undefined) return cachedFingerprintResult;
+    if (!candidateContinuous || !cached) {
+      cachedFingerprintResult = false;
+      return false;
+    }
+    cachedFingerprintResult = verifyCodexContentFingerprintFd(
+      fd,
+      cached.offset,
+      cached.codexContentFingerprint,
+    );
+    return cachedFingerprintResult;
+  };
   // A degraded entry whose model recovery failed on a read error must not take
   // the small tracked-replay window: that window only covers recent metric
   // sources and cannot reach the model line inside the back-scan region. Force
   // the bounded tail + one widen path so the model recovery is retried.
-  const modelRecoveryPending = cached?.modelRecoveryIncomplete === true;
-  const canConsiderReplay = !!cached
-    && sameOpenFileAsCache
-    && cached.canReadIncrementally
-    && cached.offset > 0
-    && fdStat.size >= cached.offset;
-  // Attribution continuity is about the file generation (same inode and no
-  // shrink below the recorded frontier), NOT about replay-cursor usability.
-  // A residual tail entry has canReadIncrementally=false, but an append after
-  // it is still the same generation and must keep its attribution history.
-  // A same-inode truncate/rewrite shrinks below cached.offset and is a new
-  // generation, so its history is reset.
-  // offset must be a meaningful positive frontier: a degenerate offset 0
-  // (e.g. a source-less pending preview) must not make every later rewrite
-  // look continuous via `size >= 0`. Positive residual offsets still count.
-  const historyContinuous = sameOpenFileAsCache
-    && typeof cached?.offset === 'number'
-    && cached.offset > 0
-    && fdStat.size >= cached.offset;
-  const carriedConfirmedAttributionIncomplete = historyContinuous
-    && cached?.confirmedAttributionIncomplete === true;
-  const carriedDerivedAttributionIncomplete = historyContinuous && (
-    cached?.derivedAttributionIncomplete === true
-    || (cached?.derivedAttributionIncomplete === undefined
-      && cached?.result?.modelAttributionIncomplete === true)
-  );
-  // Tracked replay windows include the source lines needed to rederive the
-  // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
-  // latch is carried across there. Oversized inheritance is decided after the
-  // scan using window coverage of the earliest governing source offset.
-  const priorAggregateAttributionIncomplete = historyContinuous && !modelRecoveryPending
-    && previousAgg?.modelAttributionIncomplete === true;
+  const modelRecoveryPending = candidateContinuous && cached?.modelRecoveryIncomplete === true;
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
-  const candidateReplayBaseOffset = canConsiderReplay
+  const canConsiderReplayCandidate = !!cached
+    && candidateContinuous
+    && cached.canReadIncrementally
+    && !modelRecoveryPending;
+  const candidateReplayBaseOffset = canConsiderReplayCandidate
     ? earliestCodexReplaySourceOffset(previousAgg)
-    : null;
-  const carriedHistoryEarliestOffset = historyContinuous
-    ? (typeof cached?.attributionHistoryEarliestOffset === 'number'
-      ? cached.attributionHistoryEarliestOffset
-      : candidateReplayBaseOffset)
     : null;
   const candidateReplaySpan = candidateReplayBaseOffset === null
     ? Number.POSITIVE_INFINITY
     : fdStat.size - candidateReplayBaseOffset;
-  const replayBaseOffset = candidateReplaySpan <= CODEX_USAGE_REPLAY_BYTES
-    && candidateReplayBaseOffset !== null
-    && isJsonlLineBoundaryFd(fd, candidateReplayBaseOffset)
+  const replayBoundaryValid = candidateReplayBaseOffset !== null
+    && candidateReplaySpan <= CODEX_USAGE_REPLAY_BYTES
+    && isJsonlLineBoundaryFd(fd, candidateReplayBaseOffset);
+  // When tracked replay skips bytes before `candidateReplayBaseOffset > 0`,
+  // prove the cached content fingerprint before trusting the replay cursor.
+  // When `candidateReplayBaseOffset === 0`, the scan reads from byte 0 anyway,
+  // so the fingerprint is verified in-flight with zero extra readSync calls.
+  const replayBaseOffset = replayBoundaryValid
+    && (candidateReplayBaseOffset === 0 || verifyCachedFingerprintFromFd())
     ? candidateReplayBaseOffset
     : null;
-  const replaySpan = replayBaseOffset === null ? Number.POSITIVE_INFINITY : fdStat.size - replayBaseOffset;
-  const reuseTrackedReplay = replayBaseOffset !== null && replaySpan <= CODEX_USAGE_REPLAY_BYTES;
-  // The branch actually executed: a pending model recovery forces the
-  // oversized bounded path even when a tracked-replay candidate exists.
-  const usedTrackedReplay = reuseTrackedReplay && !modelRecoveryPending;
+  const reuseTrackedReplay = replayBaseOffset !== null;
+  const usedTrackedReplay = reuseTrackedReplay;
 
   // Scan one [from, size) window into a fresh aggregate. Codex token_count is a
   // cumulative snapshot (latest wins), so a wider window that re-includes older
@@ -1605,10 +1812,40 @@ function readCodexTokenAggregateCached(
     completeBytes: number;
     previewAgg: TokenUsageAggregate;
     pendingTailIsInitialResidualLine: boolean;
+    startBuf: Buffer;
+    startCollected: number;
+    tailBuf: Buffer;
+    tailLen: number;
+    verifiedCachedFingerprint?: boolean;
   }
-  const scanFromWindow = (from: number, knownLineBoundary: boolean): WindowScan | null => {
+  const scanFromWindow = (
+    from: number,
+    knownLineBoundary: boolean,
+    inFlightVerify?: { expectedOffset: number; fingerprint: CodexContentFingerprint | undefined },
+  ): WindowScan | null => {
     const windowState = newTokenUsageAggregate();
     const windowSeen = new Set<string>();
+    const startCap = from === 0 ? CODEX_USAGE_FINGERPRINT_HEAD_BYTES : CODEX_USAGE_FINGERPRINT_TAIL_BYTES;
+    const startBuf = Buffer.alloc(Math.min(startCap, Math.max(0, fdStat.size - from)));
+    let startCollected = 0;
+    const tailCap = CODEX_USAGE_FINGERPRINT_TAIL_BYTES;
+    const tailBuf = Buffer.alloc(Math.min(tailCap, Math.max(0, fdStat.size - from)));
+    let tailLen = 0;
+
+    let inFlightValid = false;
+    const inFlightTrackers: Array<{ sample: CodexFingerprintSample; hash: ReturnType<typeof createHash>; bytesHashed: number }> = [];
+    if (inFlightVerify && isValidCodexFingerprint(inFlightVerify.expectedOffset, inFlightVerify.fingerprint)) {
+      const allCovered = inFlightVerify.fingerprint.samples.every(
+        (s) => s.offset >= from && s.offset + s.length <= fdStat.size,
+      );
+      if (allCovered) {
+        inFlightValid = true;
+        for (const sample of inFlightVerify.fingerprint.samples) {
+          inFlightTrackers.push({ sample, hash: createHash('sha256'), bytesHashed: 0 });
+        }
+      }
+    }
+
     // Replay/full-file reads start on a proven line boundary (offset 0, or an
     // offset already validated by isJsonlLineBoundaryFd), so they need no extra
     // probe. Only a widened bounded-tail window lands at an arbitrary byte and
@@ -1618,6 +1855,40 @@ function readCodexTokenAggregateCached(
     let windowScanError: unknown = null;
     const windowScanned = scanJsonlFromFd(fd, from, {
       endOffset: fdStat.size,
+      onChunk: (chunk, chunkOffset) => {
+        if (startCollected < startBuf.length) {
+          const toCopy = Math.min(chunk.length, startBuf.length - startCollected);
+          chunk.copy(startBuf, startCollected, 0, toCopy);
+          startCollected += toCopy;
+        }
+        if (tailBuf.length > 0) {
+          if (chunk.length >= tailBuf.length) {
+            chunk.copy(tailBuf, 0, chunk.length - tailBuf.length, chunk.length);
+            tailLen = tailBuf.length;
+          } else {
+            const overflow = tailLen + chunk.length - tailBuf.length;
+            if (overflow > 0) {
+              tailBuf.copyWithin(0, overflow, tailLen);
+              tailLen -= overflow;
+            }
+            chunk.copy(tailBuf, tailLen, 0, chunk.length);
+            tailLen += chunk.length;
+          }
+        }
+        if (inFlightValid) {
+          const chunkEnd = chunkOffset + chunk.length;
+          for (const tracker of inFlightTrackers) {
+            const sStart = tracker.sample.offset;
+            const sEnd = sStart + tracker.sample.length;
+            const overlapStart = Math.max(sStart, chunkOffset);
+            const overlapEnd = Math.min(sEnd, chunkEnd);
+            if (overlapEnd > overlapStart) {
+              tracker.hash.update(chunk.subarray(overlapStart - chunkOffset, overlapEnd - chunkOffset));
+              tracker.bytesHashed += overlapEnd - overlapStart;
+            }
+          }
+        }
+      },
       onLine: (line, lineStart) => {
         if (dropResidual) {
           dropResidual = false;
@@ -1646,6 +1917,13 @@ function readCodexTokenAggregateCached(
       // must never impersonate the attribution origin offset.
       foldUsageJsonLine('codex', windowPreview, new Set(windowSeen), windowTailRaw, windowScanned.newOffset);
     }
+    const verifiedCachedFingerprint = inFlightVerify
+      ? (inFlightValid
+        && inFlightTrackers.length > 0
+        && inFlightTrackers.every(
+          (t) => t.bytesHashed === t.sample.length && t.hash.digest('hex') === t.sample.sha256,
+        ))
+      : undefined;
     return {
       state: windowState,
       seenMessageIds: windowSeen,
@@ -1653,12 +1931,18 @@ function readCodexTokenAggregateCached(
       completeBytes: windowScanned.newOffset - from,
       previewAgg: windowPreview,
       pendingTailIsInitialResidualLine: residualTailPending,
+      startBuf,
+      startCollected,
+      tailBuf,
+      tailLen,
+      verifiedCachedFingerprint,
     };
   };
 
   let completeBytes: number;
   let previewAgg: TokenUsageAggregate;
   let pendingTailIsInitialResidualLine: boolean;
+  let winningWin: WindowScan;
   // Set when the tail is kept after a failed model back-scan: the cached entry
   // must carry modelRecoveryIncomplete so the next read retries the widen.
   let cacheModelRecoveryIncomplete = false;
@@ -1675,14 +1959,48 @@ function readCodexTokenAggregateCached(
       && agg.codexUsageModel !== agg.model;
   };
 
-  if (reuseTrackedReplay && !modelRecoveryPending) {
+  let historyContinuous = false;
+  let carriedConfirmedAttributionIncomplete = false;
+  let carriedDerivedAttributionIncomplete = false;
+  let priorAggregateAttributionIncomplete = false;
+  let carriedHistoryEarliestOffset: number | null = null;
+  const resolveCarriedAttribution = (continuous: boolean): void => {
+    historyContinuous = continuous;
+    carriedConfirmedAttributionIncomplete = continuous
+      && cached?.confirmedAttributionIncomplete === true;
+    carriedDerivedAttributionIncomplete = continuous && (
+      cached?.derivedAttributionIncomplete === true
+      || (cached?.derivedAttributionIncomplete === undefined
+        && cached?.result?.modelAttributionIncomplete === true)
+    );
+    priorAggregateAttributionIncomplete = continuous && !modelRecoveryPending
+      && previousAgg?.modelAttributionIncomplete === true;
+    carriedHistoryEarliestOffset = continuous
+      ? (typeof cached?.attributionHistoryEarliestOffset === 'number'
+        ? cached.attributionHistoryEarliestOffset
+        : candidateReplayBaseOffset)
+      : null;
+  };
+
+  if (usedTrackedReplay) {
     baseOffset = replayBaseOffset;
-    const win = scanFromWindow(baseOffset, true);
+    const win = scanFromWindow(
+      baseOffset,
+      true,
+      baseOffset === 0 && candidateContinuous && cached
+        ? { expectedOffset: cached.offset, fingerprint: cached.codexContentFingerprint }
+        : undefined,
+    );
     if (!win) {
       closeSync(fd);
       usageFileCache.delete(key);
       return null;
     }
+    if (baseOffset === 0 && win.verifiedCachedFingerprint !== undefined) {
+      cachedFingerprintResult = win.verifiedCachedFingerprint;
+    }
+    resolveCarriedAttribution(candidateContinuous && cachedFingerprintResult === true);
+    winningWin = win;
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
     captureFreshEvidence(previewAgg);
     if (priorAggregateAttributionIncomplete) {
@@ -1701,6 +2019,7 @@ function readCodexTokenAggregateCached(
       usageFileCache.delete(key);
       return null;
     }
+    winningWin = win;
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
     captureFreshEvidence(previewAgg);
   } else {
@@ -1752,6 +2071,19 @@ function readCodexTokenAggregateCached(
         }
       }
     }
+    // Verify generation continuity only when the prior cache actually holds
+    // unresolved attribution metadata to inherit. Running the bounded probe
+    // after the tail/widen scan ensures normal oversized reads with clean cache
+    // pay zero extra I/O, while same-inode rewrites with `size >= cached.offset`
+    // fail closed and never carry stale mixed-model attribution forward.
+    const candidateHasCarriedAttribution = candidateContinuous && (
+      cached?.confirmedAttributionIncomplete === true
+      || cached?.derivedAttributionIncomplete === true
+      || (cached?.derivedAttributionIncomplete === undefined
+        && cached?.result?.modelAttributionIncomplete === true)
+      || (!modelRecoveryPending && previousAgg?.modelAttributionIncomplete === true)
+    );
+    resolveCarriedAttribution(candidateHasCarriedAttribution && verifyCachedFingerprintFromFd());
     // The tail and the single bounded widen still cannot see mixed-model
     // history older than the back-scan window. A fresh window aggregate must
     // not clear a determination already confirmed by the warm cache; while
@@ -1774,6 +2106,7 @@ function readCodexTokenAggregateCached(
       win.state.modelAttributionIncomplete = true;
       win.previewAgg.modelAttributionIncomplete = true;
     }
+    winningWin = win;
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
   }
 
@@ -1781,7 +2114,7 @@ function readCodexTokenAggregateCached(
   // authoritative and reset it; a degraded widen preserves it verbatim; a
   // bounded window that covers the earliest governing source line rederives
   // it; otherwise carry the prior bits and their earliest offset forward.
-  const isFullScan = !oversized && !usedTrackedReplay;
+  const isFullScan = !oversized && (!usedTrackedReplay || !historyContinuous);
   const isDegradedRecovery = cacheModelRecoveryIncomplete;
   const windowCoversHistory = carriedHistoryEarliestOffset !== null
     && baseOffset <= carriedHistoryEarliestOffset;
@@ -1791,8 +2124,10 @@ function readCodexTokenAggregateCached(
   // source exists — never synthesize the window start (a full scan starts at 0
   // and persisting 0 would make every later window look non-covering forever).
   const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg);
-  const carryingUnresolved = carriedConfirmedAttributionIncomplete
-    || carriedDerivedAttributionIncomplete;
+  const carryingUnresolved = !isFullScan && (
+    carriedConfirmedAttributionIncomplete
+    || carriedDerivedAttributionIncomplete
+  );
   let nextConfirmedAttributionIncomplete: boolean;
   let nextDerivedAttributionIncomplete: boolean;
   if (isDegradedRecovery) {
@@ -1802,9 +2137,10 @@ function readCodexTokenAggregateCached(
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete;
     nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete;
   } else if (!historyContinuous) {
-    // Same-inode truncate/rewrite shrank below the recorded frontier: this is
-    // a new generation, so only the fresh scan counts. A residual cursor
-    // (canReadIncrementally=false) does NOT reach this branch.
+    // Same-inode truncate/rewrite shrank below the recorded frontier OR failed
+    // content fingerprint verification: this is a new generation, so only the
+    // fresh scan counts. A residual cursor (canReadIncrementally=false) on a
+    // verified append keeps historyContinuous=true and does NOT reach here.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
   } else if (isFullScan) {
@@ -1846,6 +2182,14 @@ function readCodexTokenAggregateCached(
   }
 
   const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;
+  const codexContentFingerprint = buildCodexContentFingerprint(
+    fd,
+    baseOffset,
+    nextOffset,
+    fdStat.size,
+    winningWin,
+    historyContinuous ? cached?.codexContentFingerprint : undefined,
+  );
   let endStat: Stats;
   try {
     endStat = fstatSync(fd);
@@ -1900,6 +2244,7 @@ function readCodexTokenAggregateCached(
     const result = finalizeTokenUsage(previewAgg);
     cacheUsageRead(key, fdStat, {
       offset: nextOffset,
+      ...(codexContentFingerprint ? { codexContentFingerprint } : {}),
       state,
       seenMessageIds,
       previewAgg,
@@ -1918,6 +2263,7 @@ function readCodexTokenAggregateCached(
   const canReadIncrementally = aggregateHasCodexUsage(previewAgg);
   cacheUsageRead(key, fdStat, {
     offset: nextOffset,
+    ...(codexContentFingerprint ? { codexContentFingerprint } : {}),
     state,
     seenMessageIds,
     previewAgg,
@@ -2099,7 +2445,11 @@ function readSessionTokenAggregateCached(
 /** Read a transcript's token usage through the stat/incremental cache.
  *  This is the reusable entry point for dashboard rows and, later, the
  *  persistent usage ledger. */
-export function readSessionTokenUsageFile(path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }): SessionTokenUsage | null {
+export function readSessionTokenUsageFile(
+  path: string,
+  kind: CachedUsageKind,
+  opts?: { fresh?: boolean; verifyContent?: boolean },
+): SessionTokenUsage | null {
   return readSessionTokenAggregateCached(path, kind, opts)?.result ?? null;
 }
 

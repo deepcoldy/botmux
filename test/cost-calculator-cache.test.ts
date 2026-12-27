@@ -39,6 +39,8 @@ vi.mock('../src/services/codex-transcript.js', () => ({
 }));
 
 import {
+  CODEX_USAGE_FINGERPRINT_MAX_BYTES,
+  CODEX_USAGE_FINGERPRINT_TAIL_BYTES,
   CODEX_USAGE_MAX_BACKSCAN_BYTES,
   CODEX_USAGE_TRANSCRIPT_TAIL_BYTES,
   MAX_USAGE_TRANSCRIPT_BYTES,
@@ -200,7 +202,7 @@ function expectLargeDeltaBoundedTailRead(baseOffset: number): void {
   expect(calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === baseOffset - 1)).toBe(true);
   const requestedBytes = calls.reduce((sum, call) => sum + Number(call[3]), 0);
   expect(requestedBytes).toBeLessThanOrEqual(
-    1 + CODEX_USAGE_TRANSCRIPT_TAIL_BYTES,
+    1 + CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_FINGERPRINT_MAX_BYTES,
   );
 }
 
@@ -211,13 +213,19 @@ function expectCodexTrackedReplayRead(replayOffset: number, replayBytes: number)
   if (replayOffset > 0) {
     expect(calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === replayOffset - 1)).toBe(true);
   }
-  const positions = calls.map((call) => Number(call[4])).filter(Number.isFinite);
-  expect(Math.min(...positions)).toBe(replayOffset > 0 ? replayOffset - 1 : replayOffset);
   expect(calls.some((call) => Number(call[4]) === replayOffset && Number(call[3]) > 1)).toBe(true);
-  expect(requestedBytes).toBeLessThanOrEqual(
-    (replayOffset > 0 ? 1 : 0)
-    + replayBytes,
-  );
+  if (replayOffset === 0) {
+    const positions = calls.map((call) => Number(call[4])).filter(Number.isFinite);
+    expect(Math.min(...positions)).toBe(0);
+    expect(requestedBytes).toBeLessThanOrEqual(replayBytes);
+  } else {
+    // Tracked replay past byte 0 verifies the bounded O(1) content fingerprint
+    // before skipping [0, replayOffset); total I/O stays bounded to the replay
+    // slice plus the O(1) fingerprint samples (never rescanning skipped history).
+    expect(requestedBytes).toBeLessThanOrEqual(
+      1 + replayBytes + CODEX_USAGE_FINGERPRINT_MAX_BYTES,
+    );
+  }
 }
 
 function requestedBytes(): number {
@@ -1419,6 +1427,7 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
   });
 
+
   it('does not inherit attribution from a same-inode truncate rewrite smaller than the cached frontier', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-oversized-truncate-rewrite.jsonl');
@@ -1452,6 +1461,312 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(rewritten.model).toBe('gpt-5');
     expect(rewritten.modelAttributionIncomplete).toBeUndefined();
     expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+  });
+
+  it.each([
+    { cliId: 'codex' as const, sizeMode: 'equal' as const },
+    { cliId: 'codex' as const, sizeMode: 'larger' as const },
+    { cliId: 'traex' as const, sizeMode: 'larger' as const },
+  ])(
+    'invalidates cached mixed-model attribution on same-inode $cliId rewrite with $sizeMode oversized size',
+    ({ cliId, sizeMode }) => {
+      const MiB = 1024 * 1024;
+      const p = join(dir, `${cliId}-oversized-same-inode-${sizeMode}.jsonl`);
+      writeFileSync(p, [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'old-sid' } }),
+        codexModelLine('gpt-5'),
+        codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+        codexModelLine('gpt-5-mini'),
+        codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+      ].join('\n') + '\n');
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+      const query = { cliId, sessionId: `bot-${cliId}-${sizeMode}`, fresh: true };
+      expect(getSessionTokenUsage(query, true)?.modelAttributionIncomplete).toBe(true);
+
+      const prefixEnd = fileSize(p);
+      truncateSync(p, prefixEnd + 48 * MiB);
+      appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+      const afterModel = fileSize(p);
+      truncateSync(p, afterModel + 24 * MiB);
+      appendFileSync(p, `\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+      appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+
+      const oldUsage = getSessionTokenUsage(query, true)!;
+      expect(oldUsage.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(oldUsage, resolveCardPricingConfig())).toBeNull();
+      const oldStat = statSync(p);
+
+      // Rewrite same path/inode as a clean single-model oversized transcript
+      // whose final size is >= old cached frontier (equal or larger).
+      const cleanTail = `\n${codexModelLine('gpt-5')}\n${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`;
+      const targetSize = sizeMode === 'equal' ? oldStat.size : oldStat.size + 4 * MiB;
+      writeFileSync(p, '');
+      truncateSync(p, targetSize - Buffer.byteLength(cleanTail, 'utf8'));
+      appendFileSync(p, cleanTail);
+      const newStat = statSync(p);
+      expect(newStat.ino).toBe(oldStat.ino);
+      expect(newStat.size).toBe(targetSize);
+      now += 20_000;
+
+      const rewritten = getSessionTokenUsage(query, true)!;
+      expect(rewritten.model).toBe('gpt-5');
+      expect(rewritten.inputTokens).toBe(1_000_000);
+      expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+      expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+      expect(rewritten.nativeCheckpoint).toBeTruthy();
+      expect(rewritten.nativeCheckpoint).not.toBe(oldUsage.nativeCheckpoint);
+
+      // Verify nativeCheckpoint matches a cold parse of the exact rewritten file.
+      __resetSessionUsageCachesForTest();
+      const coldRewritten = getSessionTokenUsage(query, true)!;
+      expect(rewritten.nativeCheckpoint).toBe(coldRewritten.nativeCheckpoint);
+    },
+  );
+
+  it('invalidates cold oversized mixed-model cache on same-inode rewrite even when both generations start with sparse zeroes', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-cold-oversized-sparse-same-inode-rewrite.jsonl');
+    const oldTail = [
+      '',
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+      '',
+    ].join('\n');
+    writeFileSync(p, '');
+    truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 4 * MiB);
+    appendFileSync(p, oldTail);
+    const oldStat = statSync(p);
+
+    const first = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(first.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(first, resolveCardPricingConfig())).toBeNull();
+
+    // Rewrite same inode with sparse zeroes at byte 0 again, but larger than
+    // old frontier and containing only a clean single-model tail.
+    const cleanTail = `\n${codexModelLine('gpt-5')}\n${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`;
+    writeFileSync(p, '');
+    truncateSync(p, oldStat.size + 2 * MiB);
+    appendFileSync(p, cleanTail);
+    const newStat = statSync(p);
+    expect(newStat.ino).toBe(oldStat.ino);
+    expect(newStat.size).toBeGreaterThan(oldStat.size);
+    now += 20_000;
+
+    const rewritten = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(rewritten.model).toBe('gpt-5');
+    expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+  });
+
+  it('invalidates finalize-derived attribution on same-inode oversized rewrite with size >= cached frontier', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-derived-same-inode-rewrite.jsonl');
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      // Zero-delta duplicate: finalize-derived mismatch only.
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 4 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+    const oldStat = statSync(p);
+
+    writeFileSync(p, '');
+    truncateSync(p, oldStat.size + MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`);
+    expect(statSync(p).ino).toBe(oldStat.ino);
+    expect(statSync(p).size).toBeGreaterThan(oldStat.size);
+    now += 20_000;
+
+    const rewritten = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(rewritten.model).toBe('gpt-5');
+    expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+  });
+
+  it('rejects tracked replay and clears stale attribution when a same-inode rewrite lands within the replay window', () => {
+    const p = join(dir, 'codex-tracked-replay-same-inode-rewrite.jsonl');
+    const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'old-sid', pad: 'a'.repeat(2048) } })}\n`;
+    const firstHistory = [
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n';
+    writeFileSync(p, prefix + firstHistory);
+    const first = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(first.modelAttributionIncomplete).toBe(true);
+    const oldStat = statSync(p);
+
+    // Rewrite same inode with a larger clean single-model file whose replay
+    // span stays well under 4MiB (and even places '\n' at the old boundary).
+    const cleanRewrite = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'new-sid', pad: 'b'.repeat(2048) } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'notice', pad: 'c'.repeat(512) } }),
+    ].join('\n') + '\n';
+    writeFileSync(p, cleanRewrite);
+    const newStat = statSync(p);
+    expect(newStat.ino).toBe(oldStat.ino);
+    expect(newStat.size).toBeGreaterThanOrEqual(oldStat.size);
+    now += 20_000;
+
+    const rewritten = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(rewritten.model).toBe('gpt-5');
+    expect(rewritten.inputTokens).toBe(1_000_000);
+    expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+  });
+
+  it('rejects tracked replay when a clean single-model file is rewritten in-place with a new model before the old replay offset', () => {
+    const p = join(dir, 'codex-tracked-replay-clean-rewrite-prefix-model.jsonl');
+    const padLine = (fill: string, len: number) =>
+      `${JSON.stringify({ type: 'event_msg', payload: { type: 'notice', pad: fill.repeat(len) } })}\n`;
+    const oldPrefix = padLine('x', 2048);
+    const oldReplayOffset = Buffer.byteLength(oldPrefix, 'utf8');
+    writeFileSync(
+      p,
+      oldPrefix
+      + `${codexModelLine('gpt-5')}\n`
+      + `${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`,
+    );
+    const first = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(first.model).toBe('gpt-5');
+    expect(first.modelAttributionIncomplete).toBeUndefined();
+    const oldStat = statSync(p);
+
+    // Place the new model line BEFORE oldReplayOffset and keep '\n' right at
+    // oldReplayOffset - 1 so a boundary-only check would skip the new model!
+    const newModel = `${codexModelLine('gpt-5-mini')}\n`;
+    const fillerNeeded = oldReplayOffset - Buffer.byteLength(newModel, 'utf8') - Buffer.byteLength('{"t":""}\n', 'utf8');
+    expect(fillerNeeded).toBeGreaterThan(0);
+    const alignedPrefix = newModel + `{"t":"${'z'.repeat(fillerNeeded)}"}\n`;
+    expect(Buffer.byteLength(alignedPrefix, 'utf8')).toBe(oldReplayOffset);
+    writeFileSync(
+      p,
+      alignedPrefix
+      + `${codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 })}\n`
+      + padLine('y', 256),
+    );
+    expect(statSync(p).ino).toBe(oldStat.ino);
+    expect(statSync(p).size).toBeGreaterThanOrEqual(oldStat.size);
+    now += 20_000;
+
+    const rewritten = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(rewritten.model).toBe('gpt-5-mini');
+    expect(rewritten.inputTokens).toBe(2_000_000);
+    expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(0.5);
+  });
+
+  it('handles empty, tiny, and same-stat verifyContent Codex files cleanly across same-inode rewrites', () => {
+    // 1. Empty file -> populated clean single-model file.
+    const emptyPath = join(dir, 'codex-empty-then-populated.jsonl');
+    writeFileSync(emptyPath, '');
+    expect(readSessionTokenUsageFile(emptyPath, 'codex', { fresh: true })).toBeNull();
+    writeFileSync(emptyPath, `${codexModelLine('gpt-5')}\n${codexCountLine(1_000_000, 0, 0)}\n`);
+    now += 20_000;
+    const afterEmpty = readSessionTokenUsageFile(emptyPath, 'codex', { fresh: true })!;
+    expect(afterEmpty.model).toBe('gpt-5');
+    expect(afterEmpty.modelAttributionIncomplete).toBeUndefined();
+
+    // 2. Tiny file (< fingerprint tail window) with offset-0 model-less usage ->
+    //    same-inode rewrite to equal/larger clean single-model file.
+    const tinyPath = join(dir, 'codex-tiny-rewrite.jsonl');
+    const oldTiny = `${codexCountLine(1_000_000, 0, 0)}\n`;
+    expect(Buffer.byteLength(oldTiny, 'utf8')).toBeLessThan(CODEX_USAGE_FINGERPRINT_TAIL_BYTES);
+    writeFileSync(tinyPath, oldTiny);
+    const tinyFirst = readSessionTokenUsageFile(tinyPath, 'codex', { fresh: true })!;
+    expect(tinyFirst.modelAttributionIncomplete).toBe(true);
+    const oldTinyStat = statSync(tinyPath);
+
+    writeFileSync(tinyPath, `${codexModelLine('gpt-5')}\n${codexCountLine(1_000_000, 0, 0)}\n`);
+    expect(statSync(tinyPath).ino).toBe(oldTinyStat.ino);
+    expect(statSync(tinyPath).size).toBeGreaterThanOrEqual(oldTinyStat.size);
+    now += 20_000;
+    const tinyRewritten = readSessionTokenUsageFile(tinyPath, 'codex', { fresh: true })!;
+    expect(tinyRewritten.model).toBe('gpt-5');
+    expect(tinyRewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(tinyRewritten, resolveCardPricingConfig())).toBe(1.25);
+
+    // 3. Same-size rewrite with identical stat timestamps caught via verifyContent.
+    const verifyPath = join(dir, 'codex-verify-content-same-stat.jsonl');
+    const lineA = `${codexModelLine('gpt-5')}\n${codexCountLine(1_000_000, 0, 0)}\n`;
+    const lineB = `${codexModelLine('gpt-5')}\n${codexCountLine(2_000_000, 0, 0)}\n`;
+    expect(Buffer.byteLength(lineA, 'utf8')).toBe(Buffer.byteLength(lineB, 'utf8'));
+    writeFileSync(verifyPath, lineA);
+    expect(readSessionTokenUsageFile(verifyPath, 'codex', { fresh: true, verifyContent: true })).toMatchObject({
+      inputTokens: 1_000_000,
+    });
+    const frozenStat = statSync(verifyPath);
+    writeFileSync(verifyPath, lineB);
+    const realStatSync = vi.mocked(statSync).getMockImplementation()!;
+    const realFstatSync = vi.mocked(fstatSync).getMockImplementation()!;
+    const spoofedStat = (st: ReturnType<typeof statSync>) => ({
+      ...st,
+      isFile: () => true,
+      dev: frozenStat.dev,
+      ino: frozenStat.ino,
+      size: frozenStat.size,
+      mtimeMs: frozenStat.mtimeMs,
+      ctimeMs: frozenStat.ctimeMs,
+    }) as ReturnType<typeof statSync>;
+    vi.mocked(statSync).mockImplementation(((pArg: any, optsArg: any) =>
+      pArg === verifyPath ? spoofedStat(realStatSync(pArg, optsArg)) : realStatSync(pArg, optsArg)) as typeof statSync);
+    vi.mocked(fstatSync).mockImplementation(((fdArg: any) => spoofedStat(realFstatSync(fdArg))) as typeof fstatSync);
+    try {
+      const verified = readSessionTokenUsageFile(verifyPath, 'codex', { fresh: true, verifyContent: true })!;
+      expect(verified.inputTokens).toBe(2_000_000);
+      expect(verified.model).toBe('gpt-5');
+    } finally {
+      vi.mocked(statSync).mockImplementation(realStatSync);
+      vi.mocked(fstatSync).mockImplementation(realFstatSync);
+    }
+  });
+
+  it('preserves mixed-model attribution and updates nativeCheckpoint on normal oversized append', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-oversized-normal-append-continuous.jsonl');
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+    const query = { cliId: 'codex' as const, sessionId: 'bot-append-cont', fresh: true };
+    expect(getSessionTokenUsage(query, true)?.modelAttributionIncomplete).toBe(true);
+
+    truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 4 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    const mid = getSessionTokenUsage(query, true)!;
+    expect(mid.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(mid, resolveCardPricingConfig())).toBeNull();
+
+    vi.mocked(readSync).mockClear();
+    const appended = `${codexCountLine(4_000_000, 0, 0, { used: 4_000_000, window: 1_000_000 })}\n`;
+    appendFileSync(p, appended);
+    now += 20_000;
+
+    const after = getSessionTokenUsage(query, true)!;
+    expect(after.inputTokens).toBe(4_000_000);
+    expect(after.model).toBe('gpt-5-mini');
+    expect(after.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
+    expect(after.nativeCheckpoint).toBeTruthy();
+    expect(after.nativeCheckpoint).not.toBe(mid.nativeCheckpoint);
+    // Normal small append still stays incremental (does not re-scan 68MiB).
+    expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_FINGERPRINT_MAX_BYTES + 64 * 1024);
   });
 
   it('keeps serving the retained tail on throttled non-fresh reads while model recovery is pending', () => {
@@ -1961,7 +2276,9 @@ describe('readSessionTokenUsageFile caching', () => {
     // the warm-cache determination must survive instead of being re-priced.
     expect(second.modelAttributionIncomplete).toBe(true);
     expect(estimateCostUsd(second, resolveCardPricingConfig())).toBeNull();
-    expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+    expect(requestedBytes()).toBeLessThanOrEqual(
+      CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2 + CODEX_USAGE_FINGERPRINT_MAX_BYTES,
+    );
   });
 
   it('keeps finalize-derived mixed-model attribution across an oversized append with no positive delta after the switch', () => {
@@ -2502,8 +2819,11 @@ describe('readSessionTokenUsageFile caching', () => {
     });
     expect(vi.mocked(readSync).mock.calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === oldSourceOffset - 1)).toBe(true);
     expect(vi.mocked(readSync).mock.calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === tailBaseOffset - 1)).toBe(true);
-    // No model exists in this fixture, so the rebuild also tries the bounded back-scan.
-    expect(requestedBytes()).toBe(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 3);
+    // No model exists in this fixture, so the rebuild also tries the bounded back-scan
+    // plus the two 4KiB bounded content fingerprint probes (window-start & frontier).
+    expect(requestedBytes()).toBe(
+      CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 3 + 2 * CODEX_USAGE_FINGERPRINT_TAIL_BYTES,
+    );
   });
 
   it('rebuilds Codex usage when the same inode is rewritten and grows slightly', () => {
