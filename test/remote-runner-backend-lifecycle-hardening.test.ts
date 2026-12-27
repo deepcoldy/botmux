@@ -768,6 +768,113 @@ rl.on('line', (line) => {
       submissionDisposition: 'untouched',
     });
   });
+
+  it('coalesces concurrent destroySession calls and keeps abort fenced until cancel settles', async () => {
+    const dir = createTempDir();
+    const { scriptPath, logPath } = writeProviderScript(dir, 'concurrent-close.mjs', `
+let cancelCount = 0;
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  record(cmd);
+  if (cmd.type === 'hello') {
+    emit({
+      type: 'hello',
+      requestId: cmd.requestId,
+      provider: 'hardening-provider',
+      capabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'],
+    });
+  } else if (cmd.type === 'start') {
+    emit({
+      type: 'ready',
+      requestId: cmd.requestId,
+      state: { version: 1, provider: 'hardening-provider', generation: 1, remoteSessionId: 'remote-1' },
+    });
+  } else if (cmd.type === 'cancel') {
+    cancelCount++;
+    if (cancelCount === 1) {
+      setTimeout(() => emit({ type: 'status', requestId: cmd.requestId, status: 'closed' }), 180);
+    } else {
+      emit({
+        type: 'failure',
+        requestId: cmd.requestId,
+        code: 'remote_close_not_applied',
+        message: 'try later',
+        status: 'failed',
+        retryable: true,
+      });
+    }
+  }
+});
+`);
+
+    const backend = createBackend({ sessionId: 'session-concurrent-close' });
+    const ready = once<void>(cb => backend.onReady(cb));
+    spawnScript(backend, scriptPath);
+    await ready;
+
+    const firstClose = backend.destroySession();
+    await vi.waitFor(() => expect(
+      readRecordedCommands(logPath).some(cmd => cmd.type === 'cancel'),
+    ).toBe(true));
+
+    const secondClose = backend.destroySession();
+    await expect(backend.abortDestroySession()).resolves.toEqual({
+      admissionRestored: false,
+      reason: 'remote runner close outcome is not reversible',
+    });
+
+    await expect(Promise.all([firstClose, secondClose])).resolves.toEqual([
+      { ok: true },
+      { ok: true },
+    ]);
+    expect(readRecordedCommands(logPath).filter(cmd => cmd.type === 'cancel')).toHaveLength(1);
+  });
+
+  it('refuses abortDestroySession while shutdown detach is draining', async () => {
+    const dir = createTempDir();
+    const { scriptPath } = writeProviderScript(dir, 'abort-detach-drain.mjs', `
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'hello') {
+    emit({
+      type: 'hello',
+      requestId: cmd.requestId,
+      provider: 'hardening-provider',
+      capabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'],
+    });
+  } else if (cmd.type === 'start') {
+    emit({
+      type: 'ready',
+      requestId: cmd.requestId,
+      state: { version: 1, provider: 'hardening-provider', generation: 1, remoteSessionId: 'remote-1' },
+    });
+  } else if (cmd.type === 'turn') {
+    emit({ type: 'status', requestId: cmd.requestId, status: 'busy' });
+    setTimeout(() => emit({ type: 'final', turnId: cmd.turnId, content: 'done' }), 220);
+  }
+});
+`);
+
+    const backend = createBackend({ sessionId: 'session-abort-detach', operationTimeoutMs: 5_000 });
+    const ready = once<void>(cb => backend.onReady(cb));
+    spawnScript(backend, scriptPath);
+    await ready;
+    await backend.submitTurn({ turnId: 'turn-draining', content: 'slow' });
+
+    const preparing = backend.prepareShutdownDetach(10_000);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await expect(backend.abortDestroySession()).resolves.toEqual({
+      admissionRestored: false,
+      reason: 'remote runner close outcome is not reversible',
+    });
+
+    await expect(backend.abortShutdownDetach()).resolves.toEqual({ ok: true, taskId: null });
+    await expect(preparing).resolves.toMatchObject({
+      ok: false,
+      taskId: null,
+      error: 'shutdown_detach_aborted',
+    });
+  });
 });
 
 describe('RemoteRunnerBackend outbound underflow and cross-dispatchAttempt isolation', () => {

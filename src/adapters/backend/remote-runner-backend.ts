@@ -176,7 +176,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   private ready = false;
   private killed = false;
   private closing = false;
-  private closeInFlight = false;
+  private closeInFlight: Promise<SessionDestroyResult> | null = null;
   private closePrepared = false;
   private closeOutcomeUncertain = false;
   private shutdownDetaching = false;
@@ -889,8 +889,22 @@ export class RemoteRunnerBackend implements SessionBackend {
         admission: 'fenced',
       };
     }
+    // The worker's restart teardown and an explicit close IPC can overlap. Share
+    // one cancel request and outcome so the second caller cannot observe a
+    // retryable failure and roll admission back while the first cancel is still
+    // outstanding.
+    if (this.closeInFlight) return this.closeInFlight;
     this.closing = true;
-    this.closeInFlight = true;
+    const close = this.performDestroySession();
+    this.closeInFlight = close;
+    try {
+      return await close;
+    } finally {
+      this.closeInFlight = null;
+    }
+  }
+
+  private async performDestroySession(): Promise<SessionDestroyResult> {
     try {
       if (!this.startupPromise) throw new Error('remote runner has not spawned');
       await this.startupPromise;
@@ -927,13 +941,18 @@ export class RemoteRunnerBackend implements SessionBackend {
         recovery: 'uncertain',
         admission: 'fenced',
       };
-    } finally {
-      this.closeInFlight = false;
     }
   }
 
   async abortDestroySession(): Promise<SessionAbortDestroyResult> {
-    if (this.killed || this.closeInFlight || this.closePrepared || this.closeOutcomeUncertain || !this.child) {
+    if (this.killed
+        || this.closeInFlight
+        || this.closePrepared
+        || this.closeOutcomeUncertain
+        || this.shutdownDetaching
+        || this.shutdownDetachRemoteFencePossible
+        || this.shutdownDetachPrepared
+        || !this.child) {
       return { admissionRestored: false, reason: 'remote runner close outcome is not reversible' };
     }
     this.closing = false;
