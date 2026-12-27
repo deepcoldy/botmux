@@ -450,15 +450,24 @@ export function settleScheduledSend(
   // is pending, not unknown, until it finishes or the wait expires. A confirmed
   // protected primary receipt is already a real external effect and wins even
   // when an older ordinary send is still settling or expired.
-  const readReceipt = () => {
-    const receipt = ledger.read(key);
-    return receipt && inFlight.ignoreReceipt?.(receipt) ? undefined : receipt;
+  // A torn/unsafe/unverifiable ledger record must settle as explicit unknown
+  // accounting rather than throw out of reconciliation (which would leave the
+  // run without a bookable outcome). ENOENT simply means no receipt yet.
+  const readReceipt = (): { receipt?: TurnSendLedgerRecord; failure?: ScheduledSendSettlement } => {
+    try {
+      const receipt = ledger.read(key);
+      return { receipt: receipt && inFlight.ignoreReceipt?.(receipt) ? undefined : receipt };
+    } catch {
+      return { failure: unknown('scheduled send ledger record could not be verified') };
+    }
   };
   const readPrivateReceipt = () => settlePrivateResultDelivery(
     dataDir, key, ledger, run.resultDelivery, unknown, inFlight.treatPartialAsUnknown,
   );
   const whileDelivering = (): ScheduledSendSettlement => {
-    const receipt = readReceipt();
+    const ordinary = readReceipt();
+    if (ordinary.failure) return ordinary.failure;
+    const receipt = ordinary.receipt;
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
     const privateReceipt = readPrivateReceipt();
     if (privateReceipt?.state === 'delivered') return privateReceipt;
@@ -469,7 +478,9 @@ export function settleScheduledSend(
       : { state: 'in_flight' };
   };
   const settle = (): ScheduledSendSettlement => {
-    const receipt = readReceipt();
+    const ordinary = readReceipt();
+    if (ordinary.failure) return ordinary.failure;
+    const receipt = ordinary.receipt;
     if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
     const privateReceipt = readPrivateReceipt();
     if (privateReceipt) return privateReceipt;

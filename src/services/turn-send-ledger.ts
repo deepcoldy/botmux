@@ -171,6 +171,19 @@ function normalizeSentAtMs(value: number | undefined): number | undefined {
   return Number.isSafeInteger(truncated) && truncated > 0 ? truncated : undefined;
 }
 
+/**
+ * A persisted millisecond clock that is a positive safe integer and leaves
+ * room for `+1` (event ordering computes `max(now, previous + 1, observed + 1)`).
+ * Values at `Number.MAX_SAFE_INTEGER` cannot produce a safe successor and are
+ * corrupt rather than real timestamps (wall clock is ~1.8e12).
+ */
+function isOrderableMs(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value > 0
+    && value < Number.MAX_SAFE_INTEGER;
+}
+
 export class TurnSendLedger {
   readonly directory: string;
   private readonly dataDir: string;
@@ -242,7 +255,10 @@ export class TurnSendLedger {
     this.ensureSessionDirectory(key);
     const path = this.handoffFencePath(key);
     if (originalImReply) {
-      // Stronger marker always wins (v1 -> v1-im). The atomic rename is idempotent.
+      // Strong authority first (old downgrade writers cannot remove it), then
+      // the legacy content for older readers. Both are atomic idempotent writes.
+      atomicWriteFileSync(this.originalImReplyFencePath(key), 'v1-im\n',
+        { mode: 0o600, durable: true, followTargetSymlink: false });
       atomicWriteFileSync(path, 'v1-im\n',
         { mode: 0o600, durable: true, followTargetSymlink: false });
       return;
@@ -389,8 +405,7 @@ export class TurnSendLedger {
         if (
           !value || typeof value !== 'object' || Array.isArray(value)
           || (value as { version?: unknown }).version !== 1
-          || !Number.isSafeInteger((value as { lastEventMs?: unknown }).lastEventMs)
-          || (value as { lastEventMs: number }).lastEventMs <= 0
+          || !isOrderableMs((value as { lastEventMs?: unknown }).lastEventMs)
         ) {
           throw new Error('Invalid scheduled-result event reservation');
         }
@@ -425,6 +440,20 @@ export class TurnSendLedger {
   }
 
   requiresOriginalImReply(key: TurnSendLedgerKey): boolean {
+    // Strong sidecar survives an old-version writer downgrading the legacy file.
+    const strongPath = this.originalImReplyFencePath(key);
+    let strongStat;
+    try {
+      strongStat = lstatSync(strongPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (strongStat) {
+      if (strongStat.isSymbolicLink() || !strongStat.isFile()) {
+        throw new Error('Unsafe final handoff fence');
+      }
+      return true;
+    }
     if (!this.handoffFenced(key)) return false;
     try {
       return readFileSync(this.handoffFencePath(key), 'utf8') === 'v1-im\n';
@@ -436,6 +465,17 @@ export class TurnSendLedger {
 
   private handoffFencePath(key: TurnSendLedgerKey): string {
     return join(this.sessionDirectory(key.sessionId), `.final-handoff-${this.id(key)}`);
+  }
+
+  /**
+   * Strong original-IM-reply authority that versions before the create-only
+   * protocol never write or remove. A downgrade-capable old writer can replace
+   * the legacy fence content (`v1-im` -> `v1`) during a rolling upgrade, but
+   * cannot touch this sibling; new-version readers treat its presence as
+   * authoritative. Removed together with the record at prune time.
+   */
+  private originalImReplyFencePath(key: TurnSendLedgerKey): string {
+    return `${this.handoffFencePath(key)}.im`;
   }
 
   private retainedFinalPath(key: TurnSendLedgerKey): string {
@@ -495,38 +535,34 @@ export class TurnSendLedger {
       throw new Error('Invalid turn-send ledger record');
     }
     if (record.final && (!record.final.fingerprint || !record.final.messageId
-      || !Number.isSafeInteger(record.final.deliveredAtMs) || record.final.deliveredAtMs <= 0
-      || (record.final.restoredAtMs !== undefined
-        && (!Number.isSafeInteger(record.final.restoredAtMs) || record.final.restoredAtMs <= 0))
-      || (record.final.sentAtMs !== undefined
-        && (!Number.isSafeInteger(record.final.sentAtMs) || record.final.sentAtMs <= 0)))) {
+      || !isOrderableMs(record.final.deliveredAtMs)
+      || (record.final.restoredAtMs !== undefined && !isOrderableMs(record.final.restoredAtMs))
+      || (record.final.sentAtMs !== undefined && !isOrderableMs(record.final.sentAtMs)))) {
       throw new Error('Invalid turn-send final record');
     }
     const sequence = record.nonIdempotentSequence;
     if (record.publication && (!/^[a-f0-9]{64}$/.test(record.publication.fingerprint)
       || typeof record.publication.providerUuid !== 'string'
       || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.providerUuid)
-      || !Number.isFinite(record.publication.startedAtMs)
+      || !isOrderableMs(record.publication.startedAtMs)
       || (record.publication.standaloneCard !== undefined
         && (typeof record.publication.standaloneCard?.content !== 'string'
           || !record.publication.standaloneCard.content
           || typeof record.publication.standaloneCard.uuid !== 'string'
           || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.standaloneCard.uuid)))
       || (record.publication.scheduleResultEventAtMs !== undefined
-        && (!Number.isSafeInteger(record.publication.scheduleResultEventAtMs)
-          || record.publication.scheduleResultEventAtMs <= 0)))) {
+        && !isOrderableMs(record.publication.scheduleResultEventAtMs)))) {
       throw new Error('Invalid turn-send publication record');
     }
-    if (record.scheduleResultRejected && (!Number.isSafeInteger(record.scheduleResultRejected.rejectedAtMs)
-      || record.scheduleResultRejected.rejectedAtMs <= 0 || record.final || sequence)) {
+    if (record.scheduleResultRejected && (!isOrderableMs(record.scheduleResultRejected.rejectedAtMs)
+      || record.final || sequence)) {
       throw new Error('Invalid scheduled-result rejection record');
     }
     if (sequence && (
       !sequence.fingerprint
       || !sequence.target
       || !Number.isSafeInteger(sequence.stepCount)
-      || (sequence.sentAtMs !== undefined
-        && (!Number.isSafeInteger(sequence.sentAtMs) || sequence.sentAtMs <= 0))
+      || (sequence.sentAtMs !== undefined && !isOrderableMs(sequence.sentAtMs))
       || sequence.stepCount <= 0
       || !Number.isSafeInteger(sequence.completedSteps)
       || sequence.completedSteps < 0
@@ -799,6 +835,7 @@ export class TurnSendLedger {
             unlinkSync(path);
             if (lockPath === path || !existsSync(lockPath)) {
               rmSync(this.handoffFencePath(record), { force: true });
+              rmSync(this.originalImReplyFencePath(record), { force: true });
               rmSync(this.scheduleFailurePath(record), { force: true });
             }
             removed++;
@@ -854,6 +891,7 @@ export class TurnSendLedger {
             unlinkSync(path);
             if (lockPath === path || !existsSync(lockPath)) {
               rmSync(this.handoffFencePath(current), { force: true });
+              rmSync(this.originalImReplyFencePath(current), { force: true });
               rmSync(this.scheduleFailurePath(current), { force: true });
             }
             removed++;
@@ -914,16 +952,15 @@ export class TurnSendLedger {
           try {
             const parsed = JSON.parse(raw) as unknown;
             // Mirror reserveScheduleResultEventAtMs's schema exactly: an
-            // invalid/unsafe lastEventMs must not outrun the mtime gate, or an
-            // expired orphan could be retained forever while reserve rejects it.
+            // invalid/unsafe/un-incrementable lastEventMs must not outrun the
+            // mtime gate, or an expired orphan could be retained forever while
+            // reserve rejects it (including the MAX_SAFE_INTEGER upper bound).
             if (
               parsed && typeof parsed === 'object' && !Array.isArray(parsed)
               && (parsed as { version?: unknown }).version === 1
+              && isOrderableMs((parsed as { lastEventMs?: unknown }).lastEventMs)
             ) {
-              const candidate = (parsed as { lastEventMs?: unknown }).lastEventMs;
-              if (Number.isSafeInteger(candidate) && (candidate as number) > 0) {
-                validEventMs = candidate as number;
-              }
+              validEventMs = (parsed as { lastEventMs: number }).lastEventMs;
             }
           } catch {
             // Corrupt JSON in an expired orphan falls back to mtime cleanup.
