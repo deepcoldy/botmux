@@ -106,6 +106,8 @@ function cancelLimitedFailedTurnRecordRetry(ds: DaemonSession): void {
   limitedFailedTurnRecordRetries.delete(ds);
 }
 
+const MAX_LIMITED_RETRY_ATTEMPTS = 12;
+
 function retryLimitedFailedTurnRecord(ds: DaemonSession, turnId: string): void {
   cancelLimitedFailedTurnRecordRetry(ds);
   const fence = {
@@ -116,7 +118,9 @@ function retryLimitedFailedTurnRecord(ds: DaemonSession, turnId: string): void {
     turnId,
   };
   let delayMs = 500;
+  let attempts = 0;
   const schedule = (): void => {
+    cancelLimitedFailedTurnRecordRetry(ds);
     const timer = setTimeout(() => {
       if (limitedFailedTurnRecordRetries.get(ds)?.timer !== timer) return;
       limitedFailedTurnRecordRetries.delete(ds);
@@ -130,9 +134,14 @@ function retryLimitedFailedTurnRecord(ds: DaemonSession, turnId: string): void {
         || ds.terminalIdentityTurnIds?.has(fence.turnId)) {
         return;
       }
+      attempts += 1;
       try {
-        recordLimitedFailedTurn(ds, fence.turnId);
+        recordLimitedFailedTurnInternal(ds, fence.turnId, { scheduleRetryOnError: false });
       } catch (err) {
+        if (attempts >= MAX_LIMITED_RETRY_ATTEMPTS) {
+          logger.warn(`[recovery] limited failed-turn record retry exhausted after ${attempts} attempts: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
         logger.warn(`[recovery] limited failed-turn record retry deferred: ${err instanceof Error ? err.message : String(err)}`);
         delayMs = Math.min(delayMs * 2, 30_000);
         schedule();
@@ -161,7 +170,9 @@ function retryLimitedFailedTurnClear(
     currentGenerationCompleted: authorization?.currentGenerationCompleted === true,
   };
   let delayMs = 500;
+  let attempts = 0;
   const schedule = (): void => {
+    cancelLimitedFailedTurnClearRetry(ds);
     const timer = setTimeout(() => {
       if (limitedFailedTurnClearRetries.get(ds)?.timer !== timer) return;
       limitedFailedTurnClearRetries.delete(ds);
@@ -186,11 +197,16 @@ function retryLimitedFailedTurnClear(
         || current.failedAt !== fence.failedAt) {
         return;
       }
+      attempts += 1;
       delete ds.session.lastFailedTurn;
       try {
         store.updateSession(ds.session);
       } catch (err) {
         ds.session.lastFailedTurn = current;
+        if (attempts >= MAX_LIMITED_RETRY_ATTEMPTS) {
+          logger.warn(`[recovery] limited failed-turn cleanup retry exhausted after ${attempts} attempts: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
         logger.warn(`[recovery] limited failed-turn cleanup retry deferred: ${err instanceof Error ? err.message : String(err)}`);
         delayMs = Math.min(delayMs * 2, 30_000);
         schedule();
@@ -297,28 +313,44 @@ function originalCapacityOutput(
  * delivery at its pre-write admission, including provider continuations. */
 export function canAdmitScheduledCapacityReplay(ds: DaemonSession, turnId: string): boolean {
   const replay = ds.session.failedTurnRecovery;
-  if (!replay?.scheduleReplay || replay.turnId !== turnId) return false;
+  if (!replay?.scheduleReplay || replay.turnId !== turnId || !replay.resultId) return false;
   const firstReplayTurn = replay.recoveryLogicalTurnId ?? turnId;
   const failure = ds.session.lastFailedTurn;
-  if (firstReplayTurn === turnId) {
-    if (!failure || failure.capacityReplayRetired || !replay.resultId) return false;
-    replayRecoveryObservations();
-    const result = recoveryOutcomeStore().read(replay.resultId);
-    return !!result && result.appId === ds.larkAppId && result.targetSessionId === ds.session.sessionId
-      && result.turnId === turnId && !result.execution && result.dispatch !== 'cancelled'
-      && !originalCapacityOutput(ds, failure);
+  replayRecoveryObservations();
+  const result = recoveryOutcomeStore().read(replay.resultId);
+  if (!result || result.appId !== ds.larkAppId || result.targetSessionId !== ds.session.sessionId
+    || result.turnId !== firstReplayTurn || result.originalTurnId !== replay.originalTurnId
+    || result.dispatch === 'cancelled') {
+    return false;
   }
+  const failureMatchesReplay = Boolean(
+    failure && (
+      failure.recovery?.resultId === replay.resultId
+      || (failure.originalTurnId ?? failure.turnId) === replay.originalTurnId
+      || failure.turnId === replay.originalTurnId
+    ),
+  );
+  if (firstReplayTurn === turnId) {
+    if (!failure || !failureMatchesReplay || failure.capacityReplayRetired || result.execution) return false;
+    return !originalCapacityOutput(
+      ds,
+      { originalTurnId: replay.originalTurnId, turnId: firstReplayTurn },
+      [failure.turnId, ...(failure.originalTurnId ? [failure.originalTurnId] : [])],
+    );
+  }
+  if (failureMatchesReplay && failure?.capacityReplayRetired) return false;
+  if (result.execution?.status === 'completed' || result.execution?.status === 'cancelled') return false;
   const continuationTurnIds = Object.values(ds.session.scheduledRuns ?? {})
     .filter(run => run.recoveryOfTurnId === replay.originalTurnId)
     .map(run => run.turnId);
   return !originalCapacityOutput(ds, { originalTurnId: replay.originalTurnId, turnId: firstReplayTurn }, continuationTurnIds);
 }
 
-/** Some structured quota failures have no turn_terminal. Record their input
- * once at the native limited edge, while the authenticated turn still exists.
- * Unclaimed provisional snapshots also track live `directFailure` proof updates
- * and revocations without ever mutating real terminals or claimed recoveries. */
-export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | undefined): void {
+function recordLimitedFailedTurnInternal(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  options: { scheduleRetryOnError: boolean },
+): void {
   if (!turnId || ds.lastCliInputTurnId !== turnId || !ds.usageLimit?.limited) return;
   // This snapshot exists for limits that never reach turn_terminal. Once the
   // turn has an observed terminal, recordFailedTurnTerminal owns its outcome; a
@@ -342,7 +374,7 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
       cancelLimitedFailedTurnRecordRetry(ds);
     } catch (err) {
       ds.session.lastFailedTurn = previous;
-      retryLimitedFailedTurnRecord(ds, turnId);
+      if (options.scheduleRetryOnError) retryLimitedFailedTurnRecord(ds, turnId);
       throw err;
     }
     return;
@@ -374,10 +406,18 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
       cancelLimitedFailedTurnRecordRetry(ds);
     } catch (err) {
       ds.session.lastFailedTurn = previous;
-      retryLimitedFailedTurnRecord(ds, turnId);
+      if (options.scheduleRetryOnError) retryLimitedFailedTurnRecord(ds, turnId);
       throw err;
     }
   }
+}
+
+/** Some structured quota failures have no turn_terminal. Record their input
+ * once at the native limited edge, while the authenticated turn still exists.
+ * Unclaimed provisional snapshots also track live `directFailure` proof updates
+ * and revocations without ever mutating real terminals or claimed recoveries. */
+export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | undefined): void {
+  recordLimitedFailedTurnInternal(ds, turnId, { scheduleRetryOnError: true });
 }
 
 /** Invalidate only unclaimed provisional observations. Durable recovery
@@ -523,9 +563,9 @@ export function recordFailedTurnTerminal(
         store.updateSession(ds.session);
       }
     }
+    clearLimitedFailedTurn(ds, terminal.turnId, { currentGenerationCompleted: true });
   }
   if (terminal.status === 'completed' && ds.session.workerGeneration === context.workerGeneration) {
-    clearLimitedFailedTurn(ds, terminal.turnId, { currentGenerationCompleted: true });
     if (clearRecoveredRemoteTurnMarker(ds.session, terminal.turnId)) {
       // Keep the failed-turn record available for /retry, but stop presenting
       // its historical recovered failure as current orphan evidence. Keep the
@@ -653,8 +693,11 @@ function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTu
     && ds.lastCliInputTurnId !== allowRecoveryTurnId,
   );
   const failedAtMs = Date.parse(record.failedAt);
+  if (!Number.isFinite(failedAtMs) || !Number.isFinite(ds.lastMessageAt)) {
+    return true;
+  }
   const directTerminalAfterFailure = ds.lastDirectTerminalInputAt !== undefined
-    && ds.lastDirectTerminalInputAt > failedAtMs;
+    && (!Number.isFinite(ds.lastDirectTerminalInputAt) || ds.lastDirectTerminalInputAt > failedAtMs);
   return ['backoff', 'dispatching'].includes(ds.session.ordinaryTurnRecovery?.status ?? '')
     || hasProtectedSessionMutationOwnership(ds)
     || !!ds.pendingPrompt || !!ds.pendingFollowUps?.length || !!ds.pendingFollowUpTurnIds?.length
@@ -663,6 +706,25 @@ function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTu
     || directTerminalAfterFailure
     || ds.lastMessageAt > failedAtMs
     || ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'analyzing';
+}
+
+function hasNewerTargetInput(target: DaemonSession, allowRecoveryTurnId: string, createdAtMs: number): boolean {
+  const activeTurnId = target.activeInteractiveTurn?.turnId;
+  const activeIsForeign = Boolean(activeTurnId && activeTurnId !== allowRecoveryTurnId);
+  const lastInputIsForeign = Boolean(
+    target.lastCliInputTurnId && target.lastCliInputTurnId !== allowRecoveryTurnId,
+  );
+  if (!Number.isFinite(createdAtMs) || !Number.isFinite(target.lastMessageAt)) {
+    return true;
+  }
+  return ['backoff', 'dispatching'].includes(target.session.ordinaryTurnRecovery?.status ?? '')
+    || hasProtectedSessionMutationOwnership(target)
+    || !!target.pendingPrompt || !!target.pendingFollowUps?.length || !!target.pendingFollowUpTurnIds?.length
+    || activeIsForeign
+    || lastInputIsForeign
+    || target.lastDirectTerminalInputAt !== undefined
+    || target.lastMessageAt > createdAtMs
+    || target.lastScreenStatus === 'working' || target.lastScreenStatus === 'analyzing';
 }
 
 function capacityFailureStillCurrent(ds: DaemonSession, record: FailedTurnRecord): boolean {
@@ -746,22 +808,67 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const turnId = outcome.turnId;
       record.recovery = { requestId: request.requestId, mode: request.mode,
         turnId, sessionId, state: 'attempting', resultId: outcome.id };
+      let persistedState: NonNullable<FailedTurnRecord['recovery']>['state'] = 'attempting';
+      let persistedSessionId = sessionId;
       const persistRecord = () => {
         // Session Store refreshes nested objects from SQLite on every write.
         // Reattach the transaction's receipt before each source-row persist.
         ds.session.lastFailedTurn = record;
         store.updateSession(ds.session);
+        if (record.recovery) {
+          persistedState = record.recovery.state;
+          persistedSessionId = record.recovery.sessionId;
+        }
       };
-      // Throws before close/IPC when persistence is unavailable.
-      persistRecord();
-      const setState = (state: NonNullable<FailedTurnRecord['recovery']>['state']) => {
-        record.recovery!.state = state;
+      // Throws before close/IPC when persistence is unavailable; roll back
+      // the in-memory attempting receipt so subsequent attempts are not wedged.
+      try {
         persistRecord();
+      } catch (err) {
+        delete record.recovery;
+        ds.session.lastFailedTurn = record;
+        throw err;
+      }
+      const setState = (state: NonNullable<FailedTurnRecord['recovery']>['state']): FailedTurnRecoveryResult => {
+        record.recovery!.state = state;
+        try {
+          persistRecord();
+        } catch (err) {
+          record.recovery!.state = persistedState;
+          record.recovery!.sessionId = persistedSessionId;
+          ds.session.lastFailedTurn = record;
+          throw err;
+        }
         try { recoveryOutcomeStore().dispatch(outcome.id, state); } catch {}
         return receipt(record);
       };
+      const settleDispatchUnknown = (): FailedTurnRecoveryResult => {
+        const reportedSessionId = record.recovery!.sessionId;
+        record.recovery!.state = 'dispatch_unknown';
+        try {
+          persistRecord();
+        } catch (err) {
+          record.recovery!.state = persistedState;
+          record.recovery!.sessionId = persistedSessionId;
+          ds.session.lastFailedTurn = record;
+          logger.warn(`[recovery] failed to persist dispatch_unknown receipt; keeping ${persistedState} fence: ${err instanceof Error ? err.message : String(err)}`);
+          try { recoveryOutcomeStore().dispatch(outcome.id, 'dispatch_unknown'); } catch {}
+          return {
+            ok: true,
+            state: 'dispatch_unknown',
+            sessionId: reportedSessionId,
+            turnId: record.recovery!.turnId,
+            originalTurnId: record.originalTurnId ?? record.turnId,
+            ...(record.recovery!.resultId ? { resultId: record.recovery!.resultId } : {}),
+          };
+        }
+        try { recoveryOutcomeStore().dispatch(outcome.id, 'dispatch_unknown'); } catch {}
+        return receipt(record);
+      };
       let target = ds;
+      let freshTargetCreatedAt: number | undefined;
       let ipcAttempted = false;
+      let abandoned = false;
       const previousActive = ds.activeInteractiveTurn;
       const previousReply = ds.currentReplyTarget;
       const previousRecovery = ds.session.failedTurnRecovery;
@@ -774,9 +881,15 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         ? { ...ds.session.deferredScheduleRun } : undefined;
       const previousDeferredUnconfirmedTurnId = ds.deferredScheduleUnconfirmedTurnId;
       const abandonUndispatched = () => {
+        if (abandoned) return;
+        abandoned = true;
         disarmSilentScheduledTurn(target, turnId);
         if (target !== ds) {
-          store.closeSession(target.session.sessionId);
+          try {
+            store.closeSession(target.session.sessionId);
+          } catch (err) {
+            logger.warn(`[recovery] failed to close abandoned fresh session: ${err instanceof Error ? err.message : String(err)}`);
+          }
           const registry = getActiveSessionsRegistry();
           if (registry?.get(activeSessionKey(target)) === target) registry.delete(activeSessionKey(target));
         } else {
@@ -802,7 +915,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             delete target.session.scheduledRunOutstanding?.[turnId];
             revokeManualRunTurn(taskId, scheduledReplay.runId, turnId, ds.larkAppId);
           }
-          store.updateSession(target.session);
+          try {
+            store.updateSession(target.session);
+          } catch (err) {
+            logger.warn(`[recovery] failed to persist abandoned session rollback: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
       };
       try {
@@ -821,10 +938,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           }
           created.workingDir = ds.workingDir ?? ds.session.workingDir;
           store.updateSession(created, { modelPinWrite: true });
+          freshTargetCreatedAt = Date.now();
           target = { session: created, worker: null, workerPort: null, workerToken: null,
             larkAppId: ds.larkAppId, chatId: ds.chatId, chatType: ds.chatType, scope: ds.scope,
-            workingDir: created.workingDir, spawnedAt: Date.now(), cliVersion: ds.cliVersion,
-            ownerOpenId: created.ownerOpenId, lastMessageAt: Date.now(), hasHistory: false } as DaemonSession;
+            workingDir: created.workingDir, spawnedAt: freshTargetCreatedAt, cliVersion: ds.cliVersion,
+            ownerOpenId: created.ownerOpenId, lastMessageAt: freshTargetCreatedAt, hasHistory: false } as DaemonSession;
           record.recovery!.sessionId = created.sessionId;
           const registry = getActiveSessionsRegistry();
           if (!registry || !setActiveSessionIfActive(registry, activeSessionKey(target), target)) {
@@ -901,7 +1019,8 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         // Synchronous final check + worker admission is the linearization edge.
         if (!allowed() || !originalActorAllowed()
           || (isCapacityFailure && (!capacityFailureStillCurrent(ds, record) || originalCapacityOutput(ds, record)))
-          || transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
+          || transaction.cancelled || newerInput(ds, record, turnId)
+          || (target !== ds && hasNewerTargetInput(target, turnId, freshTargetCreatedAt ?? Number.NaN))) {
           abandonUndispatched();
           return setState('cancelled');
         }
@@ -950,7 +1069,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       } catch {
         if (!ipcAttempted) abandonUndispatched();
         // The stored attempting fence survives even if this write also fails.
-        return setState('dispatch_unknown');
+        return settleDispatchUnknown();
       }
     });
   } finally {
