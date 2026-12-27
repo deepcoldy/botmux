@@ -245,7 +245,7 @@ import { SESSION_STORE_PROTOCOL } from './utils/daemon-version-display.js';
 import { readSupervisorProcessStartIdentity } from './core/process-start-identity.js';
 import { statSync } from 'node:fs';
 import { deliverWelcomeMessageOnce, planStartupWelcomeMessages } from './services/welcome-message.js';
-import { deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, sendUserMessageReceipt, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
 import { ChatModeEventAttemptRegistry } from './im/lark/chat-mode-event-attempt.js';
 import { GROUP_JOIN_ANCHOR_SCAN_LIMIT, pickGroupJoinAnchorMessageId, resolveGroupJoinPrompt, waitForAllowedUserInChat } from './core/auto-start.js';
 import {
@@ -1706,7 +1706,8 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent, type BotMenuExecutionInput, type BotMenuPrivateChat, type BotMenuRuntime } from './im/lark/bot-menu.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, canBotEditDoc, canUserEditDoc, canUserEditDocAsActor, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -9543,6 +9544,195 @@ function commandDepsForInvocation(input: {
         opts?.replyTarget ? opts : { ...opts, replyTarget },
       ),
   };
+}
+
+function findActivePrivateChatSession(
+  larkAppId: string,
+  chat: BotMenuPrivateChat | undefined,
+): DaemonSession | undefined {
+  if (!chat?.activeSessionId) return undefined;
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId === larkAppId && ds.session.sessionId === chat.activeSessionId) return ds;
+  }
+  return undefined;
+}
+
+async function resolvePrivateChatMenuTarget(
+  larkAppId: string,
+  openId: string,
+): Promise<BotMenuPrivateChat | undefined> {
+  const activeCandidates = [...activeSessions.values()].map(ds => ({
+    larkAppId: ds.larkAppId,
+    chatId: ds.chatId,
+    chatType: ds.chatType,
+    scope: ds.scope,
+    lastMessageAt: ds.lastMessageAt,
+    anchor: sessionAnchorId(ds),
+    activeSessionId: ds.session.sessionId,
+    ownerOpenId: ds.session.ownerOpenId ?? ds.ownerOpenId,
+    creatorOpenId: ds.session.creatorOpenId,
+    lastCallerOpenId: ds.session.lastCallerOpenId,
+    status: ds.session.status,
+  }));
+  const activeTarget = selectPrivateChatMenuTarget({
+    larkAppId,
+    openId,
+    activeSessions: activeCandidates,
+  });
+  if (activeTarget) return activeTarget;
+
+  let storedSessions: Session[] | undefined;
+  try {
+    storedSessions = sessionStore.listSessionsStrict();
+  } catch (err) {
+    logger.debug(`[bot-menu:${larkAppId}] private chat session lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!storedSessions) return undefined;
+  return selectPrivateChatMenuTarget({
+    larkAppId,
+    openId,
+    activeSessions: [],
+    storedSessions: storedSessions.map(session => ({
+      larkAppId: session.larkAppId,
+      chatId: session.chatId,
+      chatType: session.chatType,
+      scope: session.scope,
+      rootMessageId: session.rootMessageId,
+      ownerOpenId: session.ownerOpenId,
+      creatorOpenId: session.creatorOpenId,
+      lastCallerOpenId: session.lastCallerOpenId,
+      lastMessageAt: session.lastMessageAt,
+      createdAt: session.createdAt,
+    })),
+  });
+}
+
+function privateChatMenuEffectiveCliId(
+  larkAppId: string,
+  chat: BotMenuPrivateChat | undefined,
+): string | undefined {
+  const ds = findActivePrivateChatSession(larkAppId, chat);
+  const sessionCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
+  if (sessionCliId) return sessionCliId;
+  try {
+    return getBot(larkAppId).config.cliId;
+  } catch {
+    return undefined;
+  }
+}
+
+async function replyPrivateChatMenu(
+  larkAppId: string,
+  openId: string,
+  chat: BotMenuPrivateChat | undefined,
+  content: string,
+  msgType: 'text' | 'interactive' = 'text',
+): Promise<void> {
+  if (chat?.chatId && chat?.anchor) {
+    await sessionReply(chat.anchor, content, msgType, larkAppId);
+    return;
+  }
+  if (chat?.chatId) {
+    await sendMessage(larkAppId, chat.chatId, content, msgType);
+    return;
+  }
+  await sendUserMessageReceipt(larkAppId, openId, content, msgType);
+}
+
+async function executePrivateChatMenuCommand(
+  larkAppId: string,
+  input: BotMenuExecutionInput,
+): Promise<void> {
+  const ds = findActivePrivateChatSession(larkAppId, input.chat);
+  if (input.context === 'thread' && !ds) {
+    // The active session closed between target resolution and execution; do
+    // not fall through to a sessionless dispatch on its stale anchor.
+    await replyPrivateChatMenu(
+      larkAppId,
+      input.openId,
+      input.chat,
+      tr('daemon.cmd_requires_session', { cmd: input.command }, localeForBot(larkAppId)),
+    );
+    return;
+  }
+  const chatId = ds?.chatId ?? input.chat?.chatId;
+  const anchor = ds ? sessionAnchorId(ds) : input.chat?.anchor;
+  const scope = ds?.scope ?? input.chat?.scope ?? 'chat';
+  const syntheticMessageId = `bot-menu-${input.event.eventId ?? input.event.timestamp ?? Date.now()}`;
+  const message: LarkMessage = {
+    messageId: syntheticMessageId,
+    rootId: anchor ?? '',
+    ...(chatId ? { chatId } : {}),
+    chatType: 'p2p',
+    senderId: input.openId,
+    ...(input.unionId ? { senderUnionId: input.unionId } : {}),
+    senderType: 'user',
+    msgType: 'text',
+    content: input.command,
+    createTime: String(Date.now()),
+  };
+
+  if (chatId && anchor) {
+    const deps = commandDepsForInvocation({
+      context: input.context,
+      scope,
+      chatId,
+      anchor,
+      messageId: syntheticMessageId,
+      runtimeRoutingAnchor: ds?.runtimeRoutingAnchor,
+      senderIsBot: false,
+    });
+    await handleCommand(input.command, anchor, message, deps, larkAppId, undefined, {
+      botSender: false,
+      openId: input.openId,
+      trustUnionId: undefined,
+      trustAppId: undefined,
+    });
+    return;
+  }
+
+  // No known p2p chat yet (first menu click before any message): sessionless
+  // commands can still answer directly to the operator open_id; Feishu creates
+  // or reuses the p2p chat on send. Reuse the ordinary command handler with a
+  // direct sender so permission/side-effect behavior stays in one place.
+  const syntheticAnchor = `bot-menu-anchor-${input.event.eventId ?? input.event.eventKey}`;
+  message.rootId = syntheticAnchor;
+  const deps: CommandHandlerDeps = {
+    ...commandDeps,
+    invocationContext: input.context,
+    sessionReply: async (_rootId, content, msgType) => {
+      const receipt = await sendUserMessageReceipt(larkAppId, input.openId, content, msgType ?? 'text');
+      return receipt.messageId;
+    },
+  };
+  await handleCommand(input.command, syntheticAnchor, message, deps, larkAppId, undefined, {
+    botSender: false,
+    openId: input.openId,
+    trustUnionId: undefined,
+    trustAppId: undefined,
+  });
+}
+
+async function handlePrivateChatMenuClick(
+  event: BotMenuClickEvent,
+  larkAppId: string,
+): Promise<void> {
+  const runtime: BotMenuRuntime = {
+    locale: localeForBot(larkAppId),
+    resolveUnionId: async openId => (await resolveUnionIdFromOpenId(larkAppId, openId)) ?? undefined,
+    isTalkAllowed: (openId, unionId, chatId) =>
+      evaluateTalk(larkAppId, chatId, openId, undefined, unionId, 'p2p').allowed,
+    resolvePrivateChat: openId => resolvePrivateChatMenuTarget(larkAppId, openId),
+    effectiveCliId: chat => privateChatMenuEffectiveCliId(larkAppId, chat),
+    cliDisplayName: cliId => getCliDisplayName((cliId ?? 'claude-code') as CliId),
+    canRunCommand: (command, openId, unionId, chat) =>
+      humanCanRunDaemonCommand(larkAppId, chat?.chatId ?? '', openId, unionId, command, 'p2p'),
+    reply: ({ openId, chat, content, msgType }) =>
+      replyPrivateChatMenu(larkAppId, openId, chat, content, msgType),
+    execute: input => executePrivateChatMenuCommand(larkAppId, input),
+    warn: message => logger.warn(message),
+  };
+  await handleBotMenuClick(event, runtime);
 }
 
 /** The exact primary-Inbox checkpoint policy is shared by ordinary command
@@ -44797,6 +44987,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ensureChatDisbandedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] chat-disbanded event subscription check failed: ${err?.message ?? err}`);
       });
+      ensureBotMenuEventSubscribed(cfg.larkAppId).catch(err => {
+        logger.debug(`[${cfg.larkAppId}] bot-menu event subscription check failed: ${err?.message ?? err}`);
+      });
     }
 
     // 主动开工 — 场景①: the bot.added event can't be self-verified via API, and
@@ -45352,6 +45545,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           () => cardActionPluginGateway.dispatch(data, appId),
         );
       },
+      handleBotMenu: (event, appId) => withBotTurnAdmission(
+        appId,
+        () => handlePrivateChatMenuClick(event, appId),
+      ),
       handleSecretaryInput,
       handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
       handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
