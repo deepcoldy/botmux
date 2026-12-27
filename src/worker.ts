@@ -65109,13 +65109,16 @@ if(typeof ResizeObserver!=='undefined'){
         _following=true;
       }
       data=data.slice(_hh[0].length);
-      _trackBracketedPasteMode(data);
       // A tmux external resize can also rebase a live alternate screen.
       // Its capture already clears that screen. Reset would erase normal history.
       if(data.startsWith('\\x1b[?1049h')){
+        _trackBracketedPasteMode(data);
         term.write(data,_settleBottom);
         return;
       }
+      // RIS discards any incomplete escape sequence left from the old stream.
+      _modeScanTail='';
+      _trackBracketedPasteMode(data);
       // Queue the anchor read behind all earlier writes.
       term.write('',function(){
         _hy=_historyRow(term.buffer.normal.viewportY);
@@ -65127,7 +65130,9 @@ if(typeof ResizeObserver!=='undefined'){
       try{
         if(term.hasSelection&&term.hasSelection())term.clearSelection();
       }catch(_e){}
-      var resetData='\\x18\\x1bc'+data+( _bracketedPasteMode?'\x1b[?2004h':'');
+      var restoreSeq=_bracketedPasteMode?'\x1b[?2004h':'';
+      var resetData='\\x18\\x1bc'+data+restoreSeq;
+      if(restoreSeq)_trackBracketedPasteMode(restoreSeq);
       term.write(resetData,function(){
         if(!_following)term.scrollToLine(Math.min(_historyRow(term.buffer.normal.baseY),_hy+_ha));
         // xterm can retain a stale row height until the next paint. Use the

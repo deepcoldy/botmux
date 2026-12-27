@@ -611,6 +611,57 @@ setInterval(() => {}, 1_000);
     await page.close();
   }, 30_000);
 
+  it('clears stale CSI tail at RIS history boundaries and consumes restore tail', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket; pasteData: string[] };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      const paste = async () => {
+        w.pasteData = [];
+        w.term.paste('one\ntwo');
+        await wait(100);
+        return { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] };
+      };
+      w.term.onData(data => w.pasteData.push(data));
+
+      // An unfinished CSI prefix from before the snapshot must not combine
+      // with literal parameter text in the replacement payload.
+      send('\x1b[');
+      send('\x1b]1989;history;0\x07?2004h');
+      await flush();
+      const staleTail = await paste();
+
+      // The synthetic restore sequence completes a payload-ending CSI prefix.
+      send('\x1b[?2004h');
+      await flush();
+      send('\x1b]1989;history;0\x07OLD\x1b[');
+      await flush();
+      const restored = await paste();
+      send('?2004l');
+      await flush();
+      send('\x1b]1989;history;0\x07NEW');
+      await flush();
+      const afterLiteralText = await paste();
+      return { staleTail, restored, afterLiteralText };
+    });
+    expect(result.staleTail.mode).toBe(false);
+    expect(result.staleTail.bytes).toEqual(['one\rtwo']);
+    expect(result.restored.mode).toBe(true);
+    expect(result.restored.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    expect(result.afterLiteralText.mode).toBe(true);
+    expect(result.afterLiteralText.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    await page.close();
+  }, 30_000);
+
   it('history replacement resets buffer mode, presentation state and selection', async () => {
     const page = await browser!.newPage();
     await page.addInitScript(() => {
