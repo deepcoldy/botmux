@@ -108,7 +108,7 @@ describe('SyncErrorLogThrottle', () => {
     expect(throttle.recordSuccess()).toEqual({
       message: 'SQLITE_CANTOPEN',
       totalFailures: 3,
-      suppressedSinceLastEmit: 2,
+      suppressedRepeats: 2,
     });
     expect(throttle.recordSuccess()).toBeNull();
 
@@ -118,6 +118,50 @@ describe('SyncErrorLogThrottle', () => {
       message: 'SQLITE_CANTOPEN',
       suppressed: 0,
     });
+  });
+
+  it('keeps the episode suppression total after a window summary so recovery still logs', () => {
+    let clock = 0;
+    const throttle = new SyncErrorLogThrottle({ now: () => clock });
+    const err = new Error('unable to open database file');
+
+    throttle.record(err); // t=0 emit
+    clock += 2_000; throttle.record(err); // suppressed #1
+    clock += 4_000; throttle.record(err); // suppressed #2
+    clock += 56_000; throttle.record(err); // t=62 window summary resets the since-emit counter
+    clock += 60_000; throttle.record(err); // t=122: one attempt per capped window, no new folds
+
+    const summary = throttle.recordSuccess();
+    expect(summary).toEqual({
+      message: 'unable to open database file',
+      totalFailures: 5,
+      suppressedRepeats: 2,
+    });
+  });
+
+  it('emits one recovery info line after a long outage even when a window summary was emitted', () => {
+    let clock = 0;
+    const errorSink = vi.fn();
+    const infoSink = vi.fn();
+    const handlers = createTopicIndexSyncLogHandlers(
+      { error: errorSink, info: infoSink },
+      { now: () => clock, intervalMs: 60_000 },
+    );
+    const err = new Error('unable to open database file');
+
+    handlers.onError(err);
+    clock += 2_000; handlers.onError(err);
+    clock += 4_000; handlers.onError(err);
+    clock += 56_000; handlers.onError(err); // window summary
+    clock += 60_000; handlers.onError(err);
+    expect(errorSink).toHaveBeenCalledTimes(3);
+
+    clock += 1_000;
+    handlers.onSuccess();
+    expect(infoSink).toHaveBeenCalledTimes(1);
+    expect(infoSink).toHaveBeenLastCalledWith(
+      '[topic-index] sync recovered after 5 failures (suppressed 2 repeats)',
+    );
   });
 
   it('resets the window and emits immediately when the wall clock moves backwards', () => {

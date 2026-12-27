@@ -37,8 +37,8 @@ export interface SyncErrorRecoverySummary {
   message: string;
   /** Total consecutive failed syncs before recovery. */
   totalFailures: number;
-  /** Repeats suppressed after the most recent emitted error log. */
-  suppressedSinceLastEmit: number;
+  /** Identical repeats folded across the whole failure episode. */
+  suppressedRepeats: number;
 }
 
 export interface SyncErrorLogSink {
@@ -65,6 +65,7 @@ export class SyncErrorLogThrottle {
   private lastMessage: string | null = null;
   private lastEmitAt = Number.NEGATIVE_INFINITY;
   private suppressed = 0;
+  private suppressedEpisode = 0;
   private consecutiveFailures = 0;
   private readonly intervalMs: number;
   private readonly now: () => number;
@@ -91,6 +92,7 @@ export class SyncErrorLogThrottle {
 
     if (current - this.lastEmitAt < this.intervalMs) {
       this.suppressed += 1;
+      this.suppressedEpisode += 1;
       return { emit: false, message, suppressed: this.suppressed };
     }
 
@@ -105,7 +107,7 @@ export class SyncErrorLogThrottle {
     const summary: SyncErrorRecoverySummary = {
       message: this.lastMessage,
       totalFailures: this.consecutiveFailures,
-      suppressedSinceLastEmit: this.suppressed,
+      suppressedRepeats: this.suppressedEpisode,
     };
     this.reset();
     return summary;
@@ -115,6 +117,7 @@ export class SyncErrorLogThrottle {
     this.lastMessage = null;
     this.lastEmitAt = Number.NEGATIVE_INFINITY;
     this.suppressed = 0;
+    this.suppressedEpisode = 0;
     this.consecutiveFailures = 0;
   }
 }
@@ -132,9 +135,9 @@ export function createTopicIndexSyncLogHandlers(
     },
     onSuccess(): void {
       const recovered = throttle.recordSuccess();
-      if (recovered && recovered.suppressedSinceLastEmit > 0) {
+      if (recovered && recovered.suppressedRepeats > 0) {
         sink.info(
-          `[topic-index] sync recovered after ${recovered.totalFailures} failures (suppressed ${recovered.suppressedSinceLastEmit} repeats)`,
+          `[topic-index] sync recovered after ${recovered.totalFailures} failures (suppressed ${recovered.suppressedRepeats} repeats)`,
         );
       }
     },
