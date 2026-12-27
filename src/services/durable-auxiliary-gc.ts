@@ -131,6 +131,47 @@ function safeNonNegativeInt(value: unknown): number | undefined {
   return value;
 }
 
+function isNonNegativeFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function assertNonNegativeFiniteMs(value: unknown, name: string): number {
+  if (!isNonNegativeFinite(value)) {
+    throw new Error(`${name} must be a non-negative finite number`);
+  }
+  return value;
+}
+
+function assertPositiveFiniteMs(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number`);
+  }
+  return value;
+}
+
+function assertPositiveSafeInt(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function isPastDeadline(deadline: unknown, graceMs: unknown, now: unknown): boolean {
+  const ts = safeNonNegativeInt(deadline);
+  if (ts === undefined || !isNonNegativeFinite(graceMs) || !isNonNegativeFinite(now)) {
+    return false;
+  }
+  return now - ts >= graceMs;
+}
+
+function isElapsedAtLeast(timestamp: unknown, retentionMs: unknown, now: unknown): boolean {
+  const ts = safeNonNegativeInt(timestamp);
+  if (ts === undefined || !isNonNegativeFinite(retentionMs) || !isNonNegativeFinite(now)) {
+    return false;
+  }
+  return now - ts >= retentionMs;
+}
+
 /** Mirrors the bounded-text rules of the canonical record parsers. */
 function boundedText(value: unknown, maximum = 256): value is string {
   if (typeof value !== 'string') return false;
@@ -147,7 +188,7 @@ function validLiteralIp(value: unknown): boolean {
 }
 
 function corruptExpired(record: DurableAuxiliaryStateRecord, now: number, corruptRetentionMs: number): boolean {
-  return record.updatedAt + corruptRetentionMs <= now;
+  return isElapsedAtLeast(record.updatedAt, corruptRetentionMs, now);
 }
 
 /**
@@ -173,7 +214,7 @@ function terminalExpiry(record: DurableAuxiliaryStateRecord, now: number, graceM
     }
   }
   if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
-  return expiresAt + graceMs <= now;
+  return isPastDeadline(expiresAt, graceMs, now);
 }
 
 function peerExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
@@ -201,7 +242,7 @@ function peerExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: n
     }
   }
   if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
-  return expiresAt + graceMs <= now;
+  return isPastDeadline(expiresAt, graceMs, now);
 }
 
 function triggerSessionExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
@@ -234,7 +275,7 @@ function triggerSessionExpiry(record: DurableAuxiliaryStateRecord, now: number, 
     }
   }
   if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
-  return expiresAt + graceMs <= now;
+  return isPastDeadline(expiresAt, graceMs, now);
 }
 
 const DASHBOARD_TOKEN_HASH_RE = /^[A-Za-z0-9_-]{32,128}$/;
@@ -292,7 +333,7 @@ function dashboardTokExpiry(record: DurableAuxiliaryStateRecord, now: number, gr
   if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
   // Retain active sessions and revocation tombstones until expiresAt + grace so
   // peer replica freshness caches observe revocations reliably.
-  return expiresAt + graceMs <= now;
+  return isPastDeadline(expiresAt, graceMs, now);
 }
 
 /** Mirrors parseDurableDashboardSessionIndex in the durable dashboard session store. */
@@ -325,7 +366,7 @@ function dashboardSidExpiry(record: DurableAuxiliaryStateRecord, now: number, gr
     }
   }
   if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
-  return expiresAt + graceMs <= now;
+  return isPastDeadline(expiresAt, graceMs, now);
 }
 
 /**
@@ -371,17 +412,10 @@ function dashboardOutboxExpiry(
   if (parsed.status !== 'done') {
     return false;
   }
-  if (
-    !Number.isFinite(parsed.updatedAt)
-    || !Number.isSafeInteger(parsed.updatedAt)
-    || parsed.updatedAt < 0
-    || !Number.isFinite(now)
-    || !Number.isFinite(graceMs)
-    || graceMs < 0
-  ) {
+  if (safeNonNegativeInt(record.updatedAt) === undefined) {
     return false;
   }
-  return now - parsed.updatedAt >= graceMs;
+  return isElapsedAtLeast(parsed.updatedAt, graceMs, now);
 }
 
 function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
@@ -390,7 +424,7 @@ function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: numb
   if (!raw || raw.version !== 1 || raw.type !== 'botmux.webhook-idempotency' || expiresAt === undefined) {
     return corruptExpired(record, now, corruptMs);
   }
-  return expiresAt + graceMs <= now;
+  return isPastDeadline(expiresAt, graceMs, now);
 }
 
 function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
@@ -405,10 +439,10 @@ function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceM
     return corruptExpired(record, now, corruptMs);
   }
   // Never prune active credentials (including non-expiring tokens with expiresAt === null).
-  if (parsed.revokedAt !== null && parsed.revokedAt + graceMs <= now) {
+  if (parsed.revokedAt !== null && isPastDeadline(parsed.revokedAt, graceMs, now)) {
     return true;
   }
-  if (parsed.expiresAt !== null && parsed.expiresAt + graceMs <= now) {
+  if (parsed.expiresAt !== null && isPastDeadline(parsed.expiresAt, graceMs, now)) {
     return true;
   }
   return false;
@@ -426,10 +460,9 @@ function inboxAdmissionEvidenceExpiry(
   now: number,
   ttlMs: number,
 ): boolean {
-  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs < 0) return false;
   const parsed = parseDurableInboxAdmissionEvidence(record);
   if (!parsed) return false;
-  return now - record.updatedAt >= ttlMs && now - parsed.timestamp >= ttlMs;
+  return isElapsedAtLeast(record.updatedAt, ttlMs, now) && isElapsedAtLeast(parsed.timestamp, ttlMs, now);
 }
 
 function sessionControlEffectFenceExpiry(
@@ -437,10 +470,9 @@ function sessionControlEffectFenceExpiry(
   now: number,
   ttlMs: number,
 ): boolean {
-  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs < 0) return false;
   const parsed = parseDurableCloseEffectFence(record);
   if (!parsed) return false;
-  return now - record.updatedAt >= ttlMs && now - parsed.updatedAt >= ttlMs;
+  return isElapsedAtLeast(record.updatedAt, ttlMs, now) && isElapsedAtLeast(parsed.updatedAt, ttlMs, now);
 }
 
 export function createDefaultAuxiliaryGcNamespaces(options?: {
@@ -449,34 +481,22 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
   inboxAdmissionEvidenceRetentionMs?: number;
   sessionControlEffectFenceRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
-  const corruptRetentionMs = options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS;
-  const dashboardSessionOutboxRetentionMs = options?.dashboardSessionOutboxRetentionMs
-    ?? DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS;
-  const inboxAdmissionEvidenceRetentionMs = options?.inboxAdmissionEvidenceRetentionMs
-    ?? INBOX_ADMISSION_EVIDENCE_RETENTION_MS;
-  const sessionControlEffectFenceRetentionMs = options?.sessionControlEffectFenceRetentionMs
-    ?? SESSION_CONTROL_EFFECT_FENCE_RETENTION_MS;
-  if (
-    typeof dashboardSessionOutboxRetentionMs !== 'number'
-    || !Number.isFinite(dashboardSessionOutboxRetentionMs)
-    || dashboardSessionOutboxRetentionMs < 0
-  ) {
-    throw new Error('dashboardSessionOutboxRetentionMs must be a non-negative finite number');
-  }
-  if (
-    typeof inboxAdmissionEvidenceRetentionMs !== 'number'
-    || !Number.isFinite(inboxAdmissionEvidenceRetentionMs)
-    || inboxAdmissionEvidenceRetentionMs < 0
-  ) {
-    throw new Error('inboxAdmissionEvidenceRetentionMs must be a non-negative finite number');
-  }
-  if (
-    typeof sessionControlEffectFenceRetentionMs !== 'number'
-    || !Number.isFinite(sessionControlEffectFenceRetentionMs)
-    || sessionControlEffectFenceRetentionMs < 0
-  ) {
-    throw new Error('sessionControlEffectFenceRetentionMs must be a non-negative finite number');
-  }
+  const corruptRetentionMs = assertNonNegativeFiniteMs(
+    options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS,
+    'corruptRetentionMs',
+  );
+  const dashboardSessionOutboxRetentionMs = assertNonNegativeFiniteMs(
+    options?.dashboardSessionOutboxRetentionMs ?? DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS,
+    'dashboardSessionOutboxRetentionMs',
+  );
+  const inboxAdmissionEvidenceRetentionMs = assertNonNegativeFiniteMs(
+    options?.inboxAdmissionEvidenceRetentionMs ?? INBOX_ADMISSION_EVIDENCE_RETENTION_MS,
+    'inboxAdmissionEvidenceRetentionMs',
+  );
+  const sessionControlEffectFenceRetentionMs = assertNonNegativeFiniteMs(
+    options?.sessionControlEffectFenceRetentionMs ?? SESSION_CONTROL_EFFECT_FENCE_RETENTION_MS,
+    'sessionControlEffectFenceRetentionMs',
+  );
   return [
     {
       name: 'terminal-route',
@@ -551,20 +571,33 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       isExpired: (rec, now, policy) => inboxAdmissionEvidenceExpiry(rec, now, policy.retentionGraceMs),
       verifyDeletable: async ({ store, record, now }) => {
         if (typeof store.readInboxStatus !== 'function') return 'retain_unknown';
+        if (!isNonNegativeFinite(now)) return 'retain_unknown';
         const parsed = parseDurableInboxAdmissionEvidence(record);
         if (!parsed) return 'retain_unknown';
         const status = await store.readInboxStatus(parsed.eventId);
         if (!status) return 'retain_unknown';
         if (status.state !== 'completed') return 'retain_live';
+        if (status.completedAt !== undefined && safeNonNegativeInt(status.completedAt) === undefined) {
+          return 'retain_unknown';
+        }
+        if (status.updatedAt !== undefined && safeNonNegativeInt(status.updatedAt) === undefined) {
+          return 'retain_unknown';
+        }
+        const completedAt = safeNonNegativeInt(status.completedAt);
+        const updatedAt = safeNonNegativeInt(status.updatedAt);
+        if (completedAt === undefined && updatedAt === undefined) return 'retain_unknown';
         // Guard the exhaustClaim window between completeInboxClaim() and
         // readWorkerAccepted(): retain freshly completed rows for a bounded
-        // post-completion grace (capped by the configured retention TTL).
-        const terminalAt = status.completedAt ?? status.updatedAt;
+        // post-completion grace (capped by the configured retention TTL), using
+        // the latest valid timestamp when both completedAt and updatedAt exist.
+        const terminalAt = completedAt !== undefined && updatedAt !== undefined
+          ? Math.max(completedAt, updatedAt)
+          : (completedAt ?? updatedAt)!;
         const postCompletionGraceMs = Math.min(
           inboxAdmissionEvidenceRetentionMs,
           INBOX_ADMISSION_EVIDENCE_POST_COMPLETION_GRACE_MS,
         );
-        if (now - terminalAt < postCompletionGraceMs) return 'retain_live';
+        if (!isElapsedAtLeast(terminalAt, postCompletionGraceMs, now)) return 'retain_live';
         return 'allow';
       },
     },
@@ -573,19 +606,24 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       prefix: SESSION_CONTROL_EFFECT_FENCE_GC_PREFIX,
       retentionGraceMs: sessionControlEffectFenceRetentionMs,
       corruptRetentionMs,
+      isSupported: store => typeof store.readControlOperation === 'function',
       isExpired: (rec, now, policy) => sessionControlEffectFenceExpiry(rec, now, policy.retentionGraceMs),
       verifyDeletable: async ({ store, record, now }) => {
+        if (typeof store.readControlOperation !== 'function') return 'retain_unknown';
+        if (!isNonNegativeFinite(now)) return 'retain_unknown';
         const parsed = parseDurableCloseEffectFence(record);
         if (!parsed) return 'retain_unknown';
         const operation = await store.readControlOperation(parsed.operationId);
         if (!operation) return 'retain_unknown';
         if (operation.sessionKey !== parsed.sessionKey) return 'retain_unknown';
         if (operation.state !== 'completed') return 'retain_live';
+        const operationUpdatedAt = safeNonNegativeInt(operation.updatedAt);
+        if (operationUpdatedAt === undefined) return 'retain_unknown';
         const postCompletionGraceMs = Math.min(
           sessionControlEffectFenceRetentionMs,
           SESSION_CONTROL_EFFECT_FENCE_POST_COMPLETION_GRACE_MS,
         );
-        if (now - operation.updatedAt < postCompletionGraceMs) return 'retain_live';
+        if (!isElapsedAtLeast(operationUpdatedAt, postCompletionGraceMs, now)) return 'retain_live';
         return 'allow';
       },
     },
@@ -663,24 +701,41 @@ interface CursorNamespaceState {
 
 type CursorNamespaces = Record<string, CursorNamespaceState>;
 
-function parseCursorNamespaces(record: DurableAuxiliaryStateRecord | undefined): CursorNamespaces {
+const MAX_CURSOR_STATE_KEY_LENGTH = 1024;
+
+interface ParsedCursorState {
+  namespaces: CursorNamespaces;
+  nextNamespaceIndex: number;
+}
+
+function isValidCursorStateKey(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= MAX_CURSOR_STATE_KEY_LENGTH
+    && !/[\r\n\0]/.test(value);
+}
+
+function parseCursorState(record: DurableAuxiliaryStateRecord | undefined): ParsedCursorState {
   const root = asObject(record?.value);
   const rawNamespaces = asObject(root?.namespaces);
-  if (!root || root.version !== 1 || root.type !== DURABLE_AUXILIARY_GC_CURSOR_TYPE || !rawNamespaces) return {};
-  const result: CursorNamespaces = {};
+  if (!root || root.version !== 1 || root.type !== DURABLE_AUXILIARY_GC_CURSOR_TYPE || !rawNamespaces) {
+    return { namespaces: {}, nextNamespaceIndex: 0 };
+  }
+  const namespaces: CursorNamespaces = {};
   for (const [name, value] of Object.entries(rawNamespaces)) {
     const raw = asObject(value);
     if (!raw) continue;
     const afterStateKey = raw.afterStateKey;
     const nonWrapPasses = safeNonNegativeInt(raw.nonWrapPasses);
     if (
-      (afterStateKey === null || (typeof afterStateKey === 'string' && afterStateKey.length > 0))
+      (afterStateKey === null || isValidCursorStateKey(afterStateKey))
       && nonWrapPasses !== undefined
     ) {
-      result[name] = { afterStateKey, nonWrapPasses };
+      namespaces[name] = { afterStateKey, nonWrapPasses };
     }
   }
-  return result;
+  const nextNamespaceIndex = safeNonNegativeInt(root.nextNamespaceIndex) ?? 0;
+  return { namespaces, nextNamespaceIndex };
 }
 
 /**
@@ -706,17 +761,45 @@ export function createDurableAuxiliaryGc(input: {
   const ownerId = boundedOwnerId(input.ownerId);
   const now = input.now ?? Date.now;
   const namespaces = input.namespaces ?? createDefaultAuxiliaryGcNamespaces();
-  const gcLeaseDurationMs = input.gcLeaseDurationMs ?? DURABLE_AUXILIARY_GC_LEASE_DURATION_DEFAULT_MS;
-  const keyLeaseDurationMs = input.keyLeaseDurationMs ?? DURABLE_AUXILIARY_GC_KEY_LEASE_DURATION_DEFAULT_MS;
-  const defaultMaxDeletes = input.maxDeletesPerPass ?? DURABLE_AUXILIARY_GC_MAX_DELETES_DEFAULT;
-  const defaultPageLimit = input.pageLimit ?? DURABLE_AUXILIARY_GC_PAGE_LIMIT_DEFAULT;
-  const defaultMaxPages = input.maxPagesPerNamespace ?? DURABLE_AUXILIARY_GC_MAX_PAGES_PER_NS_DEFAULT;
+  const gcLeaseDurationMs = assertPositiveFiniteMs(
+    input.gcLeaseDurationMs ?? DURABLE_AUXILIARY_GC_LEASE_DURATION_DEFAULT_MS,
+    'gcLeaseDurationMs',
+  );
+  const keyLeaseDurationMs = assertPositiveFiniteMs(
+    input.keyLeaseDurationMs ?? DURABLE_AUXILIARY_GC_KEY_LEASE_DURATION_DEFAULT_MS,
+    'keyLeaseDurationMs',
+  );
+  const defaultMaxDeletes = assertPositiveSafeInt(
+    input.maxDeletesPerPass ?? DURABLE_AUXILIARY_GC_MAX_DELETES_DEFAULT,
+    'maxDeletesPerPass',
+  );
+  const defaultPageLimit = assertPositiveSafeInt(
+    input.pageLimit ?? DURABLE_AUXILIARY_GC_PAGE_LIMIT_DEFAULT,
+    'pageLimit',
+  );
+  const defaultMaxPages = assertPositiveSafeInt(
+    input.maxPagesPerNamespace ?? DURABLE_AUXILIARY_GC_MAX_PAGES_PER_NS_DEFAULT,
+    'maxPagesPerNamespace',
+  );
 
   async function sweepOnce(options?: {
     maxDeletesPerPass?: number;
     pageLimit?: number;
     maxPagesPerNamespace?: number;
   }): Promise<DurableAuxiliaryGcSweepResult> {
+    const maxDeletesPerPass = assertPositiveSafeInt(
+      options?.maxDeletesPerPass ?? defaultMaxDeletes,
+      'maxDeletesPerPass',
+    );
+    const pageLimit = assertPositiveSafeInt(
+      options?.pageLimit ?? defaultPageLimit,
+      'pageLimit',
+    );
+    const maxPagesPerNamespace = assertPositiveSafeInt(
+      options?.maxPagesPerNamespace ?? defaultMaxPages,
+      'maxPagesPerNamespace',
+    );
+
     const deleteAuxiliaryState = (input.store as DurableCoordinationStore & {
       deleteAuxiliaryState?: DeleteAuxiliaryStateFn;
     }).deleteAuxiliaryState;
@@ -724,6 +807,7 @@ export function createDurableAuxiliaryGc(input: {
       return unsupportedResult();
     }
 
+    const initialLocalSample = now();
     const gcLeaseAcquisition = await input.store.acquireSessionLease({
       sessionKey: DURABLE_AUXILIARY_GC_LEASE_KEY,
       ownerId,
@@ -733,31 +817,90 @@ export function createDurableAuxiliaryGc(input: {
       return occupiedResult();
     }
     let activeGcLease: SessionLease = gcLeaseAcquisition.lease;
+    let leaseLocalAnchor = isNonNegativeFinite(initialLocalSample) ? initialLocalSample : Number.NaN;
+    let leaseStoreAnchor = safeNonNegativeInt(activeGcLease.leaseUntil) !== undefined
+      ? activeGcLease.leaseUntil - gcLeaseDurationMs
+      : Number.NaN;
     let gcLeaseLost = false;
+    const halfGcLeaseMs = Math.max(1, Math.floor(gcLeaseDurationMs / 2));
 
     /**
      * Renew the cluster lease (also a liveness/fencing check at blocking
-     * boundaries). A stale result means another owner took over; the caller
-     * must stop processing and must not checkpoint cursors.
+     * boundaries). Triggers conservatively on local clock rollback, elapsed
+     * local time >= half lease (protecting against slow local clocks), or
+     * leaseUntil deadline proximity. A stale result means another owner took
+     * over; the caller must stop processing and must not checkpoint cursors.
      */
     async function ensureGcLease(): Promise<boolean> {
-      const renewAt = activeGcLease.leaseUntil - Math.max(1, Math.floor(gcLeaseDurationMs / 2));
-      if (now() < renewAt) return true;
-      const renewal = await input.store.renewSessionLease({
-        lease: activeGcLease,
-        leaseDurationMs: gcLeaseDurationMs,
-      });
+      if (gcLeaseLost) return false;
+      const localNow = now();
+      const localClockValid = isNonNegativeFinite(localNow) && isNonNegativeFinite(leaseLocalAnchor);
+      const needsRenew =
+        !localClockValid
+        || localNow < leaseLocalAnchor
+        || localNow - leaseLocalAnchor >= halfGcLeaseMs
+        || localNow >= activeGcLease.leaseUntil - halfGcLeaseMs;
+      if (!needsRenew) return true;
+      const renewStartedAt = localNow;
+      let renewal;
+      try {
+        renewal = await input.store.renewSessionLease({
+          lease: activeGcLease,
+          leaseDurationMs: gcLeaseDurationMs,
+        });
+      } catch (renewError) {
+        input.onWarn?.(`gc cluster lease renewal failed: ${renewError instanceof Error ? renewError.message : String(renewError)}`);
+        gcLeaseLost = true;
+        return false;
+      }
       if (renewal.kind !== 'applied') {
         gcLeaseLost = true;
         return false;
       }
       activeGcLease = renewal.lease;
+      leaseLocalAnchor = isNonNegativeFinite(renewStartedAt) ? renewStartedAt : Number.NaN;
+      leaseStoreAnchor = safeNonNegativeInt(activeGcLease.leaseUntil) !== undefined
+        ? activeGcLease.leaseUntil - gcLeaseDurationMs
+        : Number.NaN;
       return true;
     }
 
-    const maxDeletesPerPass = Math.max(1, options?.maxDeletesPerPass ?? defaultMaxDeletes);
-    const pageLimit = Math.max(1, options?.pageLimit ?? defaultPageLimit);
-    const maxPagesPerNamespace = Math.max(1, options?.maxPagesPerNamespace ?? defaultMaxPages);
+    /**
+     * Resolve a store-authoritative timestamp for expiry checks.
+     * - When the store exposes `readStoreTime()`, use it exclusively and fail
+     *   closed (`undefined`) on errors or invalid values.
+     * - For legacy providers without `readStoreTime()`, clamp local time to
+     *   the store-anchored lease lower bound so a fast local clock can never
+     *   delete live or grace-protected rows early.
+     */
+    let warnedInvalidStoreTime = false;
+    async function resolveAuthoritativeNow(): Promise<number | undefined> {
+      if (typeof input.store.readStoreTime === 'function') {
+        try {
+          const storeNow = await input.store.readStoreTime();
+          const validStoreNow = safeNonNegativeInt(storeNow);
+          if (validStoreNow !== undefined) return validStoreNow;
+          if (!warnedInvalidStoreTime) {
+            warnedInvalidStoreTime = true;
+            input.onWarn?.(`gc readStoreTime returned invalid timestamp: ${String(storeNow)}`);
+          }
+          return undefined;
+        } catch (clockError) {
+          if (!warnedInvalidStoreTime) {
+            warnedInvalidStoreTime = true;
+            input.onWarn?.(`gc readStoreTime failed: ${clockError instanceof Error ? clockError.message : String(clockError)}`);
+          }
+          return undefined;
+        }
+      }
+      const localNow = now();
+      if (!isNonNegativeFinite(localNow) || !isNonNegativeFinite(leaseLocalAnchor) || !isNonNegativeFinite(leaseStoreAnchor)) {
+        return undefined;
+      }
+      const storeAnchoredNow = leaseStoreAnchor + Math.max(0, localNow - leaseLocalAnchor);
+      if (!isNonNegativeFinite(storeAnchoredNow)) return undefined;
+      return Math.min(localNow, storeAnchoredNow);
+    }
 
     const byNamespace: Record<string, DurableAuxiliaryGcNamespaceStats> = {};
     let totalScanned = 0;
@@ -769,19 +912,29 @@ export function createDurableAuxiliaryGc(input: {
 
     let cursorRevision: number | null = null;
     let persistedCursorNamespaces: CursorNamespaces = {};
+    let persistedNextNamespaceIndex = 0;
     const pendingCursorUpdates = new Map<string, CursorNamespaceState>();
+    let pendingNextNamespaceIndex: number | undefined;
 
     /**
      * Checkpoint through the active cluster lease itself. Provider-side
      * owner+epoch validation fences stale owners; a current owner gets a
      * bounded CAS retry after reading the latest cursor revision.
      */
-    async function checkpointCursor(namespaceName: string, state: CursorNamespaceState): Promise<void> {
-      pendingCursorUpdates.set(namespaceName, state);
+    async function checkpointCursor(
+      namespaceName: string | undefined,
+      state: CursorNamespaceState | undefined,
+      nextNamespaceIndex: number,
+    ): Promise<void> {
+      if (namespaceName !== undefined && state !== undefined) {
+        pendingCursorUpdates.set(namespaceName, state);
+      }
+      pendingNextNamespaceIndex = nextNamespaceIndex;
       for (let attempt = 0; attempt < 3; attempt += 1) {
         if (!(await ensureGcLease())) return;
         const candidateNamespaces: CursorNamespaces = { ...persistedCursorNamespaces };
         for (const [name, update] of pendingCursorUpdates) candidateNamespaces[name] = update;
+        const candidateNextNamespaceIndex = pendingNextNamespaceIndex ?? persistedNextNamespaceIndex;
         const written = await input.store.writeAuxiliaryState({
           lease: activeGcLease,
           expectedRevision: cursorRevision,
@@ -789,12 +942,15 @@ export function createDurableAuxiliaryGc(input: {
             version: 1,
             type: DURABLE_AUXILIARY_GC_CURSOR_TYPE,
             namespaces: candidateNamespaces,
+            ...(candidateNextNamespaceIndex > 0 ? { nextNamespaceIndex: candidateNextNamespaceIndex } : {}),
           } as unknown as DurableJson,
         });
         if (written.kind === 'written') {
           cursorRevision = written.record.revision;
           persistedCursorNamespaces = candidateNamespaces;
+          persistedNextNamespaceIndex = candidateNextNamespaceIndex;
           pendingCursorUpdates.clear();
+          pendingNextNamespaceIndex = undefined;
           return;
         }
         if (written.kind === 'stale_lease' || written.kind === 'fenced') {
@@ -803,19 +959,30 @@ export function createDurableAuxiliaryGc(input: {
         }
         const latest = await input.store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
         cursorRevision = latest?.revision ?? null;
-        persistedCursorNamespaces = parseCursorNamespaces(latest);
+        const parsedLatest = parseCursorState(latest);
+        persistedCursorNamespaces = parsedLatest.namespaces;
+        persistedNextNamespaceIndex = parsedLatest.nextNamespaceIndex;
       }
-      throw new Error(`auxiliary GC cursor ${namespaceName} conflicted after 3 checkpoint attempts`);
+      throw new Error(`auxiliary GC cursor ${namespaceName ?? 'rotation'} conflicted after 3 checkpoint attempts`);
     }
 
     try {
       const initialCursor = await input.store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
       cursorRevision = initialCursor?.revision ?? null;
-      persistedCursorNamespaces = parseCursorNamespaces(initialCursor);
+      const parsedInitialCursor = parseCursorState(initialCursor);
+      persistedCursorNamespaces = parsedInitialCursor.namespaces;
+      persistedNextNamespaceIndex = parsedInitialCursor.nextNamespaceIndex;
 
-      for (let nsIdx = 0; nsIdx < namespaces.length && remainingBudget > 0 && !gcLeaseLost; nsIdx += 1) {
+      const startNsIdx = namespaces.length > 0 && persistedNextNamespaceIndex < namespaces.length
+        ? persistedNextNamespaceIndex
+        : 0;
+      let visitedNamespaces = 0;
+
+      for (let offset = 0; offset < namespaces.length && remainingBudget > 0 && !gcLeaseLost; offset += 1) {
+        const nsIdx = (startNsIdx + offset) % namespaces.length;
         const ns = namespaces[nsIdx]!;
-        const remainingNamespaces = namespaces.length - nsIdx;
+        const remainingNamespaces = namespaces.length - offset;
+        visitedNamespaces = offset + 1;
         // Fair share per namespace so one noisy namespace cannot starve others;
         // unused budget automatically rolls forward to subsequent namespaces.
         const nsBudget = Math.max(1, Math.ceil(remainingBudget / remainingNamespaces));
@@ -832,11 +999,16 @@ export function createDurableAuxiliaryGc(input: {
         }
 
         let nsAttempted = 0;
-        // Resume from this namespace's persisted high-water mark. Checkpoint
-        // CAS uses the single cursor row's revision, fenced by the GC lease.
+        // Resume from this namespace's persisted high-water mark, ignoring any
+        // corrupted cross-prefix cursor so a bad checkpoint cannot skip the namespace.
         const cursor = persistedCursorNamespaces[ns.name];
-        let pageAfter: string | undefined = cursor?.afterStateKey ?? undefined;
-        const nonWrapPassesAtStart = cursor?.nonWrapPasses ?? 0;
+        const validCursorKey = cursor?.afterStateKey !== null
+          && cursor?.afterStateKey !== undefined
+          && cursor.afterStateKey.startsWith(ns.prefix)
+          ? cursor.afterStateKey
+          : undefined;
+        let pageAfter: string | undefined = validCursorKey;
+        const nonWrapPassesAtStart = validCursorKey !== undefined ? (cursor?.nonWrapPasses ?? 0) : 0;
         let lastHandledKey: string | undefined;
         let budgetInterrupted = false;
         let reachedEnd = false;
@@ -858,7 +1030,8 @@ export function createDurableAuxiliaryGc(input: {
           // touching the returned page so a stale owner never processes work.
           if (!(await ensureGcLease())) break;
 
-          const checkNow = now();
+          const checkNow = await resolveAuthoritativeNow();
+          if (!(await ensureGcLease())) break;
 
           for (const rec of res.records) {
             if (!rec.stateKey.startsWith(ns.prefix)) continue;
@@ -866,7 +1039,7 @@ export function createDurableAuxiliaryGc(input: {
             stats.scanned += 1;
             totalScanned += 1;
 
-            if (!ns.isExpired(rec, checkNow, ns)) {
+            if (checkNow === undefined || !ns.isExpired(rec, checkNow, ns)) {
               stats.skippedLive += 1;
               totalSkippedLive += 1;
               lastHandledKey = rec.stateKey;
@@ -882,6 +1055,7 @@ export function createDurableAuxiliaryGc(input: {
             nsAttempted += 1;
             remainingBudget -= 1;
 
+            const keyLeaseLocalSample = now();
             const keyLease = await input.store.acquireSessionLease({
               sessionKey: rec.stateKey,
               ownerId,
@@ -893,6 +1067,35 @@ export function createDurableAuxiliaryGc(input: {
               lastHandledKey = rec.stateKey;
               continue;
             }
+            let activeKeyLease: SessionLease = keyLease.lease;
+            let keyLeaseLocalAnchor = isNonNegativeFinite(keyLeaseLocalSample) ? keyLeaseLocalSample : Number.NaN;
+            const halfKeyLeaseMs = Math.max(1, Math.floor(keyLeaseDurationMs / 2));
+
+            const ensureKeyLease = async (): Promise<boolean> => {
+              const localNow = now();
+              const localClockValid = isNonNegativeFinite(localNow) && isNonNegativeFinite(keyLeaseLocalAnchor);
+              const needsRenew =
+                !localClockValid
+                || localNow < keyLeaseLocalAnchor
+                || localNow - keyLeaseLocalAnchor >= halfKeyLeaseMs
+                || localNow >= activeKeyLease.leaseUntil - halfKeyLeaseMs;
+              if (!needsRenew) return true;
+              const renewStartedAt = localNow;
+              try {
+                const renewal = await input.store.renewSessionLease({
+                  lease: activeKeyLease,
+                  leaseDurationMs: keyLeaseDurationMs,
+                });
+                if (renewal.kind !== 'applied') return false;
+                activeKeyLease = renewal.lease;
+                keyLeaseLocalAnchor = isNonNegativeFinite(renewStartedAt) ? renewStartedAt : Number.NaN;
+                return true;
+              } catch (renewError) {
+                input.onWarn?.(`gc key lease renewal failed for ${rec.stateKey}: ${renewError instanceof Error ? renewError.message : String(renewError)}`);
+                return false;
+              }
+            };
+
             try {
               if (!(await ensureGcLease())) break;
               const latest = await input.store.readAuxiliaryState(rec.stateKey);
@@ -903,17 +1106,24 @@ export function createDurableAuxiliaryGc(input: {
                 lastHandledKey = rec.stateKey;
                 continue;
               }
-              if (latest.revision !== rec.revision || !ns.isExpired(latest, now(), ns)) {
+              if (!(await ensureKeyLease())) {
                 stats.skippedConflict += 1;
                 totalSkippedConflict += 1;
                 lastHandledKey = rec.stateKey;
                 continue;
               }
+              const recheckNow = await resolveAuthoritativeNow();
               if (!(await ensureGcLease())) break;
+              if (recheckNow === undefined || latest.revision !== rec.revision || !ns.isExpired(latest, recheckNow, ns)) {
+                stats.skippedConflict += 1;
+                totalSkippedConflict += 1;
+                lastHandledKey = rec.stateKey;
+                continue;
+              }
               if (ns.verifyDeletable) {
                 let verdict: 'allow' | 'retain_live' | 'retain_unknown';
                 try {
-                  verdict = await ns.verifyDeletable({ store: input.store, record: latest, now: now() });
+                  verdict = await ns.verifyDeletable({ store: input.store, record: latest, now: recheckNow });
                 } catch (verifyError) {
                   input.onWarn?.(`gc verifyDeletable failed for ${latest.stateKey}: ${verifyError instanceof Error ? verifyError.message : String(verifyError)}`);
                   verdict = 'retain_unknown';
@@ -927,6 +1137,12 @@ export function createDurableAuxiliaryGc(input: {
                     stats.skippedConflict += 1;
                     totalSkippedConflict += 1;
                   }
+                  lastHandledKey = rec.stateKey;
+                  continue;
+                }
+                if (!(await ensureKeyLease())) {
+                  stats.skippedConflict += 1;
+                  totalSkippedConflict += 1;
                   lastHandledKey = rec.stateKey;
                   continue;
                 }
@@ -945,11 +1161,17 @@ export function createDurableAuxiliaryGc(input: {
                   continue;
                 }
                 if (!(await ensureGcLease())) break;
+                if (!(await ensureKeyLease())) {
+                  stats.skippedConflict += 1;
+                  totalSkippedConflict += 1;
+                  lastHandledKey = rec.stateKey;
+                  continue;
+                }
               }
               let delRes: { kind: string };
               try {
                 delRes = await deleteAuxiliaryState.call(input.store, {
-                  lease: keyLease.lease,
+                  lease: activeKeyLease,
                   expectedRevision: latest.revision,
                 });
               } catch (deleteError) {
@@ -968,13 +1190,18 @@ export function createDurableAuxiliaryGc(input: {
               }
               lastHandledKey = rec.stateKey;
             } finally {
-              await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
+              await input.store.releaseSessionLease(activeKeyLease).catch(() => undefined);
             }
           }
 
           if (gcLeaseLost || budgetInterrupted) break;
 
-          if (!res.nextStateKey || (pageAfter !== undefined && res.nextStateKey <= pageAfter)) {
+          if (
+            !res.nextStateKey
+            || !isValidCursorStateKey(res.nextStateKey)
+            || !res.nextStateKey.startsWith(ns.prefix)
+            || (pageAfter !== undefined && res.nextStateKey <= pageAfter)
+          ) {
             reachedEnd = true;
             break;
           }
@@ -982,9 +1209,11 @@ export function createDurableAuxiliaryGc(input: {
         }
 
         // Never checkpoint after losing the cluster lease. Otherwise persist
-        // the last handled high-water mark, with a guaranteed periodic wrap so
-        // transient failures behind the cursor are retried even under a
-        // continually appended tail. The write itself is cluster-lease fenced.
+        // the high-water mark, with a guaranteed periodic wrap so transient
+        // failures behind the cursor are retried even under a continually
+        // appended tail. When exiting cleanly at maxPagesPerNamespace (not
+        // budgetInterrupted), keep the lexicographically greater of pageAfter
+        // and lastHandledKey so an empty/filtered page cannot regress progress.
         if (!gcLeaseLost) {
           let exitCursor: string | null;
           let nonWrapPasses: number;
@@ -993,14 +1222,30 @@ export function createDurableAuxiliaryGc(input: {
             nonWrapPasses = 0;
           } else {
             nonWrapPasses = nonWrapPassesAtStart + 1;
-            exitCursor = lastHandledKey ?? pageAfter ?? null;
+            if (budgetInterrupted) {
+              exitCursor = lastHandledKey ?? pageAfter ?? null;
+            } else if (pageAfter !== undefined && lastHandledKey !== undefined) {
+              exitCursor = pageAfter >= lastHandledKey ? pageAfter : lastHandledKey;
+            } else {
+              exitCursor = pageAfter ?? lastHandledKey ?? null;
+            }
             if (nonWrapPasses >= DURABLE_AUXILIARY_GC_MAX_ADVANCING_PASSES) {
               exitCursor = null;
               nonWrapPasses = 0;
             }
           }
-          await checkpointCursor(ns.name, { afterStateKey: exitCursor, nonWrapPasses });
+          const exhaustedMidCycle = remainingBudget <= 0 && offset + 1 < namespaces.length;
+          const nextNamespaceIndex = offset + 1 === namespaces.length
+            ? 0
+            : exhaustedMidCycle
+              ? (nsIdx + 1) % namespaces.length
+              : persistedNextNamespaceIndex;
+          await checkpointCursor(ns.name, { afterStateKey: exitCursor, nonWrapPasses }, nextNamespaceIndex);
         }
+      }
+
+      if (!gcLeaseLost && visitedNamespaces === namespaces.length && persistedNextNamespaceIndex !== 0) {
+        await checkpointCursor(undefined, undefined, 0);
       }
 
       return {
@@ -1043,9 +1288,21 @@ export function startDurableAuxiliaryGcRuntime(input: {
   onWarn?: (message: string) => void;
   stopDrainMs?: number;
 }): DurableAuxiliaryGcRuntime {
-  const intervalMs = Math.max(1_000, input.intervalMs ?? DURABLE_AUXILIARY_GC_INTERVAL_DEFAULT_MS);
-  const initialDelayMs = Math.max(0, input.initialDelayMs ?? DURABLE_AUXILIARY_GC_INITIAL_DELAY_DEFAULT_MS);
-  const stopDrainMs = Math.max(0, input.stopDrainMs ?? DURABLE_AUXILIARY_GC_STOP_DRAIN_MS);
+  const intervalMs = Math.max(
+    1_000,
+    assertPositiveFiniteMs(
+      input.intervalMs ?? DURABLE_AUXILIARY_GC_INTERVAL_DEFAULT_MS,
+      'intervalMs',
+    ),
+  );
+  const initialDelayMs = assertNonNegativeFiniteMs(
+    input.initialDelayMs ?? DURABLE_AUXILIARY_GC_INITIAL_DELAY_DEFAULT_MS,
+    'initialDelayMs',
+  );
+  const stopDrainMs = assertNonNegativeFiniteMs(
+    input.stopDrainMs ?? DURABLE_AUXILIARY_GC_STOP_DRAIN_MS,
+    'stopDrainMs',
+  );
   const gc = createDurableAuxiliaryGc({
     store: input.store,
     ownerId: input.ownerId,
@@ -1100,13 +1357,15 @@ export function startDurableAuxiliaryGcRuntime(input: {
       if (!inFlight) return;
       // Bounded drain: let a sweep already in progress finish (its own error
       // handling never rejects), but do not block shutdown indefinitely.
+      let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         inFlight.then(() => undefined, () => undefined),
         new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, stopDrainMs);
+          timer = setTimeout(resolve, stopDrainMs);
           timer.unref?.();
         }),
       ]);
+      if (timer) clearTimeout(timer);
     },
   };
 }
