@@ -24,6 +24,10 @@ import {
   terminalDisconnectBanner,
 } from '../src/dashboard/web/agent-workbench-pane-reconnect.js';
 import { ui } from '../src/dashboard/web/ui.js';
+import {
+  terminalStatusHtml,
+  type TerminalStatusKind,
+} from '../src/core/terminal-status-page.js';
 
 const NOW = 1_900_000_001_000;
 const LOCATION = { protocol: 'https:', origin: 'https://board.example', hostname: 'board.example' };
@@ -80,6 +84,25 @@ function makeApi(initialControl: TerminalControlState = { mode: 'readonly', owne
   return { api, takeoverCalls, releaseCalls };
 }
 
+function makeTerminalStatusPageDocument(kind: TerminalStatusKind): Document {
+  const html = terminalStatusHtml(kind);
+  const marker = html.match(/<body data-botmux-terminal-status="([^"]+)"/)?.[1] ?? null;
+  // marker 是 worker HTML 与工作台读取器之间的 wire contract，可以钉精确协议值。
+  expect(marker).toBe(kind);
+  return {
+    body: {
+      getAttribute: (name: string) => (name === 'data-botmux-terminal-status' ? marker : null),
+    },
+    getElementById: () => null,
+  } as unknown as Document;
+}
+
+function makeTerminalStatusPageFrame(kind: TerminalStatusKind): HTMLIFrameElement {
+  return {
+    contentWindow: { document: makeTerminalStatusPageDocument(kind) },
+  } as unknown as HTMLIFrameElement;
+}
+
 describe('agent-workbench-pane-reconnect 纯行为逻辑', () => {
   it('状态归一化与 postMessage 状态解析', () => {
     expect(normalizeTerminalConnectionState('connected')).toBe('connected');
@@ -133,6 +156,14 @@ describe('agent-workbench-pane-reconnect 纯行为逻辑', () => {
       get contentWindow() { throw new Error('SecurityError'); },
     } as unknown as HTMLIFrameElement;
     expect(readTerminalDomConnectionStatus(crossOrigin)).toBe('unknown');
+  });
+
+  it('识别真实服务端状态页 marker：终态转为 error，starting 保持 unknown', () => {
+    const terminalKinds = ['closed', 'not-found', 'forbidden', 'unavailable', 'suspended'] as const;
+    for (const kind of terminalKinds) {
+      expect(readTerminalDomConnectionStatus(makeTerminalStatusPageFrame(kind))).toBe('error');
+    }
+    expect(readTerminalDomConnectionStatus(makeTerminalStatusPageFrame('starting'))).toBe('unknown');
   });
 
   it('连接观测状态机：首屏防抖、连上后即刻感知、重连升级与恢复自动收起', () => {
@@ -208,25 +239,26 @@ describe('agent-workbench-pane-reconnect 纯行为逻辑', () => {
     expect(terminalConnectionWatchReducer(disconnected, { type: 'poll', status: 'disconnected' })).toBe(disconnected);
   });
 
-  it('断线文案与 CSS 变量映射随状态与中英文 locale 切换', () => {
+  it('断线提示模型随状态与中英文 locale 切换', () => {
     const zhReconnecting = terminalDisconnectBanner('reconnecting', 'zh');
     expect(zhReconnecting.colorVar).toBe('var(--warning)');
-    expect(zhReconnecting.actionLabel).toBe('重连终端');
-    expect(zhReconnecting.message).toContain('重连');
+    expect(zhReconnecting.actionLabel.trim()).not.toBe('');
+    expect(zhReconnecting.message.trim()).not.toBe('');
 
     const enReconnecting = terminalDisconnectBanner('reconnecting', 'en');
     expect(enReconnecting.colorVar).toBe('var(--warning)');
-    expect(enReconnecting.actionLabel).toBe('Reconnect');
-    expect(enReconnecting.message.toLowerCase()).toContain('reconnect');
+    expect(enReconnecting.actionLabel).not.toBe(zhReconnecting.actionLabel);
+    expect(enReconnecting.message).not.toBe(zhReconnecting.message);
 
     const zhDisconnected = terminalDisconnectBanner('disconnected', 'zh');
     expect(zhDisconnected.colorVar).toBe('var(--danger)');
-    expect(zhDisconnected.actionLabel).toBe('重连终端');
+    expect(zhDisconnected.actionLabel).toBe(zhReconnecting.actionLabel);
+    expect(zhDisconnected.message).not.toBe(zhReconnecting.message);
 
     const enError = terminalDisconnectBanner('error', 'en-US');
     expect(enError.colorVar).toBe('var(--danger)');
-    expect(enError.actionLabel).toBe('Reconnect');
-    expect(enError.message.toLowerCase()).toContain('error');
+    expect(enError.actionLabel).toBe(enReconnecting.actionLabel);
+    expect(enError.message).not.toBe(enReconnecting.message);
   });
 
   it('reconnect nonce 递增、iframe key 构造与严格 origin 的显式重连消息', () => {
@@ -258,13 +290,13 @@ describe('agent-workbench-pane-reconnect 纯行为逻辑', () => {
   });
 });
 
-describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => {
+describe('TerminalPane 断线感知提示与原地一键重连', () => {
   let previousWindow: unknown;
   let previousDocument: unknown;
   let originalLocale: 'zh' | 'en';
   let messageListeners: Array<(event: { data?: unknown; source?: unknown }) => void>;
 
-  function installDesktopEnv(): {
+  function installPaneEnv(touch = false): {
     post(data: unknown, source: unknown): void;
   } {
     messageListeners = [];
@@ -276,8 +308,8 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
         setItem: (k: string, v: string) => { storage.set(k, v); },
         removeItem: (k: string) => { storage.delete(k); },
       },
-      matchMedia: () => ({
-        matches: false,
+      matchMedia: (query: string) => ({
+        matches: touch && query === '(hover: none)',
         addEventListener: () => {},
         removeEventListener: () => {},
       }),
@@ -307,7 +339,7 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
     previousDocument = (globalThis as Record<string, unknown>).document;
     originalLocale = ui.locale;
     workbenchAppearance.reset();
-    installDesktopEnv();
+    installPaneEnv();
     ui.setLocale('zh');
   });
 
@@ -330,14 +362,13 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
       node.type === 'button' && node.props.className === 'wb-terminal-reconnect-btn')[0] ?? null;
   }
 
-  function findModeChipText(renderer: TestRenderer.ReactTestRenderer): string {
-    const chip = renderer.root.find(node =>
+  function findModeChip(renderer: TestRenderer.ReactTestRenderer): TestRenderer.ReactTestInstance {
+    return renderer.root.find(node =>
       typeof node.props.className === 'string' && node.props.className.startsWith('wb-mode-chip'));
-    return textOf(chip);
   }
 
   it('postMessage 上报 reconnecting / disconnected / error 时展示非遮挡顶条，忽略冒充来源，恢复 connected 自动收起', async () => {
-    const env = installDesktopEnv();
+    const env = installPaneEnv();
     const { api } = makeApi();
     const frameWindow = { postMessage: vi.fn() };
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -377,7 +408,9 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
     expect(reconnectingBar).not.toBeNull();
     expect(reconnectingBar!.props['data-connection-status']).toBe('reconnecting');
     expect(reconnectingBar!.props.style.color).toBe('var(--warning)');
-    expect(textOf(findReconnectButton(renderer)!)).toBe('重连终端');
+    expect(findReconnectButton(renderer)).not.toBeNull();
+    const zhActionLabel = textOf(findReconnectButton(renderer)!);
+    expect(zhActionLabel.trim()).not.toBe('');
     expect(renderer.root.findAllByType('iframe')).toHaveLength(1);
 
     // 2. disconnected -> danger 顶条
@@ -395,11 +428,12 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
     const errorBar = findDisconnectBar(renderer);
     expect(errorBar!.props['data-connection-status']).toBe('error');
     expect(errorBar!.props.style.color).toBe('var(--danger)');
+    const zhErrorText = textOf(errorBar!);
 
-    // 4. 切到英文 locale -> 顶条与按钮即时切换为英文
+    // 4. 切到英文 locale -> 顶条与按钮即时切换语言（只断言变化，不钉具体措辞）
     await act(async () => { ui.setLocale('en'); });
-    expect(textOf(findReconnectButton(renderer)!)).toBe('Reconnect');
-    expect(textOf(findDisconnectBar(renderer)!).toLowerCase()).toContain('error');
+    expect(textOf(findReconnectButton(renderer)!)).not.toBe(zhActionLabel);
+    expect(textOf(findDisconnectBar(renderer)!)).not.toBe(zhErrorText);
 
     // 5. 恢复 connected -> 顶条自动收起
     await act(async () => {
@@ -410,9 +444,11 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
     act(() => renderer.unmount());
   });
 
-  it('点击「重连终端」原地触发重连消息并递增 nonce 重建 iframe，保留已接管的写租约与当前会话', async () => {
-    const env = installDesktopEnv();
-    const { api, takeoverCalls, releaseCalls } = makeApi();
+  it('手动重连递增 nonce 重建 iframe，不主动调用 takeover / release 且保留当前会话', async () => {
+    const env = installPaneEnv();
+    const { api, takeoverCalls, releaseCalls } = makeApi({
+      mode: 'controlled', owned: true, expiresAt: NOW + 180_000,
+    });
     const postedToFrames: Array<{ frameIndex: number; data: unknown; origin: string }> = [];
     const frameWindows: Array<{ postMessage: (data: unknown, origin: string) => void }> = [];
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -440,11 +476,8 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
       });
     });
 
-    // 先接管输入，进入 controlled（可输入）态
-    const takeoverBtn = renderer.root.find(node => node.type === 'button' && textOf(node) === '接管输入');
-    await act(async () => { takeoverBtn.props.onClick(); });
-    expect(takeoverCalls).toEqual(['session-reconnect-1']);
-    expect(findModeChipText(renderer)).toContain('可输入');
+    // 权威接口直接返回 controlled，避免通过本地化按钮文案驱动接管流程。
+    expect(findModeChip(renderer).props.className).toContain('is-controlled');
 
     const activeWindowBeforeReconnect = frameWindows[frameWindows.length - 1];
     const iframeBefore = renderer.root.findByType('iframe');
@@ -479,10 +512,10 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
     expect(iframeAfter.props['data-reconnect-nonce']).toBe(1);
     expect(frameWindows.length).toBeGreaterThan(frameCountBeforeClick);
 
-    // 3. 写租约上下文与当前会话完好保留：未触发任何 release/takeover，徽标仍为可输入
+    // 3. 本测试只证明按钮自身不主动变更控制权；不断言服务端租约在断线后仍存活。
     expect(releaseCalls).toEqual([]);
-    expect(takeoverCalls).toEqual(['session-reconnect-1']);
-    expect(findModeChipText(renderer)).toContain('可输入');
+    expect(takeoverCalls).toEqual([]);
+    expect(findModeChip(renderer).props.className).toContain('is-controlled');
     expect(iframeAfter.props.src).toBe('https://board.example/s/session-reconnect-1');
 
     // 4. 重连期间顶条切到 reconnecting 态，新 iframe 连上后自动收起
@@ -559,4 +592,98 @@ describe('TerminalPane 桌面端断线感知提示与原地一键重连', () => 
 
     act(() => bootErrorRenderer.unmount());
   });
+
+  it('触屏持续断线到 blocked 后仍保留并可用同一个原地重连入口', async () => {
+    installPaneEnv(true);
+    const { api, takeoverCalls, releaseCalls } = makeApi();
+    api.getTerminalViewLink = async () => ({
+      url: 'https://board.example/s/session-reconnect-1?viewToken=touch-token',
+      expiresAt: null,
+    });
+    const frameWindow = { postMessage: vi.fn() };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(TerminalPane, {
+        session: makeSession(),
+        api,
+        authenticated: true,
+        capabilities: FULL_CAPABILITIES,
+        now: NOW,
+        location: LOCATION,
+        readFrameStatus: () => 'disconnected',
+      }), {
+        createNodeMock: (element: { props: Record<string, unknown> }) => (
+          String(element.props.className ?? '').includes('wb-pane-frame')
+            ? { contentWindow: frameWindow } : null
+        ),
+      });
+    });
+    const blockedOverlays = () => renderer.root.findAll(node =>
+      String(node.props.className ?? '').includes('wb-ws-blocked'));
+
+    await act(async () => { renderer.root.findByType('iframe').props.onLoad(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(blockedOverlays()).toHaveLength(0);
+    expect(findDisconnectBar(renderer)?.props['data-connection-status']).toBe('disconnected');
+    expect(findReconnectButton(renderer)).not.toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+    expect(blockedOverlays()).toHaveLength(1);
+    expect(findDisconnectBar(renderer)?.props['data-connection-status']).toBe('disconnected');
+    expect(findReconnectButton(renderer)).not.toBeNull();
+
+    await act(async () => { findReconnectButton(renderer)!.props.onClick(); });
+    expect(renderer.root.findByType('iframe').props['data-reconnect-nonce']).toBe(1);
+    expect(findDisconnectBar(renderer)?.props['data-connection-status']).toBe('reconnecting');
+    expect(takeoverCalls).toEqual([]);
+    expect(releaseCalls).toEqual([]);
+
+    act(() => renderer.unmount());
+  });
+
+  it.each(['suspended', 'forbidden'] as const)(
+    '手动重连落到 %s 状态页时立即进入 error，不再永久停留 reconnecting',
+    async (kind) => {
+      const { api } = makeApi();
+      const disconnectedDocument = {
+        body: { getAttribute: () => null },
+        getElementById: (id: string) => (id === 'status' ? { textContent: 'disconnected' } : null),
+      } as unknown as Document;
+      const documents = [disconnectedDocument, makeTerminalStatusPageDocument(kind)];
+      const frameWindows: Array<{ postMessage: ReturnType<typeof vi.fn> }> = [];
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(TerminalPane, {
+          session: makeSession(),
+          api,
+          authenticated: true,
+          capabilities: FULL_CAPABILITIES,
+          now: NOW,
+          location: LOCATION,
+        }), {
+          createNodeMock: (element: { props: Record<string, unknown> }) => {
+            if (!String(element.props.className ?? '').includes('wb-pane-frame')) return null;
+            const index = frameWindows.length;
+            const frameWindow = { postMessage: vi.fn() };
+            frameWindows.push(frameWindow);
+            return { contentWindow: { document: documents[index], postMessage: frameWindow.postMessage } };
+          },
+        });
+      });
+
+      await act(async () => { renderer.root.findByType('iframe').props.onLoad(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(findDisconnectBar(renderer)?.props['data-connection-status']).toBe('disconnected');
+
+      await act(async () => { findReconnectButton(renderer)!.props.onClick(); });
+      expect(frameWindows).toHaveLength(2);
+      await act(async () => { renderer.root.findByType('iframe').props.onLoad(); });
+      expect(findDisconnectBar(renderer)?.props['data-connection-status']).toBe('error');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+      expect(findDisconnectBar(renderer)?.props['data-connection-status']).toBe('error');
+
+      act(() => renderer.unmount());
+    },
+  );
 });

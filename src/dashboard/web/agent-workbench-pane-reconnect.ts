@@ -101,6 +101,19 @@ export function readTerminalDomConnectionStatus(
   try {
     const doc = frame?.contentWindow?.document;
     if (!doc) return 'unknown';
+    // 状态页没有 #status / #boot-error。用服务端输出的稳定 marker 识别已经落地的
+    // 终态，避免手动重连后一直误报「正在自动重连」。starting 仍可能转入正常终端，
+    // 不属于这里的终态集合。
+    const statusPageKind = doc.body?.getAttribute?.('data-botmux-terminal-status');
+    if (
+      statusPageKind === 'closed'
+      || statusPageKind === 'not-found'
+      || statusPageKind === 'forbidden'
+      || statusPageKind === 'unavailable'
+      || statusPageKind === 'suspended'
+    ) {
+      return 'error';
+    }
     const statusText = doc.getElementById('status')?.textContent?.trim();
     if (statusText === 'connected') return 'connected';
     if (statusText === 'disconnected') return 'disconnected';
@@ -380,7 +393,7 @@ export function terminalDisconnectBanner(
   };
 }
 
-/** 递增原地重连 nonce，用于安全重建 iframe 而不影响选中会话或写租约。 */
+/** 递增原地重连 nonce，用于安全重建 iframe；不主动变更选中会话或调用 takeover / release。 */
 export function nextTerminalReconnectNonce(current: number): number {
   if (!Number.isFinite(current) || current < 0) return 1;
   return Math.floor(current) + 1;

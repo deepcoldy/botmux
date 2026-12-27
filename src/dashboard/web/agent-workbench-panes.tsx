@@ -769,7 +769,7 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
   }, [model.mayWrite, sessionId]);
 
   const frameRef = useRef<HTMLIFrameElement | null>(null);
-  /** 手动原地重连 nonce：点击「重连终端」时递增以重建当前 iframe，不触碰会话选择与写租约。 */
+  /** 手动原地重连 nonce：点击时递增以重建当前 iframe，不主动变更选中会话或调用 takeover / release。 */
   const [reconnectNonce, setReconnectNonce] = useState(0);
   useEffect(() => {
     setReconnectNonce(0);
@@ -906,7 +906,9 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
     setReconnectNonce(nextTerminalReconnectNonce);
   }, [frameUrl, locationOrigin, markReconnecting]);
 
-  const disconnectAlert = !frameWithheld && !frameWatch.blocked
+  // blocked 覆盖层只提供「新标签页打开」，不能因此撤掉这里唯一的原地重连入口。
+  // 提示条位于覆盖层之外，持续连接失败时两者可以并存，恢复 connected 后一起收起。
+  const disconnectAlert = !frameWithheld
     ? terminalDisconnectAlert(connectionWatch.status)
     : null;
   const disconnectBanner = disconnectAlert
