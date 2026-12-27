@@ -72,6 +72,74 @@ function botPage(
 }
 
 describe('Steward platform owner send', () => {
+  it('preflight requests the exact owner grant without sending or reserving a replay key', async () => {
+    const f = fixture();
+    await expect(f.service.handle({
+      action: 'check-send-as-owner', text: 'body', mentions: [],
+    }, f.ctx)).resolves.toEqual({ authorized: true });
+    expect(f.requestGrant).toHaveBeenCalledWith({
+      tool: 'lark-cli', unionId: 'on_owner', appId: 'cli_steward', sessionId: 'sess_steward',
+      requiredScopes: ['im:message.send_as_user'],
+    }, {});
+    expect(f.post).not.toHaveBeenCalled();
+    // Preflight did not reserve the send key used by a later real request.
+    await f.service.handle(sendBody({ clientRequestId: 'preflight' }), f.ctx);
+    expect(f.post).toHaveBeenCalledOnce();
+  });
+
+  it('preflight includes bot-roster read scope whenever a bot mention is possible', async () => {
+    const f = fixture();
+    await f.service.handle({
+      action: 'check-send-as-owner', text: 'body',
+      mentions: [{ botName: 'Worker', name: 'Worker' }],
+    }, f.ctx);
+    expect(f.requestGrant).toHaveBeenCalledWith(expect.objectContaining({
+      requiredScopes: ['im:message.send_as_user', 'im:chat.members:read'],
+    }), {});
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('fails preflight closed on grant denial/errors and non-Steward sessions', async () => {
+    for (const behavior of ['deny', 'throw'] as const) {
+      const f = fixture();
+      if (behavior === 'deny') {
+        f.requestGrant.mockResolvedValueOnce({
+          ok: false, reason: 'not_authorized', error: 'required_scopes_not_granted',
+          authorizeUrl: 'https://platform.example/credentials',
+        } as any);
+      } else {
+        f.requestGrant.mockRejectedValueOnce(new Error('network'));
+      }
+      await expect(f.service.handle({ action: 'check-send-as-owner', text: 'body', mentions: [] }, f.ctx))
+        .rejects.toMatchObject(behavior === 'deny'
+          ? { code: 'owner_not_authorized', status: 403, details: expect.objectContaining({ authorizeUrl: 'https://platform.example/credentials' }) }
+          : { code: 'credential_grant_unavailable', status: 503 });
+      expect(f.requestGrant).toHaveBeenCalledOnce();
+      expect(f.post).not.toHaveBeenCalled();
+    }
+    const nonSteward = fixture();
+    await expect(nonSteward.service.handle(
+      { action: 'check-send-as-owner', text: 'body', mentions: [] },
+      { ...nonSteward.ctx, chatId: 'oc_other' },
+    )).rejects.toMatchObject({ code: 'steward_session_required' });
+    expect(nonSteward.requestGrant).not.toHaveBeenCalled();
+  });
+
+  it('preflight applies canonical and nested provider JSON byte limits before grant', async () => {
+    for (const { text, mentions } of [
+      { text: 'x'.repeat(128 * 1024 - 100), mentions: [{ botName: 'B'.repeat(200), name: 'B' }] },
+      { text: '"'.repeat(122_880), mentions: [] },
+      { text: '\\'.repeat(122_880), mentions: [] },
+      { text: '\u0001'.repeat(30_000), mentions: [] },
+    ]) {
+      const f = fixture();
+      await expect(f.service.handle({ action: 'check-send-as-owner', text, mentions }, f.ctx))
+        .rejects.toMatchObject({ code: 'text_too_large', status: 413 });
+      expect(f.requestGrant).not.toHaveBeenCalled();
+      expect(f.post).not.toHaveBeenCalled();
+    }
+  });
+
   it('uses a rich post for mapped mentions, literal body text and one quoted configured signature', async () => {
     const f = fixture();
     const result = await f.service.handle(sendBody({

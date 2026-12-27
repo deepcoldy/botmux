@@ -135,6 +135,22 @@ The member who registered it vouches for it: it is removed when that member leav
 
 To create a group with only your local bots, use `botmux create-group --bot <name>` or [One-click session group](/en/group).
 
+### Create a task group, isolated worktree, and opening brief in one command
+
+In a steward session with owner-send capability, write the long task brief as UTF-8 and run:
+
+```bash
+botmux create-group --bot <worker> --name "<task>" \
+  --worktree <repo> --kickoff-prompt-file <task-file> \
+  --kickoff-as-owner --json-status
+```
+
+- The command creates an isolated worktree from the remote default branch. Use `--worktree-branch <name>` for an explicit branch and `--worktree-base <ref>` for a new branch's base. Without a branch name it derives a safe `wt/...` name from the task title/brief. `--worktree` is mutually exclusive with `--working-dir` / `--cwd` / `--dir`.
+- With one local bot, omit `--kickoff-bot`; after a one-bot readback confirms the topology, the owner message wakes it without a redundant `@`. Select a target in a multi-bot group with `--kickoff-bot <display-name>`. Multiple or uncertain bot membership uses a structured mention, so owner dispatch requires an accurate target display name in `bots-info.json`.
+- `--kickoff-prompt-file -` reads stdin. Empty, non-UTF-8, and oversized briefs fail before group creation. You can instead use `--kickoff-prompt "<text>"`; the two prompt inputs are mutually exclusive. Preflight measures the real Lark request after nested JSON escaping.
+- `--kickoff-as-owner` uses the real credential grant to check the steward session, `im:message.send_as_user`, and the `im:chat.members:read` scope needed for a safe bot mention **before** creating a group or worktree. If unavailable, it fails closed instead of sending an ineffective creator self-message.
+- If group creation fails before a `chatId` exists, the fresh clean worktree is removed automatically. Registration failure also fails and rolls back before chat creation; rollback verifies directory identity and never removes a checkout replaced by a person or another process. Once a `chatId` is printed, the worktree is retained and registered; reuse that group after later failures. `--json-status` includes `worktreePath` and `worktreeBranch`; both remain absent without `--worktree`.
+
 ## Related
 
 - [Roles & Teams](/en/roles): give each bot a persona and capability tags

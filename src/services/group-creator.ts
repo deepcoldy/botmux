@@ -80,6 +80,9 @@ export interface CreateGroupOpts {
    *  every invited bot. The path is validated by callers; this service only
    *  persists the binding after chat.create succeeds. */
   bindWorkingDir?: string;
+  /** Restrict a one-off task worktree binding to its target bot(s). Omitting
+   *  this preserves the legacy --working-dir behavior: every joined local bot. */
+  bindWorkingDirLarkAppIds?: readonly string[];
   /** Optional reusable role suite to bootstrap. The creator bot applies its
    *  local entry directly; peer bots are prompted by a multi-mention
    *  `/role profile apply` command in the newly created chat. */
@@ -424,9 +427,13 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   const oncallBindings: CreateGroupResult['oncallBindings'] = [];
   const bindWorkingDir = opts.bindWorkingDir?.trim();
   if (bindWorkingDir) {
-    // Bind the new chat for every bot that actually joined it. The creator is
-    // an implicit member; Lark reports rejected invitees in invalidBotIds.
+    // Bind the new chat for every bot that actually joined it by default. A
+    // task-owned worktree can instead name only its kickoff target.
+    const requestedBindingIds = opts.bindWorkingDirLarkAppIds
+      ? new Set(opts.bindWorkingDirLarkAppIds.map(id => id.trim()).filter(Boolean))
+      : undefined;
     for (const larkAppId of joinedLocalBotIds) {
+      if (requestedBindingIds && !requestedBindingIds.has(larkAppId)) continue;
       try {
         const br = await bindOncall(larkAppId, r.chatId, bindWorkingDir);
         if (br.ok) {

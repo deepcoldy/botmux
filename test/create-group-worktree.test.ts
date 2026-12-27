@@ -1,0 +1,203 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  prepareCreateGroupWorktree,
+  rollbackCreateGroupWorktree,
+  type CreateGroupWorktreeDeps,
+} from '../src/cli/create-group-worktree.js';
+import { findBotmuxWorktreeFor } from '../src/services/botmux-worktree-store.js';
+import { createRepoWorktree, removeCleanWorktree } from '../src/services/git-worktree.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
+
+function fakeDeps(): CreateGroupWorktreeDeps {
+  return {
+    create: vi.fn(async (_repo, opts) => ({
+      path: '/tmp/repo-wt-task', branch: opts?.branch ?? 'wt/task', baseRef: opts?.baseRef ?? 'origin/master',
+    })),
+    record: vi.fn(async (app, creation) => ({
+      dir: creation.path, main: '/tmp/repo', branch: creation.branch,
+      dev: 11, ino: 12, ...(app ? { larkAppId: app } : {}), createdAt: 1,
+    })),
+    remove: vi.fn(async () => {}),
+    deleteRecord: vi.fn(() => true),
+    validBranch: vi.fn(async () => true),
+    identify: vi.fn(() => ({ dev: 11, ino: 12, ctimeMs: 34 })),
+    currentBranch: vi.fn(async () => 'wt/task'),
+    mainWorktree: vi.fn(async () => '/tmp/repo'),
+    deletedOrigin: vi.fn(async () => null),
+    withTargetLock: async <T>(_path: string, fn: () => Promise<T>) => fn(),
+  };
+}
+
+let tempRoot: string;
+beforeEach(() => { tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'create-group-worktree-'))); });
+afterEach(() => {
+  vi.unstubAllEnvs();
+  invalidateGlobalConfigCache();
+  rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+});
+
+describe('create-group worktree lifecycle', () => {
+  it('creates and registers an isolated checkout for the kickoff target', async () => {
+    const deps = fakeDeps();
+    const prepared = await prepareCreateGroupWorktree({
+      repoPath: tempRoot, branch: 'wt/native-dispatch', baseRef: 'origin/release',
+      name: 'ignored when branch is explicit', prompt: 'task', larkAppId: 'cli_worker',
+    }, deps);
+    expect(deps.validBranch).toHaveBeenCalledWith('wt/native-dispatch');
+    expect(deps.create).toHaveBeenCalledWith(tempRoot, {
+      branch: 'wt/native-dispatch', baseRef: 'origin/release', slug: 'ignored-when-branch-is-explicit',
+    });
+    expect(deps.record).toHaveBeenCalledWith('cli_worker', prepared.creation);
+  });
+
+  it('uses task text and a timestamp fallback for portable auto branch names', async () => {
+    const fromText = fakeDeps();
+    await prepareCreateGroupWorktree({ repoPath: tempRoot, prompt: 'Fix Native Dispatch!', larkAppId: 'cli_a' }, fromText);
+    expect(fromText.create).toHaveBeenCalledWith(tempRoot, expect.objectContaining({ slug: 'fix-native-dispatch' }));
+
+    const fromTime = fakeDeps();
+    const now = 1_767_000_000_000;
+    await prepareCreateGroupWorktree({ repoPath: tempRoot, name: '纯中文任务', prompt: '正文也是中文', larkAppId: 'cli_a', now: () => now }, fromTime);
+    expect(fromTime.create).toHaveBeenCalledWith(tempRoot, expect.objectContaining({ slug: `task-${now.toString(36)}` }));
+  });
+
+  it('rejects an invalid branch before any create/record side effect', async () => {
+    const deps = fakeDeps();
+    deps.validBranch = vi.fn(async () => false);
+    await expect(prepareCreateGroupWorktree({ repoPath: tempRoot, branch: '-bad', larkAppId: 'cli_a' }, deps))
+      .rejects.toThrow('--worktree-branch');
+    expect(deps.create).not.toHaveBeenCalled();
+    expect(deps.record).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a fresh checkout if recording unexpectedly throws', async () => {
+    const deps = fakeDeps();
+    deps.record = vi.fn(async () => { throw new Error('store failed'); });
+    await expect(prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps))
+      .rejects.toThrow('已回滚');
+    expect(deps.remove).toHaveBeenCalledWith(tempRoot, '/tmp/repo-wt-task');
+    expect(deps.deleteRecord).toHaveBeenCalledWith('/tmp/repo-wt-task');
+  });
+
+  it('keeps the store record when clean removal refuses, and never removes a reused checkout', async () => {
+    const deps = fakeDeps();
+    deps.remove = vi.fn(async () => { throw new Error('dirty'); });
+    const prepared = await prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps);
+    const failed = await rollbackCreateGroupWorktree(prepared, deps);
+    expect(failed).toMatchObject({ removed: false, error: expect.stringContaining('/tmp/repo-wt-task') });
+    expect(deps.deleteRecord).not.toHaveBeenCalled();
+
+    const reusedDeps = fakeDeps();
+    const reused = { repoPath: tempRoot, creation: { path: '/tmp/reused', branch: 'wt/reused', baseRef: 'wt/reused', reused: true as const } };
+    await expect(rollbackCreateGroupWorktree(reused, reusedDeps)).resolves.toEqual({ removed: false });
+    expect(reusedDeps.remove).not.toHaveBeenCalled();
+    expect(reusedDeps.deleteRecord).not.toHaveBeenCalled();
+  });
+
+  it('keeps the ownership record when a missing path has a mismatched Git registration', async () => {
+    const deps = fakeDeps();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps);
+    deps.identify = vi.fn(() => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); });
+    deps.deletedOrigin = vi.fn(async () => ({ repo: '/tmp/other', branch: 'wt/other' }));
+    await expect(rollbackCreateGroupWorktree(prepared, deps)).resolves.toMatchObject({
+      removed: false, error: expect.stringContaining('不属于本次'),
+    });
+    expect(deps.remove).not.toHaveBeenCalled();
+    expect(deps.deleteRecord).not.toHaveBeenCalled();
+  });
+
+  it('detects a same-branch replacement even if the filesystem immediately reuses dev/ino', async () => {
+    const deps = fakeDeps();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps);
+    deps.identify = vi.fn(() => ({ dev: 11, ino: 12, ctimeMs: 35 }));
+    await expect(rollbackCreateGroupWorktree(prepared, deps)).resolves.toMatchObject({
+      removed: false, error: expect.stringContaining('目录身份已变化'),
+    });
+    expect(deps.remove).not.toHaveBeenCalled();
+    expect(deps.deleteRecord).not.toHaveBeenCalled();
+  });
+
+  it('refuses to remove a replacement worktree created at the same path after human intervention', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    vi.stubEnv('SESSION_DATA_DIR', join(tempRoot, 'data'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const original = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    await removeCleanWorktree(repo, original.creation.path);
+    const replacement = await createRepoWorktree(repo, {
+      branch: 'wt/replacement', baseRef: 'HEAD', worktreePath: original.creation.path,
+    });
+    expect(replacement.path).toBe(original.creation.path);
+
+    await expect(rollbackCreateGroupWorktree(original)).resolves.toMatchObject({
+      removed: false, error: expect.stringMatching(/目录身份已变化|分支已变化/),
+    });
+    expect(existsSync(replacement.path)).toBe(true);
+    expect(execFileSync('git', ['-C', replacement.path, 'branch', '--show-current'], { encoding: 'utf8' }).trim())
+      .toBe('wt/replacement');
+  });
+
+  it('clears a matching stale Git registration after direct deletion and allows same-branch retry', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    vi.stubEnv('SESSION_DATA_DIR', join(tempRoot, 'data'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const original = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/missing', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    rmSync(original.creation.path, { recursive: true, force: true });
+
+    await expect(rollbackCreateGroupWorktree(original)).resolves.toEqual({ removed: true });
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' }))
+      .not.toContain(original.creation.path);
+    const retried = await createRepoWorktree(repo, { branch: 'wt/missing', baseRef: 'HEAD' });
+    expect(retried.path).toBe(original.creation.path);
+    expect(existsSync(retried.path)).toBe(true);
+  });
+
+  it('treats a real store write failure as strict registration failure and rolls back before chat creation', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'botmux-worktrees.json'), '{broken');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+
+    await expect(prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/strict', baseRef: 'HEAD', larkAppId: 'cli_worker' }))
+      .rejects.toThrow('worktree_registration_failed');
+    expect(existsSync(join(tempRoot, 'repo-wt-strict'))).toBe(false);
+    // The malformed pre-existing file is never overwritten or presented as a valid registration.
+    expect(readFileSync(join(dataDir, 'botmux-worktrees.json'), 'utf8')).toBe('{broken');
+  });
+
+  it('uses real git + the real store: records a new worktree and removes both on rollback', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+
+    const prepared = await prepareCreateGroupWorktree({
+      repoPath: repo, branch: 'wt/native-task', baseRef: 'HEAD', larkAppId: 'cli_worker',
+    });
+    expect(existsSync(prepared.creation.path)).toBe(true);
+    expect(findBotmuxWorktreeFor(dataDir, prepared.creation.path)).toMatchObject({
+      dir: prepared.creation.path, main: repo, branch: 'wt/native-task', larkAppId: 'cli_worker',
+    });
+
+    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+    expect(existsSync(prepared.creation.path)).toBe(false);
+    expect(findBotmuxWorktreeFor(dataDir, prepared.creation.path)).toBeUndefined();
+  });
+});

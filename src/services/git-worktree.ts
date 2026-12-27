@@ -48,6 +48,10 @@ export interface CreateRepoWorktreeOptions {
   /** Keep an explicit deterministic branch local even if a same-named remote
    * ref exists. Used for host-owned isolation identities, not user branches. */
   ignoreRemoteBranch?: boolean;
+  /** Explicit commit-ish used as the base for a NEW branch (for example
+   * `origin/release` or a commit SHA). Existing branches still check out as-is.
+   * When omitted, the remote default branch / HEAD fallback is used. */
+  baseRef?: string;
   /** Surface a failed `git fetch` instead of the historical degrade-to-local-ref
    * behavior. Only the per-bot fail-closed policy sets this. */
   strictFetch?: boolean;
@@ -686,7 +690,7 @@ async function planWorktreeUnderLock(
   lock: RepoCreationLock,
   lockedTarget?: string,
 ): Promise<WorktreeCreation | PlannedWorktreeAdd> {
-  const baseRef = await resolveBaseRef(repo);
+  const baseRef = opts.baseRef?.trim() || await resolveBaseRef(repo);
   if (baseRef.startsWith('origin/')) {
     const remoteBranch = baseRef.slice('origin/'.length);
     try {
@@ -810,7 +814,7 @@ async function createBranch(repo: string, branch: string, startRef: string, trac
   try {
     // Resolve BEFORE creating the ref. Reading the new ref afterwards could
     // capture somebody else's intervening update and authorize its deletion.
-    startOid = await git(['rev-parse', '--verify', startRef], repo);
+    startOid = await git(['rev-parse', '--verify', '--end-of-options', `${startRef}^{commit}`], repo);
   } catch (error) {
     // This read is part of branch creation; keep the existing user-facing
     // failure stage instead of reclassifying it as a generic precheck.

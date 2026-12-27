@@ -3,6 +3,8 @@ import type { BotConfig } from '../../bot-registry.js';
 import { appendOwnerSendSignature, normalizeOwnerSendSignature } from '../owner-send-signature.js';
 import {
   OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS,
+  checkOwnerPlatformTextRequest,
+  requestOwnerPlatformGrant,
   sendOwnerTextViaPlatform,
   type OwnerPlatformSendDeps,
   type OwnerPlatformSendOutcome,
@@ -184,6 +186,15 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
   };
 }
 
+function parseOwnerSendPreflight(body: Record<string, unknown>): StewardSendRequest {
+  // A synthetic target/key lets the real text, mention and signature validators
+  // run without reserving a replay key or touching any chat.
+  return parseSend({
+    action: 'send-as-owner', text: body.text, mentions: body.mentions,
+    chatId: 'oc_preflight', clientRequestId: 'preflight',
+  });
+}
+
 function parseMachine(value: unknown): string | undefined {
   if (value === undefined || value === null || value === '' || value === 'local') return undefined;
   if (typeof value !== 'string' || !MACHINE_ID_RE.test(value)) fail('invalid_machine_id');
@@ -279,20 +290,22 @@ export class StewardHostService {
     ctx.assertCurrent();
     switch (body.action) {
       case 'send-as-owner': return this.sendAsOwner(parseSend(body), ctx);
+      case 'check-send-as-owner': return this.checkSendAsOwner(parseOwnerSendPreflight(body), ctx);
       case 'sessions': return this.sessions(parseSessions(body));
       case 'session-messages': return this.messages(parseMessages(body));
       default: return fail('unknown_steward_action', 400);
     }
   }
 
-  private async sendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+  private readSessionOwner(ctx: StewardRequestContext): { openId?: string; unionId?: string } | null | undefined {
+    return ctx.sessionOwner === undefined ? this.deps.owner() : ctx.sessionOwner;
+  }
+
+  private prepareSend(request: StewardSendRequest, ctx: StewardRequestContext) {
     const { bot } = this.authority(ctx);
-    const readOwner = (): { openId?: string; unionId?: string } | null | undefined =>
-      ctx.sessionOwner === undefined ? this.deps.owner() : ctx.sessionOwner;
-    const owner = readOwner();
+    const owner = this.readSessionOwner(ctx);
     if (!owner) fail('owner_identity_unavailable', 403);
     const signature = normalizeOwnerSendSignature(bot.steward?.ownerSendSignature ?? '');
-    const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
     const mentionText = request.mentions
       .map(mention => {
         const identity = mention.botName !== undefined
@@ -307,6 +320,47 @@ export class StewardHostService {
     // cannot duplicate either of them.
     const canonicalText = appendOwnerSendSignature(`${mentionText ? `${mentionText} ` : ''}${safeBody}`, signature);
     if (Buffer.byteLength(canonicalText, 'utf8') > SEND_TEXT_MAX_BYTES) fail('text_too_large', 413);
+    const requestSize = checkOwnerPlatformTextRequest({
+      target: {
+        chatId: request.chatId ?? '',
+        ...(request.replyToMessageId ? { replyToMessageId: request.replyToMessageId } : {}),
+        replyInThread: request.replyInThread,
+      },
+      text: safeBody,
+      ownerSendSignature: signature,
+      mentions: request.mentions,
+      clientRequestId: request.clientRequestId,
+    });
+    if (!requestSize.ok) fail(requestSize.code, requestSize.code === 'text_too_large' ? 413 : 400);
+    return { bot, owner, signature, mentionText, safeBody, canonicalText };
+  }
+
+  private async checkSendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+    const { bot, owner } = this.prepareSend(request, ctx);
+    const ownerSnapshot = JSON.stringify(owner);
+    const assertAuthority = (): void => {
+      ctx.assertCurrent();
+      this.authority(ctx);
+      if (ownerSnapshot !== JSON.stringify(this.readSessionOwner(ctx))) {
+        throw Object.assign(new Error('steward_authority_changed'), { code: 'steward_authority_changed' });
+      }
+    };
+    // Request the exact scopes (including bot-roster read for a bot mention)
+    // before the caller creates a group/worktree. No provider message is sent.
+    const granted = await requestOwnerPlatformGrant({
+      bot, owner, sessionId: ctx.sessionId, mentions: request.mentions,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+      beforeGrant: assertAuthority,
+    }, this.deps.sendOverrides);
+    if (!granted.ok) return sendFailure(granted, this.deps.platformCredentialsUrl());
+    assertAuthority();
+    return { authorized: true };
+  }
+
+  private async sendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+    const { bot, owner, signature, safeBody, canonicalText } = this.prepareSend(request, ctx);
+    const readOwner = (): { openId?: string; unionId?: string } | null | undefined => this.readSessionOwner(ctx);
+    const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
     const requestKey = `${ctx.sessionId}\0${request.clientRequestId}`;
     const fingerprint = createHash('sha256').update(JSON.stringify({
       bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread],

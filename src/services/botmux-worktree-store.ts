@@ -122,16 +122,17 @@ export function deleteBotmuxWorktree(dataDir: string, dir: string): boolean {
 
 /**
  * Creation sites call this right after `git worktree add` succeeded. A reused
- * worktree is skipped (botmux did not create it). Best-effort: a failed write
- * only means the closed card offers no button, never a failed session start.
+ * worktree is skipped (botmux did not create it). Best-effort callers ignore the
+ * result; a failed write returns undefined and never fails a session start.
+ * Transactional creators can instead reject undefined and roll back.
  */
 export async function recordCreatedWorktree(
   larkAppId: string | undefined,
   creation: { path: string; branch: string; reused?: true },
-): Promise<void> {
-  if (creation.reused) return;
+): Promise<BotmuxWorktreeRecord | undefined> {
+  if (creation.reused) return undefined;
   try {
-    recordBotmuxWorktree(config.session.dataDir, {
+    return recordBotmuxWorktree(config.session.dataDir, {
       dir: creation.path,
       main: await mainWorktreeFor(creation.path),
       branch: creation.branch,
@@ -139,5 +140,6 @@ export async function recordCreatedWorktree(
     });
   } catch (err) {
     logger.warn(`[botmux-worktree] could not record created worktree ${creation.path}: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
   }
 }

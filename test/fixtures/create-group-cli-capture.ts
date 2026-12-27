@@ -16,7 +16,12 @@ const peerBotOpenId = process.env.BOTMUX_TEST_PEER_BOT_OPEN_ID ?? 'ou_peer_obs';
   if (path.endsWith('/auth/v3/tenant_access_token/internal')) {
     data = { code: 0, tenant_access_token: 't-fake-token', expire: 7200 };
   } else if (method === 'POST' && path.endsWith('/im/v1/chats')) {
-    data = { code: 0, data: { chat_id: 'oc_cli_created', invalid_id_list: [] } };
+    if (process.env.BOTMUX_TEST_CREATE_CHAT_MODE === 'throw') {
+      throw new Error('simulated create-chat failure');
+    }
+    data = process.env.BOTMUX_TEST_CREATE_CHAT_MODE === 'missing-id'
+      ? { code: 0, data: {} }
+      : { code: 0, data: { chat_id: 'oc_cli_created', invalid_id_list: [] } };
   } else if (method === 'POST' && path.endsWith('/members')) {
     data = { code: 0, data: { invalid_id_list: [] } };
   } else if (method === 'POST' && path.endsWith('/link')) {
@@ -51,6 +56,8 @@ const peerBotOpenId = process.env.BOTMUX_TEST_PEER_BOT_OPEN_ID ?? 'ou_peer_obs';
     data = { code: 0, data: { message_id: 'om_cli_kickoff_1' } };
   } else if (method === 'GET' && path.endsWith('/bot/v3/info')) {
     data = { code: 0, bot: { open_id: peerBotOpenId, app_name: 'Peer Bot' } };
+  } else if (method === 'GET' && /\/im\/v1\/chats\/[^/]+$/.test(path) && process.env.BOTMUX_TEST_BOT_COUNT) {
+    data = { code: 0, data: { bot_count: Number(process.env.BOTMUX_TEST_BOT_COUNT) } };
   } else {
     data = { code: 0, data: {} };
   }
