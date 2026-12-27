@@ -10,6 +10,13 @@ import {
 } from 'react';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
 import { readControlCsrfToken } from './control-csrf.js';
+import {
+  createRequestEpochGuard,
+  PluginModuleOriginError,
+  pluginWriteHeaders,
+  readPluginApiJson,
+  resolveSameOriginPluginModuleUrl,
+} from './plugin-page-model.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
 import { RefreshIconButton } from './dashboard-components.js';
@@ -189,9 +196,14 @@ export function frontendManagesPrerequisiteGate(requiresPreparation: boolean, en
   return requiresPreparation && !!entryUrl;
 }
 
-function PluginManagementSurface(props: {
+function defaultLoadPluginModule(url: string): Promise<unknown> {
+  return import(/* @vite-ignore */ url);
+}
+
+export function PluginManagementSurface(props: {
   plugin: ManagedPlugin;
   management: PluginManagementContext;
+  loadModule?: (url: string) => Promise<unknown>;
   children(canEnable: boolean, layout: ReactNode): ReactNode;
 }): React.JSX.Element {
   const t = useT();
@@ -199,26 +211,41 @@ function PluginManagementSurface(props: {
   const [surface, setSurface] = useState<IntegratedManagement | null>(null);
   const [errorKey, setErrorKey] = useState<string>('');
   const [ready, setReady] = useState(false);
+  const loadGuardRef = useRef(createRequestEpochGuard());
   const requiresPreparation = !!props.plugin.contributions?.prerequisites;
   const entry = props.plugin.dashboard?.length === 1 ? props.plugin.dashboard[0] : undefined;
   const managed = frontendManagesPrerequisiteGate(requiresPreparation, entry?.url);
   useEffect(() => {
-    let cancelled = false;
+    const guard = loadGuardRef.current;
+    const epoch = guard.begin();
     setLoaded(false);
     setSurface(null);
     setErrorKey('');
     setReady(false);
-    if (!entry?.url) { setLoaded(true); return; }
-    const url = new URL(entry!.url, location.href);
-    if (url.origin !== location.origin) { setLoaded(true); setErrorKey('plugins.surface.sameOriginRequired'); return; }
-    url.searchParams.set('managementVersion', props.plugin.version);
-    void import(/* @vite-ignore */ url.href).then(mod => {
-      if (!cancelled) { setSurface(integratedManagementExport(mod)); setLoaded(true); }
+    if (!entry?.url) {
+      setLoaded(true);
+      return () => { guard.invalidate(); };
+    }
+    let moduleUrl: string;
+    try {
+      moduleUrl = resolveSameOriginPluginModuleUrl(
+        entry.url,
+        globalThis.location?.href ?? '',
+        { searchParams: { managementVersion: props.plugin.version } },
+      );
+    } catch {
+      setLoaded(true);
+      setErrorKey('plugins.surface.sameOriginRequired');
+      return () => { guard.invalidate(); };
+    }
+    const loader = props.loadModule ?? defaultLoadPluginModule;
+    void loader(moduleUrl).then(mod => {
+      if (guard.isCurrent(epoch)) { setSurface(integratedManagementExport(mod)); setLoaded(true); }
     }).catch(() => {
-      if (!cancelled) { setErrorKey('plugins.surface.loadFailed'); setLoaded(true); }
+      if (guard.isCurrent(epoch)) { setErrorKey('plugins.surface.loadFailed'); setLoaded(true); }
     });
-    return () => { cancelled = true; };
-  }, [entry?.url, props.plugin.version]);
+    return () => { guard.invalidate(); };
+  }, [entry?.url, props.loadModule, props.plugin.id, props.plugin.version]);
   const api = useMemo(() => pluginDashboardApi(props.plugin.id), [props.plugin.id]);
   const Component = surface?.Component;
   const LayoutComponent = surface?.LayoutComponent;
@@ -234,10 +261,9 @@ function PluginManagementSurface(props: {
   </>;
 }
 
-async function fetchPluginEntries(): Promise<DashboardPluginEntry[]> {
-  const res = await fetch('/api/plugins/dashboard');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const body = await res.json();
+async function fetchPluginEntries(fetchImpl: typeof fetch = globalThis.fetch): Promise<DashboardPluginEntry[]> {
+  const res = await fetchImpl('/api/plugins/dashboard');
+  const body = await readPluginApiJson<{ plugins?: DashboardPluginEntry[] }>(res);
   return Array.isArray(body?.plugins) ? body.plugins : [];
 }
 
@@ -250,38 +276,49 @@ function normalizePluginManagementPayload(body: any): PluginManagementPayload {
   };
 }
 
-async function fetchPluginManagement(): Promise<PluginManagementPayload> {
-  const res = await fetch('/api/plugins');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return normalizePluginManagementPayload(await res.json());
+async function fetchPluginManagement(fetchImpl: typeof fetch = globalThis.fetch): Promise<PluginManagementPayload> {
+  const res = await fetchImpl('/api/plugins');
+  return normalizePluginManagementPayload(await readPluginApiJson(res));
 }
 
-async function putPluginToggle(pluginId: string, enabled: boolean, scope: string): Promise<PluginManagementPayload> {
+async function putPluginToggle(
+  pluginId: string,
+  enabled: boolean,
+  scope: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<PluginManagementPayload> {
   const suffix = scope === 'global' ? 'global' : `bots/${encodeURIComponent(scope)}`;
-  const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/${suffix}`, {
+  const res = await fetchImpl(`/api/plugins/${encodeURIComponent(pluginId)}/${suffix}`, {
     method: 'PUT',
-    headers: { 'content-type': 'application/json' },
+    headers: pluginWriteHeaders({ 'content-type': 'application/json' }),
     body: JSON.stringify({ enabled }),
   });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`);
-  return normalizePluginManagementPayload(body);
+  return normalizePluginManagementPayload(await readPluginApiJson(res));
 }
 
-async function putPluginPin(pluginId: string, pinned: boolean): Promise<PluginManagementPayload> {
-  const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/pin`, {
+async function putPluginPin(
+  pluginId: string,
+  pinned: boolean,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<PluginManagementPayload> {
+  const res = await fetchImpl(`/api/plugins/${encodeURIComponent(pluginId)}/pin`, {
     method: 'PUT',
-    headers: { 'content-type': 'application/json' },
+    headers: pluginWriteHeaders({ 'content-type': 'application/json' }),
     body: JSON.stringify({ pinned }),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return normalizePluginManagementPayload(await res.json());
+  return normalizePluginManagementPayload(await readPluginApiJson(res));
 }
 
-async function postServiceAction(pluginId: string, action: PluginServiceAction): Promise<PluginManagementPayload> {
-  const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/services/${action}`, { method: 'POST' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return normalizePluginManagementPayload(await res.json());
+async function postServiceAction(
+  pluginId: string,
+  action: PluginServiceAction,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<PluginManagementPayload> {
+  const res = await fetchImpl(`/api/plugins/${encodeURIComponent(pluginId)}/services/${action}`, {
+    method: 'POST',
+    headers: pluginWriteHeaders(),
+  });
+  return normalizePluginManagementPayload(await readPluginApiJson(res));
 }
 
 function Tags(props: { values?: readonly string[] }): React.JSX.Element {
@@ -971,10 +1008,11 @@ function updateMap<K, V>(source: ReadonlyMap<K, V>, key: K, value: V | undefined
   return next;
 }
 
-function updateSet<T>(source: ReadonlySet<T>, value: T, present: boolean): Set<T> {
-  const next = new Set(source);
-  if (present) next.add(value);
-  else next.delete(value);
+function updateCountMap<K>(source: ReadonlyMap<K, number>, key: K, delta: number): Map<K, number> {
+  const next = new Map(source);
+  const count = (next.get(key) ?? 0) + delta;
+  if (count <= 0) next.delete(key);
+  else next.set(key, count);
   return next;
 }
 
@@ -984,7 +1022,7 @@ export function PluginManagementPage(): React.JSX.Element {
   const [payload, setPayload] = useState<PluginManagementPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [busyPluginIds, setBusyPluginIds] = useState<Set<string>>(() => new Set());
+  const [busyPluginCounts, setBusyPluginCounts] = useState<Map<string, number>>(() => new Map());
   const [pendingToggles, setPendingToggles] = useState<Map<string, boolean>>(() => new Map());
   const [pendingPins, setPendingPins] = useState<Map<string, boolean>>(() => new Map());
   const [feedback, setFeedback] = useState<PluginFeedback | null>(null);
@@ -1003,44 +1041,76 @@ export function PluginManagementPage(): React.JSX.Element {
   const [operation, setOperation] = useState('');
   const [notice, setNotice] = useState<PluginNotice | null>(null);
   const operationRef = useRef(false);
+  const mountedRef = useRef(true);
+  const payloadGuardRef = useRef(createRequestEpochGuard());
+  const loadGuardRef = useRef(createRequestEpochGuard());
+  const catalogGuardRef = useRef(createRequestEpochGuard());
+  const pendingToggleEpochsRef = useRef(new Map<string, number>());
+  const pendingPinEpochsRef = useRef(new Map<string, number>());
   const [expandedPluginId, setExpandedPluginId] = useState<string | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    const payloadGuard = payloadGuardRef.current;
+    const loadGuard = loadGuardRef.current;
+    const catalogGuard = catalogGuardRef.current;
+    return () => {
+      mountedRef.current = false;
+      payloadGuard.invalidate();
+      loadGuard.invalidate();
+      catalogGuard.invalidate();
+    };
+  }, []);
+
   const marketRequest = useCallback(async (action: string, body: unknown) => {
-    const csrf = readControlCsrfToken() ?? '';
     const response = await fetch(`/api/plugins/market/${action}`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-csrf': csrf }, body: JSON.stringify(body),
+      method: 'POST',
+      headers: pluginWriteHeaders({ 'content-type': 'application/json' }),
+      body: JSON.stringify(body),
     });
-    const value = await response.json();
-    if (!response.ok || value.ok === false) throw new Error(value.error || `HTTP ${response.status}`);
-    return value;
+    return readPluginApiJson(response, { checkOkField: true });
   }, []);
   const loadCatalog = useCallback(async (force = false) => {
+    const epoch = catalogGuardRef.current.begin();
     setCatalogLoading(true);
     setCatalogError('');
     try {
       const result = force ? await marketRequest('refresh', {}) : await (async () => {
         const response = await fetch('/api/plugins/market');
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        return data;
+        return readPluginApiJson(response);
       })();
+      if (!catalogGuardRef.current.isCurrent(epoch)) return;
       setCatalog(result);
-    } catch (err) { setCatalogError(err instanceof Error ? err.message : translateUi('plugins.catalogUnavailable')); }
-    finally { setCatalogLoading(false); }
+    } catch (err) {
+      if (!catalogGuardRef.current.isCurrent(epoch)) return;
+      setCatalogError(err instanceof Error ? err.message : translateUi('plugins.catalogUnavailable'));
+    } finally {
+      if (catalogGuardRef.current.isCurrent(epoch)) {
+        setCatalogLoading(false);
+      }
+    }
   }, [marketRequest]);
 
   const load = useCallback(async (): Promise<PluginManagementPayload | null> => {
+    const loadEpoch = loadGuardRef.current.begin();
+    const payloadEpoch = payloadGuardRef.current.begin();
     setRefreshing(true);
     setError(null);
     try {
       const next = await fetchPluginManagement();
+      if (!payloadGuardRef.current.isCurrent(payloadEpoch)) return null;
       setPayload(next);
       return next;
     } catch (err) {
+      if (!loadGuardRef.current.isCurrent(loadEpoch) || !payloadGuardRef.current.isCurrent(payloadEpoch)) {
+        return null;
+      }
       setError(err instanceof Error ? err.message : String(err));
       return null;
     } finally {
-      setRefreshing(false);
+      if (loadGuardRef.current.isCurrent(loadEpoch)) {
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -1059,15 +1129,21 @@ export function PluginManagementPage(): React.JSX.Element {
     setNotice(null);
     try { await action(); }
     catch (err) {
-      setFeedback({
-        title: translateUi('plugins.feedback.opIncomplete'),
-        message: err instanceof Error ? err.message : translateUi('plugins.feedback.opIncompleteFallback'),
-      });
+      if (mountedRef.current) {
+        setFeedback({
+          title: translateUi('plugins.feedback.opIncomplete'),
+          message: err instanceof Error ? err.message : translateUi('plugins.feedback.opIncompleteFallback'),
+        });
+      }
     }
-    finally { operationRef.current = false; setOperation(''); }
+    finally {
+      operationRef.current = false;
+      if (mountedRef.current) setOperation('');
+    }
   }, []);
   const prepare = (entry: PluginMarketEntry, checkInstalled = false) => void perform(t('plugins.op.checkingVersion'), async () => {
     const result = await marketRequest('prepare', { id: entry.id, ...(checkInstalled ? { checkInstalled: true } : {}) });
+    if (!mountedRef.current) return;
     setSelected(null);
     if (checkInstalled && typeof result.currentVersion === 'string') {
       const entryText = resolveMarketEntryText(entry, ui.locale);
@@ -1077,54 +1153,85 @@ export function PluginManagementPage(): React.JSX.Element {
     setPlan(result.plan);
   });
 
-  const setPluginBusy = useCallback((pluginId: string, busy: boolean) => {
-    setBusyPluginIds(current => updateSet(current, pluginId, busy));
+  const adjustPluginBusy = useCallback((pluginId: string, delta: number) => {
+    setBusyPluginCounts(current => updateCountMap(current, pluginId, delta));
   }, []);
 
   const handleToggle = useCallback(async (pluginId: string, scope: string, enabled: boolean) => {
     const key = toggleKey(pluginId, scope);
+    const payloadEpoch = payloadGuardRef.current.begin();
+    pendingToggleEpochsRef.current.set(key, payloadEpoch);
     setPendingToggles(current => updateMap(current, key, enabled));
-    setPluginBusy(pluginId, true);
+    adjustPluginBusy(pluginId, 1);
     try {
       const next = await putPluginToggle(pluginId, enabled, scope);
-      setPayload(next);
+      if (payloadGuardRef.current.isCurrent(payloadEpoch)) {
+        setPayload(next);
+      }
     } catch (err) {
-      setFeedback({
-        title: enabled ? translateUi('plugins.feedback.enableFailed') : translateUi('plugins.feedback.disableFailed'),
-        message: err instanceof Error ? err.message : String(err),
-      });
+      if (mountedRef.current) {
+        setFeedback({
+          title: enabled ? translateUi('plugins.feedback.enableFailed') : translateUi('plugins.feedback.disableFailed'),
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
-      setPendingToggles(current => updateMap(current, key, undefined));
-      setPluginBusy(pluginId, false);
+      if (mountedRef.current) {
+        if (pendingToggleEpochsRef.current.get(key) === payloadEpoch) {
+          pendingToggleEpochsRef.current.delete(key);
+          setPendingToggles(current => updateMap(current, key, undefined));
+        }
+        adjustPluginBusy(pluginId, -1);
+      }
     }
-  }, [setPluginBusy]);
+  }, [adjustPluginBusy]);
 
   const handlePin = useCallback(async (pluginId: string, pinned: boolean) => {
+    const payloadEpoch = payloadGuardRef.current.begin();
+    pendingPinEpochsRef.current.set(pluginId, payloadEpoch);
     setPendingPins(current => updateMap(current, pluginId, pinned));
-    setPluginBusy(pluginId, true);
+    adjustPluginBusy(pluginId, 1);
     try {
       const next = await putPluginPin(pluginId, pinned);
-      setPayload(next);
-      globalThis.window?.dispatchEvent?.(new Event(PLUGIN_PINS_CHANGED_EVENT));
+      if (payloadGuardRef.current.isCurrent(payloadEpoch)) {
+        setPayload(next);
+      }
+      if (mountedRef.current) {
+        globalThis.window?.dispatchEvent?.(new Event(PLUGIN_PINS_CHANGED_EVENT));
+      }
     } catch (err) {
-      setFeedback({ title: translateUi('plugins.feedback.pinFailed'), message: err instanceof Error ? err.message : String(err) });
+      if (mountedRef.current) {
+        setFeedback({ title: translateUi('plugins.feedback.pinFailed'), message: err instanceof Error ? err.message : String(err) });
+      }
     } finally {
-      setPendingPins(current => updateMap(current, pluginId, undefined));
-      setPluginBusy(pluginId, false);
+      if (mountedRef.current) {
+        if (pendingPinEpochsRef.current.get(pluginId) === payloadEpoch) {
+          pendingPinEpochsRef.current.delete(pluginId);
+          setPendingPins(current => updateMap(current, pluginId, undefined));
+        }
+        adjustPluginBusy(pluginId, -1);
+      }
     }
-  }, [setPluginBusy]);
+  }, [adjustPluginBusy]);
 
   const handleServiceAction = useCallback(async (pluginId: string, action: PluginServiceAction) => {
-    setPluginBusy(pluginId, true);
+    const payloadEpoch = payloadGuardRef.current.begin();
+    adjustPluginBusy(pluginId, 1);
     try {
       const next = await postServiceAction(pluginId, action);
-      setPayload(next);
+      if (payloadGuardRef.current.isCurrent(payloadEpoch)) {
+        setPayload(next);
+      }
     } catch (err) {
-      setFeedback({ title: translateUi('plugins.feedback.serviceFailed'), message: err instanceof Error ? err.message : String(err) });
+      if (mountedRef.current) {
+        setFeedback({ title: translateUi('plugins.feedback.serviceFailed'), message: err instanceof Error ? err.message : String(err) });
+      }
     } finally {
-      setPluginBusy(pluginId, false);
+      if (mountedRef.current) {
+        adjustPluginBusy(pluginId, -1);
+      }
     }
-  }, [setPluginBusy]);
+  }, [adjustPluginBusy]);
 
   if (!payload && !error) return <section className="page"><div className="empty">{t('plugins.loading')}</div></section>;
   if (!payload) {
@@ -1240,7 +1347,7 @@ export function PluginManagementPage(): React.JSX.Element {
               bots={payload.bots}
               pendingToggles={pendingToggles}
               pendingPin={pendingPins.get(plugin.id)}
-              busy={busyPluginIds.has(plugin.id) || !!operation}
+              busy={(busyPluginCounts.get(plugin.id) ?? 0) > 0 || !!operation}
               expanded={expandedPluginId === plugin.id}
               onExpandedChange={open => setExpandedPluginId(open ? plugin.id : null)}
               onToggle={(scope, enabled) => void handleToggle(plugin.id, scope, enabled)}
@@ -1362,11 +1469,13 @@ export function PluginManagementPage(): React.JSX.Element {
             <button type="button" className="btn-link" disabled={!!operation} onClick={() => setPlan(null)}>{t('plugins.action.cancel')}</button>
             <button type="button" className="btn-link primary" data-market-confirm-install disabled={!!operation} onClick={() => void perform(t('plugins.op.installing'), async () => {
               await marketRequest('install', { nonce: plan.nonce, confirm: true });
+              if (!mountedRef.current) return;
               const installedId = plan.id;
               const installedVersion = plan.version;
               const fallbackName = planEntry ? resolveMarketEntryText(planEntry, ui.locale).displayName : installedId;
               setPlan(null);
               const refreshed = await load();
+              if (!mountedRef.current) return;
               const installedRecord = refreshed?.plugins.find(item => item.id === installedId);
               const displayName = installedRecord
                 ? resolveInstalledPluginText(installedRecord, planEntry, ui.locale).displayName
@@ -1388,7 +1497,12 @@ export function PluginManagementPage(): React.JSX.Element {
             <button type="button" className="btn-link" disabled={!!operation} onClick={() => setRemove(null)}>{t('plugins.action.cancel')}</button>
             <button type="button" className="btn-link plugin-store-danger" disabled={!!operation} onClick={() => void perform(t('plugins.op.uninstalling'), async () => {
               await marketRequest('uninstall', { id: remove.id, packageName: remove.packageName, version: remove.version, expectedState: remove.stateHash, confirm: true });
-              setRemove(null); await load(); globalThis.window?.dispatchEvent?.(new Event(PLUGIN_PINS_CHANGED_EVENT)); setNotice({ message: translateUi('plugins.notice.uninstalled') });
+              if (!mountedRef.current) return;
+              setRemove(null);
+              await load();
+              if (!mountedRef.current) return;
+              globalThis.window?.dispatchEvent?.(new Event(PLUGIN_PINS_CHANGED_EVENT));
+              setNotice({ message: translateUi('plugins.notice.uninstalled') });
             })}>{operation || t('plugins.action.confirmUninstall')}</button>
           </footer>
         </> : null}
@@ -1500,14 +1614,16 @@ function buildServiceFetchHeaders(rawHeaders: HeadersInit | undefined): Headers 
 
 export function createPluginDashboardApi(pluginId: string, fetchImpl?: typeof fetch) {
   const doFetch: typeof fetch = (input, init) => (fetchImpl ?? globalThis.fetch)(input, init);
-  async function settings(method: string, value?: unknown) {
+  async function settings(method: 'GET' | 'PUT', value?: unknown) {
+    const headers = method === 'PUT'
+      ? pluginWriteHeaders({ 'content-type': 'application/json' })
+      : { 'content-type': 'application/json' };
     const response = await doFetch(`/api/plugins/${encodeURIComponent(pluginId)}/settings`, {
-      method, headers: { 'content-type': 'application/json' },
+      method,
+      headers,
       ...(method === 'PUT' ? { body: JSON.stringify(value) } : {}),
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
-    return result;
+    return readPluginApiJson(response);
   }
   return {
     react: React,
@@ -1540,19 +1656,19 @@ export function createPluginDashboardApi(pluginId: string, fetchImpl?: typeof fe
         redirect: 'manual',
       });
     },
-    async listBots() { return (await fetchPluginManagement()).bots; },
+    async listBots() { return (await fetchPluginManagement(doFetch)).bots; },
     async getServiceStatus() {
-      const payload = await fetchPluginManagement();
+      const payload = await fetchPluginManagement(doFetch);
       return payload.plugins.find(plugin => plugin.id === pluginId)?.serviceReport;
     },
     async startService() {
-      return postServiceAction(pluginId, 'start');
+      return postServiceAction(pluginId, 'start', doFetch);
     },
     async stopService() {
-      return postServiceAction(pluginId, 'stop');
+      return postServiceAction(pluginId, 'stop', doFetch);
     },
     async restartService() {
-      return postServiceAction(pluginId, 'restart');
+      return postServiceAction(pluginId, 'restart', doFetch);
     },
   };
 }
@@ -1561,37 +1677,50 @@ function pluginDashboardApi(pluginId: string) {
   return createPluginDashboardApi(pluginId);
 }
 
-function PluginDashboardRoute(props: { hash: string }): React.JSX.Element {
+export function PluginDashboardRoute(props: {
+  hash: string;
+  loadModule?: (url: string) => Promise<unknown>;
+}): React.JSX.Element {
   const t = useT();
   const [entry, setEntry] = useState<DashboardPluginEntry | null>(null);
   const [Component, setComponent] = useState<PluginDashboardComponent | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const loadGuardRef = useRef(createRequestEpochGuard());
 
   useEffect(() => {
-    let cancelled = false;
+    const guard = loadGuardRef.current;
+    const epoch = guard.begin();
     setEntry(null);
     setComponent(null);
     setError(null);
+    const loader = props.loadModule ?? defaultLoadPluginModule;
     void (async () => {
       try {
         const entries = await fetchPluginEntries();
+        if (!guard.isCurrent(epoch)) return;
         const matched = entries.find(item => (
           props.hash === item.route
           || props.hash.startsWith(`${item.route}/`)
           || props.hash.startsWith(`${item.route}?`)
         ));
         if (!matched) throw new Error(`Plugin page not found: ${props.hash}`);
-        const mod = await import(/* @vite-ignore */ matched.url);
-        if (typeof mod.default !== 'function') throw new Error('plugin_dashboard_default_export_not_function');
-        if (cancelled) return;
+        const moduleUrl = resolveSameOriginPluginModuleUrl(matched.url, globalThis.location?.href ?? '');
+        const mod = await loader(moduleUrl) as { default?: unknown } | null | undefined;
+        if (!guard.isCurrent(epoch)) return;
+        if (typeof mod?.default !== 'function') throw new Error('plugin_dashboard_default_export_not_function');
         setEntry(matched);
         setComponent(() => mod.default as PluginDashboardComponent);
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!guard.isCurrent(epoch)) return;
+        if (err instanceof PluginModuleOriginError) {
+          setError(translateUi('plugins.surface.sameOriginRequired'));
+          return;
+        }
+        setError(err instanceof Error ? err.message : String(err));
       }
     })();
-    return () => { cancelled = true; };
-  }, [props.hash]);
+    return () => { guard.invalidate(); };
+  }, [props.hash, props.loadModule]);
 
   const api = useMemo(() => entry ? pluginDashboardApi(entry.pluginId) : null, [entry]);
   if (error) return <section className="page"><div className="bd-card empty">{t('plugins.dashboard.loadFailed', { error })}</div></section>;
