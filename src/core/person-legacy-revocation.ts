@@ -12,6 +12,8 @@ import * as epoch from '../services/cli-auth-epoch.js';
 import * as bytedcli from '../services/bytedcli-auth.js';
 import * as larkCli from '../services/lark-cli-auth.js';
 import * as userTokens from '../utils/user-token.js';
+import { ModelCredentialHealthStore, modelCredentialHealthRoot } from '../services/credential-health.js';
+import { logger } from '../utils/logger.js';
 
 function latestMtimeMs(path: string): number {
   let stat;
@@ -61,6 +63,18 @@ export function revokeLegacyCredentialsBeforePersonRecord(appId: string, openId:
 
   if (legacyLark) larkCli.clearLarkCliAuth(openId);
   if (legacyByted) bytedcli.clearBytedcliAuth(openId);
+  // The union tombstone predates this app's person mapping, so the normal
+  // per-openId revocation never cleared this app's login-notice evidence.
+  // Drop it best-effort too; otherwise preflight keeps repeating the withdrawn
+  // login warning on its 4h/daily cadence. A newer preserved login is recorded
+  // again by the next authorized status read.
+  try {
+    new ModelCredentialHealthStore(modelCredentialHealthRoot(config.session.dataDir))
+      .forgetToolLogins(appId, openId);
+  } catch (error) {
+    // At worst one more login notice is sent.
+    logger.warn(`Login notice state was not cleared by legacy revocation: ${String(error)}`);
+  }
   // A post-logout login may share the open_id with an older token/home. The
   // epoch bump fences old writers; restamp the proven-new HOME so it survives.
   if (newerLark) epoch.stampCliAuthEpoch(openId, larkHome);
