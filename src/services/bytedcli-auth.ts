@@ -43,7 +43,7 @@ import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/open-id.js';
 import { scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
-import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch } from './cli-auth-epoch.js';
+import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch, withCliAuthEpochLock } from './cli-auth-epoch.js';
 import { maskCredentialShapes } from '../core/stuck-page-catalog.js';
 
 /** Root under which each authorized person gets their own bytedcli HOME. */
@@ -252,6 +252,7 @@ export async function describeBytedcliAuth(openId: string, signal?: AbortSignal)
  */
 export function clearBytedcliAuth(openId: string): void {
   beginnings.delete(openId);
+  completing.delete(openId);
   authEpochs.set(openId, authEpoch(openId) + 1);
   minting.delete(openId);
   renewing.delete(openId);
@@ -501,7 +502,8 @@ export async function runBytedcliInHome(
     // A missing supervisor binary lands here, not on a non-zero exit.
     child.on('error', err => { stderr += `\n${err.message}`; finish(false); });
     child.on('close', code => {
-      if (realExitCode === undefined && control) {
+      const missingRealExit = realExitCode === undefined && !!control;
+      if (missingRealExit) {
         // The supervisor exited without reporting the real CLI's exit code;
         // clean up any orphaned process-group members and close pipes.
         killOwnGroup(child);
@@ -509,8 +511,9 @@ export async function runBytedcliInHome(
       }
       // close includes closed stdio, so it is safe to finish even when a custom
       // stream wrapper never emits a separate `end` event (notably Bun AOT).
+      // With a control channel, only the real CLI's report defines success.
       const actual = realExitCode ?? code;
-      finish(!timedOut && !overflowed && actual === 0);
+      finish(!timedOut && !overflowed && !missingRealExit && actual === 0);
     });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -563,7 +566,40 @@ const SENSITIVE_KV_RE = new RegExp(
   `(["'\`]?)\\b(${SENSITIVE_KV_KEY})\\b\\1(\\s*[:=]\\s*)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|\`([^\`\\r\\n]*)\`|((?:(?:Bearer|Basic|Token)\\s+)?[^\\s,;'"\`{}\\]\\)]+))`,
   'gi',
 );
-const UPPER_ERROR_ENUM_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
+const SAFE_PROVIDER_ERROR_CODES = new Set([
+  'AUTH_REQUIRED',
+  'BYTECLOUD_AUTH_RUNTIME_ERROR',
+  'BYTECLOUD_AUTH_LOGIN_PENDING',
+  'BYTECLOUD_AUTH_LOGIN_EXPIRED',
+  'BYTECLOUD_AUTH_LOGIN_DENIED',
+  'BYTECLOUD_AUTH_LOGIN_INVALID_TICKET',
+  'BYTECLOUD_AUTH_LOGIN_CHALLENGE_INVALID',
+]);
+
+const JSON_ESCAPE_RE = /\\+(?:u[0-9a-f]{4}|["'\\/bfnrt])/gi;
+
+/** Decode standard JSON string escapes, including multiply encoded layers. */
+function decodeNestedJsonEscapes(text: string): string {
+  let out = text;
+  // Every replacement shortens the input, so this bound always reaches a fixed
+  // point for provider text already capped at PROVIDER_TEXT_SCAN_MAX bytes.
+  for (let rounds = 0; rounds < PROVIDER_TEXT_SCAN_MAX; rounds++) {
+    let changed = false;
+    const next = out.replace(JSON_ESCAPE_RE, match => {
+      changed = true;
+      const escape = match.replace(/^\\+/, '');
+      if (escape[0]?.toLowerCase() === 'u') {
+        const code = Number.parseInt(escape.slice(1), 16);
+        return code < 0x20 || code === 0x7f ? ' ' : String.fromCharCode(code);
+      }
+      if ('nrtbf'.includes(escape)) return ' ';
+      return escape;
+    });
+    if (!changed || next === out) return out;
+    out = next;
+  }
+  return HIDDEN_TEXT;
+}
 
 /**
  * Provider text made safe to show in a chat. The reply can land in a group,
@@ -572,7 +608,9 @@ const UPPER_ERROR_ENUM_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
  * strings. Links keep only their host, which is what a network error needs.
  */
 function redactProviderText(text: string): string {
-  const out = maskCredentialShapes(text.slice(0, PROVIDER_TEXT_SCAN_MAX)
+  const out = maskCredentialShapes(decodeNestedJsonEscapes(text.slice(0, PROVIDER_TEXT_SCAN_MAX))
+    // Also tolerate non-JSON quote escapes in otherwise JSON-shaped diagnostics.
+    .replace(/\\+(?=["'`])/g, '')
     .replace(/\bhttps?:\/\/[^\s'"`<>()]+/gi, url => {
       try { return `${new URL(url).origin}/…`; } catch { return HIDDEN_TEXT; }
     })
@@ -581,11 +619,11 @@ function redactProviderText(text: string): string {
     .replace(/(\b[\w-]+(?:\.[\w-]+)+\/[^\s?#"'`]*)([?#])[^\s"'`]+/g, '$1$2…'))
     // Before the XXXX-XXXX rule below, which would split a UUID.
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, HIDDEN_TEXT)
-    // Quoted/JSON and unquoted sensitive key-value pairs; preserve uppercase
-    // error enum codes (e.g. BYTECLOUD_AUTH_LOGIN_EXPIRED) under bare `code`.
+    // Quoted/JSON and unquoted sensitive key-value pairs; preserve only known
+    // provider error codes under bare `code`, never an arbitrary uppercase shape.
     .replace(SENSITIVE_KV_RE, (match, quote: string, key: string, sep: string, dq?: string, sq?: string, bq?: string, bare?: string) => {
       const value = dq ?? sq ?? bq ?? bare ?? '';
-      if (key.toLowerCase() === 'code' && UPPER_ERROR_ENUM_RE.test(value)) return match;
+      if (key.toLowerCase() === 'code' && SAFE_PROVIDER_ERROR_CODES.has(value)) return match;
       const valQuote = dq !== undefined ? '"' : sq !== undefined ? "'" : bq !== undefined ? '`' : '';
       return `${quote}${key}${quote}${sep}${valQuote}${HIDDEN_TEXT}${valQuote}`;
     })
@@ -671,10 +709,13 @@ function pendingBytedcliLogin(openId: string): BytedcliLoginChallenge | null {
       { token?: unknown; authUrl?: unknown; createdAt?: unknown; durableEpoch?: unknown };
     if (typeof raw.token !== 'string' || !raw.token || typeof raw.createdAt !== 'number'
       || !Number.isFinite(raw.createdAt) || raw.createdAt > Date.now()) return null;
-    if (raw.durableEpoch !== undefined) {
-      if (typeof raw.durableEpoch !== 'number' || !Number.isInteger(raw.durableEpoch)
-        || raw.durableEpoch !== readCliAuthEpoch(openId)) return null;
-    }
+    const durableEpoch = readCliAuthEpoch(openId);
+    if (raw.durableEpoch === undefined) {
+      // Only epoch-zero legacy files may omit the binding. Once revocation has
+      // advanced, a challenge without its own epoch is not authoritative.
+      if (durableEpoch !== 0) return null;
+    } else if (typeof raw.durableEpoch !== 'number' || !Number.isInteger(raw.durableEpoch)
+      || raw.durableEpoch !== durableEpoch) return null;
     if (Date.now() - raw.createdAt > CHALLENGE_TTL_MS) return null;
     return {
       completeToken: raw.token,
@@ -687,7 +728,7 @@ export function pendingBytedcliChallenge(openId: string): string | null {
   return pendingBytedcliLogin(openId)?.completeToken ?? null;
 }
 
-function saveChallenge(openId: string, token: string, authUrl: string): boolean {
+function saveChallenge(openId: string, token: string, authUrl: string, durableEpoch: number): boolean {
   try {
     const home = bytedcliHomeFor(openId);
     if (!ensurePrivateHome(home)) {
@@ -696,7 +737,7 @@ function saveChallenge(openId: string, token: string, authUrl: string): boolean 
     }
     atomicWriteFileSync(
       challengePath(openId),
-      JSON.stringify({ token, authUrl, createdAt: Date.now(), durableEpoch: readCliAuthEpoch(openId) }),
+      JSON.stringify({ token, authUrl, createdAt: Date.now(), durableEpoch }),
       { mode: 0o600, followTargetSymlink: false },
     );
     return true;
@@ -707,8 +748,18 @@ function saveChallenge(openId: string, token: string, authUrl: string): boolean 
   }
 }
 
-function clearChallenge(openId: string): void {
-  try { rmSync(challengePath(openId), { force: true }); } catch { /* already gone */ }
+/** Clear only the challenge this operation observed; never unlink a replacement. */
+function clearChallenge(openId: string, expectedToken: string | null, expectedDurableEpoch: number, allowMissing = false): boolean {
+  try {
+    return withCliAuthEpochLock(openId, currentDurableEpoch => {
+      if (currentDurableEpoch !== expectedDurableEpoch) return false;
+      const pending = pendingBytedcliChallenge(openId);
+      if (pending === null) return allowMissing;
+      if (pending !== expectedToken) return false;
+      rmSync(challengePath(openId), { force: true });
+      return true;
+    });
+  } catch { return false; }
 }
 
 export interface BytedcliLoginChallenge {
@@ -837,18 +888,33 @@ async function beginLogin(openId: string, epoch: number, durableEpoch: number): 
       return { state: 'failed', detail: 'bytedcli reported an existing login that the personal status check does not confirm.' };
     }
     // A leftover challenge would only send `done` and the next turn after a
-    // login that has already landed.
-    clearChallenge(openId);
+    // login that has already landed. Never delete a concurrently published replacement.
+    clearChallenge(openId, pending?.completeToken ?? null, durableEpoch, true);
     return { state: 'authorized' };
   }
-  stampCliAuthEpoch(openId, home);
-  if (!saveChallenge(openId, answer.completeToken, answer.authUrl)) {
+  let saved = false;
+  try {
+    saved = withCliAuthEpochLock(openId, currentDurableEpoch => {
+      // Serialize against cooperating daemons' revocation. Persist only the
+      // epoch captured by this login, even if an old writer does not take the lock.
+      if (currentDurableEpoch !== durableEpoch || epoch !== authEpoch(openId)) return false;
+      stampCliAuthEpoch(openId, home);
+      return saveChallenge(openId, answer.completeToken, answer.authUrl, durableEpoch);
+    });
+  } catch {
+    logger.warn('[bytedcli-auth] could not persist the login challenge');
+  }
+  if (!saved) {
     return { state: 'failed', detail: 'Could not save the login challenge.' };
   }
   return { state: 'challenge', challenge: { authUrl: answer.authUrl, completeToken: answer.completeToken } };
 }
 
 export type BytedcliLoginState = 'authorized' | 'pending' | 'failed' | 'unavailable';
+type BytedcliLoginCompletion = { state: BytedcliLoginState; detail?: string };
+const completing = new Map<string, {
+  epoch: number; durableEpoch: number; completeToken: string; work: Promise<BytedcliLoginCompletion>;
+}>();
 
 /**
  * Try to finish a started login.
@@ -862,8 +928,20 @@ export async function completeBytedcliLogin(
 ): Promise<{ state: BytedcliLoginState; detail?: string }> {
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
+  const existing = completing.get(openId);
+  if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch && existing.completeToken === completeToken) {
+    const result = await existing.work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? result : { state: 'failed', detail: RETIRED_DETAIL };
+  }
   const work = serializedCredentialWork(openId, () => completeLogin(openId, completeToken, epoch, durableEpoch));
-  try { return await work; } finally {
+  completing.set(openId, { epoch, durableEpoch, completeToken, work });
+  try {
+    const result = await work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? result : { state: 'failed', detail: RETIRED_DETAIL };
+  } finally {
+    if (completing.get(openId)?.work === work) completing.delete(openId);
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
 }
@@ -880,29 +958,35 @@ async function completeLogin(openId: string, completeToken: string, epoch: numbe
     }
     return cliAuthEpochAllows(openId, home);
   };
-  const current = () => credentialEpochCurrent(openId, epoch, durableEpoch)
-    && homeAllowed()
-    && (!pendingBytedcliChallenge(openId) || pendingBytedcliChallenge(openId) === completeToken);
+  const current = (allowCleared = false) => {
+    if (!credentialEpochCurrent(openId, epoch, durableEpoch) || !homeAllowed()) return false;
+    const pending = pendingBytedcliChallenge(openId);
+    // Before start, a missing challenge is only the epoch-zero legacy path.
+    // After this operation matched the live token and the provider accepted it,
+    // absence can instead be another daemon's successful completion of that token.
+    return pending === completeToken || (pending === null && (durableEpoch === 0 || allowCleared));
+  };
   const retired = () => ({ state: 'failed' as const, detail: RETIRED_DETAIL });
   if (!current()) return retired();
   const { ok, stdout } = await runAsUser(
     openId,
     ['auth', 'login', '--complete', completeToken, '--json'],
   );
-  if (!current()) return retired();
   const env = parseEnvelope(stdout);
   const data = env?.data as Record<string, unknown> | undefined;
   const state = data?.login_status ?? data?.status;
   const error = env?.error as Record<string, unknown> | undefined;
   const errorCode = typeof error?.code === 'string' ? error.code : '';
+  const succeeded = ok && env?.status === 'success' && (state === 'success' || state === 'ok');
+  if (!current(succeeded)) return retired();
   if ((ok && env?.status === 'success' && state === 'pending')
     || errorCode === 'BYTECLOUD_AUTH_LOGIN_PENDING') return { state: 'pending' };
-  if (ok && env?.status === 'success' && (state === 'success' || state === 'ok')) {
+  if (succeeded) {
     // Completion is not authority until the isolated provider can use the login.
     try {
       if ((await readLoginState(openId)).authenticated) {
-        if (!current()) return retired();
-        clearChallenge(openId);
+        if (!current(true)) return retired();
+        if (!clearChallenge(openId, completeToken, durableEpoch, true)) return retired();
         return { state: 'authorized' };
       }
     } catch { /* Preserve the challenge until the provider can verify it. */ }
@@ -913,7 +997,7 @@ async function completeLogin(openId: string, completeToken: string, epoch: numbe
       'BYTECLOUD_AUTH_LOGIN_INVALID_TICKET', 'BYTECLOUD_AUTH_LOGIN_CHALLENGE_INVALID'].includes(errorCode);
   // Network errors, timeouts and unknown output do not invalidate a challenge.
   if (!current()) return retired();
-  if (terminal) clearChallenge(openId);
+  if (terminal && !clearChallenge(openId, completeToken, durableEpoch)) return retired();
   return { state: terminal ? 'failed' : 'unavailable', detail: terminal
     ? 'Login challenge expired or was rejected.'
     : 'Authorization service unavailable; the existing login challenge was retained. Retry later without reauthorizing.' };

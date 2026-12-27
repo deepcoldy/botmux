@@ -525,6 +525,159 @@ describe('3. challenge anti-replay, symlink safety, and HOME directory permissio
     expect(auth.pendingBytedcliChallenge(ALICE)).toBeNull();
   });
 
+  it('rejects a legacy challenge without durableEpoch in a stamped nonzero-epoch HOME', async () => {
+    const { auth, epochs } = await fresh();
+    epochs.bumpCliAuthEpoch(ALICE);
+    const dir = auth.bytedcliHomeFor(ALICE);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    epochs.stampCliAuthEpoch(ALICE, dir);
+    writeFileSync(
+      join(dir, '.botmux-login-challenge'),
+      JSON.stringify({ token: 'legacy-tok', authUrl: 'https://sso.example.test/legacy', createdAt: Date.now() }),
+    );
+    expect(auth.pendingBytedcliChallenge(ALICE)).toBeNull();
+  });
+
+  it('rejects an old-epoch completion after a replacement HOME has no pending challenge', async () => {
+    const { auth, epochs } = await fresh();
+    replies = [{
+      code: 0,
+      stdout: envelope({ verification_uri_complete: 'https://sso.example.test/old', complete_token: 'old-epoch-tok' }),
+    }];
+    expect((await auth.beginBytedcliLogin(ALICE))?.completeToken).toBe('old-epoch-tok');
+
+    epochs.bumpCliAuthEpoch(ALICE);
+    auth.clearBytedcliAuth(ALICE);
+    const dir = auth.bytedcliHomeFor(ALICE);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    epochs.stampCliAuthEpoch(ALICE, dir);
+    authorizeIdentified(auth, ALICE);
+    calls.length = 0;
+    replies = [{ code: 0, stdout: envelope({ login_status: 'success' }) }];
+
+    expect(await auth.completeBytedcliLogin(ALICE, 'old-epoch-tok')).toEqual({
+      state: 'failed',
+      detail: 'Login attempt was replaced or revoked.',
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it('coalesces simultaneous same-token completions at a nonzero epoch', async () => {
+    const { auth, epochs } = await fresh();
+    epochs.bumpCliAuthEpoch(ALICE);
+    const dir = auth.bytedcliHomeFor(ALICE);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    epochs.stampCliAuthEpoch(ALICE, dir);
+    writeFileSync(join(dir, '.botmux-login-challenge'), JSON.stringify({
+      token: 'shared-token', authUrl: 'https://sso.example.test/shared', createdAt: Date.now(), durableEpoch: 1,
+    }));
+    authorizeIdentified(auth, ALICE);
+    replies = [{ code: 0, stdout: envelope({ login_status: 'success' }) }];
+
+    const [first, second] = await Promise.all([
+      auth.completeBytedcliLogin(ALICE, 'shared-token'),
+      auth.completeBytedcliLogin(ALICE, 'shared-token'),
+    ]);
+    expect(first).toEqual({ state: 'authorized' });
+    expect(second).toEqual({ state: 'authorized' });
+    expect(calls.filter(call => call.args.includes('--complete'))).toHaveLength(1);
+  });
+
+  it.each(['local-clear', 'durable-bump-only'] as const)(
+    'fences coalesced completion callers on microtask revocation (%s)',
+    async mode => {
+      const { auth, epochs } = await fresh();
+      let sawRevokedFence = false;
+      let sawCompletedBeforeRevoke = false;
+      for (let ticks = 0; ticks <= 10; ticks++) {
+        const user = `ou_complete_race_${mode.replace(/-/g, '_')}_${ticks}`;
+        epochs.bumpCliAuthEpoch(user);
+        const dir = auth.bytedcliHomeFor(user);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        epochs.stampCliAuthEpoch(user, dir);
+        writeFileSync(join(dir, '.botmux-login-challenge'), JSON.stringify({
+          token: 'shared-token', authUrl: 'https://sso.example.test/shared', createdAt: Date.now(), durableEpoch: 1,
+        }));
+        authorizeIdentified(auth, user);
+        const status = statuses.get(dir)!;
+        statuses.set(dir, {
+          ...status,
+          onEmit: () => scheduleMicrotasks(ticks, () => {
+            epochs.bumpCliAuthEpoch(user);
+            if (mode === 'local-clear') auth.clearBytedcliAuth(user);
+          }),
+        });
+        replies = [{ code: 0, stdout: envelope({ login_status: 'success' }) }];
+
+        const [first, second] = await Promise.all([
+          auth.completeBytedcliLogin(user, 'shared-token'),
+          auth.completeBytedcliLogin(user, 'shared-token'),
+        ]);
+        expect(second).toEqual(first);
+        if (first.state === 'authorized') sawCompletedBeforeRevoke = true;
+        else {
+          expect(first).toEqual({ state: 'failed', detail: 'Login attempt was replaced or revoked.' });
+          sawRevokedFence = true;
+        }
+      }
+      expect(sawRevokedFence).toBe(true);
+      expect(sawCompletedBeforeRevoke).toBe(true);
+    },
+  );
+
+  it.each(['cleared', 'replaced'] as const)(
+    'handles a cross-daemon %s challenge during successful completion',
+    async mode => {
+      const { auth, epochs } = await fresh();
+      epochs.bumpCliAuthEpoch(ALICE);
+      const dir = auth.bytedcliHomeFor(ALICE);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      epochs.stampCliAuthEpoch(ALICE, dir);
+      const challengeFile = join(dir, '.botmux-login-challenge');
+      writeFileSync(challengeFile, JSON.stringify({
+        token: 'shared-token', authUrl: 'https://sso.example.test/shared', createdAt: Date.now(), durableEpoch: 1,
+      }));
+      authorizeIdentified(auth, ALICE);
+
+      let releaseChild!: () => void;
+      const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
+      let markStarted!: () => void;
+      const started = new Promise<void>(resolve => { markStarted = resolve; });
+      replies = [{
+        code: 0,
+        custom: () => {
+          markStarted();
+          const child = Object.assign(new EventEmitter(), {
+            stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+            stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+            kill: vi.fn(),
+          });
+          void childGate.then(() => setImmediate(() => {
+            child.stdout.emit('data', envelope({ login_status: 'success' }));
+            child.emit('close', 0);
+          }));
+          return child;
+        },
+      }];
+
+      const completion = auth.completeBytedcliLogin(ALICE, 'shared-token');
+      await started;
+      if (mode === 'cleared') rmSync(challengeFile, { force: true });
+      else writeFileSync(challengeFile, JSON.stringify({
+        token: 'replacement-token', authUrl: 'https://sso.example.test/replacement', createdAt: Date.now(), durableEpoch: 1,
+      }));
+      releaseChild();
+
+      if (mode === 'cleared') {
+        expect(await completion).toEqual({ state: 'authorized' });
+        expect(auth.pendingBytedcliChallenge(ALICE)).toBeNull();
+      } else {
+        expect(await completion).toEqual({ state: 'failed', detail: 'Login attempt was replaced or revoked.' });
+        expect(auth.pendingBytedcliChallenge(ALICE)).toBe('replacement-token');
+      }
+    },
+  );
+
   it('rejects a challenge file whose embedded durableEpoch disagrees with the current epoch', async () => {
     const { auth, epochs } = await fresh();
     epochs.bumpCliAuthEpoch(ALICE);
@@ -666,11 +819,35 @@ describe('4. provider error redaction hardening & subprocess pipe safety', () =>
     for (const h of hidden) expect(detail).not.toContain(h);
   });
 
+  it.each([
+    ['escaped', 'payload {\\"complete_token\\":\\"ct_AbC1234567\\",\\"user_code\\":\\"12345678\\"}'],
+    ['double-escaped', 'payload {\\\\"complete_token\\\\":\\\\"ct_AbC1234567\\\\",\\\\"user_code\\\\":\\\\"12345678\\\\"}'],
+    ['escaped structural whitespace', 'payload {\\"complete_token\\":\\n\\"ct_AbC1234567\\",\\"user_code\\":\\t\\"12345678\\"}'],
+    ['double-escaped structural whitespace', 'payload {\\\\"complete_token\\\\":\\\\n\\\\"ct_AbC1234567\\\\",\\\\"user_code\\\\":\\\\r\\\\"12345678\\\\"}'],
+    ['Unicode structural whitespace', 'payload {\\"complete_token\\":\\u000a\\"ct_AbC1234567\\",\\"user_code\\":\\u0009\\"12345678\\"}'],
+    ['double-escaped Unicode structural whitespace', 'payload {\\\\"complete_token\\\\":\\\\u000d\\\\"ct_AbC1234567\\\\",\\\\"user_code\\\\":\\\\u0009\\\\"12345678\\\\"}'],
+    ['Unicode keys and separators', 'payload {\\"complete_\\u0074oken\\"\\u003a\\u0022ct_AbC1234567\\u0022,\\"user_code\\":\\"12345678\\"}'],
+  ])('redacts %s JSON secrets', async (_label, message) => {
+    const detail = await detailFor('AUTH_REQUIRED', message);
+    expect(detail).toContain('AUTH_REQUIRED');
+    expect(detail).toContain('complete_token');
+    expect(detail).toContain('user_code');
+    expect(detail).not.toContain('ct_AbC1234567');
+    expect(detail).not.toContain('12345678');
+  });
+
   it('preserves uppercase error enum values even under JSON "code" keys', async () => {
     const detail = await detailFor('AUTH_REQUIRED', 'upstream {"code": "BYTECLOUD_AUTH_LOGIN_EXPIRED", "ticket": "tkt_secret"}');
     expect(detail).toContain('AUTH_REQUIRED');
     expect(detail).toContain('BYTECLOUD_AUTH_LOGIN_EXPIRED');
     expect(detail).not.toContain('tkt_secret');
+  });
+
+  it('does not expose an authorization code merely because it resembles an uppercase enum', async () => {
+    const detail = await detailFor('AUTH_REQUIRED', 'upstream code=AUTHORIZATION_ABCDEFGHIJ');
+    expect(detail).toContain('AUTH_REQUIRED');
+    expect(detail).toContain('code=');
+    expect(detail).not.toContain('AUTHORIZATION_ABCDEFGHIJ');
   });
 
   it('handles control/release EPIPE errors and release.end() throws without unhandled crashes', async () => {
@@ -756,6 +933,26 @@ describe('4. provider error redaction hardening & subprocess pipe safety', () =>
       state: 'failed',
       detail: 'bytedcli output exceeded the allowed size limit',
     });
+  });
+
+  it('fails a zero-close supervisor that omitted the real CLI exit report', async () => {
+    const { auth } = await fresh();
+    const homeDir = auth.bytedcliHomeFor(ALICE);
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const control = new PassThrough();
+    const release = new PassThrough();
+    spawnOverride = () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout,
+        stderr,
+        stdio: [null, stdout, stderr, control, release],
+        kill: vi.fn(),
+      });
+      setImmediate(() => child.emit('close', 0));
+      return child;
+    };
+    expect((await auth.runBytedcliInHome(homeDir, ['auth', 'status', '--json'])).ok).toBe(false);
   });
 
   it('cleans up process group and destroys pipes when supervisor closes without reporting realExitCode', async () => {
