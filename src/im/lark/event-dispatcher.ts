@@ -1872,10 +1872,17 @@ function cardActionKey(larkAppId: string, data: any): string {
   if (eventId) return `card.action.trigger:${larkAppId}:${eventId}`;
   const action = data?.action;
   const value = action?.value ?? {};
+  // The interactive task board intentionally shares one action namespace. Without an event_id,
+  // hash the full semantic payload + form so rapid different rows/searches never collapse into one in-flight key.
+  const taskBoardDigest = value?.card === 'task_board'
+    && (value?.action === 'board_card_task_board_interact' || value?.action === 'board_card_task_done')
+    ? createHash('sha256').update(JSON.stringify({ value, formValue: action?.form_value ?? null })).digest('hex')
+    : undefined;
   return `card.action.trigger:${larkAppId}:${JSON.stringify({
     messageId: cardActionMessageId(data),
     operator: data?.operator?.open_id,
     action: value?.action ?? action?.name ?? action?.option ?? action?.tag,
+    taskBoardDigest,
     // Feedback primary/reason buttons share an action name. Include their
     // semantic target so a rapid change of choice is not mistaken for a
     // duplicate in-flight click on the previous button.

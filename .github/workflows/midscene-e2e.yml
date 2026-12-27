@@ -22,6 +22,48 @@ on:
   # explains it (#2670).
   push:
     branches: [master]
+    # A docs-only or root unit-test-only merge cannot change the shipped app or
+    # the Midscene projects. Do not allocate the six-job hosted suite for it;
+    # test/midscene/** and test/e2e-browser/** changes still trigger normally.
+    paths-ignore:
+      - 'README*.md'
+      - 'CHANGELOG*.md'
+      - 'CONTRIBUTING*.md'
+      - 'SECURITY*.md'
+      - 'LICENSE*'
+      - 'CLAUDE.md'
+      - 'AGENTS.md'
+      - 'CONTEXT.md'
+      - 'cover.svg'
+      - 'docs/**/*.md'
+      - 'docs/**/*.mdx'
+      - 'docs/**/*.txt'
+      - 'docs/**/*.png'
+      - 'docs/**/*.jpg'
+      - 'docs/**/*.jpeg'
+      - 'docs/**/*.gif'
+      - 'docs/**/*.webp'
+      - 'docs/**/*.svg'
+      - 'docs/**/*.ico'
+      - 'docs/**/*.mp4'
+      - 'docs/**/*.webm'
+      - 'docs/**/*.avif'
+      - 'docs-site/**/*.md'
+      - 'docs-site/**/*.mdx'
+      - 'docs-site/docs/**/*.png'
+      - 'docs-site/docs/**/*.jpg'
+      - 'docs-site/docs/**/*.jpeg'
+      - 'docs-site/docs/**/*.gif'
+      - 'docs-site/docs/**/*.webp'
+      - 'docs-site/docs/**/*.svg'
+      - 'docs-site/docs/**/*.ico'
+      - 'docs-site/docs/**/*.mp4'
+      - 'docs-site/docs/**/*.webm'
+      - 'docs-site/docs/**/*.avif'
+      - 'docs-site/static/**'
+      - 'gif/**'
+      - 'test/*.test.ts'
+      - 'test/*.spec.ts'
 
 permissions:
   contents: read

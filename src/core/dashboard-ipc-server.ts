@@ -503,7 +503,7 @@ import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
 import { deliverAuthLink, authLinkCard, addAuthLinkButtons, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
 import { deliverUserAuthorizationCard } from './user-authorization-card.js';
-import { outOfRangeEscalation } from './auth-link-escalation.js';
+import { outOfRangeEscalation, type OutOfRangeContext } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
 import { meegoAuthorizationContinuation } from './meego-authorization-continuation.js';
@@ -8785,7 +8785,7 @@ async function handleProviderAuthRequest(
     deliver: (content, command, card, linkCurrent) => {
       const current = () => providerAuthorizationStillCurrent() && linkCurrent?.() !== false;
       return authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-        provider as AuthProvider, published, current)(content, command, card);
+        provider as AuthProvider, published, current, false, { messageId: publishedTurnId })(content, command, card);
     },
     isCurrent: providerAuthorizationStillCurrent,
   });
@@ -8853,7 +8853,7 @@ export async function requestBrokerActorAuthorization(
         return state === 'unknown' ? 'unknown' : state === 'authorized';
       },startBytedcliLogin,
     },
-    deliver:(text,command,isCurrent,card)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true)(text,command,card),
+    deliver:(text,command,isCurrent,card)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true,{ messageId: authority.identityTurnId ?? authority.turnId })(text,command,card),
     platformOutcome:(asked,isCurrent)=>platformCardOutcome(ds,asked,isCurrent),
   });
 }
@@ -8905,10 +8905,20 @@ export async function platformCardOutcome(
 export function authLinkDeliverer(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, provider: AuthProvider | 'lark-cli',
   published: PublishedIdentity, isCurrent?: () => boolean, directCard = false,
+  sourceContext?: OutOfRangeContext,
 ): (text: string, privateCommand: string, card?: string) => Promise<AuthLinkDelivery> {
   const loc = localeForBot(ds.larkAppId);
   const privateChat = ds.chatType === 'p2p' && !directCard;
   const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
+  const escalationContext: OutOfRangeContext = {
+    chatId: ds.chatId,
+    chatType: ds.chatType,
+    ...(ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}),
+    ...(ds.session.larkThreadId ? { threadId: ds.session.larkThreadId } : {}),
+    reason: 'provider_auth',
+    provider,
+    ...sourceContext,
+  };
   return async (text, privateCommand, card?: string) => {
     const otherEntries = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
       .flatMap(({ provider: other, url }) => url
@@ -8934,7 +8944,7 @@ export function authLinkDeliverer(
       sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to,directCard ? authLinkCard(content) : content,
         directCard ? 'interactive' : 'text',undefined,undefined,{beforeWrite}),
       ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card,{beforeWrite}) }),
-      outOfRange: () => outOfRangeEscalation(ds.larkAppId, openId, isCurrent),
+      outOfRange: () => outOfRangeEscalation(ds.larkAppId, openId, isCurrent, escalationContext),
       isCurrent,
     }).catch(err => {
       if (err instanceof AuthLinkWriteCancelledError) return 'cancelled_before_write' as const;
@@ -9773,7 +9783,18 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       chatId: ds.chatId,
       replyText: content => replyInSession(ds, content, isAuthorizationValid),
       replyCard: (card, fence) => replyInSession(ds, card, isAuthorizationValid, 'interactive', fence),
-      ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(cfg.larkAppId, callerOpenId, isAuthorizationValid) }),
+      ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(
+        cfg.larkAppId, callerOpenId, isAuthorizationValid, {
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          messageId: callerTurnId,
+          ...(ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}),
+          ...(ds.session.larkThreadId ? { threadId: ds.session.larkThreadId } : {}),
+          reason: 'auth_request',
+          provider: 'lark-cli',
+          scopes,
+        },
+      ) }),
       isCurrent: isAuthorizationValid,
       restart: async (previous, previousDelivery) => {
         const restartedRequestId = randomBytes(32).toString('hex');

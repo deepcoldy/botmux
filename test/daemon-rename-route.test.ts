@@ -5775,6 +5775,73 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
 
+  it('uses Drive-compatible receivedReactionEmoji and silentTurnReactions on document comment admission', async () => {
+    const fileToken = `doc-reaction-cfg-${Date.now()}`;
+    const sub = docSub(fileToken);
+    const ds = seedThreadSession(sub.sessionAnchor, 'reaction config');
+    const send = vi.fn();
+    ds.worker = { killed: false, send } as any;
+    bindSubToSession(sub, ds);
+
+    const docCommentMod = await import('../src/im/lark/doc-comment.js');
+    const addSpy = vi.spyOn(docCommentMod, 'addCommentReactionChecked')
+      .mockResolvedValue({ ok: true, reactionId: 'r-1', identity: 'tenant' });
+    const botCfg = getBot(APP).config;
+    const prevReceived = botCfg.receivedReactionEmoji;
+    const prevSilent = botCfg.silentTurnReactions;
+    try {
+      botCfg.receivedReactionEmoji = undefined;
+      botCfg.silentTurnReactions = false;
+      await expect(handleDocComment(docCtx(sub, 'default-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-default-emoji', 'reply-default-emoji', 'Typing',
+      );
+      expect(ds.session.docCommentTargets?.['reply-default-emoji']?.reactionType).toBe('Typing');
+
+      botCfg.receivedReactionEmoji = 'THINKING';
+      await expect(handleDocComment(docCtx(sub, 'custom-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-custom-emoji', 'reply-custom-emoji', 'THINKING',
+      );
+      expect(ds.session.docCommentTargets?.['reply-custom-emoji']?.reactionType).toBe('THINKING');
+
+      botCfg.receivedReactionEmoji = 'GoGoGo';
+      await expect(handleDocComment(docCtx(sub, 'im-only-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-im-only-emoji', 'reply-im-only-emoji', 'Typing',
+      );
+      expect(ds.session.docCommentTargets?.['reply-im-only-emoji']?.reactionType).toBe('Typing');
+
+      botCfg.receivedReactionEmoji = 'THINKING';
+      addSpy.mockResolvedValueOnce({ ok: false });
+      await expect(handleDocComment(docCtx(sub, 'unknown-add-result'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-unknown-add-result', 'reply-unknown-add-result', 'THINKING',
+      );
+      // A failed/unknown add may have committed server-side; keep the type for idempotent cleanup.
+      expect(ds.session.docCommentTargets?.['reply-unknown-add-result']?.reactionType).toBe('THINKING');
+
+      addSpy.mockResolvedValueOnce({ ok: true, identity: 'user', identityUncertain: true });
+      await expect(handleDocComment(docCtx(sub, 'ambiguous-identity'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-ambiguous-identity', 'reply-ambiguous-identity', 'THINKING',
+      );
+      // The tenant attempt may have committed too; omit the identity so cleanup tries both principals.
+      expect(ds.session.docCommentTargets?.['reply-ambiguous-identity']?.reactionIdentity).toBeUndefined();
+
+      addSpy.mockClear();
+      botCfg.silentTurnReactions = true;
+      await expect(handleDocComment(docCtx(sub, 'silent-emoji'))).resolves.toBe(true);
+      expect(addSpy).not.toHaveBeenCalled();
+      expect(ds.session.docCommentTargets?.['reply-silent-emoji']?.reactionType).toBe('');
+    } finally {
+      botCfg.receivedReactionEmoji = prevReceived;
+      botCfg.silentTurnReactions = prevSilent;
+      addSpy.mockRestore();
+      removeDocSubscription(config.session.dataDir, APP, fileToken);
+    }
+  });
+
   it('keeps the comment retryable when worker admission rejects the fork', async () => {
     const fileToken = `doc-admission-rejected-${Date.now()}`;
     const sub = docNativeSub(fileToken);

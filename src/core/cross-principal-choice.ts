@@ -86,10 +86,6 @@ const ONLY_CHOICE: Record<CrossPrincipalChoice, RegExp> = {
   continue_waiting: onlyChoiceRe('continue_waiting'),
 };
 
-export function isCrossPrincipalAsChoice(value: string): value is CrossPrincipalAsChoice {
-  return value === 'independent' || value === 'suggestion';
-}
-
 export function crossPrincipalBotSendNeedsChoice(args: {
   enabled: boolean;
   hasKnownBotMention: boolean;
@@ -275,12 +271,4 @@ export function crossPrincipalWaitOptions(locale?: Locale): Array<{
     { key: 'continue_waiting', label: t('xpi.card.wait.continue', undefined, locale) },
     { key: 'independent', label: t('xpi.card.wait.independent', undefined, locale) },
   ];
-}
-
-export function crossPrincipalStagedNotice(
-  proposerOpenId: string | undefined,
-  locale?: Locale,
-): string {
-  const at = proposerOpenId ? `<at id=${proposerOpenId}></at> ` : '';
-  return `${at}${t('xpi.notice.staged', undefined, locale)}`;
 }
