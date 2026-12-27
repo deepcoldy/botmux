@@ -16,8 +16,10 @@ import {
   globalInstallUpdateCwd,
   spawnDetachedRestart,
   autoUpdateDueNow,
+  PENDING_RESTART_LOG_INTERVAL_MS,
   type MaintenanceDeps,
   type MaintenanceState,
+  type PendingRestartState,
 } from '../src/core/maintenance.js';
 import type { MaintenanceConfig } from '../src/global-config.js';
 import type { RestartIntent } from '../src/services/restart-intent-store.js';
@@ -936,5 +938,386 @@ describe('maintenance-state store', () => {
     writeMaintenanceStateTo(dir, { autoUpdate: { lastDate: '2026-06-07' } });
     rmSync(join(dir, 'maintenance-state.json'));
     expect(readMaintenanceStateTo(dir)).toEqual({});
+  });
+
+  it('keeps legacy maintenance-state.json files backwards compatible (no pendingRestart)', () => {
+    writeFileSync(
+      join(dir, 'maintenance-state.json'),
+      JSON.stringify({ autoUpdate: { lastDate: '2026-06-07' } }) + '\n',
+    );
+    expect(readMaintenanceStateTo(dir)).toEqual({ autoUpdate: { lastDate: '2026-06-07' } });
+  });
+
+  it('round-trips pendingRestart and drops malformed pendingRestart without losing autoUpdate', () => {
+    const pending: PendingRestartState = {
+      oldVersion: '2.64.0',
+      newVersion: '2.65.0',
+      installedAt: '2026-06-07T04:03:00.000Z',
+      deferredCount: 2,
+      lastDeferredAt: '2026-06-07T04:04:00.000Z',
+      lastDeferredLogAt: '2026-06-07T04:03:00.000Z',
+    };
+    writeMaintenanceStateTo(dir, { autoUpdate: { lastDate: '2026-06-07' }, pendingRestart: pending });
+    expect(readMaintenanceStateTo(dir)).toEqual({
+      autoUpdate: { lastDate: '2026-06-07' },
+      pendingRestart: pending,
+    });
+
+    // Malformed pendingRestart should be ignored while autoUpdate is preserved.
+    writeFileSync(
+      join(dir, 'maintenance-state.json'),
+      JSON.stringify({ autoUpdate: { lastDate: '2026-06-07' }, pendingRestart: { oldVersion: '2.64.0' } }) + '\n',
+    );
+    expect(readMaintenanceStateTo(dir)).toEqual({ autoUpdate: { lastDate: '2026-06-07' } });
+
+    // Partial pendingRestart without optional counters fills safe defaults.
+    writeFileSync(
+      join(dir, 'maintenance-state.json'),
+      JSON.stringify({
+        autoUpdate: { lastDate: '2026-06-07' },
+        pendingRestart: {
+          oldVersion: '2.64.0',
+          newVersion: '2.65.0',
+          installedAt: '2026-06-07T04:03:00.000Z',
+        },
+      }) + '\n',
+    );
+    expect(readMaintenanceStateTo(dir)).toEqual({
+      autoUpdate: { lastDate: '2026-06-07' },
+      pendingRestart: {
+        oldVersion: '2.64.0',
+        newVersion: '2.65.0',
+        installedAt: '2026-06-07T04:03:00.000Z',
+        deferredCount: 0,
+        lastDeferredAt: '2026-06-07T04:03:00.000Z',
+      },
+    });
+  });
+});
+
+describe('runMaintenanceTick — post-install second busy gate & pendingRestart', () => {
+  const cfg: MaintenanceConfig = {
+    autoUpdate: { enabled: true, time: '12:00' },
+    autoRestart: { enabled: true },
+  };
+  const MIN = 60_000;
+
+  function makeInteractiveDeps(options: {
+    config?: MaintenanceConfig;
+    init?: MaintenanceState;
+    startVer?: string;
+    runningVer?: string;
+    installTo?: string;
+    installedReport?: string;
+    busy?: boolean;
+    onUpdate?: () => void;
+    restartThrows?: () => boolean;
+  } = {}) {
+    let nowMs = NOON;
+    let busy = options.busy ?? false;
+    let diskVer = options.startVer ?? '2.64.0';
+    let runningVer = options.runningVer ?? diskVer;
+    const installTo = options.installTo ?? '2.65.0';
+    const state: MaintenanceState = JSON.parse(JSON.stringify(options.init ?? {}));
+    let locked = false;
+    const calls = {
+      update: 0,
+      restart: 0,
+      writes: 0,
+      locks: 0,
+      busyChecks: 0,
+      outsideLock: [] as string[],
+      intents: [] as RestartIntent[],
+      logs: [] as string[],
+    };
+
+    const deps: MaintenanceDeps = {
+      now: () => nowMs,
+      readConfig: () => options.config ?? cfg,
+      readState: () => state,
+      writeState: () => { calls.writes++; },
+      anyBusy: () => {
+        calls.busyChecks++;
+        return busy;
+      },
+      isLocalDev: () => false,
+      withUpdateLock: (fn) => {
+        calls.locks++;
+        locked = true;
+        try { fn(); } finally { locked = false; }
+      },
+      runningVersion: () => runningVer,
+      currentVersion: () => diskVer,
+      runUpdate: () => {
+        if (!locked) calls.outsideLock.push('update');
+        calls.update++;
+        options.onUpdate?.();
+        diskVer = installTo;
+      },
+      ...(options.installedReport !== undefined ? { installedVersion: () => options.installedReport! } : {}),
+      writeIntent: (i) => {
+        if (!locked) calls.outsideLock.push('intent');
+        calls.intents.push(i);
+      },
+      triggerRestart: () => {
+        if (!locked) calls.outsideLock.push('restart');
+        if (options.restartThrows?.()) throw new Error('restart already pending');
+        calls.restart++;
+      },
+      log: (m) => { calls.logs.push(m); },
+    };
+
+    return {
+      deps,
+      calls,
+      state,
+      setNow: (ms: number) => { nowMs = ms; },
+      advance: (deltaMs: number) => { nowMs += deltaMs; },
+      setBusy: (b: boolean) => { busy = b; },
+      setRunningVer: (v: string) => { runningVer = v; },
+    };
+  }
+
+  it('defers restart and persists pendingRestart when a session becomes busy during runUpdate (TOCTOU guard)', () => {
+    const h = makeInteractiveDeps({
+      startVer: '2.64.0',
+      installTo: '2.65.0',
+      onUpdate: () => {
+        // Simulate a 3-minute download during which a user starts an active turn.
+        h.advance(3 * MIN);
+        h.setBusy(true);
+      },
+    });
+
+    runMaintenanceTick(h.deps);
+
+    expect(h.calls.update).toBe(1);
+    expect(h.calls.busyChecks).toBe(2); // pre-install gate + post-install gate
+    expect(h.calls.restart).toBe(0);
+    expect(h.calls.intents).toEqual([]);
+    expect(h.state.autoUpdate?.lastDate).toBe(TODAY);
+    const expectedIso = new Date(NOON + 3 * MIN).toISOString();
+    expect(h.state.pendingRestart).toEqual({
+      oldVersion: '2.64.0',
+      newVersion: '2.65.0',
+      installedAt: expectedIso,
+      deferredCount: 1,
+      lastDeferredAt: expectedIso,
+      lastDeferredLogAt: expectedIso,
+    });
+    expect(h.calls.logs.join('\n')).toMatch(/deferring restart until idle/);
+  });
+
+  it('applies pendingRestart on a subsequent idle tick even when today is already marked in autoUpdate.lastDate', () => {
+    const h = makeInteractiveDeps({
+      startVer: '2.64.0',
+      installTo: '2.65.0',
+      onUpdate: () => {
+        h.advance(2 * MIN);
+        h.setBusy(true);
+      },
+    });
+
+    // Tick 1: installs 2.65.0 on disk (so currentVersion() is now 2.65.0 under Node,
+    // while runningVersion() is still 2.64.0), then defers restart because busy.
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(0);
+    expect(h.state.pendingRestart?.newVersion).toBe('2.65.0');
+
+    // Tick 2 (+1 min): still busy — increments deferredCount, throttles log, does not re-install.
+    h.advance(1 * MIN);
+    const logsAfterTick1 = h.calls.logs.length;
+    runMaintenanceTick(h.deps);
+    expect(h.calls.update).toBe(1);
+    expect(h.calls.restart).toBe(0);
+    expect(h.state.pendingRestart?.deferredCount).toBe(2);
+    expect(h.state.pendingRestart?.lastDeferredAt).toBe(new Date(NOON + 3 * MIN).toISOString());
+    expect(h.calls.logs.length).toBe(logsAfterTick1); // throttled
+
+    // Tick 3 (+14 min, total 15 min since initial log): still busy — emits one throttled log.
+    h.advance(PENDING_RESTART_LOG_INTERVAL_MS - 1 * MIN);
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(0);
+    expect(h.state.pendingRestart?.deferredCount).toBe(3);
+    expect(h.calls.logs.length).toBe(logsAfterTick1 + 1);
+    expect(h.calls.logs[h.calls.logs.length - 1]).toMatch(/still deferred.*deferred 3 times/);
+
+    // Tick 4 (+1 min): still busy — throttled again right after the previous log.
+    h.advance(1 * MIN);
+    runMaintenanceTick(h.deps);
+    expect(h.calls.logs.length).toBe(logsAfterTick1 + 1);
+    expect(h.state.pendingRestart?.deferredCount).toBe(4);
+
+    // Tick 5 (+1 min): fleet becomes idle — immediately flushes pendingRestart inside lock.
+    h.advance(1 * MIN);
+    h.setBusy(false);
+    runMaintenanceTick(h.deps);
+    expect(h.calls.update).toBe(1); // never re-ran npm/self-update
+    expect(h.calls.restart).toBe(1);
+    expect(h.calls.outsideLock).toEqual([]);
+    expect(h.calls.intents).toEqual([
+      {
+        kind: 'update',
+        oldVersion: '2.64.0',
+        newVersion: '2.65.0',
+        at: new Date(NOON + 2 * MIN + PENDING_RESTART_LOG_INTERVAL_MS + 2 * MIN).toISOString(),
+      },
+    ]);
+    expect(h.state.pendingRestart).toBeUndefined();
+    expect(h.calls.logs[h.calls.logs.length - 1]).toMatch(/fleet idle, restarting to apply 2\.64\.0 → 2\.65\.0/);
+  });
+
+  it('works identically for standalone binary self-replace (currentVersion stays baked at old version)', () => {
+    const h = makeInteractiveDeps({
+      startVer: '3.18.4',
+      runningVer: '3.18.4',
+      installTo: '3.18.4', // baked version does not change on disk
+      installedReport: '3.19.0',
+      onUpdate: () => {
+        h.advance(1 * MIN);
+        h.setBusy(true);
+      },
+    });
+
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(0);
+    expect(h.state.pendingRestart?.newVersion).toBe('3.19.0');
+
+    h.advance(2 * MIN);
+    h.setBusy(false);
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(1);
+    expect(h.calls.intents).toEqual([
+      expect.objectContaining({ kind: 'update', oldVersion: '3.18.4', newVersion: '3.19.0' }),
+    ]);
+    expect(h.state.pendingRestart).toBeUndefined();
+  });
+
+  it('auto-clears stale pendingRestart when an external restart already moved to newVersion or newer', () => {
+    const pending: PendingRestartState = {
+      oldVersion: '2.64.0',
+      newVersion: '2.65.0',
+      installedAt: new Date(NOON).toISOString(),
+      deferredCount: 2,
+      lastDeferredAt: new Date(NOON + MIN).toISOString(),
+    };
+
+    // Case 1: externally restarted onto exact target version 2.65.0.
+    const exact = makeInteractiveDeps({
+      init: { autoUpdate: { lastDate: TODAY }, pendingRestart: pending },
+      startVer: '2.65.0',
+      runningVer: '2.65.0',
+      busy: true, // even while busy, stale pendingRestart is cleaned up without restarting
+    });
+    runMaintenanceTick(exact.deps);
+    expect(exact.calls.restart).toBe(0);
+    expect(exact.calls.update).toBe(0);
+    expect(exact.state.pendingRestart).toBeUndefined();
+    expect(exact.calls.writes).toBe(1);
+    expect(exact.calls.logs.join('\n')).toMatch(/cleared stale pending restart.*2\.65\.0/);
+
+    // Case 2: externally upgraded & restarted onto an even newer version 2.66.0.
+    const newer = makeInteractiveDeps({
+      init: { autoUpdate: { lastDate: TODAY }, pendingRestart: pending },
+      startVer: '2.66.0',
+      runningVer: '2.66.0',
+    });
+    runMaintenanceTick(newer.deps);
+    expect(newer.calls.restart).toBe(0);
+    expect(newer.state.pendingRestart).toBeUndefined();
+    expect(newer.calls.logs.join('\n')).toMatch(/cleared stale pending restart.*2\.66\.0/);
+
+    // Case 3: stale pendingRestart from yesterday is cleared AND today's due update still runs.
+    const nextDay = makeInteractiveDeps({
+      init: { autoUpdate: { lastDate: '2026-06-06' }, pendingRestart: pending },
+      startVer: '2.65.0',
+      runningVer: '2.65.0',
+      installTo: '2.66.0',
+    });
+    runMaintenanceTick(nextDay.deps);
+    expect(nextDay.state.pendingRestart).toBeUndefined();
+    expect(nextDay.calls.update).toBe(1);
+    expect(nextDay.calls.restart).toBe(1);
+    expect(nextDay.calls.intents).toEqual([
+      expect.objectContaining({ oldVersion: '2.65.0', newVersion: '2.66.0' }),
+    ]);
+  });
+
+  it('does not falsely clear pendingRestart on a canary-to-stable channel switch before restarting', () => {
+    const pending: PendingRestartState = {
+      oldVersion: '3.56.0-canary.1',
+      newVersion: '3.55.0',
+      installedAt: new Date(NOON).toISOString(),
+      deferredCount: 1,
+      lastDeferredAt: new Date(NOON).toISOString(),
+    };
+    const h = makeInteractiveDeps({
+      init: { autoUpdate: { lastDate: TODAY }, pendingRestart: pending },
+      startVer: '3.55.0',
+      runningVer: '3.56.0-canary.1',
+      busy: false,
+    });
+
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(1);
+    expect(h.calls.intents).toEqual([
+      expect.objectContaining({ oldVersion: '3.56.0-canary.1', newVersion: '3.55.0' }),
+    ]);
+    expect(h.state.pendingRestart).toBeUndefined();
+  });
+
+  it('preserves pendingRestart if triggerRestart fails transiently, then succeeds on next idle tick', () => {
+    let shouldFail = true;
+    const h = makeInteractiveDeps({
+      init: {
+        autoUpdate: { lastDate: TODAY },
+        pendingRestart: {
+          oldVersion: '2.64.0',
+          newVersion: '2.65.0',
+          installedAt: new Date(NOON).toISOString(),
+          deferredCount: 1,
+          lastDeferredAt: new Date(NOON).toISOString(),
+        },
+      },
+      startVer: '2.65.0',
+      runningVer: '2.64.0',
+      busy: false,
+      restartThrows: () => shouldFail,
+    });
+
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(0);
+    expect(h.state.pendingRestart?.newVersion).toBe('2.65.0');
+    expect(h.calls.logs.join('\n')).toMatch(/pending restart to 2\.65\.0 failed/);
+
+    shouldFail = false;
+    h.advance(1 * MIN);
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(1);
+    expect(h.state.pendingRestart).toBeUndefined();
+  });
+
+  it('clears pendingRestart without restarting if autoRestart was turned off', () => {
+    const h = makeInteractiveDeps({
+      config: { autoUpdate: { enabled: true, time: '12:00' }, autoRestart: { enabled: false } },
+      init: {
+        autoUpdate: { lastDate: TODAY },
+        pendingRestart: {
+          oldVersion: '2.64.0',
+          newVersion: '2.65.0',
+          installedAt: new Date(NOON).toISOString(),
+          deferredCount: 1,
+          lastDeferredAt: new Date(NOON).toISOString(),
+        },
+      },
+      startVer: '2.65.0',
+      runningVer: '2.64.0',
+      busy: false,
+    });
+
+    runMaintenanceTick(h.deps);
+    expect(h.calls.restart).toBe(0);
+    expect(h.state.pendingRestart).toBeUndefined();
+    expect(h.calls.logs.join('\n')).toMatch(/auto-restart disabled/);
   });
 });

@@ -4,11 +4,15 @@
  * per-bot daemons), so exactly one process must own it.
  *
  * At the scheduled local time (Asia/Shanghai, once/day) it:
+ *  - checks any pending restart deferred from an earlier update and applies it
+ *    as soon as all daemons are idle (or clears it if an external restart
+ *    already moved the process onto the target or newer version);
  *  - checks the cross-daemon busy gate (anyDaemonBusy) — a session mid-CLI-turn
- *    anywhere defers the run to the next day (no retry);
+ *    anywhere defers the scheduled download to the next day (no retry);
  *  - auto-update (npm/pnpm/Bun global): update the package with its owning package
- *    manager, then restart
- *    to apply iff the version actually changed;
+ *    manager, then re-checks the busy gate before restarting to apply iff the
+ *    version actually changed (persisting `pendingRestart` if a session became
+ *    busy while the download/install was running);
  *  - auto-restart: just restart.
  * Before triggering a restart it drops a restart-intent breadcrumb so the fresh
  * daemon knows to DM the owner (vs. staying silent on a crash-restart).
@@ -54,7 +58,7 @@ import {
   currentBinaryInstallShape,
   type BinaryInstallShape,
 } from './binary-self-update.js';
-import { compareVersions, fetchLatestVersion } from './update-check.js';
+import { compareVersions, fetchLatestVersion, parseVersion } from './update-check.js';
 import { globalWrapperPath } from '../utils/local-dev-update.js';
 import {
   captureDetachedRestartEnvFallback,
@@ -72,10 +76,32 @@ export {
   consumeDetachedRestartEnvRefresh,
 } from './restart-env-refresh.js';
 
+export interface PendingRestartState {
+  oldVersion: string;
+  newVersion: string;
+  /** ISO-8601 timestamp when the new version finished installing on disk. */
+  installedAt: string;
+  /** Number of times applying the restart was deferred due to active sessions. */
+  deferredCount: number;
+  /** ISO-8601 timestamp of the most recent busy deferral. */
+  lastDeferredAt: string;
+  /** ISO-8601 timestamp of the last emitted deferral log line (for log throttling). */
+  lastDeferredLogAt?: string;
+}
+
 export interface MaintenanceState {
   /** Local date the auto-update run was last handled (fired or skipped). */
   autoUpdate?: { lastDate: string };
+  /**
+   * Optional deferred restart persisted when a session became busy while
+   * `runUpdate()` was running. Fully optional for backwards compatibility with
+   * older `maintenance-state.json` files.
+   */
+  pendingRestart?: PendingRestartState;
 }
+
+/** Minimum interval between repeated log entries while a pending restart stays deferred. */
+export const PENDING_RESTART_LOG_INTERVAL_MS = 15 * 60_000;
 
 export interface MaintenanceDeps {
   now: () => number;
@@ -88,6 +114,15 @@ export interface MaintenanceDeps {
   withUpdateLock: (fn: () => void) => void;
   /** Current on-disk botmux version (read fresh — changes after runUpdate). */
   currentVersion: () => string;
+  /**
+   * Version this daemon process booted with (immutable for the process lifetime).
+   * Used to decide whether an external restart already satisfied `pendingRestart`.
+   * Distinct from `currentVersion()`, which under Node reads `package.json` from
+   * disk and therefore flips to `newVersion` immediately after `runUpdate()` even
+   * while this process is still running the old code. Falls back to
+   * `currentVersion()` when omitted.
+   */
+  runningVersion?: () => string;
   /** Updates the owning npm/pnpm/Bun global install (download/install only). */
   runUpdate: () => void;
   /**
@@ -148,6 +183,52 @@ export function autoUpdateDueNow(deps: Pick<MaintenanceDeps, 'readConfig' | 'rea
   return evaluateDue(cfg.autoUpdate, deps.readState().autoUpdate?.lastDate, deps.now()).decision === 'due';
 }
 
+function normalizePendingRestart(raw: unknown): PendingRestartState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.oldVersion !== 'string' || !r.oldVersion.trim()) return undefined;
+  if (typeof r.newVersion !== 'string' || !r.newVersion.trim()) return undefined;
+  if (typeof r.installedAt !== 'string' || !r.installedAt.trim()) return undefined;
+  const deferredCount = typeof r.deferredCount === 'number'
+    && Number.isFinite(r.deferredCount)
+    && r.deferredCount >= 0
+    ? Math.floor(r.deferredCount)
+    : 0;
+  const lastDeferredAt = typeof r.lastDeferredAt === 'string' && r.lastDeferredAt.trim()
+    ? r.lastDeferredAt
+    : r.installedAt;
+  const normalized: PendingRestartState = {
+    oldVersion: r.oldVersion,
+    newVersion: r.newVersion,
+    installedAt: r.installedAt,
+    deferredCount,
+    lastDeferredAt,
+  };
+  if (typeof r.lastDeferredLogAt === 'string' && r.lastDeferredLogAt.trim()) {
+    normalized.lastDeferredLogAt = r.lastDeferredLogAt;
+  }
+  return normalized;
+}
+
+function isPendingRestartSatisfied(running: string, pending: PendingRestartState): boolean {
+  if (!running) return false;
+  if (running === pending.newVersion) return true;
+  // Still executing the pre-update version (covers channel switches such as
+  // canary → older stable where oldVersion > newVersion in semver order).
+  if (running === pending.oldVersion) return false;
+  if (parseVersion(running) && parseVersion(pending.newVersion)) {
+    return compareVersions(running, pending.newVersion) >= 0;
+  }
+  return false;
+}
+
+function shouldLogPendingDeferral(pending: PendingRestartState, nowMs: number): boolean {
+  if (!pending.lastDeferredLogAt) return true;
+  const lastLogMs = Date.parse(pending.lastDeferredLogAt);
+  if (!Number.isFinite(lastLogMs)) return true;
+  return nowMs - lastLogMs >= PENDING_RESTART_LOG_INTERVAL_MS;
+}
+
 export function runMaintenanceTick(deps: MaintenanceDeps): void {
   const cfg = deps.readConfig();
   if (!cfg?.autoUpdate?.enabled) return; // auto-restart has no schedule of its own
@@ -155,6 +236,67 @@ export function runMaintenanceTick(deps: MaintenanceDeps): void {
   const now = deps.now();
   const state = deps.readState();
   const log = deps.log ?? (() => {});
+
+  // Prioritize any restart deferred by a previous post-install busy gate, even
+  // when today's auto-update schedule is already marked handled.
+  const pending = normalizePendingRestart(state.pendingRestart);
+  if (state.pendingRestart && !pending) {
+    delete state.pendingRestart;
+    deps.writeState(state);
+  }
+  if (pending) {
+    const running = deps.runningVersion ? deps.runningVersion() : deps.currentVersion();
+    if (isPendingRestartSatisfied(running, pending)) {
+      delete state.pendingRestart;
+      deps.writeState(state);
+      log(`auto-update: cleared stale pending restart (already running ${running}, pending was ${pending.newVersion})`);
+    } else if (!cfg.autoRestart?.enabled) {
+      delete state.pendingRestart;
+      deps.writeState(state);
+      log(`auto-update: cleared pending restart to ${pending.newVersion} (auto-restart disabled)`);
+    } else if (deps.isLocalDev()) {
+      delete state.pendingRestart;
+      deps.writeState(state);
+      log('auto-update: cleared pending restart on local-dev install');
+    } else if (deps.anyBusy()) {
+      const nowIso = new Date(now).toISOString();
+      pending.deferredCount += 1;
+      pending.lastDeferredAt = nowIso;
+      if (shouldLogPendingDeferral(pending, now)) {
+        pending.lastDeferredLogAt = nowIso;
+        log(
+          `auto-update: pending restart ${pending.oldVersion} → ${pending.newVersion} still deferred `
+          + `(session busy, deferred ${pending.deferredCount} times)`,
+        );
+      }
+      state.pendingRestart = pending;
+      deps.writeState(state);
+      return;
+    } else {
+      const nowIso = new Date(now).toISOString();
+      let restartFailed = false;
+      try {
+        deps.withUpdateLock(() => {
+          deps.writeIntent({
+            kind: 'update',
+            oldVersion: pending.oldVersion,
+            newVersion: pending.newVersion,
+            at: nowIso,
+          });
+          deps.triggerRestart();
+        });
+      } catch (e) {
+        restartFailed = true;
+        log(`auto-update: pending restart to ${pending.newVersion} failed: ${e instanceof Error ? e.message : e}`);
+      }
+      if (!restartFailed) {
+        delete state.pendingRestart;
+        deps.writeState(state);
+        log(`auto-update: fleet idle, restarting to apply ${pending.oldVersion} → ${pending.newVersion}`);
+      }
+      return;
+    }
+  }
 
   const upd = evaluateDue(cfg.autoUpdate, state.autoUpdate?.lastDate, now);
   if ((upd.decision === 'due' || upd.decision === 'missed') && upd.markDate) {
@@ -176,6 +318,8 @@ export function runMaintenanceTick(deps: MaintenanceDeps): void {
   let after = '';
   let skipped = false;
   let restartFailed = false;
+  let deferred = false;
+  let deferredAtIso = '';
   try {
     deps.withUpdateLock(() => {
       before = deps.currentVersion();
@@ -189,7 +333,16 @@ export function runMaintenanceTick(deps: MaintenanceDeps): void {
       const reported = deps.installedVersion?.() ?? '';
       after = reported || deps.currentVersion();
       if (after !== before && cfg.autoRestart?.enabled) {
-        deps.writeIntent({ kind: 'update', oldVersion: before, newVersion: after, at: new Date(now).toISOString() });
+        const postUpdateIso = new Date(deps.now()).toISOString();
+        // Second busy gate (TOCTOU guard): runUpdate() may take minutes, during
+        // which a new session turn can start. Defer the restart instead of
+        // killing an active turn, and flush on the next idle tick.
+        if (deps.anyBusy()) {
+          deferred = true;
+          deferredAtIso = postUpdateIso;
+          return;
+        }
+        deps.writeIntent({ kind: 'update', oldVersion: before, newVersion: after, at: postUpdateIso });
         try {
           deps.triggerRestart();
         } catch (e) {
@@ -219,7 +372,22 @@ export function runMaintenanceTick(deps: MaintenanceDeps): void {
   // A newer version was installed.
   if (!cfg.autoRestart?.enabled) {
     log(`auto-update: installed ${after} (was ${before}); auto-restart off — applies on next restart`);
+  } else if (deferred) {
+    state.pendingRestart = {
+      oldVersion: before,
+      newVersion: after,
+      installedAt: deferredAtIso,
+      deferredCount: 1,
+      lastDeferredAt: deferredAtIso,
+      lastDeferredLogAt: deferredAtIso,
+    };
+    deps.writeState(state);
+    log(`auto-update: installed ${after} (was ${before}), but a session became busy — deferring restart until idle`);
   } else if (!restartFailed) {
+    if (state.pendingRestart) {
+      delete state.pendingRestart;
+      deps.writeState(state);
+    }
     log(`auto-update: ${before} → ${after}, restarting to apply`);
   }
 }
@@ -237,7 +405,20 @@ export function readMaintenanceStateTo(dir: string): MaintenanceState {
   if (!existsSync(path)) return {};
   try {
     const v = JSON.parse(readFileSync(path, 'utf-8'));
-    return v && typeof v === 'object' ? v as MaintenanceState : {};
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const raw = v as Record<string, unknown>;
+    const state: MaintenanceState = {};
+    if (raw.autoUpdate && typeof raw.autoUpdate === 'object' && !Array.isArray(raw.autoUpdate)) {
+      const lastDate = (raw.autoUpdate as Record<string, unknown>).lastDate;
+      if (typeof lastDate === 'string') {
+        state.autoUpdate = { lastDate };
+      }
+    }
+    const pendingRestart = normalizePendingRestart(raw.pendingRestart);
+    if (pendingRestart) {
+      state.pendingRestart = pendingRestart;
+    }
+    return state;
   } catch {
     return {};
   }
@@ -657,6 +838,10 @@ export function runSelfReplaceBlocking(version = 'latest'): string {
 }
 
 function productionDeps(latestVersion: () => string | null = () => null): MaintenanceDeps {
+  // Capture the version this daemon booted with. Unlike currentVersion() (which
+  // reads package.json on disk under Node and flips immediately after runUpdate),
+  // bootedVersion stays fixed until an actual restart brings up the new code.
+  const bootedVersion = botmuxVersion();
   // Kept after a successful resolve so post-pnpm-update version/restart lookups
   // use the stable global node_modules/botmux symlink, not the removed
   // .pnpm/botmux@old runtime realpath.
@@ -674,6 +859,7 @@ function productionDeps(latestVersion: () => string | null = () => null): Mainte
       if (hasActiveRestartLease()) throw new Error('restart already pending');
       fn();
     }, { maxWaitMs: 500 }),
+    runningVersion: () => bootedVersion,
     currentVersion: () => installPlan
       ? botmuxVersionAt(installPlan.activePackageRoot)
       : botmuxVersion(),
