@@ -103,7 +103,7 @@ jobs:
           sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
           common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
           worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
-          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }')"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
           if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
             exit 0
           fi
@@ -356,7 +356,7 @@ jobs:
           sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
           common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
           worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
-          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }')"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
           if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
             exit 0
           fi
@@ -678,7 +678,7 @@ jobs:
           sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
           common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
           worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
-          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }')"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
           if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
             exit 0
           fi
@@ -941,6 +941,12 @@ jobs:
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
         with:
           node-version: 22
+      # The isolated checkout no longer cleans the root workspace. Remove
+      # reports left by an earlier run so stale shard files cannot inflate the
+      # next merge count on a persistent runner (#6324).
+      - name: Clean previous Bun shard artifacts
+        if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
+        run: rm -rf -- artifacts/bun-shards
       - uses: actions/download-artifact@v4
         if: needs.build.outputs.docs_only != 'true' && needs.build.outputs.bun_mode != 'targeted' && needs.build.outputs.bun_mode != 'skip'
         with:
@@ -1001,7 +1007,7 @@ jobs:
           sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
           common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
           worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
-          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }')"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
           if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
             exit 0
           fi
@@ -1101,7 +1107,7 @@ jobs:
           sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
           common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
           worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
-          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }')"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
           if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
             exit 0
           fi
@@ -1289,7 +1295,7 @@ jobs:
           sparse_file="$(git rev-parse --git-path info/sparse-checkout 2>/dev/null || true)"
           common_sparse="$(git config --local --bool --get core.sparseCheckout 2>/dev/null || true)"
           worktree_sparse="$(git config --worktree --bool --get core.sparseCheckout 2>/dev/null || true)"
-          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }')"
+          index_sparse="$(git ls-files -v 2>/dev/null | awk '/^S/ { found=1 } END { print found ? "true" : "" }' || true)"
           if [ "$common_sparse" != true ] && [ "$worktree_sparse" != true ] && [ -z "$index_sparse" ] && { [ -z "$sparse_file" ] || [ ! -f "$sparse_file" ]; }; then
             exit 0
           fi

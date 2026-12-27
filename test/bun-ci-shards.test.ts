@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
@@ -316,6 +317,70 @@ describe('Bun CI matrix and stable required check', () => {
       });
       expect(result.status, result.stderr).toBe(0);
       expect(Object.keys(JSON.parse(readFileSync(output, 'utf8')).files)).toEqual([file]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans stale root shard reports before the isolated checkout downloads new ones', () => {
+    const downloadIndex = aggregate.steps.findIndex((step: { uses?: string }) =>
+      step.uses?.startsWith('actions/download-artifact@'));
+    expect(downloadIndex).toBeGreaterThan(0);
+    const download = aggregate.steps[downloadIndex] as { if?: string };
+    const clean = aggregate.steps[downloadIndex - 1] as {
+      name?: string; run?: string; if?: string;
+    };
+
+    expect(clean.name).toBe('Clean previous Bun shard artifacts');
+    expect(clean.run).toBe('rm -rf -- artifacts/bun-shards');
+    expect(clean.if).toBe(download.if);
+
+    const root = mkdtempSync(join(tmpdir(), 'bun-stale-shards-'));
+    try {
+      for (const file of [
+        'scripts/merge-bun-test-timings.mjs',
+        'scripts/bun-test-shards.mjs',
+        'scripts/duration-shards.mjs',
+      ]) {
+        mkdirSync(join(root, file, '..'), { recursive: true });
+        copyFileSync(resolve(import.meta.dirname, '..', file), join(root, file));
+      }
+
+      const shardDir = join(root, 'artifacts/bun-shards');
+      mkdirSync(shardDir, { recursive: true });
+      for (const report of reportsFor(names, 13)) {
+        const index = report.shard.index;
+        writeFileSync(join(shardDir, `bun-shard-${index}.json`), JSON.stringify(report));
+      }
+
+      const output = join(root, 'artifacts/bun-shard-timings.json');
+      const stale = spawnSyncNodeJsScript(join(root, 'scripts/merge-bun-test-timings.mjs'), [
+        shardDir, '--shards=12', `--output=${output}`,
+      ], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, CI: 'true' },
+        timeout: 10_000,
+      });
+      expect(stale.status).not.toBe(0);
+      expect(stale.stderr).toContain('expected 12 Bun shard reports, found 13');
+
+      execFileSync('bash', ['-c', clean.run!], { cwd: root, stdio: 'pipe' });
+      expect(existsSync(shardDir)).toBe(false);
+
+      mkdirSync(shardDir, { recursive: true });
+      for (const report of reportsFor(names, 12)) {
+        writeFileSync(join(shardDir, `bun-shard-${report.shard.index}.json`), JSON.stringify(report));
+      }
+      const merged = spawnSyncNodeJsScript(join(root, 'scripts/merge-bun-test-timings.mjs'), [
+        shardDir, '--shards=12', `--output=${output}`,
+      ], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, CI: 'true' },
+        timeout: 10_000,
+      });
+      expect(merged.status, merged.stderr).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

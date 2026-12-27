@@ -324,4 +324,17 @@ describe.skipIf(process.platform !== 'linux')('stale sparse-checkout workspace r
     const result = spawnSync('bash', [script], { cwd: root, encoding: 'utf8' });
     expect(result.status, result.stderr).toBe(0);
   });
+
+  it('treats index inspection failure as best-effort before checkout recovery', () => {
+    for (const { jobId, command } of healCommands()) {
+      const { root, repo, env } = makeGitRepo();
+      writeFileSync(join(repo, '.git', 'index'), 'corrupt-index');
+
+      const script = join(root, 'heal-sparse.sh');
+      writeFileSync(script, command);
+      const result = spawnSync('bash', [script], { cwd: repo, env, encoding: 'utf8' });
+
+      expect(result.status, `${jobId}: ${result.stderr}`).toBe(0);
+    }
+  });
 });
