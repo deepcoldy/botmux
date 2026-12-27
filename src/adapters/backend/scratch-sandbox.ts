@@ -940,6 +940,12 @@ export function mountSlot(
   const safe = assertSafeSlotDir(slotRoot, slot, { create: true, uid });
   if (!safe.ok) {
     console.error(`[scratch-sandbox] refusing unsafe tmpfs slot: ${safe.detail}`);
+    // Mounting a tmpfs in the host namespace always requires root. A non-root
+    // daemon cannot satisfy either the slot checks or the mount itself, so keep
+    // the actionable "needs root / use disk storage" classification rather than
+    // reporting a generic mount failure (same contract as the mount-failed
+    // branch below).
+    if (uid !== 0) return { reason: 'tmpfs-needs-root', detail: safe.detail };
     return { reason: 'tmpfs-mount-failed', detail: safe.detail };
   }
   const checkMount = deps.isMount ?? isMountpoint;
