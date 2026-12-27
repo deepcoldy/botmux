@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripComments } from './helpers/bun-leg-selectors.js';
@@ -32,8 +32,10 @@ import {
   syncWorkerSendCredForSpawn,
   assertSafeAppId,
   normalizeIsolationPath,
+  resolvePathThroughSymlinksOrNearest,
   shouldRedirectCliData,
 } from '../src/adapters/cli/read-isolation.js';
+import { substituteReadOnlyLocalReadAllowed } from '../src/skills/substitute-read-only-guard.js';
 import { protectedMcpHomePaths, type ProtectedMcpWorkerPolicy } from '../src/core/protected-mcp-capabilities.js';
 
 const protectedPolicy: ProtectedMcpWorkerPolicy = {
@@ -1649,4 +1651,129 @@ describe('underReadIsolation', () => {
       expect(underReadIsolation()).toBe(false);
     }
   });
+});
+
+// ─── resolvePathThroughSymlinksOrNearest fail-closed hardening ──────────────
+
+describe('resolvePathThroughSymlinksOrNearest fail-closed traversal hardening', () => {
+  const dirs: string[] = [];
+  const makeTmp = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-read-iso-walk-'));
+    dirs.push(dir);
+    return dir;
+  };
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed on ENOENT followed by .. so nonexistent/../symlink cannot skip symlink expansion', () => {
+    const root = realpathSync(makeTmp());
+    const work = join(root, 'work');
+    const dataDir = join(root, '.botmux');
+    const secret = join(dataDir, 'bots', 'other-bot', 'queue.json');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(join(dataDir, 'bots', 'other-bot'), { recursive: true });
+    writeFileSync(secret, 'SECRET_QUEUE');
+
+    const secretLink = join(work, 'secret-link');
+    symlinkSync(secret, secretLink);
+
+    // Direct nonexistent/../secret-link must fail closed rather than lexically
+    // collapsing nonexistent/.. and returning work/secret-link unexpanded.
+    expect(() => resolvePathThroughSymlinksOrNearest(`${work}/nonexistent/../secret-link`, 'test'))
+      .toThrow(/\[read-isolation\] refusing test:.*ENOENT/);
+    expect(() => resolvePathThroughSymlinksOrNearest(`${work}/nonexistent/deep/../secret-link`, 'test'))
+      .toThrow(/\[read-isolation\] refusing test:.*ENOENT/);
+
+    // Relative symlink target containing nonexistent/../secret-link also fails closed.
+    const nestedLink = join(work, 'indirect');
+    symlinkSync('nonexistent/../secret-link', nestedLink);
+    expect(() => resolvePathThroughSymlinksOrNearest(nestedLink, 'test'))
+      .toThrow(/\[read-isolation\] refusing test:.*ENOENT/);
+
+    // Substitute read-only guard inherits fail-closed denial.
+    const guardEnv = { HOME: root, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: 'sess-a' };
+    expect(substituteReadOnlyLocalReadAllowed(
+      { tool_name: 'Read', tool_input: { file_path: `${work}/nonexistent/../secret-link` }, cwd: work },
+      guardEnv,
+    )).toBe(false);
+  });
+
+  it('fails closed on ENOTDIR followed by .. through a regular file', () => {
+    const root = realpathSync(makeTmp());
+    const work = join(root, 'work');
+    const secret = join(root, 'secret.txt');
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, 'plain.txt'), 'ok');
+    writeFileSync(secret, 'SECRET');
+    symlinkSync(secret, join(work, 'secret-link'));
+
+    expect(() => resolvePathThroughSymlinksOrNearest(`${work}/plain.txt/../secret-link`, 'test'))
+      .toThrow(/\[read-isolation\] refusing test:.*ENOTDIR/);
+    expect(() => resolvePathThroughSymlinksOrNearest(`${work}/plain.txt/sub/../secret-link`, 'test'))
+      .toThrow(/\[read-isolation\] refusing test:.*ENOTDIR/);
+  });
+
+  it('preserves valid non-existent tails without .. and kernel-style symlink .. semantics', () => {
+    const root = realpathSync(makeTmp());
+    const work = join(root, 'work');
+    const realTargetParent = join(root, 'real-store');
+    const realTargetChild = join(realTargetParent, 'nested');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(realTargetChild, { recursive: true });
+    writeFileSync(join(realTargetParent, 'sibling.txt'), 'ok');
+
+    const dirLink = join(work, 'dir-link');
+    symlinkSync(realTargetChild, dirLink);
+
+    expect(resolvePathThroughSymlinksOrNearest(`${work}/missing/nested/file.txt`, 'test'))
+      .toBe(join(work, 'missing', 'nested', 'file.txt'));
+    expect(resolvePathThroughSymlinksOrNearest(`${work}/missing/./leaf`, 'test'))
+      .toBe(join(work, 'missing', 'leaf'));
+    expect(resolvePathThroughSymlinksOrNearest(`${dirLink}/../sibling.txt`, 'test'))
+      .toBe(join(realTargetParent, 'sibling.txt'));
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'fails closed on EACCES through an unreadable (0o000) directory without truncating remaining path segments',
+    () => {
+      const root = realpathSync(makeTmp());
+      const work = join(root, 'work');
+      const locked = join(work, 'locked');
+      const nested = join(locked, 'nested');
+      const dataDir = join(root, '.botmux');
+      const secret = join(dataDir, 'bots', 'other-bot', 'queue.json');
+      mkdirSync(nested, { recursive: true });
+      mkdirSync(join(dataDir, 'bots', 'other-bot'), { recursive: true });
+      writeFileSync(join(nested, 'target.txt'), 'hidden');
+      writeFileSync(secret, 'SECRET_QUEUE');
+      symlinkSync(secret, join(locked, 'secret-link'));
+      const aliasToLocked = join(work, 'locked-alias');
+      symlinkSync(locked, aliasToLocked);
+
+      chmodSync(locked, 0o000);
+      try {
+        expect(() => resolvePathThroughSymlinksOrNearest(join(locked, 'secret-link'), 'test'))
+          .toThrow(/\[read-isolation\] refusing test:.*EACCES/);
+        expect(() => resolvePathThroughSymlinksOrNearest(join(locked, 'nested', 'target.txt'), 'test'))
+          .toThrow(/\[read-isolation\] refusing test:.*EACCES/);
+        expect(() => resolvePathThroughSymlinksOrNearest(join(aliasToLocked, 'nested', 'target.txt'), 'test'))
+          .toThrow(/\[read-isolation\] refusing test:.*EACCES/);
+
+        const guardEnv = { HOME: root, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: 'sess-a' };
+        expect(substituteReadOnlyLocalReadAllowed(
+          { tool_name: 'Read', tool_input: { file_path: join(locked, 'secret-link') }, cwd: work },
+          guardEnv,
+        )).toBe(false);
+        expect(substituteReadOnlyLocalReadAllowed(
+          { tool_name: 'Read', tool_input: { file_path: join(locked, 'nested', 'target.txt') }, cwd: work },
+          guardEnv,
+        )).toBe(false);
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    },
+  );
 });

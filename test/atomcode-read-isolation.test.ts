@@ -1246,4 +1246,45 @@ describe('AtomCode symlink resolution kernel semantics (R3 blockers)', () => {
     expect(resolved).toBe(victimAtomcode);
     expect(resolved?.startsWith(`${botsRoot}/`)).toBe(true);
   });
+
+  it('drops symlinked, nonexistent/.., and EACCES user allow grants under seal roots fail-closed', () => {
+    const root = realpathSync(tmp());
+    const home = join(root, 'home');
+    const hostAtomcode = join(home, '.atomcode');
+    const work = join(root, 'work');
+    const locked = join(work, 'locked');
+    mkdirSync(hostAtomcode, { recursive: true });
+    mkdirSync(join(locked, 'sub'), { recursive: true });
+    writeFileSync(join(hostAtomcode, 'auth.toml'), 'access_token = "host"\n');
+
+    const sneakyLink = join(work, 'sneaky-auth');
+    symlinkSync(join(hostAtomcode, 'auth.toml'), sneakyLink);
+    const missingBypass = `${work}/nonexistent/../sneaky-auth`;
+
+    const seals = [hostAtomcode];
+    const kept = filterUserAllowPathsUnderSealRoots(
+      [sneakyLink, missingBypass, `${hostAtomcode}/`, home, work],
+      seals,
+    );
+    expect(kept).toEqual([home, work]);
+
+    expect(() => assertAtomcodeReadIsolationLayout({
+      hostAtomcodeDir: `${work}/nonexistent/../sneaky-auth`,
+      workingDir: work,
+    })).toThrow(/\[read-isolation\] refusing/);
+
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      chmodSync(locked, 0o000);
+      try {
+        const lockedTarget = join(locked, 'sub', 'auth.toml');
+        expect(filterUserAllowPathsUnderSealRoots([lockedTarget, work], seals)).toEqual([work]);
+        expect(() => assertAtomcodeReadIsolationLayout({
+          hostAtomcodeDir: lockedTarget,
+          workingDir: work,
+        })).toThrow(/\[read-isolation\] refusing.*EACCES/);
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    }
+  });
 });

@@ -1003,4 +1003,110 @@ describe('qoder custom-root layout validation', () => {
     expect(() => assertQoderReadIsolationLayout({ hostQoderDir: rootAlias, workingDir: work }))
       .toThrow(/filesystem root/);
   });
+
+  it('enforces kernel-style symlink resolution, dangling symlink detection, ELOOP refusal, and isolated-home overlap checks for Qoder', () => {
+    const root = realpathSync(makeTempDir('botmux-qoder-symlink-hardening-'));
+    const home = join(root, 'home');
+    const dotfiles = join(root, 'dotfiles');
+    const configDir = join(dotfiles, 'config');
+    const realQoder = join(dotfiles, 'qoder');
+    const work = join(dotfiles, 'work');
+    const botmuxHome = join(home, '.botmux');
+    const botHome = botHomePath(botmuxHome, 'cli_qoder_hardening');
+    const isoQoder = join(botHome, 'qoder');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    mkdirSync(botHome, { recursive: true });
+
+    // DOTDOT symlink layout: home/links -> dotfiles/config, home/.qoder -> links/../qoder (dangling!)
+    const links = join(home, 'links');
+    symlinkSync(configDir, links);
+    const qoderLink = join(home, '.qoder');
+    symlinkSync('links/../qoder', qoderLink);
+
+    const plan = resolveQoderReadIsolationPlan({
+      botHome,
+      hostQoderDir: qoderLink,
+      workingDir: dotfiles,
+    });
+    expect(plan.hostQoderDir).toBe(realQoder);
+    expect(plan.denyPaths).toContain(realQoder);
+    expect(plan.denyPaths).toContain(qoderLink);
+    expect(plan.denyPaths).not.toContain(join(home, 'qoder'));
+
+    // DOTDOT symlink escaping into workingDir is rejected
+    const qoderToWork = join(home, 'qoder-to-work');
+    symlinkSync('links/../work', qoderToWork);
+    expect(() => assertQoderReadIsolationLayout({
+      hostQoderDir: qoderToWork,
+      workingDir: work,
+      isolatedQoderDir: isoQoder,
+    })).toThrow(/workingDir/);
+
+    // Dangling symlink pointing at non-existent isolatedQoderDir is rejected
+    const danglingIsoAlias = join(root, 'dangling-iso-qoder');
+    symlinkSync(isoQoder, danglingIsoAlias);
+    expect(() => assertQoderReadIsolationLayout({
+      hostQoderDir: danglingIsoAlias,
+      workingDir: work,
+      isolatedQoderDir: isoQoder,
+    })).toThrow(/isolated Qoder home/);
+    expect(() => resolveQoderReadIsolationPlan({
+      botHome,
+      hostQoderDir: danglingIsoAlias,
+    })).toThrow(/isolated Qoder home/);
+
+    // Symlink loop (ELOOP) is rejected fail-closed
+    const loopA = join(root, 'loop-a');
+    const loopB = join(root, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(() => assertQoderReadIsolationLayout({
+      hostQoderDir: loopA,
+      workingDir: work,
+    })).toThrow(/symlink loop|too many symlink levels/);
+    expect(() => resolveQoderReadIsolationPlan({
+      botHome,
+      hostQoderDir: loopA,
+    })).toThrow(/symlink loop|too many symlink levels/);
+
+    // Non-existent intermediate + .. traversal is rejected fail-closed
+    expect(() => assertQoderReadIsolationLayout({
+      hostQoderDir: `${home}/missing/../.qoder`,
+      workingDir: home,
+    })).toThrow(/\[read-isolation\] refusing/);
+    expect(() => resolveQoderReadIsolationPlan({
+      botHome,
+      hostQoderDir: `${home}/missing/../.qoder`,
+    })).toThrow(/\[read-isolation\] refusing/);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'fails closed on Qoder layout/plan when hostQoderDir traverses an unreadable (0o000) directory',
+    () => {
+      const root = realpathSync(makeTempDir('botmux-qoder-eacces-'));
+      const locked = join(root, 'locked');
+      const hiddenQoder = join(locked, 'nested', '.qoder');
+      const work = join(root, 'work');
+      const botHome = botHomePath(join(root, '.botmux'), 'cli_qoder_eacces');
+      mkdirSync(hiddenQoder, { recursive: true });
+      mkdirSync(work, { recursive: true });
+      mkdirSync(botHome, { recursive: true });
+
+      chmodSync(locked, 0o000);
+      try {
+        expect(() => assertQoderReadIsolationLayout({
+          hostQoderDir: hiddenQoder,
+          workingDir: work,
+        })).toThrow(/\[read-isolation\] refusing.*EACCES/);
+        expect(() => resolveQoderReadIsolationPlan({
+          botHome,
+          hostQoderDir: hiddenQoder,
+        })).toThrow(/\[read-isolation\] refusing.*EACCES/);
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    },
+  );
 });

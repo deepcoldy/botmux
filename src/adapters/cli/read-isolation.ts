@@ -328,67 +328,99 @@ export function buildCliExecutableReadCarveOuts(input: {
   return [];
 }
 
-function canonicalizePathOrNearest(p: string): string | null {
-  if (!p || !p.trim()) return null;
-  const abs = resolve(p);
-  try {
-    return normalizeIsolationPath(realpathSync(abs));
-  } catch {
-    const tail: string[] = [];
-    let current = abs;
-    while (true) {
-      const parent = dirname(current);
-      if (parent === current) return normalizeIsolationPath(abs);
-      tail.unshift(basename(current));
-      current = parent;
-      try {
-        return normalizeIsolationPath(join(realpathSync(current), ...tail));
-      } catch {
-        // Walk up to the deepest existing ancestor.
-      }
-    }
-  }
+function pathCovers(ancestor: string, descendant: string): boolean {
+  return descendant === ancestor || descendant.startsWith(`${ancestor}/`);
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  return pathCovers(a, b) || pathCovers(b, a);
+}
+
+/**
+ * Compute the parent-canonicalized leaf path for `rawPath` (without lexically
+ * folding `..` before kernel-style symlink resolution of the parent). Used to
+ * keep a symlink alias (e.g. `~/.qoder` -> `dotfiles/qoder`) in the deny set
+ * alongside its canonical target.
+ */
+function resolveParentCanonicalLeafPath(rawPath: string, label: string): string | null {
+  const trimmed = rawPath.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  const leaf = basename(trimmed);
+  if (!leaf || leaf === '.' || leaf === '..') return null;
+  const parentRaw = trimmed.includes('/') ? (dirname(trimmed) || '/') : '.';
+  const canonicalParent = resolvePathThroughSymlinksOrNearest(parentRaw, label);
+  return canonicalParent ? normalizeIsolationPath(join(canonicalParent, leaf)) : null;
 }
 
 /**
  * Reject Qoder host-root layouts that cannot be masked without either dropping
- * the deny (filesystem root) or masking the project itself (host root equals
- * or contains workingDir). A host root BELOW workingDir is the intentional
- * white-in-black layout (default ~/.qoder under workingDir=~) and stays valid.
- * Both lexical and canonical paths are checked so a symlink cannot turn into a
- * filesystem root or working-dir ancestor after the lexical check.
+ * the deny (filesystem root), masking the project itself (host root equals or
+ * contains workingDir), or colliding with the bot's isolated Qoder home (host
+ * root equals, contains, or is contained by isolatedQoderDir). A host root
+ * BELOW workingDir is the intentional white-in-black layout (default ~/.qoder
+ * under workingDir=~) and stays valid. Both lexical and symlink-resolved
+ * canonical paths (including dangling symlinks) are checked so a symlink
+ * cannot turn into a filesystem root, working-dir ancestor, or isolated home.
  */
 export function assertQoderReadIsolationLayout(input: {
   hostQoderDir: string;
   workingDir?: string;
+  isolatedQoderDir?: string;
 }): void {
+  const label = 'Qoder read-isolation layout';
   const rawHost = input.hostQoderDir.trim();
   if (!rawHost) {
     throw new Error('[read-isolation] QODER_CONFIG_DIR must name a non-root directory');
   }
-  const hostAbs = resolve(rawHost);
   const refuse = (detail: string): never => {
-    throw new Error(`[read-isolation] refusing Qoder read-isolation layout: ${detail}`);
+    throw new Error(`[read-isolation] refusing ${label}: ${detail}`);
   };
+  const hostAbs = resolve(rawHost);
   if (dirname(hostAbs) === hostAbs) {
     refuse(`QODER_CONFIG_DIR=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
   }
 
-  let realHost: string | undefined;
-  try { realHost = realpathSync(hostAbs); } catch { /* nearest-ancestor fallback below */ }
-  if (realHost && dirname(realHost) === realHost) {
-    refuse(`QODER_CONFIG_DIR resolves to filesystem root ${JSON.stringify(realHost)}`);
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(rawHost, label) ?? hostAbs;
+  if (dirname(canonicalHost) === canonicalHost) {
+    refuse(`QODER_CONFIG_DIR resolves to filesystem root ${JSON.stringify(canonicalHost)}`);
   }
-  const host = canonicalizePathOrNearest(hostAbs) ?? realHost ?? hostAbs;
-  if (input.workingDir === undefined) return;
 
-  const workAbs = resolve(input.workingDir);
-  const work = canonicalizePathOrNearest(workAbs) ?? workAbs;
-  if (work === host || work.startsWith(`${host}/`)) {
-    refuse(
-      `QODER_CONFIG_DIR=${JSON.stringify(host)} equals or contains workingDir ${JSON.stringify(work)}; `
-      + 'masking it would hide the project. Move the Qoder host config below the working dir or outside it',
-    );
+  const hostLinkPath = resolveParentCanonicalLeafPath(rawHost, label);
+  if (hostLinkPath && dirname(hostLinkPath) === hostLinkPath) {
+    refuse(`QODER_CONFIG_DIR resolves to filesystem root ${JSON.stringify(hostLinkPath)}`);
+  }
+
+  if (input.workingDir !== undefined) {
+    const workAbs = resolve(input.workingDir);
+    const canonicalWork = resolvePathThroughSymlinksOrNearest(input.workingDir, label) ?? workAbs;
+    if (
+      pathCovers(hostAbs, workAbs)
+      || pathCovers(canonicalHost, canonicalWork)
+      || (hostLinkPath !== null && pathCovers(hostLinkPath, canonicalWork))
+    ) {
+      refuse(
+        `QODER_CONFIG_DIR=${JSON.stringify(canonicalHost)} equals or contains workingDir ${JSON.stringify(canonicalWork)}; `
+        + 'masking it would hide the project. Move the Qoder host config below the working dir or outside it',
+      );
+    }
+  }
+
+  if (input.isolatedQoderDir !== undefined) {
+    const rawIso = input.isolatedQoderDir.trim();
+    if (rawIso) {
+      const isoAbs = resolve(rawIso);
+      const canonicalIso = resolvePathThroughSymlinksOrNearest(rawIso, label) ?? isoAbs;
+      if (
+        pathsOverlap(hostAbs, isoAbs)
+        || pathsOverlap(canonicalHost, canonicalIso)
+        || (hostLinkPath !== null && pathsOverlap(hostLinkPath, canonicalIso))
+      ) {
+        refuse(
+          `QODER_CONFIG_DIR=${JSON.stringify(canonicalHost)} overlaps isolated Qoder home ${JSON.stringify(canonicalIso)}; `
+          + 'masking the host root would break or expose per-bot isolation',
+        );
+      }
+    }
   }
 }
 
@@ -410,9 +442,11 @@ export interface QoderReadIsolationPlan {
 /**
  * Resolve the per-bot Qoder read-isolation plan:
  * - redirects `QODER_CONFIG_DIR` to `<BOT_HOME>/qoder` (canonicalized),
- * - masks the canonical host `~/.qoder` directory, and
- * - calls `resolveQoderBinCarveOutPath(rawQoderBin, hostQoderDir)` so a host
- *   `qodercli` binary installed inside `~/.qoder/bin/...` stays executable
+ * - validates the host root against `/`, `workingDir`, and `<BOT_HOME>/qoder`,
+ * - masks the canonical host `~/.qoder` directory (and parent-canonicalized
+ *   symlink path if host `~/.qoder` is a symlink), and
+ * - calls `resolveQoderBinCarveOutPath(rawQoderBin, canonicalHostQoder)` so a
+ *   host `qodercli` binary installed inside `~/.qoder/bin/...` stays executable
  *   read-only while `.auth/`, `projects/`, `settings.json`, and `history.jsonl`
  *   remain 100% invisible.
  */
@@ -420,27 +454,28 @@ export function resolveQoderReadIsolationPlan(input: {
   botHome: string;
   hostQoderDir?: string;
   rawQoderBin?: string;
+  workingDir?: string;
 }): QoderReadIsolationPlan {
+  const label = 'Qoder read-isolation layout';
   const rawIsolated = isolatedQoderConfigDir(input.botHome);
-  const isolatedConfigDir = canonicalizePathOrNearest(rawIsolated) ?? rawIsolated;
+  const isolatedConfigDir = resolvePathThroughSymlinksOrNearest(rawIsolated, label) ?? rawIsolated;
   const rawHostQoder = input.hostQoderDir ?? hostQoderConfigDir();
-  assertQoderReadIsolationLayout({ hostQoderDir: rawHostQoder });
-  const absHostQoder = rawHostQoder.trim() ? resolve(rawHostQoder) : '';
-  const canonicalHostQoder = canonicalizePathOrNearest(rawHostQoder);
+  assertQoderReadIsolationLayout({
+    hostQoderDir: rawHostQoder,
+    workingDir: input.workingDir,
+    isolatedQoderDir: isolatedConfigDir,
+  });
+  const trimmedHostQoder = rawHostQoder.trim();
+  const canonicalHostQoder = resolvePathThroughSymlinksOrNearest(trimmedHostQoder, label);
   // If host `~/.qoder` itself is a symlink (e.g. dotfiles symlink to another dir),
   // also deny the parent-canonicalized symlink path under `$HOME` so a broad
   // `workingDir=~` grant cannot unlink/replace the host symlink.
-  const canonicalHostQoderParent = absHostQoder
-    ? canonicalizePathOrNearest(dirname(absHostQoder))
-    : null;
-  const hostQoderLinkPath = canonicalHostQoderParent && absHostQoder
-    ? normalizeIsolationPath(join(canonicalHostQoderParent, basename(absHostQoder)))
-    : null;
+  const hostQoderLinkPath = resolveParentCanonicalLeafPath(trimmedHostQoder, label);
   const denyPaths = dedupe(
     [canonicalHostQoder, hostQoderLinkPath].filter((p): p is string => !!p),
   );
   const binCarveOutPath = input.rawQoderBin
-    ? resolveQoderBinCarveOutPath(input.rawQoderBin, rawHostQoder)
+    ? resolveQoderBinCarveOutPath(input.rawQoderBin, canonicalHostQoder ?? trimmedHostQoder)
     : null;
   const normalizedCarveOut = binCarveOutPath ? normalizeIsolationPath(binCarveOutPath) : null;
   const verifiedCarveOut = canonicalHostQoder
@@ -537,17 +572,20 @@ export function resolveQoderSpawnIsolationRoots(input: {
   hostQoderDir: string;
   defaultHostQoderDir: string;
   rawQoderBin?: string;
+  workingDir?: string;
 }): { denyPaths: string[]; readOnlyCarveOutPaths: string[] } {
   const plans = [
     resolveQoderReadIsolationPlan({
       botHome: input.botHome,
       hostQoderDir: input.hostQoderDir,
       rawQoderBin: input.rawQoderBin,
+      workingDir: input.workingDir,
     }),
     resolveQoderReadIsolationPlan({
       botHome: input.botHome,
       hostQoderDir: input.defaultHostQoderDir,
       rawQoderBin: input.rawQoderBin,
+      workingDir: input.workingDir,
     }),
   ];
   return {
@@ -567,8 +605,14 @@ const MAX_ISOLATION_SYMLINK_HOPS = 40;
  * `HOME/.atomcode -> links/../atomcode` with `HOME/links -> /srv/dotfiles/config`
  * resolves to `/srv/dotfiles/atomcode`, not the lexically folded
  * `HOME/atomcode`. Follows dangling symlinks (their target components are
- * expanded too), and refuses symlink loops / excessive hops. Returns null
- * only for blank input; callers fall back to the lexical path.
+ * expanded too), and fails closed on:
+ * - symlink loops / excessive hops (`ELOOP`),
+ * - `..` traversal after a missing or non-directory component (`ENOENT`/`ENOTDIR`,
+ *   which would otherwise lexically fold `nonexistent/../link` and skip symlink
+ *   expansion on `link`), and
+ * - uninspectable components (e.g. `EACCES` on a `0o000` intermediate directory),
+ *   never silently truncating the remaining path queue.
+ * Returns null only for blank input; callers fall back to the lexical path.
  */
 export function resolvePathThroughSymlinksOrNearest(
   rawPath: string,
@@ -606,20 +650,42 @@ export function resolvePathThroughSymlinksOrNearest(
         throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(candidate)}`);
       }
       if (code === 'ENOENT' || code === 'ENOTDIR') {
+        // Parent traversal after a missing or non-directory component cannot
+        // be resolved with kernel semantics: lexically folding `nonexistent/..`
+        // via path.join would skip symlink expansion on whatever follows `..`
+        // (e.g. `nonexistent/../secret-link`). Fail closed.
+        if (queue.includes('..')) {
+          throw new Error(
+            `[read-isolation] refusing ${label}: parent traversal after ${code} at ${JSON.stringify(candidate)}`,
+          );
+        }
         // This component (or a file parent) cannot be looked up: the remaining
         // segments are a non-existent/lexical tail under the resolved prefix.
         const combined = join(canonical || '/', seg, ...queue);
         return dirname(combined) === combined ? combined : (normalizeIsolationPath(combined) ?? combined);
       }
-      // Other stat errors (EACCES, …): fall back to the lexical nearest path.
-      return canonicalizePathOrNearest(candidate);
+      // Other stat errors (EACCES, EPERM, EIO, …): fail closed rather than
+      // dropping the remaining queue or returning a lexical nearest path.
+      const detail = code ?? (error instanceof Error ? error.message : String(error));
+      throw new Error(
+        `[read-isolation] refusing ${label}: cannot inspect path component ${JSON.stringify(candidate)} (${detail})`,
+      );
     }
     if (st.isSymbolicLink()) {
       symlinkHops += 1;
       if (symlinkHops > MAX_ISOLATION_SYMLINK_HOPS) {
         throw new Error(`[read-isolation] refusing ${label}: too many symlink levels at ${JSON.stringify(candidate)}`);
       }
-      const target = readlinkSync(candidate);
+      let target: string;
+      try {
+        target = readlinkSync(candidate);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const detail = code ?? (error instanceof Error ? error.message : String(error));
+        throw new Error(
+          `[read-isolation] refusing ${label}: cannot read symlink ${JSON.stringify(candidate)} (${detail})`,
+        );
+      }
       const targetSegments = target.split('/').filter(part => part.length > 0);
       if (target.startsWith('/')) {
         // An absolute target restarts the walk at the filesystem root.
@@ -632,26 +698,27 @@ export function resolvePathThroughSymlinksOrNearest(
       }
       continue;
     }
+    if (!st.isDirectory() && queue.includes('..')) {
+      throw new Error(
+        `[read-isolation] refusing ${label}: parent traversal after ENOTDIR at ${JSON.stringify(candidate)}`,
+      );
+    }
     // Existing non-symlink component: advance the canonical real prefix.
     try {
       canonical = realpathSync(candidate);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
         throw new Error(`[read-isolation] refusing ${label}: symlink loop at ${JSON.stringify(candidate)}`);
       }
-      canonical = candidate;
+      const detail = code ?? (error instanceof Error ? error.message : String(error));
+      throw new Error(
+        `[read-isolation] refusing ${label}: cannot canonicalize path component ${JSON.stringify(candidate)} (${detail})`,
+      );
     }
   }
   const resolved = canonical || '/';
   return dirname(resolved) === resolved ? resolved : (normalizeIsolationPath(resolved) ?? resolved);
-}
-
-function pathCovers(ancestor: string, descendant: string): boolean {
-  return descendant === ancestor || descendant.startsWith(`${ancestor}/`);
-}
-
-function pathsOverlap(a: string, b: string): boolean {
-  return pathCovers(a, b) || pathCovers(b, a);
 }
 
 /**
@@ -683,22 +750,19 @@ export function assertAtomcodeReadIsolationLayout(input: {
     refuse(`ATOMCODE_HOME=${JSON.stringify(hostAbs)} is the filesystem root; choose a dedicated directory`);
   }
 
-  const canonicalHost = resolvePathThroughSymlinksOrNearest(hostAbs, label) ?? hostAbs;
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(rawHost, label) ?? hostAbs;
   if (dirname(canonicalHost) === canonicalHost) {
     refuse(`ATOMCODE_HOME resolves to filesystem root ${JSON.stringify(canonicalHost)}`);
   }
 
-  const canonicalHostParent = resolvePathThroughSymlinksOrNearest(dirname(hostAbs), label);
-  const hostLinkPath = canonicalHostParent
-    ? normalizeIsolationPath(join(canonicalHostParent, basename(hostAbs)))
-    : null;
+  const hostLinkPath = resolveParentCanonicalLeafPath(rawHost, label);
   if (hostLinkPath && dirname(hostLinkPath) === hostLinkPath) {
     refuse(`ATOMCODE_HOME resolves to filesystem root ${JSON.stringify(hostLinkPath)}`);
   }
 
   if (input.workingDir !== undefined) {
     const workAbs = resolve(input.workingDir);
-    const canonicalWork = resolvePathThroughSymlinksOrNearest(workAbs, label) ?? workAbs;
+    const canonicalWork = resolvePathThroughSymlinksOrNearest(input.workingDir, label) ?? workAbs;
     if (
       pathCovers(hostAbs, workAbs)
       || pathCovers(canonicalHost, canonicalWork)
@@ -715,7 +779,7 @@ export function assertAtomcodeReadIsolationLayout(input: {
     const rawIso = input.isolatedAtomcodeDir.trim();
     if (rawIso) {
       const isoAbs = resolve(rawIso);
-      const canonicalIso = resolvePathThroughSymlinksOrNearest(isoAbs, label) ?? isoAbs;
+      const canonicalIso = resolvePathThroughSymlinksOrNearest(rawIso, label) ?? isoAbs;
       if (
         pathsOverlap(hostAbs, isoAbs)
         || pathsOverlap(canonicalHost, canonicalIso)
@@ -760,12 +824,9 @@ export function resolveAtomcodeReadIsolationPlan(input: {
     workingDir: input.workingDir,
     isolatedAtomcodeDir,
   });
-  const absHost = resolve(input.hostAtomcodeDir.trim());
-  const canonicalHost = resolvePathThroughSymlinksOrNearest(absHost, label);
-  const canonicalHostParent = resolvePathThroughSymlinksOrNearest(dirname(absHost), label);
-  const hostLinkPath = canonicalHostParent
-    ? normalizeIsolationPath(join(canonicalHostParent, basename(absHost)))
-    : null;
+  const rawHost = input.hostAtomcodeDir.trim();
+  const canonicalHost = resolvePathThroughSymlinksOrNearest(rawHost, label);
+  const hostLinkPath = resolveParentCanonicalLeafPath(rawHost, label);
   const denyPaths = dedupe(
     [canonicalHost, hostLinkPath].filter((p): p is string => !!p),
   );
@@ -846,7 +907,29 @@ export function filterUserAllowPathsUnderSealRoots(
   userPaths: readonly string[],
   sealRoots: readonly string[],
 ): string[] {
-  return userPaths.filter(p => !sealRoots.some(root => pathCovers(root, p)));
+  if (sealRoots.length === 0) return [...userPaths];
+  const effectiveRoots = dedupe(sealRoots.flatMap(root => {
+    const out: string[] = [];
+    const lexical = normalizeIsolationPath(root);
+    if (lexical) out.push(lexical);
+    const resolved = resolvePathThroughSymlinksOrNearest(root, 'seal root');
+    if (resolved) out.push(resolved);
+    return out;
+  }));
+  return userPaths.filter(p => {
+    const lexical = normalizeIsolationPath(p);
+    if (lexical && effectiveRoots.some(root => pathCovers(root, lexical))) return false;
+    let resolved: string | null;
+    try {
+      resolved = resolvePathThroughSymlinksOrNearest(p, 'sandboxPaths allow entry');
+    } catch {
+      // Uninspectable or traversal-ambiguous allow entry (e.g. EACCES, ELOOP,
+      // nonexistent/..): fail closed by dropping the allow entry.
+      return false;
+    }
+    if (resolved && effectiveRoots.some(root => pathCovers(root, resolved))) return false;
+    return true;
+  });
 }
 
 /** Host device-authority files must never be visible to a chat-driven CLI.
