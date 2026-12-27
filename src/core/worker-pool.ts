@@ -43361,6 +43361,7 @@ function setupWorkerHandlers(
         if (msg.responseKind === 'final' && msg.messageId) {
           const marker = {
             sentAtMs: 0,
+            turnId: msg.turnId,
             responseKind: msg.responseKind,
             ...(msg.deliveryKind ? { deliveryKind: msg.deliveryKind } : {}),
             ...(msg.targetChatId ? { targetChatId: msg.targetChatId } : {}),
@@ -43374,6 +43375,7 @@ function setupWorkerHandlers(
           const ownThread = (msg.deliveryKind === undefined || msg.deliveryKind === 'current_session_send')
             && finalBridgeSendMarkerCoversOwnThread({
               sessionId: ds.session.sessionId, chatId: ds.chatId, rootMessageId: ds.session.rootMessageId,
+              turnId: msg.turnId,
             }, marker);
           if (ownThread) {
             // Only a final message whose marker covers THIS session's thread is
