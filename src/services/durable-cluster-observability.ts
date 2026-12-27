@@ -45,12 +45,19 @@ export const CLUSTER_SCHEDULES_PAGE_LIMIT_DEFAULT = 250;
 export const CLUSTER_SCHEDULES_MAX_PAGES_DEFAULT = 32;
 export const CLUSTER_RECENT_SCHEDULE_CLAIMS_DEFAULT = 20;
 export const CLUSTER_PROMETHEUS_MAX_SERIES_PER_FAMILY = 200;
+export const CLUSTER_OBSERVABILITY_MAX_PAGES_LIMIT = 1_000;
 export const CLUSTER_QUEUES_WARNING_LAG_MS = 60_000;
 export const CLUSTER_QUEUES_CRITICAL_LAG_MS = 300_000;
 export const CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS = 10;
 export const CLUSTER_QUEUES_CRITICAL_CONTROL_AMBIGUOUS = 5;
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
+const MAX_ALLOWED_PAGES = CLUSTER_OBSERVABILITY_MAX_PAGES_LIMIT;
+const STRICT_LOWER_ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+const STRICT_UPPER_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,31}$/;
+const SENSITIVE_ERROR_CODE_RE =
+  /^(?:gh[pousr]_|github_pat_|sk_|glpat|xox[baprs]|akia|asia)|(?:secret|password|passwd|token|apikey|api_key|access_key|private_key|credential|cookie|bearer|authorization)|(?:^|_)(?:pwd|basic)(?:$|_)/i;
 
 export type ClusterCoordinationMode = 'disabled' | 'shadow' | 'primary';
 export type ReplicaReadinessStatus = 'serving' | 'draining' | 'shutting_down' | 'unavailable';
@@ -267,11 +274,67 @@ export interface ClusterLocalFallbackInput {
 }
 
 export function validateObservabilitySegment(value: string, name: string): string {
+  if (typeof value !== 'string') {
+    throw new Error(`invalid_${name}`);
+  }
   const trimmed = value.trim();
   if (!trimmed || !SAFE_SEGMENT_RE.test(trimmed) || trimmed.includes('::')) {
     throw new Error(`invalid_${name}`);
   }
   return trimmed;
+}
+
+function validatePaginationBounds(pageLimit: number, maxPages: number): void {
+  if (!Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > 1_000) {
+    throw new Error('pageLimit must be an integer between 1 and 1000');
+  }
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1 || maxPages > MAX_ALLOWED_PAGES) {
+    throw new Error(`maxPages must be an integer between 1 and ${MAX_ALLOWED_PAGES}`);
+  }
+}
+
+export function redactObservabilityDiagnostic(text: string, maxLen = 240): string {
+  const limit = Number.isSafeInteger(maxLen) && maxLen > 0 ? maxLen : 240;
+  const raw = (typeof text === 'string' ? text : String(text ?? '')).slice(0, Math.max(limit * 8, 4_096));
+  let sanitized = raw
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/[\r\n\t\u2028\u2029]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+
+  // Redact URL userinfo credentials (e.g. postgres://user:pass@host/db).
+  sanitized = sanitized.replace(
+    /([a-z][a-z0-9+.-]{0,24}:\/\/)([^/\s?#]{1,512})@/gi,
+    '$1[REDACTED]@',
+  );
+
+  // Redact Authorization headers and standalone Bearer/Basic credentials.
+  sanitized = sanitized.replace(
+    /\b(authorization\s{0,8}[:=]\s{0,8})(?:(?:bearer|basic|token|digest)\s+)?(?:"[^"]{0,1024}"|'[^']{0,1024}'|[^\s,;]+)/gi,
+    '$1[REDACTED]',
+  );
+  sanitized = sanitized.replace(
+    /\b(bearer|basic)\s+(?:"[^"]{0,1024}"|'[^']{0,1024}'|[^\s,;]+)/gi,
+    '$1 [REDACTED]',
+  );
+
+  // Redact common secret key-value pairs in errors, query strings, or JSON snippets.
+  sanitized = sanitized.replace(
+    /\b([a-z0-9_-]{0,32}(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie|auth[-_]?key|session[-_]?key|dsn|connection[-_]?string)[a-z0-9_-]{0,32})(["']?\s{0,8}[:=]\s{0,8})(?:"[^"]{0,1024}"|'[^']{0,1024}'|[^\s,&;}\]]+)/gi,
+    '$1$2[REDACTED]',
+  );
+
+  // Redact well-known high-risk token prefixes and JWTs.
+  sanitized = sanitized.replace(
+    /(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9_]{3,}|github_pat_[A-Za-z0-9_]{3,}|glpat-[A-Za-z0-9_-]{3,}|xox[baprs]-[A-Za-z0-9_-]{3,}|(?:AKIA|ASIA)[A-Z0-9]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g,
+    '[REDACTED]',
+  );
+
+  sanitized = sanitized.trim();
+  if (sanitized.length > limit) {
+    return limit > 3 ? `${sanitized.slice(0, limit - 3)}...` : sanitized.slice(0, limit);
+  }
+  return sanitized;
 }
 
 function raceWithTimeout<T>(
@@ -319,6 +382,18 @@ function createBoundedAbortScope(options?: {
   timedOut: () => boolean;
   dispose: () => void;
 } {
+  const timeoutMs = options?.timeoutMs;
+  if (timeoutMs !== undefined) {
+    if (
+      typeof timeoutMs !== 'number'
+      || !Number.isSafeInteger(timeoutMs)
+      || timeoutMs < 0
+      || timeoutMs > MAX_SAFE_TIMER_MS
+    ) {
+      throw new Error('invalid_timeoutMs');
+    }
+  }
+
   const controller = new AbortController();
   let didTimeout = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -335,9 +410,8 @@ function createBoundedAbortScope(options?: {
     }
   }
 
-  const timeoutMs = options?.timeoutMs;
   if (timeoutMs !== undefined && !controller.signal.aborted) {
-    if (timeoutMs <= 0) {
+    if (timeoutMs === 0) {
       didTimeout = true;
       controller.abort(createAbortError('observability_timeout'));
     } else {
@@ -401,9 +475,25 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+function invokeWithSignal<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortReasonError(signal));
+  let promise: Promise<T>;
+  try {
+    promise = Promise.resolve(fn());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  return raceWithSignal(promise, signal);
+}
+
 function sanitizeSectionError(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : String(error ?? '');
-  if (/^[a-z0-9_:-]{1,96}$/i.test(raw)) return raw;
+  if (
+    (STRICT_LOWER_ERROR_CODE_RE.test(raw) || STRICT_UPPER_ERROR_CODE_RE.test(raw))
+    && !SENSITIVE_ERROR_CODE_RE.test(raw)
+  ) {
+    return raw;
+  }
   return fallback;
 }
 
@@ -416,6 +506,25 @@ export function classifyScheduleFireClaim(
   now: number,
   unadmittedTimeoutMs: number = DURABLE_SCHEDULE_UNADMITTED_TIMEOUT_DEFAULT_MS,
 ): { state: ClusterScheduleClaimState; gcEligible: boolean } {
+  if (typeof now !== 'number' || !Number.isFinite(now) || now < 0) {
+    throw new Error('now must be a non-negative finite number');
+  }
+  if (
+    typeof unadmittedTimeoutMs !== 'number'
+    || !Number.isSafeInteger(unadmittedTimeoutMs)
+    || unadmittedTimeoutMs < 1
+  ) {
+    throw new Error('unadmittedTimeoutMs must be a positive safe integer');
+  }
+  if (
+    typeof record.claimedAt !== 'number'
+    || !Number.isFinite(record.claimedAt)
+    || typeof record.expiresAt !== 'number'
+    || !Number.isFinite(record.expiresAt)
+  ) {
+    throw new Error('schedule claim timestamps must be finite numbers');
+  }
+
   const pastRetention = record.expiresAt <= now;
 
   // Unsettled lifecycle record: GC explicitly preserves it as a live coordination
@@ -475,11 +584,12 @@ export function createReplicaReadinessProbe(input: {
   if (!Number.isSafeInteger(cacheTtlMs) || cacheTtlMs < 0) {
     throw new Error('cacheTtlMs must be a non-negative safe integer');
   }
-  if (!Number.isSafeInteger(probeTimeoutMs) || probeTimeoutMs < 1) {
-    throw new Error('probeTimeoutMs must be a positive safe integer');
+  if (!Number.isSafeInteger(probeTimeoutMs) || probeTimeoutMs < 1 || probeTimeoutMs > MAX_SAFE_TIMER_MS) {
+    throw new Error(`probeTimeoutMs must be a safe integer between 1 and ${MAX_SAFE_TIMER_MS}`);
   }
 
-  let cached: { snapshot: ReplicaReadinessSnapshot; expiresAt: number } | undefined;
+  let generation = 0;
+  let cached: { snapshot: ReplicaReadinessSnapshot; cachedAt: number; expiresAt: number } | undefined;
   let inFlight: Promise<ReplicaReadinessSnapshot> | undefined;
 
   async function probeStore(): Promise<ReplicaReadinessSnapshot> {
@@ -489,7 +599,11 @@ export function createReplicaReadinessProbe(input: {
     try {
       const raced = await raceWithTimeout(input.store.readAuxiliaryState(controlKey), probeTimeoutMs);
       if (raced.kind === 'timed_out') {
-        input.onWarn?.(`readiness probe timed out after ${probeTimeoutMs}ms for ${normalizedReplicaId}`);
+        input.onWarn?.(
+          redactObservabilityDiagnostic(
+            `readiness probe timed out after ${probeTimeoutMs}ms for ${normalizedReplicaId}`,
+          ),
+        );
         return { ready: false, mode: 'primary', status: 'unavailable' };
       }
       const record = raced.value;
@@ -502,8 +616,10 @@ export function createReplicaReadinessProbe(input: {
         : { ready: true, mode: 'primary', status: 'serving' };
     } catch (error) {
       input.onWarn?.(
-        `readiness probe failed for ${normalizedReplicaId}: `
-        + `${error instanceof Error ? error.message : String(error)}`,
+        redactObservabilityDiagnostic(
+          `readiness probe failed for ${normalizedReplicaId}: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        ),
       );
       return { ready: false, mode: 'primary', status: 'unavailable' };
     }
@@ -518,16 +634,21 @@ export function createReplicaReadinessProbe(input: {
         return { ready: true, mode: input.coordinationMode, status: 'serving' };
       }
       const ts = now();
-      if (cached && ts < cached.expiresAt) {
+      if (cached && ts >= cached.cachedAt && ts < cached.expiresAt) {
         return cached.snapshot;
       }
-      if (!inFlight) {
-        const task = probeStore().then(snapshot => {
-          const ttl = snapshot.status === 'unavailable'
-            ? Math.min(cacheTtlMs, CLUSTER_READINESS_ERROR_CACHE_TTL_MAX_MS)
-            : cacheTtlMs;
-          if (ttl > 0) {
-            cached = { snapshot, expiresAt: now() + ttl };
+      let task = inFlight;
+      if (!task) {
+        const gen = generation;
+        task = probeStore().then(snapshot => {
+          if (gen === generation && !input.isShuttingDown()) {
+            const ttl = snapshot.status === 'unavailable'
+              ? Math.min(cacheTtlMs, CLUSTER_READINESS_ERROR_CACHE_TTL_MAX_MS)
+              : cacheTtlMs;
+            if (ttl > 0) {
+              const cachedAt = now();
+              cached = { snapshot, cachedAt, expiresAt: cachedAt + ttl };
+            }
           }
           return snapshot;
         }).finally(() => {
@@ -535,14 +656,16 @@ export function createReplicaReadinessProbe(input: {
         });
         inFlight = task;
       }
-      const result = await inFlight;
+      const result = await task;
       if (input.isShuttingDown()) {
         return { ready: false, mode: input.coordinationMode, status: 'shutting_down' };
       }
       return result;
     },
     invalidate(): void {
+      generation += 1;
       cached = undefined;
+      inFlight = undefined;
     },
   };
 }
@@ -821,12 +944,7 @@ export async function summarizeDurableSessions(
   }
   const pageLimit = options?.pageLimit ?? CLUSTER_SESSIONS_PAGE_LIMIT_DEFAULT;
   const maxPages = options?.maxPages ?? CLUSTER_SESSIONS_MAX_PAGES_DEFAULT;
-  if (!Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > 1_000) {
-    throw new Error('pageLimit must be an integer between 1 and 1000');
-  }
-  if (!Number.isSafeInteger(maxPages) || maxPages < 1) {
-    throw new Error('maxPages must be a positive safe integer');
-  }
+  validatePaginationBounds(pageLimit, maxPages);
   const appFilter = options?.larkAppId ? validateObservabilitySegment(options.larkAppId, 'larkAppId') : undefined;
   const signal = options?.signal;
 
@@ -877,7 +995,9 @@ export async function summarizeDurableSessions(
       // count as no canonical primary session per durable-session-primary contract,
       // but still occupy physical rows toward the provider row cap.
       if (rawVal.type === 'botmux.session.shadow') {
-        residualShadow += 1;
+        if (!appFilter) {
+          residualShadow += 1;
+        }
         continue;
       }
       if (rawVal.type !== 'botmux.session.primary') {
@@ -940,9 +1060,9 @@ export async function summarizeDurableSessions(
     const status = await raceWithSignal(
       readDurableSessionRetentionStatus({
         readAuxiliaryState: store.readAuxiliaryState.bind(store),
-        listSessions: store.listSessions,
-        ...(store.deleteSession ? { deleteSession: store.deleteSession } : {}),
-        ...(store.readStoreTime ? { readStoreTime: store.readStoreTime.bind(store) } : {}),
+        listSessions: store.listSessions.bind(store),
+        ...(typeof store.deleteSession === 'function' ? { deleteSession: store.deleteSession.bind(store) } : {}),
+        ...(typeof store.readStoreTime === 'function' ? { readStoreTime: store.readStoreTime.bind(store) } : {}),
       }),
       signal,
     ).catch((error) => {
@@ -990,7 +1110,7 @@ export async function summarizeDurableSessions(
     byApp: [...byApp.values()].sort((a, b) => a.larkAppId.localeCompare(b.larkAppId)),
     truncated,
     ...(totalRows !== undefined ? { totalRows } : {}),
-    ...(residualShadow > 0 ? { residualShadow } : {}),
+    ...(!appFilter && residualShadow > 0 ? { residualShadow } : {}),
     ...(oldestUpdatedAt !== undefined ? { oldestUpdatedAt } : {}),
     ...(oldestClosedAt !== undefined ? { oldestClosedAt } : {}),
     ...(capacity ? { capacity } : {}),
@@ -1034,6 +1154,31 @@ function compareClaimsNewestFirst(a: ClusterScheduleClaimView, b: ClusterSchedul
   return a.occurrenceKey.localeCompare(b.occurrenceKey);
 }
 
+function insertBoundedTopKClaim(
+  top: ClusterScheduleClaimView[],
+  item: ClusterScheduleClaimView,
+  maxSize: number,
+): void {
+  if (maxSize <= 0) return;
+  if (top.length >= maxSize && compareClaimsNewestFirst(item, top[top.length - 1]!) >= 0) {
+    return;
+  }
+  let lo = 0;
+  let hi = top.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareClaimsNewestFirst(item, top[mid]!) < 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  top.splice(lo, 0, item);
+  if (top.length > maxSize) {
+    top.pop();
+  }
+}
+
 async function scanScheduleFirePrefix(
   store: Pick<DurableCoordinationStore, 'listAuxiliaryStates'>,
   input: {
@@ -1073,7 +1218,10 @@ async function scanScheduleFirePrefix(
       }
     }
     if (!res.nextStateKey) return { supported: true, truncated: false };
-    if (afterStateKey !== undefined && res.nextStateKey <= afterStateKey) {
+    if (
+      afterStateKey !== undefined
+      && Buffer.compare(Buffer.from(res.nextStateKey, 'utf8'), Buffer.from(afterStateKey, 'utf8')) <= 0
+    ) {
       throw new Error('durable_cluster_schedule_cursor_not_advancing');
     }
     afterStateKey = res.nextStateKey;
@@ -1097,12 +1245,7 @@ export async function summarizeDurableScheduleClaims(
   const pageLimit = options?.pageLimit ?? CLUSTER_SCHEDULES_PAGE_LIMIT_DEFAULT;
   const maxPages = options?.maxPages ?? CLUSTER_SCHEDULES_MAX_PAGES_DEFAULT;
   const recentLimit = options?.recentLimit ?? CLUSTER_RECENT_SCHEDULE_CLAIMS_DEFAULT;
-  if (!Number.isSafeInteger(pageLimit) || pageLimit < 1 || pageLimit > 1_000) {
-    throw new Error('pageLimit must be an integer between 1 and 1000');
-  }
-  if (!Number.isSafeInteger(maxPages) || maxPages < 1) {
-    throw new Error('maxPages must be a positive safe integer');
-  }
+  validatePaginationBounds(pageLimit, maxPages);
   if (!Number.isSafeInteger(recentLimit) || recentLimit < 0 || recentLimit > 200) {
     throw new Error('recentLimit must be an integer between 0 and 200');
   }
@@ -1118,7 +1261,7 @@ export async function summarizeDurableScheduleClaims(
   let quarantined = 0;
   const byReplica = new Map<string, ClusterScheduleReplicaSummary>();
   const byApp = new Map<string, ClusterScheduleAppSummary>();
-  const liveViews: ClusterScheduleClaimView[] = [];
+  const recentClaims: ClusterScheduleClaimView[] = [];
 
   const scan = await scanScheduleFirePrefix(store, {
     prefix,
@@ -1158,7 +1301,7 @@ export async function summarizeDurableScheduleClaims(
       app.liveFenceClaims += 1;
 
       if (recentLimit > 0) {
-        liveViews.push(view);
+        insertBoundedTopKClaim(recentClaims, view, recentLimit);
       }
     },
   });
@@ -1178,7 +1321,6 @@ export async function summarizeDurableScheduleClaims(
     };
   }
 
-  liveViews.sort(compareClaimsNewestFirst);
   return {
     supported: true,
     liveFenceClaims,
@@ -1188,7 +1330,7 @@ export async function summarizeDurableScheduleClaims(
     quarantined,
     byReplica: [...byReplica.values()].sort((a, b) => a.replicaId.localeCompare(b.replicaId)),
     byApp: [...byApp.values()].sort((a, b) => a.larkAppId.localeCompare(b.larkAppId)),
-    recentClaims: liveViews.slice(0, recentLimit),
+    recentClaims,
     truncated: scan.truncated,
   };
 }
@@ -1217,6 +1359,7 @@ export async function listClusterScheduleClaims(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
     throw new Error('invalid_limit');
   }
+  validatePaginationBounds(pageLimit, maxPages);
   const appFilter = options?.larkAppId ? validateObservabilitySegment(options.larkAppId, 'larkAppId') : undefined;
   const taskFilter = options?.taskId ? validateObservabilitySegment(options.taskId, 'taskId') : undefined;
   if (taskFilter && !appFilter) {
@@ -1236,7 +1379,8 @@ export async function listClusterScheduleClaims(
     ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
 
-  const matched: ClusterScheduleClaimView[] = [];
+  const topMatched: ClusterScheduleClaimView[] = [];
+  let totalMatched = 0;
   let quarantinedCount = 0;
 
   try {
@@ -1257,7 +1401,8 @@ export async function listClusterScheduleClaims(
           if (view.state === 'reclaimable' && !includeSettled && !includeExpired) return;
           if (view.state === 'gc_eligible' && !includeExpired) return;
         }
-        matched.push(view);
+        totalMatched += 1;
+        insertBoundedTopKClaim(topMatched, view, limit);
       },
     });
 
@@ -1272,12 +1417,11 @@ export async function listClusterScheduleClaims(
       };
     }
 
-    matched.sort(compareClaimsNewestFirst);
     return {
       observedAt: ts,
       supported: true,
-      claims: matched.slice(0, limit),
-      totalMatched: matched.length,
+      claims: topMatched,
+      totalMatched,
       quarantinedCount,
       truncated: scan.truncated,
     };
@@ -1291,36 +1435,34 @@ function wrapStoreWithAbort(
   signal: AbortSignal,
 ): DurableCoordinationStore {
   return Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
-    ...(store.readAuxiliaryState
+    ...(typeof store.readAuxiliaryState === 'function'
       ? {
-          readAuxiliaryState: (key: string) => {
-            if (signal.aborted) return Promise.reject(abortReasonError(signal));
-            return raceWithSignal(store.readAuxiliaryState(key), signal);
-          },
+          readAuxiliaryState: (key: string) =>
+            invokeWithSignal(() => store.readAuxiliaryState(key), signal),
         }
       : {}),
-    ...(store.listAuxiliaryStates
+    ...(typeof store.listAuxiliaryStates === 'function'
       ? {
-          listAuxiliaryStates: (arg: Parameters<NonNullable<DurableCoordinationStore['listAuxiliaryStates']>>[0]) => {
-            if (signal.aborted) return Promise.reject(abortReasonError(signal));
-            return raceWithSignal(store.listAuxiliaryStates!(arg), signal);
-          },
+          listAuxiliaryStates: (arg: Parameters<NonNullable<DurableCoordinationStore['listAuxiliaryStates']>>[0]) =>
+            invokeWithSignal(() => store.listAuxiliaryStates!(arg), signal),
         }
       : {}),
-    ...(store.listSessions
+    ...(typeof store.listSessions === 'function'
       ? {
-          listSessions: (arg: Parameters<NonNullable<DurableCoordinationStore['listSessions']>>[0]) => {
-            if (signal.aborted) return Promise.reject(abortReasonError(signal));
-            return raceWithSignal(store.listSessions!(arg), signal);
-          },
+          listSessions: (arg: Parameters<NonNullable<DurableCoordinationStore['listSessions']>>[0]) =>
+            invokeWithSignal(() => store.listSessions!(arg), signal),
         }
       : {}),
-    ...(store.readCoordinationQueueStats
+    ...(typeof store.readCoordinationQueueStats === 'function'
       ? {
-          readCoordinationQueueStats: () => {
-            if (signal.aborted) return Promise.reject(abortReasonError(signal));
-            return raceWithSignal(store.readCoordinationQueueStats!(), signal);
-          },
+          readCoordinationQueueStats: () =>
+            invokeWithSignal(() => store.readCoordinationQueueStats!(), signal),
+        }
+      : {}),
+    ...(typeof store.readStoreTime === 'function'
+      ? {
+          readStoreTime: () =>
+            invokeWithSignal(() => store.readStoreTime!(), signal),
         }
       : {}),
   });
@@ -1447,12 +1589,13 @@ export async function summarizeDurableCoordinationQueues(
   if (typeof store.readCoordinationQueueStats !== 'function') {
     return emptyQueuesSummary();
   }
-  if (options?.signal?.aborted) throw abortReasonError(options.signal);
+  const signal = options?.signal;
+  if (signal?.aborted) throw abortReasonError(signal);
   const [stats, retentionGc] = await Promise.all([
-    store.readCoordinationQueueStats(),
-    readDurableQueueRetentionStatus(store, options),
+    invokeWithSignal(() => store.readCoordinationQueueStats!(), signal),
+    invokeWithSignal(() => readDurableQueueRetentionStatus(store, options), signal),
   ]);
-  if (options?.signal?.aborted) throw abortReasonError(options.signal);
+  if (signal?.aborted) throw abortReasonError(signal);
   return {
     ...buildClusterQueuesSummary(stats),
     retentionGc,
@@ -1530,7 +1673,9 @@ export async function collectClusterOverview(input: {
         ...(appFilter ? { botAppIdFilter: appFilter } : {}),
         onQuarantine: (stateKey, error) => {
           input.onWarn?.(
-            `quarantined replica record ${stateKey}: ${error instanceof Error ? error.message : String(error)}`,
+            redactObservabilityDiagnostic(
+              `quarantined replica record ${stateKey}: ${error instanceof Error ? error.message : String(error)}`,
+            ),
           );
         },
       }).then(
@@ -1687,6 +1832,9 @@ export function formatClusterMetricsPrometheus(
   options?: { maxSeriesPerFamily?: number },
 ): string {
   const maxSeries = options?.maxSeriesPerFamily ?? CLUSTER_PROMETHEUS_MAX_SERIES_PER_FAMILY;
+  if (!Number.isSafeInteger(maxSeries) || maxSeries < 1) {
+    throw new Error('maxSeriesPerFamily must be a positive safe integer');
+  }
   const lines: string[] = [];
 
   const pushMetric = (
@@ -1713,6 +1861,11 @@ export function formatClusterMetricsPrometheus(
   const sessionsDegraded = degradedBySection.has('sessions') || overview.sessions.truncated;
   const schedulesDegraded = degradedBySection.has('schedules') || overview.schedules.truncated;
   const queuesDegraded = degradedBySection.has('queues');
+  const degradedSectionCount =
+    Number(replicasDegraded)
+    + Number(sessionsDegraded)
+    + Number(schedulesDegraded)
+    + Number(queuesDegraded);
 
   const infoLabels: Record<string, string> = {
     coordination_mode: overview.coordinationMode,
@@ -1725,7 +1878,7 @@ export function formatClusterMetricsPrometheus(
   ]);
 
   pushMetric('botmux_cluster_degraded_sections', 'Number of observability sections currently degraded.', 'gauge', [
-    { value: overview.degradedSections.length },
+    { value: degradedSectionCount },
   ]);
   pushMetric('botmux_cluster_section_degraded', 'Whether an observability section is currently degraded (1) or healthy (0).', 'gauge', [
     { labels: { section: 'replicas' }, value: replicasDegraded ? 1 : 0 },
@@ -1742,10 +1895,10 @@ export function formatClusterMetricsPrometheus(
   if (!replicasDegraded && overview.replicas) {
     quarantinedSamples.push({ labels: { source: 'replicas' }, value: overview.replicas.quarantinedCount });
   }
-  if (!degradedBySection.has('sessions') && overview.sessions.supported) {
+  if (!sessionsDegraded && overview.sessions.supported) {
     quarantinedSamples.push({ labels: { source: 'sessions' }, value: overview.sessions.quarantined });
   }
-  if (!degradedBySection.has('schedules') && overview.schedules.supported) {
+  if (!schedulesDegraded && overview.schedules.supported) {
     quarantinedSamples.push({ labels: { source: 'schedules' }, value: overview.schedules.quarantined });
   }
   pushMetric('botmux_cluster_quarantined_records', 'Malformed coordination records quarantined during read.', 'gauge', quarantinedSamples);
