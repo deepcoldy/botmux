@@ -29,7 +29,7 @@
  * 目录——核对与删除之间仍有一个极短的窗口，要换掉这个目录得先能写它的上级目录。
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, mkdirSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, mkdirSync, openSync } from 'node:fs';
 import { lstat, open, readdir, readFile, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWriteFileAtSync, atomicWriteFileSync, isAtomicWriteTempName } from '../utils/atomic-write.js';
@@ -106,6 +106,8 @@ export interface RewindBackupPruneOptions {
   withoutProc?: boolean;
   /** Test seam: runs right after a place's registration was withdrawn. */
   afterUnregister?: () => void | Promise<void>;
+  /** Test seam: intercepts directory fsync on a pinned directory (defaults to handle.sync()). */
+  syncDir?: (defaultSync: () => Promise<void>, dir: string) => Promise<void>;
 }
 
 interface PinnedDir {
@@ -114,6 +116,8 @@ interface PinnedDir {
   pinnedFd?: number;
   /** The path still names the opened directory (always true through /proc). */
   stillThere(): Promise<boolean>;
+  /** Flush directory entry updates for the opened directory handle to disk. */
+  sync(): Promise<void>;
   mtimeMs: number;
 }
 
@@ -122,7 +126,7 @@ interface PinnedDir {
 async function withPinnedDir<T>(
   path: string,
   use: (dir: PinnedDir) => Promise<T>,
-  opts: { withoutProc?: boolean } = {},
+  opts: { withoutProc?: boolean; syncDir?: RewindBackupPruneOptions['syncDir'] } = {},
 ): Promise<T | undefined> {
   let handle;
   try {
@@ -136,10 +140,19 @@ async function withPinnedDir<T>(
     const same = (st: { dev: number; ino: number } | undefined) => !!st && st.dev === pinned.dev && st.ino === pinned.ino;
     const viaFd = `/proc/self/fd/${handle.fd}`;
     const pinnedByFd = !opts.withoutProc && same(await stat(viaFd).catch(() => undefined));
+    const defaultSync = async () => {
+      // Windows does not support fsync on directory handles.
+      if (process.platform === 'win32') return;
+      await handle.sync();
+    };
     return await use({
       base: pinnedByFd ? viaFd : path,
       ...(pinnedByFd ? { pinnedFd: handle.fd } : {}),
       stillThere: async () => pinnedByFd || same(await lstat(path).catch(() => undefined)),
+      sync: async () => {
+        if (opts.syncDir) await opts.syncDir(defaultSync, path);
+        else await defaultSync();
+      },
       mtimeMs: pinned.mtimeMs,
     });
   } finally {
@@ -269,26 +282,74 @@ function isInside(path: string, root: string): boolean {
  * 就把它所在的目录登记到 `<dataDir>/rewind-backup-places/`，让周期清扫找得到它——即使这个
  * 目录之后再也没有回退。重复登记只刷新登记的时间。不抛错，失败写进 `log`。
  */
-export function registerRewindBackup(backupPath: string, dataDir: string | undefined, log?: (message: string) => void): void {
+export function registerRewindBackup(
+  backupPath: string,
+  dataDir: string | undefined,
+  log?: (message: string) => void,
+  opts?: { syncDirSync?: (defaultSync: () => void, dir: string) => void },
+): void {
   if (!dataDir) return;
   const dir = resolve(dirname(backupPath));
   if (isInside(dir, resolve(dataDir, REWIND_BACKUP_DIRNAME))) return;
   try {
-    registerPlace(dataDir, dir);
+    registerPlace(dataDir, dir, opts?.syncDirSync);
   } catch (err) {
     log?.(`Registering rewind backups in ${dir} failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-function registerPlace(dataDir: string, dir: string): void {
+function syncDirectorySync(dirPath: string, hook?: (defaultSync: () => void, dir: string) => void): void {
+  const defaultSync = () => {
+    // Windows does not support opening directories through Node's fs API.
+    if (process.platform === 'win32') return;
+    const fd = openSync(dirPath, constants.O_RDONLY | constants.O_DIRECTORY);
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  };
+  if (hook) hook(defaultSync, dirPath);
+  else defaultSync();
+}
+
+function syncCreatedDirsSync(
+  places: string,
+  created: string,
+  hook?: (defaultSync: () => void, dir: string) => void,
+): void {
+  const currentStart = resolve(places);
+  const firstCreated = resolve(created);
+  if (!isInside(currentStart, firstCreated)) {
+    syncDirectorySync(dirname(currentStart), hook);
+    return;
+  }
+  const parents: string[] = [];
+  let current = currentStart;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    parents.push(parent);
+    if (current === firstCreated) break;
+    current = parent;
+  }
+  for (let i = parents.length - 1; i >= 0; i--) syncDirectorySync(parents[i]!, hook);
+}
+
+function registerPlace(
+  dataDir: string,
+  dir: string,
+  syncDirSyncHook?: (defaultSync: () => void, dir: string) => void,
+): void {
   const places = join(dataDir, REWIND_BACKUP_PLACES_DIRNAME);
-  mkdirSync(places, { recursive: true, mode: 0o700 });
+  const created = mkdirSync(places, { recursive: true, mode: 0o700 });
+  if (created !== undefined) syncCreatedDirsSync(places, created, syncDirSyncHook);
+  // Also flush dirname(places) when places already existed: a concurrent first
+  // registration or an interrupted earlier attempt could have created places
+  // before persisting its entry in dataDir.
+  else syncDirectorySync(dirname(resolve(places)), syncDirSyncHook);
   writePlace(places, dir);
 }
 
 function writePlace(places: string, dir: string, pinnedFd?: number): void {
   const name = placeName(dir);
-  const options = { mode: 0o600, followTargetSymlink: false };
+  const options = { mode: 0o600, followTargetSymlink: false, durable: true };
   if (pinnedFd !== undefined) atomicWriteFileAtSync(pinnedFd, name, dir, options);
   else atomicWriteFileSync(join(places, name), dir, options);
 }
@@ -355,12 +416,19 @@ async function sweepPlaces(dataDir: string, opts: RewindBackupPruneOptions): Pro
           // succeed. A concurrent cut can publish a new marker at the original path.
           pending = `${marker}.${randomBytes(8).toString('hex')}.pending`;
           await rename(marker, pending);
+          // Flush the rename so the pending recovery journal survives power loss
+          // before we recheck, re-register, or finalize.
+          await places.sync();
           await opts.afterUnregister?.();
         }
         const keep = await mayHoldBackups(dir, opts);
         if (!(await places.stillThere())) continue;
-        if (keep) writePlace(places.base, dir, places.pinnedFd);
+        if (keep) {
+          writePlace(places.base, dir, places.pinnedFd);
+          if (!(await places.stillThere())) continue;
+        }
         await unlink(pending);
+        await places.sync();
       } catch {
         /* 一处读不了，不耽误其余的 */
       }

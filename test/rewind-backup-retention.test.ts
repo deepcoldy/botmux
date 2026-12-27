@@ -5,11 +5,12 @@
  * rewind-backups/<sessionId>/ for a transcript in a CLI-writable tree — then
  * pruned by the real retention module on a real filesystem.
  */
-import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { rewindClaudeTranscript, scanClaudeTranscriptCheckpoints, withOpenTranscript } from '../src/core/context-rewind.js';
+import * as atomic from '../src/utils/atomic-write.js';
 import {
   REWIND_BACKUP_RETENTION,
   parseRewindBackupName,
@@ -30,6 +31,7 @@ const TRANSCRIPT = 'session.jsonl';
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -512,6 +514,385 @@ describe('backups next to a transcript, registered when a cut wrote them', () =>
     mkdirSync(dir, { recursive: true });
     registerRewindBackup(seedBackup(dir, NOW), dataDir);
     expect(markers(dataDir)).toEqual([]);
+  });
+
+  it('registers places durably, syncing newly created parent chain top-down before writePlace and flushing dataDir on subsequent calls', () => {
+    const root = tempDir();
+    const dataDir = join(root, 'nested', 'data');
+    const dir = tempDir();
+    const backup = seedBackup(dir, NOW - DAY);
+    const events: string[] = [];
+    const realSync = atomic.atomicWriteFileSync;
+    const writeSpy = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementation((filePath, data, options) => {
+      events.push(`writePlace:durable=${Boolean(options?.durable)}`);
+      return realSync(filePath, data, options);
+    });
+
+    registerRewindBackup(backup, dataDir, undefined, {
+      syncDirSync: (defaultSync, syncedDir) => {
+        events.push(`syncDir:${resolve(syncedDir)}`);
+        defaultSync();
+      },
+    });
+
+    expect(events).toEqual([
+      `syncDir:${resolve(root)}`,
+      `syncDir:${resolve(root, 'nested')}`,
+      `syncDir:${resolve(dataDir)}`,
+      'writePlace:durable=true',
+    ]);
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    const [, writtenDir, options] = writeSpy.mock.calls[0]!;
+    expect(writtenDir).toBe(resolve(dir));
+    expect(options).toEqual(expect.objectContaining({
+      mode: 0o600,
+      followTargetSymlink: false,
+      durable: true,
+    }));
+    const [markerName] = markers(dataDir);
+    expect(markerName).toMatch(/^[0-9a-f]{64}$/);
+    const markerPath = join(dataDir, 'rewind-backup-places', markerName!);
+    expect(readFileSync(markerPath, 'utf8')).toBe(resolve(dir));
+    if (process.platform !== 'win32') expect(statSync(markerPath).mode & 0o777).toBe(0o600);
+
+    // Subsequent registration (places already exists) still persists dirname(places)
+    // before writing, covering concurrent first-creation / interrupted retry races.
+    events.length = 0;
+    registerRewindBackup(backup, dataDir, undefined, {
+      syncDirSync: (defaultSync, syncedDir) => {
+        events.push(`syncDir:${resolve(syncedDir)}`);
+        defaultSync();
+      },
+    });
+    expect(events).toEqual([
+      `syncDir:${resolve(dataDir)}`,
+      'writePlace:durable=true',
+    ]);
+
+    // If parent directory fsync fails, registerRewindBackup logs and aborts before writePlace.
+    const logs: string[] = [];
+    const beforeCalls = writeSpy.mock.calls.length;
+    registerRewindBackup(backup, dataDir, msg => logs.push(msg), {
+      syncDirSync: () => { throw new Error('EIO: dataDir sync failed'); },
+    });
+    expect(writeSpy.mock.calls).toHaveLength(beforeCalls);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('EIO: dataDir sync failed');
+  });
+
+  const classifyMarkers = (entries: string[], canonical: string): string => {
+    const hasCanonical = entries.includes(canonical);
+    const pendingCount = entries.filter(name => name.startsWith(`${canonical}.`) && name.endsWith('.pending')).length;
+    if (hasCanonical && pendingCount > 0) return 'canonical+pending';
+    if (hasCanonical) return 'canonical-only';
+    if (pendingCount > 0) return 'pending-only';
+    return 'empty';
+  };
+
+  it.each([false, true])('fsyncs places after rename to pending and after unlink when retiring an empty place (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const [canonical] = markers(dataDir);
+    const placesDir = join(dataDir, 'rewind-backup-places');
+    const events: string[] = [];
+
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc,
+      syncDir: async (defaultSync, syncedDir) => {
+        expect(resolve(syncedDir)).toBe(resolve(placesDir));
+        events.push(`sync:${classifyMarkers(markers(dataDir), canonical!)}`);
+        await defaultSync();
+      },
+      afterUnregister: () => {
+        events.push(`afterUnregister:${classifyMarkers(markers(dataDir), canonical!)}`);
+      },
+    });
+
+    expect(events).toEqual([
+      'sync:pending-only',
+      'afterUnregister:pending-only',
+      'sync:empty',
+    ]);
+    expect(markers(dataDir)).toEqual([]);
+  });
+
+  it.each([false, true])('enforces rename -> sync -> recheck -> durable writePlace -> unlink -> sync when re-registering (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const [canonical] = markers(dataDir);
+    const events: string[] = [];
+    let fresh = '';
+
+    const realSync = atomic.atomicWriteFileSync;
+    const realAtSync = atomic.atomicWriteFileAtSync;
+    vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementation((filePath, data, options) => {
+      events.push(`writePlace:durable=${Boolean(options?.durable)}:${classifyMarkers(markers(dataDir), canonical!)}`);
+      return realSync(filePath, data, options);
+    });
+    vi.spyOn(atomic, 'atomicWriteFileAtSync').mockImplementation((directoryFd, leaf, data, options) => {
+      events.push(`writePlace:durable=${Boolean(options?.durable)}:${classifyMarkers(markers(dataDir), canonical!)}`);
+      return realAtSync(directoryFd, leaf, data, options);
+    });
+
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc,
+      syncDir: async defaultSync => {
+        events.push(`sync:${classifyMarkers(markers(dataDir), canonical!)}`);
+        await defaultSync();
+      },
+      afterUnregister: () => {
+        events.push(`afterUnregister:${classifyMarkers(markers(dataDir), canonical!)}`);
+        fresh = seedBackup(dir, NOW - 5 * 60_000, 'removed');
+      },
+    });
+
+    expect(events).toEqual([
+      'sync:pending-only',
+      'afterUnregister:pending-only',
+      'writePlace:durable=true:pending-only',
+      'sync:canonical-only',
+    ]);
+    expect(markers(dataDir)).toEqual([canonical]);
+    expect(readFileSync(join(dataDir, 'rewind-backup-places', canonical!), 'utf8')).toBe(resolve(dir));
+    // Age the newly re-written canonical marker (written at wall-clock Date.now()) back to NOW
+    // before simulating the sweep 8 days later.
+    ageMarkers(dataDir, NOW);
+    expect(await sweepRewindBackups(dataDir, { now: NOW + 8 * DAY, withoutProc })).toEqual([fresh]);
+    expect(markers(dataDir)).toEqual([]);
+  });
+
+  it.each([false, true])('aborts before recheck or unlink if pending directory fsync fails, isolates sibling places, and recovers on next sweep (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    const first = registeredPlace(dataDir, NOW - 30 * DAY);
+    const second = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+
+    let failedFirstSync = false;
+    const afterUnregisterHits: string[][] = [];
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc,
+      syncDir: async defaultSync => {
+        if (!failedFirstSync) {
+          failedFirstSync = true;
+          throw new Error('EIO: simulated pending fsync failure');
+        }
+        await defaultSync();
+      },
+      afterUnregister: () => {
+        afterUnregisterHits.push(markers(dataDir));
+      },
+    });
+
+    // Exactly one place succeeded through afterUnregister and unlinked; the failed
+    // one stopped right at the pending fsync barrier and preserved its pending record.
+    expect(afterUnregisterHits).toHaveLength(1);
+    const surviving = markers(dataDir);
+    expect(surviving).toHaveLength(1);
+    expect(surviving[0]).toMatch(/^[0-9a-f]{64}\.[0-9a-f]{16}\.pending$/);
+
+    const survivingDir = readFileSync(join(dataDir, 'rewind-backup-places', surviving[0]!), 'utf8');
+    expect([resolve(first.dir), resolve(second.dir)]).toContain(survivingDir);
+    const canonical = surviving[0]!.slice(0, 64);
+
+    // A new backup arrives in the interrupted place before the next sweep.
+    const fresh = seedBackup(survivingDir, NOW, 'removed');
+    const recoverySyncs: string[] = [];
+    await sweepRewindBackups(dataDir, {
+      now: NOW + HOUR,
+      withoutProc,
+      syncDir: async defaultSync => {
+        recoverySyncs.push(classifyMarkers(markers(dataDir), canonical));
+        await defaultSync();
+      },
+    });
+
+    expect(markers(dataDir)).toEqual([canonical]);
+    expect(recoverySyncs).toEqual(['canonical-only']);
+    ageMarkers(dataDir, NOW + HOUR);
+    expect(await sweepRewindBackups(dataDir, { now: NOW + 8 * DAY, withoutProc })).toEqual([fresh]);
+    expect(markers(dataDir)).toEqual([]);
+  });
+
+  it.each([false, true])('keeps pending intact when durable re-registration fails after rename (dir fsync failure), surviving simulated power loss (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const [canonical] = markers(dataDir);
+    const canonicalPath = join(dataDir, 'rewind-backup-places', canonical!);
+    let fresh = '';
+
+    // Simulate rename succeeding inside atomicWrite* followed by its post-rename
+    // directory fsync throwing EIO: unlink(pending) must not run.
+    const realSync = atomic.atomicWriteFileSync;
+    const realAtSync = atomic.atomicWriteFileAtSync;
+    vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementationOnce((filePath, data, options) => {
+      realSync(filePath, data, options);
+      throw new Error('EIO: post-rename dir fsync failed');
+    });
+    vi.spyOn(atomic, 'atomicWriteFileAtSync').mockImplementationOnce((directoryFd, leaf, data, options) => {
+      realAtSync(directoryFd, leaf, data, options);
+      throw new Error('EIO: post-rename dir fsync failed');
+    });
+
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc,
+      afterUnregister: () => {
+        fresh = seedBackup(dir, NOW, 'removed');
+      },
+    });
+
+    // Both the undurable canonical marker and the already-durable pending marker exist.
+    expect(classifyMarkers(markers(dataDir), canonical!)).toBe('canonical+pending');
+
+    // Simulate power loss dropping the undurable canonical marker: pending still survives!
+    rmSync(canonicalPath);
+    expect(classifyMarkers(markers(dataDir), canonical!)).toBe('pending-only');
+
+    // Next sweep recovers canonical durably, removes pending, and later prunes `fresh`.
+    await sweepRewindBackups(dataDir, { now: NOW + HOUR, withoutProc });
+    expect(markers(dataDir)).toEqual([canonical]);
+    ageMarkers(dataDir, NOW + HOUR);
+    expect(await sweepRewindBackups(dataDir, { now: NOW + 8 * DAY, withoutProc })).toEqual([fresh]);
+    expect(markers(dataDir)).toEqual([]);
+
+    // Also verify convergence WITHOUT simulated power loss (canonical + pending both remain on disk):
+    // a fresh canonical within minAgeMs + a leftover pending in an empty dir removes pending while
+    // keeping the protected canonical marker until it ages out.
+    const dataDir2 = tempDir();
+    const { dir: dir2, backup: expired2 } = registeredPlace(dataDir2, NOW - 30 * DAY);
+    rmSync(expired2);
+    const [canonical2] = markers(dataDir2);
+    writeFileSync(join(dataDir2, 'rewind-backup-places', `${canonical2}.0123456789abcdef.pending`), resolve(dir2));
+    ageMarkers(dataDir2, NOW); // fresh relative to NOW (< minAgeMs)
+    await sweepRewindBackups(dataDir2, { now: NOW, withoutProc });
+    expect(markers(dataDir2)).toEqual([canonical2]);
+    await sweepRewindBackups(dataDir2, { now: NOW + 2 * HOUR, withoutProc });
+    expect(markers(dataDir2)).toEqual([]);
+  });
+
+  it.each([false, true])('retains durable canonical marker and isolates siblings when post-unlink fsync fails (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    const kept = registeredPlace(dataDir, NOW - 30 * DAY);
+    const retired = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const keptCanonical = markers(dataDir).find(name => readFileSync(join(dataDir, 'rewind-backup-places', name), 'utf8') === resolve(kept.dir))!;
+    const retiredCanonical = markers(dataDir).find(name => readFileSync(join(dataDir, 'rewind-backup-places', name), 'utf8') === resolve(retired.dir))!;
+    let fresh = '';
+
+    let activeKeptPending = false;
+    let failedPostUnlink = false;
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc,
+      afterUnregister: () => {
+        if (activeKeptPending && !fresh) {
+          fresh = seedBackup(kept.dir, NOW, 'removed');
+        }
+      },
+      syncDir: async defaultSync => {
+        const current = markers(dataDir);
+        const keptHasPending = current.some(name => name.startsWith(`${keptCanonical}.`));
+        if (!activeKeptPending && keptHasPending) {
+          activeKeptPending = true;
+          await defaultSync();
+          return;
+        }
+        if (activeKeptPending && !keptHasPending && !failedPostUnlink) {
+          activeKeptPending = false;
+          failedPostUnlink = true;
+          throw new Error('EIO: post-unlink fsync failed');
+        }
+        await defaultSync();
+      },
+    });
+
+    expect(failedPostUnlink).toBe(true);
+    expect(markers(dataDir)).toEqual([keptCanonical]);
+    expect(markers(dataDir)).not.toContain(retiredCanonical);
+    ageMarkers(dataDir, NOW);
+    expect(await sweepRewindBackups(dataDir, { now: NOW + 8 * DAY, withoutProc })).toEqual([fresh]);
+    expect(markers(dataDir)).toEqual([]);
+  });
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])('never loses a freshly backed-up place under overlapping sweeps and concurrent cut (withoutProc=%s, registered=%s)', async (withoutProc, registered) => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const [canonical] = markers(dataDir);
+
+    let enteredAfterUnregister!: () => void;
+    const paused = new Promise<void>(resolvePromise => { enteredAfterUnregister = resolvePromise; });
+    let resumeFirst!: () => void;
+    const gate = new Promise<void>(resolvePromise => { resumeFirst = resolvePromise; });
+
+    let fresh = '';
+    const firstSweep = sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc,
+      afterUnregister: async () => {
+        enteredAfterUnregister();
+        await gate;
+      },
+    });
+
+    await paused;
+    // Concurrent cut writes a new backup (and optionally publishes a canonical marker)
+    // while sweep #1 is paused after pending fsync.
+    fresh = seedBackup(dir, NOW, 'removed');
+    if (registered) registerRewindBackup(fresh, dataDir);
+    // Overlapping sweep #2 runs concurrently while sweep #1 is still paused.
+    const secondSweep = sweepRewindBackups(dataDir, { now: NOW, withoutProc });
+    resumeFirst();
+    await Promise.all([firstSweep, secondSweep]);
+
+    expect(markers(dataDir)).toEqual([canonical]);
+    expect(readFileSync(join(dataDir, 'rewind-backup-places', canonical!), 'utf8')).toBe(resolve(dir));
+    // Age the newly re-written canonical marker (written at wall-clock Date.now()) back to NOW
+    // before simulating the sweep 8 days later.
+    ageMarkers(dataDir, NOW);
+    expect(await sweepRewindBackups(dataDir, { now: NOW + 8 * DAY, withoutProc })).toEqual([fresh]);
+    expect(markers(dataDir)).toEqual([]);
+  });
+
+  it('never unlinks pending in a replacement registry swapped right during writePlace (withoutProc=true)', async () => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const places = join(dataDir, 'rewind-backup-places');
+    const other = tempDir();
+    let pending = '';
+
+    const realSync = atomic.atomicWriteFileSync;
+    vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementationOnce((filePath, data, options) => {
+      realSync(filePath, data, options);
+      // Swap the registry directory after writePlace finishes, before unlink(pending).
+      writeFileSync(join(other, pending), 'keep-in-other');
+      renameSync(places, join(dataDir, 'moved-after-write'));
+      symlinkSync(other, places);
+    });
+
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      withoutProc: true,
+      afterUnregister: () => {
+        seedBackup(dir, NOW, 'removed');
+        pending = markers(dataDir)[0]!;
+      },
+    });
+
+    expect(lstatSync(places).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(other, pending), 'utf8')).toBe('keep-in-other');
   });
 });
 

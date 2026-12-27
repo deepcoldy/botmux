@@ -6,11 +6,11 @@
  * symlink 目标穿透写真实文件不替换链接本体。
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, statSync, readdirSync, writeFileSync, existsSync, symlinkSync, lstatSync, mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, readFileSync, rmSync, statSync, readdirSync, writeFileSync, existsSync, symlinkSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { atomicWriteFileSync, atomicWriteFile } from '../src/utils/atomic-write.js';
+import { atomicWriteFileAtSync, atomicWriteFileSync, atomicWriteFile } from '../src/utils/atomic-write.js';
 
 let dir: string;
 
@@ -149,6 +149,34 @@ describe('atomicWriteFileSync', () => {
     for (const p of payloads) atomicWriteFileSync(fp, p);
     expect(payloads).toContain(readFileSync(fp, 'utf-8'));
     expect(readdirSync(dir)).toEqual(['shared.json']);
+  });
+
+  it('durable 模式同步落盘并覆盖，不留 tmp 残骸', () => {
+    const fp = join(dir, 'durable.json');
+    atomicWriteFileSync(fp, 'v1', { mode: 0o600, durable: true, followTargetSymlink: false });
+    atomicWriteFileSync(fp, 'v2', { mode: 0o600, durable: true, followTargetSymlink: false });
+    expect(readFileSync(fp, 'utf-8')).toBe('v2');
+    expect(readdirSync(dir)).toEqual(['durable.json']);
+    if (process.platform !== 'win32') expect(statSync(fp).mode & 0o777).toBe(0o600);
+  });
+
+  it.runIf(process.platform === 'linux' && process.getuid?.() !== 0)('atomicWriteFileAtSync 在 durable 模式下直接 fsync 已打开的目录 fd（无需重新 open 目录）并落盘', () => {
+    const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      // Remove read bit after opening directoryFd: a naive fsyncDirectorySync()
+      // reopening `/proc/self/fd/<fd>` with 'r' fails with EACCES, whereas direct
+      // fsyncSync(directoryFd) succeeds on the already-open handle.
+      chmodSync(dir, 0o300);
+      atomicWriteFileAtSync(fd, 'anchored.txt', 'v1', { mode: 0o600, durable: true, followTargetSymlink: false });
+      atomicWriteFileAtSync(fd, 'anchored.txt', 'v2', { mode: 0o600, durable: true, followTargetSymlink: false });
+    } finally {
+      chmodSync(dir, 0o700);
+      closeSync(fd);
+    }
+    const fp = join(dir, 'anchored.txt');
+    expect(readFileSync(fp, 'utf-8')).toBe('v2');
+    expect(statSync(fp).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dir)).toEqual(['anchored.txt']);
   });
 });
 

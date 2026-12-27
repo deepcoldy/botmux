@@ -146,10 +146,15 @@ export function atomicWriteFileAtSync(directoryFd: number, leaf: string, data: s
   if (process.platform !== 'linux' || leaf !== basename(leaf) || !leaf || leaf === '.' || leaf === '..') {
     throw new Error('invalid_anchored_write');
   }
-  writeAtomicFileSync(join('/proc/self/fd', String(directoryFd), leaf), data, options);
+  writeAtomicFileSync(join('/proc/self/fd', String(directoryFd), leaf), data, options, directoryFd);
 }
 
-function writeAtomicFileSync(filePath: string, data: string | Buffer, options: AtomicWriteOptions): void {
+function writeAtomicFileSync(
+  filePath: string,
+  data: string | Buffer,
+  options: AtomicWriteOptions,
+  directoryFd?: number,
+): void {
   const tmp = tmpPathFor(filePath);
   let fd: number | undefined;
   try {
@@ -169,7 +174,10 @@ function writeAtomicFileSync(filePath: string, data: string | Buffer, options: A
     // where a concurrent operator replacement could be clobbered by the rename.
     options.preRename?.(filePath);
     renameSync(tmp, filePath);
-    if (options.durable) fsyncDirectorySync(filePath);
+    if (options.durable) {
+      if (directoryFd !== undefined) fsyncSync(directoryFd);
+      else fsyncDirectorySync(filePath);
+    }
   } catch (err) {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* best effort */ }
