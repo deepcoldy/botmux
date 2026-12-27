@@ -47,6 +47,13 @@ import {
   transcriptHoldsConversation,
   absorbedInputReplyText,
   AbsorbedReplyCollector,
+  BackgroundTaskTracker,
+  backgroundTaskStopsInSiblingTranscripts,
+  BACKGROUND_TASK_AWAITING_ACK_MAX,
+  BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX,
+  BACKGROUND_TASK_SETTLED_MAX,
+  BACKGROUND_TASK_LIVE_MAX,
+  SIBLING_STOP_SCAN_OFFSETS_MAX,
   type TranscriptEvent,
 } from '../src/services/claude-transcript.js';
 
@@ -2686,5 +2693,296 @@ describe('Claude /goal abort record', () => {
     const watch = new ClaudeGoalAbortWatch();
     const reply = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'working' }] } } as TranscriptEvent;
     expect(watch.observe([apiError, reply, cleared])).toBe((cleared as any).content);
+  });
+});
+
+describe('BackgroundTaskTracker bounded memory & sibling offset pruning', () => {
+  const dispatchToolUse = (uuid: string, toolUseId: string, name: 'Agent' | 'Task' = 'Agent', timestamp?: string): TranscriptEvent => ({
+    type: 'assistant',
+    uuid,
+    ...(timestamp ? { timestamp } : {}),
+    message: {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: toolUseId, name, input: { description: 'd', prompt: 'p' } }],
+      stop_reason: 'tool_use',
+    },
+  } as TranscriptEvent);
+
+  const syncToolResult = (uuid: string, toolUseId: string, text = 'sync result'): TranscriptEvent => ({
+    type: 'user',
+    uuid,
+    message: {
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: toolUseId, content: text }],
+    },
+  } as TranscriptEvent);
+
+  const legacyLaunchAck = (
+    uuid: string,
+    toolUseId: string,
+    agentId: string,
+    extra: Record<string, unknown> = {},
+  ): TranscriptEvent => ({
+    type: 'user',
+    uuid,
+    message: {
+      role: 'user',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: toolUseId,
+        content: `Async agent launched successfully.\nagentId: ${agentId} (internal ID)\nThe agent is working in the background.`,
+      }],
+    },
+    ...extra,
+  } as TranscriptEvent);
+
+  const structuredLaunch = (
+    uuid: string,
+    toolUseId: string,
+    toolUseResult: Record<string, unknown>,
+    timestamp: string,
+  ): TranscriptEvent => ({
+    type: 'user',
+    uuid,
+    timestamp,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: 'started' }] },
+    toolUseResult,
+  } as TranscriptEvent);
+
+  const taskCompleted = (uuid: string, taskId: string, timestamp?: string): TranscriptEvent => ({
+    type: 'queue-operation',
+    operation: 'enqueue',
+    uuid,
+    ...(timestamp ? { timestamp } : {}),
+    content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>`,
+  } as TranscriptEvent);
+
+  it('clears synchronous Agent/Task tool_use ids on tool_result so awaitingAck never accumulates', () => {
+    const tracker = new BackgroundTaskTracker();
+    // Pending real background dispatch waiting for its async ack.
+    tracker.observe(dispatchToolUse('a-real', 'tu-real', 'Agent'));
+
+    // Flood more than BACKGROUND_TASK_AWAITING_ACK_MAX synchronous Agent/Task calls.
+    for (let i = 0; i < BACKGROUND_TASK_AWAITING_ACK_MAX + 50; i++) {
+      const id = `tu-sync-${i}`;
+      tracker.observe(dispatchToolUse(`a-sync-${i}`, id, i % 2 === 0 ? 'Agent' : 'Task'));
+      tracker.observe(syncToolResult(`u-sync-${i}`, id, 'completed synchronously'));
+    }
+
+    // Combined tool_result + interrupt record also clears its pending tool_use id.
+    tracker.observe(dispatchToolUse('a-int', 'tu-interrupted', 'Agent'));
+    tracker.observe({
+      type: 'user',
+      uuid: 'u-int',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu-interrupted', content: 'aborted' },
+          { type: 'text', text: '[Request interrupted by user for tool use]' },
+        ],
+      },
+    } as TranscriptEvent);
+
+    // Because synchronous/interrupted calls were deleted from awaitingAck,
+    // tu-real was never evicted by FIFO and still pairs cleanly.
+    tracker.observe(legacyLaunchAck('u-real-ack', 'tu-real', 'agent-real'));
+    expect(tracker.liveTaskIds()).toEqual(['agent-real']);
+
+    // A stale/spurious ack for an already-completed synchronous or interrupted
+    // call must not falsely launch a background task.
+    tracker.observe(legacyLaunchAck('u-late-sync', 'tu-sync-0', 'agent-ghost-sync'));
+    tracker.observe(legacyLaunchAck('u-late-int', 'tu-interrupted', 'agent-ghost-int'));
+    expect(tracker.liveTaskIds()).toEqual(['agent-real']);
+  });
+
+  it('bounds orphan awaitingAck entries with FIFO eviction', () => {
+    const tracker = new BackgroundTaskTracker();
+    for (let i = 0; i <= BACKGROUND_TASK_AWAITING_ACK_MAX; i++) {
+      tracker.observe(dispatchToolUse(`a-orphan-${i}`, `tu-orphan-${i}`, 'Agent'));
+    }
+
+    // The oldest orphan was evicted when the (MAX + 1)-th arrived.
+    tracker.observe(legacyLaunchAck('u-ack-0', 'tu-orphan-0', 'agent-evicted'));
+    expect(tracker.pending()).toBe(0);
+
+    // Entries still inside the FIFO window pair normally.
+    tracker.observe(legacyLaunchAck('u-ack-1', 'tu-orphan-1', 'agent-kept-first'));
+    tracker.observe(legacyLaunchAck('u-ack-last', `tu-orphan-${BACKGROUND_TASK_AWAITING_ACK_MAX}`, 'agent-kept-last'));
+    expect(tracker.liveTaskIds()).toEqual(['agent-kept-first', 'agent-kept-last']);
+  });
+
+  it('avoids redundant ackByToolUse writes on forward pairing and deletes consumed reverse-order entries', () => {
+    // 1. Forward pairing (tool_use -> ack) must not write into ackByToolUse.
+    const fwd = new BackgroundTaskTracker();
+    fwd.observe(legacyLaunchAck('u-sentinel', 'tu-sentinel', 'agent-sentinel'));
+    for (let i = 0; i < BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX + 20; i++) {
+      const id = `tu-fwd-${i}`;
+      const agentId = `agent-fwd-${i}`;
+      fwd.observe(dispatchToolUse(`a-fwd-${i}`, id, 'Agent'));
+      fwd.observe(legacyLaunchAck(`u-fwd-${i}`, id, agentId));
+      fwd.observe(taskCompleted(`s-fwd-${i}`, agentId));
+    }
+    // Modern structured launch + legacy ack text without prior tool_use must not pollute ackByToolUse either.
+    for (let i = 0; i < BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX + 5; i++) {
+      const agentId = `agent-struct-${i}`;
+      fwd.observe(legacyLaunchAck(`u-struct-${i}`, `tu-struct-${i}`, agentId, {
+        toolUseResult: { isAsync: true, status: 'async_launched', agentId },
+      }));
+      fwd.observe(taskCompleted(`s-struct-${i}`, agentId));
+    }
+    // Sentinel remained intact in ackByToolUse because forward & structured launches did not fill it.
+    fwd.observe(dispatchToolUse('a-sentinel', 'tu-sentinel', 'Agent'));
+    expect(fwd.liveTaskIds()).toEqual(['agent-sentinel']);
+
+    // 2. Reverse pairing (ack -> tool_use) must delete the matched entry from ackByToolUse.
+    const rev = new BackgroundTaskTracker();
+    rev.observe(legacyLaunchAck('u-rev-sentinel', 'tu-rev-sentinel', 'agent-rev-sentinel'));
+    for (let i = 0; i < BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX + 20; i++) {
+      const id = `tu-rev-${i}`;
+      const agentId = `agent-rev-${i}`;
+      rev.observe(legacyLaunchAck(`u-rev-${i}`, id, agentId));
+      rev.observe(dispatchToolUse(`a-rev-${i}`, id, 'Agent'));
+      expect(rev.liveTaskIds()).toEqual([agentId]);
+      rev.observe(taskCompleted(`s-rev-${i}`, agentId));
+    }
+    rev.observe(dispatchToolUse('a-rev-sentinel', 'tu-rev-sentinel', 'Agent'));
+    expect(rev.liveTaskIds()).toEqual(['agent-rev-sentinel']);
+
+    // 3. Unpaired orphan acks are FIFO-bounded.
+    const orphan = new BackgroundTaskTracker();
+    for (let i = 0; i <= BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX; i++) {
+      orphan.observe(legacyLaunchAck(`u-oa-${i}`, `tu-oa-${i}`, `agent-oa-${i}`));
+    }
+    orphan.observe(dispatchToolUse('a-oa-0', 'tu-oa-0', 'Agent'));
+    expect(orphan.pending()).toBe(0);
+    orphan.observe(dispatchToolUse('a-oa-1', 'tu-oa-1', 'Agent'));
+    orphan.observe(dispatchToolUse('a-oa-last', `tu-oa-${BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX}`, 'Agent'));
+    expect(orphan.liveTaskIds()).toEqual(['agent-oa-1', `agent-oa-${BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX}`]);
+  });
+
+  it('bounds settled ids with FIFO eviction while preserving recent dedupe, resume, and live tasks', () => {
+    const tracker = new BackgroundTaskTracker();
+    const base = Date.parse('2026-12-01T00:00:00.000Z');
+    const ts = (sec: number) => new Date(base + sec * 1_000).toISOString();
+
+    // Keep one long-running background task live throughout.
+    tracker.observe(structuredLaunch('u-alive', 'tu-alive', { backgroundTaskId: 'shell-alive' }, ts(0)));
+
+    for (let i = 0; i <= BACKGROUND_TASK_SETTLED_MAX; i++) {
+      const taskId = `task-${i}`;
+      tracker.observe(structuredLaunch(`u-l-${i}`, `tu-l-${i}`, { isAsync: true, status: 'async_launched', agentId: taskId }, ts(i * 2 + 1)));
+      tracker.observe(taskCompleted(`u-s-${i}`, taskId, ts(i * 2 + 2)));
+    }
+
+    // Live task is unaffected.
+    expect(tracker.liveTaskIds()).toEqual(['shell-alive']);
+
+    // Recently settled tasks within the FIFO window still suppress re-drained launches.
+    tracker.observe(structuredLaunch('u-replay-1', 'tu-replay-1', { isAsync: true, status: 'async_launched', agentId: 'task-1' }, ts(3)));
+    const lastIdx = BACKGROUND_TASK_SETTLED_MAX;
+    tracker.observe(structuredLaunch('u-replay-last', 'tu-replay-last', { isAsync: true, status: 'async_launched', agentId: `task-${lastIdx}` }, ts(lastIdx * 2 + 1)));
+    expect(tracker.liveTaskIds()).toEqual(['shell-alive']);
+
+    // Resuming a recently settled agent after its stop time still works.
+    tracker.observe(structuredLaunch('u-resume-last', 'tu-resume-last', {
+      success: true, resumedAgentId: `task-${lastIdx}`,
+    }, ts(lastIdx * 2 + 10)));
+    expect(tracker.liveTaskIds()).toEqual(['shell-alive', `task-${lastIdx}`]);
+    tracker.observe(taskCompleted('u-s-last-2', `task-${lastIdx}`, ts(lastIdx * 2 + 20)));
+    expect(tracker.liveTaskIds()).toEqual(['shell-alive']);
+
+    // The oldest settled entry (task-0) was evicted by FIFO, so settled does not grow unboundedly.
+    tracker.observe(structuredLaunch('u-after-evict', 'tu-after-evict', { isAsync: true, status: 'async_launched', agentId: 'task-0' }, ts(lastIdx * 2 + 30)));
+    expect(tracker.liveTaskIds()).toEqual(['shell-alive', 'task-0']);
+  });
+
+  it('prunes expired monitors before FIFO-evicting live tasks when live exceeds its bound', () => {
+    const tracker = new BackgroundTaskTracker();
+    const base = Date.parse('2026-12-01T00:00:00.000Z');
+    const ts = (msOffset: number) => new Date(base + msOffset).toISOString();
+
+    // Launch a long-lived agent first, followed by (BACKGROUND_TASK_LIVE_MAX - 1) short-lived monitors
+    // so the live map is exactly at capacity before expiry.
+    tracker.observe(structuredLaunch('u-keep', 'tu-keep', { isAsync: true, status: 'async_launched', agentId: 'agent-keep' }, ts(0)));
+    for (let i = 0; i < BACKGROUND_TASK_LIVE_MAX - 1; i++) {
+      tracker.observe(structuredLaunch(`u-m-${i}`, `tu-m-${i}`, {
+        taskId: `mon-${i}`, timeoutMs: 1_000, persistent: false,
+      }, ts(100)));
+    }
+    // After monitors expire, launching one more task triggers live-map pruning:
+    // expired monitors are reclaimed first so agent-keep is preserved.
+    tracker.observe(structuredLaunch('u-new', 'tu-new', { isAsync: true, status: 'async_launched', agentId: 'agent-new' }, ts(5_000)));
+    expect(tracker.liveTaskIds(base + 5_000)).toEqual(['agent-keep', 'agent-new']);
+    expect(tracker.liveTaskIds(-Infinity)).toEqual(['agent-keep', 'agent-new']);
+
+    // Pure non-expiring orphan launches still hit the hard FIFO cap.
+    const orphanLive = new BackgroundTaskTracker();
+    for (let i = 0; i <= BACKGROUND_TASK_LIVE_MAX; i++) {
+      orphanLive.launch(`live-${i}`, 'shell', { atMs: base + i });
+    }
+    const kept = orphanLive.liveTaskIds(base + BACKGROUND_TASK_LIVE_MAX + 10);
+    expect(kept.length).toBe(BACKGROUND_TASK_LIVE_MAX);
+    expect(kept[0]).toBe('live-1');
+    expect(kept[kept.length - 1]).toBe(`live-${BACKGROUND_TASK_LIVE_MAX}`);
+  });
+
+  it('prunes removed, excluded, and stale-mtime keys from sibling stop-scan offsets and caps size', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-sibling-offsets-'));
+    try {
+      const queueStopLine = (taskId: string) => JSON.stringify({
+        type: 'queue-operation',
+        operation: 'enqueue',
+        timestamp: new Date().toISOString(),
+        content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n<summary>s</summary>\n</task-notification>`,
+      }) + '\n';
+
+      const current = join(dir, 'current.jsonl');
+      const removedFile = join(dir, 'removed.jsonl');
+      const promotedFile = join(dir, 'promoted.jsonl');
+      const staleFile = join(dir, 'stale.jsonl');
+      const activeFile = join(dir, 'active.jsonl');
+
+      writeFileSync(current, '');
+      writeFileSync(removedFile, queueStopLine('t-rem'));
+      writeFileSync(promotedFile, queueStopLine('t-pro'));
+      writeFileSync(staleFile, queueStopLine('t-stale'));
+      writeFileSync(activeFile, queueStopLine('t-act-1'));
+
+      const offsets = new Map<string, number>();
+      const firstIds = backgroundTaskStopsInSiblingTranscripts(dir, current, 0, offsets);
+      expect(new Set(firstIds)).toEqual(new Set(['t-rem', 't-pro', 't-stale', 't-act-1']));
+      expect(offsets.size).toBe(4);
+
+      // Remove one file, promote another to excludePath, age a third below sinceMs, and keep one active.
+      rmSync(removedFile);
+      const sinceMs = Date.now() + 10_000;
+      utimesSync(staleFile, new Date(sinceMs - 5_000), new Date(sinceMs - 5_000));
+      appendFileSync(activeFile, queueStopLine('t-act-2'));
+      utimesSync(activeFile, new Date(sinceMs + 1_000), new Date(sinceMs + 1_000));
+
+      const secondIds = backgroundTaskStopsInSiblingTranscripts(dir, promotedFile, sinceMs, offsets);
+      expect(secondIds).toEqual(['t-act-2']);
+      expect([...offsets.keys()]).toEqual([activeFile]);
+
+      // Subsequent scan reads activeFile incrementally without replaying t-act-2.
+      expect(backgroundTaskStopsInSiblingTranscripts(dir, promotedFile, sinceMs, offsets)).toEqual([]);
+      expect([...offsets.keys()]).toEqual([activeFile]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Hard cap when a project dir holds more active sibling jsonl files than SIBLING_STOP_SCAN_OFFSETS_MAX.
+    const crowdedDir = mkdtempSync(join(tmpdir(), 'claude-sibling-cap-'));
+    try {
+      const total = SIBLING_STOP_SCAN_OFFSETS_MAX + 5;
+      for (let i = 0; i < total; i++) {
+        writeFileSync(join(crowdedDir, `s-${String(i).padStart(4, '0')}.jsonl`), '');
+      }
+      const offsets = new Map<string, number>();
+      backgroundTaskStopsInSiblingTranscripts(crowdedDir, join(crowdedDir, 'self.jsonl'), 0, offsets);
+      expect(offsets.size).toBe(SIBLING_STOP_SCAN_OFFSETS_MAX);
+    } finally {
+      rmSync(crowdedDir, { recursive: true, force: true });
+    }
   });
 });

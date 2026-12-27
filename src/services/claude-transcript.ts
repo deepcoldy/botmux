@@ -1256,6 +1256,8 @@ export function backgroundTaskSettledIds(ev: TranscriptEvent): string[] {
 /** A session file created after the main turn ended stays far below this
  *  while its first background-task stops land in it. */
 const SIBLING_STOP_SCAN_FRESH_MAX_BYTES = 4 * 1024 * 1024;
+/** Upper bound on sibling transcript offset entries kept in memory. */
+export const SIBLING_STOP_SCAN_OFFSETS_MAX = 256;
 
 /** Stops of background tasks recorded in OTHER transcripts of the same project
  *  directory, written since `sinceMs`. After a /clear typed in the terminal,
@@ -1264,7 +1266,9 @@ const SIBLING_STOP_SCAN_FRESH_MAX_BYTES = 4 * 1024 * 1024;
  *  settle only the ids they track; task ids are unique, so another session's
  *  file cannot settle them. `offsets` (path → byte offset) is advanced in place
  *  so each file is read once; a large file first seen here is read from its end
- *  only (a session born after `sinceMs` is small, an unrelated busy one is not). */
+ *  only (a session born after `sinceMs` is small, an unrelated busy one is not).
+ *  Entries for removed files, `excludePath`, or files older than `sinceMs` are
+ *  pruned so `offsets` does not retain stale keys across long sessions. */
 export function backgroundTaskStopsInSiblingTranscripts(
   dir: string,
   excludePath: string,
@@ -1274,6 +1278,7 @@ export function backgroundTaskStopsInSiblingTranscripts(
   let names: string[];
   try { names = readdirSync(dir); } catch { return []; }
   const ids: string[] = [];
+  const activePaths = new Set<string>();
   for (const name of names) {
     if (!name.endsWith('.jsonl')) continue;
     const path = join(dir, name);
@@ -1284,10 +1289,20 @@ export function backgroundTaskStopsInSiblingTranscripts(
       if (st.mtimeMs < sinceMs) continue;
       size = st.size;
     } catch { continue; }
+    activePaths.add(path);
     const from = offsets.get(path) ?? (size > SIBLING_STOP_SCAN_FRESH_MAX_BYTES ? size : 0);
     const result = drainTranscript(path, from);
+    offsets.delete(path);
     offsets.set(path, result.newOffset);
     for (const ev of result.events) ids.push(...backgroundTaskSettledIds(ev));
+  }
+  for (const path of offsets.keys()) {
+    if (!activePaths.has(path)) offsets.delete(path);
+  }
+  while (offsets.size > SIBLING_STOP_SCAN_OFFSETS_MAX) {
+    const oldest = offsets.keys().next().value;
+    if (oldest === undefined) break;
+    offsets.delete(oldest);
   }
   return ids;
 }
@@ -1360,6 +1375,14 @@ export interface BackgroundMainTurnSnapshot {
   readonly toolResponseId: string | undefined;
 }
 
+/** FIFO caps on `BackgroundTaskTracker` bookkeeping collections so long-lived
+ *  sessions cannot grow memory unboundedly across synchronous dispatches,
+ *  orphan records, expired monitors, or many completed tasks. */
+export const BACKGROUND_TASK_AWAITING_ACK_MAX = 256;
+export const BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX = 256;
+export const BACKGROUND_TASK_SETTLED_MAX = 1024;
+export const BACKGROUND_TASK_LIVE_MAX = 512;
+
 export class BackgroundTaskTracker {
   private readonly live = new Map<string, TrackedBackgroundTask>();
   /** Ids already seen stopping, with the stop's time when known. A rotation
@@ -1396,6 +1419,7 @@ export class BackgroundTaskTracker {
       this.mainTurnOpen = false;
       this.toolResponseId = undefined;
       this.mainTurnAuthoritativelyClosed = true;
+      for (const toolUseId of userToolResultIds(ev)) this.awaitingAck.delete(toolUseId);
       return;
     }
     const isPrompt = isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev);
@@ -1443,10 +1467,13 @@ export class BackgroundTaskTracker {
     if (mainTurnRecord) this.stateSeq++;
     if (isPrompt) {
       this.promptSeq++;
+      for (const toolUseId of userToolResultIds(ev)) this.awaitingAck.delete(toolUseId);
       return;
     }
     const atMs = eventTimeMs(ev);
+    const structuredLaunchIds = new Set<string>();
     for (const launch of backgroundTaskLaunches(ev)) {
+      structuredLaunchIds.add(launch.taskId);
       this.launch(launch.taskId, launch.kind, {
         atMs,
         expiresAtMs: launch.expiresAtMs,
@@ -1458,14 +1485,46 @@ export class BackgroundTaskTracker {
     // from the dispatch tool_use + launch-ack text pair.
     for (const toolUseId of backgroundTaskDispatchToolUseIds(ev)) {
       const agentId = this.ackByToolUse.get(toolUseId);
-      if (agentId) this.launch(agentId, 'agent', { atMs });
-      else this.awaitingAck.add(toolUseId);
+      if (agentId) {
+        this.ackByToolUse.delete(toolUseId);
+        this.launch(agentId, 'agent', { atMs });
+      } else {
+        this.rememberAwaitingAck(toolUseId);
+      }
     }
     for (const ack of backgroundTaskDispatchAcks(ev)) {
-      this.ackByToolUse.set(ack.toolUseId, ack.agentId);
-      if (this.awaitingAck.delete(ack.toolUseId)) this.launch(ack.agentId, 'agent', { atMs });
+      if (this.awaitingAck.delete(ack.toolUseId)) {
+        this.launch(ack.agentId, 'agent', { atMs });
+      } else if (!structuredLaunchIds.has(ack.agentId)) {
+        this.rememberAckByToolUse(ack.toolUseId, ack.agentId);
+      }
+    }
+    // Clear synchronous Agent/Task calls (and structured launches without legacy
+    // ack text) once their tool_result arrives so awaitingAck does not leak.
+    for (const toolUseId of userToolResultIds(ev)) {
+      this.awaitingAck.delete(toolUseId);
     }
     for (const id of backgroundTaskSettledIds(ev)) this.settle(id, atMs);
+  }
+
+  private rememberAwaitingAck(toolUseId: string): void {
+    if (this.awaitingAck.has(toolUseId)) this.awaitingAck.delete(toolUseId);
+    this.awaitingAck.add(toolUseId);
+    while (this.awaitingAck.size > BACKGROUND_TASK_AWAITING_ACK_MAX) {
+      const oldest = this.awaitingAck.values().next().value;
+      if (oldest === undefined) break;
+      this.awaitingAck.delete(oldest);
+    }
+  }
+
+  private rememberAckByToolUse(toolUseId: string, agentId: string): void {
+    if (this.ackByToolUse.has(toolUseId)) this.ackByToolUse.delete(toolUseId);
+    this.ackByToolUse.set(toolUseId, agentId);
+    while (this.ackByToolUse.size > BACKGROUND_TASK_ACK_BY_TOOL_USE_MAX) {
+      const oldest = this.ackByToolUse.keys().next().value;
+      if (oldest === undefined) break;
+      this.ackByToolUse.delete(oldest);
+    }
   }
 
   /** Record a running task. `atMs` is when the launch was written; one older
@@ -1494,6 +1553,20 @@ export class BackgroundTaskTracker {
       ...(opts.expiresAtMs !== undefined ? { expiresAtMs: opts.expiresAtMs } : {}),
       ...(opts.atMs !== undefined ? { sinceMs: opts.atMs } : {}),
     });
+    if (this.live.size > BACKGROUND_TASK_LIVE_MAX) {
+      if (opts.atMs !== undefined) {
+        for (const [id, task] of this.live) {
+          if (id !== taskId && task.expiresAtMs !== undefined && task.expiresAtMs <= opts.atMs) {
+            this.live.delete(id);
+          }
+        }
+      }
+      while (this.live.size > BACKGROUND_TASK_LIVE_MAX) {
+        const oldest = this.live.keys().next().value;
+        if (oldest === undefined) break;
+        this.live.delete(oldest);
+      }
+    }
   }
 
   /** Record a task's stop, written at `atMs` when known. A stop written before
@@ -1504,7 +1577,14 @@ export class BackgroundTaskTracker {
     const running = this.live.get(taskId);
     if (!(running?.sinceMs !== undefined && atMs !== undefined && atMs < running.sinceMs)) this.live.delete(taskId);
     const previous = this.settled.get(taskId);
-    this.settled.set(taskId, previous !== undefined && (atMs === undefined || previous > atMs) ? previous : atMs);
+    const nextAtMs = previous !== undefined && (atMs === undefined || previous > atMs) ? previous : atMs;
+    if (this.settled.has(taskId)) this.settled.delete(taskId);
+    this.settled.set(taskId, nextAtMs);
+    while (this.settled.size > BACKGROUND_TASK_SETTLED_MAX) {
+      const oldest = this.settled.keys().next().value;
+      if (oldest === undefined) break;
+      this.settled.delete(oldest);
+    }
   }
 
   /** Background tasks still running at `nowMs`. */
