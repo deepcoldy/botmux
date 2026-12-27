@@ -38,12 +38,16 @@ import { appliedReasoningSelectionFromRecord, type AppliedReasoningSelection } f
  */
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
   readdirSync,
-  statSync,
+  realpathSync,
+  type BigIntStats,
   type Dirent,
   type Stats,
 } from 'node:fs';
@@ -78,7 +82,6 @@ import { openDatabaseSyncNow } from './sqlite-compat.js';
 import { isBotmuxInjectedPrompt } from './resumable-session-discovery.js';
 import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
 import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
-import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import { traeHome, traeSessionsRoot, traeStateDbPath } from './traex-paths.js';
 import { traexHistoryInputMatches, traexSkillInputAliases, stripTraexInputCorrelation } from './traex-skill-input.js';
 import { probeProcessOpenFiles, type ProcessOpenFilesDenial } from '../utils/process-open-files.js';
@@ -166,6 +169,12 @@ export interface TraexRuntimeSnapshot {
 }
 
 const TRAEX_SESSION_META_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+const TRAEX_STREAM_CHUNK_BYTES = 64 * 1024;
+const TRAEX_ROLLOUT_MAX_LINE_BYTES = 8 * 1024 * 1024;
+const TRAEX_ROLLOUT_PENDING_TAIL_MAX_BYTES = 64 * 1024;
+const TRAEX_HISTORY_MAX_LINE_BYTES = 1 * 1024 * 1024;
+const TRAEX_OWNER_RECORD_MAX_BYTES = 64 * 1024;
+const TRAEX_ROLLOUT_META_CACHE_MAX = 512;
 const TRAEX_ROLLOUT_LOOKUP_INITIAL_BACKOFF_MS = 2_000;
 const TRAEX_ROLLOUT_LOOKUP_MAX_BACKOFF_MS = 8_000;
 const TRAEX_ROLLOUT_LOOKUP_MISS_CACHE_MAX = 256;
@@ -173,6 +182,81 @@ const TRAEX_YEAR_DIR_RE = /^\d{4}$/;
 const TRAEX_MONTH_DIR_RE = /^(?:0[1-9]|1[0-2])$/;
 const TRAEX_DAY_DIR_RE = /^(?:0[1-9]|[12]\d|3[01])$/;
 const TRAEX_ROLLOUT_SESSION_RE = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl$/i;
+
+const OPEN_REGULAR_NOFOLLOW_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+type OpenRegularFileResult =
+  | { ok: true; fd: number; stat: Stats }
+  | { ok: false; code?: string };
+
+function openRegularFileNoFollowWithCode(path: string): OpenRegularFileResult {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, OPEN_REGULAR_NOFOLLOW_FLAGS);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      closeSync(fd);
+      return { ok: false };
+    }
+    return { ok: true, fd, stat };
+  } catch (err) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : undefined;
+    return { ok: false, ...(code ? { code } : {}) };
+  }
+}
+
+/** Open a regular file without following leaf symlinks or blocking on FIFOs.
+ *  Verifies `fstatSync(fd).isFile()` on the opened descriptor and closes/fails
+ *  closed on any non-regular file (FIFO, directory, device, symlink). */
+function openRegularFileNoFollow(path: string): { fd: number; stat: Stats } | undefined {
+  const opened = openRegularFileNoFollowWithCode(path);
+  return opened.ok ? { fd: opened.fd, stat: opened.stat } : undefined;
+}
+
+function normalizeNonNegativeByteOffset(offset: number): number {
+  return Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+}
+
+function decodeBoundedUtf8Prefix(
+  chunks: readonly Buffer[],
+  totalBytes: number,
+  maxBytes: number,
+): string {
+  if (totalBytes <= 0 || maxBytes <= 0) return '';
+  const limit = Math.min(totalBytes, maxBytes);
+  const out = Buffer.allocUnsafe(limit);
+  let copied = 0;
+  for (const chunk of chunks) {
+    if (copied >= limit) break;
+    const n = Math.min(chunk.length, limit - copied);
+    chunk.copy(out, copied, 0, n);
+    copied += n;
+  }
+  let end = copied;
+  if (totalBytes > maxBytes) {
+    while (end > 0 && (out[end - 1]! & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    if (end > 0) {
+      const lead = out[end - 1]!;
+      const seqLen = lead < 0x80 ? 1
+        : (lead & 0xe0) === 0xc0 ? 2
+        : (lead & 0xf0) === 0xe0 ? 3
+        : (lead & 0xf8) === 0xf0 ? 4
+        : 1;
+      if (copied - (end - 1) < seqLen) {
+        end -= 1;
+      }
+    }
+  }
+  return out.subarray(0, end).toString('utf8');
+}
 
 interface TraexRolloutLookupMiss {
   nextFilesystemScanAtMs: number;
@@ -1010,32 +1094,38 @@ function eventTimestampMs(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
-function* completeTraexRolloutRecords(
-  text: string,
-  fromOffset: number,
+function clearTraexRolloutState(path: string): void {
+  traexPendingAgentCache.delete(path);
+  traexSeenUserTurns.delete(path);
+  traexSeenUserItems.delete(path);
+  traexPendingUserMirrors.delete(path);
+  traexCotProgress.delete(path);
+}
+
+function* expandTraexRolloutLine(
+  line: string,
+  offset: number,
   sourceSessionId?: string,
 ): Generator<{ entry: any; offset: number; displayIndex?: number }> {
-  for (const { line, lineStart: offset } of iterateJsonlLines(text, fromOffset)) {
-    let entry: any;
-    try { entry = JSON.parse(line); } catch { continue; }
-    const completions = new Set(traexDisplayCompletions(entry?.payload, sourceSessionId));
-    if (entry?.type === 'history_mutation' && completions.size > 0) {
-      for (const [displayIndex, completion] of entry.payload.display_completions.entries()) {
-        if (!completions.has(completion)
-          || !['UserMessage', 'AgentMessage'].includes(completion.item?.type)) continue;
-        yield {
-          entry: {
-            type: 'event_msg',
-            timestamp: entry.timestamp,
-            payload: { ...completion, type: 'item_completed' },
-          },
-          offset,
-          displayIndex,
-        };
-      }
+  let entry: any;
+  try { entry = JSON.parse(line); } catch { return; }
+  const completions = new Set(traexDisplayCompletions(entry?.payload, sourceSessionId));
+  if (entry?.type === 'history_mutation' && completions.size > 0) {
+    for (const [displayIndex, completion] of entry.payload.display_completions.entries()) {
+      if (!completions.has(completion)
+        || !['UserMessage', 'AgentMessage'].includes(completion.item?.type)) continue;
+      yield {
+        entry: {
+          type: 'event_msg',
+          timestamp: entry.timestamp,
+          payload: { ...completion, type: 'item_completed' },
+        },
+        offset,
+        displayIndex,
+      };
     }
-    yield { entry, offset };
   }
+  yield { entry, offset };
 }
 
 /** Incrementally drain complete TRAE rollout lines.
@@ -1063,10 +1153,32 @@ export function drainTraexRollout(
 ): TraexDrainResult {
   const adoptMode = opts?.adoptMode === true;
   const probe = opts?.probe === true;
-  const step = beginJsonlDrain(path, fromOffset);
-  if (step.kind !== 'read') return { events: [], newOffset: step.newOffset, pendingTail: '', readKind: step.kind };
-  const start = step.start;
-  const { completeText, pendingTail, newOffset } = step.window;
+  const normalizedFromOffset = normalizeNonNegativeByteOffset(fromOffset);
+  const opened = openRegularFileNoFollowWithCode(path);
+  if (!opened.ok) {
+    if (opened.code === 'ENOENT') {
+      if (!probe) clearTraexRolloutState(path);
+      return { events: [], newOffset: 0, pendingTail: '', readKind: 'skip' };
+    }
+    return { events: [], newOffset: normalizedFromOffset, pendingTail: '', readKind: 'skip' };
+  }
+
+  const { fd, stat } = opened;
+  const size = stat.size;
+  let start = normalizedFromOffset;
+  let reset = false;
+  if (size < start) {
+    start = 0;
+    reset = true;
+  }
+  if (!probe && reset) {
+    clearTraexRolloutState(path);
+  }
+  if (size === start) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    return { events: [], newOffset: start, pendingTail: '', readKind: 'idle' };
+  }
+
   const sourceSessionId = traexSessionIdFromRolloutPath(path);
 
   const events: CodexBridgeEvent[] = [];
@@ -1118,15 +1230,14 @@ export function drainTraexRollout(
   let latestModel: string | undefined;
   let latestReasoningEffort: string | undefined;
   let latestReasoningSelection: AppliedReasoningSelection | undefined;
-  for (const { entry: obj, offset: lineStart, displayIndex } of completeTraexRolloutRecords(
-    completeText, start, sourceSessionId,
-  )) {
+
+  const processRolloutRecord = (obj: any, lineStart: number, displayIndex?: number): void => {
     latestReasoningSelection = appliedReasoningSelectionFromRecord(obj) ?? latestReasoningSelection;
     const runtime = runtimeFromTurnContext(obj);
     latestModel = runtime?.model ?? latestModel;
     latestReasoningEffort = runtime?.reasoningEffort ?? latestReasoningEffort;
     const payload = obj?.payload;
-    if (!payload || typeof payload !== 'object') continue;
+    if (!payload || typeof payload !== 'object') return;
     const goal = nativeGoalFromEvent(obj, sourceSessionId);
     if (goal !== undefined) latestGoal = goal;
     const base = {
@@ -1162,7 +1273,7 @@ export function drainTraexRollout(
       if (payload.root_turn_id === undefined || payload.root_turn_id === sourceTurnId) {
         events.push({ ...base, kind: 'turn_started', text: '', sourceTurnId });
       }
-      continue;
+      return;
     }
     // New TraeX rollouts persist genuine user input only in history_mutation.
     // Require the runtime's user.text provenance and matching native turn ID:
@@ -1201,7 +1312,7 @@ export function drainTraexRollout(
         events.push({ ...base, kind: 'cot', text: '', cotEntries, ...traexCotStatus(cotEntries, sourceTurnId, outcomes),
           ...(sourceTurnId ? { sourceTurnId } : {}) });
       }
-      continue;
+      return;
     }
     // TraeX 0.215 can persist the model/tool timeline as response items
     // instead of history mutations. Use their own turn metadata: a resumed
@@ -1214,7 +1325,7 @@ export function drainTraexRollout(
           events.push({ ...base, kind: 'cot', text: '', cotEntries, ...traexCotStatus(cotEntries, turnId, outcomes), sourceTurnId: turnId });
         }
       }
-      continue;
+      return;
     }
     if (obj.type === 'event_msg'
       && payload.type === 'user_message'
@@ -1222,7 +1333,7 @@ export function drainTraexRollout(
       const userText = stripTraexInputCorrelation(payload.message);
       const inputTextAliases = traexSkillInputAliases(userText);
       if (!sourceTurnId) {
-        if (takeExpectedTraexUserMirror(pendingUserMirrors, 'legacy', userText, base.timestampMs)) continue;
+        if (takeExpectedTraexUserMirror(pendingUserMirrors, 'legacy', userText, base.timestampMs)) return;
       }
       if (userText && claimUserTurn(payload.turn_id)) {
         const preserveCollecting = shouldPreserveUnboundLegacyPredecessor(
@@ -1247,7 +1358,7 @@ export function drainTraexRollout(
         }
         if (!probe) traexPendingAgentTurns(path).activeKey = sourceTurnId ?? base.uuid;
       }
-      continue;
+      return;
     }
     if (obj.type === 'event_msg'
       && payload.type === 'item_completed') {
@@ -1342,7 +1453,7 @@ export function drainTraexRollout(
           if (sourceTurnId && publicCommentary) events.push({ ...base, kind: 'cot', text: '', sourceTurnId, publicCommentary });
         }
       }
-      continue;
+      return;
     }
     // agent_message records are narration (commentary) or the produced final
     // (final_answer). They are NOT turn boundaries — only task_complete is —
@@ -1364,7 +1475,7 @@ export function drainTraexRollout(
       else if (typeof payload.phase !== 'string' || payload.phase.length === 0) {
         pending.lastAgentMessageNoPhase = payload.message;
       } else pending.lastCommentary = payload.message;
-      continue;
+      return;
     }
     if (obj.type === 'event_msg'
       && payload.type === 'task_complete'
@@ -1442,7 +1553,7 @@ export function drainTraexRollout(
           terminalErrorSummary: safeFailureSummary(payload.error),
         } : {}),
       });
-      continue;
+      return;
     }
     // Observed cancellation records write `turn_aborted`
     // (turn_id, reason, completed_at, duration_ms) and no
@@ -1483,7 +1594,104 @@ export function drainTraexRollout(
         ...(sourceTurnId ? { sourceTurnId } : {}),
       });
     }
+  };
+
+  const chunkBuf = Buffer.alloc(TRAEX_STREAM_CHUNK_BYTES);
+  let readOffset = start;
+  let lineStart = start;
+  let lineChunks: Buffer[] = [];
+  let lineBytes = 0;
+  let discardingOversizedLine = false;
+  let discardedBytes = 0;
+  let oversizedTailPreview = '';
+
+  try {
+    while (readOffset < size) {
+      const toRead = Math.min(TRAEX_STREAM_CHUNK_BYTES, size - readOffset);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, readOffset);
+      if (bytesRead <= 0) break;
+      readOffset += bytesRead;
+
+      let segStart = 0;
+      while (segStart < bytesRead) {
+        const nlIdx = chunkBuf.indexOf(0x0a, segStart);
+        const foundNl = nlIdx >= 0 && nlIdx < bytesRead;
+        const segEnd = foundNl ? nlIdx : bytesRead;
+        const segLen = segEnd - segStart;
+
+        if (discardingOversizedLine) {
+          discardedBytes += segLen;
+          if (foundNl) {
+            lineStart += discardedBytes + 1;
+            discardingOversizedLine = false;
+            discardedBytes = 0;
+            oversizedTailPreview = '';
+          }
+        } else if (lineBytes + segLen > TRAEX_ROLLOUT_MAX_LINE_BYTES) {
+          if (!foundNl) {
+            // Preserve a bounded (<= 64 KiB) preview of an unterminated oversized
+            // tail before dropping the accumulated chunks.
+            const previewChunks = segLen > 0 && lineBytes < TRAEX_ROLLOUT_PENDING_TAIL_MAX_BYTES
+              ? [...lineChunks, Buffer.from(chunkBuf.subarray(segStart, segStart + Math.min(segLen, TRAEX_ROLLOUT_PENDING_TAIL_MAX_BYTES - lineBytes)))]
+              : lineChunks;
+            oversizedTailPreview = decodeBoundedUtf8Prefix(
+              previewChunks,
+              lineBytes + segLen,
+              TRAEX_ROLLOUT_PENDING_TAIL_MAX_BYTES,
+            );
+          }
+          discardedBytes = lineBytes + segLen;
+          lineChunks = [];
+          lineBytes = 0;
+          if (foundNl) {
+            lineStart += discardedBytes + 1;
+            discardedBytes = 0;
+            oversizedTailPreview = '';
+          } else {
+            discardingOversizedLine = true;
+          }
+        } else {
+          if (segLen > 0) {
+            lineChunks.push(Buffer.from(chunkBuf.subarray(segStart, segEnd)));
+            lineBytes += segLen;
+          }
+          if (foundNl) {
+            const currentLineStart = lineStart;
+            const currentLineBytes = lineBytes;
+            lineStart += currentLineBytes + 1;
+            if (currentLineBytes > 0) {
+              const rawLineBuf = lineChunks.length === 1
+                ? lineChunks[0]!
+                : Buffer.concat(lineChunks, currentLineBytes);
+              lineChunks = [];
+              lineBytes = 0;
+              for (const expanded of expandTraexRolloutLine(
+                rawLineBuf.toString('utf8'), currentLineStart, sourceSessionId,
+              )) {
+                processRolloutRecord(expanded.entry, expanded.offset, expanded.displayIndex);
+              }
+            } else {
+              lineChunks = [];
+              lineBytes = 0;
+            }
+          }
+        }
+
+        if (!foundNl) break;
+        segStart = nlIdx + 1;
+      }
+    }
+  } catch {
+    return { events: [], newOffset: normalizedFromOffset, pendingTail: '', readKind: 'skip' };
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
   }
+
+  const newOffset = lineStart;
+  const pendingTail = discardingOversizedLine
+    ? oversizedTailPreview
+    : decodeBoundedUtf8Prefix(lineChunks, lineBytes, TRAEX_ROLLOUT_PENDING_TAIL_MAX_BYTES);
+
   if (!probe) {
     rememberTraexUserMirrors(path, pendingUserMirrors.map(({ eventIndex: _eventIndex, ...candidate }) => candidate));
     traexCotProgress.delete(path);
@@ -1616,30 +1824,76 @@ export function traexHistoryMatchDelta(
   expectedText: string,
   acceptSid?: TraexHistorySidFilter,
 ): TraexHistoryMatch {
-  if (!existsSync(path)) return { found: false };
-  let size: number;
-  try { size = statSync(path).size; } catch { return { found: false }; }
-  if (size <= fromByte) return { found: false };
-  const len = size - fromByte;
-  const buf = Buffer.alloc(len);
-  let fd: number | undefined;
+  const normalizedFromByte = normalizeNonNegativeByteOffset(fromByte);
+  const opened = openRegularFileNoFollow(path);
+  if (!opened) return { found: false };
   try {
-    fd = openSync(path, 'r');
-    readSync(fd, buf, 0, len, fromByte);
+    const size = opened.stat.size;
+    if (size <= normalizedFromByte) return { found: false };
+    const chunkBuf = Buffer.alloc(TRAEX_STREAM_CHUNK_BYTES);
+    let readOffset = normalizedFromByte;
+    let lineChunks: Buffer[] = [];
+    let lineBytes = 0;
+    let discardingOversizedLine = false;
+
+    while (readOffset < size) {
+      const toRead = Math.min(TRAEX_STREAM_CHUNK_BYTES, size - readOffset);
+      const bytesRead = readSync(opened.fd, chunkBuf, 0, toRead, readOffset);
+      if (bytesRead <= 0) break;
+      readOffset += bytesRead;
+
+      let segStart = 0;
+      while (segStart < bytesRead) {
+        const nlIdx = chunkBuf.indexOf(0x0a, segStart);
+        const foundNl = nlIdx >= 0 && nlIdx < bytesRead;
+        const segEnd = foundNl ? nlIdx : bytesRead;
+        const segLen = segEnd - segStart;
+
+        if (discardingOversizedLine) {
+          if (foundNl) {
+            discardingOversizedLine = false;
+          }
+        } else if (lineBytes + segLen > TRAEX_HISTORY_MAX_LINE_BYTES) {
+          lineChunks = [];
+          lineBytes = 0;
+          if (!foundNl) {
+            discardingOversizedLine = true;
+          }
+        } else {
+          if (segLen > 0) {
+            lineChunks.push(Buffer.from(chunkBuf.subarray(segStart, segEnd)));
+            lineBytes += segLen;
+          }
+          if (foundNl) {
+            if (lineBytes > 0) {
+              const lineBuf = lineChunks.length === 1
+                ? lineChunks[0]!
+                : Buffer.concat(lineChunks, lineBytes);
+              lineChunks = [];
+              lineBytes = 0;
+              const hit = traexHistoryLineMatch(lineBuf.toString('utf8'), expectedText);
+              if (hit && applySidFilter(hit.cliSessionId, acceptSid)) {
+                return hit.cliSessionId === undefined
+                  ? { found: true }
+                  : { found: true, cliSessionId: hit.cliSessionId };
+              }
+            } else {
+              lineChunks = [];
+              lineBytes = 0;
+            }
+          }
+        }
+
+        if (!foundNl) break;
+        segStart = nlIdx + 1;
+      }
+    }
+    return { found: false };
   } catch {
     return { found: false };
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    try { closeSync(opened.fd); } catch { /* ignore */ }
   }
-  const delta = buf.toString('utf8');
-  // Drop a trailing partial line (no newline yet) — it may still be mid-write.
-  const lines = delta.endsWith('\n') ? delta.split('\n') : delta.split('\n').slice(0, -1);
-  for (const line of lines) {
-    const hit = traexHistoryLineMatch(line, expectedText);
-    if (!hit || !applySidFilter(hit.cliSessionId, acceptSid)) continue;
-    return { found: true, cliSessionId: hit.cliSessionId };
-  }
-  return { found: false };
 }
 
 /** Stateful, per-submit counterpart of {@link traexHistoryMatchDelta} for
@@ -1706,9 +1960,10 @@ export function createTraexHistoryDeltaCursor(
   // never be treated as its receipt, even after the file is truncated or
   // replaced. The incremental position starts there and only moves forward on
   // the same file lineage.
-  const baseFloor = Number.isFinite(fromByte) && fromByte > 0 ? fromByte : 0;
+  const baseFloor = normalizeNonNegativeByteOffset(fromByte);
   let pos = baseFloor;
   let pending = Buffer.alloc(0);
+  let discardingOversizedLine = false;
   // Identity of the file `pos` refers to. Atomic rename/replace (logrotate)
   // changes dev/ino even when the new size equals or exceeds `pos`; a bare
   // size comparison cannot see that case.
@@ -1725,35 +1980,57 @@ export function createTraexHistoryDeltaCursor(
   let overflowed = false;
   let totalBytesRead = 0;
 
-  const readRange = (offset: number, length: number): Buffer | undefined => {
+  const readRangeFromFd = (fd: number, offset: number, length: number): Buffer | undefined => {
     if (length <= 0) return Buffer.alloc(0);
     const out = Buffer.alloc(length);
-    let fd: number | undefined;
+    let filled = 0;
     try {
-      fd = openSync(path, 'r');
-      const n = readSync(fd, out, 0, length, offset);
-      return n === length ? out : undefined;
+      while (filled < length) {
+        const n = readSync(fd, out, filled, length - filled, offset + filled);
+        if (n <= 0) return undefined;
+        filled += n;
+      }
+      return out;
     } catch {
       return undefined;
-    } finally {
-      if (fd !== undefined) closeSync(fd);
     }
   };
 
   // True when the bytes at the recorded frontier still match what was read.
   // A mismatch means the file was rewritten/recreated underneath us, so the
   // monotonic `pos` no longer indexes a stable append-only generation.
-  const anchorsIntact = (): boolean => {
+  const anchorsIntact = (fd: number): boolean => {
     if (tailAnchor.length > 0) {
       const start = pos - tailAnchor.length;
-      const current = readRange(start, tailAnchor.length);
+      if (start < baseFloor) return false;
+      const current = readRangeFromFd(fd, start, tailAnchor.length);
       if (!current || !current.equals(tailAnchor)) return false;
     }
     if (headAnchor && headAnchor.length > 0) {
-      const currentHead = readRange(baseFloor, headAnchor.length);
+      const currentHead = readRangeFromFd(fd, baseFloor, headAnchor.length);
       if (!currentHead || !currentHead.equals(headAnchor)) return false;
     }
     return true;
+  };
+
+  const updateAnchors = (raw: Buffer): void => {
+    if (raw.length === 0) return;
+    if (headAnchor === undefined) {
+      headAnchor = Buffer.from(raw.subarray(0, Math.min(TRAEX_HISTORY_CURSOR_ANCHOR_BYTES, raw.length)));
+    } else if (headAnchor.length < TRAEX_HISTORY_CURSOR_ANCHOR_BYTES) {
+      const need = Math.min(TRAEX_HISTORY_CURSOR_ANCHOR_BYTES - headAnchor.length, raw.length);
+      headAnchor = Buffer.concat([headAnchor, raw.subarray(0, need)]);
+    }
+    if (raw.length >= TRAEX_HISTORY_CURSOR_ANCHOR_BYTES) {
+      tailAnchor = Buffer.from(raw.subarray(raw.length - TRAEX_HISTORY_CURSOR_ANCHOR_BYTES));
+    } else {
+      const combined = tailAnchor.length > 0
+        ? Buffer.concat([tailAnchor, raw])
+        : Buffer.from(raw);
+      tailAnchor = combined.length > TRAEX_HISTORY_CURSOR_ANCHOR_BYTES
+        ? Buffer.from(combined.subarray(combined.length - TRAEX_HISTORY_CURSOR_ANCHOR_BYTES))
+        : combined;
+    }
   };
 
   const rememberCandidate = (cliSessionId: string | undefined): void => {
@@ -1800,94 +2077,101 @@ export function createTraexHistoryDeltaCursor(
       return traexHistoryMatchDelta(path, baseFloor, expectedText, acceptSid);
     }
 
-    let st: Stats;
-    try { st = statSync(path); } catch { return { found: false }; }
+    const opened = openRegularFileNoFollow(path);
+    if (!opened) return { found: false };
 
-    const nextIdentity = { dev: st.dev, ino: st.ino };
-    const identityChanged = identity !== undefined
-      && (identity.dev !== nextIdentity.dev || identity.ino !== nextIdentity.ino);
-    // Content anchors catch the cases inode/size miss: same-inode
-    // truncate-and-regrow to the same size, or unlink/recreate whose inode is
-    // reused. Verify before trusting `pos`; a broken anchor forces a re-base.
-    const anchorBroken = identity !== undefined && !anchorsIntact();
-    if (identity === undefined) {
-      identity = nextIdentity;
-    } else if (identityChanged || st.size < pos || anchorBroken) {
-      // The path now points at a different inode (atomic rename/replace), the
-      // same inode was truncated, or the read window's content was rewritten.
-      // Restart the read at the paste-time boundary rather than 0: rescanning
-      // below `baseFloor` would confirm a same-text line from an EARLIER turn
-      // as this submit's receipt. Observed candidates are retained (a line
-      // already seen stays valid evidence); the fresh scan may add the
-      // rewrite-inserted receipt.
-      identity = nextIdentity;
-      pos = baseFloor;
-      pending = Buffer.alloc(0);
-      tailAnchor = Buffer.alloc(0);
-      headAnchor = undefined;
-    }
-    if (st.size <= pos) return { found: false };
-
-    const len = st.size - pos;
-    const buf = Buffer.alloc(len);
-    let bytes = 0;
-    let fd: number | undefined;
     try {
-      fd = openSync(path, 'r');
-      bytes = readSync(fd, buf, 0, len, pos);
+      const st = opened.stat;
+      const nextIdentity = { dev: st.dev, ino: st.ino };
+      const identityChanged = identity !== undefined
+        && (identity.dev !== nextIdentity.dev || identity.ino !== nextIdentity.ino);
+      // Content anchors catch the cases inode/size miss: same-inode
+      // truncate-and-regrow to the same size, or unlink/recreate whose inode is
+      // reused. Verify before trusting `pos`; a broken anchor forces a re-base.
+      const anchorBroken = identity !== undefined && !anchorsIntact(opened.fd);
+      if (identity === undefined) {
+        identity = nextIdentity;
+      } else if (identityChanged || st.size < pos || anchorBroken) {
+        // The path now points at a different inode (atomic rename/replace), the
+        // same inode was truncated, or the read window's content was rewritten.
+        // Restart the read at the paste-time boundary rather than 0: rescanning
+        // below `baseFloor` would confirm a same-text line from an EARLIER turn
+        // as this submit's receipt. Observed candidates are retained (a line
+        // already seen stays valid evidence); the fresh scan may add the
+        // rewrite-inserted receipt.
+        identity = nextIdentity;
+        pos = baseFloor;
+        pending = Buffer.alloc(0);
+        discardingOversizedLine = false;
+        tailAnchor = Buffer.alloc(0);
+        headAnchor = undefined;
+      }
+      if (st.size <= pos) return { found: false };
+
+      const chunkBuf = Buffer.alloc(TRAEX_STREAM_CHUNK_BYTES);
+      let matched: TraexHistoryMatch | undefined;
+
+      while (pos < st.size) {
+        const toRead = Math.min(TRAEX_STREAM_CHUNK_BYTES, st.size - pos);
+        const bytes = readSync(opened.fd, chunkBuf, 0, toRead, pos);
+        if (bytes <= 0) break;
+        totalBytesRead += bytes;
+        pos += bytes;
+
+        const raw = chunkBuf.subarray(0, bytes);
+        updateAnchors(raw);
+
+        let segStart = 0;
+        while (segStart < bytes) {
+          const nlIdx = chunkBuf.indexOf(0x0a, segStart);
+          const foundNl = nlIdx >= 0 && nlIdx < bytes;
+          const segEnd = foundNl ? nlIdx : bytes;
+          const segLen = segEnd - segStart;
+
+          if (discardingOversizedLine) {
+            if (foundNl) {
+              discardingOversizedLine = false;
+            }
+          } else if (pending.length + segLen > TRAEX_HISTORY_MAX_LINE_BYTES) {
+            pending = Buffer.alloc(0);
+            if (!foundNl) {
+              discardingOversizedLine = true;
+            }
+          } else if (foundNl) {
+            const lineBuf = pending.length > 0
+              ? (segLen > 0 ? Buffer.concat([pending, raw.subarray(segStart, segEnd)]) : pending)
+              : raw.subarray(segStart, segEnd);
+            pending = Buffer.alloc(0);
+            if (lineBuf.length > 0) {
+              const hit = traexHistoryLineMatch(lineBuf.toString('utf8'), expectedText);
+              if (hit) {
+                rememberCandidate(hit.cliSessionId);
+                if (!matched && applySidFilter(hit.cliSessionId, acceptSid)) {
+                  matched = hit.cliSessionId === undefined
+                    ? { found: true }
+                    : { found: true, cliSessionId: hit.cliSessionId };
+                }
+              }
+            }
+          } else if (segLen > 0) {
+            pending = pending.length > 0
+              ? Buffer.concat([pending, raw.subarray(segStart, segEnd)])
+              : Buffer.from(raw.subarray(segStart, segEnd));
+          }
+
+          if (!foundNl) break;
+          segStart = nlIdx + 1;
+        }
+
+        if (matched) return matched;
+      }
+
+      return resolveCandidates(acceptSid) ?? { found: false };
     } catch {
       return { found: false };
     } finally {
-      if (fd !== undefined) closeSync(fd);
+      try { closeSync(opened.fd); } catch { /* ignore */ }
     }
-    if (bytes <= 0) return { found: false };
-    totalBytesRead += bytes;
-    const raw = buf.subarray(0, bytes);
-    pos += bytes;
-
-    // Roll the bounded tail anchor and capture the head window once, so the
-    // next poll can prove the consumed prefix was not rewritten.
-    tailAnchor = tailAnchor.length > 0
-      ? Buffer.concat([tailAnchor, raw])
-      : Buffer.from(raw);
-    if (tailAnchor.length > TRAEX_HISTORY_CURSOR_ANCHOR_BYTES) {
-      tailAnchor = tailAnchor.subarray(
-        tailAnchor.length - TRAEX_HISTORY_CURSOR_ANCHOR_BYTES,
-      );
-    }
-    if (headAnchor === undefined) {
-      headAnchor = Buffer.from(raw.subarray(
-        0, Math.min(TRAEX_HISTORY_CURSOR_ANCHOR_BYTES, raw.length),
-      ));
-    }
-
-    const chunk = pending.length > 0
-      ? Buffer.concat([pending, raw])
-      : raw;
-    const lastNewline = chunk.lastIndexOf(0x0a);
-    let complete: Buffer;
-    if (lastNewline < 0) {
-      // No complete line yet; carry the raw (possibly partial-UTF8) tail.
-      pending = chunk;
-      complete = Buffer.alloc(0);
-    } else {
-      pending = chunk.subarray(lastNewline + 1);
-      complete = chunk.subarray(0, lastNewline);
-    }
-    if (complete.length > 0) {
-      const lines = complete.toString('utf8').split('\n');
-      for (const line of lines) {
-        const hit = traexHistoryLineMatch(line, expectedText);
-        if (!hit) continue;
-        rememberCandidate(hit.cliSessionId);
-        if (applySidFilter(hit.cliSessionId, acceptSid)) {
-          return hit.cliSessionId === undefined
-            ? { found: true }
-            : { found: true, cliSessionId: hit.cliSessionId };
-        }
-      }
-    }
-    return resolveCandidates(acceptSid) ?? { found: false };
   };
 
   return {
@@ -1899,8 +2183,13 @@ export function createTraexHistoryDeltaCursor(
 /** Current byte size of history.jsonl (0 when absent), captured before a paste
  *  so the confirmation scan only considers lines this submit appends. */
 export function traexHistorySize(path: string): number {
-  if (!path || !existsSync(path)) return 0;
-  try { return statSync(path).size; } catch { return 0; }
+  if (!path) return 0;
+  try {
+    const st = lstatSync(path);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function matchTraexRolloutPath(target: string): { path: string; cliSessionId: string } | undefined {
@@ -1918,6 +2207,19 @@ function matchTraexRolloutPath(target: string): { path: string; cliSessionId: st
   return { path: target, cliSessionId: sid };
 }
 
+function cacheTraexRolloutMeta(
+  path: string,
+  result: { kind: TraexRolloutKind; startedAtMs?: number },
+): { kind: TraexRolloutKind; startedAtMs?: number } {
+  traexRolloutMetaCache.delete(path);
+  if (traexRolloutMetaCache.size >= TRAEX_ROLLOUT_META_CACHE_MAX) {
+    const oldest = traexRolloutMetaCache.keys().next().value;
+    if (oldest !== undefined) traexRolloutMetaCache.delete(oldest);
+  }
+  traexRolloutMetaCache.set(path, result);
+  return result;
+}
+
 function traexRolloutMeta(path: string): {
   kind: TraexRolloutKind;
   startedAtMs?: number;
@@ -1925,35 +2227,51 @@ function traexRolloutMeta(path: string): {
   const cached = traexRolloutMetaCache.get(path);
   if (cached) return cached;
 
-  let size: number;
-  try { size = statSync(path).size; } catch { return { kind: 'empty' }; }
-  if (size <= 0) return { kind: 'empty' };
+  const opened = openRegularFileNoFollow(path);
+  if (!opened) return { kind: 'empty' };
 
-  const length = Math.min(size, TRAEX_SESSION_META_SCAN_MAX_BYTES);
-  const buffer = Buffer.alloc(length);
-  let bytesRead = 0;
-  let fd: number | undefined;
+  const size = opened.stat.size;
+  if (size <= 0) {
+    try { closeSync(opened.fd); } catch { /* ignore */ }
+    return { kind: 'empty' };
+  }
+
+  const maxBytes = Math.min(size, TRAEX_SESSION_META_SCAN_MAX_BYTES);
+  const chunkBuf = Buffer.alloc(Math.min(maxBytes, TRAEX_STREAM_CHUNK_BYTES));
+  const lineChunks: Buffer[] = [];
+  let totalRead = 0;
+  let foundNewline = false;
   try {
-    fd = openSync(path, 'r');
-    bytesRead = readSync(fd, buffer, 0, length, 0);
+    while (totalRead < maxBytes) {
+      const toRead = Math.min(chunkBuf.length, maxBytes - totalRead);
+      const bytesRead = readSync(opened.fd, chunkBuf, 0, toRead, totalRead);
+      if (bytesRead <= 0) break;
+      const nl = chunkBuf.subarray(0, bytesRead).indexOf(0x0a);
+      if (nl >= 0) {
+        if (nl > 0) lineChunks.push(Buffer.from(chunkBuf.subarray(0, nl)));
+        foundNewline = true;
+        break;
+      }
+      lineChunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      totalRead += bytesRead;
+    }
   } catch {
     return { kind: 'pending' };
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    try { closeSync(opened.fd); } catch { /* ignore */ }
   }
 
-  const content = buffer.subarray(0, bytesRead);
-  const newline = content.indexOf(0x0a);
-  if (newline < 0) return { kind: 'pending' };
+  if (!foundNewline) return { kind: 'pending' };
 
+  const firstLine = (lineChunks.length === 1
+    ? lineChunks[0]!
+    : Buffer.concat(lineChunks)).toString('utf8');
   let entry: any;
-  try { entry = JSON.parse(content.subarray(0, newline).toString('utf8')); } catch {
+  try { entry = JSON.parse(firstLine); } catch {
     return { kind: 'pending' };
   }
   if (entry?.type !== 'session_meta' || !entry.payload || typeof entry.payload !== 'object') {
-    const result = { kind: 'legacy' as const };
-    traexRolloutMetaCache.set(path, result);
-    return result;
+    return cacheTraexRolloutMeta(path, { kind: 'legacy' });
   }
 
   const payload = entry.payload;
@@ -1974,12 +2292,15 @@ function traexRolloutMeta(path: string): {
     kind,
     ...(Number.isFinite(parsedTimestamp) ? { startedAtMs: parsedTimestamp } : {}),
   };
-  if (traexRolloutMetaCache.size >= 512) {
-    const oldest = traexRolloutMetaCache.keys().next().value;
-    if (oldest) traexRolloutMetaCache.delete(oldest);
-  }
-  traexRolloutMetaCache.set(path, result);
-  return result;
+  return cacheTraexRolloutMeta(path, result);
+}
+
+/** Test-only: inspect rollout metadata classification and cache eviction behavior. */
+export function __testOnly_readTraexRolloutMeta(path: string): {
+  kind: TraexRolloutKind;
+  startedAtMs?: number;
+} {
+  return traexRolloutMeta(path);
 }
 
 function traexRolloutRefs(targets: Iterable<string>): TraexRolloutRef[] {
@@ -2115,12 +2436,37 @@ function linuxProcessStartId(pid: number): string | undefined {
 
 function ownerRecordNames(lockDir: string, id: string, startId: string | undefined): boolean {
   if (!startId) return false;
+  const opened = openRegularFileNoFollow(join(lockDir, `${id}.owner.json`));
+  if (!opened) return false;
   try {
-    const record = JSON.parse(readFileSync(join(lockDir, `${id}.owner.json`), 'utf8')) as { process_start_id?: unknown };
+    if (opened.stat.size <= 0 || opened.stat.size > TRAEX_OWNER_RECORD_MAX_BYTES) return false;
+    const buf = Buffer.alloc(opened.stat.size);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(opened.fd, buf, offset, buf.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    if (offset === TRAEX_OWNER_RECORD_MAX_BYTES) {
+      const probe = Buffer.alloc(1);
+      if (readSync(opened.fd, probe, 0, 1, offset) > 0) return false;
+    }
+    const record = JSON.parse(buf.subarray(0, offset).toString('utf8')) as { process_start_id?: unknown };
     return record?.process_start_id === startId;
   } catch {
     return false;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* ignore */ }
   }
+}
+
+/** Test-only: exercise owner record validation (symlink/FIFO/size cap) cross-platform. */
+export function __testOnly_ownerRecordNames(
+  lockDir: string,
+  id: string,
+  startId: string | undefined,
+): boolean {
+  return ownerRecordNames(lockDir, id, startId);
 }
 
 interface TraexWriterLockScan {
@@ -2146,8 +2492,9 @@ function scanTraexWriterLocks(
   for (const name of names) {
     const id = TRAEX_WRITER_LOCK_FILE_RE.exec(name)?.[1];
     if (!id) continue;
-    let st: { dev: bigint; ino: bigint };
-    try { st = statSync(join(lockDir, name), { bigint: true }); } catch { continue; }
+    let st: BigIntStats;
+    try { st = lstatSync(join(lockDir, name), { bigint: true }); } catch { continue; }
+    if (!st.isFile()) continue;
     const sameInode = holds.filter(h => h.inode === st.ino);
     if (sameInode.length === 0) continue;
     const dev = devMajorMinor(st.dev);
@@ -2363,18 +2710,67 @@ function readTraexDirectory(path: string): Dirent[] {
   }
 }
 
+function parseCanonicalTraexRolloutParts(
+  rel: string,
+): [string, string, string, string] | undefined {
+  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return undefined;
+  const parts = rel.split(sep);
+  if (parts.length !== 4
+    || !TRAEX_YEAR_DIR_RE.test(parts[0]!)
+    || !TRAEX_MONTH_DIR_RE.test(parts[1]!)
+    || !TRAEX_DAY_DIR_RE.test(parts[2]!)
+    || !parts[3]!.startsWith('rollout-')) {
+    return undefined;
+  }
+  return [parts[0]!, parts[1]!, parts[2]!, parts[3]!];
+}
+
 function isCanonicalTraexRolloutPath(
   path: string,
   sessionsRoot: string,
 ): boolean {
-  const rel = relative(sessionsRoot, path);
-  if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return false;
-  const parts = rel.split(sep);
-  return parts.length === 4
-    && TRAEX_YEAR_DIR_RE.test(parts[0]!)
-    && TRAEX_MONTH_DIR_RE.test(parts[1]!)
-    && TRAEX_DAY_DIR_RE.test(parts[2]!)
-    && parts[3]!.startsWith('rollout-');
+  if (!path || !sessionsRoot) return false;
+  if (path.split(/[\\/]/).includes('..')) return false;
+
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(sessionsRoot);
+  } catch {
+    return false;
+  }
+
+  let checkRoot = sessionsRoot;
+  let parts = parseCanonicalTraexRolloutParts(relative(sessionsRoot, path));
+  if (!parts && realRoot !== sessionsRoot) {
+    parts = parseCanonicalTraexRolloutParts(relative(realRoot, path));
+    checkRoot = realRoot;
+  }
+  if (!parts) return false;
+
+  const [year, month, day, file] = parts;
+  const yearPath = join(checkRoot, year);
+  const monthPath = join(yearPath, month);
+  const dayPath = join(monthPath, day);
+  const leafPath = join(dayPath, file);
+
+  try {
+    for (const dirPath of [yearPath, monthPath, dayPath]) {
+      const dirStat = lstatSync(dirPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    }
+    const leafStat = lstatSync(leafPath);
+    if (leafStat.isSymbolicLink() || !leafStat.isFile()) return false;
+
+    const realPath = realpathSync(path);
+    const realParts = parseCanonicalTraexRolloutParts(relative(realRoot, realPath));
+    if (!realParts) return false;
+    return realParts[0] === year
+      && realParts[1] === month
+      && realParts[2] === day
+      && realParts[3] === file;
+  } catch {
+    return false;
+  }
 }
 
 function findIndexedTraexRollout(
@@ -2391,11 +2787,7 @@ function findIndexedTraexRollout(
     || traexSessionIdFromRolloutPath(path)?.toLowerCase() !== cliSessionId.toLowerCase()) {
     return undefined;
   }
-  try {
-    return statSync(path).isFile() ? path : undefined;
-  } catch {
-    return undefined;
-  }
+  return path;
 }
 
 function findTraexRolloutInDateTree(sessionsRoot: string, cliSessionId: string): string | undefined {
