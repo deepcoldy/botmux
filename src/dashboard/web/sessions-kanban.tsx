@@ -40,7 +40,8 @@ import { sessionTaskCardLine, sessionTaskStatusText, sessionTaskTone } from './s
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
+import type { DashboardLocale } from './i18n.js';
 import { store } from './store.js';
 
 export interface SessionsKanbanIcons {
@@ -194,22 +195,74 @@ function buildFlowModel(rows: any[]): FlowModel {
   return { columns, groups, rowById: new Map(rows.map(row => [String(row.sessionId), row])) };
 }
 
-function snapshotScrollTops(host: HTMLElement | null): Map<string, number> {
-  const out = new Map<string, number>();
-  host?.querySelectorAll<HTMLElement>('.kanban-col-list').forEach(el => {
+function captureScrollTops(host: HTMLElement | null, out: Map<string, number>): void {
+  if (!host) return;
+  host.querySelectorAll<HTMLElement>('.kanban-col-list').forEach(el => {
     const col = el.closest<HTMLElement>('.kanban-column')?.dataset.col;
-    if (col && el.scrollTop) out.set(col, el.scrollTop);
+    if (!col) return;
+    if (el.scrollTop > 0) out.set(col, el.scrollTop);
+    else out.delete(col);
   });
-  return out;
 }
 
-function restoreScrollTops(host: HTMLElement | null, scrollTops: Map<string, number> | null): void {
-  if (!scrollTops?.size) return;
-  host?.querySelectorAll<HTMLElement>('.kanban-col-list').forEach(el => {
+function restoreScrollTops(host: HTMLElement | null, scrollTops: Map<string, number>): void {
+  if (!host || !scrollTops.size) return;
+  host.querySelectorAll<HTMLElement>('.kanban-col-list').forEach(el => {
     const col = el.closest<HTMLElement>('.kanban-column')?.dataset.col;
     const top = col ? scrollTops.get(col) : undefined;
-    if (top) el.scrollTop = top;
+    if (top !== undefined && el.scrollTop !== top) el.scrollTop = top;
   });
+}
+
+function sameRowList(a: readonly any[], b: readonly any[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
+}
+
+function areCardStaticCallbacksEqual(a: SessionsKanbanCallbacks, b: SessionsKanbanCallbacks): boolean {
+  if (a === b) return true;
+  return a.namesVersion === b.namesVersion
+    && a.titleMode === b.titleMode
+    && a.icons === b.icons
+    && a.canRestartSession === b.canRestartSession
+    && a.lockActionLabel === b.lockActionLabel
+    && a.sessionStatusText === b.sessionStatusText
+    && a.onClose === b.onClose
+    && a.onInterrupt === b.onInterrupt
+    && a.onDetails === b.onDetails
+    && a.onToggleSelect === b.onToggleSelect
+    && a.onHistory === b.onHistory
+    && a.onPreloadHistory === b.onPreloadHistory
+    && a.onOpenTerminal === b.onOpenTerminal
+    && a.onRename === b.onRename
+    && a.onRestart === b.onRestart
+    && a.onToggleLock === b.onToggleLock;
+}
+
+function areKanbanViewPropsEqual(prev: SessionsKanbanProps, next: SessionsKanbanProps): boolean {
+  if (!sameRowList(prev.rows, next.rows)) return false;
+  if (!sameIdSet(prev.selectedSessionIds, next.selectedSessionIds)) return false;
+  const prevKeys = Object.keys(prev) as Array<keyof SessionsKanbanProps>;
+  const nextKeys = Object.keys(next) as Array<keyof SessionsKanbanProps>;
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (const key of prevKeys) {
+    if (key === 'rows' || key === 'selectedSessionIds') continue;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
 }
 
 function insertBeforeCard(column: HTMLElement, clientY: number): HTMLElement | null {
@@ -798,53 +851,51 @@ function KanbanCardBase(props: {
  * editingId 都先折叠成布尔再比，于是拖动或改名时只有相关的那一两张卡片重渲染，
  * 而不是整列。
  */
-const KanbanCard = memo(KanbanCardBase, (prev, next) => {
-  if (prev.row !== next.row || !!prev.chatAvatar !== !!next.chatAvatar) return false;
-  const id = next.row.sessionId;
-  // callbacks 是整个 props 对象：selectedSessionIds 每次选中都是新 Set，onXxx 现在已在
-  // 页面侧固定。所以不能拿它的引用当判据（那等于 memo 永不命中），要逐个比卡片真正
-  // 渲染时读到的字段。
-  const a = prev.callbacks;
-  const b = next.callbacks;
-  if (a.namesVersion !== b.namesVersion || a.titleMode !== b.titleMode) return false;
-  if (a.icons !== b.icons
-    || a.canRestartSession !== b.canRestartSession
-    || a.lockActionLabel !== b.lockActionLabel
-    || a.sessionStatusText !== b.sessionStatusText
-    || a.onClose !== b.onClose
-    || a.onInterrupt !== b.onInterrupt
-    || a.onDetails !== b.onDetails
-    || a.onToggleSelect !== b.onToggleSelect
-    || a.onHistory !== b.onHistory
-    || a.onPreloadHistory !== b.onPreloadHistory
-    || a.onOpenTerminal !== b.onOpenTerminal
-    || a.onRename !== b.onRename
-    || a.onRestart !== b.onRestart
-    || a.onToggleLock !== b.onToggleLock) return false;
-  if ((prev.dragId === prev.row.sessionId) !== (next.dragId === id)) return false;
-  if ((prev.dropBeforeId === prev.row.sessionId) !== (next.dropBeforeId === id)) return false;
-  if ((prev.editingId === prev.row.sessionId) !== (next.editingId === id)) return false;
-  if (a.selectedSessionIds.has(String(id)) !== b.selectedSessionIds.has(String(id))) return false;
+type CardSharedProps = Omit<Parameters<typeof KanbanCardBase>[0], 'row' | 'chatAvatar'>;
+
+function areCardHandlersEqual(prev: CardSharedProps, next: CardSharedProps): boolean {
   return prev.cancelOpen === next.cancelOpen
     && prev.onBeginEdit === next.onBeginEdit
     && prev.onCardClick === next.onCardClick
     && prev.onCardKeyDown === next.onCardKeyDown
     && prev.onDragStartCard === next.onDragStartCard
     && prev.onEditDone === next.onEditDone;
+}
+
+function isRowCardStateEqual(row: any, prev: CardSharedProps, next: CardSharedProps): boolean {
+  const id = row.sessionId;
+  if ((prev.dragId === id) !== (next.dragId === id)) return false;
+  if ((prev.dropBeforeId === id) !== (next.dropBeforeId === id)) return false;
+  if ((prev.editingId === id) !== (next.editingId === id)) return false;
+  const idStr = String(id);
+  return prev.callbacks.selectedSessionIds.has(idStr) === next.callbacks.selectedSessionIds.has(idStr);
+}
+
+const KanbanCard = memo(KanbanCardBase, (prev, next) => {
+  if (prev.row !== next.row || !!prev.chatAvatar !== !!next.chatAvatar) return false;
+  // callbacks 是整个 props 对象：selectedSessionIds 每次选中都是新 Set，onXxx 现在已在
+  // 页面侧固定。所以不能拿它的引用当判据（那等于 memo 永不命中），要逐个比卡片真正
+  // 渲染时读到的字段。
+  if (!areCardStaticCallbacksEqual(prev.callbacks, next.callbacks)) return false;
+  if (!isRowCardStateEqual(next.row, prev, next)) return false;
+  return areCardHandlersEqual(prev, next);
 });
 
-function ClusterViewBase(props: {
+interface ClusterViewProps {
   item: ClusterItem;
   columnId?: SessionKanbanColumn;
+  locale: DashboardLocale;
   dragCluster: { chatId: string; col: SessionKanbanColumn } | null;
-  cardProps: Omit<Parameters<typeof KanbanCard>[0], 'row'>;
+  cardProps: CardSharedProps;
   expandKey: string;
   expanded: boolean;
   /** 展开态下该簇最多渲染的成员卡数（列分页预算截断）；折叠态忽略。 */
   memberCap: number;
   onToggleExpanded: (key: string) => void;
   onDragStartCluster: (chatId: string, col: SessionKanbanColumn, event: DragEvent<HTMLElement>) => void;
-}): React.JSX.Element {
+}
+
+function ClusterViewBase(props: ClusterViewProps): React.JSX.Element {
   const item = props.item;
   if (item.type === 'card') return <KanbanCard {...props.cardProps} row={item.row} chatAvatar />;
   const title = chatDisplayTitle(item.rows[0]) ?? item.chatId;
@@ -883,10 +934,57 @@ function ClusterViewBase(props: {
   );
 }
 
-const ClusterView = memo(ClusterViewBase);
+/**
+ * 群簇/单卡包装器使用精准比较器，避免仅因 `cardProps` 或 `buildFlowModel` 生成了新包装对象
+ * 就让整板所有未受影响的列与群簇穿透 memo 重渲染：
+ * - 单卡分支与 KanbanCard 共用单卡等价判据（语言切换由 KanbanCard 内部的 useT() 订阅）；
+ * - 折叠群簇仅依赖簇头元数据、成员引用、本簇拖拽态、namesVersion 与 locale；
+ * - 展开群簇再额外比较 memberCap 及每个可见成员的交互/选中状态。
+ */
+const ClusterView = memo(ClusterViewBase, (prev, next) => {
+  const prevItem = prev.item;
+  const nextItem = next.item;
+  if (prevItem.type !== nextItem.type) return false;
 
-export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Element {
-  const [display, setDisplay] = useState<SessionsKanbanProps>(props);
+  if (prevItem.type === 'card' && nextItem.type === 'card') {
+    if (prevItem.row !== nextItem.row) return false;
+    if (!areCardStaticCallbacksEqual(prev.cardProps.callbacks, next.cardProps.callbacks)) return false;
+    if (!isRowCardStateEqual(nextItem.row, prev.cardProps, next.cardProps)) return false;
+    return areCardHandlersEqual(prev.cardProps, next.cardProps);
+  }
+
+  if (prevItem.type !== 'cluster' || nextItem.type !== 'cluster') return false;
+  if (prev.locale !== next.locale) return false;
+  if (prevItem.chatId !== nextItem.chatId) return false;
+  if (prev.columnId !== next.columnId) return false;
+  if (prev.expandKey !== next.expandKey) return false;
+  if (prev.expanded !== next.expanded) return false;
+  if (prev.onToggleExpanded !== next.onToggleExpanded) return false;
+  if (prev.onDragStartCluster !== next.onDragStartCluster) return false;
+
+  const prevDragging = prev.dragCluster?.chatId === prevItem.chatId && prev.dragCluster.col === prev.columnId;
+  const nextDragging = next.dragCluster?.chatId === nextItem.chatId && next.dragCluster.col === next.columnId;
+  if (prevDragging !== nextDragging) return false;
+
+  if (prev.cardProps.callbacks.namesVersion !== next.cardProps.callbacks.namesVersion) return false;
+  if (!sameRowList(prevItem.rows, nextItem.rows)) return false;
+
+  if (!next.expanded) return true;
+
+  if (prev.memberCap !== next.memberCap) return false;
+  if (!areCardStaticCallbacksEqual(prev.cardProps.callbacks, next.cardProps.callbacks)) return false;
+  if (!areCardHandlersEqual(prev.cardProps, next.cardProps)) return false;
+  const visibleLen = next.memberCap >= 0 ? Math.min(nextItem.rows.length, next.memberCap) : nextItem.rows.length;
+  for (let i = 0; i < visibleLen; i++) {
+    if (!isRowCardStateEqual(nextItem.rows[i], prev.cardProps, next.cardProps)) return false;
+  }
+  return true;
+});
+
+function SessionsKanbanViewBase(props: SessionsKanbanProps): React.JSX.Element {
+  // 看板自身被 React.memo 包裹，必须主动订阅 locale，否则切语言时列头/空列/分页按钮停在旧语言。
+  const locale = useDashboardLocale();
+  const [frozenProps, setFrozenProps] = useState<SessionsKanbanProps | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [drag, setDrag] = useState<{ kind: 'card'; id: string } | { kind: 'cluster'; chatId: string; col: SessionKanbanColumn } | null>(null);
   const [dragOverCol, setDragOverCol] = useState<SessionKanbanColumn | string | null>(null);
@@ -894,13 +992,21 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
   const [expandedClusters, setExpandedClusters] = useState<Set<string>>(() => new Set());
   // 每列已展开到第几页（缺省 1 页 = KANBAN_COLUMN_PAGE 个卡片/群簇）。
   const [columnPages, setColumnPages] = useState<Partial<Record<SessionKanbanColumn, number>>>({});
-  const pendingPropsRef = useRef<SessionsKanbanProps | null>(null);
-  const pendingScrollRef = useRef<Map<string, number> | null>(null);
+  const frozen = !!editingId || !!drag;
+  // 非冻结态直接消费最新 props，消除原先每轮 props->state 同步带来的双重整树渲染；
+  // 仅在拖拽/行内重命名等冻结期间锁定进入冻结前的快照，解除冻结后立即平滑切回最新 props。
+  const display = frozen ? (frozenProps ?? props) : props;
+
+  const hostRef = useRef<HTMLElement | null>(props.host);
+  const committedDisplayRef = useRef<SessionsKanbanProps>(display);
+  const scrollTopsRef = useRef<Map<string, number>>(new Map());
+  const prevCommittedModelRef = useRef<FlowModel | null>(null);
+  const modelCacheRef = useRef<{ rows: any[]; model: FlowModel } | null>(null);
   const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const groupsRef = useRef<Map<SessionKanbanColumn, any[]>>(new Map());
   const rowByIdRef = useRef<Map<string, any>>(new Map());
   const dragRef = useRef<typeof drag>(drag);
-  const frozen = !!editingId || !!drag;
+  const editingIdRef = useRef<string | null>(editingId);
 
   const cancelOpen = useCallback(() => {
     if (openTimerRef.current !== null) {
@@ -909,48 +1015,61 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
     }
   }, []);
 
-  const applyDisplay = useCallback((next: SessionsKanbanProps) => {
-    pendingScrollRef.current = snapshotScrollTops(props.host);
-    setDisplay(next);
-  }, [props.host]);
-
-  useEffect(() => {
-    if (frozen) {
-      pendingPropsRef.current = props;
-      return;
+  const freezeSnapshot = useCallback(() => {
+    if (!dragRef.current && !editingIdRef.current) {
+      captureScrollTops(hostRef.current, scrollTopsRef.current);
     }
-    applyDisplay(props);
-  }, [applyDisplay, frozen, props]);
+    setFrozenProps(prev => prev ?? committedDisplayRef.current);
+  }, []);
 
-  useEffect(() => {
-    if (frozen || !pendingPropsRef.current) return;
-    const next = pendingPropsRef.current;
-    pendingPropsRef.current = null;
-    applyDisplay(next);
-  }, [applyDisplay, frozen]);
+  const model = useMemo(() => {
+    const cached = modelCacheRef.current;
+    if (cached && sameRowList(cached.rows, display.rows)) return cached.model;
+    const next = buildFlowModel(display.rows);
+    modelCacheRef.current = { rows: display.rows, model: next };
+    return next;
+  }, [display.rows]);
 
   useLayoutEffect(() => {
-    restoreScrollTops(props.host, pendingScrollRef.current);
-    pendingScrollRef.current = null;
-  }, [display, props.host]);
+    hostRef.current = props.host;
+  }, [props.host]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    committedDisplayRef.current = display;
+  }, [display]);
+
+  useLayoutEffect(() => {
     dragRef.current = drag;
-  }, [drag]);
-
-  useEffect(() => () => cancelOpen(), [cancelOpen]);
-
-  const model = useMemo(() => buildFlowModel(display.rows), [display.rows]);
+    editingIdRef.current = editingId;
+  }, [drag, editingId]);
 
   useLayoutEffect(() => {
     groupsRef.current = model.groups;
     rowByIdRef.current = model.rowById;
-  }, [model]);
+    const prevModel = prevCommittedModelRef.current;
+    prevCommittedModelRef.current = model;
+    // 仅在有效显示数据（model）实际发生变更时才恢复列滚动位置，
+    // 跳过首次挂载以及无数据变更的重渲染（如勾选、SSE 心跳），避免无意义的强制回流。
+    if (prevModel === null || prevModel === model) return;
+    for (const col of model.columns) {
+      if (col.rows.length === 0) scrollTopsRef.current.delete(col.id);
+    }
+    restoreScrollTops(props.host, scrollTopsRef.current);
+  }, [model, props.host]);
+
+  useEffect(() => () => cancelOpen(), [cancelOpen]);
+
+  const onColumnScroll = useCallback((columnId: SessionKanbanColumn, el: HTMLDivElement) => {
+    if (el.scrollTop > 0) scrollTopsRef.current.set(columnId, el.scrollTop);
+    else scrollTopsRef.current.delete(columnId);
+  }, []);
 
   const clearDrag = useCallback(() => {
+    dragRef.current = null;
     setDrag(null);
     setDragOverCol(null);
     setDropBeforeId(null);
+    if (!editingIdRef.current) setFrozenProps(null);
   }, []);
 
   const toggleExpandedCluster = useCallback((key: string) => {
@@ -964,13 +1083,16 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
 
   const onBeginEdit = useCallback((row: any) => {
     cancelOpen();
+    freezeSnapshot();
+    editingIdRef.current = row.sessionId;
     setEditingId(row.sessionId);
-  }, [cancelOpen]);
+  }, [cancelOpen, freezeSnapshot]);
 
-  // 只依赖 onToggleSelect / onDetails，不依赖整个 display：display 每次更新都是新对象，
-  // 挂在它上面会让这两个回调（进而每张卡片的 props）跟着换引用。
+  // 只依赖 onToggleSelect / onDetails / onMoveRows，不依赖整个 display：display 每次更新都是新对象，
+  // 挂在它上面会让这些回调（进而每张卡片的 props）跟着换引用。
   const onToggleSelect = display.onToggleSelect;
   const onDetails = display.onDetails;
+  const onMoveRows = display.onMoveRows;
   // 单击打开详情；Shift / ⌘ / Ctrl + 单击（或卡片左上角的勾选框）才是选中。
   // 打开详情延后 220ms，好让双击改名能把它取消掉。
   const onCardClick = useCallback((row: any, event: MouseEvent<HTMLElement>) => {
@@ -998,21 +1120,27 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
 
   const onDragStartCard = useCallback((row: any, event: DragEvent<HTMLElement>) => {
     cancelOpen();
-    setDrag({ kind: 'card', id: String(row.sessionId) });
+    freezeSnapshot();
+    const nextDrag = { kind: 'card' as const, id: String(row.sessionId) };
+    dragRef.current = nextDrag;
+    setDrag(nextDrag);
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', String(row.sessionId));
     }
-  }, [cancelOpen]);
+  }, [cancelOpen, freezeSnapshot]);
 
   const onDragStartCluster = useCallback((chatId: string, col: SessionKanbanColumn, event: DragEvent<HTMLElement>) => {
     cancelOpen();
-    setDrag({ kind: 'cluster', chatId, col });
+    freezeSnapshot();
+    const nextDrag = { kind: 'cluster' as const, chatId, col };
+    dragRef.current = nextDrag;
+    setDrag(nextDrag);
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', `cluster:${chatId}`);
     }
-  }, [cancelOpen]);
+  }, [cancelOpen, freezeSnapshot]);
 
   const onColumnDragOver = useCallback((columnId: SessionKanbanColumn | string, event: DragEvent<HTMLElement>) => {
     if (!dragRef.current) return;
@@ -1045,7 +1173,7 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
         prevRow ? effectiveKanbanPosition(prevRow) : null,
         nextRow ? effectiveKanbanPosition(nextRow) : null,
       );
-      display.onMoveRows(members.map((row: any, i: number) => ({ row, column: targetCol, position: base + i * 0.001 })));
+      onMoveRows(members.map((row: any, i: number) => ({ row, column: targetCol, position: base + i * 0.001 })));
       return;
     }
 
@@ -1061,12 +1189,16 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
       prevRow ? effectiveKanbanPosition(prevRow) : null,
       nextRow ? effectiveKanbanPosition(nextRow) : null,
     );
-    display.onMoveRows([{ row, column: targetCol, position }]);
-  }, [clearDrag, display]);
+    onMoveRows([{ row, column: targetCol, position }]);
+  }, [clearDrag, onMoveRows]);
 
   // 卡片 memo 只在 props 引用不变时才生效，所以这里必须是稳定引用：以前它是渲染
   // 体里的字面量 + 内联箭头函数（onEditDone），每次渲染都全新，等于 memo 永远命不中。
-  const onEditDone = useCallback(() => setEditingId(null), []);
+  const onEditDone = useCallback(() => {
+    editingIdRef.current = null;
+    setEditingId(null);
+    if (!dragRef.current) setFrozenProps(null);
+  }, []);
   const cardProps = useMemo(() => ({
     dragId: drag?.kind === 'card' ? drag.id : null,
     dropBeforeId,
@@ -1116,7 +1248,10 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
             <h2>{t(column.labelKey)}</h2>
             <span className="kanban-col-count">{column.rows.length + column.hiddenCount}</span>
           </header>
-          <div className="kanban-col-list">
+          <div
+            className="kanban-col-list"
+            onScroll={event => onColumnScroll(column.id, event.currentTarget)}
+          >
             {column.rows.length ? (
               visibleItems.map((item, index) => {
                 const expandKey = item.type === 'cluster' ? `${column.id}:${item.chatId}` : '';
@@ -1125,6 +1260,7 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
                     key={item.type === 'card' ? item.row.sessionId : item.chatId}
                     item={item}
                     columnId={column.id}
+                    locale={locale}
                     dragCluster={drag?.kind === 'cluster' ? drag : null}
                     cardProps={cardProps}
                     expandKey={expandKey}
@@ -1157,3 +1293,6 @@ export function SessionsKanbanView(props: SessionsKanbanProps): React.JSX.Elemen
     </>
   );
 }
+
+export const SessionsKanbanView = memo(SessionsKanbanViewBase, areKanbanViewPropsEqual);
+SessionsKanbanView.displayName = 'SessionsKanbanView';
