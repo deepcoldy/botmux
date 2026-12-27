@@ -475,6 +475,78 @@ describe('SQLite malformed JSON isolation, path/null tolerance, V2 completion, a
     db.close();
   });
 
+  it('treats role-less valid JSON and same-millisecond later rows as unknown, while earlier same-ms poison is tolerated', () => {
+    // 1) Valid JSON but no/empty role newer than the completed assistant.
+    const rolePath = join(tmpRoot, 'r3-role.db');
+    const roleDb = openV1Db(rolePath);
+    const sid = 'ses_roleless';
+    seedV1Session(roleDb, { id: sid });
+    const insertMsg = (db: DatabaseSyncLike, id: string, ts: number, data: string) =>
+      db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+        .run(id, sid, ts, data);
+    insertMsg(roleDb, 'a1', 1100, JSON.stringify({ role: 'assistant', time: { completed: 1100 } }));
+    insertMsg(roleDb, 'a2', 1200, JSON.stringify({}));
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1', rolePath)).toBe(false);
+    insertMsg(roleDb, 'a3', 1300, JSON.stringify({ role: 'user' }));
+    expect(isOpenCodeInitialPromptComplete(1000, sid, 'v1', rolePath)).toBe(false);
+    roleDb.close();
+
+    // 2) Same millisecond: a later-inserted malformed message (higher rowid)
+    // must be caught via the (time_created, rowid) boundary, V1 and V2.
+    const samePath = join(tmpRoot, 'r3-same-v1.db');
+    const sameDb = openV1Db(samePath);
+    const sidSame = 'ses_same_ms';
+    seedV1Session(sameDb, { id: sidSame });
+    const msgSame = (id: string, data: string) =>
+      sameDb.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+        .run(id, sidSame, 1100, data);
+    msgSame('s1', JSON.stringify({ role: 'assistant', time: { completed: 1100 } }));
+    msgSame('s2', '{malformed');
+    expect(isOpenCodeInitialPromptComplete(1000, sidSame, 'v1', samePath)).toBe(false);
+
+    // Malformed part in the same millisecond cannot be ordered vs the message.
+    sameDb.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run('p1', 's1', sidSame, 1100, '{bad part');
+    expect(isOpenCodeInitialPromptComplete(1000, sidSame, 'v1', samePath)).toBe(false);
+    sameDb.close();
+
+    // Part-only same-millisecond case (no bad message) independently pins the
+    // conservative `time_created >= t` part boundary.
+    const partOnlyPath = join(tmpRoot, 'r3-part-only.db');
+    const partOnlyDb = openV1Db(partOnlyPath);
+    const sidPart = 'ses_part_same';
+    seedV1Session(partOnlyDb, { id: sidPart });
+    partOnlyDb.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run('po1', sidPart, 1100, JSON.stringify({ role: 'assistant', time: { completed: 1100 } }));
+    partOnlyDb.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run('pp1', 'po1', sidPart, 1100, '{bad part');
+    expect(isOpenCodeInitialPromptComplete(1000, sidPart, 'v1', partOnlyPath)).toBe(false);
+    partOnlyDb.close();
+
+    const v2Path = join(tmpRoot, 'r3-same-v2.db');
+    const v2 = openV2Db(v2Path);
+    const sid2 = 'ses_v2_same';
+    seedV2Session(v2, { id: sid2 });
+    seedV2Message(v2, sid2, 'assistant', 1100, JSON.stringify({ time: { completed: 1100 } }), 1100);
+    seedV2Message(v2, sid2, 'user', 1100, '{malformed', 1100);
+    expect(isOpenCodeInitialPromptComplete(1000, sid2, 'v2', v2Path)).toBe(false);
+    v2.close();
+
+    // 3) Reverse ordering: poison inserted first (lower rowid), then a valid
+    // completed assistant; the candidate tuple boundary tolerates the old row.
+    const revPath = join(tmpRoot, 'r3-reverse.db');
+    const revDb = openV1Db(revPath);
+    const sidRev = 'ses_reverse';
+    seedV1Session(revDb, { id: sidRev });
+    const msgRev = (id: string, data: string) =>
+      revDb.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+        .run(id, sidRev, 1100, data);
+    msgRev('r0', '{malformed');
+    msgRev('r1', JSON.stringify({ role: 'assistant', time: { completed: 1100 } }));
+    expect(isOpenCodeInitialPromptComplete(1000, sidRev, 'v1', revPath)).toBe(true);
+    revDb.close();
+  });
+
   it('does not treat JSON text inside a V2 string content element as a running object part', () => {
     const v2Path = join(tmpRoot, 'v2-string.db');
     const db = openV2Db(v2Path);

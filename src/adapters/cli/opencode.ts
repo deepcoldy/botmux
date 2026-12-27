@@ -379,15 +379,20 @@ export function isOpenCodeInitialPromptComplete(
       // 状态无法确认（即使其后又有有效 user 行也不能证明坏行所属回合已结束），
       // 继续等待；t 之前的旧坏行属于历史噪声，保留容错。
       const assistant = db.prepare(
-        "SELECT time_created AS t, CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+        "SELECT time_created AS t, rowid AS tRowid, " +
+        "CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
         "FROM session_message WHERE session_id = ? AND type = 'assistant' AND time_created > ? " +
         'ORDER BY time_created DESC, rowid DESC LIMIT 1',
-      ).get(cliSessionId, baseline) as { t?: number; completed?: number | null } | undefined;
-      if (assistant?.t === undefined || assistant.completed === undefined || assistant.completed === null) return false;
+      ).get(cliSessionId, baseline) as { t?: number; tRowid?: number; completed?: number | null } | undefined;
+      if (assistant?.t === undefined || assistant.tRowid === undefined
+        || assistant.completed === undefined || assistant.completed === null) return false;
+      // 用 (time_created, rowid) 元组界定候选之后的行，避免同毫秒后插入的坏行漏检。
       const newerMalformed = db.prepare(
         'SELECT 1 AS bad FROM session_message ' +
-        'WHERE session_id = ? AND time_created > ? AND json_valid(data) = 0 LIMIT 1',
-      ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
+        'WHERE session_id = ? ' +
+        '  AND (time_created > ? OR (time_created = ? AND rowid > ?)) ' +
+        '  AND json_valid(data) = 0 LIMIT 1',
+      ).get(cliSessionId, assistant.t, assistant.t, assistant.tRowid) as { bad?: number } | undefined;
       if (newerMalformed?.bad) return false;
       const topLevelRunning = db.prepare(
         'SELECT 1 AS busy FROM session_message ' +
@@ -414,21 +419,30 @@ export function isOpenCodeInitialPromptComplete(
     // message/part 若有不可解析行，不能跳过它复用旧完成态（后续有效 user 行
     // 或 CASE 过滤都会掩盖坏行），继续等待；t 之前的旧坏行保留容错。
     const assistant = db.prepare(
-      "SELECT time_created AS t, CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+      "SELECT time_created AS t, rowid AS tRowid, " +
+      "CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
       'FROM message ' +
       'WHERE session_id = ? AND time_created > ? ' +
       "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' " +
       'ORDER BY time_created DESC, rowid DESC LIMIT 1',
-    ).get(cliSessionId, baseline) as { t?: number; completed?: number | null } | undefined;
-    if (assistant?.t === undefined || assistant.completed === undefined || assistant.completed === null) return false;
+    ).get(cliSessionId, baseline) as { t?: number; tRowid?: number; completed?: number | null } | undefined;
+    if (assistant?.t === undefined || assistant.tRowid === undefined
+      || assistant.completed === undefined || assistant.completed === null) return false;
+    // 候选之后的 message：语法损坏，或合法 JSON 但缺/空 role（角色不可判定），
+    // 都视为未知状态；元组边界保留同毫秒内先于候选插入的旧行容错。
     const newerBadMessage = db.prepare(
       'SELECT 1 AS bad FROM message ' +
-      'WHERE session_id = ? AND time_created > ? AND json_valid(data) = 0 LIMIT 1',
-    ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
+      'WHERE session_id = ? ' +
+      '  AND (time_created > ? OR (time_created = ? AND rowid > ?)) ' +
+      '  AND CASE WHEN json_valid(data) = 0 THEN 1 ' +
+      '           WHEN json_extract(data, \'$.role\') IS NULL THEN 1 ELSE 0 END = 1 LIMIT 1',
+    ).get(cliSessionId, assistant.t, assistant.t, assistant.tRowid) as { bad?: number } | undefined;
     if (newerBadMessage?.bad) return false;
+    // part 表与 message 不共享 rowid 序列；同毫秒先后无法证明时保守等待，
+    // 故对 t 及更晚的损坏 part 一律视为未知（t 之前的旧坏行仍容错）。
     const newerBadPart = db.prepare(
       'SELECT 1 AS bad FROM part ' +
-      'WHERE session_id = ? AND time_created > ? AND json_valid(data) = 0 LIMIT 1',
+      'WHERE session_id = ? AND time_created >= ? AND json_valid(data) = 0 LIMIT 1',
     ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
     if (newerBadPart?.bad) return false;
     const runningTool = db.prepare(
