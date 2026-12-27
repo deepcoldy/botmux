@@ -37,11 +37,104 @@ const ACTIVITY_TYPES = [
 ] as const;
 
 const INSTRUCTIONS_MAX = 8000;
+const PROFILE_ID_MAX_LEN = 64;
 const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_QR_DATA_URL_LENGTH = 2 * 1024 * 1024;
+const MAX_QR_HTTP_URL_LENGTH = 4096;
+const RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
+const BASE64_PAYLOAD_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const ALLOWED_FEISHU_QR_DOMAINS = [
+  'feishu.cn',
+  'larksuite.com',
+  'larkoffice.com',
+  'feishucdn.com',
+] as const;
+const VALID_PERMISSION_PRESETS = new Set<VcMeetingPermissionPreset>([
+  'observe_only',
+  'meeting_text',
+  'meeting_voice',
+  'meeting_text_voice',
+  'custom',
+]);
+const VALID_LISTENER_PLACEMENTS = new Set<NonNullable<VcMeetingConsumerProfileDto['listenerPlacement']>>([
+  'auto',
+  'chat',
+  'topic',
+]);
 
-type FieldErrorMap = Record<string, string>;
+export type FieldErrorMap = Record<string, string>;
 
-interface DraftProfile extends VcMeetingConsumerProfileDto {
+export interface CatalogValidationMessages {
+  idInvalid: string;
+  duplicateId: (id: string) => string;
+  instructionsTooLong: string;
+  defaultConsumerRequired: string;
+  defaultConsumerMissing: (id: string) => string;
+  botDefaultConsumerMissing: (id: string) => string;
+}
+
+/**
+ * 仅放行安全图片源给 `<img src>` 展示登录二维码：
+ * 1. 严格栅格图片 base64 Data URI（png/jpeg/jpg/webp，≤ 2MB，禁止 svg/html）；
+ * 2. 同源相对路径（单 `/` 开头，禁止 `//`、反斜杠与控制字符）；
+ * 3. `https:` 飞书/Lark 官方域名白名单（禁止凭据、http、javascript/vbscript 与任意外域）。
+ * 其他一律 fail-close 返回 null。
+ */
+export function sanitizeFeishuLoginQr(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_QR_DATA_URL_LENGTH) return null;
+
+  const dataMatch = RASTER_DATA_URI_RE.exec(trimmed);
+  if (dataMatch) {
+    const payload = dataMatch[2].replace(/\s+/g, '');
+    if (!payload || !BASE64_PAYLOAD_RE.test(payload)) return null;
+    return `data:image/${dataMatch[1].toLowerCase()};base64,${payload}`;
+  }
+
+  if (trimmed.length > MAX_QR_HTTP_URL_LENGTH || CONTROL_CHAR_RE.test(trimmed)) return null;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.includes('\\') || /\s/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return null;
+  const host = parsed.hostname.toLowerCase();
+  const allowed = ALLOWED_FEISHU_QR_DOMAINS.some(domain => host === domain || host.endsWith(`.${domain}`));
+  return allowed ? parsed.toString() : null;
+}
+
+/** 从模板生成去重后的合法预设 ID，动态扣减后缀长度，保证始终满足 PROFILE_ID_RE（≤ 64 字符）。 */
+export function buildTemplateProfileId(
+  suggestedId: string,
+  usedIds: ReadonlySet<string>,
+): string {
+  const cleaned = suggestedId
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[^A-Za-z0-9]+/, '');
+  const base = (cleaned || 'profile').slice(0, PROFILE_ID_MAX_LEN);
+  if (!usedIds.has(base) && PROFILE_ID_RE.test(base)) return base;
+  for (let suffix = 2; ; suffix += 1) {
+    const tail = `-${suffix}`;
+    const maxPrefixLen = Math.max(1, PROFILE_ID_MAX_LEN - tail.length);
+    let prefix = base.slice(0, maxPrefixLen);
+    if (!/^[A-Za-z0-9]/.test(prefix)) prefix = 'p';
+    const candidate = `${prefix}${tail}`;
+    if (candidate.length <= PROFILE_ID_MAX_LEN && PROFILE_ID_RE.test(candidate) && !usedIds.has(candidate)) {
+      return candidate;
+    }
+  }
+}
+
+export interface DraftProfile extends VcMeetingConsumerProfileDto {
   /** 本地列表 key；与 id 解耦，id 编辑期间列表不重挂载。 */
   uiKey: string;
   /** 尚未保存过的新预设：id 可编辑、custom 档不可选。 */
@@ -50,7 +143,7 @@ interface DraftProfile extends VcMeetingConsumerProfileDto {
 
 type OutputPolicyValue = 'allow' | 'approval' | 'deny';
 
-interface BotPolicyDraft {
+export interface BotPolicyDraft {
   appId: string;
   label: string;
   cliId?: string;
@@ -117,7 +210,7 @@ function toBotPolicyDrafts(agentOptions: VcMeetingAgentOptionDto[]): BotPolicyDr
   });
 }
 
-interface CatalogState {
+export interface CatalogState {
   revision: string;
   catalogState: 'uninitialized' | 'explicit_empty' | 'profiles';
   defaultMode: 'listenOnly' | 'agents';
@@ -126,6 +219,137 @@ interface CatalogState {
   agentOptions: VcMeetingAgentOptionDto[];
   botPolicies: BotPolicyDraft[];
   templateCatalog: VcMeetingConsumerProfileTemplateCatalog;
+}
+
+/** 删除一条预设时，同步清理全局默认与按 bot 默认角色引用，避免遗留悬空引用或隐藏 422。 */
+export function removeProfileFromCatalog(state: CatalogState, uiKey: string): CatalogState {
+  const target = state.profiles.find(profile => profile.uiKey === uiKey);
+  if (!target) return state;
+  const profiles = state.profiles.filter(profile => profile.uiKey !== uiKey);
+  const remainingIds = new Set(profiles.map(profile => profile.id).filter(Boolean));
+  const defaultConsumerIds = state.defaultConsumerIds.filter(id => remainingIds.has(id));
+  const removedIdOrphaned = Boolean(target.id) && !remainingIds.has(target.id);
+  const botPolicies = removedIdOrphaned
+    ? state.botPolicies.map(row => (row.catalogDefaultConsumerId === target.id
+      ? { ...row, catalogDefaultConsumerId: null }
+      : row))
+    : state.botPolicies;
+  return {
+    ...state,
+    profiles,
+    defaultConsumerIds,
+    // 删掉的正是那条默认角色时，必须一并退回「仅监听」：agents + 空 ids 是
+    // 服务端明确拒绝的组合，留着会让用户在保存时才吃到一个 422。
+    defaultMode: defaultConsumerIds.length > 0 ? state.defaultMode : 'listenOnly',
+    botPolicies,
+  };
+}
+
+/**
+ * 修改新建预设 ID 时，仅当旧 ID 非空且无其他同 ID 预设时才迁移全局默认与按 bot 默认角色；
+ * 避免新建预设短暂输入既有角色 ID 后再改名时劫持既有默认指针。
+ */
+export function renameProfileIdInCatalog(
+  state: CatalogState,
+  uiKey: string,
+  nextId: string,
+): CatalogState {
+  const target = state.profiles.find(profile => profile.uiKey === uiKey);
+  if (!target) return state;
+  const oldId = target.id;
+  const profiles = state.profiles.map(candidate => (candidate.uiKey === uiKey
+    ? { ...candidate, id: nextId }
+    : candidate));
+  const otherHasOldId = oldId.length > 0
+    && state.profiles.some(candidate => candidate.uiKey !== uiKey && candidate.id === oldId);
+  if (!oldId || otherHasOldId) {
+    return { ...state, profiles };
+  }
+  const migratedDefaults = state.defaultConsumerIds
+    .map(id => (id === oldId ? nextId : id))
+    .filter(Boolean);
+  const defaultConsumerIds = [...new Set(migratedDefaults)];
+  const botPolicies = state.botPolicies.map(row => (row.catalogDefaultConsumerId === oldId
+    ? { ...row, catalogDefaultConsumerId: nextId || null }
+    : row));
+  return {
+    ...state,
+    profiles,
+    defaultConsumerIds,
+    // 清空 id 会让默认角色随之消失；同上，不能留下 agents + 空 ids。
+    defaultMode: defaultConsumerIds.length > 0 ? state.defaultMode : 'listenOnly',
+    botPolicies,
+  };
+}
+
+/** 客户端预检：拦截格式错误、重复 ID、无效默认模式组合与待提交 bot 的悬空默认角色。 */
+export function validateCatalogDraft(
+  catalog: CatalogState,
+  messages: CatalogValidationMessages,
+): FieldErrorMap {
+  const localErrors: FieldErrorMap = {};
+  const idCounts = new Map<string, number>();
+  for (const profile of catalog.profiles) {
+    if (PROFILE_ID_RE.test(profile.id)) {
+      idCounts.set(profile.id, (idCounts.get(profile.id) ?? 0) + 1);
+    }
+  }
+  const validProfileIds = new Set(idCounts.keys());
+
+  catalog.profiles.forEach((profile, index) => {
+    if (!PROFILE_ID_RE.test(profile.id)) {
+      localErrors[`profiles[${index}].id`] = messages.idInvalid;
+    } else if ((idCounts.get(profile.id) ?? 0) > 1) {
+      localErrors[`profiles[${index}].id`] = messages.duplicateId(profile.id);
+    }
+    if ((profile.instructions ?? '').length > INSTRUCTIONS_MAX) {
+      localErrors[`profiles[${index}].instructions`] = messages.instructionsTooLong;
+    }
+  });
+
+  if (catalog.defaultMode === 'agents') {
+    if (catalog.defaultConsumerIds.length === 0) {
+      localErrors.defaultConsumerIds = messages.defaultConsumerRequired;
+    } else {
+      const missingId = catalog.defaultConsumerIds.find(id => !validProfileIds.has(id));
+      if (missingId) {
+        localErrors.defaultConsumerIds = messages.defaultConsumerMissing(missingId);
+      }
+    }
+  }
+
+  for (const row of catalog.botPolicies) {
+    if (rowBaseline(row) === row.baseline) continue;
+    if (row.catalogDefaultConsumerId && !validProfileIds.has(row.catalogDefaultConsumerId)) {
+      localErrors[`botOutputPolicies[${row.appId}].catalogDefaultConsumerId`] =
+        messages.botDefaultConsumerMissing(row.catalogDefaultConsumerId);
+    }
+  }
+
+  return localErrors;
+}
+
+function normalizeBotPolicyErrorPath(path: string, submittedBotAppIds: readonly string[]): string {
+  const match = /^botOutputPolicies\[(\d+)\](.*)$/.exec(path);
+  if (!match) return path;
+  const appId = submittedBotAppIds[Number(match[1])];
+  return appId ? `botOutputPolicies[${appId}]${match[2]}` : path;
+}
+
+function extractFieldErrors(
+  body: Record<string, unknown>,
+  submittedBotAppIds: readonly string[],
+): FieldErrorMap {
+  const map: FieldErrorMap = {};
+  if (!Array.isArray(body?.fieldErrors)) return map;
+  for (const err of body.fieldErrors) {
+    if (!err || typeof err !== 'object') continue;
+    const record = err as Record<string, unknown>;
+    if (typeof record.path === 'string' && record.path && typeof record.message === 'string' && record.message) {
+      map[normalizeBotPolicyErrorPath(record.path, submittedBotAppIds)] = record.message;
+    }
+  }
+  return map;
 }
 
 let uiKeySeq = 0;
@@ -225,12 +449,26 @@ export function VcConsumerProfilesSection(props: {
   const tr = useT();
   const locale = useDashboardLocale();
   const mountedRef = useRef(false);
+  const canWriteRef = useRef(props.canWrite);
+  canWriteRef.current = props.canWrite;
+  const onFeishuLoginQrRef = useRef(props.onFeishuLoginQr);
+  onFeishuLoginQrRef.current = props.onFeishuLoginQr;
+  /** 同步并发锁：React state 在同 tick 连点时尚未提交，用 ref 锁死单飞互斥。 */
+  const savingRef = useRef(false);
+  const loadingRef = useRef(false);
+  const preflightBusyRef = useRef<string | null>(null);
+  /** 统一目录请求代际号：load 与 save 共用同一单调代际，避免跨请求乱序覆写。 */
+  const catalogEpochRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const preflightAbortRef = useRef<AbortController | null>(null);
+
   const [catalog, setCatalog] = useState<CatalogState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState(false);
+  const [partialWriteWarning, setPartialWriteWarning] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<FieldErrorMap>({});
   const [savedTick, setSavedTick] = useState(false);
   const [selectedProfileKey, setSelectedProfileKey] = useState<string | null>(null);
@@ -245,39 +483,76 @@ export function VcConsumerProfilesSection(props: {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      catalogEpochRef.current += 1;
+      loadingRef.current = false;
+      savingRef.current = false;
+      preflightBusyRef.current = null;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      preflightAbortRef.current?.abort();
+      preflightAbortRef.current = null;
     };
   }, []);
 
-  /** 单调 load token：只有「最新一次 load」的响应才允许提交状态——重复点刷新时，
-   * 慢响应到达后被丢弃，不会覆盖新响应。 */
-  const loadSeqRef = useRef(0);
+  /** 未保存草稿离页防护：避免误关标签页或整页刷新丢失长文本角色提示词与多 bot 策略。 */
+  useEffect(() => {
+    if (!dirty || saving) return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      try {
+        event.returnValue = '';
+      } catch {
+        // 部分测试运行时或只读 Event 实例忽略 returnValue 赋值
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [dirty, saving]);
 
   const load = useCallback(async () => {
-    const token = ++loadSeqRef.current;
-    setDirty(false);
-    setConflict(false);
-    setFieldErrors({});
-    setSelectedProfileKey(null);
-    setSelectedTemplateId(null);
+    if (savingRef.current) return;
+    const epoch = ++catalogEpochRef.current;
+    loadAbortRef.current?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    loadAbortRef.current = controller;
+    loadingRef.current = true;
     setLoading(true);
     try {
-      const r = await fetch('/api/vc-meeting/consumer-profiles');
+      const r = await fetch(
+        '/api/vc-meeting/consumer-profiles',
+        controller ? { signal: controller.signal } : undefined,
+      );
       const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current || loadSeqRef.current !== token) return;
+      if (!mountedRef.current || catalogEpochRef.current !== epoch) return;
       if (!r.ok || body?.ok !== true) {
-        setCatalog(null);
         setLoadError(typeof body?.error === 'string' ? body.error : `HTTP ${r.status}`);
       } else {
-        setCatalog(catalogFromBody(body));
-        setLoadError(null);
-        setDirty(false);
+        const parsed = parseCatalogBody(body);
+        if (!parsed.ok) {
+          setLoadError(parsed.error);
+        } else {
+          setCatalog(parsed.catalog);
+          setLoadError(null);
+          setDirty(false);
+          setConflict(false);
+          setPartialWriteWarning(false);
+          setFieldErrors({});
+          setSelectedProfileKey(null);
+          setSelectedTemplateId(null);
+        }
       }
     } catch (e) {
-      if (!mountedRef.current || loadSeqRef.current !== token) return;
-      setCatalog(null);
+      if (!mountedRef.current || catalogEpochRef.current !== epoch) return;
       setLoadError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (mountedRef.current && loadSeqRef.current === token) setLoading(false);
+      if (catalogEpochRef.current === epoch) {
+        loadingRef.current = false;
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+        if (mountedRef.current) setLoading(false);
+      }
     }
   }, []);
 
@@ -300,23 +575,48 @@ export function VcConsumerProfilesSection(props: {
   }, [mutate]);
 
   const save = useCallback(async () => {
-    if (!catalog || saving || loading) return;
-    // 客户端预检仅拦截明显格式问题；权威校验在服务端（含 defaultConsumerIds 组合）。
-    const localErrors: FieldErrorMap = {};
-    catalog.profiles.forEach((profile, index) => {
-      if (!PROFILE_ID_RE.test(profile.id)) {
-        localErrors[`profiles[${index}].id`] = tr('settings.vcProfiles.idInvalid');
-      }
-      if ((profile.instructions ?? '').length > INSTRUCTIONS_MAX) {
-        localErrors[`profiles[${index}].instructions`] = tr('settings.vcProfiles.instructionsTooLong');
-      }
+    if (!canWriteRef.current || !catalog || savingRef.current || loadingRef.current) return;
+    // 客户端预检拦截格式、重复 ID、默认模式与待提交 bot 悬空引用；权威校验在服务端。
+    const localErrors = validateCatalogDraft(catalog, {
+      idInvalid: tr('settings.vcProfiles.idInvalid'),
+      duplicateId: (id: string) => (locale === 'en'
+        ? `Duplicate profile ID "${id}"`
+        : `预设 ID「${id}」重复`),
+      instructionsTooLong: tr('settings.vcProfiles.instructionsTooLong'),
+      defaultConsumerRequired: locale === 'en'
+        ? 'Select a default role or switch default behavior to Listen only.'
+        : '启用所选预设时请先指定一个默认角色，或将默认行为切回「仅监听」',
+      defaultConsumerMissing: (id: string) => (locale === 'en'
+        ? `Default role "${id}" does not exist in the current catalog.`
+        : `默认角色「${id}」不在当前预设列表中`),
+      botDefaultConsumerMissing: (id: string) => (locale === 'en'
+        ? `Selected default role "${id}" does not exist in the current catalog.`
+        : `所选默认角色「${id}」不在当前预设列表中`),
     });
     if (Object.keys(localErrors).length > 0) {
+      setPartialWriteWarning(false);
       setFieldErrors(localErrors);
       return;
     }
+
+    const submittedBotPolicies = catalog.botPolicies
+      .filter(row => rowBaseline(row) !== row.baseline)
+      .map(row => ({
+        appId: row.appId,
+        vcEnabled: row.vcEnabled,
+        inviterManagementEnabled: row.inviterManagementEnabled,
+        textOutputPolicy: row.textOutputPolicy,
+        voiceOutputPolicy: row.voiceOutputPolicy,
+        realtimeVoiceEnabled: row.realtimeVoiceEnabled,
+        catalogDefaultConsumerId: row.catalogDefaultConsumerId,
+      }));
+    const submittedBotAppIds = submittedBotPolicies.map(row => row.appId);
+
+    savingRef.current = true;
+    const epoch = ++catalogEpochRef.current;
     setSaving(true);
     setConflict(false);
+    setPartialWriteWarning(false);
     setFieldErrors({});
     try {
       const r = await fetch('/api/vc-meeting/consumer-profiles', {
@@ -327,51 +627,53 @@ export function VcConsumerProfilesSection(props: {
           defaultMode: catalog.defaultMode,
           defaultConsumerIds: catalog.defaultConsumerIds,
           profiles: catalog.profiles.map(toDto),
-          botOutputPolicies: catalog.botPolicies
-            .filter(row => rowBaseline(row) !== row.baseline)
-            .map(row => ({
-              appId: row.appId,
-              vcEnabled: row.vcEnabled,
-              inviterManagementEnabled: row.inviterManagementEnabled,
-              textOutputPolicy: row.textOutputPolicy,
-              voiceOutputPolicy: row.voiceOutputPolicy,
-              realtimeVoiceEnabled: row.realtimeVoiceEnabled,
-              catalogDefaultConsumerId: row.catalogDefaultConsumerId,
-            })),
+          botOutputPolicies: submittedBotPolicies,
         }),
       });
       const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || catalogEpochRef.current !== epoch) return;
       if (r.status === 409) {
         setConflict(true);
         return;
       }
       if (r.status === 422) {
-        const map: FieldErrorMap = {};
-        for (const err of Array.isArray(body?.fieldErrors) ? body.fieldErrors : []) {
-          if (typeof err?.path === 'string' && typeof err?.message === 'string') {
-            map[err.path] = err.message;
-          }
-        }
+        const map = extractFieldErrors(body as Record<string, unknown>, submittedBotAppIds);
         setFieldErrors(Object.keys(map).length > 0
           ? map
           : { profiles: tr('settings.vcProfiles.validationFailed') });
         return;
       }
       if (!r.ok || body?.ok !== true) {
-        setFieldErrors({ profiles: typeof body?.error === 'string' ? body.error : `HTTP ${r.status}` });
+        const map = extractFieldErrors(body as Record<string, unknown>, submittedBotAppIds);
+        const errorCode = typeof body?.error === 'string' && body.error ? body.error : `HTTP ${r.status}`;
+        if (r.status === 503 && errorCode === 'bot_policy_write_failed') {
+          setPartialWriteWarning(true);
+        }
+        setFieldErrors({ ...map, profiles: errorCode });
         return;
       }
-      setCatalog(catalogFromBody(body));
+      const parsed = parseCatalogBody(body);
+      if (!parsed.ok) {
+        setFieldErrors({ profiles: parsed.error });
+        return;
+      }
+      setCatalog(parsed.catalog);
+      setLoadError(null);
       setDirty(false);
+      setConflict(false);
+      setPartialWriteWarning(false);
+      setFieldErrors({});
       setSavedTick(true);
     } catch (e) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || catalogEpochRef.current !== epoch) return;
       setFieldErrors({ profiles: e instanceof Error ? e.message : String(e) });
     } finally {
-      if (mountedRef.current) setSaving(false);
+      if (catalogEpochRef.current === epoch) {
+        savingRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
     }
-  }, [catalog, loading, saving, tr]);
+  }, [catalog, locale, tr]);
 
   const updateBotPolicy = useCallback((
     appId: string,
@@ -392,7 +694,10 @@ export function VcConsumerProfilesSection(props: {
    *  刻意不在成功后 reload——preflight 写的是 bots.json，与预设草稿无关，reload 会
    *  把用户还没保存的策略编辑一起冲掉。 */
   const runPreflight = useCallback(async (appId: string) => {
-    if (preflightBusyAppId) return;
+    if (!canWriteRef.current || preflightBusyRef.current !== null) return;
+    preflightBusyRef.current = appId;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    preflightAbortRef.current = controller;
     setPreflightBusyAppId(appId);
     setPreflightResults(prev => ({ ...prev, [appId]: { ok: true, text: tr('settings.vcProfiles.botPolicies.preflightRunning') } }));
     try {
@@ -400,16 +705,17 @@ export function VcConsumerProfilesSection(props: {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ appId }),
+        ...(controller ? { signal: controller.signal } : {}),
       });
       const body = await r.json().catch(() => ({}));
       if (!mountedRef.current) return;
       if (r.ok && body?.ok === true) {
-        props.onFeishuLoginQr?.(null);
+        onFeishuLoginQrRef.current?.(null);
         setPreflightResults(prev => ({ ...prev, [appId]: { ok: true, text: tr('settings.vcProfiles.botPolicies.preflightOk') } }));
         return;
       }
-      if (typeof body?.feishuLoginQr === 'string' && body.feishuLoginQr) {
-        props.onFeishuLoginQr?.(body.feishuLoginQr);
+      if (body && typeof body === 'object' && 'feishuLoginQr' in body && body.feishuLoginQr !== undefined) {
+        onFeishuLoginQrRef.current?.(sanitizeFeishuLoginQr(body.feishuLoginQr));
       }
       setPreflightResults(prev => ({
         ...prev,
@@ -422,9 +728,11 @@ export function VcConsumerProfilesSection(props: {
         [appId]: { ok: false, text: e instanceof Error ? e.message : String(e) },
       }));
     } finally {
+      if (preflightAbortRef.current === controller) preflightAbortRef.current = null;
+      if (preflightBusyRef.current === appId) preflightBusyRef.current = null;
       if (mountedRef.current) setPreflightBusyAppId(null);
     }
-  }, [preflightBusyAppId, props, tr]);
+  }, [tr]);
 
   const presetOptions = useCallback((profile: DraftProfile) => {
     const presets: VcMeetingPermissionPreset[] = ['observe_only', 'meeting_text', 'meeting_voice', 'meeting_text_voice'];
@@ -458,10 +766,7 @@ export function VcConsumerProfilesSection(props: {
     const uiKey = nextUiKey();
     mutate(state => {
       const usedIds = new Set(state.profiles.map(profile => profile.id));
-      let id = template.suggestedProfileId;
-      for (let suffix = 2; usedIds.has(id); suffix += 1) {
-        id = `${template.suggestedProfileId.slice(0, 60)}-${suffix}`;
-      }
+      const id = buildTemplateProfileId(template.suggestedProfileId, usedIds);
       return {
         ...state,
         profiles: [...state.profiles, {
@@ -482,18 +787,7 @@ export function VcConsumerProfilesSection(props: {
   }, [locale, mutate]);
 
   const removeProfile = useCallback((uiKey: string) => {
-    mutate((state) => {
-      const defaultConsumerIds = state.defaultConsumerIds.filter(id =>
-        state.profiles.some(profile => profile.uiKey !== uiKey && profile.id === id));
-      return {
-        ...state,
-        profiles: state.profiles.filter(profile => profile.uiKey !== uiKey),
-        defaultConsumerIds,
-        // 删掉的正是那条默认角色时，必须一并退回「仅监听」：agents + 空 ids 是
-        // 服务端明确拒绝的组合，留着会让用户在保存时才吃到一个 422。
-        defaultMode: defaultConsumerIds.length > 0 ? state.defaultMode : 'listenOnly',
-      };
-    });
+    mutate(state => removeProfileFromCatalog(state, uiKey));
     setSelectedProfileKey(current => current === uiKey ? null : current);
   }, [mutate]);
 
@@ -511,6 +805,24 @@ export function VcConsumerProfilesSection(props: {
     });
   }, [catalog, botPolicyQuery]);
 
+  /** per-bot 默认角色下拉选项：过滤空 id 并按 id 去重，避免新建空白角色与「跟随全局默认」的 value="" 冲突。 */
+  const selectableDefaultProfiles = useMemo(() => {
+    if (!catalog) return [];
+    const seen = new Set<string>();
+    const items: DraftProfile[] = [];
+    for (const profile of catalog.profiles) {
+      if (!profile.id || seen.has(profile.id)) continue;
+      seen.add(profile.id);
+      items.push(profile);
+    }
+    return items;
+  }, [catalog]);
+
+  const selectableDefaultProfileIds = useMemo(
+    () => new Set(selectableDefaultProfiles.map(profile => profile.id)),
+    [selectableDefaultProfiles],
+  );
+
   const err = (path: string): string | undefined => fieldErrors[path];
   // 保存/加载期间冻结全部编辑控件：PUT 用提交时的闭包，成功响应会整份
   // setCatalog + 清 dirty——若允许 pending 窗口内继续编辑，这些修改会被
@@ -520,6 +832,65 @@ export function VcConsumerProfilesSection(props: {
   const selectedProfileIndex = catalog?.profiles.findIndex(profile => profile.uiKey === selectedProfileKey) ?? -1;
   const selectedProfile = selectedProfileIndex >= 0 ? catalog?.profiles[selectedProfileIndex] ?? null : null;
   const selectedTemplate = catalog?.templateCatalog.templates.find(template => template.templateId === selectedTemplateId) ?? null;
+
+  /** 汇总弹窗外不可见或按 bot 级校验错误，杜绝静默保存失败。 */
+  const summaryErrors = useMemo(() => {
+    const items: Array<{ key: string; label: string; message: string; profileUiKey?: string }> = [];
+    const botLabelByAppId = new Map((catalog?.botPolicies ?? []).map(row => [row.appId, row.label] as const));
+    for (const [path, message] of Object.entries(fieldErrors)) {
+      if (!message || path === 'profiles' || path === 'defaultConsumerIds' || path === 'defaultMode') continue;
+      const profileMatch = /^profiles\[(\d+)\](?:\.(.+))?$/.exec(path);
+      if (profileMatch) {
+        const idx = Number(profileMatch[1]);
+        if (idx === selectedProfileIndex) continue;
+        const profile = catalog?.profiles[idx];
+        const title = profile
+          ? (profile.label || profile.id || tr('settings.vcProfiles.untitled'))
+          : `profiles[${idx}]`;
+        items.push({
+          key: path,
+          label: title,
+          message,
+          ...(profile ? { profileUiKey: profile.uiKey } : {}),
+        });
+        continue;
+      }
+      const botMatch = /^botOutputPolicies\[([^\]]+)\](?:\.(.+))?$/.exec(path);
+      if (botMatch) {
+        const botKey = botMatch[1];
+        items.push({
+          key: path,
+          label: botLabelByAppId.get(botKey) ?? botKey,
+          message,
+        });
+        continue;
+      }
+      items.push({ key: path, label: path, message });
+    }
+    return items;
+  }, [catalog, fieldErrors, selectedProfileIndex, tr]);
+
+  const errorsForProfileIndex = (index: number): string[] => {
+    const prefix = `profiles[${index}]`;
+    const list: string[] = [];
+    for (const [path, message] of Object.entries(fieldErrors)) {
+      if (message && (path === prefix || path.startsWith(`${prefix}.`))) {
+        list.push(message);
+      }
+    }
+    return list;
+  };
+
+  const errorsForBotAppId = (appId: string): string[] => {
+    const prefix = `botOutputPolicies[${appId}]`;
+    const list: string[] = [];
+    for (const [path, message] of Object.entries(fieldErrors)) {
+      if (message && (path === prefix || path.startsWith(`${prefix}.`))) {
+        list.push(message);
+      }
+    }
+    return list;
+  };
 
   /** 默认角色是单选：一个 bot 进会后只跑一个角色（服务端也这么校验），
    *  再点一次已选中的那个即取消，回到「仅监听」。 */
@@ -545,17 +916,72 @@ export function VcConsumerProfilesSection(props: {
       <p className="hint vc-profiles-freeze">{tr('settings.vcProfiles.freezeNotice')}</p>
       {loading ? <p className="hint">{tr('settings.vcProfiles.loading')}</p> : null}
       {loadError ? (
-        <p className="hint-warn">{tr('settings.vcProfiles.loadFailed')}: {loadError}</p>
+        <p className="hint-warn">
+          {tr('settings.vcProfiles.loadFailed')}: {loadError}{' '}
+          <button
+            type="button"
+            className="vc-profiles-link vc-profiles-retry"
+            disabled={loading || saving}
+            onClick={() => void load()}
+          >
+            {tr('settings.vcProfiles.reload')}
+          </button>
+        </p>
       ) : null}
       {conflict ? (
         <p className="hint-warn">
           {tr('settings.vcProfiles.conflict')}{' '}
-          <button type="button" className="vc-profiles-link" onClick={() => void load()}>
+          <button
+            type="button"
+            className="vc-profiles-link"
+            disabled={loading || saving}
+            onClick={() => void load()}
+          >
+            {tr('settings.vcProfiles.reload')}
+          </button>
+        </p>
+      ) : null}
+      {partialWriteWarning ? (
+        <p className="hint-warn vc-profiles-partial-warn" role="alert">
+          {locale === 'en'
+            ? 'The shared catalog may have been saved, but some per-bot switches failed to write. Reload to inspect the latest saved state before retrying.'
+            : '共享预设目录可能已保存，但部分 Bot 开关写入失败；请先刷新拉取最新配置后再核对或重试。'}{' '}
+          <button
+            type="button"
+            className="vc-profiles-link vc-profiles-partial-reload"
+            disabled={loading || saving}
+            onClick={() => void load()}
+          >
             {tr('settings.vcProfiles.reload')}
           </button>
         </p>
       ) : null}
       {err('profiles') ? <p className="hint-warn">{err('profiles')}</p> : null}
+      {summaryErrors.length > 0 ? (
+        <div className="vc-profile-error-summary" role="alert">
+          <strong>{tr('settings.vcProfiles.validationFailed')}</strong>
+          <ul>
+            {summaryErrors.map(item => (
+              <li key={item.key}>
+                <span>{item.label}: {item.message}</span>
+                {item.profileUiKey ? (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="vc-profiles-link vc-profile-error-locate"
+                      disabled={loading || saving}
+                      onClick={() => setSelectedProfileKey(item.profileUiKey!)}
+                    >
+                      {tr('settings.vcProfiles.viewDetails')}
+                    </button>
+                  </>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {catalog ? (
         <>
           {!hasStructurallyEligibleAgent ? (
@@ -580,8 +1006,9 @@ export function VcConsumerProfilesSection(props: {
             </div>
             {catalog.profiles.length > 0 ? (
               <div className="vc-profile-card-grid">
-                {catalog.profiles.map(profile => {
+                {catalog.profiles.map((profile, profileIndex) => {
                   const isDefault = catalog.defaultMode === 'agents' && catalog.defaultConsumerIds.includes(profile.id);
+                  const cardErrors = errorsForProfileIndex(profileIndex);
                   return (
                     <article
                       key={profile.uiKey}
@@ -605,6 +1032,9 @@ export function VcConsumerProfilesSection(props: {
                         {profile.isNew ? <em>{tr('settings.vcProfiles.newBadge')}</em> : null}
                       </div>
                       <p>{(profile.instructions ?? '').trim() || tr('settings.vcProfiles.noInstructions')}</p>
+                      {cardErrors.length > 0 ? (
+                        <em className="vc-profile-err vc-profile-card-err">{cardErrors.join('；')}</em>
+                      ) : null}
                       <div className="vc-profile-summary-meta">
                         <span>{profile.responseMode === 'listener_thread' ? tr('settings.vcProfiles.responseListener') : tr('settings.vcProfiles.responseSilent')}</span>
                         <span>{tr(`settings.vcProfiles.preset.${profile.permissionPreset}`)}</span>
@@ -712,6 +1142,9 @@ export function VcConsumerProfilesSection(props: {
                   </select>
                 );
                 const preflight = preflightResults[row.appId];
+                const botRowErrors = errorsForBotAppId(row.appId);
+                const hasMissingBotDefault = Boolean(row.catalogDefaultConsumerId)
+                  && !selectableDefaultProfileIds.has(row.catalogDefaultConsumerId!);
                 return (
                   <div key={row.appId} className="vc-bot-policy-row">
                     <span className="vc-bot-policy-name" title={row.appId}>
@@ -731,6 +1164,9 @@ export function VcConsumerProfilesSection(props: {
                         <em className={preflight.ok ? 'vc-bot-policy-preflight' : 'vc-bot-policy-warn'}>
                           {preflight.text}
                         </em>
+                      ) : null}
+                      {botRowErrors.length > 0 ? (
+                        <em className="vc-profile-err vc-bot-policy-err">{botRowErrors.join('；')}</em>
                       ) : null}
                     </span>
                     <label className="vc-bot-policy-cell vc-bot-policy-enabled">
@@ -754,8 +1190,18 @@ export function VcConsumerProfilesSection(props: {
                         }}
                       >
                         <option value="">{tr('settings.vcProfiles.botPolicies.defaultProfileFollowGlobal')}</option>
-                        {catalog.profiles.map(profile => (
-                          <option key={profile.id} value={profile.id}>{profile.label || profile.id}</option>
+                        {hasMissingBotDefault ? (
+                          <option
+                            key={`missing:${row.catalogDefaultConsumerId}`}
+                            value={row.catalogDefaultConsumerId!}
+                          >
+                            {locale === 'en'
+                              ? `${row.catalogDefaultConsumerId} (missing)`
+                              : `${row.catalogDefaultConsumerId}（已失效）`}
+                          </option>
+                        ) : null}
+                        {selectableDefaultProfiles.map(profile => (
+                          <option key={profile.uiKey} value={profile.id}>{profile.label || profile.id}</option>
                         ))}
                       </select>
                     </label>
@@ -831,7 +1277,7 @@ export function VcConsumerProfilesSection(props: {
               <button
                 type="button"
                 className="vc-profiles-save"
-                disabled={!dirty || saving || conflict}
+                disabled={!dirty || saving || loading || conflict}
                 onClick={() => void save()}
               >
                 {saving ? tr('settings.vcProfiles.saving') : tr('settings.vcProfiles.save')}
@@ -851,20 +1297,7 @@ export function VcConsumerProfilesSection(props: {
               onClose={() => setSelectedProfileKey(null)}
               onUpdate={patch => updateProfile(selectedProfile.uiKey, patch)}
               onIdChange={(nextId) => {
-                const oldId = selectedProfile.id;
-                mutate((state) => {
-                  const defaultConsumerIds = state.defaultConsumerIds.map(id =>
-                    (id === oldId && oldId ? nextId : id)).filter(Boolean);
-                  return {
-                    ...state,
-                    profiles: state.profiles.map(candidate => candidate.uiKey === selectedProfile.uiKey
-                      ? { ...candidate, id: nextId }
-                      : candidate),
-                    defaultConsumerIds,
-                    // 清空 id 会让默认角色随之消失；同上，不能留下 agents + 空 ids。
-                    defaultMode: defaultConsumerIds.length > 0 ? state.defaultMode : 'listenOnly',
-                  };
-                });
+                mutate(state => renameProfileIdInCatalog(state, selectedProfile.uiKey, nextId));
               }}
               onRemove={() => removeProfile(selectedProfile.uiKey)}
             />
@@ -884,22 +1317,78 @@ export function VcConsumerProfilesSection(props: {
   );
 }
 
-function catalogFromBody(body: Record<string, unknown> & { [key: string]: any }): CatalogState {
-  const agentOptions: VcMeetingAgentOptionDto[] = Array.isArray(body.agentOptions) ? body.agentOptions : [];
+/** 防御式解析目录接口响应：强校验非空 revision 并过滤畸形数组元素，防止坏响应污染状态。 */
+export function parseCatalogBody(
+  body: unknown,
+): { ok: true; catalog: CatalogState } | { ok: false; error: string } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: 'invalid_catalog_response' };
+  }
+  const record = body as Record<string, unknown>;
+  if (typeof record.revision !== 'string' || !record.revision.trim()) {
+    return { ok: false, error: 'invalid_catalog_response: missing revision' };
+  }
+  const rawAgents = Array.isArray(record.agentOptions) ? record.agentOptions : [];
+  const agentOptions: VcMeetingAgentOptionDto[] = rawAgents.filter(
+    (item): item is VcMeetingAgentOptionDto =>
+      Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+      && typeof (item as Record<string, unknown>).appId === 'string'
+      && Boolean((item as Record<string, unknown>).appId),
+  );
+  const rawProfiles = Array.isArray(record.profiles) ? record.profiles : [];
+  const profiles: DraftProfile[] = [];
+  for (const item of rawProfiles) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const p = item as Record<string, unknown>;
+    if (typeof p.id !== 'string') continue;
+    const responseMode: VcMeetingConsumerProfileDto['responseMode'] =
+      p.responseMode === 'listener_thread' ? 'listener_thread' : 'silent';
+    const listenerPlacement = typeof p.listenerPlacement === 'string'
+      && VALID_LISTENER_PLACEMENTS.has(p.listenerPlacement as NonNullable<VcMeetingConsumerProfileDto['listenerPlacement']>)
+      ? (p.listenerPlacement as NonNullable<VcMeetingConsumerProfileDto['listenerPlacement']>)
+      : 'auto';
+    const permissionPreset = typeof p.permissionPreset === 'string'
+      && VALID_PERMISSION_PRESETS.has(p.permissionPreset as VcMeetingPermissionPreset)
+      ? (p.permissionPreset as VcMeetingPermissionPreset)
+      : 'observe_only';
+    const activityTypes = Array.isArray(p.activityTypes)
+      ? p.activityTypes.filter((v): v is string => typeof v === 'string')
+      : undefined;
+    profiles.push(toDraft({
+      id: p.id,
+      ...(typeof p.label === 'string' ? { label: p.label } : {}),
+      ...(typeof p.instructions === 'string' ? { instructions: p.instructions } : {}),
+      ...(activityTypes && activityTypes.length > 0 ? { activityTypes } : {}),
+      responseMode,
+      listenerPlacement,
+      permissionPreset,
+    }));
+  }
+  const defaultConsumerIds = Array.isArray(record.defaultConsumerIds)
+    ? record.defaultConsumerIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  const rawTemplates = record.templateCatalog;
+  const templateCatalog: VcMeetingConsumerProfileTemplateCatalog =
+    rawTemplates && typeof rawTemplates === 'object' && !Array.isArray(rawTemplates)
+    && (rawTemplates as Record<string, unknown>).schemaVersion === 1
+    && Array.isArray((rawTemplates as Record<string, unknown>).templates)
+      ? (rawTemplates as VcMeetingConsumerProfileTemplateCatalog)
+      : { schemaVersion: 1, templates: [] };
+
   return {
-    revision: body.revision,
-    catalogState: body.catalogState === 'explicit_empty' || body.catalogState === 'profiles'
-      ? body.catalogState
-      : 'uninitialized',
-    defaultMode: body.defaultMode === 'agents' ? 'agents' : 'listenOnly',
-    defaultConsumerIds: Array.isArray(body.defaultConsumerIds) ? body.defaultConsumerIds : [],
-    profiles: (Array.isArray(body.profiles) ? body.profiles : []).map(toDraft),
-    agentOptions,
-    botPolicies: toBotPolicyDrafts(agentOptions),
-    templateCatalog: body.templateCatalog?.schemaVersion === 1
-      && Array.isArray(body.templateCatalog.templates)
-      ? body.templateCatalog
-      : { schemaVersion: 1, templates: [] },
+    ok: true,
+    catalog: {
+      revision: record.revision.trim(),
+      catalogState: record.catalogState === 'explicit_empty' || record.catalogState === 'profiles'
+        ? record.catalogState
+        : 'uninitialized',
+      defaultMode: record.defaultMode === 'agents' ? 'agents' : 'listenOnly',
+      defaultConsumerIds,
+      profiles,
+      agentOptions,
+      botPolicies: toBotPolicyDrafts(agentOptions),
+      templateCatalog,
+    },
   };
 }
 
