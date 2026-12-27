@@ -504,6 +504,10 @@ export class PluginMcpGateway {
   private readonly diagnostics: McpGatewayDiagnostic[] = [];
   private connections: GatewayConnection[] = [];
   private initializePromise?: Promise<void>;
+  private closed = false;
+  private closePromise?: Promise<void>;
+  private downstreamsClosePromise?: Promise<void>;
+  private readonly inFlightDownstreamClosers = new Set<() => Promise<void>>();
   private toolRoutes = new Map<string, NamedRoute>();
   private promptRoutes = new Map<string, NamedRoute>();
   private resourceRoutes = new Map<string, ResourceRoute>();
@@ -574,23 +578,49 @@ export class PluginMcpGateway {
       },
     );
     this.registerHandlers();
-    this.server.oninitialized = () => { void this.ensureInitialized(); };
+    this.server.oninitialized = () => {
+      if (this.closed) return;
+      void this.ensureInitialized();
+    };
     this.server.onclose = () => { void this.closeDownstreams(); };
   }
 
   async connect(transport: Transport): Promise<void> {
+    if (this.closed) {
+      await transport.close().catch(() => undefined);
+      return;
+    }
     await this.server.connect(transport);
+    if (this.closed) {
+      await this.closeDownstreams();
+      await this.server.close().catch(() => undefined);
+    }
   }
 
   async close(): Promise<void> {
-    await this.closeDownstreams();
-    await this.server.close();
+    this.closed = true;
+    this.closePromise ??= (async () => {
+      await this.closeDownstreams();
+      await this.server.close().catch(() => undefined);
+    })();
+    await this.closePromise;
   }
 
-  private async closeDownstreams(): Promise<void> {
-    if (this.initializePromise) await this.initializePromise.catch(() => undefined);
-    await Promise.allSettled(this.connections.map(connection => connection.client.close()));
-    this.connections = [];
+  private closeDownstreams(): Promise<void> {
+    this.closed = true;
+    this.downstreamsClosePromise ??= (async () => {
+      const abortInFlight = () => Promise.allSettled(
+        [...this.inFlightDownstreamClosers].map(close => close()),
+      );
+      await abortInFlight();
+      if (this.initializePromise) await this.initializePromise.catch(() => undefined);
+      const active = this.connections.splice(0);
+      await Promise.allSettled([
+        ...active.map(connection => connection.client.close()),
+        abortInFlight(),
+      ]);
+    })();
+    return this.downstreamsClosePromise;
   }
 
   private persistDiagnostics(): void {
@@ -610,6 +640,7 @@ export class PluginMcpGateway {
   }
 
   private ensureInitialized(): Promise<void> {
+    if (this.closed) return Promise.resolve();
     if (!this.initializePromise) this.initializePromise = this.initializeDownstreams();
     return this.initializePromise;
   }
@@ -623,9 +654,15 @@ export class PluginMcpGateway {
   }
 
   private async initializeDownstreams(): Promise<void> {
+    if (this.closed) return;
     const { tasks: _tasks, ...clientCapabilities } = this.server.getClientCapabilities() ?? {};
     const settled = await Promise.all(this.descriptors.map(descriptor => this.connectDownstream(descriptor, clientCapabilities)));
-    this.connections = settled.filter((value): value is GatewayConnection => value !== null);
+    const connected = settled.filter((value): value is GatewayConnection => value !== null);
+    if (this.closed) {
+      await Promise.allSettled(connected.map(connection => connection.client.close()));
+      return;
+    }
+    this.connections = connected;
     this.persistDiagnostics();
   }
 
@@ -633,9 +670,11 @@ export class PluginMcpGateway {
     descriptor: GatewayDescriptor,
     clientCapabilities: ClientCapabilities,
   ): Promise<GatewayConnection | null> {
+    if (this.closed) return null;
     let transport: Transport;
     const isolated = requiresResultIsolation(this.resultEgressPolicy, descriptor.pluginId);
     let activeProtectedCapabilityId: string | undefined;
+    let protectedSecretChannel: Duplex | undefined;
     try {
       if (descriptor.server.transport === 'stdio') {
         const resolved = resolveStdioCommand(descriptor);
@@ -666,7 +705,6 @@ export class PluginMcpGateway {
           descriptor.pluginId,
           descriptor.server.protectedCapability,
         );
-        let protectedSecretChannel: Duplex | undefined;
         if (this.readOnly && !descriptor.readOnlyTools && (!protectedCapability
           || (protectedCapability.containmentProfile === PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE && !this.protectedEgressSocketPath))) {
           throw new Error('host protected MCP capability or egress guard unavailable');
@@ -679,6 +717,10 @@ export class PluginMcpGateway {
             // restricted gateways reject this protected connection below.
           }
         }
+        if (this.closed) {
+          protectedSecretChannel?.destroy();
+          return null;
+        }
         if (this.readOnly && !descriptor.readOnlyTools && !protectedSecretChannel) {
           throw new Error('host protected MCP secret channel unavailable');
         }
@@ -690,7 +732,7 @@ export class PluginMcpGateway {
                 ...parameters.env,
                 [PROTECTED_MCP_SECRET_FD_ENV]: String(PROTECTED_MCP_CHILD_SECRET_FD),
               },
-              requestSecretChannel: async () => protectedSecretChannel,
+              requestSecretChannel: async () => protectedSecretChannel!,
             });
         } else {
           transport = new StdioClientTransport(parameters);
@@ -704,6 +746,11 @@ export class PluginMcpGateway {
             headers: this.httpHeaders(init?.headers, staticHeaders),
           }),
         });
+      }
+
+      if (this.closed) {
+        protectedSecretChannel?.destroy();
+        return null;
       }
 
       const client = new Client(
@@ -744,7 +791,31 @@ export class PluginMcpGateway {
           await this.server.sendResourceListChanged();
         });
       }
-      await client.connect(transport, { timeout: DOWNSTREAM_INITIALIZE_TIMEOUT_MS });
+      let inFlightClose: Promise<void> | undefined;
+      const closeInFlight = (): Promise<void> => {
+        inFlightClose ??= (async () => {
+          await client.close().catch(() => undefined);
+          await transport.close().catch(() => undefined);
+        })();
+        return inFlightClose;
+      };
+      this.inFlightDownstreamClosers.add(closeInFlight);
+      try {
+        if (this.closed) {
+          protectedSecretChannel?.destroy();
+          return null;
+        }
+        await client.connect(transport, { timeout: DOWNSTREAM_INITIALIZE_TIMEOUT_MS });
+      } catch (connectErr) {
+        await closeInFlight();
+        throw connectErr;
+      } finally {
+        this.inFlightDownstreamClosers.delete(closeInFlight);
+      }
+      if (this.closed) {
+        await closeInFlight();
+        return null;
+      }
       const connection: GatewayConnection = {
         ...descriptor,
         client,
@@ -761,6 +832,8 @@ export class PluginMcpGateway {
       });
       return connection;
     } catch (err) {
+      protectedSecretChannel?.destroy();
+      if (this.closed) return null;
       this.diagnostics.push({
         pluginId: descriptor.pluginId,
         serverName: descriptor.server.name,

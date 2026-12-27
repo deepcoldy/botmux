@@ -59,6 +59,11 @@ function rotateGatewayAuthToken(socketPath: string): string {
   return token;
 }
 
+function isExpectedSocketDisconnectError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EPIPE' || code === 'ECONNRESET' || code === 'ERR_STREAM_DESTROYED';
+}
+
 /**
  * Serve a session's credential-bearing Gateway in the trusted worker process.
  * The CLI receives only a Unix socket capability and never reads the runtime
@@ -102,20 +107,64 @@ export async function startSessionMcpGatewayHost(opts: {
 
   const sockets = new Set<Socket>();
   const connectionClosers = new Set<() => Promise<void>>();
+  const pendingConnections = new Set<Promise<void>>();
   let closing: Promise<void> | undefined;
   const reportError = (error: unknown): void => {
     opts.onError?.(error instanceof Error ? error : new Error(String(error)));
   };
 
   const server: NetServer = createServer((socket) => {
+    // Attach a persistent error handler immediately on accept so EPIPE/ECONNRESET
+    // after handshake cleanup, before StdioServerTransport.start(), or after
+    // transport.close() never becomes an uncaught worker crash.
+    socket.on('error', (error) => {
+      if (!closing && !isExpectedSocketDisconnectError(error)) {
+        reportError(error);
+      }
+      socket.destroy();
+    });
+    if (closing) {
+      socket.destroy();
+      return;
+    }
+
     sockets.add(socket);
     socket.setNoDelay(true);
+
+    let gateway: InstanceType<typeof PluginMcpGateway> | undefined;
+    let gatewayClose: Promise<void> | undefined;
+    let connectionClosed = false;
+
+    const closeGateway = (): Promise<void> => {
+      connectionClosed = true;
+      if (!gateway) return Promise.resolve();
+      gatewayClose ??= gateway.close()
+        .catch(reportError)
+        .finally(() => connectionClosers.delete(closeConnection));
+      return gatewayClose;
+    };
+
+    const closeConnection = (): Promise<void> => {
+      connectionClosed = true;
+      socket.destroy();
+      return closeGateway();
+    };
+
+    connectionClosers.add(closeConnection);
     socket.once('close', () => {
       sockets.delete(socket);
+      void closeGateway().finally(() => {
+        if (!gateway) connectionClosers.delete(closeConnection);
+      });
     });
-    void (async () => {
+
+    const setup = (async () => {
       if (!await acceptMcpGatewayHandshake(socket, authToken)) return;
-      const gateway = new PluginMcpGateway(undefined, {
+      if (closing || connectionClosed || socket.destroyed) {
+        socket.destroy();
+        return;
+      }
+      const createdGateway = new PluginMcpGateway(undefined, {
         ...process.env,
         SESSION_DATA_DIR: opts.dataDir,
         BOTMUX_SESSION_ID: opts.sessionId,
@@ -136,21 +185,30 @@ export async function startSessionMcpGatewayHost(opts: {
         readOnly: opts.readOnly,
         substituteSessionRead: opts.substituteSessionRead,
       });
-      let gatewayClose: Promise<void> | undefined;
-      const closeGateway = (): Promise<void> => {
-        gatewayClose ??= gateway.close()
-          .catch(reportError)
-          .finally(() => connectionClosers.delete(closeGateway));
-        return gatewayClose;
-      };
-      connectionClosers.add(closeGateway);
-      socket.once('close', () => { void closeGateway(); });
-      await gateway.connect(new StdioServerTransport(socket, socket));
+      gateway = createdGateway;
+      if (closing || connectionClosed || socket.destroyed) {
+        socket.destroy();
+        await closeGateway();
+        return;
+      }
+      await createdGateway.connect(new StdioServerTransport(socket, socket));
+      if (closing || connectionClosed || socket.destroyed) {
+        socket.destroy();
+        await closeGateway();
+        return;
+      }
       socket.resume();
-    })().catch((error) => {
-      reportError(error);
+    })().catch(async (error) => {
+      if (!closing && !connectionClosed) reportError(error);
       socket.destroy();
+      await closeGateway();
+    }).finally(() => {
+      pendingConnections.delete(setup);
+      if (socket.destroyed && !gateway) {
+        connectionClosers.delete(closeConnection);
+      }
     });
+    pendingConnections.add(setup);
   });
   await new Promise<void>((resolve, reject) => {
     const onInitialError = (error: Error) => {
@@ -205,6 +263,8 @@ export async function startSessionMcpGatewayHost(opts: {
           }
           server.close(() => resolve());
         });
+        for (const close of [...connectionClosers]) void close();
+        await Promise.allSettled([...pendingConnections]);
         await Promise.allSettled([...connectionClosers].map(close => close()));
         await serverClosed;
       })();

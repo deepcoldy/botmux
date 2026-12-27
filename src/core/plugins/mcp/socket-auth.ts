@@ -23,6 +23,9 @@ export function readMcpGatewayAuthToken(socketPath: string): string {
 }
 
 function readSocketLine(socket: Socket): Promise<string> {
+  if (socket.destroyed) {
+    return Promise.reject(new Error('Gateway connection closed during authentication'));
+  }
   return new Promise((resolve, reject) => {
     let buffer = Buffer.alloc(0);
     let timer: NodeJS.Timeout | undefined;
@@ -73,18 +76,33 @@ function tokenMatches(presented: string, expected: string): boolean {
     && timingSafeEqual(presentedBytes, expectedBytes);
 }
 
+function ensureSocketErrorGuard(socket: Socket): void {
+  if (socket.listenerCount('error') === 0) {
+    socket.on('error', () => { socket.destroy(); });
+  }
+}
+
 /** Authenticate a newly accepted worker-side socket before MCP sees any bytes. */
 export async function acceptMcpGatewayHandshake(socket: Socket, expectedToken: string): Promise<boolean> {
   try {
     const line = await readSocketLine(socket);
+    if (socket.destroyed || !socket.writable) {
+      socket.destroy();
+      return false;
+    }
     const presentedToken = line.startsWith(MCP_GATEWAY_HANDSHAKE_PREFIX)
       ? line.slice(MCP_GATEWAY_HANDSHAKE_PREFIX.length)
       : '';
+    // readSocketLine() detached its temporary error listener; keep an error
+    // handler attached before writing back so an immediate peer RST / EPIPE
+    // never surfaces as an uncaught EventEmitter error.
+    ensureSocketErrorGuard(socket);
     if (!tokenMatches(presentedToken, expectedToken)) {
       socket.end(`${MCP_GATEWAY_HANDSHAKE_ERROR}\n`);
       return false;
     }
     socket.write(`${MCP_GATEWAY_HANDSHAKE_OK}\n`);
+    if (socket.destroyed) return false;
     return true;
   } catch {
     socket.destroy();
@@ -94,8 +112,15 @@ export async function acceptMcpGatewayHandshake(socket: Socket, expectedToken: s
 
 /** Authenticate the CLI-side relay before piping untrusted MCP stdio. */
 export async function sendMcpGatewayHandshake(socket: Socket, token: string): Promise<void> {
-  socket.write(`${MCP_GATEWAY_HANDSHAKE_PREFIX}${token}\n`);
-  const response = await readSocketLine(socket);
+  const responsePromise = readSocketLine(socket);
+  try {
+    socket.write(`${MCP_GATEWAY_HANDSHAKE_PREFIX}${token}\n`);
+  } catch (error) {
+    socket.destroy(error instanceof Error ? error : new Error(String(error)));
+    await responsePromise.catch(() => undefined);
+    throw error;
+  }
+  const response = await responsePromise;
   if (response !== MCP_GATEWAY_HANDSHAKE_OK) {
     throw new Error('Botmux MCP Gateway authentication failed');
   }
