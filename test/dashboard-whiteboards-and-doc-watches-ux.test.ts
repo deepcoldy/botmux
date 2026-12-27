@@ -434,12 +434,12 @@ describe('doc-watches helpers & UX', () => {
       expect(fullText).toContain('Baseline pending');
       expect(fullText).toContain('Attention only (2)');
 
-      // Toggle "Only attention"
+      // Toggle "Only attention" (error rows are pinned ahead of warn rows)
       const attentionBtn = renderer!.root.findByProps({ 'data-dw-attention-toggle': true });
       await act(async () => { attentionBtn.props.onClick(); });
       expect(
         renderer!.root.findAll(n => n.type === 'div' && Boolean(n.props['data-doc-watch'])).map(n => n.props['data-doc-watch']),
-      ).toEqual(['doc_warn_00000003', 'doc_err_000000002']);
+      ).toEqual(['doc_err_000000002', 'doc_warn_00000003']);
 
       // Narrow further with search
       const searchInput = renderer!.root.findByProps({ 'data-dw-search': true });

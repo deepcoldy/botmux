@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { copyText } from './clipboard.js';
 import { DropdownMenu, LoadingState, OverflowText, RefreshIconButton } from './dashboard-components.js';
 import { confirm } from './confirm-modal.js';
+import type { DashboardLocale } from './i18n.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useDashboardLocale, useT } from './react-hooks.js';
 import { toast } from './toast.js';
+import {
+  docWatchDiagnosticCopy,
+  isAttentionDocWatch,
+  resolveDocWatchDiagnosticText,
+  sortDocWatchesForDisplay,
+} from './doc-watches-helpers.js';
 import {
   createDocWatch,
   deleteDocWatch,
   docWatchUrl,
   filterDocWatches,
   buildWatchModeOptions,
-  isAttentionDocWatch,
   isPollingMode,
   loadDocWatchResults,
   outcomeMeta,
@@ -52,15 +59,21 @@ function OutcomeBadge(props: { row: DocWatchRow; tr: DocWatchTranslator }) {
   );
 }
 
+const COPY_FEEDBACK_MS = 1800;
+
 function WatchCard(props: {
   row: DocWatchRow;
   botName: string;
   busy: boolean;
+  locale: DashboardLocale;
   tr: DocWatchTranslator;
   onMode: (mode: DocWatchMode) => void;
   onDelete: () => void;
 }) {
-  const { row, tr } = props;
+  const { row, tr, locale } = props;
+  const [copied, setCopied] = useState(false);
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 每行按自己的 owner / managedBy 能力禁用不可用模式（后端 PUT 同步硬拒）。
   const modeOptions = buildWatchModeOptions(tr, row);
   const href = docWatchUrl(row);
@@ -70,8 +83,66 @@ function WatchCard(props: {
     by: row.autoCreatedBy ? tr('docWatches.autoCreatedBy', { user: row.autoCreatedBy }) : '',
     at: row.autoCreatedAt ? tr('docWatches.autoCreatedAt', { time: relTime(row.autoCreatedAt, tr) }) : '',
   });
+  const meta = outcomeMeta(row.lastOutcome, tr);
+  const attention = isAttentionDocWatch(row);
+  const diagnosticText = resolveDocWatchDiagnosticText(row, meta.hint);
+  const hasRawError = Boolean(row.lastError?.trim());
+  const isErrorTone = meta.kind === 'error' || hasRawError;
+  const copyStrings = docWatchDiagnosticCopy(locale);
+
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current === null) return;
+    const cancel = typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+      ? window.clearTimeout.bind(window)
+      : clearTimeout;
+    cancel(copyTimerRef.current);
+    copyTimerRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearCopyTimer();
+    };
+  }, [clearCopyTimer]);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [diagnosticText]);
+
+  async function handleCopyDiagnostic(anchor: HTMLButtonElement | null): Promise<void> {
+    if (!diagnosticText) return;
+    const ok = await copyText(diagnosticText, copyStrings.copyPrompt, anchor);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      toast(copyStrings.copyFailed, { kind: 'error' });
+      return;
+    }
+    setCopied(true);
+    clearCopyTimer();
+    const schedule = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout.bind(window)
+      : setTimeout;
+    copyTimerRef.current = schedule(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setCopied(false);
+    }, COPY_FEEDBACK_MS);
+  }
+
   return (
-    <div className="dw-card" data-doc-watch={row.fileToken}>
+    <div
+      className="dw-card"
+      data-doc-watch={row.fileToken}
+      data-dw-attention={attention ? 'true' : undefined}
+      style={attention
+        ? {
+            borderColor: isErrorTone
+              ? 'color-mix(in srgb, var(--danger) 34%, var(--border-soft))'
+              : 'color-mix(in srgb, var(--warning) 34%, var(--border-soft))',
+          }
+        : undefined}
+    >
       <div className="dw-card-head">
         <span className="dw-title">
           {href
@@ -132,7 +203,74 @@ function WatchCard(props: {
         ) : null}
       </div>
 
-      {row.lastError ? <p className="dw-error" title={row.lastError}>{row.lastError}</p> : null}
+      {diagnosticText ? (
+        <div
+          className="dw-diagnostic"
+          data-dw-diagnostic
+          role={isErrorTone ? 'alert' : 'status'}
+          aria-label={copyStrings.diagnosticLabel}
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: '10px',
+            padding: '8px 10px',
+            borderRadius: 'var(--radius-md, 8px)',
+            border: isErrorTone
+              ? '1px solid color-mix(in srgb, var(--danger) 28%, var(--border-soft))'
+              : '1px solid color-mix(in srgb, var(--warning) 30%, var(--border-soft))',
+            background: isErrorTone
+              ? 'color-mix(in srgb, var(--danger) 6%, var(--surface))'
+              : 'color-mix(in srgb, var(--warning) 7%, var(--surface))',
+            minWidth: 0,
+          }}
+        >
+          <p
+            className="dw-error"
+            data-dw-diagnostic-text
+            title={diagnosticText}
+            style={{
+              margin: 0,
+              flex: '1 1 auto',
+              minWidth: 0,
+              overflow: 'visible',
+              textOverflow: 'clip',
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
+              lineHeight: 'var(--lh-body, 1.55)',
+              color: isErrorTone ? 'var(--danger)' : 'var(--warning)',
+              fontFamily: hasRawError ? 'var(--font-mono)' : 'inherit',
+              fontSize: 'var(--fs-12)',
+              userSelect: 'text',
+            }}
+          >
+            {diagnosticText}
+          </p>
+          <button
+            type="button"
+            data-dw-copy-error
+            aria-label={copied ? copyStrings.copied : copyStrings.copyError}
+            onClick={ev => { void handleCopyDiagnostic(ev.currentTarget ?? null); }}
+            style={{
+              flex: '0 0 auto',
+              padding: '3px 8px',
+              borderRadius: 'var(--radius-sm, 6px)',
+              border: copied
+                ? '1px solid color-mix(in srgb, var(--success) 40%, var(--border-soft))'
+                : '1px solid var(--border-soft)',
+              background: 'var(--surface)',
+              color: copied ? 'var(--success)' : 'var(--fg-2)',
+              fontSize: 'var(--fs-11)',
+              lineHeight: 1.4,
+              whiteSpace: 'nowrap',
+              cursor: 'pointer',
+            }}
+          >
+            {copied ? copyStrings.copied : copyStrings.copyError}
+          </button>
+        </div>
+      ) : null}
 
       <div className="dw-actions">
         <DropdownMenu<DocWatchMode>
@@ -312,10 +450,16 @@ export function DocWatchesPage() {
     ...(results ?? []).map(b => ({ value: b.larkAppId, label: b.botName || b.larkAppId })),
   ], [results, tr, locale]);
 
-  const filtered = useMemo(
-    () => filterDocWatches(flat, { query: searchQuery, botId: botFilter, onlyAttention }, botName, tr),
-    [flat, searchQuery, botFilter, onlyAttention, botName, tr, locale],
-  );
+  const filtered = useMemo(() => {
+    const matched = filterDocWatches(
+      flat,
+      { query: searchQuery, botId: botFilter, onlyAttention: false },
+      botName,
+      tr,
+    );
+    const visible = onlyAttention ? matched.filter(isAttentionDocWatch) : matched;
+    return sortDocWatchesForDisplay(visible);
+  }, [flat, searchQuery, botFilter, onlyAttention, botName, tr, locale]);
 
   const hasActiveFilter = searchQuery.trim().length > 0 || botFilter !== FILTER_ALL || onlyAttention;
 
@@ -524,6 +668,7 @@ export function DocWatchesPage() {
                 row={row}
                 botName={botName(row.larkAppId ?? '')}
                 busy={loading || !!error || busyToken === row.fileToken}
+                locale={locale}
                 tr={tr}
                 onMode={mode => { void changeMode(row, mode); }}
                 onDelete={() => { void removeWatch(row); }}
