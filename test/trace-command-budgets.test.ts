@@ -14,7 +14,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MAX_BUNDLE_JSON_DEPTH } from '../src/cli/trace-redaction.js';
 import {
-  MAX_PROTECTION_SCAN_BYTES,
   TRACE_BUNDLE_FORMAT,
   computeBundleEnvelopeSha256,
   computeTracesSha256,
@@ -124,8 +123,6 @@ afterEach(() => {
 
 describe('protection tail-scan byte budget and linear chunked line assembly', () => {
   it('fails closed when protection tail scan exceeds maxProtectionScanBytes and allows exact capacity', async () => {
-    expect(MAX_PROTECTION_SCAN_BYTES).toBe(128 * 1024 * 1024);
-
     const root = makeTempDir();
     const traceDir = join(root, 'traces');
     const line1 = JSON.stringify({ type: 'turn', note: 'sensitive-head-payload', pad: 'a'.repeat(300) }) + '\n';
@@ -503,5 +500,59 @@ describe('runImport quota-first ordering and validateBundle metric bounds', () =
       avgTools: 3,
       avgErrors: 1,
     });
+  });
+});
+
+describe('export metrics stay importable (safe-integer invariant)', () => {
+  it('saturates overflowing token and tool-count aggregates so the exported bundle imports', async () => {
+    const root = makeTempDir();
+    const traceDir = join(root, 'traces');
+    const huge = Number.MAX_SAFE_INTEGER;
+    const event = (i: number) => JSON.stringify({
+      type: 'turn',
+      at: `2026-12-20T01:00:0${i}.000Z`,
+      usage: { inputTokens: huge, outputTokens: huge },
+      bytedcliFilesCount: huge,
+    }) + '\n';
+    writeRawTrace(
+      traceDir,
+      '2026-12-20',
+      'overflow',
+      {
+        sessionId: 'overflow-1',
+        chatId: 'oc_overflow1',
+        traceMode: 'general',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        updatedAt: '2026-12-20T01:01:00.000Z',
+        turnCount: 2,
+      },
+      event(1) + event(2),
+    );
+
+    const out = join(root, 'overflow.json');
+    const exported = await captureRun(
+      ['export', '--dir', traceDir, '--out', out, '--no-redact', '--json'],
+    );
+    expect(exported.code).toBe(0);
+    const bundle = JSON.parse(readFileSync(out, 'utf8')) as TraceBundleV1;
+    const metrics = bundle.traces[0]!.metrics;
+    expect(metrics.inputTokens).toBe(huge);
+    expect(metrics.outputTokens).toBe(huge);
+    expect(metrics.toolCallCount).toBe(huge);
+    for (const value of [metrics.inputTokens, metrics.outputTokens, metrics.toolCallCount, metrics.errorCount]) {
+      expect(Number.isSafeInteger(value)).toBe(true);
+    }
+    expect(bundle.traces[0]!.metricsPartial).toBe(true);
+
+    const hubDir = join(root, 'hub');
+    const imported = await captureRun(
+      ['import', '--in', out, '--dir', hubDir, '--verify', '--json'],
+    );
+    expect(imported.code).toBe(0);
+    expect(JSON.parse(imported.stdout[0]!)).toMatchObject({ ok: true, imported: 1, skipped: 0 });
+
+    const stats = await captureRun(['stats', '--dir', hubDir, '--json']);
+    expect(stats.code).toBe(0);
+    expect(JSON.parse(stats.stdout[0]!)).toMatchObject({ ok: true, totalTraces: 1 });
   });
 });

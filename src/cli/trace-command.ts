@@ -1563,17 +1563,25 @@ function loadRawTrace(
   const inputTokens = eventScan.inputTokens ?? summaryTokens.input ?? metaTokens.input;
   const outputTokens = eventScan.outputTokens ?? summaryTokens.output ?? metaTokens.output;
 
+  // The import validator requires non-negative safe integers, so exported
+  // aggregates (per-event token sums, attacker-controlled count fields, and
+  // timestamp spans) must be canonicalized to the same invariant. Saturating at
+  // MAX_SAFE_INTEGER is the explicit partial-metrics semantics: callers see the
+  // cap via metricsPartial instead of an unrepresentable value.
+  const metricSources = [eventScan.toolCallCount, eventScan.errorCount, durationMs, inputTokens, outputTokens];
+  const metricOverflow = metricSources.some(value => typeof value === 'number' && !isNonNegSafeInt(value));
+  const metricsPartial = eventScan.metricsPartial || metricOverflow;
   const metrics: TraceMetrics = {
-    toolCallCount: eventScan.toolCallCount,
-    errorCount: eventScan.errorCount,
-    ...(durationMs !== undefined ? { durationMs } : {}),
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    toolCallCount: saturateNonNegSafeInt(eventScan.toolCallCount),
+    errorCount: saturateNonNegSafeInt(eventScan.errorCount),
+    ...(durationMs !== undefined ? { durationMs: saturateNonNegSafeInt(durationMs) } : {}),
+    ...(inputTokens !== undefined ? { inputTokens: saturateNonNegSafeInt(inputTokens) } : {}),
+    ...(outputTokens !== undefined ? { outputTokens: saturateNonNegSafeInt(outputTokens) } : {}),
   };
 
   const scanFlags = {
     ...(eventScan.eventsTruncated ? { eventsTruncated: true } : {}),
-    ...(eventScan.metricsPartial ? { metricsPartial: true } : {}),
+    ...(metricsPartial ? { metricsPartial: true } : {}),
     ...(eventScan.invalidEventCount > 0 ? { invalidEventCount: eventScan.invalidEventCount } : {}),
     ...(eventScan.scanLimitReached ? { scanLimitReached: true } : {}),
   };
@@ -1661,7 +1669,7 @@ function loadRawTrace(
     summary,
     events,
     ...(eventsTruncated ? { eventsTruncated: true } : {}),
-    ...(eventScan.metricsPartial ? { metricsPartial: true } : {}),
+    ...(metricsPartial ? { metricsPartial: true } : {}),
     ...(eventScan.invalidEventCount > 0 ? { invalidEventCount: eventScan.invalidEventCount } : {}),
     ...(eventScan.scanLimitReached ? { scanLimitReached: true } : {}),
     metrics,
@@ -1755,6 +1763,16 @@ function isTarGzPath(filePath: string): boolean {
 
 function isNonNegSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+// Canonicalizes an aggregated metric to the same non-negative safe-integer
+// invariant validateBundle enforces on import. Non-finite or oversized sums
+// saturate at MAX_SAFE_INTEGER rather than producing a bundle the importer
+// rejects; callers detect saturation via the overflow flag and mark partial.
+function saturateNonNegSafeInt(value: number): number {
+  if (!Number.isFinite(value) || value >= Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER;
+  if (value < 0) return 0;
+  return Math.floor(value);
 }
 
 function isSafeTraceId(value: unknown): value is string {
