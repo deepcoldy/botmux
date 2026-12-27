@@ -15,8 +15,9 @@ import { botAvatarHtml } from './ui.js';
 import { buildGroupLabelMap, formatDisambiguatedGroupLabel, resolveGroupLabelParts } from './group-disambiguation.js';
 import { renderGroupLabel } from './group-label.js';
 import {
-  loadGroups, loadGroupMemberDisplays, loadMessageListenerRunPreviewStatus, MAX_MESSAGE_LISTENER_PROMPT_BYTES, previewMessageListener,
-  runMessageListenerPreview, type DashboardBot, type GroupInfo, type MessageListenerData,
+  DEFAULT_MESSAGE_LISTENER_PREVIEW_LIMIT, loadGroups, loadGroupMemberDisplays, loadMessageListenerRunPreviewStatus,
+  MAX_MESSAGE_LISTENER_PROMPT_BYTES, normalizeListenerPreviewLimit, previewMessageListener, runMessageListenerPreview,
+  type DashboardBot, type GroupInfo, type MessageListenerData,
 } from './roles.js';
 import type { GroupMemberDisplay, MessageListenerRunPreviewResult } from './roles.js';
 
@@ -24,17 +25,106 @@ type Translator = ReturnType<typeof useT>;
 type GroupMode = 'inherit' | 'disabled' | 'custom';
 type ListenerGroup = { chatId: string; name?: string; mode: GroupMode; listener: MessageListenerData | null };
 
-async function api(path: string, init?: RequestInit): Promise<any> {
+export const MAX_RUN_POLL_ATTEMPTS = 60;
+const RUN_POLL_INTERVAL_MS = 1500;
+
+export function isAbortError(error: unknown): boolean {
+  return !!error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError';
+}
+
+export async function parseApiResponse(
+  response: Pick<Response, 'ok' | 'status' | 'json'>,
+  options: { allowEmpty?: boolean } = {},
+): Promise<Record<string, any>> {
+  if (response.ok && options.allowEmpty && response.status === 204) {
+    return {};
+  }
+  let parsed: unknown;
+  let jsonFailed = false;
+  try {
+    parsed = await response.json();
+  } catch {
+    jsonFailed = true;
+  }
+  const isObject = !jsonFailed && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  if (!response.ok) {
+    const errorMessage = isObject
+      && typeof (parsed as { error?: unknown }).error === 'string'
+      && (parsed as { error: string }).error.trim()
+      ? (parsed as { error: string }).error
+      : `HTTP ${response.status}`;
+    throw new Error(errorMessage);
+  }
+  if (!isObject) {
+    throw new Error('invalid_response');
+  }
+  const record = parsed as Record<string, any>;
+  if (record.ok === false) {
+    const errorMessage = typeof record.error === 'string' && record.error.trim()
+      ? record.error
+      : 'invalid_response';
+    throw new Error(errorMessage);
+  }
+  return record;
+}
+
+async function api(
+  path: string,
+  init?: RequestInit,
+  options?: { allowEmpty?: boolean },
+): Promise<Record<string, any>> {
   const response = await fetch(path, init);
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-  return body;
+  return parseApiResponse(response, options);
+}
+
+export function clampPreviewLimit(limit: number): number {
+  return normalizeListenerPreviewLimit(limit);
+}
+
+export interface ConfirmContextSnapshot {
+  contextGeneration: number;
+  botId: string;
+  chatId?: string;
+  previewGeneration?: number;
+  draftKey?: string;
+}
+
+export function shouldProceedAfterConfirm(
+  before: ConfirmContextSnapshot,
+  after: ConfirmContextSnapshot,
+): boolean {
+  if (before.contextGeneration !== after.contextGeneration) return false;
+  if (before.botId !== after.botId) return false;
+  if (before.chatId !== undefined && before.chatId !== after.chatId) return false;
+  if (before.previewGeneration !== undefined && before.previewGeneration !== after.previewGeneration) return false;
+  if (before.draftKey !== undefined && before.draftKey !== after.draftKey) return false;
+  return true;
+}
+
+export function shouldApplyChatMutation(
+  expectedContextGen: number,
+  currentContextGen: number,
+  expectedChatGen: number,
+  currentChatGen: number | undefined,
+): boolean {
+  return expectedContextGen === currentContextGen && currentChatGen === expectedChatGen;
+}
+
+function scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+  const host = typeof window !== 'undefined' ? window : globalThis;
+  return host.setTimeout(fn, ms);
+}
+
+function clearTimer(id: ReturnType<typeof setTimeout>): void {
+  const host = typeof window !== 'undefined' ? window : globalThis;
+  host.clearTimeout(id);
 }
 
 type EditorScope = 'global' | 'group';
-// A save result belongs to the editor that produced it; with both editors kept
-// mounted behind tabs, it must not also surface in the other one.
-type PageFlash = (NonNullable<FlashState> & { scope: EditorScope }) | null;
+// A save result belongs to the editor (and group chat, when scoped to a group)
+// that produced it; with both editors kept mounted behind tabs, it must not
+// surface in another editor or another group.
+type PageFlash = (NonNullable<FlashState> & { scope: EditorScope; chatId?: string }) | null;
 
 // Group settings come first: picking how each chat behaves is the everyday
 // task, while the global rule is set up once and then inherited.
@@ -60,17 +150,21 @@ function isListening(group: ListenerGroup, savedGlobal: MessageListenerData): bo
   return savedGlobal.enabled;
 }
 
+function hasNonEmptyOpenId(ids: readonly string[] | undefined): boolean {
+  return (ids ?? []).some(id => typeof id === 'string' && id.trim().length > 0);
+}
+
 // Mirrors the daemon's validateMessageListenerUpdate, so a rule it would
 // reject is stopped before the round trip and explained in words.
-function listenerProblem(listener: MessageListenerData): string | null {
+export function listenerProblem(listener: MessageListenerData): string | null {
   // The size limit applies to disabled drafts too; the rest only to enabled rules.
   if (new TextEncoder().encode(listener.prompt.trim()).length > MAX_MESSAGE_LISTENER_PROMPT_BYTES) return 'prompt_too_large';
   const preflight = listenerPreflightProblem(listener.preflight);
   if (preflight) return preflight;
   if (!listener.enabled) return null;
   if (!listener.prompt.trim()) return 'prompt_required';
-  if (listener.contentPolicy?.includeMentionedOpenIds !== undefined && listener.contentPolicy.includeMentionedOpenIds.length === 0) return 'keyword_identity_required';
-  if (listener.senderPolicy?.mode !== 'all_except_excluded' && (listener.senderPolicy?.includeSenderOpenIds?.length ?? 0) === 0) return 'sender_required';
+  if (listener.contentPolicy?.includeMentionedOpenIds !== undefined && !hasNonEmptyOpenId(listener.contentPolicy.includeMentionedOpenIds)) return 'keyword_identity_required';
+  if (listener.senderPolicy?.mode !== 'all_except_excluded' && !hasNonEmptyOpenId(listener.senderPolicy?.includeSenderOpenIds)) return 'sender_required';
   return null;
 }
 
@@ -186,28 +280,65 @@ export function MessageListenersPage() {
   const [globalMemberSnapshot, setGlobalMemberSnapshot] = useState<MemberSnapshot>();
   const [groupMemberSnapshot, setGroupMemberSnapshot] = useState<MemberSnapshot>();
   const [globalSaving, setGlobalSaving] = useState(false);
-  const [groupSaving, setGroupSaving] = useState(false);
+  const [savingChatId, setSavingChatId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [flash, setFlash] = useState<PageFlash>(null);
   const [sampleChatId, setSampleChatId] = useState<string>();
   const [globalPreviewStatus, setGlobalPreviewStatus] = useState<ListenerPreviewStatus>({ kind: 'idle' });
   const [groupPreviewStatus, setGroupPreviewStatus] = useState<ListenerPreviewStatus>({ kind: 'idle' });
-  const [globalPreviewLimit, setGlobalPreviewLimit] = useState(5);
-  const [groupPreviewLimit, setGroupPreviewLimit] = useState(5);
+  const [globalPreviewLimit, setGlobalPreviewLimit] = useState(DEFAULT_MESSAGE_LISTENER_PREVIEW_LIMIT);
+  const [groupPreviewLimit, setGroupPreviewLimit] = useState(DEFAULT_MESSAGE_LISTENER_PREVIEW_LIMIT);
   const [groupQuery, setGroupQuery] = useState('');
   const [botQuery, setBotQuery] = useState('');
-  const refreshGeneration = useRef(0);
+  const mountedRef = useRef(true);
+  const fullRefreshGenRef = useRef(0);
+  const groupsRefreshGenRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const initialLoadGenRef = useRef(0);
+  const initialLoadingRef = useRef(false);
   const contextGeneration = useRef(0);
+  const globalSavingRef = useRef(false);
+  const savingChatIdRef = useRef<string | null>(null);
+  const botSwitchGenRef = useRef(0);
+  const groupSwitchGenRef = useRef(0);
+  const chatWriteGenRef = useRef<Map<string, number>>(new Map());
   const globalPreviewGeneration = useRef(0);
   const groupPreviewGeneration = useRef(0);
-  const globalRunTimer = useRef<number | undefined>(undefined);
-  const groupRunTimer = useRef<number | undefined>(undefined);
+  const globalRunTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const groupRunTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const botIdRef = useRef<string | undefined>(botId);
+  botIdRef.current = botId;
+  const groupsRef = useRef<GroupInfo[]>(groups);
+  groupsRef.current = groups;
+  const expandedRef = useRef<string | undefined>(expanded);
+  expandedRef.current = expanded;
+  const sampleChatIdRef = useRef<string | undefined>(sampleChatId);
+  sampleChatIdRef.current = sampleChatId;
+  const globalDraftKeyRef = useRef('');
+  globalDraftKeyRef.current = listenerDraftKey(global);
+  const customDraftKeyRef = useRef<string | undefined>(undefined);
+  customDraftKeyRef.current = customEdit ? listenerDraftKey(customEdit.draft) : undefined;
+
+  const nextChatWriteGen = (chatId: string): number => {
+    const next = (chatWriteGenRef.current.get(chatId) ?? 0) + 1;
+    chatWriteGenRef.current.set(chatId, next);
+    return next;
+  };
 
   const loadInitial = async () => {
+    if (initialLoadingRef.current) return;
+    initialLoadingRef.current = true;
+    const generation = ++initialLoadGenRef.current;
+    setLoadState({});
+    setLoading(true);
     try {
       const snapshot = await loadGroups();
+      if (!mountedRef.current || generation !== initialLoadGenRef.current) return;
       const unique = new Map<string, DashboardBot>();
-      snapshot.groups.forEach(group => group.memberBots.filter(bot => bot.inChat).forEach(bot => unique.set(bot.larkAppId, { larkAppId: bot.larkAppId, botName: bot.botName })));
+      snapshot.bots.forEach(bot => unique.set(bot.larkAppId, bot));
+      snapshot.groups.forEach(group => group.memberBots.filter(bot => bot.inChat).forEach(bot => {
+        if (!unique.has(bot.larkAppId)) unique.set(bot.larkAppId, { larkAppId: bot.larkAppId, botName: bot.botName });
+      }));
       const allBots = [...unique.values()];
       const botWithMostChats = allBots.slice().sort((a, b) => {
         const count = (id: string) => snapshot.groups.filter(group => group.memberBots.some(member => member.inChat && member.larkAppId === id)).length;
@@ -216,64 +347,113 @@ export function MessageListenersPage() {
       setLoadState({});
       setGroups(snapshot.groups); setBots(allBots); setBotId(botWithMostChats?.larkAppId);
     } catch (error) {
+      if (!mountedRef.current || generation !== initialLoadGenRef.current) return;
       setLoadState({ error: listenerErrorText(error, tr) });
     } finally {
-      setLoading(false);
+      if (generation === initialLoadGenRef.current) {
+        initialLoadingRef.current = false;
+        if (mountedRef.current) setLoading(false);
+      }
     }
   };
   useEffect(() => { void loadInitial(); }, []);
 
   // `groupsOnly` re-reads group state without touching the global rule, so
   // saving one group never discards an unsaved global draft in the other tab.
+  // Full and groups-only refreshes use separate generations so a background
+  // group re-sync can never cancel an in-flight full load and stall on Loading.
   const refresh = async (id = botId, options: { groupsOnly?: boolean } = {}) => {
     if (!id) return;
-    const generation = ++refreshGeneration.current;
-    let globalData: any;
-    let groupData: any;
+    const groupsOnly = options.groupsOnly === true;
+    const expectedContextGen = contextGeneration.current;
+    let fullGen = fullRefreshGenRef.current;
+    let groupsGen = groupsRefreshGenRef.current;
+    let controller: AbortController | null = null;
+    if (groupsOnly) {
+      groupsGen = ++groupsRefreshGenRef.current;
+    } else {
+      fullGen = ++fullRefreshGenRef.current;
+      groupsGen = ++groupsRefreshGenRef.current;
+      refreshAbortRef.current?.abort();
+      controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      refreshAbortRef.current = controller;
+      setLoadState(current => current.error ? {} : current);
+    }
+    const init = controller ? { signal: controller.signal } : undefined;
+    let globalData: Record<string, any> | null = null;
+    let groupData: Record<string, any>;
     try {
       [globalData, groupData] = await Promise.all([
-        options.groupsOnly ? null : api(`/api/global-message-listener/${encodeURIComponent(id)}`),
-        api(`/api/group-message-listeners/${encodeURIComponent(id)}`),
+        groupsOnly ? Promise.resolve(null) : api(`/api/global-message-listener/${encodeURIComponent(id)}`, init),
+        api(`/api/group-message-listeners/${encodeURIComponent(id)}`, init),
       ]);
+      if (globalData && globalData.listener !== undefined && globalData.listener !== null
+        && (typeof globalData.listener !== 'object' || Array.isArray(globalData.listener))) {
+        throw new Error('invalid_response');
+      }
+      if (!Array.isArray(groupData.groups)) {
+        throw new Error('invalid_response');
+      }
     } catch (error) {
-      if (generation === refreshGeneration.current && !options.groupsOnly) setLoadState({ botId: id, error: listenerErrorText(error, tr) });
+      if (!mountedRef.current || expectedContextGen !== contextGeneration.current || isAbortError(error)) return;
+      if (groupsOnly) {
+        if (groupsGen === groupsRefreshGenRef.current) {
+          toast(tr('listeners.loadFailed', { reason: listenerErrorText(error, tr) }), { kind: 'error' });
+        }
+        return;
+      }
+      if (fullGen === fullRefreshGenRef.current) setLoadState({ botId: id, error: listenerErrorText(error, tr) });
       return;
+    } finally {
+      if (controller && refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+      }
     }
-    if (generation !== refreshGeneration.current) return;
+    if (!mountedRef.current || expectedContextGen !== contextGeneration.current) return;
+    if (groupsOnly ? groupsGen !== groupsRefreshGenRef.current : fullGen !== fullRefreshGenRef.current) return;
     if (globalData) {
       setGlobal(cloneListener(globalData.listener));
       setSavedGlobal(cloneListener(globalData.listener));
     }
-    // The dashboard's aggregate groups matrix is the authority for which chats
-    // this Bot currently belongs to. The daemon endpoint only supplies each
-    // chat's listener state; it must not make a transient Feishu list failure
-    // turn the management list empty.
-    const modes = new Map<string, ListenerGroup>((groupData.groups ?? []).map((group: ListenerGroup) => [group.chatId, group]));
-    const dashboardJoined = groups
-      .filter(group => group.memberBots.some(member => member.inChat && member.larkAppId === id))
-      .map(group => ({ chatId: group.chatId, name: group.name, mode: modes.get(group.chatId)?.mode ?? 'inherit', listener: modes.get(group.chatId)?.listener ?? null }));
-    // Lark's group matrix can lag after invites/restores; retain any directly
-    // listed bot chat as well, then enrich it with the Dashboard display name.
-    const joinedById = new Map<string, ListenerGroup>(dashboardJoined.map(group => [group.chatId, group]));
-    for (const group of modes.values()) {
-      if (!joinedById.has(group.chatId)) joinedById.set(group.chatId, group);
+    if (groupsGen === groupsRefreshGenRef.current) {
+      // The dashboard's aggregate groups matrix is the authority for which chats
+      // this Bot currently belongs to. The daemon endpoint only supplies each
+      // chat's listener state; it must not make a transient Feishu list failure
+      // turn the management list empty.
+      const modes = new Map<string, ListenerGroup>(groupData.groups.map((group: ListenerGroup) => [group.chatId, group]));
+      const dashboardJoined = groupsRef.current
+        .filter(group => group.memberBots.some(member => member.inChat && member.larkAppId === id))
+        .map(group => ({ chatId: group.chatId, name: group.name, mode: modes.get(group.chatId)?.mode ?? 'inherit', listener: modes.get(group.chatId)?.listener ?? null }));
+      // Lark's group matrix can lag after invites/restores; retain any directly
+      // listed bot chat as well, then enrich it with the Dashboard display name.
+      const joinedById = new Map<string, ListenerGroup>(dashboardJoined.map(group => [group.chatId, group]));
+      for (const group of modes.values()) {
+        if (!joinedById.has(group.chatId)) joinedById.set(group.chatId, group);
+      }
+      const joined = [...joinedById.values()];
+      setListenerGroups(joined);
+      setSampleChatId(previous => previous && joined.some(group => group.chatId === previous) ? previous : joined[0]?.chatId);
     }
-    const joined = [...joinedById.values()];
-    setListenerGroups(joined);
-    setSampleChatId(previous => previous && joined.some(group => group.chatId === previous) ? previous : joined[0]?.chatId);
-    if (!options.groupsOnly) setLoadState({ botId: id });
+    if (!groupsOnly) setLoadState({ botId: id });
   };
-  useEffect(() => { void refresh(); }, [botId, groups]);
   useEffect(() => {
     contextGeneration.current += 1;
+    globalSavingRef.current = false;
+    savingChatIdRef.current = null;
     setGlobalSaving(false);
-    setGroupSaving(false);
+    setSavingChatId(null);
   }, [botId]);
+  useEffect(() => { void refresh(); }, [botId, groups]);
   useEffect(() => {
     // A split workspace without a selected chat has no useful right-hand
-    // state. Keep selection valid across refreshes and Bot switches.
-    if (listenerGroups.length > 0 && !listenerGroups.some(group => group.chatId === expanded)) {
-      setExpanded(listenerGroups[0].chatId);
+    // state. Keep selection valid across refreshes and Bot switches, and clear
+    // it when the active Bot has no groups so old chat IDs never leak.
+    if (listenerGroups.length === 0) {
+      if (expanded !== undefined) setExpanded(undefined);
+      return;
+    }
+    if (!listenerGroups.some(group => group.chatId === expanded)) {
+      setExpanded(listenerGroups[0]!.chatId);
     }
   }, [expanded, listenerGroups]);
 
@@ -310,18 +490,18 @@ export function MessageListenersPage() {
   }, [ready, botId, selected?.chatId, selected?.mode]);
   useEffect(() => {
     let active = true;
-    if (!botId || !sampleChatId) return () => { active = false; };
+    if (!ready || !botId || !sampleChatId) return () => { active = false; };
     const store = (members: GroupMemberDisplay[]) => { if (active) setGlobalMemberSnapshot({ botId, chatId: sampleChatId, members }); };
     void loadGroupMemberDisplays(botId, sampleChatId).then(store).catch(() => store([]));
     return () => { active = false; };
-  }, [botId, sampleChatId]);
+  }, [ready, botId, sampleChatId]);
   useEffect(() => {
     let active = true;
-    if (!botId || !expanded) return () => { active = false; };
+    if (!ready || !botId || !expanded) return () => { active = false; };
     const store = (members: GroupMemberDisplay[]) => { if (active) setGroupMemberSnapshot({ botId, chatId: expanded, members }); };
     void loadGroupMemberDisplays(botId, expanded).then(store).catch(() => store([]));
     return () => { active = false; };
-  }, [botId, expanded]);
+  }, [ready, botId, expanded]);
   const globalMembersReady = !!globalMemberSnapshot && globalMemberSnapshot.botId === botId && globalMemberSnapshot.chatId === sampleChatId;
   const groupMembersReady = !!groupMemberSnapshot && groupMemberSnapshot.botId === botId && groupMemberSnapshot.chatId === expanded;
   const globalMembers = useMemo(() => globalMembersReady ? globalMemberSnapshot!.members : [], [globalMembersReady, globalMemberSnapshot]);
@@ -371,22 +551,47 @@ export function MessageListenersPage() {
     const generation = scope === 'global' ? globalPreviewGeneration : groupPreviewGeneration;
     generation.current += 1;
     const timer = scope === 'global' ? globalRunTimer : groupRunTimer;
-    if (timer.current !== undefined) { window.clearTimeout(timer.current); timer.current = undefined; }
+    if (timer.current !== undefined) { clearTimer(timer.current); timer.current = undefined; }
     (scope === 'global' ? setGlobalPreviewStatus : setGroupPreviewStatus)({ kind: 'idle' });
   };
   const selectBot = async (id: string) => {
-    if (id === botId) return;
-    if (dirtyRef.current && !await confirmDiscard(tr('listeners.discardBot'))) return;
+    if (id === botIdRef.current) return;
+    const switchGen = ++botSwitchGenRef.current;
+    const expectedContextGen = contextGeneration.current;
+    const fromBotId = botIdRef.current;
+    if (dirtyRef.current) {
+      const ok = await confirmDiscard(tr('listeners.discardBot'));
+      if (!ok || !mountedRef.current) return;
+      if (switchGen !== botSwitchGenRef.current
+        || expectedContextGen !== contextGeneration.current
+        || botIdRef.current !== fromBotId) return;
+    }
     // Invalidate synchronously, rather than waiting for the effect after the
     // render. A just-resolved preview/save promise must not get even one frame
-    // to write its old Bot's result into the new Bot's editor.
+    // to write its old Bot's result into the new Bot's editor, and no stale
+    // chat IDs may trigger member fetches against the new Bot.
     contextGeneration.current += 1;
-    refreshGeneration.current += 1;
+    fullRefreshGenRef.current += 1;
+    groupsRefreshGenRef.current += 1;
+    groupSwitchGenRef.current += 1;
+    chatWriteGenRef.current.clear();
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
     invalidatePreview('global');
     invalidatePreview('group');
+    globalSavingRef.current = false;
+    savingChatIdRef.current = null;
     setGlobalSaving(false);
-    setGroupSaving(false);
+    setSavingChatId(null);
     setCustomEdit(null);
+    setExpanded(undefined);
+    setSampleChatId(undefined);
+    setListenerGroups([]);
+    setFlash(null);
+    setGlobalMemberSnapshot(undefined);
+    setGroupMemberSnapshot(undefined);
+    setLoadState({});
+    botIdRef.current = id;
     setBotId(id);
   };
   const selectSampleChat = (id: string) => {
@@ -394,51 +599,90 @@ export function MessageListenersPage() {
     setSampleChatId(id);
   };
   const selectGroup = async (id: string) => {
-    if (id === expanded) return;
-    if (customDirty && customEdit && !await confirmDiscard(tr('listeners.discardGroup', { name: groupName(customEdit.chatId) }))) return;
+    if (id === expandedRef.current) return;
+    const switchGen = ++groupSwitchGenRef.current;
+    const expectedContextGen = contextGeneration.current;
+    const expectedBotId = botIdRef.current ?? '';
+    const fromChatId = expandedRef.current;
+    if (customDirty && customEdit) {
+      const ok = await confirmDiscard(tr('listeners.discardGroup', { name: groupName(customEdit.chatId) }));
+      if (!ok || !mountedRef.current) return;
+      if (switchGen !== groupSwitchGenRef.current
+        || expectedContextGen !== contextGeneration.current
+        || botIdRef.current !== expectedBotId
+        || expandedRef.current !== fromChatId) return;
+    }
     invalidatePreview('group');
     setCustomEdit(null);
+    setFlash(current => current?.scope === 'group' ? null : current);
+    expandedRef.current = id;
     setExpanded(id);
   };
   useEffect(() => { invalidatePreview('global'); }, [botId, sampleChatId]);
   useEffect(() => { invalidatePreview('group'); }, [botId, expanded]);
-  useEffect(() => () => {
-    globalPreviewGeneration.current += 1;
-    groupPreviewGeneration.current += 1;
-    if (globalRunTimer.current !== undefined) window.clearTimeout(globalRunTimer.current);
-    if (groupRunTimer.current !== undefined) window.clearTimeout(groupRunTimer.current);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      globalPreviewGeneration.current += 1;
+      groupPreviewGeneration.current += 1;
+      if (globalRunTimer.current !== undefined) { clearTimer(globalRunTimer.current); globalRunTimer.current = undefined; }
+      if (groupRunTimer.current !== undefined) { clearTimer(groupRunTimer.current); groupRunTimer.current = undefined; }
+    };
   }, []);
 
   const saveGlobal = async () => {
-    if (!botId) return;
+    if (!botId || globalSavingRef.current) return;
     const snapshot = global;
     const problem = listenerProblem(snapshot);
     if (problem) { setFlash({ text: listenerErrorText(problem, tr), isError: true, id: Date.now(), scope: 'global' }); return; }
-    // The global rule runs in every inheriting group at once: say how far a
-    // change that makes it fire more (or reply more visibly) reaches.
-    const widening = describeListenerWidening(savedGlobal, snapshot, LISTENER_MESSAGE_TYPES);
-    if (modeCounts.inherit > 0 && widening.length > 0 && !await confirm({
-      title: tr('listeners.confirmGlobalTitle'),
-      message: tr('listeners.confirmGlobal', { count: modeCounts.inherit, changes: widening.map(reason => tr(`listeners.widen.${reason}`)).join(tr('listeners.listSeparator')) }),
-      confirmLabel: tr('roles.save'),
-    })) return;
     const requestBotId = botId;
-    const generation = contextGeneration.current;
-    setGlobalSaving(true);
+    const expectedContextGen = contextGeneration.current;
+    const expectedDraftKey = listenerDraftKey(snapshot);
+    globalSavingRef.current = true;
+    let startedRequest = false;
     try {
-      await api(`/api/global-message-listener/${encodeURIComponent(requestBotId)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payloadFor('global', snapshot)) });
-      if (generation === contextGeneration.current) {
-        setSavedGlobal(snapshot);
-        setFlash({ text: tr('roles.saved'), id: Date.now(), scope: 'global' });
+      // The global rule runs in every inheriting group at once: say how far a
+      // change that makes it fire more (or reply more visibly) reaches.
+      const widening = describeListenerWidening(savedGlobal, snapshot, LISTENER_MESSAGE_TYPES);
+      if (modeCounts.inherit > 0 && widening.length > 0) {
+        const ok = await confirm({
+          title: tr('listeners.confirmGlobalTitle'),
+          message: tr('listeners.confirmGlobal', { count: modeCounts.inherit, changes: widening.map(reason => tr(`listeners.widen.${reason}`)).join(tr('listeners.listSeparator')) }),
+          confirmLabel: tr('roles.save'),
+        });
+        if (!ok || !mountedRef.current) return;
+        if (!shouldProceedAfterConfirm(
+          { contextGeneration: expectedContextGen, botId: requestBotId, draftKey: expectedDraftKey },
+          { contextGeneration: contextGeneration.current, botId: botIdRef.current ?? '', draftKey: globalDraftKeyRef.current },
+        )) return;
       }
+      startedRequest = true;
+      setGlobalSaving(true);
+      await api(
+        `/api/global-message-listener/${encodeURIComponent(requestBotId)}`,
+        { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payloadFor('global', snapshot)) },
+        { allowEmpty: true },
+      );
+      if (!mountedRef.current || expectedContextGen !== contextGeneration.current || botIdRef.current !== requestBotId) return;
+      setSavedGlobal(snapshot);
+      setFlash({ text: tr('roles.saved'), id: Date.now(), scope: 'global' });
     } catch (error) {
-      if (generation === contextGeneration.current) setFlash({ text: tr('listeners.saveFailed', { reason: listenerErrorText(error, tr) }), isError: true, id: Date.now(), scope: 'global' });
+      if (mountedRef.current && expectedContextGen === contextGeneration.current && botIdRef.current === requestBotId && !isAbortError(error)) {
+        setFlash({ text: tr('listeners.saveFailed', { reason: listenerErrorText(error, tr) }), isError: true, id: Date.now(), scope: 'global' });
+      }
     } finally {
-      if (generation === contextGeneration.current) setGlobalSaving(false);
+      if (expectedContextGen === contextGeneration.current) {
+        globalSavingRef.current = false;
+        if (startedRequest && mountedRef.current) setGlobalSaving(false);
+      }
     }
   };
   const setMode = async (group: ListenerGroup, mode: GroupMode) => {
     if (!botId) return;
+    if (savingChatIdRef.current === group.chatId) return;
     const pending = customEdit?.chatId === group.chatId && !customEdit.persisted ? customEdit : null;
     if (mode === (pending ? 'custom' : group.mode)) return;
     if (mode === 'custom') {
@@ -448,26 +692,48 @@ export function MessageListenersPage() {
       setCustomEdit({ botId, chatId: group.chatId, persisted: false, base, draft: cloneListener(base) });
       return;
     }
+    const requestBotId = botId;
+    const expectedContextGen = contextGeneration.current;
+    const expectedChatWriteGen = chatWriteGenRef.current.get(group.chatId) ?? 0;
     if (pending) {
-      if (customEdited && !await confirmDiscard(tr('listeners.discardGroup', { name: groupName(group.chatId) }))) return;
+      if (customEdited) {
+        const ok = await confirmDiscard(tr('listeners.discardGroup', { name: groupName(group.chatId) }));
+        if (!ok || !mountedRef.current) return;
+        if (!shouldProceedAfterConfirm(
+          { contextGeneration: expectedContextGen, botId: requestBotId, chatId: group.chatId },
+          { contextGeneration: contextGeneration.current, botId: botIdRef.current ?? '', chatId: expandedRef.current ?? '' },
+        ) || (chatWriteGenRef.current.get(group.chatId) ?? 0) !== expectedChatWriteGen) return;
+      }
       invalidatePreview('group');
       setCustomEdit(null);
       // Backing out of an unsaved switch to custom needs no write.
       if (mode === group.mode) return;
-    } else if (group.mode === 'custom' && !await confirm({ title: tr('listeners.confirmDeleteCustomTitle'), message: tr('listeners.confirmDeleteCustom'), danger: true })) {
-      return;
+    } else if (group.mode === 'custom') {
+      const ok = await confirm({ title: tr('listeners.confirmDeleteCustomTitle'), message: tr('listeners.confirmDeleteCustom'), danger: true });
+      if (!ok || !mountedRef.current) return;
+      if (!shouldProceedAfterConfirm(
+        { contextGeneration: expectedContextGen, botId: requestBotId, chatId: group.chatId },
+        { contextGeneration: contextGeneration.current, botId: botIdRef.current ?? '', chatId: expandedRef.current ?? '' },
+      ) || (chatWriteGenRef.current.get(group.chatId) ?? 0) !== expectedChatWriteGen) return;
     }
-    const requestBotId = botId;
-    const generation = contextGeneration.current;
+    if (savingChatIdRef.current === group.chatId) return;
+    const chatWriteGen = nextChatWriteGen(group.chatId);
     const previous = group;
     invalidatePreview('group');
     // Switching policy should feel instantaneous. Persist in the background;
-    // only restore the previous state when the write actually fails.
+    // only restore the previous state when this write is still the latest for
+    // the chat and actually fails.
     setListenerGroups(current => current.map(item => item.chatId === group.chatId ? { ...item, mode, listener: null } : item));
     try {
-      await api(`/api/group-message-listeners/${encodeURIComponent(requestBotId)}/${encodeURIComponent(group.chatId)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) });
+      await api(
+        `/api/group-message-listeners/${encodeURIComponent(requestBotId)}/${encodeURIComponent(group.chatId)}`,
+        { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) },
+        { allowEmpty: true },
+      );
     } catch (error) {
-      if (generation === contextGeneration.current) {
+      if (mountedRef.current
+        && shouldApplyChatMutation(expectedContextGen, contextGeneration.current, chatWriteGen, chatWriteGenRef.current.get(group.chatId))
+        && !isAbortError(error)) {
         setListenerGroups(current => current.map(item => item.chatId === previous.chatId ? previous : item));
         // inherit / disabled render no editor, so there is no inline flash slot.
         toast(tr('listeners.switchFailed', { reason: listenerErrorText(error, tr) }), { kind: 'error' });
@@ -477,15 +743,21 @@ export function MessageListenersPage() {
   const saveCustom = async () => {
     if (!botId || !customEdit) return;
     const { chatId: requestChatId, draft: snapshot } = customEdit;
+    if (savingChatIdRef.current === requestChatId) return;
     const problem = listenerProblem(snapshot);
-    if (problem) { setFlash({ text: listenerErrorText(problem, tr), isError: true, id: Date.now(), scope: 'group' }); return; }
+    if (problem) { setFlash({ text: listenerErrorText(problem, tr), isError: true, id: Date.now(), scope: 'group', chatId: requestChatId }); return; }
     const requestBotId = botId;
-    const generation = contextGeneration.current;
+    const expectedContextGen = contextGeneration.current;
+    const chatWriteGen = nextChatWriteGen(requestChatId);
     const payload = payloadFor('group', snapshot);
-    setGroupSaving(true);
+    savingChatIdRef.current = requestChatId;
+    setSavingChatId(requestChatId);
     try {
-      const saved = await api(`/api/group-message-listeners/${encodeURIComponent(requestBotId)}/${encodeURIComponent(requestChatId)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'custom', listener: payload }) });
-      if (generation !== contextGeneration.current) return;
+      const saved = await api(
+        `/api/group-message-listeners/${encodeURIComponent(requestBotId)}/${encodeURIComponent(requestChatId)}`,
+        { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'custom', listener: payload }) },
+      );
+      if (!mountedRef.current || !shouldApplyChatMutation(expectedContextGen, contextGeneration.current, chatWriteGen, chatWriteGenRef.current.get(requestChatId))) return;
       // The daemon's answer is what the group now runs; a rule it did not keep
       // must not read as saved. The editor may be gone after the re-read, so toast.
       if (saved?.mode !== 'custom' || !saved.listener) {
@@ -495,13 +767,23 @@ export function MessageListenersPage() {
       }
       setCustomEdit(current => current && current.botId === requestBotId && current.chatId === requestChatId ? { ...current, persisted: true, base: snapshot } : current);
       setListenerGroups(current => current.map(item => item.chatId === requestChatId ? { ...item, mode: 'custom', listener: payload } : item));
-      setFlash({ text: tr('roles.saved'), id: Date.now(), scope: 'group' });
+      if (expandedRef.current === requestChatId) {
+        setFlash({ text: tr('roles.saved'), id: Date.now(), scope: 'group', chatId: requestChatId });
+      }
       // Re-sync from the daemon; the local update above already reflects the save.
       void refresh(requestBotId, { groupsOnly: true });
     } catch (error) {
-      if (generation === contextGeneration.current) setFlash({ text: tr('listeners.saveFailed', { reason: listenerErrorText(error, tr) }), isError: true, id: Date.now(), scope: 'group' });
+      if (mountedRef.current
+        && shouldApplyChatMutation(expectedContextGen, contextGeneration.current, chatWriteGen, chatWriteGenRef.current.get(requestChatId))
+        && !isAbortError(error)
+        && expandedRef.current === requestChatId) {
+        setFlash({ text: tr('listeners.saveFailed', { reason: listenerErrorText(error, tr) }), isError: true, id: Date.now(), scope: 'group', chatId: requestChatId });
+      }
     } finally {
-      if (generation === contextGeneration.current) setGroupSaving(false);
+      if (expectedContextGen === contextGeneration.current && savingChatIdRef.current === requestChatId) {
+        savingChatIdRef.current = null;
+        if (mountedRef.current) setSavingChatId(null);
+      }
     }
   };
   const patch = (scope: EditorScope, setter: Dispatch<SetStateAction<MessageListenerData>>) => (value: Partial<MessageListenerData>) => {
@@ -518,25 +800,57 @@ export function MessageListenersPage() {
   const previewFor = async (scope: EditorScope, mode: 'preview' | 'run' | 'preflight', listener: MessageListenerData) => {
     const run = mode === 'run';
     const chatId = scope === 'global' ? sampleChatId : expanded;
-    const limit = scope === 'global' ? globalPreviewLimit : groupPreviewLimit;
+    const limit = clampPreviewLimit(scope === 'global' ? globalPreviewLimit : groupPreviewLimit);
     const generationRef = scope === 'global' ? globalPreviewGeneration : groupPreviewGeneration;
+    const timerRef = scope === 'global' ? globalRunTimer : groupRunTimer;
     const setStatus = scope === 'global' ? setGlobalPreviewStatus : setGroupPreviewStatus;
     if (!botId || !chatId) return;
     // Preview always evaluates the rule as enabled.
     const problem = listenerProblem({ ...listener, enabled: true });
     if (problem) { setStatus({ kind: 'error', text: listenerErrorText(problem, tr) }); return; }
+    const requestBotId = botId;
+    const expectedContextGen = contextGeneration.current;
+    const expectedPreviewGen = generationRef.current;
+    const expectedDraftKey = listenerDraftKey(listener);
     // A test run posts real replies into the group.
-    if (run && !await confirm({
-      title: tr('listeners.confirmRunTitle'),
-      message: tr('listeners.confirmRun', { group: groupName(chatId), count: limit }),
-      confirmLabel: tr('listeners.confirmRunLabel'),
-    })) return;
+    if (run) {
+      const ok = await confirm({
+        title: tr('listeners.confirmRunTitle'),
+        message: tr('listeners.confirmRun', { group: groupName(chatId), count: limit }),
+        confirmLabel: tr('listeners.confirmRunLabel'),
+      });
+      if (!ok || !mountedRef.current) return;
+      const currentChatId = scope === 'global' ? sampleChatIdRef.current : expandedRef.current;
+      const currentDraftKey = scope === 'global' ? globalDraftKeyRef.current : customDraftKeyRef.current;
+      if (!shouldProceedAfterConfirm(
+        {
+          contextGeneration: expectedContextGen,
+          botId: requestBotId,
+          chatId,
+          previewGeneration: expectedPreviewGen,
+          draftKey: expectedDraftKey,
+        },
+        {
+          contextGeneration: contextGeneration.current,
+          botId: botIdRef.current ?? '',
+          chatId: currentChatId ?? '',
+          previewGeneration: generationRef.current,
+          draftKey: currentDraftKey ?? '',
+        },
+      )) return;
+    }
+    if (timerRef.current !== undefined) {
+      clearTimer(timerRef.current);
+      timerRef.current = undefined;
+    }
     const generation = ++generationRef.current;
     setStatus({ kind: 'loading', mode });
     try {
       const payload = payloadFor(scope, listener);
-      const response = run ? await runMessageListenerPreview(botId, chatId, payload, limit) : await previewMessageListener(botId, chatId, payload, mode === 'preflight' ? 1 : limit, mode === 'preflight');
-      if (generation !== generationRef.current) return;
+      const response = run
+        ? await runMessageListenerPreview(requestBotId, chatId, payload, limit)
+        : await previewMessageListener(requestBotId, chatId, payload, mode === 'preflight' ? 1 : limit, mode === 'preflight');
+      if (!mountedRef.current || generation !== generationRef.current || expectedContextGen !== contextGeneration.current) return;
       const runId = run ? response.runId : undefined;
       const rows = response.results;
       // A run may have admitted some messages even when another message failed.
@@ -550,32 +864,44 @@ export function MessageListenersPage() {
       const pending = (row: MessageListenerRunPreviewResult) => row.state === 'triggered' || row.state === 'running';
       if (!tracked || !rows.some(pending)) return;
 
-      const timerRef = scope === 'global' ? globalRunTimer : groupRunTimer;
       let reading = false;
-      const poll = async (): Promise<void> => {
-        if (generation !== generationRef.current || reading) return;
+      let pollAttempts = 0;
+      const schedulePoll = (fn: () => Promise<void>) => {
+        timerRef.current = scheduleTimer(() => { void fn(); }, RUN_POLL_INTERVAL_MS);
+      };
+      const poll = async (manualRetry = false): Promise<void> => {
+        if (!mountedRef.current || generation !== generationRef.current || expectedContextGen !== contextGeneration.current || reading) return;
+        if (manualRetry) pollAttempts = 0;
         reading = true;
-        timerRef.current = undefined;
+        if (timerRef.current !== undefined) {
+          clearTimer(timerRef.current);
+          timerRef.current = undefined;
+        }
         try {
-          const status = await loadMessageListenerRunPreviewStatus(botId, chatId, runId);
-          if (generation !== generationRef.current) return;
+          const status = await loadMessageListenerRunPreviewStatus(requestBotId, chatId, runId);
+          if (!mountedRef.current || generation !== generationRef.current || expectedContextGen !== contextGeneration.current) return;
           const merged = status.ok && status.results ? mergeRunReceipt(rows, status.results, runId) : undefined;
           if (!merged) throw new Error('run_status_unavailable');
+          pollAttempts += 1;
+          const stillPending = merged.some(pending);
+          const reachedLimit = stillPending && pollAttempts >= MAX_RUN_POLL_ATTEMPTS;
           setStatus(previous => previous.kind === 'result' && previous.response.runId === runId
-            ? { ...previous, retryStatus: undefined, response: { ...previous.response, results: merged } }
+            ? { ...previous, retryStatus: reachedLimit ? () => void poll(true) : undefined, response: { ...previous.response, results: merged } }
             : previous);
-          if (merged.some(pending)) timerRef.current = window.setTimeout(poll, 1500);
+          if (stillPending && !reachedLimit) schedulePoll(() => poll(false));
         } catch {
-          if (generation === generationRef.current) {
+          if (mountedRef.current && generation === generationRef.current && expectedContextGen === contextGeneration.current) {
             setStatus(previous => previous.kind === 'result' && previous.response.runId === runId
-              ? { ...previous, retryStatus: poll }
+              ? { ...previous, retryStatus: () => void poll(true) }
               : previous);
           }
         } finally { reading = false; }
       };
-      timerRef.current = window.setTimeout(poll, 1500);
+      schedulePoll(() => poll(false));
     } catch (error) {
-      if (generation === generationRef.current) setStatus({ kind: 'error', text: listenerErrorText(error, tr) });
+      if (mountedRef.current && generation === generationRef.current && expectedContextGen === contextGeneration.current) {
+        setStatus({ kind: 'error', text: listenerErrorText(error, tr) });
+      }
     }
   };
   const editor = (scope: EditorScope, listener: MessageListenerData, setter: Dispatch<SetStateAction<MessageListenerData>>) => {
@@ -588,12 +914,13 @@ export function MessageListenersPage() {
     // current draft (see listener-draft.ts): the editor reports partial patches.
     const update = (next: (current: MessageListenerData) => MessageListenerData) => { invalidatePreview(scope); setter(next); };
     const setTargetsForScope = (ids: string[], listening: boolean) => { invalidatePreview(scope); setTargets(setter, ids, listening); };
-    const scopedFlash = flash?.scope === scope ? flash : null;
-    return <MessageListenerEditor listener={listener} members={members} memberById={memberById} promptByteLen={new TextEncoder().encode(listener.prompt).length} loading={false} membersLoading={isGlobal ? !globalMembersReady : !groupMembersReady} flash={scopedFlash} tr={tr} previewLimit={previewLimit} previewStatus={previewStatus} previewScope={scope} onPatch={patch(scope, setter)} onSenderPolicyPatch={senderPolicy => update(current => patchListenerSenderPolicy(current, senderPolicy))} onMessagePolicyPatch={messagePolicy => update(current => patchListenerMessagePolicy(current, messagePolicy))} onContentPolicyPatch={contentPolicy => update(current => patchListenerContentPolicy(current, contentPolicy))} onToggleSenderType={(type, checked) => update(current => toggleListenerSenderType(current, type, checked))} onToggleMsgType={(type, checked) => update(current => toggleListenerMsgType(current, type, checked))} onSetTargetPolicy={(id, listening) => setTargetsForScope([id], listening)} onSetTargetsPolicy={setTargetsForScope} onSetSenderMode={mode => update(current => patchListenerSenderPolicy(current, { mode }))} onPreview={() => void previewFor(scope, 'preview', listener)} onRunPreview={() => void previewFor(scope, 'run', listener)} onPreflightPreview={isGlobal ? undefined : () => void previewFor(scope, 'preflight', listener)} onPreviewLimitChange={limit => { invalidatePreview(scope); (isGlobal ? setGlobalPreviewLimit : setGroupPreviewLimit)(limit); }} />;
+    const scopedFlash = flash?.scope === scope && (isGlobal || flash.chatId === expanded) ? flash : null;
+    return <MessageListenerEditor listener={listener} members={members} memberById={memberById} promptByteLen={new TextEncoder().encode(listener.prompt).length} loading={false} membersLoading={isGlobal ? !globalMembersReady : !groupMembersReady} flash={scopedFlash} tr={tr} previewLimit={previewLimit} previewStatus={previewStatus} previewScope={scope} onPatch={patch(scope, setter)} onSenderPolicyPatch={senderPolicy => update(current => patchListenerSenderPolicy(current, senderPolicy))} onMessagePolicyPatch={messagePolicy => update(current => patchListenerMessagePolicy(current, messagePolicy))} onContentPolicyPatch={contentPolicy => update(current => patchListenerContentPolicy(current, contentPolicy))} onToggleSenderType={(type, checked) => update(current => toggleListenerSenderType(current, type, checked))} onToggleMsgType={(type, checked) => update(current => toggleListenerMsgType(current, type, checked))} onSetTargetPolicy={(id, listening) => setTargetsForScope([id], listening)} onSetTargetsPolicy={setTargetsForScope} onSetSenderMode={mode => update(current => patchListenerSenderPolicy(current, { mode }))} onPreview={() => void previewFor(scope, 'preview', listener)} onRunPreview={() => void previewFor(scope, 'run', listener)} onPreflightPreview={isGlobal ? undefined : () => void previewFor(scope, 'preflight', listener)} onPreviewLimitChange={limit => { invalidatePreview(scope); (isGlobal ? setGlobalPreviewLimit : setGroupPreviewLimit)(clampPreviewLimit(limit)); }} />;
   };
 
   const selectedPending = !!selected && customEdit?.chatId === selected.chatId && !customEdit.persisted;
   const selectedMode: GroupMode | undefined = selectedPending ? 'custom' : selected?.mode;
+  const isSelectedSaving = !!selected && savingChatId === selected.chatId;
   const selectedDescription = !selected ? '' : selectedPending
     ? tr('listeners.descPendingCustom')
     : selected.mode === 'inherit' ? tr('listeners.descInherit')
@@ -653,14 +980,14 @@ export function MessageListenersPage() {
                   <div className="message-listener-detail-actions">
                     <span className={`message-listener-mode ${selectedMode}`}>{tr(MODE_LABEL_KEY[selectedMode])}</span>
                     {customDirty ? <span className="message-listener-unsaved">{tr('listeners.unsavedChanges')}</span> : null}
-                    {selectedMode === 'custom' ? <button type="button" className="primary" disabled={groupSaving || !customEdit} onClick={() => void saveCustom()}>{groupSaving ? '...' : tr('roles.save')}</button> : null}
+                    {selectedMode === 'custom' ? <button type="button" className="primary" disabled={isSelectedSaving || !customEdit} onClick={() => void saveCustom()}>{isSelectedSaving ? '...' : tr('roles.save')}</button> : null}
                   </div>
                 </div>
                 <div className="message-listener-detail-body">
                   <div className="segmented message-listener-mode-picker">
-                    <button className={selectedMode === 'inherit' ? 'active' : ''} onClick={() => void setMode(selected, 'inherit')}>{tr('listeners.pickInherit')}</button>
-                    <button className={selectedMode === 'disabled' ? 'active' : ''} onClick={() => void setMode(selected, 'disabled')}>{tr('listeners.pickDisabled')}</button>
-                    <button className={selectedMode === 'custom' ? 'active' : ''} onClick={() => void setMode(selected, 'custom')}>{tr('listeners.pickCustom')}</button>
+                    <button className={selectedMode === 'inherit' ? 'active' : ''} disabled={isSelectedSaving} onClick={() => void setMode(selected, 'inherit')}>{tr('listeners.pickInherit')}</button>
+                    <button className={selectedMode === 'disabled' ? 'active' : ''} disabled={isSelectedSaving} onClick={() => void setMode(selected, 'disabled')}>{tr('listeners.pickDisabled')}</button>
+                    <button className={selectedMode === 'custom' ? 'active' : ''} disabled={isSelectedSaving} onClick={() => void setMode(selected, 'custom')}>{tr('listeners.pickCustom')}</button>
                   </div>
                   {selectedMode === 'inherit' ? <div className="message-listener-inherit-summary">
                     <div className="message-listener-summary-icon">◎</div>
