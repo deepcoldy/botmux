@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { findCardFormNameIssue } from '../src/core/card-callback-policy.js';
+import { findCardFormNameIssue } from './helpers/card-form-name-validator.js';
 import { buildInteractiveTaskBoardCard } from '../src/core/decision-board/interactive-card.js';
 import { buildGroupCreateCard, openGroupCreateForm } from '../src/core/group-create-card.js';
 import { buildDecisionCard } from '../src/core/decision-board/card.js';
@@ -70,12 +70,24 @@ const ask = {
 } as unknown as PendingAsk;
 
 const larkAppId = 'cli_test';
+// Two in-chat bots without Oncall bound: the detail card renders one bind form
+// per member, so names must stay unique across the whole card (200530).
+const secondLarkAppId = 'cli_second';
 const groupChat = {
   chatId: 'oc_detail',
   name: 'detail-room',
-  memberBots: [{ larkAppId, botName: 'self-bot', inChat: true, oncallChat: null }],
+  memberBots: [
+    { larkAppId, botName: 'self-bot', inChat: true, oncallChat: null },
+    { larkAppId: secondLarkAppId, botName: 'other-bot', inChat: true, oncallChat: null },
+  ],
 } as any;
-const groupMatrix = { chats: [groupChat], bots: [{ larkAppId, botName: 'self-bot' }] };
+const groupMatrix = {
+  chats: [groupChat],
+  bots: [
+    { larkAppId, botName: 'self-bot' },
+    { larkAppId: secondLarkAppId, botName: 'other-bot' },
+  ],
+};
 
 const oncallField = () => ({
   base: {

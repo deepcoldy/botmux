@@ -17,7 +17,7 @@ import {
 } from '../src/core/decision-board/interactive-card.js';
 import type { BoardItem, BoardState } from '../src/core/decision-board/model.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
-import { findCardFormNameIssue } from '../src/core/card-callback-policy.js';
+import { findCardFormNameIssue } from './helpers/card-form-name-validator.js';
 
 const NOW = Date.parse('2026-12-27T12:00:00Z');
 function ui(patch: Partial<TaskBoardUiState> = {}): TaskBoardUiState {
@@ -264,6 +264,10 @@ describe('interactive task board rendering', () => {
       'board_task_close_cascade_1',
       'board_task_close_cancel_1',
     ]));
+    // The cancel button is inside the close form and must declare submit so
+    // Feishu accepts the form interaction (the reason field stays optional).
+    const cancelButton = buttons(closeCard).find(b => b.name === 'board_task_close_cancel_1');
+    expect(cancelButton?.form_action_type).toBe('submit');
 
     const singleCloseCard = buildInteractiveTaskBoardCard(input([entry(3)], {
       detail: closeOnly, ui: ui({ selectedSeq: 3, showCloseForm: true }),

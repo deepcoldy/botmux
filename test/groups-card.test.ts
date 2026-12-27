@@ -713,12 +713,14 @@ describe('handleGroupsCardAction', () => {
     expect(cardJson).toContain('detail-room');
     expect(cardJson).toContain(GROUPS_ACTION_ROLE_OPEN);
     const card = r.card?.data as any;
-    const form = card.elements.find((e: any) => e?.tag === 'form' && e?.name === 'groups_oncall_form');
+    const formName = `groups_oncall_form_${LARK_APP_ID}`;
+    const form = card.elements.find((e: any) => e?.tag === 'form' && e?.name === formName);
     expect(form).toBeTruthy();
     expect(form.elements).toEqual(expect.arrayContaining([
-      expect.objectContaining({ tag: 'input', name: 'working_dir' }),
+      expect.objectContaining({ tag: 'input', name: `working_dir_${LARK_APP_ID}` }),
       expect.objectContaining({
         tag: 'button',
+        name: `groups_oncall_bind_${LARK_APP_ID}`,
         action_type: 'form_submit',
         value: expect.objectContaining({ action: GROUPS_ACTION_ONCALL_BIND }),
       }),
@@ -828,7 +830,7 @@ describe('handleGroupsCardAction', () => {
             app_id: LARK_APP_ID,
             dashboard_scope: 'global',
           },
-          form_value: { working_dir: '/repo' },
+          form_value: { [`working_dir_${LARK_APP_ID}`]: '/repo' },
         },
       } as any,
       LARK_APP_ID,
@@ -842,6 +844,45 @@ describe('handleGroupsCardAction', () => {
       body: { workingDir: '/repo' },
     });
     expect(JSON.stringify(r.card?.data)).toContain('"dashboard_scope":"global"');
+  });
+
+  it('oncall_bind action → accepts the legacy shared working_dir key from pre-rename cards', async () => {
+    const requestSpy = vi.fn(async (req: any) => {
+      if (req.method === 'GET') return {
+        status: 200,
+        body: { chats: [chat({ chatId: 'oc_oncall', memberBots: [member({ inChat: true, oncallChat: null })] })], bots: [SELF_BOT] },
+        raw: '',
+      };
+      return { status: 200, body: { ok: true }, raw: '{"ok":true}' };
+    });
+    const deps = makeDeps({ createClient: vi.fn(() => ({ request: requestSpy } as any)) });
+    const r = await handleGroupsCardAction(
+      {
+        ...makeAction({
+          action: GROUPS_ACTION_ONCALL_BIND,
+          invoker_open_id: INVOKER,
+          chat_id: 'oc_oncall',
+          app_id: LARK_APP_ID,
+        }),
+        action: {
+          value: {
+            action: GROUPS_ACTION_ONCALL_BIND,
+            invoker_open_id: INVOKER,
+            chat_id: 'oc_oncall',
+            app_id: LARK_APP_ID,
+          },
+          form_value: { working_dir: '/legacy-dir' },
+        },
+      } as any,
+      LARK_APP_ID,
+      deps,
+    );
+    expect(r.toast?.content).toBeUndefined();
+    expect(requestSpy.mock.calls[1][0]).toEqual({
+      method: 'POST',
+      path: '/__daemon/groups/oc_oncall/oncall/cli_test/bind',
+      body: { workingDir: '/legacy-dir' },
+    });
   });
 
   it('role_open action → GET role and returns role edit card with content', async () => {
