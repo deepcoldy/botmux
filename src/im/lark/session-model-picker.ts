@@ -10,7 +10,7 @@ import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { staticModelChoices, mergeModelChoices, detectModelCatalog } from '../../services/model-catalog.js';
 import { modelCatalogProbeContext, type ModelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
-import { freshClaudeStrictModels, authorizeClaudeModelWrite } from '../../services/claude-replace-policy.js';
+import { freshClaudeStrictModels } from '../../services/claude-replace-policy.js';
 import { isTtadkWrapper, lookupCliSelection, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 import { t, type Locale } from '../../i18n/index.js';
@@ -65,26 +65,24 @@ function traexNativeLoadEligible(
     && !isRemoteBackendId(backendType ?? cfg.backendType ?? 'tmux');
 }
 
-/**
- * Default-bot picker load query: only a native local TraeX catalogue advertises
- * load metadata. Do not substitute a host account for a wrapper/remote/
- * session-selected runtime.
- */
-async function pickerLoad(key: string, cfg: BotConfig, session?: DaemonSession): Promise<ModelPickerLoad> {
-  const unavailable = { loads: null, checkedAt: null };
-  if (!traexNativeLoadEligible(key, cfg, session?.session.backendType)
-    || (session && !sessionModelCatalogueContext(session, cfg).matchesBot)) return unavailable;
-  try {
-    const probe = modelCatalogProbeContext(key, cfg, process.env);
-    if (!probe.runtimeContext) return unavailable;
-    const loads = await readTraexModelLoads({
-      cliBin: createCliAdapterSync('traex', probe.runtimeExecutable).resolvedBin,
-      env: probe.probeEnv,
-      cwd: session?.session.workingDir,
-      timeoutMs: 2_500,
-    });
-    return { loads, checkedAt: loads ? Date.now() : null };
-  } catch { return unavailable; }
+function defaultBotCanProbe(cfg: BotConfig): boolean {
+  return !cfg.codexProfile
+    && (!cfg.cliConfigDir || cliSupportsConfigDir(cfg.cliId))
+    && !!lookupCliSelectionForBotShape(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode);
+}
+
+function normalizeCustomModelList(
+  custom: readonly string[] | undefined,
+  accepts: (model: string) => boolean,
+): string[] {
+  if (!custom || custom.length === 0) return [];
+  const out = new Set<string>();
+  for (const entry of custom) {
+    if (typeof entry !== 'string' || /[\u0000-\u001f\u007f-\u009f]/.test(entry)) continue;
+    const trimmed = entry.trim();
+    if (accepts(trimmed)) out.add(trimmed);
+  }
+  return [...out];
 }
 
 /**
@@ -375,14 +373,18 @@ export interface ResolvedPickerCatalogue {
  * （服务层让标记与 models 共用同一次 settings 快照与缓存条目）。任何失败
  * fail-soft 为「无 live、非严格」，由调用方回退静态/既有合并逻辑。
  */
-async function detectPickerCatalogueWithProbe(
-  key: string,
-  probe: ModelCatalogProbeContext,
-): Promise<{
+interface LiveCatalogueResult {
   models: readonly string[] | null;
   replaceBuiltIn: boolean;
   modelLabels?: Readonly<Record<string, string>>;
-}> {
+}
+
+const emptyLiveCatalogue: LiveCatalogueResult = Object.freeze({ models: null, replaceBuiltIn: false });
+
+async function detectPickerCatalogueWithProbe(
+  key: string,
+  probe: ModelCatalogProbeContext,
+): Promise<LiveCatalogueResult> {
   try {
     const catalog = await detectModelCatalog(key, {
       runtimeContext: probe.runtimeContext,
@@ -476,8 +478,7 @@ async function resolvedPickerCatalogue(
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && (!config.cliConfigDir || cliSupportsConfigDir(config.cliId))
-      && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
+    canProbe: defaultBotCanProbe(config),
     // 与 sessionModelCatalogueContext 返回的有效配置根对齐，供 compatible 比对。
     configDir: config.cliConfigDir,
   };
@@ -508,7 +509,7 @@ async function resolvedPickerCatalogue(
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
   if (useConfigured && config.customModelsOnly) {
-    return { models: custom.filter(accepts), replaceBuiltIn: false };
+    return { models: normalizeCustomModelList(custom, accepts), replaceBuiltIn: false };
   }
   const compatible = launch.key === current.key && launch.matchesBot === current.matchesBot
     && launch.configDir === current.configDir && current.canProbe && probeStillAllowed;
@@ -527,8 +528,9 @@ async function resolvedPickerCatalogue(
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
     .filter((model): model is string => !!model && !models.includes(model));
+  const safeCustom = normalizeCustomModelList(custom, accepts);
   return {
-    models: [...new Set([...custom, ...fallback, ...models].filter(accepts))],
+    models: [...new Set([...safeCustom, ...fallback, ...models].filter(accepts))],
     replaceBuiltIn: false,
     ...(compatible && liveCatalogue.modelLabels ? { modelLabels: liveCatalogue.modelLabels } : {}),
   };
@@ -564,8 +566,7 @@ function pickerSource(appId: string, session: DaemonSession | undefined, include
   const ctx = session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
-    canProbe: !config.codexProfile && (!config.cliConfigDir || cliSupportsConfigDir(config.cliId))
-      && !!lookupCliSelectionForBotShape(config.cliId, config.wrapperCli, config.cliLaunchMode),
+    canProbe: defaultBotCanProbe(config),
     configDir: config.cliConfigDir,
   };
   const { key, matchesBot, canProbe, configDir } = ctx;
@@ -608,24 +609,40 @@ function pickerModels(
   const { config, useConfigured } = source;
   const custom = useConfigured ? config.customModels ?? [] : [];
   const accepts = session ? isSessionModelPickerValue : (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
-  if (source.customModelsOnly) return { models: custom.filter(accepts), replaceBuiltIn: false };
+  if (source.customModelsOnly) {
+    return { models: normalizeCustomModelList(custom, accepts), replaceBuiltIn: false };
+  }
   // The convergence loop only accepts a live reply when the query-input
   // snapshot matched before/after the reads; the replaceBuiltIn flag shares
   // the catalogue call's settings snapshot, so the strict exclusive set is
-  // generation-consistent. On drift/exhaustion live is null and we fall back
-  // to the configured/static merge with replaceBuiltIn disabled.
+  // generation-consistent. On drift/exhaustion or probe failure (live null /
+  // models null), native probeable Claude sessions must still enforce any
+  // active settings replaceBuiltIn strict list instead of leaking built-in
+  // or fallback models.
   if (live?.replaceBuiltIn) {
     return {
       models: [...new Set((live.models ?? []).filter(accepts))],
       replaceBuiltIn: true,
     };
   }
+  if ((!live || live.models === null) && source.key === 'claude-code' && source.modelProbe) {
+    const strict = session
+      ? readSessionStrictModels(session)
+      : freshClaudeStrictModels(source.config, source.key, process.env);
+    if (strict !== null) {
+      return {
+        models: [...new Set(strict.filter(accepts))],
+        replaceBuiltIn: true,
+      };
+    }
+  }
   const models = mergeModelChoices(staticModelChoices(source.key), live?.models ?? null).models;
   const activeModel = session?.activeModel?.trim() || session?.session.model?.trim();
   const fallback = [useConfigured ? config.model : undefined, activeModel, session?.session.modelPin?.model]
     .filter((model): model is string => !!model && !models.includes(model));
+  const safeCustom = normalizeCustomModelList(custom, accepts);
   return {
-    models: [...new Set([...custom, ...fallback, ...models].filter(accepts))],
+    models: [...new Set([...safeCustom, ...fallback, ...models].filter(accepts))],
     replaceBuiltIn: false,
     ...(live?.modelLabels ? { modelLabels: live.modelLabels } : {}),
   };
@@ -645,6 +662,7 @@ async function resolvePickerData(
   appId: string, session: DaemonSession | undefined, includeLoad: boolean,
 ): Promise<ResolvedPickerData> {
   let source = pickerSource(appId, session, includeLoad);
+  const initialKey = source.key;
   let live: {
     models: readonly string[] | null;
     replaceBuiltIn: boolean;
@@ -652,6 +670,7 @@ async function resolvePickerData(
   } | null = null;
   let load: ModelPickerLoad = unknownLoad;
   let stable = false;
+  let cliSwitched = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     const previous = source;
     const [catalogue, metadata] = await Promise.all([
@@ -663,7 +682,10 @@ async function resolvePickerData(
     source = pickerSource(appId, session, includeLoad);
     // The initiating card is bound to its CLI selection. Its caller discards
     // the card on a CLI switch, so don't launch a probe for a different CLI.
-    if (source.key !== previous.key) break;
+    if (source.key !== previous.key) {
+      cliSwitched = true;
+      break;
+    }
     if (source.queryKey === previous.queryKey) {
       live = catalogue;
       load = metadata;
@@ -674,7 +696,11 @@ async function resolvePickerData(
   // After repeated changes display only the current configured/static choices.
   // A card callback can wait for the bot mutation gate after this read.
   const choiceKey = source.choiceKey;
-  const isCurrent = () => pickerSource(appId, session, includeLoad).choiceKey === choiceKey;
+  const isCurrent = () => {
+    if (cliSwitched) return false;
+    const latest = pickerSource(appId, session, includeLoad);
+    return latest.key === initialKey && latest.choiceKey === choiceKey;
+  };
   const catalogue = pickerModels(source, stable ? live : null, session);
   return {
     models: catalogue.models,
@@ -751,29 +777,38 @@ export function authorizeSessionPinModel(
   ds: DaemonSession,
   model: string,
 ): { reason: 'model_not_in_custom_picker' | 'config_selection_changed' } | null {
+  let config: BotConfig;
+  let ctx: ReturnType<typeof sessionModelCatalogueContext>;
   try {
-    const config = getBot(ds.larkAppId).config;
-    const ctx = sessionModelCatalogueContext(ds, config);
-    const customOnlyMatchesBot = config.customModelsOnly === true
-      && pickerUsesBotModels(config, ctx.matchesBot);
-    if (customOnlyMatchesBot) {
-      // 原生 Claude 键沿用 authorizeClaudeModelWrite 的完整决策（custom 名单
-      // 与 settings replace，拒绝原因映射不变）；其它选择键没有 settings
-      // 严格名单，直接按归一化后的 Bot customModels 判定。
-      if (ctx.key === 'claude-code' && ctx.canProbe) {
-        const decision = authorizeClaudeModelWrite(config, ctx.key, model);
-        return decision.allowed ? null : { reason: decision.reason };
-      }
-      const allowedCustom = normalizeCustomModels(config.customModels);
-      return allowedCustom?.includes(model) ? null : { reason: 'model_not_in_custom_picker' };
-    }
-    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
-    const strict = readSessionStrictModels(ds);
-    if (strict && !strict.includes(model)) return { reason: 'config_selection_changed' };
-    return null;
+    config = getBot(ds.larkAppId).config;
+    ctx = sessionModelCatalogueContext(ds, config);
   } catch {
     return null;
   }
+  const customOnlyMatchesBot = config.customModelsOnly === true
+    && pickerUsesBotModels(config, ctx.matchesBot);
+  const candidate = typeof model === 'string' && !/[\u0000-\u001f\u007f-\u009f]/.test(model) && model === model.trim()
+    ? model
+    : '';
+  if (customOnlyMatchesBot) {
+    // Bot customModelsOnly 已确认生效：原生 Claude 与非 Claude 统一走无外部 I/O 的
+    // 归一化白名单校验，拒绝空串与非白名单值；若读取 customModels 异常则 fail-closed。
+    if (!candidate || !isSessionModelPickerValue(candidate)) {
+      return { reason: 'model_not_in_custom_picker' };
+    }
+    try {
+      const allowedCustom = normalizeCustomModels(config.customModels);
+      return allowedCustom?.includes(candidate) ? null : { reason: 'model_not_in_custom_picker' };
+    } catch {
+      return { reason: 'model_not_in_custom_picker' };
+    }
+  }
+  if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
+  const strict = readSessionStrictModels(ds);
+  if (strict && (!candidate || !strict.includes(candidate))) {
+    return { reason: 'config_selection_changed' };
+  }
+  return null;
 }
 
 type ModelPickerAction = 'reply_model_pick' | 'session_model_pick';
@@ -909,16 +944,42 @@ export async function deliverSessionModelPicker(
   ds: DaemonSession, rootId: string, operator: string, action: ModelPickerAction, loc: Locale,
   data: Awaited<ReturnType<typeof sessionModelPickerData>>,
   reply: (rootId: string, content: string, msgType?: string) => Promise<string>,
+  canDeliver?: () => boolean,
 ): Promise<void> {
   const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, data.models,
     ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, action, data.load, recipient, data.modelLabels);
   const changed = () => reply(rootId, t('card.models.changed', undefined, loc));
-  if (!data.isCurrent()) { await changed(); return; }
+  const deliveryAllowed = () => data.isCurrent() && (!canDeliver || canDeliver());
+  if (!deliveryAllowed()) { await changed(); return; }
   const privateRecipient = sessionUsesClaudeCode(ds) && ds.scope === 'chat' && ds.chatType !== 'p2p'
     ? operator : undefined;
   // A failed private send can yield before the visible fallback is attempted.
   await deliverEphemeralOrReply(ds, operator, render(privateRecipient), 'interactive',
-    () => data.isCurrent() ? reply(rootId, render(), 'interactive') : changed());
+    () => deliveryAllowed() ? reply(rootId, render(), 'interactive') : changed());
+}
+
+function sessionModelPickerBlockReason(
+  ds: DaemonSession,
+  operatorOpenId: string,
+  operatorUnionId: string | undefined,
+  loc: Locale,
+): string | undefined {
+  if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId, operatorUnionId)) {
+    return t('daemon.cmd_allowed_users_only', { cmd: '/models' }, loc);
+  }
+  if (isSessionTransferring(ds)) {
+    return t('cmd.session.transfer_in_progress', undefined, loc);
+  }
+  if (sessionUsesClaudeCode(ds) && (!supportsClaudeSessionSettings(ds) || ds.session.principalLane)) {
+    return t('card.session_settings.unsupported', undefined, loc);
+  }
+  if ((!ds.worker || ds.worker.killed) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
+    return t('daemon.cmd_needs_active_cli', { cmd: '/models' }, loc);
+  }
+  if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
+    return t('card.reply_actions.model_unsupported', undefined, loc);
+  }
+  return undefined;
 }
 
 /** Read-only shortcut: a short-lived catalogue helper creates no conversation
@@ -931,29 +992,24 @@ export async function showSessionModelPicker(
   reply: (rootId: string, content: string, msgType?: string) => Promise<string>,
   loc: Locale,
 ): Promise<void> {
-  let notice: string | undefined;
-  if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId, operatorUnionId)) {
-    notice = t('daemon.cmd_allowed_users_only', { cmd: '/models' }, loc);
-  } else if (isSessionTransferring(ds)) {
-    notice = t('cmd.session.transfer_in_progress', undefined, loc);
-  } else if (sessionUsesClaudeCode(ds) && (!supportsClaudeSessionSettings(ds) || ds.session.principalLane)) {
-    notice = t('card.session_settings.unsupported', undefined, loc);
-  } else if ((!ds.worker || ds.worker.killed) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
-    notice = t('daemon.cmd_needs_active_cli', { cmd: '/models' }, loc);
-  } else if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
-    notice = t('card.reply_actions.model_unsupported', undefined, loc);
-  }
+  const notice = sessionModelPickerBlockReason(ds, operatorOpenId, operatorUnionId, loc);
   if (notice) { await reply(rootId, notice); return; }
   const worker = ds.worker;
   const generation = ds.workerGeneration;
+  const cliReadyGeneration = ds.cliReadyGeneration;
+  const cliId = sessionCliId(ds);
+  const canStillDeliver = (): boolean =>
+    sessionModelPickerBlockReason(ds, operatorOpenId, operatorUnionId, loc) === undefined
+    && ds.worker === worker
+    && ds.workerGeneration === generation
+    && ds.cliReadyGeneration === cliReadyGeneration
+    && sessionCliId(ds) === cliId;
   const data = await sessionModelPickerData(ds);
-  if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId, operatorUnionId)
-    || ds.worker !== worker || ds.workerGeneration !== generation || isSessionTransferring(ds)
-    || (ds.worker?.killed && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume))) {
+  if (!canStillDeliver()) {
     await reply(rootId, t('card.models.changed', undefined, loc));
     return;
   }
-  await deliverSessionModelPicker(ds, rootId, operatorOpenId, 'session_model_pick', loc, data, reply);
+  await deliverSessionModelPicker(ds, rootId, operatorOpenId, 'session_model_pick', loc, data, reply, canStillDeliver);
 }
 
 export function defaultModelSelectionKey(appId: string): string {
@@ -981,32 +1037,41 @@ export interface DefaultModelPickerData {
 /** defaultModelPickerData 内层配置稳定重试上限；耗尽返回 null 由外层处理。 */
 const DEFAULT_PICKER_DATA_MAX_ATTEMPTS = 4;
 
-/**
- * 默认菜单的完整代际签名，与会话路径 pickerSource 的 queryKey/choiceKey
- * 同源覆盖：CLI 选择键、配置目录、probe 的运行时上下文/可执行文件/环境指纹、
- * 严格轴、自定义模型列表与实际参与装配的当前默认模型。查询/负载在途期间
- * 任一输入变化都会让外层四轮重试判定代际不一致，避免跨代拼接候选
- * （Kimi R2 review 6190984956 P1/P2）。
- */
-export function defaultPickerGeneration(appId: string, cfg: BotConfig): string {
-  const key = defaultModelSelectionKey(appId);
-  let probe: ModelCatalogProbeContext | undefined;
-  try {
-    const context = modelCatalogProbeContext(key, cfg, process.env);
-    if (context.canProbe) probe = context;
-  } catch {
-    probe = undefined;
-  }
+interface DefaultPickerSnapshot {
+  key: string;
+  canProbe: boolean;
+  probe: ModelCatalogProbeContext | undefined;
+  useConfigured: boolean;
+  customModelsOnly: boolean;
+  loadEligible: boolean;
+  generation: string;
+}
+
+function defaultPickerSnapshot(cfg: BotConfig): DefaultPickerSnapshot {
+  const key = selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode);
+  const canProbe = defaultBotCanProbe(cfg);
   const useConfigured = pickerUsesBotModels(cfg, true);
   const customModelsOnly = useConfigured && cfg.customModelsOnly === true;
+  const loadEligible = traexNativeLoadEligible(key, cfg);
+  let probe: ModelCatalogProbeContext | undefined;
+  if (canProbe) {
+    try {
+      const context = modelCatalogProbeContext(key, cfg, process.env);
+      if (context.canProbe) probe = context;
+    } catch {
+      probe = undefined;
+    }
+  }
   // 负载探针启用条件（后端代际 + 原生 TraeX 资格）与会话 queryKey 的
   // !!loadProbe 同源；后端在负载查询在途切换（tmux→remote-runner）时
   // 签名变化触发重试，旧负载结果被丢弃、负载显示未知。
-  const loadEligible = traexNativeLoadEligible(key, cfg);
-  return JSON.stringify([
+  const generation = JSON.stringify([
     key,
     cfg.backendType ?? 'tmux',
     cfg.cliConfigDir ?? '',
+    cfg.codexProfile ?? '',
+    canProbe,
+    !!probe,
     probe?.runtimeContext,
     probe?.runtimeExecutable,
     probe?.fingerprint,
@@ -1016,32 +1081,88 @@ export function defaultPickerGeneration(appId: string, cfg: BotConfig): string {
     useConfigured && cfg.customModels,
     useConfigured && cfg.model,
   ]);
+  return { key, canProbe, probe, useConfigured, customModelsOnly, loadEligible, generation };
+}
+
+/**
+ * 默认菜单的完整代际签名，与会话路径 pickerSource 的 queryKey/choiceKey
+ * 同源覆盖：CLI 选择键、配置目录、codexProfile、外层 canProbe、probe 的
+ * 运行时上下文/可执行文件/环境指纹、严格轴、自定义模型列表与实际参与装配的
+ * 当前默认模型。严格基于传入快照 cfg 计算，不重读全局 Bot 配置。
+ */
+export function defaultPickerGeneration(_appId: string, cfg: BotConfig): string {
+  return defaultPickerSnapshot(cfg).generation;
 }
 
 export async function defaultModelPickerData(appId: string): Promise<DefaultModelPickerData | null> {
+  const accepts = (model: string) => DEFAULT_MODEL_VALUE_PATTERN.test(model);
   for (let attempt = 0; attempt < DEFAULT_PICKER_DATA_MAX_ATTEMPTS; attempt++) {
     const cfg = getBot(appId).config;
-    const key = defaultModelSelectionKey(appId);
-    const generation = defaultPickerGeneration(appId, cfg);
-    const [catalogue, load] = await Promise.all([
-      resolvedPickerCatalogue(appId),
-      pickerLoad(key, cfg),
+    const snap = defaultPickerSnapshot(cfg);
+    const [liveCatalogue, load] = await Promise.all([
+      snap.probe && !snap.customModelsOnly
+        ? detectPickerCatalogueWithProbe(snap.key, snap.probe)
+        : Promise.resolve(emptyLiveCatalogue),
+      snap.loadEligible && snap.probe?.runtimeContext
+        ? pickerLoadFromProbe(snap.probe)
+        : Promise.resolve(unknownLoad),
     ]);
     const current = getBot(appId).config;
-    const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
-    // 查询/负载在途期间启动器身份、配置目录、环境、严格轴、自定义列表或当前
-    // 默认模型任一变化，都按新代际重试（最多四轮）；耗尽返回 null 由外层提示。
-    if (generation === defaultPickerGeneration(appId, current)) {
+    // 查询/负载在途期间启动器身份、配置目录、codexProfile、环境、严格轴、
+    // 自定义列表或当前默认模型任一变化，都按新代际重试（最多四轮）；耗尽返回 null。
+    if (snap.generation !== defaultPickerGeneration(appId, current)) {
+      continue;
+    }
+    const useConfigured = pickerUsesBotModels(current, true);
+    const customModelsOnly = useConfigured && current.customModelsOnly === true;
+    const custom = useConfigured ? current.customModels ?? [] : [];
+    if (customModelsOnly) {
       return {
-        models: customModelsOnly ? current.customModels ?? [] : catalogue.models,
-        ...(catalogue.modelLabels ? { modelLabels: catalogue.modelLabels } : {}),
+        models: normalizeCustomModelList(custom, accepts),
         load,
-        customModelsOnly,
+        customModelsOnly: true,
         cliConfigDir: current.cliConfigDir ?? '',
-        replaceBuiltIn: catalogue.replaceBuiltIn,
-        generation,
+        replaceBuiltIn: false,
+        generation: snap.generation,
       };
     }
+    if (liveCatalogue.replaceBuiltIn) {
+      return {
+        models: [...new Set((liveCatalogue.models ?? []).filter(accepts))],
+        load,
+        customModelsOnly: false,
+        cliConfigDir: current.cliConfigDir ?? '',
+        replaceBuiltIn: true,
+        generation: snap.generation,
+      };
+    }
+    if (liveCatalogue.models === null && snap.key === 'claude-code' && snap.probe) {
+      const strict = freshClaudeStrictModels(current, snap.key, process.env);
+      if (strict !== null) {
+        return {
+          models: [...new Set(strict.filter(accepts))],
+          load,
+          customModelsOnly: false,
+          cliConfigDir: current.cliConfigDir ?? '',
+          replaceBuiltIn: true,
+          generation: snap.generation,
+        };
+      }
+    }
+    const merged = mergeModelChoices(staticModelChoices(snap.key), liveCatalogue.models).models;
+    const fallback = useConfigured && current.model && !merged.includes(current.model)
+      ? [current.model]
+      : [];
+    const safeCustom = normalizeCustomModelList(custom, accepts);
+    return {
+      models: [...new Set([...safeCustom, ...fallback, ...merged].filter(accepts))],
+      ...(liveCatalogue.modelLabels ? { modelLabels: liveCatalogue.modelLabels } : {}),
+      load,
+      customModelsOnly: false,
+      cliConfigDir: current.cliConfigDir ?? '',
+      replaceBuiltIn: false,
+      generation: snap.generation,
+    };
   }
   // 预算内配置持续变化：最后一代的 cliConfigDir 不能证明 models 来自同一代
   // （configured/custom/live 可能跨代混合），返回 null 让消费方提示变更/不渲染，
@@ -1150,7 +1271,7 @@ export async function showDefaultModelPicker(
     await reply(rootId, t('card.models.default_unsupported', undefined, loc));
     return;
   }
-  const selectionKey = defaultModelSelectionKey(appId);
+  const selectionKey = selectionKeyForBot(bot.config.cliId, bot.config.wrapperCli, bot.config.cliLaunchMode);
   // 渲染前最终代际校验 + 有界重取（覆盖 data 返回后、建卡前目录再次切换）。
   const resolved = await resolveConsistentDefaultPickerData(appId);
   if (!resolved) {
@@ -1172,11 +1293,16 @@ export async function showDefaultModelPicker(
     await reply(rootId, t('card.models.changed', undefined, loc), 'text');
     return;
   }
-  if (!current.resolvedAllowedUsers.includes(operatorOpenId)) {
+  if (!current.resolvedAllowedUsers.length || !current.resolvedAllowedUsers.includes(operatorOpenId)) {
     await reply(rootId, t('cmd.config.not_admin', undefined, loc));
     return;
   }
-  if (defaultModelSelectionKey(appId) !== selectionKey || !botAcceptsLaunchModel(current.config)) {
+  const currentSelectionKey = selectionKeyForBot(
+    current.config.cliId,
+    current.config.wrapperCli,
+    current.config.cliLaunchMode,
+  );
+  if (currentSelectionKey !== selectionKey || !botAcceptsLaunchModel(current.config)) {
     await reply(rootId, t('card.models.changed', undefined, loc), 'text');
     return;
   }
