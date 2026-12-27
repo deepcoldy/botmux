@@ -9,6 +9,7 @@ import {
   readTmuxUpgradeStoreFrom,
   resolveLiveSocketPath,
   retireEmptyTmuxServer,
+  tmuxNoticeKey,
   tmuxUpgradeStorePathIn,
   writeTmuxUpgradeStoreTo,
   type TmuxFacts,
@@ -107,7 +108,10 @@ function makeHarness(over: Partial<TmuxUpgradeAdvisorDeps> = {}, initial?: Parti
   const buttonsOf = (card: any) => (card?.elements ?? [])
     .filter((e: any) => e.tag === 'action')
     .flatMap((e: any) => e.actions.map((a: any) => a.value.action));
-  return { advisor, deps, state, store, click, buttonsOf, dataDir };
+  const noncesOf = (card: any) => (card?.elements ?? [])
+    .filter((e: any) => e.tag === 'action')
+    .flatMap((e: any) => e.actions.map((a: any) => a.value.nonce));
+  return { advisor, deps, state, store, click, buttonsOf, noncesOf, dataDir };
 }
 
 function writeRawStore(dataDir: string, payload: unknown): void {
@@ -220,6 +224,27 @@ describe('dedicated tmux socket boundary hardening', () => {
       expect(h.deps.retireEmptyServer).not.toHaveBeenCalled();
     },
   );
+
+  it('clears notification suppression when a malformed card is dropped', async () => {
+    const h = makeHarness({ socketName: () => undefined });
+    const facts = h.state.facts;
+    const notifiedKey = tmuxNoticeKey('pending_switch', facts, TMUX_RECOMMENDED_MIN.version, {
+      larkAppId: 'cli_primary', recipientOpenId: 'ou_owner', socketName: undefined,
+    });
+    writeRawStore(h.dataDir, {
+      notifiedKey,
+      notifyFailedAt: h.state.now,
+      notifyFailedKey: notifiedKey,
+      card: validCardJson('default'),
+    });
+
+    expect(h.store().card).toBeUndefined();
+    expect(h.store().notifiedKey).toBeUndefined();
+    expect(h.store().notifyFailedKey).toBeUndefined();
+    await h.advisor.tick();
+    expect(h.state.sent).toHaveLength(1);
+    expect(h.store().card?.model.socketName).toBeNull();
+  });
 });
 
 describe('SWITCH_NOW click revalidation fail-closed', () => {
@@ -312,6 +337,95 @@ describe('SWITCH_NOW click revalidation fail-closed', () => {
     await confirmed.afterAck();
     expect(h.deps.killServer).toHaveBeenCalledWith('botmux');
   });
+
+  it('rejects a duplicate callback from the pre-refresh confirmation', async () => {
+    const h = makeHarness({}, { client: NEW, server: OLD, sessions: 1 });
+    await h.advisor.tick();
+    const oldNonce = h.store().card!.nonce;
+    const oldMessageId = h.store().card!.messageId;
+
+    h.state.facts = { ...h.state.facts, sessions: 5 };
+    const refreshed: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, { nonce: oldNonce, messageId: oldMessageId });
+    expect(refreshed).toHaveProperty('card');
+    expect(refreshed.afterAck).toBeUndefined();
+    expect(h.store().job).toBeUndefined();
+    expect(h.store().card?.model.serverSessions).toBe(5);
+    expect(h.store().card?.nonce).not.toBe(oldNonce);
+    const responseNonces = h.noncesOf(refreshed.card.data);
+    expect(responseNonces.length).toBeGreaterThan(0);
+    expect(responseNonces).not.toContain(oldNonce);
+    expect(responseNonces).toContain(h.store().card!.nonce);
+
+    const duplicate: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW, { nonce: oldNonce, messageId: oldMessageId });
+    expect(duplicate).toHaveProperty('toast.type', 'warning');
+    expect(duplicate.afterAck).toBeUndefined();
+    expect(h.store().job).toBeUndefined();
+    expect(h.deps.killServer).not.toHaveBeenCalled();
+
+    const confirmed: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+    expect(typeof confirmed.afterAck).toBe('function');
+    await confirmed.afterAck();
+    expect(h.deps.killServer).toHaveBeenCalledWith('botmux');
+  });
+
+  it('does not let a tick that started during the click probe overwrite a newer done commit', async () => {
+    const pending: TmuxFacts = { client: NEW, serverRunning: true, server: OLD, serverUnknown: false, sessions: 2 };
+    const done: TmuxFacts = { client: NEW, serverRunning: false, server: null, serverUnknown: false, sessions: 0 };
+    let probes = 0;
+    let markClickStarted!: () => void;
+    let markTickStarted!: () => void;
+    let resolveClick!: (facts: TmuxFacts) => void;
+    const clickStarted = new Promise<void>(resolve => { markClickStarted = resolve; });
+    const tickStarted = new Promise<void>(resolve => { markTickStarted = resolve; });
+    const clickProbe = new Promise<TmuxFacts>(resolve => { resolveClick = resolve; });
+    const h = makeHarness({
+      probeFacts: () => {
+        probes++;
+        if (probes === 1) return Promise.resolve({ ...pending });
+        if (probes === 2) { markClickStarted(); return clickProbe; }
+        if (probes === 3) { markTickStarted(); return Promise.resolve({ ...pending }); }
+        return Promise.resolve({ ...done });
+      },
+    });
+    await h.advisor.tick();
+
+    const clickPromise = h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+    await clickStarted;
+    const tickPromise = h.advisor.tick();
+    await tickStarted;
+    resolveClick(done);
+    const res: any = await clickPromise;
+    expect(res).toHaveProperty('card');
+    await tickPromise;
+
+    expect(h.store().card?.model.phase).toBe('done');
+    expect(h.state.sent).toHaveLength(1);
+  });
+
+  it('keeps done dirty when its patch fails and retries delivery on the next tick', async () => {
+    const delivered: any[] = [];
+    let attempts = 0;
+    const h = makeHarness({
+      updateCard: vi.fn(async (_messageId, raw) => {
+        attempts++;
+        if (attempts === 1) throw new Error('patch transport lost');
+        delivered.push(JSON.parse(raw));
+      }),
+    });
+    await h.advisor.tick();
+    h.state.facts = { ...h.state.facts, serverRunning: false, server: null, sessions: 0 };
+
+    const res: any = await h.click(TMUX_UPGRADE_ACTION_SWITCH_NOW);
+    expect(res).toHaveProperty('card');
+    expect(attempts).toBe(1);
+    expect(h.store().card?.model.phase).toBe('done');
+    expect(h.store().card?.dirty).toBe(true);
+
+    await h.advisor.tick();
+    expect(attempts).toBe(2);
+    expect(delivered).toHaveLength(1);
+    expect(h.store().card?.dirty).toBeUndefined();
+  });
 });
 
 describe('installer PID identity safety and POSIX kill(-1) prevention', () => {
@@ -344,13 +458,13 @@ describe('installer PID identity safety and POSIX kill(-1) prevention', () => {
       expect(loaded.job?.installerStart).toBeUndefined();
     }
 
-    // Orphan installerPid without installerStart is stripped.
+    // Identity-less installerPid is retained for bounded quarantine, never paired with a fabricated start.
     writeRawStore(dataDir, {
       job: { kind: 'upgrade', pid: 4242, startedAt: 1000, installerPid: 777 },
     });
     const orphan = readTmuxUpgradeStoreFrom(dataDir);
     expect(orphan.job?.pid).toBe(4242);
-    expect(orphan.job?.installerPid).toBeUndefined();
+    expect(orphan.job?.installerPid).toBe(777);
     expect(orphan.job?.installerStart).toBeUndefined();
 
     // Valid pair (pid >= 2 + non-empty installerStart) is preserved.
@@ -381,6 +495,48 @@ describe('installer PID identity safety and POSIX kill(-1) prevention', () => {
     expect(signalInstaller).not.toHaveBeenCalled();
     expect(h.store().job).toBeUndefined();
     expect(h.store().card?.model.phase).toBe('needs_upgrade');
+  });
+
+  it('quarantines a recent identity-less live installer without signalling it, then releases after the recovery deadline', async () => {
+    const signalInstaller = vi.fn();
+    const h = makeHarness({
+      processStart: pid => (pid === process.pid ? 'self-start' : pid === 777 ? 'untracked-live-installer' : undefined),
+      processZombie: () => false,
+      signalInstaller,
+    }, { client: OLD, server: OLD });
+    await h.advisor.tick();
+    const card = h.store().card!;
+    writeRawStore(h.dataDir, {
+      card: { ...card, model: { ...card.model, phase: 'upgrading' } },
+      job: { kind: 'upgrade', pid: 2_147_000_001, startedAt: h.state.now - 60_000, installerPid: 777 },
+    });
+    const restarted = new TmuxUpgradeAdvisor(h.deps);
+    const click = (action: string) => {
+      const current = h.store().card!;
+      return restarted.handleAction({
+        action, nonce: current.nonce, messageId: current.messageId,
+        operatorOpenId: 'ou_owner', larkAppId: 'cli_primary',
+      });
+    };
+
+    await restarted.tick();
+    expect(h.store().job?.installerPid).toBe(777);
+    const blocked: any = await click(TMUX_UPGRADE_ACTION_RUN);
+    expect(blocked).toHaveProperty('toast.type', 'info');
+    expect(h.deps.executeUpgrade).not.toHaveBeenCalled();
+    expect(signalInstaller).not.toHaveBeenCalled();
+
+    h.state.now += TMUX_REMOTE_INSTALLER_TIMEOUT_MS + 1;
+    await restarted.tick();
+    expect(h.store().job).toBeUndefined();
+    expect(h.store().card?.model.phase).toBe('needs_upgrade');
+    expect(signalInstaller).not.toHaveBeenCalled();
+
+    const run: any = await click(TMUX_UPGRADE_ACTION_RUN);
+    expect(typeof run.afterAck).toBe('function');
+    await run.afterAck();
+    expect(h.deps.executeUpgrade).toHaveBeenCalledTimes(1);
+    expect(signalInstaller).not.toHaveBeenCalled();
   });
 
   it('recoverRemoteInstaller and jobAlive reject fractional, <=1, or 32-bit-wrapping PIDs directly', () => {
@@ -420,7 +576,7 @@ describe('installer PID identity safety and POSIX kill(-1) prevention', () => {
     expect(signalInstaller).not.toHaveBeenCalled();
   });
 
-  it('recordInstaller clears stale installer identity on step transition when processStart is missing or pid is invalid', async () => {
+  it('recordInstaller never reuses a stale start identity across step transitions or invalid PIDs', async () => {
     const snapshots: Array<{ installerPid?: number; installerStart?: string }> = [];
     const seenStartPids: number[] = [];
     const h = makeHarness({
@@ -466,7 +622,7 @@ describe('installer PID identity safety and POSIX kill(-1) prevention', () => {
 
     expect(snapshots).toEqual([
       { installerPid: 4321, installerStart: 'step-1-start' },
-      { installerPid: undefined, installerStart: undefined },
+      { installerPid: 4322, installerStart: undefined },
       { installerPid: 4323, installerStart: 'step-3-start' },
       { installerPid: undefined, installerStart: undefined },
     ]);

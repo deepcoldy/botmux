@@ -256,6 +256,13 @@ export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
   }
   if (num(raw.notifyFailedAt) !== undefined) out.notifyFailedAt = raw.notifyFailedAt;
   if (str(raw.notifyFailedKey)) out.notifyFailedKey = raw.notifyFailedKey;
+  // Dropping an unusable card must not also preserve its delivery suppression:
+  // the owner needs a fresh actionable card for the same unchanged situation.
+  if (c && typeof c === 'object' && !out.card) {
+    delete out.notifiedKey;
+    delete out.notifyFailedAt;
+    delete out.notifyFailedKey;
+  }
   const idle = raw.idleSwitch;
   const idleSocketName = idle && typeof idle === 'object' ? parseDedicatedSocketName(idle.socketName) : undefined;
   if (idle && typeof idle === 'object' && num(idle.requestedAt) !== undefined && str(idle.requestedBy) && idleSocketName) {
@@ -272,7 +279,6 @@ export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
     && jobPid !== undefined && num(job.startedAt) !== undefined) {
     const installerPid = posInt(job.installerPid, 2);
     const installerStart = str(job.installerStart);
-    const hasInstaller = installerPid !== undefined && installerStart !== undefined;
     out.job = {
       kind: job.kind,
       pid: jobPid,
@@ -281,7 +287,10 @@ export function readTmuxUpgradeStoreFrom(dataDir: string): TmuxUpgradeStore {
       ...(num(job.timeoutRequestedAt) !== undefined ? { timeoutRequestedAt: job.timeoutRequestedAt } : {}),
       ...(num(job.killRequestedAt) !== undefined ? { killRequestedAt: job.killRequestedAt } : {}),
       ...(num(job.recoveryFailedAt) !== undefined ? { recoveryFailedAt: job.recoveryFailedAt } : {}),
-      ...(hasInstaller ? { installerPid, installerStart } : {}),
+      // A missing start identity means "untracked", not "gone": jobAlive gives
+      // it a bounded quarantine, while recoverRemoteInstaller never signals it.
+      ...(installerPid !== undefined ? { installerPid } : {}),
+      ...(installerPid !== undefined && installerStart !== undefined ? { installerStart } : {}),
     };
   }
   return out;
@@ -493,9 +502,17 @@ export class TmuxUpgradeAdvisor {
    *  alive, or the installer it started (which survives a daemon restart). */
   private jobAlive(job: TmuxUpgradeJobRef | undefined): boolean {
     if (!job) return false;
-    if (posInt(job.installerPid, 2) !== undefined && !!job.installerStart
-      && this.alive(job.installerPid, job.installerStart)) {
-      return true;
+    const installerPid = posInt(job.installerPid, 2);
+    if (installerPid !== undefined) {
+      if (job.installerStart) {
+        if (this.alive(installerPid, job.installerStart)) return true;
+      } else if (this.deps.now() - job.startedAt < TMUX_REMOTE_INSTALLER_TIMEOUT_MS
+        && this.alive(installerPid, undefined)) {
+        // Legacy / transiently untracked installer: conservatively block a
+        // concurrent package-manager run for a bounded window. Never signal an
+        // identity-less PID; an expired window releases even a recycled one.
+        return true;
+      }
     }
     if (job.pid === process.pid) return this.jobRunning;
     return posInt(job.pid, 1) !== undefined && this.alive(job.pid, job.pidStart);
@@ -591,11 +608,17 @@ export class TmuxUpgradeAdvisor {
    * TMUX_CARD_PATCH_GIVE_UP times in a row. A failed patch keeps the model
    * marked `dirty` so the next tick retries it. A failed SEND throws.
    */
-  private async deliver(store: TmuxUpgradeStore, model: TmuxUpgradeCardModel, notificationKey: string | undefined): Promise<TmuxUpgradeCardRef> {
+  private async deliver(
+    store: TmuxUpgradeStore,
+    model: TmuxUpgradeCardModel,
+    notificationKey: string | undefined,
+    replacementNonce?: string,
+  ): Promise<TmuxUpgradeCardRef> {
     const existing = this.ownCard(store);
     if (existing) {
+      const nonce = replacementNonce ?? existing.nonce;
       const attempt = async (m: TmuxUpgradeCardModel) => {
-        await this.deps.updateCard(existing.messageId, this.render(m, existing.nonce));
+        await this.deps.updateCard(existing.messageId, this.render(m, nonce));
       };
       try {
         try {
@@ -606,12 +629,12 @@ export class TmuxUpgradeAdvisor {
           if (this.deps.isUpdateExpired(err) || !model.log?.length) throw err;
           await attempt({ ...model, log: undefined });
         }
-        return { ...existing, model, updatedAt: this.deps.now(), dirty: undefined, dirtyFailures: undefined };
+        return { ...existing, nonce, model, updatedAt: this.deps.now(), dirty: undefined, dirtyFailures: undefined };
       } catch (err) {
         const failures = (existing.dirtyFailures ?? 0) + 1;
         if (!this.deps.isUpdateExpired(err) && failures < TMUX_CARD_PATCH_GIVE_UP) {
           this.deps.log(`card patch failed (${failures}): ${err instanceof Error ? err.message : String(err)}`);
-          return { ...existing, model, updatedAt: this.deps.now(), dirty: true, dirtyFailures: failures };
+          return { ...existing, nonce, model, updatedAt: this.deps.now(), dirty: true, dirtyFailures: failures };
         }
         this.deps.log('card can no longer be patched; sending a fresh one');
       }
@@ -622,17 +645,22 @@ export class TmuxUpgradeAdvisor {
     }
     const owner = this.deps.ownerOpenId();
     if (!owner) throw new Error('no primary owner configured');
-    const nonce = this.deps.newNonce?.() ?? randomBytes(9).toString('base64url');
+    const nonce = replacementNonce ?? this.deps.newNonce?.() ?? randomBytes(9).toString('base64url');
     const messageId = await this.deps.sendCard(owner, this.render(model, nonce));
     return { larkAppId: this.deps.larkAppId, recipientOpenId: owner, messageId, nonce, model, updatedAt: this.deps.now() };
   }
 
   /** Deliver `model` and persist it (plus `patch`) in one write. */
-  private async show(store: TmuxUpgradeStore, model: TmuxUpgradeCardModel, patch: Partial<TmuxUpgradeStore> = {}): Promise<TmuxUpgradeStore> {
+  private async show(
+    store: TmuxUpgradeStore,
+    model: TmuxUpgradeCardModel,
+    patch: Partial<TmuxUpgradeStore> = {},
+    replacementNonce?: string,
+  ): Promise<TmuxUpgradeStore> {
     const notificationKey = patch.notifiedKey ?? store.notifiedKey;
     let card: TmuxUpgradeCardRef;
     try {
-      card = await this.deliver(store, model, notificationKey);
+      card = await this.deliver(store, model, notificationKey, replacementNonce);
     } catch (err) {
       // Only a failed NEW send gets here (patch failures come back dirty).
       // Back off so a host whose owner cannot be DM'd is not retried every tick.
@@ -943,6 +971,23 @@ export class TmuxUpgradeAdvisor {
       card: { type: 'raw', data: JSON.parse(this.render(model, card.nonce)) },
       ...(afterAck ? { afterAck } : {}),
     });
+    const respondDelivered = async (
+      current: TmuxUpgradeStore,
+      model: TmuxUpgradeCardModel,
+      patch: Partial<TmuxUpgradeStore>,
+      replacementNonce?: string,
+    ): Promise<TmuxCardActionResult> => {
+      try {
+        const next = await this.show(current, model, patch, replacementNonce);
+        // This no-job action commits after slow probe/delivery I/O. Invalidate
+        // every tick that began before that commit, not only before the click.
+        this.actionGeneration++;
+        return { card: { type: 'raw', data: JSON.parse(this.render(model, next.card!.nonce)) } };
+      } catch (err) {
+        this.deps.log(`action card not delivered: ${err instanceof Error ? err.message : String(err)}`);
+        return toast('warning', 'tmux_upgrade.toast.unavailable');
+      }
+    };
     const tryClaim = (next: TmuxUpgradeStore, kind: TmuxUpgradeJobRef['kind']): boolean => {
       try {
         this.claim(next, kind);
@@ -988,13 +1033,10 @@ export class TmuxUpgradeAdvisor {
         }
         if (freshPhase === 'done') {
           const doneModel = this.baseModel(freshFacts, 'done', locale);
-          this.write({
-            ...store,
+          return respondDelivered(store, doneModel, {
             idleSwitch: undefined,
             notifiedKey: this.noticeKey('done', freshFacts),
-            card: { ...card, model: doneModel, updatedAt: now, dirty: undefined, dirtyFailures: undefined },
           });
-          return respond(doneModel);
         }
         if (freshPhase === 'pending_switch'
           && (card.model.serverSessions === undefined
@@ -1002,14 +1044,14 @@ export class TmuxUpgradeAdvisor {
             || freshFacts.client !== card.model.client
             || freshFacts.server !== card.model.server)) {
           const refreshed = this.baseModel(freshFacts, 'pending_switch', locale);
-          this.write({
-            ...store,
+          // A duplicate callback from the pre-refresh confirmation must not be
+          // accepted as consent for this new session/version snapshot.
+          const refreshedNonce = this.deps.newNonce?.() ?? randomBytes(9).toString('base64url');
+          this.deps.log(`switch-now confirmation refreshed: sessions ${card.model.serverSessions ?? '?'} -> ${freshFacts.sessions}`);
+          return respondDelivered(store, refreshed, {
             idleSwitch: undefined,
             notifiedKey: this.noticeKey('pending_switch', freshFacts),
-            card: { ...card, model: refreshed, updatedAt: now, dirty: undefined, dirtyFailures: undefined },
-          });
-          this.deps.log(`switch-now confirmation refreshed: sessions ${card.model.serverSessions ?? '?'} -> ${freshFacts.sessions}`);
-          return respond(refreshed);
+          }, refreshedNonce);
         }
         const model: TmuxUpgradeCardModel = {
           ...card.model, phase: 'switching', startedAt: now, now, log: [],
@@ -1112,10 +1154,15 @@ export class TmuxUpgradeAdvisor {
     void this.serial(async () => {
       const store = this.read();
       if (store.job?.pid !== process.pid) return;
-      if (validPid !== undefined && installerStart) {
-        this.write({ ...store, job: { ...store.job, installerPid: validPid, installerStart } });
+      const { installerPid: _oldPid, installerStart: _oldStart, ...restJob } = store.job;
+      if (validPid !== undefined) {
+        // Never carry the previous step's start identity forward. An untracked
+        // but valid PID is retained for bounded restart quarantine.
+        this.write({
+          ...store,
+          job: { ...restJob, installerPid: validPid, ...(installerStart ? { installerStart } : {}) },
+        });
       } else {
-        const { installerPid: _oldPid, installerStart: _oldStart, ...restJob } = store.job;
         this.write({ ...store, job: restJob });
       }
     }).catch(err => this.deps.log(`installer pid not recorded: ${err instanceof Error ? err.message : String(err)}`));
