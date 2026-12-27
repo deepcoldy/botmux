@@ -20,7 +20,7 @@ import { logger } from '../../utils/logger.js';
 import { t, localeForBot, type Locale } from '../../i18n/index.js';
 import {
   ASK_CARD_ELEMENT_LIMIT, ASK_DENSITIES, askCardConfig, askFooter, askPresentation, askReplyHint, buildAskChoiceBody, buildAskListBody,
-  buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeMd, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
+  buildAskSettledBody, countCardElements, deadlineLine, escapeAnswerText, escapeQuestion, pendingHeader, settledHeader, submittedByLine,
   askActorName, askActorText, askRowLayoutApplies, shellPendingFooterLine, shellSettledFooterLine,
   type AskDensity,
 } from './ask-card-look.js';
@@ -986,9 +986,9 @@ function renderAskCardWithCap(
   const locale = localeForBot(ask.larkAppId);
   const mention = askMention(ask, result);
   const presentation = askPresentation(ask);
-  const prompt = (text: string) => (isPermissionApprovalAsk(ask)
+  const prompt = (text: string) => (isPermissionApprovalAsk(ask) || ask.literalPrompt
     ? escapeAnswerText
-    : ask.literalPrompt ? escapeMd : escapeQuestion)(capPrompt(text, promptCap, locale));
+    : escapeQuestion)(capPrompt(text, promptCap, locale));
   const elements: Array<Record<string, unknown>> = [];
   if (ask.deliveryTarget) {
     elements.push({ tag: 'markdown', text_size: 'notation', content: t('card.ask.document_origin', {
@@ -1041,8 +1041,8 @@ function renderAskCardWithCap(
     // budget-aware cap as the answer so it cannot force the diff preview to shrink.
     const rawReason = result.kind === 'invalidated' ? (result.reason ?? '') : '';
     const reasonText = valueCap !== undefined && rawReason.length > valueCap
-      ? escapeMd(capChars(rawReason, valueCap)) + t('card.ask.value_truncated', undefined, locale)
-      : escapeMd(rawReason);
+      ? escapeAnswerText(capChars(rawReason, valueCap)) + t('card.ask.value_truncated', undefined, locale)
+      : escapeAnswerText(rawReason);
     // A shell card says how it ended in its footer (see shellSettledFooterLine), not in the body.
     const detail = permission?.detail ?? (shell || result.kind !== 'invalidated' ? undefined
       : result.failureCode === 'claimant_gone' ? t('card.ask.invalidated_claimant_gone', undefined, locale)

@@ -642,7 +642,7 @@ export function shellSettledFooterLine(
   return grey(shellInvalidatedText(result, locale));
 }
 
-/** Keep labelled web links usable without enabling arbitrary question markup. */
+/** Keep labelled web links usable without enabling arbitrary question markup or raw tags. */
 export function escapeQuestion(s: string): string {
   let cursor = 0;
   let rendered = '';
@@ -658,15 +658,8 @@ export function escapeQuestion(s: string): string {
     if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
     // Parentheses are legal URL characters but must not terminate a Markdown link.
     const href = url.href.replace(/\(/g, '%28').replace(/\)/g, '%29');
-    rendered += escapeMd(s.slice(cursor, start)) + `[${escapeMd(match[1]!)}](${href})`;
+    rendered += escapeAnswerText(s.slice(cursor, start)) + `[${escapeAnswerText(match[1]!)}](${href})`;
     cursor = destination.pos + 1;
   }
-  return rendered + escapeMd(s.slice(cursor));
-}
-
-export function escapeMd(s: string): string {
-  // A mention is structured Lark markup: escaping the underscore in its ID
-  // makes the entire card invalid. Keep complete user/bot mentions atomic.
-  return s.replace(/<at\s+id=(?:"ou_[\w-]+"|'ou_[\w-]+'|ou_[\w-]+)\s*><\/at>|[*_~`\[\]\\]/g,
-    (token) => token.startsWith('<at') ? token : `\\${token}`);
+  return rendered + escapeAnswerText(s.slice(cursor));
 }
