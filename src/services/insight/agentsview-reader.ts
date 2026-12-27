@@ -7,7 +7,7 @@ import { logger } from '../../utils/logger.js';
 import { openDatabaseSyncOrThrow, sqliteEngineAvailable, type DatabaseSyncLike } from '../sqlite-compat.js';
 import { isUserRejectionText, normalizeToolName, phaseForTool } from './classify.js';
 import { safePromptPreview } from './prompt.js';
-import { isSecretIdentifier, safeScrubAndTruncate } from './scrub.js';
+import { isSecretIdentifier, safeScrubAndTruncate, scrubSecrets } from './scrub.js';
 import type {
   AgentSay,
   InsightParseResult,
@@ -183,7 +183,7 @@ export function updateAntigravityConfigToml(existingText: string, dirs: string[]
   }
 
   const lines = existingText.split(/\r?\n/);
-  const secStart = lines.findIndex(line => /^\s*\[agents\.antigravity-cli\]\s*$/.test(line));
+  const secStart = lines.findIndex(line => /^\s*\[agents\.antigravity-cli\]\s*(?:#.*)?$/.test(line));
   if (secStart === -1) {
     const renderedDirs = dirs.length === 0
       ? 'dirs = []'
@@ -423,20 +423,98 @@ interface RawToolCallRow {
   observed_outcome?: string | null;
 }
 
-const JSON_QUOTED_SECRET_RE = /"([A-Za-z0-9_.-]{1,64})"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+const JSON_KEY_PREFIX_RE = /"([A-Za-z0-9_.-]{1,64})"\s*:\s*/g;
 const BEARER_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const TRAJECTORY_SCRUB_OVERSCAN = 256;
+const MAX_TRAJECTORY_SCRUB_INPUT = 256 * 1024;
 
-/** Scrub both standard CLI/URL secret shapes and JSON-quoted credential fields. */
-export function scrubTrajectoryText(text: string, maxChars: number): string {
-  const truncated = safeScrubAndTruncate(text, maxChars).text;
-  const jsonScrubbed = truncated.replace(JSON_QUOTED_SECRET_RE, (full, key: string, val: string) => {
-    if (!val || val === '<redacted>') return full;
-    if (key.toLowerCase() === 'authorization' || isSecretIdentifier(key)) {
-      return `"${key}":"<redacted>"`;
+/** Return the end of one JSON-ish value, or input length for an open/malformed
+ * value so a sensitive key fails closed. Strings and nested containers are each
+ * scanned once; delimiters belonging to the parent value are preserved. */
+function jsonValueEnd(text: string, start: number): number {
+  const first = text[start];
+  if (first === '"') {
+    let i = start + 1;
+    while (i < text.length) {
+      if (text[i] === '\\') i += 2;
+      else if (text[i] === '"') return i + 1;
+      else i += 1;
     }
-    return full;
-  });
+    return text.length;
+  }
+  if (first === '[' || first === '{') {
+    const closers = [first === '[' ? ']' : '}'];
+    let inString = false;
+    let i = start + 1;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (inString) {
+        if (ch === '\\') i += 2;
+        else {
+          if (ch === '"') inString = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '[') closers.push(']');
+      else if (ch === '{') closers.push('}');
+      else if (ch === closers[closers.length - 1]) {
+        closers.pop();
+        if (closers.length === 0) return i + 1;
+      } else if (ch === ']' || ch === '}') {
+        return text.length; // Mismatched container: redact the sensitive tail.
+      }
+      i += 1;
+    }
+    return text.length;
+  }
+  let end = start;
+  while (end < text.length && !/[\s,\]}]/.test(text[end]!)) end += 1;
+  return end;
+}
+
+/** Redact string, number, array, object and open-tail values for sensitive JSON
+ * keys. Non-secret values are not reparsed, and a redacted value is skipped so
+ * total work stays linear even for nested or malformed inputs. */
+function redactJsonSecretValues(text: string): string {
+  JSON_KEY_PREFIX_RE.lastIndex = 0;
+  let out = '';
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_KEY_PREFIX_RE.exec(text)) !== null) {
+    const key = match[1]!;
+    if (key.toLowerCase() !== 'authorization' && !isSecretIdentifier(key)) continue;
+    const valueStart = JSON_KEY_PREFIX_RE.lastIndex;
+    if (valueStart >= text.length) continue;
+    const valueEnd = jsonValueEnd(text, valueStart);
+    if (valueEnd <= valueStart) continue;
+    out += `${text.slice(last, match.index)}"${key}":"<redacted>"`;
+    last = valueEnd;
+    JSON_KEY_PREFIX_RE.lastIndex = valueEnd;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
+/** Redact the complete candidate before any display cut. jsonValueEnd handles
+ * an input ending inside a string/container instead of requiring a closing
+ * delimiter that the cut may already have removed. */
+function redactTrajectorySecrets(text: string): string {
+  const standard = scrubSecrets(text);
+  const jsonScrubbed = redactJsonSecretValues(standard);
   return jsonScrubbed.replace(BEARER_HEADER_RE, (_m, scheme: string) => `${scheme} <redacted>`);
+}
+
+/** Keep the bounded scan contract of safeScrubAndTruncate while adding JSON and
+ * auth-header redaction. Overscan plus open-tail redaction prevents a display
+ * boundary from manufacturing a syntactically valid-looking secret prefix. */
+export function scrubTrajectoryText(text: string, maxChars: number): string {
+  const max = Number.isFinite(maxChars) ? Math.max(0, maxChars) : 0;
+  const cap = Math.min(max + TRAJECTORY_SCRUB_OVERSCAN, MAX_TRAJECTORY_SCRUB_INPUT);
+  const capped = text.length > cap ? text.slice(0, cap) : text;
+  const scrubbed = redactTrajectorySecrets(capped);
+  const truncated = scrubbed.length > max || capped.length < text.length;
+  return truncated ? `${scrubbed.slice(0, Math.max(0, max - 1))}…` : scrubbed;
 }
 
 function escapeSqlLike(value: string): string {
@@ -809,13 +887,16 @@ function toSessionSummary(
   const botmuxSessionId = extractBotmuxSessionIdFromAgentsView(row.id, row.file_path);
   const live = botmuxSessionId ? botmuxLookup?.get(botmuxSessionId) : undefined;
   const botName = live?.botName ?? extractBotNameFromMessage(row.first_message);
-  const isBotmux = Boolean(botmuxSessionId || botName);
+  // Authorization invariant: message-derived names are presentation only. Only
+  // deterministic Botmux ID/path mappings (optionally enriched by live lookup)
+  // may mark a session as linked and visible to a non-owner co-manager.
+  const isBotmux = Boolean(botmuxSessionId);
   const rawTitle = live?.title && live.title.trim() ? live.title.trim() : cleanTrajectoryTitle(row.first_message, row.display_name);
   return {
     id: row.id,
     agent: row.agent,
     project: row.project ?? null,
-    cleanTitle: safeScrubAndTruncate(rawTitle, 140).text,
+    cleanTitle: scrubTrajectoryText(rawTitle, 140),
     startedAt: row.started_at ?? null,
     endedAt: row.ended_at ?? null,
     messageCount: Number(row.message_count ?? 0),
@@ -842,7 +923,7 @@ function toSessionSummary(
   };
 }
 
-export function getAgentsViewTrajectoryStatus(opts: AgentsViewPathsOptions = {}): {
+export function getAgentsViewTrajectoryStatus(opts: AgentsViewPathsOptions & { botmuxOnly?: boolean } = {}): {
   available: boolean;
   dbPath: string;
   binaryPath: string | null;
@@ -865,16 +946,28 @@ export function getAgentsViewTrajectoryStatus(opts: AgentsViewPathsOptions = {})
     };
   }
   try {
-    const rows = db.prepare(
-      `SELECT agent AS name, COUNT(*) AS sessionCount FROM sessions GROUP BY agent ORDER BY sessionCount DESC`,
-    ).all() as unknown as Array<{ name: string; sessionCount: number }>;
+    let rows: Array<{ name: string; sessionCount: number }>;
+    if (opts.botmuxOnly) {
+      const counts = new Map<string, number>();
+      const linkedRows = db.prepare('SELECT id, file_path, agent FROM sessions').all() as unknown as Array<Pick<RawSessionRow, 'id' | 'file_path' | 'agent'>>;
+      for (const row of linkedRows) {
+        if (!extractBotmuxSessionIdFromAgentsView(row.id, row.file_path)) continue;
+        counts.set(row.agent, (counts.get(row.agent) ?? 0) + 1);
+      }
+      rows = [...counts].map(([name, sessionCount]) => ({ name, sessionCount }))
+        .sort((a, b) => b.sessionCount - a.sessionCount || a.name.localeCompare(b.name));
+    } else {
+      rows = (db.prepare(
+        `SELECT agent AS name, COUNT(*) AS sessionCount FROM sessions GROUP BY agent ORDER BY sessionCount DESC`,
+      ).all() as unknown as Array<{ name: string; sessionCount: number }>).map(r => ({ name: r.name, sessionCount: Number(r.sessionCount ?? 0) }));
+    }
     const totalSessions = rows.reduce((sum, r) => sum + Number(r.sessionCount ?? 0), 0);
     return {
       available: true,
       dbPath,
       binaryPath,
       totalSessions,
-      agents: rows.map(r => ({ name: r.name, sessionCount: Number(r.sessionCount ?? 0) })),
+      agents: rows,
       botmuxAntigravityDirs: botmuxTerminalCount,
     };
   } catch {
@@ -913,39 +1006,59 @@ export function listAgentsViewTrajectorySessions(
       params.push(opts.agent.trim());
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const fetchLimit = opts.botmuxOnly || opts.q ? Math.max(limit * 4, 400) : limit;
-    const totalRow = db.prepare(`SELECT COUNT(*) AS cnt FROM sessions ${whereSql}`).get(...params) as { cnt?: number } | undefined;
-    const rows = db.prepare(
+    const q = opts.q?.trim().toLowerCase() ?? '';
+    const requiresFullMatchScan = Boolean(opts.botmuxOnly || q);
+    const pageStmt = db.prepare(
       `SELECT id, project, machine, agent, first_message, display_name, started_at, ended_at,
               message_count, user_message_count, file_path, parent_session_id,
               total_output_tokens, peak_context_tokens, compaction_count,
               tool_failure_signal_count, health_grade, health_score, cwd, git_branch, source_session_id
        FROM sessions ${whereSql}
-       ORDER BY COALESCE(ended_at, started_at) DESC
+       ORDER BY COALESCE(ended_at, started_at) DESC, id DESC
        LIMIT ? OFFSET ?`,
-    ).all(...params, fetchLimit, opts.botmuxOnly || opts.q ? 0 : offset) as unknown as RawSessionRow[];
+    );
+    const mapRows = (rows: RawSessionRow[]): TrajectorySessionSummary[] => {
+      const modelsMap = getSessionModelsMap(db, rows.map(r => r.id));
+      return rows.map(r => toSessionSummary(r, modelsMap.get(r.id) ?? [], opts.botmuxLookup));
+    };
 
-    const modelsMap = getSessionModelsMap(db, rows.map(r => r.id));
-    let mapped = rows.map(r => toSessionSummary(r, modelsMap.get(r.id) ?? [], opts.botmuxLookup));
-
-    if (opts.botmuxOnly) {
-      mapped = mapped.filter(s => Boolean(s.botmux));
-    }
-    const q = opts.q?.trim().toLowerCase();
-    if (q) {
-      mapped = mapped.filter(s =>
-        s.cleanTitle.toLowerCase().includes(q)
-        || (s.botmux?.botName ?? '').toLowerCase().includes(q)
-        || s.id.toLowerCase().includes(q)
-        || (s.botmuxSessionId ?? '').toLowerCase().includes(q)
-        || (s.project ?? '').toLowerCase().includes(q)
-        || s.agent.toLowerCase().includes(q),
-      );
+    if (!requiresFullMatchScan) {
+      const totalRow = db.prepare(`SELECT COUNT(*) AS cnt FROM sessions ${whereSql}`).get(...params) as { cnt?: number } | undefined;
+      const rows = pageStmt.all(...params, limit, offset) as unknown as RawSessionRow[];
+      const sessions = mapRows(rows);
+      return { available: true, total: Number(totalRow?.cnt ?? sessions.length), sessions };
     }
 
-    const total = opts.botmuxOnly || q ? mapped.length : Number(totalRow?.cnt ?? mapped.length);
-    const sliced = opts.botmuxOnly || q ? mapped.slice(offset, offset + limit) : mapped;
-    return { available: true, total, sessions: sliced };
+    // Botmux mapping and cleaned/live titles are not native SQLite columns. Scan
+    // stably ordered bounded batches to compute exact totals and offsets without
+    // the former 400-row ceiling or materializing the entire archive in memory.
+    const batchSize = 500;
+    let scanned = 0;
+    let total = 0;
+    const sessions: TrajectorySessionSummary[] = [];
+    for (;;) {
+      const rows = pageStmt.all(...params, batchSize, scanned) as unknown as RawSessionRow[];
+      if (rows.length === 0) break;
+      scanned += rows.length;
+      const linkedRows = opts.botmuxOnly
+        ? rows.filter(r => Boolean(extractBotmuxSessionIdFromAgentsView(r.id, r.file_path)))
+        : rows;
+      for (const summary of mapRows(linkedRows)) {
+        if (q && !(
+          summary.cleanTitle.toLowerCase().includes(q)
+          || (summary.botmux?.botName ?? '').toLowerCase().includes(q)
+          || summary.id.toLowerCase().includes(q)
+          || (summary.botmuxSessionId ?? '').toLowerCase().includes(q)
+          || (summary.project ?? '').toLowerCase().includes(q)
+          || summary.agent.toLowerCase().includes(q)
+        )) continue;
+        const matchIndex = total;
+        total += 1;
+        if (matchIndex >= offset && sessions.length < limit) sessions.push(summary);
+      }
+      if (rows.length < batchSize) break;
+    }
+    return { available: true, total, sessions };
   } catch (err) {
     logger.warn(`[agentsview-reader] listAgentsViewTrajectorySessions failed: ${err instanceof Error ? err.message : String(err)}`);
     return { available: false, total: 0, sessions: [] };
@@ -960,6 +1073,7 @@ export function getAgentsViewSessionTrajectory(
     cliSessionId?: string;
     limit?: number;
     offset?: number;
+    botmuxOnly?: boolean;
     botmuxLookup?: BotmuxSessionLookup;
   } = {},
 ): TrajectorySessionDetail {
@@ -1059,14 +1173,17 @@ export function getAgentsViewSessionTrajectory(
        LIMIT 30`,
     ).all(row.id) as unknown as RawSessionRow[];
 
-    const modelsMap = getSessionModelsMap(db, [row.id, ...childRows.map(c => c.id)]);
+    const visibleChildRows = opts.botmuxOnly
+      ? childRows.filter(c => Boolean(extractBotmuxSessionIdFromAgentsView(c.id, c.file_path)))
+      : childRows;
+    const modelsMap = getSessionModelsMap(db, [row.id, ...visibleChildRows.map(c => c.id)]);
     const firstUserMsg = msgRows.find(m => m.role === 'user' && !m.is_system)?.content ?? null;
     const combinedFirst = [row.first_message, firstUserMsg].filter(Boolean).join('\n');
     const enrichedRow: RawSessionRow = combinedFirst
       ? { ...row, first_message: combinedFirst }
       : row;
     const session = toSessionSummary(enrichedRow, modelsMap.get(row.id) ?? [], opts.botmuxLookup);
-    const children = childRows.map(c => toSessionSummary(c, modelsMap.get(c.id) ?? [], opts.botmuxLookup));
+    const children = visibleChildRows.map(c => toSessionSummary(c, modelsMap.get(c.id) ?? [], opts.botmuxLookup));
 
     const messages: TrajectoryMessage[] = msgRows.map(m => ({
       id: m.id,
@@ -1138,14 +1255,13 @@ export function searchAgentsViewTrajectories(
     const limit = Math.min(Math.max(Math.floor(opts.limit ?? 30) || 30, 1), 80);
     const agentClause = opts.agent?.trim() ? 'AND s.agent = ?' : '';
     const likePattern = `%${escapeSqlLike(q)}%`;
-    const fetchLimit = opts.botmuxOnly ? Math.min(limit * 4, 240) : limit;
+    const batchSize = opts.botmuxOnly ? Math.max(80, Math.min(limit * 4, 240)) : limit;
     const params: Array<string | number> = [likePattern, likePattern];
     if (opts.agent?.trim()) params.push(opts.agent.trim());
-    params.push(fetchLimit);
 
-    // Pick matching sessions ordered by most recent activity; scrub a wider context window
-    // BEFORE slicing the displayed snippet so credentials straddling the cut are redacted.
-    const rows = db.prepare(
+    // Redact the complete candidate before choosing the visible snippet. A
+    // window cut from inside a credential must never become the scrubber input.
+    const stmt = db.prepare(
       `SELECT s.id, s.agent, s.first_message, s.display_name, s.file_path, s.ended_at,
               m.content, m.thinking_text
        FROM messages m
@@ -1153,45 +1269,49 @@ export function searchAgentsViewTrajectories(
        WHERE (m.content LIKE ? ESCAPE '\\' OR m.thinking_text LIKE ? ESCAPE '\\')
        ${agentClause}
        GROUP BY s.id
-       ORDER BY COALESCE(s.ended_at, s.started_at) DESC
-       LIMIT ?`,
-    ).all(...params) as unknown as Array<{
-      id: string;
-      agent: string;
-      first_message?: string | null;
-      display_name?: string | null;
-      file_path?: string | null;
-      ended_at?: string | null;
-      content?: string | null;
-      thinking_text?: string | null;
-    }>;
+       ORDER BY COALESCE(s.ended_at, s.started_at) DESC, s.id DESC
+       LIMIT ? OFFSET ?`,
+    );
 
     const lowerQ = q.toLowerCase();
     const mapped: TrajectorySearchResult[] = [];
-    for (const r of rows) {
-      const botmuxSessionId = extractBotmuxSessionIdFromAgentsView(r.id, r.file_path);
-      const live = botmuxSessionId ? opts.botmuxLookup?.get(botmuxSessionId) : undefined;
-      const botName = live?.botName ?? extractBotNameFromMessage(r.first_message);
-      if (opts.botmuxOnly && !botmuxSessionId && !botName) continue;
-      const inThinking = (r.thinking_text ?? '').toLowerCase().includes(lowerQ);
-      const sourceText = inThinking ? (r.thinking_text ?? '') : (r.content ?? '');
-      const idx = sourceText.toLowerCase().indexOf(lowerQ);
-      // Scrub a generous window starting well before the visible cut so partial secrets can't survive
-      const scrubStart = Math.max(0, idx - 260);
-      const scrubbedWindow = scrubTrajectoryText(sourceText.slice(scrubStart, scrubStart + 700), 700);
-      const matchInScrubbed = scrubbedWindow.toLowerCase().indexOf(lowerQ);
-      const snippetStart = matchInScrubbed >= 0 ? Math.max(0, matchInScrubbed - 50) : 0;
-      const rawSnippet = `${inThinking ? '[Thinking] ' : ''}${scrubbedWindow.slice(snippetStart, snippetStart + 210)}`;
-      mapped.push({
-        sessionId: r.id,
-        botmuxSessionId,
-        botName: botName ?? null,
-        agent: r.agent,
-        cleanTitle: scrubTrajectoryText(live?.title || cleanTrajectoryTitle(r.first_message, r.display_name), 120),
-        snippet: rawSnippet.replace(/\s+/g, ' ').trim().slice(0, 220),
-        endedAt: r.ended_at ?? null,
-      });
-      if (mapped.length >= limit) break;
+    let scanned = 0;
+    for (;;) {
+      const rows = stmt.all(...params, batchSize, scanned) as unknown as Array<{
+        id: string;
+        agent: string;
+        first_message?: string | null;
+        display_name?: string | null;
+        file_path?: string | null;
+        ended_at?: string | null;
+        content?: string | null;
+        thinking_text?: string | null;
+      }>;
+      if (rows.length === 0) break;
+      scanned += rows.length;
+      for (const r of rows) {
+        const botmuxSessionId = extractBotmuxSessionIdFromAgentsView(r.id, r.file_path);
+        const live = botmuxSessionId ? opts.botmuxLookup?.get(botmuxSessionId) : undefined;
+        const botName = live?.botName ?? extractBotNameFromMessage(r.first_message);
+        if (opts.botmuxOnly && !botmuxSessionId) continue;
+        const inThinking = (r.thinking_text ?? '').toLowerCase().includes(lowerQ);
+        const sourceText = inThinking ? (r.thinking_text ?? '') : (r.content ?? '');
+        const scrubbedSource = redactTrajectorySecrets(sourceText);
+        const matchInScrubbed = scrubbedSource.toLowerCase().indexOf(lowerQ);
+        const snippetStart = matchInScrubbed >= 0 ? Math.max(0, matchInScrubbed - 50) : 0;
+        const rawSnippet = `${inThinking ? '[Thinking] ' : ''}${scrubbedSource.slice(snippetStart, snippetStart + 210)}`;
+        mapped.push({
+          sessionId: r.id,
+          botmuxSessionId,
+          botName: botName ?? null,
+          agent: r.agent,
+          cleanTitle: scrubTrajectoryText(live?.title || cleanTrajectoryTitle(r.first_message, r.display_name), 120),
+          snippet: rawSnippet.replace(/\s+/g, ' ').trim().slice(0, 220),
+          endedAt: r.ended_at ?? null,
+        });
+        if (mapped.length >= limit) break;
+      }
+      if (mapped.length >= limit || rows.length < batchSize) break;
     }
     return { available: true, query: q, results: mapped };
   } catch (err) {
@@ -1202,7 +1322,7 @@ export function searchAgentsViewTrajectories(
   }
 }
 
-export function getAgentsViewUsageSummary(opts: AgentsViewPathsOptions = {}): {
+interface AgentsViewUsageSummary {
   available: boolean;
   totals: {
     sessions: number;
@@ -1213,8 +1333,68 @@ export function getAgentsViewUsageSummary(opts: AgentsViewPathsOptions = {}): {
   byAgent: Array<{ agent: string; sessions: number; messages: number; outputTokens: number }>;
   byModel: Array<{ model: string; messages: number; outputTokens: number }>;
   daily: Array<{ date: string; sessions: number; outputTokens: number }>;
-} {
-  const empty = {
+}
+
+function buildScopedAgentsViewUsage(db: DatabaseSyncLike, sessions: RawSessionRow[]): AgentsViewUsageSummary {
+  const byAgentMap = new Map<string, { agent: string; sessions: number; messages: number; outputTokens: number }>();
+  const dailyMap = new Map<string, { date: string; sessions: number; outputTokens: number }>();
+  let messages = 0;
+  let outputTokens = 0;
+  let peakContextTokensMax = 0;
+  for (const row of sessions) {
+    const rowMessages = Number(row.message_count ?? 0);
+    const rowOutput = Number(row.total_output_tokens ?? 0);
+    messages += rowMessages;
+    outputTokens += rowOutput;
+    peakContextTokensMax = Math.max(peakContextTokensMax, Number(row.peak_context_tokens ?? 0));
+    const agent = row.agent || 'unknown';
+    const agentRow = byAgentMap.get(agent) ?? { agent, sessions: 0, messages: 0, outputTokens: 0 };
+    agentRow.sessions += 1;
+    agentRow.messages += rowMessages;
+    agentRow.outputTokens += rowOutput;
+    byAgentMap.set(agent, agentRow);
+    const timestamp = row.ended_at ?? row.started_at;
+    if (timestamp && timestamp.length >= 10) {
+      const date = timestamp.slice(0, 10);
+      const day = dailyMap.get(date) ?? { date, sessions: 0, outputTokens: 0 };
+      day.sessions += 1;
+      day.outputTokens += rowOutput;
+      dailyMap.set(date, day);
+    }
+  }
+
+  const byModelMap = new Map<string, { model: string; messages: number; outputTokens: number }>();
+  const ids = sessions.map(s => s.id);
+  // Portable SQLite variable-limit chunking; each statement remains read-only.
+  for (let start = 0; start < ids.length; start += 200) {
+    const chunk = ids.slice(start, start + 200);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db.prepare(
+      `SELECT model, COUNT(*) AS messages, COALESCE(SUM(output_tokens), 0) AS outputTokens
+       FROM messages
+       WHERE session_id IN (${placeholders}) AND model IS NOT NULL AND model != ''
+       GROUP BY model`,
+    ).all(...chunk) as unknown as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const model = String(row.model ?? 'unknown');
+      const current = byModelMap.get(model) ?? { model, messages: 0, outputTokens: 0 };
+      current.messages += Number(row.messages ?? 0);
+      current.outputTokens += Number(row.outputTokens ?? 0);
+      byModelMap.set(model, current);
+    }
+  }
+
+  return {
+    available: true,
+    totals: { sessions: sessions.length, messages, outputTokens, peakContextTokensMax },
+    byAgent: [...byAgentMap.values()].sort((a, b) => b.outputTokens - a.outputTokens || b.sessions - a.sessions || a.agent.localeCompare(b.agent)),
+    byModel: [...byModelMap.values()].sort((a, b) => b.outputTokens - a.outputTokens || b.messages - a.messages || a.model.localeCompare(b.model)).slice(0, 15),
+    daily: [...dailyMap.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 14),
+  };
+}
+
+export function getAgentsViewUsageSummary(opts: AgentsViewPathsOptions & { botmuxOnly?: boolean } = {}): AgentsViewUsageSummary {
+  const empty: AgentsViewUsageSummary = {
     available: false,
     totals: { sessions: 0, messages: 0, outputTokens: 0, peakContextTokensMax: 0 },
     byAgent: [],
@@ -1224,6 +1404,14 @@ export function getAgentsViewUsageSummary(opts: AgentsViewPathsOptions = {}): {
   const db = openAgentsViewDbReadOnly(opts);
   if (!db) return empty;
   try {
+    if (opts.botmuxOnly) {
+      const rows = db.prepare(
+        `SELECT id, file_path, agent, message_count, total_output_tokens, peak_context_tokens, started_at, ended_at
+         FROM sessions`,
+      ).all() as unknown as RawSessionRow[];
+      return buildScopedAgentsViewUsage(db, rows.filter(row => Boolean(extractBotmuxSessionIdFromAgentsView(row.id, row.file_path))));
+    }
+
     const totalsRow = db.prepare(
       `SELECT COUNT(*) AS sessions,
               COALESCE(SUM(message_count), 0) AS messages,

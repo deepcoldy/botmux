@@ -91,8 +91,12 @@ export async function handleInsightsTrajectoryApi(
   const isHostOwner = deps.isHostOwner !== false;
 
   if (req.method === 'GET' && url.pathname === '/api/insights/trajectory/status') {
-    const status = getAgentsViewTrajectoryStatus(paths);
-    sendJson(res, 200, { ok: true, ...status });
+    const status = getAgentsViewTrajectoryStatus({ ...paths, botmuxOnly: !isHostOwner });
+    sendJson(res, 200, {
+      ok: true,
+      ...status,
+      ...(isHostOwner ? {} : { dbPath: null, binaryPath: null, botmuxAntigravityDirs: null }),
+    });
     return true;
   }
 
@@ -138,6 +142,7 @@ export async function handleInsightsTrajectoryApi(
       ...(cliSessionId ? { cliSessionId } : {}),
       limit,
       offset,
+      botmuxOnly: !isHostOwner,
       botmuxLookup,
     });
     if (!isHostOwner && result.found && !result.session?.botmux) {
@@ -165,7 +170,7 @@ export async function handleInsightsTrajectoryApi(
   }
 
   if (req.method === 'GET' && url.pathname === '/api/insights/trajectory/usage') {
-    const result = getAgentsViewUsageSummary(paths);
+    const result = getAgentsViewUsageSummary({ ...paths, botmuxOnly: !isHostOwner });
     sendJson(res, 200, { ok: true, ...result });
     return true;
   }

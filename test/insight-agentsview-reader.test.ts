@@ -3,6 +3,7 @@ import { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { parse as parseToml } from 'smol-toml';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openDatabaseSyncOrThrow, sqliteEngineAvailable } from '../src/services/sqlite-compat.js';
 import {
@@ -11,8 +12,10 @@ import {
   extractBotNameFromMessage,
   getAgentsViewSessionTrajectory,
   getAgentsViewTrajectoryStatus,
+  getAgentsViewUsageSummary,
   listAgentsViewTrajectorySessions,
   parseAgentsViewInsight,
+  scrubTrajectoryText,
   searchAgentsViewTrajectories,
   updateAntigravityConfigToml,
 } from '../src/services/insight/agentsview-reader.js';
@@ -142,6 +145,39 @@ function createFixtureAgentsViewDb(): { dataDir: string; dshBotmuxId: string; ag
   return { dataDir, dshBotmuxId, agyBotmuxId };
 }
 
+type FixtureDb = ReturnType<typeof openDatabaseSyncOrThrow>;
+
+function updateFixtureDb(dataDir: string, update: (db: FixtureDb) => void): void {
+  const db = openDatabaseSyncOrThrow(join(dataDir, 'sessions.db'));
+  try { update(db); } finally { db.close(); }
+}
+
+function insertSimpleSession(
+  db: FixtureDb,
+  id: string,
+  agent: string,
+  firstMessage: string,
+  filePath: string,
+  endedAt: string,
+  outputTokens = 100,
+): void {
+  db.prepare(`
+    INSERT INTO sessions (
+      id, project, machine, agent, first_message, display_name, started_at, ended_at,
+      message_count, user_message_count, file_path, parent_session_id,
+      total_output_tokens, peak_context_tokens, compaction_count, tool_failure_signal_count,
+      health_grade, health_score, cwd, git_branch, source_session_id
+    ) VALUES (?, 'synthetic', 'host', ?, ?, ?, ?, ?, 1, 1, ?, NULL, ?, 5000, 0, 0, 'A', 100, '/work/synthetic', 'main', NULL)
+  `).run(id, agent, firstMessage, firstMessage, endedAt, endedAt, filePath, outputTokens);
+}
+
+function insertSimpleMessage(db: FixtureDb, id: number, sessionId: string, content: string, model = ''): void {
+  db.prepare(`
+    INSERT INTO messages VALUES
+      (?, ?, 0, 'user', ?, '', '2026-12-27T00:00:00.000Z', 0, 0, ?, NULL, 0, 10, 0, 'user')
+  `).run(id, sessionId, content, model);
+}
+
 function invokeApi(
   method: string,
   path: string,
@@ -190,6 +226,17 @@ describe('agentsview-reader pure helpers', () => {
     expect(updateAntigravityConfigToml(next, ['/root', '/root/botmux-terminal/s1'])).toBe(next);
   });
 
+  it('accepts trailing TOML comments on the Antigravity table without duplicating it', () => {
+    const input = '[agents.antigravity-cli]   # keep this comment\ndirs = ["/custom/user-agy"]\n';
+    const next = updateAntigravityConfigToml(input, ['/root/botmux-terminal/s1']);
+    expect(next.match(/^\s*\[agents\.antigravity-cli\]/gm)).toHaveLength(1);
+    expect(next).toContain('# keep this comment');
+    expect(next).toContain('/custom/user-agy');
+    expect(next).toContain('/root/botmux-terminal/s1');
+    expect(() => parseToml(next)).not.toThrow();
+    expect(updateAntigravityConfigToml(next, ['/root/botmux-terminal/s1'])).toBe(next);
+  });
+
   it('extracts deterministic botmux session IDs across dsh, omp, and antigravity-cli', () => {
     expect(extractBotmuxSessionIdFromAgentsView(
       'deepseek-harness:session-00000000-0000-4000-8000-000000000011',
@@ -212,6 +259,22 @@ describe('agentsview-reader pure helpers', () => {
     expect(cleanTrajectoryTitle(prompt, '<role context="team">')).toBe('排查报错');
     expect(extractBotNameFromMessage(prompt)).toBe('测试Bot');
     expect(cleanTrajectoryTitle('<role context="team" chat_id="oc_1">', '<role cont')).toBe('(Botmux 会话)');
+  });
+
+  it('redacts JSON and authorization secrets before bounded display truncation', () => {
+    const secret = 'supersecret123';
+    expect(scrubTrajectoryText(`{"api_key":"${secret}"}`, 27)).not.toContain(secret);
+    const atNativeBoundary = `${'x'.repeat(31_980)}{"api_key":"${secret}"}`;
+    expect(scrubTrajectoryText(atNativeBoundary, 32_000)).not.toContain(secret);
+    const longerThanOverscan = 'S'.repeat(1_000);
+    const longResult = scrubTrajectoryText(`{"api_key":"${longerThanOverscan}"}`, 32);
+    expect(longResult).not.toContain('SSSSSSSS');
+    expect(longResult).toContain('<redacted>');
+    expect(scrubTrajectoryText(`Authorization: Bearer ${secret}`, 140)).not.toContain(secret);
+    expect(scrubTrajectoryText('{"password":123456789012345}', 140)).not.toContain('123456789012345');
+    expect(scrubTrajectoryText('{"api_keys":["arraySecret123456"]}', 140)).not.toContain('arraySecret123456');
+    expect(scrubTrajectoryText('{"token":{"nested":"objectSecret123"}}', 140)).not.toContain('objectSecret123');
+    expect(scrubTrajectoryText('{"api_keys":["openArraySecret123"', 140)).not.toContain('openArraySecret123');
   });
 });
 
@@ -268,6 +331,63 @@ describe.skipIf(!sqliteEngineAvailable())('agentsview-reader SQLite integration 
     expect(searchRes.results[0]?.snippet).toContain('[Thinking]');
   });
 
+  it('scrubs list/detail titles and redacts before selecting search snippets', () => {
+    const { dataDir, dshBotmuxId } = createFixtureAgentsViewDb();
+    const titleSecret = 'title-supersecret123';
+    updateFixtureDb(dataDir, db => {
+      insertSimpleSession(db, 'claude:title-secret', 'claude', `Authorization: Bearer ${titleSecret}`,
+        '/home/u/.claude/projects/personal/title.jsonl', '2026-12-27T01:00:00.000Z');
+      insertSimpleSession(db, 'claude:search-secret', 'claude', 'search boundary',
+        '/home/u/.claude/projects/personal/search.jsonl', '2026-12-27T02:00:00.000Z');
+      insertSimpleMessage(db, 30, 'claude:search-secret', `api_key=${'S'.repeat(400)} needle`);
+    });
+
+    const listed = listAgentsViewTrajectorySessions({ dataDir, q: 'Bearer', limit: 10 });
+    expect(listed.sessions.map(s => s.id)).toContain('claude:title-secret');
+    expect(listed.sessions[0]?.cleanTitle).not.toContain(titleSecret);
+    const detail = getAgentsViewSessionTrajectory('claude:title-secret', { dataDir });
+    expect(detail.session?.cleanTitle).not.toContain(titleSecret);
+
+    const liveTitle = getAgentsViewSessionTrajectory(dshBotmuxId, {
+      dataDir,
+      botmuxLookup: { get: () => ({ title: '{"api_key":"live-title-secret"}' }) },
+    });
+    expect(liveTitle.session?.cleanTitle).not.toContain('live-title-secret');
+
+    const search = searchAgentsViewTrajectories('needle', { dataDir });
+    const result = search.results.find(r => r.sessionId === 'claude:search-secret');
+    expect(result).toBeDefined();
+    expect(result?.snippet).not.toMatch(/S{8}/);
+    expect(result?.snippet).toContain('<redacted>');
+  });
+
+  it('redacts numeric, array and object JSON credentials in detail, tools and search', () => {
+    const { dataDir } = createFixtureAgentsViewDb();
+    const sid = '00000000-0000-4000-8000-00000000abcd';
+    const avId = `deepseek-harness:session-${sid}`;
+    updateFixtureDb(dataDir, db => {
+      insertSimpleSession(db, avId, 'deepseek-harness', 'JSON value shapes',
+        `/home/u/.dsh/sessions/demo/session-${sid}/session.jsonl`, '2026-12-27T05:00:00.000Z');
+      insertSimpleMessage(db, 40, avId, '{"password":123456789012345}');
+      insertSimpleMessage(db, 41, avId, '{"api_keys":["arraySecret123456"]}');
+      db.prepare('INSERT INTO tool_calls VALUES (50, 40, ?, \'bash\', \'Bash\', \'json-array\', ?, 0, \'\', NULL, 0, \'ok\')')
+        .run(avId, '{"api_keys":["arraySecret123456"]}');
+      db.prepare('INSERT INTO tool_calls VALUES (51, 40, ?, \'bash\', \'Bash\', \'json-object\', ?, 0, \'\', NULL, 0, \'ok\')')
+        .run(avId, '{"token":{"nested":"objectSecret123"}}');
+    });
+
+    const detail = getAgentsViewSessionTrajectory(sid, { dataDir, botmuxOnly: true });
+    const numeric = detail.messages.find(m => m.id === 40);
+    expect(numeric?.content).not.toContain('123456789012345');
+    expect(numeric?.toolCalls.find(tc => tc.id === 50)?.inputJson).not.toContain('arraySecret123456');
+    expect(numeric?.toolCalls.find(tc => tc.id === 51)?.inputJson).not.toContain('objectSecret123');
+    expect(detail.messages.find(m => m.id === 41)?.content).not.toContain('arraySecret123456');
+    expect(searchAgentsViewTrajectories('123456789012345', { dataDir, botmuxOnly: true }).results[0]?.snippet)
+      .not.toContain('123456789012345');
+    expect(searchAgentsViewTrajectories('arraySecret123456', { dataDir, botmuxOnly: true }).results[0]?.snippet)
+      .not.toContain('arraySecret123456');
+  });
+
   it('enforces canManageHost fail-closed auth on /api/insights/trajectory/* routes', async () => {
     const { dataDir, dshBotmuxId } = createFixtureAgentsViewDb();
     const denied = await invokeApi('GET', '/api/insights/trajectory/status', {
@@ -285,6 +405,17 @@ describe.skipIf(!sqliteEngineAvailable())('agentsview-reader SQLite integration 
     });
     expect(statusResp.status).toBe(200);
     expect(statusResp.body.totalSessions).toBe(3);
+
+    updateFixtureDb(dataDir, db => {
+      insertSimpleSession(db, 'claude:personal-bot-looking-1', 'claude', '你是「Personal Notes」',
+        '/home/u/.claude/projects/personal/bot-looking.jsonl', '2026-12-27T03:00:00.000Z');
+      insertSimpleMessage(db, 31, 'claude:personal-bot-looking-1', 'unique personal needle', 'personal-model');
+      insertSimpleSession(db, 'claude:personal-child-1', 'claude', 'personal child title',
+        '/home/u/.claude/projects/personal/child.jsonl', '2026-12-27T03:05:00.000Z');
+      db.prepare('UPDATE sessions SET parent_session_id = ? WHERE id = ?')
+        .run(`deepseek-harness:session-${dshBotmuxId}`, 'claude:personal-child-1');
+      insertSimpleMessage(db, 32, 'claude:personal-child-1', 'personal child body', 'personal-child-model');
+    });
 
     // SQL LIKE wildcard `%` must NOT match arbitrary sessions
     const wildcard = await invokeApi('GET', '/api/insights/trajectory/by-session/%25', {
@@ -304,6 +435,65 @@ describe.skipIf(!sqliteEngineAvailable())('agentsview-reader SQLite integration 
     });
     expect(coMgrList.status).toBe(200);
     expect(coMgrList.body.sessions.every((s: any) => Boolean(s.botmux))).toBe(true);
+    expect(coMgrList.body.sessions.some((s: any) => s.id === 'claude:personal-bot-looking-1')).toBe(false);
+
+    const coMgrSearch = await invokeApi('GET', '/api/insights/trajectory/search?q=unique%20personal%20needle', {
+      canManageHost: true,
+      isHostOwner: false,
+      listSessions: () => [],
+      agentsViewPaths: { dataDir },
+    });
+    expect(coMgrSearch.status).toBe(200);
+    expect(coMgrSearch.body.results).toEqual([]);
+
+    const coMgrFakeDetail = await invokeApi('GET', '/api/insights/trajectory/by-session/claude:personal-bot-looking-1', {
+      canManageHost: true,
+      isHostOwner: false,
+      listSessions: () => [],
+      agentsViewPaths: { dataDir },
+    });
+    expect(coMgrFakeDetail.status).toBe(403);
+
+    const coMgrStatus = await invokeApi('GET', '/api/insights/trajectory/status', {
+      canManageHost: true,
+      isHostOwner: false,
+      listSessions: () => [],
+      agentsViewPaths: { dataDir },
+    });
+    expect(coMgrStatus.status).toBe(200);
+    expect(coMgrStatus.body.totalSessions).toBe(2);
+    expect(coMgrStatus.body.agents.every((a: any) => a.name !== 'claude')).toBe(true);
+    expect(coMgrStatus.body.dbPath).toBeNull();
+    expect(coMgrStatus.body.binaryPath).toBeNull();
+    expect(coMgrStatus.body.botmuxAntigravityDirs).toBeNull();
+
+    const coMgrUsage = await invokeApi('GET', '/api/insights/trajectory/usage', {
+      canManageHost: true,
+      isHostOwner: false,
+      listSessions: () => [],
+      agentsViewPaths: { dataDir },
+    });
+    expect(coMgrUsage.status).toBe(200);
+    expect(coMgrUsage.body.totals.sessions).toBe(2);
+    expect(coMgrUsage.body.byAgent.every((a: any) => a.agent !== 'claude')).toBe(true);
+    expect(coMgrUsage.body.byModel.every((m: any) => m.model !== 'personal-model')).toBe(true);
+
+    const coMgrChild = await invokeApi('GET', '/api/insights/trajectory/by-session/claude:personal-child-1', {
+      canManageHost: true,
+      isHostOwner: false,
+      listSessions: () => [],
+      agentsViewPaths: { dataDir },
+    });
+    expect(coMgrChild.status).toBe(403);
+    const coMgrParent = await invokeApi('GET', `/api/insights/trajectory/by-session/${dshBotmuxId}`, {
+      canManageHost: true,
+      isHostOwner: false,
+      listSessions: () => [],
+      agentsViewPaths: { dataDir },
+    });
+    expect(coMgrParent.status).toBe(200);
+    expect(coMgrParent.body.children.map((s: any) => s.id)).not.toContain('claude:personal-child-1');
+    expect(coMgrParent.body.children.every((s: any) => Boolean(s.botmuxSessionId))).toBe(true);
 
     const coMgrPersonal = await invokeApi('GET', '/api/insights/trajectory/by-session/claude:personal-non-botmux-1', {
       canManageHost: true,
@@ -333,6 +523,7 @@ describe.skipIf(!sqliteEngineAvailable())('agentsview-reader SQLite integration 
     expect(bySession.body.found).toBe(true);
     expect(bySession.body.session.botmux.botName).toBe('实时名称Bot');
     expect(bySession.body.session.cleanTitle).toBe('实时标题');
+    expect(bySession.body.children.map((s: any) => s.id)).toContain('claude:personal-child-1');
 
     const listed = listAgentsViewTrajectorySessions({ dataDir, botmuxOnly: true });
     expect(listed.total).toBe(2);
@@ -365,5 +556,42 @@ describe.skipIf(!sqliteEngineAvailable())('agentsview-reader SQLite integration 
     });
     expect(csrfChecked).toBe(true);
     expect(rejectedCsrf.status).toBe(403);
+  });
+
+  it('computes exact Botmux-filtered totals and offsets beyond the former 400-row ceiling', () => {
+    const { dataDir } = createFixtureAgentsViewDb();
+    updateFixtureDb(dataDir, db => {
+      for (let i = 0; i < 399; i += 1) {
+        const sid = `00000000-0000-4000-8000-${(i + 1000).toString(16).padStart(12, '0')}`;
+        insertSimpleSession(db, `deepseek-harness:session-${sid}`, 'deepseek-harness', `linked ${i}`,
+          `/home/u/.dsh/sessions/demo/session-${sid}/session.jsonl`, '2026-12-27T04:00:00.000Z', 1);
+      }
+    });
+
+    const page = listAgentsViewTrajectorySessions({ dataDir, botmuxOnly: true, limit: 100, offset: 400 });
+    expect(page.total).toBe(401);
+    expect(page.sessions).toHaveLength(1);
+    const titlePage = listAgentsViewTrajectorySessions({ dataDir, botmuxOnly: true, q: 'linked', limit: 100, offset: 300 });
+    expect(titlePage.total).toBe(399);
+    expect(titlePage.sessions).toHaveLength(99);
+    expect(getAgentsViewTrajectoryStatus({ dataDir, botmuxOnly: true }).totalSessions).toBe(401);
+    expect(getAgentsViewUsageSummary({ dataDir, botmuxOnly: true }).totals.sessions).toBe(401);
+  });
+
+  it('keeps scanning search batches until a Botmux-linked match is found', () => {
+    const { dataDir, dshBotmuxId } = createFixtureAgentsViewDb();
+    updateFixtureDb(dataDir, db => {
+      for (let i = 0; i < 240; i += 1) {
+        const id = `claude:personal-search-${i}`;
+        insertSimpleSession(db, id, 'claude', `personal ${i}`, `/home/u/.claude/projects/personal/${i}.jsonl`,
+          '2026-12-28T00:00:00.000Z');
+        insertSimpleMessage(db, 100 + i, id, 'shared-search-target');
+      }
+      insertSimpleMessage(db, 400, `deepseek-harness:session-${dshBotmuxId}`, 'shared-search-target');
+    });
+
+    const result = searchAgentsViewTrajectories('shared-search-target', { dataDir, botmuxOnly: true, limit: 10 });
+    expect(result.results.map(r => r.sessionId)).toContain(`deepseek-harness:session-${dshBotmuxId}`);
+    expect(result.results.every(r => Boolean(r.botmuxSessionId))).toBe(true);
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { requestJson, sendJson } from './dashboard-api.js';
 import { LoadingState } from './dashboard-components.js';
@@ -504,7 +504,7 @@ export function SessionTrajectoryView({
     >
       {/* Header & Controls */}
       <div style={{ padding: '12px 14px', borderBottom: `1px solid ${BORDER}`, display: 'flex', flexDirection: 'column', gap: '8px', background: SURFACE_MUTED }}>
-        <div style={{ fontSize: '14px', fontWeight: 600, lineHeight: 1.35 }}>{s.cleanTitle}</div>
+        <div className="trajectory-detail-title" style={{ fontSize: '14px', fontWeight: 600, lineHeight: 1.35 }}>{s.cleanTitle}</div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
             <AgentBadge agent={s.agent} />
@@ -535,8 +535,8 @@ export function SessionTrajectoryView({
       </div>
 
       {/* Metrics + Body + Analysis Grid */}
-      <div style={{ display: 'flex', minHeight: '520px', flexWrap: 'wrap' }}>
-        <div style={{ flex: '1 1 560px', minWidth: 0, padding: '12px 14px', maxHeight: '72vh', overflowY: 'auto' }}>
+      <div className="trajectory-detail-grid">
+        <div className="trajectory-detail-messages">
           {toolFilter ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', fontSize: '12px', color: '#d97706' }}>
               <span>{isEn ? `Filtered by tool: ${toolFilter}` : `已按工具过滤：${toolFilter}`}</span>
@@ -567,7 +567,7 @@ export function SessionTrajectoryView({
         </div>
 
         {/* Right Session Analysis */}
-        <div style={{ width: '270px', flex: '0 0 270px', borderLeft: `1px solid ${BORDER}`, background: SURFACE_MUTED, padding: '12px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '72vh', overflowY: 'auto' }}>
+        <div className="trajectory-detail-rail" style={{ background: SURFACE_MUTED }}>
           <strong style={{ fontSize: '13px' }}>{isEn ? 'Session Vitals' : '执行分析（Vitals）'}</strong>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
             {[
@@ -642,7 +642,7 @@ interface TrajectoryStatusResp {
   available: boolean;
   totalSessions: number;
   agents: Array<{ name: string; sessionCount: number }>;
-  botmuxAntigravityDirs: number;
+  botmuxAntigravityDirs: number | null;
 }
 
 interface TrajectoryUsageResp {
@@ -653,6 +653,8 @@ interface TrajectoryUsageResp {
   daily: Array<{ date: string; sessions: number; outputTokens: number }>;
 }
 
+const TRAJECTORY_SESSION_PAGE_SIZE = 100;
+
 export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId?: string | null }) {
   const isEn = useDashboardLocale() === 'en';
   const [subTab, setSubTab] = useState<'browse' | 'search' | 'usage'>('browse');
@@ -662,6 +664,7 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
   const [quickFilter, setQuickFilter] = useState('');
   const [sessions, setSessions] = useState<TrajectorySessionSummary[]>([]);
   const [total, setTotal] = useState(0);
+  const [sessionOffset, setSessionOffset] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(initialSessionId ?? null);
   const [loadingList, setLoadingList] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -674,9 +677,12 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
 
   const [usage, setUsage] = useState<TrajectoryUsageResp | null>(null);
   const [loadingUsage, setLoadingUsage] = useState(false);
+  const [usageError, setUsageError] = useState('');
+  const [usageGeneration, setUsageGeneration] = useState(0);
 
   const sessionsReqIdRef = useRef(0);
   const searchReqIdRef = useRef(0);
+  const usageRequestedGenerationRef = useRef(-1);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -691,7 +697,10 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
     const gen = ++sessionsReqIdRef.current;
     setLoadingList(true);
     try {
-      const qs = new URLSearchParams({ limit: '100' });
+      const qs = new URLSearchParams({
+        limit: String(TRAJECTORY_SESSION_PAGE_SIZE),
+        offset: String(sessionOffset),
+      });
       if (agentFilter) qs.set('agent', agentFilter);
       if (botmuxOnly) qs.set('botmux_only', '1');
       if (quickFilter.trim()) qs.set('q', quickFilter.trim());
@@ -701,8 +710,13 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
       );
       if (gen !== sessionsReqIdRef.current) return;
       const list = res.sessions ?? [];
+      const nextTotal = res.total ?? list.length;
+      if (sessionOffset > 0 && sessionOffset >= nextTotal) {
+        setSessionOffset(0);
+        return;
+      }
       setSessions(list);
-      setTotal(res.total ?? list.length);
+      setTotal(nextTotal);
       setSelectedId(prev => (prev && (list.some(s => s.id === prev || s.botmuxSessionId === prev))) ? prev : (list[0]?.id ?? null));
     } catch (err) {
       if (gen === sessionsReqIdRef.current) {
@@ -711,7 +725,12 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
     } finally {
       if (gen === sessionsReqIdRef.current) setLoadingList(false);
     }
-  }, [agentFilter, botmuxOnly, quickFilter]);
+  }, [agentFilter, botmuxOnly, quickFilter, sessionOffset]);
+
+  const loadSessionsRef = useRef(loadSessions);
+  useLayoutEffect(() => {
+    loadSessionsRef.current = loadSessions;
+  }, [loadSessions]);
 
   useEffect(() => {
     void loadStatus();
@@ -722,14 +741,21 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
   }, [loadSessions]);
 
   useEffect(() => {
-    if (subTab === 'usage' && !usage && !loadingUsage) {
-      setLoadingUsage(true);
-      void requestJson<TrajectoryUsageResp>('/api/insights/trajectory/usage', { cache: 'no-store' })
-        .then(setUsage)
-        .catch(err => setSyncError(err instanceof Error ? err.message : String(err)))
-        .finally(() => setLoadingUsage(false));
-    }
-  }, [subTab, usage, loadingUsage]);
+    if (subTab !== 'usage' || usageRequestedGenerationRef.current === usageGeneration) return;
+    usageRequestedGenerationRef.current = usageGeneration;
+    setLoadingUsage(true);
+    setUsageError('');
+    void requestJson<TrajectoryUsageResp>('/api/insights/trajectory/usage', { cache: 'no-store' })
+      .then(result => {
+        setUsage(result);
+        setUsageError('');
+      })
+      .catch(err => {
+        setUsage(null);
+        setUsageError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => setLoadingUsage(false));
+  }, [subTab, usageGeneration]);
 
   const handleSync = useCallback(async () => {
     setSyncing(true);
@@ -745,13 +771,13 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
         setSyncError(res.body?.detail || res.body?.error || `HTTP ${res.status}`);
         return;
       }
-      await Promise.all([loadStatus(), loadSessions()]);
+      await Promise.all([loadStatus(), loadSessionsRef.current()]);
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
     }
-  }, [loadStatus, loadSessions]);
+  }, [loadStatus]);
 
   const handleSearch = useCallback(async (e: FormEvent) => {
     e.preventDefault();
@@ -825,8 +851,8 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
             {isEn ? 'Usage' : '多端用量统计'}
           </button>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {syncError ? <span style={{ fontSize: '12px', color: '#dc2626' }}>{syncError}</span> : null}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+          {syncError ? <span style={{ fontSize: '12px', color: '#dc2626', overflowWrap: 'anywhere' }}>{syncError}</span> : null}
           <button type="button" style={BTN(true)} disabled={syncing} onClick={() => void handleSync()}>
             {syncing ? (isEn ? 'Syncing…' : '同步中…') : (isEn ? 'Refresh & Sync' : '刷新并同步')}
           </button>
@@ -834,29 +860,29 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
       </div>
 
       {subTab === 'browse' ? (
-        <div style={{ display: 'flex', flex: 1, minHeight: '64vh' }}>
-          <div style={{ width: '310px', minWidth: '250px', borderRight: `1px solid ${BORDER}`, display: 'flex', flexDirection: 'column', background: SURFACE_MUTED }}>
+        <div className="trajectory-browse">
+          <div className="trajectory-session-list" style={{ background: SURFACE_MUTED }}>
             <div style={{ padding: '10px', borderBottom: `1px solid ${BORDER}`, display: 'flex', flexDirection: 'column', gap: '8px' }}>
               <input
                 style={{ ...inputStyle, width: '100%', boxSizing: 'border-box' }}
                 placeholder={isEn ? 'Filter title / bot / session ID…' : '筛选标题 / Bot 名 / Session ID…'}
                 value={quickFilter}
-                onChange={e => setQuickFilter(e.target.value)}
+                onChange={e => { setQuickFilter(e.target.value); setSessionOffset(0); }}
               />
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
-                <button type="button" style={BTN(agentFilter === '')} onClick={() => setAgentFilter('')}>{isEn ? 'All' : '全部'}</button>
+                <button type="button" style={BTN(agentFilter === '')} onClick={() => { setAgentFilter(''); setSessionOffset(0); }}>{isEn ? 'All' : '全部'}</button>
                 {(status?.agents ?? []).map(a => (
-                  <button key={a.name} type="button" style={BTN(agentFilter === a.name)} onClick={() => setAgentFilter(agentFilter === a.name ? '' : a.name)}>
+                  <button key={a.name} type="button" style={BTN(agentFilter === a.name)} onClick={() => { setAgentFilter(agentFilter === a.name ? '' : a.name); setSessionOffset(0); }}>
                     {AGENT_STYLES[a.name]?.label ?? a.name} ({a.sessionCount})
                   </button>
                 ))}
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: TEXT_MUTED, cursor: 'pointer' }}>
-                <input type="checkbox" checked={botmuxOnly} onChange={e => setBotmuxOnly(e.target.checked)} />
+                <input type="checkbox" checked={botmuxOnly} onChange={e => { setBotmuxOnly(e.target.checked); setSessionOffset(0); }} />
                 {isEn ? 'Botmux-linked sessions only' : '仅显示 Botmux 关联会话'}
               </label>
             </div>
-            <div style={{ flex: 1, overflowY: 'auto', maxHeight: '68vh' }}>
+            <div className="trajectory-session-items">
               {loadingList ? (
                 <div style={{ padding: '14px', color: TEXT_MUTED }}>{isEn ? 'Loading sessions…' : '加载会话列表…'}</div>
               ) : sessions.length === 0 ? (
@@ -894,8 +920,25 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
                 );
               })}
             </div>
+            <div data-testid="trajectory-pagination" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', padding: '8px 10px', borderTop: `1px solid ${BORDER}`, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                style={BTN(false)}
+                disabled={loadingList || sessionOffset === 0}
+                onClick={() => setSessionOffset(value => Math.max(0, value - TRAJECTORY_SESSION_PAGE_SIZE))}
+              >{isEn ? 'Previous' : '上一页'}</button>
+              <span style={{ fontSize: '11px', color: TEXT_MUTED }}>
+                {total === 0 ? '0 / 0' : `${sessionOffset + 1}–${Math.min(sessionOffset + sessions.length, total)} / ${total}`}
+              </span>
+              <button
+                type="button"
+                style={BTN(false)}
+                disabled={loadingList || sessionOffset + sessions.length >= total}
+                onClick={() => setSessionOffset(value => value + TRAJECTORY_SESSION_PAGE_SIZE)}
+              >{isEn ? 'Next' : '下一页'}</button>
+            </div>
           </div>
-          <div style={{ flex: 1, minWidth: 0, padding: '10px' }}>
+          <div className="trajectory-detail-pane">
             {selectedId ? (
               <SessionTrajectoryView key={selectedId} sessionId={selectedId} onOpenSession={id => setSelectedId(id)} />
             ) : (
@@ -942,7 +985,14 @@ export function TrajectoryExplorerPanel({ initialSessionId }: { initialSessionId
         </div>
       ) : (
         <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '14px', maxHeight: '70vh', overflowY: 'auto' }}>
-          {loadingUsage ? <LoadingState label={isEn ? 'Loading usage…' : '加载用量统计…'} compact /> : !usage?.available ? (
+          {loadingUsage ? <LoadingState label={isEn ? 'Loading usage…' : '加载用量统计…'} compact /> : usageError ? (
+            <div data-testid="trajectory-usage-error" style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', color: '#dc2626' }}>
+              <span>{isEn ? `Failed to load usage: ${usageError}` : `用量统计加载失败：${usageError}`}</span>
+              <button type="button" style={BTN(false)} onClick={() => setUsageGeneration(value => value + 1)}>
+                {isEn ? 'Retry' : '重试'}
+              </button>
+            </div>
+          ) : !usage?.available ? (
             <div style={{ color: TEXT_MUTED }}>{isEn ? 'No usage data available' : '暂无用量统计'}</div>
           ) : (
             <>
