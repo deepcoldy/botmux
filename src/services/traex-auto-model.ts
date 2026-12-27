@@ -468,17 +468,20 @@ export class TraexAutoModelController {
         this.turnId = this.stoppedRecoveryTurnId = restored.stoppedRecoveryTurnId;
       }
       if (config.trigger === 'quota' && Array.isArray(restored.quotaBlocks)) {
+        const nowMs = Date.now();
         for (const block of restored.quotaBlocks) {
-          if (config.models.includes(block.model)) this.quotaBlocks.set(block.model, {
-            ...(typeof block.resetAtMs === 'number' && Number.isFinite(block.resetAtMs)
-              ? { resetAtMs: block.resetAtMs } : {}),
-          });
+          if (!block || typeof block !== 'object' || typeof block.model !== 'string') continue;
+          if (!config.models.includes(block.model)) continue;
+          const hasResetAt = typeof block.resetAtMs === 'number' && Number.isFinite(block.resetAtMs);
+          if (hasResetAt && block.resetAtMs! <= nowMs) continue;
+          this.quotaBlocks.set(block.model, hasResetAt ? { resetAtMs: block.resetAtMs } : {});
         }
       }
     }
   }
 
-  runtimeState(nativeSessionId: string): TraexAutoModelRuntimeState {
+  runtimeState(nativeSessionId: string, nowMs = Date.now()): TraexAutoModelRuntimeState {
+    if (this.config.trigger === 'quota') this.pruneExpiredQuotaBlocks(nowMs);
     return { model: this.currentModel(), waitingOnFinalModel: this.exhausted,
       policyKey: this.savedPolicyKey ?? traexAutoModelPolicyKey(this.config), nativeSessionId,
       ...(this.catalogRemovedModels.size ? { catalogRemovedModels: [...this.catalogRemovedModels] } : {}),
@@ -570,6 +573,14 @@ export class TraexAutoModelController {
     }
     const checkedIndex = options.preferFirstModel
       ? this.config.models.findIndex((_, i) => this.catalogEligible(i)) : this.currentIndex;
+    if (checkedIndex < 0) {
+      return {
+        kind: 'keep',
+        reason: traexAutoModelPreflightEnabled(this.config) ? 'load_unavailable' : 'disabled',
+        model: currentModel,
+        checkedModel: currentModel,
+      };
+    }
     const checkedModel = this.config.models[checkedIndex]!;
     if (!traexAutoModelPreflightEnabled(this.config)) {
       return { kind: 'keep', reason: 'disabled', model: currentModel, checkedModel };
@@ -633,7 +644,8 @@ export class TraexAutoModelController {
     };
   }
 
-  hasQuotaBlocks(): boolean {
+  hasQuotaBlocks(nowMs = Date.now()): boolean {
+    this.pruneExpiredQuotaBlocks(nowMs);
     return this.quotaBlocks.size > 0;
   }
 
@@ -729,8 +741,7 @@ export class TraexAutoModelController {
    * current model does NOT bail out before registration: the write-edge
    * catalog admission still fences the literal write and rotates/requeues.
    */
-  beginRetainedTurn(turnId: string): void {
-    if (!turnId || this.turnId === turnId) return;
+  private resetTurnRecoveryState(turnId: string): void {
     if (this.stoppedRecoveryTurnId !== turnId) this.stoppedRecoveryTurnId = undefined;
     this.catalogReadFailed = false;
     if (this.modelAccessRecoveryTurnId !== turnId) {
@@ -738,7 +749,13 @@ export class TraexAutoModelController {
       this.modelAccessRecoveryTurnId = undefined;
       this.accessBlockedModels.clear();
       this.accessQueuedModels.clear();
+      this.queuePositions.clear();
     }
+  }
+
+  beginRetainedTurn(turnId: string): void {
+    if (!turnId || this.turnId === turnId) return;
+    this.resetTurnRecoveryState(turnId);
     this.commitRetainedTurn(turnId);
   }
 
@@ -760,28 +777,28 @@ export class TraexAutoModelController {
 
   beginTurn(turnId: string, options: { retainCurrentModel?: boolean } = {}): TraexAutoModelAction {
     if (!turnId || this.turnId === turnId) return { kind: 'none' };
-    if (this.stoppedRecoveryTurnId !== turnId) this.stoppedRecoveryTurnId = undefined;
-    this.catalogReadFailed = false;
     const catalogChoice = this.catalogAdmissionDecision(turnId);
     if (catalogChoice.kind !== 'none') return catalogChoice;
-    if (this.modelAccessRecoveryTurnId !== turnId) {
-      if (this.modelAccessRecoveryTurnId) this.exhausted = false;
-      this.modelAccessRecoveryTurnId = undefined;
-      this.accessBlockedModels.clear();
-      this.accessQueuedModels.clear();
-    }
     const fromModel = this.currentModel();
     if (this.config.trigger === 'quota' && !options.retainCurrentModel) {
-      this.turnId = turnId;
-      this.awaitingActivity = false;
+      const nowMs = Date.now();
       const toIndex = this.config.models.findIndex((model, index) =>
-        this.catalogEligible(index) && !this.quotaBlocked(model, Date.now()));
-      if (toIndex < 0) return { kind: 'exhausted', turnId, model: fromModel, modelCount: this.config.models.length };
-      if (toIndex === this.currentIndex) return { kind: 'none' };
+        this.catalogEligible(index) && !this.quotaBlocked(model, nowMs));
+      if (toIndex < 0) {
+        this.resetTurnRecoveryState(turnId);
+        this.commitRetainedTurn(turnId);
+        return { kind: 'exhausted', turnId, model: fromModel, modelCount: this.catalogEligibleCount() };
+      }
+      if (toIndex === this.currentIndex) {
+        this.resetTurnRecoveryState(turnId);
+        this.commitRetainedTurn(turnId);
+        return { kind: 'none' };
+      }
       return { kind: 'switch', reason: 'new_turn', turnId, fromModel, toModel: this.config.models[toIndex]!, toIndex };
     }
     const preferredIndex = this.config.models.findIndex((_, i) => this.catalogEligible(i));
-    if (options.retainCurrentModel || !this.config.reselectPerTurn || this.currentIndex === preferredIndex) {
+    if (options.retainCurrentModel || !this.config.reselectPerTurn || preferredIndex < 0 || this.currentIndex === preferredIndex) {
+      this.resetTurnRecoveryState(turnId);
       this.commitRetainedTurn(turnId);
       return { kind: 'none' };
     }
@@ -795,10 +812,19 @@ export class TraexAutoModelController {
     };
   }
 
+  private pruneExpiredQuotaBlocks(nowMs: number): void {
+    if (!Number.isFinite(nowMs)) return;
+    for (const [model, block] of this.quotaBlocks) {
+      if (block.resetAtMs !== undefined && block.resetAtMs <= nowMs) {
+        this.quotaBlocks.delete(model);
+      }
+    }
+  }
+
   private quotaBlocked(model: string, nowMs: number): boolean {
     const block = this.quotaBlocks.get(model);
     if (!block) return false;
-    if (block.resetAtMs !== undefined && block.resetAtMs <= nowMs) {
+    if (block.resetAtMs !== undefined && Number.isFinite(nowMs) && block.resetAtMs <= nowMs) {
       this.quotaBlocks.delete(model);
       return false;
     }
@@ -808,26 +834,35 @@ export class TraexAutoModelController {
   /** Native failure wins over an older catalog's optimistic reading. Only
    * later entries are eligible in this recovery; no load ranking or wraparound. */
   refreshQuotaEvidence(quotas: ReadonlyMap<string, TraexQuotaEvidence> | null, nowMs = Date.now()): void {
+    const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    this.pruneExpiredQuotaBlocks(effectiveNowMs);
     for (const model of this.config.models) {
       const evidence = quotas?.get(model.toLowerCase());
-      if (evidence?.depleted === true) this.quotaBlocks.set(model, {
-        ...(evidence.resetAtMs !== undefined && evidence.resetAtMs > nowMs ? { resetAtMs: evidence.resetAtMs } : {}),
-      });
-      else if (evidence?.depleted === false) this.quotaBlocks.delete(model);
+      if (evidence?.depleted === true) {
+        if (typeof evidence.resetAtMs === 'number' && Number.isFinite(evidence.resetAtMs)) {
+          if (evidence.resetAtMs <= effectiveNowMs) continue;
+          this.quotaBlocks.set(model, { resetAtMs: evidence.resetAtMs });
+        } else {
+          this.quotaBlocks.set(model, {});
+        }
+      } else if (evidence?.depleted === false) {
+        this.quotaBlocks.delete(model);
+      }
     }
   }
 
   observeQuotaFailure(turnId: string, quotas: ReadonlyMap<string, TraexQuotaEvidence> | null,
     nowMs = Date.now()): TraexAutoModelAction {
     if (this.config.trigger !== 'quota' || turnId !== this.turnId || this.recoveryStopped(turnId)) return { kind: 'none' };
-    this.refreshQuotaEvidence(quotas, nowMs);
+    const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    this.refreshQuotaEvidence(quotas, effectiveNowMs);
     if (!this.quotaBlocks.has(this.currentModel())) this.quotaBlocks.set(this.currentModel(), {});
     for (let index = this.currentIndex + 1; index < this.config.models.length; index++) {
-      if (!this.catalogEligible(index) || this.quotaBlocked(this.config.models[index]!, nowMs)) continue;
+      if (!this.catalogEligible(index) || this.quotaBlocked(this.config.models[index]!, effectiveNowMs)) continue;
       return { kind: 'switch', reason: 'quota_exhausted', turnId, fromModel: this.currentModel(),
         toModel: this.config.models[index]!, toIndex: index };
     }
-    return { kind: 'exhausted', turnId, model: this.currentModel(), modelCount: this.config.models.length };
+    return { kind: 'exhausted', turnId, model: this.currentModel(), modelCount: this.catalogEligibleCount() };
   }
 
   /** A native access refusal excludes only the attempted model, not its family.
@@ -911,16 +946,24 @@ export class TraexAutoModelController {
   /** Advance only after the host has admitted the exact native-session restart.
    * Refused proposals leave the real running model and controller in agreement. */
   commitSwitch(action: Extract<TraexAutoModelAction, { kind: 'switch' }>, nowMs = Date.now()): boolean {
+    const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
     const admissionSwitch = action.reason === 'new_turn'
       || action.reason === 'catalog_unavailable'
       || action.reason === 'preflight_available'
       || action.reason === 'preflight_lowest_load';
+    const crossTurnAdmission = admissionSwitch && action.turnId !== this.turnId;
     if (action.fromModel !== this.currentModel()
       || this.config.models[action.toIndex] !== action.toModel
       || !this.catalogEligible(action.toIndex)
-      || this.accessBlockedModels.has(action.toIndex) || this.recoveryStopped(action.turnId)
+      || (!crossTurnAdmission && this.accessBlockedModels.has(action.toIndex))
+      || (this.config.trigger === 'quota' && this.quotaBlocked(action.toModel, effectiveNowMs))
+      || this.recoveryStopped(action.turnId)
       || (!admissionSwitch && action.turnId !== this.turnId)) {
       return false;
+    }
+    if (crossTurnAdmission || action.reason === 'new_turn') {
+      this.resetTurnRecoveryState(action.turnId);
+      this.queuePositions.clear();
     }
     this.currentIndex = action.toIndex;
     this.turnId = action.turnId;
@@ -934,12 +977,9 @@ export class TraexAutoModelController {
     this.progressSinceMs = undefined;
     // Admission happens before inference and is not a completed queue episode;
     // it must not consume the runtime queue fallback's cooldown window.
-    this.lastSwitchAtMs = preflight ? undefined : nowMs;
+    this.lastSwitchAtMs = preflight ? undefined : effectiveNowMs;
     this.loadCheckDone = false;
     this.loadCheckPending = false;
-    if (action.reason === 'new_turn') {
-      this.queuePositions.clear();
-    }
     return true;
   }
 
@@ -1014,6 +1054,7 @@ export class TraexAutoModelController {
     nowMs: number;
     queuePosition?: number;
   }): TraexAutoModelAction {
+    if (!Number.isFinite(input.nowMs)) return { kind: 'none' };
     if (input.turnId && (this.recoveryStopped(input.turnId) || this.catalogReadFailed)) return { kind: 'none' };
     if (this.config.trigger === 'quota' && !this.modelAccessRecoveryTurnId) {
       if (input.turnId === this.turnId && (input.queued || input.progressing)) this.awaitingActivity = false;
@@ -1024,12 +1065,17 @@ export class TraexAutoModelController {
     // observation of the current pane, independent of turn-id ownership.
     this.liveCapacityQueued = input.queued;
     if (!input.turnId || input.turnId !== this.turnId) return { kind: 'none' };
+    if (this.lastSwitchAtMs !== undefined && input.nowMs < this.lastSwitchAtMs) {
+      this.lastSwitchAtMs = input.nowMs;
+    }
     if (input.queued || input.progressing) this.awaitingActivity = false;
     if (!input.queued) {
       this.queueSinceMs = undefined;
       // Startup frames alone do not prove that a backup has left its queue.
       if (input.progressing) {
-        this.progressSinceMs ??= input.nowMs;
+        if (this.progressSinceMs === undefined || input.nowMs < this.progressSinceMs) {
+          this.progressSinceMs = input.nowMs;
+        }
         if (input.nowMs - this.progressSinceMs >= 2_000) this.searchingBackups = false;
       } else this.progressSinceMs = undefined;
       return { kind: 'none' };
@@ -1040,7 +1086,7 @@ export class TraexAutoModelController {
       this.queuePositions.set(this.currentIndex, { position: input.queuePosition!, atMs: input.nowMs });
     }
     if (this.exhausted || this.loadCheckPending) return { kind: 'none' };
-    if (this.queueSinceMs === undefined) {
+    if (this.queueSinceMs === undefined || input.nowMs < this.queueSinceMs) {
       this.queueSinceMs = input.nowMs;
       return { kind: 'none' };
     }
