@@ -5370,6 +5370,10 @@ function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord>
     update: (uuid, mutate) => {
       const record = find(uuid);
       if (!record) return undefined;
+      const beforeTurnNotices = structuredClone(ds.session.turnNotices);
+      const beforeLastFailureCard = ds.session.lastFailureCard ? { ...ds.session.lastFailureCard } : undefined;
+      const beforeDeliveredIds = ds.session.deliveredFailureCardTurnIds ? [...ds.session.deliveredFailureCardTurnIds] : undefined;
+      const beforeUncertainIds = ds.session.uncertainFailureCardTurnIds ? [...ds.session.uncertainFailureCardTurnIds] : undefined;
       mutate(record);
       if (record.kind === 'turn_failure' && record.turnId) {
         if (record.delivery.state === 'delivered' && record.delivery.messageId) {
@@ -5378,7 +5382,18 @@ function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord>
           recordUncertainAbandonedFailureCard(ds, record.turnId);
         }
       }
-      sessionStore.updateSession(ds.session);
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        ds.session.turnNotices = beforeTurnNotices;
+        if (beforeLastFailureCard === undefined) delete ds.session.lastFailureCard;
+        else ds.session.lastFailureCard = beforeLastFailureCard;
+        if (beforeDeliveredIds === undefined) delete ds.session.deliveredFailureCardTurnIds;
+        else ds.session.deliveredFailureCardTurnIds = beforeDeliveredIds;
+        if (beforeUncertainIds === undefined) delete ds.session.uncertainFailureCardTurnIds;
+        else ds.session.uncertainFailureCardTurnIds = beforeUncertainIds;
+        throw err;
+      }
       return find(uuid);
     },
     send: record => {
@@ -5526,12 +5541,23 @@ async function sendTurnNotice(
         nextAttemptAt: attemptStartedAt + recoveryNoticeRetryDelayMs(1),
       },
     };
-    const nextList = addTurnNotice(previousTurnNotices, preSendRecord);
+    let nextList: TurnNoticeRecord[];
+    try {
+      nextList = addTurnNotice(previousTurnNotices, preSendRecord);
+    } catch (capacityErr) {
+      if (!(capacityErr instanceof Error) || capacityErr.message !== 'turn_notice_backpressure') {
+        throw capacityErr;
+      }
+      // Flush any synchronously-settleable pending receipts before rejecting.
+      resumeTurnNotices(ds);
+      nextList = addTurnNotice(ds.session.turnNotices, preSendRecord);
+    }
+    const preWriteTurnNotices = ds.session.turnNotices;
     ds.session.turnNotices = nextList;
     try {
       sessionStore.updateSession(ds.session);
     } catch (persistErr) {
-      ds.session.turnNotices = previousTurnNotices;
+      ds.session.turnNotices = preWriteTurnNotices;
       throw persistErr;
     }
 
@@ -5554,7 +5580,11 @@ async function sendTurnNotice(
               ...(beforeWrite ? { beforeWrite } : {}),
             },
           );
+          if (!ordinaryTurnRecoveryStillOwnsSession(ds)) return undefined;
           const deliveredAt = Date.now();
+          const beforeReceiptNotices = structuredClone(ds.session.turnNotices);
+          const beforeLastFailureCard = ds.session.lastFailureCard ? { ...ds.session.lastFailureCard } : undefined;
+          const beforeDeliveredIds = ds.session.deliveredFailureCardTurnIds ? [...ds.session.deliveredFailureCardTurnIds] : undefined;
           const record = ds.session.turnNotices?.find(entry => entry.delivery.uuid === uuid);
           if (record) {
             record.delivery.state = 'delivered';
@@ -5571,17 +5601,25 @@ async function sendTurnNotice(
           try {
             sessionStore.updateSession(ds.session);
           } catch (receiptErr) {
-            // sessionStore.updateSession reloads the durable pre-send WAL row
-            // (`state: 'pending', uncertainSince: attemptStartedAt, uuid`) on
-            // failure. While this process stays online, retry ONLY persisting
-            // the receipt we already received (never re-dial Feishu); if the
-            // process crashes first, restart still uses the pre-send WAL row.
+            // Restore the durable pre-send WAL row (`state: 'pending',
+            // uncertainSince: attemptStartedAt, uuid`) even if updateSession
+            // threw before persistRow (no store reload), so unsettled receipts
+            // stay protected from capacity eviction until deferDeliveredReceipt
+            // persists them to disk. While this process stays online, retry
+            // ONLY persisting the receipt we already received (never re-dial
+            // Feishu); if the process crashes first, restart uses the WAL row.
+            ds.session.turnNotices = beforeReceiptNotices;
+            if (beforeLastFailureCard === undefined) delete ds.session.lastFailureCard;
+            else ds.session.lastFailureCard = beforeLastFailureCard;
+            if (beforeDeliveredIds === undefined) delete ds.session.deliveredFailureCardTurnIds;
+            else ds.session.deliveredFailureCardTurnIds = beforeDeliveredIds;
             deferredReceipt = { deliveredAt, messageId };
             logger.warn(`[${tag(ds)}] Failed to persist ${notice.kind} delivery receipt (${messageId ?? '-'}): `
               + `${receiptErr instanceof Error ? receiptErr.message : String(receiptErr)}`);
           }
           return messageId;
         } catch (err) {
+          if (!ordinaryTurnRecoveryStillOwnsSession(ds)) return undefined;
           const neverLanded = recoveryNoticeSendNeverLanded(err)
             || ((err as { code?: unknown } | null | undefined)?.code === 'TOPIC_SEND_CHECK_FAILED');
           if (owns?.() === false) {
@@ -5593,6 +5631,8 @@ async function sendTurnNotice(
           }
           if (!turnNoticeSendRetryable(err)) {
             const definiteNoLand = neverLanded || !recoveryNoticeSendOutcomeUnknown(err);
+            const beforeTerminalNotices = structuredClone(ds.session.turnNotices);
+            const beforeUncertainIds = ds.session.uncertainFailureCardTurnIds ? [...ds.session.uncertainFailureCardTurnIds] : undefined;
             if (definiteNoLand) {
               ds.session.turnNotices = (ds.session.turnNotices ?? []).filter(entry => entry.delivery.uuid !== uuid);
             } else {
@@ -5606,7 +5646,15 @@ async function sendTurnNotice(
                 recordUncertainAbandonedFailureCard(ds, notice.turnId);
               }
             }
-            try { sessionStore.updateSession(ds.session); } catch { /* ignore */ }
+            try {
+              sessionStore.updateSession(ds.session);
+            } catch {
+              if (!definiteNoLand) {
+                ds.session.turnNotices = beforeTerminalNotices;
+                if (beforeUncertainIds === undefined) delete ds.session.uncertainFailureCardTurnIds;
+                else ds.session.uncertainFailureCardTurnIds = beforeUncertainIds;
+              }
+            }
             throw err;
           }
           const failedAt = Date.now();
@@ -5632,7 +5680,7 @@ async function sendTurnNotice(
           shouldResumeOutbox = true;
           return undefined;
         }
-      });
+      }, () => ordinaryTurnRecoveryStillOwnsSession(ds));
     } finally {
       if (deferredReceipt) {
         turnNoticeOutbox.deferDeliveredReceipt(turnNoticeHost(ds), uuid, deferredReceipt);
@@ -5665,23 +5713,35 @@ async function sendTurnNotice(
     const lastError = err instanceof Error ? err.message : String(err);
     const neverLanded = recoveryNoticeSendNeverLanded(err)
       || ((err as { code?: unknown } | null | undefined)?.code === 'TOPIC_SEND_CHECK_FAILED');
-    const list = addTurnNotice(ds.session.turnNotices, {
-      kind: notice.kind,
-      ...(notice.turnId !== undefined ? { turnId: notice.turnId } : {}),
-      ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
-      ...(originReplyContext ? { replyContext: originReplyContext } : {}),
-      msgType: notice.msgType,
-      content: notice.content,
-      createdAt: now,
-      delivery: {
-        state: 'pending',
-        attempts: 1,
-        uuid,
-        nextAttemptAt: now + delayMs,
-        lastError,
-        ...(neverLanded ? {} : { uncertainSince: now }),
-      },
-    });
+    let list: TurnNoticeRecord[];
+    try {
+      list = addTurnNotice(ds.session.turnNotices, {
+        kind: notice.kind,
+        ...(notice.turnId !== undefined ? { turnId: notice.turnId } : {}),
+        ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+        ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+        msgType: notice.msgType,
+        content: notice.content,
+        createdAt: now,
+        delivery: {
+          state: 'pending',
+          attempts: 1,
+          uuid,
+          nextAttemptAt: now + delayMs,
+          lastError,
+          ...(neverLanded ? {} : { uncertainSince: now }),
+        },
+      });
+    } catch (capacityErr) {
+      if (!neverLanded && notice.kind === 'turn_failure' && notice.turnId) {
+        recordUncertainAbandonedFailureCard(ds, notice.turnId);
+        try { sessionStore.updateSession(ds.session); } catch { /* ignore */ }
+      }
+      logger.error(`[${tag(ds)}] Failed to enqueue owed ${notice.kind} notice: `
+        + `${capacityErr instanceof Error ? capacityErr.message : String(capacityErr)}`);
+      resumeTurnNotices(ds);
+      return undefined;
+    }
     ds.session.turnNotices = list;
     try {
       sessionStore.updateSession(ds.session);
@@ -5796,6 +5856,10 @@ function deliverTurnFailureCard(
   const repeated = chain?.turnId === turnId && failed?.turnId === turnId && failed.directFailure === true
     ? chain.failures + 1 : undefined;
   const remember = (messageId: string | undefined): void => {
+    const beforeChain = ds.session.failedTurnRewindChain ? { ...ds.session.failedTurnRewindChain } : undefined;
+    const beforeTurnNotices = structuredClone(ds.session.turnNotices);
+    const beforeLastFailureCard = ds.session.lastFailureCard ? { ...ds.session.lastFailureCard } : undefined;
+    const beforeDeliveredIds = ds.session.deliveredFailureCardTurnIds ? [...ds.session.deliveredFailureCardTurnIds] : undefined;
     const current = ds.session.failedTurnRewindChain;
     let changed = false;
     if (current?.turnId === turnId) {
@@ -5838,6 +5902,13 @@ function deliverTurnFailureCard(
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {
+      if (beforeChain === undefined) delete ds.session.failedTurnRewindChain;
+      else ds.session.failedTurnRewindChain = beforeChain;
+      ds.session.turnNotices = beforeTurnNotices;
+      if (beforeLastFailureCard === undefined) delete ds.session.lastFailureCard;
+      else ds.session.lastFailureCard = beforeLastFailureCard;
+      if (beforeDeliveredIds === undefined) delete ds.session.deliveredFailureCardTurnIds;
+      else ds.session.deliveredFailureCardTurnIds = beforeDeliveredIds;
       logger.warn(`[${tag(ds)}] Could not persist failure card ${messageId ?? '-'}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };

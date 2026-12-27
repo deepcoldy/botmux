@@ -56,6 +56,8 @@ import {
   rotationReasonMatchesCommandKind,
 } from '../src/services/rotation-command-origin.js';
 import {
+  addTurnNotice,
+  MAX_TURN_NOTICES,
   RecoveryNoticeOutbox,
   type RecoveryNoticeHost,
   type TurnNoticeRecord,
@@ -3589,5 +3591,462 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
     await vi.advanceTimersByTimeAsync(10);
     expect(sent.filter(s => s.turnId === 'om_p2b_uncertain')).toHaveLength(0);
+  });
+
+  it('P3A: >10 concurrent in-flight sends (provider committed, responses hanging) never evict #1, stay bounded at MAX_TURN_NOTICES, prevent duplicate after +61m crash replay, and release slots for #11/#12', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T14:00:00.000Z'));
+    vi.spyOn(roleResolver, 'readRoleReplyPrivately').mockImplementation((_app, chatId) => chatId === 'oc_p3a');
+    sessionStore.init(APP_LEGACY);
+
+    const server = new SyntheticFeishuDedupeServer();
+    let armed = false;
+    let hangInFlight = true;
+    const resolvers: Array<() => void> = [];
+
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || !turnId?.startsWith('om_p3a_')) return 'om_non_target';
+        const messageId = server.post(Date.now(), {
+          uuid: opts?.uuid,
+          turnId,
+          target: opts?.replyTarget,
+          replyContext: opts?.replyContext,
+        });
+        if (hangInFlight) {
+          await new Promise<void>(resolve => { resolvers.push(resolve); });
+        }
+        return messageId;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds1 = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_p3a' });
+    for (let i = 1; i <= 12; i++) {
+      freezeTopicTurn(ds1, `om_p3a_${i}`, `om_p3a_root_${i}`, `ou_p3a_req_${i}`);
+    }
+    sessionStore.updateSession(ds1.session);
+
+    const w1 = bootSession(ds1, 'om_p3a_1', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    armed = true;
+
+    // 12 concurrent interrupted turns arrive while provider responses hang in flight.
+    for (let i = 1; i <= 12; i++) {
+      w1.emit('message', {
+        type: 'turn_terminal',
+        sessionId: ds1.session.sessionId,
+        turnId: `om_p3a_${i}`,
+        status: 'ambiguous',
+        errorCode: 'grok_turn_cancelled',
+        supersededByLocal: true,
+      } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    }
+    await vi.advanceTimersByTimeAsync(10);
+
+    // #1..#10 durably persisted in SQLite (strictly bounded at MAX_TURN_NOTICES=10), #1 NOT evicted;
+    // #11 and #12 hit explicit backpressure BEFORE dialing Feishu!
+    const beforeCrash = sessionStore.getSessionFresh(ds1.session.sessionId)!;
+    const retainedIds = (beforeCrash.turnNotices ?? []).map(n => n.turnId);
+    expect(retainedIds).toHaveLength(MAX_TURN_NOTICES);
+    expect(retainedIds).toContain('om_p3a_1');
+    expect(beforeCrash.turnNotices?.find(n => n.turnId === 'om_p3a_1')).toMatchObject({
+      replyTarget: { mode: 'thread', rootMessageId: 'om_p3a_root_1' },
+      replyContext: { requesterOpenId: 'ou_p3a_req_1', sourceMessageId: 'om_p3a_1', inThread: true },
+    });
+    expect(server.delivered).toHaveLength(MAX_TURN_NOTICES);
+    expect(server.delivered.filter(d => d.turnId === 'om_p3a_1')).toHaveLength(1);
+    expect(server.delivered.filter(d => d.turnId === 'om_p3a_11' || d.turnId === 'om_p3a_12')).toHaveLength(0);
+
+    // Crash while responses still in flight, advance 61m (past Feishu 60m UUID dedupe cache).
+    ds1.session.status = 'closed' as any;
+    sessions.delete(activeSessionKey(ds1));
+    hangInFlight = false;
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+
+    // Fresh process reload from SQLite.
+    sessionStore.init(APP_LEGACY);
+    const persisted = sessionStore.getSession(ds1.session.sessionId)!;
+    const ds2 = restoreDaemonSession(ds1, persisted);
+    for (let i = 11; i <= 12; i++) {
+      freezeTopicTurn(ds2, `om_p3a_${i}`, `om_p3a_root_${i}`, `ou_p3a_req_${i}`);
+    }
+    const h1 = makeHistoricalController(ds2, 'om_p3a_1');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(h1.controller as any);
+    const w2 = bootSession(ds2, 'om_p3a_new', 'grok', { commitFirstTurn: false });
+    resumeTurnNotices(ds2);
+    await vi.advanceTimersByTimeAsync(10);
+
+    // All 10 overdue WAL rows abandoned WITHOUT extra provider sends; tombstones persisted.
+    const afterResume = sessionStore.getSessionFresh(ds2.session.sessionId)!;
+    expect(afterResume.uncertainFailureCardTurnIds).toContain('om_p3a_1');
+    expect(server.attempts).toHaveLength(MAX_TURN_NOTICES);
+
+    // Historical replay of earliest #1 past 61m -> STILL delivered ONLY ONCE!
+    w2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_p3a_1',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: h1.context,
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(server.delivered.filter(d => d.turnId === 'om_p3a_1')).toHaveLength(1);
+
+    // Backpressured #11 and #12 (never dialed before crash) now succeed once slots are released,
+    // preserving their original topics and private-reply recipients!
+    for (const id of [11, 12] as const) {
+      const h = makeHistoricalController(ds2, `om_p3a_${id}`);
+      vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(h.controller as any);
+      w2.emit('message', {
+        type: 'turn_terminal',
+        sessionId: ds2.session.sessionId,
+        turnId: `om_p3a_${id}`,
+        status: 'ambiguous',
+        errorCode: 'grok_turn_cancelled',
+        supersededByLocal: true,
+        sessionContract: h.context,
+      } as any);
+      await vi.advanceTimersByTimeAsync(10);
+      const hits = server.delivered.filter(d => d.turnId === `om_p3a_${id}`);
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.target).toEqual({ mode: 'thread', rootMessageId: `om_p3a_root_${id}` });
+      expect(hits[0]?.replyContext).toMatchObject({ requesterOpenId: `ou_p3a_req_${id}`, sourceMessageId: `om_p3a_${id}`, inThread: true });
+    }
+
+    // Late resolution of dead Process 1 promises must not clobber Process 2's SQLite state.
+    for (const resolve of resolvers) resolve();
+    await vi.advanceTimersByTimeAsync(10);
+    const finalRow = sessionStore.getSessionFresh(ds2.session.sessionId)!;
+    expect(finalRow.deliveredFailureCardTurnIds).toContain('om_p3a_11');
+    expect(finalRow.deliveredFailureCardTurnIds).toContain('om_p3a_12');
+    expect(finalRow.uncertainFailureCardTurnIds).toContain('om_p3a_1');
+  });
+
+  it('P3B: >10 sends delivered on Feishu with receipt save failure protect #1..#10 across non-rollback/rollback throws, prevent +61m crash duplicates, and settle & release slots online once storage recovers', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T14:30:00.000Z'));
+    sessionStore.init(APP_LEGACY);
+
+    for (const mode of ['rollback', 'no-rollback'] as const) {
+      const server = new SyntheticFeishuDedupeServer();
+      let armed = false;
+      let failReceiptWrites = false;
+      let deliveredCount = 0;
+      const origUpdateSession = sessionStore.updateSession;
+      const updateSpy = mode === 'no-rollback'
+        ? vi.spyOn(sessionStore, 'updateSession').mockImplementation((...args) => {
+          if (failReceiptWrites) throw new Error('SQLITE_BUSY: loadForWrite receipt write');
+          return origUpdateSession(...args);
+        })
+        : undefined;
+      if (mode === 'rollback') {
+        sessionStore.__testOnly_setBeforeRowPersist(() => {
+          if (failReceiptWrites) throw new Error('SQLITE_BUSY: persistRow receipt write');
+        });
+      }
+
+      try {
+        initWorkerPool({
+          larkAppId: APP_LEGACY,
+          sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+            if (!armed || !turnId?.startsWith(`om_p3b_${mode}_`)) return 'om_non_target';
+            const msgId = server.post(Date.now(), {
+              uuid: opts?.uuid,
+              turnId,
+              target: opts?.replyTarget,
+              replyContext: opts?.replyContext,
+            });
+            deliveredCount += 1;
+            if (deliveredCount <= MAX_TURN_NOTICES) failReceiptWrites = true;
+            return msgId;
+          },
+          getSessionWorkingDir: () => dataDir,
+          getActiveCount: () => sessions.size,
+          closeSession: async () => ({ ok: true }),
+        } as never);
+
+        const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: `oc_p3b_${mode}` });
+        for (let i = 1; i <= 11; i++) {
+          freezeTopicTurn(ds, `om_p3b_${mode}_${i}`, `om_p3b_${mode}_root_${i}`, 'ou_user_a');
+        }
+        sessionStore.updateSession(ds.session);
+        const w = bootSession(ds, `om_p3b_${mode}_1`, 'grok', { commitFirstTurn: false });
+        await vi.advanceTimersByTimeAsync(10);
+        armed = true;
+
+        // First 10 turns each persist pre-send WAL (storage ok), deliver on Feishu, then fail receipt save!
+        for (let i = 1; i <= MAX_TURN_NOTICES; i++) {
+          failReceiptWrites = false;
+          w.emit('message', {
+            type: 'turn_terminal',
+            sessionId: ds.session.sessionId,
+            turnId: `om_p3b_${mode}_${i}`,
+            status: 'ambiguous',
+            errorCode: 'grok_turn_cancelled',
+            supersededByLocal: true,
+          } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+          await vi.advanceTimersByTimeAsync(1);
+        }
+
+        // Snapshot disk for crash verification BEFORE online recovery.
+        const diskFull = sessionStore.getSessionFresh(ds.session.sessionId)!;
+        expect(diskFull.turnNotices?.map(n => n.turnId), mode).toHaveLength(MAX_TURN_NOTICES);
+        expect(diskFull.turnNotices?.map(n => n.turnId), mode).toContain(`om_p3b_${mode}_1`);
+        expect(diskFull.deliveredFailureCardTurnIds ?? [], mode).toHaveLength(0);
+        const crashSnap = snapshotSqlite(APP_LEGACY, `p3b_${mode}`);
+
+        // While all 10 receipts are unsettled, #11 hits backpressure and MUST NOT dial Feishu or evict #1!
+        w.emit('message', {
+          type: 'turn_terminal',
+          sessionId: ds.session.sessionId,
+          turnId: `om_p3b_${mode}_11`,
+          status: 'ambiguous',
+          errorCode: 'grok_turn_cancelled',
+          supersededByLocal: true,
+        } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(server.attempts, mode).toHaveLength(MAX_TURN_NOTICES);
+        expect(server.delivered.filter(d => d.turnId === `om_p3b_${mode}_11`), mode).toHaveLength(0);
+        expect(ds.session.turnNotices?.map(n => n.turnId), mode).toContain(`om_p3b_${mode}_1`);
+
+        // Online recovery: storage recovers -> pendingReceipts settle #1..#10 WITHOUT re-calling Feishu,
+        // freeing all 10 slots so #11 now delivers cleanly ONCE!
+        failReceiptWrites = false;
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(server.attempts, mode).toHaveLength(MAX_TURN_NOTICES);
+        const settledOnline = sessionStore.getSessionFresh(ds.session.sessionId)!;
+        expect(settledOnline.deliveredFailureCardTurnIds, mode).toContain(`om_p3b_${mode}_1`);
+        expect(settledOnline.deliveredFailureCardTurnIds, mode).toContain(`om_p3b_${mode}_10`);
+
+        w.emit('message', {
+          type: 'turn_terminal',
+          sessionId: ds.session.sessionId,
+          turnId: `om_p3b_${mode}_11`,
+          status: 'ambiguous',
+          errorCode: 'grok_turn_cancelled',
+          supersededByLocal: true,
+        } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+        await vi.advanceTimersByTimeAsync(10);
+        const d11 = server.delivered.filter(d => d.turnId === `om_p3b_${mode}_11`);
+        expect(d11, mode).toHaveLength(1);
+        expect(d11[0]?.target, mode).toEqual({ mode: 'thread', rootMessageId: `om_p3b_${mode}_root_11` });
+        // Terminal cleanup: #1..#10 delivered rows were compacted when #11 entered.
+        expect(sessionStore.getSessionFresh(ds.session.sessionId)?.turnNotices?.map(n => n.turnId), mode).toEqual([`om_p3b_${mode}_11`]);
+
+        // Crash + 61m replay verification from pre-recovery snapshot: #1 STILL delivered ONLY ONCE!
+        ds.session.status = 'closed' as any;
+        sessions.delete(activeSessionKey(ds));
+        await vi.advanceTimersByTimeAsync(61 * 60_000);
+        restoreSqliteSnapshot(APP_LEGACY, crashSnap);
+        const dsCrash = restoreDaemonSession(ds, sessionStore.getSession(ds.session.sessionId)!);
+        const h1 = makeHistoricalController(dsCrash, `om_p3b_${mode}_1`);
+        vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(h1.controller as any);
+        const wCrash = bootSession(dsCrash, `om_p3b_${mode}_post`, 'grok', { commitFirstTurn: false });
+        resumeTurnNotices(dsCrash);
+        await vi.advanceTimersByTimeAsync(10);
+        wCrash.emit('message', {
+          type: 'turn_terminal',
+          sessionId: dsCrash.session.sessionId,
+          turnId: `om_p3b_${mode}_1`,
+          status: 'ambiguous',
+          errorCode: 'grok_turn_cancelled',
+          supersededByLocal: true,
+          sessionContract: h1.context,
+        } as any);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(server.delivered.filter(d => d.turnId === `om_p3b_${mode}_1`), mode).toHaveLength(1);
+      } finally {
+        updateSpy?.mockRestore();
+        sessionStore.__testOnly_setBeforeRowPersist(undefined);
+      }
+    }
+  });
+
+  it('P3C: mixed ordinary notices (1 uncertain #1 + 10 definite-never-landed ENOTFOUND #2..#11 + user_notify) keep #1 protected within MAX_TURN_NOTICES, preserve topic/recipient, prevent +61m duplicates, and allow safe retry of evicted #2', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-27T15:00:00.000Z'));
+    vi.spyOn(roleResolver, 'readRoleReplyPrivately').mockImplementation((_app, chatId) => chatId === 'oc_p3c');
+    sessionStore.init(APP_LEGACY);
+
+    const server = new SyntheticFeishuDedupeServer();
+    let armed = false;
+    let mode: 'fail_mixed' | 'deliver' = 'fail_mixed';
+
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (_anchor: string, _content: string, _msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (!armed || (!turnId?.startsWith('om_p3c_') && turnId !== 'om_p3c_notify')) return 'om_non_target';
+        if (mode === 'fail_mixed') {
+          if (turnId === 'om_p3c_1') {
+            // Provider actually committed #1, then TCP reset (commit-unknown -> uncertainSince set).
+            server.post(Date.now(), {
+              uuid: opts?.uuid,
+              turnId,
+              target: opts?.replyTarget,
+              replyContext: opts?.replyContext,
+            });
+            throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+          }
+          // #2..#11 and user_notify definitely never reached Feishu (ENOTFOUND -> uncertainSince cleared).
+          throw Object.assign(new Error('getaddrinfo ENOTFOUND open.feishu.cn'), { code: 'ENOTFOUND' });
+        }
+        return server.post(Date.now(), {
+          uuid: opts?.uuid,
+          turnId,
+          target: opts?.replyTarget,
+          replyContext: opts?.replyContext,
+        });
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds1 = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_p3c' });
+    for (let i = 1; i <= 11; i++) {
+      freezeTopicTurn(ds1, `om_p3c_${i}`, `om_p3c_root_${i}`, `ou_p3c_req_${i}`);
+    }
+    sessionStore.updateSession(ds1.session);
+
+    const w1 = bootSession(ds1, 'om_p3c_1', 'grok', { commitFirstTurn: false });
+    await vi.advanceTimersByTimeAsync(10);
+    armed = true;
+
+    for (let i = 1; i <= 11; i++) {
+      w1.emit('message', {
+        type: 'turn_terminal',
+        sessionId: ds1.session.sessionId,
+        turnId: `om_p3c_${i}`,
+        status: 'ambiguous',
+        errorCode: 'grok_turn_cancelled',
+        supersededByLocal: true,
+      } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    // Also enqueue an ordinary user_notify that hits ENOTFOUND.
+    w1.emit('message', { type: 'user_notify', message: 'ordinary transient warning', turnId: 'om_p3c_notify' });
+    await vi.advanceTimersByTimeAsync(1);
+
+    // Strictly bounded at MAX_TURN_NOTICES=10; #1 is STILL present with frozen topic & recipient; #2 (ENOTFOUND) was evicted!
+    const afterMixed = sessionStore.getSessionFresh(ds1.session.sessionId)!;
+    const retainedTurnIds = (afterMixed.turnNotices ?? []).map(n => n.turnId);
+    expect(retainedTurnIds).toHaveLength(MAX_TURN_NOTICES);
+    expect(retainedTurnIds).toContain('om_p3c_1');
+    expect(retainedTurnIds).not.toContain('om_p3c_2');
+    expect(afterMixed.turnNotices?.find(n => n.turnId === 'om_p3c_1')).toMatchObject({
+      replyTarget: { mode: 'thread', rootMessageId: 'om_p3c_root_1' },
+      replyContext: { requesterOpenId: 'ou_p3c_req_1', sourceMessageId: 'om_p3c_1', inThread: true },
+    });
+
+    // Simulate crash + 61m restart + replay #1 -> #1 delivered ONLY ONCE!
+    ds1.session.status = 'closed' as any;
+    sessions.delete(activeSessionKey(ds1));
+    mode = 'deliver';
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+
+    sessionStore.init(APP_LEGACY);
+    const ds2 = restoreDaemonSession(ds1, sessionStore.getSession(ds1.session.sessionId)!);
+    // Re-register #2's frozen origin for its replay, and verify #2 (which never landed) safely retries!
+    freezeTopicTurn(ds2, 'om_p3c_2', 'om_p3c_root_2', 'ou_p3c_req_2');
+    const h1 = makeHistoricalController(ds2, 'om_p3c_1');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(h1.controller as any);
+    const w2 = bootSession(ds2, 'om_p3c_post', 'grok', { commitFirstTurn: false });
+    resumeTurnNotices(ds2);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    w2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_p3c_1',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: h1.context,
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(server.delivered.filter(d => d.turnId === 'om_p3c_1')).toHaveLength(1);
+    expect(sessionStore.getSessionFresh(ds2.session.sessionId)?.uncertainFailureCardTurnIds).toContain('om_p3c_1');
+
+    // Definite-never-landed #2 (evicted earlier) CAN safely retry and delivers ONCE at #2's original topic & recipient!
+    const h2 = makeHistoricalController(ds2, 'om_p3c_2');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(h2.controller as any);
+    w2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_p3c_2',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: h2.context,
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    const d2 = server.delivered.filter(d => d.turnId === 'om_p3c_2');
+    expect(d2).toHaveLength(1);
+    expect(d2[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_p3c_root_2' });
+    expect(d2[0]?.replyContext).toMatchObject({ requesterOpenId: 'ou_p3c_req_2', sourceMessageId: 'om_p3c_2', inThread: true });
+  });
+
+  it('P3D: addTurnNotice enforces bounded capacity without evicting uncertain rows, allows structured coexistence, and releases slots on terminal state or cleared uncertainty', () => {
+    const now = Date.parse('2026-12-27T16:00:00.000Z');
+    const makeRec = (id: string, opts: {
+      state?: 'pending' | 'delivered' | 'abandoned';
+      uncertain?: boolean;
+      structured?: boolean;
+      offset?: number;
+    } = {}): TurnNoticeRecord => ({
+      kind: opts.structured ? 'user_notify' : 'turn_failure',
+      turnId: `om_${id}`,
+      msgType: opts.structured ? 'text' : 'interactive',
+      content: `{"id":"${id}"}`,
+      createdAt: now + (opts.offset ?? 0),
+      ...(opts.structured ? { retention: 'structured' as const, carrier: 'text' as const } : {}),
+      delivery: {
+        state: opts.state ?? 'pending',
+        attempts: 0,
+        uuid: `uuid_${id}`,
+        ...(opts.uncertain ? { uncertainSince: now + (opts.offset ?? 0) } : {}),
+        nextAttemptAt: now + 30_000,
+      },
+    });
+
+    // 1. Fill all 10 ordinary slots with uncertain WAL rows -> 11th protected OR evictable throws backpressure.
+    let list: TurnNoticeRecord[] = [];
+    for (let i = 0; i < MAX_TURN_NOTICES; i++) {
+      list = addTurnNotice(list, makeRec(`p_${i}`, { uncertain: true, offset: i }));
+    }
+    expect(list).toHaveLength(MAX_TURN_NOTICES);
+    expect(() => addTurnNotice(list, makeRec('p_10', { uncertain: true, offset: 10 }))).toThrow('turn_notice_backpressure');
+    expect(() => addTurnNotice(list, makeRec('e_10', { uncertain: false, offset: 10 }))).toThrow('turn_notice_backpressure');
+    expect(list.map(r => r.delivery.uuid)).toContain('uuid_p_0');
+
+    // 2. Structured notices keep their own independent 32-slot budget and never evict or collide with protected ordinary rows.
+    const withStructured = addTurnNotice(list, makeRec('s_0', { structured: true, offset: 11 }));
+    expect(withStructured).toHaveLength(MAX_TURN_NOTICES + 1);
+    expect(withStructured.map(r => r.delivery.uuid)).toContain('uuid_p_0');
+    expect(withStructured.map(r => r.delivery.uuid)).toContain('uuid_s_0');
+
+    // 3. Clearing uncertainSince on #0 (definite never-landed) allows #10 to enter by evicting ONLY #0, preserving #1..#9.
+    const clearedList = structuredClone(list);
+    delete clearedList[0]!.delivery.uncertainSince;
+    const afterCleared = addTurnNotice(clearedList, makeRec('p_10', { uncertain: true, offset: 12 }));
+    expect(afterCleared).toHaveLength(MAX_TURN_NOTICES);
+    expect(afterCleared.map(r => r.delivery.uuid)).not.toContain('uuid_p_0');
+    expect(afterCleared.map(r => r.delivery.uuid)).toContain('uuid_p_1');
+    expect(afterCleared.map(r => r.delivery.uuid)).toContain('uuid_p_10');
+
+    // 4. Settling all 10 rows to terminal (`delivered` / `abandoned`) immediately releases all 10 slots!
+    const terminalList = list.map((entry, idx) => ({
+      ...entry,
+      delivery: { ...entry.delivery, state: (idx % 2 === 0 ? 'delivered' : 'abandoned') as 'delivered' | 'abandoned' },
+    }));
+    const afterRelease = addTurnNotice(terminalList, makeRec('p_fresh', { uncertain: true, offset: 20 }));
+    expect(afterRelease).toHaveLength(1);
+    expect(afterRelease[0]!.delivery.uuid).toBe('uuid_p_fresh');
   });
 });

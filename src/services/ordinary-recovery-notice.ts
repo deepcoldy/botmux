@@ -448,10 +448,15 @@ const MAX_STRUCTURED_TURN_NOTICES = 32;
 // slightly longer so no late worker replay can repeat a settled UI effect.
 const STRUCTURED_NOTICE_TOMBSTONE_MAX_AGE_MS = RECOVERY_NOTICE_MAX_AGE_MS + 5 * 60_000;
 
-/** Add a notice to the session's list. Ordinary notices retain the newest
- * pending rows; ACKed structured notices never silently lose a pending owner or
- * a fresh delivered dedupe tombstone. Structured capacity overflow is explicit
- * backpressure, so the worker keeps its pendingNotice and retries later. */
+/** Add a notice to the session's list. Ordinary notices retain up to
+ * `MAX_TURN_NOTICES` pending rows, never silently evicting rows whose provider
+ * outcome is still uncertain (`uncertainSince !== undefined`, including in-flight
+ * pre-send WAL rows and records awaiting receipt persistence). When protected
+ * ordinary rows fill the cap, ordinary additions fail with explicit
+ * `turn_notice_backpressure` rather than evicting unsettled rows or growing
+ * without bound; settled (`delivered` / `abandoned`) ordinary rows are released
+ * immediately. ACKed structured notices keep their own independent 32-slot
+ * budget with `structured_notice_backpressure`. */
 export function addTurnNotice(
   list: readonly TurnNoticeRecord[] | undefined,
   record: TurnNoticeRecord,
@@ -463,7 +468,18 @@ export function addTurnNotice(
   const structured = pending.filter(entry => entry.retention === 'structured');
   if (structured.length > MAX_STRUCTURED_TURN_NOTICES) throw new Error('structured_notice_backpressure');
   const ordinary = pending.filter(entry => entry.retention !== 'structured' && entry.delivery.state === 'pending');
-  const selected = new Set([...structured, ...ordinary.slice(-MAX_TURN_NOTICES)]);
+  const protectedOrdinary = ordinary.filter(entry => entry.delivery.uncertainSince !== undefined);
+  const evictableOrdinary = ordinary.filter(entry => entry.delivery.uncertainSince === undefined);
+  if (record.retention !== 'structured' && record.delivery.state === 'pending') {
+    const incomingProtected = record.delivery.uncertainSince !== undefined;
+    if (protectedOrdinary.length > MAX_TURN_NOTICES
+      || (!incomingProtected && protectedOrdinary.length >= MAX_TURN_NOTICES)) {
+      throw new Error('turn_notice_backpressure');
+    }
+  }
+  const evictableLimit = Math.max(0, MAX_TURN_NOTICES - protectedOrdinary.length);
+  const keptEvictable = evictableLimit > 0 ? evictableOrdinary.slice(-evictableLimit) : [];
+  const selected = new Set([...structured, ...protectedOrdinary, ...keptEvictable]);
   return pending.filter(entry => selected.has(entry));
 }
 
@@ -532,7 +548,7 @@ function errorText(error: unknown): string {
 
 export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNoticeRecord = OrdinaryRecoveryNoticeRecord> {
   private readonly timers = new Map<string, TTimer>();
-  private readonly inFlight = new Set<string>();
+  private readonly inFlight = new Map<string, { readonly ownerCanDeliver?: () => boolean; readonly token: symbol }>();
   private readonly pendingReceipts = new Map<string, PendingDeliveredReceipt>();
   private readonly now: () => number;
 
@@ -556,7 +572,7 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
       if (record.carrier === 'card' || record.carrier === 'silent') continue;
       const recordKey = outboxNoticeKey(record);
       const key = this.keyOf(host.key, recordKey);
-      if (this.inFlight.has(key)) continue;
+      if (this.isInFlight(key)) continue;
       const pendingReceipt = this.activePendingReceipt(key, record);
       if (pendingReceipt) {
         if (!this.persistDeliveredReceipt(host, recordKey, pendingReceipt)) {
@@ -604,15 +620,31 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
 
   /** Run a caller-managed initial send while holding the in-flight lock so a
    *  concurrent `resume()` call cannot overlap it on the same notice key. */
-  async runExclusive<T>(hostKey: string, recordKey: string, work: () => Promise<T>): Promise<T> {
+  async runExclusive<T>(
+    hostKey: string,
+    recordKey: string,
+    work: () => Promise<T>,
+    ownerCanDeliver?: () => boolean,
+  ): Promise<T> {
     const key = this.keyOf(hostKey, recordKey);
+    const token = Symbol('inFlight');
     this.clearTimer(hostKey, recordKey);
-    this.inFlight.add(key);
+    this.inFlight.set(key, { ownerCanDeliver, token });
     try {
       return await work();
     } finally {
-      this.inFlight.delete(key);
+      if (this.inFlight.get(key)?.token === token) this.inFlight.delete(key);
     }
+  }
+
+  private isInFlight(key: string): boolean {
+    const entry = this.inFlight.get(key);
+    if (!entry) return false;
+    if (entry.ownerCanDeliver && !entry.ownerCanDeliver()) {
+      this.inFlight.delete(key);
+      return false;
+    }
+    return true;
   }
 
   private keyOf(hostKey: string, logicalTurnId: string): string {
@@ -714,7 +746,7 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
 
   private async attempt(host: RecoveryNoticeHost<TRecord>, logicalTurnId: string): Promise<void> {
     const key = this.keyOf(host.key, logicalTurnId);
-    if (this.inFlight.has(key)) return;
+    if (this.isInFlight(key)) return;
     const record = host.list().find(entry => outboxNoticeKey(entry) === logicalTurnId);
     const pendingReceipt = this.activePendingReceipt(key, record);
     if (pendingReceipt) {
@@ -746,7 +778,8 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
       return;
     }
     if (!host.canDeliver()) return;
-    this.inFlight.add(key);
+    const token = Symbol('attempt');
+    this.inFlight.set(key, { ownerCanDeliver: host.canDeliver, token });
     try {
       const priorUncertainSince = record.delivery.uncertainSince;
       const attemptStartedAt = this.now();
@@ -837,7 +870,7 @@ export class RecoveryNoticeOutbox<TTimer = unknown, TRecord extends OutboxNotice
         this.scheduleReceiptSettlement(host, logicalTurnId, receipt);
       }
     } finally {
-      this.inFlight.delete(key);
+      if (this.inFlight.get(key)?.token === token) this.inFlight.delete(key);
     }
   }
 }
