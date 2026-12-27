@@ -15,7 +15,7 @@ export function parseQueryTerms(query: string): string[] {
       const end = query.indexOf('"', i + 1);
       if (end >= 0 && (end + 1 === query.length || /\s/u.test(query[end + 1]))) {
         const phrase = query.slice(i + 1, end);
-        if (phrase.trim()) terms.push(phrase);
+        if (phrase.trim()) terms.push(phrase.trim());
         i = end + 1;
         continue;
       }

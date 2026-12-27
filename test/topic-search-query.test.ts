@@ -242,6 +242,22 @@ describe('topic search quality', () => {
     }
   });
 
+  it('matches phrases across non-ASCII case folding in the stored text', async () => {
+    queue('om_greek', [{ id: 'om_g1', text: 'ΟΣ ΒΑΡ', time: 1 }]);
+    queue('om_accent', [{ id: 'om_a1', text: 'ÉLÉPHANT ROSE', time: 2 }]);
+    await syncTopicIndex(dataDir);
+    expect(search('"οσ βαρ"').results.map(row => row.anchor)).toEqual(['om_greek']);
+    expect(search('"ΟΣ ΒΑΡ"').results.map(row => row.anchor)).toEqual(['om_greek']);
+    expect(search('"éléphant rose"').results.map(row => row.anchor)).toEqual(['om_accent']);
+    expect(search('"ÉLÉPHANT ROSE"').results.map(row => row.anchor)).toEqual(['om_accent']);
+  });
+
+  it('trims trailing phrase whitespace so snippets can locate the hit', () => {
+    expect(parseTopicQuery({ query: '"claude code "' }).terms).toEqual(['claude code']);
+    const snippet = topicSnippet('run claude code', ['claude code']);
+    expect(snippet).toContain('claude code');
+  });
+
   it('locates a Greek final-sigma phrase in a long snippet', () => {
     const snippet = topicSnippet('前'.repeat(200) + ' ΟΣ ' + '后'.repeat(200), ['ΟΣ']);
     expect(snippet).toContain('ΟΣ');

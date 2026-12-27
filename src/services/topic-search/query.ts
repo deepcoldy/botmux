@@ -249,9 +249,9 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       // Each term populates it once and all later ranking reuses these rowids.
       db.exec('CREATE TEMP TABLE topic_matches(id INTEGER NOT NULL,term INTEGER NOT NULL,whole INTEGER NOT NULL,PRIMARY KEY(id,term)) WITHOUT ROWID');
       request.terms.forEach((term, index) => {
-        // Quoted phrases keep whitespace inside the term; FTS/LIKE compare raw
-        // whitespace, so retrieve candidates by a distinctive word and verify
-        // the normalized phrase in JS (multiple spaces/newlines are equivalent).
+        // Quoted phrases keep whitespace inside the term; storage keeps raw
+        // whitespace, so retrieve a broad superset by word candidates and
+        // verify the normalized phrase in JS (spaces/newlines are equivalent).
         const phrase = /\s/u.test(term);
         const isLong = Array.from(term).length >= 3;
         const cjk = !phrase && !isLong && isIndexedCjkTerm(term);
@@ -264,11 +264,57 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
         }
         let sql: string;
         if (phrase) {
+          // Candidate retrieval must fold non-ASCII case too: SQLite LIKE only
+          // folds ASCII, while the trigram FTS tokenizer folds Unicode case.
           const words = term.split(/\s+/u).filter(Boolean);
-          const word = words.sort((a, b) => Array.from(b).length - Array.from(a).length)[0];
-          sql = `FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
-          params.push(`%${word.replace(/[\\%_]/g, '\\$&')}%`);
-        } else if (isLong) {
+          const longest = words.reduce((a, b) =>
+            Array.from(b).length > Array.from(a).length ? b : a, words[0]);
+          const longWord = words.find(word => Array.from(word).length >= 3);
+          const filterClauses: string[] = [];
+          const filterParams: unknown[] = [];
+          if (allowedAnchors) { filterClauses.push('d.anchor IN (SELECT value FROM json_each(?))'); filterParams.push(allowedAnchors); }
+          if (request.excludeAnchor) { filterClauses.push('d.anchor <> ?'); filterParams.push(request.excludeAnchor); }
+          if (request.since !== undefined) { filterClauses.push('d.time_ms>=?'); filterParams.push(request.since); }
+          if (request.until !== undefined) { filterClauses.push('d.time_ms<=?'); filterParams.push(request.until); }
+          const filterSql = filterClauses.length ? ` AND ${filterClauses.join(' AND ')}` : '';
+          const insert = (from: string, where: string, baseParams: unknown[]): void => {
+            db.prepare(`INSERT INTO topic_matches(id,term,whole) SELECT d.id,${index},${whole} ${from} WHERE ${where}${filterSql}`)
+              .run(...baseParams, ...filterParams);
+          };
+          // FTS word AND is whitespace-flexible and Unicode-case-insensitive;
+          // LIKE is only ASCII case-insensitive; scan is the correct fallback
+          // for all-short non-ASCII words. Verification below stays authoritative.
+          const strategies: Array<() => void> = [];
+          if (longWord) {
+            const match = words
+              .filter(word => Array.from(word).length >= 3)
+              .map(word => `"${word.replace(/"/g, '""')}"`).join(' ');
+            strategies.push(() => insert(
+              'FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id', 'docs_fts MATCH ?', [match]));
+          }
+          if (/^[\x00-\x7F]+$/.test(longest)) {
+            strategies.push(() => insert(
+              'FROM docs d', `d.text LIKE ? ESCAPE '\\'`,
+              [`%${longest.replace(/[\\%_]/g, '\\$&')}%`]));
+          }
+          strategies.push(() => insert('FROM docs d', '1=1', []));
+          let inserted = false;
+          for (const strategy of strategies) {
+            try { strategy(); inserted = true; break; }
+            catch { /* try the broader superset strategy */ }
+          }
+          if (!inserted) throw new TopicQueryError('topic_search_query_failed');
+          const needle = foldForMatch(term);
+          const candidates = db.prepare(
+            'SELECT m.id AS id,d.text AS text FROM topic_matches m JOIN docs d ON d.id=m.id WHERE m.term=?',
+          ).all(index) as { id: number; text: string }[];
+          const remove = db.prepare('DELETE FROM topic_matches WHERE term=? AND id=?');
+          for (const candidate of candidates) {
+            if (!foldForMatch(candidate.text).includes(needle)) remove.run(index, candidate.id);
+          }
+          return;
+        }
+        if (isLong) {
           sql = 'FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?';
           params.push(`"${term.replace(/"/g, '""')}"`);
         } else if (cjk) {
@@ -283,16 +329,6 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
         if (request.since !== undefined) { sql += ' AND d.time_ms>=?'; params.push(request.since); }
         if (request.until !== undefined) { sql += ' AND d.time_ms<=?'; params.push(request.until); }
         db.prepare(`INSERT INTO topic_matches(id,term,whole) SELECT d.id,${index},${whole} ${sql}`).run(...params);
-        if (phrase) {
-          const needle = foldForMatch(term);
-          const candidates = db.prepare(
-            'SELECT m.id AS id,d.text AS text FROM topic_matches m JOIN docs d ON d.id=m.id WHERE m.term=?',
-          ).all(index) as { id: number; text: string }[];
-          const remove = db.prepare('DELETE FROM topic_matches WHERE term=? AND id=?');
-          for (const candidate of candidates) {
-            if (!foldForMatch(candidate.text).includes(needle)) remove.run(index, candidate.id);
-          }
-        }
       });
       const eligible = request.terms.filter(isAsciiShortTerm).length;
       const groups = db.prepare(`WITH scored AS (
