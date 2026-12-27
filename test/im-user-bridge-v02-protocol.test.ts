@@ -157,6 +157,28 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
     expect(parseImUserBridgeAttachments(
       Array.from({ length: PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS + 1 }, () => imageAttachment()),
     )).toEqual({ ok: false, code: 'too_many_attachments' });
+
+    // Oversized raw attachment metadata strings are rejected before normalization/scanning.
+    expect(parseImUserBridgeAttachments([
+      imageAttachment({ name: `${' '.repeat(1200)}picture.png` }),
+    ])).toEqual({ ok: false, code: 'invalid_attachment_name' });
+    expect(parseImUserBridgeAttachments([
+      imageAttachment({ mimeType: `${' '.repeat(600)}image/png` }),
+    ])).toEqual({ ok: false, code: 'invalid_attachment_mime_type' });
+    expect(parseImUserBridgeAttachments([
+      imageAttachment({ inlineId: `${'0'.repeat(100)}-0000-4000-8000-000000000000` }),
+    ])).toEqual({ ok: false, code: 'invalid_attachment_inline_id' });
+
+    // Unclamped features objects passed directly cannot raise protocol-wide attachment bounds.
+    expect(parseImUserBridgeAttachments(
+      Array.from({ length: PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS + 1 }, () => imageAttachment()),
+      { image: true, maxAttachments: 999 },
+    )).toEqual({ ok: false, code: 'too_many_attachments' });
+    const oversizedImage = Buffer.alloc(PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES + 1, 1).toString('base64');
+    expect(parseImUserBridgeAttachments(
+      [imageAttachment({ dataBase64: oversizedImage, size: PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES + 1 })],
+      { image: true, maxImageBytes: Number.MAX_SAFE_INTEGER },
+    )).toEqual({ ok: false, code: 'attachment_too_large' });
   });
 
   it('enforces protocol-wide per-image and decoded-total limits before gateway transport', () => {

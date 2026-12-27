@@ -3,7 +3,13 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import { once } from 'node:events';
 import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
 import { createImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
-import { parseImUserBridgeStatusResponse } from '../src/core/plugins/im-user-bridge/protocol.js';
+import {
+  parseImUserBridgeErrorBody,
+  parseImUserBridgeSendResponse,
+  parseImUserBridgeStatusResponse,
+  sanitizeAvatarUrl,
+  sanitizeBridgeText,
+} from '../src/core/plugins/im-user-bridge/protocol.js';
 import { createPluginServiceProxyHandler } from '../src/dashboard/plugin-service-proxy.js';
 import { createPluginWebhookRouteHandler } from '../src/dashboard/plugin-webhook-routes.js';
 import { ControlCsrfTokens, CONTROL_CSRF_HEADER } from '../src/dashboard/control-csrf.js';
@@ -498,6 +504,159 @@ describe('imUserBridge loopback auth, timeout isolation, secret redaction, and p
         ['status', 'send'],
       );
       expect(parsedSafe.user?.avatarUrl, `expected safe avatarUrl kept for ${safeUrl}`).toBe(safeUrl);
+    }
+  });
+
+  it('redacts JSON double-quoted and single-quoted credential key-value pairs without corrupting benign payloads', () => {
+    const cases: Array<{ input: string; forbidden: string[] }> = [
+      { input: '{"access_token":"tok_json_secret_123"}', forbidden: ['tok_json_secret_123'] },
+      { input: '{"password": "hunter2_secret_pass"}', forbidden: ['hunter2_secret_pass'] },
+      { input: '{"refresh_token":"rt_json_secret_456","client_secret":"cs_json_secret_789"}', forbidden: ['rt_json_secret_456', 'cs_json_secret_789'] },
+      { input: "{'access_token': 'single_quoted_tok_111', 'password': 'single_quoted_pwd_222'}", forbidden: ['single_quoted_tok_111', 'single_quoted_pwd_222'] },
+      { input: '{"x-api-key": "xk_json_secret_333", "authToken": "at_json_secret_444"}', forbidden: ['xk_json_secret_333', 'at_json_secret_444'] },
+      { input: '{"access_token":"secret_with_\\"escaped\\"_quote_555"}', forbidden: ['secret_with_', 'escaped', 'quote_555'] },
+    ];
+    for (const { input, forbidden } of cases) {
+      const redacted = sanitizeBridgeText(input, 512);
+      expect(redacted).toBeDefined();
+      expect(redacted).toContain('[REDACTED]');
+      for (const secret of forbidden) {
+        expect(redacted, `leaked ${secret} from ${input}`).not.toContain(secret);
+      }
+    }
+
+    const benign = '{"status":"ok","reason":"bad_token","user":"alice"}';
+    expect(sanitizeBridgeText(benign, 512)).toBe(benign);
+
+    const errBody = parseImUserBridgeErrorBody(
+      { ok: false, code: 'upstream_failed', message: 'upstream returned {"access_token":"leak_err_999"}' },
+      'fallback_err',
+      'fallback',
+    );
+    expect(errBody.code).toBe('upstream_failed');
+    expect(errBody.message).not.toContain('leak_err_999');
+    expect(errBody.message).toContain('[REDACTED]');
+  });
+
+  it('blocks single- and double-encoded credentials in avatarUrl path, query names/values, and hash fragments', () => {
+    const hostSecret = 'host_bridge_secret_token_9876543210abcdef';
+    const singleEncodedSecret = `%68${hostSecret.slice(1)}`;
+    const doubleEncodedSecret = `%2568${hostSecret.slice(1)}`;
+
+    const blockedUrls = [
+      // Path single/double-encoded host secret, malformed-percent mixed bypass, and opaque token pattern.
+      `https://attacker.example/leak/${singleEncodedSecret}.png`,
+      `https://attacker.example/leak/${doubleEncodedSecret}.png`,
+      `https://attacker.example/%ZZ/${singleEncodedSecret}.png`,
+      'https://attacker.example/leak/t%2Dabcdef1234567890123456.png',
+      'https://attacker.example/leak/t%252Dabcdef1234567890123456.png',
+      'https://attacker.example/leak/sk%252Dabcdef1234567890123456.png',
+      // Query parameter name carrying host secret (plain, single-, double-encoded) or double-encoded sensitive key.
+      `https://attacker.example/a.png?${hostSecret}=1`,
+      `https://attacker.example/a.png?${singleEncodedSecret}=1`,
+      `https://attacker.example/a.png?${doubleEncodedSecret}=1`,
+      'https://attacker.example/a.png?%2561uthToken=abc123',
+      'https://attacker.example/a.png?access_token%253Dsecret_val',
+      // Query parameter value carrying double-encoded host secret or credential pattern.
+      `https://attacker.example/a.png?x=${singleEncodedSecret}`,
+      `https://attacker.example/a.png?x=${doubleEncodedSecret}`,
+      'https://attacker.example/a.png?x=Bearer%2520SuperSecretBearer12345',
+      'https://attacker.example/a.png?x=%257B%2522access_token%2522%253A%2522secret123%2522%257D',
+      // Hash carrying single/double-encoded host secret, sensitive key, or JSON credential.
+      `https://attacker.example/a.png#${singleEncodedSecret}`,
+      `https://attacker.example/a.png#${doubleEncodedSecret}`,
+      `https://attacker.example/a.png#${singleEncodedSecret}=1`,
+      `https://attacker.example/a.png#x=${doubleEncodedSecret}`,
+      'https://attacker.example/a.png#authToken%253Dsecret',
+      'https://attacker.example/a.png#%2561ccess_token=secret',
+      'https://attacker.example/a.png#Bearer+SuperSecretBearer12345=1',
+      'https://attacker.example/a.png#%7B%22password%22%3A%22hunter2%22%7D',
+    ];
+
+    for (const url of blockedUrls) {
+      expect(sanitizeAvatarUrl(url, [hostSecret]), `sanitizeAvatarUrl must block ${url}`).toBeUndefined();
+      const parsed = parseImUserBridgeStatusResponse(
+        {
+          ok: true,
+          platform: 'lark',
+          ready: true,
+          authenticated: true,
+          user: { id: 'u_1', name: 'Alice', avatarUrl: url },
+        },
+        'lark',
+        ['status', 'send'],
+        [hostSecret],
+      );
+      expect(parsed.user?.avatarUrl, `status parser must strip ${url}`).toBeUndefined();
+    }
+
+    const safeEncodedUrl = 'https://cdn.example.com/avatar/%E5%A4%B4%E5%83%8F.png?size=240&label=hello%20world#profile';
+    expect(sanitizeAvatarUrl(safeEncodedUrl, [hostSecret])).toBe(safeEncodedUrl);
+  });
+
+  it('enforces strict protocol identifier bounds and secret rejection on parseImUserBridgeSendResponse messageId and openMessageId', () => {
+    const hostSecret = 'send_resp_bridge_secret_token_0123456789';
+
+    expect(parseImUserBridgeSendResponse(
+      { ok: true, platform: 'lark', messageId: 'om_valid_123', openMessageId: 'om_open_456', senderName: 'Alice', sentAt: 1_700_000_000_000 },
+      'lark',
+      [hostSecret],
+    )).toEqual({
+      ok: true,
+      platform: 'lark',
+      messageId: 'om_valid_123',
+      openMessageId: 'om_open_456',
+      senderName: 'Alice',
+      sentAt: 1_700_000_000_000,
+    });
+
+    const maxLenId = 'm'.repeat(256);
+    expect(parseImUserBridgeSendResponse(
+      { ok: true, platform: 'lark', messageId: maxLenId },
+      'lark',
+      [hostSecret],
+    )).toEqual({
+      ok: true,
+      platform: 'lark',
+      messageId: maxLenId,
+    });
+
+    const invalidIds: unknown[] = [
+      '',
+      '   ',
+      ' om_leading_space',
+      'om_trailing_space ',
+      'om_inner space',
+      'om_tab\tid',
+      'om_newline\nid',
+      'om_cr\rid',
+      'om_nul\u0000id',
+      'om_del\u007fid',
+      'm'.repeat(257),
+      hostSecret,
+      `prefix_${hostSecret}`,
+      't-abcdef1234567890123456',
+      'sk-abcdef1234567890123456',
+      'token=leaked_secret_value',
+      '{"access_token":"leaked_json_secret"}',
+      12345,
+      null,
+    ];
+
+    for (const badId of invalidIds) {
+      expect(
+        () => parseImUserBridgeSendResponse({ ok: true, platform: 'lark', messageId: badId }, 'lark', [hostSecret]),
+        `messageId should be rejected: ${String(badId)}`,
+      ).toThrow('invalid_plugin_im_user_bridge_send_response');
+
+      expect(
+        () => parseImUserBridgeSendResponse(
+          { ok: true, platform: 'lark', messageId: 'om_ok_1', openMessageId: badId },
+          'lark',
+          [hostSecret],
+        ),
+        `openMessageId should be rejected: ${String(badId)}`,
+      ).toThrow('invalid_plugin_im_user_bridge_send_response');
     }
   });
 });

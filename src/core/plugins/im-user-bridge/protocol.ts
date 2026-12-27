@@ -28,14 +28,23 @@ export const PLUGIN_IM_USER_BRIDGE_MAX_TEXT_LENGTH = 8_000;
 // cap applied only to the model-facing prompt, truncating without splitting a
 // surrogate pair.
 export const PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH = 64_000;
+export const PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_RAW_TEXT_LENGTH = PLUGIN_IM_USER_BRIDGE_INBOUND_RESPONSE_MAX_BYTES;
 
 /** Cap model-bound text by Unicode code points; never split a surrogate pair. */
 export function truncateInboundTextForModel(
   text: string,
   maxCodePoints: number = PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
 ): string {
-  const codePoints = Array.from(text);
-  return codePoints.length > maxCodePoints ? codePoints.slice(0, maxCodePoints).join('') : text;
+  if (maxCodePoints <= 0) return '';
+  if (text.length <= maxCodePoints) return text;
+  let count = 0;
+  let index = 0;
+  while (index < text.length && count < maxCodePoints) {
+    const code = text.codePointAt(index)!;
+    index += code > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return index < text.length ? text.slice(0, index) : text;
 }
 
 export const PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES = 7 * 1024 * 1024;
@@ -60,14 +69,21 @@ export const PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_KEY_RE = /^emoji_[A-Za-z0-9._-]{1
 export const PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_IM_USER_BRIDGE_CAPABILITIES);
+const MAX_CAPABILITIES_ARRAY_LENGTH = PLUGIN_IM_USER_BRIDGE_CAPABILITIES.length * 4;
+const MAX_SANITIZE_INPUT_LENGTH = 65_536;
+const MAX_URL_DECODE_ROUNDS = 2;
+const MAX_BRIDGE_IDENTIFIER_LENGTH = 256;
+const MAX_ATTACHMENT_NAME_RAW_LENGTH = 1024;
+const MAX_ATTACHMENT_MIME_RAW_LENGTH = 512;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
+const WHITESPACE_OR_CONTROL_CHAR_RE = /[\s\u0000-\u001f\u007f]/;
 const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
 const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
   { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, replacement: '$1 [REDACTED]' },
   {
-    re: /\b(token|secret|password|passwd|cookie|set-cookie|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?key|credential)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
-    replacement: '$1$2[REDACTED]',
+    re: /(["']?)\b(token|secret|password|passwd|cookie|set-cookie|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|auth[_-]?token|id[_-]?token|session[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|access[_-]?key|secret[_-]?key|credential)(["']?)\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi,
+    replacement: '$1$2$3$4[REDACTED]',
   },
   // Lark tenant / user / app access tokens (`t-...`, `u-...`) and common opaque API keys (`sk-...`).
   { re: /\b(?:t|u)-[A-Za-z0-9._-]{16,}\b/g, replacement: '[REDACTED]' },
@@ -97,8 +113,10 @@ export function sanitizeBridgeText(
   maxLength: number,
   secretsToRedact: readonly string[] = [],
 ): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  let text = raw.replace(CONTROL_CHAR_RE, ' ').trim();
+  if (typeof raw !== 'string' || maxLength <= 0) return undefined;
+  const scanBound = Math.max(maxLength + 4096, MAX_SANITIZE_INPUT_LENGTH);
+  const boundedRaw = raw.length > scanBound ? truncateInboundTextForModel(raw, scanBound) : raw;
+  let text = boundedRaw.replace(CONTROL_CHAR_RE, ' ').trim();
   if (!text) return undefined;
   for (const secret of secretsToRedact) {
     if (secret && secret.length >= 8 && text.includes(secret)) {
@@ -108,11 +126,7 @@ export function sanitizeBridgeText(
   for (const { re, replacement } of SECRET_PATTERNS) {
     text = text.replace(re, replacement);
   }
-  const chars = Array.from(text);
-  if (chars.length > maxLength) {
-    return chars.slice(0, maxLength).join('');
-  }
-  return text;
+  return truncateInboundTextForModel(text, maxLength);
 }
 
 const SENSITIVE_URL_PARAM_WORDS: ReadonlySet<string> = new Set([
@@ -204,7 +218,55 @@ function containsSecretValue(value: string, secretsToRedact: readonly string[]):
   return false;
 }
 
-function sanitizeAvatarUrl(raw: unknown, secretsToRedact: readonly string[] = []): string | undefined {
+function safeDecodeUriComponentOnce(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // Malformed percent-encoding (e.g. `%ZZ` mixed with `%67`) must not abort
+    // decoding valid percent-encoded segments in the same URL component.
+    return value.replace(/(?:%[0-9A-Fa-f]{2})+/g, (segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    });
+  }
+}
+
+function decodeUrlVariantsBounded(raw: string, maxRounds: number = MAX_URL_DECODE_ROUNDS): string[] {
+  const variants: string[] = [raw];
+  let current = raw;
+  for (let round = 0; round < maxRounds; round += 1) {
+    const decoded = safeDecodeUriComponentOnce(current);
+    if (decoded === current) break;
+    variants.push(decoded);
+    current = decoded;
+  }
+  return variants;
+}
+
+function containsEncodedSecretValue(value: string, secretsToRedact: readonly string[]): boolean {
+  for (const variant of decodeUrlVariantsBounded(value)) {
+    if (containsSecretValue(variant, secretsToRedact)) return true;
+  }
+  return false;
+}
+
+function isSensitiveOrSecretUrlParam(
+  paramName: string,
+  paramValue: string,
+  secretsToRedact: readonly string[],
+): boolean {
+  for (const nameVariant of decodeUrlVariantsBounded(paramName)) {
+    if (isSensitiveUrlParamName(nameVariant) || containsSecretValue(nameVariant, secretsToRedact)) {
+      return true;
+    }
+  }
+  return containsEncodedSecretValue(paramValue, secretsToRedact);
+}
+
+export function sanitizeAvatarUrl(raw: unknown, secretsToRedact: readonly string[] = []): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
@@ -213,27 +275,36 @@ function sanitizeAvatarUrl(raw: unknown, secretsToRedact: readonly string[] = []
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
     if (parsed.username || parsed.password) return undefined;
+    if (containsEncodedSecretValue(parsed.pathname, secretsToRedact)) {
+      return undefined;
+    }
     for (const [paramName, paramValue] of parsed.searchParams.entries()) {
-      if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+      if (isSensitiveOrSecretUrlParam(paramName, paramValue, secretsToRedact)) {
         return undefined;
+      }
+    }
+    if (parsed.search.length > 1) {
+      for (const queryVariant of decodeUrlVariantsBounded(parsed.search.slice(1))) {
+        if (containsSecretValue(queryVariant, secretsToRedact)) {
+          return undefined;
+        }
+        const queryParams = new URLSearchParams(queryVariant);
+        for (const [paramName, paramValue] of queryParams.entries()) {
+          if (isSensitiveOrSecretUrlParam(paramName, paramValue, secretsToRedact)) {
+            return undefined;
+          }
+        }
       }
     }
     if (parsed.hash.length > 1) {
       const rawFragment = parsed.hash.slice(1);
-      let decodedFragment = rawFragment;
-      try {
-        decodedFragment = decodeURIComponent(rawFragment);
-      } catch {
-        // Malformed percent encoding: fall back to raw fragment so checks still run safely.
-      }
-      if (containsSecretValue(decodedFragment, secretsToRedact)) {
-        return undefined;
-      }
-      const candidates = decodedFragment === rawFragment ? [rawFragment] : [rawFragment, decodedFragment];
-      for (const candidate of candidates) {
-        const hashParams = new URLSearchParams(candidate);
+      for (const fragmentVariant of decodeUrlVariantsBounded(rawFragment)) {
+        if (containsSecretValue(fragmentVariant, secretsToRedact)) {
+          return undefined;
+        }
+        const hashParams = new URLSearchParams(fragmentVariant);
         for (const [paramName, paramValue] of hashParams.entries()) {
-          if (isSensitiveUrlParamName(paramName) || containsSecretValue(paramValue, secretsToRedact)) {
+          if (isSensitiveOrSecretUrlParam(paramName, paramValue, secretsToRedact)) {
             return undefined;
           }
         }
@@ -273,7 +344,7 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
     }
   }
 
-  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0) {
+  if (!Array.isArray(raw.capabilities) || raw.capabilities.length === 0 || raw.capabilities.length > MAX_CAPABILITIES_ARRAY_LENGTH) {
     throw new Error('invalid_plugin_im_user_bridge_capabilities');
   }
   const capabilities: PluginImUserBridgeCapability[] = [];
@@ -675,6 +746,11 @@ function isStandardBase64(value: string): boolean {
   return true;
 }
 
+function clampPositiveInt(value: unknown, fallback: number, upperBound: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(upperBound, Math.max(1, Math.floor(value)));
+}
+
 /**
  * Validate attachment metadata and standard base64 without decoding the payload.
  * Passing a features object additionally enforces the selected plugin's runtime
@@ -686,7 +762,11 @@ export function parseImUserBridgeAttachments(
 ): ImUserBridgeAttachmentParseResult {
   if (raw === undefined) return { ok: true };
   if (!Array.isArray(raw)) return { ok: false, code: 'invalid_attachments' };
-  const maxAttachments = features?.maxAttachments ?? PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS;
+  const maxAttachments = clampPositiveInt(
+    features?.maxAttachments,
+    PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS,
+    PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS,
+  );
   if (raw.length > maxAttachments) return { ok: false, code: 'too_many_attachments' };
 
   const attachments: ImUserBridgeAttachment[] = [];
@@ -706,6 +786,7 @@ export function parseImUserBridgeAttachments(
       if (
         kind !== 'image'
         || typeof entry.inlineId !== 'string'
+        || entry.inlineId.length !== 36
         || !PLUGIN_IM_USER_BRIDGE_INLINE_ID_RE.test(entry.inlineId)
       ) {
         return { ok: false, code: 'invalid_attachment_inline_id' };
@@ -714,14 +795,18 @@ export function parseImUserBridgeAttachments(
         return { ok: false, code: 'attachment_inline_image_unsupported' };
       }
     }
-    if (typeof entry.name !== 'string' || ATTACHMENT_NAME_UNSAFE_RE.test(entry.name)) {
+    if (
+      typeof entry.name !== 'string'
+      || entry.name.length > MAX_ATTACHMENT_NAME_RAW_LENGTH
+      || ATTACHMENT_NAME_UNSAFE_RE.test(entry.name)
+    ) {
       return { ok: false, code: 'invalid_attachment_name' };
     }
     const name = entry.name.trim();
     if (!name || name === '.' || name === '..' || Array.from(name).length > 255) {
       return { ok: false, code: 'invalid_attachment_name' };
     }
-    if (typeof entry.mimeType !== 'string') {
+    if (typeof entry.mimeType !== 'string' || entry.mimeType.length > MAX_ATTACHMENT_MIME_RAW_LENGTH) {
       return { ok: false, code: 'invalid_attachment_mime_type' };
     }
     const mimeType = entry.mimeType.trim().toLowerCase();
@@ -733,8 +818,8 @@ export function parseImUserBridgeAttachments(
     }
 
     const kindLimit = kind === 'image'
-      ? features?.maxImageBytes ?? PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES
-      : features?.maxFileBytes ?? PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES;
+      ? clampPositiveInt(features?.maxImageBytes, PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES, PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES)
+      : clampPositiveInt(features?.maxFileBytes, PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES, PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES);
     if (entry.dataBase64.length > 4 * Math.ceil(kindLimit / 3)) {
       return { ok: false, code: 'attachment_too_large' };
     }
@@ -823,7 +908,7 @@ export function parseImUserBridgeStatusResponse(
   let capabilities: PluginImUserBridgeCapability[] | undefined;
   if (Array.isArray(raw.capabilities)) {
     const filtered: PluginImUserBridgeCapability[] = [];
-    for (const item of raw.capabilities) {
+    for (const item of raw.capabilities.slice(0, MAX_CAPABILITIES_ARRAY_LENGTH)) {
       if (typeof item === 'string' && declaredSet.has(item as PluginImUserBridgeCapability)) {
         const cap = item as PluginImUserBridgeCapability;
         if (!filtered.includes(cap)) filtered.push(cap);
@@ -947,8 +1032,19 @@ export function isValidImUserBridgeMessageId(value: unknown): value is string {
 }
 
 function strictProtocolText(raw: unknown, maxLength: number): string | undefined {
-  if (typeof raw !== 'string' || !raw || raw !== raw.trim() || raw.length > maxLength) return undefined;
+  if (typeof raw !== 'string' || !raw || raw.length > maxLength || raw !== raw.trim()) return undefined;
   return /[\u0000-\u001f\u007f]/.test(raw) ? undefined : raw;
+}
+
+function parseStrictProtocolIdentifier(
+  raw: unknown,
+  maxLength: number,
+  secretsToRedact: readonly string[] = [],
+): string | undefined {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > maxLength) return undefined;
+  if (WHITESPACE_OR_CONTROL_CHAR_RE.test(raw)) return undefined;
+  if (containsSecretValue(raw, secretsToRedact)) return undefined;
+  return raw;
 }
 
 function parseInboundIdentity(
@@ -992,6 +1088,7 @@ export function parseImUserBridgeInboundMessage(
   if (typeof record.createdAtMs !== 'number' || !Number.isSafeInteger(record.createdAtMs) || record.createdAtMs <= 0) invalid();
   const rawText = record.text;
   if (typeof rawText !== 'string'
+      || rawText.length > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_RAW_TEXT_LENGTH
       || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(rawText)) invalid();
   // Keep the full text here: dedup fingerprints, owner-signature detection and
   // pause/resume command classification must see the complete original. The
@@ -1117,11 +1214,17 @@ export function parseImUserBridgeSendResponse(
     throw new Error('plugin_im_user_bridge_platform_mismatch');
   }
   const platform = expectedPlatform;
-  const messageId = sanitizeBridgeText(raw.messageId, 256, secretsToRedact);
+  const messageId = parseStrictProtocolIdentifier(raw.messageId, MAX_BRIDGE_IDENTIFIER_LENGTH, secretsToRedact);
   if (!messageId) {
     throw new Error('invalid_plugin_im_user_bridge_send_response');
   }
-  const openMessageId = sanitizeBridgeText(raw.openMessageId, 256, secretsToRedact);
+  let openMessageId: string | undefined;
+  if (raw.openMessageId !== undefined) {
+    openMessageId = parseStrictProtocolIdentifier(raw.openMessageId, MAX_BRIDGE_IDENTIFIER_LENGTH, secretsToRedact);
+    if (!openMessageId) {
+      throw new Error('invalid_plugin_im_user_bridge_send_response');
+    }
+  }
   const senderName = sanitizeBridgeText(raw.senderName, 128, secretsToRedact);
   const sentAt = typeof raw.sentAt === 'number' && Number.isFinite(raw.sentAt) && raw.sentAt > 0
     ? Math.floor(raw.sentAt)

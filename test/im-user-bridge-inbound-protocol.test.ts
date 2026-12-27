@@ -13,7 +13,9 @@ import {
   parseImUserBridgeInboundPollResponse,
   parsePluginImUserBridgeContribution,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES,
+  PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_RAW_TEXT_LENGTH,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+  PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS,
   truncateInboundTextForModel,
   type ImUserBridgeInboundMessage,
   type ImUserBridgeInboundPollRequest,
@@ -108,6 +110,12 @@ describe('generic imUserBridge inbound protocol', () => {
       capabilities: ['status', 'send', 'inbound'],
       endpoints: { status: '/status', send: '/send' },
     })).toThrow('plugin_im_user_bridge_inbound_endpoint_required');
+    expect(() => parsePluginImUserBridgeContribution({
+      schemaVersion: 1,
+      platforms: ['lark'],
+      capabilities: Array.from({ length: 64 }, () => 'status'),
+      endpoints: { status: '/status', send: '/send' },
+    })).toThrow('invalid_plugin_im_user_bridge_capabilities');
   });
 
   it('validates aligned identities, numeric provider ids and complete message envelopes', () => {
@@ -160,6 +168,22 @@ describe('generic imUserBridge inbound protocol', () => {
     expect(() => parseImUserBridgeInboundMessage({
       ...inboundMessage, eventId: 'forbidden-control', text: 'safe\u0000unsafe',
     })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+
+    // Enforce an upper bound on raw inbound text and mentions count to prevent DoS on direct parser calls.
+    expect(() => parseImUserBridgeInboundMessage({
+      ...inboundMessage,
+      eventId: 'oversized-raw-text',
+      text: 'x'.repeat(PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_RAW_TEXT_LENGTH + 1),
+    })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+    expect(() => parseImUserBridgeInboundMessage({
+      ...inboundMessage,
+      eventId: 'oversized-mentions',
+      mentions: Array.from(
+        { length: PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS + 1 },
+        (_, index) => ({ key: `@_u_${index}`, userId: `u_${index}` }),
+      ),
+    })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+    expect(truncateInboundTextForModel('hello😀', 0)).toBe('');
   });
 
   it('keeps malformed top-level poll envelopes fail closed', () => {
