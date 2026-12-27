@@ -337,6 +337,17 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
   });
 }
 
+/** Midscene's bounded wait rejects with a `waitFor timeout:` message. */
+function isVisionWaitTimeout(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    const message = current instanceof Error ? current.message : String(current);
+    if (/waitFor\s+timeout/i.test(message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** Total budget for opening the DM-born group: the original card-wait window. */
 export const SESSION_GROUP_CARD_WAIT_MS = 90_000;
 
@@ -385,6 +396,9 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
   };
 
   const clickViaVision = async (): Promise<void> => {
+    if (deadline - Date.now() <= 0) {
+      throw new Error('card deadline expired before the vision click');
+    }
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
     const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
     if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
@@ -412,12 +426,16 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
       const sliceMs = Math.min(VISION_SLICE_MS, remaining);
       try {
         await waitViaVision(sliceMs);
-      } catch {
+      } catch (error) {
+        // Only a detection timeout is worth another DOM poll. Fatal errors
+        // (auth/model failure) must fall through to search instead of spinning.
+        if (!isVisionWaitTimeout(error)) throw error;
         const waitMs = Math.min(POLL_INTERVAL_MS, deadline - Date.now());
-        if (waitMs > 0) await page.waitForTimeout(waitMs).catch(() => undefined);
+        if (waitMs > 0) await page.waitForTimeout(waitMs);
         continue;
       }
       if ((await tryOpenViaLink()) === 'opened') return;
+      if (deadline - Date.now() <= 0) break;
       await clickViaVision();
       return;
     }

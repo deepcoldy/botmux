@@ -133,7 +133,7 @@ describe('session-group card opening', () => {
         if (prompt.includes(TITLE_HINT)) return;
         // Vision keeps misreading the card; the slice elapses and DOM re-polls.
         t.advance(options?.timeoutMs ?? 10_000);
-        throw new Error('vision did not detect the card');
+        throw new Error('waitFor timeout: vision did not detect the card');
       }),
       aiAct: vi.fn(async () => {}),
     };
@@ -189,7 +189,7 @@ describe('session-group card opening', () => {
           return;
         }
         t.advance(options?.timeoutMs ?? 10_000);
-        throw new Error('vision misreads');
+        throw new Error('waitFor timeout: vision misreads');
       }),
       aiAct: vi.fn(async () => {}),
     };
@@ -237,7 +237,7 @@ describe('session-group card opening', () => {
           throw new Error('title did not switch');
         }
         // Vision slice elapses immediately-ish; the poll wait advances time.
-        throw new Error('vision misreads');
+        throw new Error('waitFor timeout: vision misreads');
       }),
       aiAct: vi.fn(async () => {}),
     };
@@ -251,6 +251,96 @@ describe('session-group card opening', () => {
       expect(titleTimeouts[0]).toBeGreaterThan(0);
       expect(titleTimeouts[0]).toBeLessThanOrEqual(deadline - titleStart);
       expect(secondClick).not.toHaveBeenCalled();
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('does not call the vision click after the shared budget is exhausted', async () => {
+    const t = clock();
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => {}),
+      getByRole: vi.fn(() => ({
+        count: async () => 0,
+        nth: () => ({ click: vi.fn(), isVisible: async () => false }),
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string) => {
+        if (prompt.includes('专属群')) t.advance(SESSION_GROUP_CARD_WAIT_MS);
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      expect(agent.aiAct).not.toHaveBeenCalled();
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('stops retrying a fatal vision error and falls back to search', async () => {
+    const t = clock();
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => t.advance(3_000)),
+      getByRole: vi.fn(() => ({
+        count: async () => 0,
+        nth: () => ({ click: vi.fn(), isVisible: async () => false }),
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string) => {
+        if (prompt.includes(TITLE_HINT)) return;
+        t.advance(10_000);
+        throw new Error('401 unauthorized');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const cardCalls = agent.aiWaitFor.mock.calls.filter(([prompt]) => String(prompt).includes('专属群'));
+      expect(cardCalls).toHaveLength(1);
+      expect(page.waitForTimeout).not.toHaveBeenCalled();
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('does not swallow a page-wait failure into a tight retry loop', async () => {
+    const t = clock();
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => {
+        throw new Error('page closed');
+      }),
+      getByRole: vi.fn(() => ({
+        count: async () => 0,
+        nth: () => ({ click: vi.fn(), isVisible: async () => false }),
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string) => {
+        if (prompt.includes(TITLE_HINT)) return;
+        t.advance(10_000);
+        throw new Error('waitFor timeout: vision failed');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const cardCalls = agent.aiWaitFor.mock.calls.filter(([prompt]) => String(prompt).includes('专属群'));
+      expect(cardCalls).toHaveLength(1);
       expect(fake.openGroupChat).toHaveBeenCalledOnce();
     } finally {
       t.restore();
