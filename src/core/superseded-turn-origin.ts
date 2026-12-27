@@ -143,30 +143,83 @@ export interface SupersededFollowUpCheckOptions {
   isSuccessorCompleted?: (candidateTurnId: string) => boolean;
 }
 
-function isTurnLiveInSession(
-  ds: Pick<DaemonSession, 'acceptedInputTurns' | 'workerGeneration' | 'session'>,
+function isAttemptSettled(
+  ds: Pick<DaemonSession, 'settledInputTurns'>,
+  turnId: string,
+  dispatchAttempt: number | undefined,
+): boolean {
+  return ds.settledInputTurns?.has(`${turnId}\0${dispatchAttempt ?? ''}`) === true;
+}
+
+function isActivelyRecoveringTurn(
+  ds: Pick<DaemonSession, 'session'>,
   candidateTurnId: string,
 ): boolean {
+  const rec = ds.session.ordinaryTurnRecovery;
+  return !!rec
+    && (rec.status === 'running' || rec.status === 'backoff')
+    && (rec.currentTurnId === candidateTurnId || rec.queuedLogicalTurnIds?.includes(candidateTurnId) === true);
+}
+
+/** Collect live unsettled attempts for `candidateTurnId` in the current worker
+ *  generation or durable queues. A live newer attempt for the same `turnId`
+ *  supersedes stale failure records from earlier attempts. */
+function collectLiveAttemptsForTurn(
+  ds: Pick<DaemonSession, 'acceptedInputTurns' | 'settledInputTurns' | 'workerGeneration' | 'session'>,
+  candidateTurnId: string,
+): Array<number | undefined> {
+  const attempts: Array<number | undefined> = [];
+  const pushUnique = (attempt: number | undefined): void => {
+    if (!attempts.includes(attempt)) attempts.push(attempt);
+  };
   if (ds.acceptedInputTurns) {
     for (const entry of ds.acceptedInputTurns.values()) {
-      if (entry.turnId === candidateTurnId && entry.workerGeneration === ds.workerGeneration) {
-        return true;
+      if (entry.turnId === candidateTurnId
+        && entry.workerGeneration === ds.workerGeneration
+        && !isAttemptSettled(ds, candidateTurnId, entry.dispatchAttempt)) {
+        pushUnique(entry.dispatchAttempt);
       }
     }
   }
-  if (ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === candidateTurnId)) {
-    return true;
-  }
-  if (ds.session.queuedActivationTail?.some(entry => entry.turnId === candidateTurnId)) {
-    return true;
-  }
-  const rec = ds.session.ordinaryTurnRecovery;
-  if (rec && (rec.status === 'running' || rec.status === 'backoff')) {
-    if (rec.currentTurnId === candidateTurnId || rec.queuedLogicalTurnIds?.includes(candidateTurnId)) {
-      return true;
+  for (const entry of ds.session.codexAppDispatchLedger ?? []) {
+    if (entry.turnId === candidateTurnId
+      && !isAttemptSettled(ds, candidateTurnId, entry.dispatchAttempt)) {
+      pushUnique(entry.dispatchAttempt);
     }
   }
-  return false;
+  if (ds.session.queuedActivationTail?.some(entry => entry.turnId === candidateTurnId)) {
+    pushUnique(undefined);
+  }
+  if (isActivelyRecoveringTurn(ds, candidateTurnId)) {
+    pushUnique(undefined);
+  }
+  return attempts;
+}
+
+function isTurnAttemptLiveInSession(
+  ds: Pick<DaemonSession, 'acceptedInputTurns' | 'settledInputTurns' | 'workerGeneration' | 'session'>,
+  candidateTurnId: string,
+  requestedAttempt?: number,
+): boolean {
+  const liveAttempts = collectLiveAttemptsForTurn(ds, candidateTurnId);
+  if (liveAttempts.length === 0) return false;
+  if (requestedAttempt === undefined) return true;
+  if (isAttemptSettled(ds, candidateTurnId, requestedAttempt)) return false;
+  return liveAttempts.includes(requestedAttempt);
+}
+
+function latestLiveDispatchAttemptForTurn(
+  ds: Pick<DaemonSession, 'acceptedInputTurns' | 'settledInputTurns' | 'workerGeneration' | 'session'>,
+  candidateTurnId: string,
+): number | undefined {
+  const liveAttempts = collectLiveAttemptsForTurn(ds, candidateTurnId);
+  let best: number | undefined;
+  for (const attempt of liveAttempts) {
+    if (attempt !== undefined && (best === undefined || attempt > best)) {
+      best = attempt;
+    }
+  }
+  return best;
 }
 
 /** Resolve Turn A's immutable original reply destination from durable
@@ -196,17 +249,23 @@ function defaultSuccessorRejectedOrFailed(
   dispatchAttempt?: number,
 ): boolean {
   if (completed) return false;
+  // Exact attempt already settled without completion is definitively failed/rejected.
+  if (dispatchAttempt !== undefined && isAttemptSettled(ds, candidateTurnId, dispatchAttempt)) {
+    return true;
+  }
+  // A live unsettled attempt for this same turnId (e.g. an accepted retry attempt 2
+  // after attempt 1 failed) supersedes stale turn-level failure records like
+  // `lastFailedTurn`, `cancelledActivationTurnIds`, or an older settled attempt.
+  if (isTurnAttemptLiveInSession(ds, candidateTurnId, dispatchAttempt)) {
+    return false;
+  }
   if (ds.session.lastFailedTurn?.turnId === candidateTurnId) return true;
   if (ds.session.cancelledActivationTurnIds?.includes(candidateTurnId)) return true;
   // Settled in this generation without completion (e.g. rejected or dropped) is not live.
   if (ds.settledInputTurns) {
-    if (dispatchAttempt !== undefined) {
-      if (ds.settledInputTurns.has(`${candidateTurnId}\0${dispatchAttempt}`)) return true;
-    } else if (!isTurnLiveInSession(ds, candidateTurnId)) {
-      const prefix = `${candidateTurnId}\0`;
-      for (const key of ds.settledInputTurns.keys()) {
-        if (key.startsWith(prefix)) return true;
-      }
+    const prefix = `${candidateTurnId}\0`;
+    for (const key of ds.settledInputTurns.keys()) {
+      if (key.startsWith(prefix)) return true;
     }
   }
   return false;
@@ -257,7 +316,7 @@ export function hasSupersededSameConversationFollowUp(
     if (isRejectedOrFailed(succ)) return false;
     if (opts.successorObservedInTranscript === true) return true;
     if (isRotationCode) return true;
-    return isTurnLiveInSession(ds, succ) || isCompleted(succ);
+    return isTurnAttemptLiveInSession(ds, succ, opts.successorDispatchAttempt) || isCompleted(succ);
   }
 
   // 2. Single-topic conversation rotation (/new, /fork in the user's own thread)
@@ -274,13 +333,18 @@ export function hasSupersededSameConversationFollowUp(
   const liveCandidates = new Set<string>();
   if (ds.acceptedInputTurns) {
     for (const entry of ds.acceptedInputTurns.values()) {
-      if (entry.workerGeneration === ds.workerGeneration && entry.turnId !== turnId) {
+      if (entry.workerGeneration === ds.workerGeneration
+        && entry.turnId !== turnId
+        && !isAttemptSettled(ds, entry.turnId, entry.dispatchAttempt)) {
         liveCandidates.add(entry.turnId);
       }
     }
   }
   for (const entry of ds.session.codexAppDispatchLedger ?? []) {
-    if (entry.turnId !== turnId) liveCandidates.add(entry.turnId);
+    if (entry.turnId !== turnId
+      && !isAttemptSettled(ds, entry.turnId, entry.dispatchAttempt)) {
+      liveCandidates.add(entry.turnId);
+    }
   }
   for (const entry of ds.session.queuedActivationTail ?? []) {
     if (entry.turnId !== turnId) liveCandidates.add(entry.turnId);
@@ -324,6 +388,7 @@ interface CodexAppConversationEntry {
   turnId: string;
   deliverySink?: CodexAppDispatchLedgerEntry['deliverySink'];
   replyTarget?: FrozenSessionReplyTarget;
+  quoteTargetId?: string;
   requesterOpenId?: string;
   replyTargetSenderOpenId?: string;
   crossChatOrigin?: CrossChatOrigin;
@@ -341,10 +406,23 @@ function resolveEntrySenderOpenId(
   ds: Pick<DaemonSession, 'session'>,
   entry: CodexAppConversationEntry,
 ): string | undefined {
-  return entry.replyTargetSenderOpenId
-    ?? entry.requesterOpenId
-    ?? ds.session.replyTargets?.[entry.turnId]?.senderOpenId
-    ?? ds.session.turnReplyContexts?.[entry.turnId]?.replyTargetSenderOpenId;
+  if (entry.requesterOpenId) return entry.requesterOpenId;
+  const ctx = ds.session.turnReplyContexts?.[entry.turnId];
+  if (ctx?.requesterOpenId) return ctx.requesterOpenId;
+  const replyTargetSender = ds.session.replyTargets?.[entry.turnId]?.senderOpenId;
+  if (replyTargetSender) return replyTargetSender;
+  const quoteTargetId = entry.quoteTargetId ?? ctx?.quoteTargetId;
+  const exactQuote = quoteTargetId !== undefined && (
+    quoteTargetId === entry.turnId
+    || (ctx?.sourceMessageId !== undefined && quoteTargetId === ctx.sourceMessageId)
+  );
+  const exactFollowedSender = !!(entry.crossChatOrigin ?? ctx?.crossChatOrigin)
+    && ctx?.sourceMessageId === entry.turnId
+    && ctx?.replyTargetSenderIsBot !== undefined;
+  if (exactQuote || exactFollowedSender) {
+    return entry.replyTargetSenderOpenId ?? ctx?.replyTargetSenderOpenId;
+  }
+  return undefined;
 }
 
 /** Whether two Codex App ledger entries share the same user-facing conversation
@@ -419,7 +497,7 @@ export function codexAppSupersededHeadMatchesSuccessor(
   nextSuccessor: CodexAppDispatchLedgerEntry | undefined,
 ): boolean {
   if (!nextSuccessor) return false;
-  if (settledHead.deliverySink !== 'lark') return true;
+  if ((settledHead.deliverySink ?? 'lark') !== 'lark') return true;
   return codexAppLedgerEntriesShareConversation(ds, settledHead, nextSuccessor);
 }
 
@@ -482,8 +560,12 @@ export function hasSupersededSameConversationFollowUpWithStores(
 ): boolean {
   const cardStore = dataDir ? new TurnReplyCardStore(dataDir) : undefined;
   const sendLedger = dataDir ? new TurnSendLedger(dataDir) : undefined;
-  const attemptForCandidate = (candidateTurnId: string): number | undefined =>
-    candidateTurnId === opts.successorTurnId ? opts.successorDispatchAttempt : undefined;
+  const attemptForCandidate = (candidateTurnId: string): number | undefined => {
+    if (candidateTurnId === opts.successorTurnId && opts.successorDispatchAttempt !== undefined) {
+      return opts.successorDispatchAttempt;
+    }
+    return latestLiveDispatchAttemptForTurn(ds, candidateTurnId);
+  };
   const readCard = (candidateTurnId: string) => {
     if (!cardStore) return undefined;
     const dispatchAttempt = attemptForCandidate(candidateTurnId);
@@ -498,34 +580,42 @@ export function hasSupersededSameConversationFollowUpWithStores(
       return undefined;
     }
   };
+  const isCandidateCompleted = (candidateTurnId: string): boolean => {
+    if (opts.isSuccessorCompleted?.(candidateTurnId) === true) return true;
+    if (opts.hasCompletedTurn?.(candidateTurnId) === true) return true;
+    const lastTurn = ds.session.lastTurn;
+    if (lastTurn?.turnId === candidateTurnId && lastTurn.outcome === 'delivered') return true;
+    const card = readCard(candidateTurnId);
+    if (card && (card.phase === 'completed'
+      || (card.finalDelivered === true && card.failureFinal !== true)
+      || card.externalFinal === true)) {
+      return true;
+    }
+    if (sendLedger) {
+      const dispatchAttempt = attemptForCandidate(candidateTurnId);
+      try {
+        if (sendLedger.readFinalForAttempt({
+          larkAppId: ds.larkAppId,
+          sessionId: ds.session.sessionId,
+          turnId: candidateTurnId,
+          ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+        })?.messageId) {
+          return true;
+        }
+      } catch { /* unreadable ledger */ }
+    }
+    return false;
+  };
   return hasSupersededSameConversationFollowUp(ds, turnId, {
     ...opts,
-    isSuccessorCompleted: candidateTurnId => {
-      if (opts.isSuccessorCompleted?.(candidateTurnId) === true) return true;
-      if (opts.hasCompletedTurn?.(candidateTurnId) === true) return true;
-      const card = readCard(candidateTurnId);
-      if (card && (card.phase === 'completed'
-        || (card.finalDelivered === true && card.failureFinal !== true)
-        || card.externalFinal === true)) {
-        return true;
-      }
-      if (sendLedger) {
-        const dispatchAttempt = attemptForCandidate(candidateTurnId);
-        try {
-          if (sendLedger.readFinalForAttempt({
-            larkAppId: ds.larkAppId,
-            sessionId: ds.session.sessionId,
-            turnId: candidateTurnId,
-            ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-          })?.messageId) {
-            return true;
-          }
-        } catch { /* unreadable ledger */ }
-      }
-      return false;
-    },
+    isSuccessorCompleted: isCandidateCompleted,
     isSuccessorRejectedOrFailed: candidateTurnId => {
       if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId) === true) return true;
+      if (isCandidateCompleted(candidateTurnId)) return false;
+      const effectiveAttempt = attemptForCandidate(candidateTurnId);
+      if (effectiveAttempt === undefined && isActivelyRecoveringTurn(ds, candidateTurnId)) {
+        return false;
+      }
       const card = readCard(candidateTurnId);
       if (card && (card.phase === 'failed' || card.phase === 'cancelled' || card.phase === 'ambiguous')
         && !(card.finalDelivered === true && card.failureFinal !== true)

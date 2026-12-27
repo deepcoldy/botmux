@@ -5369,17 +5369,31 @@ function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord>
       const record = find(uuid);
       if (!record) return undefined;
       mutate(record);
+      if (record.kind === 'turn_failure'
+        && record.turnId
+        && record.delivery.state === 'delivered'
+        && record.delivery.messageId) {
+        recordDeliveredFailureCard(ds, record.turnId, record.delivery.messageId);
+      }
       sessionStore.updateSession(ds.session);
       return find(uuid);
     },
-    send: record => requireCallbacks().sessionReply(
-      sessionAnchorId(ds),
-      record.content,
-      record.msgType,
-      ds.larkAppId,
-      record.turnId,
-      { uuid: record.delivery.uuid, sourceSessionId: ds.session.sessionId },
-    ),
+    send: record => {
+      const originReplyTarget = record.replyTarget
+        ?? (record.kind === 'turn_failure' ? frozenReplyTargetForTurnOrigin(ds, record.turnId) : undefined);
+      return requireCallbacks().sessionReply(
+        sessionAnchorId(ds),
+        record.content,
+        record.msgType,
+        ds.larkAppId,
+        record.turnId,
+        {
+          uuid: record.delivery.uuid,
+          sourceSessionId: ds.session.sessionId,
+          ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+        },
+      );
+    },
     canDeliver: () => ordinaryTurnRecoveryStillOwnsSession(ds),
   };
 }
@@ -5479,6 +5493,7 @@ async function sendTurnNotice(
     const lastError = err instanceof Error ? err.message : String(err);
     const list = addTurnNotice(ds.session.turnNotices, {
       ...notice,
+      ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
       createdAt: now,
       delivery: {
         state: 'pending',
@@ -5517,14 +5532,40 @@ async function sendTurnNotice(
  * Remembers the card as the session's latest, so the next cut of this turn
  * continues the chain on it. Rejects when posting fails (callers own retries).
  */
+const DELIVERED_FAILURE_CARD_TURN_IDS_MAX = 64;
+
+function recordDeliveredFailureCard(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  messageId: string | undefined,
+): void {
+  if (!turnId || !messageId) return;
+  ds.session.lastFailureCard = { turnId, messageId };
+  const existing = (ds.session.deliveredFailureCardTurnIds ?? []).filter(id => id !== turnId);
+  existing.push(turnId);
+  if (existing.length > DELIVERED_FAILURE_CARD_TURN_IDS_MAX) {
+    existing.splice(0, existing.length - DELIVERED_FAILURE_CARD_TURN_IDS_MAX);
+  }
+  ds.session.deliveredFailureCardTurnIds = existing;
+}
+
 const supersededLegacyFailureClaims = new WeakMap<DaemonSession, Set<string>>();
 
 /** Synchronously claim one legacy failure-card send for an interrupted turn so
  *  back-to-back `thinking_superseded` and `turn_input_superseded` (HOL drop)
- *  arriving in the same IPC tick never double-post while the first card POST is
- *  in flight. Returns a release callback to invoke only if the post rejects. */
+ *  arriving in the same IPC tick — or cross-process replays after multiple
+ *  interrupted turns — never double-post. Failed or non-delivered attempts
+ *  release the claim so subsequent retries can succeed. */
 function claimSupersededLegacyFailureCard(ds: DaemonSession, turnId: string): (() => void) | undefined {
   if (ds.session.lastFailureCard?.turnId === turnId) return undefined;
+  if (ds.session.deliveredFailureCardTurnIds?.includes(turnId)) return undefined;
+  if (ds.session.turnNotices?.some(
+    entry => entry.kind === 'turn_failure'
+      && entry.turnId === turnId
+      && (entry.delivery.state === 'pending' || entry.delivery.state === 'delivered'),
+  )) {
+    return undefined;
+  }
   let claimed = supersededLegacyFailureClaims.get(ds);
   if (!claimed) {
     claimed = new Set();
@@ -5552,13 +5593,23 @@ function deliverTurnFailureCard(
     ? chain.failures + 1 : undefined;
   const remember = (messageId: string | undefined): void => {
     const current = ds.session.failedTurnRewindChain;
+    let changed = false;
     if (current?.turnId === turnId) {
       // A turn that made progress before failing ends the chain: its next cut
       // (if any) starts a new count on a new card.
-      if (repeated === undefined) delete ds.session.failedTurnRewindChain;
-      else if (messageId) ds.session.failedTurnRewindChain = { ...current, cardMessageId: messageId };
+      if (repeated === undefined) {
+        delete ds.session.failedTurnRewindChain;
+        changed = true;
+      } else if (messageId) {
+        ds.session.failedTurnRewindChain = { ...current, cardMessageId: messageId };
+        changed = true;
+      }
     }
-    if (messageId) ds.session.lastFailureCard = { turnId, messageId };
+    if (messageId) {
+      recordDeliveredFailureCard(ds, turnId, messageId);
+      changed = true;
+    }
+    if (!changed) return;
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {
@@ -5567,12 +5618,10 @@ function deliverTurnFailureCard(
   };
   const cardMessageId = repeated !== undefined ? chain?.cardMessageId : undefined;
   if (!cardMessageId) {
-    // The ordinary post: hand back the poster's own promise (callers and the
-    // notice outbox see exactly the timing they saw before) and record the
-    // card alongside.
-    const sent = post(build(repeated));
-    sent.then(remember, () => { /* the caller owns the failure */ });
-    return sent;
+    return post(build(repeated)).then(messageId => {
+      remember(messageId);
+      return messageId;
+    });
   }
   return (async () => {
     let messageId: string | undefined;
@@ -27790,6 +27839,7 @@ function sendWorkerInputUnmetered(
         turnId: effectiveTurnId,
         deliverySink: codexAppDeliverySinkForTurn(ds, effectiveTurnId, opts.dispatchAttempt),
         replyTarget: replyContext.target,
+        quoteTargetId: replyContext.quoteTargetId,
         requesterOpenId: replyContext.requesterOpenId,
         replyTargetSenderOpenId: replyContext.replyTargetSenderOpenId,
         crossChatOrigin: replyContext.crossChatOrigin,
@@ -36610,7 +36660,9 @@ function setupWorkerHandlers(
                     msgType: 'interactive',
                     content,
                   }),
-                ).catch(error => {
+                ).then(messageId => {
+                  if (!messageId) releaseClaim();
+                }).catch(error => {
                   releaseClaim();
                   logger.warn(`[${t}] HOL-drop failure card: ${error.message}`);
                 });
@@ -39870,7 +39922,9 @@ function setupWorkerHandlers(
                   msgType: 'interactive',
                   content,
                 }),
-              ).catch(error => {
+              ).then(messageId => {
+                if (!messageId) releaseClaim();
+              }).catch(error => {
                 releaseClaim();
                 logger.warn(`[${t}] superseded failure card: ${error.message}`);
               });
@@ -44337,32 +44391,39 @@ function setupWorkerHandlers(
               turnId: msg.turnId,
             });
           }
-          try {
-            await deliverTurnFailureCard(
-              ds,
-              msg.turnId,
-              repeatedFailures => buildSessionTurnFailedCard(ds, {
-                status: msg.status === 'ambiguous' ? 'ambiguous' : 'failed',
-                ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
-                ...(msg.retryable !== undefined ? { retryable: msg.retryable } : {}),
-                ...(supersededFollowUpActive !== undefined
-                  ? { hasSameConversationFollowUp: supersededFollowUpActive }
-                  : {}),
-                ...(upcomingProviderRetryAt(msg.providerRetryAtMs) ? { providerRetryAt: upcomingProviderRetryAt(msg.providerRetryAtMs) } : {}),
-                ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
-              }),
-              content => sendTurnNotice(ds, {
-                kind: 'turn_failure',
-                turnId: fallbackTurnId(ds, msg.turnId),
-                msgType: 'interactive',
-                content,
-              }),
-            );
-          } catch (err) {
-            logger.error(
-              `[${t}] Failed to deliver turn failure card: `
-              + `${err instanceof Error ? err.message : String(err)}`,
-            );
+          const releaseSupersededClaim = supersededCodeTerminal
+            ? claimSupersededLegacyFailureCard(ds, msg.turnId)
+            : undefined;
+          if (!supersededCodeTerminal || releaseSupersededClaim) {
+            try {
+              const postedId = await deliverTurnFailureCard(
+                ds,
+                msg.turnId,
+                repeatedFailures => buildSessionTurnFailedCard(ds, {
+                  status: msg.status === 'ambiguous' ? 'ambiguous' : 'failed',
+                  ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+                  ...(msg.retryable !== undefined ? { retryable: msg.retryable } : {}),
+                  ...(supersededFollowUpActive !== undefined
+                    ? { hasSameConversationFollowUp: supersededFollowUpActive }
+                    : {}),
+                  ...(upcomingProviderRetryAt(msg.providerRetryAtMs) ? { providerRetryAt: upcomingProviderRetryAt(msg.providerRetryAtMs) } : {}),
+                  ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
+                }),
+                content => sendTurnNotice(ds, {
+                  kind: 'turn_failure',
+                  turnId: fallbackTurnId(ds, msg.turnId),
+                  msgType: 'interactive',
+                  content,
+                }),
+              );
+              if (!postedId) releaseSupersededClaim?.();
+            } catch (err) {
+              releaseSupersededClaim?.();
+              logger.error(
+                `[${t}] Failed to deliver turn failure card: `
+                + `${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
           }
         }
         // HTTP settle-on-UNOBSERVED-boundary (headless residual-running):
@@ -47228,7 +47289,9 @@ function setupWorkerHandlers(
                   msgType: 'interactive',
                   content,
                 }),
-              ).catch(error => {
+              ).then(messageId => {
+                if (!messageId) releaseClaim();
+              }).catch(error => {
                 releaseClaim();
                 logger.warn(`[${t}] historical superseded failure card: ${error.message}`);
               });

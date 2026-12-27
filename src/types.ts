@@ -1544,6 +1544,11 @@ export interface Session {
    *  A turn that re-sends that failed input reuses the card when it fails
    *  the same way (services/failed-turn-rewind.ts). */
   lastFailureCard?: { turnId: string; messageId: string };
+  /** Bounded FIFO of turnIds whose legacy failure card was durably delivered
+   *  (max 64). Survives single-slot `lastFailureCard` overwrites and daemon
+   *  restarts so cross-process replay of an earlier interrupted turn does not
+   *  re-send its reminder. */
+  deliveredFailureCardTurnIds?: string[];
   /** A failed input that was cut from the transcript and re-sent (alone or
    *  ahead of a newer input) as `turnId`. While that turn keeps failing
    *  without output, the chain's one card is updated in place with the count

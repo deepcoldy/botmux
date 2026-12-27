@@ -22,9 +22,17 @@ import {
   setActiveSessionsRegistry,
   forkWorker,
   sendWorkerInput,
+  resumeTurnNotices,
   __testOnly_resetTurnTerminalReportingClis,
   resumeExecutionCapacityQueue,
 } from '../src/core/worker-pool.js';
+import {
+  codexAppSupersededHeadMatchesSuccessor,
+  hasSupersededSameConversationFollowUpWithStores,
+  sameTurnConversation,
+  scopeCodexAppSteerPolicyForSession,
+} from '../src/core/superseded-turn-origin.js';
+import { samePrivateReplySender } from '../src/core/turn-absorption.js';
 import { replyCardKey, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -38,12 +46,26 @@ import {
   bridgeSendMarkerCoversOwnThread,
   isFinalBridgeSendMarker,
 } from '../src/services/bridge-fallback-gate.js';
-import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { resolvePassthroughCommands } from '../src/core/command-handler.js';
+import { classifySlash } from '../src/core/command-router.js';
+import { isLocalCliCommand } from '../src/core/passthrough-commands.js';
+import {
+  SessionRotationOriginTracker,
+  classifyRawSessionRotationCommand,
+  resolveRotationSupersededMeta,
+  rotationReasonMatchesCommandKind,
+} from '../src/services/rotation-command-origin.js';
+import { resetPiPendingTurnState, decidePiSessionRotation, piSessionIdFromPath } from '../src/services/pi-transcript.js';
+import { decideAntigravityNotifyAction } from '../src/services/antigravity-bridge-decision.js';
+import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 const APP_UNIFIED = 'app_interrupted_origin_unified';
 const APP_UNIFIED_COT = 'app_interrupted_origin_unified_cot';
 const APP_LEGACY = 'app_interrupted_origin_legacy';
 const APP_CODEX_APP = 'app_interrupted_origin_codex_app';
+const APP_PI_CUSTOM = 'app_interrupted_origin_pi_custom';
+const APP_PI_DEFAULT = 'app_interrupted_origin_pi_default';
+const APP_AGY_LEGACY = 'app_interrupted_origin_agy_legacy';
 
 interface PostedReply {
   anchor: string;
@@ -231,6 +253,9 @@ beforeEach(() => {
     [APP_UNIFIED_COT, { larkAppId: APP_UNIFIED_COT, larkAppSecret: 'sec', cliId: 'codex', replyCardMode: 'unified', replyCardNativeCot: true, cotEnabled: true }],
     [APP_LEGACY, { larkAppId: APP_LEGACY, larkAppSecret: 'sec', cliId: 'grok', replyCardMode: 'legacy', cotEnabled: true }],
     [APP_CODEX_APP, { larkAppId: APP_CODEX_APP, larkAppSecret: 'sec', cliId: 'codex-app', replyCardMode: 'unified', cotEnabled: false }],
+    [APP_PI_CUSTOM, { larkAppId: APP_PI_CUSTOM, larkAppSecret: 'sec', cliId: 'pi', replyCardMode: 'unified', customPassthroughCommands: ['/import', '/resume', '/clone'] }],
+    [APP_PI_DEFAULT, { larkAppId: APP_PI_DEFAULT, larkAppSecret: 'sec', cliId: 'pi', replyCardMode: 'unified' }],
+    [APP_AGY_LEGACY, { larkAppId: APP_AGY_LEGACY, larkAppSecret: 'sec', cliId: 'antigravity', replyCardMode: 'legacy', customPassthroughCommands: ['/resume'] }],
   ] as const) {
     registerBot(cfg as any);
     sessionStore.init(appId);
@@ -258,7 +283,7 @@ beforeEach(() => {
 
 afterEach(() => {
   config.session.dataDir = originalDataDir;
-  for (const appId of [APP_UNIFIED, APP_UNIFIED_COT, APP_LEGACY, APP_CODEX_APP]) {
+  for (const appId of [APP_UNIFIED, APP_UNIFIED_COT, APP_LEGACY, APP_CODEX_APP, APP_PI_CUSTOM, APP_PI_DEFAULT, APP_AGY_LEGACY]) {
     sessionStore.init(appId);
   }
   rmSync(dataDir, { recursive: true, force: true });
@@ -1180,5 +1205,1511 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
 
     const store = new TurnReplyCardStore(dataDir);
     expect(store.read(replyCardKey(dsFailedFollowUp, 'om_fu_a1'))?.phase).toBe('ambiguous');
+  });
+});
+
+describe('session rotation command causality (Pi & Antigravity raw_input → rotation → daemon closure)', () => {
+  const SID_A = '11111111-1111-4111-8111-111111111111';
+  const SID_B = '22222222-2222-4222-8222-222222222222';
+  const PI_FILE_A = `/tmp/2026-12-27T00-00-00-000Z_${SID_A}.jsonl`;
+  const PI_FILE_B = `/tmp/2026-12-27T00-01-00-000Z_${SID_B}.jsonl`;
+  const AGY_FILE_A = `/tmp/agy-brain/${SID_A}/.system_generated/logs/transcript.jsonl`;
+  const AGY_FILE_B = `/tmp/agy-brain/${SID_B}/.system_generated/logs/transcript.jsonl`;
+
+  function createRotationWorkerHarness(opts: {
+    sessionId: string;
+    cliId: 'pi' | 'antigravity';
+    initialNow: number;
+    hookReviewInputHold?: boolean;
+    sessionInputBlocksDeliveryNow?: () => boolean;
+    sendRawImpl?: (targetBackend: unknown, command: string, onBeforeWrite: () => void, turnId?: string) => Promise<void>;
+    adoptMode?: boolean;
+    adoptFenceCurrent?: () => boolean;
+    rolloutPath?: string;
+    piObservedSessionId?: () => string | undefined;
+  }) {
+    let fakeNow = opts.initialNow;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+
+    const queue = new CodexBridgeQueue(() => fakeNow);
+    const tracker = new SessionRotationOriginTracker();
+    const emittedTerminals: Array<{ turnId: string; status: string; errorCode?: string; mergedMeta?: Record<string, unknown> }> = [];
+    const deferredRawInputs: Array<{ content: string; turnId?: string }> = [];
+    const writtenRawCommands: Array<{ content: string; turnId?: string }> = [];
+    const sentMessages: any[] = [];
+    const backendObj = { id: 'fake-backend' };
+
+    class FakeSubmissionWriteError extends Error {
+      readonly submissionStarted: boolean;
+      readonly recoveryFailureReason?: string;
+      constructor(message: string, submissionStarted = false, recoveryFailureReason?: string) {
+        super(message);
+        this.submissionStarted = submissionStarted;
+        this.recoveryFailureReason = recoveryFailureReason;
+      }
+    }
+
+    const scope: Record<string, unknown> = {
+      sessionId: opts.sessionId,
+      universalOutputHandoff: false,
+      workerSessionEventScope: undefined,
+      sessionRotationOrigins: tracker,
+      activeRotationOriginContext: undefined,
+      piRotationReconciling: false,
+      piTurnMarkWallTimeMs: new WeakMap(),
+      codexBridgeRolloutPath: opts.rolloutPath ?? (opts.cliId === 'pi' ? PI_FILE_A : AGY_FILE_A),
+      codexBridgeQueue: queue,
+      bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
+      checkpointCodexAdoptRecovery: vi.fn(),
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      recoverTraexQuotaTurn: () => false,
+      armPostTerminalInputFence: vi.fn(),
+      lastInitConfig: {
+        cliId: opts.cliId,
+        adoptMode: opts.adoptMode === true,
+        apiOnly: false,
+        chatId: 'oc_shared_rotation',
+        rootMessageId: 'om_root_a',
+        cliSessionId: SID_A,
+      },
+      effectiveBackendType: 'hc',
+      isExistingAppServerSharedBridge: () => false,
+      readSendMarkers: () => [],
+      zeroPromptTerminalSync: () => false,
+      structuredBridgeIs: (id: string) => id === opts.cliId,
+      structuredFallbackKind: () => 'none',
+      replyDeliveryMode: () => 'explicit',
+      bridgeTurnOutcome: () => 'completed',
+      frozenImReplyTurn: () => false,
+      notifyExplicitRepliesObserved: vi.fn(),
+      attributableExplicitReplyMarkersForTurnWindow: () => [],
+      attributableBridgeReplyMarkers: () => [],
+      usageLimitTracker: { beginTurn: vi.fn(), noteTurnCompleted: vi.fn() },
+      currentUsageLimitSnapshot: () => ({}),
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(),
+      deliveredFinalFailureNoticeSuppressed: () => false,
+      shouldSuppressStructuredFallback: () => true,
+      isBridgeNothingToSendFinal: () => false,
+      resetPiPendingTurnState,
+      piSessionIdFromPath,
+      dropStructuredPendingTurn: (turnId: string, dispatchAttempt?: number, keepUnmatched?: boolean) =>
+        queue.dropPendingTurn(turnId, dispatchAttempt, keepUnmatched),
+      codexBridgeIngest: vi.fn(),
+      emitTurnTerminal: (
+        turnId: string,
+        status: string,
+        errorCode?: string,
+        _dispatchAttempt?: number,
+        _outputDisposition?: string,
+        _retryable?: boolean,
+        _providerRetryAtMs?: number,
+        _errorSummary?: string,
+        _inactivity?: unknown,
+        _failureAfterFinalDelivered?: boolean,
+        _continuationFailure?: unknown,
+        mergedMeta?: Record<string, unknown>,
+      ) => {
+        emittedTerminals.push({ turnId, status, errorCode, mergedMeta });
+      },
+      send: (m: any) => { sentMessages.push(m); },
+      log: vi.fn(),
+      t: (k: string) => k,
+      cliName: () => opts.cliId,
+      // `case 'raw_input'` and `deliverRawInput` globals:
+      releaseAntigravityEligibilityRestartHold: undefined,
+      decideRawInputSubmissionReconciliation: () => 'deliver',
+      unattendedRawInputRefusal: () => undefined,
+      discardDeploymentContinuation: vi.fn(),
+      traexAutoModelController: null,
+      currentBotmuxTurnId: undefined,
+      pendingMessages: [],
+      pendingRawInputs: [],
+      hookReviewAdmissionScreen: () => undefined,
+      refreshHookReviewInputHold: vi.fn(),
+      hookReviewAdmissionShowsPage: () => false,
+      notifyHookReviewInputHold: vi.fn(),
+      firstWriteLivenessConfirmed: true,
+      openingInputBoxSettled: true,
+      startupCommandsInProgress: false,
+      startupCommandAckHold: null,
+      nativeSessionForkPending: () => false,
+      lateStartupFirstInputReplay: undefined,
+      cliSpawnGeneration: 1,
+      backend: backendObj,
+      isFlushing: false,
+      cliSubmissionInFlight: false,
+      commandLineWritesPending: 0,
+      cliRestartInProgress: false,
+      rawInputRestartGate: false,
+      sessionRenameInFlight: () => false,
+      codexRpcEngine: undefined,
+      hybridRpcTurnBlocksAdministrativeInput: () => false,
+      codexRunnerFreshness: undefined,
+      shouldHoldCodexRunnerInput: () => false,
+      injectionFlushing: false,
+      pendingInjections: [],
+      shouldDeferUserFlush: () => false,
+      bareShellCheckInProgress: false,
+      bareShellLaunchBlocked: false,
+      hookReviewInputHold: opts.hookReviewInputHold === true,
+      traexQuestionDraftWaiting: false,
+      codexModelMigrationHoldsRawInput: () => false,
+      freshnessInputQueue: {
+        enqueueRaw: (msg: any) => { deferredRawInputs.push({ content: msg.content, turnId: msg.turnId }); },
+        prependRaw: (msg: any) => { deferredRawInputs.unshift({ content: msg.content, turnId: msg.turnId }); },
+      },
+      flushPending: async () => {},
+      publishWorkerQueueState: vi.fn(),
+      lastCompletedQueueHandoffId: undefined,
+      isLocalCliCommand,
+      localPassthroughTurnTracker: { peek: () => [] },
+      sessionInputBlocksDeliveryNow: opts.sessionInputBlocksDeliveryNow ?? (() => false),
+      holdNativeInputForHardBlock: vi.fn(),
+      currentPiObservedSessionId: opts.piObservedSessionId ?? (() => SID_A),
+      piSessionPersistenceOwners: undefined,
+      sendRawCommandLineWithRecoveryFence: opts.sendRawImpl ?? (async (_tb: unknown, cmd: string, onBeforeWrite: () => void, turnId?: string) => {
+        onBeforeWrite();
+        writtenRawCommands.push({ content: cmd, turnId });
+      }),
+      applyMojoLivePatch: vi.fn(),
+      rawInputWriteGeneration: 0,
+      renderer: { markNewTurn: vi.fn() },
+      tmuxScrolledHalfPages: 0,
+      exitTmuxScrollMode: vi.fn(),
+      markTurnRetired: vi.fn(),
+      traexAutoModelTurnReplayForbidden: false,
+      setCaptureIdentity: vi.fn(),
+      currentVcMeetingImTurnOrigin: undefined,
+      markTurnExecutionStart: vi.fn(),
+      stampMojoTurnMark: vi.fn(),
+      writeCliPidMarker: vi.fn(),
+      publishSandboxRelayCapability: vi.fn(),
+      claudeSwitchKindForCommand: () => undefined,
+      armSwitchConfirm: vi.fn(),
+      disarmSwitchConfirm: vi.fn(),
+      claudeBtwQuestion: () => undefined,
+      armBtwCapture: vi.fn(),
+      disarmBtwCapture: vi.fn(),
+      SubmissionWriteError: FakeSubmissionWriteError,
+      classifyRawDispatchFailure: () => 'notify',
+      isWorkflowWorker: () => false,
+      isPromptReady: true,
+      finalizeRawCommandDelivery: (args: { accepted: boolean; onAccepted: () => void; onFollowUp?: () => void }) => {
+        if (args.accepted) args.onAccepted();
+        return args.accepted;
+      },
+      revokePromptReadiness: vi.fn(),
+      lastRawInputWriteAtMs: 0,
+      idleDetector: { reset: vi.fn(), programStatusActive: () => false, programStatusBlock: () => null, programStatusHeldWorking: () => false },
+      armLocalPassthroughTurn: vi.fn(),
+      programStatusHoldReasonForBusyProbe: () => undefined,
+      reconcilePiSessionRotationAfterRawCommand: vi.fn(async () => {}),
+      captureAdoptWriteFence: () => ({ backend: backendObj, generation: 1 }),
+      adoptWriteFenceIsCurrent: opts.adoptFenceCurrent ?? (() => true),
+      adoptWriteQueue: { enqueue: async (fn: () => Promise<void>) => fn() },
+      runAdoptRawInputSequence: async (args: { writeRawInput: () => Promise<boolean> }) => { await args.writeRawInput(); },
+      activeRestartEpisode: 0,
+      queuedActivationToken: undefined,
+    };
+
+    scope.isPiSessionSwitchRawCommand = loadWorkerFunction('isPiSessionSwitchRawCommand', scope);
+    scope.resolveRecentRotationSupersededMeta = loadWorkerFunction('resolveRecentRotationSupersededMeta', scope);
+    scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
+    scope.deliverRawInput = loadWorkerFunction('deliverRawInput', scope);
+    const handleRawInput = loadWorkerMessageHandler('raw_input', scope);
+    const retirePiBridgeTurnBeforeRotation = loadWorkerFunction<
+      (path: string, rotation?: { updatedAtMs?: number; reason?: string; stateFileMtimeMs?: number }) => boolean
+    >('retirePiBridgeTurnBeforeRotation', scope);
+    const retireAntigravityBridgeTurn = loadWorkerFunction<() => void>('retireAntigravityBridgeTurn', scope);
+
+    return {
+      scope,
+      queue,
+      tracker,
+      emittedTerminals,
+      deferredRawInputs,
+      writtenRawCommands,
+      sentMessages,
+      FakeSubmissionWriteError,
+      handleRawInput,
+      retirePiBridgeTurnBeforeRotation,
+      retireAntigravityBridgeTurn,
+      setNow: (ms: number) => { fakeNow = ms; },
+    };
+  }
+
+  it('SessionRotationOriginTracker enforces CLI command classification, FIFO one-shot consumption, reason/rollout matching, disarm, saturation, and respawn isolation', () => {
+    // 1. CLI-scoped command classification (bare /import, /resume, /fork, /clear, args on /new are never armed).
+    expect(classifyRawSessionRotationCommand('pi', '/new')).toBe('new');
+    expect(classifyRawSessionRotationCommand('pi', '  /NEW  ')).toBe('new');
+    expect(classifyRawSessionRotationCommand('pi', '/clone')).toBe('clone');
+    expect(classifyRawSessionRotationCommand('pi', '/import /tmp/s.jsonl')).toBe('import');
+    expect(classifyRawSessionRotationCommand('pi', '/import')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('pi', '/resume')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('pi', '/fork')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('pi', '/new extra')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('pi', '/clear')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('antigravity', '/new')).toBe('new');
+    expect(classifyRawSessionRotationCommand('antigravity', '/clear')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('antigravity', '/resume')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('antigravity', '/clone')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('antigravity', '/import /tmp/s.jsonl')).toBeUndefined();
+    expect(classifyRawSessionRotationCommand('grok', '/new')).toBeUndefined();
+
+    // 2. Reason matching blocks local /resume, /fork, or /new from stealing a mismatched command.
+    expect(rotationReasonMatchesCommandKind('pi', 'new', 'new')).toBe(true);
+    expect(rotationReasonMatchesCommandKind('pi', 'new', 'resume')).toBe(false);
+    expect(rotationReasonMatchesCommandKind('pi', 'new', 'fork')).toBe(false);
+    expect(rotationReasonMatchesCommandKind('pi', 'import', 'new')).toBe(false);
+    expect(rotationReasonMatchesCommandKind('pi', 'import', 'import')).toBe(true);
+    expect(rotationReasonMatchesCommandKind('pi', 'clone', 'clone')).toBe(true);
+
+    // 3. FIFO ordering, one-shot consumption, rollout identity guard, and generation reset.
+    const tracker = new SessionRotationOriginTracker();
+    const id1 = tracker.arm({
+      cliId: 'pi', commandKind: 'new', turnId: 'om_b_new', armedAtMs: 10_000,
+      cliSpawnGeneration: 1, previousSessionId: SID_A, previousRolloutPath: PI_FILE_A,
+    });
+    const id2 = tracker.arm({
+      cliId: 'pi', commandKind: 'new', turnId: 'om_a_new', armedAtMs: 10_200,
+      cliSpawnGeneration: 1, previousSessionId: SID_A, previousRolloutPath: PI_FILE_A,
+    });
+    expect(id1).toBeDefined();
+    expect(id2).toBeDefined();
+
+    // First rotation consumes FIFO head (om_b_new), not the later command.
+    const first = tracker.consumeForRotation({
+      cliId: 'pi', cliSpawnGeneration: 1, now: 10_500, reason: 'new',
+      previousRolloutPath: PI_FILE_A, previousSessionId: SID_A,
+    });
+    expect(first?.turnId).toBe('om_b_new');
+
+    // Outgoing rollout mismatch (already rotated to PI_FILE_B) fails closed.
+    const wrongRollout = tracker.consumeForRotation({
+      cliId: 'pi', cliSpawnGeneration: 1, now: 11_000, reason: 'new',
+      previousRolloutPath: PI_FILE_B, previousSessionId: SID_B,
+    });
+    expect(wrongRollout).toBeUndefined();
+    expect(tracker.peek()).toHaveLength(0);
+
+    // Generation bump invalidates stale armed entries (worker respawn/recovery boundary).
+    tracker.arm({ cliId: 'pi', commandKind: 'new', turnId: 'om_old_gen', armedAtMs: 20_000, cliSpawnGeneration: 1 });
+    expect(tracker.consumeForRotation({ cliId: 'pi', cliSpawnGeneration: 2, now: 21_000, reason: 'new' })).toBeUndefined();
+
+    // Saturation fails closed until reset().
+    for (let i = 0; i < 9; i++) {
+      tracker.arm({ cliId: 'pi', commandKind: 'new', turnId: `om_sat_${i}`, armedAtMs: 30_000 + i, cliSpawnGeneration: 3 });
+    }
+    expect(tracker.consumeForRotation({ cliId: 'pi', cliSpawnGeneration: 3, now: 31_000, reason: 'new' })).toBeUndefined();
+    tracker.reset();
+    tracker.arm({ cliId: 'pi', commandKind: 'new', turnId: 'om_after_reset', armedAtMs: 32_000, cliSpawnGeneration: 3 });
+    expect(tracker.consumeForRotation({ cliId: 'pi', cliSpawnGeneration: 3, now: 32_500, reason: 'new' })?.turnId).toBe('om_after_reset');
+
+    // resolveRotationSupersededMeta enforces post-start causality (`armedAtMs >= retiredMarkTimeMs`).
+    expect(resolveRotationSupersededMeta({ turnId: 'om_old', armedAtMs: 9_000 }, 'om_a', 10_000)).toEqual({ supersededByLocal: true });
+    expect(resolveRotationSupersededMeta({ turnId: 'om_new', armedAtMs: 11_000 }, 'om_a', 10_000)).toEqual({ supersededByTurnId: 'om_new' });
+  });
+
+  it('Pi bare /import and /resume after Turn A start + local terminal rotation settle Topic A as ambiguous (chat-scope & thread-scope)', async () => {
+    const passthrough = resolvePassthroughCommands(APP_PI_CUSTOM, 'pi');
+    expect(passthrough.has('/import')).toBe(true);
+    expect(passthrough.has('/resume')).toBe(true);
+    expect(classifySlash({
+      cliId: 'pi', text: '/import', context: 'thread', phase: 'running',
+      passthrough, coldStartPassthrough: new Set(), hasAttachments: false,
+      senderIsBot: false, acceptSlashFromBots: false, cascadeCapable: false,
+    })).toEqual({ kind: 'passthrough', cmd: '/import', content: '/import', delivery: 'to_session' });
+    expect(classifySlash({
+      cliId: 'pi', text: '/resume', context: 'thread', phase: 'running',
+      passthrough, coldStartPassthrough: new Set(), hasAttachments: false,
+      senderIsBot: false, acceptSlashFromBots: false, cascadeCapable: false,
+    })).toEqual({ kind: 'passthrough', cmd: '/resume', content: '/resume', delivery: 'to_session' });
+
+    const store = new TurnReplyCardStore(dataDir);
+    const t0 = 100_000;
+
+    for (const { label, scopeMode, cmd, turnId, cmdTurnId, settleCmdCompleted } of [
+      { label: 'chat-scope bare /import', scopeMode: 'chat' as const, cmd: '/import', turnId: 'om_pi_imp_a', cmdTurnId: 'om_pi_imp_cmd', settleCmdCompleted: false },
+      { label: 'chat-scope /resume', scopeMode: 'chat' as const, cmd: '/resume', turnId: 'om_pi_res_a', cmdTurnId: 'om_pi_res_cmd', settleCmdCompleted: true },
+      { label: 'thread-scope bare /import', scopeMode: 'thread' as const, cmd: '/import', turnId: 'om_pi_thr_a', cmdTurnId: 'om_pi_thr_cmd', settleCmdCompleted: false },
+    ]) {
+      const ds = createSharedChatSession({
+        larkAppId: APP_PI_CUSTOM, cliId: 'pi', scope: scopeMode,
+        chatId: `oc_${turnId}`, rootMessageId: scopeMode === 'thread' ? `om_root_${turnId}` : `oc_${turnId}`,
+      });
+      const rootA = `om_root_${turnId}`;
+      freezeTopicTurn(ds, turnId, rootA, 'ou_user_a');
+      const worker = bootSession(ds, turnId, 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId });
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0 });
+      wh.queue.mark(turnId, 'topic A question', t0);
+      wh.queue.ingest([{ uuid: `u_${turnId}`, kind: 'user', text: 'topic A question', timestampMs: t0 }]);
+
+      // Post-start non-rotating command within 30s window.
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, cmdTurnId, rootA, 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: cmd, turnId: cmdTurnId });
+      expect(wh.writtenRawCommands).toEqual([{ content: cmd, turnId: cmdTurnId }]);
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      if (settleCmdCompleted) {
+        worker.emit('message', {
+          type: 'turn_terminal', sessionId: ds.session.sessionId,
+          turnId: cmdTurnId, status: 'completed', outputDisposition: 'nothing_to_send',
+        } as WorkerToDaemon);
+        await drainAsync();
+      }
+      postedReplies = [];
+
+      // Local terminal runs `/new` at t0 + 5s -> must NOT attribute to bare `/import` or `/resume`.
+      wh.setNow(t0 + 5_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 5_000, reason: 'new' });
+      expect(wh.emittedTerminals).toHaveLength(1);
+      expect(wh.emittedTerminals[0]?.mergedMeta, label).toEqual({ supersededByLocal: true });
+
+      worker.emit('message', {
+        type: 'turn_terminal',
+        sessionId: ds.session.sessionId,
+        turnId: wh.emittedTerminals[0]!.turnId,
+        status: wh.emittedTerminals[0]!.status as any,
+        errorCode: wh.emittedTerminals[0]!.errorCode,
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+
+      const rec = store.read(replyCardKey(ds, turnId));
+      const posts = postedReplies.filter(r => r.turnId === turnId);
+      expect(rec?.phase, label).toBe('ambiguous');
+      expect(posts, label).toHaveLength(1);
+      if (scopeMode === 'chat') {
+        expect(posts[0]?.target, label).toEqual({ mode: 'thread', rootMessageId: rootA });
+      }
+    }
+  });
+
+  it('Default config deferred /new (hookReviewInputHold & sessionInputBlocksDeliveryNow) and write-failed /new (recoveryFailureReason & adopt fence) never mask local rotation', async () => {
+    const passthrough = resolvePassthroughCommands(APP_PI_DEFAULT, 'pi');
+    expect(passthrough.has('/new')).toBe(true);
+    const store = new TurnReplyCardStore(dataDir);
+    const t0 = 200_000;
+
+    // 1. Deferred at case 'raw_input' via hookReviewInputHold.
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_PI_DEFAULT, cliId: 'pi', scope: 'chat', chatId: 'oc_def_hook' });
+      freezeTopicTurn(ds, 'om_dh_a', 'om_root_dh_a', 'ou_user_a');
+      const worker = bootSession(ds, 'om_dh_a', 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId: 'om_dh_a' });
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0, hookReviewInputHold: true });
+      wh.queue.mark('om_dh_a', 'question', t0);
+      wh.queue.ingest([{ uuid: 'u_dh_a', kind: 'user', text: 'question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, 'om_dh_new', 'om_root_dh_a', 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_dh_new' });
+      expect(wh.deferredRawInputs).toEqual([{ content: '/new', turnId: 'om_dh_new' }]);
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      wh.setNow(t0 + 5_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 5_000, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_dh_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(store.read(replyCardKey(ds, 'om_dh_a'))?.phase).toBe('ambiguous');
+      expect(postedReplies.find(r => r.turnId === 'om_dh_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_dh_a' });
+    }
+
+    // 2. Deferred inside deliverRawInput via sessionInputBlocksDeliveryNow().
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_PI_DEFAULT, cliId: 'pi', scope: 'chat', chatId: 'oc_def_blk' });
+      freezeTopicTurn(ds, 'om_db_a', 'om_root_db_a', 'ou_user_a');
+      const worker = bootSession(ds, 'om_db_a', 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId: 'om_db_a' });
+
+      const wh = createRotationWorkerHarness({
+        sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0,
+        sessionInputBlocksDeliveryNow: () => true,
+      });
+      wh.queue.mark('om_db_a', 'question', t0);
+      wh.queue.ingest([{ uuid: 'u_db_a', kind: 'user', text: 'question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, 'om_db_new', 'om_root_db_a', 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_db_new' });
+      expect(wh.deferredRawInputs).toEqual([{ content: '/new', turnId: 'om_db_new' }]);
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      wh.setNow(t0 + 5_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 5_000, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_db_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(store.read(replyCardKey(ds, 'om_db_a'))?.phase).toBe('ambiguous');
+      expect(postedReplies.find(r => r.turnId === 'om_db_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_db_a' });
+    }
+
+    // 3. Write failure with recoveryFailureReason (no turn_terminal emitted) cancels armed entry.
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_PI_DEFAULT, cliId: 'pi', scope: 'chat', chatId: 'oc_wf_rec' });
+      freezeTopicTurn(ds, 'om_wfr_a', 'om_root_wfr_a', 'ou_user_a');
+      const worker = bootSession(ds, 'om_wfr_a', 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId: 'om_wfr_a' });
+
+      let armedDuringWrite = false;
+      const wh = createRotationWorkerHarness({
+        sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0,
+        sendRawImpl: async (_tb, _cmd, onBeforeWrite) => {
+          onBeforeWrite();
+          armedDuringWrite = wh.tracker.peek().length === 1;
+          throw new wh.FakeSubmissionWriteError('zmx journal uncertain', true, 'zmx_journal_uncertain');
+        },
+      });
+      wh.queue.mark('om_wfr_a', 'question', t0);
+      wh.queue.ingest([{ uuid: 'u_wfr_a', kind: 'user', text: 'question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, 'om_wfr_new', 'om_root_wfr_a', 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_wfr_new' });
+      expect(armedDuringWrite).toBe(true);
+      expect(wh.tracker.peek()).toHaveLength(0);
+      // Confirm recoveryFailureReason skipped emitTurnTerminal on the failed /new itself.
+      expect(wh.emittedTerminals).toHaveLength(0);
+
+      wh.setNow(t0 + 5_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 5_000, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_wfr_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(store.read(replyCardKey(ds, 'om_wfr_a'))?.phase).toBe('ambiguous');
+      expect(postedReplies.find(r => r.turnId === 'om_wfr_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_wfr_a' });
+    }
+
+    // 4. Adopt write fence change (`sent = false`, no failure terminal) cancels armed entry.
+    {
+      let fenceCurrent = true;
+      const wh = createRotationWorkerHarness({
+        sessionId: 'sess_adopt_fence', cliId: 'pi', initialNow: t0,
+        adoptMode: true,
+        adoptFenceCurrent: () => fenceCurrent,
+        sendRawImpl: async (_tb, _cmd, onBeforeWrite) => {
+          onBeforeWrite();
+          fenceCurrent = false;
+        },
+      });
+      wh.queue.mark('om_af_a', 'question', t0);
+      wh.queue.ingest([{ uuid: 'u_af_a', kind: 'user', text: 'question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_af_new' });
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      wh.setNow(t0 + 5_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 5_000, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+    }
+  });
+
+  it('Cross-topic races (Pi /new vs Topic A bare /import, FIFO two-/new race, and Antigravity /resume + /clear) settle Topic A at original location', async () => {
+    const store = new TurnReplyCardStore(dataDir);
+    const t0 = 300_000;
+
+    // 1. Pi cross-topic `/new` race: Topic B writes `/new`, Topic A sends bare `/import` while flushing.
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_PI_CUSTOM, cliId: 'pi', scope: 'chat', chatId: 'oc_race_pi' });
+      freezeTopicTurn(ds, 'om_rp_a', 'om_root_rp_a', 'ou_user_a');
+      const worker = bootSession(ds, 'om_rp_a', 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId: 'om_rp_a' });
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0 });
+      wh.queue.mark('om_rp_a', 'topic A work', t0);
+      wh.queue.ingest([{ uuid: 'u_rp_a', kind: 'user', text: 'topic A work', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, 'om_rp_b_new', 'om_root_rp_b', 'ou_user_b');
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_rp_b_new' });
+
+      // While Topic B's /new is still reloading Pi, Topic A sends bare `/import` (deferred & non-rotating).
+      wh.scope.isFlushing = true;
+      wh.setNow(t0 + 1_100);
+      freezeTopicTurn(ds, 'om_rp_a_imp', 'om_root_rp_a', 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: '/import', turnId: 'om_rp_a_imp' });
+      expect(wh.tracker.peek().map(e => e.turnId)).toEqual(['om_rp_b_new']);
+
+      // Topic B's rotation lands -> must attribute to Topic B (`om_rp_b_new`), settling Topic A as ambiguous!
+      wh.setNow(t0 + 1_200);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 1_200, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: 'om_rp_b_new' });
+
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_rp_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(store.read(replyCardKey(ds, 'om_rp_a'))?.phase).toBe('ambiguous');
+      expect(postedReplies.find(r => r.turnId === 'om_rp_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_rp_a' });
+    }
+
+    // 2. FIFO two-command race: Topic B writes `/new`, then Topic A writes `/new` before Rotation #1 lands.
+    {
+      const wh = createRotationWorkerHarness({ sessionId: 'sess_fifo_race', cliId: 'pi', initialNow: t0 });
+      wh.queue.mark('om_f_a', 'topic A work', t0);
+      wh.queue.ingest([{ uuid: 'u_f_a', kind: 'user', text: 'topic A work', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_f_b_new' });
+      wh.setNow(t0 + 1_100);
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_f_a_new' });
+      expect(wh.tracker.peek().map(e => e.turnId)).toEqual(['om_f_b_new', 'om_f_a_new']);
+
+      // Rotation #1 belongs to Topic B's earlier write (FIFO).
+      wh.setNow(t0 + 1_200);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 1_200, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: 'om_f_b_new' });
+    }
+
+    // 3. Antigravity legacy mode: Topic A `/resume` + Topic B `/clear` never suppress Topic A failure card.
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_AGY_LEGACY, cliId: 'antigravity', scope: 'chat', chatId: 'oc_race_agy' });
+      freezeTopicTurn(ds, 'om_ra_a', 'om_root_ra_a', 'ou_user_a');
+      const worker = bootSession(ds, 'om_ra_a', 'antigravity');
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'antigravity', initialNow: t0 });
+      wh.queue.mark('om_ra_a', 'topic A question', t0);
+      wh.queue.ingest([{ uuid: 'u_ra_a', kind: 'user', text: 'topic A question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, 'om_ra_a_res', 'om_root_ra_a', 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: '/resume', turnId: 'om_ra_a_res' });
+      wh.setNow(t0 + 2_000);
+      freezeTopicTurn(ds, 'om_ra_b_clr', 'om_root_ra_b', 'ou_user_b');
+      await wh.handleRawInput({ type: 'raw_input', content: '/clear', turnId: 'om_ra_b_clr' });
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      wh.setNow(t0 + 3_000);
+      wh.retireAntigravityBridgeTurn();
+      expect(wh.emittedTerminals[0]?.errorCode).toBe('antigravity_conversation_retired');
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+
+      await drainAsync();
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_ra_a', status: 'ambiguous', errorCode: 'antigravity_conversation_retired',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+
+      const posts = postedReplies.filter(r => r.turnId === 'om_ra_a' && r.msgType === 'interactive');
+      expect(posts).toHaveLength(1);
+      expect(posts[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_ra_a' });
+      expect(ds.session.lastTurn?.outcome).toBe('interrupted');
+    }
+  });
+
+  it('Failed Pi /import <bad-path>, one-shot multi-turn consumption, idle rotation spend, and Antigravity same-conversation disarm', async () => {
+    const t0 = 400_000;
+
+    // 1. Pi `/import /nonexistent.jsonl` fails reason match against local `/new`, and idle disarm blocks even local `/import`.
+    {
+      const wh = createRotationWorkerHarness({ sessionId: 'sess_bad_import', cliId: 'pi', initialNow: t0 });
+      wh.queue.mark('om_bi_a', 'topic A', t0);
+      wh.queue.ingest([{ uuid: 'u_bi_a', kind: 'user', text: 'topic A', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      await wh.handleRawInput({ type: 'raw_input', content: '/import /nonexistent.jsonl', turnId: 'om_bi_imp' });
+      expect(wh.tracker.peek()).toHaveLength(1);
+
+      // Competing local `/new` (reason='new') must NOT be claimed by `/import`!
+      wh.setNow(t0 + 2_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 2_000, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      // Now arm `/import /nonexistent.jsonl` again, then simulate Pi returning to idle on SID_A (no rotation),
+      // disarming via disarmUnrotated -> even a subsequent local `/import` gets supersededByLocal!
+      wh.emittedTerminals.length = 0;
+      wh.queue.mark('om_bi_a2', 'topic A2', t0 + 3_000);
+      wh.queue.ingest([{ uuid: 'u_bi_a2', kind: 'user', text: 'topic A2', timestampMs: t0 + 3_000 }]);
+      wh.setNow(t0 + 4_000);
+      await wh.handleRawInput({ type: 'raw_input', content: '/import /nonexistent.jsonl', turnId: 'om_bi_imp2' });
+      expect(wh.tracker.peek()).toHaveLength(1);
+
+      // Pi returns idle while still on SID_A with older updatedAtMs (< armedAtMs).
+      wh.tracker.disarmUnrotated({
+        cliId: 'pi', cliSpawnGeneration: 1,
+        currentSessionId: SID_A, currentRolloutPath: PI_FILE_A,
+        observedRotationAtMs: t0,
+      });
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      wh.setNow(t0 + 6_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 6_000, reason: 'import' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+    }
+
+    // 2. Single Pi rotation retiring BOTH started Turn A and queued Turn A2 shares ONE claimed origin,
+    //    then Rotation #2 (local terminal `/new` 3s later) gets supersededByLocal!
+    {
+      const wh = createRotationWorkerHarness({ sessionId: 'sess_multi_retire', cliId: 'pi', initialNow: t0 });
+      wh.queue.mark('om_mr_a1', 'first', t0);
+      wh.queue.ingest([{ uuid: 'u_mr_a1', kind: 'user', text: 'first', timestampMs: t0 }]);
+      wh.queue.mark('om_mr_a2', 'queued second', t0 + 200);
+
+      wh.setNow(t0 + 1_000);
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_mr_new' });
+
+      // Rotation #1 retires both started om_mr_a1 and queued om_mr_a2 under om_mr_new.
+      wh.setNow(t0 + 1_500);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 1_500, reason: 'new' });
+      expect(wh.emittedTerminals).toEqual([
+        expect.objectContaining({ turnId: 'om_mr_a1', errorCode: 'pi_session_rotated', mergedMeta: { supersededByTurnId: 'om_mr_new' } }),
+        expect.objectContaining({ turnId: 'om_mr_a2', errorCode: 'pi_session_rotated', mergedMeta: { supersededByTurnId: 'om_mr_new' } }),
+      ]);
+      expect(wh.tracker.peek()).toHaveLength(0);
+
+      // Rotation #2 (local terminal `/new`) on new file PI_FILE_B MUST fail closed to supersededByLocal.
+      wh.emittedTerminals.length = 0;
+      wh.scope.codexBridgeRolloutPath = PI_FILE_B;
+      wh.queue.mark('om_mr_b1', 'next turn', t0 + 2_000);
+      wh.queue.ingest([{ uuid: 'u_mr_b1', kind: 'user', text: 'next turn', timestampMs: t0 + 2_000 }]);
+      wh.setNow(t0 + 4_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_B, { updatedAtMs: t0 + 4_000, reason: 'new' });
+      expect(wh.emittedTerminals).toEqual([
+        expect.objectContaining({ turnId: 'om_mr_b1', errorCode: 'pi_session_rotated', mergedMeta: { supersededByLocal: true } }),
+      ]);
+    }
+
+    // 3. Idle Pi rotation in maybeFollowPiSessionRotation consumes spent `/new`.
+    {
+      const tracker = new SessionRotationOriginTracker();
+      tracker.arm({ cliId: 'pi', commandKind: 'new', turnId: 'om_idle_new', armedAtMs: t0, cliSpawnGeneration: 1, previousSessionId: SID_A });
+      const scope: Record<string, unknown> = {
+        Date: { now: () => t0 + 500 },
+        structuredBridgeIs: (id: string) => id === 'pi',
+        piSessionStateHostFile: '/unused-state',
+        readPiSessionStateFile: () => ({ sessionId: SID_B, sessionFile: PI_FILE_B, reason: 'new', updatedAtMs: t0 + 500 }),
+        statSync: () => { throw new Error('enoent'); },
+        decidePiSessionRotation,
+        resolveFileBridgePath: () => PI_FILE_B,
+        lastInitConfig: { cliId: 'pi', cliSessionId: SID_A, adoptMode: false },
+        lastSpawnEffectiveAdapterSessionId: SID_A,
+        lastSpawnEffectiveResume: false,
+        lastSpawnPersistentReattach: false,
+        piSpawnStartedAtMs: 0,
+        codexBridgeQueue: { peek: () => [] },
+        codexBridgeRolloutPath: undefined,
+        codexBridgePendingSessionId: undefined,
+        piPendingSessionFile: undefined,
+        piPendingSessionAttachMode: undefined,
+        piPendingSessionOffset: undefined,
+        piSessionStateScratchMappings: undefined,
+        piSessionPersistencePending: undefined,
+        piSessionPersistenceOwners: undefined,
+        sessionRotationOrigins: tracker,
+        cliSpawnGeneration: 1,
+        codexBridgeAttach: vi.fn(),
+        codexBridgeDetachFile: vi.fn(),
+        codexBridgeStartTimer: vi.fn(),
+        flushPiSessionPersistencePending: vi.fn(),
+        log: vi.fn(),
+      };
+      const follow = loadWorkerFunction<() => void>('maybeFollowPiSessionRotation', scope);
+      follow();
+      expect(tracker.peek()).toHaveLength(0);
+    }
+
+    // 4. Antigravity codexBridgeNotifyCliSessionId action='same': ignores stale pre-/new report, disarms on post-/new submit.
+    {
+      const tracker = new SessionRotationOriginTracker();
+      tracker.arm({
+        cliId: 'antigravity', commandKind: 'new', turnId: 'om_agy_stuck_new',
+        armedAtMs: t0 + 1_000, cliSpawnGeneration: 1, previousRolloutPath: AGY_FILE_A,
+      });
+      const scope: Record<string, unknown> = {
+        lastInitConfig: { cliId: 'antigravity' },
+        cursorHcLaunch: undefined,
+        structuredBridgeIs: (id: string) => id === 'antigravity',
+        codexBridgeFallbackActive: () => true,
+        codexBridgeUnprovenSession: undefined,
+        codexBridgeRolloutPath: AGY_FILE_A,
+        codexBridgePendingSessionId: undefined,
+        antigravityPendingRebind: false,
+        resolveFileBridgePath: () => AGY_FILE_A,
+        decideAntigravityNotifyAction,
+        sessionRotationOrigins: tracker,
+        cliSpawnGeneration: 1,
+      };
+      const notify = loadWorkerFunction<(sid: string, opts?: Record<string, unknown>) => void>('codexBridgeNotifyCliSessionId', scope);
+      // Stale report from a submit started BEFORE /new must NOT disarm genuine /new.
+      notify(SID_A, { confirmedSubmitStartedAtMs: t0 + 500 });
+      expect(tracker.peek()).toHaveLength(1);
+      // Confirmed submit started AFTER /new landing in the SAME AGY_FILE_A proves /new did not rotate -> disarms!
+      notify(SID_A, { confirmedSubmitStartedAtMs: t0 + 2_000 });
+      expect(tracker.peek()).toHaveLength(0);
+    }
+  });
+
+  it('Positive & negative controls: pre-start command still notifies; genuine same-topic Pi (/new, /clone, /import <path>) and Antigravity /new stay legitimately silent', async () => {
+    const store = new TurnReplyCardStore(dataDir);
+    const t0 = 500_000;
+
+    // Control 1: Pre-start historical command (`armedAtMs < turnA.markTimeMs`) still settles Topic A as ambiguous.
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_PI_DEFAULT, cliId: 'pi', scope: 'chat', chatId: 'oc_ctrl_pre' });
+      freezeTopicTurn(ds, 'om_pre_cmd', 'om_root_pre', 'ou_user_a');
+      freezeTopicTurn(ds, 'om_pre_a', 'om_root_pre', 'ou_user_a');
+      const worker = bootSession(ds, 'om_pre_a', 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId: 'om_pre_a' });
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0 - 5_000 });
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_pre_cmd' });
+      wh.setNow(t0);
+      wh.queue.mark('om_pre_a', 'question after old /new', t0);
+      wh.queue.ingest([{ uuid: 'u_pre_a', kind: 'user', text: 'question after old /new', timestampMs: t0 }]);
+      wh.setNow(t0 + 5_000);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 5_000, reason: 'new' });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
+
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_pre_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(store.read(replyCardKey(ds, 'om_pre_a'))?.phase).toBe('ambiguous');
+      expect(postedReplies.find(r => r.turnId === 'om_pre_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_pre' });
+    }
+
+    // Control 2: Genuine same-topic Pi `/new`, `/clone`, `/import /valid/session.jsonl` stay legitimately silent.
+    for (const { cmd, reason, suffix } of [
+      { cmd: '/new', reason: 'new', suffix: 'new' },
+      { cmd: '/clone', reason: 'clone', suffix: 'clone' },
+      { cmd: '/import /valid/session.jsonl', reason: 'import', suffix: 'import' },
+    ]) {
+      const ds = createSharedChatSession({ larkAppId: APP_PI_CUSTOM, cliId: 'pi', scope: 'chat', chatId: `oc_gen_${suffix}` });
+      const turnA = `om_gen_a_${suffix}`;
+      const cmdTurn = `om_gen_cmd_${suffix}`;
+      const rootA = `om_root_gen_${suffix}`;
+      freezeTopicTurn(ds, turnA, rootA, 'ou_user_a');
+      const worker = bootSession(ds, turnA, 'pi', { commitFirstTurn: false });
+      worker.emit('message', { type: 'turn_input_received', turnId: turnA });
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'pi', initialNow: t0 });
+      wh.queue.mark(turnA, 'topic A question', t0);
+      wh.queue.ingest([{ uuid: `u_${turnA}`, kind: 'user', text: 'topic A question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, cmdTurn, rootA, 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: cmd, turnId: cmdTurn });
+      expect(wh.tracker.peek()).toHaveLength(1);
+
+      wh.setNow(t0 + 1_500);
+      wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 1_500, reason });
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: cmdTurn });
+
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: turnA, status: 'ambiguous', errorCode: 'pi_session_rotated',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(store.read(replyCardKey(ds, turnA))?.phase).toBe('superseded');
+      expect(postedReplies.filter(r => r.turnId === turnA)).toHaveLength(0);
+    }
+
+    // Control 3: Genuine same-topic Antigravity `/new` stays legitimately silent (0 failure cards).
+    {
+      const ds = createSharedChatSession({ larkAppId: APP_AGY_LEGACY, cliId: 'antigravity', scope: 'chat', chatId: 'oc_gen_agy' });
+      freezeTopicTurn(ds, 'om_ga_a', 'om_root_ga_a', 'ou_user_a');
+      const worker = bootSession(ds, 'om_ga_a', 'antigravity');
+
+      const wh = createRotationWorkerHarness({ sessionId: ds.session.sessionId, cliId: 'antigravity', initialNow: t0 });
+      wh.queue.mark('om_ga_a', 'topic A question', t0);
+      wh.queue.ingest([{ uuid: 'u_ga_a', kind: 'user', text: 'topic A question', timestampMs: t0 }]);
+
+      wh.setNow(t0 + 1_000);
+      freezeTopicTurn(ds, 'om_ga_new', 'om_root_ga_a', 'ou_user_a');
+      await wh.handleRawInput({ type: 'raw_input', content: '/new', turnId: 'om_ga_new' });
+      expect(wh.tracker.peek()).toHaveLength(1);
+
+      wh.setNow(t0 + 1_500);
+      wh.retireAntigravityBridgeTurn();
+      expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: 'om_ga_new' });
+
+      await drainAsync();
+      postedReplies = [];
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_ga_a', status: 'ambiguous', errorCode: 'antigravity_conversation_retired',
+        ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
+      } as WorkerToDaemon);
+      await drainAsync();
+      expect(postedReplies.filter(r => r.turnId === 'om_ga_a')).toHaveLength(0);
+    }
+  });
+});
+
+describe('shared-session review regressions (S1-S5: private-reply quotes, legacy deliverySink, cross-process legacy replay, outbox topic preservation, live retry attempt)', () => {
+  it('S1: different private-reply requesters quoting the SAME author cannot merge, silence, or steer each other (with same-requester control)', async () => {
+    vi.spyOn(roleResolver, 'readRoleReplyPrivately').mockImplementation(
+      (_appId, chatId) => chatId === 'oc_s1_priv' || chatId === 'oc_s1_codex',
+    );
+    const ds = createSharedChatSession({
+      larkAppId: APP_UNIFIED,
+      cliId: 'grok',
+      scope: 'thread',
+      chatId: 'oc_s1_priv',
+      rootMessageId: 'om_s1_root',
+    });
+
+    // Both User A and User B quote Author Q's message (`om_quoted_q`, `ou_author_q`).
+    ds.session.quoteTargetId = 'om_quoted_q';
+    ds.session.quoteTargetSenderOpenId = 'ou_author_q';
+    ds.session.quoteTargetSenderIsBot = false;
+    beginReplyTargetTurn(ds, 'om_s1_root', 'om_s1_a', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      sourceMessageId: 'om_s1_a',
+    });
+    ds.session.quoteTargetId = 'om_quoted_q';
+    ds.session.quoteTargetSenderOpenId = 'ou_author_q';
+    ds.session.quoteTargetSenderIsBot = false;
+    beginReplyTargetTurn(ds, 'om_s1_root', 'om_s1_b', new Date().toISOString(), {
+      senderOpenId: 'ou_user_b',
+      sourceMessageId: 'om_s1_b',
+    });
+    // Same-requester control: User A sends a second turn quoting the same Author Q.
+    ds.session.quoteTargetId = 'om_quoted_q';
+    ds.session.quoteTargetSenderOpenId = 'ou_author_q';
+    ds.session.quoteTargetSenderIsBot = false;
+    beginReplyTargetTurn(ds, 'om_s1_root', 'om_s1_a2', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      sourceMessageId: 'om_s1_a2',
+    });
+
+    // Both before and after 32-entry replyTargets eviction, User A and User B stay isolated.
+    expect(samePrivateReplySender(ds, 'om_s1_a', 'om_s1_b')).toBe(false);
+    expect(sameTurnConversation(ds, 'om_s1_a', 'om_s1_b')).toBe(false);
+    expect(samePrivateReplySender(ds, 'om_s1_a', 'om_s1_a2')).toBe(true);
+    expect(sameTurnConversation(ds, 'om_s1_a', 'om_s1_a2')).toBe(true);
+
+    for (let i = 0; i < 36; i++) {
+      beginReplyTargetTurn(ds, 'om_s1_root', `om_s1_evict_${i}`, new Date().toISOString(), {
+        senderOpenId: 'ou_other',
+        sourceMessageId: `om_s1_evict_${i}`,
+      });
+    }
+    expect(ds.session.replyTargets?.['om_s1_a']).toBeUndefined();
+    expect(ds.session.replyTargets?.['om_s1_b']).toBeUndefined();
+    expect(samePrivateReplySender(ds, 'om_s1_a', 'om_s1_b')).toBe(false);
+    expect(sameTurnConversation(ds, 'om_s1_a', 'om_s1_b')).toBe(false);
+    expect(samePrivateReplySender(ds, 'om_s1_a', 'om_s1_a2')).toBe(true);
+    expect(sameTurnConversation(ds, 'om_s1_a', 'om_s1_a2')).toBe(true);
+
+    // Legacy context missing requesterOpenId with foreign quoteTargetId fails closed.
+    const dsLegacyQuote = createSharedChatSession({
+      larkAppId: APP_UNIFIED,
+      cliId: 'grok',
+      scope: 'thread',
+      chatId: 'oc_s1_priv',
+      rootMessageId: 'om_s1_legacy_root',
+    });
+    dsLegacyQuote.session.turnReplyContexts = {
+      om_lq_a: {
+        target: { mode: 'thread', rootMessageId: 'om_s1_legacy_root' },
+        sourceMessageId: 'om_lq_a',
+        quoteTargetId: 'om_quoted_q',
+        replyTargetSenderOpenId: 'ou_author_q',
+      },
+      om_lq_b: {
+        target: { mode: 'thread', rootMessageId: 'om_s1_legacy_root' },
+        sourceMessageId: 'om_lq_b',
+        quoteTargetId: 'om_quoted_q',
+        replyTargetSenderOpenId: 'ou_author_q',
+      },
+    };
+    expect(samePrivateReplySender(dsLegacyQuote, 'om_lq_a', 'om_lq_b')).toBe(false);
+    expect(sameTurnConversation(dsLegacyQuote, 'om_lq_a', 'om_lq_b')).toBe(false);
+
+    // Production daemon turn_terminal path: User B interrupting User A (both quoting Author Q)
+    // must post User A's interruption card instead of silently suppressing it.
+    const worker = bootSession(ds, 'om_s1_a', 'grok');
+    expect(sendWorkerInput(ds, 'user B quoting author Q', 'om_s1_b')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_s1_b' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s1_b' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s1_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(postedReplies.some(r => r.turnId === 'om_s1_a' && r.msgType === 'interactive')).toBe(true);
+    expect(postedReplies.some(r => r.turnId === 'om_s1_b')).toBe(false);
+
+    // Codex App private-reply steer isolation when both requesters quote the same author.
+    const dsCodex = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'thread',
+      chatId: 'oc_s1_codex',
+      rootMessageId: 'om_s1_codex_root',
+    });
+    const headUserA = {
+      dispatchId: 'disp_s1_a',
+      turnId: 'om_s1_ca',
+      state: 'prepared' as const,
+      content: 'user A quoting Q',
+      deliverySink: 'lark' as const,
+      codexAppSteerable: true as const,
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_s1_codex_root' },
+      requesterOpenId: 'ou_user_a',
+      quoteTargetId: 'om_quoted_q',
+      replyTargetSenderOpenId: 'ou_author_q',
+    };
+    dsCodex.session.codexAppDispatchLedger = [headUserA];
+
+    // User B quoting Author Q: downgraded to serial (`codexAppReceiveSteer`), cannot steer User A.
+    const userBSteer = scopeCodexAppSteerPolicyForSession(
+      dsCodex,
+      { codexAppSteerable: true },
+      {
+        turnId: 'om_s1_cb',
+        deliverySink: 'lark',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_s1_codex_root' },
+        requesterOpenId: 'ou_user_b',
+        quoteTargetId: 'om_quoted_q',
+        replyTargetSenderOpenId: 'ou_author_q',
+      },
+    );
+    expect(userBSteer).toEqual({ codexAppReceiveSteer: true });
+    expect(codexAppSupersededHeadMatchesSuccessor(dsCodex, headUserA, {
+      ...headUserA,
+      dispatchId: 'disp_s1_b',
+      turnId: 'om_s1_cb',
+      requesterOpenId: 'ou_user_b',
+    })).toBe(false);
+
+    // Legacy ledger entries omitting requesterOpenId with foreign quoteTargetId also fail closed.
+    const legacyForeignHead = {
+      dispatchId: 'disp_s1_la',
+      turnId: 'om_s1_la',
+      state: 'prepared' as const,
+      content: 'legacy foreign A',
+      deliverySink: 'lark' as const,
+      codexAppSteerable: true as const,
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_s1_codex_root' },
+      quoteTargetId: 'om_quoted_q',
+      replyTargetSenderOpenId: 'ou_author_q',
+    };
+    dsCodex.session.codexAppDispatchLedger = [legacyForeignHead];
+    expect(scopeCodexAppSteerPolicyForSession(
+      dsCodex,
+      { codexAppSteerable: true },
+      {
+        turnId: 'om_s1_lb',
+        deliverySink: 'lark',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_s1_codex_root' },
+        quoteTargetId: 'om_quoted_q',
+        replyTargetSenderOpenId: 'ou_author_q',
+      },
+    )).toEqual({ codexAppReceiveSteer: true });
+
+    // Positive control: User A sending a follow-up quoting the same Author Q retains steer.
+    dsCodex.session.codexAppDispatchLedger = [headUserA];
+    const sameUserASteer = scopeCodexAppSteerPolicyForSession(
+      dsCodex,
+      { codexAppSteerable: true },
+      {
+        turnId: 'om_s1_ca2',
+        deliverySink: 'lark',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_s1_codex_root' },
+        requesterOpenId: 'ou_user_a',
+        quoteTargetId: 'om_quoted_q',
+        replyTargetSenderOpenId: 'ou_author_q',
+      },
+    );
+    expect(sameUserASteer).toEqual({ codexAppSteerable: true });
+    expect(codexAppSupersededHeadMatchesSuccessor(dsCodex, headUserA, {
+      ...headUserA,
+      dispatchId: 'disp_s1_a2',
+      turnId: 'om_s1_ca2',
+    })).toBe(true);
+  });
+
+  it('S2: legacy Codex App ledger omitting deliverySink still verifies Lark successor topic (with same-topic and non-Lark controls)', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_s2_chat',
+    });
+    const legacyHeadA = {
+      dispatchId: 'disp_s2_a',
+      turnId: 'om_s2_a',
+      state: 'prepared' as const,
+      content: 'topic A',
+      // deliverySink deliberately omitted (legacy Lark ledger row)
+      codexAppSteerable: true as const,
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_s2_root_a' },
+      requesterOpenId: 'ou_user_a',
+    };
+    const crossTopicB = {
+      dispatchId: 'disp_s2_b',
+      turnId: 'om_s2_b',
+      state: 'accepted' as const,
+      content: 'topic B',
+      deliverySink: 'lark' as const,
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_s2_root_b' },
+      requesterOpenId: 'ou_user_b',
+    };
+    const sameTopicA2 = {
+      dispatchId: 'disp_s2_a2',
+      turnId: 'om_s2_a2',
+      state: 'accepted' as const,
+      content: 'topic A follow-up',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_s2_root_a' },
+      requesterOpenId: 'ou_user_a',
+    };
+    const httpWaitHead = {
+      dispatchId: 'disp_s2_http',
+      turnId: 'om_s2_http',
+      state: 'prepared' as const,
+      content: 'http wait',
+      deliverySink: 'http_wait' as const,
+    };
+
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, legacyHeadA, crossTopicB)).toBe(false);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, legacyHeadA, undefined)).toBe(false);
+    // Controls: same-topic legacy successor and non-Lark sink still match.
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, legacyHeadA, sameTopicA2)).toBe(true);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, httpWaitHead, crossTopicB)).toBe(true);
+  });
+
+  it('S3: delivered legacy reminders for A and B stay idempotent across process restart replay, while failed sends remain retryable', async () => {
+    let failMode: 'none' | 'non_retryable' | 'transient' = 'none';
+    const delivered: PostedReply[] = [];
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (anchor: string, content: string, msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (failMode === 'non_retryable') {
+          throw new Error('feishu invalid_param 230001');
+        }
+        if (failMode === 'transient') {
+          throw Object.assign(new Error('network reset'), { code: 'ECONNRESET' });
+        }
+        const idx = delivered.length + 1;
+        delivered.push({
+          anchor,
+          content,
+          msgType,
+          turnId,
+          target: opts?.replyTarget ?? opts?.replyContext?.target,
+        });
+        return `om_s3_card_${idx}`;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    // 1. Process 1 delivers legacy interrupted cards for BOTH Turn A and Turn B.
+    const ds1 = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_s3_chat' });
+    freezeTopicTurn(ds1, 'om_s3_a', 'om_s3_root_a', 'ou_user_a');
+    freezeTopicTurn(ds1, 'om_s3_b', 'om_s3_root_b', 'ou_user_b');
+    freezeTopicTurn(ds1, 'om_s3_c', 'om_s3_root_c', 'ou_user_c');
+    const worker1 = bootSession(ds1, 'om_s3_a', 'grok', { commitFirstTurn: false });
+    await drainAsync();
+    delivered.length = 0;
+
+    worker1.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds1.session.sessionId,
+      turnId: 'om_s3_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    worker1.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds1.session.sessionId,
+      turnId: 'om_s3_b',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    expect(delivered.filter(r => r.turnId === 'om_s3_a')).toHaveLength(1);
+    expect(delivered.filter(r => r.turnId === 'om_s3_b')).toHaveLength(1);
+    expect(ds1.session.lastFailureCard?.turnId).toBe('om_s3_b');
+    expect(ds1.session.deliveredFailureCardTurnIds).toEqual(['om_s3_a', 'om_s3_b']);
+
+    // 2. Process 2 restores from SQLite (fresh DaemonSession, empty in-memory claims) and replays A & B.
+    const persisted = sessionStore.getSession(ds1.session.sessionId)!;
+    expect(persisted.deliveredFailureCardTurnIds).toEqual(['om_s3_a', 'om_s3_b']);
+    sessions.delete(activeSessionKey(ds1));
+    const ds2 = {
+      larkAppId: APP_LEGACY,
+      session: structuredClone(persisted),
+      worker: null,
+      workerGeneration: 2,
+      chatId: persisted.chatId,
+      chatType: 'group',
+      scope: 'chat',
+      workerPort: null,
+      workerToken: null,
+      hasHistory: true,
+      lastScreenStatus: 'idle',
+      spawnedAt: Date.now(),
+      lastMessageAt: Date.now(),
+      currentTurnId: 'om_s3_c',
+      acceptedInputTurns: new Map(),
+      settledInputTurns: new Map(),
+    } as unknown as DaemonSession;
+    sessions.set(activeSessionKey(ds2), ds2);
+    const { controller: ctrlA, context: ctxA } = makeHistoricalController(ds2, 'om_s3_a');
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(ctrlA as any);
+    const worker2 = bootSession(ds2, 'om_s3_c', 'grok', { commitFirstTurn: false });
+    await drainAsync();
+    delivered.length = 0;
+
+    // Replay Turn A (historical + live) and Turn B (live) in the new process: zero duplicates.
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+      sessionContract: ctxA,
+    } as any);
+    worker2.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_a',
+      successorIsLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_b',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(delivered.filter(r => r.turnId === 'om_s3_a')).toHaveLength(0);
+    expect(delivered.filter(r => r.turnId === 'om_s3_b')).toHaveLength(0);
+
+    // 3. Control: non-retryable delivery failure releases claim and remains retryable.
+    vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(undefined);
+    freezeTopicTurn(ds2, 'om_s3_fail_retry', 'om_s3_root_retry', 'ou_user_r');
+    failMode = 'non_retryable';
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_fail_retry',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(delivered.filter(r => r.turnId === 'om_s3_fail_retry')).toHaveLength(0);
+    expect(ds2.session.deliveredFailureCardTurnIds).not.toContain('om_s3_fail_retry');
+
+    failMode = 'none';
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_fail_retry',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(delivered.filter(r => r.turnId === 'om_s3_fail_retry')).toHaveLength(1);
+    expect(ds2.session.deliveredFailureCardTurnIds).toContain('om_s3_fail_retry');
+
+    // 4. Control: transient failure queues in turnNotices (blocks duplicate while pending),
+    //    then outbox retry delivers once and persists durability against future replay.
+    freezeTopicTurn(ds2, 'om_s3_outbox', 'om_s3_root_outbox', 'ou_user_o');
+    failMode = 'transient';
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_outbox',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(delivered.filter(r => r.turnId === 'om_s3_outbox')).toHaveLength(0);
+    expect(ds2.session.turnNotices?.some(n => n.turnId === 'om_s3_outbox' && n.delivery.state === 'pending')).toBe(true);
+
+    // While pending in outbox, another replay must NOT post a duplicate send.
+    failMode = 'none';
+    worker2.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_s3_outbox',
+      successorIsLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+    expect(delivered.filter(r => r.turnId === 'om_s3_outbox')).toHaveLength(0);
+
+    // Force due and resume outbox: delivers once and records in deliveredFailureCardTurnIds.
+    const pendingNotice = ds2.session.turnNotices!.find(n => n.turnId === 'om_s3_outbox')!;
+    pendingNotice.delivery.nextAttemptAt = Date.now() - 1_000;
+    sessionStore.updateSession(ds2.session);
+    resumeTurnNotices(ds2);
+    await drainAsync(20);
+    expect(delivered.filter(r => r.turnId === 'om_s3_outbox')).toHaveLength(1);
+    expect(delivered.find(r => r.turnId === 'om_s3_outbox')?.target).toEqual({
+      mode: 'thread',
+      rootMessageId: 'om_s3_root_outbox',
+    });
+    expect(sessionStore.getSession(ds2.session.sessionId)?.deliveredFailureCardTurnIds).toContain('om_s3_outbox');
+  });
+
+  it('S4: outbox retry after 32-entry replyTargets eviction (and even turnReplyContexts pruning) preserves original topic instead of chat top-level', async () => {
+    let shouldFailFirst = false;
+    const outboxReplies: PostedReply[] = [];
+    initWorkerPool({
+      larkAppId: APP_LEGACY,
+      sessionReply: async (anchor: string, content: string, msgType?: string, _appId?: string, turnId?: string, opts?: any) => {
+        if (shouldFailFirst) {
+          shouldFailFirst = false;
+          throw Object.assign(new Error('network reset'), { code: 'ECONNRESET' });
+        }
+        const idx = outboxReplies.length + 1;
+        outboxReplies.push({
+          anchor,
+          content,
+          msgType,
+          turnId,
+          target: opts?.replyTarget ?? opts?.replyContext?.target,
+        });
+        return `om_s4_retry_${idx}`;
+      },
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => sessions.size,
+      closeSession: async () => ({ ok: true }),
+    } as never);
+
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_s4_chat' });
+    freezeTopicTurn(ds, 'om_s4_a', 'om_s4_root_a', 'ou_user_a');
+    const worker = bootSession(ds, 'om_s4_a', 'grok', { commitFirstTurn: false });
+    await drainAsync();
+    outboxReplies.length = 0;
+
+    // Evict om_s4_a from the 32-entry replyTargets short index before the failure notice fires.
+    for (let i = 0; i < 36; i++) {
+      freezeTopicTurn(ds, `om_s4_fill_${i}`, 'om_s4_root_b', 'ou_user_b');
+    }
+    expect(ds.session.replyTargets?.['om_s4_a']).toBeUndefined();
+    expect(ds.session.turnReplyContexts?.['om_s4_a']?.target).toEqual({
+      mode: 'thread',
+      rootMessageId: 'om_s4_root_a',
+    });
+
+    // First send fails transiently -> enqueued in turnNotices with frozen replyTarget.
+    shouldFailFirst = true;
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s4_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByLocal: true,
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    const queued = ds.session.turnNotices?.find(n => n.kind === 'turn_failure' && n.turnId === 'om_s4_a');
+    expect(queued?.delivery.state).toBe('pending');
+    expect(queued?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_s4_root_a' });
+
+    // Even if turnReplyContexts is ALSO pruned before retry fires, record.replyTarget keeps Topic A.
+    delete ds.session.turnReplyContexts?.['om_s4_a'];
+    queued!.delivery.nextAttemptAt = Date.now() - 1_000;
+    sessionStore.updateSession(ds.session);
+    resumeTurnNotices(ds);
+    await drainAsync(20);
+
+    const retryA = outboxReplies.find(r => r.turnId === 'om_s4_a');
+    expect(retryA).toBeDefined();
+    expect(retryA?.target).toEqual({ mode: 'thread', rootMessageId: 'om_s4_root_a' });
+
+    // Pre-fix legacy persisted outbox record (omitting record.replyTarget) after replyTargets
+    // eviction still recovers Topic A from turnReplyContexts on retry.
+    freezeTopicTurn(ds, 'om_s4_legacy', 'om_s4_root_legacy', 'ou_user_a');
+    for (let i = 0; i < 36; i++) {
+      freezeTopicTurn(ds, `om_s4_fill2_${i}`, 'om_s4_root_b', 'ou_user_b');
+    }
+    expect(ds.session.replyTargets?.['om_s4_legacy']).toBeUndefined();
+    ds.session.turnNotices = [{
+      kind: 'turn_failure',
+      turnId: 'om_s4_legacy',
+      msgType: 'interactive',
+      content: '{"legacy":"card"}',
+      createdAt: Date.now() - 5_000,
+      delivery: { state: 'pending', attempts: 1, uuid: 'uuid_s4_legacy', nextAttemptAt: Date.now() - 1_000 },
+    }];
+    sessionStore.updateSession(ds.session);
+    resumeTurnNotices(ds);
+    await drainAsync(20);
+
+    const retryLegacy = outboxReplies.find(r => r.turnId === 'om_s4_legacy');
+    expect(retryLegacy).toBeDefined();
+    expect(retryLegacy?.target).toEqual({ mode: 'thread', rootMessageId: 'om_s4_root_legacy' });
+  });
+
+  it('S5: accepted new dispatchAttempt for the SAME turnId prevents stale failure records from misclassifying a live same-topic follow-up as interrupted (with negative controls)', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_UNIFIED, cliId: 'grok', scope: 'chat', chatId: 'oc_s5_chat' });
+    freezeTopicTurn(ds, 'om_s5_a', 'om_s5_root_a', 'ou_user_a');
+    freezeTopicTurn(ds, 'om_s5_b', 'om_s5_root_a', 'ou_user_a');
+    const worker = bootSession(ds, 'om_s5_a', 'grok', { commitFirstTurn: false });
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_a' });
+
+    // Initial attemptless run AND attempt 1 of om_s5_b both fail through real daemon IPC,
+    // leaving stale lastFailedTurn, settledInputTurns['om_s5_b\0'], settledInputTurns['om_s5_b\01'],
+    // and failed cards for BOTH (om_s5_b, undefined) and (om_s5_b, 1).
+    expect(sendWorkerInput(ds, 'same-topic B initial attempt', 'om_s5_b')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_b' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s5_b' });
+    await drainAsync();
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s5_b',
+      status: 'failed',
+      errorCode: 'grok_turn_failed',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    expect(sendWorkerInput(ds, 'same-topic B attempt 1', 'om_s5_b', { dispatchAttempt: 1 })).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_b', dispatchAttempt: 1 });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s5_b', dispatchAttempt: 1 });
+    await drainAsync();
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s5_b',
+      dispatchAttempt: 1,
+      status: 'failed',
+      errorCode: 'grok_turn_failed',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    const store = new TurnReplyCardStore(dataDir);
+    expect(store.read(replyCardKey(ds, 'om_s5_b'))?.phase).toBe('failed');
+    expect(store.read(replyCardKey(ds, 'om_s5_b', 1))?.phase).toBe('failed');
+    // Production daemon's onTurnTerminal records lastFailedTurn and intentionally keeps it across
+    // subsequent turn injections until another turn fails.
+    ds.session.lastFailedTurn = {
+      turnId: 'om_s5_b',
+      userPrompt: 'same-topic B attempt 1',
+      cliInput: 'same-topic B attempt 1',
+      failedAt: new Date().toISOString(),
+      status: 'failed',
+      errorCode: 'grok_turn_failed',
+      retryCount: 1,
+    };
+    sessionStore.updateSession(ds.session);
+    expect(ds.settledInputTurns?.has('om_s5_b\u00001')).toBe(true);
+
+    // Attempt 2 of the SAME turnId `om_s5_b` is now accepted and live!
+    expect(sendWorkerInput(ds, 'same-topic B attempt 2', 'om_s5_b', { dispatchAttempt: 2 })).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_b', dispatchAttempt: 2 });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s5_b', dispatchAttempt: 2 });
+    await drainAsync();
+
+    // All three lookup modes see live attempt 2 as a valid same-topic follow-up.
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a')).toBe(true);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a', {
+      successorTurnId: 'om_s5_b',
+      successorDispatchAttempt: 2,
+    })).toBe(true);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a', {
+      successorTurnId: 'om_s5_b',
+    })).toBe(true);
+
+    // Negative control 1: explicitly naming the settled failed attempt 1 still evaluates as failed.
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a', {
+      successorTurnId: 'om_s5_b',
+      successorDispatchAttempt: 1,
+    })).toBe(false);
+
+    // Production daemon turn_terminal for om_s5_a while attempt 2 is live: stays silent (`superseded`).
+    postedReplies = [];
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s5_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(store.read(replyCardKey(ds, 'om_s5_a'))?.phase).toBe('superseded');
+    expect(postedReplies.filter(r => r.turnId === 'om_s5_a')).toHaveLength(0);
+
+    // Negative control 2: once attempt 2 ITSELF also fails (no live attempt remains),
+    // a new Topic A turn (`om_s5_a2`) MUST be settled as ambiguous (not silently suppressed).
+    freezeTopicTurn(ds, 'om_s5_a2', 'om_s5_root_a', 'ou_user_a');
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_a2' });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s5_b',
+      dispatchAttempt: 2,
+      status: 'failed',
+      errorCode: 'grok_turn_failed',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a2')).toBe(false);
+    postedReplies = [];
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_s5_a2',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+    expect(store.read(replyCardKey(ds, 'om_s5_a2'))?.phase).toBe('ambiguous');
+    expect(postedReplies.find(r => r.turnId === 'om_s5_a2')?.target).toEqual({
+      mode: 'thread',
+      rootMessageId: 'om_s5_root_a',
+    });
   });
 });

@@ -24,7 +24,7 @@
  * worker-pool.ts and the retry dispatch in core/ordinary-recovery-retry.ts.
  */
 import { randomUUID } from 'node:crypto';
-import type { TrustedCaller } from '../types.js';
+import type { FrozenSessionReplyTarget, TrustedCaller } from '../types.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { stripBotmuxEnvelopeBlocks } from '../utils/prompt-display-strip.js';
 import {
@@ -424,6 +424,9 @@ export interface TurnNoticeRecord {
   kind: 'turn_failure' | 'user_notify';
   /** Reply-target turn, frozen at the first send. */
   turnId?: string;
+  /** Original reply destination frozen at the first send so outbox retries
+   *  preserve the originating topic even after bounded reply indexes evict `turnId`. */
+  replyTarget?: FrozenSessionReplyTarget;
   msgType: 'interactive' | 'text';
   content: string;
   createdAt: number;
