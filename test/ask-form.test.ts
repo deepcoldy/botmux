@@ -361,4 +361,43 @@ describe('production broker and card callback', () => {
       expect(trigger.target).toEqual({ kind: 'turn', sessionId: 'session' });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+
+  it('invalidated form reason neutralizes <at> tags, escapes markup, and never splits emoji surrogate pairs', async () => {
+    registerAsk(base); await vi.advanceTimersByTimeAsync(0);
+    // 1. Odd valueCap cuts right inside the 2nd emoji's UTF-16 surrogate pair.
+    const emojiResult: AskResult = {
+      kind: 'invalidated',
+      reason: '😀'.repeat(10),
+      selected: null,
+      by: null,
+      comment: null,
+      timedOut: false,
+    };
+    const emojiBody = renderAskFormBody(sent, 'zh', emojiResult, 3);
+    const emojiMd = collectMarkdown(emojiBody.elements).join('\n');
+    expect(emojiMd).toContain('已失效：😀…');
+    expect(emojiMd).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(emojiMd).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+
+    // 2. Malicious <at> tags and HTML/Markdown markup are neutralized even after HTML entity decoding.
+    const injectedResult: AskResult = {
+      kind: 'invalidated',
+      reason: 'bad <at id=all></at> <at id=ou_123></at> <script>alert(1)</script> **bold**',
+      selected: null,
+      by: null,
+      comment: null,
+      timedOut: false,
+    };
+    const injectedBody = renderAskFormBody(sent, 'zh', injectedResult, 300);
+    const detailLine = collectMarkdown(injectedBody.elements).find(text => text.startsWith('已失效：'))!;
+    expect(detailLine).toBeDefined();
+    const entityDecoded = detailLine.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+    expect(detailLine).not.toContain('<at id=all>');
+    expect(detailLine).not.toContain('<at id=ou_123>');
+    expect(detailLine).not.toContain('<script>');
+    expect(entityDecoded).not.toContain('<at');
+    expect(entityDecoded).not.toContain('</at>');
+    expect(detailLine).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(detailLine).toContain('\\*\\*bold\\*\\*');
+  });
 });

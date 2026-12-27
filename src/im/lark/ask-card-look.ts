@@ -250,6 +250,9 @@ export function formatAskDeadline(deadlineAt: number, locale: Locale, createdAt?
   }).format(deadlineAt);
 }
 
+/** Strict `ou_` open_id check before interpolating an id into `<at>` or `<person>`. */
+const SAFE_LARK_OPEN_ID = /^ou_[A-Za-z0-9_-]+$/;
+
 /** Who may answer: plain footer text, or a designated answerer's mention/person tag (kept out of the grey font).
  *  When `mentionedOpenId === answererOpenId`, the top of the card already holds `<at id=...>`, so the footer
  *  renders a non-notifying `<person>` tag instead to avoid double-mentioning the same user. */
@@ -260,8 +263,11 @@ function answerable(
   if (!ask.answererOpenId) return { text: t('card.ask.footer.talk_members', undefined, locale) };
   // XPI can resolve this id from union_id in another app. It is valid for the broker's callback
   // authorization, but embedding it as an at resource can make Lark reject the card with 230099.
-  if (ask.originKind?.startsWith('host_cross_principal_')) return { text: t('card.ask.footer.designated', undefined, locale) };
-  if (ask.mentionedOpenId && ask.mentionedOpenId === ask.answererOpenId && /^ou_[A-Za-z0-9_-]+$/.test(ask.answererOpenId)) {
+  // Non-ou_ values (e.g. "all" or markup) must never be interpolated into <at>/<person>.
+  if (ask.originKind?.startsWith('host_cross_principal_') || !SAFE_LARK_OPEN_ID.test(ask.answererOpenId)) {
+    return { text: t('card.ask.footer.designated', undefined, locale) };
+  }
+  if (ask.mentionedOpenId && ask.mentionedOpenId === ask.answererOpenId) {
     return { mention: `<person id='${ask.answererOpenId}' show_name=true show_avatar=false style='normal'></person>` };
   }
   return { mention: `<at id=${ask.answererOpenId}></at>` };

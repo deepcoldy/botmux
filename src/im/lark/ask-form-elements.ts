@@ -1,13 +1,14 @@
 import type { PendingAsk, AskResult } from '../../core/ask-types.js';
 import { t, type Locale } from '../../i18n/index.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 import {
-  askEyebrow, askFooter, askForm, askReplyHint, buildAskSettledBody, deadlineLine, escapeQuestion, optionControls, questionBlock,
+  askEyebrow, askFooter, askForm, askReplyHint, buildAskSettledBody, deadlineLine, escapeAnswerText, escapeQuestion, optionControls, questionBlock,
   questionHeading, shellPendingFooterLine, shellSettledFooterLine, submitButton, submittedByLine, type AskDensity,
 } from './ask-card-look.js';
+import { capChars } from './ask-option-descriptions.js';
 
 // Shared by standalone and inline cards. Choice changes stay client-side inside
 // ONE Card 2.0 form: no toggle callback/repaint may discard an unfinished input.
-const safe = (s: string) => s.replace(/[\\`*_[\]<>!~&]/g, c => `\\${c}`);
 const plain = (content: string) => ({ tag: 'plain_text', content });
 
 export const ASK_FORM_CANCEL_ACTION = 'ask_form_cancel';
@@ -63,7 +64,10 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
     // A shell card says how it ended in its footer (see shellSettledFooterLine), not in the body.
     const detail = extras.shell ? undefined
       : result.kind === 'timedOut' ? (en ? 'Timed out — no approval was given.' : '等待已超时，未获得确认。')
-        : result.kind === 'invalidated' ? `${en ? 'Invalidated' : '已失效'}：${safe(result.reason.length > valueCap ? `${result.reason.slice(0, valueCap)}…` : result.reason)}`
+        : result.kind === 'invalidated'
+          ? `${en ? 'Invalidated' : '已失效'}：${escapeAnswerText(neutralizeLarkAtTags(
+              result.reason.length > valueCap ? `${capChars(result.reason, valueCap)}…` : result.reason,
+            ))}`
           : undefined;
     const body = buildAskSettledBody(ask, result, { locale, prompt: formatPrompt, descriptionCap, valueCap, detail, density: extras.density,
       boldQuestion: extras.boldQuestion });

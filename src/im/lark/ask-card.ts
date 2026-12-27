@@ -1,6 +1,6 @@
 import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
 import { buildDiffCard, parseUnifiedDiff } from './md-card.js';
-import { capChars } from './ask-option-descriptions.js';
+import { capChars, escapeOptionText } from './ask-option-descriptions.js';
 import { ASK_FORM_CANCEL_ACTION, readDropdownFormButton, renderAskFormBody } from './ask-form-elements.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -540,8 +540,7 @@ export async function handleAskCardAction(
     if (!Number.isInteger(questionIndex) || !key) return staleToast(locale);
     const outcome = pending && supportsAskCustomInput(pending)
       ? applyAskForm({ askId, nonce, by, revision: 0, fields: {}, toggle: { questionIndex, key },
-        canRenderDraft: draft => turnReplyCardRequestBytes(buildAskCard(draft), draft.chatId, draft.dispatchUuid)
-          <= TURN_REPLY_CARD_MAX_BYTES - (draft.replyCardTarget ? 4000 : 0) })
+        canRenderDraft: askDraftFits })
       : toggleAsk({ askId, nonce, questionIndex, key, by });
     if (outcome === 'draft_conflict') {
       const current = getAskSnapshot(askId);
@@ -812,36 +811,69 @@ function fitSettledOverflow(
   const longestPrompt = Math.max(0, ...ask.questions.map(q => q.prompt.length));
   const hasDiff = ask.questions[0]?.diff !== undefined;
   type DiffVariant = { elements?: Record<string, unknown>[]; truncated: boolean };
-  // Richest first so the settled card keeps as much of the patch as the budget allows.
-  const diffVariants: DiffVariant[] = [];
-  if (hasDiff) {
-    if (fullPreview) diffVariants.push({ elements: fullPreview.elements, truncated: fullPreview.truncated });
-    for (const budget of SETTLED_DIFF_BUDGET_LADDER) {
-      try { const p = askDiffPreview(ask, { budgetBytes: budget }); if (p) diffVariants.push({ elements: p.elements, truncated: true }); } catch { /* skip unrenderable variant */ }
-    }
-    try { const summary = askDiffPreview(ask, { summaryOnly: true }); if (summary) diffVariants.push({ elements: summary.elements, truncated: true }); } catch { /* fall through */ }
-    diffVariants.push({ elements: [], truncated: true });
-  } else {
-    diffVariants.push({ elements: undefined, truncated: false });
-  }
+  // Richest first so the settled card keeps as much of the patch as the budget allows;
+  // build each variant lazily and cache it across densities.
+  const diffBuilders: Array<() => DiffVariant | undefined> = hasDiff
+    ? [
+        ...(fullPreview ? [() => ({ elements: fullPreview.elements, truncated: fullPreview.truncated })] : []),
+        ...SETTLED_DIFF_BUDGET_LADDER.map(budget => () => {
+          try { const p = askDiffPreview(ask, { budgetBytes: budget }); return p ? { elements: p.elements, truncated: true } : undefined; }
+          catch { return undefined; }
+        }),
+        () => {
+          try { const summary = askDiffPreview(ask, { summaryOnly: true }); return summary ? { elements: summary.elements, truncated: true } : undefined; }
+          catch { return undefined; }
+        },
+        () => ({ elements: [], truncated: true }),
+      ]
+    : [() => ({ elements: undefined, truncated: false })];
+  const diffCache = new Map<number, DiffVariant | undefined>();
+  const getDiffVariant = (index: number): DiffVariant | undefined => {
+    if (!diffCache.has(index)) diffCache.set(index, diffBuilders[index]!());
+    return diffCache.get(index);
+  };
   for (const density of ASK_DENSITIES) {
-    for (const diff of diffVariants) {
-      for (const valueCap of SETTLED_VALUE_CAP_LADDER) {
+    for (let di = 0; di < diffBuilders.length; di++) {
+      const diff = getDiffVariant(di);
+      if (!diff) continue;
+      // Cutting text never removes an element (a cut prompt may add its notice line),
+      // so an uncut render over the element limit rules out this (density, diff)
+      // combination across every valueCap and binary search.
+      const firstFull = renderAskCardWithCap(ask, result, opts, Infinity, Infinity, density, diff.elements, SETTLED_VALUE_CAP_LADDER[0]);
+      if (!withinElements(firstFull.json)) continue;
+      for (let vi = 0; vi < SETTLED_VALUE_CAP_LADDER.length; vi++) {
+        const valueCap = SETTLED_VALUE_CAP_LADDER[vi]!;
         const render = (promptCap: number, descriptionCap: number) =>
           renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, diff.elements, valueCap);
-        const full = render(Infinity, Infinity);
+        const full = vi === 0 ? firstFull : render(Infinity, Infinity);
         if (fits(full.json) && withinElements(full.json)) {
           return { json: full.json, promptTruncated: false, descriptionsTruncated: full.descriptionsTruncated, fits: true, diffTruncated: diff.truncated };
         }
-        // Fit option descriptions, then the prompt, with the answer/diff caps fixed.
-        let candidate: string | undefined;
+        // Fit option descriptions first so the full prompt stays intact; only fall back
+        // to trimming the prompt when keeping it whole cannot fit even with descriptions at 0.
+        let candidate: { json: string; descriptionsTruncated: boolean } | undefined;
+        let promptTruncated = false;
         if (longestDescription > 0) {
-          candidate = largestFitting(0, longestDescription - 1, cap => render(Infinity, cap).json, fits);
+          const descCandidate = largestFitting(0, longestDescription - 1, cap => render(Infinity, cap), r => fits(r.json));
+          if (descCandidate && withinElements(descCandidate.json)) {
+            candidate = descCandidate;
+          }
         }
-        const promptJson = largestFitting(0, longestPrompt - 1, cap => render(cap, 0).json, fits);
-        candidate = promptJson ?? candidate;
-        if (candidate && fits(candidate) && withinElements(candidate)) {
-          return { json: candidate, promptTruncated: promptJson !== undefined, descriptionsTruncated: longestDescription > 0, fits: true, diffTruncated: diff.truncated };
+        if (candidate === undefined && longestPrompt > 0) {
+          const promptCandidate = largestFitting(0, longestPrompt - 1, cap => render(cap, 0), r => fits(r.json));
+          if (promptCandidate && withinElements(promptCandidate.json)) {
+            candidate = promptCandidate;
+            promptTruncated = true;
+          }
+        }
+        if (candidate) {
+          return {
+            json: candidate.json,
+            promptTruncated,
+            descriptionsTruncated: candidate.descriptionsTruncated,
+            fits: true,
+            diffTruncated: diff.truncated,
+          };
         }
       }
     }
@@ -914,12 +946,12 @@ function cardVariantTooLargeToast(locale?: Locale): { type: 'warning'; content: 
 }
 
 /** 二分出 `renderAt(cap)` 仍放得进预算的最大 cap（渲染体积随 cap 单调不减）。 */
-function largestFitting(lo: number, hi: number, renderAt: (cap: number) => string, fits: (json: string) => boolean): string | undefined {
-  let best: string | undefined;
+function largestFitting<T>(lo: number, hi: number, renderAt: (cap: number) => T, fits: (rendered: T) => boolean): T | undefined {
+  let best: T | undefined;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
-    const json = renderAt(mid);
-    if (fits(json)) { best = json; lo = mid + 1; } else hi = mid - 1;
+    const rendered = renderAt(mid);
+    if (fits(rendered)) { best = rendered; lo = mid + 1; } else hi = mid - 1;
   }
   return best;
 }
@@ -992,7 +1024,8 @@ function renderAskCardWithCap(
   const elements: Array<Record<string, unknown>> = [];
   if (ask.deliveryTarget) {
     elements.push({ tag: 'markdown', text_size: 'notation', content: t('card.ask.document_origin', {
-      document: ask.deliveryTarget.fileToken, comment: ask.deliveryTarget.commentId,
+      document: escapeOptionText(ask.deliveryTarget.fileToken ?? ''),
+      comment: escapeOptionText(ask.deliveryTarget.commentId ?? ''),
     }, locale) });
   }
   if (diffElements) elements.push(...diffElements);

@@ -36,6 +36,7 @@ import { normalizeAskOptionLayout } from '../src/im/lark/ask-option-layout.js';
 import { getDefaultLocale, setDefaultLocale, t as tr } from '../src/i18n/index.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { buildAskFormElements } from '../src/im/lark/ask-form-elements.js';
+import { ASK_CARD_ELEMENT_LIMIT, countCardElements } from '../src/im/lark/ask-card-look.js';
 import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
 
 const mockedSubmitAsk = vi.mocked(submitAsk);
@@ -1683,5 +1684,216 @@ describe('ask buttons --diff', () => {
     const settled = buildAskCard(ask, result);
     expect(turnReplyCardRequestBytes(settled, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
     expect(askCardBodyHasControls(settled)).toBe(false);
+  });
+});
+
+describe('F03 终态溢出裁剪与转义安全护栏', () => {
+  it('fitSettledOverflow：截短选项说明即可放进预算时保留完整 prompt，不误截断也不误报 promptTruncated', () => {
+    const tailMarker = '【PROMPT-TAIL-MUST-STAY-INTACT】';
+    const prompt = `${'审批关键背景信息：'.repeat(200)}${tailMarker}`;
+    const chosenDescription = `${'详细说明前缀'.repeat(300)}${'D'.repeat(16_000)}`;
+    const ask = makePending({
+      dispatchUuid: 'ask-'.padEnd(44, 'c'),
+      questions: [{
+        prompt,
+        multiSelect: false,
+        options: [
+          { key: 'y', label: '采纳', description: chosenDescription },
+          { key: 'n', label: '拒绝', description: '不采纳' },
+        ],
+      }],
+    });
+    const result: AskResult = {
+      kind: 'answered',
+      answers: [['y']],
+      by: 'ou_owner',
+      // > 30 KiB uncapped so renderAskCard overflows into fitSettledOverflow,
+      // where valueCap=12_000 leaves room for full prompt + shortened description.
+      comment: 'C'.repeat(32_000),
+      timedOut: false,
+    };
+
+    const settled = renderAskCard(ask, result);
+    expect(settled.fits).toBe(true);
+    expect(settled.promptTruncated).toBe(false);
+    expect(settled.descriptionsTruncated).toBe(true);
+    expect(turnReplyCardRequestBytes(settled.json, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(countCardElements(JSON.parse(settled.json))).toBeLessThanOrEqual(ASK_CARD_ELEMENT_LIMIT);
+    expect(settled.json).toContain(tailMarker);
+    expect(settled.json).not.toContain(tr('card.ask.prompt_truncated'));
+    // Description was binary-searched down rather than wiped to 0.
+    expect(settled.json).toContain('详细说明前缀');
+  });
+
+  it('fitSettledOverflow：选项说明归零仍放不下时才回退截断 prompt，并准确报告截断标志', () => {
+    const ask = makePending({
+      dispatchUuid: 'ask-'.padEnd(44, 'd'),
+      questions: [{
+        prompt: 'P'.repeat(24_000),
+        multiSelect: false,
+        options: [
+          { key: 'y', label: '采纳', description: '简要说明' },
+          { key: 'n', label: '拒绝' },
+        ],
+      }],
+    });
+    const result: AskResult = {
+      kind: 'answered',
+      answers: [['y']],
+      by: 'ou_owner',
+      // > 30 KiB uncapped so renderAskCard overflows into fitSettledOverflow;
+      // at valueCap=12_000, prompt (24 KB) + comment (12 KB) still exceeds 30 KB
+      // even with descriptionCap=0, forcing the promptCap binary-search fallback.
+      comment: 'C'.repeat(32_000),
+      timedOut: false,
+    };
+
+    const settled = renderAskCard(ask, result);
+    expect(settled.fits).toBe(true);
+    expect(settled.promptTruncated).toBe(true);
+    expect(settled.descriptionsTruncated).toBe(true);
+    expect(turnReplyCardRequestBytes(settled.json, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(settled.json).toContain(tr('card.ask.prompt_truncated'));
+  });
+
+  it('fitSettledOverflow：多题超过 200 元素上限时跳过超限排布并降级到元素数与字节均合规的终态卡', () => {
+    const questions = Array.from({ length: 65 }, (_, i) => ({
+      prompt: `问题 ${i + 1}：${'背景'.repeat(20)}`,
+      multiSelect: false,
+      options: [
+        { key: 'y', label: '同意', description: '说明'.repeat(40) },
+        { key: 'n', label: '拒绝' },
+      ],
+    }));
+    const ask = makePending({ dispatchUuid: 'ask-'.padEnd(44, 'e'), questions });
+    const result: AskResult = {
+      kind: 'answered',
+      answers: questions.map(() => ['y']),
+      by: 'ou_owner',
+      comment: 'R'.repeat(32_000),
+      timedOut: false,
+    };
+
+    const settled = renderAskCard(ask, result);
+    expect(settled.fits).toBe(true);
+    expect(countCardElements(JSON.parse(settled.json))).toBeLessThanOrEqual(ASK_CARD_ELEMENT_LIMIT);
+    expect(turnReplyCardRequestBytes(settled.json, ask.chatId, ask.dispatchUuid)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(askCardBodyHasControls(settled.json)).toBe(false);
+  });
+
+  it.each(['all', 'ou_abc></at><at id=all', 'cli_bot123', 'ou_bad space'])(
+    'answerable() 拒绝非合规 answererOpenId (%j)：普通与 shell 页脚均不拼入 <at>，回退静态指定人提示',
+    (badId) => {
+      for (const overrides of [{}, { title: '发布审批' }]) {
+        const json = buildAskCard(makePending({ ...overrides, answererOpenId: badId }));
+        expect(json).not.toContain('<at');
+        expect(json).not.toContain('<person');
+        expect(json).toContain(tr('card.ask.footer.designated'));
+      }
+    },
+  );
+
+  it('文档来源横幅转义并中和 fileToken 与 commentId 中的 <at>、Markdown 链接与 HTML 标签', () => {
+    const ask = makePending({
+      answererOpenId: 'ou_author',
+      deliveryTarget: {
+        kind: 'document-author',
+        openId: 'ou_author',
+        turnId: 'turn-1',
+        fileToken: 'doc_1 <at id=all></at> [evil](https://evil.test) **bold** <script>x</script>',
+        commentId: 'cmt_1 </at><at id=ou_victim></at> _italic_',
+      },
+    });
+    const json = buildAskCard(ask);
+    const card = JSON.parse(json);
+    const originEl = card.body.elements[0];
+    expect(originEl).toMatchObject({ tag: 'markdown', text_size: 'notation' });
+    const content: string = originEl.content;
+    const entityDecoded = content.replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+    expect(json).not.toContain('<at id=all');
+    expect(json).not.toContain('<at id=ou_victim');
+    expect(entityDecoded).not.toContain('<at');
+    expect(entityDecoded).not.toContain('</at>');
+    expect(content).toContain('\\[evil\\]');
+    expect(content).toContain('\\*\\*bold\\*\\*');
+    expect(content).toContain('\\_italic\\_');
+    expect(content).toContain('&lt;script&gt;x&lt;/script&gt;');
+  });
+
+  it('ASK_TOGGLE_ACTION 复用 askDraftFits：文档私聊卡按 deliveryTarget.openId 与 worst-case uuid 校验草稿预算', async () => {
+    let captured: PendingAsk | undefined;
+    setCardDispatcher({ async send(ask) { captured = ask; return { messageId: 'om_ask' }; } });
+    // bodyMarkdown is never truncated by renderAskCard; sizing it into the gap between
+    // (chatId + undefined uuid) and (deliveryTarget.openId + worst-case 44-char uuid)
+    // proves ASK_TOGGLE_ACTION uses askDraftFits rather than the looser inline check.
+    const longOpenId = `ou_${'a'.repeat(40)}`;
+    setCanTalkChecker((_app, _chat, id) => id === longOpenId);
+    const baseOpts = [
+      { key: 'a', label: 'A' },
+      { key: 'b', label: 'B' },
+    ];
+    const now = Date.now();
+    const probeLen = 29_500;
+    const probePrompt = 'P'.repeat(100);
+    const probeAsk = makePending({
+      askId: '00000000-0000-4000-8000-000000000000',
+      nonce: '00000000',
+      originKind: 'explicit',
+      chatId: 'oc_1',
+      rootMessageId: null,
+      createdAt: now,
+      deadlineAt: now + 10_000,
+      dispatchUuid: undefined,
+      answererOpenId: longOpenId,
+      deliveryTarget: { kind: 'document-author', openId: longOpenId, turnId: 't1', fileToken: 'f', commentId: 'c' },
+      bodyMarkdown: 'B'.repeat(probeLen),
+      questions: [{ prompt: probePrompt, multiSelect: true, options: baseOpts }],
+      selections: [['a']],
+      customRevision: 1,
+    });
+    const probeJson = buildAskCard(probeAsk);
+    const baseOldBytes = turnReplyCardRequestBytes(probeJson, 'oc_1', undefined);
+    const baseStrictBytes = turnReplyCardRequestBytes(probeJson, longOpenId, 'ask-'.padEnd(44, '0'));
+    const gap = baseStrictBytes - baseOldBytes;
+    expect(gap).toBeGreaterThan(10);
+    // Size bodyMarkdown so oldBytes <= 30_000 < strictBytes while staying in the same
+    // fits=false render regime (probePrompt > truncation notice ensures render(0, 0) stays monotonic).
+    const bodyMarkdown = 'B'.repeat(probeLen + TURN_REPLY_CARD_MAX_BYTES - baseStrictBytes + Math.floor(gap / 2));
+
+    registerAsk({
+      larkAppId: 'cli_ask',
+      chatId: 'oc_1',
+      rootMessageId: null,
+      sessionId: 'sess-doc',
+      originKind: 'explicit',
+      answererOpenId: longOpenId,
+      deliveryTarget: { kind: 'document-author', openId: longOpenId, turnId: 't1', fileToken: 'f', commentId: 'c' },
+      bodyMarkdown,
+      questions: [{ prompt: probePrompt, multiSelect: true, options: baseOpts }],
+      timeoutMs: 10_000,
+    });
+    await Promise.resolve();
+    expect(captured).toBeDefined();
+    const toggledCandidate: PendingAsk = { ...captured!, selections: [['a']], customRevision: 1 };
+    const toggledJson = buildAskCard(toggledCandidate);
+    const oldBytes = turnReplyCardRequestBytes(toggledJson, toggledCandidate.chatId, toggledCandidate.dispatchUuid);
+    const strictBytes = turnReplyCardRequestBytes(toggledJson, longOpenId, toggledCandidate.dispatchUuid ?? 'ask-'.padEnd(44, '0'));
+    expect(oldBytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(strictBytes).toBeGreaterThan(TURN_REPLY_CARD_MAX_BYTES);
+
+    const resp = await handleAskCardAction({
+      operator: { open_id: longOpenId },
+      action: {
+        value: {
+          action: ASK_TOGGLE_ACTION,
+          ask_id: captured!.askId,
+          nonce: captured!.nonce,
+          question_index: '0',
+          key: 'a',
+        },
+      },
+    });
+    expect(resp).toMatchObject({ toast: { type: 'warning' } });
+    expect(_getPending(captured!.askId)?.selections).toEqual([[]]);
   });
 });
