@@ -153,7 +153,7 @@ describe('buildAskCard', () => {
     }
   });
 
-  it.each(['ou_proposer_123', 'ou_proposer-123', '"ou_proposer-123"', "'ou_proposer-123'"])('preserves a host question mention with ID %s', (id) => {
+  it.each(['ou_proposer_123', 'ou_proposer-123', '"ou_proposer-123"', "'ou_proposer-123'"])('renders raw <at id=%s> in question prompt literally instead of activating an unverified mention', (id) => {
     const tag = `<at id=${id}></at>`;
     const ask = makePending({ questions: [{
       prompt: `${tag} choose _one_`, multiSelect: false,
@@ -161,9 +161,9 @@ describe('buildAskCard', () => {
     }] });
     const card = JSON.parse(buildAskCard(ask));
     const question = questionTexts(card).find(text => text.includes('choose'))!;
-    expect(question).toContain(tag);
+    expect(question).not.toContain(tag);
+    expect(question).toContain(`&lt;at id=${id.replace(/_/g, '\\_')}&gt;&lt;/at&gt;`);
     expect(question).toContain('\\_one\\_');
-    expect(question).not.toContain('ou\\_');
   });
 
   it('多问卡片：每问一个灰底分区、每个选项一行勾选框，整卡一个 form 一个提交', () => {

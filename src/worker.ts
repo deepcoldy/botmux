@@ -512,12 +512,14 @@ import {
 import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from './services/codex-adopt-recovery.js';
 import {
   defaultGatewayEntry,
-  ensureAtomcodeGatewayForEnv,
-  ensureEffectiveHomeGatewayEntry,
   ensureGatewayEntry,
-  ensureQoderGatewayForEnv,
   removeOwnedClaudeGateway,
+  resolveSharedHomeGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
+  syncAtomcodeGatewayForEnv,
+  syncEffectiveHomeGatewayEntry,
+  syncGatewayEntry,
+  syncQoderGatewayForEnv,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
   sessionMcpGatewayPathRegex,
@@ -681,6 +683,7 @@ import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
 import {
   PI_CREDENTIAL_ERROR_CODE,
+  PiSessionPersistenceOwnerTracker,
   adoptPiTranscriptIntoBotmuxDir,
   clearPiSessionStateFile,
   decidePiSessionRotation,
@@ -694,6 +697,7 @@ import {
   readPiSessionStateFile,
   resetPiPendingTurnState,
   type PiActiveSessionState,
+  type PiSessionPersistenceOwner,
 } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
@@ -4800,35 +4804,39 @@ async function prepareCliPluginGenerationAndGateway(
 ): Promise<SessionMcpRuntimeManifest | null> {
   if (cfg.substituteReadOnly) await refreshSubstituteReadOnlyTrustForLaunch(cfg);
   const isolatedRpcHome = forRpc && cfg.cliId === 'codex' ? prepareIsolatedCodexRpcHome(cfg) : undefined;
-  if (isolatedRpcHome && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
-    const gateway = adapter.mcpGateway;
-    const configPath = join(isolatedRpcHome, 'config.toml');
-    const report = withFileLockSync(configPath, () => ensureGatewayEntry({
-      id: adapter.id, mcpGateway: { ...gateway, configPath },
-    }));
-    if (report.warning) throw new Error('Isolated Codex RPC MCP configuration could not be initialized safely');
-  }
   if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') {
     // RPC calls this before spawnCli. Fence the surviving pane before changing
-    // its gateway/catalog, and install the config before either CLI process
-    // (app-server or TUI) has a chance to read it.
+    // its gateway/catalog; reconciliation below still finishes before either
+    // CLI process (app-server or TUI) can read the config.
     refuseUnverifiableInstanceBinding(cfg);
     if ((cfg.backendType ?? config.daemon.backendType) === 'tmux') {
       assertManagedTmuxInstanceIdentity(cfg);
-    }
-    if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
-      const gateway = adapter.mcpGateway;
-      const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
-      const report = withFileLockSync(instanceConfig, () => ensureGatewayEntry({
-        id: adapter.id, mcpGateway: { ...gateway, configPath: instanceConfig },
-      }));
-      if (report.warning) throw new Error('Codex instance MCP configuration could not be initialized safely');
     }
   }
   refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog, isolatedDataHome);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
   if ((cfg.bytedcliContainment || cfg.substituteReadOnly) && manifest) {
     assertHostRestrictedMcpRuntime(manifest, readOnlyMcpToolsForInit(cfg, readGlobalConfig()), cfg.substituteReadOnly ? undefined : cfg.protectedMcpPolicy);
+  }
+  const isolatedGatewayRequired = (manifest?.entries.length || cfg.substituteReadOnly) ? true : undefined;
+  if (isolatedRpcHome && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+    const gateway = adapter.mcpGateway;
+    const configPath = join(isolatedRpcHome, 'config.toml');
+    const report = syncGatewayEntry({
+      id: adapter.id,
+      mcpGateway: { ...gateway, configPath },
+    }, { required: isolatedGatewayRequired, lockConfig: true });
+    if (report.warning) throw new Error('Isolated Codex RPC MCP configuration could not be initialized safely');
+  }
+  if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy'
+    && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+    const gateway = adapter.mcpGateway;
+    const instanceConfig = join(cfg.cliInstanceBinding.codexHome, 'config.toml');
+    const report = syncGatewayEntry({
+      id: adapter.id,
+      mcpGateway: { ...gateway, configPath: instanceConfig },
+    }, { required: isolatedGatewayRequired, lockConfig: true });
+    if (report.warning) throw new Error('Codex instance MCP configuration could not be initialized safely');
   }
   stopSessionMcpGatewayHost();
   if (cfg.protectedHttpEgressPolicy) {
@@ -4878,10 +4886,34 @@ async function prepareCliPluginGenerationAndGateway(
       log(`[protected-egress] guard unavailable; continuing deny-only: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  const isSharedHomeManagedAdapter = Boolean(
+    adapter.mcpGateway
+    && adapter.mcpGateway.format !== 'atomcode-json'
+    && adapter.mcpGateway.format !== 'qoder-json'
+    && adapter.mcpGateway.format !== 'onlyloops-json'
+    && !isolatedRpcHome
+    && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy'),
+  );
+  // Bare PATH names stay PATH-resolved; separator-bearing relative paths are
+  // rewritten through the single wrapper resolver rather than the worker cwd.
+  const safeSharedHomeEntry = isSharedHomeManagedAdapter
+    ? resolveSharedHomeGatewayEntry(process.env)
+    : undefined;
   if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
+    // Reconcile the shared-home gateway entry when a session starts or restarts
+    // after the first MCP plugin was enabled without a daemon restart.
+    // AtomCode, Qoder and OnlyLoops pin their effective config in buildArgs.
+    if (safeSharedHomeEntry) {
+      const report = ensureGatewayEntry(adapter, safeSharedHomeEntry);
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     await startAndRecordSessionMcpGatewayHost(cfg.sessionId);
     log(`[mcp-gateway] trusted host listening for ${manifest?.entries.length ?? 0} plugin server(s)${cfg.substituteReadOnly ? ' with substitute session reads' : ''}`);
   } else {
+    if (safeSharedHomeEntry) {
+      const report = syncGatewayEntry(adapter, { entry: safeSharedHomeEntry });
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     clearMcpGatewayLaunchRecord(config.session.dataDir, cfg.sessionId);
   }
   return manifest;
@@ -10893,7 +10925,14 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       const previousNativeId = isCodebuddy
         ? cliAdapter?.resolveActiveSessionId?.(adapterInputHandle(targetBackend))
         : undefined;
-      if (isPiRawSessionSwitch) previousPiSessionId = currentPiObservedSessionId();
+      if (isPiRawSessionSwitch) {
+        previousPiSessionId = currentPiObservedSessionId();
+        if (msg.content.trim().toLowerCase() === '/new'
+          && typeof piSessionPersistenceOwners !== 'undefined'
+          && !piSessionPersistenceOwners.arm({ turnId: msg.turnId })) {
+          log('Pi raw /new turn attribution saturated; subsequent native ids stay unowned');
+        }
+      }
       const rawCommandContent = isCodebuddy
         ? cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content
         : msg.content;
@@ -10975,6 +11014,10 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         sent = false;
       }
     } catch (err: any) {
+      if (isPiRawSessionSwitch && msg.content.trim().toLowerCase() === '/new'
+        && typeof piSessionPersistenceOwners !== 'undefined') {
+        piSessionPersistenceOwners.cancel(msg.turnId);
+      }
       recoveryFailureReason = err instanceof SubmissionWriteError
         ? err.recoveryFailureReason
         : undefined;
@@ -20062,6 +20105,8 @@ type NcaTranscriptFloorEvidence = {
 };
 let ncaPendingTranscriptFloor: NcaTranscriptFloorEvidence | undefined;
 let piSessionPersistencePending: string | undefined;
+let piSessionPersistenceOwner: PiSessionPersistenceOwner | undefined;
+const piSessionPersistenceOwners = new PiSessionPersistenceOwnerTracker();
 /** Prevents re-entrant rotation checks while the outgoing path is being drained. */
 let piRotationReconciling = false;
 /** High-resolution wall receive times. State files use the same wall-clock
@@ -29665,8 +29710,10 @@ function currentPiObservedSessionId(): string | undefined {
 function flushPiSessionPersistencePending(): void {
   if (!piSessionPersistencePending) return;
   try {
-    persistCliSessionId(piSessionPersistencePending);
+    if (piSessionPersistenceOwner) persistCliSessionId(piSessionPersistencePending, piSessionPersistenceOwner);
+    else persistCliSessionId(piSessionPersistencePending);
     piSessionPersistencePending = undefined;
+    piSessionPersistenceOwner = undefined;
   } catch (err: any) {
     log(`Pi native session id publication failed; retrying next tick: ${err?.message ?? err}`);
   }
@@ -29892,6 +29939,15 @@ function maybeFollowPiSessionRotation(): void {
   }
 
   if (action.persistSessionId) {
+    const selection = typeof piSessionPersistenceOwners !== 'undefined'
+      ? piSessionPersistenceOwners.next(observed?.reason)
+      : { inheritCurrentTurn: true as const };
+    if (typeof piSessionPersistenceOwners !== 'undefined') {
+      piSessionPersistenceOwner = selection.inheritCurrentTurn ? undefined : {
+        turnId: selection.turnId,
+        dispatchAttempt: selection.dispatchAttempt,
+      };
+    }
     piSessionPersistencePending = action.persistSessionId;
   }
   flushPiSessionPersistencePending();
@@ -33169,6 +33225,8 @@ function stopCodexBridge(): void {
   piPendingSessionAttachMode = undefined;
   piPendingSessionOffset = undefined;
   piSessionPersistencePending = undefined;
+  piSessionPersistenceOwner = undefined;
+  if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
   grokBridgePidProbeLastMs = 0;
   traexBridgePidProbeLastMs = 0;
   traexFileSourceLogKey = undefined;
@@ -43482,7 +43540,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   }
 }
 
-function persistCliSessionId(cliSessionId: string, owner = {
+function persistCliSessionId(cliSessionId: string, owner: PiSessionPersistenceOwner = {
   turnId: currentBotmuxTurnId,
   dispatchAttempt: currentBotmuxDispatchAttempt,
 }): boolean {
@@ -53879,10 +53937,10 @@ async function spawnCliBody(
             : isQoder
               ? join(botHome, 'qoder', 'settings.json')
               : join(botHome, 'codex', 'config.toml');
-        const report = ensureGatewayEntry({
+        const report = syncGatewayEntry({
           id: adapter.id,
           mcpGateway: { ...adapter.mcpGateway, configPath: isolatedConfigPath },
-        });
+        }, { required: cfg.substituteReadOnly ? true : undefined });
         if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
     };
@@ -59182,12 +59240,18 @@ async function spawnCliBody(
     let antigravitySpawnStoreOptions: AntigravityAccountStoreOptions | undefined;
     if (cfg.cliId === 'antigravity' && !cfg.adoptMode && cfg.sharedServer?.transport !== 'agy-connect' && !isRemoteBackendType(effectiveBackendType)) {
       const effectiveChildEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
-      if (shouldEnsureAntigravityGatewayOnSpawn({
+      const antigravityGatewayRequired = shouldEnsureAntigravityGatewayOnSpawn({
         transport: agyTransport,
         willReattachPersistent,
         runtimeEntryCount: mcpRuntimeManifest?.entries.length,
-      })) {
-        const report = ensureEffectiveHomeGatewayEntry(cliAdapter, effectiveChildEnv.HOME);
+      });
+      // A terminal warm reattach keeps its already-read config. Otherwise
+      // reconcile both directions so removing the last plugin also removes the
+      // relocated stale entry instead of only handling positive installs.
+      if (!willReattachPersistent || agyTransport === 'acp') {
+        const report = syncEffectiveHomeGatewayEntry(cliAdapter, effectiveChildEnv.HOME, {
+          required: antigravityGatewayRequired || !!cfg.substituteReadOnly || undefined,
+        });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
       if (!willReattachPersistent) {
@@ -59214,12 +59278,12 @@ async function spawnCliBody(
         }
       }
     }
+    const runtimeGatewayRequired = (mcpRuntimeManifest?.entries.length ?? 0) > 0 || !!cfg.substituteReadOnly;
     if (
       (cfg.cliId === 'atomcode' || cfg.cliId === 'qodercli')
       && !cfg.adoptMode
       && !scratchRequested
       && !isRemoteBackendType(effectiveBackendType)
-      && (mcpRuntimeManifest?.entries.length ?? 0) > 0
     ) {
       const effectiveChildEnv: NodeJS.ProcessEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
       for (const key of spawnEnvPlan.unsetEnv ?? []) {
@@ -59232,7 +59296,9 @@ async function spawnCliBody(
         const atomcodeEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
           ? { ...effectiveChildEnv, ATOMCODE_HOME: dirname(cliAdapter.mcpGateway.configPath) }
           : effectiveChildEnv;
-        const report = ensureAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv);
+        const report = syncAtomcodeGatewayForEnv(cliAdapter, atomcodeEnv, {
+          required: runtimeGatewayRequired || undefined,
+        });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       } else {
         // On cold spawn, reuse the canonical config dir already pinned by buildArgs()
@@ -59241,9 +59307,18 @@ async function spawnCliBody(
         const qoderEnv = !willReattachPersistent && cliAdapter.mcpGateway?.configPath
           ? { ...effectiveChildEnv, QODER_CONFIG_DIR: dirname(cliAdapter.mcpGateway.configPath) }
           : effectiveChildEnv;
-        const report = ensureQoderGatewayForEnv(cliAdapter, qoderEnv);
+        const report = syncQoderGatewayForEnv(cliAdapter, qoderEnv, {
+          required: runtimeGatewayRequired || undefined,
+        });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
+    }
+    if (cfg.cliId === 'onlyloops' && !cfg.adoptMode && !scratchRequested && !isRemoteBackendType(effectiveBackendType)) {
+      // buildArgs has pinned the same file it passed to the runner, including an explicit --mcp-config.
+      const report = syncGatewayEntry(cliAdapter, {
+        required: runtimeGatewayRequired, entry: resolveSharedHomeGatewayEntry(),
+      });
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
     }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,
@@ -59510,6 +59585,8 @@ async function spawnCliBody(
   piPendingSessionAttachMode = undefined;
   piPendingSessionOffset = undefined;
   piSessionPersistencePending = undefined;
+  piSessionPersistenceOwner = undefined;
+  if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
   if (cfg.cliId === 'pi' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)) {
     // A later sandbox migration may need the previous directory even when
     // the preceding generation used a plain PTY.

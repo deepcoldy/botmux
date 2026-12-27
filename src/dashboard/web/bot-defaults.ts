@@ -192,7 +192,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.groupP2p', 'botDefaults.groupRegular', 'botDefaults.groupMention', 'botDefaults.sgTag',
       'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.sgTagAuthPasteLabel',
-      'botDefaults.sgTagName', 'botDefaults.sgClosedTagName',
+      'botDefaults.sgTagName', 'botDefaults.sgClosedTagName', 'botDefaults.piDmResetToggle',
     ],
   },
   // 管家：和「群负责人」同属「谁来接待 / 跟进」一类开关，紧挨着会话模式那一格放。
@@ -310,6 +310,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
+    'botDefaults.triggerUserAuthAllowTalkPrincipal',
     'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
     'botDefaults.larkBotDocumentDeliveryToggle',
@@ -813,6 +814,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
     delegateOnMention?: boolean;
     /** One command can run as another speaker of a multi-person turn. Absent = off. */
     allowSpeakerSwitch?: boolean;
+    /** Talk-only chat members may be the no-sender session principal. Absent = off. */
+    allowTalkPrincipal?: boolean;
     gitHost?: string;
     gitCommitIdentity?: boolean;
     gitTokenExchangeUrl?: string;
@@ -963,6 +966,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   summaryMemory?: boolean;
   summaryMemoryPath?: string;
   p2pMode?: string;
+  /** Pi 连续私聊受控 /new 重置（默认关，仅 pi + chat 模式生效）。 */
+  piDmReset?: boolean;
   /** 最终回复投递方式的**生效值**（显式配置，否则按 CLI 缺省）。'transcript' = daemon
    *  从 CLI 转写自动取最终回复，模型不再被要求 botmux send；'send' = 模型自己 botmux send。 */
   topicUnavailablePolicy?: 'legacy' | 'stop';
@@ -1143,6 +1148,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
       || bot.chatManagerSharedTopic || bot.docSubscribeDefaultMode === 'all'
+      || bot.piDmReset === true
       || (bot.regularGroupReplyMode != null && bot.regularGroupReplyMode !== 'chat-topic')
       || (bot.regularGroupMentionMode != null && bot.regularGroupMentionMode !== 'always')],
     ['steward', fields(bot.steward)],

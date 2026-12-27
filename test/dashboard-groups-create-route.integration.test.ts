@@ -97,6 +97,7 @@ async function stopChild(child: ChildProcess | undefined): Promise<void> {
 describe('dashboard real HTTP route · POST /api/groups/create', () => {
   let rootDir = '';
   let kickoffSentinel: Server | undefined;
+  let disconnectedCreator: Server | undefined;
   let creatorIpc: IpcServerHandle | undefined;
   let dashboardChild: ChildProcess | undefined;
 
@@ -105,6 +106,8 @@ describe('dashboard real HTTP route · POST /api/groups/create', () => {
     dashboardChild = undefined;
     await closeServer(kickoffSentinel);
     kickoffSentinel = undefined;
+    await closeServer(disconnectedCreator);
+    disconnectedCreator = undefined;
     if (creatorIpc) {
       await creatorIpc.close();
       creatorIpc = undefined;
@@ -195,10 +198,14 @@ describe('dashboard real HTTP route · POST /api/groups/create', () => {
 
     creatorIpc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 
-    // Reserve an unused closed port to verify 502 group_create_proxy_failed when creator daemon dies.
-    const deadServer = createServer();
-    const deadPort = await listen(deadServer);
-    await closeServer(deadServer);
+    // Keep the port bound through the request. Otherwise another listener can
+    // claim it during dashboard startup and return an unrelated HTTP response.
+    let failedCreateAttempts = 0;
+    disconnectedCreator = createServer(req => {
+      if (req.method === 'POST' && req.url === '/api/groups/create') failedCreateAttempts++;
+      req.socket.destroy();
+    });
+    const deadPort = await listen(disconnectedCreator);
 
     const now = Date.now();
     const writeDescriptor = (larkAppId: string, ipcPort: number, resolvedAllowedUsers: string[]) => {
@@ -312,12 +319,13 @@ describe('dashboard real HTTP route · POST /api/groups/create', () => {
       shareLinkError: 'link_denied (code: 99991672)',
     });
 
-    // 4. Dead creator daemon returns clean 502 { ok: false, error: 'group_create_proxy_failed' } instead of 500.
+    // 4. The creator disconnects before responding. The dashboard must return a clean 502.
     const deadRes = await requestLoopback(`http://127.0.0.1:${dashPort}/api/groups/create`, {
       method: 'POST',
       headers: authHeaders,
       body: JSON.stringify({ larkAppIds: [deadBot] }),
     });
+    expect(failedCreateAttempts).toBe(1);
     expect(deadRes.status).toBe(502);
     expect(JSON.parse(deadRes.text)).toEqual({ ok: false, error: 'group_create_proxy_failed' });
 

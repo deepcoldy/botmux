@@ -469,6 +469,64 @@ describe('agent authorization in a group chat', () => {
     expect(await (await post('auth-status', { requestId: body.requestId })).json()).toEqual({ ok: true, status: 'ready' });
   });
 
+  it('passes the originating chat, message anchors and requested scopes to the admin escalation', async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(Object.assign(new Error('out of range'), { code: 230013 }));
+    const notifyAdmins = vi.fn(async () => true);
+    const factory = vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({ botName: 'Test bot', notifyAdmins });
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+    const response = await post('auth-request', { scopes: ['im:chat:read', 'im:resource'] });
+    expect(response.status).toBe(200);
+    expect(factory).toHaveBeenCalledTimes(1);
+    const [appId, openId, isCurrent, context] = factory.mock.calls[0]!;
+    expect(appId).toBe('cli_test');
+    expect(openId).toBe('ou_sender');
+    expect(typeof isCurrent).toBe('function');
+    expect(context).toMatchObject({
+      chatId: 'oc_test',
+      chatType: 'group',
+      messageId: 'om_turn',
+      rootMessageId: 'om_root',
+      reason: 'auth_request',
+      provider: 'lark-cli',
+      scopes: ['im:chat:read', 'im:resource'],
+    });
+    expect(notifyAdmins).not.toHaveBeenCalled(); // ephemeral card delivered in-group
+  });
+
+  it('attributes the admin escalation to the selected BOTMUX_AS speaker turn', async () => {
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], allowSpeakerSwitch: true },
+    } } as any);
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_other', turnId: 'om_other' },
+      { openId: 'ou_sender', turnId: 'om_turn' },
+    ];
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(
+      Object.assign(new Error('out of range'), { code: 230013 }),
+    );
+    const factory = vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({
+      botName: 'Test bot', notifyAdmins: vi.fn(async () => true),
+    });
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+    vi.mocked(identities.getIdentity).mockImplementation((_appId: string, openId: string) => (
+      openId === 'ou_other'
+        ? { openId, type: 'user' as const, source: 'sender' as const, updatedAt: 0 }
+        : undefined
+    ));
+    const response = await post('auth-request', {
+      as: 'ou_other', scopes: ['im:chat:read'],
+    });
+    expect(response.status).toBe(200);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(factory.mock.calls[0]?.[1]).toBe('ou_other');
+    expect(factory.mock.calls[0]?.[3]).toMatchObject({
+      messageId: 'om_other',
+      chatId: 'oc_test',
+      reason: 'auth_request',
+    });
+  });
+
   it('DMs the link to the requester and never returns it to the agent', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
@@ -2134,6 +2192,29 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(body.message).not.toContain(t('provider_auth.meego_auto_continue'));
     expect(dm.mock.calls[0][2]).toContain(t('auth_link.meego_footer'));
     expect(meegoAuthorizationContinuation.loginCompleted('ou_other', undefined)).toBe(0);
+  });
+
+  it('attributes provider-auth admin escalation to the selected speaker turn', async () => {
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['bytedcli'], allowSpeakerSwitch: true },
+    } } as any);
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_other' },
+    ];
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(
+      Object.assign(new Error('out of range'), { code: 230013 }),
+    );
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+    const factory = vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({
+      botName: 'Test bot', notifyAdmins: vi.fn(async () => true),
+    });
+    const response = await ask({ as: 'ou_other' });
+    expect(response.status).toBe(200);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(factory.mock.calls[0]?.[1]).toBe('ou_other');
+    expect(factory.mock.calls[0]?.[3]).toMatchObject({ messageId: 'om_other' });
   });
 
   it('an undeliverable link or a ready login arms no continuation', async () => {

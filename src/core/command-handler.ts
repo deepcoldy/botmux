@@ -72,7 +72,7 @@ import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
 import { sessionLarkToolBound } from './lark-tool-binding.js';
 import { authLinkButtonCard, deliverAuthLink } from './auth-link-delivery.js';
-import { outOfRangeEscalation } from './auth-link-escalation.js';
+import { outOfRangeEscalation, type OutOfRangeContext } from './auth-link-escalation.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { readGlobalConfig, repoPickerScanOptions, isWorkflowFeatureEnabled } from '../global-config.js';
@@ -2154,6 +2154,8 @@ async function deliverLocalOAuthCard(input: {
   successDetail?: string;
   privateCommand?: string;
   isCurrent: () => boolean;
+  /** Source chat/message/reason metadata for the out-of-range admin notice. */
+  adminContext?: OutOfRangeContext;
   replyText: (text: string) => Promise<unknown>;
   replyCard: (card: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
 }): Promise<void> {
@@ -2182,7 +2184,14 @@ async function deliverLocalOAuthCard(input: {
     ...(input.chatId ? { chatId: input.chatId } : {}),
     replyText: input.replyText,
     replyCard: input.replyCard,
-    outOfRange: () => outOfRangeEscalation(cfg.larkAppId, openId),
+    outOfRange: () => outOfRangeEscalation(cfg.larkAppId, openId, input.isCurrent, {
+      ...(input.chatId ? { chatId: input.chatId } : {}),
+      ...(input.chatType ? { chatType: input.chatType } : {}),
+      ...(input.requested.length ? { scopes: input.requested } : {}),
+      provider: 'lark-cli',
+      reason: 'login',
+      ...input.adminContext,
+    }),
     isCurrent: input.isCurrent,
     ...(input.privateCommand ? { privateCommand: input.privateCommand } : {}),
     recovery: {
@@ -7376,10 +7385,18 @@ export async function handleCommand(
         // group member opening someone else's link would authorize as THEMSELVES.
         const loginChatId = ds?.chatId ?? message.chatId;
         const loginChatType = ds?.chatType ?? message.chatType;
+        const loginSourceContext: OutOfRangeContext = {
+          ...(loginChatId ? { chatId: loginChatId } : {}),
+          ...(loginChatType ? { chatType: loginChatType } : {}),
+          messageId: message.messageId,
+          rootMessageId: message.rootId || rootId,
+          ...(message.threadId ? { threadId: message.threadId } : {}),
+          reason: 'login',
+        };
         const authLinkReply = (
           text: string,
           privateCommand = '/login',
-          options: { card?: string; isCurrent?: () => boolean } = {},
+          options: { card?: string; isCurrent?: () => boolean; context?: OutOfRangeContext } = {},
         ) => deliverAuthLink({
           privateChat: loginChatType === 'p2p',
           openId: isUsableOpenId(loginOpenId) ? loginOpenId : undefined,
@@ -7392,7 +7409,10 @@ export async function handleCommand(
             sendDirectCard: (openId, card) => sendUserMessage(botCfg2.larkAppId, openId, card, 'interactive'),
           } : {}),
           ...(loginChatId ? { sendEphemeral: (openId: string, card: string) => sendEphemeralCard(botCfg2.larkAppId, loginChatId, openId, card) } : {}),
-          outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, loginOpenId),
+          outOfRange: () => outOfRangeEscalation(
+            botCfg2.larkAppId, loginOpenId, options.isCurrent,
+            { ...loginSourceContext, ...options.context },
+          ),
           locale: loc,
           privateCommand,
           ...(options.isCurrent ? { isCurrent: options.isCurrent } : {}),
@@ -7420,6 +7440,7 @@ export async function handleCommand(
             ...(loginChatId ? { chatId: loginChatId } : {}),
             ...(loginChatType ? { chatType: loginChatType } : {}),
             isCurrent: () => loginSourceStillCurrent('lark-user'),
+            adminContext: loginSourceContext,
             replyText: content => sessionReply(rootId, content),
             replyCard: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
           });
@@ -7515,7 +7536,9 @@ export async function handleCommand(
               buttonText: t('auth_link.action_button', undefined, loc),
               footer,
             });
-            await authLinkReply(text, meegoLoginCommand(tenant), { card, isCurrent: meegoCurrent });
+            await authLinkReply(text, meegoLoginCommand(tenant), {
+              card, isCurrent: meegoCurrent, context: { provider: 'meego', reason: 'provider_auth' },
+            });
           } else {
             await sessionReply(rootId, login.state === 'ready'
               ? t('cmd.login.meego_ready', undefined, loc)
@@ -7589,6 +7612,7 @@ export async function handleCommand(
               });
               await authLinkReply(text, wantsBytedcli ? '/login bytedcli' : '/login', {
                 card, isCurrent: platformLoginCurrent,
+                context: { provider: wantsBytedcli ? 'bytedcli' : 'lark-cli' },
               });
             }
           }
@@ -7709,6 +7733,7 @@ export async function handleCommand(
             });
             await authLinkReply(text, '/login lark', {
               card, isCurrent: () => loginSourceStillCurrent('lark-user'),
+              context: { provider: 'lark-cli' },
             });
           } else {
             await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
@@ -7805,6 +7830,7 @@ export async function handleCommand(
           });
           await authLinkReply(text, '/login bytedcli', {
             card, isCurrent: () => loginSourceStillCurrent('bytecloud'),
+            context: { provider: 'bytedcli', reason: 'provider_auth' },
           });
           break;
         }
@@ -7869,6 +7895,16 @@ export async function handleCommand(
         const docAuthorizationCurrent = () => credentialRouteStillCurrent(
           subCfg.larkAppId, 'lark-user', docGoverned, docSource,
         );
+        const docSourceContext: OutOfRangeContext = {
+          ...(docChatId ? { chatId: docChatId } : {}),
+          ...(docChatType ? { chatType: docChatType } : {}),
+          messageId: message.messageId,
+          rootMessageId: message.rootId || rootId,
+          ...(message.threadId ? { threadId: message.threadId } : {}),
+          reason: 'subscribe_doc',
+          provider: 'lark-cli',
+          scopes: DOC_COMMENT_OAUTH_SCOPES,
+        };
         const replyDocLogin = async () => {
           const authorization = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
           const openId = message.senderId;
@@ -7881,7 +7917,9 @@ export async function handleCommand(
               text: loginPromptLines(authorization.authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
               replyInPlace: content => sessionReply(rootId, content),
               sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
-              outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
+              outOfRange: () => outOfRangeEscalation(
+                subCfg.larkAppId, message.senderId, docAuthorizationCurrent, docSourceContext,
+              ),
               locale: loc,
               privateCommand: '/subscribe-lark-doc',
               isCurrent: docAuthorizationCurrent,
@@ -7903,6 +7941,7 @@ export async function handleCommand(
             ...(docChatId ? { chatId: docChatId } : {}),
             ...(docChatType ? { chatType: docChatType } : {}),
             isCurrent: docAuthorizationCurrent,
+            adminContext: docSourceContext,
             replyText: content => sessionReply(rootId, content),
             replyCard: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
           });

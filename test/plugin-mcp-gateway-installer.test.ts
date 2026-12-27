@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { resolveBotmuxWrapperBinDir } from '../src/core/botmux-wrapper.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createRelayAdapter } from '../src/adapters/cli/relay.js';
 import { createSeedAdapter } from '../src/adapters/cli/seed.js';
@@ -19,8 +20,13 @@ import {
   ensureEffectiveHomeGatewayEntry,
   ensureAntigravityGatewayForAcpTurn,
   ensureGatewayEntry,
+  hasRegisteredPluginMcpServers,
   inspectGatewayEntry,
+  removeGatewayEntry,
+  resolveSharedHomeGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
+  syncEffectiveHomeGatewayEntry,
+  syncGatewayEntry,
 } from '../src/core/plugins/mcp/gateway-installer.js';
 import {
   MCP_GATEWAY_FORWARDED_ENV_KEYS,
@@ -522,6 +528,34 @@ describe('plugin MCP Gateway installer', () => {
     expect(ensureEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('unchanged');
   });
 
+  it('syncs a relocated Antigravity HOME in both directions after the last MCP plugin changes', () => {
+    const terminal = createAntigravityAdapter('/bin/agy');
+    const perBotHome = join(home, 'bots', 'bot-a-home');
+    const relocatedConfig = join(perBotHome, '.gemini', 'config', 'mcp_config.json');
+    expect(syncEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('absent');
+    expect(existsSync(relocatedConfig)).toBe(false);
+    expect(existsSync(dirname(relocatedConfig))).toBe(false);
+
+    expect(ensureEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('installed');
+    expect(syncEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('removed');
+    expect(JSON.parse(readFileSync(relocatedConfig, 'utf8')).mcpServers.botmux).toBeUndefined();
+
+    const registryPath = join(home, '.botmux', 'plugins-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        demo: {
+          id: 'demo', packageName: '@botmux-ai/plugin-demo', version: '0.1.0',
+          manifest: { schemaVersion: 1, id: 'demo' },
+          contributions: { mcp: { name: 'demo', transport: 'stdio', privateRef: 'private/mcp.json' } },
+        },
+      },
+    }));
+    expect(syncEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('installed');
+    expect(JSON.parse(readFileSync(relocatedConfig, 'utf8')).mcpServers.botmux.command).toBe(process.env.BOTMUX_BIN_PATH);
+  });
+
   it('uses the literal absolute HOME including trailing whitespace for relocated config', () => {
     const terminal = createAntigravityAdapter('/bin/agy');
     const literalHome = `${join(home, 'bots', 'bot-a-home')}  `;
@@ -892,6 +926,270 @@ describe('plugin MCP Gateway installer', () => {
     expect(badEnsure).toMatchObject({ state: 'adapter-required', warning: 'invalid_cli_mcp_json_config' });
     expect(badInspect.warning).not.toContain('SUPER_SECRET');
     expect(badEnsure.warning).not.toContain('SUPER_SECRET');
+  });
+
+  it('detects registered MCP plugins and fails open on corrupt registry', () => {
+    // No registry file -> no MCP plugins registered
+    expect(hasRegisteredPluginMcpServers()).toBe(false);
+
+    const registryPath = join(home, '.botmux', 'plugins-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+
+    // Skill-only plugin (no contributions.mcp) -> false
+    writeFileSync(registryPath, JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        'skill-only': {
+          id: 'skill-only',
+          packageName: '@botmux-ai/plugin-skill-only',
+          version: '0.1.0',
+          source: { type: 'local', spec: '.' },
+          manifest: { schemaVersion: 1, id: 'skill-only' },
+          contributions: { skills: [{ name: 's1', path: 'skills/s1' }] },
+          installedAt: '2026-07-12T00:00:00.000Z',
+          updatedAt: '2026-07-12T00:00:00.000Z',
+        },
+      },
+    }));
+    expect(hasRegisteredPluginMcpServers()).toBe(false);
+
+    // Plugin with valid public contributions.mcp -> true
+    writeFileSync(registryPath, JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        'with-mcp': {
+          id: 'with-mcp',
+          packageName: '@botmux-ai/plugin-with-mcp',
+          version: '0.1.0',
+          source: { type: 'local', spec: '.' },
+          manifest: { schemaVersion: 1, id: 'with-mcp' },
+          contributions: {
+            mcp: { name: 'with-mcp', transport: 'stdio', privateRef: 'private/mcp.json' },
+          },
+          installedAt: '2026-07-12T00:00:00.000Z',
+          updatedAt: '2026-07-12T00:00:00.000Z',
+        },
+      },
+    }));
+    expect(hasRegisteredPluginMcpServers()).toBe(true);
+
+    // Corrupt registry -> fail-open (true) so existing gateways are not stripped
+    writeFileSync(registryPath, '{not valid json');
+    expect(hasRegisteredPluginMcpServers()).toBe(true);
+  });
+
+  it('syncGatewayEntry skips/removes Codex gateway when no MCP plugins exist, preserves user-owned botmux, and installs when one is registered', () => {
+    const path = join(home, '.codex', 'config.toml');
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+
+    // Unsupported adapter short-circuits immediately
+    expect(syncGatewayEntry({ id: 'opencode', mcpGateway: undefined }).state).toBe('adapter-required');
+
+    // No MCP plugins and no config file -> absent, does not create file
+    expect(syncGatewayEntry(adapter).state).toBe('absent');
+    expect(existsSync(path)).toBe(false);
+
+    // Handwritten user [mcp_servers.botmux] without Botmux markers/args must NOT be deleted
+    mkdirSync(dirname(path), { recursive: true });
+    const handwritten = '[mcp_servers.botmux]\ncommand = "/usr/local/bin/my-custom-tool"\nargs = ["--serve"]\n';
+    writeFileSync(path, handwritten);
+    expect(syncGatewayEntry(adapter).state).toBe('absent');
+    expect(readFileSync(path, 'utf8')).toBe(handwritten);
+
+    // Seed a config containing user server + stale Botmux gateway (even if markers were stripped by TraeX/CoCo)
+    writeFileSync(path, [
+      '[mcp_servers.keep]',
+      'command = "keep"',
+      '',
+      '[mcp_servers.botmux]',
+      `command = ${JSON.stringify(join(home, '.botmux', 'bin', 'botmux'))}`,
+      'args = ["mcp", "serve"]',
+      '',
+    ].join('\n'));
+
+    // With no MCP plugins, syncGatewayEntry removes the Botmux gateway but preserves user servers
+    expect(syncGatewayEntry(adapter).state).toBe('removed');
+    const afterRemove = readFileSync(path, 'utf8');
+    expect(afterRemove).toContain('[mcp_servers.keep]');
+    expect(afterRemove).not.toContain('[mcp_servers.botmux]');
+    expect(afterRemove).not.toContain('botmux mcp gateway');
+    expect(syncGatewayEntry(adapter).state).toBe('absent');
+
+    // Register a valid MCP plugin -> syncGatewayEntry installs the gateway back
+    const registryPath = join(home, '.botmux', 'plugins-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        demo: {
+          id: 'demo',
+          packageName: '@botmux-ai/plugin-demo',
+          version: '0.1.0',
+          source: { type: 'local', spec: '.' },
+          manifest: { schemaVersion: 1, id: 'demo' },
+          contributions: { mcp: { name: 'demo', transport: 'stdio', privateRef: 'private/mcp.json' } },
+          installedAt: '2026-07-12T00:00:00.000Z',
+          updatedAt: '2026-07-12T00:00:00.000Z',
+        },
+      },
+    }));
+    expect(syncGatewayEntry(adapter).state).toBe('installed');
+    expect(readFileSync(path, 'utf8')).toContain('[mcp_servers.botmux]');
+    expect(readFileSync(path, 'utf8')).toContain('[mcp_servers.keep]');
+  });
+
+  it('only treats exact botmux executables or the gateway socket env_vars as owned Codex entries', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+
+    // Botmux-like substrings in a user executable are not ownership evidence.
+    for (const command of ['/usr/local/bin/notbotmux', '/usr/local/bin/botmux-lite', 'botmux2']) {
+      writeFileSync(path, [
+        '[mcp_servers.botmux]',
+        `command = ${JSON.stringify(command)}`,
+        'args = ["mcp", "serve"]',
+        '',
+        '[mcp_servers.keep]',
+        'command = "keep"',
+        '',
+      ].join('\n'));
+      expect(syncGatewayEntry(adapter).state, command).toBe('absent');
+      const text = readFileSync(path, 'utf8');
+      expect(text, command).toContain(`command = ${JSON.stringify(command)}`);
+      expect(text).toContain('[mcp_servers.keep]');
+    }
+
+    // The botmux-forwarded socket variable is Botmux-specific evidence even if
+    // the executable name was replaced by a user path.
+    writeFileSync(path, [
+      '[mcp_servers.botmux]',
+      'command = "/usr/local/bin/notbotmux"',
+      'args = ["mcp", "serve"]',
+      'env_vars = ["BOTMUX_MCP_GATEWAY_SOCKET"]',
+      '',
+    ].join('\n'));
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    expect(readFileSync(path, 'utf8')).not.toContain('[mcp_servers.botmux]');
+  });
+
+  it('resolveSharedHomeGatewayEntry keeps bare PATH commands and rewrites relative paths via the resolver', () => {
+    const baseEnv = {
+      ...process.env,
+      HOME: home,
+      BOTMUX_WRAPPER_BIN: '',
+      BOTMUX_CORE_ONLY: '',
+    } as NodeJS.ProcessEnv;
+
+    // Bare command names are PATH-resolved by the CLI; never rewrite them to a
+    // wrapper path that may not exist (issue: BOTMUX_BIN_PATH=botmux ENOENT).
+    expect(resolveSharedHomeGatewayEntry({ ...baseEnv, BOTMUX_BIN_PATH: 'botmux' }).command).toBe('botmux');
+
+    // Absolute paths are preserved as-is.
+    const absolute = join(home, 'custom', 'botmux');
+    expect(resolveSharedHomeGatewayEntry({ ...baseEnv, BOTMUX_BIN_PATH: absolute }).command).toBe(absolute);
+
+    // Separator-bearing relative paths must not be resolved against the worker
+    // cwd; they point at the single wrapper resolver directory.
+    const relative = resolveSharedHomeGatewayEntry({ ...baseEnv, BOTMUX_BIN_PATH: join('dist', 'cli.js') });
+    const expectedDir = resolveBotmuxWrapperBinDir(baseEnv);
+    expect(isAbsolute(relative.command)).toBe(true);
+    expect(relative.command).toBe(join(expectedDir, 'botmux'));
+    expect(relative.args).toEqual(['mcp', 'serve']);
+  });
+
+  it('removeGatewayEntry removes Botmux-owned JSON entries and preserves user servers across JSON formats', () => {
+    const cases: Array<{ id: string; format: 'claude-json' | 'antigravity-json' | 'qoder-json' | 'onlyloops-json'; file: string }> = [
+      { id: 'claude-code', format: 'claude-json', file: join(home, '.claude.json') },
+      { id: 'antigravity', format: 'antigravity-json', file: join(home, '.gemini', 'antigravity', 'mcp_config.json') },
+      { id: 'qoder', format: 'qoder-json', file: join(home, '.qoder', 'settings.json') },
+      { id: 'onlyloops', format: 'onlyloops-json', file: join(home, '.onlyloops', 'mcp.json') },
+    ];
+
+    for (const c of cases) {
+      const adapter = { id: c.id, mcpGateway: { format: c.format, configPath: c.file } };
+
+      // Missing file -> absent without creating anything
+      expect(removeGatewayEntry(adapter).state).toBe('absent');
+      expect(existsSync(c.file)).toBe(false);
+
+      // User-owned server named `botmux` (no BOTMUX_MCP_GATEWAY_OWNER) must NOT be removed
+      mkdirSync(dirname(c.file), { recursive: true });
+      const userOwned = JSON.stringify({
+        mcpServers: {
+          botmux: { command: '/usr/local/bin/my-custom-botmux', args: [] },
+          keep: { command: 'keep' },
+        },
+      }, null, 2);
+      writeFileSync(c.file, userOwned);
+      expect(removeGatewayEntry(adapter).state).toBe('absent');
+      expect(readFileSync(c.file, 'utf8')).toBe(userOwned);
+
+      // Botmux-owned gateway entry -> removed while preserving `keep`
+      expect(ensureGatewayEntry(adapter).state).toBe('installed');
+      expect(inspectGatewayEntry(adapter).state).toBe('configured');
+      expect(removeGatewayEntry(adapter).state).toBe('removed');
+      expect(inspectGatewayEntry(adapter).state).toBe('absent');
+      const parsed = JSON.parse(readFileSync(c.file, 'utf8')) as { mcpServers: Record<string, unknown> };
+      expect(parsed.mcpServers.botmux).toBeUndefined();
+      expect(parsed.mcpServers.keep).toEqual({ command: 'keep' });
+      expect(removeGatewayEntry(adapter).state).toBe('absent');
+    }
+
+    // AtomCode commits require Linux procfs directory-fd anchoring
+    const atomcodeFile = join(home, '.atomcode', 'mcp.json');
+    const atomcodeAdapter = { id: 'atomcode', mcpGateway: { format: 'atomcode-json' as const, configPath: atomcodeFile } };
+    expect(removeGatewayEntry(atomcodeAdapter).state).toBe('absent');
+    if (process.platform === 'linux') {
+      expect(ensureGatewayEntry(atomcodeAdapter).state).toBe('installed');
+      expect(removeGatewayEntry(atomcodeAdapter).state).toBe('removed');
+      expect(removeGatewayEntry(atomcodeAdapter).state).toBe('absent');
+    }
+  });
+
+  it('keeps session-flag Claude adapters out of global JSON state during sync and removal (#5916)', () => {
+    const statePath = join(home, '.claude.json');
+    const adapter = {
+      id: 'claude-code',
+      mcpGateway: { format: 'claude-json' as const, delivery: 'session-flag' as const, configPath: statePath },
+    };
+
+    // Never creates or removes the global state file, whether or not an MCP
+    // plugin is registered; managed sessions inject the gateway via --mcp-config.
+    expect(syncGatewayEntry(adapter).state).toBe('configured');
+    expect(syncGatewayEntry(adapter, { required: true }).state).toBe('configured');
+    expect(removeGatewayEntry(adapter).state).toBe('configured');
+    expect(inspectGatewayEntry(adapter).state).toBe('configured');
+    expect(existsSync(statePath)).toBe(false);
+
+    mkdirSync(dirname(statePath), { recursive: true });
+    const existing = JSON.stringify({ mcpServers: { keep: { command: 'keep' } }, theme: 'dark' }, null, 2);
+    writeFileSync(statePath, existing);
+    expect(syncGatewayEntry(adapter).state).toBe('configured');
+    expect(removeGatewayEntry(adapter).state).toBe('configured');
+    expect(readFileSync(statePath, 'utf8')).toBe(existing);
+  });
+
+  // 源码结构护栏(K1)：编译态入口把 `mcp serve` 直连叶子模块以跳过 cli.js 整张模块图；
+  // 行为用例在直连臂被禁用时会经 cli.ts 回退得到相同结果，只能核对入口分支位于回退之前并保留 Riff 排除条件。
+  it('standalone-entry routes `botmux mcp serve` directly to the leaf gateway ahead of cli.js, excluding Riff host tools', () => {
+    const entrySrc = readFileSync(join(process.cwd(), 'src', 'standalone-entry.ts'), 'utf8');
+    const armMatch = entrySrc.match(/\} else if \(\s*process\.argv\[2\] === 'mcp'[\s\S]*?\) \{/);
+    expect(armMatch, 'standalone-entry must declare a direct mcp serve else-if arm').not.toBeNull();
+    const armHeader = armMatch![0];
+    expect(armHeader).toContain("process.argv[3] === 'serve'");
+    expect(armHeader).toContain('process.argv.length === 4');
+    expect(armHeader).toContain("process.env.BOTMUX_RIFF_HOST_TOOLS !== '1'");
+
+    const armAt = armMatch!.index!;
+    const armEndRel = entrySrc.slice(armAt + armHeader.length).search(/\n\}\s*else\b/);
+    const armBody = entrySrc.slice(armAt, armEndRel === -1 ? entrySrc.length : armAt + armHeader.length + armEndRel);
+    expect(armBody).toContain("import('./core/data-dir.js')");
+    expect(armBody).toContain('resolveBotmuxDataDir()');
+    expect(armBody).toContain("import('./core/plugins/mcp/gateway.js')");
+    expect(armBody).toContain('runMcpGateway()');
+    expect(armBody).not.toContain('./cli.js');
+    expect(entrySrc.indexOf("await import('./cli.js')")).toBeGreaterThan(armAt);
   });
 
 });

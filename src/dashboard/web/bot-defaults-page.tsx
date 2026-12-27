@@ -9961,6 +9961,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   ];
   const delegateOnMention = policy?.delegateOnMention !== false;
   const allowSpeakerSwitch = policy?.allowSpeakerSwitch === true;
+  const allowTalkPrincipal = policy?.allowTalkPrincipal === true;
   const gitCommitIdentity = policy?.gitCommitIdentity === true;
   const allowBotActorOwner = policy?.allowBotActorOwner === true;
   const [busy, setBusy] = useState(false);
@@ -10129,7 +10130,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     if (!applied) setPolicyRefresh(value => value + 1);
   }
 
-  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
+  function policyWith(next: { capabilities?: typeof capabilities; credentialSource?: typeof credentialSource; delegateOnMention?: boolean; allowSpeakerSwitch?: boolean; allowTalkPrincipal?: boolean; gitCommitIdentity?: boolean; allowBotActorOwner?: boolean; bytecloudExecution?: typeof execution }) {
     const { legacyCapabilities: _legacy, ...preserved } = policy ?? {};
     return {
       ...preserved,
@@ -10139,6 +10140,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       credentialSource: next.credentialSource ?? credentialSource,
       delegateOnMention: next.delegateOnMention ?? delegateOnMention,
       allowSpeakerSwitch: next.allowSpeakerSwitch ?? allowSpeakerSwitch,
+      allowTalkPrincipal: next.allowTalkPrincipal ?? allowTalkPrincipal,
       gitCommitIdentity: next.gitCommitIdentity ?? gitCommitIdentity,
       allowBotActorOwner: next.allowBotActorOwner ?? allowBotActorOwner,
       ...(legacyScope && !next.capabilities ? { legacyCapabilities: true } : {}),
@@ -10490,6 +10492,14 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
             <p className="bd-section-note" data-action="trigger-user-auth-speaker-switch-xpi-note">{tr('botDefaults.triggerUserAuthAllowSpeakerSwitchXpi')}</p>
           ) : null}
           <ToggleRow
+            checked={allowTalkPrincipal}
+            disabled={busy}
+            dataAction="toggle-trigger-user-auth-allow-talk-principal"
+            title={tr('botDefaults.triggerUserAuthAllowTalkPrincipal')}
+            help={tr('botDefaults.triggerUserAuthAllowTalkPrincipalHelp')}
+            onChange={checked => saveWith({ allowTalkPrincipal: checked })}
+          />
+          <ToggleRow
             checked={gitCommitIdentity}
             disabled={busy}
             dataAction="toggle-trigger-user-auth-git-commit-identity"
@@ -10686,6 +10696,43 @@ function AutoAvoidApprovalSection(props: { bot: BotDefaultsRow; patchBot: PatchB
         <StatusSpan status={status} attr={{ 'data-auto-avoid-approval-status': '' }} />
       </div>
     </section>
+  );
+}
+
+/** Pi 连续私聊受控 /new 重置：仅 pi + 连续单聊（p2pMode=chat）下有意义。 */
+function PiDmResetSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const { bot, patchBot } = props;
+  const enabled = bot.piDmReset === true;
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+
+  async function save(next: boolean): Promise<void> {
+    const previous = enabled;
+    patchBot(bot.larkAppId, { piDmReset: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/pi-dm-reset`, {
+        enabled: next,
+      }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.piDmResetSaved'),
+      rollback: () => patchBot(bot.larkAppId, { piDmReset: previous }),
+    });
+  }
+
+  return (
+    <div className="bd-mode-group" data-pi-dm-reset>
+      <ToggleRow
+        checked={enabled}
+        disabled={busy}
+        dataAction="toggle-pi-dm-reset"
+        title={tr('botDefaults.piDmResetToggle')}
+        help={tr('botDefaults.piDmResetHelp')}
+        onChange={checked => void save(checked)}
+      />
+      <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-pi-dm-reset-status': '' }} /></div>
+    </div>
   );
 }
 
@@ -14265,6 +14312,10 @@ function SessionModeSection(props: {
           </>
         ) : null}
       </ModeOptionGroup>
+
+      {props.bot.cliId === 'pi' && p2p === 'chat' ? (
+        <PiDmResetSection bot={props.bot} patchBot={props.patchBot} />
+      ) : null}
 
       <ModeOptionGroup
         dataInput="regularGroupMode"

@@ -12,16 +12,6 @@
  */
 import { t, type Locale } from '../i18n/index.js';
 
-/** Per-bot auto-start preferences, resolved from BotConfig. */
-export interface AutoStartPrefs {
-  /** 场景①: auto-start when the bot is added to a new chat. */
-  autoStartOnGroupJoin: boolean;
-  /** 场景①: optional first-turn prompt. Blank uses the built-in join task. */
-  autoStartOnGroupJoinPrompt: string;
-  /** 场景②: auto-start on every new topic in a topic group (no @ required). */
-  autoStartOnNewTopic: boolean;
-}
-
 /**
  * 场景②: should a non-@mention message auto-start a session?
  *

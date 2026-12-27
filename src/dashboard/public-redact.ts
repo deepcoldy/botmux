@@ -174,7 +174,7 @@ export function redactSchedulesForPublic(schedules: unknown[]): unknown[] {
   });
 }
 
-const PRIVATE_SESSION_FIELDS = new Set([
+export const PRIVATE_SESSION_FIELDS = new Set([
   'workspace',
   'gitBranch',
   'riffAccessUrl',
@@ -221,7 +221,7 @@ const PRIVATE_SESSION_FIELDS = new Set([
  *  Everything else in PRIVATE_SESSION_FIELDS is display data (branch, preview
  *  descriptor + message previews, runtime label, TODO counts) that an
  *  authenticated Workbench viewer is entitled to. */
-const WORKBENCH_PRIVATE_SESSION_FIELDS = new Set(['riffAccessUrl']);
+export const WORKBENCH_PRIVATE_SESSION_FIELDS = new Set(['riffAccessUrl']);
 
 /** Who is receiving the session board.
  *  - `management` — the local Dashboard owner cookie: full row, no projection.
@@ -245,7 +245,7 @@ export function sessionBoardAudienceFor(identity: {
   return identity.workbenchIdentity ? 'workbench' : 'anonymous';
 }
 
-type SessionFieldFilter = (key: string) => boolean;
+export type SessionFieldFilter = (key: string) => boolean;
 
 /** Anonymous rule: named blacklist PLUS a `preview*` prefix sweep, so a future
  *  preview-prefixed field is private by default (fail-closed). */
@@ -256,7 +256,7 @@ const isPrivateForWorkbench: SessionFieldFilter = key =>
   WORKBENCH_PRIVATE_SESSION_FIELDS.has(key);
 
 /** `null` = no projection at all (the local management cookie). */
-function sessionFieldFilterFor(audience: SessionBoardAudience): SessionFieldFilter | null {
+export function sessionFieldFilterFor(audience: SessionBoardAudience): SessionFieldFilter | null {
   if (audience === 'management') return null;
   return audience === 'workbench' ? isPrivateForWorkbench : isPrivateForAnonymous;
 }

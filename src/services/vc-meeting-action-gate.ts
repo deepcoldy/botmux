@@ -1173,8 +1173,3 @@ export async function resolveVcMeetingManagedActionApproval(
     ...(opts.errorCode ? { errorCode: opts.errorCode } : {}),
   }, now));
 }
-
-/** Useful to callers deciding whether an existing result is final for display. */
-export function isVcMeetingManagedActionTerminal(record: VcMeetingActionRecord): boolean {
-  return isVcMeetingActionTerminal(record.status);
-}

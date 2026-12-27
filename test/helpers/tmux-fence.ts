@@ -1,10 +1,12 @@
 import * as nodeFs from 'node:fs';
 import * as nodeChildProcess from 'node:child_process';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import {
   reapRegisteredTestProcesses,
   SANDBOX_SCRIPT_LOG_BASENAME,
   TMUX_SERVER_LOG_BASENAME,
+  TMUX_WRITER_LOCK_BASENAME,
+  tmuxClosingStateDir,
 } from '../../scripts/test-process-reaper.mjs';
 
 export { TMUX_SERVER_LOG_BASENAME } from '../../scripts/test-process-reaper.mjs';
@@ -100,6 +102,12 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** Canonical absolute dir of the registry log so the shim never loops on `.`. */
+function registryDirForLog(serverLog: string): string {
+  const dir = dirname(serverLog);
+  try { return realpathSync(dir); } catch { return resolve(dir); }
+}
+
 function resolveRealTmux(pathValue: string | undefined, skipDir?: string): string | null {
   for (const dir of (pathValue ?? '').split(delimiter)) {
     if (!dir || dir === skipDir) continue;
@@ -175,7 +183,62 @@ set -f
 REAL=${shellSingleQuote(realTmux)}
 DENY_LOG=${shellSingleQuote(denyLog)}
 SERVER_LOG=${shellSingleQuote(serverLog)}
+REGISTRY_DIR=${shellSingleQuote(registryDirForLog(serverLog))}
+WRITER_LOCK_BASENAME=${shellSingleQuote(TMUX_WRITER_LOCK_BASENAME)}
+CLOSING_STATE_DIR=${shellSingleQuote(tmuxClosingStateDir())}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
+# Capture BOTH self and parent before any utility runs. dash/execv callers keep
+# the original mask in self. A bash child can clear some bits at startup while
+# its waiting parent retains the complete mask, so bash uses that exact parent
+# snapshot rather than combining two processes' potentially different masks.
+self_sigblk=''
+parent_sigblk=''
+if [ -r /proc/self/status ]; then
+  while read -r key value; do
+    case "$key" in SigBlk:*) self_sigblk=$value; break ;; esac
+  done < /proc/self/status
+fi
+if [ -r "/proc/$PPID/status" ]; then
+  while read -r key value; do
+    case "$key" in SigBlk:*) parent_sigblk=$value; break ;; esac
+  done < "/proc/$PPID/status"
+fi
+caller_sigblk=$self_sigblk
+runtime_shell=''
+if [ -r /proc/$$/exe ]; then
+  runtime_shell=$(readlink /proc/$$/exe 2>/dev/null)
+fi
+if [ -z "$runtime_shell" ] && [ "$self_sigblk" != "$parent_sigblk" ]; then
+  echo 'botmux test tmux fence: cannot identify runtime shell for mask recovery' >&2
+  exit 1
+fi
+if [ "\${runtime_shell##*/}" = bash ] && [ -n "$parent_sigblk" ]; then
+  caller_sigblk=$parent_sigblk
+fi
+if [ -e /proc/self/status ] && [ -z "$self_sigblk" ] && [ -z "$parent_sigblk" ]; then
+  echo 'botmux test tmux fence: cannot read caller signal mask' >&2
+  exit 1
+fi
+exec_real() {
+  [ -n "$caller_sigblk" ] || exec "$REAL" "$@"
+  current_sigblk=''
+  if [ -r /proc/self/status ]; then
+    while read -r key value; do
+      case "$key" in SigBlk:*) current_sigblk=$value; break ;; esac
+    done < /proc/self/status
+  fi
+  [ "$current_sigblk" != "$caller_sigblk" ] || exec "$REAL" "$@"
+  # exec the interpreter so REAL keeps the monitored PID and its own exit
+  # status/signal after the interpreter restores the exact selected mask.
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo 'botmux test tmux fence: python3 is required to restore the caller signal mask' >&2
+    exit 1
+  fi
+  exec python3 -c 'import os, signal, sys
+mask = int(sys.argv[1], 16)
+signal.pthread_sigmask(signal.SIG_SETMASK, {n for n in range(1, 65) if mask & (1 << (n - 1))})
+os.execv(sys.argv[2], sys.argv[2:])' "$caller_sigblk" "$REAL" "$@"
+}
 # Per-namespace fixtures must not register namespace-local pids in the host
 # reaper's log. Honour the override ONLY with the explicit namespace marker;
 # an ambient custom path in a same-namespace process keeps the legacy behavior.
@@ -202,7 +265,7 @@ for a in "$@"; do
     c=\${rest%"\${rest#?}"}
     rest=\${rest#?}
     case "$c" in
-      V) exec "$REAL" "$@" ;;
+      V) exec_real "$@" ;;
       c|f|L|S|T)
         if [ -n "$rest" ]; then
           case "$c" in L) label=$rest ;; S) socket=$rest ;; esac
@@ -235,7 +298,7 @@ if [ -z "$socket" ]; then
 fi
 register_server() {
   [ -n "$SERVER_LOG" ] || return 1
-  pid=$("$REAL" -S "$socket" display-message -p '#{pid}' 2>/dev/null)
+  pid=$(exec_real -S "$socket" display-message -p '#{pid}' 2>/dev/null)
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   started=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null | awk '{$1=$1;print}')
   comm=$(LC_ALL=C ps -p "$pid" -o comm= 2>/dev/null | awk '{$1=$1;print}')
@@ -248,9 +311,177 @@ record_server_intent() {
   # a custom registry is NOT enough — same-namespace reaper tests rely on it.
   [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" != 1 ] || return 0
   # Synchronous before exec: no background writer can lose a scheduling race.
-  # $$ stays the real client's pid across exec: while it lives, the server it
-  # starts may still be on its way.
-  printf 'pending\t%s\t%s\n' "$socket" "$$" >> "$SERVER_LOG" 2>/dev/null || true
+  # $$ stays the real client's pid across exec. A monitor appends done only after
+  # this exact start token exits (or becomes a zombie), including SIGKILL exits.
+  printf 'pending\t%s\t%s\t%s\n' "$socket" "$$" "$1" >> "$SERVER_LOG" 2>/dev/null || true
+}
+client_start_token() {
+  [ -r "/proc/$1/stat" ] || return 1
+  IFS= read -r stat < "/proc/$1/stat" || return 1
+  rest=\${stat##*)}
+  set -- $rest
+  [ "$#" -ge 20 ] || return 1
+  shift 19
+  printf '%s' "$1"
+}
+# dash/bash can clear the shell's blocked SIGCHLD while waiting for a
+# foreground external utility. Keep every utility in a subshell (or command
+# substitution) so the shell that finally execs REAL retains the caller's mask.
+# Never add foreground rm/mkdir/rmdir/sleep calls to this generated script.
+monitor_client() {
+  client_pid=$1
+  client_start=$2
+  intent_token=$3
+  while :; do
+    if [ -n "$client_start" ]; then
+      [ -e "/proc/$client_pid/stat" ] || break
+      if ! IFS= read -r stat < "/proc/$client_pid/stat"; then
+        [ -e "/proc/$client_pid/stat" ] || break
+        exit 1
+      fi
+      rest=\${stat##*)}
+      set -- $rest
+      [ "$#" -ge 20 ] || exit 1
+      state=$1
+      shift 19
+      [ "$1" = "$client_start" ] || break
+      [ "$state" = "Z" ] && break
+    else
+      kill -0 "$client_pid" 2>/dev/null || break
+    fi
+    (sleep 0.05)
+  done
+  # Never mkdir here: teardown may already have removed an otherwise-settled
+  # root. Failure to append leaves the intent unterminated and thus fail-closed.
+  printf 'done\t%s\t%s\t%s\n' "$socket" "$client_pid" "$intent_token" >> "$SERVER_LOG" 2>/dev/null || true
+}
+start_monitored_client() {
+  # Explicit PID-namespace fixtures suppress every registry write, including
+  # the completion record the monitor would append.
+  [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" = 1 ] && exec_real "$@"
+  intent_file=$(mktemp "\${TMPDIR:-/tmp}/bmxt-intent.XXXXXX") || exit 1
+  (rm -f "$intent_file")
+  intent_token=\${intent_file##*/}
+  # Closing protocol shared with the reaper/cleanup. One registry-wide mutex
+  # serializes the marker check and pending append with cleanup. A registry
+  # closing marker (outer root sweep) or this socket's durable marker
+  # (targeted cleanup) rejects a late start without exec'ing the real server.
+  registry_dir="$REGISTRY_DIR"
+  writer_lock="$registry_dir/$WRITER_LOCK_BASENAME"
+  # SHA-256 hex identical to Node's createHash; bounded filenames and
+  # collision-free across ASCII/non-ASCII. Fail closed (non-zero, no output) if
+  # neither tool produces a valid 64-char lowercase hex digest, so a broken
+  # hash tool can never degrade into an empty key and bypass the marker.
+  hash_stdin() {
+    h=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      h=$(sha256sum); rc=$?
+      # Check the tool's own exit status, not cut (whose pipe status masks
+      # a hashing failure and could leave a valid-looking empty key).
+      [ "$rc" -ne 0 ] && return 1
+      h=\${h%%[[:space:]]*}
+    elif command -v shasum >/dev/null 2>&1; then
+      h=$(shasum -a 256); rc=$?
+      [ "$rc" -ne 0 ] && return 1
+      h=\${h%%[[:space:]]*}
+    fi
+    case "$h" in
+      ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    [ "\${#h}" -eq 64 ] || return 1
+    printf '%s' "$h"
+  }
+  hash_or_exit() {
+    "$@" || {
+      echo "botmux test tmux fence: cannot compute closing key; refusing tmux start" >&2
+      exit 1
+    }
+  }
+  registry_key=$(printf '%s' "$registry_dir" | hash_or_exit hash_stdin)
+  registry_closing="$CLOSING_STATE_DIR/$registry_key.closing"
+  registry_reject="$CLOSING_STATE_DIR/$registry_key.rejected"
+  socket_key=$(printf '%s\\0%s' "$registry_dir" "$socket" | hash_or_exit hash_stdin)
+  socket_closing="$CLOSING_STATE_DIR/s-$socket_key.closing"
+  socket_reject="$socket_closing.rejected"
+  reject_late_writer() {
+    reject_log=$1
+    reason=\${2:-closing}
+    (mkdir -p "$(dirname "$reject_log")" 2>/dev/null) || true
+    printf 'rejected\t%s\t%s\t%s\n' "$socket" "$$" "$reason" >> "$reject_log" 2>/dev/null || true
+    echo "botmux test tmux fence: cleanup closed socket $socket; refusing a late tmux start" >&2
+    exit 1
+  }
+  # A nested registry created after the parent sweep inherits the parent's
+  # external tombstone: walk every ancestor dir and use its closing key. The
+  # first match is the nearest closed registry boundary.
+  resolve_registry_closing() {
+    d="$registry_dir"
+    while [ -n "$d" ]; do
+      # Canonicalize an existing component (symlink TMPDIR -> session tmp);
+      # a not-yet-created nested suffix keeps its lexical path. The sweep
+      # tombstones the realpath parent, which this walk reaches next.
+      if [ -d "$d" ]; then
+        c=$(cd "$d" 2>/dev/null && pwd -P) || c="$d"
+      else
+        c="$d"
+      fi
+      k=$(printf '%s' "$c" | hash_stdin) || exit 1
+      if [ -d "$CLOSING_STATE_DIR/$k.closing" ]; then
+        registry_closing="$CLOSING_STATE_DIR/$k.closing"
+        registry_reject="$CLOSING_STATE_DIR/$k.rejected"
+        return 0
+      fi
+      [ "$d" = "/" ] && break
+      d=$(dirname "$d")
+    done
+    return 1
+  }
+  # Ownership-gated EXIT cleanup: every error path while the lock is held
+  # (hash failure, closing rejection) must release it; otherwise a stale lock
+  # blocks all later starts/reaps. exec replaces the shell after the normal
+  # release, so the trap does not fire there.
+  lock_held=0
+  cleanup_writer_lock() {
+    if [ "$lock_held" = 1 ]; then
+      (rmdir "$writer_lock" 2>/dev/null) || true
+    fi
+  }
+  trap cleanup_writer_lock EXIT
+  lock_waited=0
+  while ! (mkdir "$writer_lock" 2>/dev/null); do
+    if resolve_registry_closing; then
+      reject_late_writer "$registry_reject" registry-closing
+    fi
+    [ -d "$socket_closing" ] && reject_late_writer "$socket_reject" socket-closing
+    (sleep 0.05)
+    lock_waited=$((lock_waited + 1))
+    [ "$lock_waited" -ge 200 ] && reject_late_writer "$registry_reject" lock-timeout
+  done
+  lock_held=1
+  if resolve_registry_closing; then
+    reject_late_writer "$registry_reject" registry-closing
+  fi
+  if [ -d "$socket_closing" ]; then
+    reject_late_writer "$socket_reject" socket-closing
+  fi
+  client_start=$(client_start_token "$$" 2>/dev/null) || client_start=''
+  record_server_intent "$intent_token"
+  (rmdir "$writer_lock" 2>/dev/null) || true
+  lock_held=0
+  monitor_client "$$" "$client_start" "$intent_token" &
+  exec_real "$@"
+}
+# tmux accepts unambiguous unique abbreviations (new-s, new-se, start-s, ...).
+# Prefix-match the start commands so a closing gate cannot be bypassed by an
+# abbreviation that the exact-name case used to miss.
+is_start_command() {
+  c=$1
+  case "$c" in
+    new-session|new|start-server|start) return 0 ;;
+  esac
+  case "new-session" in "$c"*) return 0 ;; esac
+  case "start-server" in "$c"*) return 0 ;; esac
+  return 1
 }
 case "$socket" in */*) dir=\${socket%/*} ;; *) dir=. ;; esac
 rdir=$(cd "$dir" 2>/dev/null && pwd -P) || rdir=$dir
@@ -266,18 +497,16 @@ for host in $HOST_DIRS; do
   fi
 done
 IFS=$old_ifs
-case "$command" in
-  new-session|new|start-server|start)
-    # exec preserves the real client's PID, timeout and signal semantics. Linux
-    # teardown resolves this intent through /proc/net/unix + the server fd.
-    record_server_intent
-    exec "$REAL" "$@" ;;
-  kill-server)
-    # Capture the pid BEFORE a failing cleanup can delete the socket directory.
-    register_server
-    exec "$REAL" "$@" ;;
-esac
-exec "$REAL" "$@"
+if is_start_command "$command"; then
+  # exec preserves the real client's PID, timeout, signals and exit status;
+  # the monitor supplies the terminal record needed by the cleanup protocol.
+  start_monitored_client "$@"
+elif [ "$command" = kill-server ]; then
+  # Capture the pid BEFORE a failing cleanup can delete the socket directory.
+  register_server
+  exec_real "$@"
+fi
+exec_real "$@"
 `;
 }
 
@@ -384,7 +613,15 @@ export function teardownTmuxFence(fence: TmuxFence): void {
   // not-running probes instead of failing a fully-passing file (issue #6134).
   const reaped = reapRegisteredTestProcesses(fence.root, { tmux: realTmux ?? null, env: process.env });
   for (const ref of reaped.tmuxFailed) {
-    console.warn(`[test cleanup] tmux server pid ${ref.pid} is still alive for ${ref.socket}`);
+    console.warn(`[test cleanup] tmux server pid ${ref.pid} identity=${ref.identity} socket=${ref.socket} is still alive`);
+  }
+  if (reaped.tmuxFailed.length > 0) {
+    console.warn(`[test cleanup] unresolved tmux failures: ${JSON.stringify(reaped.tmuxFailed)}`);
+  }
+  // A closing rejection means the late writer never started a server; record
+  // it for diagnostics but do not fail the file or keep the root for it.
+  for (const writer of reaped.rejectedWriters ?? []) {
+    console.warn(`[test cleanup] rejected late tmux writer (no server left) for ${writer.socket}: ${writer.evidence}`);
   }
   if (reaped.sandboxFailed.length > 0) {
     console.warn(`[test cleanup] sandbox process(es) still alive: ${reaped.sandboxFailed.join(', ')}`);

@@ -250,11 +250,6 @@ function readQueuePosition(dataDir: string, chatId: string, targetAppId: string,
   return idx < 0 ? 0 : idx + 1;
 }
 
-/** 命令豁免白名单是否放行某 classifySlash 决策（供测试与调用方复用）。 */
-export function gateCommandExempt(decision: SlashRouteDecision | undefined): boolean {
-  return collabCommandExempt(decision);
-}
-
 /**
  * daemon 接入辅助：返回一个「是否阻塞」决策 + 供回执用的消息。
  *

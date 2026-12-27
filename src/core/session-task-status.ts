@@ -51,8 +51,6 @@ export type SessionTaskStatus =
 
 export type SessionTaskKind = SessionTaskStatus['kind'];
 
-export const SESSION_TASK_KINDS: readonly SessionTaskKind[] = ['needs_you', 'working', 'delivered', 'unfinished', 'idle', 'closed'];
-
 /** 推导所需的会话事实，字段与 dashboard SessionRow 同名。 */
 export interface SessionTaskFacts {
   status?: unknown;

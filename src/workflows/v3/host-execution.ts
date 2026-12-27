@@ -29,7 +29,6 @@ export const V3_HOST_INPUT_SCHEMA_VERSION = 1 as const;
 /** P0 gates render the complete redacted payload inline. Refuse larger inputs
  * before gate dispatch rather than asking a human to approve truncated bytes. */
 export const V3_MAX_APPROVABLE_HOST_INPUT_BYTES = 8_000;
-const SHA256_RE = /^[0-9a-f]{64}$/;
 const INPUT_HASH_RE = /^sha256:[0-9a-f]{64}$/;
 
 export interface V3PreparedHostInput {
@@ -547,10 +546,4 @@ function sha256(value: Buffer): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function validateHostInputRefShape(ref: { path: string; sha256: string; bytes: number }): void {
-  if (!ref.path || isAbsolute(ref.path) || ref.path.includes('\0')) throw new Error('invalid v3 host inputRef.path');
-  if (!SHA256_RE.test(ref.sha256)) throw new Error('invalid v3 host inputRef.sha256');
-  if (!Number.isSafeInteger(ref.bytes) || ref.bytes < 0) throw new Error('invalid v3 host inputRef.bytes');
 }

@@ -17920,7 +17920,11 @@ async function cmdSend(
       }
     } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
-    const { replyToDocComment, chunkCommentText, removeCommentReaction } = await import('./im/lark/doc-comment.js');
+    const { replyToDocComment, chunkCommentText, addCommentReactionChecked, removeCommentReaction } = await import('./im/lark/doc-comment.js');
+    const {
+      planDocCommentCompletionReaction,
+      resolveDocCommentReactionConfigForApp,
+    } = await import('./core/doc-comment-reaction.js');
     const appId = exactDocSession.larkAppId!;
     try {
       // @ 落点：--mention-back → 回 @ 原评论人；--mention <open_id[:name]> → @ 指定人；
@@ -17985,21 +17989,31 @@ async function cmdSend(
             }
             return { messageId: docMessageId, replayed: false, sentAtMs };
           })();
-      // 清理 "Typing" reaction（bot 已回复完毕）。未知分块会在上方 fail closed，
-      // 不会误删指示器并把一份可能不完整的回复伪装成完成。
-      // Pre-upgrade targets may have only replyId: the old add API projected a
-      // successful empty response to reactionId=undefined. Any pending target
-      // with a replyId predates typed tracking and therefore owns Typing.
-      const reactionType = exactDocTarget.reactionType
-        ?? (exactDocTarget.replyId ? 'Typing' : undefined);
-      if (reactionType && exactDocTarget.replyId) {
-        await removeCommentReaction(appId,
-          { fileToken: exactDocTarget.fileToken, fileType: exactDocTarget.fileType },
-          exactDocTarget.commentId, exactDocTarget.replyId, reactionType,
-          {
-            beforeProviderEffect: fenceIsolatedOriginBeforeEffect,
-            identity: exactDocTarget.reactionIdentity,
-          });
+      // 清理「已收到」reaction 并按 IM 表情配置贴回「已完成」reaction（默认 DONE）。
+      // 未知分块会在上方 fail closed，不会误切换指示器并把一份可能不完整的回复伪装成完成。
+      // 终态完成表情使用 tenantOnly，避免回退 user 身份以用户自己的名义永久挂表情。
+      if (exactDocTarget.replyId) {
+        const reactionConfig = resolveDocCommentReactionConfigForApp(appId);
+        const reactionPlan = planDocCommentCompletionReaction(exactDocTarget, reactionConfig);
+        const docFile = { fileToken: exactDocTarget.fileToken, fileType: exactDocTarget.fileType };
+        if (reactionPlan.removeType) {
+          await removeCommentReaction(appId,
+            docFile,
+            exactDocTarget.commentId, exactDocTarget.replyId, reactionPlan.removeType,
+            {
+              beforeProviderEffect: fenceIsolatedOriginBeforeEffect,
+              identity: exactDocTarget.reactionIdentity,
+            });
+        }
+        if (reactionPlan.addDoneType) {
+          await addCommentReactionChecked(appId,
+            docFile,
+            exactDocTarget.commentId, exactDocTarget.replyId, reactionPlan.addDoneType,
+            {
+              tenantOnly: true,
+              beforeProviderEffect: fenceIsolatedOriginBeforeEffect,
+            });
+        }
       }
       // 写 bridge send marker → 抑制 worker 的 final_output 兜底（否则会再补一条评论）。
       const recordDocBridgeMarker = (final?: LedgerFinalRecord) => {
