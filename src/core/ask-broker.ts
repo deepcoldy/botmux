@@ -91,6 +91,13 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
   /** Runtime-only fence captured by the daemon for hook permission cards.
    *  Restored dormant cards deliberately have no such live execution proof. */
   permissionOriginIsCurrent?: () => boolean;
+  /** True when a hook permission ask was restored from disk without a live
+   *  execution fence; survives dormant=false reattach unless a fresh live
+   *  fence is supplied. */
+  restoredWithoutPermissionFence?: boolean;
+  /** Single-flight guard preventing overlapping sendCardForAsk loops for the
+   *  same ask (e.g. rapid disconnect/reconnect storms). */
+  cardDispatchInFlight?: boolean;
   /** Durable handoff: a terminal result that arrived while dormant, held until
    *  the reconnecting hook claims it. */
   answeredResult?: AskResult;
@@ -361,7 +368,9 @@ function permissionOriginChanged(ask: InternalPending): boolean {
 }
 
 function restoredPermissionWithoutFence(ask: InternalPending): boolean {
-  return isHookPermissionAsk(ask) && ask.dormant === true && !ask.permissionOriginIsCurrent;
+  return isHookPermissionAsk(ask)
+    && !ask.permissionOriginIsCurrent
+    && (ask.restoredWithoutPermissionFence === true || ask.dormant === true);
 }
 
 /** Card-side preflight for the one permission answer that writes persistent
@@ -385,14 +394,29 @@ function invalidateChangedPermissionOrigin(ask: InternalPending | undefined): vo
   settlePermissionOriginChanged(ask);
 }
 
+function reconcilePendingAskLiveness(ask: InternalPending | undefined): void {
+  invalidateClosedExplicitAsk(ask);
+  expireAskAtDeadline(ask);
+  invalidateChangedPermissionOrigin(ask);
+}
+
+function rejectRestoredAllowAlways(
+  ask: InternalPending,
+  answers: ReadonlyArray<ReadonlyArray<string>>,
+): boolean {
+  if (!restoredPermissionWithoutFence(ask) || !answers[0]?.includes(PERMISSION_ALLOW_ALWAYS_KEY)) {
+    return false;
+  }
+  settlePermissionOriginChanged(ask);
+  return true;
+}
+
 function gateAskDecision(
   ask: InternalPending | undefined,
   input: { nonce?: string; by: string },
   authority: AnswerAuthority,
 ): Exclude<AskClickOutcome, 'accepted' | 'toggled' | 'needs_empty_confirm'> | 'ready' {
-  invalidateClosedExplicitAsk(ask);
-  expireAskAtDeadline(ask);
-  invalidateChangedPermissionOrigin(ask);
+  reconcilePendingAskLiveness(ask);
   const gate = gateHumanDecisionAttempt({
     exists: !!ask,
     nonceMatches: !!ask && (input.nonce === undefined || ask.nonce === input.nonce),
@@ -488,6 +512,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
   // match before joining/replaying/re-attaching.
   const existing = findByKey(askKey);
   if (existing) {
+    reconcilePendingAskLiveness(existing);
     if (sameIdentity(existing, input)) {
       // active (still awaiting a click): add another waiter → both callers get the
       // one result; no second ask, no second card.
@@ -503,7 +528,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       }
       // dormant (restored after restart): re-attach (handoff or fresh waiter).
       if (existing.dormant) {
-        return reattachByRequest(existing, signal, input.cardRootMessageId);
+        return reattachByRequest(existing, signal, input.cardRootMessageId, input.permissionOriginIsCurrent);
       }
     } else if (sameInvocationFromAnotherExecution(existing, input)) {
       // The same native gateway invocation re-asked under a different execution
@@ -629,12 +654,13 @@ function attachWaiter(
  *  every caller-independent field, not just the (already-scoped) key. Guards
  *  against a stale/crafted requestId landing on a mismatched ask (codex P1-3). */
 function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
+  const normalizedInput = { ...input, originKind: input.originKind ?? 'hook' };
   return (
     ask.larkAppId === input.larkAppId &&
     ask.sessionId === input.sessionId &&
     ask.chatId === input.chatId &&
     ask.rootMessageId === input.rootMessageId &&
-    ask.originKind === (input.originKind ?? 'hook') &&
+    ask.originKind === normalizedInput.originKind &&
     (ask.timeoutMs === 0) === (input.timeoutMs === 0) &&
     ask.literalPrompt === input.literalPrompt &&
     ask.answererOpenId === input.answererOpenId &&
@@ -643,7 +669,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     JSON.stringify(pickAskCardShell(ask)) === JSON.stringify(pickAskCardShell(input)) &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
-    isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
+    isHookPermissionAsk(ask) === isHookPermissionAsk(normalizedInput) &&
     questionsShape(ask.questions) === questionsShape(input.questions)
   );
 }
@@ -696,69 +722,75 @@ const CARD_DISPATCH_BACKOFF_CAP_MS = 4_000;
  *  (deterministic 4xx / withdrawn) — or a plain untyped throw (fail closed) —
  *  invalidates immediately. */
 function sendCardForAsk(ask: InternalPending): void {
+  if (ask.cardDispatchInFlight || ask.cardMessageId) return;
+  ask.cardDispatchInFlight = true;
   void (async () => {
-    for (let attempt = 1; attempt <= CARD_DISPATCH_MAX_ATTEMPTS; attempt++) {
-      // Bail if the ask settled out from under us (timeout / invalidate / a click
-      // on a restored dormant card) — nothing left to dispatch.
-      const live = pending.get(ask.askId);
-      if (!live || live.settled) return;
-      try {
-        // The displayed deadline is a best estimate made immediately before
-        // dispatch. Correctness does not depend on it: the broker clock below
-        // starts only after the Lark API confirms delivery.
-        if (live.timeoutMs !== 0 && live.timeoutStartsAfterDelivery && live.timeoutStartedAt === undefined) {
-          live.deadlineAt = Date.now() + live.timeoutMs;
-        }
-        const { messageId } = await dispatcher!.send(snapshot(ask), () => pending.get(ask.askId) === live && !live.settled);
-        const cur = pending.get(ask.askId);
-        if (cur) {
-          cur.cardMessageId = messageId;
-          cur.cardDeliveredAt ??= Date.now();
-          // The caller can disconnect while send is in flight. The earlier
-          // standalone-card notification had no messageId to patch; update it
-          // now. Reply-card settlement does not need that id and is idempotent.
-          if (cur.settled && cur.terminalResult) {
-            notifyOnSettle(cur, cur.terminalResult);
+    try {
+      for (let attempt = 1; attempt <= CARD_DISPATCH_MAX_ATTEMPTS; attempt++) {
+        // Bail if the ask settled out from under us (timeout / invalidate / a click
+        // on a restored dormant card) — nothing left to dispatch.
+        const live = pending.get(ask.askId);
+        if (!live || live.settled) return;
+        try {
+          // The displayed deadline is a best estimate made immediately before
+          // dispatch. Correctness does not depend on it: the broker clock below
+          // starts only after the Lark API confirms delivery.
+          if (live.timeoutMs !== 0 && live.timeoutStartsAfterDelivery && live.timeoutStartedAt === undefined) {
+            live.deadlineAt = Date.now() + live.timeoutMs;
+          }
+          const { messageId } = await dispatcher!.send(snapshot(ask), () => pending.get(ask.askId) === live && !live.settled);
+          const cur = pending.get(ask.askId);
+          if (cur) {
+            cur.cardMessageId = messageId;
+            cur.cardDeliveredAt ??= Date.now();
+            // The caller can disconnect while send is in flight. The earlier
+            // standalone-card notification had no messageId to patch; update it
+            // now. Reply-card settlement does not need that id and is idempotent.
+            if (cur.settled && cur.terminalResult) {
+              notifyOnSettle(cur, cur.terminalResult);
+              return;
+            }
+            if (cur.timeoutStartsAfterDelivery && cur.timeoutStartedAt === undefined) {
+              armAskTimeout(cur, cur.timeoutMs, Date.now());
+            }
+            if (cur.resumable) persistFromInternal(cur);
+          }
+          return; // sent (or server-deduped to the original) — done
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (err instanceof AskDispatchError && err.releasedBySettle) {
+            // The dispatcher released this send because the ask settled; nothing
+            // is waiting on this card, so it is not a delivery failure.
+            logger.debug(`ask-broker: ${ask.askId} card dispatch released after the ask settled: ${msg}`);
             return;
           }
-          if (cur.timeoutStartsAfterDelivery && cur.timeoutStartedAt === undefined) {
-            armAskTimeout(cur, cur.timeoutMs, Date.now());
+          const retryable = err instanceof AskDispatchError && err.retryable;
+          if (retryable && attempt < CARD_DISPATCH_MAX_ATTEMPTS) {
+            const backoff = Math.min(CARD_DISPATCH_BACKOFF_MS * attempt, CARD_DISPATCH_BACKOFF_CAP_MS);
+            logger.warn?.(
+              `ask-broker: ${ask.askId} card dispatch attempt ${attempt} failed (transient): ${msg} — retrying in ${backoff}ms`,
+            );
+            await sleep(backoff);
+            continue;
           }
-          if (cur.resumable) persistFromInternal(cur);
-        }
-        return; // sent (or server-deduped to the original) — done
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (err instanceof AskDispatchError && err.releasedBySettle) {
-          // The dispatcher released this send because the ask settled; nothing
-          // is waiting on this card, so it is not a delivery failure.
-          logger.debug(`ask-broker: ${ask.askId} card dispatch released after the ask settled: ${msg}`);
+          // Deterministic failure, exhausted retries, or an untyped throw (fail
+          // closed): invalidate so the blocked CLI unblocks instead of hanging.
+          logger.warn?.(
+            `ask-broker: ${ask.askId} card dispatch failed (${retryable ? 'transient, retries exhausted' : 'not retryable'}): ${msg}`,
+          );
+          const dispatchCode = err instanceof AskDispatchError && err.code === 'click_only_card_not_interactive'
+            ? 'click_only_card_not_interactive'
+            : 'card_delivery_failed';
+          settle(ask.askId, {
+            kind: 'invalidated', reason: `card dispatch failed: ${msg}`,
+            failureCode: dispatchCode,
+            selected: null, by: null, comment: null, timedOut: false,
+          });
           return;
         }
-        const retryable = err instanceof AskDispatchError && err.retryable;
-        if (retryable && attempt < CARD_DISPATCH_MAX_ATTEMPTS) {
-          const backoff = Math.min(CARD_DISPATCH_BACKOFF_MS * attempt, CARD_DISPATCH_BACKOFF_CAP_MS);
-          logger.warn?.(
-            `ask-broker: ${ask.askId} card dispatch attempt ${attempt} failed (transient): ${msg} — retrying in ${backoff}ms`,
-          );
-          await sleep(backoff);
-          continue;
-        }
-        // Deterministic failure, exhausted retries, or an untyped throw (fail
-        // closed): invalidate so the blocked CLI unblocks instead of hanging.
-        logger.warn?.(
-          `ask-broker: ${ask.askId} card dispatch failed (${retryable ? 'transient, retries exhausted' : 'not retryable'}): ${msg}`,
-        );
-        const dispatchCode = err instanceof AskDispatchError && err.code === 'click_only_card_not_interactive'
-          ? 'click_only_card_not_interactive'
-          : 'card_delivery_failed';
-        settle(ask.askId, {
-          kind: 'invalidated', reason: `card dispatch failed: ${msg}`,
-          failureCode: dispatchCode,
-          selected: null, by: null, comment: null, timedOut: false,
-        });
-        return;
       }
+    } finally {
+      ask.cardDispatchInFlight = false;
     }
   })();
 }
@@ -817,7 +849,12 @@ export function hydrateLegacyExplicitAskCardRoot(input: CreateAskInput, cardRoot
   hydrateLegacyCardRoot(ask, cardRootMessageId);
 }
 
-function reattachByRequest(ask: InternalPending, signal?: AbortSignal, cardRootMessageId?: string): Promise<AskResult> {
+function reattachByRequest(
+  ask: InternalPending,
+  signal?: AbortSignal,
+  cardRootMessageId?: string,
+  permissionOriginIsCurrent?: () => boolean,
+): Promise<AskResult> {
   clearTimeout(ask.reclaimHandle); // the hook is back — the CLI is still waiting
   ask.reclaimHandle = undefined;
   if (ask.answeredResult) {
@@ -834,12 +871,27 @@ function reattachByRequest(ask: InternalPending, signal?: AbortSignal, cardRootM
     return Promise.resolve(result);
   }
 
+  if (permissionOriginIsCurrent) {
+    ask.permissionOriginIsCurrent = permissionOriginIsCurrent;
+    ask.restoredWithoutPermissionFence = false;
+    invalidateChangedPermissionOrigin(ask);
+    if (ask.settled && ask.terminalResult) {
+      return Promise.resolve(ask.terminalResult);
+    }
+  }
+
+  const awaitsDelivery = ask.timeoutStartsAfterDelivery && !ask.cardMessageId;
+  if (!awaitsDelivery && ask.timeoutMs !== 0 && Date.now() >= ask.deadlineAt) {
+    ask.dormant = false;
+    settle(ask.askId, timedOutResult(ask));
+    return Promise.resolve(ask.terminalResult ?? timedOutResult(ask));
+  }
+
   return new Promise<AskResult>((resolve) => {
     ask.dormant = false;
     attachWaiter(ask, resolve, signal);
     hydrateLegacyCardRoot(ask, cardRootMessageId);
     clearTimeout(ask.timeoutHandle);
-    const awaitsDelivery = ask.timeoutStartsAfterDelivery && !ask.cardMessageId;
     const remaining = ask.timeoutMs === 0 ? 0 : awaitsDelivery ? ask.timeoutMs : Math.max(0, ask.deadlineAt - Date.now());
     if (!awaitsDelivery) armAskTimeout(ask, remaining, Date.now());
     logger.info?.(
@@ -1011,6 +1063,7 @@ function submitAskWith(
       const q = ask.questions[i]!;
       const sel = args.selections[i] ?? [];
       if (!q.multiSelect && sel.length !== 1) return 'stale';
+      if (new Set(sel).size !== sel.length) return 'stale';
       for (const key of sel) {
         if (!q.options.some((o) => o.key === key)) return 'stale';
       }
@@ -1032,9 +1085,7 @@ function submitAskWith(
   // A restored permission card has no live execution fence. Preserve ordinary
   // answer handoff + CLI-outcome takeover, but never let its allow_always choice
   // create a persistent approval side effect or a green answered settlement.
-  if (restoredPermissionWithoutFence(ask)
-    && answers[0]?.includes(PERMISSION_ALLOW_ALWAYS_KEY)) {
-    settlePermissionOriginChanged(ask);
+  if (rejectRestoredAllowAlways(ask, answers)) {
     return 'already_settled';
   }
 
@@ -1212,6 +1263,9 @@ export function submitAskChoices(args: {
     ask.selections = nextSelections;
     return 'needs_empty_confirm';
   }
+  reconcilePendingAskLiveness(ask);
+  if (ask.settled) return 'already_settled';
+  if (rejectRestoredAllowAlways(ask, selections)) return 'already_settled';
   settle(args.askId, {
     kind: 'answered',
     answers: selections,
@@ -1306,7 +1360,8 @@ export interface AskMessageAnchor {
 }
 
 export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | undefined {
-  for (const ask of pending.values()) {
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (!exactAnchorMatches(ask, args) || !canAcceptTextReply(ask)) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
@@ -1316,7 +1371,8 @@ export function findPendingAskByAnchor(args: AskMessageAnchor): PendingAsk | und
     }
     return snapshot(ask);
   }
-  for (const ask of pending.values()) {
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (!legacyFallbackMatches(ask, args) || !canAcceptTextReply(ask)) continue;
     if (isUnclaimedHookAsk(ask)) {
       logger.info?.(
@@ -1339,8 +1395,8 @@ export function listPendingHostChoicesByAnchor(args: AskMessageAnchor & {
   sessionId?: string;
 }): PendingAsk[] {
   const matches: PendingAsk[] = [];
-  for (const ask of pending.values()) {
-    expireAskAtDeadline(ask);
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (args.sessionId !== undefined && ask.sessionId !== args.sessionId) continue;
     if (!isAuthorizedToAnswer(ask, args.by, { kind: 'talk', actor: args.actor })) continue;
@@ -1355,7 +1411,8 @@ export function listPendingHostChoicesByAnchor(args: AskMessageAnchor & {
 export function listPendingAsksByAnchor(args: AskMessageAnchor): PendingAsk[] {
   const exact: PendingAsk[] = [];
   const fallback: PendingAsk[] = [];
-  for (const ask of pending.values()) {
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (exactAnchorMatches(ask, args)) exact.push(snapshot(ask));
     else if (legacyFallbackMatches(ask, args)) fallback.push(snapshot(ask));
@@ -1374,11 +1431,11 @@ export function findPendingAskByCardForRootlessTopic(args: {
   cardMessageId: string;
 }): PendingAsk | undefined {
   let match: PendingAsk | undefined;
-  for (const ask of pending.values()) {
-    // Adjudicate the deadline first so an expired-but-timer-not-yet-fired ask
-    // cannot reroute a thin event and then be rejected at settlement. This keeps
-    // the routing locator and submit path on the same liveness verdict.
-    expireAskAtDeadline(ask);
+  for (const ask of [...pending.values()]) {
+    // Adjudicate liveness first so an expired/invalidated ask cannot reroute a
+    // thin event and then be rejected at settlement. This keeps the routing
+    // locator and submit path on the same liveness verdict.
+    reconcilePendingAskLiveness(ask);
     if (isUnclaimedHookAsk(ask)) continue;
     if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
       || ask.cardMessageId !== args.cardMessageId) continue;
@@ -1398,7 +1455,8 @@ export function findPendingLegacyAskByCard(args: {
   anchor: string;
   cardMessageId: string;
 }): PendingAsk | undefined {
-  for (const ask of pending.values()) {
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (isUnclaimedHookAsk(ask) || !canAcceptTextReply(ask)) continue;
     if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
       || ask.cardMessageId !== args.cardMessageId) continue;
@@ -1480,7 +1538,8 @@ export function submitDocumentAskReply(args: {
 }): boolean {
   if (args.chatType !== 'p2p' || !args.parentMessageId?.startsWith('om_')
     || !args.text.trim() || args.text.trimStart().startsWith('/')) return false;
-  for (const ask of pending.values()) {
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (ask.settled || !ask.deliveryTarget || !canAcceptTextReply(ask) || ask.larkAppId !== args.larkAppId
       || ask.cardMessageId !== args.parentMessageId || ask.deliveryTarget.openId !== args.by) continue;
     return submitCustomReply({ askId: ask.askId, by: args.by, text: args.text }) === 'accepted';
@@ -1664,10 +1723,9 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
     // One bot per daemon process: only restore asks this daemon can actually
     // serve (its own bot's sessions). Another bot's daemon owns the rest.
     if (larkAppId && p.larkAppId !== larkAppId) continue;
-    // Skip if this key is already live (defensive — boot runs once).
-    let dup = false;
-    for (const a of pending.values()) if (a.askKey === p.askKey && !a.settled) { dup = true; break; }
-    if (dup) continue;
+    // Skip if this askId or key is already tracked (including stashed/settled
+    // entries) so a repeated restore never overwrites entries and leaks timers.
+    if (pending.has(p.askId) || [...pending.values()].some(a => a.askKey === p.askKey)) continue;
 
     const selections = new Map<number, Set<string>>();
     for (let i = 0; i < p.questions.length; i++) {
@@ -1731,6 +1789,9 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       settled: hasStashedAnswer,
       settledAt: hasStashedAnswer ? (p.answeredAt ?? now) : undefined,
       dormant: true,
+      ...(isHookPermissionAsk({ originKind: p.originKind, permissionRequest: p.permissionRequest, questions: p.questions })
+        ? { restoredWithoutPermissionFence: true }
+        : {}),
       waiters: [], // attached when the reconnecting hook re-registers
       // Carry a stashed answer forward (user answered before restart): the
       // reconnecting hook claims it via reattachByRequest.
@@ -1929,6 +1990,7 @@ function settle(askId: string, result: AskResult): void {
   ask.dormant = false;
   publishPermissionPromptActive(ask);
   clearTimeout(ask.timeoutHandle);
+  clearTimeout(ask.handoffExpiryHandle);
   clearTimeout(ask.reclaimHandle);
   // The durable record's job is done the moment the ask leaves the pending
   // state (delivered to live waiters, or a terminal non-answer) — drop it so a
@@ -2039,6 +2101,8 @@ function snapshot(ask: InternalPending): PendingAsk {
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
     permissionOriginIsCurrent: _po,
+    restoredWithoutPermissionFence: _rpf,
+    cardDispatchInFlight: _cdif,
     legacyUnscopedChatText: _lu,
     ...rest
   } = ask;
@@ -2128,7 +2192,8 @@ export function getAskSnapshot(askId: string): PendingAsk | undefined {
 export function listPendingAsks(): PendingAsk[] {
   gcSettled();
   const out: PendingAsk[] = [];
-  for (const ask of pending.values()) {
+  for (const ask of [...pending.values()]) {
+    reconcilePendingAskLiveness(ask);
     if (!ask.settled) out.push(snapshot(ask));
   }
   return out;
@@ -2146,8 +2211,7 @@ export function submitAskFromDesktop(args: {
 }): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  invalidateClosedExplicitAsk(ask);
-  expireAskAtDeadline(ask);
+  reconcilePendingAskLiveness(ask);
   if (!ask) return 'stale';
   if (ask.settled) return 'already_settled';
 
@@ -2165,12 +2229,15 @@ export function submitAskFromDesktop(args: {
     const q = ask.questions[i]!;
     const sel = args.selections[i] ?? [];
     if (!q.multiSelect && sel.length !== 1) return 'stale';
+    if (new Set(sel).size !== sel.length) return 'stale';
     for (const key of sel) {
       if (!q.options.some((o) => o.key === key)) return 'stale';
     }
     canonical.push([...sel]);
   }
   const answers = canonical;
+
+  if (rejectRestoredAllowAlways(ask, answers)) return 'already_settled';
 
   settle(args.askId, {
     kind: 'answered',
