@@ -305,6 +305,16 @@ function stopCommandMatchesProc(cmd: FleetCommand, proc: FleetProcState): boolea
 
 type StartOneBotResult = 'started' | 'already-online' | 'definition-mismatch' | 'deferred';
 type SpawnBotResult = 'started' | 'already-running' | 'definition-mismatch' | 'deferred';
+interface OwnedStopFlight {
+  child: ChildProcess;
+  generation: number | undefined;
+  promise: Promise<void>;
+}
+interface DeferredStart {
+  intent: symbol;
+  promise: Promise<StartOneBotResult>;
+  resolve: (result: StartOneBotResult) => void;
+}
 
 export class FleetSupervisor {
   private readonly children = new Map<string, ChildProcess>();
@@ -317,6 +327,10 @@ export class FleetSupervisor {
   private readonly activeSpecSignatures = new Map<string, string>();
   /** Latest start intent per name; invalidates async stop-then-start convergence. */
   private readonly startIntents = new Map<string, symbol>();
+  /** Owned stop currently awaiting kernel confirmation, keyed by resolved name. */
+  private readonly ownedStopFlights = new Map<string, OwnedStopFlight>();
+  /** Latest start queued behind an owned stop; older waiters settle as deferred. */
+  private readonly deferredStarts = new Map<string, DeferredStart>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Pending staggered cold starts from start(); cleared on spawn or stopAll. */
   private readonly startStaggerTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -506,9 +520,12 @@ export class FleetSupervisor {
     // Remember the spec set so queued start-bot/stop-bot can resolve name→spec.
     this.knownSpecs.clear();
     for (const b of specByName.values()) this.knownSpecs.set(b.name, b);
-    // A full fleet start clears any explicit-stop marks — `botmux start` means
-    // "bring everything up", overriding a prior single-bot stop.
-    this.explicitStop.clear();
+    // A full fleet start clears stale explicit-stop marks — `botmux start` means
+    // "bring everything up" — but an owned stop still in flight belongs to its
+    // exact generation and must survive any deferred start queued behind it.
+    for (const name of this.explicitStop) {
+      if (!this.ownedStopFlights.has(name)) this.explicitStop.delete(name);
+    }
     // Dekker load-after-store barrier (#5004): read pending stop-bot commands
     // STRICTLY AFTER claimFleetOwnership() persisted supervisorPid to disk.
     // Any stop-bot issued during our pre-claim slow bootstrap window (when
@@ -980,7 +997,6 @@ export class FleetSupervisor {
     }
     this.renewStartIntent(spec.name);
     this.knownSpecs.set(spec.name, spec);
-    this.explicitStop.delete(spec.name);
     // Cancel any pending crash-restart timer FIRST (mirrors stopOneBot). A bot
     // that just crashed is mid-backoff: status 'launching', pid 0, not in
     // `children`, with a restart timer scheduled to respawn it. Without this
@@ -998,8 +1014,55 @@ export class FleetSupervisor {
     // parked 'errored'.
     const pendingStagger = this.startStaggerTimers.get(spec.name);
     if (pendingStagger) { clearTimeout(pendingStagger); this.startStaggerTimers.delete(spec.name); }
+    const stop = this.ownedStopFlights.get(spec.name);
+    if (stop && stop.child === this.children.get(spec.name)
+      && stop.generation !== undefined && stop.generation === this.liveGeneration.get(spec.name)) {
+      this.deferStartUntilStop(spec, stop, startCommandId);
+      return 'deferred';
+    }
+    // Only an immediate start may consume the old stop suppression. A deferred
+    // start keeps it until that exact generation has finished exiting.
+    this.explicitStop.delete(spec.name);
     const result = this.spawnBot(spec, /* isRestart */ false, error => { throw error; }, startCommandId);
     return result === 'already-running' ? 'already-online' : result;
+  }
+
+  private deferStartUntilStop(spec: FleetBotSpec, stop: OwnedStopFlight, startCommandId?: string): void {
+    const intent = this.startIntents.get(spec.name);
+    if (!intent) return;
+    this.deferredStarts.get(spec.name)?.resolve('deferred');
+    let resolve!: (result: StartOneBotResult) => void;
+    const promise = new Promise<StartOneBotResult>(r => { resolve = r; });
+    const deferred: DeferredStart = { intent, promise, resolve };
+    this.deferredStarts.set(spec.name, deferred);
+    const continueStart = () => {
+      if (this.deferredStarts.get(spec.name) !== deferred) return;
+      this.deferredStarts.delete(spec.name);
+      if (this.stopping || this.startIntents.get(spec.name) !== intent) {
+        resolve('deferred');
+        return;
+      }
+      try {
+        const started = this.startOneBot(spec, startCommandId);
+        if (started === 'definition-mismatch') {
+          this.convergeStartOneBot(spec, startCommandId);
+          resolve('deferred');
+        } else {
+          resolve(started);
+        }
+      } catch (error) {
+        this.handleAutomaticSpawnFailure(spec, error, startCommandId);
+        resolve('deferred');
+      }
+    };
+    // stopOneBot's own cleanup/rollback is registered before this continuation,
+    // so both success and failure observe a settled generation, never its old row.
+    void stop.promise.then(continueStart, continueStart);
+  }
+
+  private async awaitDeferredStart(name: string, result: StartOneBotResult): Promise<StartOneBotResult> {
+    if (result !== 'deferred') return result;
+    return this.deferredStarts.get(name)?.promise ?? result;
   }
 
   /** Synchronous callers cannot await stop-then-start. Keep the requested spec,
@@ -1043,11 +1106,13 @@ export class FleetSupervisor {
     if (known && JSON.stringify(known.external) !== JSON.stringify(spec.external)) {
       await this.stopOneBot(spec.name);
     }
-    const started = this.startOneBot(spec);
+    let started = this.startOneBot(spec);
     if (started === 'definition-mismatch') {
       await this.stopOneBot(spec.name);
-      this.startOneBot(spec);
+      started = this.startOneBot(spec);
     }
+    started = await this.awaitDeferredStart(spec.name, started);
+    if (started === 'deferred') throw new Error(`fleet: failed to start ${spec.name}: start was superseded`);
     const child = this.children.get(spec.name);
     if (!child) throw new Error(`fleet: failed to start ${spec.name}`);
     // spawn() returns before exec succeeds. A command acknowledgement must not
@@ -1154,18 +1219,29 @@ export class FleetSupervisor {
       this.log(`stop-bot ${name}: not running (marked stopped)`);
       return;
     }
+    const existingStop = this.ownedStopFlights.get(name);
+    if (existingStop?.child === child) return existingStop.promise;
     this.explicitStop.add(name); // onChildExit will suppress the restart + mark stopped
+    const stopPromise = this.stopOne(name, child);
+    const flight: OwnedStopFlight = {
+      child,
+      generation: this.liveGeneration.get(name),
+      promise: stopPromise,
+    };
+    this.ownedStopFlights.set(name, flight);
     try {
-      await this.stopOne(name, child);
+      await stopPromise;
+      if (this.children.get(name) === child) {
+        this.children.delete(name);
+        this.explicitStop.delete(name);
+        this.liveGeneration.delete(name);
+        this.markStopped(name, { code: child.exitCode, signal: child.signalCode }, 'stopped');
+      }
     } catch (err) {
       if (this.children.get(name) === child) this.explicitStop.delete(name);
       throw err;
-    }
-    if (this.children.get(name) === child) {
-      this.children.delete(name);
-      this.explicitStop.delete(name);
-      this.liveGeneration.delete(name);
-      this.markStopped(name, { code: child.exitCode, signal: child.signalCode }, 'stopped');
+    } finally {
+      if (this.ownedStopFlights.get(name) === flight) this.ownedStopFlights.delete(name);
     }
   }
 
@@ -1416,6 +1492,7 @@ export class FleetSupervisor {
           await this.stopOneBot(resolved.name);
           started = this.startOneBot(resolved);
         }
+        started = await this.awaitDeferredStart(resolved.name, started);
       } catch (err) {
         return refuse('spawn_failed', err instanceof Error ? err.message : String(err));
       }
@@ -1997,6 +2074,8 @@ export class FleetSupervisor {
    *  rows — onChildExit is short-circuited while stopping. */
   async stopAll(): Promise<void> {
     this.stopping = true;
+    for (const deferred of this.deferredStarts.values()) deferred.resolve('deferred');
+    this.deferredStarts.clear();
     for (const name of [...this.restartTimers.keys()]) this.clearRestartTimer(name);
     // A staggered cold start that has not fired yet must not spawn after the stop.
     for (const t of this.startStaggerTimers.values()) clearTimeout(t);

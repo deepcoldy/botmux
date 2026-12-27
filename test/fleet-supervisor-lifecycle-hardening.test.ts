@@ -62,6 +62,22 @@ function stayScript(markerPath: string, tag: string): string {
     + `setInterval(() => {}, 1000);`;
 }
 
+function heldTermScript(markerPath: string, tag: string, signalPath: string, releasePath: string): string {
+  return `
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(tag)} + '\\n');
+process.on('SIGTERM', () => {
+  fs.writeFileSync(${JSON.stringify(signalPath)}, 'term\\n');
+  const deadline = Date.now() + 10_000;
+  while (!fs.existsSync(${JSON.stringify(releasePath)})) {
+    if (Date.now() > deadline) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  process.exit(0);
+});
+setInterval(() => {}, 1000);`;
+}
+
 function externalSpec(
   name: string,
   script: string,
@@ -499,6 +515,121 @@ describe('FleetSupervisor restart timers, generation atomicity, and start() guar
     expect(procs.find((p) => p.name === specA.name)).toMatchObject({ status: 'stopped', pid: 0 });
     expect(procs.find((p) => p.name === specB.name)).toBeUndefined();
     expect(procs.find((p) => p.name === specC.name)?.status).toBe('online');
+  });
+});
+
+describe('FleetSupervisor stop-window deferred starts', () => {
+  type Entry = 'direct' | 'full' | 'member';
+  type PolicyKind = 'default' | 'autorestart-false' | 'no-restart-policy';
+
+  async function assertStopWindowStart(entry: Entry, policyKind: PolicyKind, ordinaryStop = false): Promise<void> {
+    const root = tmp();
+    const marker = join(root, `${entry}-${policyKind}-stop-window.log`);
+    const termSignal = join(root, 'term.signal');
+    const releaseFile = join(root, 'release');
+    const behavior = policyKind === 'autorestart-false'
+      ? { autorestart: false as const }
+      : policyKind === 'no-restart-policy'
+        ? {
+          restartPolicy: {
+            noRestartExitCodes: [0], initialDelayMs: 20, maxDelayMs: 40, stableRunMs: 10_000,
+          },
+        }
+        : {};
+    const name = `${entry}-${policyKind}-stop-window`;
+    const v1 = externalSpec(name, heldTermScript(marker, 'v1', termSignal, releaseFile), {
+      killTimeoutMs: 10_000, configHash: 'h1', ...behavior,
+    }, { group: 'wecom' });
+    const v2 = externalSpec(name, heldTermScript(marker, 'v2', termSignal, releaseFile), {
+      killTimeoutMs: 10_000, configHash: 'h2', ...behavior,
+    }, { group: 'wecom' });
+    let resolution: FleetGroupResolution = { members: [v1], indeterminate: [] };
+    const results: FleetCommandResult[] = [];
+    const { sup, statePath, commandPath } = createSupervisor(root, {
+      resolveGroup: () => resolution,
+      onMemberCommandResult: result => results.push(result),
+    });
+    sup.start([v1]);
+    expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
+    const original = readFleetState(statePath)!.procs[0];
+    let stopPromise: Promise<void> | undefined;
+    let drainPromise: Promise<void> | undefined;
+    if (ordinaryStop) {
+      stopPromise = sup.stopOneBot(name);
+    } else {
+      mutateFleetState(statePath, cur => {
+        const row = cur.procs.find(p => p.name === name)!;
+        row.status = 'stopped';
+        row.pid = 0;
+        return cur;
+      });
+      resolution = { members: [v2], indeterminate: [] };
+      expect(sup.start([v2])).toBe(true);
+    }
+    expect(await waitFor(() => existsSync(termSignal))).toBe(true);
+
+    if (entry === 'direct') {
+      expect(sup.startOneBot(v1)).toBe('deferred');
+    } else if (entry === 'full') {
+      resolution = { members: [v1], indeterminate: [] };
+      expect(sup.start([v1])).toBe(true);
+    } else {
+      resolution = { members: [v1], indeterminate: [] };
+      enqueueFleetCommand(commandPath, {
+        id: `start-member-stop-window-${policyKind}`, op: 'start-member', name,
+        appId: '', botIndex: -1, at: new Date(Date.now() + 10).toISOString(),
+      });
+      drainPromise = sup.drainCommands(readFleetCommands(commandPath));
+    }
+
+    const internal = sup as unknown as {
+      explicitStop: Set<string>;
+      deferredStarts: Map<string, unknown>;
+      ownedStopFlights: Map<string, { generation: number | undefined }>;
+      restartTimers: Map<string, unknown>;
+      children: Map<string, ChildProcess>;
+    };
+    expect(internal.deferredStarts.has(name)).toBe(true);
+    expect(internal.ownedStopFlights.get(name)?.generation).toBe(original.generation);
+    expect(internal.explicitStop.has(name)).toBe(true);
+
+    writeFileSync(releaseFile, 'go');
+    if (stopPromise) await stopPromise;
+    if (drainPromise) await drainPromise;
+
+    expect(await waitFor(() => readLines(marker).length === 2)).toBe(true);
+    expect(readLines(marker)).toEqual(['v1', 'v1']);
+    expect(await waitFor(() => !pidAlive(original.pid))).toBe(true);
+    const current = readFleetState(statePath)!.procs.find(p => p.name === name)!;
+    expect(current).toMatchObject({ status: 'online', configHash: 'h1', restarts: 0 });
+    expect(current.pid).not.toBe(original.pid);
+    expect(current.generation).toBeGreaterThan(original.generation);
+    expect(internal.children.size).toBe(1);
+    expect(internal.restartTimers.size).toBe(0);
+    expect(internal.deferredStarts.size).toBe(0);
+    expect(internal.ownedStopFlights.size).toBe(0);
+    if (entry === 'member') {
+      expect(results).toEqual([
+        expect.objectContaining({ ok: true, state: 'started', id: `start-member-stop-window-${policyKind}` }),
+      ]);
+      expect(readFleetCommands(commandPath)).toEqual([]);
+    }
+  }
+
+  for (const entry of ['direct', 'full', 'member'] as const) {
+    for (const policy of ['autorestart-false', 'no-restart-policy'] as const) {
+      it(`queues ${entry} start through convergence with ${policy}`, async () => {
+        await assertStopWindowStart(entry, policy);
+      });
+    }
+  }
+
+  it('queues direct start behind an ordinary stop with autorestart=false', async () => {
+    await assertStopWindowStart('direct', 'autorestart-false', true);
+  });
+
+  it('does not double-spawn a queued start behind an ordinary stop with default autorestart', async () => {
+    await assertStopWindowStart('direct', 'default', true);
   });
 });
 
