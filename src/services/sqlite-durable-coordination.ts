@@ -435,91 +435,111 @@ function inboxOrderingConflictSql(left: string, right: string): string {
 export class SqliteDurableCoordinationStore implements DurableCoordinationStore {
   private readonly db: DatabaseSyncLike;
   private readonly clock: () => number;
+  private closed = false;
 
   constructor(path: string, options: SqliteDurableCoordinationOptions = {}) {
     nonempty(path, 'path');
     this.clock = options.now ?? Date.now;
     mkdirSync(dirname(path), { recursive: true });
     this.db = openDatabaseSyncOrThrow(path);
-    this.db.exec('PRAGMA busy_timeout = 3000;');
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec(SQLITE_DURABLE_COORDINATION_SCHEMA_SQL);
-    const existing = this.db.prepare(
-      'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
-    ).get() as { schema_version: number } | undefined;
-    let schemaVersion = existing ? Number(existing.schema_version) : undefined;
-    if (schemaVersion === 1) {
+    try {
+      this.db.exec('PRAGMA busy_timeout = 3000;');
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
       this.transaction(() => {
-        this.db.exec(
-          "ALTER TABLE durable_inbox ADD COLUMN lane TEXT NOT NULL DEFAULT 'lark-message';",
-        );
-        this.db.prepare(
-          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
-        ).run(2);
-      });
-      schemaVersion = 2;
-    }
-    if (schemaVersion === 2) {
-      // v3 只新增独立 control operation 表；上面的 idempotent schema DDL
-      // 已创建它，这里只在同一连接内推进持久版本号。
-      this.transaction(() => {
-        this.db.prepare(
-          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
-        ).run(3);
-      });
-      schemaVersion = 3;
-    }
-    if (schemaVersion === 3) {
-      // v4 把非 Session 的共享状态移出 durable_sessions；幂等 DDL 已建表。
-      this.transaction(() => {
-        this.db.prepare(
-          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
-        ).run(4);
-      });
-      schemaVersion = 4;
-    }
-    if (schemaVersion === 4) {
-      this.transaction(() => {
-        const outboxColumns = this.db.prepare('PRAGMA table_info(durable_outbox)').all() as { name: string }[];
-        if (!outboxColumns.some(column => column.name === 'fifo_lane')) {
-          this.db.exec(
-            "ALTER TABLE durable_outbox ADD COLUMN fifo_lane TEXT NOT NULL DEFAULT 'main' "
-            + "CHECK(fifo_lane IN ('main', 'lark-close-command'));",
-          );
+        // Check persisted schema_version BEFORE running any DDL so opening a
+        // database created by an incompatible/newer version fails closed with
+        // zero DDL/DML side effects.
+        const metaExists = this.db.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'durable_coordination_meta'",
+        ).get();
+        let schemaVersion: number | undefined;
+        if (metaExists) {
+          const existing = this.db.prepare(
+            'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
+          ).get() as { schema_version: number } | undefined;
+          if (existing) {
+            schemaVersion = Number(existing.schema_version);
+            if (
+              !Number.isSafeInteger(schemaVersion)
+              || schemaVersion < 1
+              || schemaVersion > SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION
+            ) {
+              throw new Error(`unsupported durable coordination schema version ${schemaVersion}`);
+            }
+          }
         }
-        migrateLarkCloseCommandFeedbackLanes(this.db);
+
+        this.db.exec(SQLITE_DURABLE_COORDINATION_SCHEMA_SQL);
+
+        if (schemaVersion === 1) {
+          const inboxColumns = this.db.prepare('PRAGMA table_info(durable_inbox)').all() as { name: string }[];
+          if (!inboxColumns.some(column => column.name === 'lane')) {
+            this.db.exec(
+              "ALTER TABLE durable_inbox ADD COLUMN lane TEXT NOT NULL DEFAULT 'lark-message';",
+            );
+          }
+          this.db.prepare(
+            'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+          ).run(2);
+          schemaVersion = 2;
+        }
+        if (schemaVersion === 2) {
+          // v3 只新增独立 control operation 表；上面的 idempotent schema DDL
+          // 已创建它，这里只在同一连接内推进持久版本号。
+          this.db.prepare(
+            'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+          ).run(3);
+          schemaVersion = 3;
+        }
+        if (schemaVersion === 3) {
+          // v4 把非 Session 的共享状态移出 durable_sessions；幂等 DDL 已建表。
+          this.db.prepare(
+            'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+          ).run(4);
+          schemaVersion = 4;
+        }
+        if (schemaVersion === 4) {
+          const outboxColumns = this.db.prepare('PRAGMA table_info(durable_outbox)').all() as { name: string }[];
+          if (!outboxColumns.some(column => column.name === 'fifo_lane')) {
+            this.db.exec(
+              "ALTER TABLE durable_outbox ADD COLUMN fifo_lane TEXT NOT NULL DEFAULT 'main' "
+              + "CHECK(fifo_lane IN ('main', 'lark-close-command'));",
+            );
+          }
+          migrateLarkCloseCommandFeedbackLanes(this.db);
+          this.db.prepare(
+            'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+          ).run(5);
+          schemaVersion = 5;
+        }
+        if (schemaVersion === 5) {
+          // v6 adds the permanent compact inbox idempotency tombstone. The
+          // idempotent schema DDL above already created it before this version bump.
+          this.db.prepare(
+            'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
+          ).run(6);
+          schemaVersion = 6;
+        }
+
         this.db.prepare(
-          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
-        ).run(5);
+          'INSERT INTO durable_coordination_meta(singleton, schema_version) VALUES(1, ?) '
+          + 'ON CONFLICT(singleton) DO NOTHING',
+        ).run(SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION);
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS durable_inbox_lane_claim_idx '
+          + 'ON durable_inbox(lane, state, visible_at, created_at, event_id);',
+        );
+        this.db.exec(
+          'CREATE INDEX IF NOT EXISTS durable_inbox_lane_partition_claim_idx '
+          + 'ON durable_inbox(lane, partition_key, state, claim_until);',
+        );
       });
-      schemaVersion = 5;
+    } catch (err) {
+      this.closed = true;
+      try { this.db.close(); } catch { /* preserve the original error */ }
+      throw err;
     }
-    if (schemaVersion === 5) {
-      // v6 adds the permanent compact inbox idempotency tombstone. The
-      // idempotent schema DDL above already created it before this version bump.
-      this.transaction(() => {
-        this.db.prepare(
-          'UPDATE durable_coordination_meta SET schema_version = ? WHERE singleton = 1',
-        ).run(6);
-      });
-      schemaVersion = 6;
-    }
-    if (schemaVersion !== undefined && schemaVersion !== SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION) {
-      throw new Error(`unsupported durable coordination schema version ${schemaVersion}`);
-    }
-    this.db.prepare(
-      'INSERT INTO durable_coordination_meta(singleton, schema_version) VALUES(1, ?) '
-      + 'ON CONFLICT(singleton) DO NOTHING',
-    ).run(SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION);
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS durable_inbox_lane_claim_idx '
-      + 'ON durable_inbox(lane, state, visible_at, created_at, event_id);',
-    );
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS durable_inbox_lane_partition_claim_idx '
-      + 'ON durable_inbox(lane, partition_key, state, claim_until);',
-    );
   }
 
   private transaction<T>(operation: () => T): T {
@@ -568,9 +588,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   async acquireSessionLease(input: AcquireSessionLeaseInput): Promise<SessionLeaseAcquisition> {
     const sessionKey = nonempty(input.sessionKey, 'sessionKey');
     const ownerId = nonempty(input.ownerId, 'ownerId');
-    const now = this.now();
-    const until = leaseUntil(now, input.leaseDurationMs);
+    const leaseDurationMs = duration(input.leaseDurationMs);
     return this.transaction(() => {
+      const now = this.now();
+      const until = leaseUntil(now, leaseDurationMs);
       const current = this.readLease(sessionKey);
       if (current && current.leaseUntil > now && current.ownerId !== ownerId) {
         return {
@@ -594,9 +615,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async renewSessionLease(input: RenewSessionLeaseInput): Promise<LeaseMutationResult> {
-    const now = this.now();
-    const until = leaseUntil(now, input.leaseDurationMs);
+    const leaseDurationMs = duration(input.leaseDurationMs);
     return this.transaction(() => {
+      const now = this.now();
+      const until = leaseUntil(now, leaseDurationMs);
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale' as const };
       const result = this.db.prepare(
         'UPDATE durable_session_leases SET lease_until = ?, updated_at = ? '
@@ -608,16 +630,16 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async releaseSessionLease(lease: SessionLease): Promise<LeaseMutationResult> {
-    const now = this.now();
     return this.transaction(() => {
-      const current = this.readLease(lease.sessionKey);
-      if (!current || current.ownerId !== lease.ownerId || current.epoch !== lease.epoch) {
+      const now = this.now();
+      if (!this.leaseIsCurrent(lease, now)) {
         return { kind: 'stale' as const };
       }
-      this.db.prepare(
+      const result = this.db.prepare(
         'UPDATE durable_session_leases SET lease_until = ?, updated_at = ? '
-        + 'WHERE session_key = ? AND owner_id = ? AND epoch = ?',
-      ).run(now, now, lease.sessionKey, lease.ownerId, lease.epoch);
+        + 'WHERE session_key = ? AND owner_id = ? AND epoch = ? AND lease_until > ?',
+      ).run(now, now, lease.sessionKey, lease.ownerId, lease.epoch, now);
+      if (Number(result.changes) !== 1) return { kind: 'stale' as const };
       return { kind: 'applied' as const, lease: { ...lease, leaseUntil: now } };
     });
   }
@@ -657,13 +679,13 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async writeSession(input: WriteSessionInput): Promise<WriteSessionResult> {
-    const now = this.now();
     if (input.expectedRevision !== null
         && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1)) {
       throw new Error('expectedRevision must be null or a positive safe integer');
     }
     const valueJson = canonicalJson(input.value);
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const row = this.db.prepare(
         'SELECT session_key, revision, value_json, updated_at FROM durable_sessions WHERE session_key = ?',
@@ -754,7 +776,6 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult> {
-    const now = this.now();
     if (input.expectedRevision !== null
         && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1)) {
       throw new Error('expectedRevision must be null or a positive safe integer');
@@ -765,6 +786,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     }
     const valueJson = canonicalJson(input.value);
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       if (input.guardKey !== undefined) {
         const guardRow = this.db.prepare(
@@ -815,7 +837,6 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     expectedRevision: number | null;
     value: DurableJson;
   }): Promise<WriteAuxiliaryStateResult> {
-    const now = this.now();
     if (input.expectedRevision !== null
         && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1)) {
       throw new Error('expectedRevision must be null or a positive safe integer');
@@ -825,6 +846,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     return this.transaction(() => {
       // Atomically validate the real Session lease in the same transaction that
       // upserts the fence row, closing the read-check-write TOCTOU.
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const row = this.db.prepare(
         'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
@@ -853,11 +875,11 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async deleteAuxiliaryState(input: DeleteAuxiliaryStateInput): Promise<DeleteAuxiliaryStateResult> {
-    const now = this.now();
     if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
       throw new Error('expectedRevision must be a positive safe integer');
     }
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const row = this.db.prepare(
         'SELECT state_key, revision, value_json, updated_at FROM durable_auxiliary_state WHERE state_key = ?',
@@ -883,8 +905,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     lease: SessionLease;
     event: DurableInboxEvent;
   }): Promise<DurableInsertResult | { kind: 'stale_lease' }> {
-    const now = this.now();
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       return this.enqueueInboxUnlocked(input.event);
     });
@@ -972,9 +994,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       throw new Error('partitionKeys must contain at most 256 unique values');
     }
     if (partitionKeys?.length === 0) return undefined;
-    const now = this.now();
-    const until = leaseUntil(now, input.leaseDurationMs);
+    const leaseDurationMs = duration(input.leaseDurationMs);
     return this.transaction(() => {
+      const now = this.now();
+      const until = leaseUntil(now, leaseDurationMs);
       const partitionFilter = partitionKeys
         ? `AND i.partition_key IN (${partitionKeys.map(() => '?').join(', ')})`
         : partitionKeyPrefix
@@ -1028,9 +1051,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async renewInboxClaim(input: RenewInboxClaimInput): Promise<InboxClaimMutationResult> {
-    const now = this.now();
-    const until = leaseUntil(now, input.leaseDurationMs);
+    const leaseDurationMs = duration(input.leaseDurationMs);
     return this.transaction(() => {
+      const now = this.now();
+      const until = leaseUntil(now, leaseDurationMs);
       const result = this.db.prepare(
         `UPDATE durable_inbox SET claim_until = ?, updated_at = ?
           WHERE event_id = ? AND state = 'claimed' AND claim_owner = ?
@@ -1049,8 +1073,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async completeInboxClaim(claim: InboxClaim): Promise<InboxClaimMutationResult> {
-    const now = this.now();
     return this.transaction(() => {
+      const now = this.now();
       const result = this.db.prepare(
         `UPDATE durable_inbox
             SET state = 'completed', claim_owner = NULL, claim_until = NULL,
@@ -1063,9 +1087,9 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async retryInboxClaim(input: RetryInboxClaimInput): Promise<InboxClaimMutationResult> {
-    const now = this.now();
     timestamp(input.visibleAt, 'visibleAt');
     return this.transaction(() => {
+      const now = this.now();
       const result = this.db.prepare(
         `UPDATE durable_inbox
             SET state = 'queued', visible_at = ?, claim_owner = NULL, claim_until = NULL,
@@ -1133,9 +1157,9 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     nonempty(input.message.messageId, 'messageId');
     timestamp(input.message.visibleAt, 'visibleAt');
     timestamp(input.message.createdAt, 'createdAt');
-    const now = this.now();
     const payload = encoded(input.message.payload);
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const inserted = this.db.prepare(
         `INSERT INTO durable_outbox(
@@ -1182,9 +1206,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   async reserveNextOutbox(input: ReserveOutboxInput): Promise<OutboxReservation | undefined> {
     const workerId = nonempty(input.workerId, 'workerId');
     const app = outboxAppFilter(input.larkAppId);
-    const now = this.now();
-    const until = leaseUntil(now, input.leaseDurationMs);
+    const leaseDurationMs = duration(input.leaseDurationMs);
     return this.transaction(() => {
+      const now = this.now();
+      const until = leaseUntil(now, leaseDurationMs);
       // `attempting` 已越过副作用边界，租约丢失后结果不明，不能自动重放。
       this.db.prepare(
         `UPDATE durable_outbox
@@ -1228,8 +1253,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async beginOutboxAttempt(input: BeginOutboxAttemptInput): Promise<BeginOutboxAttemptResult> {
-    const now = this.now();
     return this.transaction(() => {
+      const now = this.now();
       const reservation = input.reservation;
       const result = this.db.prepare(
         `UPDATE durable_outbox SET state = 'attempting', attempts = attempts + 1, updated_at = ?
@@ -1291,34 +1316,31 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async completeOutboxAttempt(input: CompleteOutboxAttemptInput): Promise<OutboxMutationResult> {
-    const now = this.now();
     const receiptJson = canonicalJson(input.receipt);
     return this.transaction(() => this.settleOutboxAttempt(
       input.attempt,
-      now,
+      this.now(),
       'delivered',
       { receiptJson },
     ));
   }
 
   async retryOutboxAttempt(input: RetryOutboxAttemptInput): Promise<OutboxMutationResult> {
-    const now = this.now();
     timestamp(input.visibleAt, 'visibleAt');
     nonempty(input.error, 'error');
     return this.transaction(() => this.settleOutboxAttempt(
       input.attempt,
-      now,
+      this.now(),
       'pending',
       { visibleAt: input.visibleAt, error: input.error },
     ));
   }
 
   async markOutboxAmbiguous(input: MarkOutboxAmbiguousInput): Promise<OutboxMutationResult> {
-    const now = this.now();
     nonempty(input.error, 'error');
     return this.transaction(() => this.settleOutboxAttempt(
       input.attempt,
-      now,
+      this.now(),
       'ambiguous',
       { error: input.error },
     ));
@@ -1330,9 +1352,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
       throw new Error('minAmbiguousAgeMs must be a non-negative integer');
     }
     const app = outboxAppFilter(input.larkAppId);
-    const now = this.now();
-    const until = leaseUntil(now, input.leaseDurationMs);
+    const leaseDurationMs = duration(input.leaseDurationMs);
     return this.transaction(() => {
+      const now = this.now();
+      const until = leaseUntil(now, leaseDurationMs);
       // Only the head of a Session's FIFO: an earlier unsettled row still owns
       // the ordering fence and must be resolved first. The claim is taken in
       // place: the row stays ambiguous, so a reconciler that dies before its
@@ -1371,31 +1394,32 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async requeueAmbiguousOutbox(input: RequeueAmbiguousOutboxInput): Promise<OutboxMutationResult> {
-    const now = this.now();
-    return this.settleAmbiguousClaim(input.reservation, now, {
+    const error = nonempty(input.error, 'error');
+    return this.settleAmbiguousClaim(input.reservation, {
       state: 'pending',
-      visibleAt: now,
+      useNowAsVisibleAt: true,
       receiptJson: null,
-      error: nonempty(input.error, 'error'),
+      error,
     });
   }
 
   async abandonAmbiguousOutbox(input: AbandonAmbiguousOutboxInput): Promise<OutboxMutationResult> {
-    const now = this.now();
-    return this.settleAmbiguousClaim(input.reservation, now, {
+    const error = nonempty(input.error, 'error');
+    const receiptJson = encoded(input.receipt).json;
+    return this.settleAmbiguousClaim(input.reservation, {
       state: 'delivered',
-      visibleAt: null,
-      receiptJson: encoded(input.receipt).json,
-      error: nonempty(input.error, 'error'),
+      useNowAsVisibleAt: false,
+      receiptJson,
+      error,
     });
   }
 
   private settleAmbiguousClaim(
     reservation: OutboxReservation,
-    now: number,
-    next: { state: 'pending' | 'delivered'; visibleAt: number | null; receiptJson: string | null; error: string },
+    next: { state: 'pending' | 'delivered'; useNowAsVisibleAt: boolean; receiptJson: string | null; error: string },
   ): OutboxMutationResult {
     return this.transaction(() => {
+      const now = this.now();
       const result = this.db.prepare(
         `UPDATE durable_outbox
             SET state = ?, visible_at = COALESCE(?, visible_at),
@@ -1405,7 +1429,7 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
             AND claim_epoch = ? AND claim_until > ?`,
       ).run(
         next.state,
-        next.visibleAt,
+        next.useNowAsVisibleAt ? now : null,
         next.receiptJson,
         next.error,
         now,
@@ -1443,9 +1467,9 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     }
     const operationId = nonempty(input.operation.operationId, 'operationId');
     timestamp(input.operation.createdAt, 'createdAt');
-    const now = this.now();
     const payload = encoded(input.operation.payload);
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const inserted = this.db.prepare(
         `INSERT INTO durable_control_operations(
@@ -1477,8 +1501,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     input: BeginControlOperationAttemptInput,
   ): Promise<BeginControlOperationAttemptResult> {
     const operationId = nonempty(input.operationId, 'operationId');
-    const now = this.now();
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       let row = this.selectControlOperation(operationId);
       if (!row) return { kind: 'not_found' as const };
@@ -1578,11 +1602,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   async completeControlOperationAttempt(
     input: CompleteControlOperationAttemptInput,
   ): Promise<ControlOperationMutationResult> {
-    const now = this.now();
     const resultJson = canonicalJson(input.result);
     return this.transaction(() => this.settleControlOperationAttempt(
       input.attempt,
-      now,
+      this.now(),
       'completed',
       { resultJson },
     ));
@@ -1591,11 +1614,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   async retryControlOperationAttempt(
     input: RetryControlOperationAttemptInput,
   ): Promise<ControlOperationMutationResult> {
-    const now = this.now();
     nonempty(input.error, 'error');
     return this.transaction(() => this.settleControlOperationAttempt(
       input.attempt,
-      now,
+      this.now(),
       'pending',
       { error: input.error },
     ));
@@ -1604,11 +1626,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   async markControlOperationAmbiguous(
     input: MarkControlOperationAmbiguousInput,
   ): Promise<ControlOperationMutationResult> {
-    const now = this.now();
     nonempty(input.error, 'error');
     return this.transaction(() => this.settleControlOperationAttempt(
       input.attempt,
-      now,
+      this.now(),
       'ambiguous',
       { error: input.error },
     ));
@@ -1635,8 +1656,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     const error = input.outcome.kind === 'not_applied'
       ? nonempty(input.outcome.error, 'error')
       : undefined;
-    const now = this.now();
     return this.transaction(() => {
+      const now = this.now();
       if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
       const row = this.selectControlOperation(operationId);
       if (!row) return { kind: 'stale' as const };
@@ -1970,6 +1991,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 }
