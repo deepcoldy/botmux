@@ -2906,11 +2906,12 @@ export interface CommandReplyDeps {
 
 /**
  * Wait for the answer to an already sent `command` (replyAfterCommand). With
- * `reopen`, a view that shows nothing by half time is opened again once, and
- * polled briefly if that reload outlasted the original budget: CI saw a mode restore
- * fail three times while the bot had answered each within a second, because
- * the view had stopped rendering new messages — the answers were all there
- * after a reload.
+ * `reopen`, a view that shows nothing by half time is opened again once. If
+ * that reload consumes the remaining budget, the reopened view gets a short,
+ * bounded hydration window; otherwise the original deadline and one final
+ * nudge/read remain unchanged. CI saw a mode restore fail while the bot had
+ * answered within a second because the view had stopped rendering new
+ * messages — the answers were all there after a reload.
  */
 export async function awaitCommandReply(
   deps: CommandReplyDeps,
@@ -2921,6 +2922,7 @@ export async function awaitCommandReply(
   const started = deps.now();
   const deadline = started + timeoutMs;
   let reopened = false;
+  let reopenOutlastedBudget = false;
   while (deps.now() < deadline) {
     const match = replyAfterCommand(await deps.read(), command, pattern);
     if (match) return match;
@@ -2929,6 +2931,7 @@ export async function awaitCommandReply(
       deps.log(`No reply to "${command}" yet; re-opening the view`);
       try {
         await deps.reopen();
+        reopenOutlastedBudget = deps.now() >= deadline;
       } catch (error) {
         deps.log(`Re-opening the view failed: ${(error as Error).message.split('\n')[0]}`);
         // reopen() -> navigateToMessenger() may have destroyed the whole lane
@@ -2959,12 +2962,20 @@ export async function awaitCommandReply(
     }
   };
   assertPageOpen();
+  if (!reopenOutlastedBudget) {
+    await deps.nudge();
+    const text = await deps.read();
+    assertPageOpen();
+    return replyAfterCommand(text, command, pattern);
+  }
   // Reopening only mounts the chat shell; the conversation may hydrate a few
   // seconds later. Keep polling for a short, separate grace period instead of
   // assuming one final read is enough after a slow reopen (CI: 90s mode reply
   // missed while the chat-list preview already showed the daemon's answer).
-  const finalDeadline = deps.now() + Math.min(15_000, timeoutMs);
+  const graceDeadline = deps.now() + Math.min(15_000, timeoutMs);
   for (;;) {
+    assertPageOpen();
+    await deps.nudge();
     assertPageOpen();
     const text = await deps.read();
     // Check before parsing and before either return path: a matching reply read
@@ -2972,8 +2983,7 @@ export async function awaitCommandReply(
     assertPageOpen();
     const match = replyAfterCommand(text, command, pattern);
     if (match) return match;
-    if (deps.now() >= finalDeadline) return null;
-    await deps.nudge();
+    if (deps.now() >= graceDeadline) return null;
     await deps.sleep(2_000);
   }
 }

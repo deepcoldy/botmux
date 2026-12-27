@@ -1071,7 +1071,10 @@ describe('Feishu E2E command reply wait', () => {
       read: async () => {
         if (reopened) {
           closed = true;
-          return `${command} \n${updated}`;
+          // Use rendered text rather than interpolating the RegExp: Bun
+          // stringifies non-ASCII RegExp sources as literal \uXXXX escapes, so
+          // the latter would never enter the matching branch.
+          return answered;
         }
         return `${command} \n`;
       },
@@ -1093,6 +1096,43 @@ describe('Feishu E2E command reply wait', () => {
     const silent = chat({ staleView: true });
     await expect(awaitCommandReply(silent.deps, command, updated, 90_000)).resolves.toBeNull();
     expect(silent.calls.reopens).toBe(1);
+    // A quick reopen still keeps the original command deadline; only a reopen
+    // that consumes the deadline gets the separate hydration window.
+    expect(silent.now()).toBe(90_000);
+  });
+
+  it('nudges before a slow first grace read so the hydrated reply can be read', async () => {
+    let t = 0;
+    let reopened = false;
+    let nudgeAfterReopen = 0;
+    let slowReadUsed = false;
+    const deps = {
+      read: async () => {
+        if (reopened && !slowReadUsed) {
+          slowReadUsed = true;
+          t = 91_000 + 15_000;
+        }
+        if (reopened && nudgeAfterReopen > 0) return answered;
+        return `${command} \n`;
+      },
+      nudge: async () => {
+        if (reopened) nudgeAfterReopen += 1;
+      },
+      reopen: async () => {
+        reopened = true;
+        t = 91_000;
+      },
+      isPageClosed: () => false,
+      now: () => t,
+      sleep: async (ms: number) => {
+        t += ms;
+      },
+      log: () => {},
+    };
+
+    const match = await awaitCommandReply(deps, command, updated, 90_000);
+    expect(match).not.toBeNull();
+    expect(nudgeAfterReopen).toBe(1);
   });
 
   it('rethrows the reopen failure when the page/context is closed instead of masking it', async () => {
@@ -1195,6 +1235,9 @@ describe('Feishu E2E command reply wait', () => {
     // deadline and returns null rather than throwing.
     await expect(awaitCommandReply(deps as any, command, updated, 1_000)).resolves.toBeNull();
     expect(reopenCalls).toBe(1);
+    // A failed reopen keeps the original deadline; only a successful reopen
+    // that consumes it receives the hydration grace window.
+    expect(t).toBe(1_200);
   });
 
   it('throws a clear closed-page error on the final read when the context died after reopen', async () => {
