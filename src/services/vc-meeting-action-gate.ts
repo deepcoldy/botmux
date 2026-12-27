@@ -23,6 +23,7 @@ import {
   rejectVcMeetingAction,
   resolveVcMeetingActionApproval,
   VC_MEETING_ACTION_SINKS,
+  type VcMeetingActionBeginResult,
   type VcMeetingActionRecord,
   type VcMeetingActionRef,
   type VcMeetingActionSink,
@@ -38,6 +39,15 @@ import {
 import { canonicalJson, computeInputHash } from '../utils/canonical-input-hash.js';
 
 const MAX_OUTPUT_CHARS = 200;
+const MAX_IM_CANONICAL_INPUT_BYTES = 64 * 1024;
+
+const ALLOWED_AUTHORIZATION_DENIALS: ReadonlySet<string> = new Set([
+  'listener_session_inactive',
+  'meeting_phase_closed',
+  'capability_denied',
+  'not_sink_owner',
+  'output_policy_denied',
+] satisfies VcMeetingActionAuthorizationDenial[]);
 
 export type VcMeetingManagedActionChannel = 'text' | 'voice';
 
@@ -316,9 +326,21 @@ function normalizeImActionRequest(raw: VcMeetingManagedImActionRequest):
   if (!isPlainObject(raw.canonicalInput)) {
     return { ok: false, result: errorResult(400, 'invalid_canonical_input', 'canonicalInput must be a plain object') };
   }
+  let serialized: string;
   let canonicalInput: Record<string, unknown>;
   try {
-    canonicalInput = JSON.parse(canonicalJson(raw.canonicalInput)) as Record<string, unknown>;
+    serialized = canonicalJson(raw.canonicalInput);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_IM_CANONICAL_INPUT_BYTES) {
+      return {
+        ok: false,
+        result: errorResult(
+          400,
+          'canonical_input_too_large',
+          `canonicalInput must be at most ${MAX_IM_CANONICAL_INPUT_BYTES} bytes`,
+        ),
+      };
+    }
+    canonicalInput = JSON.parse(serialized) as Record<string, unknown>;
   } catch (err) {
     return {
       ok: false,
@@ -328,6 +350,67 @@ function normalizeImActionRequest(raw: VcMeetingManagedImActionRequest):
         err instanceof Error ? err.message : String(err),
       ),
     };
+  }
+  if (raw.sink === 'meeting_text' || raw.sink === 'meeting_voice') {
+    const content = normalizeText(canonicalInput.content);
+    if (!content) {
+      return {
+        ok: false,
+        result: errorResult(
+          400,
+          'invalid_canonical_input',
+          'meeting output canonicalInput.content must be a non-empty string',
+        ),
+      };
+    }
+    if (content.length > MAX_OUTPUT_CHARS) {
+      return {
+        ok: false,
+        result: errorResult(
+          400,
+          'content_too_long',
+          `content fields must be at most ${MAX_OUTPUT_CHARS} characters`,
+        ),
+      };
+    }
+    const hasFallbackKey = Object.prototype.hasOwnProperty.call(canonicalInput, 'fallbackText');
+    if (hasFallbackKey && typeof canonicalInput.fallbackText !== 'string') {
+      return {
+        ok: false,
+        result: errorResult(
+          400,
+          'invalid_canonical_input',
+          'meeting output canonicalInput.fallbackText must be a string',
+        ),
+      };
+    }
+    const fallbackText = hasFallbackKey ? normalizeText(canonicalInput.fallbackText) : undefined;
+    if (fallbackText && fallbackText.length > MAX_OUTPUT_CHARS) {
+      return {
+        ok: false,
+        result: errorResult(
+          400,
+          'content_too_long',
+          `content fields must be at most ${MAX_OUTPUT_CHARS} characters`,
+        ),
+      };
+    }
+    if (raw.sink === 'meeting_text' && fallbackText) {
+      return {
+        ok: false,
+        result: errorResult(400, 'fallback_not_allowed', 'fallbackText only applies to voice output'),
+      };
+    }
+    const normalizedMeetingInput: Record<string, unknown> = {
+      ...canonicalInput,
+      content,
+    };
+    if (raw.sink === 'meeting_voice' && fallbackText) {
+      normalizedMeetingInput.fallbackText = fallbackText;
+    } else {
+      delete normalizedMeetingInput.fallbackText;
+    }
+    canonicalInput = normalizedMeetingInput;
   }
   return {
     ok: true,
@@ -365,7 +448,7 @@ function normalizeRequest(raw: VcMeetingManagedActionRequest):
   const fallbackText = normalizeText(raw.fallbackText);
   const reason = normalizeText(raw.reason);
   if (!agentAppId || !receiverSessionId || !stableTurnId || !content
-    || !Number.isInteger(raw.dispatchAttempt) || raw.dispatchAttempt < 1) {
+    || !isPositiveSafeInteger(raw.dispatchAttempt)) {
     return { ok: false, result: errorResult(400, 'invalid_request', 'trusted action origin or content is invalid') };
   }
   if (raw.channel !== 'text' && raw.channel !== 'voice') {
@@ -431,11 +514,12 @@ function genericExecutionPlan(record: VcMeetingActionRecord): VcMeetingGenericPr
   };
 }
 
-function existingResult(record: VcMeetingActionRecord): VcMeetingActionGateResult {
-  return { status: 200, body: { ok: true, kind: 'existing', action: record } };
-}
+type GateExistingResult = {
+  status: 200;
+  body: { ok: true; kind: 'existing'; action: VcMeetingActionRecord };
+};
 
-function imExistingResult(record: VcMeetingActionRecord): VcMeetingImActionGateResult {
+function existingResult(record: VcMeetingActionRecord): GateExistingResult {
   return { status: 200, body: { ok: true, kind: 'existing', action: record } };
 }
 
@@ -447,19 +531,303 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) > 0;
 }
 
+function inspectExistingActionOwnership(
+  record: VcMeetingActionRecord,
+  selfAgentAppId: string,
+  proposedInputHash: string,
+  mismatchMessage: string,
+):
+  | { kind: 'resume'; record: VcMeetingActionRecord }
+  | { kind: 'done'; result: GateExistingResult | VcMeetingActionGateErrorResult } {
+  // Ownership check must precede inputHash comparison so a sibling daemon
+  // cannot probe or disclose another agent's action payload via mismatch errors.
+  if (record.agentAppId !== selfAgentAppId) {
+    return {
+      kind: 'done',
+      result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+    };
+  }
+  if (record.inputHash !== proposedInputHash) {
+    return {
+      kind: 'done',
+      result: errorResult(409, 'action_input_mismatch', mismatchMessage, record),
+    };
+  }
+  if (record.status !== 'requested') {
+    return { kind: 'done', result: existingResult(record) };
+  }
+  return { kind: 'resume', record };
+}
+
+function handleBeginConflict(
+  begun: Extract<VcMeetingActionBeginResult, { kind: 'conflict' }>,
+  selfAgentAppId: string,
+  mismatchMessage: string,
+): VcMeetingActionGateErrorResult {
+  if (begun.record && begun.record.agentAppId !== selfAgentAppId) {
+    return errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent');
+  }
+  if (begun.reason === 'input_mismatch') {
+    return errorResult(409, 'action_input_mismatch', mismatchMessage, begun.record);
+  }
+  return errorResult(400, `action_${begun.reason}`, begun.detail ?? 'action intent is invalid', begun.record);
+}
+
 function rejectNewAction(
-  deps: { dataDir: string },
+  deps: { dataDir: string; selfAgentAppId: string },
   record: VcMeetingActionRecord,
   status: 403 | 409,
   errorCode: string,
   error: string,
   now: number,
-): VcMeetingActionGateErrorResult {
+): GateExistingResult | VcMeetingActionGateErrorResult {
   const rejected = rejectVcMeetingAction(deps.dataDir, actionRef(record), { errorCode }, now);
+  if (rejected.kind === 'existing') {
+    if (rejected.record.agentAppId !== deps.selfAgentAppId) {
+      return errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent');
+    }
+    return existingResult(rejected.record);
+  }
   if (rejected.kind === 'conflict') {
+    if (rejected.record && rejected.record.agentAppId !== deps.selfAgentAppId) {
+      return errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent');
+    }
+    if (rejected.reason === 'invalid_transition'
+      && rejected.record
+      && rejected.record.status !== 'requested') {
+      return existingResult(rejected.record);
+    }
     return errorResult(500, 'action_reject_transition_failed', `could not durably reject action: ${rejected.reason}`, record);
   }
   return errorResult(status, errorCode, error, rejected.record);
+}
+
+function advancePendingApprovalAndClaimCard(
+  deps: { dataDir: string; selfAgentAppId: string },
+  record: VcMeetingActionRecord,
+  now: number,
+):
+  | { kind: 'claimed'; record: VcMeetingActionRecord }
+  | { kind: 'result'; result: GateExistingResult | VcMeetingActionGateErrorResult } {
+  const pending = markVcMeetingActionPendingApproval(deps.dataDir, actionRef(record), now);
+  if (pending.kind === 'conflict') {
+    if (pending.record && pending.record.agentAppId !== deps.selfAgentAppId) {
+      return {
+        kind: 'result',
+        result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+      };
+    }
+    if (pending.reason === 'invalid_transition'
+      && pending.record
+      && pending.record.status !== 'requested') {
+      return { kind: 'result', result: existingResult(pending.record) };
+    }
+    return {
+      kind: 'result',
+      result: errorResult(500, 'approval_transition_failed', `could not persist approval state: ${pending.reason}`, record),
+    };
+  }
+  if (pending.record.agentAppId !== deps.selfAgentAppId) {
+    return {
+      kind: 'result',
+      result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+    };
+  }
+  if (pending.kind === 'existing' && pending.record.status !== 'pendingApproval') {
+    return { kind: 'result', result: existingResult(pending.record) };
+  }
+  const pendingRecord = pending.record;
+  const claimed = claimVcMeetingApprovalCardAttempt(deps.dataDir, actionRef(pendingRecord), now);
+  if (claimed.kind === 'existing') {
+    if (claimed.record.agentAppId !== deps.selfAgentAppId) {
+      return {
+        kind: 'result',
+        result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+      };
+    }
+    return { kind: 'result', result: existingResult(claimed.record) };
+  }
+  if (claimed.kind === 'conflict') {
+    if (claimed.record && claimed.record.agentAppId !== deps.selfAgentAppId) {
+      return {
+        kind: 'result',
+        result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+      };
+    }
+    if (claimed.reason === 'invalid_transition'
+      && claimed.record
+      && claimed.record.status !== 'requested'
+      && (claimed.record.status !== 'pendingApproval'
+        || (claimed.record.approvalCard !== undefined && claimed.record.approvalCard.status !== 'requested'))) {
+      return { kind: 'result', result: existingResult(claimed.record) };
+    }
+    return {
+      kind: 'result',
+      result: errorResult(500, 'approval_claim_failed', `could not claim approval presentation: ${claimed.reason}`, pendingRecord),
+    };
+  }
+  return { kind: 'claimed', record: claimed.record };
+}
+
+function claimAllowedAction(
+  deps: { dataDir: string; selfAgentAppId: string },
+  record: VcMeetingActionRecord,
+  now: number,
+):
+  | { kind: 'claimed'; record: VcMeetingActionRecord }
+  | { kind: 'result'; result: GateExistingResult | VcMeetingActionGateErrorResult } {
+  const claimed = claimVcMeetingActionAttempt(deps.dataDir, actionRef(record), now);
+  if (claimed.kind === 'existing') {
+    if (claimed.record.agentAppId !== deps.selfAgentAppId) {
+      return {
+        kind: 'result',
+        result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+      };
+    }
+    return { kind: 'result', result: existingResult(claimed.record) };
+  }
+  if (claimed.kind === 'conflict') {
+    if (claimed.record && claimed.record.agentAppId !== deps.selfAgentAppId) {
+      return {
+        kind: 'result',
+        result: errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent'),
+      };
+    }
+    if (claimed.reason === 'invalid_transition'
+      && claimed.record
+      && claimed.record.status !== 'requested') {
+      return { kind: 'result', result: existingResult(claimed.record) };
+    }
+    return {
+      kind: 'result',
+      result: errorResult(500, 'provider_claim_failed', `could not claim provider execution: ${claimed.reason}`, record),
+    };
+  }
+  return { kind: 'claimed', record: claimed.record };
+}
+
+type ProjectionFenceResult =
+  | { ok: true; projection: VcMeetingMemberProjectionRecord }
+  | { ok: false; code: string; message: string };
+
+function validateDeliveryProjectionFence(
+  dataDir: string,
+  historicalProjection: VcMeetingMemberProjectionRecord,
+  receiverSessionId: string,
+  selfAgentAppId: string,
+  ownerGeneration: number,
+): ProjectionFenceResult {
+  const current = currentProjection(dataDir, historicalProjection);
+  if (current.maxEpoch !== historicalProjection.memberEpoch) {
+    return { ok: false, code: 'stale_member_epoch', message: 'delivery member epoch is no longer current' };
+  }
+  if (!current.projection) {
+    return { ok: false, code: 'projection_not_found', message: 'current membership projection was not found' };
+  }
+  if (current.projection.status !== 'active') {
+    return {
+      ok: false,
+      code: `membership_${current.projection.status}`,
+      message: `membership is ${current.projection.status}`,
+    };
+  }
+  if (current.projection.receiverSessionId !== receiverSessionId) {
+    return { ok: false, code: 'receiver_session_changed', message: 'current membership uses a different receiver session' };
+  }
+  if (current.projection.agentAppId !== selfAgentAppId) {
+    return { ok: false, code: 'wrong_agent', message: 'current membership belongs to another consumer agent' };
+  }
+  if (!isPositiveSafeInteger(current.projection.sinkOwnerGeneration)) {
+    return { ok: false, code: 'projection_policy_invalid', message: 'current membership has no valid sink owner generation' };
+  }
+  if (ownerGeneration !== current.projection.sinkOwnerGeneration) {
+    return { ok: false, code: 'stale_owner_generation', message: 'action authorization snapshot is no longer current' };
+  }
+  return { ok: true, projection: current.projection };
+}
+
+function validateDeliveryPostAuthorizeFence(
+  dataDir: string,
+  request: VcMeetingManagedActionRequest,
+  historicalProjection: VcMeetingMemberProjectionRecord,
+  selfAgentAppId: string,
+  ownerGeneration: number,
+): ProjectionFenceResult {
+  const latestLookup = findVcMeetingDeliveryByKey(dataDir, request.stableTurnId);
+  if (!latestLookup) {
+    return { ok: false, code: 'receipt_not_found', message: 'delivery receipt was not found' };
+  }
+  if (latestLookup.receiverSessionId !== request.receiverSessionId) {
+    return { ok: false, code: 'receiver_session_mismatch', message: 'delivery is bound to a different receiver session' };
+  }
+  if (latestLookup.memberKey.listenerAppId !== historicalProjection.listenerAppId
+    || latestLookup.memberKey.meetingId !== historicalProjection.meetingId
+    || latestLookup.memberKey.memberId !== historicalProjection.memberId
+    || latestLookup.memberKey.memberEpoch !== historicalProjection.memberEpoch) {
+    return { ok: false, code: 'stale_member_epoch', message: 'delivery member epoch is no longer current' };
+  }
+  if (latestLookup.receipt.stableTurnId !== request.stableTurnId) {
+    return { ok: false, code: 'source_turn_mismatch', message: 'stable turn does not match the delivery receipt' };
+  }
+  if (latestLookup.receipt.status !== 'dispatched' && latestLookup.receipt.status !== 'completed') {
+    return {
+      ok: false,
+      code: 'delivery_not_dispatched',
+      message: `delivery is ${latestLookup.receipt.status}, not dispatched or completed`,
+    };
+  }
+  if (latestLookup.receipt.dispatchAttempt !== request.dispatchAttempt) {
+    return { ok: false, code: 'stale_dispatch_attempt', message: 'action origin does not match the live delivery attempt' };
+  }
+  return validateDeliveryProjectionFence(
+    dataDir,
+    historicalProjection,
+    request.receiverSessionId,
+    selfAgentAppId,
+    ownerGeneration,
+  );
+}
+
+function validateImProjectionFence(
+  dataDir: string,
+  historicalProjection: VcMeetingMemberProjectionRecord,
+  origin: VcMeetingTrustedImTurnOrigin,
+  selfAgentAppId: string,
+  ownerGeneration: number,
+): ProjectionFenceResult {
+  const current = currentProjection(dataDir, historicalProjection);
+  if (current.maxEpoch !== origin.memberEpoch) {
+    return { ok: false, code: 'stale_member_epoch', message: 'IM turn member epoch is no longer current' };
+  }
+  if (!current.projection) {
+    return { ok: false, code: 'projection_not_found', message: 'current membership projection was not found' };
+  }
+  if (current.projection.status !== 'active') {
+    return {
+      ok: false,
+      code: `membership_${current.projection.status}`,
+      message: `membership is ${current.projection.status}`,
+    };
+  }
+  if (current.projection.receiverSessionId !== origin.receiverSessionId) {
+    return { ok: false, code: 'receiver_session_changed', message: 'current membership uses a different receiver session' };
+  }
+  if (current.projection.agentAppId !== selfAgentAppId) {
+    return { ok: false, code: 'wrong_agent', message: 'current membership belongs to another consumer agent' };
+  }
+  if (current.projection.ownerEpoch !== origin.ownerEpoch) {
+    return { ok: false, code: 'stale_owner_epoch', message: 'IM turn meeting owner epoch is no longer current' };
+  }
+  if (current.projection.ownerBootId !== origin.ownerBootId) {
+    return { ok: false, code: 'stale_owner_boot', message: 'IM turn meeting owner boot is no longer current' };
+  }
+  if (!isPositiveSafeInteger(current.projection.sinkOwnerGeneration)) {
+    return { ok: false, code: 'projection_policy_invalid', message: 'current membership has no valid sink owner generation' };
+  }
+  if (ownerGeneration !== current.projection.sinkOwnerGeneration) {
+    return { ok: false, code: 'stale_owner_generation', message: 'action authorization snapshot is no longer current' };
+  }
+  return { ok: true, projection: current.projection };
 }
 
 function currentProjection(
@@ -538,23 +906,20 @@ export async function requestVcMeetingManagedAction(
     actionSlot: 'primary',
   });
   const proposedInputHash = computeInputHash(canonicalInput);
+  const deliveryMismatchMessage =
+    'this delivery already has an action for the sink; treat it as handled and do not change content or slot';
   const existing = findVcMeetingAction(deps.dataDir, {
     listenerAppId: lookup.memberKey.listenerAppId,
     meetingId: lookup.memberKey.meetingId,
   }, proposedActionId);
   if (existing) {
-    if (existing.inputHash !== proposedInputHash) {
-      return errorResult(
-        409,
-        'action_input_mismatch',
-        'this delivery already has an action for the sink; treat it as handled and do not change content or slot',
-        existing,
-      );
-    }
-    if (existing.agentAppId !== deps.selfAgentAppId) {
-      return errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent');
-    }
-    if (existing.status !== 'requested') return existingResult(existing);
+    const inspected = inspectExistingActionOwnership(
+      existing,
+      deps.selfAgentAppId,
+      proposedInputHash,
+      deliveryMismatchMessage,
+    );
+    if (inspected.kind === 'done') return inspected.result;
   }
 
   // An origin that has not yet established an action must be the exact live
@@ -607,15 +972,7 @@ export async function requestVcMeetingManagedAction(
       canonicalInput,
     }, now);
     if (begun.kind === 'conflict') {
-      if (begun.reason === 'input_mismatch') {
-        return errorResult(
-          409,
-          'action_input_mismatch',
-          'this delivery already has an action for the sink; treat it as handled and do not change content or slot',
-          begun.record,
-        );
-      }
-      return errorResult(400, `action_${begun.reason}`, begun.detail ?? 'action intent is invalid', begun.record);
+      return handleBeginConflict(begun, deps.selfAgentAppId, deliveryMismatchMessage);
     }
     record = begun.record;
     begunKind = begun.kind;
@@ -642,34 +999,22 @@ export async function requestVcMeetingManagedAction(
     now,
   );
 
-  const current = currentProjection(deps.dataDir, historicalProjection);
-  if (current.maxEpoch !== lookup.memberKey.memberEpoch) {
-    return rejectFencing('stale_member_epoch', 'delivery member epoch is no longer current');
-  }
-  if (!current.projection) {
-    return rejectFencing('projection_not_found', 'current membership projection was not found');
-  }
-  if (current.projection.status !== 'active') {
-    return rejectFencing(`membership_${current.projection.status}`, `membership is ${current.projection.status}`);
-  }
-  if (current.projection.receiverSessionId !== request.receiverSessionId) {
-    return rejectFencing('receiver_session_changed', 'current membership uses a different receiver session');
-  }
-  if (current.projection.agentAppId !== deps.selfAgentAppId) {
-    return rejectFencing('wrong_agent', 'current membership belongs to another consumer agent');
-  }
-  if (!isPositiveSafeInteger(current.projection.sinkOwnerGeneration)) {
-    return rejectFencing('projection_policy_invalid', 'current membership has no valid sink owner generation');
-  }
-  if (record.ownerGeneration !== current.projection.sinkOwnerGeneration) {
-    return rejectFencing('stale_owner_generation', 'action authorization snapshot is no longer current');
+  const beforeAuthFence = validateDeliveryProjectionFence(
+    deps.dataDir,
+    historicalProjection,
+    request.receiverSessionId,
+    deps.selfAgentAppId,
+    record.ownerGeneration,
+  );
+  if (!beforeAuthFence.ok) {
+    return rejectFencing(beforeAuthFence.code, beforeAuthFence.message);
   }
 
   let authorization: VcMeetingActionAuthorizationDecision;
   try {
     authorization = await deps.authorize({
       request,
-      projection: current.projection,
+      projection: beforeAuthFence.projection,
       receipt: lookup.receipt,
       action: record,
       sink,
@@ -686,14 +1031,7 @@ export async function requestVcMeetingManagedAction(
     return errorResult(503, 'authorization_invalid_result', 'authorization callback returned an invalid decision', record);
   }
   if (authorization.kind === 'deny') {
-    const allowedReasons: ReadonlySet<string> = new Set([
-      'listener_session_inactive',
-      'meeting_phase_closed',
-      'capability_denied',
-      'not_sink_owner',
-      'output_policy_denied',
-    ] satisfies VcMeetingActionAuthorizationDenial[]);
-    if (!allowedReasons.has(authorization.reason)) {
+    if (!ALLOWED_AUTHORIZATION_DENIALS.has(authorization.reason)) {
       return errorResult(503, 'authorization_invalid_result', 'authorization denial reason is invalid', record);
     }
     return rejectNewAction(
@@ -706,18 +1044,24 @@ export async function requestVcMeetingManagedAction(
     );
   }
 
+  // Re-read delivery receipt and cross-process member/owner fences after the
+  // asynchronous authorize hook so a concurrent removal, epoch/owner churn, or
+  // retry takeover cannot win the await window and still claim a side effect.
+  const afterAuthFence = validateDeliveryPostAuthorizeFence(
+    deps.dataDir,
+    request,
+    historicalProjection,
+    deps.selfAgentAppId,
+    record.ownerGeneration,
+  );
+  if (!afterAuthFence.ok) {
+    return rejectFencing(afterAuthFence.code, afterAuthFence.message);
+  }
+
   if (authorization.kind === 'approval') {
-    const pending = markVcMeetingActionPendingApproval(deps.dataDir, actionRef(record), now);
-    if (pending.kind === 'conflict') {
-      return errorResult(500, 'approval_transition_failed', `could not persist approval state: ${pending.reason}`, record);
-    }
-    record = pending.record;
-    const claimed = claimVcMeetingApprovalCardAttempt(deps.dataDir, actionRef(record), now);
-    if (claimed.kind === 'existing') return existingResult(claimed.record);
-    if (claimed.kind === 'conflict') {
-      return errorResult(500, 'approval_claim_failed', `could not claim approval presentation: ${claimed.reason}`, record);
-    }
-    record = claimed.record;
+    const approvalClaim = advancePendingApprovalAndClaimCard(deps, record, now);
+    if (approvalClaim.kind === 'result') return approvalClaim.result;
+    record = approvalClaim.record;
     return {
       status: 202,
       body: {
@@ -737,12 +1081,9 @@ export async function requestVcMeetingManagedAction(
     };
   }
 
-  const claimed = claimVcMeetingActionAttempt(deps.dataDir, actionRef(record), now);
-  if (claimed.kind === 'existing') return existingResult(claimed.record);
-  if (claimed.kind === 'conflict') {
-    return errorResult(500, 'provider_claim_failed', `could not claim provider execution: ${claimed.reason}`, record);
-  }
-  record = claimed.record;
+  const providerClaim = claimAllowedAction(deps, record, now);
+  if (providerClaim.kind === 'result') return providerClaim.result;
+  record = providerClaim.record;
   return {
     status: 202,
     body: { ok: true, kind: 'execute', action: record, plan: executionPlan(record) },
@@ -815,6 +1156,8 @@ export async function requestVcMeetingManagedImAction(
     canonicalInput: request.canonicalInput,
   } as const;
 
+  const imMismatchMessage =
+    'this IM message already has an action for the sink; treat it as handled and do not change content or slot';
   const proposedActionId = deriveVcMeetingActionId(actionIdentity);
   const proposedInputHash = computeInputHash(request.canonicalInput);
   const existing = findVcMeetingAction(deps.dataDir, {
@@ -822,78 +1165,47 @@ export async function requestVcMeetingManagedImAction(
     meetingId: origin.meetingId,
   }, proposedActionId);
   if (existing) {
-    if (existing.inputHash !== proposedInputHash) {
-      return errorResult(
-        409,
-        'action_input_mismatch',
-        'this IM message already has an action for the sink; treat it as handled and do not change content or slot',
-        existing,
-      );
-    }
-    if (existing.agentAppId !== deps.selfAgentAppId) {
-      return errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent');
-    }
-    if (existing.status !== 'requested') return imExistingResult(existing);
+    const inspected = inspectExistingActionOwnership(
+      existing,
+      deps.selfAgentAppId,
+      proposedInputHash,
+      imMismatchMessage,
+    );
+    if (inspected.kind === 'done') return inspected.result;
   }
 
   const begun = beginVcMeetingAction(deps.dataDir, actionIdentity, now);
   if (begun.kind === 'conflict') {
-    if (begun.reason === 'input_mismatch') {
-      return errorResult(
-        409,
-        'action_input_mismatch',
-        'this IM message already has an action for the sink; treat it as handled and do not change content or slot',
-        begun.record,
-      );
-    }
-    return errorResult(400, `action_${begun.reason}`, begun.detail ?? 'action intent is invalid', begun.record);
+    return handleBeginConflict(begun, deps.selfAgentAppId, imMismatchMessage);
   }
 
   let record = begun.record;
   if (record.agentAppId !== deps.selfAgentAppId) {
     return errorResult(409, 'wrong_agent', 'existing action belongs to another consumer agent');
   }
-  if (begun.kind === 'existing' && record.status !== 'requested') return imExistingResult(record);
+  if (begun.kind === 'existing' && record.status !== 'requested') return existingResult(record);
 
   const rejectFencing = (
     code: string,
     message: string,
-  ): VcMeetingActionGateErrorResult => rejectNewAction(deps, record, 409, code, message, now);
+  ): VcMeetingImActionGateResult => rejectNewAction(deps, record, 409, code, message, now);
 
-  const current = currentProjection(deps.dataDir, historicalProjection);
-  if (current.maxEpoch !== origin.memberEpoch) {
-    return rejectFencing('stale_member_epoch', 'IM turn member epoch is no longer current');
-  }
-  if (!current.projection) {
-    return rejectFencing('projection_not_found', 'current membership projection was not found');
-  }
-  if (current.projection.status !== 'active') {
-    return rejectFencing(`membership_${current.projection.status}`, `membership is ${current.projection.status}`);
-  }
-  if (current.projection.receiverSessionId !== origin.receiverSessionId) {
-    return rejectFencing('receiver_session_changed', 'current membership uses a different receiver session');
-  }
-  if (current.projection.agentAppId !== deps.selfAgentAppId) {
-    return rejectFencing('wrong_agent', 'current membership belongs to another consumer agent');
-  }
-  if (current.projection.ownerEpoch !== origin.ownerEpoch) {
-    return rejectFencing('stale_owner_epoch', 'IM turn meeting owner epoch is no longer current');
-  }
-  if (current.projection.ownerBootId !== origin.ownerBootId) {
-    return rejectFencing('stale_owner_boot', 'IM turn meeting owner boot is no longer current');
-  }
-  if (!isPositiveSafeInteger(current.projection.sinkOwnerGeneration)) {
-    return rejectFencing('projection_policy_invalid', 'current membership has no valid sink owner generation');
-  }
-  if (record.ownerGeneration !== current.projection.sinkOwnerGeneration) {
-    return rejectFencing('stale_owner_generation', 'action authorization snapshot is no longer current');
+  const beforeAuthFence = validateImProjectionFence(
+    deps.dataDir,
+    historicalProjection,
+    origin,
+    deps.selfAgentAppId,
+    record.ownerGeneration,
+  );
+  if (!beforeAuthFence.ok) {
+    return rejectFencing(beforeAuthFence.code, beforeAuthFence.message);
   }
 
   let authorization: VcMeetingActionAuthorizationDecision;
   try {
     authorization = await deps.authorize({
       request,
-      projection: current.projection,
+      projection: beforeAuthFence.projection,
       action: record,
       sink: request.sink,
     });
@@ -909,14 +1221,7 @@ export async function requestVcMeetingManagedImAction(
     return errorResult(503, 'authorization_invalid_result', 'authorization callback returned an invalid decision', record);
   }
   if (authorization.kind === 'deny') {
-    const allowedReasons: ReadonlySet<string> = new Set([
-      'listener_session_inactive',
-      'meeting_phase_closed',
-      'capability_denied',
-      'not_sink_owner',
-      'output_policy_denied',
-    ] satisfies VcMeetingActionAuthorizationDenial[]);
-    if (!allowedReasons.has(authorization.reason)) {
+    if (!ALLOWED_AUTHORIZATION_DENIALS.has(authorization.reason)) {
       return errorResult(503, 'authorization_invalid_result', 'authorization denial reason is invalid', record);
     }
     return rejectNewAction(
@@ -929,18 +1234,24 @@ export async function requestVcMeetingManagedImAction(
     );
   }
 
+  // Re-read cross-process member/owner fences after the asynchronous authorize
+  // hook so concurrent removal, epoch/owner transfer, or boot takeover fails
+  // closed before persisting approval or claiming provider execution.
+  const afterAuthFence = validateImProjectionFence(
+    deps.dataDir,
+    historicalProjection,
+    origin,
+    deps.selfAgentAppId,
+    record.ownerGeneration,
+  );
+  if (!afterAuthFence.ok) {
+    return rejectFencing(afterAuthFence.code, afterAuthFence.message);
+  }
+
   if (authorization.kind === 'approval') {
-    const pending = markVcMeetingActionPendingApproval(deps.dataDir, actionRef(record), now);
-    if (pending.kind === 'conflict') {
-      return errorResult(500, 'approval_transition_failed', `could not persist approval state: ${pending.reason}`, record);
-    }
-    record = pending.record;
-    const claimed = claimVcMeetingApprovalCardAttempt(deps.dataDir, actionRef(record), now);
-    if (claimed.kind === 'existing') return imExistingResult(claimed.record);
-    if (claimed.kind === 'conflict') {
-      return errorResult(500, 'approval_claim_failed', `could not claim approval presentation: ${claimed.reason}`, record);
-    }
-    record = claimed.record;
+    const approvalClaim = advancePendingApprovalAndClaimCard(deps, record, now);
+    if (approvalClaim.kind === 'result') return approvalClaim.result;
+    record = approvalClaim.record;
     return {
       status: 202,
       body: {
@@ -959,12 +1270,9 @@ export async function requestVcMeetingManagedImAction(
     };
   }
 
-  const claimed = claimVcMeetingActionAttempt(deps.dataDir, actionRef(record), now);
-  if (claimed.kind === 'existing') return imExistingResult(claimed.record);
-  if (claimed.kind === 'conflict') {
-    return errorResult(500, 'provider_claim_failed', `could not claim provider execution: ${claimed.reason}`, record);
-  }
-  record = claimed.record;
+  const providerClaim = claimAllowedAction(deps, record, now);
+  if (providerClaim.kind === 'result') return providerClaim.result;
+  record = providerClaim.record;
   return {
     status: 202,
     body: { ok: true, kind: 'execute', action: record, plan: genericExecutionPlan(record) },
@@ -1013,6 +1321,7 @@ export function finishVcMeetingManagedApprovalCard(
 
 export type VcMeetingApprovalResolutionResult =
   | { kind: 'execute'; action: VcMeetingActionRecord; plan: VcMeetingProviderExecutionPlan }
+  | { kind: 'executeGeneric'; action: VcMeetingActionRecord; plan: VcMeetingGenericProviderExecutionPlan }
   | { kind: 'resolved' | 'existing'; action: VcMeetingActionRecord }
   | { kind: 'conflict'; reason: string; action?: VcMeetingActionRecord };
 
@@ -1020,6 +1329,9 @@ function approvalResolutionFromTransition(
   result: VcMeetingActionTransitionResult,
 ): VcMeetingApprovalResolutionResult {
   if (result.kind === 'conflict') {
+    if (result.reason === 'invalid_transition' && result.record?.status === 'attempting') {
+      return { kind: 'existing', action: result.record };
+    }
     return {
       kind: 'conflict',
       reason: result.reason,
@@ -1030,6 +1342,23 @@ function approvalResolutionFromTransition(
     kind: result.kind === 'existing' ? 'existing' : 'resolved',
     action: result.record,
   };
+}
+
+function validateApprovedActionCanonicalInput(
+  action: VcMeetingActionRecord,
+): { ok: true; kind: 'output' | 'generic' } | { ok: false } {
+  if (!isPlainObject(action.canonicalInput)) return { ok: false };
+  if (action.sink === 'meeting_text' || action.sink === 'meeting_voice') {
+    const content = normalizeText(action.canonicalInput.content);
+    if (!content) return { ok: false };
+    if (Object.prototype.hasOwnProperty.call(action.canonicalInput, 'fallbackText')) {
+      if (typeof action.canonicalInput.fallbackText !== 'string') return { ok: false };
+      const fallbackText = normalizeText(action.canonicalInput.fallbackText);
+      if (action.sink === 'meeting_text' && fallbackText) return { ok: false };
+    }
+    return { ok: true, kind: 'output' };
+  }
+  return { ok: true, kind: 'generic' };
 }
 
 function expireApprovalAfterFenceFailure(
@@ -1142,6 +1471,9 @@ export async function resolveVcMeetingManagedActionApproval(
       return { kind: 'conflict', reason: 'authorization_invalid_result', action };
     }
     if (authorization.kind === 'deny') {
+      if (!ALLOWED_AUTHORIZATION_DENIALS.has(authorization.reason)) {
+        return { kind: 'conflict', reason: 'authorization_invalid_result', action };
+      }
       return expireApprovalAfterFenceFailure(dataDir, ref, opts, authorization.reason, now);
     }
 
@@ -1159,6 +1491,11 @@ export async function resolveVcMeetingManagedActionApproval(
       );
     }
 
+    const inputCheck = validateApprovedActionCanonicalInput(action);
+    if (!inputCheck.ok) {
+      return { kind: 'conflict', reason: 'invalid_canonical_input', action };
+    }
+
     const claimed = approveAndClaimVcMeetingAction(dataDir, ref, {
       ...(opts.externalRefs ? { externalRefs: opts.externalRefs } : {}),
     }, now);
@@ -1166,7 +1503,10 @@ export async function resolveVcMeetingManagedActionApproval(
       return { kind: 'conflict', reason: claimed.reason, ...(claimed.record ? { action: claimed.record } : {}) };
     }
     if (claimed.kind === 'existing') return { kind: 'existing', action: claimed.record };
-    return { kind: 'execute', action: claimed.record, plan: executionPlan(claimed.record) };
+    if (inputCheck.kind === 'output') {
+      return { kind: 'execute', action: claimed.record, plan: executionPlan(claimed.record) };
+    }
+    return { kind: 'executeGeneric', action: claimed.record, plan: genericExecutionPlan(claimed.record) };
   }
   return approvalResolutionFromTransition(resolveVcMeetingActionApproval(dataDir, ref, decision, {
     ...(opts.externalRefs ? { externalRefs: opts.externalRefs } : {}),
