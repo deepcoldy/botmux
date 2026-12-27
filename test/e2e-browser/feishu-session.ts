@@ -159,7 +159,10 @@ export async function openFeishuSession(
           && !error.contextDiscarded
           && !lane.context?.isClosed?.();
         if (!contextStillAlive) {
-          markLaneClosed(laneKey, lane);
+          // Dropping the map entry is not enough when context.close() hangs or
+          // omits its event: the detached Chromium would survive every rebuild.
+          // closeLaneBrowser is idempotent and also closes that owned browser.
+          await closeLaneBrowser(laneKey, lane);
         }
         throw error;
       }
