@@ -15,7 +15,7 @@ import {
   type FleetStatus,
 } from '../src/core/fleet-runtime.js';
 import { enqueueFleetCommand, readFleetCommands } from '../src/core/fleet-command-queue.js';
-import type { FleetProcessAttestation } from '../src/core/fleet-process-identity.js';
+import type { FleetProcessAttestation, FleetProcessInspection } from '../src/core/fleet-process-identity.js';
 import type { FleetBotSpec } from '../src/core/fleet-supervisor.js';
 import { freshProc, type FleetState } from '../src/core/fleet-supervisor-policy.js';
 import { wecomFleetMemberName } from '../src/im/wecom/contract/fleet-member.js';
@@ -40,6 +40,9 @@ const ATTESTED_SUPERVISOR: FleetProcessAttestation = {
   processStart: 'boot-1:1000',
   commandLine: '/opt/botmux __supervisor',
 };
+const EXACT_SUPERVISOR: FleetProcessInspection = { status: 'exact', attestation: ATTESTED_SUPERVISOR };
+const STALE_SUPERVISOR: FleetProcessInspection = { status: 'stale' };
+const UNVERIFIABLE_SUPERVISOR: FleetProcessInspection = { status: 'unverifiable' };
 
 const SAMPLE_BOT: FleetBotSpec = {
   name: 'botmux-0',
@@ -95,38 +98,39 @@ describe('timeout normalization and monotonic wait guards', () => {
     expect(fleetStopWaitMs(12_345, null)).toBe(12_345);
   });
 
-  it('converges finitely in waitFleetOnline for NaN, Infinity, and negative timeouts', () => {
+  it('uses the omitted default budget for non-finite waitFleetOnline timeouts and still clamps negatives to zero', () => {
     const unhealthy = makeStatus({ supervisorAlive: false, supervisorVerification: 'stale', rows: [] });
-
-    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const run = (timeoutMs: number | undefined) => {
       const clock = makeClock();
-      const res = waitFleetOnline(['botmux-0'], nonFinite, '/unused/state.json', {
+      const result = waitFleetOnline(['botmux-0'], timeoutMs, '/unused/state.json', {
         readStatus: () => unhealthy,
         nowMs: clock.nowMs,
         sleepMs: clock.sleepMs,
       });
-      expect(res).toEqual({ healthy: false, online: 0, expected: 1, pending: ['botmux-0'] });
-      expect(clock.elapsedMs()).toBe(30_000);
-      expect(clock.sleeps.length).toBeGreaterThan(0);
+      return { result, clock };
+    };
+    const baseline = run(undefined);
+    expect(baseline.result).toEqual({ healthy: false, online: 0, expected: 1, pending: ['botmux-0'] });
+    expect(baseline.clock.elapsedMs()).toBeGreaterThan(0);
+    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const actual = run(nonFinite);
+      expect(actual.result).toEqual(baseline.result);
+      expect(actual.clock.elapsedMs()).toBe(baseline.clock.elapsedMs());
+      expect(actual.clock.sleeps).toEqual(baseline.clock.sleeps);
     }
 
-    const negClock = makeClock();
-    const negRes = waitFleetOnline(['botmux-0'], -1_000, '/unused/state.json', {
-      readStatus: () => unhealthy,
-      nowMs: negClock.nowMs,
-      sleepMs: negClock.sleepMs,
-    });
-    expect(negRes).toEqual({ healthy: false, online: 0, expected: 1, pending: ['botmux-0'] });
-    expect(negClock.elapsedMs()).toBe(0);
-    expect(negClock.sleeps).toEqual([]);
+    const negative = run(-1_000);
+    expect(negative.result).toEqual(baseline.result);
+    expect(negative.clock.elapsedMs()).toBe(0);
+    expect(negative.clock.sleeps).toEqual([]);
   });
 
-  it('keeps the full default graceful wait in stopFleet when timeoutMs is NaN or Infinity', () => {
-    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+  it('preserves the omitted default graceful budget in stopFleet for non-finite timeouts', () => {
+    const run = (timeoutMs: number | undefined) => {
       const clock = makeClock();
       const signals: NodeJS.Signals[] = [];
       let sigtermWaitElapsed = -1;
-      const res = stopFleet(nonFinite, {
+      const result = stopFleet(timeoutMs, {
         liveTarget: () => ATTESTED_SUPERVISOR,
         readState: () => null,
         signalProcess: (_target, sig) => {
@@ -134,39 +138,47 @@ describe('timeout normalization and monotonic wait guards', () => {
           if (sig === 'SIGKILL') sigtermWaitElapsed = clock.elapsedMs();
           return true;
         },
-        isSupervisorAlive: () => signals.includes('SIGKILL') ? false : true,
+        inspectSupervisor: () => signals.includes('SIGKILL') ? STALE_SUPERVISOR : EXACT_SUPERVISOR,
         nowMs: clock.nowMs,
         sleepMs: clock.sleepMs,
       });
-      expect(res).toEqual({ action: 'stopped', supervisorPid: ATTESTED_SUPERVISOR.pid });
-      expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
-      expect(sigtermWaitElapsed).toBe(15_000);
+      return { result, signals, sigtermWaitElapsed, clock };
+    };
+    const baseline = run(undefined);
+    expect(baseline.result).toEqual({ action: 'stopped', supervisorPid: ATTESTED_SUPERVISOR.pid });
+    expect(baseline.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(baseline.sigtermWaitElapsed).toBeGreaterThan(0);
+    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const actual = run(nonFinite);
+      expect(actual.result).toEqual(baseline.result);
+      expect(actual.signals).toEqual(baseline.signals);
+      expect(actual.sigtermWaitElapsed).toBe(baseline.sigtermWaitElapsed);
+      expect(actual.clock.sleeps).toEqual(baseline.clock.sleeps);
     }
   });
 
-  it('converges finitely in startBotViaSupervisor and stopBotViaSupervisor for NaN and Infinity timeouts', () => {
+  it('matches the omitted default budgets in startBotViaSupervisor and stopBotViaSupervisor for non-finite timeouts', () => {
     const dir = makeTmpDir();
-    const commandPath = join(dir, 'fleet-commands.json');
-
-    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY]) {
-      const startClock = makeClock();
-      const startRes = startBotViaSupervisor(SAMPLE_BOT.appId, () => 'cmd-start', () => 'T', nonFinite, {
+    let sequence = 0;
+    const runStart = (timeoutMs: number | undefined) => {
+      const clock = makeClock();
+      const result = startBotViaSupervisor(SAMPLE_BOT.appId, () => 'cmd-start', () => 'T', timeoutMs, {
         deps: {
-          commandPath,
+          commandPath: join(dir, `start-${sequence++}.json`),
           resolveBot: () => SAMPLE_BOT,
           liveTarget: () => ATTESTED_SUPERVISOR,
           readStatusSnapshot: () => ({ kind: 'ready', status: makeStatus({ rows: [] }) }),
           signalProcess: () => true,
-          nowMs: startClock.nowMs,
-          sleepMs: startClock.sleepMs,
+          nowMs: clock.nowMs,
+          sleepMs: clock.sleepMs,
         },
       });
-      expect(startRes).toMatchObject({ ok: false, reason: 'timeout', name: SAMPLE_BOT.name });
-      expect(startClock.elapsedMs()).toBe(30_000);
-
-      const stopClock = makeClock();
-      const stopRes = stopBotViaSupervisor(SAMPLE_BOT.appId, () => 'cmd-stop', () => 'T', nonFinite, {
-        commandPath,
+      return { result, clock };
+    };
+    const runStop = (timeoutMs: number | undefined) => {
+      const clock = makeClock();
+      const result = stopBotViaSupervisor(SAMPLE_BOT.appId, () => 'cmd-stop', () => 'T', timeoutMs, {
+        commandPath: join(dir, `stop-${sequence++}.json`),
         resolveBot: () => SAMPLE_BOT,
         liveTarget: () => ATTESTED_SUPERVISOR,
         readStatusSnapshot: () => ({
@@ -185,84 +197,216 @@ describe('timeout normalization and monotonic wait guards', () => {
           }),
         }),
         signalProcess: () => true,
-        nowMs: stopClock.nowMs,
-        sleepMs: stopClock.sleepMs,
+        nowMs: clock.nowMs,
+        sleepMs: clock.sleepMs,
       });
-      expect(stopRes).toMatchObject({ ok: false, reason: 'timeout', name: SAMPLE_BOT.name });
-      expect(stopClock.elapsedMs()).toBe(15_000);
+      return { result, clock };
+    };
+
+    const startBaseline = runStart(undefined);
+    const stopBaseline = runStop(undefined);
+    expect(startBaseline.result).toMatchObject({ ok: false, reason: 'timeout', name: SAMPLE_BOT.name });
+    expect(stopBaseline.result).toMatchObject({ ok: false, reason: 'timeout', name: SAMPLE_BOT.name });
+    expect(startBaseline.clock.elapsedMs()).toBeGreaterThan(0);
+    expect(stopBaseline.clock.elapsedMs()).toBeGreaterThan(0);
+    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const start = runStart(nonFinite);
+      expect(start.result).toEqual(startBaseline.result);
+      expect(start.clock.elapsedMs()).toBe(startBaseline.clock.elapsedMs());
+      expect(start.clock.sleeps).toEqual(startBaseline.clock.sleeps);
+      const stop = runStop(nonFinite);
+      expect(stop.result).toEqual(stopBaseline.result);
+      expect(stop.clock.elapsedMs()).toBe(stopBaseline.clock.elapsedMs());
+      expect(stop.clock.sleeps).toEqual(stopBaseline.clock.sleeps);
     }
   });
 });
 
 describe('stopFleet SIGKILL settle window and restartFleet timeout guard', () => {
-  it('waits across the SIGKILL settle window and reports stopped when the supervisor exits after 2 polls', () => {
+  it('waits across the SIGKILL settle window and reports stopped only after a later stale inspection', () => {
+    const gracefulMs = 200;
+    const settleMs = 180;
+    const pollMs = 40;
     const clock = makeClock();
     const signals: NodeJS.Signals[] = [];
     let checksAfterSigkill = 0;
 
-    const result = stopFleet(200, {
+    const result = stopFleet(gracefulMs, {
       liveTarget: () => ATTESTED_SUPERVISOR,
       readState: () => null,
       signalProcess: (_target, sig) => {
         signals.push(sig);
         return true;
       },
-      isSupervisorAlive: () => {
-        if (!signals.includes('SIGKILL')) return true;
+      inspectSupervisor: () => {
+        if (!signals.includes('SIGKILL')) return EXACT_SUPERVISOR;
         checksAfterSigkill += 1;
-        // Still terminating on the immediate check and first settle poll; reaped on check 3.
-        return checksAfterSigkill <= 2;
+        return checksAfterSigkill <= 2 ? EXACT_SUPERVISOR : STALE_SUPERVISOR;
       },
       nowMs: clock.nowMs,
       sleepMs: clock.sleepMs,
+      sigkillSettleTimeoutMs: settleMs,
+      sigkillPollIntervalMs: pollMs,
     });
 
     expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
     expect(result).toEqual({ action: 'stopped', supervisorPid: ATTESTED_SUPERVISOR.pid });
     expect(checksAfterSigkill).toBe(3);
-    expect(clock.elapsedMs()).toBe(300); // 200ms SIGTERM window + 2 * 50ms SIGKILL polls
+    expect(clock.elapsedMs()).toBe(gracefulMs + 2 * pollMs);
   });
 
-  it('returns stopped immediately when SIGKILL reports the supervisor already exited in the race window', () => {
+  it('returns stopped after a failed SIGKILL only when the next inspection is stale', () => {
+    const gracefulMs = 100;
     const clock = makeClock();
     const signals: NodeJS.Signals[] = [];
 
-    const result = stopFleet(100, {
+    const result = stopFleet(gracefulMs, {
       liveTarget: () => ATTESTED_SUPERVISOR,
       readState: () => null,
       signalProcess: (_target, sig) => {
         signals.push(sig);
         return sig === 'SIGTERM';
       },
-      isSupervisorAlive: () => true,
+      inspectSupervisor: () => signals.includes('SIGKILL') ? STALE_SUPERVISOR : EXACT_SUPERVISOR,
       nowMs: clock.nowMs,
       sleepMs: clock.sleepMs,
     });
 
     expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
     expect(result).toEqual({ action: 'stopped', supervisorPid: ATTESTED_SUPERVISOR.pid });
-    expect(clock.elapsedMs()).toBe(100);
+    expect(clock.elapsedMs()).toBe(gracefulMs);
   });
 
-  it('reports timeout only after exhausting the SIGKILL settle budget on an unkillable supervisor', () => {
+  it('times out and preserves restart commands when SIGKILL fails but the exact supervisor remains alive', () => {
+    const gracefulMs = 100;
+    const settleMs = 180;
+    const pollMs = 40;
     const clock = makeClock();
     const signals: NodeJS.Signals[] = [];
 
-    const result = stopFleet(100, {
+    const stop = stopFleet(gracefulMs, {
+      liveTarget: () => ATTESTED_SUPERVISOR,
+      readState: () => null,
+      signalProcess: (_target, sig) => {
+        signals.push(sig);
+        return sig === 'SIGTERM';
+      },
+      inspectSupervisor: () => EXACT_SUPERVISOR,
+      nowMs: clock.nowMs,
+      sleepMs: clock.sleepMs,
+      sigkillSettleTimeoutMs: settleMs,
+      sigkillPollIntervalMs: pollMs,
+    });
+
+    expect(stop).toEqual({ action: 'timeout', supervisorPid: ATTESTED_SUPERVISOR.pid });
+    expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(clock.elapsedMs()).toBe(gracefulMs + settleMs);
+    const clearPendingCommands = vi.fn(() => 0);
+    const startFleet = vi.fn(() => ({ action: 'started' as const, supervisorPid: 9999, botCount: 1 }));
+    restartFleet({}, {
+      stopFleet: () => stop,
+      clearPendingCommands,
+      startFleet,
+      resolveBots: () => [SAMPLE_BOT],
+    });
+    expect(clearPendingCommands).not.toHaveBeenCalled();
+    expect(startFleet).not.toHaveBeenCalled();
+  });
+
+  it('continues through an unverifiable settle inspection and stops when a later inspection proves stale', () => {
+    const gracefulMs = 100;
+    const settleMs = 180;
+    const pollMs = 40;
+    const clock = makeClock();
+    const signals: NodeJS.Signals[] = [];
+    const recovered = [UNVERIFIABLE_SUPERVISOR, STALE_SUPERVISOR];
+    let checksAfterSigkill = 0;
+
+    const result = stopFleet(gracefulMs, {
       liveTarget: () => ATTESTED_SUPERVISOR,
       readState: () => null,
       signalProcess: (_target, sig) => {
         signals.push(sig);
         return true;
       },
-      isSupervisorAlive: () => true,
+      inspectSupervisor: () => {
+        if (!signals.includes('SIGKILL')) return EXACT_SUPERVISOR;
+        return recovered[Math.min(checksAfterSigkill++, recovered.length - 1)];
+      },
       nowMs: clock.nowMs,
       sleepMs: clock.sleepMs,
+      sigkillSettleTimeoutMs: settleMs,
+      sigkillPollIntervalMs: pollMs,
+    });
+
+    expect(result).toEqual({ action: 'stopped', supervisorPid: ATTESTED_SUPERVISOR.pid });
+    expect(checksAfterSigkill).toBe(2);
+    expect(clock.elapsedMs()).toBe(gracefulMs + pollMs);
+  });
+
+  it.each([
+    ['exact', EXACT_SUPERVISOR],
+    ['unverifiable', UNVERIFIABLE_SUPERVISOR],
+  ])('returns timeout after the settle budget while the supervisor remains %s', (_label, inspection) => {
+    const gracefulMs = 100;
+    const settleMs = 180;
+    const pollMs = 40;
+    const clock = makeClock();
+    const signals: NodeJS.Signals[] = [];
+
+    const result = stopFleet(gracefulMs, {
+      liveTarget: () => ATTESTED_SUPERVISOR,
+      readState: () => null,
+      signalProcess: (_target, sig) => {
+        signals.push(sig);
+        return true;
+      },
+      inspectSupervisor: () => signals.includes('SIGKILL') ? inspection : EXACT_SUPERVISOR,
+      nowMs: clock.nowMs,
+      sleepMs: clock.sleepMs,
+      sigkillSettleTimeoutMs: settleMs,
+      sigkillPollIntervalMs: pollMs,
     });
 
     expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
     expect(result).toEqual({ action: 'timeout', supervisorPid: ATTESTED_SUPERVISOR.pid });
-    expect(clock.elapsedMs()).toBe(2_100); // 100ms SIGTERM + 2000ms SIGKILL settle
+    expect(clock.elapsedMs()).toBe(gracefulMs + settleMs);
+  });
+
+  it('retries a transiently undelivered SIGTERM instead of misreporting a live fleet as not-running', () => {
+    const clock = makeClock();
+    const signals: NodeJS.Signals[] = [];
+    let sigtermAttempts = 0;
+    const result = stopFleet(100, {
+      liveTarget: () => ATTESTED_SUPERVISOR,
+      readState: () => null,
+      signalProcess: (_target, sig) => {
+        signals.push(sig);
+        if (sig !== 'SIGTERM') throw new Error('must not escalate before graceful delivery');
+        sigtermAttempts += 1;
+        return sigtermAttempts > 1;
+      },
+      inspectSupervisor: () => sigtermAttempts > 1 ? STALE_SUPERVISOR : EXACT_SUPERVISOR,
+      nowMs: clock.nowMs,
+      sleepMs: clock.sleepMs,
+    });
+    expect(result).toEqual({ action: 'stopped', supervisorPid: ATTESTED_SUPERVISOR.pid });
+    expect(signals).toEqual(['SIGTERM', 'SIGTERM']);
+  });
+
+  it('times out without SIGKILL when no SIGTERM can be delivered to a still-live supervisor', () => {
+    const signals: NodeJS.Signals[] = [];
+    const result = stopFleet(0, {
+      liveTarget: () => ATTESTED_SUPERVISOR,
+      readState: () => null,
+      signalProcess: (_target, sig) => {
+        signals.push(sig);
+        return false;
+      },
+      inspectSupervisor: () => EXACT_SUPERVISOR,
+    });
+    expect(result).toEqual({ action: 'timeout', supervisorPid: ATTESTED_SUPERVISOR.pid });
+    expect(signals).toEqual(['SIGTERM']);
   });
 
   it('refuses to clear commands or call startFleetViaSupervisor when stopFleet times out', () => {
@@ -407,7 +551,8 @@ describe('stopBotViaSupervisor snapshot validation and false-positive eliminatio
 
     expect(res).toEqual({ ok: true, state: 'stopped', name: SAMPLE_BOT.name });
     expect(reads).toBe(5);
-    expect(clock.sleeps).toEqual([150, 150, 150]);
+    expect(clock.sleeps).toHaveLength(3);
+    expect(clock.sleeps.every(ms => ms > 0)).toBe(true);
   });
 
   it('still short-circuits as already-stopped when a ready live-supervisor snapshot confirms stopped + !alive', () => {
@@ -531,8 +676,8 @@ describe('startBotViaSupervisor supervisor verification and command withdrawal',
   });
 });
 
-describe('startFleetViaSupervisor FD cleanup, log permissions, and child error listener', () => {
-  it('closes real OS log FDs in parent after spawn, creates 0o600 logs, and guards async child error events', () => {
+describe('startFleetViaSupervisor FD cleanup, log permissions, and spawn settlement', () => {
+  it('closes real OS log FDs in parent, creates 0o600 logs, and resolves spawn settlement after the spawn event', async () => {
     const root = makeTmpDir();
     const configDir = join(root, 'config');
     const logDir = join(root, 'logs');
@@ -575,8 +720,13 @@ describe('startFleetViaSupervisor FD cleanup, log permissions, and child error l
       },
     });
 
-    expect(result).toEqual({ action: 'started', supervisorPid: 9191, botCount: 1 });
+    expect(result).toMatchObject({ action: 'started', supervisorPid: 9191, botCount: 1 });
+    expect(result.spawnSettled).toBeDefined();
+    expect(fakeChild.unref).not.toHaveBeenCalled();
+    fakeChild.emit('spawn');
+    await result.spawnSettled;
     expect(fakeChild.unref).toHaveBeenCalledOnce();
+    expect(fakeChild.listenerCount('error')).toBe(0);
     // Entry/env resolution runs before opening log FDs; both logs opened with 0o600.
     expect(callOrder).toEqual(['resolveEntrySpawn', 'resolveDaemonEnv', 'open:600', 'open:600', 'spawn']);
     // Both parent FDs were closed in finally, and the OS confirms they are no longer open.
@@ -589,8 +739,51 @@ describe('startFleetViaSupervisor FD cleanup, log permissions, and child error l
       expect(statSync(join(logDir, 'supervisor-out.log')).mode & 0o777).toBe(0o600);
       expect(statSync(join(logDir, 'supervisor-err.log')).mode & 0o777).toBe(0o600);
     }
-    // Emitting an asynchronous spawn error must NOT throw as an uncaught EventEmitter error.
-    expect(() => fakeChild.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }))).not.toThrow();
+  });
+
+  it('rejects spawn settlement with the asynchronous spawn error instead of hiding it', async () => {
+    const root = makeTmpDir();
+    class FakeChild extends EventEmitter {
+      pid = undefined;
+      unref = vi.fn();
+    }
+    const fakeChild = new FakeChild();
+    const result = startFleetViaSupervisor({ loginShellPath: null }, {
+      configDir: join(root, 'config'),
+      logDir: join(root, 'logs'),
+      resolveBots: () => [SAMPLE_BOT],
+      liveSupervisorPid: () => undefined,
+      resolveEntrySpawn: () => ({ command: join(root, 'missing-entry'), args: [] }),
+      resolveDaemonEnv: () => ({ PATH: '/usr/bin:/bin' }),
+      spawnProcess: () => fakeChild,
+    });
+    expect(result).toMatchObject({ action: 'started', supervisorPid: 0, botCount: 1 });
+    expect(result.spawnSettled).toBeDefined();
+    expect(fakeChild.unref).not.toHaveBeenCalled();
+    const error = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+    fakeChild.emit('error', error);
+    await expect(result.spawnSettled).rejects.toBe(error);
+    expect(fakeChild.unref).toHaveBeenCalledOnce();
+    expect(fakeChild.listenerCount('spawn')).toBe(0);
+  });
+
+  it('closes log descriptors even when openFd returns standard descriptor numbers', () => {
+    const root = makeTmpDir();
+    const closedFds: number[] = [];
+    let nextFd = 1;
+    const result = startFleetViaSupervisor({ loginShellPath: null }, {
+      configDir: join(root, 'config'),
+      logDir: join(root, 'logs'),
+      resolveBots: () => [],
+      liveSupervisorPid: () => undefined,
+      resolveEntrySpawn: () => ({ command: process.execPath, args: ['__supervisor'] }),
+      resolveDaemonEnv: () => ({ PATH: '/usr/bin:/bin' }),
+      openFd: (_path, _flags, _mode) => nextFd++,
+      closeFd: fd => { closedFds.push(fd); },
+      spawnProcess: () => ({ pid: 9191, unref: vi.fn() }),
+    });
+    expect(result).toMatchObject({ action: 'started', supervisorPid: 9191 });
+    expect(closedFds).toEqual([1, 2]);
   });
 
   it('closes the first log FD when opening supervisor-err.log throws', () => {

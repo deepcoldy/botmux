@@ -461,18 +461,24 @@ export function liveSupervisorTarget(
   return inspection.status === 'exact' ? inspection.attestation : undefined;
 }
 
-function attestedSupervisorAlive(
+function inspectAttestedSupervisor(
   target: FleetProcessAttestation,
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
-): boolean {
-  const inspection = inspectFleetProcess(
+): FleetProcessInspection {
+  return inspectFleetProcess(
     target.pid,
     target.processStart,
     target.pidNamespace,
     commandLine => commandLine === target.commandLine,
     runtime,
   );
-  return inspection.status === 'exact';
+}
+
+function attestedSupervisorAlive(
+  target: FleetProcessAttestation,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+): boolean {
+  return inspectAttestedSupervisor(target, runtime).status === 'exact';
 }
 
 /**
@@ -495,6 +501,11 @@ export interface StartFleetResult {
   action: 'started' | 'already-running';
   supervisorPid: number;
   botCount: number;
+  /** Resolves when a newly spawned supervisor emits `spawn`; rejects with its
+   * asynchronous `error` (ENOENT/EACCES/...). Lifecycle callers must await this
+   * before reporting a new supervisor as started. Absent for already-running
+   * results and minimal test doubles without ChildProcess event methods. */
+  spawnSettled?: Promise<void>;
 }
 
 /**
@@ -538,13 +549,16 @@ export interface StartFleetDeps {
     command: string,
     args: readonly string[],
     options: { cwd: string; detached: boolean; stdio: ['ignore', number, number]; env: NodeJS.ProcessEnv },
-  ) => { pid?: number; unref: () => void; on?: (event: string, listener: (...args: unknown[]) => void) => unknown };
+  ) => {
+    pid?: number;
+    unref: () => void;
+    once?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+    off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  };
 }
 
 function closeLogFd(fd: number | undefined, closeFd: (fd: number) => void): void {
-  // Never close inherited stdio FDs (0/1/2): real openSync allocates >= 3, while
-  // unit-test stubs that mock openSync without mocking closeSync may return 1.
-  if (fd === undefined || fd <= 2) return;
+  if (fd === undefined) return;
   try { closeFd(fd); } catch { /* best-effort parent FD cleanup */ }
 }
 
@@ -587,12 +601,41 @@ export function startFleetViaSupervisor(
       stdio: ['ignore', out, err],
       env,
     });
-    if (typeof child.on === 'function') {
-      child.on('error', () => {
-        // Swallow async detached spawn errors (e.g. ENOENT/EACCES) so they do
-        // not surface as uncaught EventEmitter 'error' exceptions.
+    if (typeof child.once === 'function' && typeof child.off === 'function') {
+      const listen = child.once.bind(child);
+      const remove = child.off.bind(child);
+      let unrefCalled = false;
+      const unrefChild = () => {
+        if (unrefCalled) return;
+        unrefCalled = true;
+        child.unref();
+      };
+      const spawnSettled = new Promise<void>((resolve, reject) => {
+        const onSpawn = () => {
+          remove('error', onError);
+          unrefChild();
+          resolve();
+        };
+        const onError = (error: unknown) => {
+          remove('spawn', onSpawn);
+          unrefChild();
+          reject(error);
+        };
+        listen('error', onError);
+        listen('spawn', onSpawn);
       });
+      // Keep the synchronous legacy API from causing an unhandled rejection when
+      // a minimal direct caller ignores the settlement. All lifecycle CLI callers
+      // explicitly await the original promise and still receive the rejection.
+      void spawnSettled.catch(() => {});
+      return {
+        action: 'started',
+        supervisorPid: child.pid ?? 0,
+        botCount: bots.length,
+        spawnSettled,
+      };
     }
+    // Minimal test doubles without ChildProcess events retain the legacy shape.
     child.unref();
     return { action: 'started', supervisorPid: child.pid ?? 0, botCount: bots.length };
   } finally {
@@ -675,7 +718,7 @@ export interface StopFleetDeps {
   liveTarget?: () => FleetProcessAttestation | undefined;
   readState?: (statePath: string) => FleetState | null;
   signalProcess?: (target: FleetProcessAttestation, signal: NodeJS.Signals) => boolean;
-  isSupervisorAlive?: (target: FleetProcessAttestation) => boolean;
+  inspectSupervisor?: (target: FleetProcessAttestation) => FleetProcessInspection;
   nowMs?: () => number;
   sleepMs?: (ms: number) => void;
   sigkillSettleTimeoutMs?: number;
@@ -713,37 +756,58 @@ export function stopFleet(
   const waitMs = fleetStopWaitMs(requestedWaitMs, state);
   const signalProcess = deps?.signalProcess
     ?? ((t: FleetProcessAttestation, sig: NodeJS.Signals) => signalAttestedFleetProcess(t, sig, identityRuntime));
-  const isSupervisorAlive = deps?.isSupervisorAlive
-    ?? ((t: FleetProcessAttestation) => attestedSupervisorAlive(t, identityRuntime));
+  const inspectSupervisor = deps?.inspectSupervisor
+    ?? ((t: FleetProcessAttestation) => inspectAttestedSupervisor(t, identityRuntime));
   const now = deps?.nowMs ?? monotonicNowMs;
   const sleep = deps?.sleepMs ?? sleepSyncMs;
 
-  if (!signalProcess(target, 'SIGTERM')) return { action: 'not-running', supervisorPid: pid };
+  let sigtermDelivered = signalProcess(target, 'SIGTERM');
+  if (!sigtermDelivered && inspectSupervisor(target).status === 'stale') {
+    return { action: 'not-running', supervisorPid: pid };
+  }
   const deadline = now() + waitMs;
   while (now() < deadline) {
-    if (!isSupervisorAlive(target)) return { action: 'stopped', supervisorPid: pid };
+    // A false signal result can be a transient attestation read failure rather
+    // than ESRCH. Retry while the exact generation remains observable; repeated
+    // SIGTERM is idempotent, and never misreport that race as a dead fleet.
+    if (!sigtermDelivered) sigtermDelivered = signalProcess(target, 'SIGTERM');
+    if (inspectSupervisor(target).status === 'stale') {
+      return { action: sigtermDelivered ? 'stopped' : 'not-running', supervisorPid: pid };
+    }
     const remainingMs = deadline - now();
     if (remainingMs <= 0) break;
     sleep(Math.min(STOP_POLL_INTERVAL_MS, remainingMs));
   }
-  if (!isSupervisorAlive(target)) return { action: 'stopped', supervisorPid: pid };
+  if (!sigtermDelivered) {
+    // No graceful stop was initiated, so do not hard-kill the supervisor and
+    // strand children that never received their own SIGTERM / kill budget.
+    return inspectSupervisor(target).status === 'stale'
+      ? { action: 'not-running', supervisorPid: pid }
+      : { action: 'timeout', supervisorPid: pid };
+  }
+  if (inspectSupervisor(target).status === 'stale') {
+    return { action: 'stopped', supervisorPid: pid };
+  }
 
   // Supervisor outlasted its graceful window — hard-kill it and allow a bounded
   // settle window for asynchronous OS termination before reporting timeout. Its
   // daemon children already got SIGTERM from stopAll() and will exit on their own.
-  if (!signalProcess(target, 'SIGKILL')) {
-    return { action: 'stopped', supervisorPid: pid };
-  }
+  // A false SIGKILL result is not proof of death: attestation reads can fail too.
+  signalProcess(target, 'SIGKILL');
   const settleTimeoutMs = normalizeTimeoutMs(deps?.sigkillSettleTimeoutMs, SIGKILL_SETTLE_TIMEOUT_MS);
   const settlePollMs = Math.max(1, normalizeTimeoutMs(deps?.sigkillPollIntervalMs, SIGKILL_POLL_INTERVAL_MS));
   const killDeadline = now() + settleTimeoutMs;
   for (;;) {
-    if (!isSupervisorAlive(target)) return { action: 'stopped', supervisorPid: pid };
+    // `unverifiable` is not `stale`: keep polling until identity reads recover
+    // or the finite budget expires. Only stale/ESRCH proves this generation died.
+    if (inspectSupervisor(target).status === 'stale') return { action: 'stopped', supervisorPid: pid };
     const remainingMs = killDeadline - now();
     if (remainingMs <= 0) break;
     sleep(Math.min(settlePollMs, remainingMs));
   }
-  return isSupervisorAlive(target) ? { action: 'timeout', supervisorPid: pid } : { action: 'stopped', supervisorPid: pid };
+  return inspectSupervisor(target).status === 'stale'
+    ? { action: 'stopped', supervisorPid: pid }
+    : { action: 'timeout', supervisorPid: pid };
 }
 
 export interface RestartFleetResult {
