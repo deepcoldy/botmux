@@ -651,7 +651,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -20270,7 +20270,7 @@ function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn):
     : `Turn ${turn.turnId.substring(0, 8)} progress posted live (${reply.text.length} chars)`);
 }
 codexBridgeQueue.setMidTurnReplyObserver(observeCodexMidTurnReply);
-function observeCodexCotSuperseded(turn: CodexPendingTurn): void {
+function observeCodexCotSuperseded(turn: CodexPendingTurn, meta?: CodexCotSupersededContext): void {
   // A confirmed same-native correction removes its predecessor from the bridge
   // queue. Retire only that RPC lifecycle lease; the merged final still owns
   // the predecessor's completion metadata and no terminal is synthesized here.
@@ -20287,13 +20287,37 @@ function observeCodexCotSuperseded(turn: CodexPendingTurn): void {
   // A dynamic reply card can exist before any activity was observed.
   // Still retire that card, without flushing/resetting another turn's CoT.
   if (ownsThinking) flushThinkingUpdate(true);
+  const successorIsLocal = meta?.successorIsLocal === true;
   send({
     type: 'thinking_superseded', sessionId, turnId: turn.turnId,
     ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+    ...(!successorIsLocal && meta?.successorTurnId ? { successorTurnId: meta.successorTurnId } : {}),
+    ...(!successorIsLocal && meta?.successorDispatchAttempt !== undefined
+      ? { successorDispatchAttempt: meta.successorDispatchAttempt }
+      : {}),
+    ...(successorIsLocal ? { successorIsLocal: true as const } : {}),
   });
   if (ownsThinking) resetThinkingChannel();
 }
 codexBridgeQueue.setCotSupersededObserver(observeCodexCotSuperseded);
+/** Most recent Lark-originated native session rotation command (`/new`, `/fork`, etc.)
+ *  so rotation retirement terminals can distinguish a same-topic command from a
+ *  cross-topic or local terminal rotation. */
+let recentRotationCommandTurn: { turnId?: string; atMs: number } | undefined;
+function resolveRecentRotationSupersededMeta(
+  retiredTurnId?: string,
+  retiredMarkTimeMs?: number,
+): { supersededByTurnId?: string; supersededByLocal?: true } | undefined {
+  if (recentRotationCommandTurn
+    && Date.now() - recentRotationCommandTurn.atMs <= 30_000
+    && (retiredTurnId === undefined || recentRotationCommandTurn.turnId !== retiredTurnId)
+    && (retiredMarkTimeMs === undefined || recentRotationCommandTurn.atMs >= retiredMarkTimeMs)) {
+    return recentRotationCommandTurn.turnId
+      ? { supersededByTurnId: recentRotationCommandTurn.turnId }
+      : undefined;
+  }
+  return { supersededByLocal: true as const };
+}
 let codexBridgeWatcher: FSWatcher | null = null;
 let codexBridgeTimer: NodeJS.Timeout | null = null;
 let ompQuietCandidateKey: string | undefined;
@@ -29774,7 +29798,18 @@ function retirePiBridgeTurnBeforeRotation(
       const dropped = dropStructuredPendingTurn(queued.turnId, queued.dispatchAttempt);
       if (!dropped) continue;
       retiredOpenTurn = true;
-      emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+      const rotationMeta = typeof resolveRecentRotationSupersededMeta === 'function'
+        ? resolveRecentRotationSupersededMeta(queued.turnId, queued.markTimeMs)
+        : undefined;
+      if (rotationMeta) {
+        emitTurnTerminal(
+          queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+          rotationMeta,
+        );
+      } else {
+        emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+      }
     }
   };
   const remarkIncomingOwners = () => {
@@ -32497,6 +32532,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     ? remaining[0].markTimeMs
     : undefined;
   const supersededFinalDeliveredTurns = new Set<(typeof ready)[number]>();
+  const supersededFinalSourceByTurn = new Map<(typeof ready)[number], string>();
   const foldedHostFinalDeliveredTurns = new Set<(typeof ready)[number]>();
   const erroredSupersededHostTurns = new Set<(typeof ready)[number]>();
   // Codex PTY folds several gateway requests into one native execution. The
@@ -32662,7 +32698,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       && typeof attributableSupersededFinalMarkers === 'function'
       ? attributableSupersededFinalMarkers(gateInput, nextBoundaryMs, markers)
       : [];
-    if (supersededFinalMarkers.length > 0) supersededFinalDeliveredTurns.add(turn);
+    if (supersededFinalMarkers.length > 0) {
+      supersededFinalDeliveredTurns.add(turn);
+      const sourceTurnId = supersededFinalMarkers.at(-1)?.turnId;
+      if (sourceTurnId) supersededFinalSourceByTurn.set(turn, sourceTurnId);
+    }
     if (turn.steeredMidTurn && turn.sourceTurnId && turn.supersededTurns?.length
       && lastInitConfig?.cliId === 'codex' && lastInitConfig.apiOnly === true
       && lastInitConfig.chatId?.startsWith('http_async_') && gatewayMergedTurnsEnabled()
@@ -32986,15 +33026,22 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Publish the answer once on the surviving trigger. The gateway receives
       // the other triggers' host link before their completion becomes visible.
       // A failed execution must fail every member, even after a partial send.
+      const mergedSupersededSource = supersededFinalSourceByTurn.get(turn);
+      const mergedSupersededMeta = supersededFinalDeliveredTurns.has(turn)
+        ? {
+            supersededFinalDelivered: true as const,
+            ...(mergedSupersededSource ? { supersededFinalSourceTurnId: mergedSupersededSource } : {}),
+          }
+        : {};
       if (structuredNativeTurnId) {
         emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
           undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) },
+          { absorbedTurnIds: merged.members, ...mergedSupersededMeta },
           undefined, true, structuredNativeTurnId);
       } else {
         emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
           undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+          { absorbedTurnIds: merged.members, ...mergedSupersededMeta });
       }
       for (const member of merged.members) {
         emitTurnTerminal(member, status, turn.terminalErrorCode, undefined,
@@ -33034,6 +33081,39 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
       continue;
     }
+    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
+      ? 'structured_turn_aborted'
+      : turn.terminalErrorCode;
+    const supersededOriginMeta = (() => {
+      if (turn.terminalStatus !== 'ambiguous') return undefined;
+      if (terminalErrorCode !== 'grok_turn_cancelled'
+        && terminalErrorCode !== 'antigravity_turn_superseded'
+        && terminalErrorCode !== 'antigravity_conversation_retired'
+        && terminalErrorCode !== 'pi_session_rotated') {
+        return undefined;
+      }
+      const following = [...ready.slice(i + 1), ...remaining];
+      const nextTurn = following[0];
+      if (nextTurn) {
+        if (nextTurn.isLocal || nextTurn.isScheduled
+          || nextTurn.turnId.startsWith('local-')
+          || nextTurn.turnId.startsWith('codex-local-')
+          || nextTurn.turnId.startsWith('scheduled-')) {
+          return { supersededByLocal: true as const };
+        }
+        if (nextTurn.turnId && nextTurn.turnId !== turn.turnId
+          && (!nextTurn.terminalStatus || nextTurn.terminalStatus === 'completed')) {
+          return { supersededByTurnId: nextTurn.turnId };
+        }
+        return undefined;
+      }
+      if (terminalErrorCode === 'pi_session_rotated' || terminalErrorCode === 'antigravity_conversation_retired') {
+        return typeof resolveRecentRotationSupersededMeta === 'function'
+          ? resolveRecentRotationSupersededMeta(turn.turnId, turn.markTimeMs)
+          : undefined;
+      }
+      return undefined;
+    })();
     if (
       turn.terminalStatus
       && turn.terminalStatus !== 'completed'
@@ -33042,17 +33122,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // The provider's sanitized error summary and retryability.
       if (structuredNativeTurnId) {
         emitTurnTerminal(
-          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
           nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
-          undefined, undefined, undefined, undefined, undefined, true,
+          undefined, undefined, undefined, supersededOriginMeta, undefined, true,
           structuredNativeTurnId,
         );
       } else {
         emitTurnTerminal(
-          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
           nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+          undefined, undefined, undefined, supersededOriginMeta,
         );
       }
       continue;
@@ -33060,13 +33141,17 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
       : !turn.isLocal && !turn.finalText?.trim() && frozenImReplyTurn(turn.turnId) ? 'empty_answer'
       : undefined;
+    const supersededFinalSourceTurnId = supersededFinalSourceByTurn.get(turn);
     const supersededFinalMeta = supersededFinalDeliveredTurns.has(turn)
       && (!turn.terminalStatus || turn.terminalStatus === 'completed')
-      ? { supersededFinalDelivered: true as const }
+      ? {
+          supersededFinalDelivered: true as const,
+          ...(supersededFinalSourceTurnId ? { supersededFinalSourceTurnId } : {}),
+        }
       : undefined;
-    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
-      ? 'structured_turn_aborted'
-      : turn.terminalErrorCode;
+    const terminalMergedMeta = supersededFinalMeta || supersededOriginMeta
+      ? { ...(supersededFinalMeta ?? {}), ...(supersededOriginMeta ?? {}) }
+      : undefined;
     if (structuredNativeTurnId) {
       emitTurnTerminal(
         turn.turnId,
@@ -33080,12 +33165,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        supersededFinalMeta,
+        terminalMergedMeta,
         undefined,
         true,
         structuredNativeTurnId,
       );
-    } else if (supersededFinalMeta) {
+    } else if (terminalMergedMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
@@ -33098,7 +33183,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        supersededFinalMeta,
+        terminalMergedMeta,
       );
     } else {
       emitTurnTerminal(
@@ -66839,6 +66924,9 @@ function emitTurnTerminal(
     absorbedIntoDispatchAttempt?: number;
     absorbedCoverage?: AbsorbedTurnCoverage;
     supersededFinalDelivered?: true;
+    supersededFinalSourceTurnId?: string;
+    supersededByTurnId?: string;
+    supersededByLocal?: true;
   },
   remoteMeta?: {
     recoveredRemoteTurn?: true;
@@ -66993,6 +67081,9 @@ function emitTurnTerminal(
       ...(mergedTurnMeta.absorbedCoverage ? { absorbedCoverage: mergedTurnMeta.absorbedCoverage } : {}),
     } : {}),
     ...(mergedTurnMeta?.supersededFinalDelivered ? { supersededFinalDelivered: true as const } : {}),
+    ...(mergedTurnMeta?.supersededFinalSourceTurnId ? { supersededFinalSourceTurnId: mergedTurnMeta.supersededFinalSourceTurnId } : {}),
+    ...(mergedTurnMeta?.supersededByTurnId ? { supersededByTurnId: mergedTurnMeta.supersededByTurnId } : {}),
+    ...(mergedTurnMeta?.supersededByLocal ? { supersededByLocal: true as const } : {}),
     ...(remoteMeta?.recoveredRemoteTurn ? { recoveredRemoteTurn: true as const } : {}),
     ...(remoteMeta?.failureAfterFinalDelivered ? { failureAfterFinalDelivered: true as const } : {}),
   };
@@ -70829,6 +70920,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'raw_input': {
       try {
+      if (typeof msg.content === 'string' && /^\/(?:new|fork|resume|clone|import)(?:\s|$)/i.test(msg.content.trim())) {
+        recentRotationCommandTurn = { turnId: msg.turnId, atMs: Date.now() };
+      }
       if (typeof releaseAntigravityEligibilityRestartHold === 'function') {
         releaseAntigravityEligibilityRestartHold(true);
       }

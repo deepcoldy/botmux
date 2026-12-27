@@ -1,0 +1,538 @@
+/**
+ * Conversation-origin checks for interrupted / superseded turns in shared sessions.
+ *
+ * A turn A cut short to take a newer input may stay silent, close CoT as `done`,
+ * render `superseded` ("Continued in a later message"), or borrow a merged final
+ * ONLY when A's own reply destination (conversation / topic / private recipient)
+ * actually has a live or completed follow-up. Otherwise A must finalize at its
+ * own original reply location without cross-topic content forwarding.
+ */
+import type { CodexAppDispatchLedgerEntry, FrozenSessionReplyTarget } from '../types.js';
+import type { CodexAppSteerPolicy } from '../utils/codex-app-steerable.js';
+import { TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { privateReplyEnabled } from './private-reply.js';
+import { parseReplyMessageTarget } from './reply-message.js';
+import { replyTargetKey } from './reply-target.js';
+import { sameChatReplyDestination, samePrivateReplySender } from './turn-absorption.js';
+import { isHttpVirtualSession, type DaemonSession } from './types.js';
+
+const ROTATION_SUPERSEDED_ERROR_CODES: ReadonlySet<string> = new Set([
+  'antigravity_conversation_retired',
+  'pi_session_rotated',
+]);
+
+/** Local terminal, scheduled, workflow, or maintenance turn IDs never represent
+ *  an interactive IM conversation follow-up. */
+export function isLocalOrMaintenanceTurnId(turnId: string | undefined): boolean {
+  if (!turnId) return true;
+  return turnId.startsWith('local-')
+    || turnId.startsWith('codex-local-')
+    || turnId.startsWith('scheduled-')
+    || turnId.startsWith('schedule:')
+    || turnId.startsWith('auto-compact:')
+    || turnId.startsWith('wf:');
+}
+
+type CrossChatOrigin = NonNullable<CodexAppDispatchLedgerEntry['crossChatOrigin']>;
+
+function turnCrossChatOrigin(
+  ds: Pick<DaemonSession, 'session'>,
+  turnId: string,
+): CrossChatOrigin | undefined {
+  return ds.session.turnReplyContexts?.[turnId]?.crossChatOrigin
+    ?? ds.session.replyTargets?.[turnId]?.crossChatOrigin;
+}
+
+export function sameCrossChatOriginValue(
+  a: CrossChatOrigin | undefined,
+  b: CrossChatOrigin | undefined,
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.sourceChatId === b.sourceChatId
+    && a.followedChatId === b.followedChatId
+    && a.followedRootMessageId === b.followedRootMessageId;
+}
+
+export function sameCrossChatOrigin(
+  ds: Pick<DaemonSession, 'session'>,
+  turnA: string,
+  turnB: string,
+): boolean {
+  return sameCrossChatOriginValue(turnCrossChatOrigin(ds, turnA), turnCrossChatOrigin(ds, turnB));
+}
+
+export function turnHasCrossChatOrigin(
+  ds: Pick<DaemonSession, 'session'>,
+  turnId: string,
+): boolean {
+  return turnCrossChatOrigin(ds, turnId) !== undefined;
+}
+
+function isChatScopedSession(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+): boolean {
+  const scope = ds.scope ?? ds.session?.scope;
+  return scope === 'chat' && !isHttpVirtualSession(ds.chatId ?? ds.session?.chatId);
+}
+
+/** Whether two distinct non-local turns address the exact same user-facing
+ *  conversation (same topic/target in chat-scope, same cross-chat thread if any,
+ *  and same private-reply recipient when privateReply is enabled). Fails closed
+ *  when required destination or recipient metadata is missing. */
+export function sameTurnConversation(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  turnA: string | undefined,
+  turnB: string | undefined,
+): boolean {
+  if (!turnA || !turnB || turnA === turnB) return false;
+  if (isLocalOrMaintenanceTurnId(turnA) || isLocalOrMaintenanceTurnId(turnB)) return false;
+  if (!sameCrossChatOrigin(ds, turnA, turnB)) return false;
+  if (isChatScopedSession(ds) && !sameChatReplyDestination(ds, turnA, turnB)) return false;
+  if (privateReplyEnabled(ds.session) && !samePrivateReplySender(ds, turnA, turnB)) return false;
+  return true;
+}
+
+/** Whether a completed turn may silently retire or mark `externalFinal` based on
+ *  `supersededFinalDelivered: true`. Own durable finals always pass; borrowed
+ *  predecessor finals must prove same-conversation destination on shared/private
+ *  sessions (identical contract for live terminals and historical restart replay). */
+export function isSupersededFinalDeliveryEligible(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  input: {
+    turnId: string;
+    supersededFinalDelivered?: boolean;
+    supersededFinalSourceTurnId?: string;
+    status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
+    hasOwnFinal: boolean;
+    requiresReplyUnanswered: boolean;
+    hasOwnFinalCard: boolean;
+  },
+): boolean {
+  if (input.supersededFinalDelivered !== true) return false;
+  if (input.status !== 'completed') return false;
+  if (input.requiresReplyUnanswered) return false;
+  if (input.hasOwnFinalCard) return false;
+  if (input.hasOwnFinal) return true;
+  if (turnHasCrossChatOrigin(ds, input.turnId)) return false;
+  if (input.supersededFinalSourceTurnId && input.supersededFinalSourceTurnId !== input.turnId) {
+    return sameTurnConversation(ds, input.supersededFinalSourceTurnId, input.turnId);
+  }
+  // Without an explicit source turnId, only a single-destination session without
+  // private-reply splitting can safely assume the predecessor addressed the same user.
+  if (isChatScopedSession(ds)) return false;
+  if (privateReplyEnabled(ds.session)) return false;
+  return true;
+}
+
+export interface SupersededFollowUpCheckOptions {
+  errorCode?: string;
+  /** Explicit replacing turn reported by the worker when known. */
+  successorTurnId?: string;
+  successorDispatchAttempt?: number;
+  /** Worker positively observed that a local/terminal/scheduled turn replaced this turn. */
+  successorIsLocal?: boolean;
+  /** True when CodexBridgeQueue directly matched `successorTurnId` in the live transcript. */
+  successorObservedInTranscript?: boolean;
+  /** True during historical / restart replay where live in-memory worker maps may be empty. */
+  historical?: boolean;
+  /** Returns true when a candidate follow-up is known to have been rejected, failed, or cancelled. */
+  isSuccessorRejectedOrFailed?: (candidateTurnId: string) => boolean;
+  /** Returns true when a candidate follow-up is known to have already completed / delivered. */
+  isSuccessorCompleted?: (candidateTurnId: string) => boolean;
+}
+
+function isTurnLiveInSession(
+  ds: Pick<DaemonSession, 'acceptedInputTurns' | 'workerGeneration' | 'session'>,
+  candidateTurnId: string,
+): boolean {
+  if (ds.acceptedInputTurns) {
+    for (const entry of ds.acceptedInputTurns.values()) {
+      if (entry.turnId === candidateTurnId && entry.workerGeneration === ds.workerGeneration) {
+        return true;
+      }
+    }
+  }
+  if (ds.session.codexAppDispatchLedger?.some(entry => entry.turnId === candidateTurnId)) {
+    return true;
+  }
+  if (ds.session.queuedActivationTail?.some(entry => entry.turnId === candidateTurnId)) {
+    return true;
+  }
+  const rec = ds.session.ordinaryTurnRecovery;
+  if (rec && (rec.status === 'running' || rec.status === 'backoff')) {
+    if (rec.currentTurnId === candidateTurnId || rec.queuedLogicalTurnIds?.includes(candidateTurnId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Resolve Turn A's immutable original reply destination from durable
+ *  `turnReplyContexts` (survives 32-entry `replyTargets` eviction and routes
+ *  cross-chat followed-thread turns back to their followed thread root). */
+export function frozenReplyTargetForTurnOrigin(
+  ds: Pick<DaemonSession, 'scope' | 'session'>,
+  turnId: string | undefined,
+): FrozenSessionReplyTarget | undefined {
+  if (!turnId) return undefined;
+  const ctx = ds.session.turnReplyContexts?.[turnId];
+  const cross = ctx?.crossChatOrigin ?? ds.session.replyTargets?.[turnId]?.crossChatOrigin;
+  if (cross?.followedRootMessageId) {
+    return { mode: 'thread', rootMessageId: cross.followedRootMessageId };
+  }
+  if (ctx?.target) {
+    if (ds.scope === 'thread' && ctx.target.mode === 'plain') return undefined;
+    return { ...ctx.target };
+  }
+  return undefined;
+}
+
+function defaultSuccessorRejectedOrFailed(
+  ds: Pick<DaemonSession, 'session' | 'settledInputTurns' | 'acceptedInputTurns' | 'workerGeneration'>,
+  candidateTurnId: string,
+  completed: boolean,
+  dispatchAttempt?: number,
+): boolean {
+  if (completed) return false;
+  if (ds.session.lastFailedTurn?.turnId === candidateTurnId) return true;
+  if (ds.session.cancelledActivationTurnIds?.includes(candidateTurnId)) return true;
+  // Settled in this generation without completion (e.g. rejected or dropped) is not live.
+  if (ds.settledInputTurns) {
+    if (dispatchAttempt !== undefined) {
+      if (ds.settledInputTurns.has(`${candidateTurnId}\0${dispatchAttempt}`)) return true;
+    } else if (!isTurnLiveInSession(ds, candidateTurnId)) {
+      const prefix = `${candidateTurnId}\0`;
+      for (const key of ds.settledInputTurns.keys()) {
+        if (key.startsWith(prefix)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Determine whether an interrupted/superseded turn A genuinely has a live or
+ * completed follow-up in A's OWN conversation.
+ *
+ * Works identically for live turn settlement and restart/historical recovery.
+ */
+export function hasSupersededSameConversationFollowUp(
+  ds: Pick<
+    DaemonSession,
+    | 'scope'
+    | 'chatId'
+    | 'session'
+    | 'workerGeneration'
+    | 'acceptedInputTurns'
+    | 'settledInputTurns'
+    | 'currentTurnId'
+    | 'lastCliInputTurnId'
+  >,
+  turnId: string,
+  opts: SupersededFollowUpCheckOptions = {},
+): boolean {
+  if (!turnId || isLocalOrMaintenanceTurnId(turnId)) return false;
+  if (opts.successorIsLocal === true) return false;
+
+  const isCompleted = (candidateTurnId: string): boolean => {
+    if (opts.isSuccessorCompleted?.(candidateTurnId) === true) return true;
+    const lastTurn = ds.session.lastTurn;
+    return lastTurn?.turnId === candidateTurnId && lastTurn.outcome === 'delivered';
+  };
+  const isRejectedOrFailed = (candidateTurnId: string): boolean => {
+    const completed = isCompleted(candidateTurnId);
+    if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId) === true) return true;
+    const attempt = candidateTurnId === opts.successorTurnId ? opts.successorDispatchAttempt : undefined;
+    return defaultSuccessorRejectedOrFailed(ds, candidateTurnId, completed, attempt);
+  };
+
+  const isRotationCode = opts.errorCode !== undefined && ROTATION_SUPERSEDED_ERROR_CODES.has(opts.errorCode);
+
+  // 1. Explicit successor reported by the worker: evaluate it directly (fail closed).
+  if (opts.successorTurnId !== undefined) {
+    const succ = opts.successorTurnId;
+    if (!sameTurnConversation(ds, turnId, succ)) return false;
+    if (isRejectedOrFailed(succ)) return false;
+    if (opts.successorObservedInTranscript === true) return true;
+    if (isRotationCode) return true;
+    return isTurnLiveInSession(ds, succ) || isCompleted(succ);
+  }
+
+  // 2. Single-topic conversation rotation (/new, /fork in the user's own thread)
+  //    stays quiet when there is no local/cross-topic contradiction. Shared
+  //    chat-scope, private-reply, or cross-chat sessions still require positive proof.
+  if (isRotationCode
+    && !isChatScopedSession(ds)
+    && !privateReplyEnabled(ds.session)
+    && !turnHasCrossChatOrigin(ds, turnId)) {
+    return true;
+  }
+
+  // 3. Scan live obligations (accepted inputs, Codex App ledger, queued tail, recovery).
+  const liveCandidates = new Set<string>();
+  if (ds.acceptedInputTurns) {
+    for (const entry of ds.acceptedInputTurns.values()) {
+      if (entry.workerGeneration === ds.workerGeneration && entry.turnId !== turnId) {
+        liveCandidates.add(entry.turnId);
+      }
+    }
+  }
+  for (const entry of ds.session.codexAppDispatchLedger ?? []) {
+    if (entry.turnId !== turnId) liveCandidates.add(entry.turnId);
+  }
+  for (const entry of ds.session.queuedActivationTail ?? []) {
+    if (entry.turnId !== turnId) liveCandidates.add(entry.turnId);
+  }
+  const rec = ds.session.ordinaryTurnRecovery;
+  if (rec && (rec.status === 'running' || rec.status === 'backoff')) {
+    if (rec.currentTurnId && rec.currentTurnId !== turnId) liveCandidates.add(rec.currentTurnId);
+    for (const qid of rec.queuedLogicalTurnIds ?? []) {
+      if (qid && qid !== turnId) liveCandidates.add(qid);
+    }
+  }
+  for (const candidateId of liveCandidates) {
+    if (sameTurnConversation(ds, turnId, candidateId) && !isRejectedOrFailed(candidateId)) {
+      return true;
+    }
+  }
+
+  // 4. Scan already-completed same-conversation successors (covers historical
+  //    replay after restart or batched drains where the successor already finished).
+  const completedCandidates = new Set<string>();
+  for (const candidateId of [
+    ds.currentTurnId,
+    ds.lastCliInputTurnId,
+    ds.session.lastCliInputTurnId,
+    ds.session.lastTurn?.turnId,
+  ]) {
+    if (candidateId && candidateId !== turnId) completedCandidates.add(candidateId);
+  }
+  for (const candidateId of completedCandidates) {
+    if (sameTurnConversation(ds, turnId, candidateId)
+      && !isRejectedOrFailed(candidateId)
+      && isCompleted(candidateId)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+interface CodexAppConversationEntry {
+  turnId: string;
+  deliverySink?: CodexAppDispatchLedgerEntry['deliverySink'];
+  replyTarget?: FrozenSessionReplyTarget;
+  requesterOpenId?: string;
+  replyTargetSenderOpenId?: string;
+  crossChatOrigin?: CrossChatOrigin;
+  codexAppSubstituteKey?: string;
+}
+
+function resolveEntryReplyTarget(
+  ds: Pick<DaemonSession, 'session'>,
+  entry: CodexAppConversationEntry,
+): FrozenSessionReplyTarget | undefined {
+  return entry.replyTarget ?? parseReplyMessageTarget(ds.session.turnReplyContexts?.[entry.turnId]?.target);
+}
+
+function resolveEntrySenderOpenId(
+  ds: Pick<DaemonSession, 'session'>,
+  entry: CodexAppConversationEntry,
+): string | undefined {
+  return entry.replyTargetSenderOpenId
+    ?? entry.requesterOpenId
+    ?? ds.session.replyTargets?.[entry.turnId]?.senderOpenId
+    ?? ds.session.turnReplyContexts?.[entry.turnId]?.replyTargetSenderOpenId;
+}
+
+/** Whether two Codex App ledger entries share the same user-facing conversation
+ *  (same delivery sink, same cross-chat origin, same topic/target in chat-scope,
+ *  and same private-reply recipient when privateReply is enabled). */
+export function codexAppLedgerEntriesShareConversation(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  a: CodexAppConversationEntry,
+  b: CodexAppConversationEntry,
+): boolean {
+  const sinkA = a.deliverySink ?? 'lark';
+  const sinkB = b.deliverySink ?? 'lark';
+  if (sinkA !== sinkB) return false;
+  if (!sameCrossChatOriginValue(
+    a.crossChatOrigin ?? turnCrossChatOrigin(ds, a.turnId),
+    b.crossChatOrigin ?? turnCrossChatOrigin(ds, b.turnId),
+  )) {
+    return false;
+  }
+  if (sinkA === 'lark') {
+    if (isChatScopedSession(ds)) {
+      const targetA = resolveEntryReplyTarget(ds, a);
+      const targetB = resolveEntryReplyTarget(ds, b);
+      if (!targetA || !targetB) return false;
+      if (replyTargetKey(targetA) !== replyTargetKey(targetB)) return false;
+    }
+    if (privateReplyEnabled(ds.session)) {
+      const senderA = resolveEntrySenderOpenId(ds, a);
+      const senderB = resolveEntrySenderOpenId(ds, b);
+      if (!senderA || !senderB || senderA !== senderB) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Prevent a Codex App message from steering across topics, cross-chat threads,
+ * or private-reply recipients in a shared session.
+ *
+ * Downgrades cross-conversation `codexAppSteerable: true` to `codexAppReceiveSteer: true`
+ * (already supported on the existing runner wire protocol) so the turn waits
+ * serially behind the preceding conversation's turn while remaining eligible to
+ * receive same-conversation follow-ups once it becomes root.
+ */
+export function scopeCodexAppSteerPolicyForSession(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  basePolicy: CodexAppSteerPolicy,
+  incoming: CodexAppConversationEntry,
+): CodexAppSteerPolicy {
+  const ledger = ds.session.codexAppDispatchLedger;
+  if (!ledger || ledger.length === 0) return basePolicy;
+  const previous = ledger[ledger.length - 1]!;
+  if (basePolicy.codexAppSteerable === true) {
+    if (codexAppLedgerEntriesShareConversation(ds, previous, incoming)) return basePolicy;
+    return { codexAppReceiveSteer: true };
+  }
+  if (basePolicy.codexAppSubstituteKey) {
+    if (previous.codexAppSubstituteKey === basePolicy.codexAppSubstituteKey
+      && !codexAppLedgerEntriesShareConversation(ds, previous, incoming)) {
+      return {};
+    }
+  }
+  return basePolicy;
+}
+
+/** Daemon-side defense-in-depth for `disposition: 'steer_superseded'`:
+ *  a Lark head may only be silently superseded when the immediate ledger
+ *  successor addresses the exact same conversation. */
+export function codexAppSupersededHeadMatchesSuccessor(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  settledHead: CodexAppDispatchLedgerEntry,
+  nextSuccessor: CodexAppDispatchLedgerEntry | undefined,
+): boolean {
+  if (!nextSuccessor) return false;
+  if (settledHead.deliverySink !== 'lark') return true;
+  return codexAppLedgerEntriesShareConversation(ds, settledHead, nextSuccessor);
+}
+
+/** Check whether this exact turn already has its own durable final answer
+ *  (card final, external final, or send-ledger final) so interruption closure
+ *  never overwrites or double-notifies an already-answered request. */
+export function turnHasOwnDurableFinal(
+  ds: Pick<DaemonSession, 'larkAppId' | 'session'>,
+  dataDir: string | undefined,
+  turnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  if (!dataDir || !turnId) return false;
+  try {
+    const record = new TurnReplyCardStore(dataDir).read({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId,
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    });
+    if (record && ((record.finalDelivered === true && record.failureFinal !== true)
+      || (!!record.finalCard && record.failureFinal !== true)
+      || record.externalFinal === true)) {
+      return true;
+    }
+  } catch { /* fail open to ledger check */ }
+  try {
+    const final = new TurnSendLedger(dataDir).readFinalForAttempt({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId,
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    });
+    if (final?.messageId) return true;
+  } catch { /* unreadable ledger -> no positive proof */ }
+  return false;
+}
+
+/** Store-aware wrapper around {@link hasSupersededSameConversationFollowUp}
+ *  shared identically by live turn settlement, historical restart replay,
+ *  and `thinking_superseded` / HOL-drop settlement. */
+export function hasSupersededSameConversationFollowUpWithStores(
+  ds: Pick<
+    DaemonSession,
+    | 'larkAppId'
+    | 'scope'
+    | 'chatId'
+    | 'session'
+    | 'workerGeneration'
+    | 'acceptedInputTurns'
+    | 'settledInputTurns'
+    | 'currentTurnId'
+    | 'lastCliInputTurnId'
+  >,
+  dataDir: string | undefined,
+  turnId: string,
+  opts: SupersededFollowUpCheckOptions & {
+    hasCompletedTurn?: (candidateTurnId: string) => boolean;
+  } = {},
+): boolean {
+  const cardStore = dataDir ? new TurnReplyCardStore(dataDir) : undefined;
+  const sendLedger = dataDir ? new TurnSendLedger(dataDir) : undefined;
+  const attemptForCandidate = (candidateTurnId: string): number | undefined =>
+    candidateTurnId === opts.successorTurnId ? opts.successorDispatchAttempt : undefined;
+  const readCard = (candidateTurnId: string) => {
+    if (!cardStore) return undefined;
+    const dispatchAttempt = attemptForCandidate(candidateTurnId);
+    try {
+      return cardStore.read({
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        turnId: candidateTurnId,
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      });
+    } catch {
+      return undefined;
+    }
+  };
+  return hasSupersededSameConversationFollowUp(ds, turnId, {
+    ...opts,
+    isSuccessorCompleted: candidateTurnId => {
+      if (opts.isSuccessorCompleted?.(candidateTurnId) === true) return true;
+      if (opts.hasCompletedTurn?.(candidateTurnId) === true) return true;
+      const card = readCard(candidateTurnId);
+      if (card && (card.phase === 'completed'
+        || (card.finalDelivered === true && card.failureFinal !== true)
+        || card.externalFinal === true)) {
+        return true;
+      }
+      if (sendLedger) {
+        const dispatchAttempt = attemptForCandidate(candidateTurnId);
+        try {
+          if (sendLedger.readFinalForAttempt({
+            larkAppId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            turnId: candidateTurnId,
+            ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+          })?.messageId) {
+            return true;
+          }
+        } catch { /* unreadable ledger */ }
+      }
+      return false;
+    },
+    isSuccessorRejectedOrFailed: candidateTurnId => {
+      if (opts.isSuccessorRejectedOrFailed?.(candidateTurnId) === true) return true;
+      const card = readCard(candidateTurnId);
+      if (card && (card.phase === 'failed' || card.phase === 'cancelled' || card.phase === 'ambiguous')
+        && !(card.finalDelivered === true && card.failureFinal !== true)
+        && card.externalFinal !== true) {
+        return true;
+      }
+      return false;
+    },
+  });
+}

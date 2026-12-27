@@ -4115,7 +4115,17 @@ export type WorkerToDaemonBase =
   | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number }
   /** A confirmed steer retired this exact timeline. Cosmetic only: this is
    * not a turn_terminal or a successful durable-delivery receipt. */
-  | { type: 'thinking_superseded'; sessionId: string; turnId: string; dispatchAttempt?: number }
+  | {
+      type: 'thinking_superseded';
+      sessionId: string;
+      turnId: string;
+      dispatchAttempt?: number;
+      /** Turn that replaced/steered this one when known from the structured queue. */
+      successorTurnId?: string;
+      successorDispatchAttempt?: number;
+      /** True when a local/terminal/scheduled turn replaced this IM turn. */
+      successorIsLocal?: true;
+    }
   /** Executor-observed Codex tier, bound to this worker + rollout generation.
    * `null` explicitly clears any previous generation's snapshot. */
   | { type: 'codex_service_tier'; snapshot: CodexServiceTierSnapshot | null }
@@ -4480,6 +4490,12 @@ export type WorkerToDaemonBase =
       /** Set on a structured-bridge turn (Codex/TraeX) whose final was already
        *  delivered under a proven superseded predecessor turn. */
       supersededFinalDelivered?: true;
+      /** Exact predecessor turn ID whose explicit final justified `supersededFinalDelivered`. */
+      supersededFinalSourceTurnId?: string;
+      /** Exact replacing turn ID when a superseded/rotated ambiguous turn was cut short by a known turn. */
+      supersededByTurnId?: string;
+      /** True when a local/terminal/scheduled turn cut short this ambiguous turn. */
+      supersededByLocal?: true;
     }
   | {
       /** Outcome of a message's {@link FailedTurnRewindDirective}, sent before

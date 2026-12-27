@@ -44,6 +44,7 @@ export interface TurnOutcomeTerminal {
   dispatchAttempt?: number;
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
   errorCode?: string;
+  hasSameConversationFollowUp?: boolean;
 }
 
 export function classifyTurnOutcome(
@@ -56,6 +57,9 @@ export function classifyTurnOutcome(
   return shouldNotifyTurnFailure({
     status: terminal.status,
     ...(terminal.errorCode !== undefined ? { errorCode: terminal.errorCode } : {}),
+    ...(terminal.hasSameConversationFollowUp !== undefined
+      ? { hasSameConversationFollowUp: terminal.hasSameConversationFollowUp }
+      : {}),
   }) ? 'interrupted' : 'no_output';
 }
 

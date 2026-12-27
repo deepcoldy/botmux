@@ -987,9 +987,10 @@ export function bridgeSendMarkerCoversOwnThread(
   if (turn.chatId && marker.targetChatId && marker.targetChatId !== turn.chatId) {
     return false;
   }
-  if (marker.deliveryKind !== 'current_session_send'
-    && turn.rootMessageId && marker.targetRootMessageId
-    && marker.targetRootMessageId !== turn.rootMessageId) {
+  if (turn.rootMessageId && marker.targetRootMessageId
+    && marker.targetRootMessageId !== turn.rootMessageId
+    && (marker.deliveryKind !== 'current_session_send'
+      || (turn.rootMessageId.startsWith('om_') && marker.targetRootMessageId.startsWith('om_')))) {
     return false;
   }
   if (marker.deliveryKind === 'current_session_send') return true;
