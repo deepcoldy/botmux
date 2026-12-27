@@ -21,12 +21,14 @@
 import type { BotRoundMode } from '../../core/group-chat-policy.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
 import {
+  BOT_ROUND_CLAIM_LEASE_MS,
   getBotRoundGuardStore,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundConfirmAction,
   type BotRoundGuardStore,
   type CoHostedPeerPolicy,
+  type PairHumanResetRecord,
 } from '../../services/bot-round-guard.js';
 import { cardHeaderTemplateFirst, larkMdDiv, wideCard } from './card-primitives.js';
 
@@ -205,6 +207,12 @@ export interface BotRoundCardActionDeps {
   getCurrentPolicyMode?(larkAppId: string, chatId: string): BotRoundMode | undefined;
   /** Optional live row validator for local approved rows before leasing. */
   validateLocalReplayRow?(meta: ApprovedHeldMessageMeta): ApprovedHeldMessageDecision;
+  /** Optional receiver-side live authorization check for scoped co-hosted pair human resets. */
+  isPairResetAuthorized?(reset: PairHumanResetRecord): boolean;
+  /** Optional deterministic owner liveness check for tests. */
+  isOwnerAlive?(ownerId: string, pid: number | null): boolean;
+  /** Optional hook when excess unapproved overflow remains under `unlimited` mode so a follow-up confirm card can be emitted. */
+  onLocalOverflowNeedsCard?(input: { appId: string; chatId: string; topicKey: string; peerKey: string }): void | Promise<void>;
   /** Optional cross-daemon trigger to wake a co-hosted peer bot to lease & replay its approved held rows. */
   notifyPeerReplay?(peerAppId: string, nonce: string): PeerReplayNotifyOutcome | void | Promise<PeerReplayNotifyOutcome | void>;
   /**
@@ -247,6 +255,10 @@ function settleBotRoundCardCore(
       kind: 'settled';
       loc: Locale;
       store: BotRoundGuardStore;
+      chatId: string;
+      topicKey: string;
+      peerKey: string;
+      currentPolicyMode?: BotRoundMode;
       result: Extract<ReturnType<BotRoundGuardStore['resolveConfirmAction']>, { ok: true }>;
     } {
   const value = data.action?.value;
@@ -311,7 +323,7 @@ function settleBotRoundCardCore(
     return { kind: 'immediate', response: { toast: { type: 'error', content: t('card.bot_round.toast_expired', undefined, loc) } } };
   }
 
-  return { kind: 'settled', loc, store, result };
+  return { kind: 'settled', loc, store, chatId, topicKey, peerKey, currentPolicyMode, result };
 }
 
 /**
@@ -337,21 +349,32 @@ export function handleBotRoundConfirmCardAction(
       const leased = store.leaseApprovedHeldMessages(larkAppId, result.localNonce, {
         now: deps.now?.(),
         ownerId: deps.ownerId,
+        isOwnerAlive: deps.isOwnerAlive,
+        isPairResetAuthorized: deps.isPairResetAuthorized,
         evaluateRow: deps.validateLocalReplayRow,
       });
       for (const item of leased) {
+        store.beginApprovedDelivery(larkAppId, item.nonce, item.messageId, item.claimToken);
         try {
           const maybePromise = deps.replayHeldMessage(item.payload, larkAppId, { messageId: item.messageId });
           if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
             void Promise.resolve(maybePromise).then(
-              () => { store.ackApprovedHeldMessage(larkAppId, item.nonce, item.messageId, item.claimToken); },
-              () => { store.releaseApprovedHeldMessageClaim(larkAppId, item.nonce, item.messageId, item.claimToken); },
+              () => {
+                store.ackApprovedHeldMessage(larkAppId, item.nonce, item.messageId, item.claimToken);
+                store.endApprovedDelivery(larkAppId, item.nonce, item.messageId, item.claimToken);
+              },
+              () => {
+                store.releaseApprovedHeldMessageClaim(larkAppId, item.nonce, item.messageId, item.claimToken);
+                store.endApprovedDelivery(larkAppId, item.nonce, item.messageId, item.claimToken);
+              },
             );
           } else {
             store.ackApprovedHeldMessage(larkAppId, item.nonce, item.messageId, item.claimToken);
+            store.endApprovedDelivery(larkAppId, item.nonce, item.messageId, item.claimToken);
           }
         } catch {
           store.releaseApprovedHeldMessageClaim(larkAppId, item.nonce, item.messageId, item.claimToken);
+          store.endApprovedDelivery(larkAppId, item.nonce, item.messageId, item.claimToken);
           localDeferredCount += 1;
         }
       }
@@ -413,27 +436,59 @@ export async function handleBotRoundConfirmCardActionAsync(
 ): Promise<any> {
   const settled = settleBotRoundCardCore(data, larkAppId, deps);
   if (settled.kind === 'immediate') return settled.response;
-  const { loc, store, result } = settled;
+  const { loc, store, chatId, topicKey, peerKey, currentPolicyMode, result } = settled;
+  const nowFn = deps.now ?? (() => Date.now());
+  const renewIntervalMs = Math.max(100, Math.floor(BOT_ROUND_CLAIM_LEASE_MS / 3));
+
+  const deliverSingleNonce = async (
+    targetAppId: string,
+    targetNonce: string,
+    validateRow?: (meta: ApprovedHeldMessageMeta) => ApprovedHeldMessageDecision,
+  ): Promise<number> => {
+    let deferred = 0;
+    const attemptedKeys = new Set<string>();
+    for (;;) {
+      const leased = store.leaseApprovedHeldMessages(targetAppId, targetNonce, {
+        now: nowFn(),
+        ownerId: deps.ownerId,
+        limit: 1,
+        excludeKeys: attemptedKeys,
+        isOwnerAlive: deps.isOwnerAlive,
+        isPairResetAuthorized: deps.isPairResetAuthorized,
+        evaluateRow: validateRow,
+      });
+      if (leased.length === 0) break;
+      const item = leased[0]!;
+      attemptedKeys.add(`${item.nonce}\0${item.messageId}`);
+      store.beginApprovedDelivery(targetAppId, item.nonce, item.messageId, item.claimToken);
+      const renewTimer = setInterval(() => {
+        try {
+          store.renewApprovedHeldMessageLease(
+            targetAppId, item.nonce, item.messageId, item.claimToken, nowFn(), deps.ownerId,
+          );
+        } catch { /* ignore */ }
+      }, renewIntervalMs);
+      renewTimer.unref?.();
+      try {
+        await deps.replayHeldMessage!(item.payload, targetAppId, { messageId: item.messageId });
+        store.ackApprovedHeldMessage(targetAppId, item.nonce, item.messageId, item.claimToken);
+      } catch {
+        store.releaseApprovedHeldMessageClaim(targetAppId, item.nonce, item.messageId, item.claimToken);
+        deferred += 1;
+      } finally {
+        clearInterval(renewTimer);
+        store.endApprovedDelivery(targetAppId, item.nonce, item.messageId, item.claimToken);
+      }
+    }
+    return deferred;
+  };
 
   let localDeferredCount = 0;
   if (result.localNonce) {
     if (!deps.replayHeldMessage) {
       localDeferredCount = result.localHeldCount;
     } else {
-      const leased = store.leaseApprovedHeldMessages(larkAppId, result.localNonce, {
-        now: deps.now?.(),
-        ownerId: deps.ownerId,
-        evaluateRow: deps.validateLocalReplayRow,
-      });
-      for (const item of leased) {
-        try {
-          await deps.replayHeldMessage(item.payload, larkAppId, { messageId: item.messageId });
-          store.ackApprovedHeldMessage(larkAppId, item.nonce, item.messageId, item.claimToken);
-        } catch {
-          store.releaseApprovedHeldMessageClaim(larkAppId, item.nonce, item.messageId, item.claimToken);
-          localDeferredCount += 1;
-        }
-      }
+      localDeferredCount = await deliverSingleNonce(larkAppId, result.localNonce, deps.validateLocalReplayRow);
     }
   }
 
@@ -448,21 +503,18 @@ export async function handleBotRoundConfirmCardActionAsync(
           peerDeferredCount += 1;
         }
       } else if (deps.replayHeldMessage) {
-        const peerLeased = store.leaseApprovedHeldMessages(target.appId, target.nonce, {
-          now: deps.now?.(),
-          ownerId: deps.ownerId,
-        });
-        for (const item of peerLeased) {
-          try {
-            await deps.replayHeldMessage(item.payload, target.appId, { messageId: item.messageId });
-            store.ackApprovedHeldMessage(target.appId, item.nonce, item.messageId, item.claimToken);
-          } catch {
-            store.releaseApprovedHeldMessageClaim(target.appId, item.nonce, item.messageId, item.claimToken);
-            peerDeferredCount += 1;
-          }
-        }
+        peerDeferredCount += await deliverSingleNonce(target.appId, target.nonce);
       }
     }
+  }
+
+  // If excess unapproved overflow remains under `unlimited` mode (where
+  // `recordEffectiveReply` won't fire for the replayed message), surface the
+  // follow-up confirm card for explicit human confirmation/stop without auto-replaying.
+  if (result.localOverflowCount > 0 && currentPolicyMode === 'unlimited' && deps.onLocalOverflowNeedsCard) {
+    try {
+      await deps.onLocalOverflowNeedsCard({ appId: larkAppId, chatId, topicKey, peerKey });
+    } catch { /* overflow remains durably persisted for startup/next recovery */ }
   }
 
   return buildBotRoundResultCard({

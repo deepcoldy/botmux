@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  BOT_ROUND_CLAIM_LEASE_MS,
+  BOT_ROUND_DISPATCH_GRACE_MS,
   BOT_ROUND_DUAL_CARD_COALESCE_MS,
   BOT_ROUND_GUARD_DB_FILENAME,
   BOT_ROUND_IN_FLIGHT_TTL_MS,
@@ -13,6 +15,7 @@ import {
   __resetBotRoundGuardStoresForTest,
   botRoundTopicKey,
 } from '../src/services/bot-round-guard.js';
+import { recoverApprovedBotRoundHeldMessages } from '../src/im/lark/bot-round-recovery.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
@@ -663,25 +666,43 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     expect(store.inspectBucket('cli_c', chat, topic, 'ou_external_bot')?.pendingNonce).toBe((cCE as any).nonce);
   });
 
-  it('Adversarial #4 (mid-flight policy change confirm -> pause/unlimited, pause notice rollback, cross-process durable peer claim)', () => {
+  it('Adversarial #4 (mid-flight policy change confirm -> unlimited preserves unapproved held for explicit human action; confirm -> pause rejects; pause notice rollback)', () => {
     const t0 = 12_000_000;
     const confirm1 = { mode: 'confirm' as const, maxRounds: 1 };
     const pause1 = { mode: 'pause' as const, maxRounds: 1 };
 
-    // 1) Confirm -> policy changed to unlimited -> stale card click fails closed & clears pending without mutating stop/budget
+    // 1) Confirm -> policy changed to unlimited: unapproved held messages stay preserved
+    // (never silently wiped, never auto-replayed); qualified human can explicitly Stop
+    // without blocking future unlimited triggers, OR explicitly Continue!
     store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t1', peerKey: 'ou_a', messageId: 'om_1', policy: confirm1, now: t0 });
     store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_1', replyMessageId: 'om_r1', now: t0 + 10 });
     const c1 = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t1', peerKey: 'ou_a', messageId: 'om_2', policy: confirm1, payload: { stale: 1 }, now: t0 + 20 });
     expect(c1.decision).toBe('confirm_new');
     if (c1.decision !== 'confirm_new') return;
+    store.attachPendingCardMessageId('cli_b', 'oc_m', c1.topicKey, 'ou_a', c1.nonce, 'om_card_m1');
+    // New trigger under unlimited passes freely without deleting om_2!
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t1', peerKey: 'ou_a', messageId: 'om_new_u', policy: { mode: 'unlimited', maxRounds: 10 }, now: t0 + 25 })).toMatchObject({ decision: 'allow', reason: 'unlimited' });
+    expect(store.countHeldMessages('cli_b', c1.nonce)).toBe(1);
+    // Explicit Stop under unlimited clears om_2 WITHOUT marking stoppedUntilHuman=true
     expect(store.resolveConfirmAction({
       appId: 'cli_b', chatId: 'oc_m', topicKey: c1.topicKey, peerKey: 'ou_a', nonce: c1.nonce,
-      action: 'stop', currentPolicyMode: 'unlimited', now: t0 + 30,
-    })).toEqual({ ok: false, reason: 'policy_changed' });
+      action: 'stop', cardMessageId: 'om_card_m1', currentPolicyMode: 'unlimited', now: t0 + 30,
+    })).toMatchObject({ ok: true, action: 'stop' });
     expect(store.inspectBucket('cli_b', 'oc_m', 'om_t1', 'ou_a')?.stoppedUntilHuman).toBe(false);
     expect(store.countHeldMessages('cli_b', c1.nonce)).toBe(0);
 
-    // 2) Confirm -> policy changed to pause -> next trigger clears pending nonce & old card cannot defeat pause
+    // 2) Confirm -> policy changed to pause -> stale confirm card fails closed (`policy_changed`) & clears pending
+    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t2b', peerKey: 'ou_a', messageId: 'om_pb1', policy: confirm1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_pb1', replyMessageId: 'om_pbr1', now: t0 + 10 });
+    const cPause = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t2b', peerKey: 'ou_a', messageId: 'om_pb2', policy: confirm1, payload: { old: 1 }, now: t0 + 20 });
+    if (cPause.decision !== 'confirm_new') return;
+    expect(store.resolveConfirmAction({
+      appId: 'cli_b', chatId: 'oc_m', topicKey: cPause.topicKey, peerKey: 'ou_a', nonce: cPause.nonce,
+      action: 'continue', currentPolicyMode: 'pause', now: t0 + 25,
+    })).toEqual({ ok: false, reason: 'policy_changed' });
+    expect(store.countHeldMessages('cli_b', cPause.nonce)).toBe(0);
+
+    // 3) Confirm -> policy changed to pause -> next trigger clears pending nonce & old card cannot defeat pause
     store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t2', peerKey: 'ou_a', messageId: 'om_p1', policy: confirm1, now: t0 });
     store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_p1', replyMessageId: 'om_pr1', now: t0 + 10 });
     const c2 = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t2', peerKey: 'ou_a', messageId: 'om_p2', policy: confirm1, payload: { old: 1 }, now: t0 + 20 });
@@ -692,7 +713,7 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     expect(store.inspectBucket('cli_b', 'oc_m', 'om_t2', 'ou_a')?.pendingNonce).toBeNull();
     expect(store.countHeldMessages('cli_b', c2.nonce)).toBe(0);
 
-    // 3) Pause notice rollback (e.g. ingressGap or failed send) -> stays stopped, delivers notice once on next live trigger
+    // 4) Pause notice rollback (e.g. ingressGap or failed send) -> stays stopped, delivers notice once on next live trigger
     expect(store.rollbackPauseNotice('cli_b', 'oc_m', 'om_t2', 'ou_a')).toBe(true);
     const liveRetry = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: 'oc_m', rootId: 'om_t2', peerKey: 'ou_a', messageId: 'om_p4', policy: pause1, now: t0 + 40 });
     expect(liveRetry).toMatchObject({ decision: 'pause', sendPauseNotice: true });
@@ -817,8 +838,11 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     expect(store.releaseApprovedHeldMessageClaim('cli_b', leased1[0].nonce, leased1[0].messageId, leased1[0].claimToken)).toBe(true);
     const leased2 = store.leaseApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 130, ownerId: 'owner_1' });
     expect(leased2).toHaveLength(1);
-    // Process crash (different ownerId on restart) immediately reclaims even without release!
-    const leasedRestart = store.leaseApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 135, ownerId: 'owner_restarted' });
+    // Another STILL-ALIVE owner MUST NOT preempt owner_1!
+    expect(store.leaseApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 135, ownerId: 'owner_live_b' })).toEqual([]);
+    // Once owner_1 gracefully closes (or crashes -> provably dead), restarted owner immediately reclaims!
+    store.markOwnerClosed('owner_1', t0 + 136);
+    const leasedRestart = store.leaseApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 137, ownerId: 'owner_restarted' });
     expect(leasedRestart).toHaveLength(1);
     // Stale token from dead owner cannot ACK or release
     expect(store.ackApprovedHeldMessage('cli_b', leased2[0].nonce, leased2[0].messageId, leased2[0].claimToken)).toBe(false);
@@ -829,7 +853,7 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     expect(store.leaseApprovedHeldMessages('cli_b', nonceDef, { now: t0 + 140, ownerId: 'owner_restarted' })).toEqual([]);
   });
 
-  it('caps N=1 concurrent burst triggers without overshooting, releases TTL-orphaned slots, and promotes deferred burst cleanly on completion', () => {
+  it('caps N=1 concurrent burst triggers without overshooting, protects active long turns past 10m, releases confirmed-terminated turns, and promotes deferred burst cleanly', () => {
     const p1 = { mode: 'confirm' as const, maxRounds: 1 };
     const t0 = 15_000_000;
     const decisions = Array.from({ length: 5 }, (_, i) =>
@@ -871,40 +895,53 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
       heldCount: 4,
     });
 
-    // Separate topic: stuck in_flight auto-releases after BOT_ROUND_IN_FLIGHT_TTL_MS without incrementing completedRounds
+    // Separate topic: active long turn (> 10m!) MUST NOT auto-release while live; confirmed termination (`isTurnActive: () => false` past grace) releases without permanent deadlock!
     const s1 = store.evaluateInboundBotTrigger({
       appId: 'cli_burst', chatId: 'oc_burst', rootId: 'om_ttl', peerKey: 'ou_peer',
-      messageId: 'om_stuck_1', policy: p1, now: t0,
+      messageId: 'om_long_1', policy: p1, now: t0,
     });
     expect(s1.decision).toBe('allow');
-    const s2 = store.evaluateInboundBotTrigger({
+    const s2DuringLong = store.evaluateInboundBotTrigger({
       appId: 'cli_burst', chatId: 'oc_burst', rootId: 'om_ttl', peerKey: 'ou_peer',
-      messageId: 'om_after_ttl', policy: p1, now: t0 + BOT_ROUND_IN_FLIGHT_TTL_MS + 1,
+      messageId: 'om_during_long', policy: p1, payload: { id: 'om_during_long' },
+      now: t0 + BOT_ROUND_IN_FLIGHT_TTL_MS + 60_000,
+      isTurnActive: id => id === 'om_long_1',
     });
-    expect(s2).toMatchObject({ decision: 'allow', completedRounds: 0 });
+    expect(s2DuringLong).toMatchObject({ decision: 'defer_in_flight', completedRounds: 0, inFlightRounds: 1 });
+    // Once confirmed terminated (`isTurnActive: () => false` past dispatch grace), slot frees cleanly with completedRounds=0!
+    const s3AfterTerm = store.evaluateInboundBotTrigger({
+      appId: 'cli_burst', chatId: 'oc_burst', rootId: 'om_ttl', peerKey: 'ou_peer',
+      messageId: 'om_after_term', policy: p1,
+      now: t0 + BOT_ROUND_DISPATCH_GRACE_MS + 1,
+      isTurnActive: () => false,
+    });
+    expect(s3AfterTerm).toMatchObject({ decision: 'allow', completedRounds: 0 });
   });
 
   it('recovers crash-orphaned confirm cards and pause notices without deadlocking or duplicating active live sends', () => {
     const pConfirm = { mode: 'confirm' as const, maxRounds: 1 };
     const pPause = { mode: 'pause' as const, maxRounds: 1 };
     const t0 = 16_000_000;
+    const deadOwner = 'proc:999998:dead_owner';
+    const deadPeerOwner = 'proc:999997:dead_peer';
 
-    // 1) Confirm card crash before Feishu send (`pending_card_state = 'sending'` from dead owner_dead)
-    store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_p', peerAppId: 'cli_p', messageId: 'om_c1', policy: pConfirm, now: t0, ownerId: 'owner_dead' });
+    // 1) Confirm card crash before Feishu send (`pending_card_state = 'sending'` from deadOwner)
+    store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_p', peerAppId: 'cli_p', messageId: 'om_c1', policy: pConfirm, now: t0, ownerId: deadOwner });
     store.recordEffectiveReply({ appId: 'cli_c', triggerMessageId: 'om_c1', replyMessageId: 'om_cr1', now: t0 + 5 });
-    const c2 = store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_p', peerAppId: 'cli_p', messageId: 'om_c2', policy: pConfirm, payload: { id: 2 }, now: t0 + 10, ownerId: 'owner_dead' });
+    const c2 = store.evaluateInboundBotTrigger({ appId: 'cli_c', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_p', peerAppId: 'cli_p', messageId: 'om_c2', policy: pConfirm, payload: { id: 2 }, now: t0 + 10, ownerId: deadOwner });
     expect(c2.decision).toBe('confirm_new');
 
     // Sibling MUST NOT coalesce against an unconfirmed `'sending'` card!
-    store.evaluateInboundBotTrigger({ appId: 'cli_p', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_c', peerAppId: 'cli_c', messageId: 'om_p1', policy: pConfirm, now: t0, ownerId: 'owner_peer' });
+    store.evaluateInboundBotTrigger({ appId: 'cli_p', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_c', peerAppId: 'cli_c', messageId: 'om_p1', policy: pConfirm, now: t0, ownerId: deadPeerOwner });
     store.recordEffectiveReply({ appId: 'cli_p', triggerMessageId: 'om_p1', replyMessageId: 'om_pr1', now: t0 + 5 });
-    const p2 = store.evaluateInboundBotTrigger({ appId: 'cli_p', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_c', peerAppId: 'cli_c', messageId: 'om_p2', policy: pConfirm, payload: { id: 'p2' }, now: t0 + 12, ownerId: 'owner_peer' });
+    const p2 = store.evaluateInboundBotTrigger({ appId: 'cli_p', chatId: 'oc_c', rootId: 'om_tc', peerKey: 'ou_c', peerAppId: 'cli_c', messageId: 'om_p2', policy: pConfirm, payload: { id: 'p2' }, now: t0 + 12, ownerId: deadPeerOwner });
     expect(p2).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: false });
 
-    // Same live owner within lease window does NOT re-claim duplicate send
-    expect(store.claimPendingOutboundNotifications({ appId: 'cli_c', ownerId: 'owner_dead', now: t0 + 15 })).toEqual([]);
-    // Restarted process (`owner_reborn`) reclaims crashed confirm card!
-    const reclaimedConfirm = store.claimPendingOutboundNotifications({ appId: 'cli_c', ownerId: 'owner_reborn', now: t0 + 20 });
+    // Same live owner within lease window does NOT re-claim duplicate send; another live owner does NOT preempt while deadOwner is alive
+    expect(store.claimPendingOutboundNotifications({ appId: 'cli_c', ownerId: deadOwner, now: t0 + 15, isOwnerAlive: () => true })).toEqual([]);
+    expect(store.claimPendingOutboundNotifications({ appId: 'cli_c', ownerId: 'owner_live_other', now: t0 + 16, isOwnerAlive: () => true })).toEqual([]);
+    // Once deadOwner crashes/dies -> restarted process (`owner_reborn`) reclaims crashed confirm card!
+    const reclaimedConfirm = store.claimPendingOutboundNotifications({ appId: 'cli_c', ownerId: 'owner_reborn', now: t0 + 20, isOwnerAlive: id => id !== deadOwner });
     expect(reclaimedConfirm).toHaveLength(1);
     expect(reclaimedConfirm[0]).toMatchObject({ kind: 'confirm_card', targetMessageId: 'om_c2', heldCount: 1 });
     // After attachPendingCardMessageId marks 'sent', further claims return [] and sibling DOES coalesce
@@ -912,22 +949,22 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
       store.attachPendingCardMessageId('cli_c', 'oc_c', 'om_tc', 'ou_p', reclaimedConfirm[0].nonce, 'om_card_sent_1');
     }
     expect(store.claimPendingOutboundNotifications({ appId: 'cli_c', ownerId: 'owner_reborn_2', now: t0 + 30 })).toEqual([]);
-    // If peer's own send failed while cli_c is now 'sent', peer coalesces instead of emitting a duplicate card
-    const peerClaimAfterSent = store.claimPendingOutboundNotifications({ appId: 'cli_p', ownerId: 'owner_peer_reborn', now: t0 + 35 });
+    // If peer's own send crashed while cli_c is now 'sent', peer coalesces instead of emitting a duplicate card
+    const peerClaimAfterSent = store.claimPendingOutboundNotifications({ appId: 'cli_p', ownerId: 'owner_peer_reborn', now: t0 + 35, isOwnerAlive: id => id !== deadPeerOwner });
     expect(peerClaimAfterSent).toEqual([]);
     expect(store.inspectBucket('cli_p', 'oc_c', 'om_tc', 'ou_c')?.pendingCardState).toBe('coalesced');
 
     // 2) Pause notice crash before Feishu send -> next trigger AND startup recovery can deliver once, then drop_stopped
-    store.evaluateInboundBotTrigger({ appId: 'cli_ps', chatId: 'oc_ps', rootId: 'om_tps', peerKey: 'ou_p', messageId: 'om_ps1', policy: pPause, now: t0, ownerId: 'owner_dead' });
+    store.evaluateInboundBotTrigger({ appId: 'cli_ps', chatId: 'oc_ps', rootId: 'om_tps', peerKey: 'ou_p', messageId: 'om_ps1', policy: pPause, now: t0, ownerId: deadOwner });
     store.recordEffectiveReply({ appId: 'cli_ps', triggerMessageId: 'om_ps1', replyMessageId: 'om_psr1', now: t0 + 5 });
-    const ps2 = store.evaluateInboundBotTrigger({ appId: 'cli_ps', chatId: 'oc_ps', rootId: 'om_tps', peerKey: 'ou_p', messageId: 'om_ps2', policy: pPause, now: t0 + 10, ownerId: 'owner_dead' });
+    const ps2 = store.evaluateInboundBotTrigger({ appId: 'cli_ps', chatId: 'oc_ps', rootId: 'om_tps', peerKey: 'ou_p', messageId: 'om_ps2', policy: pPause, now: t0 + 10, ownerId: deadOwner });
     expect(ps2).toMatchObject({ decision: 'pause', sendPauseNotice: true });
 
     // Crashed before markPauseNoticeSent -> restarted boot reclaims notice
-    const reclaimedPause = store.claimPendingOutboundNotifications({ appId: 'cli_ps', ownerId: 'owner_reborn', now: t0 + 20 });
+    const reclaimedPause = store.claimPendingOutboundNotifications({ appId: 'cli_ps', ownerId: 'owner_reborn', now: t0 + 20, isOwnerAlive: id => id !== deadOwner });
     expect(reclaimedPause).toHaveLength(1);
     expect(reclaimedPause[0]).toMatchObject({ kind: 'pause_notice', targetMessageId: 'om_ps2', limit: 1 });
-    // Even after lease expiry without restart, next trigger also recovers sendPauseNotice=true
+    // Even after lease expiry on same owner without restart, next trigger also recovers sendPauseNotice=true
     const ps3 = store.evaluateInboundBotTrigger({ appId: 'cli_ps', chatId: 'oc_ps', rootId: 'om_tps', peerKey: 'ou_p', messageId: 'om_ps3', policy: pPause, now: t0 + 20 + BOT_ROUND_NOTIFY_LEASE_MS + 1, ownerId: 'owner_reborn' });
     expect(ps3).toMatchObject({ decision: 'pause', sendPauseNotice: true });
     store.markPauseNoticeSent('cli_ps', 'oc_ps', 'om_tps', 'ou_p');
@@ -1045,5 +1082,533 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     } finally {
       rmSync(emptyDir, { recursive: true, force: true });
     }
+  });
+
+  it('Item 1: fences concurrent live SQLite connections and slow batch delivery crossing 30s lease without double-dispatch, while reclaiming on graceful close or dead owner', async () => {
+    const p2 = { mode: 'confirm' as const, maxRounds: 2 };
+    let now = 20_000_000;
+
+    // 1A) Two live SQLite connections concurrently recovering the SAME approved row -> strictly 1 actual dispatch!
+    const storeA = BotRoundGuardStore.open(tmpDir);
+    const storeB = BotRoundGuardStore.open(tmpDir);
+    try {
+      storeA.evaluateInboundBotTrigger({ appId: 'cli_i1', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'ou_p', messageId: 'om_r1', policy: p2, now });
+      storeA.recordEffectiveReply({ appId: 'cli_i1', triggerMessageId: 'om_r1', replyMessageId: 'om_e1', now: now + 5 });
+      storeA.evaluateInboundBotTrigger({ appId: 'cli_i1', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'ou_p', messageId: 'om_r2', policy: p2, now: now + 10 });
+      storeA.recordEffectiveReply({ appId: 'cli_i1', triggerMessageId: 'om_r2', replyMessageId: 'om_e2', now: now + 15 });
+      const c = storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i1', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'ou_p', messageId: 'om_r3', policy: p2,
+        payload: { sender: { sender_id: { open_id: 'ou_p' } }, message: { chat_id: 'oc_i1', message_id: 'om_r3' } },
+        now: now + 20,
+      });
+      if (c.decision !== 'confirm_new') throw new Error('expected confirm_new');
+      storeA.attachPendingCardMessageId('cli_i1', 'oc_i1', c.topicKey, 'ou_p', c.nonce, 'om_card_i1');
+      const res = storeA.resolveConfirmAction({
+        appId: 'cli_i1', chatId: 'oc_i1', topicKey: c.topicKey, peerKey: 'ou_p', nonce: c.nonce,
+        action: 'continue', cardMessageId: 'om_card_i1', now: now + 30,
+      });
+      expect(res.ok).toBe(true);
+
+      const dispatches1A: Array<{ owner: string; msgId: string }> = [];
+      let releaseFirst!: () => void;
+      const firstBlocked = new Promise<void>(r => { releaseFirst = r; });
+
+      // Owner A leases on connection A and blocks during delivery; Owner B runs concurrently on connection B!
+      const ownerALive = `proc:${process.pid}:conn_a`;
+      const ownerBLive = `proc:${process.pid}:conn_b`;
+      const leaseA = storeA.leaseApprovedHeldMessages('cli_i1', undefined, { now: now + 40, ownerId: ownerALive, limit: 1 });
+      expect(leaseA).toHaveLength(1);
+      storeA.beginApprovedDelivery('cli_i1', leaseA[0].nonce, leaseA[0].messageId, leaseA[0].claimToken);
+      dispatches1A.push({ owner: 'A', msgId: leaseA[0].messageId });
+
+      // Even after 35s (> BOT_ROUND_CLAIM_LEASE_MS), live Owner B on a separate SQLite connection MUST NOT steal!
+      const leaseBImmediate = storeB.leaseApprovedHeldMessages('cli_i1', undefined, { now: now + 45, ownerId: ownerBLive, limit: 1 });
+      const leaseBAfter35s = storeB.leaseApprovedHeldMessages('cli_i1', undefined, { now: now + 40 + BOT_ROUND_CLAIM_LEASE_MS + 5_000, ownerId: ownerBLive, limit: 1 });
+      expect(leaseBImmediate).toEqual([]);
+      expect(leaseBAfter35s).toEqual([]);
+      expect(dispatches1A).toHaveLength(1);
+
+      storeA.ackApprovedHeldMessage('cli_i1', leaseA[0].nonce, leaseA[0].messageId, leaseA[0].claimToken);
+      storeA.endApprovedDelivery('cli_i1', leaseA[0].nonce, leaseA[0].messageId, leaseA[0].claimToken);
+      releaseFirst();
+      await firstBlocked;
+
+      // 1B) Same-process slow batch of 2 approved rows crossing 30s lease while second recovery starts -> strictly 2 dispatches (1 per row)!
+      storeA.evaluateInboundBotTrigger({ appId: 'cli_i1b', chatId: 'oc_i1b', rootId: 'om_t1b', peerKey: 'ou_p', messageId: 'om_b1', policy: p2, now });
+      storeA.recordEffectiveReply({ appId: 'cli_i1b', triggerMessageId: 'om_b1', replyMessageId: 'om_be1', now: now + 5 });
+      storeA.evaluateInboundBotTrigger({ appId: 'cli_i1b', chatId: 'oc_i1b', rootId: 'om_t1b', peerKey: 'ou_p', messageId: 'om_b2', policy: p2, now: now + 10 });
+      storeA.recordEffectiveReply({ appId: 'cli_i1b', triggerMessageId: 'om_b2', replyMessageId: 'om_be2', now: now + 15 });
+      const cb1 = storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i1b', chatId: 'oc_i1b', rootId: 'om_t1b', peerKey: 'ou_p', messageId: 'om_b3', policy: p2,
+        payload: { sender: { sender_id: { open_id: 'ou_p' } }, message: { chat_id: 'oc_i1b', message_id: 'om_b3' } }, now: now + 20,
+      });
+      if (cb1.decision !== 'confirm_new') throw new Error('expected confirm_new');
+      storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i1b', chatId: 'oc_i1b', rootId: 'om_t1b', peerKey: 'ou_p', messageId: 'om_b4', policy: p2,
+        payload: { sender: { sender_id: { open_id: 'ou_p' } }, message: { chat_id: 'oc_i1b', message_id: 'om_b4' } }, now: now + 25,
+      });
+      storeA.attachPendingCardMessageId('cli_i1b', 'oc_i1b', cb1.topicKey, 'ou_p', cb1.nonce, 'om_card_i1b');
+      storeA.resolveConfirmAction({
+        appId: 'cli_i1b', chatId: 'oc_i1b', topicKey: cb1.topicKey, peerKey: 'ou_p', nonce: cb1.nonce,
+        action: 'continue', cardMessageId: 'om_card_i1b', now: now + 30,
+      });
+
+      const batchDispatches: string[] = [];
+      let unblockRow1!: () => void;
+      const row1Gate = new Promise<void>(r => { unblockRow1 = r; });
+      let row1Entered!: () => void;
+      const row1Started = new Promise<void>(r => { row1Entered = r; });
+
+      // Directly drive the single-row leasing loop with activeDelivery fencing across a 35s clock jump
+      const runBatchLoop = async (loopOwner: string) => {
+        for (;;) {
+          const leased = storeA.leaseApprovedHeldMessages('cli_i1b', undefined, {
+            now,
+            ownerId: loopOwner,
+            limit: 1,
+          });
+          if (leased.length === 0) break;
+          const item = leased[0]!;
+          storeA.beginApprovedDelivery('cli_i1b', item.nonce, item.messageId, item.claimToken);
+          batchDispatches.push(item.messageId);
+          if (item.messageId === 'om_b3') {
+            row1Entered();
+            await row1Gate;
+          }
+          storeA.ackApprovedHeldMessage('cli_i1b', item.nonce, item.messageId, item.claimToken);
+          storeA.endApprovedDelivery('cli_i1b', item.nonce, item.messageId, item.claimToken);
+        }
+      };
+
+      const pLoop1 = runBatchLoop(ownerALive);
+      await row1Started;
+      // Advance fake clock past 30s lease TTL while row 1 is STILL blocked, and start a second recovery!
+      now += BOT_ROUND_CLAIM_LEASE_MS + 10_000;
+      const pLoop2 = runBatchLoop(ownerALive);
+      // Loop 2 immediately picks up unleased row 2 (`om_b4`), NEVER double-dispatches blocked `om_b3`!
+      await pLoop2;
+      expect(batchDispatches).toEqual(['om_b3', 'om_b4']);
+      unblockRow1();
+      await pLoop1;
+      expect(batchDispatches).toEqual(['om_b3', 'om_b4']);
+      expect(storeA.countHeldMessages('cli_i1b', cb1.nonce)).toBe(0);
+
+      // 1C) Dead owner crash takeover (provably dead PID) + stale token rejection
+      const deadOwner = 'proc:999999:crashed_owner';
+      storeA.evaluateInboundBotTrigger({ appId: 'cli_i1c', chatId: 'oc_i1c', rootId: 'om_t1c', peerKey: 'ou_p', messageId: 'om_c1', policy: p2, now });
+      storeA.recordEffectiveReply({ appId: 'cli_i1c', triggerMessageId: 'om_c1', replyMessageId: 'om_ce1', now: now + 5 });
+      storeA.evaluateInboundBotTrigger({ appId: 'cli_i1c', chatId: 'oc_i1c', rootId: 'om_t1c', peerKey: 'ou_p', messageId: 'om_c2', policy: p2, now: now + 10 });
+      storeA.recordEffectiveReply({ appId: 'cli_i1c', triggerMessageId: 'om_c2', replyMessageId: 'om_ce2', now: now + 15 });
+      const cc = storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i1c', chatId: 'oc_i1c', rootId: 'om_t1c', peerKey: 'ou_p', messageId: 'om_c3', policy: p2,
+        payload: { id: 'om_c3' }, now: now + 20,
+      });
+      if (cc.decision !== 'confirm_new') throw new Error('expected confirm_new');
+      storeA.attachPendingCardMessageId('cli_i1c', 'oc_i1c', cc.topicKey, 'ou_p', cc.nonce, 'om_card_i1c');
+      storeA.resolveConfirmAction({
+        appId: 'cli_i1c', chatId: 'oc_i1c', topicKey: cc.topicKey, peerKey: 'ou_p', nonce: cc.nonce,
+        action: 'continue', cardMessageId: 'om_card_i1c', now: now + 30,
+      });
+      const deadLease = storeA.leaseApprovedHeldMessages('cli_i1c', undefined, { now: now + 40, ownerId: deadOwner, limit: 1 });
+      expect(deadLease).toHaveLength(1);
+      // Provably dead owner -> restarted live owner immediately reclaims!
+      const rebornLease = storeB.leaseApprovedHeldMessages('cli_i1c', undefined, {
+        now: now + 45,
+        ownerId: ownerBLive,
+        limit: 1,
+        isOwnerAlive: id => id !== deadOwner,
+      });
+      expect(rebornLease).toHaveLength(1);
+      // Stale token from dead owner cannot ACK or release
+      expect(storeA.ackApprovedHeldMessage('cli_i1c', deadLease[0].nonce, deadLease[0].messageId, deadLease[0].claimToken)).toBe(false);
+      expect(storeA.releaseApprovedHeldMessageClaim('cli_i1c', deadLease[0].nonce, deadLease[0].messageId, deadLease[0].claimToken)).toBe(false);
+      expect(storeB.ackApprovedHeldMessage('cli_i1c', rebornLease[0].nonce, rebornLease[0].messageId, rebornLease[0].claimToken)).toBe(true);
+    } finally {
+      storeB.close();
+      storeA.close();
+    }
+  });
+
+  it('Item 2: protects live & >10m in-flight turns across live connections without overshooting budget, preserves late replies, adopts surviving restored turns, and releases dead/unanswered turns', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 21_000_000;
+    const ownerLiveA = `proc:${process.pid}:turn_a`;
+    const ownerLiveB = `proc:${process.pid}:turn_b`;
+    const storeA = BotRoundGuardStore.open(tmpDir);
+    const storeB = BotRoundGuardStore.open(tmpDir);
+    try {
+      // 2A) Live Process B booting while Process A holds M1 in-flight MUST NOT release M1 or allow M2 past N=1!
+      expect(storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2a', peerKey: 'ou_p', messageId: 'om_m1',
+        policy: p1, now: t0, ownerId: ownerLiveA,
+      }).decision).toBe('allow');
+      expect(storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2a', peerKey: 'ou_p', messageId: 'om_m2',
+        policy: p1, payload: { id: 'om_m2' }, now: t0 + 10, ownerId: ownerLiveA,
+      }).decision).toBe('defer_in_flight');
+
+      // Live Process B runs startup orphan release -> M1 MUST stay in_flight, M2 MUST stay still_waiting!
+      storeB.releaseOrphanedInFlightTurns({ appId: 'cli_i2', ownerId: ownerLiveB, now: t0 + 20 });
+      expect(storeB.promoteDeferredInFlight({
+        appId: 'cli_i2', chatId: 'oc_i2', topicKey: 'om_t2a', peerKey: 'ou_p',
+        policy: p1, ownerId: ownerLiveB, now: t0 + 25,
+      })).toEqual({ kind: 'still_waiting' });
+
+      // 2B) Long turn crossing >10m (15 minutes!) -> M2 still deferred; late reply for M1 IS recorded (NOT swallowed!) and surfaces 1/1 confirm card!
+      const t15m = t0 + BOT_ROUND_IN_FLIGHT_TTL_MS + 5 * 60_000;
+      expect(storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2a', peerKey: 'ou_p', messageId: 'om_m3_late',
+        policy: p1, payload: { id: 'om_m3_late' }, now: t15m, ownerId: ownerLiveA,
+        isTurnActive: id => id === 'om_m1',
+      })).toMatchObject({ decision: 'defer_in_flight', completedRounds: 0, inFlightRounds: 1 });
+      const lateReply = storeA.recordEffectiveReply({
+        appId: 'cli_i2', triggerMessageId: 'om_m1', replyMessageId: 'om_r1_late', now: t15m + 50,
+      });
+      expect(lateReply).toMatchObject({ recorded: true, completedRounds: 1, hasDeferredInFlight: true });
+      const cardAfterLate = storeA.promoteDeferredInFlight({
+        appId: 'cli_i2', chatId: 'oc_i2', topicKey: 'om_t2a', peerKey: 'ou_p',
+        policy: p1, ownerId: ownerLiveA, now: t15m + 60,
+      });
+      expect(cardAfterLate).toMatchObject({ kind: 'confirm_card', targetMessageId: 'om_m2', completedRounds: 1, budgetRounds: 1, heldCount: 2 });
+
+      // 2C) Unanswered turn release -> frees slot without counting, allows next trigger cleanly
+      storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2c', peerKey: 'ou_p', messageId: 'om_unans_1',
+        policy: p1, now: t0, ownerId: ownerLiveA,
+      });
+      storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2c', peerKey: 'ou_p', messageId: 'om_unans_2',
+        policy: p1, payload: { id: 'om_unans_2' }, now: t0 + 5, ownerId: ownerLiveA,
+      });
+      const rel = storeA.releaseAdmittedTurn({ appId: 'cli_i2', triggerMessageId: 'om_unans_1', now: t0 + 10 });
+      expect(rel).toMatchObject({ released: true, hasDeferredInFlight: true });
+      expect(storeA.inspectBucket('cli_i2', 'oc_i2', 'om_t2c', 'ou_p')?.completedRounds).toBe(0);
+      expect(storeA.promoteDeferredInFlight({
+        appId: 'cli_i2', chatId: 'oc_i2', topicKey: 'om_t2c', peerKey: 'ou_p', policy: p1, ownerId: ownerLiveA, now: t0 + 15,
+      })).toMatchObject({ kind: 'replay', count: 1 });
+
+      // 2D) Dead owner crash takeover (turn NOT active) -> releases dead turn & promotes waiting trigger!
+      const deadOwner = 'proc:999991:dead_if';
+      storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2d', peerKey: 'ou_p', messageId: 'om_dead_1',
+        policy: p1, now: t0, ownerId: deadOwner, isOwnerAlive: () => true,
+      });
+      expect(storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2d', peerKey: 'ou_p', messageId: 'om_dead_2',
+        policy: p1, payload: { id: 'om_dead_2' }, now: t0 + 5, ownerId: deadOwner, isOwnerAlive: () => true,
+      }).decision).toBe('defer_in_flight');
+      storeB.releaseOrphanedInFlightTurns({
+        appId: 'cli_i2', ownerId: ownerLiveB, now: t0 + 20,
+        isOwnerAlive: id => id !== deadOwner,
+        isTurnActive: () => false,
+      });
+      expect(storeB.promoteDeferredInFlight({
+        appId: 'cli_i2', chatId: 'oc_i2', topicKey: 'om_t2d', peerKey: 'ou_p',
+        policy: p1, ownerId: ownerLiveB, now: t0 + 25,
+      })).toMatchObject({ kind: 'replay', count: 1 });
+
+      // 2E) Dead prior daemon + surviving reattached worker turn (`isTurnActive === true`) -> ADOPTS turn instead of releasing!
+      storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2e', peerKey: 'ou_p', messageId: 'om_surv_1',
+        policy: p1, now: t0, ownerId: deadOwner, isOwnerAlive: () => true,
+      });
+      expect(storeA.evaluateInboundBotTrigger({
+        appId: 'cli_i2', chatId: 'oc_i2', rootId: 'om_t2e', peerKey: 'ou_p', messageId: 'om_surv_2',
+        policy: p1, payload: { id: 'om_surv_2' }, now: t0 + 5, ownerId: deadOwner, isOwnerAlive: () => true,
+      }).decision).toBe('defer_in_flight');
+      storeB.releaseOrphanedInFlightTurns({
+        appId: 'cli_i2', ownerId: ownerLiveB, now: t0 + 20,
+        isOwnerAlive: id => id !== deadOwner,
+        isTurnActive: id => id === 'om_surv_1',
+      });
+      expect(storeB.promoteDeferredInFlight({
+        appId: 'cli_i2', chatId: 'oc_i2', topicKey: 'om_t2e', peerKey: 'ou_p',
+        policy: p1, ownerId: ownerLiveB, now: t0 + 25,
+        isTurnActive: id => id === 'om_surv_1',
+      })).toEqual({ kind: 'still_waiting' });
+      expect(storeB.recordEffectiveReply({
+        appId: 'cli_i2', triggerMessageId: 'om_surv_1', replyMessageId: 'om_surv_r1', now: t0 + 30,
+      })).toMatchObject({ recorded: true, completedRounds: 1, hasDeferredInFlight: true });
+    } finally {
+      storeB.close();
+      storeA.close();
+    }
+  });
+
+  it('Item 3: Continue +N approves strictly N messages on both local and paired co-hosted peer, preserving excess unapproved rows in FIFO order across stale clicks and restarts', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 22_000_000;
+    const chat = 'oc_i3';
+    const topic = 'om_t3';
+
+    // Complete Round 1 on both A and B
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a1', policy: p1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_a1', replyMessageId: 'om_ar1', now: t0 + 5 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b1', policy: p1, now: t0 + 5 });
+    store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_b1', replyMessageId: 'om_br1', now: t0 + 10 });
+
+    // Hold 3 messages on A (om_a2, om_a3, om_a4) and 2 on coalesced peer B (om_b2, om_b3)
+    const cA = store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a2', policy: p1, payload: { id: 'om_a2' }, now: t0 + 20 });
+    if (cA.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId('cli_a', chat, cA.topicKey, 'ou_b', cA.nonce, 'om_card_i3_1');
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a3', policy: p1, payload: { id: 'om_a3' }, now: t0 + 21 });
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a4', policy: p1, payload: { id: 'om_a4' }, now: t0 + 22 });
+
+    const cB = store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b2', policy: p1, payload: { id: 'om_b2' }, now: t0 + 25 });
+    expect(cB).toMatchObject({ decision: 'confirm_new', coalescedWithLocalPeerCard: true });
+    if (cB.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b3', policy: p1, payload: { id: 'om_b3' }, now: t0 + 26 });
+
+    // Continue (+1) on Card #1 -> approves ONLY om_a2 on A and ONLY om_b2 on B!
+    const res1 = store.resolveConfirmAction({
+      appId: 'cli_a', chatId: chat, topicKey: cA.topicKey, peerKey: 'ou_b', nonce: cA.nonce,
+      action: 'continue', cardMessageId: 'om_card_i3_1', operatorUnionId: 'on_admin',
+      coHostedPeers: [{ appId: 'cli_b', mode: 'confirm', maxRounds: 1 }],
+      now: t0 + 40,
+    });
+    expect(res1.ok).toBe(true);
+    if (!res1.ok) return;
+    expect(res1.newBudget).toBe(2);
+    expect(res1.localOverflowCount).toBe(2);
+    expect(store.countConfirmOverflowMessages('cli_a', chat, topic, 'ou_b')).toBe(2);
+    expect(store.countConfirmOverflowMessages('cli_b', chat, topic, 'ou_a')).toBe(1);
+
+    // Duplicate/stale click on Card #1 MUST fail WITHOUT deleting preserved overflow rows!
+    expect(store.resolveConfirmAction({
+      appId: 'cli_a', chatId: chat, topicKey: cA.topicKey, peerKey: 'ou_b', nonce: cA.nonce,
+      action: 'continue', cardMessageId: 'om_card_i3_1', now: t0 + 45,
+    })).toEqual({ ok: false, reason: 'not_found' });
+    expect(store.countConfirmOverflowMessages('cli_a', chat, topic, 'ou_b')).toBe(2);
+    expect(store.countConfirmOverflowMessages('cli_b', chat, topic, 'ou_a')).toBe(1);
+
+    // Lease approved rows: ONLY om_a2 and om_b2!
+    const leasedA1 = store.leaseApprovedHeldMessages('cli_a', cA.nonce, { now: t0 + 50 });
+    const leasedB1 = store.leaseApprovedHeldMessages('cli_b', cB.nonce, { now: t0 + 50 });
+    expect(leasedA1.map(r => r.messageId)).toEqual(['om_a2']);
+    expect(leasedB1.map(r => r.messageId)).toEqual(['om_b2']);
+    store.ackApprovedHeldMessage('cli_a', leasedA1[0].nonce, leasedA1[0].messageId, leasedA1[0].claimToken);
+    store.ackApprovedHeldMessage('cli_b', leasedB1[0].nonce, leasedB1[0].messageId, leasedB1[0].claimToken);
+
+    // Simulated restart BEFORE om_a2 finishes (`completedRounds = 1 < budgetRounds = 2`):
+    // overflow rows MUST remain preserved and MUST NOT auto-dispatch!
+    store.releaseOrphanedInFlightTurns({ appId: 'cli_a', ownerId: 'owner_restart_1', now: t0 + 55 });
+    expect(store.promoteDeferredInFlight({
+      appId: 'cli_a', chatId: chat, topicKey: topic, peerKey: 'ou_b', policy: p1, ownerId: 'owner_restart_1', now: t0 + 56,
+    })).toEqual({ kind: 'still_waiting' });
+    expect(store.countConfirmOverflowMessages('cli_a', chat, topic, 'ou_b')).toBe(2);
+
+    // Admit & complete Round 2 (om_a2 and om_b2) -> completedRounds = 2 == budgetRounds = 2!
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a2', policy: p1, now: t0 + 60 }).decision).toBe('allow');
+    expect(store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_a2', replyMessageId: 'om_ar2', now: t0 + 70 })).toMatchObject({ recorded: true, completedRounds: 2, hasDeferredInFlight: true });
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_b', chatId: chat, rootId: topic, peerKey: 'ou_a', peerAppId: 'cli_a', messageId: 'om_b2', policy: p1, now: t0 + 60 }).decision).toBe('allow');
+    expect(store.recordEffectiveReply({ appId: 'cli_b', triggerMessageId: 'om_b2', replyMessageId: 'om_br2', now: t0 + 75 })).toMatchObject({ recorded: true, completedRounds: 2, hasDeferredInFlight: true });
+
+    // Promote on A emits Confirm Card #2 (`2/2`, holding om_a3 & om_a4 in strict FIFO order); B coalesces under Card #2!
+    const card2A = store.promoteDeferredInFlight({
+      appId: 'cli_a', chatId: chat, topicKey: topic, peerKey: 'ou_b', policy: p1, now: t0 + 80,
+    });
+    expect(card2A).toMatchObject({ kind: 'confirm_card', targetMessageId: 'om_a3', completedRounds: 2, budgetRounds: 2, heldCount: 2 });
+    if (card2A.kind !== 'confirm_card') return;
+    store.attachPendingCardMessageId('cli_a', chat, topic, 'ou_b', card2A.nonce, 'om_card_i3_2');
+    const card2B = store.promoteDeferredInFlight({
+      appId: 'cli_b', chatId: chat, topicKey: topic, peerKey: 'ou_a', policy: p1, now: t0 + 85,
+    });
+    expect(card2B).toEqual({ kind: 'coalesced' });
+
+    // Continue (+1) on Card #2 -> approves ONLY om_a3 (preserving om_a4!) and ONLY om_b3 (B overflow now 0)!
+    const res2 = store.resolveConfirmAction({
+      appId: 'cli_a', chatId: chat, topicKey: topic, peerKey: 'ou_b', nonce: card2A.nonce,
+      action: 'continue', cardMessageId: 'om_card_i3_2', operatorUnionId: 'on_admin',
+      coHostedPeers: [{ appId: 'cli_b', mode: 'confirm', maxRounds: 1 }],
+      now: t0 + 90,
+    });
+    expect(res2.ok).toBe(true);
+    if (!res2.ok) return;
+    expect(res2.newBudget).toBe(3);
+    expect(res2.localOverflowCount).toBe(1);
+    const leasedA2 = store.leaseApprovedHeldMessages('cli_a', card2A.nonce, { now: t0 + 95 });
+    expect(leasedA2.map(r => r.messageId)).toEqual(['om_a3']);
+    store.ackApprovedHeldMessage('cli_a', leasedA2[0].nonce, leasedA2[0].messageId, leasedA2[0].claimToken);
+    const peerBNonce2 = res2.peerReplayTargets?.[0]?.nonce;
+    expect(peerBNonce2).toBeTruthy();
+    const leasedB2 = store.leaseApprovedHeldMessages('cli_b', peerBNonce2, { now: t0 + 95 });
+    expect(leasedB2.map(r => r.messageId)).toEqual(['om_b3']);
+    store.ackApprovedHeldMessage('cli_b', leasedB2[0].nonce, leasedB2[0].messageId, leasedB2[0].claimToken);
+
+    // Complete Round 3 (om_a3) -> Card #3 surfaces for om_a4 -> Continue (+1) delivers om_a4 once!
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: chat, rootId: topic, peerKey: 'ou_b', peerAppId: 'cli_b', messageId: 'om_a3', policy: p1, now: t0 + 100 });
+    store.recordEffectiveReply({ appId: 'cli_a', triggerMessageId: 'om_a3', replyMessageId: 'om_ar3', now: t0 + 110 });
+    const card3A = store.promoteDeferredInFlight({
+      appId: 'cli_a', chatId: chat, topicKey: topic, peerKey: 'ou_b', policy: p1, now: t0 + 115,
+    });
+    expect(card3A).toMatchObject({ kind: 'confirm_card', targetMessageId: 'om_a4', completedRounds: 3, budgetRounds: 3, heldCount: 1 });
+    if (card3A.kind !== 'confirm_card') return;
+    store.attachPendingCardMessageId('cli_a', chat, topic, 'ou_b', card3A.nonce, 'om_card_i3_3');
+    const res3 = store.resolveConfirmAction({
+      appId: 'cli_a', chatId: chat, topicKey: topic, peerKey: 'ou_b', nonce: card3A.nonce,
+      action: 'continue', cardMessageId: 'om_card_i3_3', now: t0 + 120,
+    });
+    expect(res3.ok).toBe(true);
+    const leasedA3 = store.leaseApprovedHeldMessages('cli_a', card3A.nonce, { now: t0 + 125 });
+    expect(leasedA3.map(r => r.messageId)).toEqual(['om_a4']);
+    store.ackApprovedHeldMessage('cli_a', leasedA3[0].nonce, leasedA3[0].messageId, leasedA3[0].claimToken);
+    expect(store.countConfirmOverflowMessages('cli_a', chat, topic, 'ou_b')).toBe(0);
+    expect(store.countConfirmOverflowMessages('cli_b', chat, topic, 'ou_a')).toBe(0);
+  });
+
+  it('Item 4: hot-switching confirm -> unlimited never deletes or auto-replays unapproved held rows across new triggers or restarts, and keeps explicit Continue/Stop entry points', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 23_000_000;
+
+    store.evaluateInboundBotTrigger({ appId: 'cli_i4', chatId: 'oc_i4', rootId: 'om_t4', peerKey: 'ou_p', messageId: 'om_1', policy: p1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_i4', triggerMessageId: 'om_1', replyMessageId: 'om_r1', now: t0 + 5 });
+    const c1 = store.evaluateInboundBotTrigger({
+      appId: 'cli_i4', chatId: 'oc_i4', rootId: 'om_t4', peerKey: 'ou_p', messageId: 'om_2', policy: p1, payload: { id: 'om_2' }, now: t0 + 10,
+    });
+    if (c1.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.evaluateInboundBotTrigger({
+      appId: 'cli_i4', chatId: 'oc_i4', rootId: 'om_t4', peerKey: 'ou_p', messageId: 'om_3', policy: p1, payload: { id: 'om_3' }, now: t0 + 15,
+    });
+    // Simulate card send failure (`pending`) before switching confirm -> unlimited
+    store.markPendingCardSendFailed('cli_i4', 'oc_i4', c1.topicKey, 'ou_p', c1.nonce);
+
+    // 1) New trigger under unlimited passes WITHOUT wiping or auto-replaying om_2/om_3
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_i4', chatId: 'oc_i4', rootId: 'om_t4', peerKey: 'ou_p', messageId: 'om_new_u', policy: unlimited, now: t0 + 20,
+    })).toMatchObject({ decision: 'allow', reason: 'unlimited' });
+    expect(store.countHeldMessages('cli_i4', c1.nonce)).toBe(2);
+    expect(store.leaseApprovedHeldMessages('cli_i4', undefined, { now: t0 + 25 })).toEqual([]);
+
+    // 2) Startup recovery under unlimited re-emits unsent confirm card instead of wiping or auto-replaying!
+    const outbound = store.claimPendingOutboundNotifications({
+      appId: 'cli_i4',
+      ownerId: 'owner_u_boot',
+      now: t0 + 30,
+      getPolicyMode: () => 'unlimited',
+    });
+    expect(outbound).toHaveLength(1);
+    expect(outbound[0]).toMatchObject({ kind: 'confirm_card', nonce: c1.nonce, targetMessageId: 'om_2', heldCount: 2 });
+    store.attachPendingCardMessageId('cli_i4', 'oc_i4', c1.topicKey, 'ou_p', c1.nonce, 'om_card_i4_1');
+
+    // 3) Qualified human clicks Continue (+1) under unlimited -> approves ONLY om_2 and keeps om_3 in confirm_overflow!
+    const resContinue = store.resolveConfirmAction({
+      appId: 'cli_i4', chatId: 'oc_i4', topicKey: c1.topicKey, peerKey: 'ou_p', nonce: c1.nonce,
+      action: 'continue', cardMessageId: 'om_card_i4_1', currentPolicyMode: 'unlimited', now: t0 + 40,
+    });
+    expect(resContinue).toMatchObject({ ok: true, action: 'continue', localOverflowCount: 1 });
+    const leased = store.leaseApprovedHeldMessages('cli_i4', c1.nonce, { now: t0 + 45 });
+    expect(leased.map(r => r.messageId)).toEqual(['om_2']);
+    store.ackApprovedHeldMessage('cli_i4', leased[0].nonce, leased[0].messageId, leased[0].claimToken);
+    expect(store.countConfirmOverflowMessages('cli_i4', 'oc_i4', 'om_t4', 'ou_p')).toBe(1);
+
+    // 4) promoteDeferredInFlight under unlimited NEVER auto-replays om_3; emits explicit Card #2 instead!
+    const card2 = store.promoteDeferredInFlight({
+      appId: 'cli_i4', chatId: 'oc_i4', topicKey: 'om_t4', peerKey: 'ou_p', policy: unlimited, now: t0 + 50,
+    });
+    expect(card2).toMatchObject({ kind: 'confirm_card', targetMessageId: 'om_3', heldCount: 1 });
+    if (card2.kind !== 'confirm_card') return;
+    store.attachPendingCardMessageId('cli_i4', 'oc_i4', 'om_t4', 'ou_p', card2.nonce, 'om_card_i4_2');
+
+    // 5) Qualified human clicks Stop on Card #2 under unlimited -> clears om_3 without blocking future unlimited traffic!
+    expect(store.resolveConfirmAction({
+      appId: 'cli_i4', chatId: 'oc_i4', topicKey: 'om_t4', peerKey: 'ou_p', nonce: card2.nonce,
+      action: 'stop', cardMessageId: 'om_card_i4_2', currentPolicyMode: 'unlimited', now: t0 + 60,
+    })).toMatchObject({ ok: true, action: 'stop' });
+    expect(store.countHeldMessages('cli_i4', card2.nonce)).toBe(0);
+    expect(store.inspectBucket('cli_i4', 'oc_i4', 'om_t4', 'ou_p')?.stoppedUntilHuman).toBe(false);
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_i4', chatId: 'oc_i4', rootId: 'om_t4', peerKey: 'ou_p', messageId: 'om_after_stop', policy: unlimited, now: t0 + 70,
+    })).toMatchObject({ decision: 'allow', reason: 'unlimited' });
+  });
+
+  it('Item 5: propagates authorized co-hosted human reset strictly to the exact participating pair/chat/topic with same-ms ordering and unauthorized-human protection', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const sameMs = 24_000_000;
+
+    const seedApproved = (
+      appId: string,
+      peerAppId: string | undefined,
+      peerKey: string,
+      chatId: string,
+      rootId: string | undefined,
+      msgPrefix: string,
+      now: number,
+    ) => {
+      store.evaluateInboundBotTrigger({ appId, chatId, rootId, peerKey, peerAppId, messageId: `${msgPrefix}_1`, policy: p1, now: now - 100 });
+      store.recordEffectiveReply({ appId, triggerMessageId: `${msgPrefix}_1`, replyMessageId: `${msgPrefix}_r1`, now: now - 50 });
+      const c = store.evaluateInboundBotTrigger({
+        appId, chatId, rootId, peerKey, peerAppId, messageId: `${msgPrefix}_2`, policy: p1,
+        payload: { id: `${msgPrefix}_2` }, now,
+      });
+      if (c.decision !== 'confirm_new') throw new Error(`expected confirm_new for ${msgPrefix}`);
+      store.attachPendingCardMessageId(appId, chatId, c.topicKey, peerKey, c.nonce, `om_card_${msgPrefix}`);
+      store.resolveConfirmAction({
+        appId, chatId, topicKey: c.topicKey, peerKey, nonce: c.nonce,
+        action: 'continue', cardMessageId: `om_card_${msgPrefix}`, now,
+      });
+      return c.nonce;
+    };
+
+    // Establish A <-> B in (oc_1, om_t1) PLUS 5 isolated control buckets!
+    store.evaluateInboundBotTrigger({ appId: 'cli_a', chatId: 'oc_1', rootId: 'om_t1', peerKey: 'ou_b_in_a', peerAppId: 'cli_b', messageId: 'om_a_target', policy: p1, now: sameMs - 100 });
+    const nTarget = seedApproved('cli_b', 'cli_a', 'ou_a_in_b', 'oc_1', 'om_t1', 'om_target', sameMs);
+    const nSameTopicOtherPair = seedApproved('cli_b', 'cli_c', 'ou_c_in_b', 'oc_1', 'om_t1', 'om_pair_cb', sameMs);
+    const nOtherBot = seedApproved('cli_d', 'cli_c', 'ou_c_in_d', 'oc_1', 'om_t1', 'om_bot_d', sameMs);
+    const nOtherTopic = seedApproved('cli_b', 'cli_a', 'ou_a_in_b', 'oc_1', 'om_t2', 'om_topic2', sameMs);
+    const nOtherChat = seedApproved('cli_b', 'cli_a', 'ou_a_in_b', 'oc_2', 'om_t1', 'om_chat2', sameMs);
+    const nMainTimeline = seedApproved('cli_b', 'cli_a', 'ou_a_in_b', 'oc_1', undefined, 'om_main', sameMs);
+
+    // 1) Unauthorized human (on_unauth) speaks on A at sameMs -> MUST NOT wipe B when B rejects on_unauth!
+    store.resetTopicOnHumanMessage({
+      appId: 'cli_a', chatId: 'oc_1', rootId: 'om_t1', humanUnionId: 'on_unauth', now: sameMs,
+    });
+    expect(store.reconcileAuthorizedPairResets({
+      appId: 'cli_b',
+      isPairResetAuthorized: r => r.humanUnionId === 'on_admin',
+      now: sameMs,
+    })).toBe(0);
+    expect(store.countHeldMessages('cli_b', nTarget)).toBe(1);
+
+    // 2) Authorized human (on_admin) speaks on A at the EXACT SAME millisecond `sameMs`,
+    // followed by another unauthorized human (on_unauth) at `sameMs` (must NOT overwrite on_admin's row!)
+    store.resetTopicOnHumanMessage({
+      appId: 'cli_a', chatId: 'oc_1', rootId: 'om_t1', humanUnionId: 'on_admin', now: sameMs,
+    });
+    store.resetTopicOnHumanMessage({
+      appId: 'cli_a', chatId: 'oc_1', rootId: 'om_t1', humanUnionId: 'on_unauth', now: sameMs,
+    });
+
+    // 3) B receives a brand-new message AFTER the human reset in the EXACT SAME millisecond `sameMs` ->
+    // wait: first reconcile on B, then verify pre-reset row was dropped while post-reset row IS allowed & replayed!
+    const leasedTarget = store.leaseApprovedHeldMessages('cli_b', nTarget, {
+      now: sameMs,
+      isPairResetAuthorized: r => r.humanUnionId === 'on_admin',
+    });
+    expect(leasedTarget).toEqual([]);
+    expect(store.inspectBucket('cli_b', 'oc_1', 'om_t1', 'ou_a_in_b')?.completedRounds).toBe(0);
+
+    // Post-reset trigger at the EXACT SAME millisecond `sameMs` has higher `tx_seq` -> allowed and counted!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_b', chatId: 'oc_1', rootId: 'om_t1', peerKey: 'ou_a_in_b', peerAppId: 'cli_a',
+      messageId: 'om_post_reset_same_ms', policy: p1, now: sameMs,
+    }).decision).toBe('allow');
+    expect(store.recordEffectiveReply({
+      appId: 'cli_b', triggerMessageId: 'om_post_reset_same_ms', replyMessageId: 'om_post_r1', now: sameMs,
+    })).toMatchObject({ recorded: true, completedRounds: 1 });
+
+    // ALL 5 isolated control buckets MUST still lease & replay strictly once!
+    const checkIntact = (appId: string, nonce: string, expectedMsgId: string) => {
+      const leased = store.leaseApprovedHeldMessages(appId, nonce, {
+        now: sameMs,
+        isPairResetAuthorized: r => r.humanUnionId === 'on_admin',
+      });
+      expect(leased.map(r => r.messageId)).toEqual([expectedMsgId]);
+      store.ackApprovedHeldMessage(appId, leased[0].nonce, leased[0].messageId, leased[0].claimToken);
+    };
+    checkIntact('cli_b', nSameTopicOtherPair, 'om_pair_cb_2');
+    checkIntact('cli_d', nOtherBot, 'om_bot_d_2');
+    checkIntact('cli_b', nOtherTopic, 'om_topic2_2');
+    checkIntact('cli_b', nOtherChat, 'om_chat2_2');
+    checkIntact('cli_b', nMainTimeline, 'om_main_2');
   });
 });

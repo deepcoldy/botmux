@@ -4576,6 +4576,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
   primary: boolean;
   replyInThread: boolean;
   ownerId?: string;
+  isTurnActive?: (triggerMessageId: string) => boolean;
   onOutcome?: (outcome: BotRoundGuardOutcome) => void;
 }): Promise<boolean> {
   if (input.chatType !== 'group' || !input.chatId || getSessionGroup(input.chatId)) {
@@ -4604,6 +4605,7 @@ export async function admitBotRoundGuardIfNeeded(input: {
       payload: input.data,
       replyInThread: input.replyInThread,
       ownerId: input.ownerId,
+      isTurnActive: input.isTurnActive,
     });
   } catch (err) {
     logger.warn(`[bot-round:${input.larkAppId}] guard unavailable: ${err}`);
@@ -7637,6 +7639,8 @@ export interface EventHandlers {
     data: any,
     input: { larkAppId: string; messageId: string },
   ) => Promise<void>;
+  /** Live check whether a previously admitted bot-round turn is still actively running in this daemon. */
+  isBotRoundTurnActive?: (appId: string, triggerMessageId: string) => boolean;
   /** Triggered when an admitted bot-round turn releases without admission/reply while burst triggers are deferred. */
   onBotRoundBucketReleased?: (input: {
     appId: string;
@@ -10085,6 +10089,9 @@ export function createLarkEventDispatcherRuntime(
                   data,
                   primary: Boolean(primary),
                   replyInThread: true,
+                  isTurnActive: handlers.isBotRoundTurnActive
+                    ? id => handlers.isBotRoundTurnActive!(larkAppId, id)
+                    : undefined,
                   onOutcome: o => { roundGuardOutcome = o; },
                 });
                 if (!roundAdmitted) {
@@ -10228,6 +10235,9 @@ export function createLarkEventDispatcherRuntime(
               data,
               primary: Boolean(primary),
               replyInThread: true,
+              isTurnActive: handlers.isBotRoundTurnActive
+                ? id => handlers.isBotRoundTurnActive!(larkAppId, id)
+                : undefined,
               onOutcome: o => { crossRoundOutcome = o; },
             });
             if (!roundAdmitted) {
@@ -10402,6 +10412,9 @@ export function createLarkEventDispatcherRuntime(
             data,
             primary: Boolean(primary),
             replyInThread: ctx.scope === 'thread' || Boolean(replyRootId || threadReplyRoot),
+            isTurnActive: handlers.isBotRoundTurnActive
+              ? id => handlers.isBotRoundTurnActive!(larkAppId, id)
+              : undefined,
             onOutcome: o => { directRoundOutcome = o; },
           });
           if (!roundAdmitted) {
@@ -10545,6 +10558,7 @@ export function createLarkEventDispatcherRuntime(
               appId: larkAppId,
               chatId,
               rootId: resetTarget.rootId,
+              humanUnionId: humanSenderUnionId,
             });
           }
         } catch (err) {

@@ -95,6 +95,7 @@ class RecoveryDaemonClient {
     mockFeishuUrl: string;
     delayDispatcherReadyMs?: number;
     primaryMode?: boolean;
+    skipDescriptor?: boolean;
   }): Promise<RecoveryDaemonClient> {
     const child = spawnTsScript(WORKER_SCRIPT, [], {
       cwd: REPO_ROOT,
@@ -110,6 +111,7 @@ class RecoveryDaemonClient {
         MOCK_FEISHU_URL: opts.mockFeishuUrl,
         BOT_ROUND_FULL_DISPATCHER: '1',
         ...(opts.primaryMode ? { BOT_ROUND_PRIMARY_MODE: '1' } : {}),
+        ...(opts.skipDescriptor ? { BOT_ROUND_SKIP_DESCRIPTOR: '1' } : {}),
         ...(opts.delayDispatcherReadyMs
           ? { BOT_ROUND_DELAY_DISPATCHER_MS: String(opts.delayDispatcherReadyMs) }
           : {}),
@@ -315,25 +317,27 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     ];
   }
 
-  async function spawnA(opts?: number | { delayDispatcherReadyMs?: number; primaryMode?: boolean }): Promise<RecoveryDaemonClient> {
+  async function spawnA(opts?: number | { delayDispatcherReadyMs?: number; primaryMode?: boolean; skipDescriptor?: boolean }): Promise<RecoveryDaemonClient> {
     const resolved = typeof opts === 'number' ? { delayDispatcherReadyMs: opts } : (opts ?? {});
     const n = await RecoveryDaemonClient.spawn({
       appId: 'cli_rec_a', botOpenId: 'ou_self_a', botUnionId: 'on_rec_bot_a',
       homeDir, dataDir, botsConfigPath, mockFeishuUrl,
       delayDispatcherReadyMs: resolved.delayDispatcherReadyMs,
       primaryMode: resolved.primaryMode,
+      skipDescriptor: resolved.skipDescriptor,
     });
     nodes.push(n);
     return n;
   }
 
-  async function spawnB(opts?: number | { delayDispatcherReadyMs?: number; primaryMode?: boolean }): Promise<RecoveryDaemonClient> {
+  async function spawnB(opts?: number | { delayDispatcherReadyMs?: number; primaryMode?: boolean; skipDescriptor?: boolean }): Promise<RecoveryDaemonClient> {
     const resolved = typeof opts === 'number' ? { delayDispatcherReadyMs: opts } : (opts ?? {});
     const n = await RecoveryDaemonClient.spawn({
       appId: 'cli_rec_b', botOpenId: 'ou_self_b', botUnionId: 'on_rec_bot_b',
       homeDir, dataDir, botsConfigPath, mockFeishuUrl,
       delayDispatcherReadyMs: resolved.delayDispatcherReadyMs,
       primaryMode: resolved.primaryMode,
+      skipDescriptor: resolved.skipDescriptor,
     });
     nodes.push(n);
     return n;
@@ -984,4 +988,336 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       replyInThread: true,
     });
   });
+
+  it('Items 1 & 2 (two-process live OS fencing): two live processes for the same appId never double-dispatch an approved row AND never release each other in-flight turn past N=1, while hard crash reclaims cleanly', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    const procA1 = await spawnA();
+    const procB = await spawnB();
+
+    // ── Item 1: Two live OS processes sharing SQLite concurrently recover the SAME approved row -> strictly 1 actual dispatch! ──
+    const chatL1 = 'oc_mp_item1';
+    const topicL1 = 'om_t_mp1';
+    await runRounds(procA1, procB, chatL1, topicL1, 'om_mp1', 1);
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatL1, rootId: topicL1, messageId: 'om_mp1_toA_2', settleMs: 60,
+    });
+    await procB.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chatL1, rootId: topicL1, messageId: 'om_mp1_toB_2', settleMs: 60,
+    });
+    const cardL1 = feishuReplies[feishuReplies.length - 1];
+    // Take B offline, approve while B offline so om_mp1_toB_2 is approved=1 in SQLite
+    await procB.gracefulShutdown();
+    await procA1.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chatL1, cardMessageId: cardL1.messageId,
+      actionValue: findCardActionValue(cardL1.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toEqual([
+      expect.objectContaining({ message_id: 'om_mp1_toB_2', approved: 1 }),
+    ]);
+
+    // Boot TWO live OS processes for cli_rec_b concurrently (with slow delivery so overlap is guaranteed!)
+    const [procB1, procB2] = await Promise.all([
+      spawnB(),
+      spawnB({ skipDescriptor: true }),
+    ]);
+    await procB1.rpc('set_faults', { slowReplayMs: 300 });
+    await procB2.rpc('set_faults', { slowReplayMs: 300 });
+    await Promise.all([
+      procB1.rpc('trigger_startup_recovery'),
+      procB2.rpc('trigger_startup_recovery'),
+    ]);
+    await new Promise(r => setTimeout(r, 450));
+    const stB1 = await procB1.rpc('get_state', { chatId: chatL1, rootId: topicL1, peerKey: 'ou_a_in_b' });
+    const stB2 = await procB2.rpc('get_state', { chatId: chatL1, rootId: topicL1, peerKey: 'ou_a_in_b' });
+    const totalDispatchesB = [
+      ...stB1.processedDeliveries.filter((d: any) => d.messageId === 'om_mp1_toB_2'),
+      ...stB2.processedDeliveries.filter((d: any) => d.messageId === 'om_mp1_toB_2'),
+    ];
+    expect(totalDispatchesB).toHaveLength(1);
+    expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
+    await procB2.gracefulShutdown();
+    await procB1.gracefulShutdown();
+
+    // ── Item 2A: Live A1 holds M1 in-flight (N=1), M2 deferred -> second live OS process A2 boots -> M1 NOT released, M2 NOT dispatched! ──
+    const chatL2 = 'oc_mp_item2_live';
+    const topicL2 = 'om_t_mp2_live';
+    await procA1.rpc('set_faults', { holdInFlightIds: ['om_if_m1'] });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatL2, rootId: topicL2, messageId: 'om_if_m1', settleMs: 60,
+    });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatL2, rootId: topicL2, messageId: 'om_if_m2', settleMs: 60,
+    });
+    const cardsBeforeA2 = feishuReplies.length;
+    // Boot live second process A2 (runs full recoverPendingBotRoundStateOnStartup!)
+    const procA2 = await spawnA({ skipDescriptor: true });
+    await new Promise(r => setTimeout(r, 250));
+    const stA1Mid = await procA1.rpc('get_state', { chatId: chatL2, rootId: topicL2, peerKey: 'ou_b_in_a' });
+    const stA2Mid = await procA2.rpc('get_state', { chatId: chatL2, rootId: topicL2, peerKey: 'ou_b_in_a' });
+    // M2 MUST NOT have been dispatched on either live process!
+    expect(stA1Mid.processedDeliveries.filter((d: any) => d.messageId === 'om_if_m2')).toHaveLength(0);
+    expect(stA2Mid.processedDeliveries.filter((d: any) => d.messageId === 'om_if_m2')).toHaveLength(0);
+
+    // Complete held M1 on A1 -> completedRounds === 1 and Confirm Card #1 (1/1) emits holding M2 (budget NOT overshot!)
+    await procA1.rpc('complete_held_turn', { messageId: 'om_if_m1' });
+    await waitFor(async () => feishuReplies.length, len => len > cardsBeforeA2);
+    const stA1After = await procA1.rpc('get_state', { chatId: chatL2, rootId: topicL2, peerKey: 'ou_b_in_a' });
+    expect(stA1After.bucket?.completedRounds).toBe(1);
+    expect(stA1After.processedDeliveries.filter((d: any) => d.messageId === 'om_if_m2')).toHaveLength(0);
+    await procA2.gracefulShutdown();
+
+    // ── Item 2B: Hard-crash A1 while holding M1 in-flight -> restarted A3 detects dead PID, releases M1, promotes & delivers M2 strictly ONCE! ──
+    const chatL2Crash = 'oc_mp_item2_crash';
+    const topicL2Crash = 'om_t_mp2_crash';
+    await procA1.rpc('set_faults', { holdInFlightIds: ['om_ifc_m1'] });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatL2Crash, rootId: topicL2Crash, messageId: 'om_ifc_m1', settleMs: 60,
+    });
+    await procA1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chatL2Crash, rootId: topicL2Crash, messageId: 'om_ifc_m2', settleMs: 60,
+    });
+    await procA1.hardCrash();
+
+    const procA3 = await spawnA();
+    const stA3 = await waitFor(
+      () => procA3.rpc('get_state', { chatId: chatL2Crash, rootId: topicL2Crash, peerKey: 'ou_b_in_a' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_ifc_m2'),
+    );
+    expect(stA3.processedDeliveries.filter((d: any) => d.messageId === 'om_ifc_m2')).toHaveLength(1);
+    expect(stA3.bucket?.completedRounds).toBe(1);
+  }, 60_000);
+
+  it('Item 3 (two-process overflow): Continue +1 approves only 1 message per side, preserves excess unapproved messages across restarts, and delivers them strictly once after Card #2', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    let procA = await spawnA();
+    let procB = await spawnB();
+    const chat = 'oc_mp_item3';
+    const topic = 'om_t_mp3';
+
+    await runRounds(procA, procB, chat, topic, 'om_ov', 1);
+    // Queue TWO excess messages on BOTH A and B under Card #1!
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topic, messageId: 'om_ov_toA_2', settleMs: 60,
+    });
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topic, messageId: 'om_ov_toA_3', settleMs: 60,
+    });
+    await procB.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chat, rootId: topic, messageId: 'om_ov_toB_2', settleMs: 60,
+    });
+    await procB.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chat, rootId: topic, messageId: 'om_ov_toB_3', settleMs: 60,
+    });
+    expect(feishuReplies).toHaveLength(1);
+    const card1 = feishuReplies[0];
+
+    // Click Continue (+1) on Card #1 -> delivers ONLY om_ov_toA_2 & om_ov_toB_2, then emits Card #2 for om_ov_toA_3 & om_ov_toB_3!
+    const click1 = await procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chat, cardMessageId: card1.messageId,
+      actionValue: findCardActionValue(card1.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(click1.response?.header?.template).toBe('green');
+    await waitFor(
+      () => procB.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_ov_toB_2'),
+    );
+    await waitFor(async () => feishuReplies.length, len => len >= 2);
+    const stA1 = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_b_in_a' });
+    const stB1 = await procB.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' });
+    expect(stA1.processedDeliveries.filter((d: any) => d.messageId === 'om_ov_toA_2')).toHaveLength(1);
+    expect(stA1.processedDeliveries.filter((d: any) => d.messageId === 'om_ov_toA_3')).toHaveLength(0);
+    expect(stB1.processedDeliveries.filter((d: any) => d.messageId === 'om_ov_toB_2')).toHaveLength(1);
+    expect(stB1.processedDeliveries.filter((d: any) => d.messageId === 'om_ov_toB_3')).toHaveLength(0);
+
+    // Restart BOTH A and B BEFORE clicking Card #2 -> om_ov_toA_3 & om_ov_toB_3 stay preserved and NOT auto-dispatched!
+    await procA.gracefulShutdown();
+    await procB.gracefulShutdown();
+    procA = await spawnA();
+    procB = await spawnB();
+    await new Promise(r => setTimeout(r, 250));
+    const stARestart = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_b_in_a' });
+    const stBRestart = await procB.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' });
+    expect(stARestart.processedDeliveries).toHaveLength(0);
+    expect(stBRestart.processedDeliveries).toHaveLength(0);
+
+    // Click Continue (+1) on Card #2 -> delivers om_ov_toA_3 & om_ov_toB_3 strictly ONCE each!
+    const card2 = feishuReplies[feishuReplies.length - 1];
+    const clickTargetProc = card2.appId === 'cli_rec_a' ? procA : procB;
+    const clickOperatorOpenId = card2.appId === 'cli_rec_a' ? 'ou_admin_a' : 'ou_admin_b';
+    const click2 = await clickTargetProc.rpc('card_click', {
+      operatorOpenId: clickOperatorOpenId, operatorUnionId: 'on_admin',
+      chatId: chat, cardMessageId: card2.messageId,
+      actionValue: findCardActionValue(card2.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+    expect(click2.response?.header?.template).toBe('green');
+    const stA2 = await waitFor(
+      () => procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_b_in_a' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_ov_toA_3'),
+    );
+    const stB2 = await waitFor(
+      () => procB.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.some((d: any) => d.messageId === 'om_ov_toB_3'),
+    );
+    expect(stA2.processedDeliveries.filter((d: any) => d.messageId === 'om_ov_toA_3')).toHaveLength(1);
+    expect(stB2.processedDeliveries.filter((d: any) => d.messageId === 'om_ov_toB_3')).toHaveLength(1);
+    expect(stA2.bucket?.completedRounds).toBe(3);
+    expect(stB2.bucket?.completedRounds).toBe(3);
+    expect(queryHeldRows(dataDir)).toHaveLength(0);
+  }, 60_000);
+
+  it('Item 5 (two-process scoped human reset): authorized human on online A suppresses stale pre-interjection replay on offline B ONLY for the exact pair/chat/topic, rejects unauthorized human on B, and leaves all other pairs/topics/chats/main-timeline intact', async () => {
+    recordBotUnionId(dataDir, 'cli_rec_c', 'on_rec_bot_c');
+    writeBotAdminUnions(dataDir, 'cli_rec_c', {
+      fingerprint: adminListFingerprint(['ou_admin_c']),
+      admins: ['on_admin'], exact: true, owner: 'on_admin', updatedAt: Date.now(),
+    });
+    writeBots([
+      ...baseConfigs(
+        // A allows any human (`open`), whereas B restricts humans (`restricted`, admin only)!
+        { groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+        { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      ),
+      {
+        name: 'GammaRec',
+        larkAppId: 'cli_rec_c',
+        larkAppSecret: 'sec_c',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_admin_c'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      },
+    ]);
+
+    const procA = await spawnA();
+    const procB1 = await spawnB();
+    const procC = await RecoveryDaemonClient.spawn({
+      appId: 'cli_rec_c', botOpenId: 'ou_self_c', botUnionId: 'on_rec_bot_c',
+      homeDir, dataDir, botsConfigPath, mockFeishuUrl,
+    });
+    nodes.push(procC);
+
+    const setupPendingAB = async (chatId: string, rootId: string | undefined, prefix: string) => {
+      await procA.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+        chatId, rootId, messageId: `${prefix}_toA_1`, settleMs: 40,
+      });
+      await procB1.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+        chatId, rootId, messageId: `${prefix}_toB_1`, settleMs: 40,
+      });
+      await procA.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+        chatId, rootId, messageId: `${prefix}_toA_2`, settleMs: 60,
+      });
+      await procB1.rpc('deliver_event', {
+        senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+        chatId, rootId, messageId: `${prefix}_toB_2`, settleMs: 60,
+      });
+      return feishuReplies[feishuReplies.length - 1];
+    };
+
+    // 1) Target (oc_hr1, om_t1) pair A <-> B
+    const cardTarget = await setupPendingAB('oc_hr1', 'om_t1', 'om_hr_tgt');
+    // 2) Sibling topic (oc_hr1, om_t2) pair A <-> B
+    const cardTopic2 = await setupPendingAB('oc_hr1', 'om_t2', 'om_hr_t2');
+    // 3) Different chat (oc_hr2, om_t1) pair A <-> B
+    const cardChat2 = await setupPendingAB('oc_hr2', 'om_t1', 'om_hr_c2');
+    // 4) Main timeline (oc_hr1, undefined) pair A <-> B
+    const cardMain = await setupPendingAB('oc_hr1', undefined, 'om_hr_main');
+    // 5) Different pair C <-> B in the EXACT SAME (oc_hr1, om_t1)!
+    await procC.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_c', senderUnionId: 'on_rec_bot_b',
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toC_1', settleMs: 40,
+    });
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_c_in_b', senderUnionId: 'on_rec_bot_c',
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toB_1', settleMs: 40,
+    });
+    await procC.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_c', senderUnionId: 'on_rec_bot_b',
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toC_2', settleMs: 60,
+    });
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_c_in_b', senderUnionId: 'on_rec_bot_c',
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toB_2', settleMs: 60,
+    });
+    const cardCB = feishuReplies[feishuReplies.length - 1];
+
+    // Sub-case A: Unauthorized-on-B human (allowed on A via humans=open, NOT allowed on B!) speaks in A's (oc_hr1, om_t1) while B offline!
+    const cardUnauth = await setupPendingAB('oc_hr_unauth', 'om_t_unauth', 'om_hr_unauth');
+    await procB1.gracefulShutdown();
+
+    // Approve ALL 6 pairs while B is offline
+    for (const [proc, opId, chatId, card] of [
+      [procA, 'ou_admin_a', 'oc_hr1', cardTarget],
+      [procA, 'ou_admin_a', 'oc_hr1', cardTopic2],
+      [procA, 'ou_admin_a', 'oc_hr2', cardChat2],
+      [procA, 'ou_admin_a', 'oc_hr1', cardMain],
+      [procC, 'ou_admin_c', 'oc_hr1', cardCB],
+      [procA, 'ou_admin_a', 'oc_hr_unauth', cardUnauth],
+    ] as const) {
+      await proc.rpc('card_click', {
+        operatorOpenId: opId, operatorUnionId: 'on_admin',
+        chatId, cardMessageId: card.messageId,
+        actionValue: findCardActionValue(card.content, BOT_ROUND_CONTINUE_ACTION),
+      });
+    }
+
+    // While B is offline:
+    //  - Unauthorized-on-B guest speaks in A's (oc_hr_unauth, om_t_unauth)
+    await procA.rpc('deliver_event', {
+      senderType: 'user', senderOpenId: 'ou_guest_a', senderUnionId: 'on_guest_only',
+      chatId: 'oc_hr_unauth', rootId: 'om_t_unauth', messageId: 'om_h_guest_1',
+      text: 'guest comment on A', mentionBot: false, settleMs: 80,
+    });
+    //  - Authorized admin speaks ONLY in A's target (oc_hr1, om_t1)
+    await procA.rpc('deliver_event', {
+      senderType: 'user', senderOpenId: 'ou_admin_a', senderUnionId: 'on_admin',
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_h_admin_1',
+      text: 'admin interjection on A', mentionBot: false, settleMs: 80,
+    });
+
+    // Restart B -> wait for all 5 expected intact controls to replay!
+    const procB2 = await spawnB();
+    const stB2 = await waitFor(
+      () => procB2.rpc('get_state', { chatId: 'oc_hr1', rootId: 'om_t1', peerKey: 'ou_a_in_b' }),
+      s => s.processedDeliveries.length >= 5,
+    );
+    const replayedIds = stB2.processedDeliveries.map((d: any) => d.messageId);
+    // Target (oc_hr1, om_t1, A <-> B) MUST have 0 replays and reset bucket!
+    expect(replayedIds).not.toContain('om_hr_tgt_toB_2');
+    expect(stB2.bucket?.completedRounds).toBe(0);
+    // ALL 4 scope-isolation controls + unauthorized-human control MUST have replayed strictly ONCE each!
+    expect(replayedIds.filter((id: string) => id === 'om_hr_t2_toB_2')).toHaveLength(1);
+    expect(replayedIds.filter((id: string) => id === 'om_hr_c2_toB_2')).toHaveLength(1);
+    expect(replayedIds.filter((id: string) => id === 'om_hr_main_toB_2')).toHaveLength(1);
+    expect(replayedIds.filter((id: string) => id === 'om_hr_cb_toB_2')).toHaveLength(1);
+    expect(replayedIds.filter((id: string) => id === 'om_hr_unauth_toB_2')).toHaveLength(1);
+
+    // Post-reset new message from A to B in (oc_hr1, om_t1) runs cleanly as Round 1!
+    await procB2.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_tgt_after_reset', settleMs: 80,
+    });
+    const stB2After = await procB2.rpc('get_state', { chatId: 'oc_hr1', rootId: 'om_t1', peerKey: 'ou_a_in_b' });
+    expect(stB2After.processedDeliveries.filter((d: any) => d.messageId === 'om_hr_tgt_after_reset')).toHaveLength(1);
+    expect(stB2After.bucket?.completedRounds).toBe(1);
+  }, 60_000);
 });

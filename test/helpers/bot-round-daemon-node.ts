@@ -45,6 +45,7 @@ const mockFeishuUrl = process.env.MOCK_FEISHU_URL ?? '';
 const fullDispatcherMode = process.env.BOT_ROUND_FULL_DISPATCHER === '1';
 const primaryMode = process.env.BOT_ROUND_PRIMARY_MODE === '1';
 const delayDispatcherMs = Number(process.env.BOT_ROUND_DELAY_DISPATCHER_MS ?? '0') || 0;
+const skipDescriptor = process.env.BOT_ROUND_SKIP_DESCRIPTOR === '1';
 const botOpenId = process.env.BOT_OPEN_ID ?? `ou_self_${appId}`;
 const botUnionId = process.env.BOT_UNION_ID ?? '';
 if (!appId || !mockFeishuUrl) {
@@ -132,6 +133,9 @@ async function main(): Promise<void> {
   let failReplayCount = Number(process.env.BOT_ROUND_FAIL_REPLAY_COUNT ?? '0') || 0;
   let crashBeforeAck = process.env.BOT_ROUND_CRASH_BEFORE_ACK === '1';
   let throwHandleThreadReplyCount = Number(process.env.BOT_ROUND_THROW_HANDLE_COUNT ?? '0') || 0;
+  let slowReplayMs = Number(process.env.BOT_ROUND_SLOW_REPLAY_MS ?? '0') || 0;
+  const heldInFlightMessageIds = new Set<string>();
+  const activeHeldTurns = new Set<string>();
   const primaryOutcomes: Array<{ eventId: string; result: unknown }> = [];
 
   // Durable JSON-backed primary inbox for BOT_ROUND_PRIMARY_MODE=1 so tests
@@ -224,6 +228,9 @@ async function main(): Promise<void> {
       // Simulate process crash AFTER acquiring lease & BEFORE durable ACK!
       process.exit(99);
     }
+    if (slowReplayMs > 0) {
+      await new Promise(r => setTimeout(r, slowReplayMs));
+    }
     if (failReplayCount > 0) {
       failReplayCount -= 1;
       throw new Error('simulated_replay_delivery_failure');
@@ -259,14 +266,16 @@ async function main(): Promise<void> {
 
   const daemonsDir = join(config.session.dataDir, 'dashboard-daemons');
   mkdirSync(daemonsDir, { recursive: true });
-  descriptorPath = join(daemonsDir, `${appId}.json`);
-  atomicWriteFileSync(descriptorPath, JSON.stringify({
-    larkAppId: appId,
-    ipcPort: ipcHandle.port,
-    pid: process.pid,
-    botName: initialCfg.name,
-    lastHeartbeat: Date.now(),
-  }, null, 2));
+  if (!skipDescriptor) {
+    descriptorPath = join(daemonsDir, `${appId}.json`);
+    atomicWriteFileSync(descriptorPath, JSON.stringify({
+      larkAppId: appId,
+      ipcPort: ipcHandle.port,
+      pid: process.pid,
+      botName: initialCfg.name,
+      lastHeartbeat: Date.now(),
+    }, null, 2));
+  }
 
   const botEventHandlers: any = {
     handleNewTopic: async (data: any, ctx: any) => {
@@ -280,6 +289,10 @@ async function main(): Promise<void> {
         pid: process.pid,
       });
       if (data?.sender?.sender_type === 'app') {
+        if (heldInFlightMessageIds.has(messageId)) {
+          activeHeldTurns.add(messageId);
+          return;
+        }
         const rec = getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
           appId,
           triggerMessageId: messageId,
@@ -294,6 +307,7 @@ async function main(): Promise<void> {
             peerKey: rec.peerKey,
             isReady: () => isNodeReady(appId),
             replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+            isTurnActive: id => activeHeldTurns.has(id),
           });
         }
       }
@@ -313,6 +327,10 @@ async function main(): Promise<void> {
         pid: process.pid,
       });
       if (data?.sender?.sender_type === 'app') {
+        if (heldInFlightMessageIds.has(messageId)) {
+          activeHeldTurns.add(messageId);
+          return;
+        }
         const rec = getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
           appId,
           triggerMessageId: messageId,
@@ -327,6 +345,7 @@ async function main(): Promise<void> {
             peerKey: rec.peerKey,
             isReady: () => isNodeReady(appId),
             replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+            isTurnActive: id => activeHeldTurns.has(id),
           });
         }
       }
@@ -347,6 +366,7 @@ async function main(): Promise<void> {
       scope: ctx?.scope ?? 'thread',
       status: 'active',
     }),
+    isBotRoundTurnActive: (_targetAppId: string, triggerMessageId: string) => activeHeldTurns.has(triggerMessageId),
     onBotRoundBucketReleased: async ({ appId: bAppId, chatId, topicKey, peerKey }: any) => {
       await drainDeferredBotRoundInFlight({
         appId: bAppId,
@@ -356,6 +376,7 @@ async function main(): Promise<void> {
         peerKey,
         isReady: () => isNodeReady(bAppId),
         replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+        isTurnActive: id => activeHeldTurns.has(id),
       });
     },
   };
@@ -377,6 +398,7 @@ async function main(): Promise<void> {
       dataDir: config.session.dataDir,
       isReady: () => isNodeReady(appId),
       replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
+      isTurnActive: id => activeHeldTurns.has(id),
     });
     if (primaryMode) {
       await drainPrimaryInbox();
@@ -396,6 +418,7 @@ async function main(): Promise<void> {
       dataDir: config.session.dataDir,
       isReady: () => isNodeReady(appId),
       replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
+      isTurnActive: id => activeHeldTurns.has(id),
     });
   }
 
@@ -433,7 +456,36 @@ async function main(): Promise<void> {
           if (typeof raw.failReplayCount === 'number') failReplayCount = raw.failReplayCount;
           if (typeof raw.crashBeforeAck === 'boolean') crashBeforeAck = raw.crashBeforeAck;
           if (typeof raw.throwHandleThreadReplyCount === 'number') throwHandleThreadReplyCount = raw.throwHandleThreadReplyCount;
+          if (typeof raw.slowReplayMs === 'number') slowReplayMs = raw.slowReplayMs;
+          if (Array.isArray(raw.holdInFlightIds)) {
+            heldInFlightMessageIds.clear();
+            for (const id of raw.holdInFlightIds) heldInFlightMessageIds.add(String(id));
+          }
           reply({ ok: true });
+          break;
+        }
+        case 'complete_held_turn': {
+          const messageId = String(raw.messageId ?? '');
+          heldInFlightMessageIds.delete(messageId);
+          activeHeldTurns.delete(messageId);
+          const rec = getBotRoundGuardStore(config.session.dataDir).recordEffectiveReply({
+            appId,
+            triggerMessageId: messageId,
+            replyMessageId: `om_eff_${appId}_${process.pid}_${++replySeq}`,
+          });
+          if (rec.hasDeferredInFlight && rec.chatId && rec.topicKey && rec.peerKey) {
+            await drainDeferredBotRoundInFlight({
+              appId,
+              dataDir: config.session.dataDir,
+              chatId: rec.chatId,
+              topicKey: rec.topicKey,
+              peerKey: rec.peerKey,
+              isReady: () => isNodeReady(appId),
+              replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'local'),
+              isTurnActive: id => activeHeldTurns.has(id),
+            });
+          }
+          reply({ ok: true, rec });
           break;
         }
         case 'trigger_startup_recovery': {
@@ -443,6 +495,7 @@ async function main(): Promise<void> {
                 dataDir: config.session.dataDir,
                 isReady: () => isNodeReady(appId),
                 replayMessageEvent: (payload, meta) => dispatchReplayForNode(payload, meta, 'ipc'),
+                isTurnActive: id => activeHeldTurns.has(id),
               })
             : await recoverForNode(appId, raw.nonce);
           if (primaryMode) await drainPrimaryInbox();
@@ -470,8 +523,8 @@ async function main(): Promise<void> {
               message_id: raw.messageId,
               chat_id: raw.chatId,
               chat_type: 'group',
-              root_id: raw.rootId,
-              thread_id: raw.threadId ?? `omt_${raw.rootId}`,
+              ...(raw.rootId ? { root_id: raw.rootId } : {}),
+              ...(raw.threadId ? { thread_id: raw.threadId } : (raw.rootId ? { thread_id: `omt_${raw.rootId}` } : {})),
               message_type: 'text',
               content: JSON.stringify({ text: raw.text ?? '@_user_1 ping' }),
               mentions: raw.mentionBot === false

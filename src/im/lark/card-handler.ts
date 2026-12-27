@@ -70,7 +70,12 @@ import { isBotAdmin } from './grant-owner.js';
 import { hasConfiguredGroupFreeTalk, resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { handleBotRoundConfirmCardActionAsync, isBotRoundConfirmAction } from './bot-round-confirm-card.js';
-import { evaluateApprovedBotRoundReplayRow, recoverApprovedBotRoundHeldMessages } from './bot-round-recovery.js';
+import {
+  drainDeferredBotRoundInFlight,
+  evaluateApprovedBotRoundReplayRow,
+  isBotRoundHumanAuthorizedOnReceiver,
+  recoverApprovedBotRoundHeldMessages,
+} from './bot-round-recovery.js';
 import type { CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
@@ -3218,6 +3223,29 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return peers;
       },
       validateLocalReplayRow: meta => evaluateApprovedBotRoundReplayRow(meta, { dataDir: config.session.dataDir }),
+      isPairResetAuthorized: reset => isBotRoundHumanAuthorizedOnReceiver({
+        appId: reset.targetAppId,
+        chatId: reset.chatId,
+        humanUnionId: reset.humanUnionId,
+        dataDir: config.session.dataDir,
+      }),
+      onLocalOverflowNeedsCard: async ({ appId: targetAppId, chatId, topicKey, peerKey }) => {
+        const localReplayFn = deps.resumeBotRoundMessage
+          ? (payload: unknown, meta: { larkAppId: string; messageId: string }) => deps.resumeBotRoundMessage!(payload, meta)
+          : deps.replayGrantedMessage
+            ? (payload: unknown) => deps.replayGrantedMessage!(payload, targetAppId)
+            : undefined;
+        if (!localReplayFn) return;
+        await drainDeferredBotRoundInFlight({
+          appId: targetAppId,
+          dataDir: config.session.dataDir,
+          chatId,
+          topicKey,
+          peerKey,
+          isReady: () => true,
+          replayMessageEvent: localReplayFn,
+        });
+      },
       notifyPeerReplay: async (peerAppId, nonce) => {
         // Same-process (tests or multi-bot process): validate, lease, durably replay, and ACK directly.
         const localReplayFn = deps.resumeBotRoundMessage

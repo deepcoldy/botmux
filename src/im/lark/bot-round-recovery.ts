@@ -13,10 +13,12 @@ import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import { localeForBot } from '../../i18n/index.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import {
+  BOT_ROUND_CLAIM_LEASE_MS,
   getBotRoundGuardStore,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundGuardStore,
+  type PairHumanResetRecord,
   type PendingOutboundNotification,
 } from '../../services/bot-round-guard.js';
 import { getSessionGroup } from '../../services/session-groups-store.js';
@@ -27,6 +29,41 @@ import { evaluateBotTalk } from './event-dispatcher.js';
 
 export interface EvaluateApprovedBotRoundRowDeps {
   dataDir: string;
+}
+
+/**
+ * Live receiver-side cross-app human authorization check (reused for BOTH
+ * co-hosted card approvals AND co-hosted pair human resets recorded while this
+ * receiver was offline). Fail-closed whenever `blockedUsers` exist or
+ * `humans !== 'open'` and `humanUnionId` is not a live verified bot admin.
+ */
+export function isBotRoundHumanAuthorizedOnReceiver(input: {
+  appId: string;
+  chatId: string;
+  humanUnionId: string | null;
+  dataDir: string;
+}): boolean {
+  let bot: ReturnType<typeof getBot>;
+  try {
+    bot = getBot(input.appId);
+  } catch {
+    return false;
+  }
+  if (!bot || bot.config.apiOnly === true || isBotEntryDisabled(bot.config)) {
+    return false;
+  }
+  if (getSessionGroup(input.chatId)) {
+    return false;
+  }
+  if (input.humanUnionId) {
+    const adminUnions = readBotAdminUnions(input.dataDir, input.appId, bot.config.allowedUsers);
+    if (adminUnions?.admins.has(input.humanUnionId)) {
+      return true;
+    }
+  }
+  const policy = resolveGroupChatPolicy(bot.config, input.chatId);
+  const hasBlockedUsers = Boolean(bot.config.blockedUsers?.length || bot.resolvedBlockedUsers?.length);
+  return policy.humans.effective === 'open' && !hasBlockedUsers;
 }
 
 /**
@@ -68,21 +105,17 @@ export function evaluateApprovedBotRoundReplayRow(
     return meta.isLocalApproval ? 'drop' : 'drop_and_revert_grant';
   }
 
-  // For sibling-approved rows in `confirm` mode, re-verify that the human who
-  // approved on the sibling bot is STILL authorized on THIS receiver bot right
-  // now (catches revoked admin, newly added blockedUsers, or reverse chat override).
-  if (!meta.isLocalApproval && roundMode === 'confirm') {
-    const hasBlockedUsers = Boolean(bot.config.blockedUsers?.length || bot.resolvedBlockedUsers?.length);
-    let approverStillAuthorized = false;
-    if (meta.approvedByUnionId) {
-      const adminUnions = readBotAdminUnions(deps.dataDir, meta.appId, bot.config.allowedUsers);
-      if (adminUnions?.admins.has(meta.approvedByUnionId)) {
-        approverStillAuthorized = true;
-      }
-    }
-    if (!approverStillAuthorized && policy.humans.effective === 'open' && !hasBlockedUsers) {
-      approverStillAuthorized = true;
-    }
+  // For sibling-approved rows (both `confirm` and `unlimited` modes!), re-verify
+  // that the human who approved on the sibling bot is STILL authorized on THIS
+  // receiver bot right now (catches revoked admin, newly added blockedUsers, or
+  // reverse chat override; switching to `unlimited` never weakens this check).
+  if (!meta.isLocalApproval && (roundMode === 'confirm' || meta.approvedAction !== null)) {
+    const approverStillAuthorized = isBotRoundHumanAuthorizedOnReceiver({
+      appId: meta.appId,
+      chatId: meta.chatId,
+      humanUnionId: meta.approvedByUnionId,
+      dataDir: deps.dataDir,
+    });
     if (!approverStillAuthorized) {
       return 'drop_and_revert_grant';
     }
@@ -119,15 +152,18 @@ export interface RecoverApprovedBotRoundHeldMessagesInput {
   isReady: () => boolean;
   /**
    * Deliver one approved held message durably.
-   * Rows are ACKed (`DELETE`) ONLY after this callback resolves; throwing or
-   * rejecting releases the SQLite lease so retries or restarts reclaim the row.
+   * Rows are leased ONE at a time with active delivery fencing and heartbeat
+   * lease renewal; ACK (`DELETE`) runs ONLY after this callback resolves.
    */
   replayMessageEvent: (
     payload: unknown,
     meta: { larkAppId: string; messageId: string },
   ) => void | Promise<void>;
-  now?: number;
+  now?: number | (() => number);
   ownerId?: string;
+  leaseMs?: number;
+  isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
+  isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
 }
 
 export interface RecoverApprovedBotRoundHeldMessagesResult {
@@ -138,9 +174,11 @@ export interface RecoverApprovedBotRoundHeldMessagesResult {
 }
 
 /**
- * Atomically validate, lease, durably dispatch, and ACK approved held messages
- * for `appId`. Leaves rows untouched in SQLite when `isReady()` is false or when
- * delivery throws/crashes before ACK.
+ * Atomically validate, lease ONE row at a time with active-delivery fencing and
+ * lease heartbeat renewal, durably dispatch, and ACK approved held messages for
+ * `appId`. Leaves rows untouched in SQLite when `isReady()` is false or when
+ * delivery throws/crashes before ACK, and never lets a concurrent live caller
+ * or elapsed 30s lease clock double-dispatch a slow in-progress delivery.
  */
 export async function recoverApprovedBotRoundHeldMessages(
   input: RecoverApprovedBotRoundHeldMessagesInput,
@@ -149,14 +187,54 @@ export async function recoverApprovedBotRoundHeldMessages(
     return { ready: false, claimed: 0, replayed: 0, failed: 0 };
   }
   const store = input.store ?? getBotRoundGuardStore(input.dataDir);
-  const leased = store.leaseApprovedHeldMessages(input.appId, input.nonce, {
-    now: input.now,
-    ownerId: input.ownerId,
-    evaluateRow: meta => evaluateApprovedBotRoundReplayRow(meta, { dataDir: input.dataDir }),
-  });
+  const nowFn = typeof input.now === 'function'
+    ? input.now
+    : input.now !== undefined
+      ? () => input.now as number
+      : () => Date.now();
+  const leaseMs = input.leaseMs ?? BOT_ROUND_CLAIM_LEASE_MS;
+  const renewIntervalMs = Math.max(100, Math.floor(leaseMs / 3));
+  const checkPairReset = input.isPairResetAuthorized
+    ?? (reset => isBotRoundHumanAuthorizedOnReceiver({
+      appId: reset.targetAppId,
+      chatId: reset.chatId,
+      humanUnionId: reset.humanUnionId,
+      dataDir: input.dataDir,
+    }));
+
+  const attemptedKeys = new Set<string>();
+  const replayedBuckets = new Map<string, { chatId: string; topicKey: string; peerKey: string }>();
+  let claimed = 0;
   let replayed = 0;
   let failed = 0;
-  for (const item of leased) {
+
+  for (;;) {
+    const leased = store.leaseApprovedHeldMessages(input.appId, input.nonce, {
+      now: nowFn(),
+      ownerId: input.ownerId,
+      leaseMs,
+      limit: 1,
+      excludeKeys: attemptedKeys,
+      isOwnerAlive: input.isOwnerAlive,
+      isPairResetAuthorized: checkPairReset,
+      evaluateRow: meta => evaluateApprovedBotRoundReplayRow(meta, { dataDir: input.dataDir }),
+    });
+    if (leased.length === 0) break;
+    const item = leased[0]!;
+    claimed += 1;
+    const rowKey = `${item.nonce}\0${item.messageId}`;
+    attemptedKeys.add(rowKey);
+
+    store.beginApprovedDelivery(input.appId, item.nonce, item.messageId, item.claimToken);
+    const renewTimer = setInterval(() => {
+      try {
+        store.renewApprovedHeldMessageLease(
+          input.appId, item.nonce, item.messageId, item.claimToken, nowFn(), input.ownerId,
+        );
+      } catch { /* ignore if store closed during shutdown */ }
+    }, renewIntervalMs);
+    renewTimer.unref?.();
+
     try {
       await input.replayMessageEvent(item.payload, {
         larkAppId: input.appId,
@@ -164,6 +242,11 @@ export async function recoverApprovedBotRoundHeldMessages(
       });
       store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
       replayed += 1;
+      replayedBuckets.set(`${item.meta.chatId}\0${item.meta.topicKey}\0${item.meta.peerKey}`, {
+        chatId: item.meta.chatId,
+        topicKey: item.meta.topicKey,
+        peerKey: item.meta.peerKey,
+      });
     } catch (err) {
       store.releaseApprovedHeldMessageClaim(input.appId, item.nonce, item.messageId, item.claimToken);
       failed += 1;
@@ -171,9 +254,48 @@ export async function recoverApprovedBotRoundHeldMessages(
         `[bot-round:${input.appId}] approved held message replay failed (retained for retry): `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
+    } finally {
+      clearInterval(renewTimer);
+      store.endApprovedDelivery(input.appId, item.nonce, item.messageId, item.claimToken);
     }
   }
-  return { ready: true, claimed: leased.length, replayed, failed };
+
+  // If this receiver is now in `unlimited` mode (hot-switched from `confirm`)
+  // and still has preserved unapproved `confirm_overflow` rows on a bucket that
+  // just replayed an approved slice, immediately surface the next confirm card
+  // so qualified humans can confirm or stop those overflow rows without waiting
+  // for a daemon restart.
+  if (replayedBuckets.size > 0) {
+    let botCfg: ReturnType<typeof getBot>['config'] | undefined;
+    try {
+      botCfg = getBot(input.appId).config;
+    } catch { /* standalone unit test without bot registry */ }
+    if (botCfg) {
+      for (const b of replayedBuckets.values()) {
+        const mode = resolveGroupChatPolicy(botCfg, b.chatId).botRounds.effective.mode;
+        const rootIdForTopic = b.topicKey === `chat:${b.chatId}` ? undefined : b.topicKey;
+        if (
+          mode === 'unlimited'
+          && store.countConfirmOverflowMessages(input.appId, b.chatId, rootIdForTopic, b.peerKey) > 0
+        ) {
+          await drainDeferredBotRoundInFlight({
+            appId: input.appId,
+            dataDir: input.dataDir,
+            chatId: b.chatId,
+            topicKey: b.topicKey,
+            peerKey: b.peerKey,
+            store,
+            isReady: input.isReady,
+            replayMessageEvent: input.replayMessageEvent,
+            now: nowFn(),
+            ownerId: input.ownerId,
+            isOwnerAlive: input.isOwnerAlive,
+          });
+        }
+      }
+    }
+  }
+  return { ready: true, claimed, replayed, failed };
 }
 
 export interface DeliverOutboundNotificationDeps {
@@ -256,11 +378,14 @@ export interface DrainDeferredBotRoundInFlightInput {
   reply?: typeof replyMessage;
   now?: number;
   ownerId?: string;
+  isTurnActive?: (triggerMessageId: string) => boolean;
+  isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
 }
 
 /**
- * Promote and settle any burst-deferred in-flight messages on a bucket after an
- * admitted turn completes, releases without reply, or is reclaimed on startup.
+ * Promote and settle any burst-deferred in-flight messages or preserved
+ * confirm-overflow rows on a bucket after an admitted turn completes, releases
+ * without reply, or is reclaimed on startup.
  */
 export async function drainDeferredBotRoundInFlight(
   input: DrainDeferredBotRoundInFlightInput,
@@ -281,6 +406,8 @@ export async function drainDeferredBotRoundInFlight(
     policy,
     ownerId: input.ownerId,
     now: input.now,
+    isTurnActive: input.isTurnActive,
+    isOwnerAlive: input.isOwnerAlive,
   });
 
   if (promoted.kind === 'replay') {
@@ -293,6 +420,7 @@ export async function drainDeferredBotRoundInFlight(
       replayMessageEvent: input.replayMessageEvent,
       now: input.now,
       ownerId: input.ownerId,
+      isOwnerAlive: input.isOwnerAlive,
     });
     return { replayed: rec.replayed, notificationsSent: 0 };
   }
@@ -320,6 +448,8 @@ export interface RecoverPendingBotRoundStateOnStartupInput {
   reply?: typeof replyMessage;
   now?: number;
   ownerId?: string;
+  isTurnActive?: (triggerMessageId: string) => boolean;
+  isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
 }
 
 export interface RecoverPendingBotRoundStateOnStartupResult {
@@ -332,11 +462,15 @@ export interface RecoverPendingBotRoundStateOnStartupResult {
 /**
  * Full daemon startup recovery for bot-round-guard (safe for BOTH durable-primary
  * and standalone modes):
- *  1. Releases orphaned `in_flight` turns from dead prior boots and drains any
- *     deferred burst triggers (`wait_kind = 'in_flight'`).
- *  2. Resends any pending or crash-orphaned confirm cards and pause notices.
- *  3. Leases, re-verifies, replays, and ACKs all `approved = 1` local + peer
- *     held messages.
+ *  0. Reconciles any authorized co-hosted pair human resets recorded while this
+ *     bot was offline (strictly scoped to exact participating pair/chat/topic).
+ *  1. Releases ONLY orphaned `in_flight` turns whose prior owner is provably
+ *     dead and whose worker turn did not survive/reattach.
+ *  2. Resends any pending or crash-orphaned confirm cards and pause notices
+ *     (preserving unapproved cards after `confirm -> unlimited` switches).
+ *  3. Leases ONE row at a time, re-verifies, replays, and ACKs all `approved = 1`
+ *     local + peer held messages.
+ *  4. Drains remaining deferred burst & confirm-overflow buckets in FIFO order.
  */
 export async function recoverPendingBotRoundStateOnStartup(
   input: RecoverPendingBotRoundStateOnStartupInput,
@@ -348,11 +482,27 @@ export async function recoverPendingBotRoundStateOnStartup(
   let notificationsSent = 0;
   let replayed = 0;
 
-  // 1) Release dead-boot in-flight turns first so stale leases never block replays.
+  const checkPairReset = (reset: PairHumanResetRecord) => isBotRoundHumanAuthorizedOnReceiver({
+    appId: reset.targetAppId,
+    chatId: reset.chatId,
+    humanUnionId: reset.humanUnionId,
+    dataDir: input.dataDir,
+  });
+
+  // 0) Reconcile authorized co-hosted pair human resets before sending cards or replaying!
+  store.reconcileAuthorizedPairResets({
+    appId: input.appId,
+    isPairResetAuthorized: checkPairReset,
+    now: input.now,
+  });
+
+  // 1) Release ONLY provably dead-boot in-flight turns (adopting surviving restored turns).
   const deferredBuckets = store.releaseOrphanedInFlightTurns({
     appId: input.appId,
     ownerId: input.ownerId,
     now: input.now,
+    isTurnActive: input.isTurnActive,
+    isOwnerAlive: input.isOwnerAlive,
   });
 
   // 2) Recover any pending/crash-orphaned confirm cards and pause notices.
@@ -360,6 +510,7 @@ export async function recoverPendingBotRoundStateOnStartup(
     appId: input.appId,
     ownerId: input.ownerId,
     now: input.now,
+    isOwnerAlive: input.isOwnerAlive,
     getPolicyMode: chatId => {
       try {
         return resolveGroupChatPolicy(getBot(input.appId).config, chatId).botRounds.effective.mode;
@@ -379,8 +530,7 @@ export async function recoverPendingBotRoundStateOnStartup(
   }
 
   // 3) Recover all already-approved held messages (both local and co-hosted peer)
-  // BEFORE draining remaining deferred in-flight rows so FIFO order is preserved
-  // even after a crash mid-promotion.
+  // BEFORE draining remaining deferred in-flight rows so FIFO order is preserved.
   const rec = await recoverApprovedBotRoundHeldMessages({
     appId: input.appId,
     dataDir: input.dataDir,
@@ -389,10 +539,12 @@ export async function recoverPendingBotRoundStateOnStartup(
     replayMessageEvent: input.replayMessageEvent,
     now: input.now,
     ownerId: input.ownerId,
+    isOwnerAlive: input.isOwnerAlive,
+    isPairResetAuthorized: checkPairReset,
   });
   replayed += rec.replayed;
 
-  // 4) Drain any remaining deferred burst buckets (promotions/cards/pause).
+  // 4) Drain any remaining deferred burst & confirm-overflow buckets.
   for (const b of deferredBuckets) {
     const drained = await drainDeferredBotRoundInFlight({
       appId: input.appId,
@@ -406,6 +558,8 @@ export async function recoverPendingBotRoundStateOnStartup(
       reply: input.reply,
       now: input.now,
       ownerId: input.ownerId,
+      isTurnActive: input.isTurnActive,
+      isOwnerAlive: input.isOwnerAlive,
     });
     replayed += drained.replayed;
     notificationsSent += drained.notificationsSent;

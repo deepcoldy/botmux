@@ -43669,6 +43669,34 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     const handlers = botHandlers.get(appId);
     return Boolean(handlers?.resumeBotRoundMessage);
   };
+  const isBotRoundTurnActive = (appId: string, triggerMessageId: string): boolean => {
+    for (const ds of activeSessions.values()) {
+      if (ds.larkAppId !== appId) continue;
+      const hasLiveRuntime = ds.worker !== null
+        || Boolean(ds.pendingTurnId)
+        || Boolean(ds.remoteFollowUpQueued)
+        || Boolean(ds.busySinceAt);
+      if (!hasLiveRuntime) continue;
+      const activeIds = new Set<string>();
+      if (ds.currentTurnId) activeIds.add(ds.currentTurnId);
+      if (ds.pendingTurnId) activeIds.add(ds.pendingTurnId);
+      if (ds.replyCardRunningTurnId) activeIds.add(ds.replyCardRunningTurnId);
+      if (ds.managedTurnOrigin?.turnId) activeIds.add(ds.managedTurnOrigin.turnId);
+      if (ds.managedTurnOrigin?.identityTurnId) activeIds.add(ds.managedTurnOrigin.identityTurnId);
+      if (ds.remoteFollowUpQueued?.turnId) activeIds.add(ds.remoteFollowUpQueued.turnId);
+      if (ds.pendingWaitPromises) {
+        for (const k of ds.pendingWaitPromises.keys()) activeIds.add(k);
+      }
+      if (activeIds.has(triggerMessageId)) return true;
+      const contexts = ds.session.turnReplyContexts;
+      if (contexts) {
+        for (const tid of activeIds) {
+          if (contexts[tid]?.sourceMessageId === triggerMessageId) return true;
+        }
+      }
+    }
+    return false;
+  };
   const replayBotRoundMessageForDaemon = (payload: unknown, meta: { larkAppId: string; messageId: string }) => {
     const handlers = botHandlers.get(meta.larkAppId);
     if (!handlers?.resumeBotRoundMessage) {
@@ -43695,6 +43723,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       peerKey,
       isReady: () => isBotRoundReplayReady(appId),
       replayMessageEvent: replayBotRoundMessageForDaemon,
+      isTurnActive: triggerId => isBotRoundTurnActive(appId, triggerId),
     }).catch(err => logger.warn(`[bot-round:${appId}] deferred burst drain failed: ${err}`));
   });
   registerPinStreamingCardChangeHandler(reconcileBotStreamingCardPins);
@@ -45222,6 +45251,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       onChatModeConverted: (chatId, appId) => {
         handleChatModeConverted(chatId, appId);
       },
+      isBotRoundTurnActive: (appId, triggerMessageId) => isBotRoundTurnActive(appId, triggerMessageId),
       onBotRoundBucketReleased: async ({ appId, chatId, topicKey, peerKey }) => {
         await drainDeferredBotRoundInFlight({
           appId,
@@ -45231,6 +45261,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           peerKey,
           isReady: () => isBotRoundReplayReady(appId),
           replayMessageEvent: replayBotRoundMessageForDaemon,
+          isTurnActive: triggerId => isBotRoundTurnActive(appId, triggerId),
         });
       },
     };
@@ -46004,6 +46035,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       dataDir: config.session.dataDir,
       isReady: () => isBotRoundReplayReady(cfg.larkAppId),
       replayMessageEvent: replayBotRoundMessageForDaemon,
+      isTurnActive: triggerId => isBotRoundTurnActive(cfg.larkAppId, triggerId),
     });
     if (recovered.replayed > 0 || recovered.notificationsSent > 0) {
       logger.info(

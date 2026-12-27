@@ -82,6 +82,7 @@ import {
   resolveHumanBotRoundResetTarget,
 } from '../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
+import { recoverPendingBotRoundStateOnStartup } from '../src/im/lark/bot-round-recovery.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
   BOT_ROUND_STOP_ACTION,
@@ -593,5 +594,127 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
     } finally {
       runtime.close();
     }
+  });
+
+  it('Item 4 E2E: switching confirm -> unlimited preserves unapproved held rows across new triggers and startup recovery, enforces human auth, and supports explicit Continue (+N) and Stop', async () => {
+    setupBot('cli_e2e_hot', {
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    const bot = getBot('cli_e2e_hot');
+    bot.botOpenId = 'ou_self_hot';
+    const store = getBotRoundGuardStore(tempDir);
+
+    const makeBotPayload = (msgId: string) => ({
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_hot' } },
+      message: {
+        message_id: msgId,
+        chat_id: 'oc_hot',
+        chat_type: 'group',
+        root_id: 'om_root_hot',
+        thread_id: 'omt_hot',
+        message_type: 'text',
+        content: JSON.stringify({ text: `@_user_1 ${msgId}` }),
+        mentions: [{ key: '@_user_1', id: { open_id: 'ou_self_hot' }, name: 'cli_e2e_hot' }],
+      },
+    });
+
+    // Round 1 completes -> hold om_hot_2 and om_hot_3 under Confirm Card #1
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_hot', chatId: 'oc_hot', chatType: 'group', rootId: 'om_root_hot',
+      peerKey: 'ou_peer_hot', messageId: 'om_hot_1', data: makeBotPayload('om_hot_1'),
+      primary: false, replyInThread: true,
+    })).toBe(true);
+    store.recordEffectiveReply({ appId: 'cli_e2e_hot', triggerMessageId: 'om_hot_1', replyMessageId: 'om_hot_r1' });
+
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_hot', chatId: 'oc_hot', chatType: 'group', rootId: 'om_root_hot',
+      peerKey: 'ou_peer_hot', messageId: 'om_hot_2', data: makeBotPayload('om_hot_2'),
+      primary: false, replyInThread: true,
+    })).toBe(false);
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_hot', chatId: 'oc_hot', chatType: 'group', rootId: 'om_root_hot',
+      peerKey: 'ou_peer_hot', messageId: 'om_hot_3', data: makeBotPayload('om_hot_3'),
+      primary: false, replyInThread: true,
+    })).toBe(false);
+    expect(sentReplies).toHaveLength(1);
+    const card1 = JSON.parse(sentReplies[0].content);
+    const card1Continue = card1.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_CONTINUE_ACTION);
+
+    // Hot-switch policy from confirm -> unlimited!
+    bot.config = {
+      ...bot.config,
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'unlimited', maxRounds: 10 } },
+    };
+
+    // 1) New trigger passes freely under unlimited WITHOUT deleting or auto-replaying om_hot_2/om_hot_3!
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_hot', chatId: 'oc_hot', chatType: 'group', rootId: 'om_root_hot',
+      peerKey: 'ou_peer_hot', messageId: 'om_hot_new', data: makeBotPayload('om_hot_new'),
+      primary: false, replyInThread: true,
+    })).toBe(true);
+
+    // 2) Startup recovery MUST NOT delete or auto-replay unapproved om_hot_2/om_hot_3!
+    const replayedIds: string[] = [];
+    const rec = await recoverPendingBotRoundStateOnStartup({
+      appId: 'cli_e2e_hot',
+      dataDir: tempDir,
+      isReady: () => true,
+      replayMessageEvent: (_payload, meta) => { replayedIds.push(meta.messageId); },
+    });
+    expect(rec.replayed).toBe(0);
+    expect(replayedIds).toEqual([]);
+    const bucketAfterBoot = store.inspectBucket('cli_e2e_hot', 'oc_hot', 'om_root_hot', 'ou_peer_hot');
+    expect(bucketAfterBoot?.pendingNonce).toBeTruthy();
+    expect(store.countHeldMessages('cli_e2e_hot', bucketAfterBoot!.pendingNonce!)).toBe(2);
+
+    const cardDeps = {
+      activeSessions: new Map(),
+      sessionReply: vi.fn(async () => 'om_x'),
+      lastRepoScan: new Map(),
+      resumeBotRoundMessage: async (_payload: unknown, meta: { larkAppId: string; messageId: string }) => {
+        replayedIds.push(meta.messageId);
+      },
+      replayGrantedMessage: vi.fn(),
+    } as unknown as CardHandlerDeps;
+
+    // 3) Unauthorized human click under unlimited MUST be rejected (still 0 replays, 2 rows kept!)
+    const unauthRes = await handleCardAction({
+      operator: { open_id: 'ou_stranger', union_id: 'on_stranger' },
+      context: { open_chat_id: 'oc_hot', open_message_id: 'om_sent_card_1' },
+      open_message_id: 'om_sent_card_1',
+      action: { value: card1Continue.value },
+    }, cardDeps, 'cli_e2e_hot');
+    expect(unauthRes).toMatchObject({ toast: { type: 'error' } });
+    expect(replayedIds).toEqual([]);
+    expect(store.countHeldMessages('cli_e2e_hot', bucketAfterBoot!.pendingNonce!)).toBe(2);
+
+    // 4) Qualified admin clicks Continue (+1) on Card #1 -> replays ONLY om_hot_2 ONCE and emits Card #2 for om_hot_3!
+    const contRes = await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: 'oc_hot', open_message_id: 'om_sent_card_1' },
+      open_message_id: 'om_sent_card_1',
+      action: { value: card1Continue.value },
+    }, cardDeps, 'cli_e2e_hot');
+    expect(contRes.header.template).toBe('green');
+    expect(replayedIds).toEqual(['om_hot_2']);
+    expect(sentReplies).toHaveLength(2);
+    const card2 = JSON.parse(sentReplies[1].content);
+    const card2Stop = card2.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_STOP_ACTION);
+
+    // 5) Qualified admin clicks Stop on Card #2 -> clears om_hot_3 (0 replays of om_hot_3) AND future unlimited triggers still flow!
+    const stopRes = await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: 'oc_hot', open_message_id: 'om_sent_card_2' },
+      open_message_id: 'om_sent_card_2',
+      action: { value: card2Stop.value },
+    }, cardDeps, 'cli_e2e_hot');
+    expect(stopRes.header.template).toBe('grey');
+    expect(replayedIds).toEqual(['om_hot_2']);
+    expect(store.countConfirmOverflowMessages('cli_e2e_hot', 'oc_hot', 'om_root_hot', 'ou_peer_hot')).toBe(0);
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_hot', chatId: 'oc_hot', chatType: 'group', rootId: 'om_root_hot',
+      peerKey: 'ou_peer_hot', messageId: 'om_hot_after_stop', data: makeBotPayload('om_hot_after_stop'),
+      primary: false, replyInThread: true,
+    })).toBe(true);
   });
 });
