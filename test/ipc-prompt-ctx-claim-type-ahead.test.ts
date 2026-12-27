@@ -83,6 +83,13 @@ async function claim(
 
 const NATIVE_WAKE_PROMPT = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
 
+/** A resolvable signal the test awaits instead of guessing with fixed clock steps. */
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
 /** A live worker that acknowledges each background wake after `ackDelayMs`
  * (never, when it returns undefined, so the caller can end it itself). */
 function nativeWakeWorker(
@@ -334,9 +341,12 @@ it('expires a legacy queued wake instead of sending it after the one-shot hook h
   awaitingSecondRoute = true;
   const second = runOneShot('0'.repeat(32));
   await secondRoute;
-  let bothFinished = false;
-  void Promise.all([first, second]).then(() => { bothFinished = true; });
-  for (let i = 0; i < 100 && !bothFinished; i++) await vi.advanceTimersByTimeAsync(25);
+  // Both real HTTP requests are inside the route and their server-side wait
+  // timers are armed. Advance the fake clock by exactly that window once, then
+  // wait for the REAL loopback responses. Pumping a fixed 100x25ms loop without
+  // waiting for HTTP delivery let the fake clock run ahead of a loaded event
+  // loop and left the hooks parked on unserviced fake timers (#6293).
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
   const results = await Promise.all([first, second]);
   expect(results.map(result => result.statuses.at(-1))).toEqual([503, 503]);
   const hooksFinishedAt = Math.max(...results.map(result => result.finishedAt));
@@ -454,18 +464,33 @@ it('never sends a queued wake to its old worker after a replacement has refused 
   let announceSecondRoute!: () => void;
   const secondRoute = new Promise<void>(resolve => { announceSecondRoute = resolve; });
   let awaitingSecondRoute = false;
+  // The client retry sleep is gated by a signal rather than pumped in fixed
+  // fake-clock steps: real loopback HTTP delivery must never race the fake
+  // clock (#6293).
+  const retrySleepGate = deferred<void>();
+  const firstResponse = [deferred<string | undefined>(), deferred<string | undefined>()];
+  const retryResponse = [deferred<string | undefined>(), deferred<string | undefined>()];
+  const retryRoute = [deferred<void>(), deferred<void>()];
+  let retryRoutesRemaining = 0;
+  let retryRouteIndex = 0;
   const fixture = nativeWakeWorker(sessionId, index => (index === 0 ? undefined : 0), announceFirstSend);
   const { sent, sentAt } = fixture;
   vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
-    if (id === sessionId && awaitingSecondRoute) {
-      awaitingSecondRoute = false;
-      announceSecondRoute();
+    if (id === sessionId) {
+      if (awaitingSecondRoute) {
+        awaitingSecondRoute = false;
+        announceSecondRoute();
+      }
+      if (retryRoutesRemaining > 0) {
+        retryRoutesRemaining -= 1;
+        retryRoute[retryRouteIndex++]?.resolve();
+      }
     }
     return fixture.ds;
   });
   const startedAt = Date.now();
   const deadlineAt = startedAt + NATIVE_WAKE_CLAIM_RETRY_MS;
-  const runHook = async (requestId: string) => {
+  const runHook = async (requestId: string, hookIndex: number) => {
     const statuses: number[] = [];
     const errors: unknown[] = [];
     let finishedAt = -1;
@@ -475,13 +500,16 @@ it('never sends a queued wake to its old worker after a replacement has refused 
         statuses.push(response.status);
         const answer = await response.clone().json().catch(() => undefined) as { error?: unknown } | undefined;
         errors.push(answer?.error);
+        if (statuses.length === 1) firstResponse[hookIndex]!.resolve(answer?.error as string | undefined);
+        if (statuses.length === 2) retryResponse[hookIndex]!.resolve(answer?.error as string | undefined);
         return response;
       }, {
         retryForMs: NATIVE_WAKE_CLAIM_RETRY_MS,
         retryIntervalMs: 25,
         retryErrorCodes: ['native_wake_worker_unconfirmed'],
         now: () => Date.now(),
-        sleep: ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+        // Released by the test only after the old worker has been retired.
+        sleep: () => retrySleepGate.promise,
       });
     } finally {
       finishedAt = Date.now();
@@ -489,21 +517,33 @@ it('never sends a queued wake to its old worker after a replacement has refused 
     return { statuses, errors, finishedAt };
   };
   const requestIds = ['b'.repeat(32), 'c'.repeat(32)];
-  const pending: Array<ReturnType<typeof runHook>> = [runHook(requestIds[0]!)];
+  const pending: Array<ReturnType<typeof runHook>> = [runHook(requestIds[0]!, 0)];
   await firstSent;
   awaitingSecondRoute = true;
-  pending.push(runHook(requestIds[1]!));
+  pending.push(runHook(requestIds[1]!, 1));
   await secondRoute;
 
-  // Let both attempts join the original worker queue before retirement starts.
+  // Let both requests complete their first synchronous wait and answer
+  // unconfirmed, then observe the REAL responses before retiring the worker.
   await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  await Promise.all(firstResponse.map(signal => signal.promise));
+
   const replacement = Object.assign(new EventEmitter(), {
     connected: true, killed: false, send: vi.fn(),
   });
   fixture.ds.worker = replacement as unknown as import('../src/core/types.js').DaemonSession['worker'];
-  let allFinished = false;
-  void Promise.all(pending).then(() => { allFinished = true; });
-  for (let i = 0; i < 100 && !allFinished; i++) await vi.advanceTimersByTimeAsync(25);
+
+  // Release the retries only after the worker swap, and wait until both retry
+  // requests have actually entered the real route before advancing the clock.
+  retryRoutesRemaining = 2;
+  retryRouteIndex = 0;
+  retrySleepGate.resolve();
+  await Promise.all(retryRoute.map(signal => signal.promise));
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  // The retry itself must be refused by the replacement worker path, not by
+  // the ACK window expiring first.
+  await expect(Promise.all(retryResponse.map(signal => signal.promise)))
+    .resolves.toEqual(['native_wake_worker_unavailable', 'native_wake_worker_unavailable']);
   const results = await Promise.all(pending);
   for (const result of results) {
     expect(result.statuses.at(-1)).toBe(503);
