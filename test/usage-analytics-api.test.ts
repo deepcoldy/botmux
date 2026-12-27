@@ -31,4 +31,33 @@ describe('usage dashboard access', () => {
     expect(res.writeHead).toHaveBeenCalledWith(400, expect.anything());
     expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: 'usage_invalid_range' }));
   });
+  it('preserves read-only session profile fields in the JSON response payload', async () => {
+    const report = {
+      sessions: [{
+        id: 'sess-1',
+        bot: 'bot-a',
+        title: 'Profiled Session',
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+        totalTokens: 150,
+        records: 2,
+        costCny: null,
+        pricedRecords: 0,
+        primaryModel: 'claude-sonnet',
+        peakEventTokens: 120,
+        firstActiveAt: '2026-11-10T01:00:00.000Z',
+        lastActiveAt: '2026-11-10T02:30:00.000Z',
+        activeSpanMs: 5_400_000,
+      }],
+    };
+    const res = response();
+    await handleUsageAnalyticsApi({ method: 'GET' } as any, res, url, {
+      canManageHost: true,
+      query: vi.fn().mockResolvedValue(report),
+    });
+    expect(res.writeHead).toHaveBeenCalledWith(200, expect.anything());
+    expect(JSON.parse(res.end.mock.calls.at(-1)[0])).toEqual(report);
+  });
 });

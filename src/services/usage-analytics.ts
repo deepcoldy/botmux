@@ -251,6 +251,7 @@ function groupCaller(
 }
 
 type SessionCallerStat = { tokens: number; records: number; name: string };
+type SessionModelStat = { tokens: number; records: number };
 
 function pickPrimarySessionCaller(
   stats: Map<string, SessionCallerStat> | undefined,
@@ -265,6 +266,31 @@ function pickPrimarySessionCaller(
   );
   const [bestId, bestStat] = pool[0]!;
   return { id: bestId, name: bestStat.name, count: attributed.length };
+}
+
+function pickPrimarySessionModel(
+  stats: Map<string, SessionModelStat> | undefined,
+): string | undefined {
+  if (!stats || stats.size === 0) return undefined;
+  let bestModel: string | undefined;
+  let bestTokens = -1;
+  let bestRecords = -1;
+  for (const [model, stat] of stats) {
+    if (!model) continue;
+    if (
+      bestModel === undefined
+      || stat.tokens > bestTokens
+      || (stat.tokens === bestTokens && (
+        stat.records > bestRecords
+        || (stat.records === bestRecords && model.localeCompare(bestModel) < 0)
+      ))
+    ) {
+      bestModel = model;
+      bestTokens = stat.tokens;
+      bestRecords = stat.records;
+    }
+  }
+  return bestModel;
 }
 
 function dateBucket(formatter: Intl.DateTimeFormat, ms: number): string {
@@ -367,7 +393,10 @@ export async function queryUsageLedger(
   const callers = new Map<string, CallerGroupState>();
   const sessions = new Map<string, UsageSession>();
   const sessionTitleTs = new Map<string, number>();
+  const sessionFirstTs = new Map<string, number>();
   const sessionLastTs = new Map<string, number>();
+  const sessionPeakTokens = new Map<string, number>();
+  const sessionModels = new Map<string, Map<string, SessionModelStat>>();
   const sessionCallers = new Map<string, Map<string, SessionCallerStat>>();
   const botOptions = new Set<string>(), cliOptions = new Set<string>();
   const providerOptions = new Set<string>(), modelOptions = new Set<string>();
@@ -473,13 +502,34 @@ export async function queryUsageLedger(
           session.title = delta.title;
           sessionTitleTs.set(sessionKey, delta.ts);
         }
+        const prevFirstTs = sessionFirstTs.get(sessionKey);
+        if (prevFirstTs === undefined || delta.ts < prevFirstTs) {
+          sessionFirstTs.set(sessionKey, delta.ts);
+        }
         const prevLastTs = sessionLastTs.get(sessionKey);
         if (prevLastTs === undefined || delta.ts > prevLastTs) {
           sessionLastTs.set(sessionKey, delta.ts);
         }
+        const selectedTokens = selected.inputTokens + selected.outputTokens + selected.cacheReadTokens + selected.cacheCreateTokens;
+        const prevPeakTokens = sessionPeakTokens.get(sessionKey);
+        if (prevPeakTokens === undefined || selectedTokens > prevPeakTokens) {
+          sessionPeakTokens.set(sessionKey, selectedTokens);
+        }
+        let smMap = sessionModels.get(sessionKey);
+        for (const part of matchedParts) {
+          if (!part.model) continue;
+          if (!smMap) { smMap = new Map(); sessionModels.set(sessionKey, smMap); }
+          const partTokens = part.inputTokens + part.outputTokens + part.cacheReadTokens + part.cacheCreateTokens;
+          const smStat = smMap.get(part.model);
+          if (smStat) {
+            smStat.tokens += partTokens;
+            smStat.records += 1;
+          } else {
+            smMap.set(part.model, { tokens: partTokens, records: 1 });
+          }
+        }
         let scMap = sessionCallers.get(sessionKey);
         if (!scMap) { scMap = new Map(); sessionCallers.set(sessionKey, scMap); }
-        const selectedTokens = selected.inputTokens + selected.outputTokens + selected.cacheReadTokens + selected.cacheCreateTokens;
         const scStat = scMap.get(resolvedCaller.id);
         if (scStat) {
           scStat.tokens += selectedTokens;
@@ -528,8 +578,17 @@ export async function queryUsageLedger(
     session.primaryCallerId = primary.id;
     session.primaryCallerName = primary.name;
     session.callerCount = primary.count;
+    const primaryModel = pickPrimarySessionModel(sessionModels.get(sessionKey));
+    if (primaryModel !== undefined) session.primaryModel = primaryModel;
+    const peakTokens = sessionPeakTokens.get(sessionKey);
+    if (peakTokens !== undefined) session.peakEventTokens = peakTokens;
+    const firstTs = sessionFirstTs.get(sessionKey);
     const lastTs = sessionLastTs.get(sessionKey);
+    if (firstTs !== undefined) session.firstActiveAt = new Date(firstTs).toISOString();
     if (lastTs !== undefined) session.lastActiveAt = new Date(lastTs).toISOString();
+    if (firstTs !== undefined && lastTs !== undefined) {
+      session.activeSpanMs = Math.max(0, lastTs - firstTs);
+    }
   }
   report.sessions = ranked(sessions.values()).slice(0, 100); report.sessionCount = sessions.size;
   report.metrics = metrics.finish(report.summary, report.sessionCount, from, rateEnd);

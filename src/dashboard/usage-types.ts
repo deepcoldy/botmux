@@ -24,8 +24,16 @@ export interface UsageSession extends UsageGroup {
   primaryCallerName?: string;
   /** Count of distinct attributed dialogue users in this session. */
   callerCount?: number;
+  /** Model name with the highest attributed token consumption in this session (omitted when unattributed). */
+  primaryModel?: string;
+  /** Maximum total tokens consumed by a single matched ledger record in this session. */
+  peakEventTokens?: number;
+  /** Earliest ledger settlement timestamp for this session in the queried window. */
+  firstActiveAt?: string;
   /** Latest ledger settlement timestamp for this session in the queried window. */
   lastActiveAt?: string;
+  /** Elapsed milliseconds between firstActiveAt and lastActiveAt (0 for single-record or same-instant sessions). */
+  activeSpanMs?: number;
 }
 
 export interface UsageBreakdown extends UsageGroup {

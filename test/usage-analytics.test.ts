@@ -361,4 +361,150 @@ describe('usage ledger analytics', () => {
     await expect(queryUsageLedger(query, { ledgerDirs: [slot1, brokenFile] }))
       .rejects.toMatchObject({ code: 'usage_ledger_unavailable', status: 503 });
   });
+
+  it('computes session primaryModel with deterministic tie-breaking and omits it when unattributed', async () => {
+    ledger('2026-11-10', [
+      // Multi-model session: model-b consumes more total tokens than model-a across fewer records.
+      record({ recordId: 'mm-1', sessionId: 'sess-multi', model: 'model-a', inputTokens: 60, outputTokens: 20, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'mm-2', sessionId: 'sess-multi', model: 'model-a', inputTokens: 50, outputTokens: 20, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'mm-3', sessionId: 'sess-multi', model: 'model-b', inputTokens: 300, outputTokens: 100, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Tie on tokens (100 vs 100): higher record count wins regardless of arrival order (z-model: 2 records > a-model: 1 record).
+      record({ recordId: 'tr-1', sessionId: 'sess-tie-records', model: 'a-model', inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'tr-2', sessionId: 'sess-tie-records', model: 'z-model', inputTokens: 50, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'tr-3', sessionId: 'sess-tie-records', model: 'z-model', inputTokens: 50, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Tie on both tokens (100 vs 100) and records (1 vs 1): lexicographically smaller model wins even when arriving second.
+      record({ recordId: 'tl-1', sessionId: 'sess-tie-lex', model: 'zeta-model', inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'tl-2', sessionId: 'sess-tie-lex', model: 'alpha-model', inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Unattributed record does not shadow an attributed model in the same session.
+      record({ recordId: 'ua-1', sessionId: 'sess-mixed-unattr', model: '', inputTokens: 900, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'ua-2', sessionId: 'sess-mixed-unattr', model: 'claude-sonnet', inputTokens: 40, outputTokens: 10, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Fully unattributed session omits primaryModel instead of returning empty string.
+      record({ recordId: 'empty-m-1', sessionId: 'sess-no-model', model: '', inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Multi-model single turn with empty top-level model attributes parts accurately.
+      record({
+        recordId: 'turn-parts',
+        sessionId: 'sess-turn-parts',
+        model: '',
+        inputTokens: 260,
+        outputTokens: 140,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+        models: [
+          { model: 'ep-small', provider: 'ark-official', inputTokens: 60, outputTokens: 40, cacheReadTokens: 0, cacheCreateTokens: 0 },
+          { model: 'ep-large', provider: 'ark-official', inputTokens: 200, outputTokens: 100, cacheReadTokens: 0, cacheCreateTokens: 0 },
+        ],
+      }),
+    ]);
+
+    const result = await queryUsageLedger(query, { ledgerDir: dir });
+    const byId = new Map(result.sessions.map(s => [s.id, s]));
+
+    expect(byId.get('sess-multi')?.primaryModel).toBe('model-b');
+    expect(byId.get('sess-tie-records')?.primaryModel).toBe('z-model');
+    expect(byId.get('sess-tie-lex')?.primaryModel).toBe('alpha-model');
+    expect(byId.get('sess-mixed-unattr')?.primaryModel).toBe('claude-sonnet');
+    expect(byId.get('sess-no-model')?.primaryModel).toBeUndefined();
+    expect('primaryModel' in byId.get('sess-no-model')!).toBe(false);
+    expect(byId.get('sess-turn-parts')?.primaryModel).toBe('ep-large');
+    expect(byId.get('sess-turn-parts')?.peakEventTokens).toBe(400);
+
+    // Filtered view reflects only matched model parts for both primaryModel and peakEventTokens.
+    const filtered = await queryUsageLedger({ ...query, model: 'ep-small' }, { ledgerDir: dir });
+    expect(filtered.sessions).toHaveLength(1);
+    expect(filtered.sessions[0]).toMatchObject({
+      id: 'sess-turn-parts',
+      primaryModel: 'ep-small',
+      peakEventTokens: 100,
+      totalTokens: 100,
+      records: 1,
+    });
+  });
+
+  it('computes peakEventTokens, single-record/empty boundaries, and multi-bot isolation accurately', async () => {
+    ledger('2026-11-10', [
+      // Steady long session: 5 records × 200 = 1000 total, peak 200.
+      ...Array.from({ length: 5 }, (_, i) => record({
+        recordId: `steady-${i}`,
+        sessionId: 'sess-steady',
+        ts: `2026-11-10T01:0${i}:00Z`,
+        inputTokens: 100, outputTokens: 50, cacheReadTokens: 30, cacheCreateTokens: 20,
+      })),
+      // Spike session: 2 records (100 + 900 = 1000 total, peak 900); duplicate record ignored.
+      record({ recordId: 'spike-1', sessionId: 'sess-spike', ts: '2026-11-10T02:00:00Z', inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'spike-2', sessionId: 'sess-spike', ts: '2026-11-10T02:05:00Z', inputTokens: 600, outputTokens: 100, cacheReadTokens: 150, cacheCreateTokens: 50 }),
+      record({ recordId: 'spike-2', sessionId: 'sess-spike', ts: '2026-11-10T02:05:00Z', inputTokens: 600, outputTokens: 100, cacheReadTokens: 150, cacheCreateTokens: 50 }),
+      // Single-record session with zero tokens: peakEventTokens = 0, activeSpanMs = 0.
+      record({ recordId: 'zero-1', sessionId: 'sess-zero', ts: '2026-11-10T03:00:00Z', model: 'model-zero', inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      // Same sessionId on a different bot stays isolated.
+      record({ recordId: 'other-bot-1', larkAppId: 'bot-b', sessionId: 'sess-spike', model: 'model-other', ts: '2026-11-10T04:00:00Z', inputTokens: 25, outputTokens: 25, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+    ]);
+
+    const result = await queryUsageLedger(query, { ledgerDir: dir });
+    const steady = result.sessions.find(s => s.id === 'sess-steady')!;
+    const spikeA = result.sessions.find(s => s.id === 'sess-spike' && s.bot === 'bot-a')!;
+    const spikeB = result.sessions.find(s => s.id === 'sess-spike' && s.bot === 'bot-b')!;
+    const zero = result.sessions.find(s => s.id === 'sess-zero')!;
+
+    expect(steady).toMatchObject({ totalTokens: 1000, records: 5, peakEventTokens: 200, primaryModel: 'model-a' });
+    expect(spikeA).toMatchObject({ totalTokens: 1000, records: 2, peakEventTokens: 900, primaryModel: 'model-a' });
+    expect(spikeB).toMatchObject({
+      totalTokens: 50,
+      records: 1,
+      peakEventTokens: 50,
+      primaryModel: 'model-other',
+      firstActiveAt: '2026-11-10T04:00:00.000Z',
+      lastActiveAt: '2026-11-10T04:00:00.000Z',
+      activeSpanMs: 0,
+    });
+    expect(zero).toMatchObject({
+      totalTokens: 0,
+      records: 1,
+      peakEventTokens: 0,
+      primaryModel: 'model-zero',
+      firstActiveAt: '2026-11-10T03:00:00.000Z',
+      lastActiveAt: '2026-11-10T03:00:00.000Z',
+      activeSpanMs: 0,
+    });
+
+    // Empty match / no matching sessions stays safe.
+    const empty = await queryUsageLedger({ ...query, bot: 'bot-nonexistent' }, { ledgerDir: dir });
+    expect(empty.sessions).toEqual([]);
+    expect(empty.sessionCount).toBe(0);
+  });
+
+  it('computes firstActiveAt, lastActiveAt and activeSpanMs across days and out-of-order ledger entries', async () => {
+    ledger('2026-11-09', [
+      record({ recordId: 'day1-late', sessionId: 'sess-cross-day', ts: '2026-11-09T23:30:00.000Z', inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+    ]);
+    ledger('2026-11-10', [
+      // Out-of-order entries within the same day file for sess-ooo.
+      record({ recordId: 'ooo-late', sessionId: 'sess-ooo', ts: '2026-11-10T12:00:00.000Z', inputTokens: 50, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'ooo-early', sessionId: 'sess-ooo', ts: '2026-11-10T10:00:00.000Z', inputTokens: 250, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+      record({ recordId: 'day2-mid', sessionId: 'sess-cross-day', ts: '2026-11-10T12:00:00.000Z', inputTokens: 500, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+    ]);
+    ledger('2026-11-11', [
+      record({ recordId: 'day3-early', sessionId: 'sess-cross-day', ts: '2026-11-11T01:45:30.500Z', inputTokens: 200, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }),
+    ]);
+
+    const result = await queryUsageLedger(query, { ledgerDir: dir });
+    const crossDay = result.sessions.find(s => s.id === 'sess-cross-day')!;
+    const outOfOrder = result.sessions.find(s => s.id === 'sess-ooo')!;
+
+    expect(crossDay).toMatchObject({
+      records: 3,
+      totalTokens: 800,
+      peakEventTokens: 500,
+      firstActiveAt: '2026-11-09T23:30:00.000Z',
+      lastActiveAt: '2026-11-11T01:45:30.500Z',
+      activeSpanMs: 26 * 3600_000 + 15 * 60_000 + 30_500,
+    });
+    expect(outOfOrder).toMatchObject({
+      records: 2,
+      totalTokens: 300,
+      peakEventTokens: 250,
+      firstActiveAt: '2026-11-10T10:00:00.000Z',
+      lastActiveAt: '2026-11-10T12:00:00.000Z',
+      activeSpanMs: 2 * 3600_000,
+    });
+  });
 });
