@@ -68,14 +68,31 @@
  */
 import { isBridgeNothingToSendFinal } from './bridge-fallback-gate.js';
 import type { CodexPendingTurn } from './codex-bridge-queue.js';
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+  type Dirent,
+  type Stats,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic0600 } from './cli-credential-source.js';
 import { codexTaskFailureCode, safeFailureSummary, type CodexCotEntry } from './codex-transcript.js';
 import { boundSubjectForTransport, isCodemodeToolName, subjectFromInputObject } from './cot-subject.js';
-import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import { contentHasToolCall, messageContentText } from './pi-family-content.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 import {
@@ -264,21 +281,90 @@ function piCwdVariants(cwd: string): string[] {
   return variants;
 }
 
-/** Read only bounded regular settings files. A project may supply .pi/settings.json. */
-function configuredSessionDir(file: string): string | undefined {
+const O_NONBLOCK_FLAG = process.platform === 'win32' ? 0 : (constants.O_NONBLOCK ?? 0);
+const O_NOFOLLOW_FLAG = process.platform === 'win32' ? 0 : (constants.O_NOFOLLOW ?? 0);
+
+const PI_SETTINGS_MAX_BYTES = 1024 * 1024;
+const PI_STATE_FILE_MAX_BYTES = 64 * 1024;
+const PI_PREVIOUS_DIR_MAX_BYTES = 16 * 1024;
+const PI_NATIVE_TREE_MAX_DEPTH = 12;
+const PI_NATIVE_TREE_MAX_ENTRIES = 10_000;
+const PI_MAX_ADOPT_TRANSCRIPT_BYTES = 128 * 1024 * 1024;
+const PI_IO_CHUNK_BYTES = 64 * 1024;
+const PI_DRAIN_MAX_BYTES_PER_CALL = 8 * 1024 * 1024;
+const PI_DRAIN_MAX_LINE_BYTES = 4 * 1024 * 1024;
+const PI_DRAIN_MAX_PENDING_TAIL_BYTES = 64 * 1024;
+const PI_HELD_ERROR_TEXT_MAX_CHARS = 16 * 1024;
+const PI_HELD_ERROR_MESSAGE_MAX_CHARS = 16 * 1024;
+
+/** Open a single non-blocking descriptor, verify it refers to a regular file
+ *  within `maxBytes`, and read it to EOF in bounded chunks so FIFOs, devices,
+ *  oversized files, short reads, and (when `noFollow` is set) symlinks fail
+ *  closed without blocking the event loop or exhausting memory. */
+function readBoundedRegularFileUtf8(
+  path: string,
+  maxBytes: number,
+  opts?: { noFollow?: boolean },
+): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const flags = constants.O_RDONLY | O_NONBLOCK_FLAG | (opts?.noFollow ? O_NOFOLLOW_FLAG : 0);
+    fd = openSync(path, flags);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
-    const bytes = Buffer.alloc(stat.size);
-    const count = readSync(fd, bytes, 0, bytes.length, 0);
-    const dir = JSON.parse(bytes.toString('utf8', 0, count).replace(/^\uFEFF/, '')).sessionDir;
-    return typeof dir === 'string' && dir ? dir : undefined;
+    if (!stat.isFile() || stat.size > maxBytes) return undefined;
+    const chunkSize = Math.min(PI_IO_CHUNK_BYTES, maxBytes + 1);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const toRead = Math.min(chunkSize, maxBytes - total + 1);
+      const n = readSync(fd, buf, 0, toRead, total);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) return undefined;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    const combined = chunks.length === 0
+      ? Buffer.alloc(0)
+      : chunks.length === 1
+        ? chunks[0]
+        : Buffer.concat(chunks, total);
+    return combined.toString('utf8');
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Verify via a single non-blocking descriptor that `path` resolves to a
+ *  readable regular file (rejecting FIFOs, directories, devices, and dangling
+ *  symlinks without blocking the event loop). */
+function isReadableRegularFile(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | O_NONBLOCK_FLAG);
+    return fstatSync(fd).isFile();
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Read only bounded regular settings files. A project may supply .pi/settings.json. */
+function configuredSessionDir(file: string): string | undefined {
+  const raw = readBoundedRegularFileUtf8(file, PI_SETTINGS_MAX_BYTES, { noFollow: false });
+  if (raw === undefined) return undefined;
+  try {
+    const dir = JSON.parse(raw.replace(/^\uFEFF/, '')).sessionDir;
+    return typeof dir === 'string' && dir ? dir : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -329,8 +415,14 @@ export function piProfileTranscriptDir(env: NodeJS.ProcessEnv, cwd: string, read
 
 export function piPreviousTranscriptDir(dataDir: string, sessionId: string): string | undefined {
   if (!SESSION_UUID_RE.test(sessionId)) return undefined;
+  const raw = readBoundedRegularFileUtf8(
+    join(dataDir, 'sessions', sessionId + '.pi-transcript-dir'),
+    PI_PREVIOUS_DIR_MAX_BYTES,
+    { noFollow: true },
+  );
+  if (raw === undefined) return undefined;
   try {
-    const saved: unknown = JSON.parse(readFileSync(join(dataDir, 'sessions', sessionId + '.pi-transcript-dir'), 'utf8'));
+    const saved: unknown = JSON.parse(raw);
     return typeof saved === 'string' && isAbsolute(saved) ? saved : undefined;
   } catch { return undefined; }
 }
@@ -369,7 +461,7 @@ const PI_SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
 function piTranscriptHeaderCwd(path: string): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    fd = openSync(path, constants.O_RDONLY | O_NONBLOCK_FLAG);
     if (!fstatSync(fd).isFile()) return undefined;
     const buf = Buffer.alloc(64 * 1024);
     const chunks: Buffer[] = [];
@@ -423,12 +515,8 @@ export function clearPiSessionStateFile(stateFile: string): void {
 /** Parse the active-session pointer written by `pi-turn-boundary-extension` on
  *  every `session_start` (startup, /new, /resume, /fork, /clone, /import). */
 export function readPiSessionStateFile(stateFile: string): PiActiveSessionState | undefined {
-  let raw: string;
-  try {
-    raw = readFileSync(stateFile, 'utf8');
-  } catch {
-    return undefined;
-  }
+  const raw = readBoundedRegularFileUtf8(stateFile, PI_STATE_FILE_MAX_BYTES, { noFollow: true });
+  if (raw === undefined) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -739,24 +827,44 @@ function findPiNativeTranscript(cliSessionId: string, cwds: string[], sessionsRo
   const suffix = `_${cliSessionId}.jsonl`;
   for (const variant of cwds) {
     const dir = join(sessionsRoot, piSessionDirName(variant));
-    let names: string[];
-    try { names = readdirSync(dir); } catch { continue; }
-    const name = names.find(n => n.endsWith(suffix));
-    if (name) return join(dir, name);
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    const candidates = entries
+      .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(suffix))
+      .sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+    for (const entry of candidates) {
+      const full = join(dir, entry.name);
+      if (isReadableRegularFile(full)) return full;
+    }
   }
-  if (!existsSync(sessionsRoot)) return undefined;
-  const stack: string[] = [sessionsRoot];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    let entries: string[];
-    try { entries = readdirSync(dir); } catch { continue; }
-    for (const name of entries) {
-      const full = join(dir, name);
-      let st: ReturnType<typeof statSync>;
-      try { st = statSync(full); } catch { continue; }
-      if (st.isDirectory()) {
-        stack.push(full);
-      } else if (st.isFile() && name.endsWith(suffix)) {
+  let rootStat: Stats;
+  try { rootStat = statSync(sessionsRoot); } catch { return undefined; }
+  if (!rootStat.isDirectory()) return undefined;
+
+  const visitedDirs = new Set<string>([`${rootStat.dev}:${rootStat.ino}`]);
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: sessionsRoot, depth: 0 }];
+  let visitedEntries = 0;
+
+  while (stack.length > 0 && visitedEntries < PI_NATIVE_TREE_MAX_ENTRIES) {
+    const { dir, depth } = stack.pop()!;
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (++visitedEntries > PI_NATIVE_TREE_MAX_ENTRIES) return undefined;
+      const full = join(dir, entry.name);
+      // Never recurse through symlinked directories (prevents symlink loops
+      // such as `ln -s .. loop` or escapes into `/` from hanging discovery).
+      if (entry.isDirectory()) {
+        if (depth >= PI_NATIVE_TREE_MAX_DEPTH) continue;
+        let st: Stats;
+        try { st = lstatSync(full); } catch { continue; }
+        if (!st.isDirectory()) continue;
+        const dirKey = `${st.dev}:${st.ino}`;
+        if (visitedDirs.has(dirKey)) continue;
+        visitedDirs.add(dirKey);
+        stack.push({ dir: full, depth: depth + 1 });
+      } else if ((entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(suffix)) {
+        if (!isReadableRegularFile(full)) continue;
         if (cwds.length === 0) return full;
         const headerCwd = piTranscriptHeaderCwd(full);
         // A header that names a different cwd is the stale transcript of an
@@ -862,6 +970,7 @@ export function adoptPiTranscriptIntoBotmuxDir(
   previousSessionDir?: string,
   cliSessionId?: string,
 ): { status: 'copied'; from: string; to: string } | { status: 'skipped'; reason: 'already-own' | 'not-found' } {
+  if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return { status: 'skipped', reason: 'not-found' };
   const cwds = cwd ? piCwdVariants(cwd) : [];
   const targetId = cliSessionId && SESSION_UUID_RE.test(cliSessionId) ? cliSessionId : sessionId;
   // Per cwd, as Pi resumes per cwd: a session that moved dirs may have history
@@ -877,17 +986,57 @@ export function adoptPiTranscriptIntoBotmuxDir(
     : findPiNativeTranscript(targetId, cwds, sessionsRoot));
   if (!from) return { status: 'skipped', reason: 'not-found' };
   const dir = piBotmuxSessionDirIn(sessionsRoot, sessionId);
-  const to = join(dir, from.slice(from.lastIndexOf('/') + 1));
+  const to = join(dir, basename(from));
   // Never leave a half copy behind: it would read as "already adopted" next
-  // time and orphan the real history.
-  const tmp = `${to}.copying`;
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // time and orphan the real history. Open source non-blocking + verify regular
+  // file and size cap, and write into an exclusive 0600 temp file so FIFOs and
+  // pre-planted temp symlinks cannot block or redirect the copy.
+  let srcFd: number | undefined;
+  let dstFd: number | undefined;
+  let tmp: string | undefined;
   try {
-    copyFileSync(from, tmp);
+    srcFd = openSync(from, constants.O_RDONLY | O_NONBLOCK_FLAG);
+    const stat = fstatSync(srcFd);
+    if (!stat.isFile() || stat.size > PI_MAX_ADOPT_TRANSCRIPT_BYTES) {
+      return { status: 'skipped', reason: 'not-found' };
+    }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    tmp = join(dir, `.${basename(to)}.${process.pid}.${randomUUID()}.tmp`);
+    dstFd = openSync(
+      tmp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW_FLAG,
+      0o600,
+    );
+    const buf = Buffer.allocUnsafe(PI_IO_CHUNK_BYTES);
+    let copied = 0;
+    while (true) {
+      const n = readSync(srcFd, buf, 0, buf.length, copied);
+      if (n <= 0) break;
+      copied += n;
+      if (copied > PI_MAX_ADOPT_TRANSCRIPT_BYTES) {
+        throw new Error(`Pi transcript exceeds maximum adoptable size (${PI_MAX_ADOPT_TRANSCRIPT_BYTES} bytes)`);
+      }
+      let written = 0;
+      while (written < n) {
+        written += writeSync(dstFd, buf, written, n - written);
+      }
+    }
+    closeSync(dstFd);
+    dstFd = undefined;
+    closeSync(srcFd);
+    srcFd = undefined;
     renameSync(tmp, to);
-  } catch (err) {
-    rmSync(tmp, { force: true });
-    throw err;
+    tmp = undefined;
+  } finally {
+    if (dstFd !== undefined) {
+      try { closeSync(dstFd); } catch { /* ignore */ }
+    }
+    if (srcFd !== undefined) {
+      try { closeSync(srcFd); } catch { /* ignore */ }
+    }
+    if (tmp !== undefined) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
   }
   return { status: 'copied', from, to };
 }
@@ -968,22 +1117,215 @@ interface PiPendingTurnState {
    *  marker — not a user record — owns the release decision. See the
    *  `role === 'user'` branch for why that matters (steer). */
   markerSeen?: boolean;
+  /** Exact byte offset at which an oversized JSONL line is still being
+   *  discarded across chunked drains until its terminating newline arrives. */
+  discardingAtOffset?: number;
 }
 
 const piPendingTurnCache = new Map<string, PiPendingTurnState>();
 const PI_PENDING_TURN_CACHE_MAX = 512;
 
+function isPiPendingTurnStateEmpty(state: PiPendingTurnState): boolean {
+  return !state.error
+    && !state.turnOpen
+    && !state.openingUserEntryId
+    && !state.markerSeen
+    && state.discardingAtOffset === undefined;
+}
+
+function touchPiPendingTurnState(path: string): PiPendingTurnState | undefined {
+  const state = piPendingTurnCache.get(path);
+  if (state) {
+    piPendingTurnCache.delete(path);
+    piPendingTurnCache.set(path, state);
+  }
+  return state;
+}
+
+function evictPiPendingTurnCacheIfNeeded(protectedPath: string): void {
+  while (piPendingTurnCache.size > PI_PENDING_TURN_CACHE_MAX) {
+    let victim: string | undefined;
+    for (const [key, entry] of piPendingTurnCache) {
+      if (key === protectedPath) continue;
+      if (!entry.error && !entry.turnOpen && entry.discardingAtOffset === undefined) {
+        victim = key;
+        break;
+      }
+    }
+    if (victim === undefined) {
+      for (const key of piPendingTurnCache.keys()) {
+        if (key !== protectedPath) {
+          victim = key;
+          break;
+        }
+      }
+    }
+    if (victim === undefined) break;
+    piPendingTurnCache.delete(victim);
+  }
+}
+
 function piPendingTurnState(path: string): PiPendingTurnState {
-  let state = piPendingTurnCache.get(path);
+  let state = touchPiPendingTurnState(path);
   if (!state) {
     state = {};
     piPendingTurnCache.set(path, state);
-    if (piPendingTurnCache.size > PI_PENDING_TURN_CACHE_MAX) {
-      const oldest = piPendingTurnCache.keys().next().value;
-      if (oldest !== undefined) piPendingTurnCache.delete(oldest);
-    }
+    evictPiPendingTurnCacheIfNeeded(path);
   }
   return state;
+}
+
+function boundHeldString(value: string, maxChars: number): string {
+  return value.length > maxChars ? value.slice(0, maxChars) : value;
+}
+
+type PiDrainOpenResult =
+  | { kind: 'skip'; reason: 'missing' | 'unreadable'; newOffset: number }
+  | { kind: 'idle'; reset: boolean; newOffset: number }
+  | { kind: 'ready'; fd: number; start: number; size: number; reset: boolean };
+
+function openPiTranscriptForDrain(path: string, fromOffset: number): PiDrainOpenResult {
+  const safeOffset = Number.isFinite(fromOffset) && fromOffset > 0 ? Math.floor(fromOffset) : 0;
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | O_NONBLOCK_FLAG);
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return { kind: 'skip', reason: 'missing', newOffset: 0 };
+    }
+    return { kind: 'skip', reason: 'unreadable', newOffset: safeOffset };
+  }
+  let stat: Stats;
+  try {
+    stat = fstatSync(fd);
+  } catch {
+    try { closeSync(fd); } catch { /* ignore */ }
+    return { kind: 'skip', reason: 'unreadable', newOffset: safeOffset };
+  }
+  if (!stat.isFile()) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    return { kind: 'skip', reason: 'unreadable', newOffset: safeOffset };
+  }
+  const size = stat.size;
+  let start = safeOffset;
+  let reset = false;
+  if (size < start) {
+    start = 0;
+    reset = true;
+  }
+  if (size === start) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    return { kind: 'idle', reset, newOffset: start };
+  }
+  return { kind: 'ready', fd, start, size, reset };
+}
+
+function boundedPendingTail(buffers: Buffer[], totalBytes: number): string {
+  if (totalBytes <= 0 || buffers.length === 0) return '';
+  const cap = Math.min(totalBytes, PI_DRAIN_MAX_PENDING_TAIL_BYTES);
+  if (buffers.length === 1) {
+    return buffers[0].subarray(0, cap).toString('utf8');
+  }
+  const out = Buffer.allocUnsafe(cap);
+  let offset = 0;
+  for (const chunk of buffers) {
+    if (offset >= cap) break;
+    const copyLen = Math.min(chunk.length, cap - offset);
+    chunk.copy(out, offset, 0, copyLen);
+    offset += copyLen;
+  }
+  return out.toString('utf8');
+}
+
+function streamPiTranscriptLines(
+  fd: number,
+  start: number,
+  size: number,
+  initiallyDiscarding: boolean,
+  onLine: (line: string, lineStart: number) => void,
+): { newOffset: number; pendingTail: string; discardingAtOffset?: number } {
+  const buf = Buffer.allocUnsafe(PI_IO_CHUNK_BYTES);
+  const readLimit = Math.min(size, start + PI_DRAIN_MAX_BYTES_PER_CALL);
+  let nextReadOffset = start;
+  let lineStartOffset = start;
+  let lineBuffers: Buffer[] = [];
+  let lineBytes = 0;
+  let droppingOversizedLine = initiallyDiscarding;
+  let reachedEof = false;
+
+  while (nextReadOffset < readLimit) {
+    const toRead = Math.min(buf.length, readLimit - nextReadOffset);
+    let bytesRead: number;
+    try {
+      bytesRead = readSync(fd, buf, 0, toRead, nextReadOffset);
+    } catch {
+      break;
+    }
+    if (bytesRead <= 0) {
+      reachedEof = true;
+      break;
+    }
+    nextReadOffset += bytesRead;
+
+    let searchFrom = 0;
+    let nl = buf.subarray(0, bytesRead).indexOf(0x0a);
+    while (nl >= 0) {
+      const segLen = nl - searchFrom;
+      const totalLineBytes = lineBytes + segLen;
+      if (droppingOversizedLine || totalLineBytes > PI_DRAIN_MAX_LINE_BYTES) {
+        lineStartOffset += totalLineBytes + 1;
+        lineBuffers = [];
+        lineBytes = 0;
+        droppingOversizedLine = false;
+      } else {
+        if (totalLineBytes > 0) {
+          let lineStr: string;
+          if (lineBuffers.length === 0) {
+            lineStr = buf.subarray(searchFrom, nl).toString('utf8');
+          } else {
+            if (segLen > 0) lineBuffers.push(Buffer.from(buf.subarray(searchFrom, nl)));
+            lineStr = Buffer.concat(lineBuffers, totalLineBytes).toString('utf8');
+          }
+          onLine(lineStr, lineStartOffset);
+        }
+        lineStartOffset += totalLineBytes + 1;
+        lineBuffers = [];
+        lineBytes = 0;
+      }
+      searchFrom = nl + 1;
+      nl = buf.subarray(searchFrom, bytesRead).indexOf(0x0a);
+      if (nl >= 0) nl += searchFrom;
+    }
+
+    if (searchFrom < bytesRead) {
+      const tailLen = bytesRead - searchFrom;
+      if (droppingOversizedLine) {
+        lineBytes += tailLen;
+      } else if (lineBytes + tailLen > PI_DRAIN_MAX_LINE_BYTES) {
+        droppingOversizedLine = true;
+        lineBuffers = [];
+        lineBytes += tailLen;
+      } else {
+        lineBuffers.push(Buffer.from(buf.subarray(searchFrom, bytesRead)));
+        lineBytes += tailLen;
+      }
+    }
+  }
+
+  if (droppingOversizedLine) {
+    return {
+      newOffset: nextReadOffset,
+      pendingTail: '',
+      discardingAtOffset: nextReadOffset,
+    };
+  }
+
+  const atEof = reachedEof || nextReadOffset >= size;
+  return {
+    newOffset: lineStartOffset,
+    pendingTail: atEof ? boundedPendingTail(lineBuffers, lineBytes) : '',
+  };
 }
 
 /** Drop held state for a transcript. Exported so tests can assert a clean slate
@@ -1051,7 +1393,7 @@ function flushPiPendingError(
   sessionId: string | undefined,
   nowMs: number,
 ): PiBridgeEvent[] {
-  const state = piPendingTurnCache.get(path);
+  const state = touchPiPendingTurnState(path);
   const held = state?.error;
   if (!state || !held || held.retrying) return [];
   if (held.heldSinceMs === undefined) {
@@ -1059,7 +1401,11 @@ function flushPiPendingError(
     return [];
   }
   if (nowMs - held.heldSinceMs < PI_TURN_BOUNDARY_TIMEOUT_MS) return [];
-  return flushHeldPiError(state, sessionId);
+  const flushed = flushHeldPiError(state, sessionId);
+  if (isPiPendingTurnStateEmpty(state)) {
+    piPendingTurnCache.delete(path);
+  }
+  return flushed;
 }
 
 export function drainPiTranscript(
@@ -1069,23 +1415,32 @@ export function drainPiTranscript(
    *  production uses wall clock. */
   nowMs: number = Date.now(),
 ): PiDrainResult {
-  const step = beginJsonlDrain(path, fromOffset);
-  if (step.kind === 'skip') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const step = openPiTranscriptForDrain(path, fromOffset);
+  if (step.kind === 'skip') {
+    if (step.reason === 'missing') piPendingTurnCache.delete(path);
+    return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  }
   if (step.kind === 'idle') {
+    if (step.reset) piPendingTurnCache.delete(path);
     return {
       events: flushPiPendingError(path, piSessionIdFromPath(path), nowMs),
       newOffset: step.newOffset,
       pendingTail: '',
     };
   }
-  const { completeText, pendingTail, newOffset } = step.window;
+  if (step.reset) piPendingTurnCache.delete(path);
 
   const sessionId = piSessionIdFromPath(path);
   const events: PiBridgeEvent[] = [];
   const pending = piPendingTurnState(path);
-  for (const { line, lineStart } of iterateJsonlLines(completeText, step.start)) {
+  const initiallyDiscarding = pending.discardingAtOffset === step.start;
+  pending.discardingAtOffset = undefined;
+
+  let scan: { newOffset: number; pendingTail: string; discardingAtOffset?: number };
+  try {
+    scan = streamPiTranscriptLines(step.fd, step.start, step.size, initiallyDiscarding, (line, lineStart) => {
     let obj: any;
-    try { obj = JSON.parse(line); } catch { continue; }
+    try { obj = JSON.parse(line); } catch { return; }
 
     // Turn-boundary marker (our extension). Written on Pi's `agent_settled`,
     // i.e. once no automatic retry / compaction retry / queued continuation
@@ -1103,7 +1458,7 @@ export function drainPiTranscript(
         text: '',
         sourceSessionId: sessionId,
       });
-      continue;
+      return;
     }
 
     const boundary = piTurnBoundaryStopReason(obj);
@@ -1128,13 +1483,13 @@ export function drainPiTranscript(
       // verdict. It must NEVER be read as "this turn settled cleanly", or a
       // second declaration after a mid-turn crash would silently drop a held
       // error. Only a marker that actually closes a turn resolves the hold.
-      if (boundary.lastStopReason === undefined) continue;
+      if (boundary.lastStopReason === undefined) return;
       if (boundary.lastStopReason === PI_TURN_BOUNDARY_STOP_REASON_ERROR) {
         events.push(...flushHeldPiError(pending, sessionId));
       } else {
         pending.error = undefined;
       }
-      continue;
+      return;
     }
 
     // Pi's record that it is retrying the held request. Before every retry —
@@ -1149,10 +1504,10 @@ export function drainPiTranscript(
       if (held?.entryId !== undefined && obj.targetId === held.entryId && obj.replacement === null) {
         held.retrying = true;
       }
-      continue;
+      return;
     }
 
-    if (obj?.type !== 'message' || !obj.message || typeof obj.message !== 'object') continue;
+    if (obj?.type !== 'message' || !obj.message || typeof obj.message !== 'object') return;
     const rawTs = obj.timestamp ?? (obj.message as any)?.timestamp;
     const ts = typeof rawTs === 'number'
       ? rawTs
@@ -1164,7 +1519,7 @@ export function drainPiTranscript(
 
     if (role === 'user') {
       const content = joinTextContent(obj.message.content);
-      if (!content) continue;
+      if (!content) return;
       // A user record can mean two very different things, and only one of them
       // ends the held error's turn:
       //
@@ -1217,7 +1572,7 @@ export function drainPiTranscript(
         sourceSessionId: sessionId,
         ...(pending.openingUserEntryId ? { nativeTurnId: pending.openingUserEntryId } : {}),
       });
-      continue;
+      return;
     }
 
     if (role === 'toolResult') {
@@ -1226,11 +1581,11 @@ export function drainPiTranscript(
         uuid: `${path}:${lineStart}:cot`, timestampMs,
         kind: 'cot', text: '', cotEntries, sourceSessionId: sessionId,
       });
-      continue;
+      return;
     }
 
     // Only assistant records can close a turn; other roles are not activity.
-    if (role !== 'assistant') continue;
+    if (role !== 'assistant') return;
 
     const stopReason =
       typeof obj.stopReason === 'string'
@@ -1297,10 +1652,12 @@ export function drainPiTranscript(
         ...(typeof obj.id === 'string' ? { entryId: obj.id } : {}),
         ...(pending.openingUserEntryId ? { nativeTurnId: pending.openingUserEntryId } : {}),
         timestampMs,
-        text: joinTextContent(obj.message.content),
-        errorMessage,
+        text: boundHeldString(joinTextContent(obj.message.content), PI_HELD_ERROR_TEXT_MAX_CHARS),
+        ...(errorMessage !== undefined
+          ? { errorMessage: boundHeldString(errorMessage, PI_HELD_ERROR_MESSAGE_MAX_CHARS) }
+          : {}),
       };
-      continue;
+      return;
     }
 
     // Any later assistant record — a tool step as much as a terminal — means
@@ -1319,7 +1676,7 @@ export function drainPiTranscript(
       kind: 'cot', text: '', cotEntries, sourceSessionId: sessionId,
     });
 
-    if (!isHardTerminal && !isTextTerminal) continue;
+    if (!isHardTerminal && !isTextTerminal) return;
 
     const nativeTurnId = pending.openingUserEntryId;
     pending.turnOpen = false;
@@ -1334,11 +1691,20 @@ export function drainPiTranscript(
       ...(nativeTurnId ? { nativeTurnId } : {}),
       ...piTerminalOutcome(stopReason as PiTerminalStopReason, errorMessage),
     });
+    });
+  } finally {
+    try { closeSync(step.fd); } catch { /* ignore */ }
   }
+
+  pending.discardingAtOffset = scan.discardingAtOffset;
 
   // A held error whose boundary marker is overdue is reported anyway, so a Pi
   // that died mid-retry still surfaces its failure instead of going silent.
   events.push(...flushPiPendingError(path, sessionId, nowMs));
 
-  return { events, newOffset, pendingTail };
+  if (isPiPendingTurnStateEmpty(pending)) {
+    piPendingTurnCache.delete(path);
+  }
+
+  return { events, newOffset: scan.newOffset, pendingTail: scan.pendingTail };
 }
