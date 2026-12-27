@@ -11798,18 +11798,34 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     ?? (!trustedRemoteRunnerRelay ? argValue(rest, '--lark-app-id') : undefined)
     ?? (!trustedRemoteRunnerRelay ? (await detectCurrentSession())?.larkAppId : undefined)
     ?? process.env.BOTMUX_LARK_APP_ID;
-  // LAZY + sandbox-safe bots.json read: sandboxed sessions always carry a
+  // LAZY + sandbox-safe bots registry read: sandboxed sessions always carry a
   // scope (env-injected appId) and must never touch bots.json — it is denied
   // and `loadBotsJson()` process.exit(1)s on the read error. Only the bare
-  // unsandboxed terminal (aggregate list / cross-store id lookup) reads it,
-  // and even then failure degrades to "no other stores visible".
-  const allBotAppIds = (): string[] => {
+  // unsandboxed terminal (aggregate list / cross-store id lookup) reads it.
+  // Text listing keeps the historical degrade-to-empty behavior; JSON listing
+  // uses strict=true so a broken registry cannot look like an empty fleet.
+  const readBotAppIds = (strict: boolean): string[] => {
+    const configPath = resolveBotsConfigFile();
     try {
-      return parseBotConfigsJson(readFileSync(BOTS_JSON_FILE, 'utf-8'), BOTS_JSON_FILE)
-        .map((b: { larkAppId?: unknown }) => b?.larkAppId)
-        .filter((x: unknown): x is string => typeof x === 'string');
-    } catch { return []; } // absent OR sandbox-denied → own scope only
+      const seen = new Set<string>();
+      const appIds: string[] = [];
+      for (const bot of parseBotConfigsJson(readFileSync(configPath, 'utf-8'), configPath)) {
+        const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+        if (typeof appId === 'string' && appId.length > 0 && !seen.has(appId)) {
+          seen.add(appId);
+          appIds.push(appId);
+        }
+      }
+      return appIds;
+    } catch (error) {
+      const explicitConfig = process.env.BOTS_CONFIG?.trim();
+      const defaultConfigAbsent = !explicitConfig
+        && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+      if (strict && !defaultConfigAbsent) throw error;
+      return []; // absent default OR sandbox-denied → own scope only
+    }
   };
+  const allBotAppIds = () => readBotAppIds(false);
   if (cliScopeAppId) scheduleStore.setScheduleScope(cliScopeAppId);
   else {
     const first = allBotAppIds()[0];
@@ -11846,10 +11862,10 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       if (cliScopeAppId) {
         tasks = scheduleStore.listTasksStrict();
       } else if (json) {
-        // JSON 巡检不能把某个 Bot 存储读失败静默成“其他 Bot 都为空”。
-        // 普通文本列表保留聚合时跳过不可读 sibling store 的既有行为。
+        // JSON 巡检不能把 registry 或某个 Bot 存储读失败静默成“其他 Bot 都为空”。
+        // 普通文本列表保留聚合时跳过不可读 registry/store 的既有行为。
         tasks = [];
-        for (const appId of allBotAppIds()) {
+        for (const appId of readBotAppIds(true)) {
           for (const task of scheduleStore.listTasksStrict(appId)) {
             tasks.push({ ...task, _storeAppId: appId });
           }
@@ -11859,7 +11875,7 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
       }
     } catch (error) {
       if (json) {
-        console.log(JSON.stringify(scheduleListErrorJson(error)));
+        await writeAndFlush(process.stdout, `${JSON.stringify(scheduleListErrorJson(error))}\n`);
         process.exit(1);
       }
       // Never print "no tasks" for a store this process cannot read: inside a

@@ -81,11 +81,55 @@ describeBatched('schedule list JSON CLI', 2, test => {
     expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'unknown' });
   }));
 
+  test('fails JSON aggregate listing closed when the bot registry is unreadable', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), '{private-invalid-json');
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(1);
+    expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'unknown' });
+  }));
+
+  test('honors BOTS_CONFIG for JSON aggregate listing', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    const configPath = join(f.root, 'custom-bots.json');
+    writeFileSync(configPath, JSON.stringify([{ larkAppId: app }]));
+    f.env.BOTS_CONFIG = configPath;
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(0);
+    expect(JSON.parse(result.output).tasks.map((task: { id: string }) => task.id)).toEqual([f.task.id]);
+  }));
+
+  test('deduplicates repeated bot registry slots before reading stores', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([
+      { larkAppId: app }, { larkAppId: app, activationPending: true },
+    ]));
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(0);
+    expect(JSON.parse(result.output).tasks).toHaveLength(1);
+  }));
+
+  test('fails closed when explicit BOTS_CONFIG is missing', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    f.env.BOTS_CONFIG = join(f.root, 'missing-bots.json');
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(1);
+    expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'ENOENT' });
+  }));
+
   test('keeps the human-readable listing available', () => withFixture(async f => {
     const result = await f.run(['list']);
     expect(result.code, result.output).toBe(0);
     expect(result.output).toContain(f.task.id);
     expect(result.output).toContain(f.task.prompt);
+  }));
+
+  test('human listing keeps its existing registry failure tolerance', () => withFixture(async f => {
+    delete f.env.BOTMUX_LARK_APP_ID;
+    writeFileSync(join(f.root, '.botmux', 'bots.json'), '{private-invalid-json');
+    const result = await f.run(['list']);
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('暂无定时任务');
   }));
 });
 
