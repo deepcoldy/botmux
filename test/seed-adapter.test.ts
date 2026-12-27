@@ -109,7 +109,8 @@ describe('deriveSeedDataDir', () => {
       expect(createSeedAdapter().claudeDataDir).toBe(defaultDataDir);
     } finally {
       process.chdir(prevCwd);
-      process.env.PATH = prevPath;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
     }
     expect(warnSpy).not.toHaveBeenCalled();
   });
@@ -120,7 +121,7 @@ describe('deriveSeedDataDir', () => {
     mkdirSync(join(pkg, 'dist'), { recursive: true });
     writeFileSync(join(pkg, 'dist', 'cli.js'), '// seed', { mode: 0o755 });
     symlinkSync(join(pkg, 'dist', 'cli.js'), join(root, 'seed'));
-    vi.mocked(spawnSync).mockReturnValueOnce({ stdout: './seed\n', status: 0 } as ReturnType<typeof spawnSync>);
+    vi.mocked(spawnSync).mockReturnValueOnce({ stdout: `${join(root, 'seed')}\n`, status: 0 } as ReturnType<typeof spawnSync>);
 
     const prevCwd = process.cwd();
     try {

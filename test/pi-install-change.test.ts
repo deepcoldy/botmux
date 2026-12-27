@@ -90,7 +90,7 @@ describe('readPiInstallVersion', () => {
     tempDirs.push(cwdDir);
     symlinkSync(bin, join(cwdDir, 'pi'));
     const shell = join(cwdDir, 'fake-shell');
-    writeFileSync(shell, '#!/bin/sh\ncommand -v -- "$4"\n', { mode: 0o755 });
+    writeFileSync(shell, '#!/bin/sh\nprintf "%s/%s\\n" "$PWD" "$4"\n', { mode: 0o755 });
 
     const prevCwd = process.cwd();
     const prevPath = process.env.PATH;
@@ -104,8 +104,10 @@ describe('readPiInstallVersion', () => {
       expect(readPiInstallVersion(adapter.resolvedBin)).toBe('9.9.9');
     } finally {
       process.chdir(prevCwd);
-      process.env.PATH = prevPath;
-      process.env.SHELL = prevShell;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = prevShell;
     }
   });
 });

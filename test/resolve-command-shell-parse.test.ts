@@ -1,9 +1,10 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
-import { join, delimiter } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
+  RESOLVE_COMMAND_SCRIPT,
   macOSBundledCodexCandidates,
   resolveCommand,
   resolveCommandAsync,
@@ -122,36 +123,66 @@ describe('resolveCommand shell output parsing', () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  it('canonicalizes a relative command path returned by PATH lookup', () => {
-    const cmd = 'botmux-test-relative-path';
-    writeFileSync(join(dir, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    useFakeShell(`#!/bin/sh\necho "./${cmd}"\nexit 0\n`);
-    const prevCwd = process.cwd();
+  it.each([['/bin/bash'], ['/bin/zsh'], ['/bin/sh']])('probe script resolves "." and empty PATH entries in %s', shell => {
+    if (!existsSync(shell)) return;
+    const cwd = mkdtempSync(join(tmpdir(), 'botmux-probe-path-'));
+    const cmd = 'botmux-test-probe-path';
+    writeFileSync(join(cwd, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     try {
-      process.chdir(dir);
-      expect(resolveCommand('botmux-test-relative-path')).toBe(
-        join(realpathSync(dir), 'botmux-test-relative-path'),
-      );
+      for (const pathValue of ['.', ':']) {
+        const flags = shell.endsWith('/bash') ? ['--noprofile', '--norc']
+          : shell.endsWith('/zsh') ? ['-f'] : [];
+        const output = execFileSync(shell, [...flags, '-c', RESOLVE_COMMAND_SCRIPT, 'botmux-resolve-command', cmd], {
+          cwd,
+          env: { PATH: pathValue },
+          encoding: 'utf8',
+        }).trim();
+        expect(output).toBe(join(realpathSync(cwd), cmd));
+      }
     } finally {
-      process.chdir(prevCwd);
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 
-  it('resolves a real executable in cwd when PATH contains "."', () => {
-    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-path-dot-'));
-    const cmd = 'botmux-test-path-dot';
-    writeFileSync(join(cwdDir, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
-    const prevCwd = process.cwd();
-    const prevPath = process.env.PATH;
+  it.each([['/bin/bash'], ['/bin/zsh']])('probe script ignores aliases in %s and finds the PATH binary', shell => {
+    if (!existsSync(shell)) return;
+    const cwd = mkdtempSync(join(tmpdir(), 'botmux-probe-alias-'));
+    const cmd = 'botmux-test-probe-alias';
+    writeFileSync(join(cwd, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     try {
-      process.chdir(cwdDir);
-      process.env.PATH = `.${delimiter}${prevPath ?? ''}`;
-      expect(resolveCommand(cmd)).toBe(realpathSync(join(cwdDir, cmd)));
+      const flags = shell.endsWith('/bash') ? ['--noprofile', '--norc'] : ['-f'];
+      const output = execFileSync(shell, [
+        ...flags, '-c', `alias ${cmd}=/nonexistent/alias-target; ${RESOLVE_COMMAND_SCRIPT}`,
+        'botmux-resolve-command', cmd,
+      ], { cwd, env: { PATH: '.' }, encoding: 'utf8' }).trim();
+      expect(output).toBe(join(realpathSync(cwd), cmd));
     } finally {
-      process.chdir(prevCwd);
-      process.env.PATH = prevPath;
-      rmSync(cwdDir, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('probe script anchors a relative PATH entry to the shell cwd after cd', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-probe-cd-'));
+    const binDir = join(root, 'bin');
+    const workDir = join(root, 'work');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    const cmd = 'botmux-test-probe-cd';
+    writeFileSync(join(binDir, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    try {
+      for (const shell of ['/bin/bash', '/bin/zsh', '/bin/sh']) {
+        if (!existsSync(shell)) continue;
+        const flags = shell.endsWith('/bash') ? ['--noprofile', '--norc']
+          : shell.endsWith('/zsh') ? ['-f'] : [];
+        const output = execFileSync(shell, [
+          ...flags, '-c', `cd "$1"; shift; ${RESOLVE_COMMAND_SCRIPT}`,
+          'botmux-resolve-command', workDir, cmd,
+        ], { cwd: root, env: { PATH: '../bin' }, encoding: 'utf8' }).trim();
+        expect(output).toContain(`../bin/${cmd}`);
+        expect(resolve(output)).toBe(join(binDir, cmd));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -175,7 +206,8 @@ describe('resolveCommand shell output parsing', () => {
       expect(resolveCommandReal(cmd)).toBe(cmd);
     } finally {
       process.chdir(prevCwd);
-      process.env.PATH = prevPath;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
       rmSync(cwdDir, { recursive: true, force: true });
       rmSync(pathDir, { recursive: true, force: true });
     }

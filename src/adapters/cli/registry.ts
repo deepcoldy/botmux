@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { isExecutable, locateExecutable } from '../../utils/executable.js';
+import { locateExecutable } from '../../utils/executable.js';
 import type { CliAdapter, CliId, StructuredBridgeSpec } from './types.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 export { cliSupportsConfigDir };
@@ -244,7 +244,33 @@ export function cliAliasesSelecting(
   });
 }
 
-const RESOLVE_COMMAND_SCRIPT = 'command -v -- "$1"';
+export const RESOLVE_COMMAND_SCRIPT = `
+cmd="$1"
+if [ -z "$PATH" ]; then exit 127; fi
+end_marker="__botmux_path_end_$$__"
+remaining="$PATH:/$end_marker"
+while [ -n "$remaining" ]; do
+  case "$remaining" in
+    *:*) dir="\${remaining%%:*}"
+         remaining="\${remaining#*:}" ;;
+    *)   dir="$remaining"
+         remaining="" ;;
+  esac
+  if [ "$dir" = "/$end_marker" ]; then exit 127; fi
+  if [ -z "$dir" ]; then dir="."; fi
+  candidate="$dir/$cmd"
+  if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+    case "$dir" in
+      /*) abs_dir="$dir" ;;
+      .)  abs_dir="$PWD" ;;
+      *)  abs_dir="$PWD/$dir" ;;
+    esac
+    printf '%s/%s\\n' "$abs_dir" "$cmd"
+    exit 0
+  fi
+done
+exit 127
+`;
 
 function commandProbeArgv(sh: string, flags: string, cmd: string, useSetsid = true): string[] {
   const args = [sh, flags, RESOLVE_COMMAND_SCRIPT, 'botmux-resolve-command', cmd];
@@ -252,19 +278,8 @@ function commandProbeArgv(sh: string, flags: string, cmd: string, useSetsid = tr
 }
 
 function commandProbePath(stdout: string): string | undefined {
-  const lines = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    if (!isExecutablePathReference(line)) continue;
-    // Absolute output is the historical trusted form. Relative output can be
-    // a real PATH lookup (PATH=. or a relative PATH entry), but `command -v`
-    // can also print alias prose containing a path. Validate relative candidates
-    // against the filesystem so prose is not resolved into a bogus filename.
-    if (isAbsolute(line)) return line;
-    const resolved = resolve(line);
-    if (isExecutable(resolved)) return resolved;
-  }
-  return undefined;
+  return stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    .reverse().find(line => isAbsolute(line));
 }
 
 /** macOS desktop apps bundle a standalone Codex binary even when `codex` is

@@ -194,7 +194,8 @@ printf '%s\\n' 'traecli 0.200.7'
       expect(decoy.calls()).toBe(0);
     } finally {
       process.chdir(prevCwd);
-      process.env.PATH = prevPath;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
     }
   });
 
@@ -202,7 +203,7 @@ printf '%s\\n' 'traecli 0.200.7'
     const fake = fakeTraecli('path-dot', 'traecli 0.200.7', 0, 'traex');
     const cwdDir = join(dir, 'path-dot');
     const shell = join(cwdDir, 'fake-shell');
-    writeFileSync(shell, '#!/bin/sh\ncommand -v -- "$4"\n', { mode: 0o755 });
+    writeFileSync(shell, '#!/bin/sh\nprintf "%s/%s\\n" "$PWD" "$4"\n', { mode: 0o755 });
     const prevCwd = process.cwd();
     const prevPath = process.env.PATH;
     const prevShell = process.env.SHELL;
@@ -215,8 +216,10 @@ printf '%s\\n' 'traecli 0.200.7'
       expect(fake.calls()).toBe(1);
     } finally {
       process.chdir(prevCwd);
-      process.env.PATH = prevPath;
-      process.env.SHELL = prevShell;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = prevShell;
     }
   });
 });
