@@ -423,6 +423,10 @@ interface AutoCompactState {
   lastAttemptAt?: number;
   /** Check index within the current idle-arm chain; 0 until the initial fire. */
   attempt: number;
+  /** Monotonic token bumped on arm schedule/replacement/teardown/hold so
+   *  synchronous reentrancy inside runCheck callbacks cannot leak orphan
+   *  timers, clobber a newer timer, or dispatch after cancel/hold. */
+  armToken: number;
   /** Worker generation that armed the current chain; matches teardown tokens. */
   generation?: number;
   /** Non-null while a CLI/worker restart window suppresses new arms. Set by
@@ -531,9 +535,20 @@ export class AutoCompactCoordinator {
   }
 
   observe(input: AutoCompactObservation): void {
+    const entryState = this.states.get(input.sessionId);
+    // Monotonic worker-generation entry gate: a late observation from an older
+    // worker generation must not clobber a newer generation's cached replay
+    // snapshot, cancel its active arm via a stale busy frame, or overwrite its
+    // pending timer / generation ownership.
+    if (entryState && input.workerGeneration !== undefined) {
+      const holdOwner = entryState.restartHold?.ownerGeneration;
+      if ((holdOwner !== undefined && input.workerGeneration < holdOwner)
+        || (entryState.generation !== undefined && input.workerGeneration < entryState.generation)) {
+        return;
+      }
+    }
     // Cache the latest observation (including ones arriving during a hold) so
     // the hold TTL backstop can replay an idle arm without a new screen event.
-    const entryState = this.states.get(input.sessionId);
     if (entryState) entryState.lastObservation = input;
     // Entry gate: while a restart hold is active, EVERY observation (including
     // busy / unknown-percent / below-threshold ones) is a no-op. Otherwise the
@@ -596,7 +611,7 @@ export class AutoCompactCoordinator {
       return;
     }
 
-    const state = this.states.get(input.sessionId) ?? { attempt: 0 };
+    const state = this.states.get(input.sessionId) ?? { attempt: 0, armToken: 0 };
     if (state.timer) {
       // The single timer slot coalesces repeated observations of the SAME
       // worker generation (screen-status spam must not reset or postpone the
@@ -613,6 +628,7 @@ export class AutoCompactCoordinator {
       clearTimeout(state.timer);
       state.timer = undefined;
       state.attempt = 0;
+      state.armToken += 1;
     }
     if (state.lastAttemptAt !== undefined
       && this.now() - state.lastAttemptAt < this.cooldownMs) return;
@@ -620,16 +636,27 @@ export class AutoCompactCoordinator {
     // A fresh idle arm, or a cross-generation handoff, starts the initial
     // debounce with the full retry budget.
     state.attempt = 0;
+    state.armToken += 1;
+    const armToken = state.armToken;
     state.generation = input.workerGeneration;
     state.lastObservation = input;
-    state.timer = this.scheduleCheck(input, state, this.delayMs);
+    state.timer = this.scheduleCheck(input, state, this.delayMs, armToken);
     this.states.set(input.sessionId, state);
   }
 
   cancel(sessionId: string): void {
     const state = this.states.get(sessionId);
-    if (state?.timer) clearTimeout(state.timer);
-    if (state?.holdTtlTimer) clearTimeout(state.holdTtlTimer);
+    if (state) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = undefined;
+      }
+      if (state.holdTtlTimer) {
+        clearTimeout(state.holdTtlTimer);
+        state.holdTtlTimer = undefined;
+      }
+      state.armToken += 1;
+    }
     this.states.delete(sessionId);
   }
 
@@ -652,47 +679,59 @@ export class AutoCompactCoordinator {
     releaseOn: 'prompt_ready' | 'settled' = 'prompt_ready',
     episodeToken?: number,
   ): void {
-    const state = this.states.get(sessionId) ?? { attempt: 0 };
-    const existingHold = state.restartHold;
-    // A begin from an older hold owner (stale worker's late IPC) must not
-    // replace or downgrade the active hold. A newer generation supersedes.
+    const state = this.states.get(sessionId) ?? { attempt: 0, armToken: 0 };
+    const priorHold = state.restartHold;
+    // A begin from an older worker generation (stale worker's late IPC) must
+    // not replace/downgrade an active hold OR suppress a newer generation's
+    // active arm. A newer generation supersedes.
+    const activeGeneration =
+      priorHold?.ownerGeneration !== undefined && state.generation !== undefined
+        ? Math.max(priorHold.ownerGeneration, state.generation)
+        : priorHold?.ownerGeneration ?? state.generation;
     if (ownerGeneration !== undefined
-      && existingHold?.ownerGeneration !== undefined
-      && ownerGeneration < existingHold.ownerGeneration) {
+      && activeGeneration !== undefined
+      && ownerGeneration < activeGeneration) {
       return;
     }
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
-    if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
     state.attempt = 0;
+    state.armToken += 1;
     // R23 P2-1: an episode-LESS daemon choke begin (e.g. a /restart requested
     // while a worker-owned episode hold — an in-flight Codex upgrade with its
     // own token and settled edge — is active) must not replace that worker
     // hold with an await choke. The overlapping restart is folded/joined to
     // the worker episode; the worker hold keeps ownership and is released by
     // its own ready/settled edge (or the correlated success seam). Refresh
-    // the backstop window only.
+    // the backstop window only. A terminal-failed upgrade hold reclassified
+    // for recovery (`recoveryAwaitNewEpisode`) is no longer an in-flight
+    // upgrade and must let the recovery choke enter its await window so a
+    // legacy/folded recovery completion can settle it.
     const incomingWorkerBegin = isWorkerEmittedRestartBeginReason(reason);
-    const existingWorkerOwned = existingHold?.awaitWorkerEpisode === false
-      && existingHold.episodeToken !== undefined;
-    // The ownership preservation is valid only within the SAME worker
-    // generation: a begin from a newer generation must supersede the old
-    // worker hold (its stale settled edge must not release the new window).
-    const sameOwnerForPreserve = existingHold?.ownerGeneration === undefined
+    const existingWorkerOwned = priorHold?.awaitWorkerEpisode === false
+      && priorHold.episodeToken !== undefined
+      && !priorHold.recoveryAwaitNewEpisode;
+    // The ownership preservation and prior-hold inheritance are valid only
+    // within the SAME worker generation: a begin from a newer generation
+    // supersedes the old worker hold and must not inherit its worker-local
+    // episode counter (which restarts per worker process on cold refork).
+    const sameOwnerGeneration = priorHold?.ownerGeneration === undefined
       || ownerGeneration === undefined
-      || existingHold.ownerGeneration === ownerGeneration;
-    if (episodeToken === undefined && !incomingWorkerBegin && existingWorkerOwned && sameOwnerForPreserve) {
+      || priorHold.ownerGeneration === ownerGeneration;
+    if (episodeToken === undefined && !incomingWorkerBegin && existingWorkerOwned && sameOwnerGeneration) {
       // Refresh the backstop window AND its origin timestamp so lazy TTL
       // expiry stays consistent with the reset timer (R23 review P2-3).
-      existingHold.since = this.now();
-      if (state.holdTtlTimer) clearTimeout(state.holdTtlTimer);
-      state.holdTtlTimer = setTimeout(() => this.onHoldTtlExpired(sessionId), AUTO_COMPACT_RESTART_HOLD_MAX_MS);
-      state.holdTtlTimer?.unref?.();
+      priorHold.since = this.now();
+      this.armHoldTtlTimer(sessionId, state, priorHold);
       this.states.set(sessionId, state);
       return;
     }
+    // Scope prior-hold inheritance strictly to the same worker generation.
+    // Across a newer worker generation (cold refork), the old worker's local
+    // episode token, settled class, and recovery barrier are superseded.
+    const existingHold = sameOwnerGeneration ? priorHold : undefined;
     // The identity of one restart episode is the composite (owner worker
     // generation, worker-local episode token): episode counters are per worker
     // process and restart from 0 on a cold refork, so the same numeric token
@@ -703,22 +742,22 @@ export class AutoCompactCoordinator {
     // with the new begin's release class. Missing tokens on either side (the
     // daemon choke begin carries no worker episode) keep tolerant matching
     // within the same owner.
-    const sameOwnerGeneration = existingHold?.ownerGeneration === undefined
-      || ownerGeneration === undefined
-      || existingHold.ownerGeneration === ownerGeneration;
     const sameEpisodeToken = existingHold?.episodeToken === undefined
       || episodeToken === undefined
       || existingHold.episodeToken === episodeToken;
     const sameOwnerEpisode = sameOwnerGeneration && sameEpisodeToken;
     const effectiveReleaseOn: 'prompt_ready' | 'settled' =
       existingHold?.releaseOn === 'settled' && sameOwnerEpisode ? 'settled' : releaseOn;
+    const preserveRecoveryAwait = existingHold?.recoveryAwaitNewEpisode === true
+      && episodeToken === undefined
+      && !incomingWorkerBegin;
     // An episode-less begin (the daemon choke point fires before the worker's
     // restart IPC and carries no worker episode) must not wipe the existing
-    // hold's token: the worker's follow-up begin carries the NEW episode, and
-    // the composite identity must compare it against the previous episode
-    // instead of matching an undefined token and inheriting the old settled
-    // class (R17 supplemental P2-2).
-    state.restartHold = {
+    // same-generation hold's token: the worker's follow-up begin carries the
+    // NEW episode, and the composite identity must compare it against the
+    // previous episode instead of matching an undefined token and inheriting
+    // the old settled class (R17 supplemental P2-2).
+    const nextHold: NonNullable<AutoCompactState['restartHold']> = {
       reason,
       since: this.now(),
       ownerGeneration,
@@ -730,13 +769,14 @@ export class AutoCompactCoordinator {
       // release compatibility (R19 review 6210668190); arming the barrier for
       // them would strand their token-less prompt_ready until the TTL.
       awaitWorkerEpisode: episodeToken === undefined && !isWorkerEmittedRestartBeginReason(reason),
+      ...(preserveRecoveryAwait ? { recoveryAwaitNewEpisode: true } : {}),
       releaseOn: effectiveReleaseOn,
     };
+    state.restartHold = nextHold;
     // Proactive backstop: if the ready/settled release is lost, expire the hold
     // and replay the last idle observation so compaction recovers on a quiet
     // session without waiting for the next screen event.
-    state.holdTtlTimer = setTimeout(() => this.onHoldTtlExpired(sessionId), AUTO_COMPACT_RESTART_HOLD_MAX_MS);
-    state.holdTtlTimer.unref?.();
+    this.armHoldTtlTimer(sessionId, state, nextHold);
     this.states.set(sessionId, state);
   }
 
@@ -792,29 +832,56 @@ export class AutoCompactCoordinator {
     return true;
   }
 
+  /** Arm/replace the TTL backstop timer bound to a specific hold instance. */
+  private armHoldTtlTimer(
+    sessionId: string,
+    state: AutoCompactState,
+    expectedHold: NonNullable<AutoCompactState['restartHold']>,
+  ): void {
+    if (state.holdTtlTimer) {
+      clearTimeout(state.holdTtlTimer);
+      state.holdTtlTimer = undefined;
+    }
+    state.holdTtlTimer = setTimeout(
+      () => this.onHoldTtlExpired(sessionId, expectedHold),
+      AUTO_COMPACT_RESTART_HOLD_MAX_MS,
+    );
+    state.holdTtlTimer.unref?.();
+  }
+
   /** TTL backstop terminal: drop the hold and re-arm from the last idle obs. */
-  private onHoldTtlExpired(sessionId: string): void {
+  private onHoldTtlExpired(
+    sessionId: string,
+    expectedHold: NonNullable<AutoCompactState['restartHold']>,
+  ): void {
     const state = this.states.get(sessionId);
-    if (!state?.restartHold) return; // released or replaced
+    if (!state || state.restartHold !== expectedHold) return; // released or replaced
     this.clearRestartHold(state);
     const cached = state.lastObservation;
     if (cached?.idle) {
-      // The cached observation may carry a stale workerGeneration (e.g. a
-      // gen-1 idle cached before a gen-2 hold). Refresh it from the live
-      // generation reader so the replayed arm's fire-time fence matches.
-      const liveGeneration = cached.readCurrentWorkerGeneration?.();
-      // R22 P2-3: the cached scalar threshold may predate a config change;
-      // rebuild it from the live reader so the replay gates on the current
-      // configuration instead of the stale snapshot (a lowered threshold must
-      // not cancel a still-eligible compact). Percent has no scalar field —
-      // readPercent() is a live closure preserved by the spread.
-      const refreshed: AutoCompactObservation = {
-        ...cached,
-        ...(liveGeneration !== undefined ? { workerGeneration: liveGeneration } : {}),
-        threshold: cached.readThreshold ? cached.readThreshold() : cached.threshold,
-        ...(cached.readMaxTokens ? { maxTokens: cached.readMaxTokens() } : {}),
-      };
-      this.observe(refreshed);
+      try {
+        // The cached observation may carry a stale workerGeneration (e.g. a
+        // gen-1 idle cached before a gen-2 hold). Refresh it from the live
+        // generation reader so the replayed arm's fire-time fence matches.
+        const liveGeneration = cached.readCurrentWorkerGeneration?.();
+        // R22 P2-3: the cached scalar threshold may predate a config change;
+        // rebuild it from the live reader so the replay gates on the current
+        // configuration instead of the stale snapshot (a lowered threshold must
+        // not cancel a still-eligible compact). Percent has no scalar field —
+        // readPercent() is a live closure preserved by the spread.
+        const refreshed: AutoCompactObservation = {
+          ...cached,
+          ...(liveGeneration !== undefined ? { workerGeneration: liveGeneration } : {}),
+          threshold: cached.readThreshold ? cached.readThreshold() : cached.threshold,
+          ...(cached.readMaxTokens ? { maxTokens: cached.readMaxTokens() } : {}),
+        };
+        if (this.states.get(sessionId) !== state) return;
+        this.observe(refreshed);
+      } catch (error) {
+        // Timer callbacks are daemon background work: never let a transient
+        // store/config reader failure escape as an uncaught exception.
+        cached.onError?.(error);
+      }
     }
   }
 
@@ -893,6 +960,13 @@ export class AutoCompactCoordinator {
       return false;
     }
     if (hold.awaitWorkerEpisode !== true) return false;
+    // If this daemon choke was a recovery attempt on top of a terminal-failed
+    // upgrade hold, rolling back the untouched attempt must only exit the
+    // await window and keep the failed-upgrade protection barrier intact.
+    if (hold.recoveryAwaitNewEpisode) {
+      hold.awaitWorkerEpisode = false;
+      return false;
+    }
     this.clearRestartHold(state);
     return true;
   }
@@ -967,9 +1041,13 @@ export class AutoCompactCoordinator {
     const armOwnerMatches = ownerGeneration === undefined
       || state.generation === undefined
       || state.generation === ownerGeneration;
-    if (armOwnerMatches && state.timer) {
-      clearTimeout(state.timer);
-      state.timer = undefined;
+    if (armOwnerMatches) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = undefined;
+      }
+      state.attempt = 0;
+      state.armToken += 1;
     }
     // A worker-level teardown (worker exit / sweep suspension / transfer
     // detach) ends a restart hold when the token is at least the hold owner;
@@ -981,36 +1059,51 @@ export class AutoCompactCoordinator {
         || ownerGeneration >= holdOwner;
       if (holdMatches) this.clearRestartHold(state);
     }
-    if (armOwnerMatches) state.attempt = 0;
+  }
+
+  private isArmCurrent(
+    sessionId: string,
+    state: AutoCompactState,
+    expectedToken: number,
+  ): boolean {
+    return this.states.get(sessionId) === state
+      && state.armToken === expectedToken
+      && !state.timer
+      && !this.restartHoldActive(state);
   }
 
   private scheduleCheck(
     input: AutoCompactObservation,
     state: AutoCompactState,
     delayMs: number,
+    expectedToken: number,
   ): NodeJS.Timeout {
     const timer = setTimeout(() => {
+      if (this.states.get(input.sessionId) !== state || state.armToken !== expectedToken) return;
       state.timer = undefined;
-      this.runCheck(input, state);
+      this.runCheck(input, state, expectedToken);
     }, delayMs);
     timer.unref?.();
     return timer;
   }
 
-  private runCheck(input: AutoCompactObservation, state: AutoCompactState): void {
+  private runCheck(
+    input: AutoCompactObservation,
+    state: AutoCompactState,
+    expectedToken: number,
+  ): void {
+    if (!this.isArmCurrent(input.sessionId, state, expectedToken)) return;
     state.attempt += 1;
     const attempt = state.attempt;
     const maxAttempts = 1 + this.retry.maxRetries;
     try {
-      // A restart hold is active: a leftover arm must not fire against the
-      // restoring CLI. The hold is released on the replacement prompt_ready.
-      if (this.restartHoldActive(state)) return;
       // Defense-in-depth generation fence: if this arm was armed by a worker
       // generation that has since been replaced through a lifecycle entry whose
       // teardown hook was missed (e.g. routing transfer), do not evaluate the
       // new generation's live gate or dispatch on the old arm. End the chain
       // without rescheduling; the new generation's own observations arm it.
       const currentGeneration = input.readCurrentWorkerGeneration?.();
+      if (!this.isArmCurrent(input.sessionId, state, expectedToken)) return;
       if (state.generation !== undefined
         && currentGeneration !== undefined
         && currentGeneration !== state.generation) {
@@ -1034,6 +1127,7 @@ export class AutoCompactCoordinator {
         eligible: input.eligible(),
         blockers: input.blockers?.(),
       });
+      if (!this.isArmCurrent(input.sessionId, state, expectedToken)) return;
       if (evaluation.admitted) {
         // Claim the cooldown before dispatch. Even a rejected worker send must
         // not create a tight retry loop on every idle/status observation.
@@ -1049,10 +1143,10 @@ export class AutoCompactCoordinator {
         retryScheduled: canRetry,
         retryDelayMs: canRetry ? this.retry.retryDelayMs : undefined,
       });
-      if (canRetry) {
+      if (canRetry && this.isArmCurrent(input.sessionId, state, expectedToken)) {
         // Single timer slot per session: the previous timer already fired and
         // cleared state.timer, so this is the only pending check in the chain.
-        state.timer = this.scheduleCheck(input, state, this.retry.retryDelayMs);
+        state.timer = this.scheduleCheck(input, state, this.retry.retryDelayMs, expectedToken);
       }
     } catch (error) {
       // Timer callbacks are daemon background work. Never let a transient
