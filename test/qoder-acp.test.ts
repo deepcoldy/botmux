@@ -304,11 +304,11 @@ rl.on('line', (line) => {
       // Without a bounded fail-closed queue the RPC would succeed; the test
       // therefore distinguishes the guard deterministically instead of timing out.
       if (scenario === 'crash-after-session-new') {
+        send({ id, result: buildSessionEnvelope(sess) });
+        process.stderr.write('fatal: crashed right after session/new\\n');
+        process.exit(1);
+      }
       send({ id, result: buildSessionEnvelope(sess) });
-      process.stderr.write('fatal: crashed right after session/new\\n');
-      process.exit(1);
-    }
-    send({ id, result: buildSessionEnvelope(sess) });
       return;
     }
     if (scenario === 'r3-switch-boundary' && params.sessionId === 'target-bad') {
@@ -391,11 +391,11 @@ rl.on('line', (line) => {
         },
       });
       if (scenario === 'crash-after-session-new') {
+        send({ id, result: buildSessionEnvelope(sess) });
+        process.stderr.write('fatal: crashed right after session/new\\n');
+        process.exit(1);
+      }
       send({ id, result: buildSessionEnvelope(sess) });
-      process.stderr.write('fatal: crashed right after session/new\\n');
-      process.exit(1);
-    }
-    send({ id, result: buildSessionEnvelope(sess) });
       return;
     }
     if (scenario === 'fail-resume-target' && params.sessionId === 'bad-resume-target') {
@@ -432,11 +432,11 @@ rl.on('line', (line) => {
       ];
       for (const update of updates) send({ method: 'session/update', params: { sessionId: sess.id, update } });
       if (scenario === 'crash-after-session-new') {
+        send({ id, result: buildSessionEnvelope(sess) });
+        process.stderr.write('fatal: crashed right after session/new\\n');
+        process.exit(1);
+      }
       send({ id, result: buildSessionEnvelope(sess) });
-      process.stderr.write('fatal: crashed right after session/new\\n');
-      process.exit(1);
-    }
-    send({ id, result: buildSessionEnvelope(sess) });
       return;
     }
     send({
@@ -3371,6 +3371,7 @@ describe('QoderAcpSession stdout half-open EOF, stream errors, and handshake tai
           let reusableAtEnd = true;
           let connectedAtEnd = true;
           let failureAtEnd: unknown = 'unset';
+          let writeThrewTransportClosed = false;
           let sawEnd = false;
           firstConn.child.stdout.once('end', () => {
             sawEnd = true;
@@ -3378,10 +3379,18 @@ describe('QoderAcpSession stdout half-open EOF, stream errors, and handshake tai
             reusableAtEnd = firstConn.isReusable();
             connectedAtEnd = session.isConnected();
             failureAtEnd = firstConn.failure;
+            try {
+              (firstConn as any).write({ jsonrpc: '2.0', id: 9999, method: 'probe' });
+            } catch (error) {
+              writeThrewTransportClosed = /qoder_acp_transport_closed/.test(
+                error instanceof Error ? error.message : String(error),
+              );
+            }
           });
           firstConn.child.stdout.push(null);
           await waitFor(() => sawEnd, 3_000);
           expect(failureAtEnd, mode).toBeUndefined();
+          expect(writeThrewTransportClosed, mode).toBe(true);
           expect(aliveAtEnd, mode).toBe(false);
           expect(reusableAtEnd, mode).toBe(false);
           expect(connectedAtEnd, mode).toBe(false);
