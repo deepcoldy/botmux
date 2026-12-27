@@ -14,10 +14,37 @@ import {
   stripTrailingOaiMemoryCitation,
   type BridgeSendMarker,
 } from './bridge-fallback-gate.js';
-import { ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE } from './antigravity-transcript.js';
+import {
+  ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+  hasAntigravityTrailingSilentSentinel,
+} from './antigravity-transcript.js';
 import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from './antigravity-background-delivery.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
+
+/**
+ * Whether `text` explicitly ends with a silent-turn sentinel
+ * (`BOTMUX_NOTHING_TO_SEND` / `BOTMUX_NO_REPLY`, plain or backtick/fence/bold
+ * wrapped, standalone line or delimited trailing marker) after peeling any
+ * trailing internal memory-citation envelopes.
+ */
+export function hasAntigravitySilentSentinel(text: string | undefined): boolean {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  return hasAntigravityTrailingSilentSentinel(stripTrailingOaiMemoryCitation(text));
+}
+
+/**
+ * Whether a candidate Antigravity background/waiting reply is explicitly marked
+ * silent and must be suppressed instead of emitted as `backgroundProgress`.
+ * In `adoptMode`, sentinel tokens are ordinary terminal text and are preserved.
+ */
+export function isAntigravitySilentBackgroundReply(
+  text: string | undefined,
+  adoptMode = false,
+): boolean {
+  if (adoptMode) return false;
+  return hasAntigravitySilentSentinel(text);
+}
 
 /**
  * A classified `dispatch_report` is a status report, not proof that the turn's
@@ -82,8 +109,10 @@ export class AntigravityBackgroundReplyPreview {
       recoverExpiredPreservedFinal?: boolean } = {},
   ): BackgroundReply | undefined {
     if (owner.isLocal) return;
+    const adoptMode = delivery.adoptMode === true;
+    if (isAntigravitySilentBackgroundReply(candidate.text, adoptMode)) return;
     const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
-      ...owner, ...delivery, text: bridgePostText(candidate.text, delivery.adoptMode === true),
+      ...owner, ...delivery, text: bridgePostText(candidate.text, adoptMode),
     });
     // A speculative preview may have been skipped after a live policy flip.
     // Only the transcript's last-chance preservation event may reopen that
@@ -112,7 +141,6 @@ export class AntigravityBackgroundReplyPreview {
       this.pending.delete(candidate.uuid);
     }
     if (this.seen.has(candidate.uuid)) return;
-    const adoptMode = delivery.adoptMode === true;
     if (antigravityPreviewSuppressedByFinalSend({
       ...owner, ...delivery, text: candidate.text, markers: delivery.markers ?? [],
     })) {
@@ -285,7 +313,7 @@ export class AntigravityBackgroundReplyPreview {
     owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean },
     candidate: CodexBridgeEvent,
   ): void {
-    if (owner.isLocal || !candidate.text.trim()) return;
+    if (owner.isLocal || !candidate.text.trim() || isAntigravitySilentBackgroundReply(candidate.text)) return;
     const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
     let list = this.deferredPreserved.get(key);
     if (!list) {
@@ -541,14 +569,17 @@ export function buildAntigravityDeferredPreservedBatch(
   if (candidates.length < 2) return undefined;
   const first = candidates[0]!;
   const last = candidates[candidates.length - 1]!;
-  // This batch is only used outside adopt mode. Clean EACH source before joining:
-  // stripping only the combined tail would expose a non-final candidate's trailing
-  // sentinel in the middle of the user-visible batch. Citation/sentinel-only
-  // sources carry no visible text and need no carrier of their own.
-  const visibleCandidates = candidates.map(candidate => ({
-    uuid: candidate.uuid,
-    text: bridgePostText(candidate.text, false),
-  })).filter(candidate => candidate.text.trim().length > 0);
+  // This batch is only used outside adopt mode. Drop silent-sentinel waiting
+  // candidates outright and clean each remaining source before joining so no
+  // trailing metadata leaks into the middle of the user-visible batch.
+  // Citation-only sources carry no visible text and need no carrier of their own.
+  const visibleCandidates = candidates
+    .filter(candidate => !isAntigravitySilentBackgroundReply(candidate.text, false))
+    .map(candidate => ({
+      uuid: candidate.uuid,
+      text: bridgePostText(candidate.text, false),
+    }))
+    .filter(candidate => candidate.text.trim().length > 0);
   if (visibleCandidates.length === 0) return undefined;
   const text = visibleCandidates.map(candidate => candidate.text).join('\n\n');
   const digest = createHash('sha256')
@@ -595,6 +626,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   rootMessageId?: string;
 }): boolean {
   if (input.adoptMode) return false;
+  if (isAntigravitySilentBackgroundReply(input.candidateText, false)) return true;
   if (input.foldedHostFinalDelivered || input.supersededFinalDelivered) return true;
   if (antigravityPreviewSuppressedByFinalSend({
     ...input,
@@ -604,7 +636,8 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   }
   if ((input.replyDelivery ?? 'send') !== 'transcript'
     && input.turnFinalText !== undefined
-    && hasTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.turnFinalText))) {
+    && (hasTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.turnFinalText))
+      || hasAntigravitySilentSentinel(input.turnFinalText))) {
     const completedMarkers = input.markers.filter(marker =>
       (marker.deliveryKind !== 'dispatch_report' || marker.responseKind === 'final')
       && marker.responseKind !== 'progress' && marker.responseKind !== 'auxiliary'

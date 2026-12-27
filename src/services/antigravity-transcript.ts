@@ -653,6 +653,80 @@ export interface AntigravityTranscriptState {
 export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
 export const ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE = 'antigravity_shared_turn_overlap';
 
+/**
+ * Silent-turn protocol tokens matching `BRIDGE_NOTHING_TO_SEND_SENTINEL` and
+ * `BRIDGE_NO_REPLY_SENTINEL_LEGACY` in `bridge-fallback-gate.ts` (declared
+ * locally to avoid a circular import with `bridge-fallback-gate.ts`).
+ */
+const ANTIGRAVITY_SILENT_SENTINEL_TOKENS = [
+  'BOTMUX_NOTHING_TO_SEND',
+  'BOTMUX_NO_REPLY',
+] as const;
+
+const ANTIGRAVITY_SILENT_SENTINEL_ALT = ANTIGRAVITY_SILENT_SENTINEL_TOKENS.join('|');
+const WRAPPED_SILENT_SENTINEL_RE_BODY =
+  `(?:\\*\\*\\s*(?:(\`{1,3})\\s*(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT})\\s*\\1|(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT}))\\s*\\*\\*|(\`{1,3})\\s*(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT})\\s*\\2|(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT}))`;
+const STANDALONE_SILENT_SENTINEL_LINE_RE = new RegExp(`^${WRAPPED_SILENT_SENTINEL_RE_BODY}$`);
+const TRAILING_SILENT_SENTINEL_MARKER_RE = new RegExp(
+  `(?:^|[\\s.,!?;:。，！？；：…—–\\-)\\]）】》"'“”])${WRAPPED_SILENT_SENTINEL_RE_BODY}$`,
+);
+const CLOSING_CODE_FENCE_RE = /^(`{3,}|~{3,})$/;
+
+function normalizeSilentSentinelCheckText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\p{Cf}/gu, '');
+}
+
+/**
+ * Whether `text` explicitly terminates with a silent-turn sentinel
+ * (`BOTMUX_NOTHING_TO_SEND` or legacy `BOTMUX_NO_REPLY`), including:
+ * - bare or repeated sentinel lines (with arbitrary surrounding whitespace);
+ * - inline-backtick, bold, or fenced-code-block wrapped sentinels;
+ * - prefix narration / multi-line waiting text ending with a standalone
+ *   sentinel line or a delimited trailing sentinel marker.
+ *
+ * Mid-body mentions followed by prose/punctuation and identifier substrings
+ * (e.g. `MY_BOTMUX_NO_REPLY_FLAG`) are not matched.
+ */
+export function hasAntigravityTrailingSilentSentinel(text: string | undefined): boolean {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  if (!ANTIGRAVITY_SILENT_SENTINEL_TOKENS.some(token => text.includes(token))) return false;
+
+  const lines = normalizeSilentSentinelCheckText(text).split('\n');
+  let end = lines.length - 1;
+  while (end >= 0 && lines[end]!.trim().length === 0) end -= 1;
+  if (end < 0) return false;
+
+  const lastLine = lines[end]!.trim();
+
+  const closeFence = CLOSING_CODE_FENCE_RE.exec(lastLine);
+  if (closeFence) {
+    const fenceChar = closeFence[1]![0]!;
+    const fenceLen = closeFence[1]!.length;
+    const openFenceRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*[A-Za-z0-9_-]*$`);
+    let openIdx = -1;
+    let sawSentinel = false;
+    let allSentinels = true;
+    for (let i = end - 1; i >= 0; i--) {
+      const candidate = lines[i]!.trim();
+      if (openFenceRe.test(candidate)) {
+        openIdx = i;
+        break;
+      }
+      if (candidate.length === 0) continue;
+      if (STANDALONE_SILENT_SENTINEL_LINE_RE.test(candidate)) {
+        sawSentinel = true;
+      } else {
+        allSentinels = false;
+        break;
+      }
+    }
+    if (openIdx >= 0 && sawSentinel && allSentinels) return true;
+  }
+
+  if (STANDALONE_SILENT_SENTINEL_LINE_RE.test(lastLine)) return true;
+  return TRAILING_SILENT_SENTINEL_MARKER_RE.test(lastLine);
+}
+
 /** Real background-task launches emit GENERIC with status RUNNING (and optional
  *  leading `Created At:` metadata before the launch header line). Completed or
  *  failed foreground tool outputs (status DONE / ERROR) such as read_file or
@@ -3264,7 +3338,7 @@ function abandonBackgroundWaits(
  *  invoke_subagent is deliberately NOT in this set. It is substantive new
  *  work, so the ordinary foreground branch clears the legacy command wait
  *  and old candidate while retaining every outstanding subagent id. */
-const TASK_POLL_TOOL_NAMES = new Set(['manage_task', 'schedule', 'manage_subagents']);
+const TASK_POLL_TOOL_NAMES = new Set(['manage_task', 'schedule', 'manage_subagents', 'swarm_wait']);
 
 function isTaskPollToolCall(toolCall: any): boolean {
   const name = toolCall?.name ?? toolCall?.function?.name;
