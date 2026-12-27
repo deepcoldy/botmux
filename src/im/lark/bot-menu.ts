@@ -83,6 +83,8 @@ export interface BotMenuStoredSessionCandidate {
   larkAppId?: string;
   chatId?: string;
   chatType?: string;
+  scope?: string;
+  rootMessageId?: string;
   ownerOpenId?: string;
   creatorOpenId?: string;
   lastCallerOpenId?: string;
@@ -155,7 +157,14 @@ export function selectPrivateChatMenuTarget(input: {
       - sessionActivityMs(a.lastMessageAt ?? a.createdAt));
     const row = stored[0];
     if (row?.chatId) {
-      return { chatId: row.chatId, anchor: row.chatId, scope: 'chat' };
+      const anchor = row.scope === 'chat'
+        ? row.chatId
+        : (row.rootMessageId || row.chatId);
+      return {
+        chatId: row.chatId,
+        anchor,
+        scope: row.scope === 'chat' ? 'chat' : 'thread',
+      };
     }
   }
   return undefined;
@@ -174,7 +183,9 @@ export function parseBotMenuEvent(data: any): BotMenuClickEvent | undefined {
 
   const operator = event?.operator ?? data?.operator;
   const operatorId = operator?.operator_id ?? operator?.operatorId;
-  const openIdRaw = operatorId?.open_id ?? operatorId?.userId ?? operatorId?.user_id;
+  // Permission checks and Lark APIs require the app-scoped open_id. A user_id
+  // is not interchangeable, so an event without open_id must be ignored.
+  const openIdRaw = operatorId?.open_id;
   const operatorOpenId = typeof openIdRaw === 'string' ? openIdRaw.trim() : '';
   if (!operatorOpenId) return undefined;
   const unionIdRaw = operatorId?.union_id;

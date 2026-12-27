@@ -67,12 +67,14 @@ export function renderBotMenuConfigText(lang: BotMenuPrintLocale = 'zh'): string
     ? [
         'Botmux private-chat menu configuration',
         'Feishu Open Platform → App features → Bot → Custom menu (single chat only).',
+        'This table fits the floating menu style (up to 5 top-level menus × 10 items; Feishu 7.22+). The switchable style allows only 3 × 5; reduce the table accordingly.',
         `For every item choose action "Send event" and paste its Event Key. Subscribe event ${doc.eventSubscription} (botmux also tries to add it at startup), then publish the app version.`,
         '',
       ]
     : [
         'Botmux 私聊菜单配置',
         '飞书开放平台 → 应用能力 → 机器人 → 自定义菜单（仅单聊生效）。',
+        '下表按「悬浮菜单」容量生成（最多 5 个一级菜单 × 每项 10 个子菜单，需飞书 7.22+）；「可切换菜单」仅支持 3 × 5，使用前需删减。',
         `每个菜单项的动作选择「推送事件」并填入下面的 Event Key；事件订阅需包含 ${doc.eventSubscription}（botmux 启动时会尝试自动补订阅），配置后发布应用版本。`,
         '',
       ];

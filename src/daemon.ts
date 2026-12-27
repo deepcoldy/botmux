@@ -9533,7 +9533,18 @@ async function resolvePrivateChatMenuTarget(
     larkAppId,
     openId,
     activeSessions: [],
-    storedSessions,
+    storedSessions: storedSessions.map(session => ({
+      larkAppId: session.larkAppId,
+      chatId: session.chatId,
+      chatType: session.chatType,
+      scope: session.scope,
+      rootMessageId: session.rootMessageId,
+      ownerOpenId: session.ownerOpenId,
+      creatorOpenId: session.creatorOpenId,
+      lastCallerOpenId: session.lastCallerOpenId,
+      lastMessageAt: session.lastMessageAt,
+      createdAt: session.createdAt,
+    })),
   });
 }
 

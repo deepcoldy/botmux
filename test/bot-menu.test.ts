@@ -257,20 +257,42 @@ describe('selectPrivateChatMenuTarget', () => {
       activeSessions: [],
       storedSessions: [
         {
-          larkAppId: 'app-1', chatId: 'oc_older', chatType: 'p2p',
+          larkAppId: 'app-1', chatId: 'oc_older', chatType: 'p2p', scope: 'chat',
           ownerOpenId: 'ou_operator', lastMessageAt: '2026-01-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z',
         },
         {
-          larkAppId: 'app-1', chatId: 'oc_newer', chatType: 'p2p',
+          larkAppId: 'app-1', chatId: 'oc_newer', chatType: 'p2p', scope: 'chat',
           creatorOpenId: 'ou_operator', lastMessageAt: '2026-02-01T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z',
         },
         {
-          larkAppId: 'app-1', chatId: 'oc_not_owned', chatType: 'p2p',
+          larkAppId: 'app-1', chatId: 'oc_not_owned', chatType: 'p2p', scope: 'chat',
           ownerOpenId: 'ou_other', lastMessageAt: '2026-03-01T00:00:00.000Z',
         },
       ],
     });
     expect(target).toEqual({ chatId: 'oc_newer', anchor: 'oc_newer', scope: 'chat' });
+  });
+
+  it('uses the persisted thread root as the anchor for thread-scope sessions', () => {
+    const target = selectPrivateChatMenuTarget({
+      larkAppId: 'app-1',
+      openId: 'ou_operator',
+      activeSessions: [],
+      storedSessions: [{
+        larkAppId: 'app-1',
+        chatId: 'oc_thread',
+        chatType: 'p2p',
+        scope: 'thread',
+        rootMessageId: 'om_thread_root',
+        ownerOpenId: 'ou_operator',
+        lastMessageAt: '2026-02-01T00:00:00.000Z',
+      }],
+    });
+    expect(target).toEqual({
+      chatId: 'oc_thread',
+      anchor: 'om_thread_root',
+      scope: 'thread',
+    });
   });
 
   it('returns undefined when only legacy lastCaller rows match with an explicit owner', () => {

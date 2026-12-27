@@ -53,6 +53,10 @@ describe('parseBotMenuEvent', () => {
     expect(parseBotMenuEvent({ operator: { operator_id: { open_id: 'ou_user' } } })).toBeUndefined();
     expect(parseBotMenuEvent({ event_key: 'botmux.menu.v1.status' })).toBeUndefined();
     expect(parseBotMenuEvent({ event_key: 'botmux.menu.v1.status', operator: { operator_id: {} } })).toBeUndefined();
+    expect(parseBotMenuEvent({
+      event_key: 'botmux.menu.v1.status',
+      operator: { operator_id: { user_id: 'u_user' } },
+    })).toBeUndefined();
     expect(parseBotMenuEvent(null)).toBeUndefined();
   });
 });
