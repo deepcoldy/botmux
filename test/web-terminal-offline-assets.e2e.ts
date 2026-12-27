@@ -507,6 +507,73 @@ setInterval(() => {}, 1_000);
     await page.close();
   }, 30_000);
 
+  it('samples bracketed paste mode after a large write backlog', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket; pasteData: string[] };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const history = Array.from({ length: 100 }, (_, i) => `N${i}`).join('\r\n');
+      send('B'.repeat(1024 * 1024));
+      send('\x1b[?2004h');
+      send('\x1b]1989;history;0\x07' + history);
+      await flush();
+      w.pasteData = [];
+      w.term.onData(data => w.pasteData.push(data));
+      w.term.paste('one\ntwo');
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return { mode: w.term.modes.bracketedPasteMode, bytes: [...w.pasteData] };
+    });
+    expect(result.mode).toBe(true);
+    expect(result.bytes).toEqual(['\x1b[200~one\rtwo\x1b[201~']);
+    await page.close();
+  }, 30_000);
+
+  it('does not let a stale wheel recheck resume follow while whitespace is selected', async () => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const result = await page.evaluate(async () => {
+      const w = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket };
+      const send = (data: string) => w.ws_.onmessage!(new MessageEvent('message', { data }));
+      const flush = async () => {
+        await new Promise<void>(resolve => w.term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      const history = Array.from({ length: 100 }, (_, i) => `S${i}`).join('\r\n');
+      send('\x1b]1989;follower;80;10\x07');
+      await wait(200);
+      send('\x1b]1989;history;0\x07' + history);
+      await flush();
+      document.getElementById('terminal')!.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true }));
+      // Empty cells still count as a selection even though getSelection() is blank.
+      w.term.select(70, 95, 10);
+      await wait(300);
+      w.term.scrollToLine(85);
+      const selected = { has: w.term.hasSelection(), text: w.term.getSelection(), y: w.term.buffer.active.viewportY };
+      send('\r\nLIVE-ONE');
+      await flush();
+      await wait(200);
+      return { selected, afterLive: { y: w.term.buffer.active.viewportY, base: w.term.buffer.active.baseY } };
+    });
+    expect(result.selected.has).toBe(true);
+    expect(result.selected.text.trim()).toBe('');
+    expect(result.selected.y).toBe(85);
+    expect(result.afterLive.y).toBe(85);
+    expect(result.afterLive.base).toBeGreaterThan(85);
+    await page.close();
+  }, 30_000);
+
   it.each([
     ['只读链接', () => `/?viewToken=${encodeURIComponent(ready.viewToken ?? '')}`],
     ['操作链接', () => `/?token=${encodeURIComponent(ready.token)}`],

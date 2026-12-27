@@ -64623,12 +64623,18 @@ function _settleBottom(){
 }
 // A remote TUI consumes alternate-screen gestures. Only the outer fixed
 // canvas can scroll locally there, so leave normal history intent alone.
+function _termHasSelection(){
+  try{
+    if(typeof term.hasSelection==='function')return !!term.hasSelection();
+    return !!term.getSelection();
+  }catch(_e){return false;}
+}
 function _recheckReaderIntent(normal){
   // xterm's scroll event schedules its native viewport sync in another frame.
   // Recheck one frame later so a wheel round-trip back to the bottom resumes.
   requestAnimationFrame(function(){
     requestAnimationFrame(function(){
-      if(_dragging||_restoringHistory)return;
+      if(_dragging||_restoringHistory||_termHasSelection())return;
       _gridFollowing=!fixedSize||_atEnd(_followHost);
       var b=term.buffer.active;
       if(normal&&b.type!=='alternate'&&b.viewportY===b.baseY&&_atEnd(_viewport)){
@@ -64656,9 +64662,7 @@ if(typeof term.onScroll==='function'){
 if(typeof term.onSelectionChange==='function'){
   term.onSelectionChange(function(){
     if(_restoringHistory)return;
-    var hasSelection=false;
-    try{hasSelection=!!term.getSelection();}catch(_e){}
-    if(hasSelection){
+    if(_termHasSelection()){
       // SelectionService auto-scrolls while dragging past a terminal edge and
       // does not emit wheel/touch/key events. Keep the reader's history anchor.
       _following=false;
@@ -65078,7 +65082,6 @@ if(typeof ResizeObserver!=='undefined'){
     var _hh=data.match(/^\x1b\]1989;history;([0-9]+)\x07/);
     if(_hh){
       var _ha=_historyRow(+_hh[1]),_hy;
-      var _pasteMode=!!(term.modes&&term.modes.bracketedPasteMode);
       _userScrollPending=false;
       // The DOM may already be at the bottom while an async follow recheck is
       // still queued. Reconcile before this replacement snapshot.
@@ -65093,22 +65096,21 @@ if(typeof ResizeObserver!=='undefined'){
         term.write(data,_settleBottom);
         return;
       }
-      // RIS resets DECSET 2004. The server mode seed does not report it yet;
-      // restore the live client mode so multi-line paste keeps its markers.
-      if(_pasteMode)data+='\x1b[?2004h';
-      // Queue the anchor read and reset behind all earlier writes. A gesture
-      // before this barrier sees real rows, one during reset sees no history.
+      // Queue the anchor read behind all earlier writes. The clear sequence
+      // intentionally avoids RIS so input modes such as bracketed paste survive.
       term.write('',function(){
         _hy=_historyRow(term.buffer.normal.viewportY);
         _restoringHistory=true;
         if(_ha>0)_following=false;
       });
-      // RIS and payload must parse in the same chunk. A paint of an empty
-      // reset buffer between writes can invalidate xterm 5's native scroll offset.
-      term.write('\\x18\\x1bc'+data,function(){
+      // CSI 3J clears scrollback, 2J clears the viewport, r resets the scroll
+      // region and H homes the cursor. All are parsed with the snapshot in one
+      // chunk; modes are left untouched for backlog-delayed mode changes.
+      var clearData='\\x1b[r\\x1b[3J\\x1b[2J\\x1b[H'+data;
+      term.write(clearData,function(){
         if(!_following)term.scrollToLine(Math.min(_historyRow(term.buffer.normal.baseY),_hy+_ha));
-        // xterm 5.5 resets the row height to zero until the next paint. Use
-        // the same synchronous refresh as resize before native scroll can run.
+        // xterm can retain a stale row height until the next paint. Use the
+        // same synchronous refresh as resize before native scroll runs.
         var viewport=term._core&&term._core.viewport;
         if(viewport)viewport.syncScrollArea(true);
         _restoringHistory=false;
