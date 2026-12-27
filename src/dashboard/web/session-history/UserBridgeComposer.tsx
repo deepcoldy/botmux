@@ -189,6 +189,305 @@ function isTimeoutOutcome(status: number, body: Record<string, any>): boolean {
     || body?.code === 'daemon_timeout';
 }
 
+export type SendOutcome =
+  | 'success'
+  | 'timeout'
+  | 'network_error'
+  | 'http_error'
+  | 'attachment_read_error';
+
+/**
+ * Only uncertain-delivery outcomes (timeout / network failure) may retain the
+ * pending `clientRequestId` for an idempotent retry. Deterministic failures
+ * (non-timeout HTTP errors, attachment read failures) and completed sends must
+ * clear it so the next attempt mints a fresh idempotency key.
+ */
+export function shouldRetainClientRequestId(outcome: SendOutcome): boolean {
+  return outcome === 'timeout' || outcome === 'network_error';
+}
+
+/** Validate user-supplied link URLs: only http(s) with a host or non-empty mailto. */
+export function isSafeLinkHref(href: string): boolean {
+  if (typeof href !== 'string') return false;
+  const trimmed = href.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (/^mailto:/i.test(trimmed)) {
+    return trimmed.slice('mailto:'.length).trim().length > 0;
+  }
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Validate avatar/media URLs: allow only http(s) or single-slash same-origin paths. */
+export function isSafeMediaUrl(url: string | undefined): boolean {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (trimmed.startsWith('/')) {
+    return !trimmed.startsWith('//') && !trimmed.startsWith('/\\');
+  }
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Truncate a string by Unicode code points rather than UTF-16 code units so
+ * astral characters (e.g. 4-byte emoji) are never split into lone surrogates
+ * and the length limit matches `Array.from(text).length` validation.
+ */
+export function truncateByCodePoints(value: string, maxCodePoints: number): string {
+  if (!Number.isFinite(maxCodePoints) || maxCodePoints <= 0) return '';
+  const limit = Math.floor(maxCodePoints);
+  if (value.length <= limit) return value;
+  let count = 0;
+  let offset = 0;
+  while (offset < value.length && count < limit) {
+    const codePoint = value.codePointAt(offset)!;
+    offset += codePoint > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return value.slice(0, offset);
+}
+
+/**
+ * Verify a cached Range is still connected to the live DOM and contained inside
+ * `root` before passing it to insertion helpers. Prevents silent drops or
+ * DOMExceptions after `replaceChildren()` or DOM detachment.
+ */
+export function resolveValidSavedRange(root: HTMLElement | null, saved: Range | null): Range | null {
+  if (!root || !saved) return null;
+  const ancestor = saved.commonAncestorContainer;
+  if (!ancestor || !ancestor.isConnected || !root.contains(ancestor)) return null;
+  if (saved.startContainer && (!saved.startContainer.isConnected || !root.contains(saved.startContainer))) {
+    return null;
+  }
+  if (saved.endContainer && (!saved.endContainer.isConnected || !root.contains(saved.endContainer))) {
+    return null;
+  }
+  return saved;
+}
+
+const ALLOWED_PASTE_TAGS = new Set([
+  'b', 'strong', 'i', 'em', 's', 'strike', 'del',
+  'code', 'pre', 'ul', 'ol', 'li', 'blockquote',
+  'p', 'div', 'br', 'a',
+]);
+
+const DROP_PASTE_SUBTREE_TAGS = new Set([
+  'script', 'style', 'iframe', 'frame', 'frameset', 'svg', 'math',
+  'img', 'picture', 'source', 'audio', 'video', 'canvas',
+  'object', 'embed', 'applet', 'form', 'input', 'button', 'select',
+  'textarea', 'link', 'meta', 'base', 'head', 'title', 'noscript', 'template',
+]);
+
+const PLAIN_BLOCK_TAGS = new Set([
+  'p', 'div', 'li', 'blockquote', 'pre',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr',
+]);
+
+const MAX_SANITIZE_DEPTH = 64;
+
+function parseInertHtmlBody(html: string, doc: Document): ParentNode | null {
+  const ParserCtor = doc.defaultView?.DOMParser
+    ?? (typeof globalThis.DOMParser === 'function' ? globalThis.DOMParser : undefined);
+  if (typeof ParserCtor === 'function') {
+    const parsed = new ParserCtor().parseFromString(html, 'text/html');
+    return parsed?.body ?? null;
+  }
+  if (typeof doc.implementation?.createHTMLDocument === 'function') {
+    const inert = doc.implementation.createHTMLDocument('');
+    if (inert?.body) {
+      inert.body.innerHTML = html;
+      return inert.body;
+    }
+  }
+  return null;
+}
+
+function collectSanitizedPlainText(node: Node, chunks: string[], depth: number): void {
+  if (depth > MAX_SANITIZE_DEPTH) return;
+  const textNodeType = node.TEXT_NODE ?? 3;
+  const elementNodeType = node.ELEMENT_NODE ?? 1;
+  if (node.nodeType === textNodeType) {
+    if (node.nodeValue) chunks.push(node.nodeValue);
+    return;
+  }
+  if (node.nodeType !== elementNodeType) return;
+  const element = node as Element;
+  const tag = element.tagName.toLowerCase();
+  if (DROP_PASTE_SUBTREE_TAGS.has(tag)) return;
+  if (tag === 'br') {
+    chunks.push('\n');
+    return;
+  }
+  const beforeLen = chunks.length;
+  for (const child of Array.from(element.childNodes)) {
+    collectSanitizedPlainText(child, chunks, depth + 1);
+  }
+  if (PLAIN_BLOCK_TAGS.has(tag) && chunks.length > beforeLen) {
+    const last = chunks[chunks.length - 1];
+    if (last && !last.endsWith('\n')) chunks.push('\n');
+  }
+}
+
+function appendSanitizedRichNode(
+  node: Node,
+  target: Node,
+  doc: Document,
+  depth: number,
+  insideLink: boolean,
+): void {
+  if (depth > MAX_SANITIZE_DEPTH) return;
+  const textNodeType = node.TEXT_NODE ?? 3;
+  const elementNodeType = node.ELEMENT_NODE ?? 1;
+  if (node.nodeType === textNodeType) {
+    if (node.nodeValue) target.appendChild(doc.createTextNode(node.nodeValue));
+    return;
+  }
+  if (node.nodeType !== elementNodeType) return;
+  const element = node as Element;
+  const tag = element.tagName.toLowerCase();
+  if (DROP_PASTE_SUBTREE_TAGS.has(tag)) return;
+
+  if (!ALLOWED_PASTE_TAGS.has(tag)) {
+    for (const child of Array.from(element.childNodes)) {
+      appendSanitizedRichNode(child, target, doc, depth + 1, insideLink);
+    }
+    return;
+  }
+
+  if (tag === 'br') {
+    target.appendChild(doc.createElement('br'));
+    return;
+  }
+
+  if (tag === 'pre') {
+    const preChunks: string[] = [];
+    for (const child of Array.from(element.childNodes)) {
+      collectSanitizedPlainText(child, preChunks, depth + 1);
+    }
+    const codeText = preChunks.join('');
+    const pre = doc.createElement('pre');
+    if (codeText) pre.appendChild(doc.createTextNode(codeText));
+    target.appendChild(pre);
+    return;
+  }
+
+  if (tag === 'a') {
+    const href = (element.getAttribute('href') ?? '').trim();
+    if (!insideLink && isSafeLinkHref(href)) {
+      const anchor = doc.createElement('a');
+      anchor.setAttribute('href', href);
+      anchor.setAttribute('rel', 'noopener noreferrer');
+      for (const child of Array.from(element.childNodes)) {
+        appendSanitizedRichNode(child, anchor, doc, depth + 1, true);
+      }
+      if (anchor.childNodes.length > 0) target.appendChild(anchor);
+      return;
+    }
+    // Invalid or nested link: downgrade to a safe plain text node while still
+    // stripping any dangerous descendant subtrees (script/img/svg/etc.).
+    const textChunks: string[] = [];
+    for (const child of Array.from(element.childNodes)) {
+      collectSanitizedPlainText(child, textChunks, depth + 1);
+    }
+    const fallbackText = textChunks.join('').replace(/\n+$/, '');
+    if (fallbackText) target.appendChild(doc.createTextNode(fallbackText));
+    return;
+  }
+
+  // Reconstruct allowed element from scratch with zero copied attributes:
+  // strips all `on*` event handlers, `style`, `class`, and `data-*` tokens
+  // (`data-mention-*`, `data-emoji-*`, `data-inline-id`).
+  const clean = doc.createElement(tag);
+  for (const child of Array.from(element.childNodes)) {
+    appendSanitizedRichNode(child, clean, doc, depth + 1, insideLink);
+  }
+  target.appendChild(clean);
+}
+
+/**
+ * Parse pasted HTML in an inert offscreen document and rebuild a clean
+ * DocumentFragment using a strict tag/attribute allowlist. Drops active/media
+ * elements (`script`, `style`, `iframe`, `svg`, `img`, `object`, `embed`, etc.),
+ * all event handlers (`on*`), and all `data-*` attributes so pasted markup can
+ * neither execute script nor spoof composer mention/emoji/inline-image tokens.
+ */
+export function sanitizePastedHtml(
+  html: string,
+  doc: Document,
+  allowRichText: boolean,
+): DocumentFragment {
+  const fragment = doc.createDocumentFragment();
+  if (!html) return fragment;
+  const body = parseInertHtmlBody(html, doc);
+  if (!body) return fragment;
+
+  if (!allowRichText) {
+    const chunks: string[] = [];
+    for (const child of Array.from(body.childNodes)) {
+      collectSanitizedPlainText(child, chunks, 0);
+    }
+    const plainText = chunks.join('').replace(/\n+$/, '');
+    if (plainText) fragment.appendChild(doc.createTextNode(plainText));
+    return fragment;
+  }
+
+  for (const child of Array.from(body.childNodes)) {
+    appendSanitizedRichNode(child, fragment, doc, 0, false);
+  }
+  return fragment;
+}
+
+function insertComposerFragment(
+  root: HTMLElement,
+  fragment: DocumentFragment,
+  suppliedRange?: Range | null,
+): void {
+  const doc = root.ownerDocument;
+  const selection = doc.getSelection?.();
+  let range = resolveValidSavedRange(root, suppliedRange ?? null);
+  if (!range && selection && selection.rangeCount > 0) {
+    range = resolveValidSavedRange(root, selection.getRangeAt(0));
+  }
+  if (!range) {
+    range = doc.createRange();
+    range.selectNodeContents(root);
+    range.collapse(false);
+  }
+  range.deleteContents();
+  const lastInserted = fragment.lastChild;
+  range.insertNode(fragment);
+  if (selection && lastInserted) {
+    const caret = doc.createRange();
+    const textNodeType = lastInserted.TEXT_NODE ?? 3;
+    if (lastInserted.nodeType === textNodeType) {
+      caret.setStart(lastInserted, lastInserted.nodeValue?.length ?? 0);
+    } else if (lastInserted.parentNode) {
+      const idx = Array.from(lastInserted.parentNode.childNodes).indexOf(lastInserted);
+      caret.setStart(lastInserted.parentNode, Math.max(0, idx + 1));
+    } else {
+      caret.selectNodeContents(root);
+    }
+    caret.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(caret);
+  }
+  if (doc.defaultView?.Event) {
+    root.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+  }
+}
+
 interface PendingBridgeAttachment {
   id: string;
   file: File;
@@ -325,6 +624,21 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
   const sendingRef = useRef(false);
   const sendEpochRef = useRef(0);
+  const draftGenerationRef = useRef(0);
+  const sendAbortRef = useRef<AbortController | null>(null);
+  const preferAssistantRef = useRef(Boolean(props.preferAssistant));
+  preferAssistantRef.current = Boolean(props.preferAssistant);
+  const assistantEnabledRef = useRef(assistantEnabled);
+  assistantEnabledRef.current = assistantEnabled;
+  const modeRef = useRef<ComposerMode>(mode);
+  modeRef.current = mode;
+  const userSelectedModeRef = useRef(false);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const replyToIdRef = useRef<string | undefined>(props.replyTo?.messageId);
+  replyToIdRef.current = props.replyTo?.messageId;
   const attachmentSeqRef = useRef(0);
   const attachmentsRef = useRef<PendingBridgeAttachment[]>([]);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -353,6 +667,16 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     timersRef.current.clear();
   }, []);
 
+  const abortInFlightSend = useCallback(() => {
+    sendEpochRef.current += 1;
+    draftGenerationRef.current += 1;
+    sendAbortRef.current?.abort();
+    sendAbortRef.current = null;
+    pendingRequestRef.current = null;
+    sendingRef.current = false;
+    setSending(false);
+  }, []);
+
   const clearAttachments = useCallback(() => {
     for (const attachment of attachmentsRef.current) {
       if (attachment.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
@@ -369,12 +693,22 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         URL.revokeObjectURL(attachment.previewUrl);
       }
     }
-    if (memberQueryTimerRef.current) clearTimeout(memberQueryTimerRef.current);
+    if (memberQueryTimerRef.current) {
+      clearTimeout(memberQueryTimerRef.current);
+      memberQueryTimerRef.current = null;
+    }
+    sendEpochRef.current += 1;
+    draftGenerationRef.current += 1;
+    sendAbortRef.current?.abort();
+    sendAbortRef.current = null;
+    pendingRequestRef.current = null;
+    sendingRef.current = false;
     memberRequestSeqRef.current += 1;
     memberRequestAbortRef.current?.abort();
     emojiRequestSeqRef.current += 1;
     emojiRequestAbortRef.current?.abort();
-  }, []);
+    clearRefreshTimers();
+  }, [clearRefreshTimers]);
 
   useEffect(() => {
     if (props.replyTo) {
@@ -384,14 +718,19 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [props.replyTo?.messageId]);
 
   useEffect(() => {
-    sendEpochRef.current += 1;
+    abortInFlightSend();
+    if (memberQueryTimerRef.current) {
+      clearTimeout(memberQueryTimerRef.current);
+      memberQueryTimerRef.current = null;
+    }
     memberRequestSeqRef.current += 1;
     memberRequestAbortRef.current?.abort();
     memberRequestAbortRef.current = null;
     emojiRequestSeqRef.current += 1;
     emojiRequestAbortRef.current?.abort();
     emojiRequestAbortRef.current = null;
-    pendingRequestRef.current = null;
+    savedRangeRef.current = null;
+    userSelectedModeRef.current = false;
     clearRefreshTimers();
     setStatus(null);
     setErrorText(null);
@@ -403,21 +742,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setExpanded(false);
     setFormatOpen(false);
     setActivePanel(null);
-    setMode(props.preferAssistant ? 'assistant' : 'bridge');
+    setMode(preferAssistantRef.current && assistantEnabledRef.current ? 'assistant' : 'bridge');
     setMentionQuery('');
     setMembers([]);
+    setSupportsMentionAll(false);
+    setMembersError(null);
+    setMembersLoading(false);
+    setMentionActiveIndex(0);
     setEmojiQuery('');
     setNativeEmojiLoaded(false);
     setNativeEmojiItems(null);
     setEmojiGroups([]);
+    setActiveEmojiGroup('all');
     setEmojiLoading(false);
     clearAttachments();
     assistantDraft.setText('');
     assistantDraft.setAttachments([]);
     assistantDraft.setAllowPublish(false);
     assistantDraft.setAttachmentError('');
-    setSending(false);
-    sendingRef.current = false;
     if (richEditorRef.current) richEditorRef.current.replaceChildren();
 
     if (!props.open || !props.sessionId) return;
@@ -463,10 +805,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     return () => {
       cancelled = true;
       sendEpochRef.current += 1;
+      draftGenerationRef.current += 1;
+      sendAbortRef.current?.abort();
+      sendAbortRef.current = null;
+      pendingRequestRef.current = null;
+      sendingRef.current = false;
       controller.abort();
       clearRefreshTimers();
     };
-  }, [props.open, props.sessionId, props.preferAssistant, platform, clearRefreshTimers, clearAttachments]);
+  }, [props.open, props.sessionId, platform, abortInFlightSend, clearRefreshTimers, clearAttachments]);
+
+  // Honor late-arriving `preferAssistant` only when the user has not explicitly
+  // chosen a mode or started composing a bridge draft, without clearing state.
+  useEffect(() => {
+    if (!props.preferAssistant || !assistantEnabled) return;
+    if (userSelectedModeRef.current) return;
+    if (textRef.current.trim() || attachmentsRef.current.length > 0 || titleRef.current.trim()) return;
+    setMode('assistant');
+  }, [props.preferAssistant, assistantEnabled]);
 
   const readyBridges = useMemo(
     () => (status?.bridges ?? []).filter(bridge => (
@@ -502,23 +858,42 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const limits = attachmentLimits(selectedBridge?.features);
 
   useEffect(() => {
+    abortInFlightSend();
+    clearRefreshTimers();
+    if (memberQueryTimerRef.current) {
+      clearTimeout(memberQueryTimerRef.current);
+      memberQueryTimerRef.current = null;
+    }
     memberRequestSeqRef.current += 1;
     memberRequestAbortRef.current?.abort();
     memberRequestAbortRef.current = null;
     emojiRequestSeqRef.current += 1;
     emojiRequestAbortRef.current?.abort();
     emojiRequestAbortRef.current = null;
+    savedRangeRef.current = null;
     clearAttachments();
     setAttachmentError(null);
+    setErrorText(null);
+    setTitle('');
+    setExpanded(false);
+    setFormatOpen(false);
     setActivePanel(null);
+    setMentionQuery('');
+    setMembers([]);
+    setSupportsMentionAll(false);
+    setMembersError(null);
+    setMembersLoading(false);
+    setMentionActiveIndex(0);
+    setEmojiQuery('');
     setNativeEmojiLoaded(false);
     setNativeEmojiItems(null);
     setEmojiGroups([]);
+    setActiveEmojiGroup('all');
     setEmojiLoading(false);
     setLegacyEmojis([]);
     if (richEditorRef.current) richEditorRef.current.replaceChildren();
     setText('');
-  }, [selectedBridge?.pluginId, clearAttachments]);
+  }, [selectedBridge?.pluginId, abortInFlightSend, clearRefreshTimers, clearAttachments]);
 
   // If the private-assistant mode becomes unavailable (e.g. the session closes
   // while the user is in that mode), return to the bridge editor so neither
@@ -575,12 +950,15 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const insertLegacyText = useCallback((value: string) => {
     const input = composerRef.current;
     if (!input) {
-      setText(current => current + value);
+      setText(current => truncateByCodePoints(current + value, MAX_COMPOSER_TEXT_LENGTH));
       return;
     }
     const start = input.selectionStart ?? input.value.length;
     const end = input.selectionEnd ?? start;
-    const next = `${input.value.slice(0, start)}${value}${input.value.slice(end)}`.slice(0, MAX_COMPOSER_TEXT_LENGTH);
+    const next = truncateByCodePoints(
+      `${input.value.slice(0, start)}${value}${input.value.slice(end)}`,
+      MAX_COMPOSER_TEXT_LENGTH,
+    );
     setText(next);
     requestAnimationFrame(() => {
       input.focus();
@@ -664,6 +1042,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [canFile, canImage, canInlineImages, limits.maxAttachments, limits.maxFileBytes, limits.maxImageBytes, syncRichEditor, tr]);
 
   const removeAttachment = useCallback((id: string): void => {
+    if (sendingRef.current) return;
     const current = attachmentsRef.current;
     const removed = current.find(attachment => attachment.id === id);
     if (removed?.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
@@ -766,8 +1145,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   ], [dashboardLocale, members, supportsMentionAll, tr]);
 
   const selectMention = useCallback((member: UserBridgeMember) => {
+    if (sendingRef.current) return;
     if (richEditorRef.current) {
-      insertMentionAtCursor(richEditorRef.current, member, savedRangeRef.current);
+      const range = resolveValidSavedRange(richEditorRef.current, savedRangeRef.current);
+      insertMentionAtCursor(richEditorRef.current, member, range);
       syncRichEditor();
     }
     setActivePanel(null);
@@ -775,13 +1156,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [syncRichEditor]);
 
   const mentionCurrentBot = useCallback(async () => {
+    if (sendingRef.current) return;
     const botName = sessionContext?.botName || 'Bot';
     if (!canMention) {
       setMentionBot(current => !current);
       return;
     }
+    const epoch = sendEpochRef.current;
+    const draftGeneration = draftGenerationRef.current;
     const candidates = await loadMembers(botName);
     if (candidates === null) return;
+    if (
+      sendEpochRef.current !== epoch
+      || draftGenerationRef.current !== draftGeneration
+      || sendingRef.current
+      || modeRef.current !== 'bridge'
+    ) {
+      return;
+    }
     const bot = candidates.find(member => member.kind === 'bot' && member.name === botName)
       ?? candidates.find(member => member.kind === 'bot');
     if (bot) selectMention(bot);
@@ -845,8 +1237,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [canNativeEmoji, loadNativeEmojis]);
 
   const selectEmoji = useCallback((emoji: EmojiPanelItem) => {
+    if (sendingRef.current) return;
     if (richEditorRef.current) {
-      insertEmojiAtCursor(richEditorRef.current, emoji, savedRangeRef.current);
+      const range = resolveValidSavedRange(richEditorRef.current, savedRangeRef.current);
+      insertEmojiAtCursor(richEditorRef.current, emoji, range);
       syncRichEditor();
     } else if (emoji.glyph) {
       insertLegacyText(emoji.glyph);
@@ -867,7 +1261,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [platform, selectedBridge?.pluginId]);
 
   const applyFormat = useCallback((format: ComposerFormat) => {
-    if (!richEditorRef.current) return;
+    if (!richEditorRef.current || sendingRef.current) return;
     if (format === 'link') {
       savedRangeRef.current = captureComposerSelection(richEditorRef.current);
       setLinkHref('');
@@ -879,12 +1273,24 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [syncRichEditor]);
 
   const submitLink = useCallback(() => {
-    if (!richEditorRef.current || !linkHref.trim()) return;
-    applyComposerFormat(richEditorRef.current, 'link', { href: linkHref, range: savedRangeRef.current });
+    if (!richEditorRef.current || sendingRef.current) return;
+    const trimmedHref = linkHref.trim();
+    if (!trimmedHref) return;
+    if (!isSafeLinkHref(trimmedHref)) {
+      setErrorText(
+        dashboardLocale === 'en'
+          ? 'Invalid link URL. Only http://, https://, or mailto: links are allowed.'
+          : '链接地址无效，仅支持 http://、https:// 或 mailto: 链接',
+      );
+      return;
+    }
+    const range = resolveValidSavedRange(richEditorRef.current, savedRangeRef.current);
+    setErrorText(null);
+    applyComposerFormat(richEditorRef.current, 'link', { href: trimmedHref, range });
     syncRichEditor();
     setActivePanel(null);
     setLinkHref('');
-  }, [linkHref, syncRichEditor]);
+  }, [dashboardLocale, linkHref, syncRichEditor]);
 
   const handleSend = useCallback(async () => {
     if (sendingRef.current || !selectedBridge) return;
@@ -898,6 +1304,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     }
 
     const epoch = sendEpochRef.current;
+    draftGenerationRef.current += 1;
     const replyToMessageId = props.replyTo?.messageId;
     const encodedInlineIds = new Set(documentValue.inlineImageIds);
     const outgoingForSignature = outgoingAttachments.map(attachment => (
@@ -957,6 +1364,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       clientRequestId,
     };
 
+    const sendController = new AbortController();
+    sendAbortRef.current?.abort();
+    sendAbortRef.current = sendController;
+
     try {
       let encodedAttachments: UserBridgeAttachment[];
       try {
@@ -971,10 +1382,15 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           ...(attachment.inlineId && encodedInlineIds.has(attachment.inlineId) ? { inlineId: attachment.inlineId } : {}),
         })));
       } catch {
-        if (sendEpochRef.current === epoch) setAttachmentError(tr('bridge.error.readAttachmentFailed'));
+        if (sendEpochRef.current === epoch) {
+          if (!shouldRetainClientRequestId('attachment_read_error')) {
+            pendingRequestRef.current = null;
+          }
+          setAttachmentError(tr('bridge.error.readAttachmentFailed'));
+        }
         return;
       }
-      if (sendEpochRef.current !== epoch) return;
+      if (sendEpochRef.current !== epoch || sendController.signal.aborted) return;
       const response = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/send-as-user`, {
         method: 'POST',
         headers: {
@@ -993,15 +1409,22 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           ...(outgoingMentions.length > 0 ? { mentions: outgoingMentions } : {}),
           ...(outgoingEmojis.length > 0 ? { emojis: outgoingEmojis } : {}),
         }),
+        signal: sendController.signal,
       });
-      if (sendEpochRef.current !== epoch) return;
+      if (sendEpochRef.current !== epoch || sendController.signal.aborted) return;
       const body = await response.json().catch(() => ({})) as Record<string, any>;
-      if (sendEpochRef.current !== epoch) return;
+      if (sendEpochRef.current !== epoch || sendController.signal.aborted) return;
       if (!response.ok || body?.ok !== true) {
         if (isTimeoutOutcome(response.status, body)) {
+          if (!shouldRetainClientRequestId('timeout')) {
+            pendingRequestRef.current = null;
+          }
           setErrorText(tr('bridge.error.unknownDelivery'));
           void onRefreshRef.current?.();
           return;
+        }
+        if (!shouldRetainClientRequestId('http_error')) {
+          pendingRequestRef.current = null;
         }
         const message = typeof body?.message === 'string' && body.message.trim()
           ? body.message.trim()
@@ -1014,7 +1437,11 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         return;
       }
 
-      pendingRequestRef.current = null;
+      if (!shouldRetainClientRequestId('success')) {
+        pendingRequestRef.current = null;
+      }
+      draftGenerationRef.current += 1;
+      savedRangeRef.current = null;
       setText('');
       setLegacyEmojis([]);
       setTitle('');
@@ -1022,7 +1449,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       setFormatOpen(false);
       if (richEditorRef.current) richEditorRef.current.replaceChildren();
       clearAttachments();
-      if (replyToMessageId) props.onReplyTargetChange?.(null);
+      if (replyToMessageId && replyToIdRef.current === replyToMessageId) {
+        props.onReplyTargetChange?.(null);
+      }
       const sentAt = typeof body.sentAt === 'number' && Number.isFinite(body.sentAt)
         ? body.sentAt
         : Date.now();
@@ -1035,6 +1464,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       const displayContent = effectiveMention && !hasCurrentBotPill
         ? `@${sessionContext?.botName || 'Bot'} ${outgoingContent}`
         : outgoingContent;
+      const safeAvatar = isSafeMediaUrl(selectedBridge.user?.avatarUrl)
+        ? selectedBridge.user!.avatarUrl!.trim()
+        : undefined;
       props.onMessageSent?.({
         messageId: typeof body.messageId === 'string' && body.messageId ? body.messageId : clientRequestId,
         ...(typeof body.openMessageId === 'string' && body.openMessageId ? { openMessageId: body.openMessageId } : {}),
@@ -1044,7 +1476,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           || selectedBridge.user?.name
           || selectedBridge.displayName
           || selectedBridge.pluginId,
-        ...(selectedBridge.user?.avatarUrl ? { senderAvatar: selectedBridge.user.avatarUrl } : {}),
+        ...(safeAvatar ? { senderAvatar: safeAvatar } : {}),
         msgType: 'text',
         content: displayContent,
         ...(replyToMessageId ? { parentId: replyToMessageId } : {}),
@@ -1054,11 +1486,17 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       });
       scheduleBoundedRefresh(epoch);
     } catch {
-      if (sendEpochRef.current === epoch) {
+      if (sendEpochRef.current === epoch && !sendController.signal.aborted) {
+        if (!shouldRetainClientRequestId('network_error')) {
+          pendingRequestRef.current = null;
+        }
         setErrorText(tr('bridge.error.unknownDelivery'));
         void onRefreshRef.current?.();
       }
     } finally {
+      if (sendAbortRef.current === sendController) {
+        sendAbortRef.current = null;
+      }
       if (sendEpochRef.current === epoch) {
         sendingRef.current = false;
         setSending(false);
@@ -1068,6 +1506,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     canMention,
     canNativeEmoji,
     canPostTitle,
+    canRichText,
     clearAttachments,
     expanded,
     mentionBot,
@@ -1096,6 +1535,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       if (richEditorRef.current) richEditorRef.current.focus();
       return;
     }
+    if (sendingRef.current) return;
     if (expanded) {
       event.preventDefault();
       event.stopPropagation();
@@ -1217,7 +1657,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         aria-selected={mode === 'bridge'}
         className={mode === 'bridge' ? 'is-active' : ''}
         data-testid="mode-bridge"
-        onClick={() => { setMode('bridge'); setActivePanel(null); }}
+        onClick={() => { userSelectedModeRef.current = true; setMode('bridge'); setActivePanel(null); }}
       ><ComposerIcon name="chat" size={14} />{tr('bridge.mode.feishu')}</button>
       <button
         type="button"
@@ -1225,7 +1665,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         aria-selected={mode === 'assistant'}
         className={mode === 'assistant' ? 'is-active' : ''}
         data-testid="mode-assistant"
-        onClick={() => { setMode('assistant'); setActivePanel(null); }}
+        onClick={() => { userSelectedModeRef.current = true; setMode('assistant'); setActivePanel(null); }}
       ><ComposerIcon name="assistant" size={14} />{tr('bridge.mode.assistant')}</button>
     </div>
   ) : null;
@@ -1394,7 +1834,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   }
                 }}
                 onPaste={event => {
-                  if (sending) return;
+                  if (sendingRef.current || sending) {
+                    event.preventDefault();
+                    return;
+                  }
                   const directFiles = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.toLowerCase().startsWith('image/'));
                   const files = directFiles.length > 0 ? directFiles : Array.from(event.clipboardData?.items ?? []).flatMap(item => {
                     if (item.kind !== 'file') return [];
@@ -1402,20 +1845,36 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                     return file && file.type.toLowerCase().startsWith('image/') ? [file] : [];
                   });
                   if (files.length > 0) {
+                    event.preventDefault();
                     if (canImage) {
-                      event.preventDefault();
                       addAttachments(files, 'image');
+                    } else {
+                      setAttachmentError(tr('bridge.error.imageUnsupported'));
                     }
                     return;
                   }
-                  // A bridge without richText cannot render markdown: force
-                  // plain-text paste so the editor never keeps formatting that
-                  // would serialize to an editorType the gateway rejects.
-                  if (!canRichText) {
-                    const plain = event.clipboardData?.getData('text/plain') ?? '';
-                    if (plain) {
-                      event.preventDefault();
-                      if (richEditorRef.current) insertComposerText(richEditorRef.current, plain);
+                  event.preventDefault();
+                  const editor = richEditorRef.current;
+                  if (!editor) return;
+                  const html = event.clipboardData?.getData('text/html') ?? '';
+                  const plain = event.clipboardData?.getData('text/plain') ?? '';
+                  if (canRichText && html) {
+                    const sanitized = sanitizePastedHtml(html, editor.ownerDocument, true);
+                    if (sanitized.childNodes.length > 0) {
+                      insertComposerFragment(editor, sanitized);
+                      syncRichEditor();
+                      return;
+                    }
+                  }
+                  if (plain) {
+                    insertComposerText(editor, plain);
+                    syncRichEditor();
+                    return;
+                  }
+                  if (!canRichText && html) {
+                    const sanitizedPlain = sanitizePastedHtml(html, editor.ownerDocument, false);
+                    if (sanitizedPlain.childNodes.length > 0) {
+                      insertComposerFragment(editor, sanitizedPlain);
                       syncRichEditor();
                     }
                   }
@@ -1473,7 +1932,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   </select>
                 ) : (
                   <span className="ub-identity-token" data-testid="user-bridge-identity" title={`${placeholder}`}>
-                    {activeBridge.user?.avatarUrl ? <img className="user-bridge-avatar" src={activeBridge.user.avatarUrl} alt="" referrerPolicy="no-referrer" /> : null}
+                    {isSafeMediaUrl(activeBridge.user?.avatarUrl) ? (
+                      <img className="user-bridge-avatar" src={activeBridge.user!.avatarUrl!.trim()} alt="" referrerPolicy="no-referrer" />
+                    ) : null}
                     <span>{identityName}</span>
                   </span>
                 )}
