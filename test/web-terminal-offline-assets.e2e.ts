@@ -110,6 +110,250 @@ setInterval(() => {}, 1_000);
     if (root) rmSync(root, { recursive: true, force: true });
   });
 
+  it.each(['burst', 'during reset', 'alternate', 'replay', 'new scroll', 'native scroll', 'native scroll to top'] as const)('preserves numbered history across %s', async scenario => {
+    const page = await browser!.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+
+    const result = await page.evaluate(async scenario => {
+      const { term, ws_ } = window as unknown as { term: import('@xterm/xterm').Terminal; ws_: WebSocket };
+      const send = (data: string) => ws_.onmessage!(new MessageEvent('message', { data }));
+      const lines = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => prefix + i).join('\r\n');
+      const replace = (prefix: string, count: number) => send('\x1b]1989;history;0\x07' + lines(prefix, count));
+      const flush = async () => {
+        await new Promise<void>(resolve => term.write('', resolve));
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      };
+      const wheel = () => document.getElementById('terminal')!.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
+      // Pin the row count so the browser's initial resize cannot change the assertions.
+      send('\x1b]1989;follower;80;10\x07');
+      const replay = scenario === 'replay';
+      replace('A', replay ? 2000 : 100);
+      await flush();
+      wheel();
+      term.scrollToLine(replay ? 1850 : 25);
+      await flush();
+      if (scenario === 'burst') {
+        replace('B', 100);
+        replace('C', 100);
+      } else if (scenario === 'during reset') {
+        // Inject a gesture inside the parser after reset, before the first real row.
+        let empty = false;
+        term.parser.registerOscHandler(1988, () => {
+          empty = term.buffer.active.baseY === 0;
+          wheel();
+          term.scrollLines(-3);
+          return true;
+        });
+        send('\x1b]1989;history;0\x07\x1b]1988;probe\x07' + lines('B', 110));
+        await flush();
+        if (!empty) throw new Error('gesture missed the empty buffer');
+      } else if (scenario === 'native scroll' || scenario === 'native scroll to top') {
+        const viewport = document.querySelector<HTMLElement>('.xterm-viewport')!;
+        const target = scenario === 'native scroll' ? 22 : 0;
+        const rowHeight = viewport.scrollTop / 25;
+        replace('B', 100);
+        // In the same write drain, before xterm's scheduled geometry refresh.
+        const row = await new Promise<number>(resolve => term.write('', () => {
+          wheel();
+          viewport.scrollTop = target * rowHeight;
+          viewport.dispatchEvent(new Event('scroll'));
+          resolve(term.buffer.active.viewportY);
+        }));
+        if (row !== target) throw new Error('native scroll landed on ' + row + ', expected ' + target);
+        replace('C', 110);
+        send('\r\nlive');
+      } else if (scenario === 'new scroll') {
+        replace('B', 110);
+        wheel();
+        term.scrollLines(-3);
+      } else if (scenario === 'alternate') {
+        send('\x1b[?1049h');
+        await flush();
+        send('\x1b]1989;history;0\x07\x1b[?1049h\x1b[H\x1b[2Jredraw');
+        await flush();
+        wheel();
+        await flush();
+        send('\x1b[?1049l');
+      } else {
+        for (let i = 0; i < 26; i++) {
+          replace('A', 2000);
+          if (i % 2) await flush();
+        }
+        send('\r\nlive');
+      }
+      await flush();
+      const b = term.buffer.active;
+      return [b.baseY, b.viewportY, b.getLine(b.viewportY)?.translateToString(true), b.getLine(b.length - 1)?.translateToString(true)];
+    }, scenario);
+    await page.close();
+    expect(result).toEqual({
+      burst: [90, 25, 'C25', 'C99'],
+      'during reset': [100, 25, 'B25', 'B109'],
+      'native scroll': [101, 22, 'C22', 'live'],
+      'native scroll to top': [101, 0, 'C0', 'live'],
+      'new scroll': [100, 22, 'B22', 'B109'],
+      alternate: [90, 25, 'A25', 'A99'],
+      replay: [1991, 1850, 'A1850', 'live'],
+    }[scenario]);
+  }, 30_000);
+
+  it('keeps real xterm history readable and resumes following after a wheel round trip', async () => {
+    const page = await browser!.newPage({ viewport: { width: 640, height: 360 } });
+    // Control the timing of snapshot replacements while using the shipped xterm and DOM.
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class { close() {} } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const send = (data: string) => page.evaluate(data => {
+      const { ws_ } = window as unknown as { ws_: WebSocket };
+      ws_.onmessage!(new MessageEvent('message', { data }));
+    }, data);
+    const frame = (count: number) => '\x1b]1989;history;0\x07' + 'line\r\n'.repeat(count);
+    const viewport = page.locator('.xterm-viewport');
+    const gap = () => viewport.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    await send(frame(150));
+    const height = () => viewport.evaluate(el => el.scrollHeight);
+    await expect.poll(height).toBeGreaterThan(1000);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await page.mouse.move(240, 150);
+    await page.mouse.wheel(0, -160);
+    await expect.poll(gap).toBeGreaterThan(50);
+    const before = await height();
+    await send(frame(200));
+    await expect.poll(height).toBeGreaterThan(before);
+    await expect.poll(gap).toBeGreaterThan(50);
+    await page.mouse.wheel(0, 5000);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    const after = await height();
+    await send(frame(250));
+    await expect.poll(height).toBeGreaterThan(after);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await page.close();
+  }, 30_000);
+
+  it('keeps mobile touch history across reconnects and follows again after returning to the bottom', async () => {
+    const page = await browser!.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'WebSocket', { value: class {
+        readyState = 1;
+        onopen!: () => void;
+        onmessage!: (e: MessageEvent) => void;
+        constructor() {
+          setTimeout(() => {
+            this.onopen();
+            this.onmessage(new MessageEvent('message', { data: '{"botmux":"terminal.write","write":true}' }));
+            const seed = Array.from({ length: 160 }, (_, i) => 'line' + i).join('\r\n');
+            this.onmessage(new MessageEvent('message', { data: '\x1b]1989;history;0\x07' + seed }));
+          }, 0);
+        }
+        send() {}
+        close() {}
+      } });
+    });
+    await page.goto(`http://127.0.0.1:${ready.port}/?token=${encodeURIComponent(ready.token)}`, { waitUntil: 'domcontentloaded' });
+    const viewport = page.locator('.xterm-viewport');
+    const height = () => viewport.evaluate(el => el.scrollHeight);
+    const gap = () => viewport.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    const reconnect = async (drift = false) => {
+      await page.evaluate(drift => {
+        const { ws_, term } = window as unknown as { ws_: WebSocket; term: { scrollLines(n: number): void } };
+        if (drift) term.scrollLines(-2);
+        ws_.onclose!(new CloseEvent('close', { code: 1006 }));
+      }, drift);
+      await page.waitForFunction(() => document.getElementById('status')?.textContent === 'connected', undefined, { timeout: 5000 });
+      await page.evaluate(() => new Promise<void>(resolve => {
+        const { term } = window as unknown as { term: import('@xterm/xterm').Terminal };
+        term.write('', () => requestAnimationFrame(() => resolve()));
+      }));
+      expect(await page.evaluate(() => {
+        const { term } = window as unknown as { term: import('@xterm/xterm').Terminal };
+        return term.buffer.active.length;
+      })).toBe(160);
+    };
+    const cdp = await page.context().newCDPSession(page);
+    const swipe = async (start: number, end: number) => {
+      for (const type of ['touchStart', 'touchMove', 'touchEnd'] as const) {
+        const y = type === 'touchStart' ? start : end;
+        await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: 120, y }] });
+      }
+    };
+    await expect.poll(height).toBeGreaterThan(1000);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await page.touchscreen.tap(120, 200);
+    await reconnect(true);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await swipe(200, 380);
+    await expect.poll(gap).toBeGreaterThan(80);
+    const top = () => page.evaluate(() => {
+      const { term } = window as unknown as { term: import('@xterm/xterm').Terminal };
+      const b = term.buffer.active;
+      return b.getLine(b.viewportY)?.translateToString(true);
+    });
+    const anchor = await top();
+    await reconnect();
+    expect(await top()).toBe(anchor);
+    for (let i = 0; i < 12 && await gap() > 1; i++) await swipe(630, 80);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await reconnect(true);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+
+    // An inset can change through visual viewport panning alone. Pinch zoom
+    // must not be interpreted as a keyboard covering more of the terminal.
+    const viewportEvent = (type: string, height: number, offsetTop = 0, scale = 1) =>
+      page.evaluate(({ type, height, offsetTop, scale }) => {
+        const vv = window.visualViewport!;
+        for (const [key, value] of Object.entries({ height, offsetTop, scale })) {
+          Object.defineProperty(vv, key, { configurable: true, value });
+        }
+        vv.dispatchEvent(new Event(type));
+      }, { type, height, offsetTop, scale });
+    const inset = () => page.evaluate(() => document.documentElement.style.getPropertyValue('--keyboard-inset'));
+    const rows = () => page.evaluate(() => (window as unknown as { term: { rows: number } }).term.rows);
+    const full = await rows();
+    await viewportEvent('resize', 544);
+    await expect.poll(rows).toBeLessThan(full);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await viewportEvent('scroll', 544, 50);
+    await expect.poll(inset).toBe('250px');
+    await viewportEvent('resize', 310, 0, 2);
+    await page.waitForTimeout(200);
+    expect(await inset()).toBe('250px');
+    await viewportEvent('resize', 422, 0, 2);
+    await expect.poll(inset).toBe('0px');
+    await viewportEvent('resize', 844);
+    await expect.poll(rows).toBe(full);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await page.locator('#mobile-input').fill('one\ntwo\nthree\nfour');
+    await expect.poll(rows).toBeLessThan(full);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+
+    const hostGap = () => page.locator('#terminal').evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    const control = (mode: string) => page.evaluate(mode => {
+      const { ws_ } = window as unknown as { ws_: WebSocket };
+      ws_.onmessage!(new MessageEvent('message', { data: '\x1b]1989;' + mode + '\x07' }));
+    }, mode);
+    const pin = () => control('follower;160;120');
+    await pin();
+    await expect.poll(() => page.locator('#terminal').evaluate(el => el.scrollTop)).toBeGreaterThan(100);
+    await swipe(200, 300);
+    await expect.poll(hostGap).toBeGreaterThan(50);
+    await pin();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+    expect(await hostGap()).toBeGreaterThan(50);
+    await swipe(380, 120);
+    await expect.poll(hostGap).toBeLessThanOrEqual(1);
+    await control('scaled;180;140');
+    expect(await rows()).toBe(140);
+    await expect.poll(hostGap).toBeLessThanOrEqual(1);
+    await control('owner');
+    await expect.poll(rows).toBeLessThan(140);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await page.close();
+  }, 30_000);
+
   it.each([
     ['只读链接', () => `/?viewToken=${encodeURIComponent(ready.viewToken ?? '')}`],
     ['操作链接', () => `/?token=${encodeURIComponent(ready.token)}`],

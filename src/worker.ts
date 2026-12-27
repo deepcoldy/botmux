@@ -63791,7 +63791,13 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
             ? scrollback
             : chooseWebTerminalSeed({
               canCapture: isPipeMode && isObserveBackend(backend),
-              capture: () => (backend as ObserveBackend).captureCurrentScreen(),
+              capture: () => {
+                const frame = (backend as ObserveBackend).captureCurrentScreen();
+                // tmux pipe captures include the entire normal history. Alternate
+                // screen captures must leave the reader's normal buffer intact.
+                return backend instanceof TmuxPipeBackend && frame && !frame.startsWith('\x1b[?1049h')
+                  ? `\x1b]1989;history;0\x07${frame}` : frame;
+              },
               scrollback,
               onError: log,
             });
@@ -63963,6 +63969,8 @@ body{display:flex;flex-direction:column;height:100vh;height:100dvh}
 #toolbar.idle{opacity:.82}
 @media(prefers-reduced-motion:reduce){#toolbar,#toolbar.collapsed{transition:opacity .12s linear}}
 #terminal{flex:1;min-width:0;min-height:0;width:100%;height:100%}
+/* xterm recycles rows and owns the scroll position across reflow. */
+#terminal,#terminal .xterm-viewport{overflow-anchor:none}
 #terminal .xterm{height:100%}
 /* Fixed remote grids need canvas scrolling in addition to xterm history.
    Reserve the same 15px scrollbar allowance as FitAddon beside the last column. */
@@ -64577,46 +64585,77 @@ window.addEventListener('message',function(_ev){
     // and re-fit their font instead, since the line height changes the grid height.
     if(!fixedSize)fit.fit();
     else _wbApplyAutoFontSize();
+    _settleBottom();
   }catch(_e){}
 });
-// xterm parses writes asynchronously.  On a brand-new page the first tmux /
-// zellij frame (or relay history seed) can therefore finish after the browser
-// has initialised the viewport scrollbar, leaving that viewport at scrollTop=0
-// even though the buffer already contains newer rows.  Follow only the initial
-// write burst and explicitly settle at the bottom.  Any deliberate user scroll
-// cancels this so loading a busy session never fights the reader.
-var _initialFollow=true,_initialFollowT=0;
-function _cancelInitialFollow(){
-  if(!_initialFollow)return;
-  _initialFollow=false;clearTimeout(_initialFollowT);
+// Keep reader intent across writes, grid changes and reconnects. A reflow or
+// reset can move either scrollbar without a gesture, even by a whole screen.
+var _followHost=document.getElementById('terminal');
+var _viewport=term.element.querySelector('.xterm-viewport');
+var _following=true,_gridFollowing=true,_followFrame=0,_dragging=false,_restoringHistory=false;
+function _historyRow(value){
+  return Number.isSafeInteger(value)&&value>=0?value:0;
 }
-function _settleInitialBottom(){
-  if(!_initialFollow)return;
-  try{term.scrollToBottom();_followFixedGridBottom()}catch(_e){}
-  clearTimeout(_initialFollowT);
-  _initialFollowT=setTimeout(function(){
-    if(!_initialFollow)return;
-    try{term.scrollToBottom();_followFixedGridBottom()}catch(_e){}
-    _initialFollow=false;
-  },500);
+// A hidden terminal may have no measurable cell even after syncScrollArea.
+function _invalidRowHeight(){
+  var viewport=term._core&&term._core.viewport;
+  return viewport&&!(Number.isFinite(viewport._currentRowHeight)&&viewport._currentRowHeight>0);
 }
-var _initialViewport=term.element&&term.element.querySelector('.xterm-viewport');
-var _initialTerminalRoot=document.getElementById('terminal');
-if(_initialTerminalRoot){
-  // Listen above xterm's own root: its wheel handler can stop propagation at
-  // the target, while this ancestor still sees capture-phase user intent.
-  _initialTerminalRoot.addEventListener('wheel',_cancelInitialFollow,{capture:true,passive:true});
-  _initialTerminalRoot.addEventListener('touchstart',_cancelInitialFollow,{capture:true,passive:true});
+_followHost.addEventListener('scroll',function(e){
+  if(e.target===_viewport&&_invalidRowHeight())e.stopImmediatePropagation();
+},true);
+function _atEnd(el){
+  return !el||el.scrollHeight-el.clientHeight-el.scrollTop<=1;
 }
-if(_initialViewport){
-  _initialViewport.addEventListener('pointerdown',function(e){
-    // A pointer press on the native scrollbar targets the viewport itself;
-    // presses on terminal cells target the screen/canvas and keep following.
-    if(e.target===_initialViewport)_cancelInitialFollow();
-  },{capture:true});
+function _settleBottom(){
+  if(_followFrame)return;
+  _followFrame=requestAnimationFrame(function(){
+    _followFrame=0;
+    if(_restoringHistory)return;
+    if(_following&&term.buffer.active.type!=='alternate'){
+      term.scrollToBottom();
+      // xterm 5 can already report baseY while its native viewport still lags.
+      if(!_atEnd(_viewport))_viewport.scrollTop=_viewport.scrollHeight;
+    }
+    if(_gridFollowing)_followFixedGridBottom();
+  });
 }
+// A remote TUI consumes alternate-screen gestures. Only the outer fixed
+// canvas can scroll locally there, so leave normal history intent alone.
+function _readerScroll(){
+  if(_restoringHistory||_invalidRowHeight())return;
+  var normal=term.buffer.active.type!=='alternate';
+  if(normal)_following=false;
+  _gridFollowing=false;
+  requestAnimationFrame(function(){
+    if(_dragging||_restoringHistory)return;
+    _gridFollowing=!fixedSize||_atEnd(_followHost);
+    var b=term.buffer.active;
+    if(normal&&b.type!=='alternate'&&b.viewportY===b.baseY&&_atEnd(_viewport))_following=true;
+  });
+}
+_followHost.addEventListener('wheel',function(e){
+  if(!e.ctrlKey&&e.deltaY)_readerScroll();
+},{capture:true,passive:true});
+_followHost.addEventListener('touchmove',function(e){
+  // The fixed-grid handler below updates this anchor after capture.
+  if(!_fixedTouch||e.touches.length!==1)return;
+  var t=e.touches[0],dy=t.clientY-_fixedTouch.y;
+  if(dy&&Math.abs(dy)>=Math.abs(t.clientX-_fixedTouch.x))_readerScroll();
+},{capture:true,passive:true});
+_followHost.addEventListener('pointerdown',function(e){
+  if(e.pointerType!=='touch'&&(e.target===_viewport||e.target===_followHost)){
+    _dragging=true;_readerScroll();
+  }
+},{capture:true});
+function _endReaderDrag(){
+  if(_dragging){_dragging=false;_readerScroll();}
+}
+window.addEventListener('pointerup',_endReaderDrag,true);
+window.addEventListener('pointercancel',_endReaderDrag,true);
+window.addEventListener('blur',_endReaderDrag);
 window.addEventListener('keydown',function(e){
-  if(e.key==='PageUp'||e.key==='PageDown'||e.key==='Home'||e.key==='End')_cancelInitialFollow();
+  if(e.key==='PageUp'||e.key==='PageDown'||e.key==='Home'||e.key==='End')_readerScroll();
 },{capture:true});
 // ── OSC 52 clipboard ──
 // 剪贴板与轻提示（终端的 OSC 52 请求和触屏复制面板共用）。两条路都试：execCommand 在 http 页面和各家内嵌 WebView 里最通用，但 iOS 要求临时输入框只读（不弹
@@ -64941,6 +64980,7 @@ function onViewportResize(){
     try{_wbApplyAutoFontSize()}catch(e){}
     if(!fixedSize){try{fit.fit()}catch(e){}}
     sendResize();
+    _settleBottom();
   },250);
 }
 window.addEventListener('resize',onViewportResize);
@@ -64984,7 +65024,7 @@ if(typeof ResizeObserver!=='undefined'){
   // (status-line update bleeds into the line below). Always re-assert size.
   // 连接建立 = 启动期结束：摘掉启动专用 error 监听，之后页面（ResizeObserver 等）
   // 的良性报错不许再把健康状态刷红；状态词由这里唯一写成 connected。
-  ws.onopen=function(){clearTimeout(openTimer);window.removeEventListener('error',_wbBootstrapError,true);el.textContent='connected';el.className='ok';_lastC=_lastR=0;sendResize();_wbConnectionStatus()};
+  ws.onopen=function(){clearTimeout(openTimer);window.removeEventListener('error',_wbBootstrapError,true);el.textContent='connected';el.className='ok';_lastC=_lastR=0;sendResize();_settleBottom();_wbConnectionStatus()};
   ws.onmessage=function(e){
     // 带外控制帧只可能是**本连接的第一帧**，而且必须整帧精确匹配（见页面顶部
     // _wbDecodeWriteFrame 那段注释）。首帧一旦消费掉，这条连接上之后的每一个字节
@@ -65002,13 +65042,31 @@ if(typeof ResizeObserver!=='undefined'){
     // rows were prepended; otherwise preserve their current position/follow.
     var _hh=data.match(/^\x1b\]1989;history;([0-9]+)\x07/);
     if(_hh){
-      var _ha=+_hh[1],_hb=term.buffer.active,_hy=_hb.viewportY,_hBottom=_hy===_hb.baseY;
-      data=data.slice(_hh[0].length);_cancelInitialFollow();term.reset();term.clear();
-      data='\\x1b[2J\\x1b[H'+data;
-      term.write(data,function(){
-        if(_ha>0)term.scrollToLine(_hy+_ha);
-        else if(_hBottom)term.scrollToBottom();
-        else term.scrollToLine(_hy);
+      var _ha=_historyRow(+_hh[1]),_hy;
+      data=data.slice(_hh[0].length);
+      // A tmux external resize can also rebase a live alternate screen.
+      // Its capture already clears that screen. Reset would erase normal history.
+      if(data.startsWith('\\x1b[?1049h')){
+        term.write(data,_settleBottom);
+        return;
+      }
+      // Queue the anchor read and reset behind all earlier writes. A gesture
+      // before this barrier sees real rows, one during reset sees no history.
+      term.write('',function(){
+        _hy=_historyRow(term.buffer.normal.viewportY);
+        _restoringHistory=true;
+        if(_ha>0)_following=false;
+      });
+      // RIS and payload must parse in the same chunk. A paint of an empty
+      // reset buffer between writes can invalidate xterm 5's native scroll offset.
+      term.write('\\x18\\x1bc'+data,function(){
+        if(!_following)term.scrollToLine(Math.min(_historyRow(term.buffer.normal.baseY),_hy+_ha));
+        // xterm 5.5 resets the row height to zero until the next paint. Use
+        // the same synchronous refresh as resize before native scroll can run.
+        var viewport=term._core&&term._core.viewport;
+        if(viewport)viewport.syncScrollArea(true);
+        _restoringHistory=false;
+        _settleBottom();
       });
       return;
     }
@@ -65048,11 +65106,12 @@ if(typeof ResizeObserver!=='undefined'){
     // botmux OSC 1989: 移动端输入模式呈现同步（buffer 缓冲 / live 实时）。
     // 纯显示/交互态控制帧，不改变服务端权限门禁。使用服务端共享正则编译实例。
     var _mim=data.match(_wbMimRegex);
-    if(_mim){data=data.replace(_mim[0],'');if(_wbSetMobileInputMode){try{_wbSetMobileInputMode(_mim[1]);}catch(ex){}}if(!data)return;}
+    if(_mim){data=data.replace(_mim[0],'');if(_wbSetMobileInputMode){try{_wbSetMobileInputMode(_mim[1]);}catch(ex){}}}
     // Intercept OSC 52 clipboard sequence from tmux (set-clipboard on)
     var m=data.match(/\\x1b\\]52;[^;]*;([A-Za-z0-9+/=]+)(?:\\x07|\\x1b\\\\)/);
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));if(_clipBuf)_wbCopyFromTerminal(_clipBuf)}catch(ex){}}
-    term.write(data,_settleInitialBottom);
+    if(data)term.write(data,_settleBottom);
+    else if(_hf||_ho||_sf||_fs)_settleBottom();
   };
   ws.onclose=function(ev){
     ws_=null;el.textContent='disconnected';el.className='err';_wbHideBytes();
@@ -65838,12 +65897,26 @@ if(isTouch&&hasToken){(function(){
   document.getElementById('terminal').addEventListener('click',function(){hideKeyboard();},{passive:true});
   // keep the bar above the software keyboard using visualViewport when available
   if(window.visualViewport){
-    var vkT=0;
-    window.visualViewport.addEventListener('resize',function(){clearTimeout(vkT);vkT=setTimeout(function(){
-      var vv=window.visualViewport;var inset=Math.max(0,window.innerHeight-vv.height-vv.offsetTop);
-      document.documentElement.style.setProperty('--keyboard-inset',inset+'px');
-      noteKeyboardInset(inset);
-      onViewportResize();_wbSheetTypingSync();},120);});
+    var vkT=0,lastInset=-1;
+    function syncKeyboardInset(){
+      clearTimeout(vkT);
+      vkT=setTimeout(function(){
+        var vv=window.visualViewport;
+        // Pinch zoom also shrinks the visual viewport. Keep the last keyboard
+        // inset until normal scale returns or the full height is visible again.
+        var zoomed=vv.scale&&Math.abs(vv.scale-1)>0.01;
+        if(zoomed&&vv.height*vv.scale<window.innerHeight-1)return;
+        var inset=zoomed?0:Math.max(0,Math.round(window.innerHeight-vv.height-vv.offsetTop));
+        if(inset===lastInset)return;
+        lastInset=inset;
+        document.documentElement.style.setProperty('--keyboard-inset',inset+'px');
+        noteKeyboardInset(inset);
+        onViewportResize();_wbSheetTypingSync();
+      },120);
+    }
+    window.visualViewport.addEventListener('resize',syncKeyboardInset);
+    window.visualViewport.addEventListener('scroll',syncKeyboardInset);
+    syncKeyboardInset();
   }
 })();}
 
