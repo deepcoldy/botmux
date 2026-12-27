@@ -4,6 +4,7 @@
  * symlink-farm + clonefile + confinement behaviour is covered on a Mac by
  * scripts/scratch-sandbox-darwin-probe.mjs.
  */
+import { spawnSync } from 'node:child_process';
 import {
   cpSync,
   lstatSync,
@@ -31,6 +32,7 @@ import {
   isMacConfigRootSelfReferential,
   isMacPathWithin,
   macLarkKeystoreDenies,
+  normalizeMacSeatbeltPath,
   planMacAtomcodeConfigRoot,
   planMacQoderConfigRoot,
   remapMacScratchCliArgs,
@@ -1327,5 +1329,314 @@ describe('macOS scratch AtomCode config root (PR-2C: custom/symlinked ATOMCODE_H
     expect(isMacConfigRootSelfReferential('/Users/u/.atomcode', `${sessionRoot}/clone/home/.atomcode`, sessionRoot)).toBe(false);
     expect(isMacConfigRootSelfReferential('/Users/u/my-atomcode', cloneRoot, sessionRoot)).toBe(false);
     expect(isMacConfigRootSelfReferential('/opt/atomcode', cloneRoot, sessionRoot)).toBe(false);
+  });
+});
+
+/** Minimal last-match-wins Seatbelt rule evaluator for file-read* / file-write*
+ *  rules emitted by buildMacScratchProfile. Allows pure cross-platform behavior
+ *  verification of effective access without depending on rule-text heuristics. */
+function evalSeatbeltFileAccess(
+  lines: readonly string[],
+  targetPath: string,
+  op: 'file-read*' | 'file-write*',
+): 'allow' | 'deny' {
+  const target = normalizeMacSeatbeltPath(targetPath);
+  if (!target) throw new Error(`invalid target path: ${targetPath}`);
+  let verdict: 'allow' | 'deny' = 'allow';
+  for (const line of lines) {
+    if (line === '(allow default)') {
+      verdict = 'allow';
+      continue;
+    }
+    if (line === `(deny ${op})`) {
+      verdict = 'deny';
+      continue;
+    }
+    if (line === `(allow ${op})`) {
+      verdict = 'allow';
+      continue;
+    }
+    const m = line.match(/^\((allow|deny) (file-read\*|file-write\*) \((subpath|literal) "((?:\\.|[^"\\])*)"\)\)$/);
+    if (!m || m[2] !== op) continue;
+    const action = m[1] as 'allow' | 'deny';
+    const matchKind = m[3] as 'subpath' | 'literal';
+    const rulePath = m[4]!.replace(/\\(["\\])/g, '$1');
+    const matched = matchKind === 'literal'
+      ? target === rulePath
+      : (target === rulePath || (rulePath === '/' ? target.startsWith('/') : target.startsWith(`${rulePath}/`)));
+    if (matched) verdict = action;
+  }
+  return verdict;
+}
+
+describe('buildMacScratchProfile — Seatbelt path normalization & nested deny precedence over carves', () => {
+  it('normalizeMacSeatbeltPath collapses duplicate slashes, resolves dot segments, strips trailing slashes, and preserves root', () => {
+    expect(normalizeMacSeatbeltPath('/')).toBe('/');
+    expect(normalizeMacSeatbeltPath('///')).toBe('/');
+    expect(normalizeMacSeatbeltPath('/.')).toBe('/');
+    expect(normalizeMacSeatbeltPath('/Users/bob/')).toBe('/Users/bob');
+    expect(normalizeMacSeatbeltPath('/Users//bob///sub/./')).toBe('/Users/bob/sub');
+    expect(normalizeMacSeatbeltPath('/Users/bob/a/../secret/')).toBe('/Users/bob/secret');
+    expect(normalizeMacSeatbeltPath('/h/a"b')).toBe('/h/a"b');
+    expect(normalizeMacSeatbeltPath('/h/c\\d')).toBe('/h/c\\d');
+    expect(normalizeMacSeatbeltPath('')).toBeNull();
+    expect(normalizeMacSeatbeltPath('relative/path')).toBeNull();
+    expect(normalizeMacSeatbeltPath('/Users/bob\0evil')).toBeNull();
+  });
+
+  it('normalizes trailing slashes, duplicate slashes, and dot segments before coveredByHardDeny, isNestedInCarve, and S-expression emission', () => {
+    const lines = buildMacScratchProfile({
+      net: true,
+      authorityRootDenies: ['/Users/bob//.botmux/'],
+      writable: ['/Users/bob/.botmux/data//sandboxes/s1/clone/home/'],
+      fileDenyPaths: [
+        '/Users/bob/.botmux/pi-skills/blocked/',
+        '/Users/bob/.botmux/pi-skills/allowed//private/.',
+      ],
+      denyPrecedenceCarvePaths: [
+        '/Users/bob/.botmux/pi-skills/blocked',
+        '/Users/bob/.botmux/pi-skills/blocked/sub/',
+        '/Users/bob/.botmux/pi-skills/allowed///',
+      ],
+      mcpSocket: '/Users/bob/.botmux//data/./mcp.sock',
+    });
+    const profile = join(lines);
+
+    // Every emitted path is normalized (no duplicate slashes, no non-root trailing slash).
+    expect(profile).not.toContain('//');
+    expect(profile).not.toContain('/")');
+    expect(profile).toContain('(allow file-read* (literal "/Users/bob/.botmux/data/mcp.sock"))');
+    expect(profile).toContain('(allow file-read-metadata (literal "/Users/bob/.botmux"))');
+
+    // Trailing slash on fileDenyPaths must NOT let an equal or child denyPrecedenceCarvePath slip through.
+    expect(profile).not.toContain('(allow file-read* (subpath "/Users/bob/.botmux/pi-skills/blocked"))');
+    expect(profile).not.toContain('(allow file-read* (subpath "/Users/bob/.botmux/pi-skills/blocked/sub"))');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/.botmux/pi-skills/blocked/index.js', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/.botmux/pi-skills/blocked/sub/a.js', 'file-read*')).toBe('deny');
+
+    // Surviving carve is normalized and its nested deny (with `//` and `/.`) is re-asserted AFTER the carve allow.
+    const carveAllowIdx = lines.lastIndexOf('(allow file-read* (subpath "/Users/bob/.botmux/pi-skills/allowed"))');
+    const nestedDenyIdx = lines.lastIndexOf('(deny file-read* (subpath "/Users/bob/.botmux/pi-skills/allowed/private"))');
+    expect(carveAllowIdx).toBeGreaterThanOrEqual(0);
+    expect(nestedDenyIdx).toBeGreaterThan(carveAllowIdx);
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/.botmux/pi-skills/allowed/ext.js', 'file-read*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/.botmux/pi-skills/allowed/ext.js', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/.botmux/pi-skills/allowed/private/key.json', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/.botmux/pi-skills/allowed/private/key.json', 'file-write*')).toBe('deny');
+  });
+
+  it('enforces directory segment boundaries (/Users/bob never matches /Users/bob-2)', () => {
+    const lines = buildMacScratchProfile({
+      net: true,
+      writable: ['/tmp/clone'],
+      fileDenyPaths: ['/Users/bob', '/Users/bob-2/secret'],
+      denyPrecedenceCarvePaths: ['/Users/bob/ext', '/Users/bob-2/ext', '/Users/bob-2'],
+      finalWritableCarvePaths: ['/Users/bob/work'],
+    });
+
+    // `/Users/bob` covers `/Users/bob/ext` (dropped), but MUST NOT cover `/Users/bob-2` or `/Users/bob-2/ext`.
+    expect(lines).not.toContain('(allow file-read* (subpath "/Users/bob/ext"))');
+    expect(lines).toContain('(allow file-read* (subpath "/Users/bob-2/ext"))');
+    expect(lines).toContain('(allow file-read* (subpath "/Users/bob-2"))');
+
+    // `/Users/bob-2/secret` is nested under `/Users/bob-2` (re-asserted), NOT under `/Users/bob`.
+    const bob2AllowIdx = lines.lastIndexOf('(allow file-read* (subpath "/Users/bob-2"))');
+    const bob2SecretDenyIdx = lines.lastIndexOf('(deny file-read* (subpath "/Users/bob-2/secret"))');
+    expect(bob2SecretDenyIdx).toBeGreaterThan(bob2AllowIdx);
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob-2/public.txt', 'file-read*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob-2/secret/token', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/Users/bob/ext/a.js', 'file-read*')).toBe('deny');
+
+    // Reverse check: `/Users/bob/work` writable carve does not misclassify sibling `/Users/bob/work-2/secret`.
+    const siblingLines = buildMacScratchProfile({
+      net: true,
+      writable: ['/tmp/clone'],
+      fileDenyPaths: ['/Users/bob/work-2/secret'],
+      finalWritableCarvePaths: ['/Users/bob/work'],
+    });
+    expect(siblingLines.filter(l => l === '(deny file-read* (subpath "/Users/bob/work-2/secret"))')).toHaveLength(1);
+    expect(evalSeatbeltFileAccess(siblingLines, '/Users/bob/work/ok.txt', 'file-write*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(siblingLines, '/Users/bob/work-2/secret/k', 'file-read*')).toBe('deny');
+  });
+
+  it('prevents finalWritableCarvePaths from punching through nested fileDenyPaths, authorityRootDenies, and fileWriteDenyPaths', () => {
+    const lines = buildMacScratchProfile({
+      net: true,
+      writable: ['/session/clone/home'],
+      authorityRootDenies: ['/session/clone/home/work/.botmux/'],
+      fileDenyPaths: ['/session/clone/home/work//secrets/.'],
+      fileWriteDenyPaths: ['/session/clone/home/work/readonly-link/'],
+      finalWritableCarvePaths: ['/session/clone/home/work/'],
+    });
+
+    const wAllowReadIdx = lines.lastIndexOf('(allow file-read* (subpath "/session/clone/home/work"))');
+    const wAllowWriteIdx = lines.lastIndexOf('(allow file-write* (subpath "/session/clone/home/work"))');
+    const secretDenyReadIdx = lines.lastIndexOf('(deny file-read* (subpath "/session/clone/home/work/secrets"))');
+    const secretDenyWriteIdx = lines.lastIndexOf('(deny file-write* (subpath "/session/clone/home/work/secrets"))');
+    const authDenyReadIdx = lines.lastIndexOf('(deny file-read* (subpath "/session/clone/home/work/.botmux"))');
+    const authDenyWriteIdx = lines.lastIndexOf('(deny file-write* (subpath "/session/clone/home/work/.botmux"))');
+    const roDenyWriteIdx = lines.lastIndexOf('(deny file-write* (subpath "/session/clone/home/work/readonly-link"))');
+
+    expect(wAllowReadIdx).toBeGreaterThanOrEqual(0);
+    expect(wAllowWriteIdx).toBeGreaterThanOrEqual(0);
+    expect(secretDenyReadIdx).toBeGreaterThan(wAllowWriteIdx);
+    expect(secretDenyWriteIdx).toBeGreaterThan(wAllowWriteIdx);
+    expect(authDenyReadIdx).toBeGreaterThan(wAllowWriteIdx);
+    expect(authDenyWriteIdx).toBeGreaterThan(wAllowWriteIdx);
+    expect(roDenyWriteIdx).toBeGreaterThan(wAllowWriteIdx);
+
+    // Effective last-match-wins verdicts:
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/ok.txt', 'file-read*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/ok.txt', 'file-write*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/secrets/tok', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/secrets/tok', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/.botmux/bots.json', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/.botmux/bots.json', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/readonly-link/f', 'file-read*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, '/session/clone/home/work/readonly-link/f', 'file-write*')).toBe('deny');
+  });
+
+  it('prevents finalWritableCarvePaths equal to a deny or under a nested deny from punching through', () => {
+    // Case 1: exact match (after normalization) with fileDenyPaths / authorityRootDenies → dropped.
+    const exactLines = buildMacScratchProfile({
+      net: true,
+      writable: ['/session/clone/home'],
+      authorityRootDenies: ['/Users/bob/.botmux'],
+      fileDenyPaths: ['/Users/bob/secret/'],
+      fileWriteDenyPaths: ['/Users/bob/ro/'],
+      finalWritableCarvePaths: ['/Users/bob//secret/.', '/Users/bob/.botmux/', '/Users/bob/ro'],
+    });
+    expect(exactLines).not.toContain('(allow file-write* (subpath "/Users/bob/secret"))');
+    expect(exactLines).not.toContain('(allow file-write* (subpath "/Users/bob/.botmux"))');
+    expect(evalSeatbeltFileAccess(exactLines, '/Users/bob/secret/key', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(exactLines, '/Users/bob/secret/key', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(exactLines, '/Users/bob/.botmux/bots.json', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(exactLines, '/Users/bob/.botmux/bots.json', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(exactLines, '/Users/bob/ro/file', 'file-write*')).toBe('deny');
+
+    // Case 2: finalWritableCarvePaths falls inside a subtree protected by a nested deny under an outer carve.
+    const nestedTargetLines = buildMacScratchProfile({
+      net: true,
+      writable: ['/session/clone/home'],
+      fileDenyPaths: ['/Users/bob/ext/private/'],
+      denyPrecedenceCarvePaths: ['/Users/bob/ext'],
+      finalWritableCarvePaths: ['/Users/bob/ext/private/sub'],
+    });
+    const subWriteAllowIdx = nestedTargetLines.lastIndexOf('(allow file-write* (subpath "/Users/bob/ext/private/sub"))');
+    const privateDenyWriteIdx = nestedTargetLines.lastIndexOf('(deny file-write* (subpath "/Users/bob/ext/private"))');
+    expect(privateDenyWriteIdx).toBeGreaterThan(subWriteAllowIdx);
+    expect(evalSeatbeltFileAccess(nestedTargetLines, '/Users/bob/ext/private/sub/x', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(nestedTargetLines, '/Users/bob/ext/private/sub/x', 'file-write*')).toBe('deny');
+
+    // Case 3: broad finalWritableCarvePaths covering a narrower RO carve keeps the RO carve non-writable.
+    const roNestedLines = buildMacScratchProfile({
+      net: true,
+      writable: ['/session/clone/home'],
+      finalReadOnlyCarvePaths: ['/Users/bob/work/pinned-ro/'],
+      finalWritableCarvePaths: ['/Users/bob/work'],
+    });
+    expect(evalSeatbeltFileAccess(roNestedLines, '/Users/bob/work/pinned-ro/cfg.json', 'file-read*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(roNestedLines, '/Users/bob/work/pinned-ro/cfg.json', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(roNestedLines, '/Users/bob/work/other.txt', 'file-write*')).toBe('allow');
+  });
+
+  it('preserves root "/" normalization and nested deny enforcement under root', () => {
+    const denyRootLines = buildMacScratchProfile({
+      net: true,
+      writable: [],
+      fileDenyPaths: ['///'],
+      denyPrecedenceCarvePaths: ['/Users/bob/ext'],
+    });
+    expect(denyRootLines).toContain('(deny file-read* (subpath "/"))');
+    expect(denyRootLines).not.toContain('(allow file-read* (subpath "/Users/bob/ext"))');
+    expect(evalSeatbeltFileAccess(denyRootLines, '/Users/bob/ext/a.js', 'file-read*')).toBe('deny');
+
+    const writableRootLines = buildMacScratchProfile({
+      net: true,
+      writable: [],
+      fileDenyPaths: ['/Users/bob/secret/'],
+      finalWritableCarvePaths: ['///'],
+    });
+    expect(writableRootLines).toContain('(allow file-write* (subpath "/"))');
+    expect(evalSeatbeltFileAccess(writableRootLines, '/Users/bob/secret/tok', 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(writableRootLines, '/Users/bob/secret/tok', 'file-write*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(writableRootLines, '/tmp/ok', 'file-write*')).toBe('allow');
+  });
+
+  it('preserves legitimate native carve piercing of a parent mask while still sealing deeper nested denies', () => {
+    const parentMask = '/session/clone/home/.local/share/bytedcli/data';
+    const nativeFile = `${parentMask}/meego_config.json`;
+    const deeperDeny = `${parentMask}/meego_config.json/nested-secret`;
+    const lines = buildMacScratchProfile({
+      net: true,
+      writable: ['/session/clone/home'],
+      fileDenyPaths: [`${parentMask}/`, deeperDeny],
+      finalWritableCarvePaths: [`${nativeFile}/`],
+    });
+    expect(evalSeatbeltFileAccess(lines, `${parentMask}/sso_session.json`, 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, nativeFile, 'file-read*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, nativeFile, 'file-write*')).toBe('allow');
+    expect(evalSeatbeltFileAccess(lines, `${deeperDeny}/k`, 'file-read*')).toBe('deny');
+    expect(evalSeatbeltFileAccess(lines, `${deeperDeny}/k`, 'file-write*')).toBe('deny');
+  });
+
+  it('enforces normalized rules and nested denies over finalWritableCarvePaths in real macOS sandbox-exec when available', () => {
+    if (process.platform !== 'darwin') return;
+    if (spawnSync('/bin/sh', ['-c', 'command -v sandbox-exec'], { stdio: 'ignore' }).status !== 0) return;
+
+    const root = realpathSync(mkdtempSync(pathJoin(tmpdir(), 'botmux-seatbelt-carve-')));
+    try {
+      const workDir = pathJoin(root, 'work');
+      const secretDir = pathJoin(workDir, 'secret');
+      const roDir = pathJoin(workDir, 'ro');
+      const siblingDir = pathJoin(root, 'work-2');
+      mkdirSync(secretDir, { recursive: true });
+      mkdirSync(roDir, { recursive: true });
+      mkdirSync(siblingDir, { recursive: true });
+      const okFile = pathJoin(workDir, 'ok.txt');
+      const secretFile = pathJoin(secretDir, 'token.txt');
+      const roFile = pathJoin(roDir, 'pinned.txt');
+      const siblingFile = pathJoin(siblingDir, 'sibling.txt');
+      writeFileSync(okFile, 'ok');
+      writeFileSync(secretFile, 'TOP_SECRET');
+      writeFileSync(roFile, 'READONLY');
+      writeFileSync(siblingFile, 'SIBLING');
+
+      const lines = buildMacScratchProfile({
+        net: true,
+        writable: [],
+        fileDenyPaths: [`${secretDir}//.`],
+        fileWriteDenyPaths: [`${roDir}/`],
+        finalWritableCarvePaths: [`${workDir}/`],
+      });
+      const profile = join(lines);
+
+      // Normal file inside finalWritableCarvePaths is readable and writable.
+      const readOk = spawnSync('sandbox-exec', ['-p', profile, '/bin/cat', okFile], { encoding: 'utf8' });
+      expect(readOk.status).toBe(0);
+      expect(readOk.stdout).toBe('ok');
+      const writeOk = spawnSync('sandbox-exec', ['-p', profile, '/bin/sh', '-c', `printf updated > "${okFile}"`], { encoding: 'utf8' });
+      expect(writeOk.status).toBe(0);
+
+      // Nested fileDenyPaths inside finalWritableCarvePaths is blocked for BOTH read and write.
+      const readSecret = spawnSync('sandbox-exec', ['-p', profile, '/bin/cat', secretFile], { encoding: 'utf8' });
+      expect(readSecret.status).not.toBe(0);
+      expect(readSecret.stdout).not.toContain('TOP_SECRET');
+      const writeSecret = spawnSync('sandbox-exec', ['-p', profile, '/bin/sh', '-c', `printf pwn > "${secretFile}"`], { encoding: 'utf8' });
+      expect(writeSecret.status).not.toBe(0);
+
+      // Nested fileWriteDenyPaths stays readable but write-blocked.
+      const readRo = spawnSync('sandbox-exec', ['-p', profile, '/bin/cat', roFile], { encoding: 'utf8' });
+      expect(readRo.status).toBe(0);
+      expect(readRo.stdout).toBe('READONLY');
+      const writeRo = spawnSync('sandbox-exec', ['-p', profile, '/bin/sh', '-c', `printf pwn > "${roFile}"`], { encoding: 'utf8' });
+      expect(writeRo.status).not.toBe(0);
+
+      // Segment boundary: sibling `work-2` is NOT granted write by `work` carve.
+      const writeSibling = spawnSync('sandbox-exec', ['-p', profile, '/bin/sh', '-c', `printf pwn > "${siblingFile}"`], { encoding: 'utf8' });
+      expect(writeSibling.status).not.toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

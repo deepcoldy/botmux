@@ -45,7 +45,7 @@ import {
   symlinkSync,
   readlinkSync,
 } from 'node:fs';
-import { join, dirname, isAbsolute, resolve, relative, sep } from 'node:path';
+import { join, dirname, isAbsolute, resolve, relative, sep, posix } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { botmuxShimExecLine, removeTreeUnlessMounted } from './sandbox.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
@@ -192,19 +192,55 @@ export function macLarkKeystoreDenies(homeReal: string): string[] {
   ];
 }
 
+/** Normalize an absolute POSIX path for Seatbelt rule emission and containment
+ *  comparisons: collapses duplicate slashes (`//`), resolves `.` / `..` segments,
+ *  and strips trailing slashes while preserving root `/`. Returns null for empty,
+ *  non-string, non-absolute, or NUL-containing inputs. */
+export function normalizeMacSeatbeltPath(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw || !raw.startsWith('/') || raw.includes('\0')) return null;
+  const resolved = posix.resolve(raw);
+  return resolved.length > 1 && resolved.endsWith('/') ? resolved.replace(/\/+$/, '') : resolved;
+}
+
+function normalizeMacSeatbeltPaths(paths?: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of paths ?? []) {
+    const normalized = normalizeMacSeatbeltPath(raw);
+    if (normalized) out.add(normalized);
+  }
+  return [...out];
+}
+
+/** True when normalized `child` equals normalized `parent` or lies below it on a
+ *  directory segment boundary (`/Users/bob` does not cover `/Users/bob-2`). */
+function isSeatbeltPathCovered(child: string, parent: string): boolean {
+  if (child === parent) return true;
+  if (parent === '/') return child.startsWith('/');
+  return child.startsWith(`${parent}/`);
+}
+
+/** True when normalized `child` lies strictly below normalized `parent` on a
+ *  directory segment boundary (never equal). */
+function isSeatbeltPathStrictlyWithin(child: string, parent: string): boolean {
+  if (child === parent) return false;
+  if (parent === '/') return child.startsWith('/');
+  return child.startsWith(`${parent}/`);
+}
+
 /** Directories from each authority root down to the parent of every writable
  *  tree below it (root included), deduplicated, shallowest first. */
 function sealedAncestors(writable: readonly string[], roots: readonly string[]): string[] {
   const out = new Set<string>();
-  for (const root of roots) {
-    if (!root || !isAbsolute(root)) continue;
-    const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
-    for (const w of writable) {
-      if (!w || !isAbsolute(w) || !w.startsWith(prefix)) continue;
+  for (const rawRoot of roots) {
+    const root = normalizeMacSeatbeltPath(rawRoot);
+    if (!root) continue;
+    for (const rawW of writable) {
+      const w = normalizeMacSeatbeltPath(rawW);
+      if (!w || !isSeatbeltPathStrictlyWithin(w, root)) continue;
       const chain: string[] = [];
-      for (let cur = dirname(w); cur === root || cur.startsWith(prefix); cur = dirname(cur)) {
+      for (let cur = posix.dirname(w); isSeatbeltPathCovered(cur, root); cur = posix.dirname(cur)) {
         chain.push(cur);
-        if (cur === root) break;
+        if (cur === root || cur === posix.dirname(cur)) break;
       }
       for (const dir of chain.reverse()) out.add(dir);
     }
@@ -231,7 +267,7 @@ export function macScratchNativeCarvePaths(opts: {
   const readOnly = new Set<string>();
   const writable = new Set<string>();
   const homePrefix = opts.homeReal.endsWith(sep) ? opts.homeReal : `${opts.homeReal}${sep}`;
-  const covered = (root: string, path: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+  const covered = (root: string, path: string): boolean => isMacPathWithin(path, root);
   for (const p of opts.paths) {
     if (typeof p !== 'string' || !p || !isAbsolute(p)) continue;
     const realTarget = opts.canonical(p);
@@ -303,19 +339,28 @@ export function buildMacScratchProfile(input: {
     '(allow signal)',
     '(allow iokit-open)',
   ];
+  const hostWritablePaths = normalizeMacSeatbeltPaths(input.hostWritable);
+  const authorityDenies = normalizeMacSeatbeltPaths(input.authorityRootDenies);
+  const writablePaths = normalizeMacSeatbeltPaths(input.writable);
+  const mcpSocketPath = normalizeMacSeatbeltPath(input.mcpSocket);
+  const hardDenyRoots = normalizeMacSeatbeltPaths(input.fileDenyPaths);
+  const writeDenyRoots = normalizeMacSeatbeltPaths(input.fileWriteDenyPaths);
+  const legacyCarvePaths = normalizeMacSeatbeltPaths(input.finalReadOnlyCarvePaths);
+  const denyPrecedenceInput = normalizeMacSeatbeltPaths(input.denyPrecedenceCarvePaths);
+  const rawWritableCarvePaths = normalizeMacSeatbeltPaths(input.finalWritableCarvePaths);
+
   // Host-real temp/cache areas some frameworks hard-code (independent of
   // $HOME/TMPDIR).
-  for (const w of input.hostWritable ?? []) {
+  for (const w of hostWritablePaths) {
     lines.push(`(allow file-write* (subpath "${escSb(w)}"))`);
   }
   // Stage 2: broad secret-root seal (read+write).
-  for (const root of input.authorityRootDenies ?? []) {
-    if (!root || !isAbsolute(root)) continue;
+  for (const root of authorityDenies) {
     lines.push(`(deny file-read* (subpath "${escSb(root)}"))`);
     lines.push(`(deny file-write* (subpath "${escSb(root)}"))`);
   }
   // Stage 3: re-open the session scratch trees (deeper than a sealed root).
-  for (const w of input.writable ?? []) {
+  for (const w of writablePaths) {
     lines.push(`(allow file-read* (subpath "${escSb(w)}"))`);
     lines.push(`(allow file-write* (subpath "${escSb(w)}"))`);
   }
@@ -325,63 +370,88 @@ export function buildMacScratchProfile(input: {
   // a `file-read*` seal on ~/.botmux makes that walk fail with EPERM before it
   // ever reaches the re-opened session tree (Codex: "failed to canonicalize
   // CODEX_HOME … Operation not permitted").
-  for (const dir of sealedAncestors(input.writable ?? [], input.authorityRootDenies ?? [])) {
+  for (const dir of sealedAncestors(writablePaths, authorityDenies)) {
     lines.push(`(allow file-read-metadata (literal "${escSb(dir)}"))`);
   }
-  if (input.mcpSocket) {
-    lines.push(`(allow file-write* (literal "${escSb(input.mcpSocket)}"))`);
-    lines.push(`(allow file-read* (literal "${escSb(input.mcpSocket)}"))`);
+  if (mcpSocketPath) {
+    lines.push(`(allow file-write* (literal "${escSb(mcpSocketPath)}"))`);
+    lines.push(`(allow file-read* (literal "${escSb(mcpSocketPath)}"))`);
   }
   // Stage 5: final denies win over everything above.
-  for (const raw of input.fileDenyPaths ?? []) {
-    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
-    lines.push(`(deny file-read* (subpath "${escSb(raw)}"))`);
-    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  for (const p of hardDenyRoots) {
+    lines.push(`(deny file-read* (subpath "${escSb(p)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(p)}"))`);
   }
-  for (const raw of input.fileWriteDenyPaths ?? []) {
-    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
-    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  for (const p of writeDenyRoots) {
+    lines.push(`(deny file-write* (subpath "${escSb(p)}"))`);
   }
-  // Stage 6: exact trusted read-only carves, emitted LAST (Seatbelt
-  // last-match-wins). The legacy channel (native bytedcli exceptions) may pierce
-  // its own pre-filtered parent mask. Caller-owned extension carves on the
+  // Stage 6: exact trusted carves, emitted LAST (Seatbelt last-match-wins).
+  // All paths are normalized before comparison and emission so trailing slashes,
+  // duplicate slashes, and `.`/`..` segments cannot bypass deny checks.
+  // The legacy channel (native bytedcli exceptions) may pierce its own
+  // pre-filtered parent mask. Caller-owned extension carves on the
   // deny-precedence channel are dropped when a stage-5 file deny covers them,
   // so an explicit/protected/mandatory deny always wins.
-  const hardDenyRoots = (input.fileDenyPaths ?? [])
-    .filter((p): p is string => typeof p === 'string' && !!p && isAbsolute(p));
-  const coveredByHardDeny = (carve: string): boolean => hardDenyRoots.some((root) =>
-    carve === root || carve.startsWith(root.endsWith(sep) ? root : `${root}${sep}`));
-  const effectiveDenyPrecedenceCarves = (input.denyPrecedenceCarvePaths ?? [])
-    .filter((raw): raw is string => typeof raw === 'string' && !!raw && isAbsolute(raw))
-    .filter((raw) => !coveredByHardDeny(raw));
-  const validAbs = (p: unknown): p is string => typeof p === 'string' && !!p && isAbsolute(p);
-  const legacyCarvePaths = (input.finalReadOnlyCarvePaths ?? []).filter(validAbs);
-  for (const raw of legacyCarvePaths) {
-    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
-    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  const coveredByHardDeny = (carve: string): boolean =>
+    hardDenyRoots.some((root) => isSeatbeltPathCovered(carve, root));
+  const effectiveDenyPrecedenceCarves = denyPrecedenceInput
+    .filter((carve) => !coveredByHardDeny(carve));
+  // A writable carve matching an explicit file/authority deny verbatim is
+  // dropped outright so deny always takes precedence over writable carve.
+  const exactDenyRoots = new Set<string>([...hardDenyRoots, ...authorityDenies]);
+  const effectiveWritableCarvePaths = rawWritableCarvePaths
+    .filter((carve) => !exactDenyRoots.has(carve));
+
+  for (const p of legacyCarvePaths) {
+    lines.push(`(allow file-read* (subpath "${escSb(p)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(p)}"))`);
   }
-  for (const raw of effectiveDenyPrecedenceCarves) {
-    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
-    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  for (const p of effectiveDenyPrecedenceCarves) {
+    lines.push(`(allow file-read* (subpath "${escSb(p)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(p)}"))`);
   }
-  // A deny NESTED inside a surviving carve would otherwise be overridden by the
-  // whole-subtree carve allow emitted just above (last-match-wins). Re-assert
-  // every such nested deny AFTER the carve allows so the deny wins. This covers
-  // both stage-5 file denies and stage-2 authority seals: a broad authority
-  // ANCESTOR (e.g. ~/.botmux vs carve ~/.botmux/pi-skills/...) is not nested
-  // inside the carve and stays an early seal that the carve is allowed to pierce,
-  // preserving the narrow non-secret extension exception.
-  const carvePathsForNesting = [...legacyCarvePaths, ...effectiveDenyPrecedenceCarves];
-  const isNestedInCarve = (deny: string): boolean => carvePathsForNesting.some((carve) =>
-    deny !== carve && deny.startsWith(carve.endsWith(sep) ? carve : `${carve}${sep}`));
+  // Emit writable carves BEFORE nested deny re-assertions so no writable carve
+  // can punch through a nested deny (whether nested inside this writable carve
+  // or nested inside an outer RO carve).
+  for (const p of effectiveWritableCarvePaths) {
+    lines.push(`(allow file-read* (subpath "${escSb(p)}"))`);
+    lines.push(`(allow file-write* (subpath "${escSb(p)}"))`);
+  }
+  // A deny NESTED inside any surviving carve (read-only OR writable) would
+  // otherwise be overridden by the broader carve allow emitted above
+  // (last-match-wins). Re-assert every such nested deny AFTER all carve allows
+  // so the more specific deny wins. A broad authority ANCESTOR (e.g. ~/.botmux
+  // vs carve ~/.botmux/pi-skills/...) or pre-filtered parent mask (e.g.
+  // bytedcli/data vs meego_config.json) is not nested inside the carve and stays
+  // an earlier seal that the narrow exception is allowed to pierce.
+  const carvePathsForNesting = [
+    ...legacyCarvePaths,
+    ...effectiveDenyPrecedenceCarves,
+    ...effectiveWritableCarvePaths,
+  ];
+  const isNestedInCarve = (deny: string): boolean =>
+    carvePathsForNesting.some((carve) => isSeatbeltPathStrictlyWithin(deny, carve));
   const nestedHardDenies = hardDenyRoots.filter(isNestedInCarve);
-  const nestedAuthorityDenies = (input.authorityRootDenies ?? [])
-    .filter(validAbs)
-    .filter(isNestedInCarve);
+  const nestedAuthorityDenies = authorityDenies.filter(isNestedInCarve);
   const nestedReassertDenies = [...new Set([...nestedHardDenies, ...nestedAuthorityDenies])];
-  for (const raw of nestedReassertDenies) {
-    lines.push(`(deny file-read* (subpath "${escSb(raw)}"))`);
-    lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  const nestedReassertDenySet = new Set(nestedReassertDenies);
+  for (const p of nestedReassertDenies) {
+    lines.push(`(deny file-read* (subpath "${escSb(p)}"))`);
+    lines.push(`(deny file-write* (subpath "${escSb(p)}"))`);
+  }
+  // Re-assert any write-only deny (or surviving read-only carve) covered by a
+  // writable carve so a writable carve cannot turn write-sealed or read-only
+  // subtrees writable.
+  const readOnlyCarves = [...legacyCarvePaths, ...effectiveDenyPrecedenceCarves];
+  const nestedWriteDenies = writeDenyRoots.filter((wDeny) =>
+    effectiveWritableCarvePaths.some((carve) => isSeatbeltPathCovered(wDeny, carve)));
+  const nestedReadOnlyWriteDenies = readOnlyCarves.filter((ro) =>
+    effectiveWritableCarvePaths.some((carve) => isSeatbeltPathCovered(ro, carve)));
+  const nestedReassertWriteDenies = [
+    ...new Set([...nestedWriteDenies, ...nestedReadOnlyWriteDenies]),
+  ].filter((p) => !nestedReassertDenySet.has(p));
+  for (const p of nestedReassertWriteDenies) {
+    lines.push(`(deny file-write* (subpath "${escSb(p)}"))`);
   }
   // A subpath read carve is not enough for realpath()/canonicalize: the loader
   // lstats every ancestor, and a broad `deny file-read*` seal on e.g. ~/.botmux
@@ -391,22 +461,16 @@ export function buildMacScratchProfile(input: {
   // seal. No write/clone rule is added here.
   const carveMetadataAncestors = new Set<string>();
   const metadataCarvePaths = [
-    ...(input.finalReadOnlyCarvePaths ?? []),
+    ...legacyCarvePaths,
     ...effectiveDenyPrecedenceCarves,
   ];
-  for (const raw of metadataCarvePaths) {
-    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
-    for (let cur = dirname(raw); cur && cur !== dirname(cur); cur = dirname(cur)) {
+  for (const p of metadataCarvePaths) {
+    for (let cur = posix.dirname(p); cur && cur !== posix.dirname(cur); cur = posix.dirname(cur)) {
       carveMetadataAncestors.add(cur);
     }
   }
   for (const dir of [...carveMetadataAncestors].sort((a, b) => a.length - b.length || a.localeCompare(b))) {
     lines.push(`(allow file-read-metadata (literal "${escSb(dir)}"))`);
-  }
-  for (const raw of input.finalWritableCarvePaths ?? []) {
-    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
-    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
-    lines.push(`(allow file-write* (subpath "${escSb(raw)}"))`);
   }
   if (!input.net) lines.push('(deny network*)');
   return lines;
@@ -776,28 +840,23 @@ export function isMacConfigRootSelfReferential(
   return isMacPathWithin(cloneRoot, hostRoot) || isMacPathWithin(hostRoot, sessionRoot);
 }
 
-/** Normalize a path for containment compares: strip trailing separators but
- *  keep the root separator `/` (stripping it would turn `/` into `''`). */
+/** Normalize a path for containment compares: collapse duplicate slashes,
+ *  resolve `.`/`..`, and strip trailing separators while keeping root `/`. */
 function normMacContainPath(p: string): string {
-  if (!p) return p;
-  let out = p;
-  while (out.length > 1 && out.endsWith(sep)) out = out.slice(0, -1);
-  return out;
+  const normalized = normalizeMacSeatbeltPath(p);
+  return normalized ?? p;
 }
 
 /** True when `child` equals `parent` or lives below it. Handles the root
  *  separator correctly: for parent `/` the prefix is `/`, not `//`
  *  (`parent + sep` would otherwise be `//` and miss every absolute child).
- *  Both arguments are normalized so a trailing separator on either side
- *  (e.g. `/Users/u` vs `/Users/u/`) compares equal. */
+ *  Both arguments are normalized so trailing/duplicate slashes and `.`/`..`
+ *  segments compare cleanly on directory boundaries. */
 export function isMacPathWithin(child: string, parent: string): boolean {
-  if (!child || !parent) return false;
-  const c = normMacContainPath(child);
-  const p = normMacContainPath(parent);
-  if (!isAbsolute(c) || !isAbsolute(p)) return false;
-  if (c === p) return true;
-  const prefix = p === sep ? sep : p + sep;
-  return c.startsWith(prefix);
+  const c = normalizeMacSeatbeltPath(child);
+  const p = normalizeMacSeatbeltPath(parent);
+  if (!c || !p) return false;
+  return isSeatbeltPathCovered(c, p);
 }
 
 /**
