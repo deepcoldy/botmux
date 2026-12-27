@@ -22,6 +22,7 @@ import { QODER_REASONING_EFFORTS } from '../services/qoder-model-catalog.js';
 import {
   DAEMON_COMMANDS,
   commandSpec,
+  commandSpecForCli,
   commandCliIdMatches,
   isBuiltinSlashCommandName,
   MULTILINE_COMMANDS,
@@ -52,6 +53,8 @@ export function parseSlashCommandInvocation(
   /** Commands that accept a multi-line body for this message only (see
    *  `SlashRouteInput.multilineCommands`); on top of MULTILINE_COMMANDS. */
   multilineCommands?: ReadonlySet<string>,
+  /** Opt-in CLI variants participate only when their caller-enabled route is active. */
+  piDmResetEnabled = false,
 ): SlashCommandInvocation | null {
   // trim BOTH ends: a trailing newline/space rides into the returned `content`
   // and, for a passthrough command relayed verbatim to the CLI (raw_input), gets
@@ -74,7 +77,8 @@ export function parseSlashCommandInvocation(
   }
 
   // Explicit payload commands keep their entire body, including examples.
-  const spec = commandSpec(cmd);
+  const cliSpec = commandSpecForCli(cmd, cliId);
+  const spec = cliSpec?.routingOptIn === 'piDmReset' && !piDmResetEnabled ? commandSpec(cmd) : cliSpec;
   const effortHeaderMatches = cliId === 'qodercli'
     ? QODER_EFFORT_HEADER_RE.test(trimmed)
     : DEFAULT_EFFORT_HEADER_RE.test(trimmed);
@@ -158,6 +162,8 @@ export type RouteContext = 'new-topic' | 'thread';
 export interface SlashRouteInput {
   /** Effective, session-frozen CLI for native app-server commands. */
   cliId?: string;
+  /** Caller-computed eligible Pi DM reset surface; never inferred from message text. */
+  piDmResetEnabled?: boolean;
   /** 命令车道文本：已剥前导 @（今天的 `cmdContent`）。 */
   text: string;
   context: RouteContext;
@@ -263,7 +269,8 @@ export function classifySlash(input: SlashRouteInput): SlashRouteDecision {
   }
 
   // ② parse：不以 `/` 开头是"没有命令"；占位符/多行是"讨论文本"。
-  const invocation = parseSlashCommandInvocation(input.text, input.cliId, input.multilineCommands);
+  const piDmResetRoute = input.context === 'thread' && phaseHasSession(input.phase) && input.piDmResetEnabled === true;
+  const invocation = parseSlashCommandInvocation(input.text, input.cliId, input.multilineCommands, piDmResetRoute);
   if (!invocation) {
     if (!input.text.trim().startsWith('/')) return { kind: 'forward', reason: 'no_slash' };
     // 多行被今天的解析器判成"讨论文本"的，只在「thread + 活 worker + 无附件」下再试一次
@@ -287,7 +294,8 @@ export function classifySlash(input: SlashRouteInput): SlashRouteDecision {
       sessionPolicy: hasSession ? 'existing' : delegated === '/adopt' ? 'precreate' : 'unbound' };
   }
 
-  const spec = commandSpec(cmd);
+  const cliSpec = commandSpecForCli(cmd, input.cliId);
+  const spec = cliSpec?.routingOptIn === 'piDmReset' && !piDmResetRoute ? commandSpec(cmd) : cliSpec;
   const cliCommand = spec?.cliId !== undefined && commandCliIdMatches(spec.cliId, input.cliId);
   // 「仅无会话时认领」的命令（`/resume`）：无会话（或只有命令空壳，如关闭后发过 /help）
   // → 先于透传闸认领（没有 CLI 可透传）；

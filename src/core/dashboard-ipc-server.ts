@@ -19790,6 +19790,17 @@ botConfigPutRoute<{ p2pMode?: unknown }>('/api/bot-p2p-mode', 'p2pMode', {
   respond: value => ({ ok: true, p2pMode: value ?? 'chat' }),
 });
 
+// Per-bot Pi 连续私聊受控 /new 重置开关。Body `{ enabled: boolean }`（也接受
+// `{ piDmReset: boolean }`）。默认关；关闭即清回缺省，bots.json 不写 false。
+botConfigPutRoute<{ enabled?: unknown; piDmReset?: unknown }>('/api/bot-pi-dm-reset', 'piDmReset', {
+  normalize: body => {
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return fieldInvalid('invalid_bool');
+    const raw = body.enabled ?? body.piDmReset;
+    return typeof raw === 'boolean' ? fieldOk(raw) : fieldInvalid('invalid_bool');
+  },
+  respond: value => ({ ok: true, piDmReset: value === true }),
+});
+
 // 只读兼容路由：Claude Code hook 注入已默认开启并移除实验开关，保留此路由避免
 // 升级前已打开的 Dashboard 缓存分包或旧 API 客户端收到 404/500；不改写 bots.json。
 ipcRoute('PUT', '/api/bot-envelope-injection', requireBoundBot(async (req, res) => {

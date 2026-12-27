@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCanvas } from '@napi-rs/canvas';
 import { BoundedSerialQueue } from './e2e-browser/load-queue.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import {
@@ -219,6 +220,15 @@ describe('bounded Messenger loading', () => {
       reload: vi.fn(async () => {}),
       // Classification sees skeleton/loading chrome, not a hard white screen.
       evaluate: vi.fn(async () => false),
+      screenshot: vi.fn(async () => {
+        const canvas = createCanvas(64, 64);
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#f7f8fa';
+        context.fillRect(0, 0, 64, 64);
+        context.fillStyle = '#f3f4f6';
+        context.fillRect(8, 8, 48, 24);
+        return canvas.toBuffer('image/png');
+      }),
       waitForFunction: vi.fn(async () => { throw new Error('skeleton still showing'); }),
       title: vi.fn(async () => 'Messenger'),
       url: () => 'https://tenant.feishu.cn/next/messenger',
@@ -257,6 +267,106 @@ describe('bounded Messenger loading', () => {
       contextDiscarded: true,
     });
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each(['#ffffff', '#f7f8fa'])('discards a live-looking DOM whose captured frame is a solid color: %s', async (color) => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const close = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      reload: vi.fn(async () => {}),
+      // Geometric DOM checks see loading chrome, but the recorded CI video stays
+      // on one solid frame for the whole cold wait and in-context reload.
+      evaluate: vi.fn(async () => false),
+      screenshot: vi.fn(async () => {
+        const canvas = createCanvas(64, 64);
+        const context = canvas.getContext('2d');
+        context.fillStyle = color;
+        context.fillRect(0, 0, 64, 64);
+        return canvas.toBuffer('image/png');
+      }),
+      waitForFunction: vi.fn(async () => { throw new Error('timeout'); }),
+      title: vi.fn(async () => 'Messenger'),
+      url: () => 'https://tenant.feishu.cn/next/messenger',
+      isClosed: () => false,
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).rejects.toMatchObject({
+      name: 'MessengerNavigationError',
+      contextDiscarded: true,
+    });
+    expect(page.screenshot).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each([4_999, 5_000])('finishes decoding a white frame returned at the budget edge: %sms', async (delayMs) => {
+    vi.useFakeTimers();
+    try {
+      process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+      const close = vi.fn(async () => {});
+      const canvas = createCanvas(64, 64);
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, 64, 64);
+      const png = canvas.toBuffer('image/png');
+      const page = {
+        goto: vi.fn(async () => {}),
+        reload: vi.fn(async () => {}),
+        evaluate: vi.fn(async () => false),
+        screenshot: vi.fn(() => new Promise<Buffer>((resolve) => {
+          setTimeout(() => resolve(png), delayMs);
+        })),
+        waitForFunction: vi.fn(async () => { throw new Error('timeout'); }),
+        title: vi.fn(async () => 'Messenger'),
+        url: () => 'https://tenant.feishu.cn/next/messenger',
+        isClosed: () => false,
+        context: () => ({ close }),
+      } as any;
+      const navigation = navigateToMessenger(page).then(
+        () => { throw new Error('expected navigation to reject'); },
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(delayMs);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await navigation).toMatchObject({ contextDiscarded: true });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not start a screenshot after the DOM classification has already timed out', async () => {
+    vi.useFakeTimers();
+    try {
+      process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+      const close = vi.fn(async () => {});
+      let finishEvaluate!: () => void;
+      const page = {
+        goto: vi.fn(async () => {}),
+        reload: vi.fn(async () => {}),
+        evaluate: vi.fn(() => new Promise<boolean>((resolve) => {
+          finishEvaluate = () => resolve(false);
+        })),
+        screenshot: vi.fn(),
+        waitForFunction: vi.fn(async () => { throw new Error('timeout'); }),
+        title: vi.fn(async () => 'Messenger'),
+        url: () => 'https://tenant.feishu.cn/next/messenger',
+        isClosed: () => false,
+        context: () => ({ close }),
+      } as any;
+      const navigation = navigateToMessenger(page).then(
+        () => { throw new Error('expected navigation to reject'); },
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(await navigation).toMatchObject({ contextDiscarded: false });
+      finishEvaluate();
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(page.screenshot).not.toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('discards the context on a login redirect and labels the storage-state cause', async () => {
