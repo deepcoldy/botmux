@@ -49,6 +49,7 @@ import {
   realpathSync,
   statSync,
   type Dirent,
+  type Stats,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
@@ -65,6 +66,50 @@ import { isInternalCodexSessionMeta } from './codex-session-meta.js';
 
 const UNTRUSTED_SESSION_SCAN_MAX_DEPTH = 3;
 const UNTRUSTED_SESSION_SCAN_MAX_ENTRIES = 50_000;
+const TRUSTED_SESSION_SCAN_MAX_DEPTH = 8;
+const TRUSTED_SESSION_SCAN_MAX_ENTRIES = 200_000;
+
+const SUBAGENT_DRAIN_CHUNK_BYTES = 64 * 1024;
+const SUBAGENT_DRAIN_MAX_LINE_BYTES = 1024 * 1024;
+const ROLLOUT_TAIL_MAX_BYTES = 16 * 1024 * 1024;
+
+const TASK_COMPLETE_MARKER = Buffer.from('"task_complete"');
+const TURN_ABORTED_MARKER = Buffer.from('"turn_aborted"');
+const TASK_STARTED_MARKER = Buffer.from('"task_started"');
+const ERROR_MARKER = Buffer.from('"error"');
+const THREAD_SETTINGS_APPLIED_MARKER = Buffer.from('thread_settings_applied');
+const CUSTOM_TOOL_CALL_MARKER = Buffer.from('"custom_tool_call"');
+const CUSTOM_TOOL_CALL_OUTPUT_MARKER = Buffer.from('"custom_tool_call_output"');
+const FUNCTION_CALL_MARKER = Buffer.from('"function_call"');
+const FUNCTION_CALL_OUTPUT_MARKER = Buffer.from('"function_call_output"');
+const ITEM_COMPLETED_MARKER = Buffer.from('"item_completed"');
+const COMMAND_EXECUTION_MARKER = Buffer.from('"CommandExecution"');
+
+/** Open a rollout path non-blockingly and verify via fstat that the opened fd
+ *  is a regular file. Rejects FIFOs/devices/directories (without blocking) and,
+ *  when `noFollow` is true, rejects symlinks atomically via O_NOFOLLOW. */
+function openRegularRolloutFd(path: string, noFollow = false): { fd: number; stat: Stats } | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY
+        | (constants.O_NONBLOCK ?? 0)
+        | (noFollow ? (constants.O_NOFOLLOW ?? 0) : 0),
+    );
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      try { closeSync(fd); } catch { /* already closed */ }
+      return undefined;
+    }
+    return { fd, stat };
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
+    return undefined;
+  }
+}
 
 /** STRICT, cross-CLI parser for the cliSessionId encoded in a rollout
  *  filename. Codex's session id is UUID-shaped (8-4-4-4-12 hex), which lets
@@ -1159,62 +1204,131 @@ export function drainCodexSubagentLimits(
   path: string,
   from: CodexSubagentCursor = INITIAL_CODEX_SUBAGENT_CURSOR,
 ): CodexSubagentLimitDrain {
-  let size: number;
-  try { size = statSync(path).size; } catch { return { events: [], cursor: from }; }
+  const opened = openRegularRolloutFd(path, true);
+  if (!opened) return { events: [], cursor: from };
+  const { fd, stat } = opened;
+  const fromOffset = Number.isFinite(from.offset) && from.offset >= 0 ? from.offset : 0;
   // Truncation/rotation: the ordinal is only meaningful from the file start.
-  const base: CodexSubagentCursor = size < from.offset ? INITIAL_CODEX_SUBAGENT_CURSOR : from;
+  const base: CodexSubagentCursor = stat.size < fromOffset ? INITIAL_CODEX_SUBAGENT_CURSOR : from;
   const start = base.offset;
-  if (size === start) return { events: [], cursor: base };
-  const len = size - start;
-  const buf = Buffer.alloc(len);
-  let fd: number;
-  try { fd = openSync(path, 'r'); } catch { return { events: [], cursor: from }; }
-  try { readSync(fd, buf, 0, len, start); } finally { closeSync(fd); }
-  const text = buf.toString('utf8');
-  const lastNl = text.lastIndexOf('\n');
-  if (lastNl < 0) return { events: [], cursor: base };
-  const complete = text.slice(0, lastNl + 1);
+  if (stat.size === start) {
+    try { closeSync(fd); } catch { /* already closed */ }
+    return { events: [], cursor: base };
+  }
+
   const events: CodexBridgeEvent[] = [];
+  let readPos = start;
+  let lineStart = start;
+  let consumedOffset = start;
   let ordinal = base.ordinal;
   let ownFromOrdinal = base.ownFromOrdinal;
-  let cursor = start;
-  for (const line of complete.split('\n')) {
-    const lineStart = cursor;
-    cursor += Buffer.byteLength(line, 'utf8') + 1;
-    if (line === '') continue;
-    const recordOrdinal = ordinal++;
-    if (recordOrdinal === 0) {
-      let meta: any;
-      try { meta = JSON.parse(line); } catch { /* not a session_meta */ }
-      ownFromOrdinal = codexSubagentOwnFromOrdinal(meta);
+  let lineParts: Buffer[] = [];
+  let lineBytes = 0;
+  let lineOversized = false;
+  const chunk = Buffer.allocUnsafe(SUBAGENT_DRAIN_CHUNK_BYTES);
+
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, readPos);
+      if (bytesRead <= 0) break;
+      readPos += bytesRead;
+
+      let segStart = 0;
+      while (segStart < bytesRead) {
+        const nl = chunk.indexOf(0x0a, segStart);
+        const hasNl = nl >= 0 && nl < bytesRead;
+        const segEnd = hasNl ? nl : bytesRead;
+        const segLen = segEnd - segStart;
+
+        if (!hasNl) {
+          if (!lineOversized && segLen > 0) {
+            if (lineBytes + segLen > SUBAGENT_DRAIN_MAX_LINE_BYTES) {
+              lineOversized = true;
+              lineParts = [];
+            } else {
+              lineParts.push(Buffer.from(chunk.subarray(segStart, segEnd)));
+            }
+          }
+          lineBytes += segLen;
+          break;
+        }
+
+        // Complete line terminated by raw 0x0a at `segEnd`.
+        const currentLineStart = lineStart;
+        const totalLineBytes = lineBytes + segLen;
+        let currentOversized = lineOversized;
+        let lineBuf: Buffer | undefined;
+        if (!currentOversized) {
+          if (totalLineBytes > SUBAGENT_DRAIN_MAX_LINE_BYTES) {
+            currentOversized = true;
+          } else if (totalLineBytes > 0) {
+            if (lineParts.length === 0) {
+              lineBuf = chunk.subarray(segStart, segEnd);
+            } else {
+              if (segLen > 0) lineParts.push(chunk.subarray(segStart, segEnd));
+              lineBuf = Buffer.concat(lineParts, totalLineBytes);
+            }
+          }
+        }
+
+        consumedOffset = currentLineStart + totalLineBytes + 1;
+        lineStart = consumedOffset;
+        lineParts = [];
+        lineBytes = 0;
+        lineOversized = false;
+        segStart = segEnd + 1;
+
+        if (totalLineBytes === 0) continue;
+
+        const recordOrdinal = ordinal++;
+        if (currentOversized || !lineBuf) {
+          if (recordOrdinal === 0) {
+            // Cannot verify whether an oversized first record is a forked
+            // session_meta; fail closed so inherited history cannot leak.
+            ownFromOrdinal = Number.POSITIVE_INFINITY;
+          }
+          continue;
+        }
+
+        if (recordOrdinal === 0) {
+          let meta: any;
+          try { meta = JSON.parse(lineBuf.toString('utf8')); } catch { /* not a session_meta */ }
+          ownFromOrdinal = codexSubagentOwnFromOrdinal(meta);
+        }
+        if (recordOrdinal < (ownFromOrdinal ?? 0)) continue;
+        // Cheap raw-byte prefilter: only failed task_complete records matter here.
+        if (!lineBuf.includes(TASK_COMPLETE_MARKER) || !lineBuf.includes(ERROR_MARKER)) continue;
+        let obj: any;
+        try { obj = JSON.parse(lineBuf.toString('utf8')); } catch { continue; }
+        const p = obj?.payload;
+        if (obj?.type !== 'event_msg' || p?.type !== 'task_complete') continue;
+        if (p.error === null || p.error === undefined) continue;
+        const limitKind = codexRolloutLimitKind(p.error);
+        if (!limitKind) continue;
+        const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN;
+        events.push({
+          uuid: `${path}:${currentLineStart}`,
+          timestampMs: Number.isFinite(ts) ? ts : Date.now(),
+          kind: 'assistant_final',
+          text: '',
+          terminalStatus: 'failed',
+          terminalErrorCode: CODEX_RATE_LIMIT_ERROR_CODE,
+          terminalErrorSummary: safeFailureSummary(p.error),
+          terminalLimitKind: limitKind,
+          ...(typeof p.turn_id === 'string' ? { sourceTurnId: p.turn_id } : {}),
+        });
+      }
     }
-    if (recordOrdinal < (ownFromOrdinal ?? 0)) continue;
-    // Cheap prefilter: only failed task_complete records matter here.
-    if (!line.includes('"task_complete"') || !line.includes('"error"')) continue;
-    let obj: any;
-    try { obj = JSON.parse(line); } catch { continue; }
-    const p = obj?.payload;
-    if (obj?.type !== 'event_msg' || p?.type !== 'task_complete') continue;
-    if (p.error === null || p.error === undefined) continue;
-    const limitKind = codexRolloutLimitKind(p.error);
-    if (!limitKind) continue;
-    const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN;
-    events.push({
-      uuid: `${path}:${lineStart}`,
-      timestampMs: Number.isFinite(ts) ? ts : Date.now(),
-      kind: 'assistant_final',
-      text: '',
-      terminalStatus: 'failed',
-      terminalErrorCode: CODEX_RATE_LIMIT_ERROR_CODE,
-      terminalErrorSummary: safeFailureSummary(p.error),
-      terminalLimitKind: limitKind,
-      ...(typeof p.turn_id === 'string' ? { sourceTurnId: p.turn_id } : {}),
-    });
+  } catch {
+    // Preserve any complete lines already safely consumed before the read error.
+  } finally {
+    try { closeSync(fd); } catch { /* already closed */ }
   }
+
   return {
     events,
     cursor: {
-      offset: start + Buffer.byteLength(complete, 'utf8'),
+      offset: consumedOffset,
       ordinal,
       ...(ownFromOrdinal !== undefined ? { ownFromOrdinal } : {}),
     },
@@ -1439,36 +1553,52 @@ type RolloutHeaderCheck =
     /** A native fork: the thread whose records before `endOffset` it continues. */
     historyBase?: { threadId: string; endOffset?: number };
   }
-  | { verified: false };
+  | { verified: false; reason: 'open_refused' | 'not_regular_file' | 'incomplete' | 'parse_error' | 'io_error' };
 
 export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck {
   let fd: number | undefined;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0));
-    if (!fstatSync(fd).isFile()) return { verified: false };
+    try {
+      fd = openSync(
+        path,
+        constants.O_RDONLY
+          | (constants.O_NONBLOCK ?? 0)
+          | (noFollow ? (constants.O_NOFOLLOW ?? 0) : 0),
+      );
+    } catch {
+      return { verified: false, reason: 'open_refused' };
+    }
+    let openedStat: Stats;
+    try {
+      openedStat = fstatSync(fd);
+    } catch {
+      return { verified: false, reason: 'io_error' };
+    }
+    if (!openedStat.isFile()) return { verified: false, reason: 'not_regular_file' };
     const chunks: Buffer[] = [];
     let total = 0;
     let complete = false;
+    const chunk = Buffer.allocUnsafe(64 * 1024);
     while (total < SESSION_META_HEADER_MAX_BYTES) {
-      const chunk = Buffer.alloc(64 * 1024);
-      const count = readSync(fd, chunk, 0, chunk.length, total);
+      const toRead = Math.min(chunk.length, SESSION_META_HEADER_MAX_BYTES - total);
+      const count = readSync(fd, chunk, 0, toRead, total);
       if (count === 0) break;
       const nl = chunk.subarray(0, count).indexOf(0x0a);
       if (nl >= 0) {
-        chunks.push(chunk.subarray(0, nl));
+        chunks.push(Buffer.from(chunk.subarray(0, nl)));
         complete = true;
         break;
       }
-      chunks.push(chunk.subarray(0, count));
+      chunks.push(Buffer.from(chunk.subarray(0, count)));
       total += count;
-      if (count < chunk.length) break; // EOF
+      if (count < toRead) break; // EOF
     }
     // Codex records are newline-terminated; a file without a complete first
     // line is still being written (or exceeds the cap) — unverifiable, not an
     // absent meta row.
-    if (!complete) return { verified: false };
+    if (!complete) return { verified: false, reason: 'incomplete' };
     let row: any;
-    try { row = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return { verified: false }; }
+    try { row = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return { verified: false, reason: 'parse_error' }; }
     const isMeta = row?.type === 'session_meta'
       && !!row.payload
       && typeof row.payload === 'object'
@@ -1487,8 +1617,12 @@ export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeade
         },
       } : {}),
     };
-  } catch { return { verified: false }; }
-  finally { if (fd !== undefined) closeSync(fd); }
+  } catch { return { verified: false, reason: 'io_error' }; }
+  finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
+  }
 }
 
 function indexedCodexRollout(home: string, sessionsRoot: string, sid: string): string | undefined {
@@ -1539,31 +1673,40 @@ export function findCodexRolloutBySessionId(
   const indexed = opts?.noFollow ? undefined : indexedCodexRollout(home, sessionsRoot, cliSessionId);
   if (indexed) return indexed;
   let newest: string | undefined;
+  const maxDepth = opts?.noFollow ? UNTRUSTED_SESSION_SCAN_MAX_DEPTH : TRUSTED_SESSION_SCAN_MAX_DEPTH;
+  const maxEntries = opts?.noFollow ? UNTRUSTED_SESSION_SCAN_MAX_ENTRIES : TRUSTED_SESSION_SCAN_MAX_ENTRIES;
+  const visitedDirs = new Set<string>();
   const stack: Array<{ dir: string; depth: number }> = [{ dir: sessionsRoot, depth: 0 }];
   let visitedEntries = 0;
   while (stack.length > 0) {
     const { dir, depth } = stack.pop()!;
+    let dirStat: Stats;
     try {
-      const dirStat = opts?.noFollow ? lstatSync(dir) : statSync(dir);
+      dirStat = opts?.noFollow ? lstatSync(dir) : statSync(dir);
       if (!dirStat.isDirectory()) continue;
     } catch {
       continue;
     }
+    const dirKey = `${dirStat.dev}:${dirStat.ino}`;
+    if (visitedDirs.has(dirKey)) continue;
+    visitedDirs.add(dirKey);
     let directory: ReturnType<typeof opendirSync>;
     try { directory = opendirSync(dir); } catch { continue; }
     try {
       let entry: Dirent | null;
       while ((entry = directory.readSync()) !== null) {
         visitedEntries++;
-        if (opts?.noFollow && visitedEntries > UNTRUSTED_SESSION_SCAN_MAX_ENTRIES) {
-          return undefined;
+        if (visitedEntries > maxEntries) {
+          return opts?.noFollow ? undefined : newest;
         }
         const full = join(dir, entry.name);
         let isDirectory = entry.isDirectory();
         let isFile = entry.isFile();
-        // Some filesystems report DT_UNKNOWN. Resolve those with the same trust
-        // policy, but never stat through a known symlink in untrusted BOT_HOME.
-        if (!isDirectory && !isFile && !entry.isSymbolicLink()) {
+        // Some filesystems report DT_UNKNOWN, and trusted (!noFollow)
+        // CODEX_HOME may contain legitimate user-managed symlinks. Never
+        // traverse through a symlink in untrusted noFollow mode.
+        if (!isDirectory && !isFile) {
+          if (opts?.noFollow && entry.isSymbolicLink()) continue;
           try {
             const stat = opts?.noFollow ? lstatSync(full) : statSync(full);
             isDirectory = stat.isDirectory();
@@ -1573,7 +1716,7 @@ export function findCodexRolloutBySessionId(
           }
         }
         if (isDirectory) {
-          if (!opts?.noFollow || depth < UNTRUSTED_SESSION_SCAN_MAX_DEPTH) {
+          if (depth < maxDepth) {
             stack.push({ dir: full, depth: depth + 1 });
           }
         } else if (isFile) {
@@ -1593,11 +1736,21 @@ export function findCodexRolloutBySessionId(
               // neutral: the name remains the evidence (fixtures and
               // mid-creation files may not start with session_meta).
               if (header.sid && header.sid.toLowerCase() !== cliSessionId.toLowerCase()) continue;
+            } else if (
+              header.reason === 'open_refused'
+              || header.reason === 'not_regular_file'
+              || header.reason === 'io_error'
+            ) {
+              // Never accept a candidate whose open was refused (e.g. ELOOP
+              // under noFollow) or that is not a regular file (e.g. FIFO),
+              // even when it uses the canonical filename.
+              continue;
             } else if (codexRolloutNameHasGeneration(entry.name)) {
               // Several generations can share one sid; a candidate whose
               // session_meta cannot be verified (missing/oversized first
-              // line, no-follow symlink) must not be selected. The canonical
-              // suffix name predates generations and stays name-trusted.
+              // line, unparseable header) must not be selected. The canonical
+              // suffix name predates generations and stays name-trusted when
+              // the regular file is simply still being written.
               continue;
             }
             if (!newest || entry.name > basename(newest)) newest = full;
@@ -1759,23 +1912,35 @@ function codexAbortErrorCode(reason: unknown): string {
  * incremental drain can start in the middle of a turn, so this supplies a
  * stable lower bound for the small backward lookups below. */
 function precedingTurnStartOffset(path: string, beforeOffset: number): number {
-  let result = 0;
+  if (beforeOffset <= 0) return 0;
+  const opened = openRegularRolloutFd(path, false);
+  if (!opened) return 0;
+  const endOffset = Math.min(beforeOffset, opened.stat.size);
+  const floor = Math.max(0, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES);
+  let result = floor;
   try {
-    scanJsonlBackward(path, {
-      endOffset: beforeOffset,
+    scanJsonlBackwardFd(opened.fd, {
+      endOffset,
+      floor,
+      dropPartialAtFloor: true,
       onLine: (line, offset) => {
+        if (!line.includes(TASK_COMPLETE_MARKER) && !line.includes(TURN_ABORTED_MARKER)) {
+          return false;
+        }
         let obj: any;
         try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
         const p = obj?.payload;
         if (obj?.type !== 'event_msg' || (p?.type !== 'task_complete' && p?.type !== 'turn_aborted')) {
           return false;
         }
-        result = Math.min(beforeOffset, offset + line.length + 1);
+        result = Math.min(endOffset, offset + line.length + 1);
         return true;
       },
     });
   } catch {
-    return 0;
+    return floor;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
   }
   return result;
 }
@@ -1784,13 +1949,22 @@ function precedingTurnStartOffset(path: string, beforeOffset: number): number {
  * Live drains carry it in their cursor state, so ordinary polling never
  * rescans a growing transcript. Missing bounded evidence stays unattributed. */
 function precedingNativeTurn(path: string, beforeOffset: number): { turnId: string; offset: number } | undefined {
+  if (beforeOffset <= 0) return undefined;
+  const opened = openRegularRolloutFd(path, false);
+  if (!opened) return undefined;
+  const endOffset = Math.min(beforeOffset, opened.stat.size);
   let result: { turnId: string; offset: number } | undefined;
   try {
-    scanJsonlBackward(path, {
-      endOffset: beforeOffset,
-      floor: Math.max(0, beforeOffset - CODEX_RUNTIME_SCAN_MAX_BYTES),
+    scanJsonlBackwardFd(opened.fd, {
+      endOffset,
+      floor: Math.max(0, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES),
       dropPartialAtFloor: true,
       onLine: (line, offset) => {
+        if (!line.includes(TASK_STARTED_MARKER)
+          && !line.includes(TASK_COMPLETE_MARKER)
+          && !line.includes(TURN_ABORTED_MARKER)) {
+          return false;
+        }
         let obj: any;
         try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
         const p = obj?.payload;
@@ -1806,6 +1980,9 @@ function precedingNativeTurn(path: string, beforeOffset: number): { turnId: stri
       },
     });
   } catch { /* no native proof */ }
+  finally {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
+  }
   return result;
 }
 
@@ -1835,25 +2012,40 @@ function precedingToolCall(
   lowerBoundOffset: number,
   callId: string,
 ): CodexToolKind | undefined {
-  const consider = (line: string): CodexToolKind | undefined => {
-    if (!line.includes(callId)) return;
-    let obj: any;
-    try { obj = JSON.parse(line); } catch { return; }
-    const p = obj?.payload;
-    if (obj?.type === 'response_item' && p?.call_id === callId) return codexToolKind(p);
-  };
+  if (beforeOffset <= lowerBoundOffset || !callId) return undefined;
+  const opened = openRegularRolloutFd(path, false);
+  if (!opened) return undefined;
+  const endOffset = Math.min(beforeOffset, opened.stat.size);
+  if (endOffset <= lowerBoundOffset) {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
+    return undefined;
+  }
+  const rawFloor = lowerBoundOffset > 0 ? lowerBoundOffset - 1 : 0;
+  const floor = Math.max(rawFloor, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES);
+  const callIdNeedle = Buffer.from(JSON.stringify(callId).slice(1, -1));
   let found: CodexToolKind | undefined;
   try {
-    scanJsonlBackward(path, {
-      endOffset: beforeOffset,
-      floor: lowerBoundOffset,
-      onLine: (line) => {
-        found = consider(line.toString('utf8'));
-        return found !== undefined;
+    scanJsonlBackwardFd(opened.fd, {
+      endOffset,
+      floor,
+      dropPartialAtFloor: true,
+      onLine: (line, offset) => {
+        if (offset < lowerBoundOffset) return true;
+        if (!line.includes(callIdNeedle)) return false;
+        let obj: any;
+        try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
+        const p = obj?.payload;
+        if (obj?.type === 'response_item' && p?.call_id === callId) {
+          found = codexToolKind(p);
+          return found !== undefined;
+        }
+        return false;
       },
     });
   } catch {
     return undefined;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
   }
   return found;
 }
@@ -2051,7 +2243,49 @@ function wrapperContainsCommand(input: string, command: string): boolean {
  * outer exec wrappers so native CommandExecution can replace only the exact
  * exec_command it represents. Non-command tools and unmatched commands are
  * restored at the terminal boundary. */
-type TerminalExecEntry = { offset: number; timestampMs: number; payload: any; type: string; rawId: string };
+type TerminalExecEntry =
+  | {
+    kind: 'call';
+    id: string;
+    name: 'exec' | 'exec_command';
+    input: string;
+  }
+  | {
+    kind: 'output';
+    callId: string;
+    offset: number;
+    timestampMs: number;
+    outputPreview: string;
+    exitCode?: number;
+    rawId: string;
+  }
+  | {
+    kind: 'native_command';
+    id?: string;
+    candidates: string[];
+    failed: boolean;
+  };
+
+interface DeferredCall {
+  id: string;
+  name: 'exec' | 'exec_command';
+  input: string;
+  outputPreview?: string;
+  exitCode?: number;
+  outputOffset?: number;
+  outputTimestampMs?: number;
+  outputRawId?: string;
+}
+
+function isTerminalExecRelevantLine(line: Buffer): boolean {
+  if (line.includes(CUSTOM_TOOL_CALL_MARKER)
+    || line.includes(CUSTOM_TOOL_CALL_OUTPUT_MARKER)
+    || line.includes(FUNCTION_CALL_MARKER)
+    || line.includes(FUNCTION_CALL_OUTPUT_MARKER)) {
+    return true;
+  }
+  return line.includes(ITEM_COMPLETED_MARKER) && line.includes(COMMAND_EXECUTION_MARKER);
+}
 
 function terminalExecFallbacks(
   path: string,
@@ -2061,62 +2295,90 @@ function terminalExecFallbacks(
 ): CodexBridgeEvent[] {
   const relevant: TerminalExecEntry[] = knownRelevant ?? [];
   if (!knownRelevant) {
+    if (beforeOffset <= turnStartOffset) return [];
+    const opened = openRegularRolloutFd(path, false);
+    if (!opened) return [];
     try {
-      scanJsonlBackward(path, {
-        endOffset: beforeOffset,
-        floor: turnStartOffset,
+      const endOffset = Math.min(beforeOffset, opened.stat.size);
+      if (endOffset <= turnStartOffset) return [];
+      const rawFloor = turnStartOffset > 0 ? turnStartOffset - 1 : 0;
+      const floor = Math.max(rawFloor, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES);
+      scanJsonlBackwardFd(opened.fd, {
+        endOffset,
+        floor,
+        dropPartialAtFloor: true,
         onLine: (line, offset) => {
+          if (offset < turnStartOffset) return true;
+          if (!isTerminalExecRelevantLine(line)) return false;
           let obj: any;
-          try { obj = JSON.parse(line.toString('utf8')); } catch { return; }
+          try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
           const p = obj?.payload;
-          if ((obj?.type === 'response_item' && (
-            p?.type === 'custom_tool_call' || p?.type === 'custom_tool_call_output'
-            || p?.type === 'function_call' || p?.type === 'function_call_output'
-          ))
-            || (obj?.type === 'event_msg' && p?.type === 'item_completed')) {
-            const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN;
-            relevant.push({ offset, timestampMs: Number.isFinite(ts) ? ts : Date.now(), payload: p, type: obj.type, rawId: codexRolloutLineId(line) });
+          if (!p || typeof p !== 'object') return false;
+          if (obj.type === 'response_item') {
+            if (p.type === 'custom_tool_call' && p.name === 'exec'
+              && typeof p.call_id === 'string' && p.call_id
+              && typeof p.input === 'string' && hasWrappedExecCommand(p.input)) {
+              relevant.push({ kind: 'call', id: p.call_id, name: 'exec', input: p.input });
+            } else if (p.type === 'function_call' && p.name === 'exec_command'
+              && typeof p.call_id === 'string' && p.call_id) {
+              relevant.push({
+                kind: 'call',
+                id: p.call_id,
+                name: 'exec_command',
+                input: typeof p.arguments === 'string' ? p.arguments : '',
+              });
+            } else if ((p.type === 'custom_tool_call_output' || p.type === 'function_call_output')
+              && typeof p.call_id === 'string' && p.call_id) {
+              const output = codexToolOutput(p.output);
+              const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN;
+              relevant.push({
+                kind: 'output',
+                callId: p.call_id,
+                offset,
+                timestampMs: Number.isFinite(ts) ? ts : Date.now(),
+                outputPreview: commandPreview(output.text, output.cotExitCode),
+                ...(output.cotExitCode !== undefined ? { exitCode: output.cotExitCode } : {}),
+                rawId: codexRolloutLineId(line),
+              });
+            }
+          } else if (obj.type === 'event_msg' && p.type === 'item_completed' && p.item?.type === 'CommandExecution') {
+            relevant.push({
+              kind: 'native_command',
+              id: typeof p.item.id === 'string' ? p.item.id : undefined,
+              candidates: nativeCommandCandidates(p.item),
+              failed: Number.isSafeInteger(p.item.exit_code) && p.item.exit_code !== 0,
+            });
           }
+          return false;
         },
       });
     } catch {
       return [];
+    } finally {
+      try { closeSync(opened.fd); } catch { /* already closed */ }
     }
   }
 
-  const calls: Array<{
-    id: string; name: string; input: string; output?: string; exitCode?: number; outputOffset?: number; outputTimestampMs?: number; outputRawId?: string;
-  }> = [];
+  const calls: DeferredCall[] = [];
+  const callsById = new Map<string, DeferredCall>();
   const nativeCommands: Array<{ id?: string; candidates: string[]; failed: boolean }> = [];
   const orderedRelevant = knownRelevant ? relevant : relevant.reverse();
   for (const entry of orderedRelevant) {
-    const p = entry.payload;
-    if (entry.type === 'response_item' && p.type === 'custom_tool_call' && p.name === 'exec'
-      && typeof p.call_id === 'string' && p.call_id
-      && hasWrappedExecCommand(typeof p.input === 'string' ? p.input : '')) {
-      calls.push({ id: p.call_id, name: 'exec', input: typeof p.input === 'string' ? p.input : '' });
-    } else if (entry.type === 'response_item' && p.type === 'function_call' && p.name === 'exec_command'
-      && typeof p.call_id === 'string' && p.call_id) {
-      calls.push({ id: p.call_id, name: 'exec_command', input: typeof p.arguments === 'string' ? p.arguments : '' });
-    } else if (entry.type === 'response_item'
-      && (p.type === 'custom_tool_call_output' || p.type === 'function_call_output')) {
-      const call = calls.find(candidate => candidate.id === p.call_id);
+    if (entry.kind === 'call') {
+      const call: DeferredCall = { id: entry.id, name: entry.name, input: entry.input };
+      calls.push(call);
+      if (!callsById.has(call.id)) callsById.set(call.id, call);
+    } else if (entry.kind === 'output') {
+      const call = callsById.get(entry.callId);
       if (call) {
-        const output = codexToolOutput(p.output);
-        call.output = output.text;
-        call.exitCode = output.cotExitCode;
+        call.outputPreview = entry.outputPreview;
+        call.exitCode = entry.exitCode;
         call.outputOffset = entry.offset;
         call.outputTimestampMs = entry.timestampMs;
         call.outputRawId = entry.rawId;
       }
-    } else if (entry.type === 'event_msg' && p.type === 'item_completed') {
-      if (p.item?.type === 'CommandExecution') {
-        nativeCommands.push({
-          id: typeof p.item.id === 'string' ? p.item.id : undefined,
-          candidates: nativeCommandCandidates(p.item),
-          failed: Number.isSafeInteger(p.item.exit_code) && p.item.exit_code !== 0,
-        });
-      }
+    } else {
+      nativeCommands.push({ id: entry.id, candidates: entry.candidates, failed: entry.failed });
     }
   }
   return calls.flatMap(call => {
@@ -2163,7 +2425,7 @@ function terminalExecFallbacks(
         kind: 'tool_result' as const,
         id: toolCall.id,
         result: index === outputIndex
-          ? commandPreview(call.output ?? '', call.exitCode)
+          ? (call.outputPreview ?? '')
           : '',
       },
     ]);
@@ -2186,16 +2448,22 @@ function codexTaskComplete(obj: any): { turnId: string; text: string } | undefin
 /** The app-server's turn/completed notification omits last_agent_message.
  * Read only the matching terminal, even when another turn has already started. */
 export function readCodexTurnFinal(path: string, turnId: string): string | undefined {
+  const opened = openRegularRolloutFd(path, false);
+  if (!opened) return undefined;
+  const endOffset = opened.stat.size;
+  if (endOffset <= 0) {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
+    return undefined;
+  }
   let answer: string | undefined;
   try {
-    const endOffset = statSync(path).size;
-    scanJsonlBackward(path, {
+    scanJsonlBackwardFd(opened.fd, {
       endOffset,
       floor: Math.max(0, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES),
       dropPartialAtFloor: true,
       onLine: (line, start) => {
         // Match the CLI drainer: a record is complete only after its newline.
-        if (start + line.length === endOffset || !line.includes('"task_complete"')) return false;
+        if (start + line.length === endOffset || !line.includes(TASK_COMPLETE_MARKER)) return false;
         let obj: any;
         try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
         const terminal = codexTaskComplete(obj);
@@ -2205,6 +2473,9 @@ export function readCodexTurnFinal(path: string, turnId: string): string | undef
       },
     });
   } catch { return undefined; }
+  finally {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
+  }
   return answer;
 }
 
@@ -2256,6 +2527,7 @@ export function drainCodexRollout(
     return turnStartOffset;
   };
   const turnExecEntries: TerminalExecEntry[] = [];
+  const deferredCallIds = new Set<string>();
   let activeNativeTurnId = reusableState?.activeNativeTurnId;
   let activeTurnRuntime = reusableState?.activeTurnRuntime;
   let nativeContextKnown = start === 0 || reusableState?.activeNativeTurnId !== undefined;
@@ -2292,7 +2564,8 @@ export function drainCodexRollout(
     if (goal !== undefined) latestGoal = goal;
     const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN;
     const timestampMs = Number.isFinite(ts) ? ts : Date.now();
-    const lineId = codexRolloutLineId(line);
+    let cachedLineId: string | undefined;
+    const getLineId = (): string => (cachedLineId ??= codexRolloutLineId(line));
     const subagentThreadId = spawnedSubagentThreadId(obj);
     if (subagentThreadId) spawnedSubagents.push({ threadId: subagentThreadId, startedAtMs: timestampMs });
     // Codex can persist task_started well before the matching response_item
@@ -2317,15 +2590,47 @@ export function drainCodexRollout(
         text: '',
         sourceTurnId: p.turn_id,
         ...(sourceSessionId ? { sourceSessionId } : {}),
-        rawId: lineId,
+        rawId: getLineId(),
       });
       continue;
     }
-    if ((obj.type === 'response_item' && (
-      p.type === 'custom_tool_call' || p.type === 'custom_tool_call_output'
-      || p.type === 'function_call' || p.type === 'function_call_output'
-    )) || (obj.type === 'event_msg' && p.type === 'item_completed')) {
-      turnExecEntries.push({ offset: lineStart, timestampMs, payload: p, type: obj.type, rawId: lineId });
+    if (turnFullyCovered) {
+      if (obj.type === 'response_item') {
+        if (p.type === 'custom_tool_call' && p.name === 'exec'
+          && typeof p.call_id === 'string' && p.call_id
+          && typeof p.input === 'string' && hasWrappedExecCommand(p.input)) {
+          turnExecEntries.push({ kind: 'call', id: p.call_id, name: 'exec', input: p.input });
+          deferredCallIds.add(p.call_id);
+        } else if (p.type === 'function_call' && p.name === 'exec_command'
+          && typeof p.call_id === 'string' && p.call_id) {
+          turnExecEntries.push({
+            kind: 'call',
+            id: p.call_id,
+            name: 'exec_command',
+            input: typeof p.arguments === 'string' ? p.arguments : '',
+          });
+          deferredCallIds.add(p.call_id);
+        } else if ((p.type === 'custom_tool_call_output' || p.type === 'function_call_output')
+          && typeof p.call_id === 'string' && deferredCallIds.has(p.call_id)) {
+          const output = codexToolOutput(p.output);
+          turnExecEntries.push({
+            kind: 'output',
+            callId: p.call_id,
+            offset: lineStart,
+            timestampMs,
+            outputPreview: commandPreview(output.text, output.cotExitCode),
+            ...(output.cotExitCode !== undefined ? { exitCode: output.cotExitCode } : {}),
+            rawId: getLineId(),
+          });
+        }
+      } else if (obj.type === 'event_msg' && p.type === 'item_completed' && p.item?.type === 'CommandExecution') {
+        turnExecEntries.push({
+          kind: 'native_command',
+          id: typeof p.item.id === 'string' ? p.item.id : undefined,
+          candidates: nativeCommandCandidates(p.item),
+          failed: Number.isSafeInteger(p.item.exit_code) && p.item.exit_code !== 0,
+        });
+      }
     }
     // User turn-start: response_item message role=user. Stable across every
     // codex version, and the ONLY event the RPC rollout-match probe reads
@@ -2347,6 +2652,7 @@ export function drainCodexRollout(
         const header = rolloutHeaderCheck(path);
         if (header.verified && header.sid) sourceSessionId = header.sid;
       }
+      const lineId = getLineId();
       events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'user', text,
         ...(activeNativeTurnId ? { sourceTurnId: activeNativeTurnId, sourceMessageId: lineId } : {}),
         ...(sourceSessionId ? { sourceSessionId } : {}),
@@ -2363,7 +2669,7 @@ export function drainCodexRollout(
       if (p.type === 'message' && p.role === 'assistant') {
         const message = joinTextBlocks(p.content, 'output_text');
         if (message.trim()) {
-          events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], assistantMessage: message });
+          events.push({ uuid: `${path}:${lineStart}`, rawId: getLineId(), timestampMs, kind: 'cot', text: '', cotEntries: [], assistantMessage: message });
         }
         continue;
       }
@@ -2373,7 +2679,7 @@ export function drainCodexRollout(
         if (kind) {
           toolKinds.set(p.call_id, kind);
           if (kind === 'deferred') {
-            events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
+            events.push({ uuid: `${path}:${lineStart}`, rawId: getLineId(), timestampMs, kind: 'cot', text: '', cotEntries: [], toolCallBoundary: true });
             continue;
           }
         } else if (p.type === 'custom_tool_call_output' || p.type === 'function_call_output') {
@@ -2385,7 +2691,7 @@ export function drainCodexRollout(
       }
       const record = codexCotRecord(p, shell);
       if (record.cotEntries.length > 0) {
-        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', ...record });
+        events.push({ uuid: `${path}:${lineStart}`, rawId: getLineId(), timestampMs, kind: 'cot', text: '', ...record });
         continue;
       }
     }
@@ -2395,7 +2701,7 @@ export function drainCodexRollout(
     if (obj.type === 'event_msg' && p.type === 'item_completed') {
       const asyncQuestion = codexAsyncQuestionRecord(p);
       if (asyncQuestion) {
-        events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'async_question', text: '', asyncQuestion });
+        events.push({ uuid: `${path}:${lineStart}`, rawId: getLineId(), timestampMs, kind: 'async_question', text: '', asyncQuestion });
         continue;
       }
     }
@@ -2414,7 +2720,7 @@ export function drainCodexRollout(
         .join('\n');
       const output = formatted || aggregated || streams;
       cotEntries.push({ kind: 'tool_result', id, result: commandPreview(output, item.exit_code) });
-      events.push({ uuid: `${path}:${lineStart}`, rawId: lineId, timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true,
+      events.push({ uuid: `${path}:${lineStart}`, rawId: getLineId(), timestampMs, kind: 'cot', text: '', cotEntries, toolCompletion: true,
         ...(Number.isSafeInteger(item.exit_code) ? { cotExitCode: item.exit_code } : {}) });
       continue;
     }
@@ -2430,6 +2736,7 @@ export function drainCodexRollout(
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
       turnExecEntries.length = 0;
+      deferredCallIds.clear();
       toolKinds.clear();
       continue;
     }
@@ -2459,7 +2766,7 @@ export function drainCodexRollout(
       ));
       events.push({
         uuid: `${path}:${lineStart}`,
-        rawId: lineId,
+        rawId: getLineId(),
         timestampMs,
         kind: 'assistant_final',
         text: terminal.text,
@@ -2480,6 +2787,7 @@ export function drainCodexRollout(
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
       turnExecEntries.length = 0;
+      deferredCallIds.clear();
       toolKinds.clear();
       continue;
     }
@@ -2501,7 +2809,7 @@ export function drainCodexRollout(
       ));
       events.push({
         uuid: `${path}:${lineStart}`,
-        rawId: lineId,
+        rawId: getLineId(),
         timestampMs,
         kind: 'assistant_final',
         text: '',
@@ -2516,6 +2824,7 @@ export function drainCodexRollout(
       turnStartOffset = lineEnd;
       turnFullyCovered = true;
       turnExecEntries.length = 0;
+      deferredCallIds.clear();
       toolKinds.clear();
       continue;
     }
@@ -2582,26 +2891,36 @@ export function scanCodexThreadSettings(
   path: string,
   opts: { chunkBytes?: number } = {},
 ): CodexThreadSettings | undefined {
-  if (!existsSync(path)) return undefined;
+  if (!path) return undefined;
+  const opened = openRegularRolloutFd(path, false);
+  if (!opened) return undefined;
+  const size = opened.stat.size;
+  if (size === 0) {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
+    return undefined;
+  }
   const chunkBytes = Math.max(1024, opts.chunkBytes ?? 64 * 1024);
   let settings: CodexThreadSettings | undefined;
   try {
-    const size = statSync(path).size;
-    if (size === 0) return undefined;
-    scanJsonlBackward(path, {
+    scanJsonlBackwardFd(opened.fd, {
       endOffset: size,
+      floor: Math.max(0, size - CODEX_RUNTIME_SCAN_MAX_BYTES),
+      dropPartialAtFloor: true,
       chunkBytes,
-      onLine: (lineBytes) => {
-        const line = lineBytes.toString('utf8');
-        if (!line.includes('thread_settings_applied')) return false;
+      onLine: (lineBytes, lineStart) => {
+        // Ignore a trailing partial record without a terminating newline.
+        if (lineStart + lineBytes.length === size) return false;
+        if (!lineBytes.includes(THREAD_SETTINGS_APPLIED_MARKER)) return false;
         let obj: any;
-        try { obj = JSON.parse(line); } catch { return false; }
+        try { obj = JSON.parse(lineBytes.toString('utf8')); } catch { return false; }
         settings = codexThreadSettingsFromEvent(obj);
         return settings !== undefined;
       },
     });
   } catch {
     return undefined;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
   }
   return settings;
 }
@@ -2662,22 +2981,92 @@ export function readLatestCodexRuntime(path: string): RolloutRuntimeSnapshot {
  *  records they need are written by the active turn, so a multi-megabyte
  *  rollout does not need a full scan. */
 function readRolloutTail(path: string, maxBytes: number): string | undefined {
-  if (!path) return undefined;
+  if (!path || Number.isNaN(maxBytes) || maxBytes <= 0) return undefined;
+  const boundedMaxBytes = Math.min(Math.floor(maxBytes), ROLLOUT_TAIL_MAX_BYTES);
+  if (boundedMaxBytes <= 0) return undefined;
+  const opened = openRegularRolloutFd(path, false);
+  if (!opened) return undefined;
   try {
-    const end = statSync(path).size;
-    const start = Math.max(0, end - Math.max(0, maxBytes));
+    const end = opened.stat.size;
+    if (end <= 0) return undefined;
+    const start = Math.max(0, end - boundedMaxBytes);
     if (end <= start) return undefined;
-    const fd = openSync(path, 'r');
-    try {
-      const buffer = Buffer.allocUnsafe(end - start);
-      const read = readSync(fd, buffer, 0, buffer.length, start);
-      return buffer.subarray(0, read).toString('utf8');
-    } finally {
-      closeSync(fd);
+    const len = end - start;
+    const buffer = Buffer.allocUnsafe(len);
+    let offset = 0;
+    while (offset < len) {
+      const read = readSync(opened.fd, buffer, offset, len - offset, start + offset);
+      if (read <= 0) break;
+      offset += read;
     }
+    if (offset === 0) return undefined;
+    let slice = buffer.subarray(0, offset);
+    // Drop any incomplete trailing line at EOF.
+    const lastNl = slice.lastIndexOf(0x0a);
+    if (lastNl < 0) return undefined;
+    slice = slice.subarray(0, lastNl + 1);
+    // When the tail window starts mid-file, drop the leading partial line
+    // (including any split multi-byte UTF-8 sequence) before decoding.
+    if (start > 0) {
+      const firstNl = slice.indexOf(0x0a);
+      if (firstNl < 0 || firstNl === slice.length - 1) return undefined;
+      slice = slice.subarray(firstNl + 1);
+    }
+    return slice.toString('utf8');
   } catch {
     return undefined;
+  } finally {
+    try { closeSync(opened.fd); } catch { /* already closed */ }
   }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasBoundedItemId(text: string, itemId: string): boolean {
+  const re = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(itemId)}(?![A-Za-z0-9_-])`);
+  return re.test(text);
+}
+
+function matchesAsyncQuestionReplyItemId(text: string, itemId: string): boolean {
+  const envelopeRe = /<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/g;
+  let parsedAnyEnvelope = false;
+  let match: RegExpExecArray | null;
+  while ((match = envelopeRe.exec(text)) !== null) {
+    let entries: unknown;
+    try { entries = JSON.parse(match[1]!.trim()); } catch { continue; }
+    if (!Array.isArray(entries)) continue;
+    parsedAnyEnvelope = true;
+    for (const entry of entries) {
+      const qid = entry && typeof entry === 'object' ? (entry as any).questionItemId : undefined;
+      if (typeof qid !== 'string' || !qid) continue;
+      if (qid === itemId) return true;
+      try {
+        const tuple = JSON.parse(qid);
+        if (Array.isArray(tuple) && tuple.some(part => part === itemId)) return true;
+      } catch {
+        if (hasBoundedItemId(qid, itemId)) return true;
+      }
+    }
+  }
+  if (parsedAnyEnvelope) return false;
+  return hasBoundedItemId(text, itemId);
+}
+
+/** Verify that a parsed rollout record is a genuine user message carrying an
+ *  async-question reply for the exact `itemId` (no cross-line matching, no
+ *  prefix collision like `q1` matching `q10`, and no non-user spoofing). */
+function isAsyncQuestionReplyRecord(parsed: any, itemId: string): boolean {
+  if (!itemId) return false;
+  if (parsed?.type !== 'response_item') return false;
+  const payload = parsed.payload;
+  if (!payload || typeof payload !== 'object' || payload.type !== 'message' || payload.role !== 'user') {
+    return false;
+  }
+  const text = joinTextBlocks(payload.content, 'input_text');
+  if (!text || !text.includes('send_user_message_question_reply')) return false;
+  return matchesAsyncQuestionReplyItemId(text, itemId);
 }
 
 /** Whether this rollout already carries the native reply envelope for the
@@ -2688,7 +3077,14 @@ export function codexRolloutHasAsyncQuestionReply(
 ): boolean {
   if (!itemId) return false;
   const text = readRolloutTail(path, maxBytes);
-  return !!text && text.includes('send_user_message_question_reply') && text.includes(itemId);
+  if (!text || !text.includes('send_user_message_question_reply')) return false;
+  for (const line of text.split('\n')) {
+    if (!line.includes('send_user_message_question_reply')) continue;
+    let parsed: any;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (isAsyncQuestionReplyRecord(parsed, itemId)) return true;
+  }
+  return false;
 }
 
 /** The latest async question in the rollout tail that has no reply envelope
@@ -2702,13 +3098,16 @@ export function findPendingCodexAsyncQuestion(
   let pending: CodexAsyncQuestionRecord | undefined;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
+    if (!line.includes('"item_completed"') && (!pending || !line.includes('send_user_message_question_reply'))) {
+      continue;
+    }
     let parsed: any;
     try { parsed = JSON.parse(line); } catch { continue; }
     if (parsed?.type === 'event_msg' && parsed.payload?.type === 'item_completed') {
       const question = codexAsyncQuestionRecord(parsed.payload);
       if (question) { pending = question; continue; }
     }
-    if (pending && line.includes('send_user_message_question_reply') && line.includes(pending.itemId)) {
+    if (pending && isAsyncQuestionReplyRecord(parsed, pending.itemId)) {
       pending = undefined;
     }
   }
