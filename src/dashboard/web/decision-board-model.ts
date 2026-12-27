@@ -69,6 +69,119 @@ export type {
   StewardGuideMode,
 };
 
+const DANGEROUS_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_NAV_SEQS = 10_000;
+
+function hasOwn(obj: object, key: PropertyKey): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isPositiveSeq(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isValidDateMs(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && !Number.isNaN(new Date(value).getTime());
+}
+
+function isValidBoardAppId(value: string): boolean {
+  if (!value || value.trim() !== value) return false;
+  if (value === '.' || value === '..') return false;
+  if (value.includes('/') || value.includes('\\')) return false;
+  // eslint-disable-next-line no-control-regex
+  return !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function safeCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function sanitizeStringRecord(raw: unknown): Record<string, string> {
+  if (!isPlainRecord(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (DANGEROUS_KEYS.has(k) || typeof v !== 'string') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function sanitizePlainValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) return undefined;
+  if (Array.isArray(value)) return value.map(item => sanitizePlainValue(item, depth + 1));
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (DANGEROUS_KEYS.has(k) || v === undefined) continue;
+      out[k] = sanitizePlainValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeBoardCard(raw: unknown): BoardCardConfig | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const cleaned = sanitizePlainValue(raw) as Record<string, unknown>;
+  return Object.keys(cleaned).length ? cleaned as BoardCardConfig : undefined;
+}
+
+function dedupePositiveSeqs(seqs: readonly unknown[]): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < seqs.length; i++) {
+    if (!hasOwn(seqs, i)) continue;
+    const seq = seqs[i];
+    if (!isPositiveSeq(seq) || seen.has(seq)) continue;
+    seen.add(seq);
+    out.push(seq);
+    if (out.length >= MAX_NAV_SEQS) break;
+  }
+  return out;
+}
+
+/** 线性时间剥离 Markdown 链接/图片语法 `[label](url)` / `![alt](url)` → `label`，等价于原正则且无二次回溯风险。 */
+function stripMarkdownLinks(text: string): string {
+  let out = '';
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const nextBracket = text.indexOf('[', i);
+    if (nextBracket < 0) {
+      out += text.slice(i);
+      break;
+    }
+    const hasBang = nextBracket > i && text.charCodeAt(nextBracket - 1) === 33; // '!'
+    const tokenStart = hasBang ? nextBracket - 1 : nextBracket;
+    if (tokenStart > i) out += text.slice(i, tokenStart);
+    const closeBracket = text.indexOf(']', nextBracket + 1);
+    if (closeBracket < 0) {
+      out += text.slice(tokenStart);
+      break;
+    }
+    if (closeBracket + 1 < len && text.charCodeAt(closeBracket + 1) === 40) { // '('
+      const closeParen = text.indexOf(')', closeBracket + 2);
+      if (closeParen < 0) {
+        out += text.slice(tokenStart);
+        break;
+      }
+      out += text.slice(nextBracket + 1, closeBracket);
+      i = closeParen + 1;
+      continue;
+    }
+    // 区间 [tokenStart, closeBracket] 内所有 '[' 看到的第一个 ']' 都是 closeBracket，均不紧跟 '('，直接跳过。
+    out += text.slice(tokenStart, closeBracket + 1);
+    i = closeBracket + 1;
+  }
+  return out;
+}
+
 export type Translate = (key: string, params?: Record<string, string | number>) => string;
 
 /** 服务端渲染好的关联对象：text 是展示文字，url 缺省表示没法点开（如没有对外基址的会话）。 */
@@ -206,7 +319,12 @@ export function boardStepSummaryText(summary: BoardStepSummary, tr: Translate): 
 }
 
 export function boardStepListTitle(steps: readonly BoardStep[], tr: Translate): string {
-  return steps.map((step, index) => `${index + 1}. ${step.label} — ${tr(BOARD_STEP_STATUS_LABEL_KEYS[step.status])}${step.note ? ` — ${step.note}` : ''}`).join('\n');
+  return steps.map((step, index) => {
+    const statusKey = typeof step.status === 'string' && hasOwn(BOARD_STEP_STATUS_LABEL_KEYS, step.status)
+      ? BOARD_STEP_STATUS_LABEL_KEYS[step.status as BoardStepStatus]
+      : BOARD_STEP_STATUS_LABEL_KEYS.pending;
+    return `${index + 1}. ${step.label} — ${tr(statusKey)}${step.note ? ` — ${step.note}` : ''}`;
+  }).join('\n');
 }
 
 // ─── 事项关联的群 ─────────────────────────────────────────────────────────────
@@ -296,7 +414,10 @@ export function serverView(view: BoardPageView): BoardView {
 
 /** 标签上的数：总览 = 没结束的（待你拍板 + 进行中）。 */
 export function pageViewCount(counts: BoardCounts, view: BoardPageView): number {
-  return view === 'overview' ? counts.decide + counts.active : counts[view];
+  if (!counts || typeof counts !== 'object') return 0;
+  if (view === 'overview') return safeCount(counts.decide) + safeCount(counts.active);
+  if (view !== 'decide' && view !== 'active' && view !== 'all') return 0;
+  return hasOwn(counts, view) ? safeCount(counts[view]) : 0;
 }
 
 /** 管家配置保存后发出：侧边栏据此重新判断要不要显示「决策看板」。 */
@@ -324,15 +445,26 @@ function safeDecode(raw: string): string | null {
  * 不是看板地址返回 null。
  */
 export function parseBoardHash(hash: string): BoardRoute | null {
+  if (typeof hash !== 'string') return null;
   const queryIndex = hash.indexOf('?');
   const path = queryIndex < 0 ? hash : hash.slice(0, queryIndex);
   const params = new URLSearchParams(queryIndex < 0 ? '' : hash.slice(queryIndex + 1));
   const m = /^#\/board(?:\/([^/]+)(?:\/(\d{1,9}))?)?\/?$/.exec(path);
   if (!m) return null;
   const route: BoardRoute = {};
-  const appId = m[1] !== undefined ? safeDecode(m[1]) : params.get('bot');
-  if (appId) route.appId = appId;
-  if (m[2] !== undefined && route.appId) route.seq = Number(m[2]);
+  if (m[1] !== undefined) {
+    const decoded = safeDecode(m[1]);
+    if (decoded === null || !isValidBoardAppId(decoded)) return null;
+    route.appId = decoded;
+  } else {
+    const bot = params.get('bot');
+    if (bot !== null && isValidBoardAppId(bot)) route.appId = bot;
+  }
+  if (m[2] !== undefined) {
+    const seq = Number(m[2]);
+    if (!route.appId || !isPositiveSeq(seq)) return null;
+    route.seq = seq;
+  }
   const view = params.get('view');
   if (isView(view)) route.view = view;
   const q = params.get('q')?.trim();
@@ -342,16 +474,20 @@ export function parseBoardHash(hash: string): BoardRoute | null {
 
 export function boardSummaryHash(route: { appId?: string; view?: BoardPageView; q?: string } = {}): string {
   const params = new URLSearchParams();
-  if (route.appId) params.set('bot', route.appId);
-  if (route.view && route.view !== 'decide') params.set('view', route.view);
-  const q = route.q?.trim();
+  const appId = typeof route.appId === 'string' ? route.appId.trim() : '';
+  if (appId && isValidBoardAppId(appId)) params.set('bot', appId);
+  if (route.view && route.view !== 'decide' && isView(route.view)) params.set('view', route.view);
+  const q = typeof route.q === 'string' ? route.q.trim() : '';
   if (q) params.set('q', q);
   const query = params.toString();
   return `#/board${query ? `?${query}` : ''}`;
 }
 
 export function boardItemHash(appId: string, seq: number): string {
-  return `#/board/${encodeURIComponent(appId)}/${seq}`;
+  const id = typeof appId === 'string' ? appId.trim() : '';
+  if (!isValidBoardAppId(id)) return boardSummaryHash();
+  if (!isPositiveSeq(seq)) return boardSummaryHash({ appId: id });
+  return `#/board/${encodeURIComponent(id)}/${seq}`;
 }
 
 // ─── 详情页的上一项 / 下一项 ─────────────────────────────────────────────────
@@ -370,17 +506,31 @@ export interface BoardNavList {
 export const BOARD_NAV_STORAGE_KEY = 'botmux.decisionBoard.nav';
 
 export function navListFrom(appId: string, view: BoardPageView, q: string | undefined, items: readonly { seq: number }[]): BoardNavList {
-  const query = q?.trim();
-  return { appId, view, ...(query ? { q: query } : {}), seqs: items.map(i => i.seq) };
+  const query = typeof q === 'string' ? q.trim() : '';
+  const seqs = dedupePositiveSeqs(Array.isArray(items) ? items.map(i => i?.seq) : []);
+  return { appId, view, ...(query ? { q: query } : {}), seqs };
 }
 
 /** 从 sessionStorage 读回来的值不可信：形状不对就当没有。 */
 export function parseNavList(raw: unknown): BoardNavList | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.appId !== 'string' || !r.appId || !isView(r.view as string)) return null;
-  if (!Array.isArray(r.seqs) || !r.seqs.every(n => Number.isSafeInteger(n) && (n as number) > 0)) return null;
-  return { appId: r.appId, view: r.view as BoardPageView, ...(typeof r.q === 'string' && r.q ? { q: r.q } : {}), seqs: [...r.seqs as number[]] };
+  const appId = typeof r.appId === 'string' ? r.appId.trim() : '';
+  if (!appId || !isView(typeof r.view === 'string' ? r.view : null)) return null;
+  if (!Array.isArray(r.seqs) || r.seqs.length > MAX_NAV_SEQS) return null;
+  const seqs: number[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < r.seqs.length; i++) {
+    if (!hasOwn(r.seqs, i)) return null;
+    const n = r.seqs[i];
+    if (!isPositiveSeq(n)) return null;
+    if (!seen.has(n)) {
+      seen.add(n);
+      seqs.push(n);
+    }
+  }
+  const q = typeof r.q === 'string' ? r.q.trim() : '';
+  return { appId, view: r.view as BoardPageView, ...(q ? { q } : {}), seqs };
 }
 
 export interface BoardNeighbors {
@@ -394,14 +544,15 @@ export interface BoardNeighbors {
 
 /** 当前项在列表里的前后项；列表不是这张看板的、或者当前项不在列表里，返回 null。 */
 export function boardNeighbors(list: BoardNavList | null | undefined, appId: string, seq: number): BoardNeighbors | null {
-  if (!list || list.appId !== appId) return null;
-  const index = list.seqs.indexOf(seq);
+  if (!list || list.appId !== appId || !isPositiveSeq(seq) || !Array.isArray(list.seqs)) return null;
+  const seqs = dedupePositiveSeqs(list.seqs);
+  const index = seqs.indexOf(seq);
   if (index < 0) return null;
   return {
-    ...(index > 0 ? { prev: list.seqs[index - 1] } : {}),
-    ...(index < list.seqs.length - 1 ? { next: list.seqs[index + 1] } : {}),
+    ...(index > 0 ? { prev: seqs[index - 1] } : {}),
+    ...(index < seqs.length - 1 ? { next: seqs[index + 1] } : {}),
     position: index + 1,
-    total: list.seqs.length,
+    total: seqs.length,
     view: list.view,
   };
 }
@@ -480,19 +631,22 @@ export function trackingView(item: Pick<BoardItem, 'state' | 'stage' | 'waitingO
 } {
   const last = boardLastActivity(item);
   const ended = isBoardItemEnded(item.state);
-  const idle = now - last;
-  const stale = boardIdleTooLong(item, now);
-  const check = ended ? 'none' : boardCheckStatus(item, now);
+  const validNow = isValidDateMs(now);
+  const validLast = isValidDateMs(last);
+  const idle = validNow && validLast ? Math.max(0, now - last) : 0;
+  const stale = validNow && validLast && boardIdleTooLong(item, now);
+  const validNextCheck = item.nextCheckAt !== undefined && isValidDateMs(item.nextCheckAt);
+  const check = ended || !validNow || !validNextCheck ? 'none' : boardCheckStatus(item, now);
   return {
     ...(ended ? {} : { waiting: waitingOnText(boardWaitingOn(item), tr) }),
     activity: {
-      text: stale ? tr('decisionBoard.idleDays', { n: Math.floor(idle / 86_400_000) }) : tr('decisionBoard.lastActivity', { time: boardRelativeTime(last, now, tr) }),
+      text: stale ? tr('decisionBoard.idleDays', { n: Math.max(0, Math.floor(idle / 86_400_000)) }) : tr('decisionBoard.lastActivity', { time: boardRelativeTime(last, now, tr) }),
       stale,
     },
-    ...(item.nextCheckAt !== undefined && (check === 'due' || check === 'later') ? {
+    ...(validNextCheck && (check === 'due' || check === 'later') ? {
       check: check === 'due'
-        ? { text: tr('decisionBoard.nextCheckDue', { time: boardClock(item.nextCheckAt) }), due: true }
-        : { text: tr('decisionBoard.nextCheck', { time: boardClock(item.nextCheckAt) }), due: false },
+        ? { text: tr('decisionBoard.nextCheckDue', { time: boardClock(item.nextCheckAt!) }), due: true }
+        : { text: tr('decisionBoard.nextCheck', { time: boardClock(item.nextCheckAt!) }), due: false },
     } : {}),
   };
 }
@@ -521,7 +675,7 @@ export const BOARD_HINT_LABEL_KEYS: Readonly<Record<BoardHintKind, string>> = {
 
 /** 认得的提示才显示（新 daemon 加了别的类型、旧页面不认时不显示半截标签）。 */
 export function knownHint(hint: BoardHint | undefined): BoardHint | undefined {
-  return hint && Object.prototype.hasOwnProperty.call(BOARD_HINT_LABEL_KEYS, hint.kind) ? hint : undefined;
+  return hint && typeof hint === 'object' && typeof hint.kind === 'string' && hasOwn(BOARD_HINT_LABEL_KEYS, hint.kind) ? hint : undefined;
 }
 
 /** 关联群状态的标签。 */
@@ -554,20 +708,24 @@ export const TASK_HINT_LABEL_KEYS: Readonly<Record<TaskHintKind, string>> = {
 };
 
 export function knownTaskHint(hint: TaskHint | undefined): TaskHint | undefined {
-  return hint && Object.prototype.hasOwnProperty.call(TASK_HINT_LABEL_KEYS, hint.kind) ? hint : undefined;
+  return hint && typeof hint === 'object' && typeof hint.kind === 'string' && hasOwn(TASK_HINT_LABEL_KEYS, hint.kind) ? hint : undefined;
 }
 
-function knownChatTask(state: ChatTaskState): boolean {
-  return Object.prototype.hasOwnProperty.call(CHAT_TASK_LABEL_KEYS, state.kind);
+function knownChatTask(state: ChatTaskState | null | undefined): state is ChatTaskState {
+  return !!state && typeof state === 'object' && typeof state.kind === 'string' && hasOwn(CHAT_TASK_LABEL_KEYS, state.kind);
 }
 
 /** 一个群的状态一行：标签（需要你带原因）、时间、一句话（最终回复第一行 / 举手原因 / 错误码）。 */
 export function chatTaskLine(state: ChatTaskState, now: number, tr: Translate): { label: string; time?: string; text?: string } | null {
   if (!knownChatTask(state)) return null;
   const kind = tr(CHAT_TASK_LABEL_KEYS[state.kind]);
-  const label = state.kind === 'needs_you' && state.reason && state.reason !== 'attention'
-    ? `${kind} · ${tr(NEEDS_YOU_REASON_KEYS[state.reason])}`
-    : kind;
+  const reasonKey = state.kind === 'needs_you'
+    && typeof state.reason === 'string'
+    && state.reason !== 'attention'
+    && hasOwn(NEEDS_YOU_REASON_KEYS, state.reason)
+    ? NEEDS_YOU_REASON_KEYS[state.reason as NeedsYouReason]
+    : undefined;
+  const label = reasonKey ? `${kind} · ${tr(reasonKey)}` : kind;
   const showTime = state.at !== undefined && state.kind !== 'closed';
   const text = state.summary ?? state.detail;
   return { label, ...(showTime ? { time: boardRelativeTime(state.at, now, tr) } : {}), ...(text ? { text } : {}) };
@@ -598,13 +756,16 @@ export const BOARD_EVENT_KIND_KEYS: Readonly<Record<BoardEvent['kind'], string>>
 
 /** 「待拍板·在审」：状态 + 自由文本阶段。 */
 export function stateChipText(state: BoardState, stage: string | undefined, tr: Translate): string {
-  const label = tr(BOARD_STATE_LABEL_KEYS[state] ?? BOARD_STATE_LABEL_KEYS.active);
-  const s = stage?.trim();
+  const key = typeof state === 'string' && hasOwn(BOARD_STATE_LABEL_KEYS, state)
+    ? BOARD_STATE_LABEL_KEYS[state as BoardState]
+    : BOARD_STATE_LABEL_KEYS.active;
+  const label = tr(key);
+  const s = typeof stage === 'string' ? stage.trim() : '';
   return s ? `${label}·${s}` : label;
 }
 
 export function boardRelativeTime(ms: number | undefined, now: number, tr: Translate): string {
-  if (!ms) return '-';
+  if (!ms || !isValidDateMs(ms) || !isValidDateMs(now)) return '-';
   const diff = Math.max(0, now - ms);
   const minute = 60_000;
   const hour = 60 * minute;
@@ -614,11 +775,13 @@ export function boardRelativeTime(ms: number | undefined, now: number, tr: Trans
   if (diff < day) return tr('decisionBoard.timeHours', { n: Math.floor(diff / hour) });
   if (diff < 2 * day) return tr('decisionBoard.timeYesterday');
   if (diff < 30 * day) return tr('decisionBoard.timeDays', { n: Math.floor(diff / day) });
-  return boardClock(ms).slice(0, 5);
+  const clock = boardClock(ms);
+  return clock === '-' ? '-' : clock.slice(0, 5);
 }
 
 /** 时间线用的 `MM-DD HH:mm`（本地时区）。 */
 export function boardClock(ms: number): string {
+  if (!isValidDateMs(ms)) return '-';
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -635,8 +798,18 @@ export interface DraftInput {
 export const EMPTY_DRAFT: DraftInput = { text: '', fileIds: [] };
 
 export function draftFromServer(draft: BoardDraft | null | undefined): DraftInput {
-  if (!draft) return { text: '', fileIds: [] };
-  return { ...(draft.choice ? { choice: draft.choice } : {}), text: draft.text ?? '', fileIds: [...(draft.fileIds ?? [])] };
+  if (!draft || typeof draft !== 'object') return { text: '', fileIds: [] };
+  const choice = typeof draft.choice === 'string' ? draft.choice.trim() : '';
+  const text = typeof draft.text === 'string' ? draft.text : '';
+  const fileIds: string[] = [];
+  if (Array.isArray(draft.fileIds)) {
+    for (let i = 0; i < draft.fileIds.length; i++) {
+      if (!hasOwn(draft.fileIds, i)) continue;
+      const id = draft.fileIds[i];
+      if (typeof id === 'string' && id) fileIds.push(id);
+    }
+  }
+  return { ...(choice ? { choice } : {}), text, fileIds };
 }
 
 /** 与服务端同一口径：没选项、没文字（空白不算）、没图 = 空草稿，保存即删除。 */
@@ -678,9 +851,16 @@ export type ImageCheck = { ok: true } | { ok: false; reason: 'type' | 'size' | '
 
 /** 贴进 / 拖入 / 选择的图片：先在浏览器里挡掉服务端一定会拒的（类型、大小、张数）。 */
 export function checkBoardImages(files: ReadonlyArray<{ type: string; size: number }>, existing: number): ImageCheck {
-  if (files.some(f => !BOARD_IMAGE_TYPES.includes(f.type.toLowerCase()))) return { ok: false, reason: 'type' };
-  if (files.some(f => f.size > BOARD_IMAGE_MAX_BYTES)) return { ok: false, reason: 'size' };
-  if (existing + files.length > BOARD_FILES_PER_DRAFT) return { ok: false, reason: 'count' };
+  if (!Array.isArray(files)) return { ok: false, reason: 'type' };
+  if (files.some(f => !f || typeof f.type !== 'string' || !BOARD_IMAGE_TYPES.includes(f.type.trim().toLowerCase()))) {
+    return { ok: false, reason: 'type' };
+  }
+  if (files.some(f => typeof f.size !== 'number' || !Number.isFinite(f.size) || f.size <= 0 || f.size > BOARD_IMAGE_MAX_BYTES)) {
+    return { ok: false, reason: 'size' };
+  }
+  if (!Number.isSafeInteger(existing) || existing < 0 || existing + files.length > BOARD_FILES_PER_DRAFT) {
+    return { ok: false, reason: 'count' };
+  }
   return { ok: true };
 }
 
@@ -742,6 +922,7 @@ export function eventFileKind(id: string, files: ReadonlyMap<string, BoardFile>)
 }
 
 export function formatBoardBytes(bytes: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '-';
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
@@ -769,19 +950,23 @@ export interface SubmitCandidate {
  */
 export function submitCandidateFromDetail(detail: Pick<BoardDetailResponse, 'item' | 'draft'>): SubmitCandidate | null {
   const { item, draft } = detail;
-  if (!draft || isDraftEmpty(draftFromServer(draft)) || isBoardItemEnded(item.state)) return null;
-  const option = draft.choice ? item.options.find(o => o.key === draft.choice) : undefined;
+  if (!item || !draft) return null;
+  const normalized = draftFromServer(draft);
+  if (isDraftEmpty(normalized) || isBoardItemEnded(item.state)) return null;
+  const option = normalized.choice && Array.isArray(item.options)
+    ? item.options.find(o => o && o.key === normalized.choice)
+    : undefined;
   return {
     seq: item.seq,
     title: item.title,
     state: item.state,
     ...(item.stage ? { stage: item.stage } : {}),
-    ...(draft.choice ? { choice: draft.choice } : {}),
+    ...(normalized.choice ? { choice: normalized.choice } : {}),
     ...(option ? { choiceLabel: option.label } : {}),
-    recommended: !!draft.choice && item.recommend === draft.choice,
-    text: draft.text,
-    imageCount: draft.fileIds.length,
-    draftUpdatedAt: draft.updatedAt,
+    recommended: !!normalized.choice && item.recommend === normalized.choice,
+    text: normalized.text,
+    imageCount: normalized.fileIds.length,
+    draftUpdatedAt: Number.isFinite(draft.updatedAt) ? draft.updatedAt : 0,
     stale: draftNeedsReview(draft, item),
   };
 }
@@ -789,6 +974,7 @@ export function submitCandidateFromDetail(detail: Pick<BoardDetailResponse, 'ite
 /** 确认框的顺序：当前详情页那一项排第一，其余按编号。 */
 export function orderSubmitCandidates(candidates: readonly SubmitCandidate[], firstSeq?: number): SubmitCandidate[] {
   return [...candidates].sort((a, b) => {
+    if (a.seq === b.seq) return 0;
     if (a.seq === firstSeq) return -1;
     if (b.seq === firstSeq) return 1;
     return a.seq - b.seq;
@@ -805,24 +991,56 @@ export function isBoardItemEnded(state: BoardState): boolean {
 
 /**
  * 提交请求的 items：去掉取消勾选（继续留作草稿）的项和已结束的项（带上它服务端会拒掉整批），
- * 每项带确认框看到的草稿版本。
+ * 每项带确认框看到的草稿版本；同 seq 并发合帧重复时去重并保留较新的草稿版本。
  */
 export function submitPayloadItems(candidates: readonly SubmitCandidate[], excluded: ReadonlySet<number>): Array<{ seq: number; draftUpdatedAt: number }> {
-  return candidates.filter(c => !excluded.has(c.seq) && !isBoardItemEnded(c.state)).map(c => ({ seq: c.seq, draftUpdatedAt: c.draftUpdatedAt }));
+  const bySeq = new Map<number, { seq: number; draftUpdatedAt: number }>();
+  for (const c of candidates) {
+    if (excluded.has(c.seq) || isBoardItemEnded(c.state)) continue;
+    const updatedAt = Number.isFinite(c.draftUpdatedAt) ? c.draftUpdatedAt : 0;
+    const existing = bySeq.get(c.seq);
+    if (!existing) {
+      bySeq.set(c.seq, { seq: c.seq, draftUpdatedAt: updatedAt });
+    } else if (updatedAt > existing.draftUpdatedAt) {
+      existing.draftUpdatedAt = updatedAt;
+    }
+  }
+  return [...bySeq.values()];
 }
 
 export function textPreview(text: string, max = 80): string {
+  if (typeof text !== 'string') return '';
+  const limit = Number.isFinite(max) ? Math.floor(max) : 80;
+  if (limit <= 0) return '';
   const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  if (flat.length <= limit) return flat;
+  let cut = limit - 1;
+  if (cut > 0) {
+    const code = flat.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  }
+  return `${flat.slice(0, cut)}…`;
 }
 
 /** 汇总页一行里的「要你定：…」：问题（markdown）的第一行，去掉标记符号。 */
 export function questionOneLine(markdown: string, max = 80): string {
-  const line = markdown.split('\n').map(l => l.trim()).find(Boolean) ?? '';
-  const plain = line
-    .replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)+/, '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/(\*\*|__|`)/g, '');
+  if (typeof markdown !== 'string') return '';
+  let line = '';
+  let start = 0;
+  while (start <= markdown.length) {
+    const nl = markdown.indexOf('\n', start);
+    const end = nl < 0 ? markdown.length : nl;
+    const trimmed = markdown.slice(start, end).trim();
+    if (trimmed) {
+      line = trimmed;
+      break;
+    }
+    if (nl < 0) break;
+    start = nl + 1;
+  }
+  if (!line) return '';
+  const strippedPrefix = line.replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)+/, '');
+  const plain = stripMarkdownLinks(strippedPrefix).replace(/(\*\*|__|`)/g, '');
   return textPreview(plain, max);
 }
 
@@ -879,24 +1097,25 @@ export function batchView(batch: BoardBatch, now: number, tr: Translate): BatchV
   };
 }
 
+const KNOWN_BOARD_ERRORS: Readonly<Record<string, string>> = Object.freeze({
+  daemon_offline: 'decisionBoard.errDaemonOffline',
+  not_steward: 'decisionBoard.errNotSteward',
+  unauthorized: 'decisionBoard.errUnauthorized',
+  draft_changed: 'decisionBoard.errDraftChanged',
+  draft_missing: 'decisionBoard.errDraftMissing',
+  draft_outdated: 'decisionBoard.errDraftOutdated',
+  nothing_to_submit: 'decisionBoard.errNothingToSubmit',
+  item_not_found: 'decisionBoard.notFound',
+  bot_not_found: 'decisionBoard.errBotNotFound',
+});
+
 /** 接口失败时给人看的话：中文界面优先用服务端的 message（带编号等细节），其余按错误码翻译。 */
 export function boardErrorText(body: unknown, status: number, tr: Translate, locale: 'zh' | 'en'): string {
   const b = (body && typeof body === 'object' ? body : {}) as { error?: unknown; message?: unknown };
   const code = typeof b.error === 'string' ? b.error : '';
   const message = typeof b.message === 'string' ? b.message.trim() : '';
   if (message && locale === 'zh') return message;
-  const known: Record<string, string> = {
-    daemon_offline: 'decisionBoard.errDaemonOffline',
-    not_steward: 'decisionBoard.errNotSteward',
-    unauthorized: 'decisionBoard.errUnauthorized',
-    draft_changed: 'decisionBoard.errDraftChanged',
-    draft_missing: 'decisionBoard.errDraftMissing',
-    draft_outdated: 'decisionBoard.errDraftOutdated',
-    nothing_to_submit: 'decisionBoard.errNothingToSubmit',
-    item_not_found: 'decisionBoard.notFound',
-    bot_not_found: 'decisionBoard.errBotNotFound',
-  };
-  if (known[code]) return tr(known[code]);
+  if (code && hasOwn(KNOWN_BOARD_ERRORS, code)) return tr(KNOWN_BOARD_ERRORS[code]!);
   return tr('decisionBoard.errGeneric', { error: message || code || `HTTP ${status}` });
 }
 
@@ -930,15 +1149,15 @@ export interface StewardForm {
 export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardForm {
   return {
     enabled: cfg?.enabled === true,
-    chatId: cfg?.chatId ?? '',
-    dispatchChatId: cfg?.dispatchChatId ?? '',
-    workerBot: cfg?.workerBot ?? '',
+    chatId: typeof cfg?.chatId === 'string' ? cfg.chatId : '',
+    dispatchChatId: typeof cfg?.dispatchChatId === 'string' ? cfg.dispatchChatId : '',
+    workerBot: typeof cfg?.workerBot === 'string' ? cfg.workerBot : '',
     guideMode: cfg?.guideMode === 'replace' ? 'replace' : 'append',
-    guideText: cfg?.guideText ?? '',
-    ownerSendSignature: cfg?.ownerSendSignature ?? '',
+    guideText: typeof cfg?.guideText === 'string' ? cfg.guideText : '',
+    ownerSendSignature: typeof cfg?.ownerSendSignature === 'string' ? cfg.ownerSendSignature : '',
     taskBoardCard: cfg?.taskBoardCard === true,
-    boardCard: cfg?.boardCard && Object.keys(cfg.boardCard).length ? cfg.boardCard : undefined,
-    vars: cfg?.vars ?? {},
+    boardCard: sanitizeBoardCard(cfg?.boardCard),
+    vars: sanitizeStringRecord(cfg?.vars),
     autoJoinNewGroups: cfg?.autoJoinNewGroups !== false,
     autoJoinSoloGroups: cfg?.autoJoinSoloGroups === true,
     decisionCards: cfg?.decisionCards !== false,
@@ -954,20 +1173,25 @@ export function stewardFormFrom(cfg: StewardConfig | null | undefined): StewardF
  * 偏离默认时写。
  */
 export function stewardPayload(form: StewardForm): StewardConfig | null {
-  const chatId = form.chatId.trim();
-  const guideText = form.guideText.replace(/\r\n/g, '\n').trim();
-  const ownerSendSignature = normalizeOwnerSendSignature(form.ownerSendSignature ?? '');
+  const chatId = typeof form.chatId === 'string' ? form.chatId.trim() : '';
+  const dispatchChatId = typeof form.dispatchChatId === 'string' ? form.dispatchChatId.trim() : '';
+  const workerBot = typeof form.workerBot === 'string' ? form.workerBot.trim() : '';
+  const guideText = typeof form.guideText === 'string' ? form.guideText.replace(/\r\n/g, '\n').trim() : '';
+  const ownerSendSignature = normalizeOwnerSendSignature(typeof form.ownerSendSignature === 'string' ? form.ownerSendSignature : '');
+  const boardCard = sanitizeBoardCard(form.boardCard);
+  const vars = sanitizeStringRecord(form.vars);
+  const hasVars = Object.keys(vars).length > 0;
   const value: StewardConfig = {
     enabled: form.enabled,
     ...(chatId ? { chatId } : {}),
-    ...(form.dispatchChatId?.trim() ? { dispatchChatId: form.dispatchChatId.trim() } : {}),
-    ...(form.workerBot?.trim() ? { workerBot: form.workerBot.trim() } : {}),
+    ...(dispatchChatId ? { dispatchChatId } : {}),
+    ...(workerBot ? { workerBot } : {}),
     ...(form.guideMode === 'replace' ? { guideMode: 'replace' as const } : {}),
     ...(guideText ? { guideText } : {}),
     ...(ownerSendSignature ? { ownerSendSignature } : {}),
     ...(form.taskBoardCard ? { taskBoardCard: true } : {}),
-    ...(form.boardCard && Object.keys(form.boardCard).length ? { boardCard: form.boardCard } : {}),
-    ...(form.vars && Object.keys(form.vars).length ? { vars: form.vars } : {}),
+    ...(boardCard ? { boardCard } : {}),
+    ...(hasVars ? { vars } : {}),
     ...(form.autoJoinNewGroups ? {} : { autoJoinNewGroups: false }),
     ...(form.autoJoinSoloGroups ? { autoJoinSoloGroups: true } : {}),
     ...(form.decisionCards ? {} : { decisionCards: false }),
