@@ -210,6 +210,8 @@ export function canMarkPendingOpeningStopBeforeAdmission(
     || isPendingOpeningStopEligible(ds, opts);
 }
 
+const MAX_PENDING_OPENING_STOP_RECEIPTS = 64;
+
 /**
  * Record an authorized pre-admission stop intent while an async pre-start
  * operation (`worktreeCreating` / `pendingRepoCommitInFlight`) may hold
@@ -232,9 +234,14 @@ export function markPendingOpeningStopBeforeAdmission(
     return true;
   }
   if (!isPendingOpeningStopEligible(ds, opts)) return false;
+  const priorSetupMeta = ds.pendingOpeningStop?.setupMeta;
+  if (ds.pendingOpeningStop) {
+    transferPendingOpeningStopReceipt(ds);
+  }
   ds.pendingOpeningStop = {
     turnId: currentTurnId,
     committed: false,
+    ...(priorSetupMeta ? { setupMeta: priorSetupMeta } : {}),
   };
   appendPendingOpeningStopReceipt(ds.pendingOpeningStop, opts);
   return true;
@@ -293,7 +300,39 @@ function collectPendingOpeningTurnIds(
     ds.pendingFollowUpInput?.turnId,
     ds.pendingFollowUpTurnId,
     ...(ds.pendingFollowUpTurnIds ?? []),
+    ds.session.pendingRepoSetup?.turnId,
   ].filter((id): id is string => typeof id === 'string' && id.length > 0))];
+}
+
+function collectPendingPreparationTurnIds(
+  ds: DaemonSession,
+  targetTurnId: string | undefined,
+): string[] {
+  return [...new Set([
+    targetTurnId,
+    ds.pendingRawTurnId,
+    ds.pendingTurnId,
+    ds.session.pendingRepoSetup?.turnId,
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0))];
+}
+
+function filterRetirableOpeningTurnIds(
+  ds: DaemonSession,
+  turnIds: readonly string[],
+): string[] {
+  if (turnIds.length === 0) return [];
+  const cancelledSet = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  const liveTailTurns = new Set(
+    (ds.session.queuedActivationTail ?? [])
+      .filter(entry => !cancelledSet.has(entry.turnId))
+      .map(entry => entry.turnId),
+  );
+  const protectedPromotedTurn = ds.session.queuedActivationPending
+    ? ds.session.queuedActivationTurnId
+    : undefined;
+  return turnIds.filter(
+    turnId => !!turnId && !liveTailTurns.has(turnId) && turnId !== protectedPromotedTurn,
+  );
 }
 
 function singleIdentityMatchesTurn(body: string, turnId: string): boolean {
@@ -314,32 +353,42 @@ function retireCancelledOpeningTurnArtifacts(
   if (ds.worker && !ds.worker.killed) return;
   const sessionId = ds.session.sessionId;
   const dataDir = config.session.dataDir;
-  const cancelledSet = new Set(ds.session.cancelledActivationTurnIds ?? []);
-  const liveTailTurns = new Set(
-    (ds.session.queuedActivationTail ?? [])
-      .filter(entry => !cancelledSet.has(entry.turnId))
-      .map(entry => entry.turnId),
-  );
-  const protectedPromotedTurn = ds.session.queuedActivationPending
-    ? ds.session.queuedActivationTurnId
-    : undefined;
+  const retirableTurnIds = filterRetirableOpeningTurnIds(ds, turnIds);
 
   let retiredAny = false;
-  for (const turnId of turnIds) {
-    if (!turnId || liveTailTurns.has(turnId) || turnId === protectedPromotedTurn) continue;
+  for (const turnId of retirableTurnIds) {
     retiredAny = true;
-    removePromptContextForTurn(sessionId, turnId, dataDir);
-    releaseActiveIdentityTurn(dataDir, sessionId, turnId);
-    rememberLarkToolDelegation(dataDir, sessionId, turnId, undefined);
+    try {
+      removePromptContextForTurn(sessionId, turnId, dataDir);
+    } catch { /* best-effort: keep retiring remaining credentials/handles */ }
+    try {
+      releaseActiveIdentityTurn(dataDir, sessionId, turnId);
+    } catch { /* best-effort */ }
+    try {
+      rememberLarkToolDelegation(dataDir, sessionId, turnId, undefined);
+    } catch { /* best-effort */ }
     for (const tool of TRIGGER_USER_AUTH_TOOLS) {
-      clearSessionIdentity(dataDir, sessionId, tool, turnId, 'proven');
-      const singleBody = readSessionIdentityBodyForInvalidation(dataDir, sessionId, tool, turnId, 'single');
-      if (singleBody !== undefined && singleIdentityMatchesTurn(singleBody, turnId)) {
-        clearSessionIdentityIfUnchanged(dataDir, sessionId, tool, turnId, 'single', singleBody);
-      }
+      try {
+        clearSessionIdentity(dataDir, sessionId, tool, turnId, 'proven');
+      } catch { /* best-effort */ }
+      try {
+        const singleBody = readSessionIdentityBodyForInvalidation(dataDir, sessionId, tool, turnId, 'single');
+        if (singleBody !== undefined && singleIdentityMatchesTurn(singleBody, turnId)) {
+          clearSessionIdentityIfUnchanged(dataDir, sessionId, tool, turnId, 'single', singleBody);
+        }
+      } catch { /* best-effort */ }
     }
-    const released = hostedTurnProvenance.releaseTurn(ds.larkAppId, sessionId, turnId);
-    if (released || !hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, sessionId, turnId)) {
+    let released = false;
+    let stillBound = false;
+    try {
+      released = hostedTurnProvenance.releaseTurn(ds.larkAppId, sessionId, turnId);
+    } catch { /* best-effort */ }
+    if (!released) {
+      try {
+        stillBound = Boolean(hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, sessionId, turnId));
+      } catch { /* best-effort */ }
+    }
+    if (released || !stillBound) {
       ds.hostedTurnSourceRefs?.delete(turnId);
       if (ds.hostedTurnSourceRefs?.size === 0) ds.hostedTurnSourceRefs = undefined;
     }
@@ -440,12 +489,23 @@ export function commitPendingOpeningCancellation(
     initialUserTurnPending: ds.session.initialUserTurnPending,
   };
 
+  const openingTurnIds = filterRetirableOpeningTurnIds(
+    ds,
+    collectPendingOpeningTurnIds(ds, targetTurnId),
+  );
+  const preparationTurnIds = filterRetirableOpeningTurnIds(
+    ds,
+    collectPendingPreparationTurnIds(ds, targetTurnId),
+  );
+
   recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
-  if (targetTurnId) {
+  if (openingTurnIds.length > 0) {
     ds.session.cancelledActivationTurnIds = [
-      ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
+      ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), ...openingTurnIds]),
     ];
-    recordCancelledPreparationTurn(ds.session, targetTurnId);
+  }
+  for (const prepTurnId of preparationTurnIds) {
+    recordCancelledPreparationTurn(ds.session, prepTurnId);
   }
   ds.session.queuedPrompt = undefined;
   ds.session.queuedCodexAppText = undefined;
@@ -475,7 +535,6 @@ export function commitPendingOpeningCancellation(
     ds.session.initialUserTurnPending = true;
   }
 
-  const openingTurnIds = collectPendingOpeningTurnIds(ds, targetTurnId);
   try {
     sessionStore.updateSession(ds.session);
   } catch {
@@ -528,7 +587,10 @@ export function transferPendingOpeningStopReceipt(ds: DaemonSession): void {
       ...(stop.cancelledByCardInputs?.length ? { cancelledByCardInputs: [...stop.cancelledByCardInputs] } : {}),
       ...(stop.cancelledByMessageIds?.length ? { cancelledByMessageIds: [...stop.cancelledByMessageIds] } : {}),
     };
-    ds.pendingOpeningStopReceipt = [...(ds.pendingOpeningStopReceipt ?? []), nextEntry];
+    const nextReceipts = [...(ds.pendingOpeningStopReceipt ?? []), nextEntry];
+    ds.pendingOpeningStopReceipt = nextReceipts.length > MAX_PENDING_OPENING_STOP_RECEIPTS
+      ? nextReceipts.slice(-MAX_PENDING_OPENING_STOP_RECEIPTS)
+      : nextReceipts;
   }
   ds.pendingOpeningStop = undefined;
 }
@@ -845,7 +907,9 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.pendingPrompt = undefined;
       ds.pendingPromptEnqueuedAt = undefined;
       ds.initialStartPending = false;
-      onForkFailure?.();
+      try {
+        onForkFailure?.();
+      } catch { /* best-effort rollback must not mask the original forkWorker error */ }
       opts.publishAttentionPatch(ds);
       throw err;
     }
@@ -878,12 +942,20 @@ export async function settleCancelledPendingOpeningInCommit(
   // activation journal, then forkWorker returned false or threw before clearing
   // pendingRepo. Replay that exact promoted journal without re-promoting or re-wrapping.
   if (!needsCancel && hasRecoverablePromotedActivation(ds.session)) {
+    if (ds.session.status !== 'active' || !opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
+      return { kind: 'aborted' };
+    }
     transferPendingOpeningStopReceipt(ds);
     const promotedTurnId = ds.session.queuedActivationTurnId;
     opts.ensureSessionWhiteboard(ds);
     if (promotedTurnId) await opts.prepareTurn?.(ds, promotedTurnId);
-    if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)
-      || !hasRecoverablePromotedActivation(ds.session)) {
+    if (
+      ds.session.status !== 'active'
+      || !opts.isStillCurrent()
+      || (ds.worker && !ds.worker.killed)
+      || !hasRecoverablePromotedActivation(ds.session)
+      || ds.session.queuedActivationTurnId !== promotedTurnId
+    ) {
       return { kind: 'aborted' };
     }
     const priorWorkingDir = ds.workingDir;
@@ -961,8 +1033,11 @@ export async function settleCancelledPendingOpeningInCommit(
     }
 
     const openingTurnIds = needsCancel
-      ? collectPendingOpeningTurnIds(ds, targetTurnId)
-      : (cancelledTurnId ? [cancelledTurnId] : []);
+      ? filterRetirableOpeningTurnIds(ds, collectPendingOpeningTurnIds(ds, targetTurnId))
+      : (cancelledTurnId ? filterRetirableOpeningTurnIds(ds, [cancelledTurnId]) : []);
+    const preparationTurnIds = needsCancel
+      ? filterRetirableOpeningTurnIds(ds, collectPendingPreparationTurnIds(ds, targetTurnId))
+      : [];
     const priorWorkingDir = ds.workingDir;
     const priorSession = {
       workingDir: ds.session.workingDir,
@@ -985,11 +1060,15 @@ export async function settleCancelledPendingOpeningInCommit(
     // Upgrade the pre-independent-journal nested key in the SAME write that
     // removes its setup owner, so two consecutive crashes cannot strand it.
     recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
-    if (needsCancel && targetTurnId) {
-      ds.session.cancelledActivationTurnIds = [
-        ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
-      ];
-      recordCancelledPreparationTurn(ds.session, targetTurnId);
+    if (needsCancel) {
+      if (openingTurnIds.length > 0) {
+        ds.session.cancelledActivationTurnIds = [
+          ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), ...openingTurnIds]),
+        ];
+      }
+      for (const prepTurnId of preparationTurnIds) {
+        recordCancelledPreparationTurn(ds.session, prepTurnId);
+      }
     }
     opts.pinWorkingDir();
     ds.session.pendingRepoSetup = undefined;
@@ -1077,13 +1156,27 @@ export async function settleCancelledPendingOpeningInCommit(
   // retry, instead of rebuilding an already-promoted payload as a new opening.
   const preparedHead = nextPendingQueuedActivationHead(ds.session);
   const preparedTurnId = preparedHead?.turnId;
+  const resolvePreparedTailHead = (): QueuedActivationTailEntry | undefined => {
+    if (ds.session.status !== 'active' || !opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
+      return undefined;
+    }
+    if (!preparedHead) return undefined;
+    const liveHead = nextPendingQueuedActivationHead(ds.session);
+    if (!liveHead || liveHead.id !== preparedHead.id || liveHead.turnId !== preparedHead.turnId) {
+      return undefined;
+    }
+    return liveHead;
+  };
+  if (!resolvePreparedTailHead()) {
+    return { kind: 'aborted' };
+  }
   if (preparedTurnId && !opts.canPrepareTurn(ds, preparedTurnId)) {
     opts.pinWorkingDir();
     return finishPromotionRefused();
   }
   opts.ensureSessionWhiteboard(ds);
   if (preparedTurnId) await opts.prepareTurn?.(ds, preparedTurnId);
-  if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
+  if (!resolvePreparedTailHead()) {
     return { kind: 'aborted' };
   }
 
@@ -1091,25 +1184,20 @@ export async function settleCancelledPendingOpeningInCommit(
   let priorHeadCliInput: CliTurnPayload | undefined;
   if (preparedHead && shouldUpgradeTailHeadToOpening(ds, preparedHead)) {
     const availableBots = await fetchAvailableBotsForPromotedOpening(ds);
-    if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
-      return { kind: 'aborted' };
-    }
-    const liveHead = nextPendingQueuedActivationHead(ds.session);
-    if (!liveHead || liveHead.id !== preparedHead.id || liveHead.turnId !== preparedHead.turnId) {
+    const liveHead = resolvePreparedTailHead();
+    if (!liveHead) {
       return { kind: 'aborted' };
     }
     const upgradedInput = await buildPromotedOpeningCliInput(ds, liveHead, availableBots);
-    if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
+    const verifiedHead = resolvePreparedTailHead();
+    if (!verifiedHead || verifiedHead !== liveHead || !upgradedInput) {
+      // Defensive fail-closed guard: abort if the head changed/cancelled across
+      // async module imports or the builder returned no real opening payload.
       return { kind: 'aborted' };
     }
-    if (!upgradedInput) {
-      // Defensive fail-closed guard: the builder either returns a real opening
-      // or throws; never fall through to promoting a follow-up-shaped payload.
-      return { kind: 'aborted' };
-    }
-    upgradedHead = liveHead;
-    priorHeadCliInput = liveHead.cliInput;
-    liveHead.cliInput = upgradedInput;
+    upgradedHead = verifiedHead;
+    priorHeadCliInput = verifiedHead.cliInput;
+    verifiedHead.cliInput = upgradedInput;
   }
 
   const priorWorkingDir = ds.workingDir;
@@ -1158,8 +1246,11 @@ export async function settleCancelledPendingOpeningInCommit(
     if (preparedTurnId && promotedTurnId !== preparedTurnId) {
       ds.pendingPrompt = undefined;
       ds.pendingPromptEnqueuedAt = undefined;
-      ds.pendingRepo = false;
-      ds.initialStartPending = true;
+      // Keep pendingRepo aligned with the persisted requiresConfirmation gate
+      // (retrySetup) on disk instead of clearing pendingRepo while leaving a
+      // confirmation gate durable.
+      ds.pendingRepo = true;
+      ds.initialStartPending = false;
       opts.publishAttentionPatch(ds);
       return { kind: 'aborted' };
     }
@@ -1204,6 +1295,7 @@ export async function settleCancelledPendingOpeningInCommit(
   // before promoting so the promoter removes pendingRepoSetup together with
   // the tokened head in one store write.
   let rollbackLaunch: (() => void) | undefined;
+  let persistLaunchRollback = false;
   if (opts.commitLaunchSelection) {
     try {
       rollbackLaunch = opts.commitLaunchSelection();
@@ -1213,6 +1305,7 @@ export async function settleCancelledPendingOpeningInCommit(
     }
   } else {
     opts.pinWorkingDir();
+    persistLaunchRollback = true;
     rollbackLaunch = () => {
       ds.workingDir = priorWorkingDir;
       ds.session.workingDir = priorSessionWorkingDir;
@@ -1239,7 +1332,7 @@ export async function settleCancelledPendingOpeningInCommit(
     ds.session.pendingRepoSetup = priorPendingRepoSetup;
     ds.session.initialUserTurnPending = priorInitialUserTurnPending;
     ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
-    if (opts.commitLaunchSelection) rollbackLaunch();
+    rollbackLaunch();
     return finishPromotionRefused();
   }
 
@@ -1251,12 +1344,26 @@ export async function settleCancelledPendingOpeningInCommit(
     ds.pendingPromptEnqueuedAt = undefined;
     ds.pendingRepo = false;
     ds.initialStartPending = true;
-    if (opts.commitLaunchSelection) rollbackLaunch();
+    if (opts.commitLaunchSelection) {
+      rollbackLaunch();
+    } else if (persistLaunchRollback) {
+      rollbackLaunch();
+      if (priorPendingRepoSetup && !opts.retainTopicStartRetry) {
+        ds.session.pendingRepoSetup = priorPendingRepoSetup;
+      }
+      sessionStore.updateSession(ds.session);
+    }
     opts.publishAttentionPatch(ds);
     return { kind: 'aborted' };
   }
 
   return forkPromotedJournal(resolvedCancelledCardTurnId(), () => {
-    rollbackLaunch();
+    if (priorPendingRepoSetup && !opts.retainTopicStartRetry) {
+      ds.session.pendingRepoSetup = priorPendingRepoSetup;
+    }
+    rollbackLaunch?.();
+    if (persistLaunchRollback) {
+      sessionStore.updateSession(ds.session);
+    }
   });
 }
