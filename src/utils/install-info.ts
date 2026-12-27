@@ -48,12 +48,6 @@ export function isLocalDevInstall(): boolean {
   return cached;
 }
 
-/** Test seam: drop the cached classification. Production never calls this — the
- *  answer genuinely cannot change within one process. */
-export function __resetLocalDevInstallCacheForTests(): void {
-  cached = undefined;
-}
-
 /**
  * The version baked in at compile time by scripts/build-bun-binary.mjs, or
  * undefined when running from Node.

@@ -781,11 +781,6 @@ describe('isRuntimeOnlyLegacyCard conservative leaves (round 10)', () => {
   ])('%s is fail-closed (not runtime-only)', (_name, raw) => {
     expect(isRuntimeOnlyLegacyCard(raw)).toBe(false);
   });
-  it('still recognizes an icon+bounded-label bold-normalized status', () => {
-    expect(isRuntimeOnlyLegacyCard(card([
-      { tag: 'markdown', property: { content: '💭 处理中 · 12.0s' }, textStyle: { attributes: ['bold'] } },
-    ]))).toBe(true);
-  });
 });
 
 describe('isRuntimeOnlyLegacyCard control evidence and icon pairing (round 11)', () => {

@@ -994,6 +994,20 @@ describe('handleCotThinkingUpdate', () => {
     expect(results.join('')).not.toContain('✓');
   });
 
+  it('does not duplicate the failure marker for a compact Claude result', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: true } } as any);
+    handleCotThinkingUpdate(makeDs(), upd([
+      { kind: 'tool_call', id: 'first', name: 'shell', args: '', compact: true },
+      { kind: 'tool_result', id: 'first', result: '✗ 3s\nError: private', failed: true, compactStatus: 'failed' },
+    ]));
+    await flush();
+    const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')!;
+    const body = JSON.stringify(result.content);
+    expect(body.match(/✗/g)).toHaveLength(1);
+    expect(body).toContain('Error: private');
+    expect(body).not.toContain(t('cot.compact.failed', undefined, localeForBot('app1')));
+  });
+
   it('coalesces bursts to the latest entry list (single in-flight pump)', async () => {
     const ds = makeDs();
     let release: () => void = () => {};

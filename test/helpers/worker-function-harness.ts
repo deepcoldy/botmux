@@ -78,6 +78,7 @@ import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../.
 import { GOAL_ENV } from '../../src/workflows/v3/contract.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota } from '../../src/services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from '../../src/services/antigravity-quota-state.js';
+import { antigravityCursorFromState } from '../../src/services/bridge-turn-journal.js';
 import {
   antigravityPendingCommandCount,
   antigravityTurnAnsweredInTranscript,
@@ -91,6 +92,7 @@ import {
   pendingMarkersCovered,
   drainAntigravityTranscript,
   findCompletedAntigravityTurnIdsPaired,
+  foldOutstandingCommands,
   isAntigravityConversationFullyIdleInSummaryDb,
 } from '../../src/services/antigravity-transcript.js';
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
@@ -987,6 +989,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'antigravityTurnFailedWithoutOutput') return antigravityTurnFailedWithoutOutput;
     if (key === 'antigravityTurnAnsweredInTranscript') return antigravityTurnAnsweredInTranscript;
     if (key === 'antigravityPendingCommandCount') return antigravityPendingCommandCount;
+    if (key === 'antigravityCursorFromState') return antigravityCursorFromState;
+    if (key === 'foldOutstandingCommands') return foldOutstandingCommands;
     if (key === 'clearAntigravityTranscriptTurnState') return clearAntigravityTranscriptTurnState;
     if (key === 'clearOrphanedAntigravityPendingTasks') return clearOrphanedAntigravityPendingTasks;
     if (key === 'confirmAntigravityOrphanRelease') return confirmAntigravityOrphanRelease;

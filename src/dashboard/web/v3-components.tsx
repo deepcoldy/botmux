@@ -26,6 +26,7 @@ import {
   nodeBoxBotLine,
   nodeInMainTopic,
   nodeElapsedMs,
+  workflowNodeCountKey,
   nodeStatusLine,
   nodeWaitingMs,
   resolveLoopTerminalNode,
@@ -163,7 +164,7 @@ function V3ListPage(): React.JSX.Element {
             <a key={run.runId} className="v3r-run-card" href={`#/workflows/${encodeURIComponent(run.runId)}`}>
               <span className="v3r-run-main">
                 <code className="v3r-runid">{run.runId}</code>
-                <small>{tr('workflow.v3m.nodeCount', { n: run.nodeCount })}</small>
+                <small>{tr(workflowNodeCountKey(run.nodeCount, 'workflow.v3m.nodeCount'), { n: run.nodeCount })}</small>
               </span>
               <span className={`v3r-pill rs-${run.runStatus}`}>{run.runStatus}</span>
             </a>
@@ -246,6 +247,7 @@ function V3DetailPage(props: { runId: string }): React.JSX.Element {
   const statusClass = view ? `v3r-pill rs-${view.runStatus}` : 'v3r-pill';
   const terminal = isTerminalRunStatus(view?.runStatus);
   const cancelling = cancelBusy || cancelSubmitted || view?.runStatus === 'cancelling';
+  const visibleNodeCount = view?.nodes.filter((node) => node.pendingChange !== 'add').length ?? 0;
 
   const cancelRun = useCallback(async () => {
     if (!view || terminal || cancelling) return;
@@ -309,7 +311,7 @@ function V3DetailPage(props: { runId: string }): React.JSX.Element {
           <SectionHeader
             title={tr('workflow.v3m.topology')}
             hint={view
-              ? `${tr('workflow.v3m.nodes', { n: view.nodes.filter((node) => node.pendingChange !== 'add').length })}${view.revision ? ` · ${tr('workflow.v3m.version', { n: view.revision.current })}` : ''}`
+              ? `${tr(workflowNodeCountKey(visibleNodeCount, 'workflow.v3m.nodes'), { n: visibleNodeCount })}${view.revision ? ` · ${tr('workflow.v3m.version', { n: view.revision.current })}` : ''}`
               : statusText}
           />
           <div className="v3r-graph-card">

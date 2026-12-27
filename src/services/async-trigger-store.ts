@@ -116,6 +116,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Finite numeric guard for persisted timestamps. JSON exponent overflow such
+ *  as `1e400` parses to Infinity, which a bare `typeof === 'number'` check would
+ *  accept; a later rewrite then serializes Infinity as `null` and corrupts the
+ *  entry. Reject non-finite values at the shape gate (fail-closed). */
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 /** Runtime shape guard for one persisted result. The strict lookup must not read
  *  a `null` / malformed / invalid-status entry as a usable terminal — nor fold it
  *  into "absent". Present-but-malformed → THROWS (fail-closed).
@@ -132,9 +140,9 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
   if (!isPlainObject(value)) return false;
   const status = value.status;
   if (status !== 'pending' && status !== 'completed' && status !== 'failed' && status !== 'interrupted') return false;
-  if (typeof value.createdAt !== 'number') return false;
+  if (!isFiniteNumber(value.createdAt)) return false;
   if (status === 'failed') {
-    if (typeof value.failedAt !== 'number') return false;
+    if (!isFiniteNumber(value.failedAt)) return false;
     if (value.reason === 'dispatch_unknown') {
       if (value.errorCode !== 'no_output') return false;
       if (value.terminalErrorCode !== undefined) return false;
@@ -145,8 +153,8 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
       return false;
     }
   }
-  if (status === 'completed' && typeof value.completedAt !== 'number') return false;
-  if (status === 'interrupted' && typeof value.interruptedAt !== 'number') return false;
+  if (status === 'completed' && !isFiniteNumber(value.completedAt)) return false;
+  if (status === 'interrupted' && !isFiniteNumber(value.interruptedAt)) return false;
   // steerParkedBy only makes sense on a parked-pending steer member; a present
   // non-string/empty value is a corrupt marker (fail-closed, like the fields
   // above), and it must never ride a terminal record.

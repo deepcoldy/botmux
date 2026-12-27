@@ -987,9 +987,48 @@ export function SessionsTableBase(props: {
 }): React.JSX.Element {
   useT();
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const columnsMenuRef = useRef<HTMLDetailsElement | null>(null);
   useLayoutEffect(() => {
     if (selectAllRef.current) selectAllRef.current.indeterminate = props.selectAllIndeterminate;
   }, [props.selectAllIndeterminate]);
+
+  useEffect(() => {
+    if (props.hidden) {
+      if (columnsMenuRef.current) columnsMenuRef.current.open = false;
+      return;
+    }
+    const hasHigherOverlay = () => Array.from(document.querySelectorAll('dialog[open], [role="dialog"]')).some(element => {
+      if (!(element instanceof HTMLElement)) return false;
+      const style = window.getComputedStyle(element);
+      return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
+    });
+    const onPointerDown = (event: PointerEvent) => {
+      const menu = columnsMenuRef.current;
+      if (!menu?.open || hasHigherOverlay()) return;
+      if (event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const menu = columnsMenuRef.current;
+      if (event.key !== 'Escape' || !menu?.open || hasHigherOverlay()) return;
+      menu.open = false;
+      menu.querySelector('summary')?.focus();
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      const menu = columnsMenuRef.current;
+      const next = event.relatedTarget;
+      // Clicking non-focusable content inside the menu can produce null
+      // relatedTarget; pointerdown already handles those internal clicks.
+      if (menu?.open && next instanceof Node && !menu.contains(next)) menu.open = false;
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('focusout', onFocusOut);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusout', onFocusOut);
+    };
+  }, [props.hidden]);
 
   const allColumns: Array<{ id: string; label: string }> = [
     { id: 'botName', label: t('sessions.bot') },
@@ -1112,7 +1151,7 @@ export function SessionsTableBase(props: {
             <SortHeader key={col.id} sort={col.id} label={col.label} sortKey={props.sortKey} sortDir={props.sortDir} onSort={props.onSort} />
           ))}
           <th className="session-table-columns-th">
-            <details className="session-table-columns-menu">
+            <details ref={columnsMenuRef} className="session-table-columns-menu">
               <summary title={t('sessions.columns')}>
                 <span className="session-table-columns-icon" aria-hidden="true">
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>

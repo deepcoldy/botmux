@@ -110,6 +110,10 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'all',
       chats: [],
+      alwaysOnChats: [],
+      ownerCommandChats: [],
+      ownerCommandEnabled: false,
+      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: [],
       allowExternal: false,
       targets: [],
@@ -196,6 +200,10 @@ describe('personal substitute settings projection', () => {
       enableDm: true,
       chatScope: 'blocklist',
       chats: ['oc_allow'],
+      alwaysOnChats: [],
+      ownerCommandChats: [],
+      ownerCommandEnabled: false,
+      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: ['oc_block'],
       allowExternal: true,
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
@@ -1019,6 +1027,26 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
+  it('refreshes a clean signature and protects a draft until explicit reload', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({ revision: 'a' }));
+    const refresh = async (revision: string) => {
+      await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: value({ revision, ownerSendSignature: revision }), disabled: false, saving: false,
+        onSave, onMigrationComplete: vi.fn(),
+      })));
+    };
+    const signature = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-signature' }).props;
+    await refresh('b');
+    expect(signature().value).toBe('b');
+    act(() => signature().onChange({ currentTarget: { value: 'draft' } }));
+    await refresh('c');
+    expect(signature().value).toBe('draft');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+    act(() => renderer.root.findByProps({ 'data-action': 'reset-personal-substitute' }).props.onClick());
+    expect(signature().value).toBe('c');
+  });
+
   it('opens an accessible advanced dialog, preserves one draft across close/reopen, and saves on the main panel', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([
       { ready: true, authenticated: true, capabilities: ['send', 'inbound'] },
@@ -1491,4 +1519,33 @@ describe('SettingsPage personal substitute integration', () => {
     expect(config).not.toHaveProperty('legacyOwnerBotAppIds');
     expect(renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.checked).toBe(true);
   });
+});
+
+it('edits a saved overnight window and prevents ambiguous all-day saves', async () => {
+  const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+  const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
+  const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  expect(field('personal-hours-start').value).toBe('21:00');
+  const change = async (value: string) => act(async () => {
+    field('personal-hours-end').onChange({ currentTarget: { value } });
+  });
+  await change('21:00');
+  expect(field('personal-substitute-save').disabled).toBe(true);
+  await change('09:30');
+  await act(async () => field('personal-substitute-alwaysOnChats').onChange({ currentTarget: { value: 'oc_one\noc_two' } }));
+  await act(async () => field('personal-substitute-save').onClick());
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ alwaysOnChats: ['oc_one', 'oc_two'], activeHours: { ...activeHours, end: '09:30' } }));
+});
+
+it('adds a second time window and promotes it after removing the first', async () => {
+  const activeHours = { enabled: true, start: '12:00', end: '14:00' };
+  const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
+  const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  await act(async () => field('personal-hours-add').onClick());
+  expect(field('personal-substitute-save').disabled).toBe(true);
+  await act(async () => field('personal-hours-start-1').onChange({ currentTarget: { value: '22:00' } }));
+  await act(async () => field('personal-hours-end-1').onChange({ currentTarget: { value: '10:30' } }));
+  await act(async () => field('personal-hours-remove-0').onClick());
+  await act(async () => field('personal-substitute-save').onClick());
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { enabled: true, start: '22:00', end: '10:30' } }));
 });

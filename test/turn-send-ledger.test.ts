@@ -118,6 +118,26 @@ describe('TurnSendLedger', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('checks the standalone UUID again after a provider wait and rejects a damaged checkpoint', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'standalone-window-'));
+    const ledger = new TurnSendLedger(root);
+    try {
+      await expect(ledger.execute(key, 'final', 'answer', async (uuid, context) => {
+        context!.checkpointCard({ uuid: uuid!, content: 'card' });
+        context!.checkRetryWindow();
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60_000);
+        context!.checkRetryWindow();
+        return 'om_duplicate';
+      })).rejects.toThrow('去重窗口已过期');
+      vi.restoreAllMocks();
+      const record = ledger.read(key)!;
+      expect(record.publication?.standaloneCard?.content).toBe('card');
+      expect(record.publication?.standaloneCard?.uuid).toBeTruthy();
+      writeFileSync(ledger.recordPath(key), JSON.stringify(record, (field, value) => field === 'uuid' ? undefined : value));
+      expect(() => ledger.read(key)).toThrow('Invalid turn-send publication');
+    } finally { vi.restoreAllMocks(); ledger.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('blocks retry after the provider UUID window and retains its inspection record', async () => {
     const root = mkdtempSync(join(tmpdir(), 'final-publication-expired-'));
     try {

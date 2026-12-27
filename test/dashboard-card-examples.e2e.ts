@@ -45,6 +45,104 @@ describe('message card examples in Bot Defaults', () => {
     return page;
   }
 
+  async function selectBot(page: Page, appId: string) {
+    await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+    await page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"] .sect-sort-item')
+      .filter({ hasText: appId }).click();
+  }
+
+  it.each(['zh', 'en'] as const)('saves Mermaid settings and checks the renderer (%s)', async locale => {
+    const page = await open(locale);
+    const bot = { larkAppId: 'cli_demo', cliId: 'codex', replyCardMermaid: false,
+      replyCardMermaidMaxDiagrams: 4, replyCardMermaidTimeoutSeconds: 10, replyCardMermaidCacheHours: 168 };
+    const other = { ...bot, larkAppId: 'cli_other' };
+    const writes: unknown[] = [];
+    let checks = 0;
+    await page.route('http://cards.test/api/**', async route => {
+      const req = route.request();
+      switch (new URL(req.url()).pathname) {
+        case '/api/bots': return route.fulfill({ json: { bots: [bot, other] } });
+        case '/api/bots/cli_demo/card-prefs': {
+          const patch = req.postDataJSON();
+          writes.push(patch);
+          Object.assign(bot, patch);
+          // A lost acknowledgement must trigger a read-back, not another write.
+          if (writes.length === 1) return route.fulfill({ status: 502, json: {} });
+          return route.fulfill({ json: { ok: true, ...bot } });
+        }
+        case '/api/bots/cli_demo/mermaid-check':
+          if (req.method() !== 'POST' || req.postData()) return route.abort();
+          return route.fulfill({ json: ++checks === 1
+            ? { ok: true, status: 'missing', missing: ['Mermaid CLI'] }
+            : { ok: true, status: 'ready', missing: [] } });
+        default: return route.fulfill({ status: 404, json: {} });
+      }
+    });
+    try {
+      await page.evaluate(locale => { (window as any).setLocale(locale); (window as any).renderPage(); }, locale);
+      await page.locator('#bd-tab-cards').click();
+      const group = page.locator('[data-card-mermaid-group]');
+      const toggle = group.locator('[data-action="toggle-reply-card-mermaid"]');
+      const check = group.locator('[data-action="check-mermaid"]');
+      const save = group.locator('[data-action="save-mermaid"]');
+      const count = group.locator('[data-input="replyCardMermaidMaxDiagrams"]');
+      await check.click();
+      await group.locator('[data-result=missing]').waitFor();
+      expect(await group.innerText()).toContain('Mermaid CLI');
+      expect(writes).toEqual([]);
+      await toggle.locator('..').locator('.switch').click();
+      await expect.poll(() => toggle.isChecked()).toBe(true);
+      await check.click();
+      await group.locator('[data-result=ready]').waitFor();
+      const width = group.locator('[data-input="replyCardMermaidMaxWidth"]');
+      expect(await width.inputValue()).toBe('360');
+      for (const invalid of ['277', '581', '320.5']) {
+        await width.fill(invalid);
+        expect(await save.isDisabled()).toBe(true);
+      }
+      await width.fill('0');
+      await count.fill('33');
+      expect(await save.isDisabled()).toBe(true);
+      await count.fill('8');
+      await group.locator('[data-input="replyCardMermaidTimeoutSeconds"]').fill('20');
+      await group.locator('[data-input="replyCardMermaidCacheHours"]').fill('0');
+      await save.click();
+      await expect.poll(() => writes).toEqual([{ replyCardMermaid: true }, {
+        replyCardMermaidMaxDiagrams: 8, replyCardMermaidTimeoutSeconds: 20, replyCardMermaidCacheHours: 0, replyCardMermaidMaxWidth: 0,
+      }]);
+      await expect.poll(() => count.isEnabled()).toBe(true);
+      expect(await count.inputValue()).toBe('8');
+      expect(await save.isDisabled()).toBe(true);
+      const capture = async (name: string) => {
+        if (!process.env.BOTMUX_TEST_ARTIFACT_DIR) return;
+        mkdirSync(process.env.BOTMUX_TEST_ARTIFACT_DIR, { recursive: true });
+        await group.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, name + '-' + locale + '.png') });
+      };
+      expect(await width.inputValue()).toBe('0');
+      await capture('mermaid');
+      await count.fill('12');
+      await selectBot(page, 'cli_other');
+      await expect.poll(() => count.inputValue()).toBe('4');
+      expect(await width.inputValue()).toBe('360');
+      expect(await toggle.isChecked()).toBe(false);
+      expect(await group.locator('[data-result]').count()).toBe(0);
+      await selectBot(page, 'cli_demo');
+      await expect.poll(() => count.inputValue()).toBe('8');
+      expect(await width.inputValue()).toBe('0');
+      await width.fill('420');
+      await save.click();
+      await expect.poll(() => writes[2]).toEqual({ replyCardMermaidMaxWidth: 420 });
+      await expect.poll(() => width.isEnabled()).toBe(true);
+      expect(await width.inputValue()).toBe('420');
+      expect(await toggle.isChecked()).toBe(true);
+      await check.click();
+      await group.locator('[data-result=ready]').waitFor();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await capture('mermaid-mobile');
+      await expect.poll(() => group.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    } finally { await page.close(); }
+  });
+
   it.each(['zh', 'en'] as const)('saves the compact footer independently from reply timing (%s)', async locale => {
     const page = await open(locale);
     try {
@@ -204,8 +302,8 @@ describe('message card examples in Bot Defaults', () => {
       const toggle = page.locator('[data-action="toggle-hide-closed-card-working-dir"]');
       await toggle.locator('..').locator('.switch').click();
       await reached;
-      await page.locator('[data-appid="cli_other"][role="button"]').click();
-      await page.locator('[data-appid="cli_demo"][role="button"]').click();
+      await selectBot(page, 'cli_other');
+      await selectBot(page, 'cli_demo');
       expect(await toggle.isDisabled()).toBe(true);
       expect(writes).toBe(1);
       release();

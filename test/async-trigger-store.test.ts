@@ -906,3 +906,62 @@ describe('recordCompleted persistence guards', () => {
     expect(readFileSync(filePath, 'utf-8')).toBe(raw);
   });
 });
+
+describe('non-finite persisted timestamps', () => {
+  function seedRaw(sessionId: string, resultsLiteral: string): { filePath: string; raw: string } {
+    mkdirSync(join(tempDir, 'async-triggers'), { recursive: true });
+    const filePath = join(tempDir, 'async-triggers', `${sessionId}.json`);
+    const raw = `{"ownerLarkAppId":"cli_test","results":${resultsLiteral}}`;
+    writeFileSync(filePath, raw, 'utf-8');
+    return { filePath, raw };
+  }
+
+  it('rejects JSON overflow timestamps (Infinity/-Infinity) on every timestamp field', () => {
+    for (const literal of ['1e400', '-1e400']) {
+      for (const [label, entry] of [
+        ['pending-createdAt', `{"status":"pending","createdAt":${literal}}`],
+        ['completed-createdAt', `{"status":"completed","createdAt":${literal},"completedAt":1100,"content":"x"}`],
+        ['completed-completedAt', `{"status":"completed","createdAt":1000,"completedAt":${literal},"content":"x"}`],
+        ['failed-createdAt', `{"status":"failed","createdAt":${literal},"failedAt":1100,"errorCode":"no_output","reason":"dispatch_unknown"}`],
+        ['failed-failedAt', `{"status":"failed","createdAt":1000,"failedAt":${literal},"errorCode":"no_output","reason":"dispatch_unknown"}`],
+        ['interrupted-createdAt', `{"status":"interrupted","createdAt":${literal},"interruptedAt":1100}`],
+        ['interrupted-interruptedAt', `{"status":"interrupted","createdAt":1000,"interruptedAt":${literal}}`],
+      ] as const) {
+        const sid = `sess_nonfinite_${literal.replace(/[^0-9]/g, '')}_${label}`;
+        seedRaw(sid, `{"trg_bad":${entry}}`);
+        expect(() => lookupStrict(sid, 'trg_bad'), `${literal} ${label}`).toThrow(/corrupt/);
+      }
+    }
+  });
+
+  it('rejects a pending entry whose createdAt overflowed to Infinity in both writers and preserves the file', () => {
+    for (const literal of ['1e400', '-1e400']) {
+      const sid = `sess_overflow_${literal.replace(/[^0-9]/g, '')}`;
+      const { filePath, raw } = seedRaw(sid, `{"trg_bad":{"status":"pending","createdAt":${literal}},`
+        + '"trg_ok":{"status":"completed","createdAt":1000,"completedAt":1100,"content":"x"}}');
+      vi.mocked(logger.debug).mockClear();
+
+      expect(() => recordCompletedStrict(sid, 'trg_bad', 'final', 2000, 'cli_test')).toThrow(/corrupt/);
+      expect(() => recordFailedStrict(sid, 'trg_bad', 2000, 'cli_test')).toThrow(/corrupt/);
+      expect(() => recordInterruptedStrict(sid, 'trg_bad', 2000, 'cli_test')).toThrow(/corrupt/);
+      expect(() => supersedePendingTriggerByCompletedSuccessorStrict(
+        sid, 'trg_bad', 'trg_ok', 2000, 'cli_test',
+      )).toThrow(/corrupt/);
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+
+      recordCompleted(sid, 'trg_bad', 'final', 2000, 'cli_test');
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+      expect(vi.mocked(logger.debug).mock.calls.some(c => String(c[0]).includes('corrupt'))).toBe(true);
+    }
+  });
+
+  it('still accepts normal finite timestamps', () => {
+    const sid = 'sess_finite_ok';
+    seedRaw(sid, '{"trg_ok":{"status":"completed","createdAt":1000,"completedAt":1100,"content":"x"},'
+      + '"trg_fail":{"status":"failed","createdAt":1000,"failedAt":1200,"errorCode":"no_output","reason":"dispatch_unknown"},'
+      + '"trg_int":{"status":"interrupted","createdAt":1000,"interruptedAt":1300}}');
+    expect(lookupStrict(sid, 'trg_ok')?.result.completedAt).toBe(1100);
+    expect(lookupStrict(sid, 'trg_fail')?.result.failedAt).toBe(1200);
+    expect(lookupStrict(sid, 'trg_int')?.result.interruptedAt).toBe(1300);
+  });
+});

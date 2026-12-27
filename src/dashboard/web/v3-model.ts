@@ -3,6 +3,13 @@ import type { RunNodeView, RunView } from '../../workflows/v3/ops-projection.js'
 
 export const V3_POLL_MS = 2000;
 
+export function workflowNodeCountKey(
+  count: number,
+  keyPrefix: 'workflow.v3m.nodeCount' | 'workflow.v3m.nodes',
+): string {
+  return `${keyPrefix}.${count === 1 ? 'one' : 'many'}`;
+}
+
 /** A label map whose values resolve through i18n at read time, so the maps
  *  keep their `MAP[key]` shape yet follow the live dashboard locale. */
 function i18nLabels<K extends string>(prefix: string, keys: readonly K[]): Record<K, string> {

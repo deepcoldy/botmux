@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { removeInstalledPlugin } from '../src/services/plugin-registry-store.js';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import { ensureGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 import {
@@ -40,7 +41,8 @@ describe('worker Antigravity relocated MCP config on first spawn', () => {
   it.each([
     { name: 'absent', preseedEmpty: false },
     { name: 'empty', preseedEmpty: true },
-  ])('installs before agy launches when the previous manifest is $name', async ({ preseedEmpty }) => {
+    { name: 'stale after uninstall', preseedEmpty: false, removed: true },
+  ])('reconciles before agy launches when the previous manifest is $name', async ({ preseedEmpty, removed }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-agy-gateway-'));
     roots.push(root);
     const daemonHome = join(root, 'daemon-home');
@@ -91,6 +93,7 @@ fs.writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify({
   gatewaySocketPresent: !!process.env.BOTMUX_MCP_GATEWAY_SOCKET,
   gatewayRequired: process.env.BOTMUX_MCP_GATEWAY_REQUIRED,
   configExists: fs.existsSync(${JSON.stringify(relocatedConfig)}),
+  gateway: JSON.parse(fs.readFileSync(${JSON.stringify(relocatedConfig)}, 'utf8')).mcpServers.botmux,
 }));
 process.stdin.on('data', () => {});
 setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[HNative agy fixture\\r\\n>\\r\\n? for shortcuts\\r\\n'), 100);
@@ -98,6 +101,15 @@ setInterval(() => {}, 1000);
 `);
     chmodSync(fake, 0o755);
     expect(ensureGatewayEntry(createAntigravityAdapter(fake)).state).toBe('installed');
+
+    if (removed) {
+      refreshSessionMcpRuntimeManifest({ sessionId, pluginIds: [pluginId], dataDir });
+      expect(ensureGatewayEntry({
+        id: 'antigravity', mcpGateway: { format: 'antigravity-json', configPath: relocatedConfig },
+      }).state).toBe('installed');
+      expect(removeInstalledPlugin(pluginId)?.id).toBe(pluginId);
+      writeFileSync(join(daemonHome, '.botmux', 'config.json'), JSON.stringify({ plugins: [] }));
+    }
 
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
@@ -121,12 +133,12 @@ setInterval(() => {}, 1000);
     worker.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: workDir,
       cliId: 'antigravity', cliPathOverride: fake, backendType: 'tmux', promptInjection: 'none',
-      pluginBindings: [pluginId], env: { HOME: relocatedHome }, sandbox: false,
+      pluginBindings: removed ? [] : [pluginId], env: { HOME: relocatedHome }, sandbox: false,
       prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
 
     const deadline = Date.now() + 30_000;
-    while ((!existsSync(launchRecord) || !readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries.length)
+    while ((!existsSync(launchRecord) || (!removed && !readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries.length))
       && Date.now() < deadline) {
       if (worker.exitCode !== null || worker.signalCode !== null) {
         throw new Error(`worker exited before agy launch\n${logs.join('')}`);
@@ -138,6 +150,13 @@ setInterval(() => {}, 1000);
     }
     const launch = JSON.parse(readFileSync(launchRecord, 'utf8'));
     fakePids.add(launch.pid);
+    if (removed) {
+      expect(launch.gateway).toBeUndefined();
+      expect(launch.gatewaySocketPresent).toBe(false);
+      expect(launch.gatewayRequired).toBeUndefined();
+      expect(readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries.length ?? 0).toBe(0);
+      return;
+    }
     expect(readSessionMcpRuntimeManifest(sessionId, dataDir)?.entries).toHaveLength(1);
     expect(launch.home).toBe(relocatedHome);
     expect(launch.gatewaySocketPresent).toBe(true);

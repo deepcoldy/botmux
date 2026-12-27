@@ -139,7 +139,8 @@ interface AntigravityQuotaEntry {
   resetRelative?: boolean;
 }
 
-const GEMINI_CODENAME_VARIANTS = ['argon', 'neon', 'hydrogen', 'carbon'] as const;
+const GEMINI_CODENAME_VARIANTS = ['argon', 'neon', 'hydrogen', 'carbon', 'helium'] as const;
+const GEMINI_CODENAME_SET = new Set<string>(GEMINI_CODENAME_VARIANTS);
 const GEMINI_TIER_VARIANTS = ['flash', 'pro'] as const;
 const EFFORT_SUFFIX_TOKENS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'thinking']);
 
@@ -165,8 +166,12 @@ function normalizeAntigravityModelKey(raw: string): string {
   while (tokens.length > 1 && EFFORT_SUFFIX_TOKENS.has(tokens[tokens.length - 1]!)) {
     tokens.pop();
   }
-  // `agy models` uses `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator-g1-pro`
-  // while `agy` statusLine reports display names `Orchestrator (Neon)` / `Orchestrator (Argon)`.
+  // `agy models` uses `gemini-pro-orchestrator` / `gemini-pro-orchestrator-neon`
+  // / `gemini-pro-orchestrator-g1-pro`, while `agy` display names are
+  // `Orchestrator (Carbon)` / `Orchestrator (Neon)` / `Orchestrator (Argon)`.
+  if (tokens.length === 3 && tokens[0] === 'gemini' && tokens[1] === 'pro' && tokens[2] === 'orchestrator') {
+    return 'orchestrator carbon';
+  }
   if (tokens[0] === 'gemini' && tokens[1] === 'pro' && tokens[2] === 'orchestrator') {
     tokens.splice(0, 2);
   } else if (tokens[0] === 'gemini' && tokens[1] === 'orchestrator') {
@@ -174,6 +179,29 @@ function normalizeAntigravityModelKey(raw: string): string {
   }
   if (tokens.length === 3 && tokens[0] === 'orchestrator' && tokens[1] === 'g1' && tokens[2] === 'pro') {
     return 'orchestrator argon';
+  }
+  // Legacy unqualified Orchestrator identity: older agy display names
+  // `Gemini Orchestrator` (and the `gemini-orchestrator` slug) normalized to the
+  // bare `orchestrator` key, which is the pre-Carbon name of the same bare
+  // entry that agy >= 1.6 labels `Orchestrator (Carbon)` /
+  // `gemini-pro-orchestrator`. Converge it so old sessions keep accepting fresh
+  // snapshots; variant suffixes (`orchestrator neon` / `orchestrator argon`)
+  // stay distinct and `Native Orchestrator` keeps its own key.
+  if (tokens.length === 1 && tokens[0] === 'orchestrator') {
+    return 'orchestrator carbon';
+  }
+  // `agy >= 1.6` reports slug `gemini-4-neon-high` alongside display name
+  // `Gemini Neon (High)` (omitting the numeric generation token before Gemini
+  // codenames). Strip numeric version tokens between `gemini` and a known
+  // codename so slug and display name converge, while leaving non-codename
+  // tiers (`gemini-2.5-pro` vs `gemini-3-pro`) and cross-variant checks intact.
+  if (
+    tokens.length >= 3
+    && tokens[0] === 'gemini'
+    && GEMINI_CODENAME_SET.has(tokens[tokens.length - 1]!)
+    && tokens.slice(1, -1).every(t => /^\d+$/.test(t))
+  ) {
+    return `gemini ${tokens[tokens.length - 1]!}`;
   }
   return tokens.join(' ');
 }
@@ -188,9 +216,10 @@ function claudeModelFamily(raw: string): 'fable' | 'opus' | 'sonnet' | 'haiku' |
 /**
  * 校验盘上 statusline 快照里的模型是否与会话当前期望模型兼容：
  * - 任一侧缺失模型信息时放行（由时间戳/启动代际守卫兜底，保持未配模型会话兼容）；
- * - Antigravity：规范化 slug 与 display_name（如 `gemini-4-neon-xhigh` ↔ `Gemini 4 Neon (XHigh)`、
- *   `gemini-pro-orchestrator-g1-pro` ↔ `Orchestrator (Argon)`），跨族（Gemini ↔ 3P）或
- *   跨模型/跨 variant（Neon ↔ Argon / Flash / Hydrogen）均拒绝合并；
+ * - Antigravity：规范化 slug 与 display_name（如 `gemini-4-neon-high` ↔ `Gemini Neon (High)` /
+ *   `Gemini 4 Neon (XHigh)`、`gemini-pro-orchestrator` ↔ `Orchestrator (Carbon)` 及旧显示名
+ *   `Gemini Orchestrator`、`gemini-pro-orchestrator-g1-pro` ↔ `Orchestrator (Argon)`），跨族（Gemini ↔ 3P）或
+ *   跨模型/跨 variant（Neon ↔ Argon / Carbon / Flash / Hydrogen）均拒绝合并；
  * - Claude Code：两侧均识别出明确的单一 Claude 家族（fable/opus/sonnet/haiku）且不一致时拒绝；
  *   别名（`opus` ↔ `claude-opus-5[1m]`）、meta 别名（`default`/`opusplan`）及自定义代理名均放行。
  */
@@ -287,10 +316,15 @@ function pickAntigravityBucket(
     // so e.g. `gemini-pro-orchestrator-g1-pro` + `Orchestrator (Argon)` selects `argon`
     // and never crosses into `gemini-pro-*` or another variant's sub-bucket.
     const matchedCodenames: string[] = GEMINI_CODENAME_VARIANTS.filter(v => hasToken(modelHint, v));
-    // `gemini-pro-orchestrator-g1-pro` is `agy`'s slug for `Orchestrator (Argon)`;
-    // recognize it even when `display_name` is absent.
-    if (matchedCodenames.length === 0 && hasToken(modelHint, 'orchestrator') && /(?:^|[^a-z0-9])g1[-_]?pro(?:$|[^a-z0-9])/.test(modelHint)) {
-      matchedCodenames.push('argon');
+    // `gemini-pro-orchestrator-g1-pro` is `agy`'s slug for `Orchestrator (Argon)`,
+    // and bare `gemini-pro-orchestrator` is `Orchestrator (Carbon)`; recognize both
+    // even when `display_name` is absent so they never fall back to `gemini-pro-*`.
+    if (matchedCodenames.length === 0 && hasToken(modelHint, 'orchestrator')) {
+      if (/(?:^|[^a-z0-9])g1[-_]?pro(?:$|[^a-z0-9])/.test(modelHint)) {
+        matchedCodenames.push('argon');
+      } else if (/(?:^|\s)gemini[-_]pro[-_]orchestrator(?:\s|$)/.test(modelHint)) {
+        matchedCodenames.push('carbon');
+      }
     }
     const variantsToCheck = matchedCodenames.length > 0
       ? matchedCodenames

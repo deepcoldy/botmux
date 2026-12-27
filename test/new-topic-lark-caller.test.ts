@@ -3,8 +3,10 @@ import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { bindSessionWorkingDir } from '../src/core/session-working-dir.js';
 import { executionDisplayTurnId } from '../src/core/session-execution-activity.js';
 import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
+import * as pendingOpeningStop from '../src/core/pending-opening-stop.js';
 import { resolveQueuedActivationEffectiveTurn } from '../src/services/queued-activation-reconcile.js';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
 import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
@@ -157,7 +159,11 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   };
   const target = options.fallback ? '/test/base' : '/test/worktree';
   const deps: Record<string, any> = {
-    activeSessions, sessionCliPathOverride, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
+    // The source-sliced runAutoWorktreeCommit/commitRepoSelection reference the
+    // stop-before-start state machine; provide the real pure predicates so the
+    // eval harness does not drift from the production import graph.
+    ...pendingOpeningStop,
+    activeSessions, sessionCliPathOverride, bindSessionWorkingDir, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
     sessionReply: async () => '', prepareTurnCliIdentity,
     freezeSessionSandboxDecision: noop, getBot: () => ({ config: {}, botName: 'test', botOpenId: 'bot' }),
     // The extracted runAutoWorktreeCommit/commitRepoSelection now reference the
@@ -180,6 +186,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
           requestLarkAppId: 'test-app', requestUserOpenId: senderId, senderType: 'user',
         };
         await compile('async function bufferOpening(){' + daemon.slice(start, end) + '}', 'bufferOpening', {
+          ...pendingOpeningStop,
           openingPostMention,
           ds, promptContent:'replacement task', parsed:{messageId:'replacement-turn',content:'replacement task',mentions:[]},
           codexAppApplicationContext:undefined, codexAppMessageContext:undefined, attachments:[],

@@ -246,7 +246,9 @@ describe('suspendWorker', () => {
     expect(gone.mock.calls.map(call => call[1])).toEqual([undefined, 'botmux']);
   });
 
-  it('suspends a persistent worker without closing the active session', () => {
+  it.each([
+    'idle_budget', 'idle_ttl', 'working_dir_changed', 'context_rewind', 'manual_suspend', 'cli_install_changed',
+  ])('parks a persistent worker for %s without closing the active session', reason => {
     const worker = fakeWorker();
     const order: string[] = [];
     __testOnly_setSuspendBackingVerifier(() => { order.push('backing-verified'); return true; });
@@ -262,7 +264,7 @@ describe('suspendWorker', () => {
       exitEventEmitted: false,
     };
 
-    const didSuspend = suspendWorker(ds, 'idle_budget');
+    const didSuspend = suspendWorker(ds, reason);
 
     expect(didSuspend).toBe(true);
     expect(order).toEqual(['backing-verified', 'worker-notified']);

@@ -25,7 +25,6 @@ export function closedRecord(value: unknown, keys: readonly string[], optional: 
   return record;
 }
 export function boundedText(value: unknown, max = 4096): value is string { return typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes('\0'); }
-export const positiveId = (value: unknown): value is string => typeof value === 'string' && /^[1-9][0-9]{0,24}$/.test(value);
 export const integer = (value: unknown, min: number, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
 
 /** Used only for initial materialization and compatibility without a host snapshot. */

@@ -65,6 +65,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/backend-type', '/api/bot-backend-type', 'raw'],
   ['PUT', '/api/bots/cli_a/hc-herdr-tabs', '/api/bot-hc-herdr-tabs', 'raw'],
   ['PUT', '/api/bots/cli_a/card-prefs', '/api/bot-card-prefs', 'raw'],
+  ['POST', '/api/bots/cli_a/mermaid-check', '/api/bot-mermaid-check', 'none'],
   ['PUT', '/api/bots/cli_a/quota-fallback-chain', '/api/bot-quota-fallback-chain', 'json'],
   ['PUT', '/api/bots/cli_a/substitute-mode', '/api/bot-substitute-mode', 'raw'],
   ['POST', '/api/bots/cli_a/substitute-targets/resolve', '/api/bot-substitute-targets/resolve', 'raw'],

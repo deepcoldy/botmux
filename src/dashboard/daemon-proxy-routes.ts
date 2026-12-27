@@ -81,7 +81,8 @@ const putBotConfig = (segment: string, body: ProxyBody = RAW): ProxyRoute => ({
 });
 
 export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
-  // working-dir-mode：`{ mode: 'off'|'default'|'oncall', workingDir }`，三选一互斥的默认目录模式。
+  // working-dir-mode：`{ mode: 'off'|'default'|'oncall', workingDir }`，三选一互斥的默认目录模式；
+  // 另透传可选的 autoWorktree* / trace* / topicStartConfirm（缺省保持原值）。
   putBotConfig('working-dir-mode'),
   // agent：整路由仅限本机 owner；body 可含 wrapperCli / cliRuntime 等宿主执行形状。
   { ...putBotConfig('agent'), legacyOwnerOnly: true },
@@ -185,6 +186,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('hc-herdr-tabs'),
   // card-prefs：任意子集的 per-bot 行为布尔 / prompt 字符串。
   putBotConfig('card-prefs'),
+  { method: 'POST', path: botPath('mermaid-check'), upstream: '/api/bot-mermaid-check', body: NO_BODY },
   // quota-fallback-chain：`{ enabled, kinds, steps: [{ cliId, model? }] }`，同 Bot 额度耗尽切换 CLI / 模型。
   putBotConfig('quota-fallback-chain', { kind: 'json', maxBytes: 16 * 1024 }),
   // substitute-mode：`{ enabled, targets, disclosure }`。

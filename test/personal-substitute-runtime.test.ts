@@ -216,6 +216,24 @@ describe('personal substitute trigger gate', () => {
     }).reason).not.toBe('signed_owner_message');
   });
 
+  it('recognizes dynamic signature templates in blockquote post echoes', () => {
+    expect(gate({
+      mode: mode({ ownerSendSignature: '🤖 {{model}}' }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai previous answer\n> 🤖 GPT-6 Astra',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: mode({ ownerSendSignature: '🤖 {{model}}\nby {{duration}}' }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai previous answer\n> 🤖 GPT-6 Astra\n> by 12s',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: mode({ ownerSendSignature: '🤖 {{model}}' }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai real request\n> 🤖 GPT-6 Astra!',
+    }).reason).not.toBe('signed_owner_message');
+  });
+
   it('uses the fixed default signature for self echoes without inheriting steward text', () => {
     expect(mode()).toMatchObject({ replyMode: 'quote', ownerSendSignature: '本条消息由AI回答' });
     expect(gate({
@@ -269,6 +287,99 @@ describe('personal substitute trigger gate', () => {
     expect(gate({ mode: mode({ customPrompt: 'Answer briefly.' }) }))
       .toMatchObject({ ok: true, customPrompt: 'Answer briefly.' });
     expect(gate({ text: 'plain chat' })).not.toHaveProperty('customPrompt');
+  });
+});
+
+it('limits owner commands to the configured human and chat even during presence pause', () => {
+  const current = mode({
+    transport: 'platform', ownerCommandChats: ['oc_group'], ownerPresencePauseMinutes: 5,
+    explicitPrefixBypassesPresencePause: false, groupRequirePrefix: false, requireMention: true,
+  });
+  const input = {
+    mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
+    targetMentioned: false, text: '！介绍自己', ownerSpokeAt: NOW,
+  };
+  for (const prefix of ['!', '！', '!!', '！！', '! !', '！ ！', '!！', '！ !']) {
+    const text = '  ' + prefix + '总结讨论！\n保留第二行!';
+    expect(gate({ ...input, text })).toMatchObject({ ok: true, promptText: '总结讨论！\n保留第二行!' });
+    expect(gate({ ...input, text, sender: { openId: 'ou_other', senderType: 'user' } }).ok).toBe(false);
+  }
+  expect(gate({ ...input, text: '! hello' })).toMatchObject({ ok: true, promptText: 'hello' });
+  for (const policy of [{ ownerCommandEnabled: false }, { ownerCommandPrefixes: ['!!'] }]) {
+    const restricted = mode({ transport: 'platform', ownerCommandChats: ['oc_group'], ...policy });
+    expect(gate({ ...input, mode: restricted }).ok).toBe(false);
+  }
+  const relaxed = mode({
+    transport: 'platform', ownerCommandChats: ['oc_group'], readOnlyTools: true,
+    groupRequirePrefix: false, requireMention: false,
+  });
+  expect(gate({ ...input, mode: relaxed, text: '!ai 总结讨论' }))
+    .toMatchObject({ ok: true, promptText: '总结讨论', explicitPrefix: true });
+  for (const override of [
+    { sender: { openId: 'ou_other', senderType: 'user' } },
+    { sender: { openId: 'ou_owner', senderType: 'app' } },
+    { manualPaused: true }, { knownOwnerEcho: true }, { chatId: 'oc_other' },
+    { text: '！！' }, { text: '!' }, { text: '! ! ' }, { text: '!!!test' }, { text: '！ ! ！test' }, { text: 'ordinary' }, { mode: mode({ transport: 'platform' }) },
+  ]) expect(gate({ ...input, ...override }).ok).toBe(false);
+});
+
+describe('daily personal auto-reply window (Beijing time)', () => {
+  const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+  const at = (utc: string) => Date.parse('2026-12-20T' + utc + 'Z');
+
+  it.each(['group', 'p2p'] as const)('handles overnight and daytime boundaries for %s', chatType => {
+    const check = (utc: string, hours = activeHours) =>
+      gate({ chatType, now: at(utc), mode: mode({ activeHours: hours }) }).ok;
+    expect(check('12:59:59')).toBe(false);
+    expect(check('13:00:00')).toBe(true);
+    expect(check('16:00:00')).toBe(true);
+    expect(check('01:59:59')).toBe(true);
+    expect(check('02:00:00')).toBe(false);
+    const day = { ...activeHours, start: '09:30', end: '17:15' };
+    expect(check('01:29:59', day)).toBe(false);
+    expect(check('01:30:00', day)).toBe(true);
+    expect(check('09:15:00', day)).toBe(false);
+    expect(check('11:00:00', { ...activeHours, enabled: false })).toBe(true);
+  });
+
+  it('unions daytime and overnight windows without opening gaps', () => {
+    const current = mode({ activeHours: { enabled: true, start: '12:00', end: '14:00',
+      additional: [{ start: '18:00', end: '19:00' }, { start: '22:00', end: '10:30' }] } });
+    const allows = (utc: string) => gate({ chatType: 'group', now: at(utc), mode: current }).ok;
+    for (const utc of ['04:00:00', '10:00:00', '14:00:00', '02:29:59']) expect(allows(utc)).toBe(true);
+    for (const utc of ['06:00:00', '11:00:00', '13:59:59', '02:30:00']) expect(allows(utc)).toBe(false);
+  });
+
+  it('exempts only configured groups from the window and keeps all other gates', () => {
+    const policy = { activeHours, alwaysOnChats: ['oc_group'], ownerPresencePauseMinutes: 5,
+      groupRequirePrefix: false, explicitPrefixBypassesPresencePause: false };
+    const current = mode(policy);
+    const day = { mode: current, now: at('02:00:00'), text: 'please answer' };
+    expect(gate(day).ok).toBe(true);
+    expect(gate({ ...day, chatId: 'oc_other' }).reason).toBe('outside_active_hours');
+    expect(gate({ ...day, chatId: 'oc_other', now: at('13:00:00') }).ok).toBe(true);
+    expect(gate({ ...day, chatType: 'p2p' }).reason).toBe('outside_active_hours');
+    expect(gate({ ...day, targetMentioned: false }).reason).toBe('mention_required');
+    expect(gate({ ...day, ownerSpokeAt: day.now - 1 }).ok).toBe(false);
+    expect(gate({ ...day, mode: mode({ ...policy, excludedChats: ['oc_group'] }) }).reason).toBe('chat_blocked');
+    expect(gate({ ...day, mode: mode({ ...policy, chatScope: 'allowlist', chats: ['oc_other'] }) }).reason).toBe('chat_not_allowed');
+    expect(gate({ ...day, mode: mode({ ...policy, alwaysOnChats: [] }) }).ok).toBe(false);
+  });
+
+  it('keeps manual commands available without widening automatic access', () => {
+    const current = mode({
+      activeHours, transport: 'platform', ownerCommandChats: ['oc_group'],
+      chatScope: 'allowlist', chats: ['oc_group'], trustedSenderOpenIds: ['ou_sender'],
+      dutyMode: { enabled: true, allowMentionWithoutPrefix: true },
+    });
+    expect(gate({ mode: current }).reason).toBe('outside_active_hours');
+    expect(gate({ mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
+      targetMentioned: false, text: '！总结' }).ok).toBe(true);
+    const night = { mode: current, now: at('14:00:00') };
+    expect(gate({ ...night, manualPaused: true }).reason).toBe('manual_pause');
+    expect(gate({ ...night, chatId: 'oc_other' }).reason).toBe('chat_not_allowed');
+    expect(gate({ ...night, targetMentioned: false }).reason).toBe('mention_required');
+    expect(gate({ ...night, chatType: 'p2p', mode: mode({ activeHours, enableDm: false }) }).reason).toBe('scene_disabled');
   });
 });
 

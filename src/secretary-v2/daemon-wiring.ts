@@ -79,7 +79,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
         throw error;
       }
     },
-    groupContextReadState: chatId => readGroupContextPolicyFromStore(chatId, dataDir),
+    groupContextReadState: chatId => readGroupContextPolicyFromStore(larkAppId, chatId, dataDir),
     send: ({ chatId, topicId, text, uuid, beforeWrite }) => topicId
       // 话题里回复进线程；不带 groupContextAuthorOrigin，消息照常进群时间线、不算下级已读。
       ? replyMessage(larkAppId, topicId, text, 'text', true, uuid, { chatId }, { singleAttempt: true, beforeWrite })

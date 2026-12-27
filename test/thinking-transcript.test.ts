@@ -68,6 +68,24 @@ describe('extractCotEntries', () => {
     ]);
   });
 
+  it('carries Claude structured is_error as failed without parsing stdout', () => {
+    const ev: TranscriptEvent = {
+      type: 'user',
+      uuid: 'u1',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'ok', content: 'Error: text that looks like failure' } as any,
+          { type: 'tool_result', tool_use_id: 'bad', content: 'exit 1', is_error: true } as any,
+        ],
+      },
+    };
+    expect(extractCotEntries(ev)).toEqual([
+      { kind: 'tool_result', id: 'ok', result: 'Error: text that looks like failure' },
+      { kind: 'tool_result', id: 'bad', result: 'exit 1', failed: true },
+    ]);
+  });
+
   it('truncates oversized tool args and results', () => {
     const bigInput = { data: 'x'.repeat(2000) };
     const ev: TranscriptEvent = {

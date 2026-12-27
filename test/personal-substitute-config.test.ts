@@ -144,3 +144,14 @@ describe('personalSubstitute config', () => {
     }
   });
 });
+
+it('accepts daily windows and rejects malformed schedules instead of opening all day', () => {
+  const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+  expect(normalizePersonalSubstituteConfig({ activeHours })?.activeHours).toEqual(activeHours);
+  const multiple = { ...activeHours, additional: [{ start: '12:00', end: '14:00' }] };
+  expect(normalizePersonalSubstituteConfig({ activeHours: multiple })?.activeHours).toEqual(multiple);
+  for (const bad of [{ ...activeHours, additional: [null] }, { ...activeHours, additional: [{ start: '24:00', end: '10:00' }] }, null, true, {}, { ...activeHours, enabled: 'true' },
+    ...['', '24:00', '9:00', '00:60', '10:00'].map(start => ({ ...activeHours, start }))]) {
+    expect(() => normalizePersonalSubstituteConfig({ activeHours: bad })).toThrow('invalid_personalSubstitute_activeHours');
+  }
+});

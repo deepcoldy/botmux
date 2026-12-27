@@ -17,6 +17,14 @@ describe('latestReplyDeliveryForRespawn (daemon-side carrier)', () => {
     vi.spyOn(botRegistry, 'resolveReplyDelivery').mockReturnValue(config.replyDelivery as any);
   };
 
+  it('keeps isolated substitute finals on the transcript channel after restart', () => {
+    bot({ cliId: 'codex-app', replyDelivery: 'send' });
+    const ds = makeSession('codex-app');
+    ds.session.substituteTranscriptDelivery = true;
+    expect(latestReplyDeliveryForRespawn(ds)).toBe('transcript');
+    expect(latestReplyDeliveryForRespawn(makeSession('codex-app'))).toBe('send');
+  });
+
   it('follows the per-CLI default when unconfigured (send except doubao), and an explicit transcript once set', () => {
     bot({ cliId: 'claude-code' });
     expect(latestReplyDeliveryForRespawn(makeSession())).toBe('send');

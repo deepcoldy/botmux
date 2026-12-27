@@ -1,3 +1,6 @@
+import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import { resolveSignatureBot } from './substitute-signature-bot.js';
+import { logger } from '../utils/logger.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
@@ -46,6 +49,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
+  personalPost?: { chatIds?: readonly string[] };
   /** Configured signature; non-empty values switch to a rich-post quote block. */
   ownerSendSignature?: string;
   /** Explicit mentions. Human open_id values are converted first; bot names are
@@ -237,6 +241,23 @@ function encodeMentionName(value: string): string {
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
+type SignatureBot = Awaited<ReturnType<typeof resolveSignatureBot>>;
+
+/** Model prose is untrusted in the personal substitute path. Explicit caller
+ * mentions and the frozen bot signature use separate, trusted channels. Lark
+ * interprets at tags even in text, so invisibly break every model-provided tag. */
+function neutralizePersonalModelBody(body: string): string {
+  return body.replace(/<(?=\/?at\b)/gi, '<\u200b');
+}
+
+function ownerSignatureWithBot(signature: string, bot: SignatureBot | undefined, native: boolean): string {
+  if (!bot) return signature;
+  const replacement = native && bot.openId && OPEN_ID_RE.test(bot.openId)
+    ? `<at user_id="${bot.openId}">${encodeMentionName(bot.name || 'bot')}</at>`
+    : `@${bot.name || 'bot'}`;
+  return signature.replaceAll('@{{bot}}', replacement);
+}
+
 interface PostNode {
   tag: 'text' | 'at' | 'md';
   text?: string;
@@ -267,12 +288,14 @@ function ownerPlatformTextPayload(
   parts: OwnerSendSignatureParts,
   mentions: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
+  signatureBot?: SignatureBot,
 ): { msg_type: 'text'; content: string } {
   const body = renderTextBody(parts.body, mentions, inlineMentions);
+  const signature = ownerSignatureWithBot(parts.signature, signatureBot, false);
   return {
     msg_type: 'text',
     content: JSON.stringify({
-      text: parts.signature ? appendOwnerSendSignature(body, parts.signature) : body,
+      text: signature ? appendOwnerSendSignature(body, signature) : body,
     }),
   };
 }
@@ -286,8 +309,9 @@ function ownerPlatformContent(
   parts: OwnerSendSignatureParts,
   mentions: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
+  signatureBot?: SignatureBot,
 ): { msg_type: 'text' | 'post'; content: string } {
-  if (!parts.signature) return ownerPlatformTextPayload(parts, mentions, inlineMentions);
+  if (!parts.signature) return ownerPlatformTextPayload(parts, mentions, inlineMentions, signatureBot);
   const bodyNodes: PostNode[] = [];
   mentions.forEach((mention, index) => {
     if (index > 0) bodyNodes.push({ tag: 'text', text: ' ', un_escape: true });
@@ -307,7 +331,8 @@ function ownerPlatformContent(
   pushText(`${prefix}${parts.body.slice(cursor)}`);
   const content: Array<PostNode[]> = [];
   if (bodyNodes.length) content.push(bodyNodes);
-  content.push([{ tag: 'md', text: parts.signature.split('\n').map(line => `> ${line}`).join('\n') }]);
+  const signature = ownerSignatureWithBot(parts.signature, signatureBot, true);
+  content.push([{ tag: 'md', text: signature.split('\n').map(line => `> ${line}`).join('\n') }]);
   return { msg_type: 'post', content: JSON.stringify({ zh_cn: { content } }) };
 }
 
@@ -412,8 +437,11 @@ async function sendOwnerTextViaPlatformInner(
     mentions.push(resolved);
   }
   const signatureParts = splitOwnerSendSignature(input.text, input.ownerSendSignature);
-  const inlineMentions = signatureParts.signature
-    ? await resolveInlineMentions(signatureParts.body, resolveOpenId)
+  const contentParts = input.personalPost
+    ? { ...signatureParts, body: neutralizePersonalModelBody(signatureParts.body) }
+    : signatureParts;
+  const inlineMentions = contentParts.signature && !input.personalPost
+    ? await resolveInlineMentions(contentParts.body, resolveOpenId)
     : { ok: true as const, value: [] as InlineMention[] };
   if (!inlineMentions.ok) return { ok: false, code: inlineMentions.code, providerAttempted: false };
 
@@ -426,6 +454,8 @@ async function sendOwnerTextViaPlatformInner(
   const url = replying
     ? `${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId!)}/reply`
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
+  let signatureBot: SignatureBot | undefined;
+  const needsSignatureBot = !!input.personalPost && contentParts.signature.includes('@{{bot}}');
   const buildRequestBody = (payloadValue: { msg_type: 'text' | 'post'; content: string }) => replying
     ? {
         ...payloadValue,
@@ -440,23 +470,24 @@ async function sendOwnerTextViaPlatformInner(
   const prepareRequest = (resolved: readonly ResolvedMention[]):
     | { ok: true; body: Record<string, unknown> }
     | { ok: false; code: 'text_too_large' } => {
-    let payload = ownerPlatformContent(input, signatureParts, resolved, inlineMentions.value);
+    let payload = ownerPlatformContent(input, contentParts, resolved, inlineMentions.value, signatureBot);
     let body = buildRequestBody(payload);
     if (payload.msg_type === 'post'
         && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
       // Feishu caps post requests at 30 KB while text requests allow 150 KB. Keep
       // delivery for long bodies by using the plain-text signature form.
-      payload = ownerPlatformTextPayload(signatureParts, resolved, inlineMentions.value);
+      payload = ownerPlatformTextPayload(contentParts, resolved, inlineMentions.value, signatureBot);
       body = buildRequestBody(payload);
     }
     return Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES
       ? { ok: false, code: 'text_too_large' }
       : { ok: true, body };
   };
-  // Preserve the legacy no-bot behavior: oversized requests fail before grant.
-  // Bot IDs are not known until the scoped platform token is available.
-  const prepared = botMentions.length ? undefined : prepareRequest(mentions);
-  if (prepared && !prepared.ok) return { ok: false, code: prepared.code, providerAttempted: false };
+  // Preflight without unknown bot IDs rejects obvious oversize before grant.
+  // The exact provider body is rebuilt and checked again after bot resolution.
+  const preflight = prepareRequest(mentions);
+  if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
+  const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
 
   let unionId = input.owner?.unionId;
   if (!unionId && input.owner?.openId) {
@@ -522,6 +553,12 @@ async function sendOwnerTextViaPlatformInner(
     const code = record(response.json)?.code;
     return code === 99991679 || code === '99991679';
   };
+
+  if (needsSignatureBot) {
+    signatureBot = await resolveSignatureBot(
+      input.bot.larkAppId, input.target.chatId, origin, grant.value, input.signal, get,
+    );
+  }
 
   if (botMentions.length) {
     const targetChatId = input.target.chatId;
@@ -602,6 +639,28 @@ async function sendOwnerTextViaPlatformInner(
   }
   if (input.signal?.aborted) {
     return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+  }
+  if (input.personalPost) {
+    try {
+      const outboundBody = request.body as { msg_type?: 'text' | 'post'; content?: string };
+      if (outboundBody.msg_type && typeof outboundBody.content === 'string') {
+        notePersonalSubstituteOwnerOutbound(
+          input.bot.larkAppId,
+          input.clientRequestId,
+          outboundBody.msg_type,
+          outboundBody.content,
+          input.personalPost.chatIds ?? [input.target.chatId],
+          input.owner,
+          Date.now(),
+          signatureBot?.openId && signatureBot.echoIds?.length
+            ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
+        );
+      }
+    } catch (error) {
+      // Provider delivery remains the source of truth. A persistence failure
+      // must not create a second owner-answer attempt; ID evidence applies later.
+      logger.warn(`[personal-substitute] failed to persist outbound echo evidence: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   let response: { status: number; json: unknown };

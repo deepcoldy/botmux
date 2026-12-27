@@ -1,9 +1,10 @@
+import { isClaudeFamilyCliId } from '../adapters/cli/types.js';
 import { t } from '../i18n/index.js';
 import type { CotEntry } from '../types.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 
-type ProgressCli = 'codex' | 'codex-app' | 'traex';
+type ProgressCli = 'codex' | 'codex-app' | 'traex' | 'claude-code' | 'seed' | 'relay' | 'genius';
 type ToolCall = Extract<CotEntry, { kind: 'tool_call' }>;
 
 // Best-effort labels for common launchers. Unrecognized commands stay in
@@ -21,25 +22,36 @@ function commandStage(command: string): string | undefined {
 
 function milestone(call: ToolCall, cliId: ProgressCli): ToolCall | undefined {
   const cli = cliId !== 'codex-app';
-  const edit = call.name === 'apply_patch' || (cliId === 'traex' && ['Write', 'Edit', 'MultiEdit'].includes(call.name));
-  if (!edit && call.name !== 'shell' && !(cli && call.name === 'exec_command')
-      && !(cliId === 'traex' && (call.name === 'Bash' || call.name === 'exec'))) return;
-  // The runner bounds JSON arguments by bytes. Never fall back to displaying
-  // the raw command or path if a truncated payload no longer parses.
-  let args: { command?: unknown; cmd?: unknown; path?: unknown; file_path?: unknown } | undefined;
-  try { args = JSON.parse(call.args); } catch { /* retain a generic edit */ }
+  const claude = isClaudeFamilyCliId(cliId);
+  const editNames = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
+  const edit = call.name === 'apply_patch'
+    || ((cliId === 'traex' || claude) && editNames.includes(call.name));
+  const bash = ((cliId === 'traex' || claude) && call.name === 'Bash') || (cliId === 'traex' && call.name === 'exec');
+  if (!edit && call.name !== 'shell' && !(cli && call.name === 'exec_command') && !bash) return;
+  // Transcript parsers extract `subject` before truncating args to 600 chars.
+  // Structured tool calls use it as a fallback. Raw apply_patch text is not
+  // structured: accept only the file-header regex below so patch contents never
+  // become a title.
+  let args: { command?: unknown; cmd?: unknown; path?: unknown; file_path?: unknown; notebook_path?: unknown } | undefined;
+  try { args = JSON.parse(call.args); } catch { /* retain the extracted subject */ }
   let subject: string | undefined;
   if (edit) {
-    const file = args?.path ?? args?.file_path;
-    const path = typeof file === 'string' ? file
-      : cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '';
+    const file = args?.path ?? args?.file_path ?? args?.notebook_path;
+    let path: string;
+    if (typeof file === 'string') path = file;
+    else if (call.name === 'apply_patch') {
+      path = cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '';
+    } else {
+      path = call.subject ?? '';
+    }
     // fileChangeArgs puts the count before the paths, even if the tail was cut.
     const count = /^\{"path":"(\d{1,10}) files: /.exec(call.args)?.[1];
     subject = count ? t('cot.compact.files', { count })
       : truncateUtf16WellFormed(path.split(/[\\/]/).pop()!.replace(/\s+/g, ' ').trim(), 100);
   } else {
     const command = args?.command ?? args?.cmd;
-    const script = Array.isArray(command) ? command.join(' ') : command;
+    const script = Array.isArray(command) ? command.join(' ')
+      : typeof command === 'string' ? command : call.subject;
     subject = typeof script === 'string' ? commandStage(script) : undefined;
     if (!subject) return;
   }
@@ -87,17 +99,22 @@ export class CompactCodexProgress {
         if (this.append(out, call)) this.open.add(call.id);
       } else {
         const displayed = this.open.delete(entry.id);
-        // CLI stdout is arbitrary text. Only the App collector owns the ✓/✗ prefix.
+        // CLI stdout is arbitrary text. Only the App collector owns the ✓/✗ prefix;
+        // Claude carries its structured tool_result.is_error as `failed`.
         const cli = this.cliId !== 'codex-app';
+        const claude = isClaudeFamilyCliId(this.cliId);
         const exitCode = cotToolExitCode(codes, entry.id);
-        const failed = cli ? exitCode !== undefined && exitCode !== 0 : entry.result.startsWith('✗');
+        const failed = claude ? entry.failed === true
+          : cli ? exitCode !== undefined && exitCode !== 0 : entry.result.startsWith('✗');
         if (!displayed && !failed) {
           this.count(out, entry.id);
           continue;
         }
         this.flushGroup(out);
-        const result = failed ? failureSummary(cli ? '✗\n' + entry.result : entry.result)
-          : cli ? (exitCode === 0 ? '✓' : '') : entry.result.match(/^✓(?: [\d.]+m?s)?/)?.[0] ?? '';
+        const result = failed ? failureSummary(claude || cli ? '✗\n' + entry.result : entry.result)
+          : claude ? '✓'
+          : cli ? (exitCode === 0 ? '✓' : '')
+          : entry.result.match(/^✓(?: [\d.]+m?s)?/)?.[0] ?? '';
         if (!displayed) {
           const call = this.tool(entry.id);
           if (this.used + this.chars(call) + result.length > this.failureLimit) continue;

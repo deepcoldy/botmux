@@ -6,6 +6,10 @@ import {
 } from '../src/core/substitute-owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 
+vi.mock('../src/bot-registry.js', () => ({
+  getAllBots: () => [{ config: { larkAppId: 'cli_target' }, botName: 'Demo', botOpenId: 'ou_self' }],
+}));
+
 const OWNER_POLICY = {
   personal: true as const,
   transport: 'platform' as const,
@@ -118,7 +122,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     ]);
   });
 
-  it('turns complete inline at tags into mapped post nodes while preserving other text', async () => {
+  it('neutralizes complete inline at tags in untrusted personal model text', async () => {
     const post = successPost();
     const resolveUnionId = vi.fn(async () => 'on_target');
     await sendSubstituteOwnerPlatform(input({
@@ -126,43 +130,74 @@ describe('substitute owner platform OpenAPI transport', () => {
       ownerSendSignature: '-- signed',
     }), { requestGrant: vi.fn(async () => grantResult()), resolveUnionId, post });
     expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
-      [
-        { tag: 'text', text: 'before ', un_escape: true },
-        { tag: 'at', user_id: 'on_target' },
-        { tag: 'text', text: ' after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true },
-      ],
+      [{ tag: 'text', text: 'before <\u200bat user_id="ou_target">Target<\u200b/at> after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true }],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
-    expect(resolveUnionId).toHaveBeenCalledWith('cli_target', 'ou_target', undefined);
+    expect(resolveUnionId).not.toHaveBeenCalled();
   });
 
-  it('leaves inline at markup untouched in the unsigned legacy text payload', async () => {
+  it.each(['cli_target', 'cli_other'])('keeps native bot mentions only in the trusted signature (%s)', async appId => {
+    const post = successPost();
+    const grant = grantResult();
+    grant.value.variables.LARKSUITE_CLI_APP_ID = appId;
+    grant.value.grantedScopes.push('im:chat.members:read');
+    const get = vi.fn(async () => ({ status: 200, json: { code: 0, data: { items: [
+      { bot_name: 'Other', bot_id: 'ou_other' }, { bot_name: 'Demo', bot_id: 'ou_platform' },
+    ] } } }));
+    await sendSubstituteOwnerPlatform(input({
+      ownerSendSignature: '🤖 @{{bot}} 回复 · by Model',
+      text: 'Example @{{bot}} <at user_id="all">all</at>',
+    }), { requestGrant: async () => grant, post, get });
+    expect(get).toHaveBeenCalledTimes(appId === 'cli_target' ? 0 : 1);
+    const rows = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
+    expect(rows[0]).toEqual([{ tag: 'text',
+      text: 'Example @{{bot}} <\u200bat user_id="all">all<\u200b/at>', un_escape: true }]);
+    const expectedId = appId === 'cli_target' ? 'ou_self' : 'ou_platform';
+    expect(rows.at(-1)).toEqual([{ tag: 'md',
+      text: `> 🤖 <at user_id="${expectedId}">Demo</at> 回复 · by Model` }]);
+  });
+
+  it('falls back to a textual bot name when native signature resolution is unavailable', async () => {
+    const post = successPost();
+    const get = vi.fn();
+    await sendSubstituteOwnerPlatform(input({ ownerSendSignature: '🤖 @{{bot}}' }), {
+      requestGrant: async () => grantResult(), post, get,
+    });
+    expect(get).not.toHaveBeenCalled();
+    expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content.at(-1))
+      .toEqual([{ tag: 'md', text: '> 🤖 @Demo' }]);
+  });
+
+  it('neutralizes inline at markup in the unsigned legacy text payload', async () => {
     const post = successPost();
     const text = 'before <at user_id="on_target">Target</at> after';
     await sendSubstituteOwnerPlatform(input({ text }), {
       requestGrant: vi.fn(async () => grantResult()), post,
     });
     expect(post.mock.calls[0][1].msg_type).toBe('text');
-    expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({ text });
+    expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({
+      text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after',
+    });
   });
 
   it('falls back to text when a signed rich-post request exceeds 30 KB', async () => {
     const requestGrant = vi.fn(async () => grantResult());
     const post = successPost();
     const result = await sendSubstituteOwnerPlatform(input({
-      text: 'x'.repeat(31 * 1024), ownerSendSignature: '-- signed',
+      text: 'x'.repeat(31 * 1024) + '<at user_id="on_target">Target</at>', ownerSendSignature: '-- signed',
     }), { requestGrant, post });
     expect(result.ok).toBe(true);
     const body = post.mock.calls[0]![1] as any;
     expect(body.msg_type).toBe('text');
     expect(JSON.parse(body.content).text.endsWith('\n\n-- signed')).toBe(true);
+    expect(JSON.parse(body.content).text).toContain('<\u200bat user_id="on_target">Target<\u200b/at>');
   });
 
-  it('rejects a text request above 150 KB before grant or provider effects', async () => {
+  it.each(['-- signed', '🤖 @{{bot}}'])('rejects a text request above 150 KB before grant or provider effects (signature=%s)', async ownerSendSignature => {
     const requestGrant = vi.fn(async () => grantResult());
     const post = successPost();
     expect(await sendSubstituteOwnerPlatform(input({
-      text: 'x'.repeat(151 * 1024), ownerSendSignature: '-- signed',
+      text: 'x'.repeat(151 * 1024), ownerSendSignature,
     }), { requestGrant, post })).toEqual({ ok: false, code: 'text_too_large', providerAttempted: false });
     expect(requestGrant).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();

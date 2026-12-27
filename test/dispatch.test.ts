@@ -229,6 +229,24 @@ describe('dispatch completion switch wiring', () => {
     expect(legacy).toContain('botmux report "子项目完成 + 产出位置/摘要" --legacy-dispatch');
     expect(legacy).not.toContain('--dispatch-root');
   });
+
+  it('keeps the legacy --bot footer wire-stable and appends the same-topic archive', () => {
+    // The visible legacy footer is an exact cross-version strip suffix: the
+    // zero-injection receiver rebuilds it with its own code, so adding the
+    // hidden-context marker here breaks old/new receiver pairing during a
+    // rolling upgrade. The runner prompt recognizes the visible heading.
+    const legacy = appendLegacyDispatchReportProtocol('跨机器任务');
+    expect(legacy).toContain('— 完成回报 —');
+    expect(legacy).toContain('--legacy-dispatch');
+    expect(legacy).not.toContain('派单完成约定');
+    const brief = buildDispatchCompletionBrief({
+      brief: '跨机器任务', dispatchRootId: 'om_seed_exact',
+      exactReportRootEnabled: false, sameTopicSendEnabled: true,
+    });
+    expect(brief).toContain('botmux send --no-mention');
+    expect(brief).toContain('— 原话题留档 —');
+    expect(brief).not.toContain('派单完成约定');
+  });
 });
 
 describe('buildRepoPrimeText', () => {
@@ -1228,5 +1246,20 @@ describe('zero-injection dispatch protocol removal', () => {
     expect(stripDispatchCompletionProtocol(brief, 'om_task')).toBe(brief);
     expect(stripDispatchCompletionProtocol(brief + '\n— 完成回报 —\n用户自己的约定', 'om_task'))
       .toBe(brief + '\n— 完成回报 —\n用户自己的约定');
+  });
+
+  it('strips the released legacy --bot footer byte-for-byte across versions', () => {
+    // Frozen wire format shipped in v3.x. During a rolling upgrade an old
+    // sender's footer reaches a new receiver and vice versa; the exact suffix
+    // must keep matching. Rewording appendLegacyDispatchReportProtocol breaks
+    // this contract, so this fixture pins the released bytes.
+    const releasedFooter = [
+      '任务正文',
+      '',
+      '— 完成回报 —',
+      '干完后在本话题运行 `botmux report "子项目完成 + 产出位置/摘要" --legacy-dispatch` '
+        + '把结果回报给主编排会话；不要在本话题 @ 主bot（那会另起一个没有上下文的新会话）。',
+    ].join('\n');
+    expect(stripDispatchCompletionProtocol(releasedFooter, 'om_task')).toBe('任务正文');
   });
 });

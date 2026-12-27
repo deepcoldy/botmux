@@ -251,6 +251,38 @@ describe.each(deployments)('$name deployment: ⌘K Bot config index and the conf
     }
   });
 
+  it.each(['zh', 'en'] as const)('finds the Mermaid settings by name and lands on the card (%s)', async locale => {
+    const previousAuthed = ui.authed;
+    const previousLocale = ui.locale;
+    ui.authed = true;
+    vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => {} } });
+    vi.stubGlobal('document', { documentElement: {}, addEventListener: () => {}, removeEventListener: () => {} });
+    ui.setLocale(locale);
+    deployment.publish();
+    try {
+      const rows = searchPalette({ items: buildBotDefaultsSectionItems(), query: 'Mermaid', scope: 'setting' })
+        .rows.filter(row => row.type === 'item').map(row => row.item);
+      if (deployment.provider === 'wecom') {
+        expect(rows).toEqual([]);
+        return;
+      }
+      expect(rows.length).toBeGreaterThan(0);
+      const cards = await deployment.cards();
+      for (const item of rows) {
+        const params = new URLSearchParams(item.primary.href!.split('?')[1]);
+        const section = findBotDefaultsSection(params.get('section'))!;
+        const field = params.get('field') ?? undefined;
+        const platform = landingPlatform(item, deployment);
+        const link = { tab: section.tab, section, field };
+        expect(cards[platform].some(root =>
+          resolveBotDefaultsTarget(link as any, documentOf(root), t, platform).missing === null), item.title).toBe(true);
+      }
+    } finally {
+      ui.setLocale(previousLocale);
+      ui.authed = previousAuthed;
+    }
+  });
+
   it.each(['zh', 'en'] as const)('names every entry with the label the config page shows (%s)', async locale => {
     const previous = { authed: ui.authed, locale: ui.locale };
     ui.authed = true;

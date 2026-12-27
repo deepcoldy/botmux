@@ -16,8 +16,6 @@ export const GRANT_STATE_KEYS = [
   'dispatchLaunchQuotaReceipts',
 ] as const;
 
-export type GrantStateKey = typeof GRANT_STATE_KEYS[number];
-
 export type CodexAppBtwQuotaState = 'reserved' | 'dispatched' | 'answered' | 'released' | 'unknown';
 export const CODEX_APP_BTW_RECEIPT_ID_RE = /^btw_[0-9a-f]{64}$/;
 

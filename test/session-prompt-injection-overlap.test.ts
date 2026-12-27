@@ -263,7 +263,7 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       await pool.updateExistingSessionPromptInjection(appId, 'none');
       await tick();
 
-      expect(old.send).toHaveBeenCalledWith({ type: 'suspend' });
+      expect(old.send).toHaveBeenCalledWith({ type: 'suspend', willReplace: true });
       expect(oldExited).toBe(false);
       expect(old.killed).toBe(false);
       expect(transport.spawn).toHaveBeenCalledTimes(1);
@@ -300,7 +300,7 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       // Suspend revokes the old writer first; the successor may then reattach
       // without waiting for the old process to die.
       await vi.advanceTimersByTimeAsync(0);
-      expect(old.send).toHaveBeenCalledWith({ type: 'suspend' });
+      expect(old.send).toHaveBeenCalledWith({ type: 'suspend', willReplace: true });
       expect(transport.spawn).toHaveBeenCalledTimes(1);
 
       // Later reconciler ticks must not fork another replacement while the old

@@ -1424,7 +1424,11 @@ function buildToolCallResultContent(
   language: string | undefined,
   showToolResult: boolean,
 ): string {
-  const resultText = entry.failed
+  // Compact failures already carry the ✗ prefix in their result body. Adding
+  // the localized failure label here would render two failure markers.
+  // Compact failures already carry the ✗ prefix in their result body. Adding
+  // the localized failure label here would render two failure markers.
+  const resultText = entry.failed && !entry.compactStatus
     ? [t('cot.compact.failed', undefined, localeForBot(ds.larkAppId)), entry.result].filter(Boolean).join('\n')
     : entry.result;
   if (!showToolResult || (!script && resultText.length === 0)) {

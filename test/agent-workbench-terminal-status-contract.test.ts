@@ -117,7 +117,7 @@ describe('终端页 #status 与字节角标的 served 契约', () => {
     expect(html).toContain("ws.binaryType='arraybuffer'");
     expect(html).toContain('_wbResetBytes();');
     // onclose 体内收起角标
-    const onclose = html.slice(html.indexOf('ws.onclose=function(){'), html.indexOf('ws.onerror=function'));
+    const onclose = html.slice(html.indexOf('ws.onclose='), html.indexOf('ws.onerror=function'));
     expect(onclose).toContain('_wbHideBytes()');
     expect(onclose).toContain("el.textContent='disconnected'");
   });

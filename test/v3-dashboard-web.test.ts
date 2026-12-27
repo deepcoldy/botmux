@@ -17,6 +17,7 @@ import {
   V3_CHECKPOINT_LABEL,
   resolveLoopTerminalNode,
   v3RunIdFromHash,
+  workflowNodeCountKey,
 } from '../src/dashboard/web/v3-model.js';
 import {
   cancelV3Run,
@@ -85,6 +86,23 @@ describe('v3 dashboard model', () => {
     expect(v3RunIdFromHash('#/workflows/r-260602-0907')).toBe('r-260602-0907');
     expect(v3RunIdFromHash('#/workflows/run%20with%20space?tab=dag')).toBe('run with space');
     expect(v3RunIdFromHash('#/legacy-workflow/r-1')).toBeNull();
+  });
+
+  it('routes the singular node-count key only for one node and interpolates the count', () => {
+    const en = createDashboardTranslator('en');
+    const zh = createDashboardTranslator('zh');
+    for (const prefix of ['workflow.v3m.nodeCount', 'workflow.v3m.nodes'] as const) {
+      expect(workflowNodeCountKey(0, prefix)).toBe(`${prefix}.many`);
+      expect(workflowNodeCountKey(1, prefix)).toBe(`${prefix}.one`);
+      expect(workflowNodeCountKey(2, prefix)).toBe(`${prefix}.many`);
+      for (const n of [1, 2] as const) {
+        for (const tr of [en, zh]) {
+          const rendered = tr(workflowNodeCountKey(n, prefix), { n });
+          expect(rendered).toContain(String(n));
+          expect(rendered).not.toContain('{n}');
+        }
+      }
+    }
   });
 
   it('lays out the main DAG without loop body instances and marks live edges', () => {

@@ -476,9 +476,11 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
 
     // Progress of the suppressed micro-turn streamed into om_main's CoT fold with exact dispatchAttempt: 1!
     const mainCotUpdates = on.thinkings().filter(m => m.turnId === 'om_main' && m.dispatchAttempt === 1);
-    const lastCotEntries = (mainCotUpdates.at(-1)?.entries ?? []) as Array<{ kind: string; text?: string; name?: string }>;
+    const lastCotEntries = (mainCotUpdates.at(-1)?.entries ?? []) as Array<{ kind: string; text?: string; name?: string; compact?: boolean; subject?: string }>;
     expect(lastCotEntries.some(e => e.kind === 'thinking' && e.text === 'CI 仍在运行')).toBe(true);
-    expect(lastCotEntries.some(e => e.kind === 'tool_call' && e.name === 'Bash')).toBe(true);
+    // Claude now uses the shared compact projection by default: the routine
+    // `echo check` call is flushed as a one-call group when narration arrives.
+    expect(lastCotEntries.some(e => e.kind === 'tool_call' && e.compact === true && e.subject === '× 1')).toBe(true);
     expect(lastCotEntries.some(e => e.kind === 'tool_result')).toBe(true);
     expect(lastCotEntries.some(e => e.kind === 'text' && e.text === '继续等待…')).toBe(true);
   });

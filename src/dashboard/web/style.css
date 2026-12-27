@@ -13235,6 +13235,9 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
 .bot-defaults-page [data-wd-worktree-notify-row] { padding-left: 24px; }
 .bot-defaults-page [data-wd-worktree-notify-row][hidden] { display: none; }
 .bot-defaults-page [data-wd-worktree-notify-row] small { -webkit-line-clamp: unset; }
+.bot-defaults-page [data-wd-topic-confirm-row] small { -webkit-line-clamp: unset; }
+/* Agent workspace 锁定期，Bot 级模型选择开关与保存链路放在 inert 锁外。 */
+.bot-defaults-page .bd-wd-topic-unlocked { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 .streaming-card-pin-toggle {
   display: grid;
   gap: 6px;
@@ -25030,6 +25033,43 @@ dialog select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-r
   font-size: 11.5px;
   line-height: 1.5;
 }
+
+.bot-defaults-page .bd-mermaid .toggle-tx,
+.bot-defaults-page .bd-mermaid .ui-field-title,
+.bot-defaults-page .bd-mermaid .ui-field-title-text,
+.bot-defaults-page .bd-mermaid span[role=status] {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* FieldTitle 的 grid 轨道默认 max-content，长标题不会换行；把文本列改为可收缩。 */
+.bot-defaults-page .bd-mermaid .ui-field-title {
+  width: 100%;
+  grid-auto-columns: minmax(0, 1fr) auto;
+}
+.bot-defaults-page .bd-mermaid-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 12px;
+}
+.bot-defaults-page .bd-mermaid-inputs label { display: grid; gap: 5px; min-width: 0; font-size: 12px; }
+.bot-defaults-page .bd-mermaid-inputs input { width: 100%; min-width: 0; }
+.bot-defaults-page .bd-mermaid-inputs small { color: var(--muted); font-size: 11px; }
+.bot-defaults-page .bd-mermaid-actions,
+.bot-defaults-page .bd-mermaid-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bot-defaults-page .bd-mermaid-check { margin-bottom: 14px; }
+.bot-defaults-page .bd-mermaid-check [data-result],
+.bot-defaults-page .bd-mermaid [data-error=true] { color: var(--danger); }
+.bot-defaults-page .bd-mermaid-check [data-result=ready] { color: var(--success); }
+.bot-defaults-page .bd-mermaid input[aria-invalid=true] { border-color: var(--danger); }
 
 .bot-defaults-page .bd-card-settings .toggle-row {
   min-width: 0;

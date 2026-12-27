@@ -66,7 +66,7 @@ async function admit(
     isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
     isSubstituteEnabledForChat: () => true,
     personalSubstituteOwnerSpokeAt: () => undefined,
-    supportsTranscriptReplyDeliveryForBot: () => true,
+    supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
     personalSubstituteSessionLaneForReadOnly,

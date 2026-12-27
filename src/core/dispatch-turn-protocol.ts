@@ -192,9 +192,14 @@ export function renderDispatchTurnProtocol(protocol: DispatchTurnProtocolRequest
   }).trim();
 }
 
+/** The label that identifies the completion convention a dispatch kickoff injects.
+ *  Runners quote it verbatim when scoping their "no botmux report" rule, so the
+ *  two prompts cannot drift apart (#6276). */
+export const DISPATCH_TURN_PROTOCOL_MARKER = '派单完成约定';
+
 /** The hidden-context block a receiving turn gets (trailing newline included). */
 function dispatchTurnProtocolContext(protocol: DispatchTurnProtocolRequest, kickoffId: string): string {
-  return '[派单完成约定] 以下约定由 botmux 随本条派单注入，话题中不显示：\n'
+  return `[${DISPATCH_TURN_PROTOCOL_MARKER}] 以下约定由 botmux 随本条派单注入，话题中不显示：\n`
     + renderDispatchTurnProtocol(protocol, kickoffId) + '\n';
 }
 

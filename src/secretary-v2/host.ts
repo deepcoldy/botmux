@@ -228,7 +228,7 @@ function readGroupPolicy(deps: SecretaryV2HostDeps, chatId: string): GroupContex
   try {
     return deps.groupContextReadState
       ? deps.groupContextReadState(chatId)
-      : readGroupContextPolicyFromStore(chatId, deps.dataDir);
+      : readGroupContextPolicyFromStore(deps.appId, chatId, deps.dataDir);
   } catch {
     return { policy: 'strict' };
   }

@@ -9,6 +9,7 @@ import { parseBotConfigsFromText } from '../src/bot-registry.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
 import type { CotEntry } from '../src/types.js';
+import { hasPriorUncertainCardAttempt } from '../src/im/lark/card-text-fallback.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
 import { cardMarkdownImageReferences, FEISHU_IMG_KEY } from '../src/im/lark/card-markdown-image-references.js';
 import { shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
@@ -986,6 +987,75 @@ describe('one reply card per turn', () => {
     expect(store.read(key)).toEqual(before);
     expect(io.send).not.toHaveBeenCalled();
     expect(io.patch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the pending diagram POST unchanged when its first receipt is missing', async () => {
+    const event = { ...finalEvent(), card: buildCanonicalFinalReplyCard({
+      markdown: '![Mermaid](img_v3_flow)', mermaidWidths: new Map([['img_v3_flow', 360]]),
+    }) };
+    const rejected = new Error('ErrCode: 10002; img mode is not supported (code: 230099)');
+    const send = vi.fn(io.send).mockRejectedValueOnce(new Error('ACK lost')).mockRejectedValueOnce(rejected);
+    await expect(store.update(key, event, { ...io, send })).rejects.toThrow('ACK lost');
+    await expect(new TurnReplyCardStore(dir).update(key, event, { ...io, send })).rejects.toBe(rejected);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    expect(hasPriorUncertainCardAttempt(rejected)).toBe(true);
+    expect(store.read(key)?.pendingCreate?.content).toContain('360px');
+  });
+
+  it('rechecks the POST deduplication window after a slow diagram rejection', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const event = { ...finalEvent(), card: buildCanonicalFinalReplyCard({
+        markdown: '![Mermaid](img_v3_flow)', mermaidWidths: new Map([['img_v3_flow', 360]]),
+      }) };
+      const send = vi.fn(async () => {
+        now.mockReturnValue(Date.now() + 241_000);
+        throw new Error('ErrCode: 10002; invalid column width (code: 230099)');
+      });
+      await expect(store.update(key, event, { ...io, send })).rejects.toThrow('window expired');
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally { now.mockRestore(); }
+  });
+
+  it.each([false, true])('persists full-width diagrams before an interrupted retry (existing=%s)', async existing => {
+    if (existing) await store.update(key, { kind: 'start' }, io);
+    const event = { ...finalEvent('source', 'bridge'), card: buildCanonicalFinalReplyCard({
+      markdown: '**Title**\n\n![Mermaid](img_v3_flow)\n\nEnd',
+      mermaidWidths: new Map([['img_v3_flow', 360]]),
+    }) };
+    const attempts: { content: string; identity: string }[] = [];
+    const send = io.send;
+    const patch = io.patch;
+    const deliver = async (content: string, identity: string) => {
+      attempts.push({ content, identity });
+      if (attempts.length === 1) throw new Error('ErrCode: 10002; invalid column width (code: 230099)');
+      if (existing) await patch(identity, content);
+      else await send(content, identity);
+      if (attempts.length === 2) throw new Error('connection reset after acceptance');
+      return identity;
+    };
+    io.send = (content, uuid) => deliver(content, uuid);
+    io.patch = async (id, content) => { await deliver(content, id); };
+    await expect(store.update(key, event, io)).rejects.toThrow('connection reset');
+    const record = store.read(key)!;
+    expect(record.finalText).toBe('source');
+    expect(record.finalCard).not.toContain('bm_mermaid_');
+    expect(record.omitImages).not.toBe(true);
+    expect((record.pendingPatch ?? record.pendingCreate)?.content).toBe(attempts[1].content);
+    expect(attempts[0].content).toContain('360px');
+    const result = await new TurnReplyCardStore(dir).update(key, event, io);
+    expect(attempts).toHaveLength(3);
+    expect(new Set(attempts.map(a => a.identity)).size).toBe(1);
+    if (!existing) expect(attempts[1]).toEqual(attempts[2]);
+    for (const { content } of attempts.slice(1)) {
+      expect(content).not.toContain('bm_mermaid_');
+      expect(content).toContain('![](img_v3_flow)');
+      expect(content).toContain('**Title**');
+    }
+    expect(result.record.lastCard).toBe(attempts[2].content);
+    expect(result.record.finalDelivered).toBe(true);
+    expect(cards.size).toBe(1);
   });
 
   it.each([false, true])('persists an image-free final after provider rejection with an existing card=%s', async existing => {

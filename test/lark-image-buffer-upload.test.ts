@@ -30,6 +30,12 @@ describe('uploadImage with inspected bytes', () => {
       data: { image_type: 'message', image: bytes },
     });
   });
+
+  it('does not start an upload when the diagram deadline has elapsed', async () => {
+    const attempts = mocks.create.mock.calls.length;
+    await expect(uploadImage('app', Buffer.from('expired'), { signal: AbortSignal.abort() })).rejects.toThrow();
+    expect(mocks.create.mock.calls).toHaveLength(attempts);
+  });
 });
 
 it('uploads the full in-memory Markdown answer with its filename and stream type', async () => {

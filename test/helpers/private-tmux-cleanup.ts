@@ -1,6 +1,9 @@
 import { existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { killPrivateTmuxServerSettled } from '../../scripts/test-process-reaper.mjs';
+import { dirname, join } from 'node:path';
+import {
+  drainSocketWriters,
+  killPrivateTmuxServerSettled,
+} from '../../scripts/test-process-reaper.mjs';
 import { preferredManagedTmuxSocket } from '../../src/adapters/backend/tmux-socket.js';
 
 export interface PrivateTmuxKillResult {
@@ -13,7 +16,7 @@ export interface PrivateTmuxKillResult {
 export type KillPrivateTmuxServerFn = (
   tmux: string,
   socket: string,
-  options?: { env?: NodeJS.ProcessEnv; registryRoot?: string },
+  options?: { env?: NodeJS.ProcessEnv; registryRoot?: string; close?: boolean },
 ) => PrivateTmuxKillResult;
 
 /**
@@ -55,19 +58,41 @@ export function cleanupPrivateTmuxRoot(
   const managed = preferredManagedTmuxSocket(env);
   const candidates = new Set<string>([...socketNames, ...(managed ? [managed] : [])]);
   const failures: string[] = [];
+  const sockets: string[] = [];
+  const registryRoot = deps.registryRoot
+    ?? (env.BOTMUX_TMUX_SERVER_LOG ? dirname(env.BOTMUX_TMUX_SERVER_LOG) : undefined);
 
   for (const sockName of candidates) {
     const socket = join(tmuxRoot, `tmux-${uid}`, sockName);
+    sockets.push(socket);
     const existedBefore = exists(socket);
     const result = killServer('tmux', socket, {
       env,
-      ...(deps.registryRoot ? { registryRoot: deps.registryRoot } : {}),
+      close: true,
+      ...(registryRoot ? { registryRoot } : {}),
     });
     const unproven = result.tmuxFailed.length > 0 || (existedBefore && !result.ok);
     if (unproven) {
       failures.push(
         `private tmux server not proven dead (${socket}): status=${result.killServerStatus} error=${String(result.killServerError ?? '')} failed=${JSON.stringify(result.tmuxFailed)}`,
       );
+    }
+  }
+
+  // Drain writer rejection evidence from the durable registry closing markers.
+  // The markers live in registryRoot and survive removal of tmuxRoot, so a
+  // late shim writer after this point is rejected without starting a server;
+  // any rejection observed here fails closed and preserves tmuxRoot.
+  if (failures.length === 0 && registryRoot) {
+    for (const socket of sockets) {
+      const drained = drainSocketWriters(registryRoot, socket);
+      if (!drained.ok) {
+        failures.push(`private tmux writer lock could not be drained (${socket}): ${drained.reason}`);
+        continue;
+      }
+      if (drained.rejections.length > 0) {
+        failures.push(`late tmux writer rejected after closing (${socket}): ${drained.rejections.join('; ')}`);
+      }
     }
   }
 

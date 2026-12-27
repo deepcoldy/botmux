@@ -11,6 +11,7 @@ export const REPLY_FOOTER_DEFAULTS = {
   replyFooterTokens: false,
   replyFooterRecipients: true,
   replyFooterSession: false,
+  replyFooterContextSharing: true,
   replyFooterVoice: true,
   replyFooterCompact: false,
 } as const;
@@ -45,6 +46,7 @@ export const REPLY_FOOTER_TEMPLATE_PLACEHOLDERS = [
   'waiting',
   'duration',
   'session',
+  'contextSharing',
   'extra',
 ] as const;
 export type ReplyFooterTemplatePlaceholder = typeof REPLY_FOOTER_TEMPLATE_PLACEHOLDERS[number];
@@ -275,6 +277,7 @@ export function resolveReplyFooterPolicy(preferences: ReplyFooterPreferences = {
     tokens: usage && (preferences.replyFooterTokens === true || templateReqs.needsTokens),
     recipients: enabled && preferences.replyFooterRecipients !== false,
     session: enabled && (preferences.replyFooterSession === true || templateReqs.needsSession),
+    contextSharing: enabled && preferences.replyFooterContextSharing !== false,
     voice: enabled && preferences.replyFooterVoice !== false,
     template,
     templateReqs,

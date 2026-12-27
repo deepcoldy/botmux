@@ -146,7 +146,7 @@ import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
 import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy.js';
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
-import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
+import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput, persistedCancelledCardTurnId, recordCancelledPreparationTurn, isPromotedActivationAwaitingTopicStartConfirmation } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
 import { noteTurnDispatched, noteTurnStarted, recoverTurnDeliveryBlocksFromMarkers } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
@@ -161,6 +161,7 @@ import { resolveRoleInjection } from './role-resolver.js';
 import { getSessionCompactionObservation } from './cost-calculator.js';
 import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../services/whiteboard-store.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
+import { canFollowBotDirectory, resolveColdDefault } from './session-working-dir.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
 import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
@@ -220,13 +221,62 @@ function sessionLastMessageAtMs(session: { createdAt?: string; lastMessageAt?: s
   return session.lastMessageAt ? (Date.parse(session.lastMessageAt) || sessionCreatedAtMs(session)) : sessionCreatedAtMs(session);
 }
 
+/**
+ * Retry display-only preparation-card terminalization after a crash. Unlike
+ * pendingRepoSetup recovery, this never reconstructs or dispatches an opening:
+ * an entry is eligible only when the exact turn is already execution-tombstoned.
+ */
+async function settleRestoredCancelledPreparationCards(ds: DaemonSession): Promise<void> {
+  const journal = ds.session.cancelledPreparationTurnIds;
+  if (!journal?.length) return;
+  const executionTombstones = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  const turnIds = [...new Set(journal)].filter(turnId => executionTombstones.has(turnId));
+  if (turnIds.length === 0) return;
+
+  let settle: typeof import('./turn-reply-card.js').settleTurnReplyPreparationStage;
+  try {
+    ({ settleTurnReplyPreparationStage: settle } = await import('./turn-reply-card.js'));
+  } catch {
+    return;
+  }
+  const anchor = sessionAnchorId(ds);
+  const settled = new Set<string>();
+  for (const turnId of turnIds) {
+    try {
+      if (await settle(
+        ds,
+        turnId,
+        anchor,
+        t('cmd.stop.stopped', undefined, localeForBot(ds.larkAppId)),
+        { phase: 'cancelled', existingOnly: true },
+      )) {
+        settled.add(turnId);
+      }
+    } catch { /* retain the journal for a later restart */ }
+  }
+  if (settled.size === 0) return;
+
+  // Remove only the entries proved terminal by this pass. A failed clearing
+  // write leaves an idempotent card retry, never an execution/replay owner.
+  const prior = ds.session.cancelledPreparationTurnIds;
+  const remaining = (prior ?? []).filter(turnId => !settled.has(turnId));
+  ds.session.cancelledPreparationTurnIds = remaining.length > 0 ? remaining : undefined;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch {
+    ds.session.cancelledPreparationTurnIds = prior;
+  }
+}
+
 async function resumeRestoredPendingRepoSetup(
   ds: DaemonSession,
   activeSessions: Map<string, DaemonSession>,
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined,
 ): Promise<void> {
   const setup = ds.session.pendingRepoSetup;
-  if (!setup || ds.session.queuedActivationPending || !ds.pendingRepo) return;
+  if (!setup || !ds.pendingRepo) return;
+  if (ds.session.queuedActivationPending
+    && !isPromotedActivationAwaitingTopicStartConfirmation(ds.session)) return;
   const anchor = sessionAnchorId(ds);
   if (setup.requiresConfirmation) {
     const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
@@ -277,12 +327,28 @@ async function resumeRestoredPendingRepoSetup(
   // identity, not that the Lark message still exists. Persist the replacement
   // before best-effort withdrawal so exactly one card remains authoritative.
   const oldCardMessageId = setup.repoCardMessageId;
+  const settleRestoredCancelledCard = async (turnId: string | undefined): Promise<void> => {
+    if (!turnId) return;
+    try {
+      const { settleTurnReplyPreparationStage } = await import('./turn-reply-card.js');
+      await settleTurnReplyPreparationStage(
+        ds,
+        turnId,
+        anchor,
+        t('cmd.stop.stopped', undefined, localeForBot(ds.larkAppId)),
+        { phase: 'cancelled', existingOnly: true },
+      );
+    } catch { /* best-effort card settle */ }
+  };
+  const pendingOpeningStop = await import('./pending-opening-stop.js');
+  const restoredCancelledCardTurnId = pendingOpeningStop.persistedCancelledCardTurnId(ds.session);
   // The directory this opening would start in without a pick is missing: the
   // picker in its missing-directory form, as on the first attempt (daemon's
   // publishMissingStartDirPicker); the no-project start below would be refused.
   const { missingStartDir, publishWorkingDirRecovery } = await import('./working-dir-recovery.js');
   const missingDir = missingStartDir(ds);
   if (missingDir) {
+    void settleRestoredCancelledCard(restoredCancelledCardTurnId);
     const { sendMessage, replyMessage, deleteMessage } = await import('../im/lark/client.js');
     const messageId = await publishWorkingDirRecovery(ds, missingDir, {
       sessionReply: (_rootId, content, msgType = 'text') => ds.scope === 'thread'
@@ -302,6 +368,7 @@ async function resumeRestoredPendingRepoSetup(
     ? scanMultipleProjects(scanDirs, 3, globalConfigModule.repoPickerScanOptions())
     : [];
   if (projects.length > 0) {
+    void settleRestoredCancelledCard(restoredCancelledCardTurnId);
     const bot = getBot(ds.larkAppId);
     const card = buildRepoSelectCard(
       projects,
@@ -322,6 +389,54 @@ async function resumeRestoredPendingRepoSetup(
     }
     announcePendingRepoSession(ds);
     logger.info(`[${ds.session.sessionId.substring(0, 8)}] Re-posted durable pending repo picker`);
+    return;
+  }
+
+  // Before running the normal no-project opening fallback, settle any cancelled
+  // pre-worker opening (promoting its queued tail with full opening context or
+  // leaving the session idle) instead of forking an empty cancelled opening.
+  const openingTurnIdAtRestore = pendingOpeningStop.pendingOpeningTurnId(ds);
+  const hadOpeningAtRestore = pendingOpeningStop.hasBufferedPendingOpening(ds);
+  if (pendingOpeningStop.shouldSettleCancelledOpeningInCommit(ds, hadOpeningAtRestore, openingTurnIdAtRestore)) {
+    const bot = getBot(ds.larkAppId);
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
+    const [workerPool, { markInitialUserTurnPending }, sessionActivity] = await Promise.all([
+      import('./worker-pool.js'),
+      import('./initial-user-turn.js'),
+      import('./session-activity.js'),
+    ]);
+    const canPrepareTurn = typeof workerPool.canPrepareQueuedActivationTailTurn === 'function'
+      ? workerPool.canPrepareQueuedActivationTailTurn
+      : () => false;
+    const publishPatch = typeof sessionActivity.publishAttentionPatch === 'function'
+      ? sessionActivity.publishAttentionPatch
+      : () => {};
+    const outcome = await pendingOpeningStop.settleCancelledPendingOpeningInCommit(ds, {
+      expectedTurnId: openingTurnIdAtRestore,
+      pinWorkingDir: () => {},
+      ensureSessionWhiteboard,
+      prepareTurn,
+      canPrepareTurn,
+      isStillCurrent: () => ds.session.status === 'active'
+        && activeSessions.get(activeSessionKey(ds)) === ds,
+      isCodexApp: cliId === 'codex-app',
+      promoteQueuedActivationTail,
+      forkWorker,
+      markInitialUserTurnPending,
+      publishAttentionPatch: publishPatch,
+    });
+    if (outcome.kind === 'cancelled_idle' || outcome.kind === 'promoted_tail') {
+      if (oldCardMessageId) {
+        const { deleteMessage } = await import('../im/lark/client.js');
+        void deleteMessage(ds.larkAppId, oldCardMessageId).catch(() => {});
+      }
+      ds.repoCardMessageId = undefined;
+      void settleRestoredCancelledCard(outcome.cancelledTurnId);
+      logger.info(
+        `[${ds.session.sessionId.substring(0, 8)}] Settled cancelled pending repo opening without selectable projects`
+        + `${outcome.kind === 'promoted_tail' && outcome.forkAccepted ? '; promoted queued follow-up' : ' (session kept idle)'}`,
+      );
+    }
     return;
   }
 
@@ -4632,7 +4747,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   const restorePriority = (session: Session): number => {
     if (session.headless) return 2;
     if (session.adoptedFrom || session.cliId || session.cliLaunchSnapshot || session.lastCliInput || session.backendType) return 2;
-    if (session.queued) return 1;
+    if (session.queued || isPromotedActivationAwaitingTopicStartConfirmation(session)) return 1;
     return 0; // disposable daemon-command scratch
   };
   // Deterministic winner policy for corrupt/legacy same-anchor duplicates:
@@ -4881,6 +4996,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // whole live Map would then mistake that new session for a startup snapshot
   // row and could close it while its backing pane is still being created.
   const restoredByThisInvocation: DaemonSession[] = [];
+  const restoredCancelledCardJournalOwners = new Set<DaemonSession>();
   const stillOwnsRestoreRegistration = (ds: DaemonSession): boolean =>
     ds.session.status === 'active'
     && activeSessions.get(activeSessionKey(ds)) === ds;
@@ -5320,7 +5436,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
             queuedCodexAppText: session.queuedCodexAppText,
             queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
             pendingRepoSetup: session.pendingRepoSetup,
+            cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
+              ? [...session.cancelledPreparationTurnIds]
+              : undefined,
           };
+          recordCancelledPreparationTurn(session, persistedCancelledCardTurnId(session));
           session.queuedActivationPending = undefined;
           session.queuedActivationToken = undefined;
           session.queuedActivationInput = undefined;
@@ -5346,7 +5466,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // Queued（待办池）会话：CLI 从没起过，restore 必须保持 parked（hasHistory:false +
     // queued），绝不能走下面 hasHistory:true 的通用分支——否则下一条消息会 --resume 一个
     // 不存在的 CLI 会话。pendingPrompt 从持久化的 queuedPrompt 恢复，供激活时发首轮。
-    if (session.queued || session.executionCapacity?.phase === 'waiting_for_capacity'
+    const awaitingPromotedTopicStartConfirmation =
+      isPromotedActivationAwaitingTopicStartConfirmation(session);
+    if (session.queued
+      || awaitingPromotedTopicStartConfirmation
+      || session.executionCapacity?.phase === 'waiting_for_capacity'
       || session.executionCapacity?.phase === 'reconciliation_required') {
       if (session.queued && hasUnsettledCodexAppDispatch(session.codexAppDispatchLedger)) {
         throw new Error(`queued session ${session.sessionId} carries an unsettled Codex App dispatch`);
@@ -5365,7 +5489,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         spawnedAt: sessionCreatedAtMs(session),
         cliVersion: getCurrentCliVersion(),
         lastMessageAt: sessionLastMessageAtMs(session),
-        hasHistory: session.queued ? false : session.cliLaunchSnapshot?.state !== 'pending'
+        hasHistory: session.queued
+          ? false
+          : awaitingPromotedTopicStartConfirmation
+          ? (session.queuedActivationResume ?? false)
+          : session.cliLaunchSnapshot?.state !== 'pending'
           && (session.cliLaunchSnapshot?.state === 'resolved' || !!session.lastCliInput || !!session.cliSessionId),
         workingDir: session.workingDir,
         ownerOpenId: session.ownerOpenId,
@@ -5379,6 +5507,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
       const restoredPendingRepo = restorePendingRepoRuntime(ds);
       const anchor = sessionAnchorId(ds);
       messageQueue.ensureQueue(anchor);
+      // Nested recovery handles the current setup key; the independent journal
+      // may also contain older cards. Drain both after execution recovery.
+      restoredCancelledCardJournalOwners.add(ds);
       const registration = await setActiveSessionSafe(activeSessions, activeSessionKey(ds), ds);
       if (runtimeWinnerFor(session.sessionId, ds)) {
         logger.debug(`[${session.sessionId.substring(0, 8)}] Live runtime won queued restore registration`);
@@ -5472,6 +5603,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
       // patch a streaming card. Cleared on the first real CLI input.
       suppressRecoveryCard: true,
     };
+    // Setup may already have been removed by the atomic cancellation commit;
+    // display cleanup is scheduled only after execution/worker recovery.
+    restoredCancelledCardJournalOwners.add(ds);
     const cancelledHeadTurnId = session.queuedActivationTurnId;
     if (session.queuedActivationPending && cancelledHeadTurnId
       && (session.cancelledActivationTurnIds ?? []).includes(cancelledHeadTurnId)) {
@@ -5488,7 +5622,22 @@ async function restoreActiveSessionsBeforeCapacityReady(
       session.queuedPrompt = undefined;
       session.queuedCodexAppText = undefined;
       session.queuedCodexAppMessageContext = undefined;
-      if (session.pendingRepoSetup?.turnId === cancelledHeadTurnId) session.pendingRepoSetup = undefined;
+      const retainedTopicStartRetrySetup = session.pendingRepoSetup?.requiresConfirmation === true
+        && session.pendingRepoSetup.prompt === ''
+        && session.pendingRepoSetup.turnId === undefined;
+      const hasEligibleSuccessor = (session.queuedActivationTail ?? [])
+        .some(entry => !(session.cancelledActivationTurnIds ?? []).includes(entry.turnId));
+      if (session.pendingRepoSetup?.turnId === cancelledHeadTurnId
+        || (retainedTopicStartRetrySetup && !hasEligibleSuccessor)) {
+        session.pendingRepoSetup = undefined;
+        if (retainedTopicStartRetrySetup) {
+          // No eligible activation remains. Leave an explicit empty-started
+          // session rather than a protected retry owner or an empty fork.
+          session.initialUserTurnPending = true;
+          ds.pendingRepo = false;
+          ds.repoCardMessageId = undefined;
+        }
+      }
       if (!ds.pendingRawTurnId || ds.pendingRawTurnId === cancelledHeadTurnId) {
         ds.pendingRawInput = undefined;
         ds.pendingRawInputEnqueuedAt = undefined;
@@ -5498,7 +5647,20 @@ async function restoreActiveSessionsBeforeCapacityReady(
       ds.pendingPromptEnqueuedAt = undefined;
       ds.initialStartPending = false;
       sessionStore.updateSession(session);
+      if (session.pendingRepoSetup?.requiresConfirmation && (session.queuedActivationTail?.length ?? 0) > 0) {
+        const { nextPendingQueuedActivationHead, upgradeRestoredQueuedActivationHeadToOpening } =
+          await import('./pending-opening-stop.js');
+        const head = nextPendingQueuedActivationHead(session);
+        if (head) {
+          const upgradedInput = await upgradeRestoredQueuedActivationHeadToOpening(ds, head);
+          if (!upgradedInput) throw new Error('restored topic-start opening rebuild unavailable');
+          head.cliInput = upgradedInput;
+        }
+      }
       if ((session.queuedActivationTail?.length ?? 0) > 0) promoteQueuedActivationTail(ds, { send: false });
+      if (isPromotedActivationAwaitingTopicStartConfirmation(session)) {
+        restorePendingRepoRuntime(ds);
+      }
     }
     if (session.deferredScheduleRun) {
       const binding = readDeferredTopicBinding(config.session.dataDir, session.sessionId);
@@ -5724,6 +5886,17 @@ async function restoreActiveSessionsBeforeCapacityReady(
     }
     restoredByThisInvocation.push(ds);
     announceSessionRow(ds, bulkDashboardRowOptions);
+    if (isPromotedActivationAwaitingTopicStartConfirmation(session)) {
+      try {
+        await resumeRestoredPendingRepoSetup(ds, activeSessions, options.prepareTurn);
+      } catch (err) {
+        restorePendingRepoRuntime(ds);
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] Topic-start confirmation restore failed; `
+          + `confirmation metadata retained for retry: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     if (session.initialUserTurnPending) {
       // `hasHistory: true` above means "there may be a CLI process/transcript to
@@ -5808,9 +5981,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // Botmux's deterministic managed backing name. They were already restored
     // through the adopt path above and must not enter the managed probe batch.
     if (ds.adoptedFrom) continue;
-    // Queued（待办池）会话从没起过 CLI，没有任何后端会话——别去探它，否则 tmux 后端
-    // 会把「找不到 backing」误判成僵尸而关掉它。
-    if (ds.session.queued) continue;
+    // Queued（待办池）与等待新话题确认表单的已提升顺延会话都尚未确认启动，
+    // 没有任何后端会话——绝不能探活或静默自动恢复启动。
+    if (ds.session.queued || isPromotedActivationAwaitingTopicStartConfirmation(ds.session)) continue;
     const backendType = getSessionPersistentBackendType(ds);
     if (!backendType) {
       if (ds.session.queuedActivationPending) {
@@ -6048,6 +6221,15 @@ async function restoreActiveSessionsBeforeCapacityReady(
     ds => activeSessions.get(activeSessionKey(ds)) === ds,
   );
 
+  // Card PATCHes are display-only and may retry through Lark's backoff. Never
+  // hold active-session registration or worker recovery behind them.
+  for (const ds of restoredCancelledCardJournalOwners) {
+    if (!stillOwnsRestoreRegistration(ds)) continue;
+    void settleRestoredCancelledPreparationCards(ds).catch(err => {
+      logger.debug(`[${ds.session.sessionId.substring(0, 8)}] Cancelled preparation-card recovery deferred: ${String(err)}`);
+    });
+  }
+
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
   const legacyTMatesNotices = collectLegacyTMatesNotices();
@@ -6121,6 +6303,9 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
+    if (canFollowBotDirectory(ds) && !botAutoWorktreeEnabled(ds.larkAppId)) {
+      dir = resolveColdDefault(ds, getSessionWorkingDir) ?? dir;
+    }
   } catch {
     // Resolution failure (e.g. bot deregistered mid-shutdown) is ignorance, not
     // a missing directory: fail open to the pre-gate wake path, which has its
@@ -6222,7 +6407,7 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
       // blocking for a port that will never arrive.
       // Carry the hold through deferred admission retries. The worker-pool arms it
       // at the actual attach, which may happen after the original fork returned.
-      const forkOptions = terminalWakeHold ? { terminalWakeHold } : {};
+      const forkOptions = terminalWakeHold ? { terminalWakeHold } : { reattachLiveBackend: true };
       if (!forkWorker(ds, '', true, forkOptions)) {
         logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
         return undefined;

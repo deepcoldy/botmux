@@ -72,11 +72,6 @@ export interface TrustedTurnPrincipal {
   dispatchAttempt?: number;
 }
 
-export interface GrantedMcpCapability {
-  id: string;
-  principal?: TrustedTurnPrincipal;
-}
-
 export interface ProtectedMcpWorkerProvisioning {
   workerPolicy: ProtectedMcpWorkerPolicy;
   secrets: Map<string, string>;

@@ -66,7 +66,12 @@ function stubBrowser(): void {
     clearInterval: () => undefined,
   });
   vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 404 })));
-  vi.stubGlobal('document', { getElementById: () => null, documentElement: { lang: '', dataset: {} } });
+  vi.stubGlobal('document', {
+    getElementById: () => null,
+    documentElement: { lang: '', dataset: {} },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  });
 }
 
 describe('sessions page wiring', () => {

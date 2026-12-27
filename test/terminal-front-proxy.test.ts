@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { PassThrough, type Duplex } from 'node:stream';
@@ -1240,6 +1241,30 @@ describe('P1-2 终端代理在客户端断开与非 101 拒绝路径上回收上
     });
     return { server, port: await listen(server) };
   }
+
+  it('浏览器在空 POST 等待响应头时断开，上游连接立即关闭', async () => {
+    const worker = createServer();
+    const front = await startFront(await listen(worker));
+    const wait = { signal: AbortSignal.timeout(2_000) };
+    const received = once(worker, 'request', wait);
+    const client = rawClient(front.port, 'POST /s/s1/ HTTP/1.1\r\nHost: front\r\nContent-Length: 0\r\n\r\n');
+    try {
+      const [req] = await received as [IncomingMessage];
+      if (!req.readableEnded) {
+        const ended = once(req, 'end', wait);
+        req.resume();
+        await ended;
+      }
+      const closed = once(req.socket, 'close', wait);
+      client.socket.destroy();
+      await closed;
+    } finally {
+      client.socket.destroy();
+      worker.closeAllConnections();
+      await close(front.server);
+      await close(worker);
+    }
+  });
 
   it('浏览器中途关掉终端长响应时，上游连接跟着销毁', async () => {
     const worker = reclaimUpstream(socket => socket.destroy());

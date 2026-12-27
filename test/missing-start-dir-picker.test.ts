@@ -132,7 +132,7 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { sessionKey } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -217,6 +217,7 @@ function registerTestBot(defaultWorkingDir: string, workingDir?: string): void {
     cliId: 'claude-code',
     allowedUsers: [OWNER],
     defaultWorkingDir,
+    topicStartConfirm: true,
     ...(workingDir ? { workingDir } : {}),
   });
   bot.resolvedAllowedUsers = [OWNER];
@@ -260,6 +261,24 @@ describe('default working dir missing → the repo picker, not a start in that d
     expect(ds.session.pendingRepoSetup).toMatchObject({
       mode: 'picker', requiresConfirmation: true, prompt: OPENING, repoCardMessageId: CARD_ID,
     });
+  });
+
+  it('restores the legacy missing-directory picker when topicStartConfirm is off', async () => {
+    getBot(APP).config.topicStartConfirm = false;
+    const anchor = 'om_missing_legacy_picker';
+
+    await handleNewTopic(makeEventData(anchor, OPENING), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP)) as DaemonSession;
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).not.toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const [card] = publishedCards();
+    expect(card).toBeDefined();
+    expect(card).toContain('"action":"repo_manual_submit"');
+    expect(card).not.toContain('"name":"topic_start"');
+    // The missing default is still not a valid direct-start destination.
+    expect(card).not.toContain('"action":"skip_repo"');
   });
 
   it('new topic with projects: the picker lists them, still without 「直接开启会话」', async () => {

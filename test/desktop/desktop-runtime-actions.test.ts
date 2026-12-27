@@ -130,6 +130,18 @@ describe('desktop dashboard URL selection', () => {
     ].join('\n'))).toEqual(['http://[fe80::1]:7891/?t=link', 'https://platform.example.test/']);
   });
 
+  it.each([
+    'http://[::ffff:127.0.0.1]:7891/?t=mapped-loopback',
+    'http://[::ffff:7f00:1]:7891/?t=mapped-hex-loopback',
+  ])('classifies %s before the platform URL', (url) => {
+    const selected = selectDesktopDashboardUrl([
+      'https://platform.example.test/',
+      url,
+    ].join('\n'));
+
+    expect(selected).toBe(url);
+  });
+
   it('keeps output order within one tier and deduplicates identical URLs', () => {
     const output = [
       'http://10.0.0.1:7891/?t=a',
