@@ -1,8 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { locateExecutable } from '../../utils/executable.js';
+import {
+  isExecutablePathReference,
+  resolveExecutableForInspection,
+  type ExecutableInspectionOptions,
+} from './executable-inspection.js';
+export { isExecutablePathReference } from './executable-inspection.js';
 import type { CliAdapter, CliId, StructuredBridgeSpec } from './types.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 export { cliSupportsConfigDir };
@@ -244,37 +250,7 @@ export function cliAliasesSelecting(
   });
 }
 
-export const RESOLVE_COMMAND_SCRIPT = `
-cmd="$1"
-if [ -z "$PATH" ]; then exit 127; fi
-end_marker="__botmux_path_end_$$__"
-remaining="$PATH:/$end_marker"
-while [ -n "$remaining" ]; do
-  case "$remaining" in
-    *:*) dir="\${remaining%%:*}"
-         remaining="\${remaining#*:}" ;;
-    *)   dir="$remaining"
-         remaining="" ;;
-  esac
-  if [ "$dir" = "/$end_marker" ]; then exit 127; fi
-  if [ -z "$dir" ]; then dir="."; fi
-  candidate="$dir/$cmd"
-  if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-    # Canonicalize the PATH directory in the probe shell. Lexically collapsing
-    # dot-dot in the parent Node process can disagree with kernel resolution
-    # when a preceding PATH component is a symlink. Keep the final entry name
-    # (and its symlink chain) untouched; only the directory is made physical.
-    # CDPATH can redirect cd and print the selected directory; the double-dash
-    # keeps a PATH entry beginning with - from being parsed as an option.
-    abs_dir=$(CDPATH= cd -P -- "$dir" 2>/dev/null && pwd -P)
-    if [ -n "$abs_dir" ]; then
-      printf '%s/%s\\n' "$abs_dir" "$cmd"
-      exit 0
-    fi
-  fi
-done
-exit 127
-`;
+const RESOLVE_COMMAND_SCRIPT = 'command -v -- "$1"';
 
 function commandProbeArgv(sh: string, flags: string, cmd: string, useSetsid = true): string[] {
   const args = [sh, flags, RESOLVE_COMMAND_SCRIPT, 'botmux-resolve-command', cmd];
@@ -294,13 +270,6 @@ export function macOSBundledCodexCandidates(userHome = homedir()): string[] {
     join('/Applications', appName, 'Contents', 'Resources', 'codex'),
     join(userHome, 'Applications', appName, 'Contents', 'Resources', 'codex'),
   ]);
-}
-
-/** Absolute paths and relative launchers containing a path separator are already
- * direct executable references. `command -v` cannot turn them into an absolute
- * PATH result; probing them only repeats work and returns the original string. */
-export function isExecutablePathReference(cmd: string): boolean {
-  return isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\');
 }
 
 /** Resolve a command name to its absolute path via a login/interactive shell.
@@ -336,7 +305,7 @@ export function resolveCommand(cmd: string): string {
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       // Rc files may echo banners to stdout before the resolver output, so take
-      // the LAST path-like line — and only after a clean exit, so a failed
+      // the LAST absolute line — and only after a clean exit, so a failed
       // lookup can't let an echoed path-looking line masquerade as a result.
       if (result.status !== 0) continue;
       const found = commandProbePath(result.stdout ?? '');
@@ -410,12 +379,13 @@ export async function resolveCommandAsync(
 }
 
 /** Canonical filesystem identity for install inspection and security checks.
- * Do not use as a spawn target: dispatchers can depend on the entry name or
- * directory. Launch via resolveCommandEntry; sandboxes must expose its links. */
-export function resolveCommandReal(cmd: string): string {
+ * Relative PATH entries are searched at `options.cwd`, which must match the
+ * eventual spawn cwd. Do not use as a spawn target: dispatchers can depend on
+ * the entry name or directory. Launch via resolveCommandEntry; sandboxes must
+ * expose its links. */
+export function resolveCommandReal(cmd: string, options: ExecutableInspectionOptions = {}): string {
   const resolved = resolveCommand(cmd);
-  if (!isExecutablePathReference(resolved)) return resolved;
-  try { return realpathSync(resolved); } catch { return resolved; }
+  return resolveExecutableForInspection(resolved, options) ?? resolved;
 }
 
 /** Executable entry for spawning/probing, retaining symlinks and argv[0]. */

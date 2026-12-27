@@ -29,10 +29,10 @@ function fakeTraecli(name: string, output: string, exitCode = 0, binName = 'trae
 }
 
 const HOOK_TRUST = '--dangerously-bypass-hook-trust';
-const launch = (bin: string, opts: { disableCliBypass?: boolean; bypassHookTrust?: boolean } = {}) => {
+const launch = (bin: string, opts: { disableCliBypass?: boolean; bypassHookTrust?: boolean; workingDir?: string } = {}) => {
   const adapter = createTraexAdapter(bin);
   const args = adapter.buildArgs({ sessionId: 's', resume: false, bypassHookTrust: true, ...opts });
-  return { args, notice: adapter.launchNotice?.() };
+  return { args, notice: adapter.launchNotice?.(), resolvedBin: adapter.resolvedBin };
 };
 
 describe('traecli version parsing', () => {
@@ -199,23 +199,21 @@ printf '%s\\n' 'traecli 0.200.7'
     }
   });
 
-  it('treats a real PATH=. hit through the adapter as a resolved binary', () => {
+  it('keeps a real PATH=. launch bare and probes its version at the explicit cwd', () => {
     const fake = fakeTraecli('path-dot', 'traecli 0.200.7', 0, 'traex');
     const cwdDir = join(dir, 'path-dot');
     const shell = join(cwdDir, 'fake-shell');
-    writeFileSync(shell, '#!/bin/sh\nprintf "%s/%s\\n" "$PWD" "$4"\n', { mode: 0o755 });
-    const prevCwd = process.cwd();
+    writeFileSync(shell, `#!/bin/sh\ncd '${cwdDir}'\ncommand -v -- "$4"\n`, { mode: 0o755 });
     const prevPath = process.env.PATH;
     const prevShell = process.env.SHELL;
     try {
-      process.chdir(cwdDir);
       process.env.PATH = '.';
       process.env.SHELL = shell;
-      const { args } = launch('traex');
+      const { args, resolvedBin } = launch('traex', { workingDir: cwdDir });
+      expect(resolvedBin).toBe('traex');
       expect(args).not.toContain(HOOK_TRUST);
       expect(fake.calls()).toBe(1);
     } finally {
-      process.chdir(prevCwd);
       if (prevPath === undefined) delete process.env.PATH;
       else process.env.PATH = prevPath;
       if (prevShell === undefined) delete process.env.SHELL;

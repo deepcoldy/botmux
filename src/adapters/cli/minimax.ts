@@ -55,9 +55,11 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let dataDir = minimaxDataDir();
   let nodeBin: string | undefined;
+  let inspectionCwd: string | undefined;
   const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
+  const realBin = () => resolveCommandReal(nativeBin(), { cwd: inspectionCwd });
   const installRoot = () => {
-    const root = dirname(dirname(resolveCommandReal(nativeBin())));
+    const root = dirname(dirname(realBin()));
     return existsSync(join(root, 'install.json')) ? root : undefined;
   };
   return {
@@ -78,19 +80,20 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
       // Official launchers in <install>/bin read sibling current/releases and
       // the managed Node runtime; the bin directory alone is insufficient.
       const root = installRoot();
-      const npmRoot = root ? undefined : npmPackageRoot(resolveCommandReal(nativeBin()));
+      const npmRoot = root ? undefined : npmPackageRoot(realBin());
       return root ? [root] : npmRoot ? [npmRoot] : [];
     },
     buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, disableCliBypass, turnTimeoutMs, forkSession, env }) {
       if (resume && forkSession) throw new Error('MiniMax Code exec does not support session forks; create a new topic instead.');
       const nativeEnv = { ...process.env, ...env };
       dataDir = minimaxDataDir(nativeEnv);
+      inspectionCwd = workingDir ?? process.cwd();
       // Official installer tracks active processes outside the data directory.
       // Keep only this marker directory writable; releases/runtime stay read-only.
       const root = installRoot();
       prepareNativeDirectories(dataDir, root);
       nodeBin = undefined;
-      if (!root && npmPackageRoot(resolveCommandReal(nativeBin()))) {
+      if (!root && npmPackageRoot(realBin())) {
         const node = locateExecutable('node', nativeEnv);
         if (!node) throw new Error('MiniMax Code npm installation requires node on PATH.');
         nodeBin = node;

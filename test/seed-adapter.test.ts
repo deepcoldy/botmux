@@ -82,9 +82,9 @@ describe('deriveSeedDataDir', () => {
 
   it('returns ~/.claude-runtime silently without logger.warn for an unresolved bare command name', () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    expect(deriveSeedDataDir('seed')).toBe(defaultDataDir);
-    expect(deriveSeedDataDir('seed.exe')).toBe(defaultDataDir);
-    expect(deriveSeedDataDir('')).toBe(defaultDataDir);
+    expect(deriveSeedDataDir('seed', { env: { PATH: '' } })).toBe(defaultDataDir);
+    expect(deriveSeedDataDir('seed.exe', { env: { PATH: '' } })).toBe(defaultDataDir);
+    expect(deriveSeedDataDir('', { env: { PATH: '' } })).toBe(defaultDataDir);
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
@@ -115,21 +115,17 @@ describe('deriveSeedDataDir', () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('uses the package data dir when PATH lookup returns a relative path', () => {
+  it('inspects a bare PATH hit at the supplied cwd while keeping the launch entry bare', () => {
     const root = makeTempDir('seed-path-dot-');
     const pkg = join(root, 'node_modules', '@bytedance-seed', 'claude-code');
     mkdirSync(join(pkg, 'dist'), { recursive: true });
     writeFileSync(join(pkg, 'dist', 'cli.js'), '// seed', { mode: 0o755 });
     symlinkSync(join(pkg, 'dist', 'cli.js'), join(root, 'seed'));
-    vi.mocked(spawnSync).mockReturnValueOnce({ stdout: `${join(root, 'seed')}\n`, status: 0 } as ReturnType<typeof spawnSync>);
+    vi.mocked(spawnSync).mockReturnValueOnce({ stdout: './seed\n', status: 0 } as ReturnType<typeof spawnSync>);
 
-    const prevCwd = process.cwd();
-    try {
-      process.chdir(root);
-      expect(createSeedAdapter().claudeDataDir).toBe(join(pkg, '.claude-runtime'));
-    } finally {
-      process.chdir(prevCwd);
-    }
+    const adapter = createSeedAdapter(undefined, { cwd: root, env: { PATH: '.' } });
+    expect(adapter.resolvedBin).toBe('seed');
+    expect(adapter.claudeDataDir).toBe(join(pkg, '.claude-runtime'));
   });
 
   it('warns and falls back to ~/.claude-runtime when an explicit path cannot be realpath-resolved', () => {
@@ -158,7 +154,7 @@ describe('deriveSeedDataDir', () => {
 
     // Unlike bare "seed.cmd", backslash-separated paths enter realpathSync and
     // emit a diagnostic warning when missing on disk.
-    expect(deriveSeedDataDir('seed.cmd')).toBe(defaultDataDir);
+    expect(deriveSeedDataDir('seed.cmd', { env: { PATH: '' } })).toBe(defaultDataDir);
     expect(warnSpy).not.toHaveBeenCalled();
 
     expect(deriveSeedDataDir(winAbs)).toBe(defaultDataDir);

@@ -40910,7 +40910,9 @@ function maybeReportPiInstallChange(data: string): void {
   const notice = parsePiInstallUpdatedNotice(piInstallChangeScanTail);
   if (!notice) return;
   piInstallChangeScanTail = '';
-  const installedVersion = cliAdapter?.resolvedBin ? readPiInstallVersion(cliAdapter.resolvedBin) : undefined;
+  const installedVersion = cliAdapter?.resolvedBin
+    ? readPiInstallVersion(cliAdapter.resolvedBin, { cwd: lastInitConfig?.workingDir })
+    : undefined;
   if (installedVersion === notice.runningVersion) {
     log(`Pi update warning names ${notice.runningVersion} as running, which is what is installed — not this process; ignoring`);
     return;

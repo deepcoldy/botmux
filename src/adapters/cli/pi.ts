@@ -4,7 +4,11 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { isExecutablePathReference, resolveCommand } from './registry.js';
+import { resolveCommand } from './registry.js';
+import {
+  resolveExecutableForInspection,
+  type ExecutableInspectionOptions,
+} from './executable-inspection.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { PI_INITIAL_PROMPT_EXTENSION_BASENAME, preparePiInitialPromptArg } from './pi-initial-prompt.js';
@@ -990,14 +994,13 @@ export function parsePiInstallUpdatedNotice(text: string): { installedVersion: s
 /** Version of the Pi install `bin` runs from, read from that package's
  *  package.json — the file Pi itself re-reads for the warning above. Undefined
  *  when `bin` does not lead into a Pi package (a wrapper script, say). */
-export function readPiInstallVersion(bin: string): string | undefined {
-  if (!isExecutablePathReference(bin)) return undefined;
-  let dir: string;
-  try {
-    dir = dirname(realpathSync(bin));
-  } catch {
-    return undefined;
-  }
+export function readPiInstallVersion(
+  bin: string,
+  options: ExecutableInspectionOptions = {},
+): string | undefined {
+  const real = resolveExecutableForInspection(bin, options);
+  if (!real) return undefined;
+  let dir = dirname(real);
   for (let depth = 0; depth < 6; depth++) {
     try {
       const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));

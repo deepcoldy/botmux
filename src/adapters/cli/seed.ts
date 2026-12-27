@@ -1,7 +1,10 @@
-import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { isExecutablePathReference, resolveCommand } from './registry.js';
+import {
+  resolveExecutableForInspection,
+  type ExecutableInspectionOptions,
+} from './executable-inspection.js';
 import { createClaudeFamilyAdapter } from './claude-code.js';
 import { logger } from '../../utils/logger.js';
 import type { CliAdapter } from './types.js';
@@ -28,36 +31,35 @@ import type { CliAdapter } from './types.js';
  *  `seed` uses by default, so botmux-spawned and hand-started Seed sessions
  *  share one config (settings, history, cross-resume).
  *
- *  When `bin` is an unresolved bare command name (e.g. `'seed'` when Seed is
- *  not installed on the host), skip `realpathSync` entirely: calling
- *  `realpathSync('seed')` resolves against `process.cwd()`, which spams
- *  ENOENT warnings on hosts without Seed and — worse — hijacks the data root
- *  if the working directory happens to contain a file or directory named
- *  `seed`.
+ *  Bare names are inspected through a shell-free PATH lookup at the supplied
+ *  cwd. A confirmed PATH hit is physically resolved; a confirmed miss falls
+ *  back silently without ever realpath-ing a same-named cwd decoy.
  *
  *  Falls back to `~/.claude-runtime` with a warning when an explicit binary
- *  path fails `realpathSync` (broken symlink, missing override, unusual
- *  install layout) — Seed still runs, but the JSONL bridge may target the
- *  wrong dir; we log so it's diagnosable rather than silently degraded. */
-export function deriveSeedDataDir(bin: string): string {
+ *  path cannot be resolved (broken symlink, missing override, unusual install
+ *  layout) — Seed still runs, but the JSONL bridge may target the wrong dir;
+ *  we log so it's diagnosable rather than silently degraded. */
+export function deriveSeedDataDir(
+  bin: string,
+  options: ExecutableInspectionOptions = {},
+): string {
   const fallback = join(homedir(), '.claude-runtime');
+  const real = resolveExecutableForInspection(bin, options);
+  if (real) return join(dirname(dirname(real)), '.claude-runtime');
   if (!isExecutablePathReference(bin)) {
-    logger.debug(`[seed] binary "${bin}" is not a resolved path; using default data dir ${fallback}`);
-    return fallback;
+    logger.debug(`[seed] binary "${bin}" was not found on the inspection PATH; using default data dir ${fallback}`);
+  } else {
+    logger.warn(`[seed] could not resolve .claude-runtime from binary "${bin}"; falling back to ${fallback}`);
   }
-  try {
-    const real = realpathSync(bin);          // <pkg>/dist/cli.js
-    const pkgRoot = dirname(dirname(real));   // <pkg>
-    return join(pkgRoot, '.claude-runtime');
-  } catch (err) {
-    logger.warn(`[seed] could not resolve .claude-runtime from binary "${bin}" (${err instanceof Error ? err.message : String(err)}); falling back to ${fallback}`);
-    return fallback;
-  }
+  return fallback;
 }
 
-export function createSeedAdapter(pathOverride?: string): CliAdapter {
+export function createSeedAdapter(
+  pathOverride?: string,
+  inspectionOptions: ExecutableInspectionOptions = {},
+): CliAdapter {
   const bin = resolveCommand(pathOverride ?? 'seed');
-  const dataDir = deriveSeedDataDir(bin);
+  const dataDir = deriveSeedDataDir(bin, inspectionOptions);
   return createClaudeFamilyAdapter({
     id: 'seed',
     // Seed 是 Relay 的旧发行名，同一个 Claude Code fork 血统，落盘 transcript

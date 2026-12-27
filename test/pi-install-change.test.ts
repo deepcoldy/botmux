@@ -5,7 +5,7 @@
  * Run: bun x vitest run --project unit test/pi-install-change.test.ts
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPiAdapter, parsePiInstallUpdatedNotice, readPiInstallVersion } from '../src/adapters/cli/pi.js';
@@ -74,36 +74,27 @@ describe('readPiInstallVersion', () => {
     tempDirs.push(cwdDir);
     symlinkSync(bin, join(cwdDir, 'pi'));
 
-    const prevCwd = process.cwd();
-    try {
-      process.chdir(cwdDir);
-      expect(readPiInstallVersion('pi')).toBeUndefined();
-    } finally {
-      process.chdir(prevCwd);
-    }
+    expect(readPiInstallVersion('pi', { cwd: cwdDir, env: { PATH: '' } })).toBeUndefined();
   });
 
-  it('keeps a PATH=. hit as an absolute path before reading the version', () => {
+  it('keeps a PATH=. launch bare and reads its version at the explicit cwd', () => {
     const { bin } = makeInstall('9.9.9');
     chmodSync(bin, 0o755);
     const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-pi-path-dot-'));
     tempDirs.push(cwdDir);
     symlinkSync(bin, join(cwdDir, 'pi'));
     const shell = join(cwdDir, 'fake-shell');
-    writeFileSync(shell, '#!/bin/sh\nprintf "%s/%s\\n" "$PWD" "$4"\n', { mode: 0o755 });
+    writeFileSync(shell, `#!/bin/sh\ncd '${cwdDir}'\ncommand -v -- "$4"\n`, { mode: 0o755 });
 
-    const prevCwd = process.cwd();
     const prevPath = process.env.PATH;
     const prevShell = process.env.SHELL;
     try {
-      process.chdir(cwdDir);
       process.env.PATH = '.';
       process.env.SHELL = shell;
       const adapter = createPiAdapter('pi');
-      expect(adapter.resolvedBin).toBe(join(realpathSync(cwdDir), 'pi'));
-      expect(readPiInstallVersion(adapter.resolvedBin)).toBe('9.9.9');
+      expect(adapter.resolvedBin).toBe('pi');
+      expect(readPiInstallVersion(adapter.resolvedBin, { cwd: cwdDir })).toBe('9.9.9');
     } finally {
-      process.chdir(prevCwd);
       if (prevPath === undefined) delete process.env.PATH;
       else process.env.PATH = prevPath;
       if (prevShell === undefined) delete process.env.SHELL;
