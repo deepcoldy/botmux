@@ -20,6 +20,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { deleteMessage, downloadMessageResource, UserTokenMissingError } from './client.js';
+import { ResourceDownloadRefusedError } from './lark-errors.js';
+import { localeForBot, t } from '../../i18n/index.js';
 import { extractAudioMeta } from './message-parser.js';
 import { resolveAsrConfig } from '../../services/voice/index.js';
 import { transcribeAudioFile } from '../../services/voice/asr.js';
@@ -118,7 +120,15 @@ export async function resolveInboundAudio(
       // 飞书语音是 ogg/opus；type='file' 走 im.v1.message.resource 下载。
       await downloadMessageResource(larkAppId, messageId, meta.fileKey, 'file', audioPath, senderOpenId);
     } catch (err) {
-      const userMessage = `语音下载失败：${errMsg(err)}`;
+      const userMessage = err instanceof ResourceDownloadRefusedError
+        ? t(
+            err.reason === 'external_group'
+              ? 'daemon.audio_download_refused_external_group'
+              : 'daemon.audio_download_refused_restricted',
+            undefined,
+            localeForBot(larkAppId),
+          )
+        : `语音下载失败：${errMsg(err)}`;
       await clearPlaceholder();
       let authorizationHandled = false;
       if (err instanceof UserTokenMissingError && options?.requestAuthorization) {

@@ -43,7 +43,9 @@ export interface ProcessOpenFilesDenial {
 }
 
 export type ProcessOpenFilesProbe =
-  | { status: 'ok'; targets: string[] }
+  // A partial permission refusal stays visible to identity callers that must
+  // fail closed, while best-effort consumers can still use the readable targets.
+  | { status: 'ok'; targets: string[]; refused?: ProcessOpenFilesDenial }
   | ({ status: 'denied' } & ProcessOpenFilesDenial)
   | { status: 'unavailable' };
 
@@ -82,20 +84,20 @@ function processExited(pid: number): boolean {
   return state === 'Z' || state === 'X';
 }
 
-function probeProcfs(pid: number, opts: ProcessOpenFilesOptions): ProcessOpenFilesProbe | undefined {
-  const fdDir = `/proc/${pid}/fd`;
-  if (!existsSync(fdDir)) return undefined;
-  let entries: string[];
-  try { entries = readdirSync(fdDir); } catch (err) {
-    const code = deniedCode(err);
-    return code && !processExited(pid) ? { status: 'denied', code, stage: 'readdir' } : { status: 'unavailable' };
-  }
+/** Aggregate one procfd snapshot without hiding a partial permission refusal.
+ *  The readlink seam makes per-descriptor failures deterministic in tests. */
+export function collectProcfsOpenFiles(
+  fdDir: string,
+  entries: readonly string[],
+  opts: ProcessOpenFilesOptions,
+  readlink: (path: string) => string = readlinkSync,
+): ProcessOpenFilesProbe {
   const targets: string[] = [];
   let read = 0;
   let refused: ProcessOpenFilesDenial['code'] | undefined;
   for (const fd of entries) {
     let target: string;
-    try { target = readlinkSync(join(fdDir, fd)); } catch (err) {
+    try { target = readlink(join(fdDir, fd)); } catch (err) {
       // A descriptor closed since readdir is just gone; only a refusal counts.
       refused ??= deniedCode(err);
       continue;
@@ -105,9 +107,26 @@ function probeProcfs(pid: number, opts: ProcessOpenFilesOptions): ProcessOpenFil
     targets.push(target);
   }
   // Access is decided per process, not per descriptor: refused links with none
-  // readable is a closed fd table, never an empty one.
+  // readable is a closed fd table, never an empty one. If some links were read,
+  // retain the refusal so strict identity callers do not mistake a partial
+  // snapshot for a complete one; best-effort callers can still use the targets.
   if (read === 0 && refused) return { status: 'denied', code: refused, stage: 'readlink' };
-  return { status: 'ok', targets };
+  return {
+    status: 'ok',
+    targets,
+    ...(refused ? { refused: { code: refused, stage: 'readlink' } } : {}),
+  };
+}
+
+function probeProcfs(pid: number, opts: ProcessOpenFilesOptions): ProcessOpenFilesProbe | undefined {
+  const fdDir = `/proc/${pid}/fd`;
+  if (!existsSync(fdDir)) return undefined;
+  let entries: string[];
+  try { entries = readdirSync(fdDir); } catch (err) {
+    const code = deniedCode(err);
+    return code && !processExited(pid) ? { status: 'denied', code, stage: 'readdir' } : { status: 'unavailable' };
+  }
+  return collectProcfsOpenFiles(fdDir, entries, opts);
 }
 
 /**

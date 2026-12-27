@@ -592,6 +592,7 @@ export interface DaemonSession {
     codexAppInputGateFrozen?: true;
   };
   pendingAttachments?: LarkAttachment[];
+  pendingAttachmentRefusals?: import('./session-manager.js').ResourceDownloadRefusal[];
   pendingInlineMention?: true;          // Opening post directly addressed this bot in its inline at nodes.
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
   pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;

@@ -15,6 +15,8 @@ import {
   binaryProgressText,
   confirmLocalForceUpdate,
   localForceUpdateError,
+  fetchBotmuxUpdate,
+  updateActionErrorCode,
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
@@ -934,7 +936,9 @@ export function SettingsPage() {
     } catch (e) {
       if (!mountedRef.current) return;
       setUpBusy(false);
-      setUpMsg({ text: tr('update.restartFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
+      setUpMsg({ text: updatePayload
+        ? tr('update.installedRestartFailed', { version: `v${updatePayload.newVersion}`, detail: e instanceof Error ? e.message : String(e) })
+        : tr('update.restartFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
       return;
     }
     pollReconnect();
@@ -987,14 +991,14 @@ export function SettingsPage() {
       updatePollStopRef.current = null;
     };
     // Standalone-binary updates download a ~174MB asset; surface measured byte
-    // progress from /api/update/status while the long POST is in flight.
+    // progress from /api/update/status while the background task is running.
     updatePollStopRef.current = pollUpdateStatus(fetch, snap => {
       if (mountedRef.current && snap.binaryUpdate) {
         setUpMsg({ text: binaryProgressText(snap.binaryUpdate, tr) });
       }
     }, 1000);
     try {
-      const r = await fetch('/api/update/run', installRelease ? {
+      const r = await fetchBotmuxUpdate(fetch, installRelease ? {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ installRelease: true, version: s.latest }),
       } : forceToken ? {
@@ -1088,7 +1092,9 @@ export function SettingsPage() {
       stopUpdatePoll();
       if (!mountedRef.current) return;
       setUpBusy(false);
-      setUpMsg({ text: tr('update.updateFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
+      setUpMsg({ text: updateActionErrorCode(e) === 'update_result_unknown'
+        ? tr('update.resultUnknown')
+        : tr('update.updateFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
     }
   }
 

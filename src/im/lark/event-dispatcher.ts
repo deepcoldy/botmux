@@ -4609,6 +4609,7 @@ export interface RoutingContext {
   summaryCommand?: SummaryCommandRuntimeContext;
   /** This turn was triggered by @mentioning a configured substitute person. */
   substituteTrigger?: import('../../types.js').SubstituteTrigger;
+  directGroupBotMention?: boolean;
   /** Authenticated generic imUserBridge ingress. Personal policy replaces Bot
    * canTalk/allowedUsers and no Bot chat metadata lookup is required. */
   personalBridgeInbound?: true;
@@ -11564,6 +11565,7 @@ export function createLarkEventDispatcherRuntime(
           : undefined,
         substituteTrigger,
         externalAuthorizationExempt: externalAuthorizationCommandExempt(strippedRoutingText),
+        directGroupBotMention: chatType === 'group' && explicitlyMentionedThisBot && !substituteMention && substituteChatMode !== undefined,
         topicLeaseClaim: topicLeaseClaimCandidacy,
         messageListener,
         ...ingressGapDeliveryContext(data, message),

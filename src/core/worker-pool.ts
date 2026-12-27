@@ -7474,7 +7474,9 @@ function sessionAgentConfig(
         ? ds.session.codexProfileHome : botCfg.cliConfigDir)
       : undefined;
     ds.session.reasoningEffort = isConfigurableReasoningCliId(ds.session.cliId)
-      ? ds.session.reasoningEffort ?? botCfg.reasoningEffort
+      ? (ds.session.dispatchLaunchSpec
+        ? ds.session.dispatchLaunchSpec.effective.reasoningEffort
+        : ds.session.reasoningEffort ?? botCfg.reasoningEffort)
       : undefined;
     ds.session.modelBackendVariant = isBackendVariantCliId(ds.session.cliId)
       ? ds.session.modelBackendVariant ?? botCfg.modelBackendVariant
@@ -26704,6 +26706,7 @@ type QueuedWorkerForkSnapshot = {
   queuedPrompt: Session['queuedPrompt'];
   queuedCodexAppText: Session['queuedCodexAppText'];
   queuedCodexAppMessageContext: Session['queuedCodexAppMessageContext'];
+  queuedAttachmentRefusals: Session['queuedAttachmentRefusals'];
   queuedActivationPending: Session['queuedActivationPending'];
   queuedActivationToken: Session['queuedActivationToken'];
   queuedActivationInput: Session['queuedActivationInput'];
@@ -26728,6 +26731,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedPrompt'
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
+  | 'queuedAttachmentRefusals'
   | 'pendingRepoSetup'
   | 'cancelledPreparationTurnIds'
 >;
@@ -26745,6 +26749,7 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     queuedPrompt: session.queuedPrompt,
     queuedCodexAppText: session.queuedCodexAppText,
     queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
+    queuedAttachmentRefusals: session.queuedAttachmentRefusals,
     pendingRepoSetup: session.pendingRepoSetup
       ? structuredClone(session.pendingRepoSetup)
       : undefined,
@@ -26774,6 +26779,7 @@ function clearQueuedActivationJournal(session: Session): void {
   session.queuedPrompt = undefined;
   session.queuedCodexAppText = undefined;
   session.queuedCodexAppMessageContext = undefined;
+  session.queuedAttachmentRefusals = undefined;
   session.pendingRepoSetup = undefined;
 }
 
@@ -32416,6 +32422,7 @@ function forkWorkerPrepared(
         queuedPrompt: ds.session.queuedPrompt,
         queuedCodexAppText: ds.session.queuedCodexAppText,
         queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
+        queuedAttachmentRefusals: ds.session.queuedAttachmentRefusals,
         queuedActivationPending: ds.session.queuedActivationPending,
         queuedActivationToken: ds.session.queuedActivationToken,
         queuedActivationInput: ds.session.queuedActivationInput,

@@ -141,7 +141,7 @@ describe('production broker and card callback', () => {
     const markdown = collectMarkdown(JSON.parse(wire)).join('\n');
     expect(markdown).toContain('[TRD](https://example.com/spec_%28v2%29)');
     expect(markdown).toContain('&lt;at id=all&gt;&lt;/at&gt;');
-    expect(markdown).toContain('&lt;at id=ou_123&gt;&lt;/at&gt;');
+    expect(markdown).toContain('&lt;at id=ou\\_123&gt;&lt;/at&gt;');
     expect(markdown).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
     expect(markdown).toContain('&lt;b&gt;bold&lt;/b&gt;');
     expect(wire).not.toContain('<at id=all>');
@@ -150,7 +150,7 @@ describe('production broker and card callback', () => {
     expect(wire).not.toContain('<b>bold</b>');
   });
 
-  it('preserves labelled web links while stripping mentions and HTML tags in embedded input forms', async () => {
+  it('preserves labelled web links while neutralizing mentions and HTML tags literally in embedded input forms', async () => {
     const linkedQuestions: AskQuestion[] = [
       {
         prompt: 'Ping <at id=ou_123></at> to review [spec](https://example.com/spec) <script>',
@@ -168,7 +168,7 @@ describe('production broker and card callback', () => {
     const elements = buildTurnReplyAskElements({ ask: sent }, 'zh');
     const markdown = collectMarkdown(elements).join('\n');
     expect(markdown).toContain('[spec](https://example.com/spec)');
-    expect(markdown).toContain('\\[mention\\]');
+    expect(markdown).toContain('&lt;at id=ou\\_123&gt;&lt;/at&gt;');
     expect(markdown).not.toContain('<at id=ou_123>');
     expect(markdown).toContain('&lt;script&gt;');
   });

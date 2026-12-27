@@ -2,6 +2,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
@@ -145,6 +146,13 @@ const CONFIG_UPDATE_TIMEOUT_MS = 12_000;
 const EXPIRED_RPC_ID_CAP = 256;
 const EOF_GRACE_MS = 150;
 const SIGKILL_GRACE_MS = 1_000;
+/**
+ * Bounded fallback grace after `session/cancel` for peers that never answer with
+ * a cancelled-prompt result. The normal path waits for that ACK (deterministic
+ * proof the frame was read); this cap only covers ACK-less peers and stays well
+ * below `SIGKILL_GRACE_MS` so cancellation latency remains bounded.
+ */
+const CANCEL_ACK_GRACE_MS = 150;
 
 function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -612,6 +620,9 @@ class AcpConnection {
   closing = false;
   failure?: Error;
   private teardownPromise?: Promise<void>;
+  private cancelAckPromise?: Promise<void>;
+  private resolveCancelAck?: () => void;
+  private cancelAckListener?: (chunk: Buffer) => void;
 
   constructor(
     child: ChildProcessWithoutNullStreams,
@@ -736,9 +747,39 @@ class AcpConnection {
 
   sendCancelNotification(): void {
     if (!this.sessionId || this.closing || this.dead) return;
+    if (!this.cancelAckPromise) {
+      // The cancelled-prompt result is deterministic proof the peer read
+      // session/cancel. Watch stdout on a private listener: teardown() sets
+      // closing/dead and detaches pending RPCs, so the main parser stops before
+      // the drain wait resolves.
+      this.cancelAckPromise = new Promise<void>(resolve => { this.resolveCancelAck = resolve; });
+      const ackDecoder = new StringDecoder('utf8');
+      let ackBuffer = '';
+      this.cancelAckListener = (chunk: Buffer): void => {
+        ackBuffer += ackDecoder.write(chunk);
+        // Bound a non-newline-spamming peer during the short drain window.
+        if (Buffer.byteLength(ackBuffer, 'utf8') > 4 * 1024 * 1024) ackBuffer = '';
+        let newline: number;
+        while ((newline = ackBuffer.indexOf('\n')) >= 0) {
+          const line = ackBuffer.slice(0, newline);
+          ackBuffer = ackBuffer.slice(newline + 1);
+          if (!line.trim()) continue;
+          try {
+            const frame = JSON.parse(line) as unknown;
+            if (isObject(frame) && typeof frame.id === 'number' && isObject(frame.result)
+              && frame.result.stopReason === 'cancelled') {
+              this.resolveCancelAck?.();
+            }
+          } catch { /* drain watcher ignores partial/non-JSON lines */ }
+        }
+      };
+      this.child.stdout.on('data', this.cancelAckListener);
+    }
     try {
       this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.sessionId } })}\n`);
-    } catch { /* process group kill follows */ }
+    } catch {
+      this.resolveCancelAck?.();
+    }
   }
 
   private handleMessage(message: unknown): void {
@@ -818,12 +859,32 @@ class AcpConnection {
     };
 
     this.teardownPromise = (async () => {
+      let exited = false;
+      void this.closed.then(() => { exited = true; });
+
+      if (this.cancelAckPromise) {
+        // Wait for the cancel ACK (proof the frame was read) or a bounded grace
+        // so an ACK-less peer still gets a chance to consume session/cancel before
+        // stdin EOF and SIGTERM (especially under Bun scheduling).
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            this.cancelAckPromise,
+            this.closed,
+            new Promise<void>(resolve => { drainTimer = setTimeout(resolve, CANCEL_ACK_GRACE_MS); }),
+          ]);
+        } finally {
+          if (drainTimer) clearTimeout(drainTimer);
+          if (this.cancelAckListener) {
+            this.child.stdout.removeListener('data', this.cancelAckListener);
+            this.cancelAckListener = undefined;
+          }
+        }
+      }
+
       try {
         this.child.stdin.end();
       } catch { /* already closed */ }
-
-      let exited = false;
-      void this.closed.then(() => { exited = true; });
 
       if (gracefulEof) {
         const eofTimer = setTimeout(() => {
@@ -840,15 +901,22 @@ class AcpConnection {
           if (!exited) kill('SIGKILL');
         }
       } else {
+        // `exited` tracks only the top-level guard/leader close; tool descendants
+        // can stay in the owned process group after the leader exits (including
+        // when the ACK-less peer self-exits during the drain wait). Signal the
+        // whole group unconditionally — kill() swallows ESRCH for an empty group —
+        // and keep the SIGKILL backstop ungated so SIGTERM-resistant descendants
+        // are reaped as well, rather than trusting the leader's close to retire
+        // the rest of the group.
         kill('SIGTERM');
         const killTimer = setTimeout(() => {
-          if (!exited) kill('SIGKILL');
+          kill('SIGKILL');
         }, SIGKILL_GRACE_MS);
         try {
           await this.closed;
         } finally {
           clearTimeout(killTimer);
-          if (!exited) kill('SIGKILL');
+          kill('SIGKILL');
         }
       }
     })();
