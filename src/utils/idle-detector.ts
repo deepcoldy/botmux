@@ -69,6 +69,14 @@ const SPINNER_GUARD_MS = 3_000;
 const effectiveQuiescenceMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS') ?? QUIESCENCE_MS;
 const effectiveSpinnerGuardMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_SPINNER_GUARD_MS') ?? SPINNER_GUARD_MS;
 
+const ANSI_OR_SHIFT_RE = /[\x1b\x0e\x0f]/;
+const ANSI_CURSOR_FORWARD_RE = /\x1b\[(\d*)C/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g;
+const ANSI_CHARSET_RE = /\x1b[()][0-9A-B]/g;
+const ANSI_TWO_BYTE_RE = /\x1b[ -/]*[@-~]/g;
+const ANSI_SHIFT_RE = /[\x0e\x0f]/g;
+
 /** Strip ANSI escape sequences from a screen/PTY text before running
  *  line-anchored adapter patterns. Shared by the IdleDetector PTY stream path
  *  and the worker's viewport busy probes: both must see IDENTICAL text, since
@@ -83,20 +91,23 @@ const effectiveSpinnerGuardMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_S
  *  and bare SO/SI charset-shift bytes (0x0e/0x0f). Leaving any of these at a
  *  line start keeps a `^`-anchored pattern from binding. */
 export function stripAnsiScreenText(str: string): string {
+  // Zero-allocation fast path for plain text containing no ESC or SO/SI shift bytes.
+  if (!ANSI_OR_SHIFT_RE.test(str)) return str;
+  if (str.indexOf('\x1b') === -1) return str.replace(ANSI_SHIFT_RE, '');
   return str
     // Cursor-forward: ESC[nC moves the cursor right n columns, which renders
     // as real horizontal whitespace on screen — preserve it as spaces.
-    .replace(/\x1b\[(\d*)C/g, (_m, n) => ' '.repeat(Number(n) || 1))
+    .replace(ANSI_CURSOR_FORWARD_RE, (_m, n) => ' '.repeat(Number(n) || 1))
     // CSI: ESC[ params(0x30–0x3F, includes ':' ';' '?') intermediates final.
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(ANSI_CSI_RE, '')
     // OSC: ESC] ... terminated by BEL (0x07) or ST (ESC \).
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(ANSI_OSC_RE, '')
     // Charset designation: ESC ( B / ESC ) 0 etc.
-    .replace(/\x1b[()][0-9A-B]/g, '')
+    .replace(ANSI_CHARSET_RE, '')
     // Remaining two-byte escape sequences.
-    .replace(/\x1b[ -/]*[@-~]/g, '')
+    .replace(ANSI_TWO_BYTE_RE, '')
     // Bare SO/SI (G0/G1 charset shift) control bytes.
-    .replace(/[\x0e\x0f]/g, '');
+    .replace(ANSI_SHIFT_RE, '');
 }
 
 interface PredecessorHold {
@@ -139,6 +150,9 @@ export class IdleDetector {
   private firstPromptQuiescenceMs: number | undefined;
   private startupReadyFromHistory: CliAdapter['startupReadyFromHistory'];
   private startupTail = '';
+  /** Stripped form of `startupTail` when `startupTail` contains no ESC (`\x1b`),
+   *  allowing incremental concatenation without re-stripping the 8 KiB rolling tail. */
+  private startupTailStripped: string | null = '';
   private startupPending = false;
   private startupComplete = false;
   private startupResume: CliAdapter['startupResume'];
@@ -306,8 +320,9 @@ export class IdleDetector {
     // re-arm the 2s timer. Startup-banner tracking still runs; the tail is
     // kept only so a later fallback can see a prompt that already scrolled by.
     if (this.programStatusAuthority) {
-      this.observeStartupChunk(data);
-      this.rememberHeuristicTail(data);
+      const stripped = this.stripAnsi(data);
+      this.observeStartupChunk(data, stripped);
+      this.rememberHeuristicTail(stripped);
       return;
     }
 
@@ -324,15 +339,20 @@ export class IdleDetector {
     }
 
     const stripped = this.stripAnsi(data);
-    this.observeStartupChunk(data);
+    this.observeStartupChunk(data, stripped);
     // Shift the clear position left when the tail window drops characters
     // from the head, so it stays relative to the current window.
-    const combined = this.outputTail + stripped;
-    const dropped = Math.max(0, combined.length - 500);
-    this.outputTail = combined.slice(-500);
-    if (this.staticBusyClearTailPos >= 0) {
-      this.staticBusyClearTailPos = Math.max(-1, this.staticBusyClearTailPos - dropped);
+    if (this.outputTail.length === 0 && stripped.length <= 500) {
+      this.outputTail = stripped;
+    } else {
+      const combined = this.outputTail + stripped;
+      const dropped = Math.max(0, combined.length - 500);
+      this.outputTail = combined.slice(-500);
+      if (this.staticBusyClearTailPos >= 0) {
+        this.staticBusyClearTailPos = Math.max(-1, this.staticBusyClearTailPos - dropped);
+      }
     }
+    const tailDiffers = this.outputTail !== stripped;
 
     // Only an explicitly opted-in CLI marker may turn a previously reported
     // idle cycle back into busy. Plain PTY activity — and legacy busyPattern
@@ -343,7 +363,7 @@ export class IdleDetector {
       && this.idleToBusyPattern
       && (
         this.idleToBusyPattern.test(stripped)
-        || this.idleToBusyPattern.test(this.outputTail)
+        || (tailDiffers && this.idleToBusyPattern.test(this.outputTail))
       )
     ) {
       this.busyTransitionArmed = false;
@@ -355,11 +375,12 @@ export class IdleDetector {
     // AND a full status-bar redraw (hundreds of chars), pushing the prompt
     // out of the 500-char outputTail before the check runs.
     const readyMatched = this.readyPattern && (
-      this.readyPattern.test(stripped) || this.readyPattern.test(this.outputTail)
+      this.readyPattern.test(stripped)
+      || (tailDiffers && this.readyPattern.test(this.outputTail))
     );
     if (readyMatched) {
       this.readySeen = true;
-      this.tagReadyEvidence(stripped);
+      this.tagReadyEvidence(stripped, tailDiffers);
     }
 
     // Pre-idle static-busy latch (capacity-queue screens).
@@ -388,29 +409,41 @@ export class IdleDetector {
       const clearIdx = this.staticBusyClearPattern
         ? lastMatchIndex(this.staticBusyClearPattern, stripped)
         : -1;
-      const staticChunkIdx = lastMatchIndex(this.staticBusyPattern, stripped);
-      const staticTailIdx = lastMatchIndex(this.staticBusyPattern, this.outputTail);
-      const clearStartsOnRule = clearIdx >= 0 && RULE_JOINED_CLEAR_CHAR.test(stripped[clearIdx]!);
-      if (clearIdx >= 0 && clearIdx > staticChunkIdx
-        && (!clearStartsOnRule || staticChunkIdx < 0)) {
-        this.staticBusyLatch = false;
-        // Record where the clear landed in the tail so stale queue text
-        // before it doesn't re-set the latch on the next chunk.
-        const chunkStart = this.outputTail.length - stripped.length;
-        this.staticBusyClearTailPos = chunkStart >= 0
-          ? chunkStart + clearIdx
-          : this.outputTail.length;
-      } else if (staticChunkIdx >= 0
-        || (staticTailIdx >= 0 && staticTailIdx > this.staticBusyClearTailPos)) {
-        // A large repaint can evict its queue line from the rolling tail.
-        // Fresh evidence in the current chunk must still establish the hold.
-        this.staticBusyLatch = true;
+      if (clearIdx >= 0 || !this.staticBusyLatch) {
+        const staticChunkIdx = lastMatchIndex(this.staticBusyPattern, stripped);
+        const clearStartsOnRule = clearIdx >= 0 && RULE_JOINED_CLEAR_CHAR.test(stripped[clearIdx]!);
+        if (clearIdx >= 0 && clearIdx > staticChunkIdx
+          && (!clearStartsOnRule || staticChunkIdx < 0)) {
+          this.staticBusyLatch = false;
+          // Record where the clear landed in the tail so stale queue text
+          // before it doesn't re-set the latch on the next chunk.
+          const chunkStart = this.outputTail.length - stripped.length;
+          this.staticBusyClearTailPos = chunkStart >= 0
+            ? chunkStart + clearIdx
+            : this.outputTail.length;
+        } else if (staticChunkIdx >= 0) {
+          // A large repaint can evict its queue line from the rolling tail.
+          // Fresh evidence in the current chunk must still establish the hold.
+          this.staticBusyLatch = true;
+        } else if (!this.staticBusyLatch && tailDiffers) {
+          const staticTailIdx = lastMatchIndex(this.staticBusyPattern, this.outputTail);
+          if (staticTailIdx >= 0 && staticTailIdx > this.staticBusyClearTailPos) {
+            this.staticBusyLatch = true;
+          }
+        }
       }
     }
 
+    const completionMatched = this.completionPattern
+      ? (
+        this.completionPattern.test(stripped)
+        || (tailDiffers && this.completionPattern.test(this.outputTail))
+      )
+      : false;
+
     // Track spinner — but not if it's part of completion marker,
     // and not after ready pattern is seen (status bar chars like · are not real spinners)
-    if (SPINNER_RE.test(stripped) && !(this.completionPattern?.test(stripped) || this.completionPattern?.test(this.outputTail)) && !this.readySeen) {
+    if (!this.readySeen && !completionMatched && SPINNER_RE.test(stripped)) {
       this.lastSpinnerAt = Date.now();
     }
 
@@ -418,7 +451,7 @@ export class IdleDetector {
     // Check the current chunk too: a single full-screen redraw can contain
     // the completion line and enough trailing status text to push it out of
     // the 500-char tail before this check runs.
-    if (this.completionPattern?.test(stripped) || this.completionPattern?.test(this.outputTail)) {
+    if (completionMatched) {
       this.clearTimer();
       this.quiescenceTimer = setTimeout(() => {
         this.quiescenceTimer = null;
@@ -1130,6 +1163,7 @@ export class IdleDetector {
     this.startupComplete = true;
     this.startupPending = false;
     this.startupTail = '';
+    this.startupTailStripped = '';
     this.startupHistorySeen = false;
   }
 
@@ -1177,6 +1211,7 @@ export class IdleDetector {
       this.startupComplete = true;
       this.startupPending = false;
       this.startupTail = '';
+      this.startupTailStripped = '';
       this.publishHeldProgramStatusTerminal();
       return true;
     }
@@ -1192,6 +1227,7 @@ export class IdleDetector {
     this.startupComplete = true;
     this.startupPending = false;
     this.startupTail = '';
+    this.startupTailStripped = '';
     this.publishHeldProgramStatusTerminal();
     return true;
   }
@@ -1278,42 +1314,67 @@ export class IdleDetector {
     return stripAnsiScreenText(str);
   }
 
-  private observeStartupChunk(data: string): void {
+  private observeStartupChunk(data: string, strippedData?: string): void {
     if (this.startupComplete || !this.startupPendingPattern) return;
     // Preserve raw chunks until decoding: an ANSI style sequence can be
     // split between reads right before `loading`. Per-chunk stripping would
     // leave escape fragments inside the word and miss the startup hold.
-    const rawStartup = this.startupTail + data;
-    const startup = this.stripAnsi(rawStartup);
-    if (this.startupResume?.historyPattern.test(startup)) this.startupHistorySeen = true;
-    const pendingAt = lastMatchIndex(this.startupPendingPattern, startup);
-    const readyAt = this.startupReadyPattern
-      ? lastMatchIndex(this.startupReadyPattern, startup)
-      : -1;
+    const prevTail = this.startupTail;
+    const rawStartup = prevTail.length === 0 ? data : prevTail + data;
+    let startup: string;
+    let prevSafe = false;
+    if (prevTail.length === 0) {
+      startup = strippedData ?? this.stripAnsi(data);
+      prevSafe = true;
+    } else if (this.startupTailStripped !== null) {
+      // Previous tail had no ESC (\x1b), so no multi-byte ANSI escape sequence
+      // can straddle the prevTail/data boundary.
+      startup = this.startupTailStripped + (strippedData ?? this.stripAnsi(data));
+      prevSafe = true;
+    } else {
+      startup = this.stripAnsi(rawStartup);
+    }
+
     // Initialization is monotonic for this CLI process. A restored pane may
     // seed its entire history in one chunk, including a quoted loading
     // banner after the actual loaded banner. Treat that exactly like two
     // feeds: once fully initialized, later text cannot re-arm startup.
-    if (readyAt >= 0) {
+    if (this.startupReadyPattern && testRegex(this.startupReadyPattern, startup)) {
       this.markStartupComplete();
       this.publishHeldProgramStatusTerminal();
-    } else {
-      if (pendingAt >= 0) this.startupPending = true;
-      // Keep split banner evidence without retaining startup output
-      // indefinitely. Unlike outputTail this survives a per-turn reset.
+      return;
+    }
+    if (!this.startupHistorySeen && this.startupResume && testRegex(this.startupResume.historyPattern, startup)) {
+      this.startupHistorySeen = true;
+    }
+    if (!this.startupPending && testRegex(this.startupPendingPattern, startup)) {
+      this.startupPending = true;
+    }
+    // Keep split banner evidence without retaining startup output
+    // indefinitely. Unlike outputTail this survives a per-turn reset.
+    if (rawStartup.length > 8_192) {
       this.startupTail = rawStartup.slice(-8_192);
+      this.startupTailStripped = ANSI_OR_SHIFT_RE.test(this.startupTail) ? null : this.startupTail;
+    } else {
+      this.startupTail = rawStartup;
+      this.startupTailStripped = prevSafe && data.indexOf('\x1b') === -1 ? startup : null;
     }
   }
 
   /** Prompt evidence retained while OSC 7501 owns idle, for the fallback only. */
-  private rememberHeuristicTail(data: string): void {
-    const stripped = this.stripAnsi(data);
-    this.outputTail = (this.outputTail + stripped).slice(-500);
+  private rememberHeuristicTail(stripped: string): void {
+    if (this.outputTail.length === 0 && stripped.length <= 500) {
+      this.outputTail = stripped;
+    } else {
+      this.outputTail = (this.outputTail + stripped).slice(-500);
+    }
+    const tailDiffers = this.outputTail !== stripped;
     if (this.readyPattern && (
-      this.readyPattern.test(stripped) || this.readyPattern.test(this.outputTail)
+      this.readyPattern.test(stripped)
+      || (tailDiffers && this.readyPattern.test(this.outputTail))
     )) {
       this.readySeen = true;
-      this.tagReadyEvidence(stripped);
+      this.tagReadyEvidence(stripped, tailDiffers);
     }
   }
 
@@ -1321,13 +1382,13 @@ export class IdleDetector {
    *  cursor-addressed rule arm (the strong sibling matches neither the
    *  current chunk nor the rolling tail). Adapters without a declared strong
    *  pattern always produce strong evidence. */
-  private tagReadyEvidence(stripped: string): void {
+  private tagReadyEvidence(stripped: string, tailDiffers = true): void {
     if (!this.readyPatternStrong) {
       this.readyEvidenceWeak = false;
       return;
     }
     const strong = this.readyPatternStrong.test(stripped)
-      || this.readyPatternStrong.test(this.outputTail);
+      || (tailDiffers && this.readyPatternStrong.test(this.outputTail));
     this.readyEvidenceWeak = !strong;
   }
 
@@ -1600,10 +1661,32 @@ function isProgramStatusId(id: string): boolean {
   return parts.every(part => PROGRAM_STATUS_ID_SEGMENT.test(part));
 }
 
+const globalRegexCache = new WeakMap<RegExp, RegExp>();
+
+/** Return a cached global clone of `re` with `lastIndex` reset to 0.
+ *  Always clones (even when `re` already carries the `g` flag) so caller-owned
+ *  `RegExp.lastIndex` state is never observed or mutated. */
+function getGlobalRegex(re: RegExp): RegExp {
+  let cached = globalRegexCache.get(re);
+  if (!cached) {
+    const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+    cached = new RegExp(re.source, flags);
+    globalRegexCache.set(re, cached);
+  }
+  cached.lastIndex = 0;
+  return cached;
+}
+
+/** Test whether `re` matches anywhere in `s` without mutating caller `lastIndex`. */
+function testRegex(re: RegExp, s: string): boolean {
+  if (!re.global && !re.sticky) return re.test(s);
+  return getGlobalRegex(re).test(s);
+}
+
 /** Find the LAST match index of a regex in a string, or -1. Handles
- *  non-global regexes by cloning with the g flag. */
+ *  non-global regexes via a cached global clone without mutating `re.lastIndex`. */
 function lastMatchIndex(re: RegExp, s: string): number {
-  const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
+  const g = getGlobalRegex(re);
   let last = -1;
   let m: RegExpExecArray | null;
   while ((m = g.exec(s)) !== null) {
