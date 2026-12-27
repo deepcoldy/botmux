@@ -21,7 +21,7 @@
 
 import { normalizeReplyFooterExtra, renderReplyFooterTemplate, resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import type { GroupContextSharingStatus } from '../../services/group-context-settings-store.js';
-import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, normalizeReplyTraceUrl, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -1294,6 +1294,10 @@ export function buildReplyCardFooter(opts: {
   const consoleText = rawBrandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(rawBrandSeg, consoleUrl)
     ? `[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`
     : null;
+  const traceUrl = normalizeReplyTraceUrl(opts.presentation?.traceUrl);
+  const traceText = rawBrandSeg && policy.console && traceUrl
+    ? `[${t('card.reply_trace', undefined, opts.locale)}](${traceUrl})`
+    : null;
   const usageParts = opts.usage && policy.usage
     ? cardUsageFooterParts(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
     : undefined;
@@ -1341,6 +1345,7 @@ export function buildReplyCardFooter(opts: {
     const rendered = renderReplyFooterTemplate(policy.template, {
       brand: brandText,
       console: consoleText,
+      trace: traceText,
       model: runtimeSeg,
       usage: usageSeg,
       context: usageParts?.context,
@@ -1364,13 +1369,16 @@ export function buildReplyCardFooter(opts: {
     parts = [rendered, recipientSeg].filter((s): s is string => Boolean(s));
     const hasNonBrandContent = Boolean(
       usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || sharingSeg || extraSeg
-      || (rendered && rendered !== brandText && rendered !== [brandText, consoleText].filter(Boolean).join(' · ')),
+      || (rendered && rendered !== brandText
+        && rendered !== [brandText, consoleText].filter(Boolean).join(' · ')
+        && rendered !== [brandText, consoleText, traceText].filter(Boolean).join(' · ')),
     );
     signMarker = hasNonBrandContent;
   } else {
     parts = [];
     if (brandText) parts.push(brandText);
     if (consoleText) parts.push(consoleText);
+    if (traceText) parts.push(traceText);
     if (usageSeg) parts.push(usageSeg);
     if (runtimeSeg) parts.push(runtimeSeg);
     if (waitingText) parts.push(waitingText);

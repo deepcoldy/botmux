@@ -18,7 +18,7 @@ import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
-import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { buildReplyConsoleUrl, buildReplyTraceUrl } from './core/dashboard-url.js';
 import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
@@ -9685,13 +9685,15 @@ async function readReplyCardRenderSnapshotForSend(
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(session.sessionId);
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
     ...(contextSharing ? { contextSharing } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(traceUrl ? { traceUrl } : {}) };
 }
 
 /**
