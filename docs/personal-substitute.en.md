@@ -4,7 +4,7 @@ Personal substitute makes owner-identity replies a machine-wide capability: **at
 
 ## Setup
 
-Open Dashboard **Global Settings → Personal substitute**, select the target Bot, and check that an `im-user-bridge` is ready, authenticated and allowed to send. The status is visible before enabling; an unavailable bridge does not prevent saving a disabled draft.
+Open Dashboard **Global Settings → AI Twin**, select the target Bot and delivery method, then configure the triggers. For plugin delivery, check that an `im-user-bridge` is ready, authenticated and allowed to send. You can save a disabled draft while setting up delivery.
 
 Equivalent `~/.botmux/config.json` example:
 
@@ -22,6 +22,7 @@ Equivalent `~/.botmux/config.json` example:
     "dmRequirePrefix": false,
     "ownerPresencePauseMinutes": 30,
     "readOnlyTools": true,
+    "tieredAccessEnabled": false,
     "customPrompt": "Be concise. State uncertainty and never make commitments for the owner."
   }
 }
@@ -38,6 +39,41 @@ The global card and affected Bot page show a migration notice when legacy `reply
 3. then clears each legacy `replyAsOwner` flag while preserving other per-Bot fields.
 
 Cleanup or online reload failures identify the affected Bots and can be retried. Global exclusion remains active after a partial failure. Migration does not silently switch an already-active global target.
+
+## Separate owner and guest access
+
+`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
+
+1. Choose a standalone local CLI, an explicit model and a trusted working directory. Bind exactly one human owner with an `openId` issued by the selected Bot's app. Display names, forwarded messages, quotes and message text cannot prove identity.
+2. For `transport: "platform"`, supply the same owner's `unionId`. This group-only transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
+3. Open **View guest access by agent** and review the selected CLI's limits. The Dashboard asks for confirmation when enabling tiered access, switching the active Bot under this policy or restoring broader tool access. Cancel to discard the save. Turning off tiered access restores your previous read-only preference.
+
+In a verified internal chat, the bound owner uses a separate owner session. Each question from another verified user starts a fresh guest session. The guard permits recognized ordinary reads and pauses sensitive reads, writes and unclear actions that reach it. After replying with shareable findings, Botmux sends one private approval card to the owner for all pending actions. Questions starting with `/discuss` allow discussion and ordinary reads only, without approval requests.
+
+Use the card to approve once, reject or cancel. In a group you can also reply in the original topic with `/ok <task ID>`, `/reject <task ID>` or `/cancel <task ID>`. Omit the ID only when exactly one pending task matches. A requester may only cancel their own request in the original topic. Pending requests expire after 15 minutes by default. Approval starts a separate session that checks the tool, target, parameters and workspace for each operation. Each grant is single-use. A wider scope requires fresh approval. Other users and later questions inherit no grants. If execution is interrupted or times out with an uncertain outcome, check the result manually. Botmux does not retry the operation.
+
+### Tool coverage and risks
+
+| Entry | Checks before execution |
+| --- | --- |
+| Codex App | Native approval requests and PreToolUse callbacks delivered locally |
+| Codex CLI, Claude Code | Native PreToolUse with the CLI's sandbox or permissions |
+| Antigravity, some plugin or ACP entries | Partial coverage. An agy user hook can fail open |
+| Linbo and other prompt-only entries | The model reports actions for core approval. No hard pre-execution block |
+| Entries without independent sessions | Activation or launch fails without falling back to the owner's terminal |
+
+**Remote tools that skip callbacks may write before approval, even with the sentinel enabled.** For strict read-only access, keep the [existing read-only mode](./substitute-owner-read-only.en.md). Most native guest processes retain the host `HOME` so trusted business CLIs can use existing logins. Botmux filters inherited variables, blocks direct requests for credential and session directories, and does not switch accounts on permission errors. Linbo uses temporary `HOME` and XDG directories, so logins stored only in the host home are unavailable. Use accounts with appropriate permissions and directories suitable for guests. Without a configured working directory each Bot gets a separate directory under `~/.botmux-workspaces/`.
+
+### Optional daemon environment variables
+
+| Variable | Default and use |
+| --- | --- |
+| `BOTMUX_GUEST_SENTINEL_MODULE` | Off when unset. Absolute path to the [optional sentinel](../plugins/guest-sentinel/README.md) module `sentinel.mjs`. Its `guard` export can only tighten core decisions |
+| `BOTMUX_GUEST_TOOLS_MODULE` | No extra connector by default. Absolute path to a trusted module exporting `createGuestTools`. Native queries work without it |
+| `BOTMUX_GUEST_PUBLIC_WORKSPACE` | No published snapshot by default. Absolute path to a protected JSON file with `appId`, `chatIds` and a `files` map of public text keyed by `repo/relative-path` |
+| `BOTMUX_GUEST_AGY_PRINT_TIMEOUT_SECONDS` | agy print timeout in seconds. Default and maximum 360. Integers from 1 to 360 are valid. Other values use the default |
+
+Modules run with daemon privileges. Administrators should load them only from trusted directories. Files must belong to the current user or root, with no symlinks or group or world write access. Restart the daemon after replacing modules or snapshots and resubmit affected requests.
 
 ## Scenes and chat scope
 
@@ -66,7 +102,7 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
 - `dmRequirePrefix`: require a prefix in DMs; default `true`.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
-- `ownerCommandChats` defaults to empty. For read-only platform replies with a single owner identified by app-scoped open ID, the owner can prefix any request with `!`, `！`, `!!` or `！！` (mixed widths and spaces between bangs are allowed) in listed groups without a self-mention or waiting for the presence timer. Manual pause, group scope and other senders’ existing rules still apply.
+- `ownerCommandChats` defaults to empty. For read-only or tiered platform replies with a single owner identified by app-scoped open ID, the owner can prefix any request with `!`, `！`, `!!` or `！！` (mixed widths and spaces between bangs are allowed) in listed groups without a self-mention or waiting for the presence timer. Manual pause, group scope and other senders’ existing rules still apply.
 - `trustedSenderOpenIds`: these senders may omit the prefix, but still need a mention when `requireMention=true`. This never bypasses authorization, read-only policy, deny-lists or external-chat boundaries.
 - `ignoredSenderOpenIds`: always ignore these senders.
 - `ignoreMentionsBetweenTargets`: suppress trigger loops between configured targets.
@@ -104,7 +140,7 @@ The effective precedence is: **deny-list/authorization/safety → manual pause �
 ## External chats
 
 - `allowExternal=false` (default): external chats, external contacts, and chats that cannot prove `external === false` stay silent.
-- `allowExternal=true`: explicitly permits external chats, but external/unknown evidence still forces the existing fail-closed read-only downgrade. Cross-chat Lark private-message, internal-document and contact-read tools are removed. Disabling the internal read-only preset does not unlock these tools externally.
+- `allowExternal=true` permits external chats with reduced read-only tools only when tiered access is off. With tiered access enabled, external or unverified chats cannot enter the tiered flow.
 
 ## Compatibility and live reload
 

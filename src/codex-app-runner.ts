@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isolatedAppConfirmed } from './services/constrained-invocation/guest-protocol.js';
 import { boundSteerKey, matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -2429,9 +2430,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       baseInstructions: 'You are a read-only AI assistant. Answer only from the supplied conversation.',
       developerInstructions: 'Return the final reply as text in the language of the question. Botmux handles delivery and signature. Do not attempt actions or claim to have checked external data.',
     }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
-    if (started?.isolatedDynamicTools !== true || started.thread?.ephemeral !== true
-        || typeof started.thread.id !== 'string' || !started.thread.id.trim()
-        || started.sandbox?.type !== 'readOnly' || started.sandbox.networkAccess !== false) {
+    if (!isolatedAppConfirmed(started)) {
       throw new Error('Codex App did not confirm isolated substitute mode');
     }
     const id: string = started.thread.id;

@@ -1600,6 +1600,7 @@ import type { SavedWorkflowActorContext } from './workflows/v3/library-service.j
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
 import {
@@ -5566,7 +5567,7 @@ async function prepareSubstituteModeAdmission(
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
-    if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
+    if (!mode?.personalSubstitute?.tieredAccessEnabled && (mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true)) {
       return 'owner_reply_transcript_unsupported';
     }
@@ -5630,7 +5631,7 @@ async function prepareSubstituteModeAdmission(
       && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender });
     if (!admission.allow) return 'external_chat_disabled';
-    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, mode.personalSubstitute.tieredAccessEnabled);
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
     // trust flip keeps this delivery silent instead of entering the wrong process.
@@ -5644,7 +5645,9 @@ async function prepareSubstituteModeAdmission(
   } else if (mode?.readOnlyTools === true) {
     trigger.readOnly = trust!;
   }
-  if (!trigger.readOnly) return undefined;
+  // Tiered guests terminate in handleTieredTurn, ahead of worker dispatch.
+  // Legacy read-only workers still require their own support check.
+  if (!trigger.readOnly || mode?.personalSubstitute?.tieredAccessEnabled) return undefined;
   const unsupported = substituteReadOnlySupportReason({
     ...bot,
     codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
@@ -11087,6 +11090,7 @@ let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefin
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
 const cardDeps: CardHandlerDeps = {
+  guestDecision: decideGuestTask,
   activeSessions,
   sessionReply,
   lastRepoScan,
@@ -27453,6 +27457,19 @@ async function resolvePinnedWorkingDir(ctx: {
 }
 
 export const __testOnly_resolvePinnedWorkingDir = resolvePinnedWorkingDir;
+// The dispatcher and in-process integration fixtures share the very same
+// turn entry points, including the card gateway and admission locks.
+export const larkTurnHandlers: Pick<EventHandlers,
+  'handleCardAction' | 'handleGuestDecision' | 'handleNewTopic' | 'handleThreadReply'> = {
+  handleCardAction: (data, appId) => {
+    noteCardStopBeforeAdmission(data, activeSessions, appId);
+    return withBotTurnAdmission(appId, () => cardActionPluginGateway.dispatch(data, appId));
+  },
+  handleGuestDecision: decideGuestTask,
+  handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
+  handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
+};
+
 // Production message routes (function declarations hoist, so the references
 // are valid here). Exposed for route-level regression tests — e.g. asserting
 // that `/rename` in a fresh topic/thread does NOT pre-create a phantom session,
@@ -33223,10 +33240,29 @@ function authorizeTakeoverIngress(data: any, context: TakeoverIngressRouting): b
 function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | undefined {
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
+async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
+  const sender = data.sender?.sender_id?.open_id;
+  let handled;
+  try {
+    handled = await handleTieredTurn(data, ctx, prepareSubstituteModeAdmission,
+      !!sender && (sender === getBot(ctx.larkAppId).botOpenId || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, sender)));
+  } catch {
+    logger.warn('[guest] isolated turn unavailable, interactive fallback refused');
+    await rejectSubstituteAdmission(ctx, 'guest_isolation_or_delivery_unavailable');
+    return;
+  }
+  if (handled === true) return;
+  await next();
+  if (handled && ctx.ingressAdmission?.admitted) handled();
+}
+
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
+  return runProtectedHumanInboundRead(data, ctx, () => ctx.tieredSubstitute || (ctx.substituteTrigger?.personalSubstitute
+    && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled)
+    ? admitTieredTurn(data, ctx, () => handleNewTopicAdmittedInner(data, ctx))
+    : handleNewTopicAdmittedInner(data, ctx));
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
@@ -36469,8 +36505,10 @@ async function handleThreadReplyAdmitted(
 ): Promise<void> {
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  return runProtectedHumanInboundRead(data, ctx,
-    () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent));
+  const next = () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent);
+  return runProtectedHumanInboundRead(data, ctx, () => ctx.tieredSubstitute || (ctx.substituteTrigger?.personalSubstitute
+    && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled)
+    ? admitTieredTurn(data, ctx, next) : next());
 }
 
 async function handleThreadReplyAdmittedInner(
@@ -45538,20 +45576,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const p2pMode = getBot(cfg.larkAppId).config.p2pMode;
           return p2pMode !== 'thread' && p2pMode !== 'group' && !isP2pForceTopicRoot(cfg.larkAppId, rootId, chatId);
         }),
-      handleCardAction: (data, appId) => {
-        noteCardStopBeforeAdmission(data, activeSessions, appId);
-        return withBotTurnAdmission(
-          appId,
-          () => cardActionPluginGateway.dispatch(data, appId),
-        );
-      },
+      ...larkTurnHandlers,
       handleBotMenu: (event, appId) => withBotTurnAdmission(
         appId,
         () => handlePrivateChatMenuClick(event, appId),
       ),
       handleSecretaryInput,
-      handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
-      handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
         .filter(s => s.larkAppId === cfg.larkAppId && s.chatType === 'p2p' && s.chatId?.startsWith('oc_'))
         .map(s => s.chatId))],
@@ -45612,6 +45642,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         handleChatModeConverted(chatId, appId);
       },
     };
+    if (!cfg.apiOnly) stopInternalTaskConsumers.push(startGuestGovernance(cfg.larkAppId));
     const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
       larkAppId: cfg.larkAppId,
       readConfig: () => readGlobalConfig().personalSubstitute,
@@ -45619,6 +45650,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       deliver: createPersonalSubstituteInboundDelivery({
         larkAppId: cfg.larkAppId,
         resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+        handleGuestDecision: decideGuestTask,
         ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
         handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
         handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),

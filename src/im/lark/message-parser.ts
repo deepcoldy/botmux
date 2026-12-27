@@ -983,6 +983,47 @@ function normalizeApiMessageContent(msgType: string, rawContent: string): string
   return unwrapUserDslContent(rawContent) ?? rawContent;
 }
 
+export function extractMessageTextForRouting(message: any): string | null {
+  if (!message?.content) return null;
+  try {
+    const obj = JSON.parse(message.content);
+    // text shape: {"text":"..."}. Lark stuffs placeholder keys like "@_user_1"
+    // into obj.text; the human name only lives in message.mentions[].name. We
+    // must resolve keys → @${name} so stripLeadingMentions can strip them
+    // before parseTopicHeader sees the content. Mirrors the
+    // resolveMentions logic in parseEventMessage.
+    if (typeof obj?.text === 'string') {
+      let text: string = unwrapParagraphWrappedText(obj.text);
+      const mentions = message?.mentions;
+      if (Array.isArray(mentions)) {
+        for (const m of mentions) {
+          if (m?.key && m?.name) {
+            text = text.split(m.key).join(`@${m.name}`);
+          }
+        }
+      }
+      return text;
+    }
+    // post shape: {"zh_cn":{"content":[[{tag:"text",text:"..."},{tag:"at",...}]]}}
+    // Post messages keep @mentions as separate `at` nodes (not embedded in
+    // text), so the joined text-node content is already clean of placeholders.
+    const inner = obj?.zh_cn ?? obj?.en_us ?? obj;
+    if (Array.isArray(inner?.content)) {
+      const parts: string[] = [];
+      for (const para of inner.content) {
+        if (!Array.isArray(para)) continue;
+        for (const node of para) {
+          if (node?.tag === 'text' && typeof node.text === 'string') {
+            parts.push(node.text);
+          }
+        }
+      }
+      return parts.length > 0 ? parts.join('') : null;
+    }
+  } catch { /* malformed content — skip */ }
+  return null;
+}
+
 /** Resolve post body from either wrapped {"zh_cn":{title,content}} or unwrapped {title,content} format */
 export function resolvePostBody(parsed: any): { title: string; content: any[] } {
   // Unwrapped: has content array directly
