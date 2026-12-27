@@ -357,14 +357,16 @@ export function normalizeFsDenyPath(p: string): string | null {
 
 function normalizeFsPathInternal(p: string, permitVirtual: boolean): string | null {
   if (!p || typeof p !== 'string' || !p.startsWith('/')) return null;
-  if (!permitVirtual && isBunVirtualFsPath(p)) return null;
+  if (p.includes('\0') || p.includes('\r') || p.includes('\n')) return null;
   const out: string[] = [];
   for (const seg of p.split('/')) {
     if (seg === '..') return null;
     if (seg === '' || seg === '.') continue;
     out.push(seg);
   }
-  return '/' + out.join('/');
+  const normalized = '/' + out.join('/');
+  if (!permitVirtual && isBunVirtualFsPath(normalized)) return null;
+  return normalized;
 }
 
 /** Path depth for emission ordering ('/' = 0, '/a' = 1, '/a/b' = 2 …). */
@@ -1094,7 +1096,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // host mask lifecycle. Virtual ALLOW entries are still dropped below (they
   // can never be a bind source).
   for (const denied of ctx.userPaths?.deny ?? []) {
-    if (isBunVirtualFsPath(denied)) {
+    const normalizedDenied = normalizeFsDenyPath(denied);
+    if (normalizedDenied && isBunVirtualFsPath(normalizedDenied)) {
       throw new FsPolicyConfigError(
         'sandbox-path-bun-virtual-fs',
         `sandbox deny path ${denied} is inside Bun's private virtual filesystem (/$bunfs), which does not exist on the host and cannot be masked by the file sandbox; remove it from sandboxPaths.deny`,
@@ -2353,19 +2356,20 @@ export function relocateSymlinkedBaselineRules(
     }
   }
   if (!moves.length && !dropped.size) return { rules: [...rules], symlinks };
-  const byPath = new Map<string, FsRule>();
+  moves.sort((a, b) => pathDepth(b.from) - pathDepth(a.from));
+  const relocated: FsRule[] = [];
   for (const r of rules) {
-    if (dropped.has(r.path)) continue;
+    if (r.source === 'baseline' && r.access !== 'deny' && dropped.has(r.path)) continue;
     const move = moves.find(m => coversPath(m.from, r.path));
-    if (!move) { byPath.set(r.path, r); continue; }
+    if (!move) { relocated.push(r); continue; }
     const rest = r.path.slice(move.from.length);
     const path = move.to === '/' ? rest || '/' : move.to + rest;
-    // A rule already naming the real path wins whichever order it comes in: an
-    // earlier one is kept here, a later one overwrites below via set().
-    if (!byPath.has(path)) byPath.set(path, { ...r, path });
+    relocated.push({ ...r, path });
   }
-  const out = [...byPath.values()].sort((a, b) =>
-    pathDepth(a.path) - pathDepth(b.path) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Reuse mergeFsRules so source rank (mandatory > user > internal > adapter >
+  // baseline) and restrictiveness ties (deny > readOnly > readWrite) always
+  // govern same-path collisions regardless of rule order or relocation direction.
+  const out = mergeFsRules(relocated);
   return { rules: out, symlinks, ...(withheld.length ? { withheld } : {}) };
 }
 
