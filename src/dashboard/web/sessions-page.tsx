@@ -9,6 +9,7 @@ import {
   Fragment,
   memo,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -144,6 +145,12 @@ import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
 import { SessionEnvLiveModal } from './session-env-editor.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import {
+  decideSessionsSearchEscapeAction,
+  hasOpenBlockingDomOverlay,
+  resolveDeferredSessionSearchQuery,
+  shouldFocusSessionsSearchOnKeyDown,
+} from './sessions-shortcuts.js';
 import {
   UserBridgeComposer,
   type UserBridgeInfo,
@@ -568,8 +575,9 @@ export type SessionLocateResult =
 export async function requestSessionLocate(
   sessionId: string,
   headers: Record<string, string>,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<SessionLocateResult> {
-  const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/locate`, { method: 'POST', headers });
+  const r = await fetchImpl(`/api/sessions/${encodeURIComponent(sessionId)}/locate`, { method: 'POST', headers });
   const workbenchDenial = workbenchScopeDenialText(r);
   // 401 的分类只依赖状态码与响应头；即使响应体下载断流（json() reject），也不能
   // 提前归为 network：workbench 窄身份会丢失管理登录指引，普通 Dashboard 401 还会
@@ -595,6 +603,17 @@ export async function requestSessionLocate(
     body,
     workbenchDenial,
   };
+}
+
+/**
+ * 附带页面 `controlCsrfHeaders()` 发起 `POST /api/sessions/:id/locate` 请求。
+ * 作为独立导出接缝，便于行为测试直接注入 `fetchImpl` 验证 CSRF 头透传与结果分类。
+ */
+export function postSessionLocate(
+  sessionId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SessionLocateResult> {
+  return requestSessionLocate(sessionId, controlCsrfHeaders(), fetchImpl);
 }
 
 function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
@@ -672,7 +691,7 @@ export function sessionSourceFilterOptions(showProviderSources: boolean): ChatFi
   ];
 }
 
-function SessionsFilters(props: {
+export interface SessionsFiltersProps {
   botOptions: ChatFilterOption[];
   chatOptions: ChatFilterOption[];
   filters: FiltersState;
@@ -680,9 +699,32 @@ function SessionsFilters(props: {
   idleCleanup: IdleCleanupBarProps;
   showIdleCleanup?: boolean;
   showProviderSources?: boolean;
+  searchInputRef?: React.RefObject<HTMLInputElement | null>;
   setFilters: (updater: (prev: FiltersState) => FiltersState) => void;
-}): React.JSX.Element {
+}
+
+const SEARCH_CLEAR_BUTTON_STYLE: CSSProperties = {
+  marginLeft: -36,
+  marginRight: 4,
+  width: 24,
+  minWidth: 24,
+  height: 24,
+  minHeight: 24,
+  padding: 0,
+  borderRadius: 'var(--radius-full)',
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  fontSize: 15,
+  lineHeight: 1,
+  position: 'relative',
+  zIndex: 1,
+};
+
+export function SessionsFilters(props: SessionsFiltersProps): React.JSX.Element {
   const { filters, setFilters } = props;
+  const fallbackSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = props.searchInputRef ?? fallbackSearchInputRef;
   const scopeName = t('sessions.filters.runtimeGroup');
   const scopeOptions: ChatFilterOption[] = [
     { value: SESSION_SCOPE_OPEN, label: t('sessions.filters.scopeOpen') },
@@ -699,19 +741,51 @@ function SessionsFilters(props: {
   const set = (key: 'scope' | 'status' | 'bot' | 'chat' | 'cli' | 'adopt') => (value: string) =>
     setFilters(prev => ({ ...prev, [key]: value }));
   const hasActive = hasActiveSessionFilters(filters);
+  const hasQuery = filters.q.length > 0;
+
+  const handleClearSearch = (): void => {
+    setFilters(prev => (prev.q === '' ? prev : { ...prev, q: '' }));
+    searchInputRef.current?.focus();
+  };
 
   return (
     <form id="filters" className="filters dashboard-toolbar sessions-filters sessions-toolbar" onSubmit={event => event.preventDefault()}>
       <input
+        ref={searchInputRef}
         type="search"
         name="q"
         placeholder={t('sessions.search')}
         value={filters.q}
+        style={hasQuery ? { paddingRight: 32 } : undefined}
         onChange={event => {
           const q = event.currentTarget.value;
           setFilters(prev => ({ ...prev, q }));
         }}
+        onKeyDown={event => {
+          if (event.key !== 'Escape') return;
+          const action = decideSessionsSearchEscapeAction(filters.q);
+          event.preventDefault();
+          event.stopPropagation();
+          if (action === 'clear') {
+            setFilters(prev => (prev.q === '' ? prev : { ...prev, q: '' }));
+          } else {
+            event.currentTarget?.blur?.();
+          }
+        }}
       />
+      {hasQuery ? (
+        <button
+          type="button"
+          className="sessions-filter-clear sessions-search-clear"
+          data-action="clear-search"
+          aria-label={t('sessions.filters.clear')}
+          title={t('sessions.filters.clear')}
+          style={SEARCH_CLEAR_BUTTON_STYLE}
+          onClick={handleClearSearch}
+        >
+          ×
+        </button>
+      ) : null}
       <div className="sessions-filter-chips" role="group" aria-label={t('sessions.filters.title')}>
         <DropdownMenu
           className={`sessions-filter-chip sessions-scope-filter${filters.scope ? ' is-active' : ''}`}
@@ -2511,6 +2585,13 @@ export function SessionsPage(): React.JSX.Element {
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision(v => v + 1), []);
   const [filters, setFilters] = useState<FiltersState>(() => initialFilters('', readStoredSessionsShowUnknownChats(windowStorage())));
+  const deferredSearchQuery = useDeferredValue(filters.q);
+  const effectiveSearchQuery = resolveDeferredSessionSearchQuery(filters.q, deferredSearchQuery);
+  const effectiveFilters = useMemo<FiltersState>(
+    () => (effectiveSearchQuery === filters.q ? filters : { ...filters, q: effectiveSearchQuery }),
+    [effectiveSearchQuery, filters],
+  );
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [sortKey, setSortKey] = useState('lastMessageAt');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -2521,7 +2602,7 @@ export function SessionsPage(): React.JSX.Element {
   const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
   useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
   useSessionContentSearch(bootstrapped ? filters.q : '', 'sessions');
-  const contentMatches = useStoreSelector(snapshot => contentMatchesForQuery(snapshot.contentSearch, filters.q, 'sessions'));
+  const contentMatches = useStoreSelector(snapshot => contentMatchesForQuery(snapshot.contentSearch, effectiveSearchQuery, 'sessions'));
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -2668,13 +2749,13 @@ export function SessionsPage(): React.JSX.Element {
 
   const rows = useMemo(() => (
     // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
-    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban', contentMatches })
+    filterSessionRows(storeRows, effectiveFilters, { keepClosed: viewMode === 'kanban', contentMatches })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
-  ), [contentMatches, filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
+  ), [contentMatches, effectiveFilters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
   // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
   const runtimeCounts = useMemo(() => sessionRuntimeCounts(
-    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true, contentMatches }),
-  ), [contentMatches, filters, revision, storeRows, titleMode]);
+    filterSessionRows(storeRows, { ...effectiveFilters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true, contentMatches }),
+  ), [contentMatches, effectiveFilters, revision, storeRows, titleMode]);
   const selectRuntimeScope = (scope: string): void => {
     setFilters(prev => ({
       ...prev,
@@ -2729,6 +2810,23 @@ export function SessionsPage(): React.JSX.Element {
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
+  const hasBlockingOverlay = Boolean(drawerRow || historyState || termState || createState);
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!shouldFocusSessionsSearchOnKeyDown(event, {
+        hasBlockingOverlay,
+        hasDomOverlay: hasOpenBlockingDomOverlay(document),
+      })) return;
+      const input = searchInputRef.current;
+      if (!input) return;
+      event.preventDefault();
+      input.focus();
+      input.select?.();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [hasBlockingOverlay]);
   const linkedSessionId = historyLinkId ?? drawerSessionId;
   const linkedRow = linkedSessionId ? rowsById.get(linkedSessionId) : undefined;
   useEffect(() => {
@@ -2914,7 +3012,7 @@ export function SessionsPage(): React.JSX.Element {
     // do NOT imperatively mutate the button here — the board's locate button renders
     // its icon via dangerouslySetInnerHTML and a textContent write permanently wipes it.
     try {
-      const result = await requestSessionLocate(row.sessionId, controlCsrfHeaders());
+      const result = await postSessionLocate(row.sessionId);
       if (result.ok) return true;
       if (result.failure === 'network') {
         toast(`${t('sessions.locateFailed')}: ${loadFailureText({ kind: 'network' })}`, { kind: 'error' });
@@ -3533,6 +3631,7 @@ export function SessionsPage(): React.JSX.Element {
         chatOptions={chatOptions}
         filters={filters}
         viewMode={viewMode}
+        searchInputRef={searchInputRef}
         setFilters={setFilters}
         idleCleanup={{
           busy: idleCleanupBusy,
