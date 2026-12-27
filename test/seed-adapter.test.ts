@@ -12,6 +12,7 @@ import { describe, it, expect, vi, afterEach, afterAll } from 'vitest';
 import { join, dirname } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 
 // resolveCommand() shells out to probe for the binary; mock it so an absolute
 // pathOverride is returned as-is (resolveCommand short-circuits absolute paths
@@ -108,6 +109,23 @@ describe('deriveSeedDataDir', () => {
       process.chdir(prevCwd);
     }
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses the package data dir when PATH lookup returns a relative path', () => {
+    const root = makeTempDir('seed-path-dot-');
+    const pkg = join(root, 'node_modules', '@bytedance-seed', 'claude-code');
+    mkdirSync(join(pkg, 'dist'), { recursive: true });
+    writeFileSync(join(pkg, 'dist', 'cli.js'), '// seed');
+    symlinkSync(join(pkg, 'dist', 'cli.js'), join(root, 'seed'));
+    vi.mocked(spawnSync).mockReturnValueOnce({ stdout: './seed\n', status: 0 } as ReturnType<typeof spawnSync>);
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(root);
+      expect(createSeedAdapter().claudeDataDir).toBe(join(pkg, '.claude-runtime'));
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 
   it('warns and falls back to ~/.claude-runtime when an explicit path cannot be realpath-resolved', () => {

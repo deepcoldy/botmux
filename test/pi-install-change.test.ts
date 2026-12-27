@@ -5,10 +5,10 @@
  * Run: bun x vitest run --project unit test/pi-install-change.test.ts
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parsePiInstallUpdatedNotice, readPiInstallVersion } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, parsePiInstallUpdatedNotice, readPiInstallVersion } from '../src/adapters/cli/pi.js';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -80,6 +80,32 @@ describe('readPiInstallVersion', () => {
       expect(readPiInstallVersion('pi')).toBeUndefined();
     } finally {
       process.chdir(prevCwd);
+    }
+  });
+
+  it('keeps a PATH=. hit as an absolute path before reading the version', () => {
+    const { bin } = makeInstall('9.9.9');
+    chmodSync(bin, 0o755);
+    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-pi-path-dot-'));
+    tempDirs.push(cwdDir);
+    symlinkSync(bin, join(cwdDir, 'pi'));
+    const shell = join(cwdDir, 'fake-shell');
+    writeFileSync(shell, '#!/bin/sh\ncommand -v -- "$4"\n', { mode: 0o755 });
+
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    const prevShell = process.env.SHELL;
+    try {
+      process.chdir(cwdDir);
+      process.env.PATH = '.';
+      process.env.SHELL = shell;
+      const adapter = createPiAdapter('pi');
+      expect(adapter.resolvedBin).toBe(join(realpathSync(cwdDir), 'pi'));
+      expect(readPiInstallVersion(adapter.resolvedBin)).toBe('9.9.9');
+    } finally {
+      process.chdir(prevCwd);
+      process.env.PATH = prevPath;
+      process.env.SHELL = prevShell;
     }
   });
 });

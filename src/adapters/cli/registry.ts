@@ -252,8 +252,12 @@ function commandProbeArgv(sh: string, flags: string, cmd: string, useSetsid = tr
 }
 
 function commandProbePath(stdout: string): string | undefined {
-  return stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-    .reverse().find(line => isAbsolute(line));
+  // `command -v` can print a relative path when PATH contains `.` or another
+  // relative directory. Canonicalize it against the probe process cwd so the
+  // result is a direct path reference instead of looking unresolved later.
+  const found = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    .reverse().find(line => isExecutablePathReference(line));
+  return found ? resolve(found) : undefined;
 }
 
 /** macOS desktop apps bundle a standalone Codex binary even when `codex` is
@@ -306,7 +310,7 @@ export function resolveCommand(cmd: string): string {
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       // Rc files may echo banners to stdout before the resolver output, so take
-      // the LAST absolute line — and only after a clean exit, so a failed
+      // the LAST path-like line — and only after a clean exit, so a failed
       // lookup can't let an echoed path-looking line masquerade as a result.
       if (result.status !== 0) continue;
       const found = commandProbePath(result.stdout ?? '');

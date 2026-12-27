@@ -186,12 +186,37 @@ printf '%s\\n' 'traecli 0.200.7'
     const decoy = fakeTraecli('cwd-decoy', 'traecli 0.200.7', 0, 'traex');
     const decoyDir = join(dir, 'cwd-decoy');
     const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
     try {
       process.chdir(decoyDir);
+      process.env.PATH = dir;
       expect(probeTraexHookTrustSupport('traex')).toEqual({ status: 'unknown' });
       expect(decoy.calls()).toBe(0);
     } finally {
       process.chdir(prevCwd);
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('treats a real PATH=. hit through the adapter as a resolved binary', () => {
+    const fake = fakeTraecli('path-dot', 'traecli 0.200.7', 0, 'traex');
+    const cwdDir = join(dir, 'path-dot');
+    const shell = join(cwdDir, 'fake-shell');
+    writeFileSync(shell, '#!/bin/sh\ncommand -v -- "$4"\n', { mode: 0o755 });
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    const prevShell = process.env.SHELL;
+    try {
+      process.chdir(cwdDir);
+      process.env.PATH = '.';
+      process.env.SHELL = shell;
+      const { args } = launch('traex');
+      expect(args).not.toContain(HOOK_TRUST);
+      expect(fake.calls()).toBe(1);
+    } finally {
+      process.chdir(prevCwd);
+      process.env.PATH = prevPath;
+      process.env.SHELL = prevShell;
     }
   });
 });

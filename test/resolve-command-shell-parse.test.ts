@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   macOSBundledCodexCandidates,
@@ -122,18 +122,54 @@ describe('resolveCommand shell output parsing', () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  it('resolveCommandReal does not realpath an unresolved bare command against process.cwd()', () => {
-    useFakeShell('#!/bin/sh\nexit 127\n');
-    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-real-cwd-'));
-    const cmd = 'botmux-test-missing-bin';
+  it('canonicalizes a relative command path returned by PATH lookup', () => {
+    useFakeShell('#!/bin/sh\necho "./botmux-test-relative-path"\nexit 0\n');
     const prevCwd = process.cwd();
     try {
-      writeFileSync(join(cwdDir, cmd), 'local decoy');
+      process.chdir(dir);
+      expect(resolveCommand('botmux-test-relative-path')).toBe(
+        join(realpathSync(dir), 'botmux-test-relative-path'),
+      );
+    } finally {
+      process.chdir(prevCwd);
+    }
+  });
+
+  it('resolves a real executable in cwd when PATH contains "."', () => {
+    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-path-dot-'));
+    const cmd = 'botmux-test-path-dot';
+    writeFileSync(join(cwdDir, cmd), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    useFakeShell('#!/bin/sh\ncommand -v -- "$4"\n');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
       process.chdir(cwdDir);
+      process.env.PATH = `.${delimiter}${prevPath ?? ''}`;
+      expect(resolveCommand(cmd)).toBe(realpathSync(join(cwdDir, cmd)));
+    } finally {
+      process.chdir(prevCwd);
+      process.env.PATH = prevPath;
+      rmSync(cwdDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not realpath an unresolved bare command against process.cwd()', () => {
+    useFakeShell('#!/bin/sh\nexit 127\n');
+    const cwdDir = mkdtempSync(join(tmpdir(), 'botmux-real-cwd-'));
+    const pathDir = mkdtempSync(join(tmpdir(), 'botmux-empty-path-'));
+    const cmd = 'botmux-test-missing-bin';
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      writeFileSync(join(cwdDir, cmd), 'local decoy', { mode: 0o755 });
+      process.chdir(cwdDir);
+      process.env.PATH = pathDir;
       expect(resolveCommandReal(cmd)).toBe(cmd);
     } finally {
       process.chdir(prevCwd);
+      process.env.PATH = prevPath;
       rmSync(cwdDir, { recursive: true, force: true });
+      rmSync(pathDir, { recursive: true, force: true });
     }
   });
 });
