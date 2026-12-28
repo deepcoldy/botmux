@@ -251,6 +251,27 @@ export class SuperAgentError extends Error {
   }
 }
 
+/**
+ * 外部渠道 ID 会进入提示里的 shell 命令参数；POSIX argv 无法携带 NUL（bash 执行时
+ * NUL 会被丢弃/截断），若先持久化含 NUL 的身份，命令解析出的 request/chat/thread
+ * 会与存储不一致，external-reply 也无法结算该 turn。创建或重投持久 turn 前 fail-closed 拒绝。
+ * 其余换行/Tab/CR 可被单引号原样保留，不在此拒绝。
+ */
+function assertExternalIdentityArgsSafe(
+  requestId: string,
+  payload: SuperAgentExternalInboundPayload,
+): void {
+  const ids = [
+    requestId,
+    payload.externalChatId,
+    payload.externalThreadId,
+    payload.externalMessageId,
+  ];
+  if (ids.some((id) => typeof id === 'string' && id.includes('\0'))) {
+    throw new SuperAgentError(400, 'invalid_external_id', '外部请求标识不能包含 NUL 字符');
+  }
+}
+
 export type SuperAgentInboundHandleResult =
   | { handled: false; decision: SuperAgentRouteDecision }
   | { handled: true; outcome: 'duplicate'; event: SuperAgentRoutingEvent }
@@ -2770,6 +2791,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     requestId: string,
     claimed?: SuperAgentExternalTurn,
   ): Promise<SuperAgentExternalInboundResult> {
+    assertExternalIdentityArgsSafe(requestId, payload);
     const cfg = getEnabledConfigOrThrow();
     const externalChatId = payload.externalChatId?.trim();
     const externalThreadId = payload.externalThreadId?.trim();
@@ -2952,6 +2974,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
   async function handleExternalInbound(payload: SuperAgentExternalInboundPayload): Promise<SuperAgentExternalInboundResult> {
     getEnabledConfigOrThrow();
     const requestId = payload.requestId?.trim() || `sa_ext_${randomUUID()}`;
+    assertExternalIdentityArgsSafe(requestId, payload);
     trackActive(activeExternalRequests, requestId, 1);
     startRecovery();
     try {

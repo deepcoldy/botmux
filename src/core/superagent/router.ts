@@ -881,6 +881,7 @@ export function buildSuperAgentRelayMirrorCard(input: {
  * （较大 cap 可能因整段围栏回退反而产出更短正文），因此搜索中只保留实测达标且最长的候选，
  * 绝不用更短的后命中结果覆盖已保留的更长合法结果。骨架本身已超预算时返回空串哨兵（调用方预算远大于骨架）。
  */
+const EXACT_FIT_SCAN_LIMIT = 512;
 export function fitMarkdownToCardWire(input: {
   content: string;
   renderCard: (content: string) => string;
@@ -899,16 +900,38 @@ export function fitMarkdownToCardWire(input: {
   if (wireBytes(input.content) <= maxBytes) return input.content;
   if (wireBytes('') > maxBytes) return '';
 
-  let lo = 1;
-  let hi = input.content.length;
+  // truncateMarkdown 先做 CRLF/首尾空白归一化；当 cap >= 归一化长度时它直接返回
+  // 完整正文、不追加省略号。原始输入可能仅因行尾空白/CRLF 略超预算，这里先评估该
+  // 「无省略号」候选，避免二分因中段省略号候选的字节尖峰把 hi 压到合法区间之下。
+  const normalized = normalizeCardMarkdown(input.content);
+  const normalizedLength = normalized.length;
+  const renderAt = (cap: number): string => truncateMarkdown(normalized, cap);
+  if (normalizedLength > 0 && wireBytes(renderAt(normalizedLength)) <= maxBytes) {
+    return renderAt(normalizedLength);
+  }
+
   let bestFit = '';
   let bestLength = 0;
+
+  // 短正文直接穷举所有 cap：非单调性（围栏回退/省略号尖峰）只在小空间内可能跳过
+  // 合法区间，穷举保证最优且渲染次数有上界。长正文改用二分，避免 O(n) 次序列化。
+  if (normalizedLength <= EXACT_FIT_SCAN_LIMIT) {
+    for (let cap = 1; cap <= normalizedLength; cap += 1) {
+      const candidate = renderAt(cap);
+      if (candidate.length > bestLength && wireBytes(candidate) <= maxBytes) {
+        bestFit = candidate;
+        bestLength = candidate.length;
+      }
+    }
+    return bestFit;
+  }
+
+  let lo = 1;
+  let hi = normalizedLength - 1;
   while (lo <= hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
-    const candidate = truncateMarkdown(input.content, mid);
-    const bytes = wireBytes(candidate);
-    if (bytes <= maxBytes) {
-      // 非单调截断下，更大 cap 可能产出更短候选：按实际正文长度保留最长者。
+    const candidate = renderAt(mid);
+    if (wireBytes(candidate) <= maxBytes) {
       if (candidate.length > bestLength) {
         bestFit = candidate;
         bestLength = candidate.length;

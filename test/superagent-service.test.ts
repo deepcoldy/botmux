@@ -1511,6 +1511,45 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
     }
   });
 
+  it('外部 ID 含 NUL 时在持久化前 400 拒绝，换行/Tab 等可引用字符仍接受', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_dm_user',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      for (const payload of [
+        { requestId: 'req\0one', externalChatId: 'c1', externalThreadId: 't1', text: 'x' },
+        { requestId: 'req_ok', externalChatId: 'chat\0one', externalThreadId: 't1', text: 'x' },
+        { requestId: 'req_ok2', externalChatId: 'c1', externalThreadId: 'thr\0one', text: 'x' },
+        { requestId: 'req_ok3', externalChatId: 'c1', externalThreadId: 't1', externalMessageId: 'om\0x', text: 'x' },
+      ]) {
+        await expect(
+          h.service.handleExternalInbound(payload),
+        ).rejects.toMatchObject({ status: 400, code: 'invalid_external_id' });
+      }
+      expect(h.localRouterTurns).toHaveLength(0);
+      expect(h.rawStore().getExternalTurn('cli_router', 'req\0one')).toBeUndefined();
+
+      // 正对照：换行/Tab/CR 可被单引号 shell 保留，不应被拒绝或静默改写。
+      const ok = await h.service.handleExternalInbound({
+        requestId: 'req\nline',
+        externalChatId: 'chat\tone',
+        externalThreadId: 'thr\rone',
+        text: '正文',
+      });
+      expect(ok.status).toBe('pending');
+      expect(h.rawStore().getExternalTurn('cli_router', 'req\nline')).toMatchObject({ status: 'pending' });
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('崩溃恢复：启动接管 admitted 原始载荷并投递一次，随后同 messageId 严格幂等', async () => {
     const h1 = setupHarness();
     const dataDir = h1.dataDir;
