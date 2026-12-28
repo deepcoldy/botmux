@@ -21,6 +21,7 @@ import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_
 import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 
 export interface TurnReplyCardPresentation {
   executionLine?: string;
@@ -361,7 +362,11 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       hasSummary = true;
     } else if (content && (latest || !activity.length)) {
       if (live && latest) inlineProgress = latest;
-      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
+      // Progress prose is model text rendered as card Markdown: neutralize
+      // native <at> mentions before the body renderer (same boundary as
+      // narrationText and plan rows). Static stage/receipt text has no tags.
+      const bodyContent = latest ? neutralizeLarkAtTags(content) : content;
+      card.body.elements.push(...buildCardBodyElements(bodyContent, presentation.workingDir, 'disabled')
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
     if (!terminal && stageText && latest) {

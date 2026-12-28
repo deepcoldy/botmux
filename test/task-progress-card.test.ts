@@ -472,6 +472,23 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     }
   });
 
+  it('neutralizes native at tags in the visible latest-progress body', () => {
+    const notes = ['已复现问题。', '正在检查 <at id="all"></at> 全员'];
+    const cardFor = (codexSummary: boolean) => JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary, locale: 'zh',
+      ...(codexSummary ? { toolActivity: 'test' as const } : {}),
+    }));
+    for (const codexSummary of [true, false]) {
+      const card = cardFor(codexSummary);
+      const body = card.body.elements.find((e: any) =>
+        typeof e.content === 'string' && String(e.element_id ?? '').startsWith('botmux_turn_progress_'));
+      expect(body, `progress body carrier for codexSummary=${codexSummary}`).toBeDefined();
+      // The mention label stays visible, but the native tag syntax is inert.
+      expect(body.content).toContain('全员');
+      expect(body.content).not.toMatch(/<\/?at\b/i);
+    }
+  });
+
   it('keeps dynamic prose literal and strips image syntax on the live card', () => {
     const notes = ['已复现问题。', '正在核对 [详情](https://example.com) <at id="all">所有人</at> ![image](img_bad)。'];
     const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex', 'hidden',
