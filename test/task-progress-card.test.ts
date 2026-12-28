@@ -455,6 +455,23 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       }
     });
 
+  it('excludes the structured activity row from card reply-text extraction on both cards', () => {
+    const notes = ['已复现问题。', '正在查阅代码。'];
+    const usage = { context: null, tokens: null, commentary: notes, toolActivity: 'test' as const };
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh', toolActivity: 'test',
+    }));
+    for (const card of [stream, unified]) {
+      const text = extractInteractiveCardReplyText(card) ?? '';
+      // The latest public note stays readable; only the fixed activity chrome is stripped.
+      expect(text).toContain('正在查阅代码');
+      expect(text).not.toContain('运行测试');
+      expect(text).not.toContain('▶ 当前');
+    }
+  });
+
   it('keeps dynamic prose literal and strips image syntax on the live card', () => {
     const notes = ['已复现问题。', '正在核对 [详情](https://example.com) <at id="all">所有人</at> ![image](img_bad)。'];
     const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex', 'hidden',
