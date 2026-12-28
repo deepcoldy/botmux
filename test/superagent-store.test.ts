@@ -90,6 +90,31 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
   });
 
+  it('reservedTicketId 领先或落后序号表时都不回退/不撞号', () => {
+    const { store } = createTempStore();
+    try {
+      // 未经过 reserve 直接给出领先编号（旧库恢复等场景）：序号表必须前推到编号之后，
+      // 否则下一张普通工单仍从 T-1 分配，最终撞上已存在的 T-100。
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '外部恢复编号', originChatId: 'oc_dm',
+        reservedTicketId: 'T-100', now: 1000,
+      }).ticketId).toBe('T-100');
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '前推之后的下一张', originChatId: 'oc_dm', now: 2000,
+      }).ticketId).toBe('T-101');
+      // 更小的预占号不得把已经前推的序号表拉回。
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '较小预占号', originChatId: 'oc_dm',
+        reservedTicketId: 'T-50', now: 3000,
+      }).ticketId).toBe('T-50');
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '不回退的下一张', originChatId: 'oc_dm', now: 4000,
+      }).ticketId).toBe('T-102');
+    } finally {
+      store.close();
+    }
+  });
+
   it('支持 N:M 订阅、退订与关单自动退出活跃直通集合', () => {
     const { store } = createTempStore();
     try {
