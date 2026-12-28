@@ -608,7 +608,11 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     [groupLabelMap],
   );
 
-  const normalizeFormForLoadedData = useCallback((nextBots: BotOpt[], nextGroups: GroupOpt[]) => {
+  const normalizeFormForLoadedData = useCallback((
+    nextBots: BotOpt[],
+    nextGroups: GroupOpt[],
+    options: { syncBaseline?: boolean } = {},
+  ) => {
     setForm(cur => {
       const botId = cur.botId && nextBots.some(b => b.larkAppId === cur.botId)
         ? cur.botId
@@ -618,12 +622,16 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
         ? cur.chatId
         : (availableGroups[0]?.chatId ?? '');
       const botSet = new Set(nextBots.map(b => b.larkAppId));
-      return {
+      const next = {
         ...cur,
         botId,
         additionalBotIds: cur.additionalBotIds.filter(id => id !== botId && botSet.has(id)),
         chatId,
       };
+      // Automatic selection while the user has not edited the form must not
+      // make the untouched draft look dirty when it is closed.
+      if (options.syncBaseline) formBaselineRef.current = next;
+      return next;
     });
   }, []);
 
@@ -644,10 +652,17 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       setBots(resolved.data.bots);
       setGroups(resolved.data.groups);
       setConnectors(resolved.data.connectors);
+      const isPristineCreate = createOpenRef.current
+        && editingConnectorRef.current === null
+        && !formRef.current.botId
+        && !isConnectorFormDirty(formBaselineRef.current, formRef.current);
       const canNormalizeForm = !createOpenRef.current
+        || isPristineCreate
         || (editingConnectorRef.current === null && !formRef.current.botId);
       if (canNormalizeForm) {
-        normalizeFormForLoadedData(resolved.data.bots, resolved.data.groups);
+        normalizeFormForLoadedData(resolved.data.bots, resolved.data.groups, {
+          syncBaseline: isPristineCreate,
+        });
       }
       return true;
     } catch (error) {

@@ -300,6 +300,50 @@ describe('connectors-page async load race and error recovery', () => {
     await act(async () => renderer!.unmount());
   });
 
+  it('does not treat automatic bot/group fill as a dirty edit when Create was untouched', async () => {
+    stubBrowserGlobals();
+    const botsGate = deferred<Response>();
+    const groupsGate = deferred<Response>();
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/bots') return botsGate.promise;
+      if (url === '/api/groups') return groupsGate.promise;
+      if (url === '/api/connectors') return jsonResponse({ connectors: [] });
+      throw new Error(`unexpected ${url}`);
+    }));
+
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' }));
+      await flushMicrotasks();
+    });
+
+    const createModal = () => renderer!.root.findAllByType(ModalDialog)
+      .find(modal => modal.props.className === 'connector-create-modal')!;
+    const openCreate = renderer!.root.findByProps({ className: 'page-primary-action connector-create-trigger' });
+    await act(async () => openCreate.props.onClick());
+
+    await act(async () => {
+      botsGate.resolve(jsonResponse({ bots: [{ larkAppId: 'cli_a', botName: 'Bot A' }] }));
+      groupsGate.resolve(jsonResponse({
+        chats: [{ chatId: 'oc_g1', name: 'Group 1', memberBots: [{ larkAppId: 'cli_a', inChat: true }] }],
+      }));
+      await flushMicrotasks();
+    });
+
+    expect(renderer!.root.findAllByProps({ id: 'cn-bot' })[0].props.value).toBe('cli_a');
+    await act(async () => {
+      renderer!.root.findByProps({ className: 'connector-modal-actions' })
+        .findAllByType('button')
+        .find(button => text(button) === t('connectors.cancel'))!
+        .props.onClick();
+      await flushMicrotasks();
+    });
+
+    expect(createModal().props.open).toBe(false);
+    await act(async () => renderer!.unmount());
+  });
+
   it('preserves dirty edit form fields when a background load completes while the modal is open', async () => {
     stubBrowserGlobals();
     const c1 = sampleConnector({
