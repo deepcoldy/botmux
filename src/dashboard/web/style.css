@@ -32253,7 +32253,15 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
 }
 .vc-bot-policy-cell { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .92; }
-.vc-bot-policy-select { font-size: 12px; padding: 2px 6px; border-radius: 4px; }
+.vc-bot-policy-select {
+  width: max-content;
+  min-width: var(--dropdown-trigger-width);
+  max-width: 100%;
+  flex: 0 1 auto;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
 .vc-bot-policy-rtv input { accent-color: var(--accent, #4c8dff); }
 .vc-bot-policy-effective { font-size: 11px; white-space: nowrap; }
 .vc-bot-policy-warn { font-style: normal; margin-left: 6px; cursor: help; opacity: .85; }

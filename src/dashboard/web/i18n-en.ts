@@ -3269,7 +3269,6 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.vcProfiles.botPolicies.listenerChatRole.bot_owner': 'Bot Owner',
   'settings.vcProfiles.botPolicies.listenerChatRole.inviter': 'Inviter',
   'settings.vcProfiles.botPolicies.listenerChatRole.meeting_host': 'Meeting Host',
-  'settings.vcProfiles.botPolicies.listenerChatRole.meeting_members': 'Meeting Members',
   'settings.vcProfiles.botPolicies.listenerChatOwnerMode': 'Listener group owner',
   'settings.vcProfiles.botPolicies.listenerChatOwnerModeHelp': 'Who receives ownership of a newly created meeting listener group (defaults to Bot Owner).',
   'settings.vcProfiles.botPolicies.listenerChatOwner.bot_owner': 'Bot Owner',

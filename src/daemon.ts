@@ -3684,6 +3684,17 @@ function vcMeetingTargetOpenId(larkAppId: string, cfg: VcMeetingAgentConfig): st
   }
 }
 
+/** Meeting-derived identities must not bypass the bot's blocked-user veto. */
+function vcMeetingUnblockedOpenId(larkAppId: string, openId?: string): string | undefined {
+  if (!openId) return undefined;
+  try {
+    if (getBot(larkAppId).resolvedBlockedUsers.includes(openId)) return undefined;
+  } catch {
+    return undefined;
+  }
+  return openId;
+}
+
 function randomVcMeetingNonce(): string {
   return randomUUID();
 }
@@ -25315,8 +25326,8 @@ async function startVcMeetingMonitoring(input: {
         resolveVcMeetingListenerChatPolicy(input.cfg.listenerChatPolicy),
         {
           botOwnerOpenId: targetOpenId,
-          inviterOpenId: input.inviterOpenId,
-          hostOpenId: meeting.hostOpenId,
+          inviterOpenId: vcMeetingUnblockedOpenId(input.larkAppId, input.inviterOpenId),
+          hostOpenId: vcMeetingUnblockedOpenId(input.larkAppId, meeting.hostOpenId),
         },
       );
       if (chatTargets.userOpenIds.length === 0 && !hasConfiguredListener) {
@@ -26873,16 +26884,13 @@ async function handleVcMeetingPush(ctx: VcMeetingPushContext): Promise<void> {
           : '[vc-agent] inviter management skipped: invitation identity/time is not verifiable');
       }
     }
-    const inviterOpenId = ctx.inviter?.openId && !getBot(session.larkAppId).resolvedBlockedUsers.includes(ctx.inviter.openId)
-      ? ctx.inviter.openId
-      : undefined;
     const result = await startVcMeetingMonitoring({
       larkAppId: ctx.larkAppId,
       key,
       session,
       cfg,
       targetOpenId: vcMeetingTargetOpenId(ctx.larkAppId, cfg),
-      inviterOpenId,
+      inviterOpenId: ctx.inviter?.openId,
       source: 'manual-invite',
     });
     if (!result.ok) {

@@ -2,7 +2,6 @@ export const VC_MEETING_LISTENER_CHAT_INVITE_ROLES = [
   'bot_owner',
   'inviter',
   'meeting_host',
-  'meeting_members',
 ] as const;
 
 export type VcMeetingListenerChatInviteRole = (typeof VC_MEETING_LISTENER_CHAT_INVITE_ROLES)[number];
@@ -82,11 +81,42 @@ export function resolveVcMeetingListenerChatPolicy(
   };
 }
 
+function isDefaultVcMeetingListenerChatPolicy(
+  policy: Partial<VcMeetingListenerChatPolicy> | undefined,
+): boolean {
+  const resolved = resolveVcMeetingListenerChatPolicy(policy);
+  return resolved.invitees.length === DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY.invitees.length
+    && resolved.invitees.every((role, index) => role === DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY.invitees[index])
+    && resolved.ownerMode === DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY.ownerMode;
+}
+
+/**
+ * Apply a Dashboard/API patch to the raw bots.json VC config. The default
+ * policy is stored by absence, so saving an unchanged default must not create a
+ * new explicit config key.
+ */
+export function applyVcMeetingListenerChatPolicyPatch(
+  vc: Record<string, unknown>,
+  patch: Partial<VcMeetingListenerChatPolicy> | null | undefined,
+): void {
+  if (patch === null) {
+    delete vc.listenerChatPolicy;
+    return;
+  }
+  if (patch === undefined) return;
+
+  const normalized = normalizeVcMeetingListenerChatPolicy(patch);
+  if (!normalized || isDefaultVcMeetingListenerChatPolicy(normalized)) {
+    delete vc.listenerChatPolicy;
+    return;
+  }
+  vc.listenerChatPolicy = normalized;
+}
+
 export interface VcMeetingListenerChatCandidates {
   botOwnerOpenId?: string;
   inviterOpenId?: string;
   hostOpenId?: string;
-  participantOpenIds?: readonly string[];
 }
 
 export interface VcMeetingListenerChatTargets {
@@ -127,7 +157,6 @@ export function resolveVcMeetingListenerChatTargets(
   const botOwner = cleanOpenId(candidates.botOwnerOpenId);
   const inviter = cleanOpenId(candidates.inviterOpenId);
   const host = cleanOpenId(candidates.hostOpenId);
-  const participants = dedupeOpenIds(candidates.participantOpenIds ?? []);
 
   const rawInvitees: (string | undefined)[] = [];
   for (const role of policy.invitees) {
@@ -140,9 +169,6 @@ export function resolveVcMeetingListenerChatTargets(
         break;
       case 'meeting_host':
         rawInvitees.push(host);
-        break;
-      case 'meeting_members':
-        rawInvitees.push(inviter, host, ...participants);
         break;
     }
   }

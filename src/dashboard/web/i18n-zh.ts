@@ -3273,7 +3273,6 @@ export const zh = {
   'settings.vcProfiles.botPolicies.listenerChatRole.bot_owner': 'Bot Owner',
   'settings.vcProfiles.botPolicies.listenerChatRole.inviter': '会议邀请人',
   'settings.vcProfiles.botPolicies.listenerChatRole.meeting_host': '会议主持人',
-  'settings.vcProfiles.botPolicies.listenerChatRole.meeting_members': '会议成员',
   'settings.vcProfiles.botPolicies.listenerChatOwnerMode': '监听群群主转让',
   'settings.vcProfiles.botPolicies.listenerChatOwnerModeHelp': '自动创建会议监听群后将群主转让给谁（默认 Bot Owner；选「不转让」则由 Bot 保留）。',
   'settings.vcProfiles.botPolicies.listenerChatOwner.bot_owner': 'Bot Owner',

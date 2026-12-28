@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY,
+  applyVcMeetingListenerChatPolicyPatch,
   normalizeVcMeetingListenerChatPolicy,
   resolveVcMeetingListenerChatPolicy,
   resolveVcMeetingListenerChatTargets,
@@ -45,23 +46,25 @@ describe('vc-meeting-listener-chat-policy', () => {
     expect(() => normalizeVcMeetingListenerChatPolicy({ unknownKey: true })).toThrow(/invalid listenerChatPolicy field/);
   });
 
-  it('invites only meeting members and transfers ownership to inviter without inviting bot owner', () => {
-    const policy = resolveVcMeetingListenerChatPolicy({
-      invitees: ['meeting_members'],
-      ownerMode: 'inviter',
-    });
-    expect(
-      resolveVcMeetingListenerChatTargets(policy, {
-        botOwnerOpenId: 'ou_bot_owner',
-        inviterOpenId: 'ou_inviter',
-        hostOpenId: 'ou_host',
-        participantOpenIds: ['ou_p1', 'ou_inviter', 'ou_p2'],
-      }),
-    ).toEqual({
-      userOpenIds: ['ou_inviter', 'ou_host', 'ou_p1', 'ou_p2'],
-      transferOwnerTo: 'ou_inviter',
-      notifyOwnerOpenId: 'ou_inviter',
-    });
+  it('rejects the unsupported meeting-members role', () => {
+    expect(() => normalizeVcMeetingListenerChatPolicy({ invitees: ['meeting_members'] }))
+      .toThrow(/invitees item/);
+  });
+
+  it('keeps custom patches and removes default or null patches from bots.json', () => {
+    const vc: Record<string, unknown> = { listenerChatPolicy: { invitees: ['inviter'] } };
+
+    applyVcMeetingListenerChatPolicyPatch(vc, { ownerMode: 'none' });
+    expect(vc.listenerChatPolicy).toEqual({ ownerMode: 'none' });
+
+    applyVcMeetingListenerChatPolicyPatch(vc, { invitees: ['bot_owner'], ownerMode: 'bot_owner' });
+    expect(vc).not.toHaveProperty('listenerChatPolicy');
+
+    applyVcMeetingListenerChatPolicyPatch(vc, null);
+    expect(vc).not.toHaveProperty('listenerChatPolicy');
+
+    applyVcMeetingListenerChatPolicyPatch(vc, undefined);
+    expect(vc).not.toHaveProperty('listenerChatPolicy');
   });
 
   it('supports ownerMode=none (bot retains ownership, no transfer or @-notify)', () => {

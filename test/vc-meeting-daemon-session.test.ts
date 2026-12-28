@@ -2722,6 +2722,63 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(sentMessages).toHaveLength(2);
   });
 
+  it('applies listener chat invite/owner policy and filters blocked meeting identities', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      sandbox: true,
+      backendType: 'pty',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: {
+          invitees: ['inviter', 'meeting_host', 'bot_owner'],
+          ownerMode: 'inviter',
+        },
+      },
+    });
+
+    const invite = (meetingId: string, meetingNo: string) => __vcMeetingAgentTest.handlePush(
+      parseVcMeetingPushEvent({
+        larkAppId: APP_ID,
+        kind: 'meeting_invited',
+        eventType: VC_BOT_MEETING_INVITED_EVENT,
+        data: {
+          event_id: `evt_${meetingId}`,
+          meeting: {
+            id: meetingId,
+            meeting_no: meetingNo,
+            topic: 'Policy review',
+            host_user: { open_id: 'ou_host' },
+          },
+          inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+          invite_time: String(Date.now()),
+        },
+      }),
+    );
+
+    await invite('m_joined_919191919', '919191919');
+    expect(groupCreateCalls[0]).toMatchObject({
+      userOpenIds: ['ou_inviter', 'ou_host', TARGET_OPEN_ID],
+      transferOwnerTo: 'ou_inviter',
+      notifyOwnerOpenId: 'ou_inviter',
+    });
+
+    getBot(APP_ID).resolvedBlockedUsers = ['ou_host'];
+    groupCreateCalls.length = 0;
+    await invite('m_joined_929292929', '929292929');
+    expect(groupCreateCalls[0]).toMatchObject({
+      userOpenIds: ['ou_inviter', TARGET_OPEN_ID],
+      transferOwnerTo: 'ou_inviter',
+      notifyOwnerOpenId: 'ou_inviter',
+    });
+  });
+
   it('skips join and DMs the owner when the lark-cli join profile cannot be provisioned', async () => {
     registerBot({
       larkAppId: APP_ID,
