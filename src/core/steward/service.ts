@@ -502,10 +502,16 @@ export class StewardHostService {
     const startedAt = Date.now();
     const timeoutMs = request.waitAckTimeoutMs ?? STEWARD_ACK_DEFAULT_TIMEOUT_MS;
     const deadline = startedAt + timeoutMs;
+    // Legacy sessions may have only the current app's open_id. authority() has
+    // already compared it with the live owner; an identical current open_id is
+    // sufficient to recover that same person's union for cross-app discovery.
+    // Never combine unlike identifiers or invent a union for a peer app.
+    const currentOwner = !owner.unionId && owner.openId ? this.deps.owner() : undefined;
+    const recoveredUnionId = currentOwner?.openId === owner.openId ? currentOwner.unionId : undefined;
     const claim: AckOwnerIdentity = {
       appId: this.deps.bot()?.larkAppId,
       ...(owner.openId ? { openId: owner.openId } : {}),
-      ...(owner.unionId ? { unionId: owner.unionId } : {}),
+      ...(owner.unionId || recoveredUnionId ? { unionId: owner.unionId ?? recoveredUnionId } : {}),
     };
     const base: StewardAckResult = {
       status: 'unconfirmed_timeout', waitedMs: 0, checkedDaemons: 0,

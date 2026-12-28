@@ -12456,8 +12456,16 @@ function readStewardDaemonOwnerIdentity(appId: string): AckOwnerIdentity | undef
   const cached = stewardOwnerIdentityCache.get(appId);
   if (cached && now - cached.at < STEWARD_OWNER_IDENTITY_TTL_MS) return cached.value;
   try {
-    const bot = getBot(appId).config;
-    const openId = getOwnerOpenId(appId);
+    // Each daemon registers only its selected BOTMUX_BOT_INDEX. Peer identity
+    // therefore comes from the shared raw config plus that peer's published
+    // union snapshot; getBot/getOwnerOpenId remain live-registry reads for the
+    // current app only. A peer open_id would not be comparable cross-app anyway.
+    const current = appId === cachedLarkAppId;
+    const bot = current
+      ? getBot(appId).config
+      : loadBotConfigsCached().find(candidate => candidate.larkAppId === appId);
+    if (!bot) return undefined;
+    const openId = current ? getOwnerOpenId(appId) : undefined;
     const unionId = readBotAdminUnions(config.session.dataDir, appId, bot.allowedUsers)?.owner;
     const value: AckOwnerIdentity = {
       appId,
