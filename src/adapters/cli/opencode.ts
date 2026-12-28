@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { openDatabaseSyncNow } from '../../services/sqlite-compat.js';
@@ -23,7 +23,7 @@ import { delay, scaleMs } from '../../utils/timing.js';
  *   - 兜底：botmux 每条 prompt 都嵌 `<session_id>` 块，直接在 part 表按文本反查。
  */
 
-const OPENCODE_SESSION_ID_RE = /^ses_[0-9A-Za-z-]+$/;
+const OPENCODE_SESSION_ID_RE = /^ses_[0-9A-Za-z_-]+$/;
 const OPENCODE_PASTE_THRESHOLD = 150;
 
 /** OpenCode 1.x 输入框：左边框是一列 `┃`，下边沿是 `╹▀▀▀…`，首页和会话页、空闲和
@@ -37,33 +37,54 @@ const OPENCODE_COMPOSER_WAIT_MS = 45_000;
 const OPENCODE_COMPOSER_POLL_MS = 250;
 
 /** 等到终端里出现 OpenCode 的输入框或超时。只有 tmux 能读到当前画面，读不到画面的
- *  后端不等。 */
-async function waitForOpenCodeComposer(pty: PtyHandle, isCurrent?: () => boolean): Promise<void> {
-  if (!pty.captureViewportAsync) return;
+ *  后端不等。若因 `isCurrent()` 翻为 false 提前中止，返回 `'cancelled'` 以便调用方
+ *  清理等待状态，避免后续有效写入误跳过等待。 */
+async function waitForOpenCodeComposer(pty: PtyHandle, isCurrent?: () => boolean): Promise<'ready' | 'cancelled'> {
+  if (!pty.captureViewportAsync) return 'ready';
   const deadline = Date.now() + scaleMs(OPENCODE_COMPOSER_WAIT_MS);
-  while (Date.now() < deadline && (!isCurrent || isCurrent())) {
+  while (Date.now() < deadline) {
+    if (isCurrent && !isCurrent()) return 'cancelled';
     const screen = await pty.captureViewportAsync().catch(() => '');
-    if (OPENCODE_COMPOSER_RE.test(screen)) return;
+    if (OPENCODE_COMPOSER_RE.test(screen)) return 'ready';
+    if (isCurrent && !isCurrent()) return 'cancelled';
     await delay(OPENCODE_COMPOSER_POLL_MS);
   }
+  return isCurrent && !isCurrent() ? 'cancelled' : 'ready';
 }
 
-/** `models` 列表里一行模型 id 的形态：provider/name（允许多级，如 openrouter/anthropic/claude-sonnet-4）。 */
-const MODEL_ID_RE = /^[^\s/]+(?:\/[^\s]+)+$/;
+/** `models` 列表里一行模型 id 的形态：provider/name（允许多级，如 openrouter/anthropic/claude-sonnet-4），
+ *  禁止前导 `-`（避免注入 CLI 选项）以及空白和 C0/DEL/C1 控制字符。 */
+const MODEL_ID_RE = /^(?!-)[^\s/\u0000-\u001f\u007f-\u009f]+(?:\/[^\s\u0000-\u001f\u007f-\u009f]+)+$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const MODEL_ARG_FORBIDDEN_CHAR_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
+// 逐行剥离 7-bit/8-bit OSC 与 CSI 转义序列，防止未闭合转义跨行吞噬后续内容。
+const ANSI_OSC_RE = /(?:\u001b\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c)/g;
+const ANSI_CSI_RE = /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g;
+
+/**
+ * 校验传给 `--model` 的模型参数：拒绝空串、前导 `-`（防 CLI 选项注入）、
+ * 任意空白以及 C0/DEL/C1 控制字符；兼容 `provider/name` 及自定义单段模型名。
+ */
+export function isValidOpenCodeModelArg(value: string): boolean {
+  return value.length > 0 && !value.startsWith('-') && !MODEL_ARG_FORBIDDEN_CHAR_RE.test(value);
+}
 
 /**
  * 解析 `opencode models` / `mimo models` 的纯文本输出为模型 id 列表。
  * 输出每行一个模型，可带 ` — window 1.05M, compacts at 944K` 这类展示元数据
- * （实测 mimo 1.x）；管道下无 ANSI 颜色，但 TTY 直出时可能带，先剥掉。
- * 容错：只保留符合 provider/name 形态的行，标题/空行/坏行一律跳过（一条坏数据
- * 不影响其余模型）；去重并保持出现顺序。
+ * （实测 mimo 1.x）；管道下无 ANSI 颜色，但 TTY 直出时可能带 CSI/OSC，先剥掉。
+ * 容错：只保留符合 provider/name 且无前导 `-`/控制字符的行，标题/空行/坏行一律跳过
+ * （一条坏数据不影响其余模型）；去重并保持出现顺序。
  */
 export function parseModelList(stdout: string): string[] {
   return [...new Set(stdout
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
     .split(/\r?\n/)
-    .map((line) => line.replace(/\s+—.*$/, '').trim())
-    .filter((line) => MODEL_ID_RE.test(line)))];
+    .map((line) => line
+      .replace(ANSI_OSC_RE, '')
+      .replace(ANSI_CSI_RE, '')
+      .replace(/\s+—.*$/, '')
+      .replace(/^[ \t]+|[ \t]+$/g, ''))
+    .filter((line) => MODEL_ID_RE.test(line) && isValidOpenCodeModelArg(line)))];
 }
 
 /** 判断是否 OpenCode 原生会话 id（`ses_…`）。opencode2 复用同一套 id 规则。 */
@@ -84,18 +105,35 @@ function createOpenCodeOpeningAttemptPrompt(initialPrompt: string): string {
   return `${initialPrompt}\n\n<botmux_opening_attempt>${randomBytes(16).toString('hex')}</botmux_opening_attempt>`;
 }
 
+function tryRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function isExistingDirectory(path: string): boolean {
+  if (!path) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function textMatches(actual: string, expected: string): boolean {
-  if (actual === expected) return true;
   const na = normaliseText(actual);
   const ne = normaliseText(expected);
+  if (na.length === 0 || ne.length === 0) return false;
   if (na === ne) return true;
-  // 宽容前缀匹配：多行内容在 TUI 里可能被嵌入换行提前提交（只提交了第一段），
-  // 或 DB 侧截断。宁可认作已提交，也不误报"未确认"（与旧盲发行为对齐，不回退）。
-  if (na.length > 0 && (ne.startsWith(na) || na.startsWith(ne.slice(0, na.length)))) return true;
+  // 多行内容在 TUI 里可能被嵌入换行提前提交（只提交了前若干完整行）：
+  // 仅允许按完整行边界前缀匹配，阻断并发会话的短消息/单字符误匹配。
+  if (ne.includes('\n') && ne.startsWith(`${na}\n`)) return true;
   // OpenCode 只会在原始输入前加 Directory Context；BotMux 信封本身必须作为
   // 完整、不变的后缀落库。把 user_message 内容视为不透明文本，不解析其中可能
   // 出现的 XML-looking 字符串。
-  return ne.length > 0 && na.endsWith(ne);
+  return na.endsWith(ne);
 }
 
 // -- SQLite helpers (node:sqlite, Node 22+ experimental) -----------------
@@ -162,21 +200,22 @@ function detectNewSubmit(
   dbPath: string,
 ): { found: boolean; cliSessionId?: string; unreadable?: true } {
   const q = kind === 'v2'
-    ? "SELECT session_id AS sid, json_extract(data, '$.text') AS text " +
+    ? "SELECT session_id AS sid, CASE WHEN json_valid(data) THEN json_extract(data, '$.text') END AS text " +
       "FROM session_message WHERE type = 'user' " +
-      "  AND json_extract(data, '$.text') IS NOT NULL " +
       '  AND time_created > ? ' +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.text') END IS NOT NULL " +
       'ORDER BY time_created DESC LIMIT 20'
-    : "SELECT p.session_id AS sid, json_extract(p.data, '$.text') AS text " +
+    : "SELECT p.session_id AS sid, CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.text') END AS text " +
       'FROM part p JOIN message m ON m.id = p.message_id ' +
-      "WHERE json_extract(m.data, '$.role') = 'user' " +
-      "  AND json_extract(p.data, '$.type') = 'text' " +
-      '  AND p.time_created > ? ' +
+      'WHERE p.time_created > ? ' +
+      "  AND CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END = 'user' " +
+      "  AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END = 'text' " +
       'ORDER BY p.time_created DESC LIMIT 20';
   return withDb((db) => {
-    const rows = db.prepare(q).all(baseline) as { sid: string; text?: string }[];
+    const rows = db.prepare(q).all(baseline) as { sid?: string; text?: unknown }[];
     for (const r of rows) {
-      if (r.text && textMatches(r.text, expectedText)) {
+      if (!isOpenCodeSessionId(r.sid)) continue;
+      if (typeof r.text === 'string' && textMatches(r.text, expectedText)) {
         return { found: true, cliSessionId: r.sid };
       }
     }
@@ -194,27 +233,32 @@ export function findOpenCodeOpeningSession(
   workingDir: string,
   botmuxSessionId: string,
 ): string | undefined {
+  if (!botmuxSessionId || !botmuxSessionId.trim()) return undefined;
   const prompt = normaliseText(content);
   const sessionMarker = `<session_id>${botmuxSessionId}</session_id>`;
   if (!prompt.split('\n').includes(sessionMarker) || !OPENCODE_OPENING_ATTEMPT_RE.test(prompt)) return undefined;
+  const resolvedWorkingDir = tryRealpath(workingDir);
   return withDb(db => {
     const rows = db.prepare(`
-      SELECT s.id AS sid, json_extract(p.data, '$.text') AS text
+      SELECT s.id AS sid,
+        CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.text') END AS text
       FROM session s JOIN part p ON p.session_id = s.id
       WHERE s.time_created > ? AND s.parent_id IS NULL AND s.directory IN (?, ?)
         AND p.message_id = (
           SELECT m.id FROM message m WHERE m.session_id = s.id
-            AND json_extract(m.data, '$.role') = 'user' ORDER BY m.id LIMIT 1
+            AND CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END = 'user'
+          ORDER BY m.id LIMIT 1
         )
-        AND json_extract(p.data, '$.type') = 'text'
-    `).all(baseline, workingDir, realpathSync(workingDir)) as { sid: string; text: string }[];
+        AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END = 'text'
+    `).all(baseline, workingDir, resolvedWorkingDir) as { sid?: string; text?: unknown }[];
     const matches = rows.filter(row => {
+      if (!isOpenCodeSessionId(row.sid) || typeof row.text !== 'string') return false;
       const text = normaliseText(row.text);
       return text === prompt || (text.startsWith('[Directory Context: ') && text.endsWith('\n' + prompt));
     });
     // Count distinct sessions, not rows: one opening user message can carry
     // several matching text parts, which must not look like two candidates.
-    const sids = new Set(matches.map(row => row.sid));
+    const sids = new Set(matches.map(row => row.sid!));
     return sids.size === 1 ? [...sids][0] : undefined;
   }) ?? undefined;
 }
@@ -276,22 +320,31 @@ export async function detectOpenCodeSubmit(
   return { submitted: false, recheck };
 }
 
-/** 兜底反查：botmux 每条 prompt 都带 `<session_id>xxx</session_id>` 块，按该文本在
- *  user 行里找最近命中的 OpenCode 会话。用于 cliSessionId 尚未持久化时的 resume
- *  （典型：首条消息经输入队列投递、没走 writeInput 验证就被 suspend/重启）。 */
+/** 兜底反查：botmux 每条 prompt 都带 `<session_id>xxx</session_id>` 块，按该精确标记
+ *  在合法 JSON 的 user 文本字段里找最近命中的 OpenCode 会话。用于 cliSessionId 尚未
+ *  持久化时的 resume（典型：首条消息经输入队列投递、没走 writeInput 验证就被 suspend/重启）。 */
 export function latestOpenCodeSessionForBotmuxSession(botmuxSessionId: string, kind: OpenCodeDbKind = 'v1', dbPath = opencodeDbPath()): string | undefined {
+  if (!botmuxSessionId || !botmuxSessionId.trim()) return undefined;
+  const marker = `<session_id>${botmuxSessionId}</session_id>`;
   const q = kind === 'v2'
-    ? "SELECT session_id AS sid FROM session_message WHERE type = 'user' AND instr(data, ?) > 0 " +
-      'ORDER BY time_created DESC LIMIT 1'
+    ? 'SELECT session_id AS sid FROM session_message ' +
+      "WHERE type = 'user' " +
+      "  AND CASE WHEN json_valid(data) THEN CASE WHEN json_type(data, '$.text') = 'text' " +
+      "      THEN instr(json_extract(data, '$.text'), ?) END END > 0 " +
+      'ORDER BY time_created DESC LIMIT 50'
     : 'SELECT p.session_id AS sid ' +
       'FROM part p JOIN message m ON m.id = p.message_id ' +
-      "WHERE json_extract(m.data, '$.role') = 'user' " +
-      "  AND json_extract(p.data, '$.type') = 'text' " +
-      '  AND instr(p.data, ?) > 0 ' +
-      'ORDER BY p.time_created DESC LIMIT 1';
+      "WHERE CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END = 'user' " +
+      "  AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END = 'text' " +
+      "  AND CASE WHEN json_valid(p.data) THEN CASE WHEN json_type(p.data, '$.text') = 'text' " +
+      "      THEN instr(json_extract(p.data, '$.text'), ?) END END > 0 " +
+      'ORDER BY p.time_created DESC LIMIT 50';
   return withDb((db) => {
-    const row = db.prepare(q).get(botmuxSessionId) as { sid?: string } | undefined;
-    return row?.sid;
+    const rows = db.prepare(q).all(marker) as { sid?: string }[];
+    for (const row of rows) {
+      if (isOpenCodeSessionId(row.sid)) return row.sid;
+    }
+    return undefined;
   }, dbPath) ?? undefined;
 }
 
@@ -319,24 +372,87 @@ export function isOpenCodeInitialPromptComplete(
   kind: OpenCodeDbKind = 'v1',
   dbPath = opencodeDbPath(),
 ): boolean {
-  const table = kind === 'v2' ? 'session_message' : 'message';
-  const role = kind === 'v2' ? "type = 'assistant'" : "json_extract(data, '$.role') = 'assistant'";
-  const completed = kind === 'v2'
-    ? "json_extract(data, '$.time.completed')"
-    : "json_extract(data, '$.time.completed')";
   return withDb((db) => {
+    if (kind === 'v2') {
+      // 候选 completed assistant（坏行/非 assistant 行不参与候选）。以其
+      // time_created=t 为界：t 之后若存在不可解析的 message，说明候选完成之后的
+      // 状态无法确认（即使其后又有有效 user 行也不能证明坏行所属回合已结束），
+      // 继续等待；t 之前的旧坏行属于历史噪声，保留容错。
+      const assistant = db.prepare(
+        "SELECT time_created AS t, rowid AS tRowid, " +
+        "CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+        "FROM session_message WHERE session_id = ? AND type = 'assistant' AND time_created > ? " +
+        'ORDER BY time_created DESC, rowid DESC LIMIT 1',
+      ).get(cliSessionId, baseline) as { t?: number; tRowid?: number; completed?: number | null } | undefined;
+      if (assistant?.t === undefined || assistant.tRowid === undefined
+        || assistant.completed === undefined || assistant.completed === null) return false;
+      // 用 (time_created, rowid) 元组界定候选之后的行，避免同毫秒后插入的坏行漏检。
+      const newerMalformed = db.prepare(
+        'SELECT 1 AS bad FROM session_message ' +
+        'WHERE session_id = ? ' +
+        '  AND (time_created > ? OR (time_created = ? AND rowid > ?)) ' +
+        '  AND json_valid(data) = 0 LIMIT 1',
+      ).get(cliSessionId, assistant.t, assistant.t, assistant.tRowid) as { bad?: number } | undefined;
+      if (newerMalformed?.bad) return false;
+      const topLevelRunning = db.prepare(
+        'SELECT 1 AS busy FROM session_message ' +
+        'WHERE session_id = ? AND (time_created > ? OR time_updated > ?) ' +
+        "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state.status') END = 'running' " +
+        'LIMIT 1',
+      ).get(cliSessionId, baseline, baseline) as { busy?: number } | undefined;
+      if (topLevelRunning?.busy) return false;
+      const nestedRunning = db.prepare(
+        'SELECT 1 AS busy FROM session_message AS m, ' +
+        "json_each(CASE WHEN json_valid(m.data) THEN CASE WHEN json_type(m.data, '$.content') = 'array' " +
+        "THEN json_extract(m.data, '$.content') ELSE json_array() END ELSE json_array() END) AS p " +
+        'WHERE m.session_id = ? AND (m.time_created > ? OR m.time_updated > ?) ' +
+        // 只认 content 里真实的 object part；字符串元素（即使其文本恰好是一段
+        // JSON）是模型输出，不能二次解析成工具状态误判忙。
+        "  AND p.type = 'object' " +
+        "  AND CASE WHEN json_valid(p.value) THEN json_extract(p.value, '$.state.status') END = 'running' " +
+        'LIMIT 1',
+      ).get(cliSessionId, baseline, baseline) as { busy?: number } | undefined;
+      return !nestedRunning?.busy;
+    }
+
+    // 候选 completed assistant 同理：以其 time_created=t 为界，t 之后的
+    // message/part 若有不可解析行，不能跳过它复用旧完成态（后续有效 user 行
+    // 或 CASE 过滤都会掩盖坏行），继续等待；t 之前的旧坏行保留容错。
     const assistant = db.prepare(
-      `SELECT ${completed} AS completed FROM ${table} WHERE session_id = ? AND ${role} AND time_created > ? ORDER BY time_created DESC LIMIT 1`,
-    ).get(cliSessionId, baseline) as { completed?: number | null } | undefined;
-    if (assistant?.completed === undefined || assistant.completed === null) return false;
-    const runningTool = kind === 'v2'
-      ? db.prepare(
-        "SELECT 1 AS busy FROM session_message WHERE session_id = ? AND time_created > ? AND json_extract(data, '$.state.status') = 'running' LIMIT 1",
-      ).get(cliSessionId, baseline)
-      : db.prepare(
-        "SELECT 1 AS busy FROM part WHERE session_id = ? AND time_created > ? AND json_extract(data, '$.type') = 'tool' AND json_extract(data, '$.state.status') = 'running' LIMIT 1",
-      ).get(cliSessionId, baseline);
-    return !(runningTool as { busy?: number } | undefined)?.busy;
+      "SELECT time_created AS t, rowid AS tRowid, " +
+      "CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+      'FROM message ' +
+      'WHERE session_id = ? AND time_created > ? ' +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' " +
+      'ORDER BY time_created DESC, rowid DESC LIMIT 1',
+    ).get(cliSessionId, baseline) as { t?: number; tRowid?: number; completed?: number | null } | undefined;
+    if (assistant?.t === undefined || assistant.tRowid === undefined
+      || assistant.completed === undefined || assistant.completed === null) return false;
+    // 候选之后的 message：语法损坏，或合法 JSON 但缺/空 role（角色不可判定），
+    // 都视为未知状态；元组边界保留同毫秒内先于候选插入的旧行容错。
+    const newerBadMessage = db.prepare(
+      'SELECT 1 AS bad FROM message ' +
+      'WHERE session_id = ? ' +
+      '  AND (time_created > ? OR (time_created = ? AND rowid > ?)) ' +
+      '  AND CASE WHEN json_valid(data) = 0 THEN 1 ' +
+      '           WHEN json_extract(data, \'$.role\') IS NULL THEN 1 ELSE 0 END = 1 LIMIT 1',
+    ).get(cliSessionId, assistant.t, assistant.t, assistant.tRowid) as { bad?: number } | undefined;
+    if (newerBadMessage?.bad) return false;
+    // part 表与 message 不共享 rowid 序列；同毫秒先后无法证明时保守等待，
+    // 故对 t 及更晚的损坏 part 一律视为未知（t 之前的旧坏行仍容错）。
+    const newerBadPart = db.prepare(
+      'SELECT 1 AS bad FROM part ' +
+      'WHERE session_id = ? AND time_created >= ? AND json_valid(data) = 0 LIMIT 1',
+    ).get(cliSessionId, assistant.t) as { bad?: number } | undefined;
+    if (newerBadPart?.bad) return false;
+    const runningTool = db.prepare(
+      'SELECT 1 AS busy FROM part ' +
+      'WHERE session_id = ? AND time_created > ? ' +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.type') END = 'tool' " +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state.status') END = 'running' " +
+      'LIMIT 1',
+    ).get(cliSessionId, baseline) as { busy?: number } | undefined;
+    return !runningTool?.busy;
   }, dbPath) ?? false;
 }
 
@@ -418,12 +534,12 @@ export function isOpenCodeSessionBusy(
       //    status 用 = 'running' 精确匹配：大小写变体（"Running"）或数值（42）不
       //    算运行中（2.0.32 实测线形状恒为小写）；要容忍大小写须显式 lower()。
       const nestedRunningTool = db.prepare(
-        "SELECT 1 AS busy FROM session_message AS m, " +
-        "json_each(CASE WHEN json_valid(m.data) AND json_type(m.data, '$.content') = 'array' " +
-        "THEN json_extract(m.data, '$.content') ELSE json_array() END) AS p " +
-        "WHERE m.session_id = ? AND m.time_updated > ? " +
+        'SELECT 1 AS busy FROM session_message AS m, ' +
+        "json_each(CASE WHEN json_valid(m.data) THEN CASE WHEN json_type(m.data, '$.content') = 'array' " +
+        "THEN json_extract(m.data, '$.content') ELSE json_array() END ELSE json_array() END) AS p " +
+        'WHERE m.session_id = ? AND m.time_updated > ? ' +
         "  AND CASE WHEN json_valid(p.value) THEN json_extract(p.value, '$.state.status') END = 'running' " +
-        "LIMIT 1"
+        'LIMIT 1'
       ).get(cliSessionId, turnCutoff) as { busy?: number } | undefined;
 
       // 顶层 running 兜底：json_extract 必须包在顺序无关的 CASE 里（不能写
@@ -492,24 +608,24 @@ export function isOpenCodeSessionBusy(
   }
 
   return withDb((db) => {
-    // 1. 检查是否存在时效内处于 running 状态的 tool part
+    // 1. 检查是否存在时效内处于 running 状态的 tool part（CASE WHEN json_valid 隔离单行坏 JSON）
     const runningTool = db.prepare(
-      "SELECT 1 AS busy FROM part " +
-      "WHERE session_id = ? AND time_created > ? " +
-      "  AND json_extract(data, '$.type') = 'tool' " +
-      "  AND json_extract(data, '$.state.status') = 'running' " +
-      "LIMIT 1"
+      'SELECT 1 AS busy FROM part ' +
+      'WHERE session_id = ? AND time_created > ? ' +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.type') END = 'tool' " +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state.status') END = 'running' " +
+      'LIMIT 1'
     ).get(cliSessionId, freshBaseline) as { busy?: number } | undefined;
     if (runningTool?.busy) return true;
 
     // 2. 检查最新 assistant message 是否处于时效内的未完成态（无 completed 时间戳）
     const lastMsg = db.prepare(
-      "SELECT json_extract(data, '$.time.completed') AS completed " +
-      "FROM message " +
-      "WHERE session_id = ? AND time_created > ? " +
-      "  AND json_extract(data, '$.role') = 'assistant' " +
-      "ORDER BY time_created DESC LIMIT 1"
-    ).get(cliSessionId, freshBaseline) as { completed?: number } | undefined;
+      "SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.time.completed') END AS completed " +
+      'FROM message ' +
+      'WHERE session_id = ? AND time_created > ? ' +
+      "  AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' " +
+      'ORDER BY time_created DESC LIMIT 1'
+    ).get(cliSessionId, freshBaseline) as { completed?: number | null } | undefined;
 
     if (!lastMsg) return false;
     if (lastMsg.completed === undefined || lastMsg.completed === null) return true;
@@ -522,25 +638,51 @@ export function isOpenCodeSessionBusy(
  *  同一库文件，kind 区分表空间。 */
 export function listOpenCodeResumableSessions(opts: { limit: number; exclude?: ReadonlySet<string> }, kind: OpenCodeDbKind = 'v1', dbPath = opencodeDbPath()): ResumableSession[] {
   const { limit, exclude } = opts;
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const targetLimit = Math.floor(limit);
+  if (targetLimit <= 0) return [];
   const table = kind === 'v2' ? 'session_v2' : 'session';
-  const rows = withDb((db) => db.prepare(
-    `SELECT id, directory, title, time_updated AS timeUpdated FROM ${table} ` +
-    'WHERE parent_id IS NULL AND time_archived IS NULL ' +
-    'ORDER BY time_updated DESC LIMIT ?',
-  ).all(limit + (exclude?.size ?? 0)) as { id: string; directory: string; title?: string; timeUpdated: number }[], dbPath) ?? [];
-  const out: ResumableSession[] = [];
-  for (const r of rows) {
-    if (out.length >= limit) break;
-    if (exclude?.has(r.id)) continue;
-    if (!r.directory || !existsSync(r.directory)) continue;
-    out.push({
-      cliSessionId: r.id,
-      cwd: r.directory,
-      title: (r.title ?? '').trim(),
-      lastActivityAt: r.timeUpdated,
-    });
-  }
-  return out;
+  const excludeCount = exclude?.size ?? 0;
+  // 单页拉取上限（控制内存）；总扫描预算必须完整覆盖 exclude 集合——这些行只做
+  // Set 查找、不触发 stat。若预算小于 exclude 数量，大量较新的已接管会话会耗尽
+  // 游标，让 /adopt 漏掉排在后面的外部会话（旧实现一次取 limit + exclude.size）。
+  // 另留非法 id / 已删除目录行的余量，避免顶部坏行再次饿死 limit。
+  const pageSize = Math.min(Math.max(targetLimit + excludeCount, 32), 200);
+  const maxScanRows = targetLimit + excludeCount + Math.max(targetLimit * 20, 1000);
+  return withDb((db) => {
+    const stmt = db.prepare(
+      `SELECT id, directory, title, time_updated AS timeUpdated FROM ${table} ` +
+      'WHERE parent_id IS NULL AND time_archived IS NULL ' +
+      'ORDER BY time_updated DESC, id ASC LIMIT ? OFFSET ?',
+    );
+    const out: ResumableSession[] = [];
+    let offset = 0;
+    while (out.length < targetLimit && offset < maxScanRows) {
+      const fetchCount = Math.min(pageSize, maxScanRows - offset);
+      const rows = stmt.all(fetchCount, offset) as {
+        id?: string;
+        directory?: string;
+        title?: string;
+        timeUpdated?: number;
+      }[];
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        if (out.length >= targetLimit) break;
+        if (!isOpenCodeSessionId(r.id)) continue;
+        if (exclude?.has(r.id)) continue;
+        if (typeof r.directory !== 'string' || !isExistingDirectory(r.directory)) continue;
+        out.push({
+          cliSessionId: r.id,
+          cwd: r.directory,
+          title: typeof r.title === 'string' ? r.title.trim() : '',
+          lastActivityAt: typeof r.timeUpdated === 'number' && Number.isFinite(r.timeUpdated) ? r.timeUpdated : 0,
+        });
+      }
+      if (rows.length < fetchCount) break;
+      offset += rows.length;
+    }
+    return out;
+  }, dbPath) ?? [];
 }
 
 // -------------------------------------------------------------------------
@@ -619,13 +761,37 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
   let cachedBin: string | undefined;
   let launchNotice: CliLaunchNotice | undefined;
   let launchResolution: CliLaunchResolution | undefined;
-  // 已等过输入框的终端句柄。每次 spawn 都是新的 backend 句柄，所以只有启动
-  // 后的第一次写入会等；之后输入框被弹窗遮住也照常打字。
-  const composerChecked = new WeakSet<PtyHandle>();
+  // 已等过或正在等待输入框的终端句柄：每次 spawn 都是新的 backend 句柄，所以只有
+  // 启动后的第一次写入会等；并发调用复用同一在途 Promise 直到输入框就绪或超时；
+  // 若因 isCurrent() 提前中止则清掉记录，避免后续写操作跳过等待向空白 TUI 盲写。
+  const composerChecked = new WeakMap<PtyHandle, Promise<'ready' | 'cancelled'>>();
   async function waitForFirstComposer(pty: PtyHandle, isCurrent?: () => boolean): Promise<void> {
-    if (composerChecked.has(pty)) return;
-    composerChecked.add(pty);
-    await waitForOpenCodeComposer(pty, isCurrent);
+    while (true) {
+      if (isCurrent && !isCurrent()) return;
+      const existing = composerChecked.get(pty);
+      if (existing) {
+        const outcome = await existing;
+        if (outcome === 'ready') return;
+        continue;
+      }
+      const pending = waitForOpenCodeComposer(pty, isCurrent).then(
+        (outcome) => {
+          if (outcome === 'cancelled' && composerChecked.get(pty) === pending) {
+            composerChecked.delete(pty);
+          }
+          return outcome;
+        },
+        (err) => {
+          if (composerChecked.get(pty) === pending) {
+            composerChecked.delete(pty);
+          }
+          throw err;
+        },
+      );
+      composerChecked.set(pty, pending);
+      const outcome = await pending;
+      if (outcome === 'ready' || (isCurrent && !isCurrent())) return;
+    }
   }
 
   return {
@@ -667,16 +833,25 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
           launchNotice = { kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion, minVersion };
         }
       }
-      if (model && model.trim()) {
-        args.push('--model', model.trim());
+      if (model !== undefined) {
+        if (CONTROL_CHAR_RE.test(model)) {
+          throw new RangeError(`Invalid OpenCode model argument: ${JSON.stringify(model)}`);
+        }
+        const trimmedModel = model.trim();
+        if (trimmedModel) {
+          if (!isValidOpenCodeModelArg(trimmedModel)) {
+            throw new RangeError(`Invalid OpenCode model argument: ${JSON.stringify(trimmedModel)}`);
+          }
+          args.push('--model', trimmedModel);
+        }
       }
       // Resume：优先用持久化的 cliSessionId，否则按 botmux session id 文本反查。
-      // 找不到就退化为全新会话（与旧行为一致）——绝不带无效 id 启动，
+      // 找不到或 DB 返回非法 id 就退化为全新会话（与旧行为一致）——绝不带无效 id 启动，
       // `opencode -s <不存在的id>` 会立即 exit 1 → daemon 自动重启 crash-loop。
       const openCodeSessionId = resume
         ? (isOpenCodeSessionId(resumeSessionId) ? resumeSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v1', runtime.dbPath()))
         : undefined;
-      if (openCodeSessionId) {
+      if (openCodeSessionId && isOpenCodeSessionId(openCodeSessionId)) {
         args.push('--session', openCodeSessionId);
       }
       // Use --prompt for the initial prompt.  OpenCode's Bubble Tea TUI
@@ -724,7 +899,7 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
     buildResumeCommand({ sessionId, cliSessionId }) {
       const sid = isOpenCodeSessionId(cliSessionId) ? cliSessionId : latestOpenCodeSessionForBotmuxSession(sessionId, 'v1', runtime.dbPath());
-      if (!sid) return null;
+      if (!sid || !isOpenCodeSessionId(sid)) return null;
       return `${runtime.defaultBin} -s ${sid}`;
     },
 
@@ -825,8 +1000,11 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
     // 只有调用方声明 isolatedEnv（为另行启动的 core 探测，如企微托管 core）
     // 时才改用传入的 env。
     async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
-      const env = options?.isolatedEnv ? options.env : undefined;
-      return detectModelsViaExec(this.resolvedBin, runtime.modelListArgs, parseModelList, env);
+      if (options?.isolatedEnv) {
+        if (!options.env) return null;
+        return detectModelsViaExec(this.resolvedBin, runtime.modelListArgs, parseModelList, { ...options.env });
+      }
+      return detectModelsViaExec(this.resolvedBin, runtime.modelListArgs, parseModelList, undefined);
     },
     // OpenCode model 通常 provider/name 形式（anthropic/claude-sonnet-4、openai/gpt-5），
     // 自由度高，候选只做引导，setup 时选 Other 自定义最常见。

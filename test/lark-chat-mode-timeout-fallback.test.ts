@@ -51,6 +51,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getAllBots: vi.fn(() => (botState ? [botState] : [])),
   getBotOpenId: vi.fn(() => botState?.botOpenId),
   getOwnerOpenId: vi.fn(() => botState?.resolvedAllowedUsers?.[0]),
+  getStrictOwnerOpenId: vi.fn(() => undefined),
   getConfiguredOwnerOpenId: vi.fn(() => botState?.resolvedAllowedUsers?.[0]),
   getDashboardAdminOpenIds: vi.fn(() => botState?.resolvedAllowedUsers ?? []),
   findOncallChat: vi.fn(() => undefined),

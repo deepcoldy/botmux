@@ -289,8 +289,9 @@ export function createAgent(page: Page): PlaywrightAgent {
 // but bound both the queue wait and each load so one stalled page cannot hold
 // every lane until its 30-minute case timeout. The execution bound must exceed
 // loadMessenger's own worst case (generous cold wait + in-context reload +
-// classification, ~120s) so a real classified result wins over the queue
-// backstop; the wait bound stays above one full execution.
+// final hydration wait + bounded classification/diagnosis, ~155s) so a real
+// classified result wins over the queue backstop; the wait bound stays above
+// one full execution.
 const messengerLoadQueue = new BoundedSerialQueue(200_000, 160_000);
 
 /**
@@ -482,10 +483,12 @@ export async function navigateToMessenger(page: Page, url = getMessengerUrl()): 
 // First cold boot gets a deliberately generous window: the tenant account
 // accumulates thousands of unread topics and the first sync is the expensive
 // one. The second attempt reloads inside the SAME context so its IndexedDB
-// cache is retained. Worst case (two bounded navigations + classification) is
-// ~120s, under the queue's 160s execution bound above.
+// cache is retained. Worst case (two bounded navigations + final hydration wait
+// + classification and diagnosis) is ~155s, under the queue's 160s execution
+// bound above.
 const MESSENGER_FIRST_LOAD_WAIT_MS = 45_000;
 const MESSENGER_RELOAD_WAIT_MS = 30_000;
+const MESSENGER_FINAL_HYDRATION_WAIT_MS = 30_000;
 const MESSENGER_GOTO_TIMEOUT_MS = 15_000;
 const MESSENGER_RELOAD_TIMEOUT_MS = 15_000;
 const MESSENGER_CLASSIFY_TIMEOUT_MS = 5_000;
@@ -650,11 +653,22 @@ async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Pro
   }
   if ((await waitForMessengerShell(page, url, signal, MESSENGER_RELOAD_WAIT_MS)) === 'ready') return;
 
+  // Final wait in the same document: CI recordings show the sidebar still
+  // hydrating at this point. Let a slow live renderer finish without another
+  // navigation resetting it; keep this bounded so the queue can still retry.
+  if ((await waitForMessengerShell(page, url, signal, MESSENGER_FINAL_HYDRATION_WAIT_MS)) === 'ready') return;
+
   // Terminal classification: destroy/rebuild ONLY for a dead page, a login
   // redirect, or a confirmed hard white screen. A skeleton/loading state means
   // the account is still syncing — keep the warm context for the next case.
   const classification = await classifyStuckMessenger(page);
-  const title = await page.title().catch(() => '(page closed)');
+  // Diagnostics must not consume the queue's final headroom: an unbounded title
+  // read can turn a classified slow-loading result into a context-closing queue
+  // timeout. Preserve the old error fallback while bounding the protocol call.
+  const title = await settleWithin(
+    () => page.title().catch(() => '(page closed)'),
+    MESSENGER_CLASSIFY_TIMEOUT_MS,
+  ) ?? '(title unavailable)';
   const finalUrl = page.url?.() ?? '(unknown)';
   const diagnosis = `URL: ${finalUrl}, title: ${title}`;
   if (classification.closed || page.isClosed?.()) {
@@ -2025,9 +2039,18 @@ export async function openTopicFromList(deps: TopicListDeps, budgetMs: number): 
       reloaded = true;
       await deps.reload();
       lastScroll = Number.NEGATIVE_INFINITY;
-      // navigateToMessenger has its own recovery budget. If that consumed the
-      // list's whole allotment, do not poll, scroll or sleep once more.
-      if (deps.now() >= deadline) return false;
+      // navigateToMessenger has its own recovery budget and may finish after
+      // this list's deadline. Give that completed reload one final read/click:
+      // otherwise its cost is pure downside and the outer filter gets no time.
+      // This does not re-arm a polling loop or add another reload.
+      if (deps.now() >= deadline) {
+        const texts = await deps.tagTexts();
+        const entry = pickTopicEntry(texts, deps.viewport);
+        if (!entry) return topicRootInMain(await deps.headers(), texts, deps.viewport);
+        await deps.click(entry);
+        await deps.sleep(1_500);
+        return topicOpenInMain(await deps.headers(), await deps.tagTexts(), deps.viewport);
+      }
     }
     const texts = await deps.tagTexts();
     const entry = pickTopicEntry(texts, deps.viewport);
@@ -2222,7 +2245,8 @@ export async function openThreadForMessage(
   // the shared deadline; subtract it instead of handing the list a fresh full
   // static budget that would stack on top and overrun the total.
   const listBudget = Math.max(0, staticListBudget - (Date.now() - readinessStarted));
-  if (!(page && (await openTopicFromList(topicListDeps(page, tag), listBudget)))) {
+  const openedFromList = page ? await openTopicFromList(topicListDeps(page, tag), listBudget) : false;
+  if (!openedFromList) {
     const remainingMs = Math.max(deadline - Date.now(), 0);
     if (page && remainingMs === 0) {
       throw new Error(`openThreadForMessage: couldn't find topic entry containing "${tag}" within ${timeoutMs}ms`);
@@ -2238,13 +2262,23 @@ export async function openThreadForMessage(
   // to "主内容区正在显示的测试话题".
   const confirmationMs = Math.min(35_000, Math.max(deadline - Date.now(), 0));
   if (confirmationMs === 0) {
-    throw new Error(`openThreadForMessage: topic "${tag}" did not finish opening within ${timeoutMs}ms`);
+    // A late reload may have consumed the outer deadline too. The list path's
+    // exact DOM checks already proved this topic open, so do not convert that
+    // success into a zero-time AI timeout. Without that proof, preserve the
+    // original failure instead of accepting an unopened page.
+    if (!openedFromList) {
+      throw new Error(`openThreadForMessage: topic "${tag}" did not finish opening within ${timeoutMs}ms`);
+    }
+    // The shared budget is exhausted; do not start a fresh unbounded AI scroll
+    // after accepting the DOM-confirmed open either.
+    return;
+  } else {
+    await agent.aiWaitFor(
+      `页面右侧主内容区（宽版，占据页面大部分空间，不是那一条窄的侧栏）已经打开包含"${tag}"的测试话题；` +
+        '区域内可见该测试消息，以及下方的机器人相关内容（普通文本气泡、"项目仓库管理"卡、"直接开启会话"按钮或流式卡片之一）',
+      { timeoutMs: confirmationMs, checkIntervalMs: 3_000 },
+    );
   }
-  await agent.aiWaitFor(
-    `页面右侧主内容区（宽版，占据页面大部分空间，不是那一条窄的侧栏）已经打开包含"${tag}"的测试话题；` +
-      '区域内可见该测试消息，以及下方的机器人相关内容（普通文本气泡、"项目仓库管理"卡、"直接开启会话"按钮或流式卡片之一）',
-    { timeoutMs: confirmationMs, checkIntervalMs: 3_000 },
-  );
 
   await scrollThreadToBottom(agent);
 }
@@ -2912,13 +2946,17 @@ export interface CommandReplyDeps {
  * quick reload already has enough time in the main loop, and a failed reload
  * keeps the original deadline and one final nudge/read. CI saw a mode restore
  * fail while the bot had answered within a second because the view had stopped
- * rendering new messages — the answers were all there after a reload.
+ * rendering new messages — the answers were all there after a reload. The
+ * default matcher is replyAfterCommand; exact-id waits can inject a matcher
+ * without forking the reopen, hydration and closed-page protections.
  */
 export async function awaitCommandReply(
   deps: CommandReplyDeps,
   command: string,
   pattern: RegExp,
   timeoutMs: number,
+  matchReply: (text: string) => RegExpMatchArray | null =
+    (text) => replyAfterCommand(text, command, pattern),
 ): Promise<RegExpMatchArray | null> {
   const started = deps.now();
   const deadline = started + timeoutMs;
@@ -2926,7 +2964,7 @@ export async function awaitCommandReply(
   let reopened = false;
   let reopenCompletedAt: number | null = null;
   while (deps.now() < deadline) {
-    const match = replyAfterCommand(await deps.read(), command, pattern);
+    const match = matchReply(await deps.read());
     if (match) return match;
     if (deps.reopen && !reopened && deps.now() - started > timeoutMs / 2) {
       reopened = true;
@@ -2971,7 +3009,7 @@ export async function awaitCommandReply(
     await deps.nudge();
     const text = await deps.read();
     assertPageOpen();
-    return replyAfterCommand(text, command, pattern);
+    return matchReply(text);
   }
   // Reopening only mounts the chat shell; the conversation may hydrate a few
   // seconds later. Keep polling for a short, separate grace period instead of
@@ -2986,7 +3024,7 @@ export async function awaitCommandReply(
     // Check before parsing and before either return path: a matching reply read
     // from a page that just closed is stale evidence, not a successful answer.
     assertPageOpen();
-    const match = replyAfterCommand(text, command, pattern);
+    const match = matchReply(text);
     if (match) return match;
     if (deps.now() >= graceDeadline) return null;
     await deps.sleep(2_000);

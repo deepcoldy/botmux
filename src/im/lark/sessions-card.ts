@@ -44,6 +44,212 @@ export const SESSIONS_ACTION_LOCATE = 'dash_sessions_locate' as const;
 export const SESSIONS_ACTION_RESUME = 'dash_sessions_resume' as const;
 
 const MAX_PAGE_SIZE = 100;
+const MAX_PARSED_INT = 1_000_000;
+const MAX_NOTICE_TEXT_LEN = 240;
+const MAX_ERROR_REASON_LEN = 160;
+const MAX_CARD_URL_LEN = 2048;
+const MAX_SESSION_ID_LEN = 256;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]+/g;
+const UNSAFE_SESSION_ID_CHARS_RE = /[\u0000-\u001f\u007f/\\?#]/;
+const STRICT_DIGITS_RE = /^\d+$/;
+
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function ownString(record: Record<string, unknown>, key: string): string | undefined {
+  if (!hasOwn(record, key)) return undefined;
+  const v = record[key];
+  return typeof v === 'string' ? v : undefined;
+}
+
+function isValidPort(port: unknown): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isSafeSessionId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  if (raw.length === 0 || raw.length > MAX_SESSION_ID_LEN) return false;
+  if (raw.trim() !== raw) return false;
+  if (raw === '.' || raw === '..') return false;
+  if (UNSAFE_SESSION_ID_CHARS_RE.test(raw)) return false;
+  return true;
+}
+
+function parseStrictPositiveInt(raw: unknown, max = MAX_PARSED_INT): number | undefined {
+  if (typeof raw !== 'string' || !STRICT_DIGITS_RE.test(raw)) return undefined;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) return undefined;
+  return Math.min(n, max);
+}
+
+function sanitizeHttpUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length === 0 || raw.length > MAX_CARD_URL_LEN) return null;
+  if (CONTROL_CHAR_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /\s/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (!parsed.hostname) return null;
+  // Reject userinfo phishing (https://trusted@evil.example) and backslash
+  // authority confusion before handing the raw URL to Feishu's parser.
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  if (trimmed.includes('\\')) return null;
+  if (parsed.href.length > MAX_CARD_URL_LEN) return null;
+  return parsed.href;
+}
+
+function extractNoticeRawText(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? String(raw) : 'unknown';
+  if (typeof raw === 'boolean') return String(raw);
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.message === 'string' && rec.message.trim().length > 0) return rec.message;
+    if (typeof rec.error === 'string' && rec.error.trim().length > 0) return rec.error;
+    if (typeof rec.detail === 'string' && rec.detail.trim().length > 0) return rec.detail;
+  }
+  return 'unknown';
+}
+
+/**
+ * Escape user-controlled text in lark_md fields. The shared escaper blocks
+ * tags and emphasis; also neutralize `[`/`]` so `[label](url)` cannot become a
+ * clickable Markdown link in session titles, paths, statuses, and IDs.
+ */
+function escapeSessionMarkdown(text: string): string {
+  return escapeLarkMd(text).replace(/([[\]])/g, '\\$1');
+}
+
+/**
+ * Sanitize untrusted/upstream text before interpolating into a `markdown` card
+ * banner: avoids `[object Object]`, collapses control chars/newlines, bounds
+ * length, escapes Lark HTML/markdown controls, and neutralizes `[label](url)`
+ * link syntax.
+ */
+function sanitizeCardNoticeText(raw: unknown, maxLen = MAX_NOTICE_TEXT_LEN): string {
+  const collapsed = extractNoticeRawText(raw)
+    .replace(CONTROL_CHAR_GLOBAL_RE, ' ')
+    .trim();
+  const base = collapsed.length > 0 ? collapsed : 'unknown';
+  const limit = Number.isFinite(maxLen) && maxLen >= 1 ? Math.floor(maxLen) : MAX_NOTICE_TEXT_LEN;
+  const chars = Array.from(base);
+  const truncated = chars.length > limit
+    ? `${chars.slice(0, Math.max(1, limit - 1)).join('')}…`
+    : base;
+  return escapeSessionMarkdown(truncated);
+}
+
+function normalizeReasonText(raw: string): string {
+  const collapsed = raw.replace(CONTROL_CHAR_GLOBAL_RE, ' ').trim();
+  if (collapsed.length === 0) return '';
+  return collapsed.length > MAX_ERROR_REASON_LEN
+    ? `${collapsed.slice(0, MAX_ERROR_REASON_LEN - 1)}…`
+    : collapsed;
+}
+
+function formatErrorReason(e: unknown): string {
+  if (e instanceof Error) {
+    const msg = normalizeReasonText(e.message);
+    return msg || 'unknown_error';
+  }
+  if (typeof e === 'string') {
+    const msg = normalizeReasonText(e);
+    return msg || 'unknown_error';
+  }
+  if (typeof e === 'number' && Number.isFinite(e)) {
+    return String(e);
+  }
+  if (e && typeof e === 'object') {
+    const rec = e as Record<string, unknown>;
+    if (typeof rec.message === 'string') {
+      const msg = normalizeReasonText(rec.message);
+      if (msg) return msg;
+    }
+    if (typeof rec.error === 'string') {
+      const msg = normalizeReasonText(rec.error);
+      if (msg) return msg;
+    }
+  }
+  return 'unknown_error';
+}
+
+function extractHttpErrorReason(body: unknown, status: number): string {
+  const fallback = `http_${Number.isFinite(status) ? status : 'unknown'}`;
+  if (!isPlainRecord(body) || !hasOwn(body, 'error')) return fallback;
+  const err = body.error;
+  if (typeof err === 'string') {
+    const msg = normalizeReasonText(err);
+    return msg || fallback;
+  }
+  if (typeof err === 'number' && Number.isFinite(err)) {
+    return String(err);
+  }
+  return fallback;
+}
+
+/**
+ * Filter malformed elements from an upstream sessions array and normalize
+ * display/routing fields so downstream pure composers cannot throw TypeError
+ * on unexpected runtime shapes.
+ */
+function sanitizeSessionRows(rows: unknown): SessionRow[] {
+  if (!Array.isArray(rows)) return [];
+  const out: SessionRow[] = [];
+  for (const item of rows) {
+    if (!isPlainRecord(item)) continue;
+    const sessionId = ownString(item, 'sessionId');
+    if (!isSafeSessionId(sessionId)) continue;
+    const rawLastMessageAt = hasOwn(item, 'lastMessageAt') ? item.lastMessageAt : undefined;
+    const lastMessageAt =
+      typeof rawLastMessageAt === 'number' && Number.isFinite(rawLastMessageAt)
+        ? rawLastMessageAt
+        : 0;
+    const rawClosedAt = hasOwn(item, 'closedAt') ? item.closedAt : undefined;
+    const closedAt =
+      typeof rawClosedAt === 'number' && Number.isFinite(rawClosedAt)
+        ? rawClosedAt
+        : undefined;
+    const rawWebPort = hasOwn(item, 'webPort') ? item.webPort : undefined;
+    const webPort = isValidPort(rawWebPort) ? rawWebPort : null;
+    const rawProxyPort = hasOwn(item, 'proxyPort') ? item.proxyPort : undefined;
+    const proxyPort = isValidPort(rawProxyPort) ? rawProxyPort : undefined;
+    const rawScope = hasOwn(item, 'scope') ? item.scope : undefined;
+    const scope = rawScope === 'thread' || rawScope === 'chat' ? rawScope : undefined;
+    out.push({
+      ...(item as unknown as SessionRow),
+      sessionId,
+      title: ownString(item, 'title'),
+      workingDir: ownString(item, 'workingDir'),
+      chatId: ownString(item, 'chatId') ?? '',
+      status: (ownString(item, 'status') ?? 'unknown') as SessionRow['status'],
+      cliId: (ownString(item, 'cliId') ?? 'unknown') as SessionRow['cliId'],
+      cliInstanceSource: ownString(item, 'cliInstanceSource'),
+      cliInstanceId: ownString(item, 'cliInstanceId'),
+      lastMessageAt,
+      closedAt,
+      webPort,
+      proxyPort,
+      feishuChatLink: ownString(item, 'feishuChatLink') ?? '',
+      scope,
+    });
+  }
+  return out;
+}
 
 /** Mapping from `StatusDot.tone` to a stable colour-emoji prefix. Pure. */
 function toneIcon(tone: string): string {
@@ -61,7 +267,7 @@ function displayStatusLabel(status: string, locale: Locale): string {
 }
 
 function clampPageSize(pageSize: number | undefined): number {
-  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize <= 0) return DASH_PAGE_SIZE;
+  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize < 1) return DASH_PAGE_SIZE;
   return Math.min(Math.floor(pageSize), MAX_PAGE_SIZE);
 }
 
@@ -90,7 +296,8 @@ export function buildSessionsCard(
   nowMs: number,
 ): string {
   const effectivePageSize = clampPageSize(opts.pageSize);
-  const sorted = sortByStatus(composeEntries(rows, nowMs));
+  const safeRows = sanitizeSessionRows(rows);
+  const sorted = sortByStatus(composeEntries(safeRows, nowMs));
   const { items, meta } = paginate(sorted, opts.page, effectivePageSize);
 
   // Plumb origin + page_size + scope into every button.value so refresh/
@@ -273,8 +480,8 @@ function renderRow(entry: SessionRowDto, _locale: Locale): unknown {
     text: {
       tag: 'lark_md',
       content:
-        `${icon} **${escapeLarkMd(entry.primary)}**` +
-        (entry.secondary ? `\n<font color="grey">${escapeLarkMd(entry.secondary)}</font>` : ''),
+        `${icon} **${escapeSessionMarkdown(entry.primary)}**` +
+        (entry.secondary ? `\n<font color="grey">${escapeSessionMarkdown(entry.secondary)}</font>` : ''),
     },
   };
 }
@@ -319,8 +526,8 @@ export function buildSessionsDetailCard(
     text: {
       tag: 'lark_md',
       content:
-        `${icon} **${escapeLarkMd(detail.title)}**` +
-        `\n\`${escapeLarkMd(detail.sessionId)}\``,
+        `${icon} **${escapeSessionMarkdown(detail.title)}**` +
+        `\n\`${escapeSessionMarkdown(detail.sessionId)}\``,
     },
   });
 
@@ -331,14 +538,14 @@ export function buildSessionsDetailCard(
   infoLines.push(
     t(
       'card.dashboard.sessions.detail.status_label',
-      { status: escapeLarkMd(displayStatusLabel(detail.status, opts.locale)) },
+      { status: escapeSessionMarkdown(displayStatusLabel(detail.status, opts.locale)) },
       opts.locale,
     ),
   );
   infoLines.push(
     t(
       'card.dashboard.sessions.detail.cli_label',
-      { cli: escapeLarkMd(detail.cliId) },
+      { cli: escapeSessionMarkdown(detail.cliId) },
       opts.locale,
     ),
   );
@@ -346,7 +553,7 @@ export function buildSessionsDetailCard(
     infoLines.push(
       t(
         'card.dashboard.sessions.detail.workingdir_label',
-        { dir: escapeLarkMd(detail.workingDir) },
+        { dir: escapeSessionMarkdown(detail.workingDir) },
         opts.locale,
       ),
     );
@@ -354,7 +561,7 @@ export function buildSessionsDetailCard(
   infoLines.push(
     t(
       'card.dashboard.sessions.detail.chat_label',
-      { chat: escapeLarkMd(detail.chatId) },
+      { chat: escapeSessionMarkdown(detail.chatId) },
       opts.locale,
     ),
   );
@@ -386,8 +593,13 @@ export function buildSessionsDetailCard(
   const backNav: Record<string, string> = {};
   const effectivePageSize = clampPageSize(opts.pageSize);
   if (opts.origin === 'overview') backNav.origin = 'overview';
-  if (typeof opts.sourcePage === 'number' && Number.isFinite(opts.sourcePage) && opts.sourcePage >= 1) {
-    backNav.page = String(Math.floor(opts.sourcePage));
+  if (
+    typeof opts.sourcePage === 'number'
+    && Number.isFinite(opts.sourcePage)
+    && opts.sourcePage >= 1
+    && opts.sourcePage <= Number.MAX_SAFE_INTEGER
+  ) {
+    backNav.page = String(Math.min(Math.floor(opts.sourcePage), MAX_PARSED_INT));
   }
   if (effectivePageSize !== DASH_PAGE_SIZE) backNav.page_size = String(effectivePageSize);
   if (opts.scope === 'global') backNav.dashboard_scope = 'global';
@@ -397,27 +609,26 @@ export function buildSessionsDetailCard(
   // 1) Locate button. The matrix says it's always enabled; we still gate
   //    on matrix to stay matrix-driven.
   const locateEnabled = detail.actions.locate.enabled === true;
+  const safeFeishuChatLink = sanitizeHttpUrl(opts.feishuChatLink);
+  const chatLocateLinkUnavailable =
+    detail.actions.locateMode === 'openChat' && safeFeishuChatLink === null;
   const locateButton: Record<string, unknown> = {
     tag: 'button',
     text: { tag: 'plain_text', content: t('card.dashboard.sessions.btn.locate', undefined, opts.locale) },
     type: 'default',
   };
-  if (locateEnabled) {
-    if (
-      detail.actions.locateMode === 'openChat'
-      && typeof opts.feishuChatLink === 'string'
-      && opts.feishuChatLink.length > 0
-    ) {
+  if (locateEnabled && !chatLocateLinkUnavailable) {
+    if (detail.actions.locateMode === 'openChat' && safeFeishuChatLink !== null) {
       // chat-scope: jump straight into the group via multi_url. No callback.
       locateButton.multi_url = {
-        url: opts.feishuChatLink,
-        pc_url: opts.feishuChatLink,
-        android_url: opts.feishuChatLink,
-        ios_url: opts.feishuChatLink,
+        url: safeFeishuChatLink,
+        pc_url: safeFeishuChatLink,
+        android_url: safeFeishuChatLink,
+        ios_url: safeFeishuChatLink,
       };
     } else {
-      // thread-scope (default) OR chat-scope missing the link: POST to
-      // Route B locate which sends a @mention into the original topic.
+      // thread-scope: POST to Route B locate which sends a @mention into the
+      // original topic. Chat-scope without a valid direct link is disabled below.
       locateButton.value = {
         action: SESSIONS_ACTION_LOCATE,
         invoker_open_id: opts.invokerOpenId,
@@ -427,14 +638,18 @@ export function buildSessionsDetailCard(
     }
   } else {
     locateButton.disabled = true;
+    if (chatLocateLinkUnavailable) {
+      reasonNotes.push({ key: 'card.dashboard.sessions.locate.disabled.invalid_link' });
+    }
   }
 
   // 2) Open Terminal button. multi_url-based — no callback.
-  //    Disabled when actions.openTerminal.enabled === false OR no terminalUrl.
+  //    Disabled when actions.openTerminal.enabled === false OR terminalUrl is
+  //    missing/invalid.
+  const safeTerminalUrl = sanitizeHttpUrl(opts.terminalUrl);
   const terminalEnabled =
     detail.actions.openTerminal.enabled === true
-    && typeof opts.terminalUrl === 'string'
-    && opts.terminalUrl.length > 0;
+    && safeTerminalUrl !== null;
   const terminalButton: Record<string, unknown> = {
     tag: 'button',
     text: { tag: 'plain_text', content: t('card.dashboard.sessions.btn.terminal', undefined, opts.locale) },
@@ -442,7 +657,7 @@ export function buildSessionsDetailCard(
   };
   if (terminalEnabled) {
     // Wrap with the project's terminal multi-url policy (PC sidebar vs direct).
-    terminalButton.multi_url = terminalMultiUrl(opts.terminalUrl as string);
+    terminalButton.multi_url = terminalMultiUrl(safeTerminalUrl);
   } else {
     terminalButton.disabled = true;
     const reasonKey = mapTerminalDisabledReason(detail.actions.openTerminal.reasonKey);
@@ -589,11 +804,13 @@ function mapResumeDisabledReason(reasonKey: string | undefined): string | undefi
  *  interface it looks like any local service, and a bot that hides local
  *  addresses would have the whole card rejected; it is left out there. */
 export function buildSessionTerminalUrl(row: SessionRow, larkAppId: string): string | null {
+  if (!row || typeof row !== 'object') return null;
   if (row.status === 'closed') return null;
-  if (typeof row.proxyPort === 'number' && row.proxyPort > 0) {
+  if (isValidPort(row.proxyPort)) {
+    if (!isSafeSessionId(row.sessionId)) return null;
     return `${localHttpOrigin(config.web.externalHost, row.proxyPort)}/s/${encodeURIComponent(row.sessionId)}`;
   }
-  if (typeof row.webPort === 'number' && row.webPort > 0) {
+  if (isValidPort(row.webPort)) {
     const url = localHttpOrigin(config.web.externalHost, row.webPort);
     return sendableCardLink(url, larkAppId) ? url : null;
   }
@@ -639,12 +856,15 @@ export async function handleSessionsCardAction(
   deps: SessionsCardHandlerDeps,
 ): Promise<SessionsCardHandlerResult> {
   const locale: Locale = deps.locale ?? 'zh';
-  const value = (data.action?.value ?? {}) as Record<string, string>;
-  const operatorOpenId = data.operator?.open_id;
-  const action = value.action;
+  const rawData = isPlainRecord(data) ? data : undefined;
+  const actionObj = rawData && isPlainRecord(rawData.action) ? rawData.action : undefined;
+  const value: Record<string, unknown> = actionObj && isPlainRecord(actionObj.value) ? actionObj.value : {};
+  const operatorObj = rawData && isPlainRecord(rawData.operator) ? rawData.operator : undefined;
+  const operatorOpenId = operatorObj ? ownString(operatorObj, 'open_id') : undefined;
+  const action = ownString(value, 'action');
 
   // ─── 1) Invoker lock — fail-closed ──────────────────────────────────
-  const invokerOpenId = value.invoker_open_id;
+  const invokerOpenId = ownString(value, 'invoker_open_id');
   if (typeof invokerOpenId !== 'string' || !invokerOpenId) {
     return ackToast('card.dashboard.settings.not_invoker', locale);
   }
@@ -671,8 +891,24 @@ export async function handleSessionsCardAction(
     SESSIONS_ACTION_LOCATE,
     SESSIONS_ACTION_RESUME,
   ]);
-  if (!validActions.has(action)) {
+  if (!action || !validActions.has(action)) {
     return ackToast('card.dashboard.settings.invalid_action', locale);
+  }
+
+  // Fail closed on malformed session_id BEFORE creating a daemon client or
+  // issuing any Route B GET/POST. Rejects dot segments ('.', '..'), control
+  // chars, whitespace-padded values, and path/query delimiters.
+  const sessionScopedActions = new Set<string>([
+    SESSIONS_ACTION_DETAIL,
+    SESSIONS_ACTION_CLOSE,
+    SESSIONS_ACTION_LOCATE,
+    SESSIONS_ACTION_RESUME,
+  ]);
+  if (sessionScopedActions.has(action)) {
+    const rawSessionId = ownString(value, 'session_id');
+    if (!isSafeSessionId(rawSessionId)) {
+      return errorToast('card.dashboard.sessions.session_not_found', undefined, locale);
+    }
   }
 
   const client = deps.createClient(larkAppId);
@@ -681,20 +917,16 @@ export async function handleSessionsCardAction(
   // ─── Nav state (overview drilldown) ─────────────────────────────────
   // Threaded by buildSessionsCard onto every button.value; we parse here
   // so the rebuild path keeps the same shape (5/page + 🔙 返回总览).
-  const navOrigin: 'overview' | undefined = value.origin === 'overview' ? 'overview' : undefined;
-  const parsedPageSize = Number.parseInt(value.page_size ?? '', 10);
-  const navPageSize: number | undefined =
-    Number.isFinite(parsedPageSize) && parsedPageSize > 0 ? parsedPageSize : undefined;
-  const parsedNavPage = Number.parseInt(value.page ?? '', 10);
-  const navPage: number | undefined =
-    Number.isFinite(parsedNavPage) && parsedNavPage >= 1 ? parsedNavPage : undefined;
-  const navScope: 'global' | undefined = value.dashboard_scope === 'global' ? 'global' : undefined;
+  const navOrigin: 'overview' | undefined = ownString(value, 'origin') === 'overview' ? 'overview' : undefined;
+  const navPageSize = parseStrictPositiveInt(ownString(value, 'page_size'), MAX_PAGE_SIZE);
+  const navPage = parseStrictPositiveInt(ownString(value, 'page'));
+  const navScope: 'global' | undefined = ownString(value, 'dashboard_scope') === 'global' ? 'global' : undefined;
   const pathSuffix = navScope === 'global' ? '?scope=global' : '';
 
   // ─── 3a) DETAIL — open the per-session detail card ──────────────────
   if (action === SESSIONS_ACTION_DETAIL) {
-    const sessionId = value.session_id;
-    if (typeof sessionId !== 'string' || !sessionId) {
+    const sessionId = ownString(value, 'session_id');
+    if (!isSafeSessionId(sessionId)) {
       return errorToast('card.dashboard.sessions.session_not_found', undefined, locale);
     }
     const r = await safeGetSessionsList(client, locale, pathSuffix);
@@ -720,8 +952,8 @@ export async function handleSessionsCardAction(
 
   // ─── 3b) CLOSE — synchronous close, in-process overlay, redraw ──────
   if (action === SESSIONS_ACTION_CLOSE) {
-    const sessionId = value.session_id;
-    if (typeof sessionId !== 'string' || !sessionId) {
+    const sessionId = ownString(value, 'session_id');
+    if (!isSafeSessionId(sessionId)) {
       return errorToast('card.dashboard.sessions.session_not_found', undefined, locale);
     }
     // Pre-POST snapshot confirms the row still exists and lets us synthesize
@@ -756,11 +988,10 @@ export async function handleSessionsCardAction(
         path: `/__daemon/sessions/${encodeURIComponent(sessionId)}/close${pathSuffix}`,
       });
     } catch (e) {
-      return errorToast('card.dashboard.sessions.close_failed', { reason: (e as Error).message }, locale);
+      return errorToast('card.dashboard.sessions.close_failed', { reason: formatErrorReason(e) }, locale);
     }
-    if (resp.status !== 200) {
-      const body = (resp.body ?? {}) as Record<string, unknown>;
-      const reason = String(body.error ?? `http_${resp.status}`);
+    if (!resp || typeof resp !== 'object' || resp.status !== 200) {
+      const reason = extractHttpErrorReason(resp?.body, typeof resp?.status === 'number' ? resp.status : Number.NaN);
       // Preserve user state — do NOT redraw card on failure.
       return errorToast('card.dashboard.sessions.close_failed', { reason }, locale);
     }
@@ -768,12 +999,13 @@ export async function handleSessionsCardAction(
     // Synthesize the closed-state row from the pre-POST snapshot. Merge
     // closedAt/cliResumeCommand from the close response if the upstream
     // ever surfaces them (defensive — the proxy may evolve).
-    const body = (resp.body ?? {}) as Record<string, unknown>;
+    const body = isPlainRecord(resp.body) ? resp.body : {};
+    const rawClosedAt = hasOwn(body, 'closedAt') ? body.closedAt : undefined;
     const synthClosedAt: number | undefined =
-      typeof body.closedAt === 'number' && Number.isFinite(body.closedAt)
-        ? body.closedAt
-        : (typeof body.closedAt === 'string' && Number.isFinite(Date.parse(body.closedAt))
-            ? Date.parse(body.closedAt)
+      typeof rawClosedAt === 'number' && Number.isFinite(rawClosedAt)
+        ? rawClosedAt
+        : (typeof rawClosedAt === 'string' && Number.isFinite(Date.parse(rawClosedAt))
+            ? Date.parse(rawClosedAt)
             : (before.closedAt ?? now()));
     // Clear port fields so the closed-state detail card never advertises a
     // dead Web Terminal URL even if the daemon row still has stale ports.
@@ -818,16 +1050,28 @@ export async function handleSessionsCardAction(
           closeResidualIsLocal(residual)
             ? 'card.dashboard.sessions.close_residual_local'
             : 'card.dashboard.sessions.close_residual',
-          { taskId: describeCloseResidual(residual) },
+          { taskId: sanitizeCardNoticeText(describeCloseResidual(residual)) },
           locale,
         ),
       });
     }
-    if (body.archiveError) {
+    const rawArchiveError = hasOwn(body, 'archiveError') ? body.archiveError : undefined;
+    if (
+      rawArchiveError !== undefined
+      && rawArchiveError !== null
+      && rawArchiveError !== false
+      && rawArchiveError !== ''
+    ) {
       const elements = Array.isArray((card as { elements?: unknown }).elements)
         ? (card as { elements: unknown[] }).elements : undefined;
-      elements?.unshift({ tag: 'markdown', content: t('card.dashboard.sessions.codex_archive_failed',
-        { detail: String(body.archiveError) }, locale) });
+      elements?.unshift({
+        tag: 'markdown',
+        content: t(
+          'card.dashboard.sessions.codex_archive_failed',
+          { detail: sanitizeCardNoticeText(rawArchiveError) },
+          locale,
+        ),
+      });
     }
     return { card: { type: 'raw', data: card } };
   }
@@ -841,8 +1085,8 @@ export async function handleSessionsCardAction(
   // output uses a direct `multi_url`, but replayed or crafted callbacks can
   // still arrive, so re-check the fresh row before posting.
   if (action === SESSIONS_ACTION_LOCATE) {
-    const sessionId = value.session_id;
-    if (typeof sessionId !== 'string' || !sessionId) {
+    const sessionId = ownString(value, 'session_id');
+    if (!isSafeSessionId(sessionId)) {
       return errorToast('card.dashboard.sessions.session_not_found', undefined, locale);
     }
     const pre = await safeGetSessionsList(client, locale, pathSuffix);
@@ -868,11 +1112,10 @@ export async function handleSessionsCardAction(
         path: `/__daemon/sessions/${encodeURIComponent(sessionId)}/locate${pathSuffix}`,
       });
     } catch (e) {
-      return errorToast('card.dashboard.sessions.locate_failed', { reason: (e as Error).message }, locale);
+      return errorToast('card.dashboard.sessions.locate_failed', { reason: formatErrorReason(e) }, locale);
     }
-    if (resp.status !== 200) {
-      const body = (resp.body ?? {}) as Record<string, unknown>;
-      const reason = String(body.error ?? `http_${resp.status}`);
+    if (!resp || typeof resp !== 'object' || resp.status !== 200) {
+      const reason = extractHttpErrorReason(resp?.body, typeof resp?.status === 'number' ? resp.status : Number.NaN);
       return errorToast('card.dashboard.sessions.locate_failed', { reason }, locale);
     }
     return { toast: { type: 'success', content: t('card.dashboard.sessions.locate.success', undefined, locale) } };
@@ -884,8 +1127,8 @@ export async function handleSessionsCardAction(
   // we issue a 2nd GET to read the post-resume row (status/webPort/proxyPort
   // all change), falling back to a synth only when the row vanished.
   if (action === SESSIONS_ACTION_RESUME) {
-    const sessionId = value.session_id;
-    if (typeof sessionId !== 'string' || !sessionId) {
+    const sessionId = ownString(value, 'session_id');
+    if (!isSafeSessionId(sessionId)) {
       return errorToast('card.dashboard.sessions.session_not_found', undefined, locale);
     }
     const pre = await safeGetSessionsList(client, locale, pathSuffix);
@@ -910,11 +1153,10 @@ export async function handleSessionsCardAction(
         path: `/__daemon/sessions/${encodeURIComponent(sessionId)}/resume${pathSuffix}`,
       });
     } catch (e) {
-      return errorToast('card.dashboard.sessions.resume_failed', { reason: (e as Error).message }, locale);
+      return errorToast('card.dashboard.sessions.resume_failed', { reason: formatErrorReason(e) }, locale);
     }
-    if (resp.status !== 200) {
-      const body = (resp.body ?? {}) as Record<string, unknown>;
-      const reason = String(body.error ?? `http_${resp.status}`);
+    if (!resp || typeof resp !== 'object' || resp.status !== 200) {
+      const reason = extractHttpErrorReason(resp?.body, typeof resp?.status === 'number' ? resp.status : Number.NaN);
       return errorToast('card.dashboard.sessions.resume_failed', { reason }, locale);
     }
 
@@ -922,9 +1164,9 @@ export async function handleSessionsCardAction(
     // toggle status to 'idle' or 'starting', so we don't synth this; we
     // refetch. If the refetch fails OR the row vanished (unlikely — resume
     // creates a NEW session id in some flows; but our resume verb keeps the
-    // same id), fall back to a synth with cleared closedAt and a hint
-    // status. The fresh row may be one render-cycle stale; the next user
-    // interaction will converge it.
+    // same id), fall back to a synth with cleared closedAt and cleared stale
+    // ports so the card fails closed until the next refresh reads the fresh
+    // worker port.
     const postRefetch = await safeGetSessionsList(client, locale, pathSuffix);
     let after: SessionRow | undefined;
     if (!('errorResult' in postRefetch)) {
@@ -933,9 +1175,15 @@ export async function handleSessionsCardAction(
     if (!after) {
       // Fallback: synth a minimally-recovered row. status='idle' is the
       // most likely post-resume state for a session that just came up;
-      // the actual status may differ — one render of staleness, then the
-      // next refresh converges.
-      after = { ...before, status: 'idle', closedAt: undefined };
+      // clear stale ports from the pre-resume closed row so the card never
+      // links to a port that may have been reassigned to another session.
+      after = {
+        ...before,
+        status: 'idle',
+        closedAt: undefined,
+        webPort: null,
+        proxyPort: undefined,
+      };
     }
     const detail = composeDetail(after, now());
     const cardJson = buildSessionsDetailCard(detail, {
@@ -977,11 +1225,15 @@ export async function handleSessionsCardAction(
   let page = 1;
   if (action === SESSIONS_ACTION_PAGE) {
     // Page comes from value.page (prev/next button) OR action.option
-    // (select_static "jump to page" picker). Same action key, different
-    // dispatch field — handler converges on one branch.
-    const raw = value.page ?? (data.action as { option?: string } | undefined)?.option ?? '1';
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed >= 1) page = parsed;
+    // (select_static "jump to page" picker). Prefer a non-empty value.page
+    // and fall back to action.option when value.page is absent or empty.
+    const valuePage = ownString(value, 'page');
+    const actionOption = actionObj ? ownString(actionObj, 'option') : undefined;
+    const raw = (valuePage !== undefined && valuePage.length > 0)
+      ? valuePage
+      : (actionOption ?? '1');
+    const parsed = parseStrictPositiveInt(raw);
+    if (parsed !== undefined) page = parsed;
   }
 
   const r = await safeGetSessionsList(client, locale, pathSuffix);
@@ -1022,12 +1274,21 @@ async function safeGetSessionsList(
   try {
     r = await client.request({ method: 'GET', path: `/__daemon/sessions-list${pathSuffix}` });
   } catch (e) {
-    return { errorResult: errorToast('card.dashboard.sessions.list_failed', { reason: (e as Error).message }, locale) };
+    return { errorResult: errorToast('card.dashboard.sessions.list_failed', { reason: formatErrorReason(e) }, locale) };
+  }
+  if (!r || typeof r !== 'object') {
+    return { errorResult: errorToast('card.dashboard.sessions.list_failed', { reason: 'invalid_response' }, locale) };
   }
   if (r.status !== 200) {
-    const reason = String((r.body as Record<string, unknown> | undefined)?.error ?? `http_${r.status}`);
+    const reason = extractHttpErrorReason(r.body, typeof r.status === 'number' ? r.status : Number.NaN);
     return { errorResult: errorToast('card.dashboard.sessions.list_failed', { reason }, locale) };
   }
-  const rows = ((r.body as { sessions?: ReadonlyArray<SessionRow> })?.sessions) ?? [];
-  return { rows };
+  if (!isPlainRecord(r.body)) {
+    return { errorResult: errorToast('card.dashboard.sessions.list_failed', { reason: 'invalid_response' }, locale) };
+  }
+  const rawSessions = hasOwn(r.body, 'sessions') ? r.body.sessions : undefined;
+  if (rawSessions !== undefined && !Array.isArray(rawSessions)) {
+    return { errorResult: errorToast('card.dashboard.sessions.list_failed', { reason: 'invalid_response' }, locale) };
+  }
+  return { rows: sanitizeSessionRows(rawSessions ?? []) };
 }

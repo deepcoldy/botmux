@@ -164,7 +164,3 @@ const MENU_INDEX: ReadonlyMap<string, ResolvedPrivateChatMenuCommand> = (() => {
 export function resolvePrivateChatMenuCommand(eventKey: string): ResolvedPrivateChatMenuCommand | undefined {
   return MENU_INDEX.get(eventKey.trim());
 }
-
-export function privateChatMenuCommands(): readonly ResolvedPrivateChatMenuCommand[] {
-  return [...MENU_INDEX.values()];
-}

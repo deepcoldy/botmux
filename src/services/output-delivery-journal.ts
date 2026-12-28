@@ -26,10 +26,87 @@ export interface DeferredImDeliveryTerminal {
   decidedStatus?: 'completed' | 'failed';
 }
 
+/** Proof that an ambiguous provider attempt may be replayed without creating a
+ * second logical message. The fingerprint covers the exact URL and frozen body;
+ * no URL, token, header or body is persisted in the journal. */
+export interface OutputProviderRequestIdentity {
+  provider: 'lark-send-as-user';
+  providerUuid: string;
+  requestFingerprint: string;
+}
+
 export interface OutputProviderEffectHooks {
   beforeProviderEffect(): void;
-  providerRequestStarted(): void;
+  providerRequestStarted(identity?: OutputProviderRequestIdentity): void;
   providerRequestNotDelivered(): void;
+}
+
+export interface OutputEffectOptions {
+  /** Opt in per channel at the adapter boundary. Plugin bridges deliberately
+   * omit this and retain the strict output_effect_unknown fence. */
+  idempotentProvider?: OutputProviderRequestIdentity['provider'];
+}
+
+interface StoredProviderAttempt {
+  attempt: string;
+  owner: string;
+  idempotency?: OutputProviderRequestIdentity & { attempts: number; firstAttemptAt: number };
+}
+
+// Feishu deduplicates a send_as_user uuid for one hour. Keep the retry window
+// far below that provider expiry, and bound it across process restarts as well
+// as across the worker's ordinary three-attempt delivery loop.
+const LARK_SEND_AS_USER_MAX_ATTEMPTS = 3;
+const LARK_SEND_AS_USER_RETRY_WINDOW_MS = 60_000;
+
+function providerRequestIdentity(value: unknown): OutputProviderRequestIdentity | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  return record.provider === 'lark-send-as-user'
+    && typeof record.providerUuid === 'string' && /^bm1_[a-f0-9]{46}$/.test(record.providerUuid)
+    && typeof record.requestFingerprint === 'string' && /^[a-f0-9]{64}$/.test(record.requestFingerprint)
+    ? { provider: record.provider, providerUuid: record.providerUuid, requestFingerprint: record.requestFingerprint }
+    : undefined;
+}
+
+function storedProviderAttempt(receipt: string | null): StoredProviderAttempt | undefined {
+  if (!receipt) return undefined;
+  try {
+    const value = JSON.parse(receipt) as Record<string, unknown>;
+    if (!value || typeof value !== 'object' || typeof value.attempt !== 'string' || typeof value.owner !== 'string') return undefined;
+    if (value.idempotency === undefined) return { attempt: value.attempt, owner: value.owner };
+    const identity = providerRequestIdentity(value.idempotency);
+    const attempts = (value.idempotency as Record<string, unknown>).attempts;
+    const firstAttemptAt = (value.idempotency as Record<string, unknown>).firstAttemptAt;
+    if (!identity || !Number.isSafeInteger(attempts) || (attempts as number) < 1
+      || !Number.isSafeInteger(firstAttemptAt) || (firstAttemptAt as number) < 0) return undefined;
+    return {
+      attempt: value.attempt,
+      owner: value.owner,
+      idempotency: { ...identity, attempts: attempts as number, firstAttemptAt: firstAttemptAt as number },
+    };
+  } catch { return undefined; }
+}
+
+function sameProviderRequest(a: OutputProviderRequestIdentity, b: OutputProviderRequestIdentity): boolean {
+  return a.provider === b.provider && a.providerUuid === b.providerUuid
+    && a.requestFingerprint === b.requestFingerprint;
+}
+
+/** A competing invocation committed the authoritative receipt while this
+ * invocation was still preparing the provider request. The caller must adopt
+ * that receipt instead of treating the lost attempt as an unknown delivery. */
+class OutputEffectAlreadyDelivered extends Error {
+  constructor(readonly receipt: unknown) {
+    super('output_effect_already_delivered');
+    this.name = 'OutputEffectAlreadyDelivered';
+  }
+}
+
+function providerRetryExhausted(attempt: NonNullable<StoredProviderAttempt['idempotency']>, now: number): boolean {
+  const elapsed = now - attempt.firstAttemptAt;
+  return attempt.attempts >= LARK_SEND_AS_USER_MAX_ATTEMPTS
+    || elapsed < 0 || elapsed >= LARK_SEND_AS_USER_RETRY_WINDOW_MS;
 }
 
 export interface OutputReceipt {
@@ -284,6 +361,7 @@ export class OutputDeliveryJournal {
    * not start an effect; only a definite rejection clears its attempt marker. */
   async effect<T>(id: string, owner: string, key: string,
     dispatch: (hooks: OutputProviderEffectHooks) => Promise<T>, beforeEffect: () => void = () => {},
+    options: OutputEffectOptions = {},
   ): Promise<T> {
     const assertAuthority = (): void => {
       beforeEffect();
@@ -293,29 +371,76 @@ export class OutputDeliveryJournal {
       assertAuthority();
       const row = this.db.prepare('SELECT state,receipt FROM output_effects WHERE output_id=? AND effect_key=?').get(id, key) as { state: string; receipt: string | null } | undefined;
       if (!row) return undefined;
-      if (row.state !== 'delivered') throw new Error('output_effect_unknown');
-      return { value: JSON.parse(row.receipt!) as T };
+      if (row.state === 'delivered') return { value: JSON.parse(row.receipt!) as T };
+      const saved = storedProviderAttempt(row.receipt);
+      // An unknown plugin/legacy effect never reaches dispatch again. A native
+      // idempotent provider may resume only from its own persisted proof, and
+      // only inside the same bounded attempt/window budget after a restart.
+      if (options.idempotentProvider !== 'lark-send-as-user'
+        || saved?.idempotency?.provider !== options.idempotentProvider) {
+        throw new Error('output_effect_unknown');
+      }
+      if (providerRetryExhausted(saved.idempotency, Date.now())) throw new Error('output_effect_retry_exhausted');
+      return undefined;
     });
     if (previous) return previous.value;
     let attempt: string | undefined;
-    const receipt = await dispatch({
-      beforeProviderEffect: assertAuthority,
-      providerRequestStarted: () => {
-        this.transaction(() => {
-          assertAuthority();
-          if (this.db.prepare('SELECT state FROM output_effects WHERE output_id=? AND effect_key=?').get(id, key)) throw new Error('output_effect_unknown');
-          attempt = JSON.stringify({ attempt: randomUUID(), owner });
-          this.db.prepare("INSERT INTO output_effects(output_id,effect_key,state,receipt) VALUES(?,?,'attempting',?)").run(id, key, attempt);
-        });
-      },
-      providerRequestNotDelivered: () => {
-        if (!attempt) return;
-        // This HTTP response is evidence even if its lease has expired. The
-        // exact token prevents an old response clearing a newer request.
-        this.db.prepare("DELETE FROM output_effects WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?").run(id, key, attempt);
-        attempt = undefined;
-      },
-    });
+    let receipt: T;
+    try {
+      receipt = await dispatch({
+        beforeProviderEffect: assertAuthority,
+        providerRequestStarted: identity => {
+          if (attempt) throw new Error('output_effect_unknown');
+          this.transaction(() => {
+            assertAuthority();
+            const normalizedIdentity = identity ? providerRequestIdentity(identity) : undefined;
+            if (options.idempotentProvider
+              ? normalizedIdentity?.provider !== options.idempotentProvider
+              : normalizedIdentity !== undefined) {
+              throw new Error('output_effect_unknown');
+            }
+            const row = this.db.prepare('SELECT state,receipt FROM output_effects WHERE output_id=? AND effect_key=?').get(id, key) as { state: string; receipt: string | null } | undefined;
+            if (row?.state === 'delivered') {
+              throw new OutputEffectAlreadyDelivered(JSON.parse(row.receipt!) as T);
+            }
+            const now = Date.now();
+            let idempotency: StoredProviderAttempt['idempotency'];
+            if (row) {
+              const saved = storedProviderAttempt(row.receipt);
+              if (row.state !== 'attempting' || !saved?.idempotency || !normalizedIdentity
+                || !sameProviderRequest(saved.idempotency, normalizedIdentity)) {
+                throw new Error('output_effect_unknown');
+              }
+              if (providerRetryExhausted(saved.idempotency, now)) throw new Error('output_effect_retry_exhausted');
+              idempotency = { ...saved.idempotency, attempts: saved.idempotency.attempts + 1 };
+            } else if (normalizedIdentity) {
+              idempotency = { ...normalizedIdentity, attempts: 1, firstAttemptAt: now };
+            }
+            const nextAttempt = JSON.stringify({ attempt: randomUUID(), owner, ...(idempotency ? { idempotency } : {}) });
+            if (row) {
+              // Rotate the attempt token before the repeated POST. A late response
+              // from an older process can no longer overwrite this attempt's receipt.
+              const updated = this.db.prepare("UPDATE output_effects SET receipt=? WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?")
+                .run(nextAttempt, id, key, row.receipt);
+              if (Number(updated.changes) !== 1) throw new Error('output_effect_unknown');
+            } else {
+              this.db.prepare("INSERT INTO output_effects(output_id,effect_key,state,receipt) VALUES(?,?,'attempting',?)").run(id, key, nextAttempt);
+            }
+            attempt = nextAttempt;
+          });
+        },
+        providerRequestNotDelivered: () => {
+          if (!attempt) return;
+          // This HTTP response is evidence even if its lease has expired. The
+          // exact token prevents an old response clearing a newer request.
+          this.db.prepare("DELETE FROM output_effects WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?").run(id, key, attempt);
+          attempt = undefined;
+        },
+      });
+    } catch (error) {
+      if (error instanceof OutputEffectAlreadyDelivered) return error.receipt as T;
+      throw error;
+    }
     if (!attempt) throw new Error('output_effect_not_started');
     // Returned provider receipts survive cancellation/lease loss. Never
     // overwrite another invocation's receipt or an unrelated attempt.

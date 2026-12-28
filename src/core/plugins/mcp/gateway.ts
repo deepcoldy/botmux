@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createConnection, type Socket as NetSocket } from 'node:net';
 import { existsSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Duplex } from 'node:stream';
@@ -55,7 +56,28 @@ import {
   readSessionMcpRuntimeManifest,
   type SessionMcpRuntimeManifest,
 } from './session-runtime.js';
-import { pluginMcpToolTimeoutOptions } from './runtime-options.js';
+import {
+  pluginMcpToolTimeoutOptions,
+  HOST_READ_ONLY_EXEC_TOOL_NAMES,
+  HOST_READ_ONLY_EXEC_TOOL_SCHEMAS,
+  isHostReadOnlyExecToolName,
+  readOnlyExecToolEnabled,
+  type HostReadOnlyExecToolName,
+} from './runtime-options.js';
+import {
+  runBotmuxExtensionRead,
+  runBotmuxGhRead,
+  runBotmuxGitRead,
+  runBotmuxLarkRead,
+  type ReadOnlyCommandResult,
+  type ReadOnlyExecContext,
+} from './host-read-only-exec.js';
+import {
+  effectiveReadOnlyToolOptions,
+  normalizeReadOnlyExtensions,
+  type ReadOnlyExtensionConfig,
+  type ReadOnlyToolOptions,
+} from '../../read-only-tool-options.js';
 import { readPluginMcpDescriptor } from './private-store.js';
 import type { PluginMcpServer } from '../types.js';
 import type { TrustedCaller } from '../../../types.js';
@@ -180,6 +202,13 @@ export type GatewayTrustedTurnIdentityProvider = () => GatewayTrustedTurnIdentit
 export type GatewayOwnerSendSignatureProvider = (pluginId: string) => string | undefined;
 export interface GatewayReadOnlyPolicy {
   tools: HostReadOnlyMcpTools;
+  /** New bot-level read-only surface. Its presence opts into the host built-ins;
+   * every missing category key still defaults to enabled. Legacy restricted
+   * gateways that omit this field retain their previous catalog. */
+  readOnlyTools?: ReadOnlyToolOptions;
+  readOnlyExtensions?: ReadOnlyExtensionConfig[];
+  /** Trusted session working directory for relative repository arguments. */
+  workspaceDir?: string;
   /** Host-only live permission check. Both dispatch and result release must pass. */
   authorize: (pluginId: string, toolName: string, identity: GatewayTrustedTurnIdentity) => boolean;
   /** Mixed worker's live capability/config check, in addition to its attested grant. */
@@ -227,6 +256,27 @@ const BOTMUX_TURN_HEADERS = [
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function closedExecArguments(raw: unknown, allowed: readonly string[]): Record<string, unknown> {
+  if (!isRecord(raw)) throw new McpError(ErrorCode.InvalidParams, 'invalid_arguments');
+  if (Object.keys(raw).some(key => !allowed.includes(key))) {
+    throw new McpError(ErrorCode.InvalidParams, 'invalid_arguments');
+  }
+  return raw;
+}
+
+function execStringArray(value: unknown, optional = false): string[] {
+  if (optional && value === undefined) return [];
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+    throw new McpError(ErrorCode.InvalidParams, 'invalid_arguments');
+  }
+  return [...value] as string[];
+}
+
+function execString(value: unknown): string {
+  if (typeof value !== 'string' || !value) throw new McpError(ErrorCode.InvalidParams, 'invalid_arguments');
+  return value;
 }
 
 export interface McpGatewayDiagnostic {
@@ -323,13 +373,18 @@ function resolveGatewayRuntime(
   env: NodeJS.ProcessEnv,
   readOnly?: GatewayReadOnlyPolicy,
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy,
-): { pluginIds: string[]; descriptors: GatewayDescriptor[] } {
+): { pluginIds: string[]; descriptors: GatewayDescriptor[]; readOnlyTools?: ReadOnlyToolOptions; readOnlyExtensions?: ReadOnlyExtensionConfig[] } {
   if (readOnly) {
     if (requestedPluginIds) throw new Error('host read-only MCP requires a session snapshot');
     const snapshot = env.BOTMUX_SESSION_ID ? readSessionMcpRuntimeManifest(env.BOTMUX_SESSION_ID, gatewayDataDir(env)) : null;
     assertHostRestrictedMcpRuntime(snapshot, readOnly.tools, protectedMcpPolicy);
     for (const entry of snapshot!.entries) assertHostReadOnlyMcpRuntimeTree(entry.pluginId, entry.pluginDir);
-    return { pluginIds: snapshot!.pluginIds, descriptors: snapshotGatewayDescriptors(snapshot!) };
+    return {
+      pluginIds: snapshot!.pluginIds,
+      descriptors: snapshotGatewayDescriptors(snapshot!),
+      ...(snapshot!.readOnlyTools ? { readOnlyTools: snapshot!.readOnlyTools } : {}),
+      ...(snapshot!.readOnlyExtensions ? { readOnlyExtensions: snapshot!.readOnlyExtensions } : {}),
+    };
   }
   if (!requestedPluginIds) {
     const sessionId = env.BOTMUX_SESSION_ID?.trim();
@@ -481,6 +536,16 @@ function allocateName(
 
 type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown'; current?: () => boolean };
 
+function freezeReadOnlyExtensions(input: readonly ReadOnlyExtensionConfig[] | undefined): readonly ReadOnlyExtensionConfig[] {
+  const snapshot = normalizeReadOnlyExtensions(input) ?? [];
+  for (const extension of snapshot) {
+    for (const prefix of Object.values(extension.commands)) Object.freeze(prefix);
+    Object.freeze(extension.commands);
+    Object.freeze(extension);
+  }
+  return Object.freeze(snapshot);
+}
+
 export class PluginMcpGateway {
   readonly server: Server;
   private readonly env: NodeJS.ProcessEnv;
@@ -499,6 +564,9 @@ export class PluginMcpGateway {
   private readonly ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   private readonly readOnly?: GatewayReadOnlyPolicy;
   private readonly substituteSessionRead?: GatewaySubstituteSessionReadCapability;
+  private readonly readOnlyOptions: ReadOnlyToolOptions;
+  private readonly readOnlyExtensions: readonly ReadOnlyExtensionConfig[];
+  private readonly readOnlyExecOffered: boolean;
   private readonly pluginIds: string[];
   private readonly descriptors: GatewayDescriptor[];
   private readonly diagnostics: McpGatewayDiagnostic[] = [];
@@ -558,6 +626,9 @@ export class PluginMcpGateway {
     this.protectedEgressSocketPath = opts.protectedEgressSocketPath;
     this.ownerSendSignature = opts.readOnly ? undefined : opts.ownerSendSignature;
     const runtime = resolveGatewayRuntime(pluginIds, env, opts.readOnly, opts.protectedMcpPolicy);
+    this.readOnlyOptions = effectiveReadOnlyToolOptions(opts.readOnly?.readOnlyTools ?? runtime.readOnlyTools);
+    this.readOnlyExtensions = freezeReadOnlyExtensions(opts.readOnly?.readOnlyExtensions ?? runtime.readOnlyExtensions);
+    this.readOnlyExecOffered = opts.readOnly?.readOnlyTools !== undefined;
     this.pluginIds = runtime.pluginIds;
     this.descriptors = runtime.descriptors;
     this.server = new Server(
@@ -1025,7 +1096,8 @@ export class PluginMcpGateway {
     for (const connection of this.capable('tools')) {
       try {
         const tools = await allPages<any>(cursor => connection.client.listTools(cursor ? { cursor } : {}) as any, 'tools');
-        entries.push(...tools.filter(tool => !this.readOnly || !connection.readOnlyTools || (connection.readOnlyTools.includes(tool.name)
+        entries.push(...tools.filter(tool => !this.readOnly || !connection.readOnlyTools || (this.readOnlyOptions.extensionsRead
+          && connection.readOnlyTools.includes(tool.name)
           && approvedReadOnlyTools(this.readOnly.tools, connection.pluginId).includes(tool.name))).map(tool => ({ connection, tool })));
         const diagnostic = this.diagnostics.find(item => item.status === 'connected' && item.pluginId === connection.pluginId && item.serverName === connection.server.name);
         if (diagnostic) diagnostic.tools = tools.length;
@@ -1037,7 +1109,10 @@ export class PluginMcpGateway {
     for (const { tool } of entries) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
     const used = new Set<string>([
       ...(this.trustedResultStatus ? [HOST_RESULT_STATUS_TOOL] : []),
-      ...(this.substituteSessionRead ? HOST_SESSION_READ_TOOL_NAMES : []),
+      // Host names stay reserved even when their category is disabled, so an
+      // administrator plugin can never impersonate a rejected built-in call.
+      ...(this.readOnly ? HOST_SESSION_READ_TOOL_NAMES : []),
+      ...(this.readOnlyExecOffered ? HOST_READ_ONLY_EXEC_TOOL_NAMES : []),
     ]);
     this.toolRoutes.clear();
     const exposed = entries.map(({ connection, tool }) => {
@@ -1055,7 +1130,11 @@ export class PluginMcpGateway {
         delivery_id: { type: 'string', minLength: 8, maxLength: 128 },
       }, required: ['plugin_id', 'delivery_id'], additionalProperties: false },
     });
-    if (this.substituteSessionRead) exposed.push(...HOST_SESSION_READ_TOOL_SCHEMAS);
+    if (this.substituteSessionRead && this.readOnlyOptions.chatHistory) exposed.push(...HOST_SESSION_READ_TOOL_SCHEMAS);
+    if (this.readOnlyExecOffered) {
+      exposed.push(...HOST_READ_ONLY_EXEC_TOOL_SCHEMAS.filter(schema =>
+        readOnlyExecToolEnabled(schema.name, this.readOnlyOptions)));
+    }
     return exposed;
   }
 
@@ -1158,6 +1237,7 @@ export class PluginMcpGateway {
     const turn = readOnlyMcpTurnKey(identity);
     const current = readOnlyMcpTurnKey(this.trustedTurnIdentity?.());
     if (!turn || current !== turn || (expectedTurn !== undefined && expectedTurn !== turn)
+      || !this.readOnlyOptions.extensionsRead
       || !route.connection.readOnlyTools?.includes(route.originalName)
       || !approvedReadOnlyTools(this.readOnly.tools, route.connection.pluginId).includes(route.originalName)
       || !this.readOnly.authorize(route.connection.pluginId, route.originalName, identity!)) {
@@ -1175,6 +1255,58 @@ export class PluginMcpGateway {
       throw new Error('substitute session read requires a current authorized execution turn');
     }
     return turn;
+  }
+
+  private assertHostReadOnlyExecCall(
+    tool: HostReadOnlyExecToolName,
+    identity: GatewayTrustedTurnIdentity | undefined,
+    expectedTurn?: string,
+  ): string {
+    const turn = readOnlyMcpTurnKey(identity);
+    const current = readOnlyMcpTurnKey(this.trustedTurnIdentity?.());
+    if (!this.readOnly || !this.readOnlyExecOffered || !readOnlyExecToolEnabled(tool, this.readOnlyOptions)
+      || !turn || turn !== current || expectedTurn !== undefined && expectedTurn !== turn
+      || (this.substituteSessionRead && !this.substituteSessionRead.authorize(identity!))) {
+      throw new Error(`read-only host tool is disabled or outside the current execution turn: ${tool}`);
+    }
+    return turn;
+  }
+
+  private hostReadOnlyExecContext(): ReadOnlyExecContext {
+    return {
+      homeDir: this.env.HOME?.trim() || homedir(),
+      cwd: this.readOnly?.workspaceDir ?? process.cwd(),
+      extensions: this.readOnlyExtensions,
+    };
+  }
+
+  private async executeHostReadOnlyExec(
+    tool: HostReadOnlyExecToolName,
+    rawArguments: unknown,
+  ): Promise<ReadOnlyCommandResult> {
+    const context = this.hostReadOnlyExecContext();
+    switch (tool) {
+      case 'botmux_git_read': {
+        const input = closedExecArguments(rawArguments, ['repo', 'args']);
+        return runBotmuxGitRead({ repo: execString(input.repo), args: execStringArray(input.args) }, context);
+      }
+      case 'botmux_lark_read': {
+        const input = closedExecArguments(rawArguments, ['args']);
+        return runBotmuxLarkRead(execStringArray(input.args), context);
+      }
+      case 'botmux_gh_read': {
+        const input = closedExecArguments(rawArguments, ['args']);
+        return runBotmuxGhRead(execStringArray(input.args), context);
+      }
+      case 'botmux_extension_read': {
+        const input = closedExecArguments(rawArguments, ['extension', 'operation', 'args']);
+        return runBotmuxExtensionRead({
+          extension: execString(input.extension),
+          operation: execString(input.operation),
+          args: execStringArray(input.args, true),
+        }, context);
+      }
+    }
   }
 
   private assertProtectedCall(route: NamedRoute, identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string | undefined {
@@ -1218,6 +1350,23 @@ export class PluginMcpGateway {
       const currentIdentity = await this.refreshRequestIdentity();
       const identity = currentIdentity ? structuredClone(currentIdentity) : undefined;
       const authorityScope = resultAuthorityScope(identity);
+      if (this.readOnly && isHostSessionReadToolName(request.params.name) && !this.readOnlyOptions.chatHistory) {
+        throw methodUnsupported('tools/call:chat_history_disabled');
+      }
+      if (this.readOnly && isHostReadOnlyExecToolName(request.params.name)) {
+        const tool = request.params.name;
+        const turn = this.assertHostReadOnlyExecCall(tool, identity);
+        const result = await this.executeHostReadOnlyExec(tool, request.params.arguments ?? {});
+        this.assertHostReadOnlyExecCall(tool, identity, turn);
+        if (!result || typeof result.ok !== 'boolean' || typeof result.output !== 'string'
+          || Buffer.byteLength(result.output, 'utf8') > 128 * 1024) {
+          throw new Error('read-only host tool returned an invalid result');
+        }
+        return {
+          content: [{ type: 'text', text: result.output }],
+          ...(result.ok ? {} : { isError: true }),
+        };
+      }
       if (isHostSessionReadToolName(request.params.name) && this.substituteSessionRead) {
         const tool = request.params.name;
         const turn = this.assertSubstituteSessionReadCall(identity);

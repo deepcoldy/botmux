@@ -1011,12 +1011,17 @@ botmux bots list
 
 \`\`\`bash
 botmux create-group --name "群名" --bot <name|larkAppId> [--bot ...] \\
-  [--kickoff-bot <open_id> --kickoff-prompt "开场说明"] --json-status
+  [--kickoff-bot <name|open_id|larkAppId> --kickoff-prompt "开场说明"] --json-status
+
+# 管家原生派单：单 Bot 群 + 隔离 worktree + UTF-8 长任务文件 + owner 唤醒
+botmux create-group --bot <接活Bot> --name "<任务>" --worktree <仓库> \\
+  --kickoff-prompt-file <任务文件> --kickoff-as-owner --json-status
 \`\`\`
 
 - \`--bot\` 用本机 bot 的显示名或 larkAppId，**不需要先查 open_id**；第一个 \`--bot\` 是建群身份（creator），群主自动转给 creator 的 owner 并 @ 通知。
-- 要群里一开场就有人干活：\`--kickoff-bot\` 填 creator **以外**的某个 bot 的 open_id（从 creator 视角，建群后可用 \`botmux bots list\` 在新群里取），creator 会 @ 它发 \`--kickoff-prompt\`。也可以建完群后在群里自己发开场消息 @ 各 bot。
-- stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。
+- 要群里一开场就有人干活：\`--kickoff-bot\` 与 \`--bot\` 一样支持显示名 / cliId / open_id / larkAppId；只有一个本机 Bot 时可省略。普通多 Bot 群由 creator @ 目标发 \`--kickoff-prompt\`。creator 就是目标时必须加 \`--kickoff-as-owner\`，由当前管家以 owner 身份发送；预检不通过会在建群前失败，不能降级成 creator 自发。
+- \`--kickoff-prompt-file <path|->\` 读 UTF-8 长任务正文，\`-\` 为 stdin，与 \`--kickoff-prompt\` 互斥。\`--worktree <repo>\` 新建并登记隔离 worktree，只绑定 kickoff 目标（无 kickoff 时为 creator），与 \`--working-dir/--cwd/--dir\` 互斥；可选 \`--worktree-branch\` / \`--worktree-base\`。未产生 chatId 的建群失败会回滚干净 worktree，已有 chatId 则保留。
+- stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。使用 \`--worktree\` 时 \`--json-status\` 另给 \`worktreePath\` / \`worktreeBranch\`，否则字段缺省。
 - stderr 出现"邀请都返回成功，但回读群里只有 N 个 bot"时：用 \`botmux bots list\` 在新群里核对缺了谁，再在群里用 \`/invite\` 补，不要重建。
 - \`--bot\` 先查本机 bots.json，查不到再查团队 / 联邦名册（别的机器上的 bot 也能直接写名字拉进新群）；建群者必须是本机 bot。
 

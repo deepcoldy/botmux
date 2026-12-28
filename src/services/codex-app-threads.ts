@@ -1,8 +1,8 @@
 import type { GuidanceMessage } from './private-guidance.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveCommand } from '../adapters/cli/registry.js';
 import { JsonRpcStdioCore } from '../utils/jsonrpc-stdio.js';
 import { MIN_POLL_REQUEST_BUDGET_MS } from '../core/codex-poll-budget.js';
@@ -35,10 +35,77 @@ class CodexAppRequestTimeoutError extends Error {
   }
 }
 
+const MAX_AUTH_FILE_BYTES = 256 * 1024;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_THREAD_LIST_PAGES = 200;
+const MAX_THREAD_LIST_RESULTS = 10_000;
+const MAX_THREAD_LIST_LIMIT = 200;
+const DEFAULT_THREAD_LIST_LIMIT = 30;
+const DEFAULT_STRUCTURED_TEXT_MAX_BYTES = 4_096;
+const MAX_GUIDANCE_TURNS = 20;
+const MAX_GUIDANCE_CONTENT_PARTS = 200;
+const MAX_GUIDANCE_MESSAGES = 200;
+const MAX_GUIDANCE_TEXT_CHARS = 4_000;
+
+function normalizeTimeoutMs(
+  value: number | undefined,
+  fallback: number,
+  opts: { min?: number; max?: number } = {},
+): number {
+  const min = opts.min ?? 1;
+  const max = opts.max ?? MAX_TIMEOUT_MS;
+  const safeFallback = Number.isFinite(fallback) ? fallback : min;
+  const candidate = typeof value === 'number' && Number.isFinite(value) ? value : safeFallback;
+  return Math.min(max, Math.max(min, Math.floor(candidate)));
+}
+
+function normalizeThreadListLimit(limit: number | undefined): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return DEFAULT_THREAD_LIST_LIMIT;
+  return Math.min(MAX_THREAD_LIST_LIMIT, Math.max(1, Math.floor(limit)));
+}
+
+interface DeadlineBudget {
+  remaining(): number;
+}
+
+/**
+ * 单调非增剩余预算：正常情况下按 Date.now() 增量扣减（兼容冻结/钉死墙钟的测试），
+ * 一旦检测到墙钟回拨（now < lastNow）则夹紧不反弹并回退扣除 performance.now() 增量。
+ */
+function createDeadlineBudget(timeoutMs: number): DeadlineBudget {
+  let remainingMs = Math.max(0, timeoutMs);
+  let lastWallNow = Date.now();
+  let lastMonoNow = performance.now();
+  let wallClockRolledBack = false;
+
+  return {
+    remaining(): number {
+      const wallNow = Date.now();
+      const monoNow = performance.now();
+      const rawWallDelta = Number.isFinite(wallNow) && Number.isFinite(lastWallNow) ? wallNow - lastWallNow : -1;
+      const monoDelta = Number.isFinite(monoNow) && Number.isFinite(lastMonoNow) ? Math.max(0, monoNow - lastMonoNow) : 0;
+      lastWallNow = wallNow;
+      lastMonoNow = monoNow;
+
+      if (rawWallDelta < 0) {
+        wallClockRolledBack = true;
+        remainingMs = Math.max(0, remainingMs - monoDelta);
+      } else if (wallClockRolledBack) {
+        remainingMs = Math.max(0, remainingMs - Math.max(rawWallDelta, monoDelta));
+      } else {
+        remainingMs = Math.max(0, remainingMs - rawWallDelta);
+      }
+      return remainingMs;
+    },
+  };
+}
+
 interface PendingStructuredTurn {
   threadId: string;
   turnId?: string;
   text: string;
+  textBytes: number;
+  settled: boolean;
   completed: boolean;
   rejectTools?: boolean;
   maxOutputBytes: number;
@@ -180,7 +247,7 @@ export interface CodexAppThreadMetadata {
 }
 
 export class CodexAppServerProbe {
-  private child: ChildProcessWithoutNullStreams;
+  private child: ChildProcessWithoutNullStreams | undefined;
   private readonly rpc = new JsonRpcStdioCore({
     mapRpcError: (method, error) => new CodexAppServerRequestError(method, error.code, error.message, error),
     onMessage: msg => this.onMessage(msg),
@@ -193,6 +260,7 @@ export class CodexAppServerProbe {
   private useProcessGroup: boolean;
   private unregisterForceClose: (() => void) | undefined;
   private readonly structuredTurns = new Map<string, PendingStructuredTurn>();
+  private readonly pendingSleeps = new Set<(err: Error) => void>();
 
   get isClosed(): boolean { return this.closed; }
 
@@ -207,7 +275,11 @@ export class CodexAppServerProbe {
     seccompFilter?: Buffer,
   ) {
     this.useProcessGroup = detached && process.platform !== 'win32';
-    this.child = spawn(codexBin, [...prefixArgs, 'app-server', '--listen', 'stdio://'], {
+    if (signal?.aborted) {
+      this.closed = true;
+      return;
+    }
+    const child = spawn(codexBin, [...prefixArgs, 'app-server', '--listen', 'stdio://'], {
       cwd,
       env,
       // fd 3 carries the bwrap seccomp filter when the caller uses a direct
@@ -215,60 +287,68 @@ export class CodexAppServerProbe {
       stdio: seccompFilter ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
       detached: this.useProcessGroup,
     });
+    this.child = child;
     if (seccompFilter) {
-      const filterFd = this.child.stdio[3] as NodeJS.WritableStream | undefined;
+      const filterFd = child.stdio[3] as NodeJS.WritableStream | undefined;
       filterFd?.on('error', () => {});
       filterFd?.end(seccompFilter);
     }
     this.unregisterForceClose = registerForceClose?.(() => this.forceClose());
-    this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', chunk => this.rpc.push(chunk));
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => this.rpc.push(chunk));
     // An app-server that stops reading (crashed, closed stdin) makes the next
     // write fail asynchronously with EPIPE. Unhandled, that stream 'error' is
     // thrown at process level, and the daemon runs these probes with no
     // uncaughtException trap. Fail what is pending with the cause; every caller
     // closes the probe (and reaps the child) on the way out.
-    this.child.stdin.on('error', err => this.failAll(new Error(`Codex app-server stdin error: ${err.message}`)));
-    this.child.stderr.on('data', chunk => {
+    child.stdin.on('error', err => this.failAll(new Error(`Codex app-server stdin error: ${err.message}`)));
+    child.stderr.on('data', chunk => {
       this.lastStderr = (this.lastStderr + chunk.toString('utf8')).slice(-8000);
     });
-    this.child.on('error', err => {
+    child.on('error', err => {
       this.closed = true;
       this.detachAbortHandler();
       this.unregisterForceClose?.();
       this.unregisterForceClose = undefined;
       this.failAll(new Error(`Failed to start Codex app-server: ${err.message}`));
     });
-    this.child.on('exit', (code, signal) => {
+    child.on('exit', (code, signalName) => {
       if (this.killTimer) clearTimeout(this.killTimer);
       this.detachAbortHandler();
       this.unregisterForceClose?.();
       this.unregisterForceClose = undefined;
       this.closed = true;
-      this.failAll(new Error(`Codex app-server exited (code=${code}, signal=${signal})${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+      this.failAll(new Error(`Codex app-server exited (code=${code}, signal=${signalName})${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
     });
     if (signal) {
       this.abortSignal = signal;
       this.abortHandler = () => this.close();
-      if (signal.aborted) this.close();
-      else signal.addEventListener('abort', this.abortHandler, { once: true });
+      signal.addEventListener('abort', this.abortHandler, { once: true });
     }
   }
 
   async initialize(timeoutMs: number): Promise<void> {
+    const safeTimeoutMs = normalizeTimeoutMs(timeoutMs, 7000);
     await this.withTimeout(this.request('initialize', {
       clientInfo: { name: 'botmux-codex-app-thread-picker', version: '0.0.0' },
       capabilities: {
         experimentalApi: true,
         suppressNotifications: ['thread/started', 'thread/status/changed'],
       },
-    }), timeoutMs, 'initialize');
+    }), safeTimeoutMs, 'initialize');
     this.notify('initialized');
   }
 
   /** 启动只生成标题的结构化 turn，并等待最终 agentMessage。 */
   async generateStructuredText(threadId: string, prompt: string, outputSchema: JsonObject): Promise<string> {
-    return this.generateStructuredTurn(threadId, [{ type: 'text', text: prompt, text_elements: [] }], outputSchema, 'low');
+    return this.generateStructuredTurn(
+      threadId,
+      [{ type: 'text', text: prompt, text_elements: [] }],
+      outputSchema,
+      'low',
+      false,
+      DEFAULT_STRUCTURED_TEXT_MAX_BYTES,
+    );
   }
 
   async generateStructuredTurn(
@@ -277,6 +357,9 @@ export class CodexAppServerProbe {
   ): Promise<string> {
     if (this.structuredTurns.has(threadId)) throw new Error('Codex thread already has an active structured turn');
 
+    const safeMaxOutputBytes = Number.isFinite(maxOutputBytes) && maxOutputBytes > 0
+      ? Math.floor(maxOutputBytes)
+      : 1_024;
     let resolveTurn!: (text: string) => void;
     let rejectTurn!: (err: Error) => void;
     const promise = new Promise<string>((resolve, reject) => {
@@ -286,9 +369,11 @@ export class CodexAppServerProbe {
     const titleTurn: PendingStructuredTurn = {
       threadId,
       text: '',
+      textBytes: 0,
+      settled: false,
       completed: false,
       rejectTools,
-      maxOutputBytes,
+      maxOutputBytes: safeMaxOutputBytes,
       promise,
       resolve: resolveTurn,
       reject: rejectTurn,
@@ -297,6 +382,7 @@ export class CodexAppServerProbe {
     this.structuredTurns.set(threadId, titleTurn);
     // A notification may reject before the turn/start acknowledgement.
     void promise.catch(() => {});
+    let turnStarted = false;
     try {
       const result = await this.request('turn/start', {
         threadId,
@@ -308,17 +394,25 @@ export class CodexAppServerProbe {
         runtimeWorkspaceRoots: [],
         outputSchema,
       });
+      turnStarted = true;
       const responseTurnId = typeof result?.turn?.id === 'string' ? result.turn.id : undefined;
       if (responseTurnId && !titleTurn.turnId) titleTurn.turnId = responseTurnId;
       return await promise;
     } catch (err) {
-      if (!rejectTools) this.structuredTurns.delete(threadId);
+      if (!turnStarted && err instanceof CodexAppServerRequestError) {
+        titleTurn.completed = true;
+        titleTurn.settled = true;
+        this.structuredTurns.delete(threadId);
+      } else if (!rejectTools) {
+        this.structuredTurns.delete(threadId);
+      }
       throw err;
     }
   }
 
   /** 无论 turn 是否正常结束，都尽力解除订阅并中断仍在运行的临时 turn。 */
   async cleanupStructuredThread(threadId: string, timeoutMs = 1000, strict = false): Promise<void> {
+    const safeTimeoutMs = normalizeTimeoutMs(timeoutMs, 1000);
     const titleTurn = this.structuredTurns.get(threadId);
     try {
       if (titleTurn && !titleTurn.completed && titleTurn.turnId) {
@@ -326,7 +420,7 @@ export class CodexAppServerProbe {
           await this.withTimeout(this.request('turn/interrupt', {
             threadId,
             turnId: titleTurn.turnId,
-          }), timeoutMs, 'turn/interrupt');
+          }), safeTimeoutMs, 'turn/interrupt');
         } catch (error) {
           if (strict) throw error;
         }
@@ -334,34 +428,75 @@ export class CodexAppServerProbe {
         // No acknowledged turn ID means the host could start a late turn.
         throw new Error('Cannot safely cancel an unacknowledged Codex turn');
       }
-      await this.withTimeout(this.request('thread/unsubscribe', { threadId }), timeoutMs, 'thread/unsubscribe');
+      await this.withTimeout(this.request('thread/unsubscribe', { threadId }), safeTimeoutMs, 'thread/unsubscribe');
     } catch (error) {
       if (strict) throw error;
     } finally {
       this.structuredTurns.delete(threadId);
-      if (titleTurn && !titleTurn.completed) titleTurn.reject(new Error('Codex app-server structured turn cancelled'));
+      if (titleTurn && !titleTurn.settled) {
+        titleTurn.settled = true;
+        titleTurn.reject(new Error('Codex app-server structured turn cancelled'));
+      }
     }
   }
 
   request(method: string, params: unknown): Promise<any> {
-    if (this.closed) return Promise.reject(new Error('Codex app-server is closed'));
+    if (this.closed || !this.child) return Promise.reject(new Error('Codex app-server is closed'));
     const id = this.rpc.nextId();
-    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    return this.rpc.track(id, method);
+    const promise = this.rpc.track(id, method);
+    let line: string;
+    try {
+      line = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.rpc.abort(id, new Error(`Codex app-server request serialization failed: ${message}`));
+      return promise;
+    }
+    try {
+      this.child.stdin.write(line);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const wrapped = new Error(`Codex app-server stdin error: ${message}`);
+      this.rpc.abort(id, wrapped);
+      this.failAll(wrapped);
+    }
+    return promise;
   }
 
   notify(method: string, params?: unknown): void {
-    if (this.closed) return;
+    if (this.closed || !this.child) return;
     const msg: JsonObject = { jsonrpc: '2.0', method };
     if (params !== undefined) msg.params = params;
-    this.child.stdin.write(JSON.stringify(msg) + '\n');
+    try {
+      this.child.stdin.write(JSON.stringify(msg) + '\n');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.failAll(new Error(`Codex app-server stdin error: ${message}`));
+    }
+  }
+
+  sleep(ms: number): Promise<void> {
+    if (this.closed) return Promise.reject(new Error('Codex app-server is closed'));
+    const delayMs = normalizeTimeoutMs(ms, 1, { min: 1 });
+    return new Promise<void>((resolveSleep, rejectSleep) => {
+      const cancel = (err: Error) => {
+        clearTimeout(timer);
+        this.pendingSleeps.delete(cancel);
+        rejectSleep(err);
+      };
+      const timer = setTimeout(() => {
+        this.pendingSleeps.delete(cancel);
+        resolveSleep();
+      }, delayMs);
+      this.pendingSleeps.add(cancel);
+    });
   }
 
   async waitForThreadPreview(threadId: string, timeoutMs: number): Promise<string | undefined> {
-    const deadline = Date.now() + timeoutMs;
+    const budget = createDeadlineBudget(normalizeTimeoutMs(timeoutMs, 0, { min: 0 }));
     for (;;) {
       if (this.closed) throw new Error('Codex app-server is closed');
-      const remaining = deadline - Date.now();
+      const remaining = budget.remaining();
       if (remaining < MIN_POLL_REQUEST_BUDGET_MS) return undefined;
       // 这次请求拿走整段剩余预算（没被 2000ms cap 截断）时，它的客户端
       // 超时就是预算耗尽点：catch 只认「自己这条 read 的预算超时」降级，
@@ -379,14 +514,17 @@ export class CodexAppServerProbe {
         if (!isThreadNotLoadedError(err, threadId)) throw err;
       }
       if (preview) return preview;
-      await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
+      if (this.closed) throw new Error('Codex app-server is closed');
+      await this.sleep(Math.min(250, Math.max(1, budget.remaining())));
+      if (this.closed) throw new Error('Codex app-server is closed');
     }
   }
 
   async waitForThreadUpdatedAfter(threadId: string, baseline: number, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (!this.closed) {
-      const remaining = deadline - Date.now();
+    const budget = createDeadlineBudget(normalizeTimeoutMs(timeoutMs, 0, { min: 0 }));
+    for (;;) {
+      if (this.closed) throw new Error('Codex app-server is closed');
+      const remaining = budget.remaining();
       if (remaining < MIN_POLL_REQUEST_BUDGET_MS) return;
       const requestTimeoutMs = Math.min(remaining, 2000);
       const exhaustsBudget = requestTimeoutMs === remaining;
@@ -398,18 +536,23 @@ export class CodexAppServerProbe {
         throw err;
       }
       if (updatedAt !== undefined && updatedAt > baseline) return;
-      await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
+      if (this.closed) throw new Error('Codex app-server is closed');
+      await this.sleep(Math.min(250, Math.max(1, budget.remaining())));
+      if (this.closed) throw new Error('Codex app-server is closed');
     }
   }
 
   async readThreadMetadata(threadId: string, timeoutMs: number): Promise<CodexAppThreadMetadata> {
+    const safeTimeoutMs = normalizeTimeoutMs(timeoutMs, 7000);
     const result = await this.withTimeout(this.request('thread/read', {
       threadId,
       includeTurns: false,
-    }), timeoutMs, 'thread/read', (ms, label) => new CodexAppRequestTimeoutError(label, ms));
+    }), safeTimeoutMs, 'thread/read', (ms, label) => new CodexAppRequestTimeoutError(label, ms));
     const name = typeof result?.thread?.name === 'string' ? result.thread.name.trim() : '';
     const preview = typeof result?.thread?.preview === 'string' ? result.thread.preview.trim() : '';
-    const updatedAt = typeof result?.thread?.updatedAt === 'number' ? result.thread.updatedAt : undefined;
+    const updatedAt = typeof result?.thread?.updatedAt === 'number' && Number.isFinite(result.thread.updatedAt)
+      ? result.thread.updatedAt
+      : undefined;
     return {
       ...(name ? { name } : {}),
       ...(preview ? { preview } : {}),
@@ -421,13 +564,15 @@ export class CodexAppServerProbe {
     if (this.closed) return;
     this.closed = true;
     this.detachAbortHandler();
-    this.killChildGroup('SIGTERM');
-    this.killTimer = setTimeout(() => {
-      if (this.child.exitCode === null && this.child.signalCode === null) {
-        this.forceClose();
-      }
-    }, 2000);
-    this.killTimer.unref?.();
+    if (this.child) {
+      this.killChildGroup('SIGTERM');
+      this.killTimer = setTimeout(() => {
+        if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
+          this.forceClose();
+        }
+      }, 2000);
+      this.killTimer.unref?.();
+    }
     this.failAll(new Error('Codex app-server probe closed'));
   }
 
@@ -435,7 +580,7 @@ export class CodexAppServerProbe {
     if (this.killTimer) clearTimeout(this.killTimer);
     this.closed = true;
     this.detachAbortHandler();
-    if (this.child.exitCode === null && this.child.signalCode === null) {
+    if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
       this.killChildGroup('SIGKILL');
     }
     this.failAll(new Error('Codex app-server probe force-closed'));
@@ -448,12 +593,13 @@ export class CodexAppServerProbe {
     onTimeout: (timeoutMs: number, label: string) => Error = (ms, timeoutLabel) =>
       new Error(`Codex app-server ${timeoutLabel} timed out after ${ms}ms`),
   ): Promise<T> {
+    const safeTimeoutMs = normalizeTimeoutMs(timeoutMs, 1, { min: 1 });
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
         promise,
         new Promise<T>((_, reject) => {
-          timer = setTimeout(() => reject(onTimeout(timeoutMs, label)), timeoutMs);
+          timer = setTimeout(() => reject(onTimeout(safeTimeoutMs, label)), safeTimeoutMs);
         }),
       ]);
     } finally {
@@ -463,7 +609,7 @@ export class CodexAppServerProbe {
 
   /** Server requests and notifications; responses are settled by the RPC core. */
   private onMessage(msg: JsonObject): void {
-    if (typeof msg.id === 'number' && typeof msg.method === 'string') {
+    if ((typeof msg.id === 'number' || typeof msg.id === 'string') && typeof msg.method === 'string') {
       this.respondToServerRequest(msg.id, msg.method);
       return;
     }
@@ -472,72 +618,107 @@ export class CodexAppServerProbe {
 
   private failAll(err: Error): void {
     this.rpc.failAll(err);
-    for (const turn of this.structuredTurns.values()) if (!turn.completed) turn.reject(err);
+    for (const turn of this.structuredTurns.values()) {
+      if (!turn.settled) {
+        turn.settled = true;
+        turn.reject(err);
+      }
+      turn.completed = true;
+    }
     this.structuredTurns.clear();
+    for (const cancelSleep of [...this.pendingSleeps]) cancelSleep(err);
+    this.pendingSleeps.clear();
   }
 
-  private respondToServerRequest(id: number, method: string): void {
-    if (this.closed) return;
+  private respondToServerRequest(id: number | string, method: string): void {
+    if (this.closed || !this.child) return;
     let result: unknown;
     if (method === 'item/permissions/requestApproval') result = { permissions: {}, scope: 'turn' };
     else if (method === 'item/tool/requestUserInput') result = { answers: {} };
     else if (method === 'mcpServer/elicitation/request') result = { action: 'cancel', content: null, _meta: null };
     else if (method === 'item/tool/call') result = { contentItems: [], success: false };
     else result = { decision: 'decline' };
-    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+    try {
+      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.failAll(new Error(`Codex app-server stdin error: ${message}`));
+    }
   }
 
   private handleNotification(method: string, params: unknown): void {
     if (!params || typeof params !== 'object') return;
     const event = params as JsonObject;
+    if (typeof event.threadId !== 'string') return;
     const titleTurn = this.structuredTurns.get(event.threadId);
-    if (!titleTurn) return;
+    if (!titleTurn || titleTurn.completed) return;
 
     const eventTurnId = typeof event.turnId === 'string'
       ? event.turnId
       : typeof event.turn?.id === 'string'
         ? event.turn.id
         : undefined;
-    if (titleTurn.turnId && eventTurnId && eventTurnId !== titleTurn.turnId) return;
+    if (titleTurn.turnId && eventTurnId !== titleTurn.turnId) return;
     if (!titleTurn.turnId && eventTurnId) titleTurn.turnId = eventTurnId;
+
+    if (method === 'turn/failed') {
+      titleTurn.completed = true;
+      if (!titleTurn.settled) {
+        titleTurn.settled = true;
+        titleTurn.reject(new Error(`Codex app-server title turn failed: ${JSON.stringify(event.error ?? event.turn ?? {})}`));
+      }
+      return;
+    }
+    if (method === 'turn/completed') {
+      titleTurn.completed = true;
+      if (titleTurn.settled) return;
+      titleTurn.settled = true;
+      const status = typeof event.turn?.status === 'string' ? event.turn.status : undefined;
+      if (status === 'failed' || status === 'interrupted' || (titleTurn.rejectTools && status !== 'completed')) {
+        titleTurn.reject(new Error(`Codex app-server title turn failed: ${JSON.stringify(event.turn)}`));
+        return;
+      }
+      titleTurn.resolve(titleTurn.text);
+      return;
+    }
+    if (titleTurn.settled) return;
+
     if (titleTurn.rejectTools && (method === 'item/started' || method === 'item/completed')
       && !['userMessage', 'agentMessage', 'reasoning'].includes(event.item?.type)) {
+      titleTurn.settled = true;
+      titleTurn.text = '';
+      titleTurn.textBytes = 0;
       titleTurn.reject(new Error('Unexpected item in a Codex classifier turn'));
       return;
     }
 
     if (method === 'item/agentMessage/delta' && typeof event.delta === 'string') {
-      titleTurn.text += event.delta;
-      if (titleTurn.rejectTools && Buffer.byteLength(titleTurn.text) > titleTurn.maxOutputBytes) {
+      const deltaBytes = Buffer.byteLength(event.delta);
+      if (titleTurn.textBytes + deltaBytes > titleTurn.maxOutputBytes) {
+        titleTurn.settled = true;
         titleTurn.text = '';
-        titleTurn.reject(new Error('Oversized Codex classifier output'));
+        titleTurn.textBytes = 0;
+        titleTurn.reject(new Error(titleTurn.rejectTools ? 'Oversized Codex classifier output' : 'Oversized Codex structured output'));
+        return;
       }
+      titleTurn.text += event.delta;
+      titleTurn.textBytes += deltaBytes;
       return;
     }
     if (method === 'item/completed' && event.item?.type === 'agentMessage') {
       if (typeof event.item.text === 'string') {
-        if (titleTurn.rejectTools && Buffer.byteLength(event.item.text) > titleTurn.maxOutputBytes) {
+        const itemBytes = Buffer.byteLength(event.item.text);
+        if (itemBytes > titleTurn.maxOutputBytes) {
+          titleTurn.settled = true;
+          titleTurn.text = '';
+          titleTurn.textBytes = 0;
           titleTurn.reject(new Error('Oversized Codex structured output'));
           return;
         }
         titleTurn.text = event.item.text;
+        titleTurn.textBytes = itemBytes;
       }
       return;
-    }
-    if (method === 'turn/failed') {
-      titleTurn.completed = true;
-      titleTurn.reject(new Error(`Codex app-server title turn failed: ${JSON.stringify(event.error ?? event.turn ?? {})}`));
-      return;
-    }
-    if (method === 'turn/completed') {
-      const status = typeof event.turn?.status === 'string' ? event.turn.status : undefined;
-      if (status === 'failed' || status === 'interrupted' || (titleTurn.rejectTools && status !== 'completed')) {
-        titleTurn.completed = true;
-        titleTurn.reject(new Error(`Codex app-server title turn failed: ${JSON.stringify(event.turn)}`));
-        return;
-      }
-      titleTurn.completed = true;
-      titleTurn.resolve(titleTurn.text);
     }
   }
 
@@ -550,6 +731,7 @@ export class CodexAppServerProbe {
   }
 
   private killChildGroup(signal: NodeJS.Signals): void {
+    if (!this.child) return;
     const pid = this.child.pid;
     if (pid && this.useProcessGroup) {
       try {
@@ -568,16 +750,18 @@ function stringifyStatus(status: unknown): string | undefined {
   return undefined;
 }
 
-function normalizeThread(raw: JsonObject): CodexAppThreadSummary | null {
-  const threadId = typeof raw.id === 'string' ? raw.id : undefined;
-  const cwd = typeof raw.cwd === 'string' ? raw.cwd : undefined;
+function normalizeThread(raw: unknown): CodexAppThreadSummary | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as JsonObject;
+  const threadId = typeof record.id === 'string' && record.id.trim() ? record.id : undefined;
+  const cwd = typeof record.cwd === 'string' && record.cwd.trim() ? record.cwd : undefined;
   if (!threadId || !cwd) return null;
 
-  const updatedAt = typeof raw.updatedAt === 'number' ? raw.updatedAt : undefined;
-  const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : undefined;
-  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : undefined;
-  const preview = typeof raw.preview === 'string' ? raw.preview.trim() : '';
-  const source = typeof raw.source === 'string' ? raw.source : undefined;
+  const updatedAt = typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : undefined;
+  const createdAt = typeof record.createdAt === 'number' && Number.isFinite(record.createdAt) ? record.createdAt : undefined;
+  const name = typeof record.name === 'string' && record.name.trim() ? record.name.trim() : undefined;
+  const preview = typeof record.preview === 'string' ? record.preview.trim() : '';
+  const source = typeof record.source === 'string' ? record.source : undefined;
 
   return {
     threadId,
@@ -586,9 +770,9 @@ function normalizeThread(raw: JsonObject): CodexAppThreadSummary | null {
     cwd,
     updatedAtMs: updatedAt !== undefined ? updatedAt * 1000 : undefined,
     createdAtMs: createdAt !== undefined ? createdAt * 1000 : undefined,
-    path: typeof raw.path === 'string' ? raw.path : undefined,
+    path: typeof record.path === 'string' ? record.path : undefined,
     source,
-    status: stringifyStatus(raw.status),
+    status: stringifyStatus(record.status),
   };
 }
 
@@ -639,13 +823,76 @@ function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 /**
+ * 以与 config.toml 一致的防软链、防硬链、限大小、防 FIFO 阻塞与防 TOCTOU 边界复制 auth.json，
+ * 并以 0600 + wx 原子落盘，消除拷贝与 chmod 之间的权限窗口。
+ */
+function copyIsolatedAuthFile(
+  sourcePath: string,
+  targetPath: string,
+): { ok: true } | { ok: false; reason: TitleConfigFailure } {
+  const fail = (reason: TitleConfigFailure) => ({ ok: false as const, reason });
+  let before: ReturnType<typeof lstatSync>;
+  try {
+    before = lstatSync(sourcePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: true };
+    return fail('config_unsafe_file');
+  }
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) return fail('config_unsafe_file');
+  if (before.size > MAX_AUTH_FILE_BYTES) return fail('config_too_large');
+  let fd: number;
+  try {
+    fd = openSync(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return fail('config_unsafe_file');
+  }
+  let data: Buffer;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== before.ino || stat.dev !== before.dev || stat.size > MAX_AUTH_FILE_BYTES) {
+      return fail('config_changed');
+    }
+    const buffer = Buffer.alloc(MAX_AUTH_FILE_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const read = readSync(fd, buffer, size, buffer.length - size, null);
+      if (!read) break;
+      size += read;
+    }
+    if (size > MAX_AUTH_FILE_BYTES) return fail('config_too_large');
+    const after = fstatSync(fd);
+    if (
+      after.ino !== stat.ino
+      || after.dev !== stat.dev
+      || after.size !== stat.size
+      || after.mtimeMs !== stat.mtimeMs
+      || after.nlink !== stat.nlink
+      || after.ctimeMs !== stat.ctimeMs
+    ) {
+      return fail('config_changed');
+    }
+    data = buffer.subarray(0, size);
+  } catch {
+    return fail('config_unsafe_file');
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    writeFileSync(targetPath, data, { mode: 0o600, flag: 'wx' });
+  } catch {
+    return fail('config_write_failed');
+  }
+  return { ok: true };
+}
+
+/**
  * 标题线程只继承登录凭证与 provider 接线（`model` / `model_provider` /
  * `model_providers` / `openai_base_url`），不加载用户的 MCP、插件、hooks、projects 或全局 Skill 配置。
  *
  * provider 必须在场：只带 auth.json 会让自定义网关 Bot 掉回 codex 内置 `openai`
  * provider —— 要么直接失败（永远占位名），要么用宿主 ChatGPT 账号在默认端点偷偷
- * 计费。源 config.toml 存在却读不安全/解析失败时 fail closed（返回失败原因，调用方
- * 放弃本次标题），宁可不改名也不走错 provider。
+ * 计费。源 config.toml 或 auth.json 存在却读不安全/解析失败时 fail closed（返回失败原因，调用方
+ * 放弃本次标题），宁可不改名也不走错 provider 或泄漏敏感文件。
  */
 export function isolatedCodexTitleEnv(
   sourceEnv: NodeJS.ProcessEnv | undefined,
@@ -655,16 +902,8 @@ export function isolatedCodexTitleEnv(
   const sourceCodexHome = resolveSourceCodexHome(env, homedir());
   const isolatedCodexHome = join(scratchDir, 'codex-home');
   mkdirSync(isolatedCodexHome, { recursive: true, mode: 0o700 });
-  try {
-    const sourceAuth = join(sourceCodexHome, 'auth.json');
-    if (existsSync(sourceAuth)) {
-      const targetAuth = join(isolatedCodexHome, 'auth.json');
-      copyFileSync(sourceAuth, targetAuth);
-      chmodSync(targetAuth, 0o600);
-    }
-  } catch {
-    // API key / 自定义 provider 可完全依赖环境变量；凭证复制失败时交给 app-server 回退。
-  }
+  const auth = copyIsolatedAuthFile(join(sourceCodexHome, 'auth.json'), join(isolatedCodexHome, 'auth.json'));
+  if (!auth.ok) return { failed: auth.reason };
   const config = provisionIsolatedTitleConfig(sourceCodexHome, isolatedCodexHome);
   if (!config.ok) return { failed: config.reason };
   env.CODEX_HOME = isolatedCodexHome;
@@ -725,12 +964,12 @@ async function generateIsolatedCodexText(
 ): Promise<string | undefined> {
   if (opts.signal?.aborted) return undefined;
 
-  const timeoutMs = Math.max(1, opts.timeoutMs ?? 30_000);
-  const deadline = Date.now() + timeoutMs;
+  const timeoutMs = normalizeTimeoutMs(opts.timeoutMs, 30_000);
+  const budget = createDeadlineBudget(timeoutMs);
   let scratchDir: string | undefined;
   let client: CodexAppServerProbe | undefined;
   let threadId: string | undefined;
-  const remaining = () => Math.max(1, deadline - Date.now());
+  const remaining = () => Math.max(1, budget.remaining());
 
   try {
     scratchDir = mkdtempSync(join(tmpdir(), 'botmux-codex-title-'));
@@ -798,21 +1037,28 @@ async function generateIsolatedCodexText(
 }
 
 export async function listCodexAppThreads(opts: ListCodexAppThreadsOptions = {}): Promise<CodexAppThreadSummary[]> {
-  const timeoutMs = opts.timeoutMs ?? 7000;
+  const timeoutMs = normalizeTimeoutMs(opts.timeoutMs, 7000);
+  const initializeTimeoutMs = normalizeTimeoutMs(opts.initializeTimeoutMs, timeoutMs);
+  const limit = normalizeThreadListLimit(opts.limit);
   const codexBin = resolveCommand(opts.codexBin ?? 'codex');
   const cwd = opts.cwd ?? process.cwd();
   const client = new CodexAppServerProbe(codexBin, cwd);
   try {
-    await client.initialize(opts.initializeTimeoutMs ?? timeoutMs);
-    const deadline = Date.now() + timeoutMs;
+    await client.initialize(initializeTimeoutMs);
+    const budget = createDeadlineBudget(timeoutMs);
     const threads = new Map<string, CodexAppThreadSummary>();
     const seen = new Set<string>();
     let cursor: string | undefined;
+    let pages = 0;
     do {
-      const remaining = deadline - Date.now();
+      const remaining = budget.remaining();
       if (remaining <= 0) throw new CodexAppRequestTimeoutError('thread/list', timeoutMs);
+      pages += 1;
+      if (pages > MAX_THREAD_LIST_PAGES) {
+        throw new Error(`Codex thread/list exceeded maximum page limit (${MAX_THREAD_LIST_PAGES})`);
+      }
       const result = await client.withTimeout(client.request('thread/list', {
-        limit: opts.limit ?? 30,
+        limit,
         sortKey: 'updated_at',
         sortDirection: 'desc',
         archived: false,
@@ -823,7 +1069,12 @@ export async function listCodexAppThreads(opts: ListCodexAppThreadsOptions = {})
       if (!Array.isArray(result?.data)) throw new Error('Invalid thread/list result');
       for (const row of result.data) {
         const thread = normalizeThread(row);
-        if (thread && !threads.has(thread.threadId)) threads.set(thread.threadId, thread);
+        if (thread && !threads.has(thread.threadId)) {
+          if (threads.size >= MAX_THREAD_LIST_RESULTS) {
+            throw new Error(`Codex thread/list exceeded maximum result limit (${MAX_THREAD_LIST_RESULTS})`);
+          }
+          threads.set(thread.threadId, thread);
+        }
       }
       // Keep the existing, bounded list for /adopt without a project. Never
       // conclude a title is unique if a project page could not be read.
@@ -840,8 +1091,9 @@ export async function listCodexAppThreads(opts: ListCodexAppThreadsOptions = {})
 
 /** 等待首条消息预览落盘后设置最终标题；预览缺失时超时兜底写入。 */
 export async function setCodexAppThreadName(opts: SetCodexAppThreadNameOptions): Promise<void> {
-  const timeoutMs = opts.timeoutMs ?? 7000;
-  const waitBudgetMs = opts.waitBudgetMs ?? timeoutMs;
+  const timeoutMs = normalizeTimeoutMs(opts.timeoutMs, 7000);
+  const initializeTimeoutMs = normalizeTimeoutMs(opts.initializeTimeoutMs, timeoutMs);
+  const waitBudgetMs = normalizeTimeoutMs(opts.waitBudgetMs, timeoutMs, { min: 0 });
   const codexBin = resolveCommand(opts.codexBin ?? 'codex');
   const cwd = opts.cwd ?? process.cwd();
   const client = new CodexAppServerProbe(
@@ -853,7 +1105,7 @@ export async function setCodexAppThreadName(opts: SetCodexAppThreadNameOptions):
     opts.registerForceClose,
   );
   try {
-    await client.initialize(opts.initializeTimeoutMs ?? timeoutMs);
+    await client.initialize(initializeTimeoutMs);
     if (opts.waitForExistingPreview) {
       await client.waitForThreadPreview(opts.threadId, waitBudgetMs);
     }
@@ -867,7 +1119,7 @@ export async function setCodexAppThreadName(opts: SetCodexAppThreadNameOptions):
       }), timeoutMs, 'thread/name/set');
       const metadata = await client.readThreadMetadata(opts.threadId, timeoutMs);
       if (metadata.name === opts.name) return;
-      await new Promise(resolve => setTimeout(resolve, 200));
+      if (attempt < 2) await client.sleep(200);
     }
     throw new Error('Codex app-server thread name did not persist after 3 attempts');
   } finally {
@@ -879,7 +1131,7 @@ export async function setCodexAppThreadName(opts: SetCodexAppThreadNameOptions):
 export async function readCodexAppThreadMetadata(
   opts: ReadCodexAppThreadMetadataOptions,
 ): Promise<CodexAppThreadMetadata> {
-  const timeoutMs = opts.timeoutMs ?? 7000;
+  const timeoutMs = normalizeTimeoutMs(opts.timeoutMs, 7000);
   const codexBin = resolveCommand(opts.codexBin ?? 'codex');
   const cwd = opts.cwd ?? process.cwd();
   const client = new CodexAppServerProbe(
@@ -898,23 +1150,72 @@ export async function readCodexAppThreadMetadata(
   }
 }
 
+function extractBoundedUserMessageText(content: unknown[]): string {
+  const partLimit = Math.min(content.length, MAX_GUIDANCE_CONTENT_PARTS);
+  let result = '';
+  for (let i = 0; i < partLimit; i += 1) {
+    const part = content[i];
+    if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
+    const record = part as JsonObject;
+    if (record.type !== 'text' || typeof record.text !== 'string') continue;
+    const piece = record.text;
+    if (!result) {
+      const trimmedStart = piece.trimStart();
+      if (!trimmedStart) continue;
+      result = trimmedStart.slice(0, MAX_GUIDANCE_TEXT_CHARS);
+    } else {
+      const remaining = MAX_GUIDANCE_TEXT_CHARS - result.length;
+      if (remaining <= 1) break;
+      result += `\n${piece.slice(0, remaining - 1)}`;
+    }
+    if (result.length >= MAX_GUIDANCE_TEXT_CHARS) break;
+  }
+  return result.trim();
+}
+
 export async function readPrivateGuidanceMessages(opts: ReadCodexAppThreadMetadataOptions) {
-  const timeout = opts.timeoutMs ?? 7000;
-  const client = new CodexAppServerProbe(resolveCommand(opts.codexBin ?? 'codex'), opts.cwd ?? process.cwd(), opts.env);
+  const timeout = normalizeTimeoutMs(opts.timeoutMs, 7000);
+  const client = new CodexAppServerProbe(
+    resolveCommand(opts.codexBin ?? 'codex'),
+    opts.cwd ?? process.cwd(),
+    opts.env,
+    opts.signal,
+    opts.detached,
+    opts.registerForceClose,
+  );
   try {
     await client.initialize(timeout);
     const result = await client.withTimeout(client.request('thread/read', {
       threadId: opts.threadId, includeTurns: true,
     }), timeout, 'thread/read');
+    const thread = result && typeof result === 'object' ? (result as JsonObject).thread : undefined;
+    if (!thread || typeof thread !== 'object' || Array.isArray(thread)) return [];
+    if (thread.id !== undefined && thread.id !== opts.threadId) {
+      throw new Error(`Codex thread/read returned mismatched thread id: ${String(thread.id)}`);
+    }
+    const turns = Array.isArray(thread.turns) ? thread.turns.slice(-MAX_GUIDANCE_TURNS) : [];
     const messages: GuidanceMessage[] = [];
-    for (const turn of result.thread.turns.slice(-20)) {
-      for (const item of turn.items) {
+    for (const turn of turns) {
+      if (!turn || typeof turn !== 'object' || Array.isArray(turn)) continue;
+      const items = Array.isArray((turn as JsonObject).items) ? (turn as JsonObject).items : [];
+      // 不能按 item 总数截断：工具/reasoning item 不产生消息，长工具轮的最终
+      // agentMessage 排在它们之后，按前 N 个 item 截断会确定性丢最新答复。响应本身
+      // 已随 thread/read 整体解析，这里只限制消息条数（保留最近的上限）与单条长度。
+      for (const item of items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         if (item.type === 'userMessage') {
-          const text = item.content.filter((part: JsonObject) => part.type === 'text')
-            .map((part: JsonObject) => part.text).join('\n').trim();
-          if (text) messages.push({ role: 'user', text: text.slice(0, 4000) });
-        } else if (item.type === 'agentMessage' && item.text?.trim()) {
-          messages.push({ role: 'assistant', text: item.text.slice(0, 4000) });
+          if (!Array.isArray(item.content)) continue;
+          const text = extractBoundedUserMessageText(item.content);
+          if (text) {
+            messages.push({ role: 'user', text });
+            if (messages.length > MAX_GUIDANCE_MESSAGES) messages.shift();
+          }
+        } else if (item.type === 'agentMessage' && typeof item.text === 'string') {
+          const text = item.text.trimStart().slice(0, MAX_GUIDANCE_TEXT_CHARS).trimEnd();
+          if (text) {
+            messages.push({ role: 'assistant', text });
+            if (messages.length > MAX_GUIDANCE_MESSAGES) messages.shift();
+          }
         }
       }
     }
@@ -924,15 +1225,63 @@ export async function readPrivateGuidanceMessages(opts: ReadCodexAppThreadMetada
   }
 }
 
+function subpathWithin(base: string, target: string): string | undefined {
+  const rel = relative(base, target);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  return rel;
+}
+
+function resolveArchivedStateInHome(codexHome: string, threadPath: string): boolean {
+  const outside = () => new Error('Codex thread is outside the frozen session home');
+  if (!threadPath || !isAbsolute(threadPath)) throw outside();
+  let home: string;
+  try {
+    home = realpathSync(codexHome);
+  } catch {
+    throw outside();
+  }
+  const normalizedTarget = resolve(threadPath);
+  const relFromHome = subpathWithin(home, normalizedTarget) ?? subpathWithin(resolve(codexHome), normalizedTarget);
+  if (!relFromHome) throw outside();
+  const segments = relFromHome.split(sep).filter(Boolean);
+  if (segments.length < 2) throw outside();
+  const bucket = segments[0];
+  if (bucket !== 'sessions' && bucket !== 'archived_sessions') throw outside();
+
+  try {
+    let cursor = home;
+    for (let i = 0; i < segments.length; i += 1) {
+      cursor = join(cursor, segments[i]!);
+      const stat = lstatSync(cursor);
+      if (stat.isSymbolicLink()) throw outside();
+      if (i < segments.length - 1) {
+        if (!stat.isDirectory()) throw outside();
+      } else if (!stat.isFile()) {
+        throw outside();
+      }
+    }
+    const leafStat = lstatSync(threadPath);
+    if (leafStat.isSymbolicLink() || !leafStat.isFile()) throw outside();
+    const canonicalPath = realpathSync(threadPath);
+    const canonicalParent = realpathSync(dirname(threadPath));
+    const expectedPath = join(home, ...segments);
+    if (canonicalPath !== expectedPath || canonicalParent !== dirname(canonicalPath)) throw outside();
+    if (!subpathWithin(join(home, bucket), canonicalPath)) throw outside();
+  } catch {
+    throw outside();
+  }
+  return bucket === 'archived_sessions';
+}
+
 /** Official app-server lifecycle RPC. Read the persisted path first to make
  * retries idempotent and to prove the exact storage scope before mutation. */
 export async function setCodexAppThreadArchived(opts: {
   threadId: string; codexHome: string; codexBin: string; archived: boolean;
   env?: NodeJS.ProcessEnv; timeoutMs?: number;
 }): Promise<void> {
-  const timeoutMs = opts.timeoutMs ?? 3000;
+  const timeoutMs = normalizeTimeoutMs(opts.timeoutMs, 3000);
   const client = new CodexAppServerProbe(resolveCommand(opts.codexBin), opts.codexHome,
-    { ...opts.env, CODEX_HOME: opts.codexHome });
+    { ...(opts.env ?? process.env), CODEX_HOME: opts.codexHome });
   try {
     await client.initialize(timeoutMs);
     const result = await client.withTimeout(client.request('thread/read', {
@@ -941,14 +1290,7 @@ export async function setCodexAppThreadArchived(opts: {
     if (result?.thread?.id !== opts.threadId || typeof result.thread.path !== 'string') {
       throw new Error('Codex thread identity/path unavailable');
     }
-    const home = realpathSync(opts.codexHome);
-    const path = realpathSync(result.thread.path);
-    const inside = (name: string): boolean => {
-      const rel = relative(join(home, name), path);
-      return !!rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-    };
-    const archived = inside('archived_sessions');
-    if (!archived && !inside('sessions')) throw new Error('Codex thread is outside the frozen session home');
+    const archived = resolveArchivedStateInHome(opts.codexHome, result.thread.path);
     if (archived === opts.archived) return;
     const method = opts.archived ? 'thread/archive' : 'thread/unarchive';
     await client.withTimeout(client.request(method, { threadId: opts.threadId }), timeoutMs, method);

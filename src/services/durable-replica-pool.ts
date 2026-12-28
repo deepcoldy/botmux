@@ -187,9 +187,31 @@ function optionalBoundedText(value: unknown, name: string, maximum: number): str
   return normalized;
 }
 
+function isSafeReplicaId(value: string): boolean {
+  return SAFE_ID_RE.test(value) && !value.includes('::') && !value.endsWith(':');
+}
+
+function isLegacyReplicaIdKeySegment(value: string): boolean {
+  return SAFE_ID_RE.test(value) && !value.includes('::');
+}
+
+/**
+ * Legacy persisted identities may end in a single colon. Keep accepting them
+ * at shared read/recovery boundaries so rolling upgrades do not orphan peer,
+ * trigger-owner, or auxiliary-GC records.
+ */
 export function normalizeReplicaId(value: unknown): string {
   const normalized = boundedText(value, 'replicaId', 128);
-  if (!SAFE_ID_RE.test(normalized) || normalized.includes('::')) {
+  if (!isLegacyReplicaIdKeySegment(normalized)) {
+    throw new Error('replicaId must match safe replica identifier format');
+  }
+  return normalized;
+}
+
+/** Strict identity policy for new pool writes and explicit configuration. */
+export function normalizeNewReplicaId(value: unknown): string {
+  const normalized = boundedText(value, 'replicaId', 128);
+  if (!isSafeReplicaId(normalized)) {
     throw new Error('replicaId must match safe replica identifier format');
   }
   return normalized;
@@ -247,22 +269,23 @@ function parseOptionalEnvInt(
 export function resolveReplicaIdFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   fallbackPrefix = 'replica',
+  hostnameImpl: () => string = hostname,
 ): string {
   const candidates = [
     env.BOTMUX_REPLICA_ID,
     env.MY_POD_NAME,
     env.HOSTNAME,
-    hostname(),
+    hostnameImpl(),
     `${fallbackPrefix}-${process.pid}`,
   ];
   for (const candidate of candidates) {
     if (!candidate) continue;
     const trimmed = candidate.trim();
-    if (trimmed && SAFE_ID_RE.test(trimmed) && !trimmed.includes('::')) {
+    if (trimmed && isSafeReplicaId(trimmed)) {
       return trimmed;
     }
   }
-  return `${fallbackPrefix}-${process.pid}`;
+  return `replica-${process.pid}`;
 }
 
 export function durableReplicaPoolEnvConfig(
@@ -317,7 +340,7 @@ export function durableReplicaPoolEnvConfig(
     24 * 60 * 60 * 1_000,
   );
   const replicaId = env.BOTMUX_REPLICA_ID?.trim()
-    ? normalizeReplicaId(env.BOTMUX_REPLICA_ID)
+    ? normalizeNewReplicaId(env.BOTMUX_REPLICA_ID)
     : resolveReplicaIdFromEnv(env, fallbackPrefix);
   return {
     enabled,
@@ -348,36 +371,36 @@ export function durableReplicaControlKey(replicaId: string): string {
   return `${DURABLE_REPLICA_POOL_CONTROL_PREFIX}${normalizeReplicaId(replicaId)}`;
 }
 
-function extractReplicaIdFromNodeKey(stateKey: string): string | undefined {
+export function extractReplicaIdFromNodeKey(stateKey: string): string | undefined {
   if (!stateKey.startsWith(DURABLE_REPLICA_POOL_NODE_PREFIX)) return undefined;
   const rest = stateKey.slice(DURABLE_REPLICA_POOL_NODE_PREFIX.length);
-  const sep = rest.indexOf('::');
-  if (sep <= 0) return undefined;
-  const candidate = rest.slice(0, sep);
-  const tail = rest.slice(sep + 2);
-  if (tail !== 'host') {
-    if (!tail.startsWith('bot::')) return undefined;
+  let candidate: string | undefined;
+  if (rest.endsWith('::host')) {
+    candidate = rest.slice(0, -'::host'.length);
+  }
+  // A bot key whose app id is literally "host" also ends with "::host"
+  // (for example <replica>::bot::host); the host-suffix slice then leaves a
+  // segment containing "::", so fall back to bot-suffix parsing.
+  if (candidate === undefined || !isLegacyReplicaIdKeySegment(candidate)) {
+    const botSep = rest.lastIndexOf('::bot::');
+    if (botSep <= 0) return undefined;
+    candidate = rest.slice(0, botSep);
+    const appId = rest.slice(botSep + '::bot::'.length);
     try {
-      normalizeLarkAppId(tail.slice('bot::'.length));
+      normalizeLarkAppId(appId);
     } catch {
       return undefined;
     }
   }
-  try {
-    return normalizeReplicaId(candidate);
-  } catch {
-    return undefined;
-  }
+  if (!candidate || !isLegacyReplicaIdKeySegment(candidate)) return undefined;
+  return candidate;
 }
 
 function extractReplicaIdFromControlKey(stateKey: string): string | undefined {
   if (!stateKey.startsWith(DURABLE_REPLICA_POOL_CONTROL_PREFIX)) return undefined;
   const candidate = stateKey.slice(DURABLE_REPLICA_POOL_CONTROL_PREFIX.length);
-  try {
-    return normalizeReplicaId(candidate);
-  } catch {
-    return undefined;
-  }
+  if (!candidate || !isLegacyReplicaIdKeySegment(candidate)) return undefined;
+  return candidate;
 }
 
 const VALID_REPORTED_STATUS = new Set<ReplicaReportedStatus>(['serving', 'draining', 'offline']);
@@ -553,7 +576,7 @@ export function aggregateReplicaCluster(input: {
   botAppIdFilter?: string;
 }): DurableReplicaClusterSnapshot {
   const byReplica = new Map<string, {
-    bots: DurableReplicaNodeState[];
+    bots: Map<string, DurableReplicaNodeState>;
     host?: DurableReplicaNodeState;
     control?: DurableReplicaControlState;
   }>();
@@ -561,7 +584,7 @@ export function aggregateReplicaCluster(input: {
   const ensure = (replicaId: string) => {
     let bucket = byReplica.get(replicaId);
     if (!bucket) {
-      bucket = { bots: [] };
+      bucket = { bots: new Map() };
       byReplica.set(replicaId, bucket);
     }
     return bucket;
@@ -570,25 +593,44 @@ export function aggregateReplicaCluster(input: {
   for (const node of input.nodes) {
     const bucket = ensure(node.replicaId);
     if (node.component === 'host') {
-      if (!bucket.host || node.heartbeatAt >= bucket.host.heartbeatAt) {
+      if (
+        !bucket.host
+        || node.heartbeatAt > bucket.host.heartbeatAt
+        || (node.heartbeatAt === bucket.host.heartbeatAt && node.expiresAt >= bucket.host.expiresAt)
+      ) {
         bucket.host = node;
       }
-    } else {
-      bucket.bots.push(node);
+    } else if (node.larkAppId) {
+      const existing = bucket.bots.get(node.larkAppId);
+      if (
+        !existing
+        || node.heartbeatAt > existing.heartbeatAt
+        || (node.heartbeatAt === existing.heartbeatAt && node.expiresAt >= existing.expiresAt)
+      ) {
+        bucket.bots.set(node.larkAppId, node);
+      }
     }
   }
   for (const control of input.controls) {
-    ensure(control.replicaId).control = control;
+    const bucket = ensure(control.replicaId);
+    if (
+      !bucket.control
+      || control.generation > bucket.control.generation
+      || (control.generation === bucket.control.generation && control.requestedAt >= bucket.control.requestedAt)
+    ) {
+      bucket.control = control;
+    }
   }
 
   const replicas: AggregatedReplicaSnapshot[] = [];
   for (const replicaId of [...byReplica.keys()].sort()) {
     const bucket = byReplica.get(replicaId)!;
+    const bucketBots = [...bucket.bots.values()];
     const control = bucket.control;
     const desiredMode: ReplicaControlMode = control?.mode ?? 'serving';
     const controlGeneration = control?.generation ?? 0;
 
-    const botSnapshots: ReplicaBotSnapshot[] = bucket.bots
+    const botSnapshots: ReplicaBotSnapshot[] = bucketBots
       .sort((a, b) => (a.larkAppId ?? '').localeCompare(b.larkAppId ?? ''))
       .map(bot => {
         const online = isReplicaNodeOnline(bot, input.now);
@@ -610,8 +652,12 @@ export function aggregateReplicaCluster(input: {
     const onlineBots = botSnapshots.filter(b => b.liveness === 'online');
     const liveness: 'online' | 'offline' = (onlineBots.length > 0 || hostOnline) ? 'online' : 'offline';
 
-    const activeSessions = onlineBots.reduce((sum, b) => sum + b.activeSessions, 0);
-    const activeTurns = onlineBots.reduce((sum, b) => sum + b.activeTurns, 0);
+    const activeSessions = onlineBots.length > 0
+      ? onlineBots.reduce((sum, b) => sum + b.activeSessions, 0)
+      : (hostOnline && bucket.host ? bucket.host.activeSessions : 0);
+    const activeTurns = onlineBots.length > 0
+      ? onlineBots.reduce((sum, b) => sum + b.activeTurns, 0)
+      : (hostOnline && bucket.host ? bucket.host.activeTurns : 0);
 
     // BOTMUX_REPLICA_MAX_SESSIONS is scoped to one bot daemon. Aggregate a
     // replica capacity only when every online bot is bounded; otherwise the
@@ -638,7 +684,12 @@ export function aggregateReplicaCluster(input: {
       liveness === 'offline'
       || (onlineBots.length > 0
         ? onlineBots.every(b => b.status === 'draining' && b.appliedControlGeneration >= controlGeneration)
-        : Boolean(hostOnline && bucket.host && bucket.host.appliedControlGeneration >= controlGeneration))
+        : Boolean(
+          hostOnline
+          && bucket.host
+          && bucket.host.status === 'draining'
+          && bucket.host.appliedControlGeneration >= controlGeneration,
+        ))
     );
     const drained = desiredMode === 'draining' && drainConfirmed && activeTurns === 0 && activeSessions === 0;
 
@@ -651,28 +702,28 @@ export function aggregateReplicaCluster(input: {
     }
 
     const heartbeats = [
-      ...bucket.bots.map(b => b.heartbeatAt),
+      ...bucketBots.map(b => b.heartbeatAt),
       ...(bucket.host ? [bucket.host.heartbeatAt] : []),
     ];
     const expiries = [
-      ...bucket.bots.map(b => b.expiresAt),
+      ...bucketBots.map(b => b.expiresAt),
       ...(bucket.host ? [bucket.host.expiresAt] : []),
     ];
     const starts = [
-      ...bucket.bots.map(b => b.startedAt),
+      ...bucketBots.map(b => b.startedAt),
       ...(bucket.host ? [bucket.host.startedAt] : []),
     ];
 
     const cpuPercent = (hostOnline ? bucket.host?.cpuPercent : undefined)
-      ?? bucket.bots.find(b => isReplicaNodeOnline(b, input.now) && b.cpuPercent !== undefined)?.cpuPercent;
+      ?? bucketBots.find(b => isReplicaNodeOnline(b, input.now) && b.cpuPercent !== undefined)?.cpuPercent;
     const memoryUsedBytes = (hostOnline ? bucket.host?.memoryUsedBytes : undefined)
-      ?? bucket.bots.find(b => isReplicaNodeOnline(b, input.now) && b.memoryUsedBytes !== undefined)?.memoryUsedBytes;
+      ?? bucketBots.find(b => isReplicaNodeOnline(b, input.now) && b.memoryUsedBytes !== undefined)?.memoryUsedBytes;
     const memoryLimitBytes = (hostOnline ? bucket.host?.memoryLimitBytes : undefined)
-      ?? bucket.bots.find(b => isReplicaNodeOnline(b, input.now) && b.memoryLimitBytes !== undefined)?.memoryLimitBytes;
+      ?? bucketBots.find(b => isReplicaNodeOnline(b, input.now) && b.memoryLimitBytes !== undefined)?.memoryLimitBytes;
     const versionTag = (hostOnline ? bucket.host?.versionTag : undefined)
-      ?? bucket.bots.find(b => isReplicaNodeOnline(b, input.now) && b.versionTag !== undefined)?.versionTag
+      ?? bucketBots.find(b => isReplicaNodeOnline(b, input.now) && b.versionTag !== undefined)?.versionTag
       ?? bucket.host?.versionTag
-      ?? bucket.bots.find(b => b.versionTag !== undefined)?.versionTag;
+      ?? bucketBots.find(b => b.versionTag !== undefined)?.versionTag;
 
     replicas.push({
       replicaId,
@@ -756,6 +807,17 @@ export function aggregateReplicaCluster(input: {
  * only when every candidate has a finite cap; otherwise every candidate is
  * compared by absolute sessions, never by mixing ratios with raw counts.
  */
+const TARGET_UNAVAILABLE_PAUSE_REASONS = new Set<ReplicaClaimPausedReason>([
+  'shutdown',
+  'operator_drain',
+]);
+
+const PEER_UNAVAILABLE_PAUSE_REASONS = new Set<ReplicaClaimPausedReason>([
+  'shutdown',
+  'operator_drain',
+  'capacity_full',
+]);
+
 export function selectTargetReplica(
   replicas: readonly AggregatedReplicaSnapshot[],
   options?: {
@@ -775,6 +837,7 @@ export function selectTargetReplica(
     if (options?.larkAppId) {
       const bot = replica.bots.find(b => b.larkAppId === options.larkAppId);
       if (!bot || bot.liveness !== 'online' || bot.status !== 'serving') continue;
+      if (TARGET_UNAVAILABLE_PAUSE_REASONS.has(bot.claimPausedReason)) continue;
       if (bot.maxSessions !== undefined && bot.activeSessions >= bot.maxSessions) continue;
       candidates.push({
         replica,
@@ -784,6 +847,7 @@ export function selectTargetReplica(
       });
       continue;
     }
+    if (replica.claimPausedReasons.some(reason => TARGET_UNAVAILABLE_PAUSE_REASONS.has(reason))) continue;
     // Without an app filter, aggregate capacity is the sum of per-bot caps and
     // exists only when every online bot is bounded (see aggregateReplicaCluster).
     if (replica.maxSessions !== undefined && replica.activeSessions >= replica.maxSessions) continue;
@@ -851,6 +915,7 @@ export function evaluateReplicaClaimGate(input: {
       if (peer.liveness !== 'online' || peer.effectiveStatus !== 'serving') return false;
       const peerBot = peer.bots.find(b => b.larkAppId === input.larkAppId);
       if (!peerBot || peerBot.liveness !== 'online' || peerBot.status !== 'serving') return false;
+      if (PEER_UNAVAILABLE_PAUSE_REASONS.has(peerBot.claimPausedReason)) return false;
       if (peerBot.maxSessions !== undefined && peerBot.activeSessions >= peerBot.maxSessions) return false;
       return peerBot.activeSessions + input.loadSkewThreshold! <= input.localActiveSessions;
     });
@@ -891,6 +956,11 @@ export function createDurableReplicaPoolRegistry(input: {
   const ttlMs = input.ttlMs ?? DURABLE_REPLICA_TTL_DEFAULT_MS;
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 5_000 || ttlMs > 300_000) {
     throw new Error('replica pool ttlMs must be between 5000 and 300000');
+  }
+  if (input.leaseDurationMs !== undefined) {
+    if (!Number.isSafeInteger(input.leaseDurationMs) || input.leaseDurationMs < 1_000) {
+      throw new Error('replica pool leaseDurationMs must be a safe integer >= 1000');
+    }
   }
   const leaseDurationMs = Math.min(input.leaseDurationMs ?? 15_000, ttlMs);
 
@@ -966,6 +1036,7 @@ export function createDurableReplicaPoolRegistry(input: {
         type: 'botmux.replica-pool.node',
         component: 'bot',
         ...nodeInput,
+        replicaId: normalizeNewReplicaId(nodeInput.replicaId),
         heartbeatAt: ts,
         expiresAt: nodeInput.expiresAt ?? (nodeInput.status === 'offline' ? ts : ts + ttlMs),
       });
@@ -992,7 +1063,7 @@ export function createDurableReplicaPoolRegistry(input: {
         version: DURABLE_REPLICA_POOL_VERSION,
         type: 'botmux.replica-pool.node',
         component: 'host',
-        replicaId: nodeInput.replicaId,
+        replicaId: normalizeNewReplicaId(nodeInput.replicaId),
         status: nodeInput.status,
         claimPausedReason: nodeInput.claimPausedReason ?? 'none',
         activeSessions: nodeInput.activeSessions ?? 0,
@@ -1023,7 +1094,7 @@ export function createDurableReplicaPoolRegistry(input: {
       reason?: string;
       requestedBy?: string;
     }): Promise<SetReplicaControlResult> {
-      const replicaId = normalizeReplicaId(controlInput.replicaId);
+      const replicaId = normalizeNewReplicaId(controlInput.replicaId);
       const key = durableReplicaControlKey(replicaId);
       const acquired = await input.store.acquireSessionLease({
         sessionKey: key,
@@ -1182,10 +1253,15 @@ export function createDurableReplicaPoolRegistry(input: {
           skippedOccupied: 0,
           skippedConflict: 0,
           remainingEligible: 0,
+          truncated: true,
+          ...(options?.startAfterNodeKey ? { nextNodeStateKey: options.startAfterNodeKey } : {}),
+          ...(options?.startAfterControlKey ? { nextControlStateKey: options.startAfterControlKey } : {}),
         };
       }
 
       const gcLeaseDurationMs = Math.max(leaseDurationMs, 30_000);
+      const gcLeaseRenewThresholdMs = Math.floor(gcLeaseDurationMs / 2);
+      const gcLeaseAcquireStartedAt = now();
       const gcLease = await input.store.acquireSessionLease({
         sessionKey: DURABLE_REPLICA_POOL_GC_LEASE_KEY,
         ownerId,
@@ -1206,6 +1282,7 @@ export function createDurableReplicaPoolRegistry(input: {
       }
 
       let activeGcLease = gcLease.lease;
+      let lastGcLeaseConfirmedAt = gcLeaseAcquireStartedAt;
       let abortedReason: 'cancelled' | 'gc_lease_lost' | undefined;
 
       const ensureGcLeaseCurrent = async (): Promise<boolean> => {
@@ -1215,7 +1292,11 @@ export function createDurableReplicaPoolRegistry(input: {
           return false;
         }
         const currentNow = now();
-        if (currentNow >= activeGcLease.leaseUntil - Math.floor(gcLeaseDurationMs / 2)) {
+        if (
+          currentNow < lastGcLeaseConfirmedAt
+          || currentNow - lastGcLeaseConfirmedAt >= gcLeaseRenewThresholdMs
+        ) {
+          const renewStartedAt = currentNow;
           const renewed = await input.store.renewSessionLease({
             lease: activeGcLease,
             leaseDurationMs: gcLeaseDurationMs,
@@ -1225,6 +1306,7 @@ export function createDurableReplicaPoolRegistry(input: {
             return false;
           }
           activeGcLease = renewed.lease;
+          lastGcLeaseConfirmedAt = renewStartedAt;
         }
         return true;
       };
@@ -1380,12 +1462,43 @@ export function createDurableReplicaPoolRegistry(input: {
             // draining directive even across keys.
             const effectiveReplicaId = recheck.replicaId ?? replicaId;
             if (effectiveReplicaId) {
-              const nodePrefix = durableReplicaNodePrefixForReplica(effectiveReplicaId);
-              const existingNodes = await listAuxiliaryStates.call(input.store, {
-                prefix: nodePrefix,
-                limit: 1,
-              });
-              if (existingNodes.records.some(r => r.stateKey.startsWith(nodePrefix))) {
+              const nodePrefix = isSafeReplicaId(effectiveReplicaId)
+                ? durableReplicaNodePrefixForReplica(effectiveReplicaId)
+                : `${DURABLE_REPLICA_POOL_NODE_PREFIX}${effectiveReplicaId}::`;
+              let afterKey: string | undefined;
+              let hasBlockingNode = false;
+              let verifiedExhausted = false;
+              for (let page = 0; page < maxPages; page += 1) {
+                if (page > 0 && !(await ensureGcLeaseCurrent())) return 'aborted';
+                const existingNodes = await listAuxiliaryStates.call(input.store, {
+                  prefix: nodePrefix,
+                  ...(afterKey ? { afterStateKey: afterKey } : {}),
+                  limit: pageLimit,
+                });
+                // A record explicitly owned by another replica (for example a
+                // legacy trailing-colon id sharing this raw prefix) may be
+                // ignored. A record whose owner cannot be parsed (future
+                // component/version keys during rolling upgrades) is unknown
+                // and must fail closed rather than be treated as absent.
+                const blockingNode = existingNodes.records.find(r => {
+                  if (!r.stateKey.startsWith(nodePrefix)) return false;
+                  const owner = extractReplicaIdFromNodeKey(r.stateKey);
+                  return owner === undefined || owner === effectiveReplicaId;
+                });
+                if (blockingNode) {
+                  hasBlockingNode = true;
+                  break;
+                }
+                if (!existingNodes.nextStateKey) {
+                  verifiedExhausted = true;
+                  break;
+                }
+                if (afterKey !== undefined && existingNodes.nextStateKey <= afterKey) {
+                  break;
+                }
+                afterKey = existingNodes.nextStateKey;
+              }
+              if (hasBlockingNode || !verifiedExhausted) {
                 skippedConflict += 1;
                 return 'skipped';
               }
@@ -1456,55 +1569,75 @@ export function createDurableReplicaPoolRegistry(input: {
             nextNodeStateKey = res.nextStateKey;
           }
         }
-        if (options?.startAfterNodeKey && nodePagesExhausted && !hitNodeBudget && !abortedReason) {
+        if (abortedReason) {
+          nodeScanTruncated = true;
+          nextNodeStateKey = lastHandledNodeKey;
+          if (options?.startAfterControlKey) {
+            nextControlStateKey = options.startAfterControlKey;
+          }
+        } else if (options?.startAfterNodeKey && nodePagesExhausted && !hitNodeBudget) {
           // Resumed node scan reached the end of the prefix; reset cursor for the next full pass.
           nextNodeStateKey = undefined;
+          if (options?.startAfterControlKey) {
+            nextControlStateKey = options.startAfterControlKey;
+          }
+        } else if (nodeScanTruncated && options?.startAfterControlKey) {
+          nextControlStateKey = options.startAfterControlKey;
         }
 
         // Phase 2: scan & prune orphaned controls only when the full node prefix
         // was scanned cleanly from the start, ensuring retainedReplicaIds is complete.
-        if (!abortedReason && !nodeScanTruncated && attempted < maxDeletesPerPass) {
-          let afterControlKey = options?.startAfterControlKey;
-          let lastHandledControlKey = afterControlKey;
-          let hitControlBudget = false;
-          for (let page = 0; page < maxPages; page += 1) {
-            if (!(await ensureGcLeaseCurrent())) break;
-            const res = await listAuxiliaryStates.call(input.store, {
-              prefix: DURABLE_REPLICA_POOL_CONTROL_PREFIX,
-              ...(afterControlKey ? { afterStateKey: afterControlKey } : {}),
-              limit: pageLimit,
-            });
-            const matched = res.records.filter(r => r.stateKey.startsWith(DURABLE_REPLICA_POOL_CONTROL_PREFIX));
-            const ts = now();
-            for (const rec of matched) {
+        if (!abortedReason && !nodeScanTruncated) {
+          if (attempted >= maxDeletesPerPass) {
+            controlScanTruncated = true;
+            nextControlStateKey = options?.startAfterControlKey;
+          } else {
+            let afterControlKey = options?.startAfterControlKey;
+            let lastHandledControlKey = afterControlKey;
+            let hitControlBudget = false;
+            for (let page = 0; page < maxPages; page += 1) {
               if (!(await ensureGcLeaseCurrent())) break;
-              scannedControls += 1;
-              const verdict = evaluateControlRecord(rec, ts, true);
-              if (!verdict.eligible) {
+              const res = await listAuxiliaryStates.call(input.store, {
+                prefix: DURABLE_REPLICA_POOL_CONTROL_PREFIX,
+                ...(afterControlKey ? { afterStateKey: afterControlKey } : {}),
+                limit: pageLimit,
+              });
+              const matched = res.records.filter(r => r.stateKey.startsWith(DURABLE_REPLICA_POOL_CONTROL_PREFIX));
+              const ts = now();
+              for (const rec of matched) {
+                if (!(await ensureGcLeaseCurrent())) break;
+                scannedControls += 1;
+                const verdict = evaluateControlRecord(rec, ts, true);
+                if (!verdict.eligible) {
+                  lastHandledControlKey = rec.stateKey;
+                  continue;
+                }
+                if (attempted >= maxDeletesPerPass) {
+                  remainingEligible += 1;
+                  hitControlBudget = true;
+                  controlScanTruncated = true;
+                  nextControlStateKey = lastHandledControlKey;
+                  break;
+                }
+                const outcome = await tryDeleteControl(rec, verdict.replicaId);
+                if (outcome === 'aborted') break;
                 lastHandledControlKey = rec.stateKey;
-                continue;
               }
-              if (attempted >= maxDeletesPerPass) {
-                remainingEligible += 1;
-                hitControlBudget = true;
+              if (abortedReason || hitControlBudget) break;
+              if (!res.nextStateKey) break;
+              if (afterControlKey !== undefined && res.nextStateKey <= afterControlKey) {
+                throw new Error('durable_replica_pool_cursor_not_advancing');
+              }
+              afterControlKey = res.nextStateKey;
+              lastHandledControlKey = res.nextStateKey;
+              if (page + 1 >= maxPages) {
                 controlScanTruncated = true;
-                nextControlStateKey = lastHandledControlKey;
-                break;
+                nextControlStateKey = res.nextStateKey;
               }
-              const outcome = await tryDeleteControl(rec, verdict.replicaId);
-              if (outcome === 'aborted') break;
-              lastHandledControlKey = rec.stateKey;
             }
-            if (abortedReason || hitControlBudget) break;
-            if (!res.nextStateKey) break;
-            if (afterControlKey !== undefined && res.nextStateKey <= afterControlKey) {
-              throw new Error('durable_replica_pool_cursor_not_advancing');
-            }
-            afterControlKey = res.nextStateKey;
-            lastHandledControlKey = res.nextStateKey;
-            if (page + 1 >= maxPages) {
+            if (abortedReason) {
               controlScanTruncated = true;
-              nextControlStateKey = res.nextStateKey;
+              nextControlStateKey = lastHandledControlKey;
             }
           }
         }
@@ -1525,7 +1658,9 @@ export function createDurableReplicaPoolRegistry(input: {
           ...(nextControlStateKey ? { nextControlStateKey } : {}),
         };
       } finally {
-        await input.store.releaseSessionLease(activeGcLease).catch(() => undefined);
+        if (abortedReason !== 'gc_lease_lost') {
+          await input.store.releaseSessionLease(activeGcLease).catch(() => undefined);
+        }
       }
     },
   };

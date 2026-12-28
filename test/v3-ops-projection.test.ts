@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { appendEvent } from '../src/workflows/v3/journal.js';
@@ -9,8 +9,15 @@ import {
   listRuns,
   isValidRunId,
   liveV3TerminalPortForSession,
-  ptyLogPathFor,
+  openPtyLogFor,
 } from '../src/workflows/v3/ops-projection.js';
+
+function ptyLogPathFor(runsDir: string, runId: string, nodeId: string): string | undefined {
+  const opened = openPtyLogFor(runsDir, runId, nodeId);
+  if (!opened) return undefined;
+  closeSync(opened.fd);
+  return opened.path;
+}
 
 /** Build a run dir with a dag.json + a journal, return its path. */
 function buildRun(runsDir: string, runId: string, opts: { reportRunning?: boolean } = {}): string {

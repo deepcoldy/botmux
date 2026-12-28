@@ -51,6 +51,10 @@ import {
   mkdirSync,
   existsSync,
   writeFileSync,
+  writeSync,
+  openSync,
+  closeSync,
+  constants as fsConstants,
   chmodSync,
   readFileSync,
   readdirSync,
@@ -87,6 +91,244 @@ export type ScratchStorage = 'tmpfs' | 'disk';
 /** Host-side /var/tmp root for the tmpfs upper slots (never visible in the
  *  container: bwrap masks /var/tmp with a fresh tmpfs). */
 const VARTMP_ROOT = '/var/tmp/botmux-scratch';
+
+/** Bounded timeouts for synchronous mount / probe commands so a hung FUSE
+ *  daemon or stalled kernel mount cannot wedge the worker indefinitely. */
+export const CMD_PROBE_TIMEOUT_MS = 5_000;
+export const MOUNT_CMD_TIMEOUT_MS = 15_000;
+
+/** Raised when a path under the overlay `merged` root traverses a symlink or
+ *  resolves outside `mergedRoot`. */
+export class MergedSymlinkEscapeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MergedSymlinkEscapeError';
+  }
+}
+
+export interface AssertNoSymlinkEscapeOpts {
+  /** Allow non-existent trailing path segments (default true). When false,
+   *  the full target path must already exist inside `mergedRoot`. */
+  allowMissingTail?: boolean;
+}
+
+/** Validate that `sessionId` is a safe single path segment (no traversal,
+ *  slashes, overlay delimiters `,`/`:`, or NUL). */
+export function assertSafeSessionId(sessionId: string): string {
+  if (
+    typeof sessionId !== 'string'
+    || sessionId.length === 0
+    || sessionId === '.'
+    || sessionId === '..'
+    || !/^[A-Za-z0-9._-]+$/.test(sessionId)
+  ) {
+    throw new Error(`unsafe scratch sessionId: ${JSON.stringify(sessionId)}`);
+  }
+  return sessionId;
+}
+
+/** Escape a path for use inside an overlayfs / fuse-overlayfs mount option
+ *  (`lowerdir=`, `upperdir=`, `workdir=`). Escapes `\`, `,`, `:` and rejects
+ *  NUL / newline / ASCII control characters to prevent option injection. */
+export function escapeOverlayOptionPath(p: string): string {
+  if (typeof p !== 'string' || p.length === 0) {
+    throw new Error('overlay option path must be a non-empty string');
+  }
+  if (/[\x00-\x1f\x7f]/.test(p)) {
+    throw new Error('overlay option path contains forbidden control characters');
+  }
+  return p.replace(/[\\,:]/g, ch => `\\${ch}`);
+}
+
+/** Build the `-o` option string for kernel overlayfs / fuse-overlayfs with
+ *  all path components properly escaped. */
+export function buildOverlayMountOptions(opts: { lower: string; upper: string; work: string }): string {
+  return `lowerdir=${escapeOverlayOptionPath(opts.lower)},upperdir=${escapeOverlayOptionPath(opts.upper)},workdir=${escapeOverlayOptionPath(opts.work)}`;
+}
+
+/**
+ * Resolve `containerAbsPath` under `mergedRoot` while walking every existing
+ * path component with `lstatSync`. Fails closed if `mergedRoot` itself or any
+ * existing descendant component is a symlink, if `containerAbsPath` contains
+ * `..` traversal segments, or if the resolved path escapes `mergedRoot`.
+ */
+export function assertNoSymlinkEscapeInMerged(
+  mergedRoot: string,
+  containerAbsPath: string,
+  opts: AssertNoSymlinkEscapeOpts = {},
+): string {
+  if (typeof mergedRoot !== 'string' || !mergedRoot || !isAbsolute(mergedRoot) || mergedRoot.includes('\0')) {
+    throw new MergedSymlinkEscapeError(`invalid mergedRoot: ${JSON.stringify(mergedRoot)}`);
+  }
+  if (typeof containerAbsPath !== 'string' || !containerAbsPath || !isAbsolute(containerAbsPath) || containerAbsPath.includes('\0')) {
+    throw new MergedSymlinkEscapeError(`invalid container path: ${JSON.stringify(containerAbsPath)}`);
+  }
+  const mergedBase = resolve(mergedRoot);
+  const rawSegments = containerAbsPath.split('/').filter(s => s.length > 0 && s !== '.');
+  if (rawSegments.some(s => s === '..')) {
+    throw new MergedSymlinkEscapeError(`path traversal segment rejected in merged path: ${containerAbsPath}`);
+  }
+  const target = rawSegments.length > 0 ? join(mergedBase, ...rawSegments) : mergedBase;
+  if (!isWithin(mergedBase, target)) {
+    throw new MergedSymlinkEscapeError(`target path escapes mergedRoot: ${target}`);
+  }
+
+  const allowMissingTail = opts.allowMissingTail !== false;
+  let rootSt: ReturnType<typeof lstatSync>;
+  try {
+    rootSt = lstatSync(mergedBase);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && allowMissingTail) {
+      return target;
+    }
+    throw new MergedSymlinkEscapeError(`mergedRoot unavailable (${mergedBase}): ${(err as Error)?.message ?? err}`);
+  }
+  if (rootSt.isSymbolicLink()) {
+    throw new MergedSymlinkEscapeError(`mergedRoot itself is a symlink: ${mergedBase}`);
+  }
+  if (!rootSt.isDirectory()) {
+    throw new MergedSymlinkEscapeError(`mergedRoot is not a directory: ${mergedBase}`);
+  }
+
+  let mergedReal: string;
+  try {
+    mergedReal = realpathSync(mergedBase);
+  } catch (err) {
+    throw new MergedSymlinkEscapeError(`cannot canonicalise mergedRoot (${mergedBase}): ${(err as Error)?.message ?? err}`);
+  }
+
+  let cur = mergedBase;
+  for (const seg of rawSegments) {
+    cur = join(cur, seg);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (!allowMissingTail) {
+          throw new MergedSymlinkEscapeError(`missing path inside mergedRoot: ${cur}`);
+        }
+        break;
+      }
+      throw new MergedSymlinkEscapeError(`lstat failed inside mergedRoot (${cur}): ${(err as Error)?.message ?? err}`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new MergedSymlinkEscapeError(`symlink component rejected inside mergedRoot: ${cur}`);
+    }
+    let curReal: string;
+    try {
+      curReal = realpathSync(cur);
+    } catch (err) {
+      throw new MergedSymlinkEscapeError(`realpath failed inside mergedRoot (${cur}): ${(err as Error)?.message ?? err}`);
+    }
+    if (!isWithin(mergedReal, curReal)) {
+      throw new MergedSymlinkEscapeError(`resolved path escapes mergedRoot: ${cur} -> ${curReal}`);
+    }
+  }
+  return target;
+}
+
+/** Create missing directory components under `mergedRoot` one segment at a
+ *  time, verifying with `lstatSync` at every step that no symlink is crossed. */
+export function safeEnsureDirInMerged(mergedRoot: string, containerAbsPath: string): string {
+  const target = assertNoSymlinkEscapeInMerged(mergedRoot, containerAbsPath, { allowMissingTail: true });
+  const mergedBase = resolve(mergedRoot);
+  let rootSt: ReturnType<typeof lstatSync>;
+  try {
+    rootSt = lstatSync(mergedBase);
+  } catch (err) {
+    throw new MergedSymlinkEscapeError(`mergedRoot unavailable (${mergedBase}): ${(err as Error)?.message ?? err}`);
+  }
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    throw new MergedSymlinkEscapeError(`mergedRoot is not a real directory: ${mergedBase}`);
+  }
+  const mergedReal = realpathSync(mergedBase);
+  const segments = containerAbsPath.split('/').filter(s => s.length > 0 && s !== '.');
+  let cur = mergedBase;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    let st: ReturnType<typeof lstatSync> | undefined;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw new MergedSymlinkEscapeError(`lstat failed inside mergedRoot (${cur}): ${(err as Error)?.message ?? err}`);
+      }
+    }
+    if (!st) {
+      try {
+        mkdirSync(cur);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      }
+      st = lstatSync(cur);
+    }
+    if (st.isSymbolicLink()) {
+      throw new MergedSymlinkEscapeError(`symlink component rejected inside mergedRoot: ${cur}`);
+    }
+    if (!st.isDirectory()) {
+      throw new MergedSymlinkEscapeError(`non-directory component inside mergedRoot: ${cur}`);
+    }
+    const curReal = realpathSync(cur);
+    if (!isWithin(mergedReal, curReal)) {
+      throw new MergedSymlinkEscapeError(`resolved directory escapes mergedRoot: ${cur} -> ${curReal}`);
+    }
+  }
+  return target;
+}
+
+/** Write a file inside `mergedRoot` without ever following symlinks on any
+ *  ancestor or the leaf (`O_NOFOLLOW` closes the TOCTOU window). */
+export function safeWriteFileInMerged(
+  mergedRoot: string,
+  containerAbsPath: string,
+  data: string | Uint8Array = '',
+): string {
+  const target = assertNoSymlinkEscapeInMerged(mergedRoot, containerAbsPath, { allowMissingTail: true });
+  const normalizedContainer = resolve('/', containerAbsPath);
+  if (normalizedContainer === '/') {
+    throw new MergedSymlinkEscapeError('cannot write a regular file at container root /');
+  }
+  const parentContainer = dirname(normalizedContainer);
+  if (parentContainer !== '/') {
+    safeEnsureDirInMerged(mergedRoot, parentContainer);
+  } else {
+    const mergedBase = resolve(mergedRoot);
+    let rootSt: ReturnType<typeof lstatSync>;
+    try {
+      rootSt = lstatSync(mergedBase);
+    } catch (err) {
+      throw new MergedSymlinkEscapeError(`mergedRoot unavailable (${mergedBase}): ${(err as Error)?.message ?? err}`);
+    }
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new MergedSymlinkEscapeError(`mergedRoot is not a real directory: ${mergedBase}`);
+    }
+  }
+  // Re-verify immediately before open; O_NOFOLLOW guarantees the kernel refuses
+  // a symlink swapped at the leaf between lstat and open.
+  assertNoSymlinkEscapeInMerged(mergedRoot, containerAbsPath, { allowMissingTail: true });
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW;
+  let fd: number;
+  try {
+    fd = openSync(target, flags, 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new MergedSymlinkEscapeError(`refused to follow symlink when writing inside mergedRoot: ${target}`);
+    }
+    throw err;
+  }
+  try {
+    const buf = typeof data === 'string' ? Buffer.from(data) : data;
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return target;
+}
 
 export interface ScratchSandboxSpawn {
   /** Isolation launcher (seccomp-marker shell wrapping bwrap). */
@@ -157,7 +399,7 @@ export function canonicalAllowMissing(p: string): string {
 }
 
 function hasCmd(cmd: string): boolean {
-  return spawnSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }).status === 0;
+  return spawnSync('sh', ['-c', 'command -v "$1"', '--', cmd], { stdio: 'ignore', timeout: CMD_PROBE_TIMEOUT_MS }).status === 0;
 }
 
 /** Verify (best-effort auto-install) bwrap +, for the userspace path,
@@ -191,20 +433,39 @@ function ensureScratchDeps(needFuse: boolean): ScratchFailure | null {
  *  driver tried last and its error. When the
  *  kernel mount fails and allowFuseFallback is set, FUSE is tried (the
  *  userspace driver tolerates upper-under-lower for lower=/). */
-function mountOverlay(opts: {
-  lower: string;
-  upper: string;
-  work: string;
-  merged: string;
-  allowFuseFallback: boolean;
-}): { driver: 'kernel' | 'fuse'; detail: string } | null {
-  for (const d of [opts.upper, opts.work, opts.merged]) {
-    try { mkdirSync(d, { recursive: true }); } catch { /* */ }
+export function mountOverlay(
+  opts: {
+    lower: string;
+    upper: string;
+    work: string;
+    merged: string;
+    allowFuseFallback: boolean;
+  },
+  deps: {
+    spawn?: typeof spawnSync;
+    uid?: number;
+    forceFuse?: boolean;
+    mkdir?: (p: string) => void;
+  } = {},
+): { driver: 'kernel' | 'fuse'; detail: string } | null {
+  let optStr: string;
+  try {
+    optStr = buildOverlayMountOptions(opts);
+  } catch (err) {
+    const detail = (err as Error)?.message ?? String(err);
+    console.error(`[scratch-sandbox] invalid overlay mount option path: ${detail}`);
+    return { driver: 'kernel', detail };
   }
-  const optStr = `lowerdir=${opts.lower},upperdir=${opts.upper},workdir=${opts.work}`;
-  const forceFuse = process.env.BOTMUX_SANDBOX_FUSE === '1';
-  if (!forceFuse && process.getuid?.() === 0) {
-    const r = spawnSync('mount', ['-t', 'overlay', 'overlay', '-o', optStr, opts.merged], { stdio: 'pipe' });
+  const mk = deps.mkdir ?? ((d: string) => { try { mkdirSync(d, { recursive: true }); } catch { /* */ } });
+  for (const d of [opts.upper, opts.work, opts.merged]) mk(d);
+  const run = deps.spawn ?? spawnSync;
+  const forceFuse = deps.forceFuse ?? (process.env.BOTMUX_SANDBOX_FUSE === '1');
+  const uid = deps.uid ?? process.getuid?.();
+  if (!forceFuse && uid === 0) {
+    const r = run('mount', ['-t', 'overlay', 'overlay', '-o', optStr, opts.merged], {
+      stdio: 'pipe',
+      timeout: MOUNT_CMD_TIMEOUT_MS,
+    });
     if (r.status === 0) return null;
     if (!opts.allowFuseFallback) {
       const detail = spawnErrorText(r);
@@ -212,7 +473,10 @@ function mountOverlay(opts: {
       return { driver: 'kernel', detail };
     }
   }
-  const f = spawnSync('fuse-overlayfs', ['-o', optStr, opts.merged], { stdio: 'pipe' });
+  const f = run('fuse-overlayfs', ['-o', optStr, opts.merged], {
+    stdio: 'pipe',
+    timeout: MOUNT_CMD_TIMEOUT_MS,
+  });
   if (f.status !== 0) {
     const detail = spawnErrorText(f);
     console.error(`[scratch-sandbox] overlay mount failed (kernel/fuse): ${detail}`);
@@ -229,16 +493,28 @@ function spawnErrorText(r: ReturnType<typeof spawnSync>): string {
 }
 
 export function isMountpoint(p: string): boolean {
-  return spawnSync('mountpoint', ['-q', p], { stdio: 'ignore' }).status === 0;
+  return spawnSync('mountpoint', ['-q', p], { stdio: 'ignore', timeout: CMD_PROBE_TIMEOUT_MS }).status === 0;
 }
 
-/** Unmount best-effort: kernel mount → umount; FUSE → fusermount -u; finally
- *  lazy umount for a busy draining fd. Idempotent. */
-function unmountAny(p: string): void {
-  if (!isMountpoint(p)) return;
-  if (spawnSync('umount', [p], { stdio: 'ignore' }).status === 0) return;
-  if (spawnSync('fusermount', ['-u', p], { stdio: 'ignore' }).status === 0) return;
-  spawnSync('umount', ['-l', p], { stdio: 'ignore' });
+/** Unmount best-effort: kernel mount → umount; FUSE3/FUSE → fusermount3/fusermount -u;
+ *  finally lazy umount / fusermount3 -uz for a busy draining fd. Idempotent. */
+export function unmountAny(
+  p: string,
+  deps: {
+    isMount?: (path: string) => boolean;
+    spawn?: typeof spawnSync;
+  } = {},
+): void {
+  const checkMount = deps.isMount ?? isMountpoint;
+  if (!checkMount(p)) return;
+  const run = deps.spawn ?? spawnSync;
+  const opts = { stdio: 'ignore' as const, timeout: MOUNT_CMD_TIMEOUT_MS };
+  if (run('umount', [p], opts).status === 0) return;
+  if (run('fusermount3', ['-u', p], opts).status === 0) return;
+  if (run('fusermount', ['-u', p], opts).status === 0) return;
+  if (run('umount', ['-l', p], opts).status === 0) return;
+  if (run('fusermount3', ['-uz', p], opts).status === 0) return;
+  run('fusermount', ['-uz', p], opts);
 }
 
 function isWithin(parent: string, p: string): boolean {
@@ -485,17 +761,189 @@ function metaPath(sessionRoot: string): string {
   return join(sessionRoot, SCRATCH_TREE_MARKER);
 }
 
-function readMeta(sessionRoot: string): ScratchMeta | null {
+/** Validate a parsed scratch.json payload against the expected session layout
+ *  so a tampered marker can never steer unmount/remove/host-view outside the
+ *  session's own `root` and `/var/tmp/botmux-scratch/<sid>` slot. */
+export function validateScratchMeta(
+  raw: unknown,
+  expected: { sessionRoot: string; sessionId: string; slotRoot?: string },
+): ScratchMeta | null {
   try {
-    const m = JSON.parse(readFileSync(metaPath(sessionRoot), 'utf8')) as ScratchMeta;
-    if (m && m.v === 1 && typeof m.merged === 'string') return m;
-  } catch { /* not a scratch session */ }
-  return null;
+    assertSafeSessionId(expected.sessionId);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const m = raw as Partial<ScratchMeta>;
+  if (m.v !== 1) return null;
+  if (m.sid !== undefined && m.sid !== expected.sessionId) return null;
+  if (m.storage !== 'tmpfs' && m.storage !== 'disk') return null;
+  const expectedMerged = join(expected.sessionRoot, 'root');
+  if (typeof m.merged !== 'string' || m.merged !== expectedMerged || !isWithin(expected.sessionRoot, m.merged)) {
+    return null;
+  }
+  const slotRoot = expected.slotRoot ?? VARTMP_ROOT;
+  if (m.slot !== undefined) {
+    const expectedSlot = join(slotRoot, expected.sessionId);
+    if (typeof m.slot !== 'string' || m.slot !== expectedSlot || !isWithin(slotRoot, m.slot)) {
+      return null;
+    }
+  }
+  return m as ScratchMeta;
+}
+
+export type ScratchMetaReadResult =
+  | { status: 'absent' }
+  | { status: 'valid'; meta: ScratchMeta }
+  | { status: 'invalid'; detail: string };
+
+/** Distinguish a genuinely absent marker from one that exists but must not be
+ *  trusted. Prepare uses this tri-state to keep invalid recorded state out of
+ *  the fresh-session rollback path; the legacy nullable reader below remains
+ *  for read-only/attach callers. */
+export function inspectScratchMeta(
+  sessionRoot: string,
+  sessionId: string,
+  slotRoot: string = VARTMP_ROOT,
+): ScratchMetaReadResult {
+  const invalid = (detail: string): ScratchMetaReadResult => ({ status: 'invalid', detail });
+  try {
+    const rootSt = lstatSync(sessionRoot);
+    if (rootSt.isSymbolicLink()) return invalid('sessionRoot is a symlink');
+    if (!rootSt.isDirectory()) return invalid('sessionRoot is not a directory');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'absent' };
+    return invalid(`cannot inspect sessionRoot: ${(err as Error)?.message ?? err}`);
+  }
+  const mp = metaPath(sessionRoot);
+  try {
+    const markerSt = lstatSync(mp);
+    if (markerSt.isSymbolicLink()) return invalid('scratch.json is a symlink');
+    if (!markerSt.isFile()) return invalid('scratch.json is not a regular file');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'absent' };
+    return invalid(`cannot inspect scratch.json: ${(err as Error)?.message ?? err}`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(mp, 'utf8')) as unknown;
+  } catch (err) {
+    return invalid(`cannot read scratch.json: ${(err as Error)?.message ?? err}`);
+  }
+  const meta = validateScratchMeta(raw, { sessionRoot, sessionId, slotRoot });
+  return meta ? { status: 'valid', meta } : invalid('scratch.json failed session-layout validation');
+}
+
+/** A recorded marker may be revalidated, but it may never disappear into the
+ *  fresh-session state between two reads. That transition would otherwise give
+ *  a later rollback permission to delete the recorded upper and outbox. */
+export function reconcileScratchMetaReads(
+  initial: ScratchMetaReadResult,
+  current: ScratchMetaReadResult,
+): ScratchMetaReadResult {
+  if (initial.status === 'valid' && current.status === 'absent') {
+    return { status: 'invalid', detail: 'recorded scratch.json disappeared during prepare' };
+  }
+  return current;
+}
+
+export function readScratchMeta(sessionRoot: string, sessionId: string, slotRoot: string = VARTMP_ROOT): ScratchMeta | null {
+  const result = inspectScratchMeta(sessionRoot, sessionId, slotRoot);
+  return result.status === 'valid' ? result.meta : null;
+}
+const readMeta = readScratchMeta;
+
+/** Verify (and optionally create with mode 0700) the host-side tmpfs slot root
+ *  (`VARTMP_ROOT`). Rejects symlinks, non-directories, foreign ownership, or
+ *  group/other write permissions. */
+export function assertSafeSlotRoot(
+  slotRoot: string,
+  opts: { create?: boolean; uid?: number } = {},
+): { ok: true } | { ok: false; detail: string } {
+  const expectedUid = opts.uid ?? process.getuid?.();
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(slotRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && opts.create) {
+      try {
+        mkdirSync(slotRoot, { recursive: true, mode: 0o700 });
+        try { chmodSync(slotRoot, 0o700); } catch { /* */ }
+        st = lstatSync(slotRoot);
+      } catch (mkErr) {
+        return { ok: false, detail: `cannot create slot root ${slotRoot}: ${(mkErr as Error)?.message ?? mkErr}` };
+      }
+    } else {
+      return { ok: false, detail: `slot root unavailable (${slotRoot}): ${(err as Error)?.message ?? err}` };
+    }
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, detail: `slot root ${slotRoot} is a symlink` };
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, detail: `slot root ${slotRoot} is not a directory` };
+  }
+  if (expectedUid !== undefined && st.uid !== expectedUid) {
+    return { ok: false, detail: `slot root ${slotRoot} owned by uid ${st.uid}, expected ${expectedUid}` };
+  }
+  if ((st.mode & 0o022) !== 0) {
+    return { ok: false, detail: `slot root ${slotRoot} has group/other write permissions (mode 0${(st.mode & 0o777).toString(8)})` };
+  }
+  return { ok: true };
+}
+
+/** Verify (and optionally create with mode 0700) an individual session slot
+ *  directory directly inside `slotRoot`. Rejects symlinks, traversal outside
+ *  `slotRoot`, foreign ownership, or group/other write permissions. */
+export function assertSafeSlotDir(
+  slotRoot: string,
+  slot: string,
+  opts: { create?: boolean; uid?: number } = {},
+): { ok: true; created: boolean } | { ok: false; detail: string } {
+  const rootCheck = assertSafeSlotRoot(slotRoot, opts);
+  if (!rootCheck.ok) return rootCheck;
+  const resolvedRoot = resolve(slotRoot);
+  const resolvedSlot = resolve(slot);
+  if (resolvedSlot === resolvedRoot || dirname(resolvedSlot) !== resolvedRoot || !isWithin(resolvedRoot, resolvedSlot)) {
+    return { ok: false, detail: `slot ${slot} is outside slot root ${slotRoot}` };
+  }
+  const expectedUid = opts.uid ?? process.getuid?.();
+  let created = false;
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(slot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && opts.create) {
+      try {
+        mkdirSync(slot, { mode: 0o700 });
+        created = true;
+        try { chmodSync(slot, 0o700); } catch { /* */ }
+        st = lstatSync(slot);
+      } catch (mkErr) {
+        return { ok: false, detail: `cannot create slot ${slot}: ${(mkErr as Error)?.message ?? mkErr}` };
+      }
+    } else {
+      return { ok: false, detail: `slot unavailable (${slot}): ${(err as Error)?.message ?? err}` };
+    }
+  }
+  if (st.isSymbolicLink()) {
+    return { ok: false, detail: `slot ${slot} is a symlink` };
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, detail: `slot ${slot} is not a directory` };
+  }
+  if (expectedUid !== undefined && st.uid !== expectedUid) {
+    return { ok: false, detail: `slot ${slot} owned by uid ${st.uid}, expected ${expectedUid}` };
+  }
+  if ((st.mode & 0o022) !== 0) {
+    return { ok: false, detail: `slot ${slot} has group/other write permissions (mode 0${(st.mode & 0o777).toString(8)})` };
+  }
+  return { ok: true, created };
 }
 
 /** Layout resolution for a session — single source of truth shared by
  *  prepare / attach / teardown / sweep. */
-function scratchLayout(sessionId: string, dataDir: string, storage: ScratchStorage): {
+export function scratchLayout(sessionId: string, dataDir: string, storage: ScratchStorage): {
   sessionRoot: string;
   merged: string;
   upper: string;
@@ -503,11 +951,19 @@ function scratchLayout(sessionId: string, dataDir: string, storage: ScratchStora
   slot: string | undefined;
   subroots: string;
 } {
-  const sessionRoot = join(canonical(dataDir), 'sandboxes', sessionId);
+  assertSafeSessionId(sessionId);
+  const sandboxesRoot = join(canonical(dataDir), 'sandboxes');
+  const sessionRoot = join(sandboxesRoot, sessionId);
+  if (!isWithin(sandboxesRoot, sessionRoot) || sessionRoot === sandboxesRoot) {
+    throw new Error(`sessionRoot escapes sandboxes root: ${sessionRoot}`);
+  }
   const merged = join(sessionRoot, 'root');
   const subroots = join(sessionRoot, 'subroots');
   if (storage === 'tmpfs') {
     const slot = join(VARTMP_ROOT, sessionId);
+    if (!isWithin(VARTMP_ROOT, slot) || slot === VARTMP_ROOT) {
+      throw new Error(`slot escapes slot root: ${slot}`);
+    }
     return { sessionRoot, merged, upper: join(slot, 'upper'), work: join(slot, 'work'), slot, subroots };
   }
   return {
@@ -521,20 +977,146 @@ function scratchLayout(sessionId: string, dataDir: string, storage: ScratchStora
  *  kernel default. A non-root daemon cannot mount a tmpfs in the host
  *  namespace — fail honestly (use disk storage + fuse-overlayfs), never
  *  silently change the RAM-backed promise. */
-function mountSlot(slot: string, sizeMb?: number): ScratchFailure | null {
-  try { mkdirSync(slot, { recursive: true }); } catch { /* */ }
-  if (isMountpoint(slot)) return null; // already there (daemon restart)
+export function mountSlot(
+  slot: string,
+  sizeMb?: number,
+  slotRoot: string = VARTMP_ROOT,
+  deps: {
+    spawn?: typeof spawnSync;
+    isMount?: (p: string) => boolean;
+    uid?: number;
+    ownership?: { createdByPrepare: boolean; mountedByPrepare: boolean };
+  } = {},
+): ScratchFailure | null {
+  const uid = deps.uid ?? process.getuid?.();
+  const safe = assertSafeSlotDir(slotRoot, slot, { create: true, uid });
+  if (!safe.ok) {
+    console.error(`[scratch-sandbox] refusing unsafe tmpfs slot: ${safe.detail}`);
+    // Mounting a tmpfs in the host namespace always requires root. A non-root
+    // daemon cannot satisfy either the slot checks or the mount itself, so keep
+    // the actionable "needs root / use disk storage" classification rather than
+    // reporting a generic mount failure (same contract as the mount-failed
+    // branch below).
+    if (uid !== 0) return { reason: 'tmpfs-needs-root', detail: safe.detail };
+    return { reason: 'tmpfs-mount-failed', detail: safe.detail };
+  }
+  if (deps.ownership) deps.ownership.createdByPrepare = safe.created;
+  const checkMount = deps.isMount ?? isMountpoint;
+  const alreadyMounted = checkMount(slot);
+  if (deps.ownership) deps.ownership.mountedByPrepare = !alreadyMounted;
+  if (alreadyMounted) return null; // already there (daemon restart)
   const sizeKb = sizeMb && sizeMb > 0 ? `,size=${Math.trunc(sizeMb * 1024)}k` : '';
   const args = sizeKb
     ? ['-t', 'tmpfs', '-o', `mode=700${sizeKb}`, 'tmpfs', slot]
     : ['-t', 'tmpfs', '-o', 'mode=700', 'tmpfs', slot];
-  const r = spawnSync('mount', args, { stdio: 'pipe' });
+  const run = deps.spawn ?? spawnSync;
+  const r = run('mount', args, { stdio: 'pipe', timeout: MOUNT_CMD_TIMEOUT_MS });
   if (r.status === 0) return null;
   const detail = spawnErrorText(r);
   console.error(`[scratch-sandbox] tmpfs upper slot mount failed (non-root host? use scratchStorage "disk"): ${detail}`);
   // Only root can mount a tmpfs in the host namespace: say so rather than
   // passing mount's "must be superuser" through (no automatic switch to disk).
-  return process.getuid?.() === 0 ? { reason: 'tmpfs-mount-failed', detail } : { reason: 'tmpfs-needs-root', detail };
+  return uid === 0 ? { reason: 'tmpfs-mount-failed', detail } : { reason: 'tmpfs-needs-root', detail };
+}
+
+/** Marker identity captured after a fresh prepare's own atomic write. Any
+ *  other state at rollback time means the tree has changed outside this attempt
+ *  and must be preserved rather than deleted with fresh-session authority. */
+export interface FreshScratchMarkerOwnership {
+  written?: { dev: number; ino: number; contents: string };
+}
+
+export function shouldPreserveFreshSessionRoot(
+  sessionRoot: string,
+  ownership: FreshScratchMarkerOwnership | undefined,
+): boolean {
+  const mp = metaPath(sessionRoot);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(mp);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      // A marker we wrote disappearing is also external intervention. If this
+      // attempt never reached its own write, absence is the expected fresh state.
+      return ownership?.written !== undefined;
+    }
+    return true;
+  }
+  const written = ownership?.written;
+  if (!written) return true; // appeared after the last absent observation
+  if (st.isSymbolicLink() || !st.isFile() || st.dev !== written.dev || st.ino !== written.ino) return true;
+  try {
+    return readFileSync(mp, 'utf8') !== written.contents;
+  } catch {
+    return true;
+  }
+}
+
+/** Roll back mounts and temporary state created during a failed prepare.
+ *  Preserves an already-recorded (`existing === true`) session's `upper`,
+ *  `scratch.json`, `outbox`, and tmpfs `slot`, clearing only the new mounts
+ *  recorded in `rolledBack` and the transient `preparing` lock file. */
+export function rollbackFailedPrepare(params: {
+  existing: boolean;
+  storage: ScratchStorage;
+  sessionRoot: string;
+  preparingRecord: string;
+  rolledBack: readonly string[];
+  slot?: string;
+  slotRoot?: string;
+  /** Ownership recorded before mountSlot: only a slot mounted by this prepare
+   *  may be unmounted, and only a directory created by this prepare may be
+   *  removed. Both default to false so rollback is fail-safe for pre-existing
+   *  or uncertain state. */
+  slotCreatedByPrepare?: boolean;
+  slotMountedByPrepare?: boolean;
+  freshMarkerOwnership?: FreshScratchMarkerOwnership;
+  ops?: {
+    unmount?: (p: string) => void;
+    isMount?: (p: string) => boolean;
+    removeTree?: (p: string) => void;
+    removeFile?: (p: string) => void;
+  };
+}): void {
+  const unmount = params.ops?.unmount ?? unmountAny;
+  const isMount = params.ops?.isMount ?? isMountpoint;
+  const removeTree = params.ops?.removeTree ?? removeTreeUnlessMounted;
+  const removeFile = params.ops?.removeFile ?? ((p: string) => { rmSync(p, { force: true }); });
+
+  for (const p of [...params.rolledBack].reverse()) unmount(p);
+  if (
+    !params.existing
+    && params.storage === 'tmpfs'
+    && params.slot
+    && (params.slotCreatedByPrepare || params.slotMountedByPrepare)
+  ) {
+    const slotRoot = params.slotRoot ?? VARTMP_ROOT;
+    const safeBefore = assertSafeSlotDir(slotRoot, params.slot, { create: false });
+    if (!safeBefore.ok) {
+      // A refused slot was never ours to destroy. In particular this rejects a
+      // symlinked slotRoot before unmount/rm can follow it to an outside tree.
+      console.error(`[scratch-sandbox] rollback preserving unsafe tmpfs slot: ${safeBefore.detail}`);
+    } else {
+      if (params.slotMountedByPrepare && isMount(params.slot)) unmount(params.slot);
+      if (params.slotCreatedByPrepare) {
+        // The mounted tmpfs root can have different ownership/mode from the
+        // underlying directory. Revalidate after unmount, then remove only the
+        // directory this prepare created; a pre-existing directory and its
+        // contents stay untouched even when this prepare mounted over it.
+        const safeAfter = assertSafeSlotDir(slotRoot, params.slot, { create: false });
+        if (safeAfter.ok) removeTree(params.slot);
+        else console.error(`[scratch-sandbox] rollback preserving tmpfs slot after unmount: ${safeAfter.detail}`);
+      }
+    }
+  }
+  // A recorded session's tree IS its state (a disk upper, the outbox its pane
+  // binds): keep it for the next attempt. Only a fresh tree is ours to drop —
+  // and never by rm through anything still mounted.
+  if (params.existing) removeFile(params.preparingRecord);
+  else if (shouldPreserveFreshSessionRoot(params.sessionRoot, params.freshMarkerOwnership)) {
+    console.error(`[scratch-sandbox] rollback preserving session ${params.sessionRoot}: scratch marker appeared, vanished, or changed outside this prepare`);
+    removeFile(params.preparingRecord);
+  } else removeTree(params.sessionRoot);
 }
 
 export interface PrepareScratchOpts {
@@ -609,6 +1191,12 @@ export function prepareScratchSandbox(opts: PrepareScratchOpts): ScratchSandboxS
  */
 export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): ScratchPrepareResult {
   const refuse = (failure: ScratchFailure): ScratchPrepareResult => ({ ok: false, failure });
+  try {
+    assertSafeSessionId(opts.sessionId);
+  } catch (err) {
+    console.error(`[scratch-sandbox] refusing unsafe sessionId: ${(err as Error)?.message ?? err}`);
+    return refuse({ reason: 'mac-unsafe-session-id', detail: (err as Error)?.message ?? String(err) });
+  }
   if (process.platform !== 'linux') return refuse({ reason: 'unsupported-platform' });
 
   const storage: ScratchStorage = opts.storage === 'disk' ? 'disk' : 'tmpfs';
@@ -630,14 +1218,36 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   const launch = linuxIsolationLaunch(bwrap, []);
   const { sessionRoot, merged, upper, work, slot, subroots } =
     scratchLayout(opts.sessionId, opts.dataDir, storage);
+  // Never build through a symlinked session root: teardown/attach/sweep all
+  // refuse one, and following it would create mounts and state outside
+  // sandboxes/<sid> that teardown can never remove. Check before any mkdir or
+  // mount so a tampered/leftover link fails closed instead of yielding an
+  // unrecoverable mounted tree.
+  try {
+    if (lstatSync(sessionRoot).isSymbolicLink()) {
+      console.error(`[scratch-sandbox] session ${opts.sessionId}: refusing symlinked sessionRoot ${sessionRoot}`);
+      return refuse({ reason: 'state-write-failed', detail: 'sessionRoot is a symlink' });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return refuse({ reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
+    }
+  }
+  // A marker that exists but is damaged, symlinked, or fails its layout
+  // boundary is recorded state, not a fresh session. Refuse it before any
+  // mkdir/mount/rollback so it can never acquire fresh-session deletion rights.
+  const initialMetaRead = inspectScratchMeta(sessionRoot, opts.sessionId);
+  if (initialMetaRead.status === 'invalid') {
+    console.error(`[scratch-sandbox] session ${opts.sessionId}: refusing invalid scratch metadata: ${initialMetaRead.detail}`);
+    return refuse({ reason: 'state-write-failed', detail: `invalid scratch metadata: ${initialMetaRead.detail}` });
+  }
   // A prepare killed between its first mount and its marker left mounts and no
   // marker. The marker is written before any CLI starts, so nothing ever ran on
   // that view: take it down and build afresh (otherwise the session could never
   // start again — "already mounted but meta missing").
-  if (!readMeta(sessionRoot) && isMountpoint(merged) && preparingAbandoned(sessionRoot)) {
+  if (initialMetaRead.status === 'absent' && isMountpoint(merged) && preparingAbandoned(sessionRoot)) {
     console.error(`[scratch-sandbox] session ${opts.sessionId}: reclaiming a half-prepared tree left by a prepare that never finished`);
     teardownScratchSession(opts.sessionId, opts.dataDir);
-    if (slot) { unmountAny(slot); removeTreeUnlessMounted(slot); }
   }
   const outbox = join(sessionRoot, 'outbox');
   const shimBin = join(sessionRoot, 'shimbin');
@@ -648,7 +1258,15 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   }
   try { chmodSync(emptyDir, 0o000); } catch { /* */ }
 
-  const existing = readMeta(sessionRoot);
+  const existingMetaRead = reconcileScratchMetaReads(
+    initialMetaRead,
+    inspectScratchMeta(sessionRoot, opts.sessionId),
+  );
+  if (existingMetaRead.status === 'invalid') {
+    console.error(`[scratch-sandbox] session ${opts.sessionId}: refusing invalid scratch metadata: ${existingMetaRead.detail}`);
+    return refuse({ reason: 'state-write-failed', detail: `invalid scratch metadata: ${existingMetaRead.detail}` });
+  }
+  const existing = existingMetaRead.status === 'valid' ? existingMetaRead.meta : null;
   if (existing && (existing.storage !== storage || existing.upper !== upper)) {
     console.error(`[scratch-sandbox] session ${opts.sessionId}: on-disk scratch meta (${existing.storage}) conflicts with requested ${storage} — refusing to spawn`);
     return refuse({ reason: 'storage-conflict', recordedStorage: existing.storage === 'disk' ? 'disk' : 'tmpfs' });
@@ -663,15 +1281,21 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
 
   const preparingRecord = join(sessionRoot, PREPARING_RECORD);
   const rolledBack: string[] = [];
+  const slotOwnership = { createdByPrepare: false, mountedByPrepare: false };
+  const freshMarkerOwnership: FreshScratchMarkerOwnership = {};
   const fail = (where: string, failure: ScratchFailure): ScratchPrepareResult => {
     console.error(`[scratch-sandbox] setup failed at ${where} — aborting spawn (fail closed, never bare-run)`);
-    for (const p of [...rolledBack].reverse()) unmountAny(p);
-    if (!existing && storage === 'tmpfs' && slot && isMountpoint(slot)) unmountAny(slot);
-    // A recorded session's tree IS its state (a disk upper, the outbox its pane
-    // binds): keep it for the next attempt. Only a fresh tree is ours to drop —
-    // and never by rm through anything still mounted.
-    if (existing) rmSync(preparingRecord, { force: true });
-    else removeTreeUnlessMounted(sessionRoot);
+    rollbackFailedPrepare({
+      existing: !!existing,
+      storage,
+      sessionRoot,
+      preparingRecord,
+      rolledBack,
+      slot,
+      slotCreatedByPrepare: slotOwnership.createdByPrepare,
+      slotMountedByPrepare: slotOwnership.mountedByPrepare,
+      freshMarkerOwnership,
+    });
     return refuse(failure);
   };
 
@@ -701,6 +1325,16 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   const subMounts: { mountpoint: string; kind: 'overlay' | 'ro'; dir?: string }[] = [];
   let submountOverflow: ScratchSandboxSpawn['submountOverflow'];
   if (!isMountpoint(merged)) {
+    if (storage === 'tmpfs' && existing && !isMountpoint(slot!)) {
+      // A RECORDED tmpfs session whose slot is gone means the machine rebooted
+      // and the in-RAM upper died with it. The meta is still on disk, but
+      // mounting a brand-new empty slot would silently fabricate a fresh COW
+      // view while keeping the old session identity — violating the documented
+      // "unrecoverable, start a new session" contract. Check BEFORE writing
+      // `preparingRecord` so refusing never leaks the prepare lock.
+      console.error(`[scratch-sandbox] tmpfs upper for recorded session ${opts.sessionId} is gone (machine reboot wiped it) — refusing to fabricate a fresh COW view; start a new session`);
+      return refuse({ reason: 'tmpfs-upper-lost' });
+    }
     // Before the first mount: lets the sweep tell this tree from residue, and a
     // later prepare tell residue from a tree still being built.
     // Nothing is mounted yet, and a recorded (disk) session's tree holds its
@@ -712,19 +1346,12 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       return refuse({ reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
     }
     if (storage === 'tmpfs') {
-      // A RECORDED tmpfs session whose slot is gone means the machine rebooted
-      // and the in-RAM upper died with it. The meta is still on disk, but
-      // mounting a brand-new empty slot would silently fabricate a fresh COW
-      // view while keeping the old session identity — violating the documented
-      // "unrecoverable, start a new session" contract. Refuse. (A genuinely
-      // fresh session has existing === null and mounts normally; a recorded one
-      // whose slot survives is re-mounted onto the same upper.)
-      if (existing && !isMountpoint(slot!)) {
-        console.error(`[scratch-sandbox] tmpfs upper for recorded session ${opts.sessionId} is gone (machine reboot wiped it) — refusing to fabricate a fresh COW view; start a new session`);
-        return refuse({ reason: 'tmpfs-upper-lost' });
-      }
-      const slotFailure = mountSlot(slot!, opts.tmpfsSizeMb);
-      if (slotFailure) return refuse(slotFailure);
+      // mountSlot reports the actual mkdir/mount transitions, rather than a
+      // prior existence sample that an external creator could invalidate.
+      const slotFailure = mountSlot(slot!, opts.tmpfsSizeMb, VARTMP_ROOT, {
+        ownership: slotOwnership,
+      });
+      if (slotFailure) return fail('tmpfs-slot', slotFailure);
     }
     // disk: a cold resume normally arrives here (overlay unmounted at the last
     // process exit; upper/work persist on disk and are cleanly re-mounted).
@@ -735,7 +1362,6 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       allowFuseFallback: storage === 'disk',
     });
     if (mainOverlayFailure) {
-      if (!existing && storage === 'tmpfs' && slot && isMountpoint(slot)) unmountAny(slot);
       return fail('main-overlay', { reason: 'overlay-mount-failed', ...mainOverlayFailure });
     }
     rolledBack.push(merged);
@@ -769,10 +1395,16 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       const subMerged = join(subDir, 'merged');
       const subUpper = storage === 'tmpfs' ? join(slot!, `sub-${dir}-upper`) : join(subDir, 'upper');
       const subWork = storage === 'tmpfs' ? join(slot!, `sub-${dir}-work`) : join(subDir, 'work');
-      const targetInMerged = join(merged, m.mountpoint);
+      let targetInMerged: string;
+      try {
+        targetInMerged = safeEnsureDirInMerged(merged, m.mountpoint);
+      } catch (err) {
+        console.error(`[scratch-sandbox] submount target ${m.mountpoint} rejected in merged tree (${(err as Error)?.message ?? err}) — degrading to read-only`);
+        subMounts.push({ mountpoint: m.mountpoint, kind: 'ro' });
+        return;
+      }
       const ok = mountOverlay({ lower: m.mountpoint, upper: subUpper, work: subWork, merged: subMerged, allowFuseFallback: true }) === null;
-      try { mkdirSync(targetInMerged, { recursive: true }); } catch { /* present from lower */ }
-      if (ok && spawnSync('mount', ['--bind', subMerged, targetInMerged], { stdio: 'pipe' }).status === 0) {
+      if (ok && spawnSync('mount', ['--bind', subMerged, targetInMerged], { stdio: 'pipe', timeout: MOUNT_CMD_TIMEOUT_MS }).status === 0) {
         subMounts.push({ mountpoint: m.mountpoint, kind: 'overlay', dir });
         rolledBack.push(subMerged);
         rolledBack.push(targetInMerged);
@@ -795,7 +1427,13 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
     const plan = planScratchSubmounts({ mountinfo: readMountinfo(), infraRoots, writable });
     for (const m of [...plan.overlay, ...plan.readOnly]) {
       if (subMounts.some(s => s.mountpoint === m.mountpoint)) continue;
-      const target = join(merged, m.mountpoint);
+      let target: string;
+      try {
+        target = assertNoSymlinkEscapeInMerged(merged, m.mountpoint, { allowMissingTail: false });
+      } catch {
+        subMounts.push({ mountpoint: m.mountpoint, kind: 'ro' });
+        continue;
+      }
       if (isMountpoint(target)) { subMounts.push({ mountpoint: m.mountpoint, kind: 'overlay' }); continue; }
       subMounts.push({ mountpoint: m.mountpoint, kind: 'ro' });
     }
@@ -812,11 +1450,11 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
     return fail('cwd-on-ro-submount', { reason: 'cwd-on-ro-submount', ...(roPoint ? { detail: roPoint } : {}) });
   }
   const probeName = `.botmux-scratch-probe-${process.pid}-${Date.now()}`;
-  const probeInMerged = join(merged, relative('/', cwdCanonical), probeName);
+  const probeContainerPath = join(cwdCanonical, probeName);
   const probeOnHost = join(cwdCanonical, probeName);
   try {
-    mkdirSync(dirname(probeInMerged), { recursive: true });
-    writeFileSync(probeInMerged, 'x');
+    assertNoSymlinkEscapeInMerged(merged, cwdCanonical);
+    const probeInMerged = safeWriteFileInMerged(merged, probeContainerPath, 'x');
     if (existsSync(probeOnHost)) {
       rmSync(probeInMerged, { force: true });
       console.error(`[scratch-sandbox] cwd COW probe leaked to the real host (${probeOnHost}) — refusing to spawn`);
@@ -824,6 +1462,10 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
     }
     rmSync(probeInMerged, { force: true });
   } catch (err) {
+    if (err instanceof MergedSymlinkEscapeError) {
+      console.error(`[scratch-sandbox] working dir ${cwdCanonical} symlink escape in merged view: ${err.message}`);
+      return fail('cwd-symlink-escape', { reason: 'cwd-write-leaked', detail: err.message });
+    }
     console.error(`[scratch-sandbox] working dir ${cwdCanonical} is not writable inside the COW view: ${(err as Error)?.message ?? err}`);
     return fail('cwd-cow-probe', { reason: 'cwd-not-writable', detail: (err as Error)?.message ?? String(err) });
   }
@@ -852,7 +1494,19 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   // sweeps and the next prepare cannot recognise: fail closed. A re-mount keeps
   // its previous (still valid) marker.
   try {
-    atomicWriteFileSync(metaPath(sessionRoot), JSON.stringify(meta), { mode: 0o600, followTargetSymlink: false, durable: true });
+    const serializedMeta = JSON.stringify(meta);
+    atomicWriteFileSync(metaPath(sessionRoot), serializedMeta, { mode: 0o600, followTargetSymlink: false, durable: true });
+    if (!existing) {
+      const markerSt = lstatSync(metaPath(sessionRoot));
+      if (markerSt.isSymbolicLink() || !markerSt.isFile()) {
+        throw new Error('fresh scratch marker is not a regular file after its atomic write');
+      }
+      freshMarkerOwnership.written = {
+        dev: markerSt.dev,
+        ino: markerSt.ino,
+        contents: serializedMeta,
+      };
+    }
   } catch (err) {
     if (!existing) return fail(`meta-write: ${(err as Error)?.message ?? err}`, { reason: 'state-write-failed', detail: (err as Error)?.message ?? String(err) });
     console.error(`[scratch-sandbox] session ${opts.sessionId}: could not refresh its marker (keeping the previous one): ${(err as Error)?.message ?? err}`);
@@ -902,13 +1556,19 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
     p => cwdCanonical === p || isWithin(p, cwdCanonical),
   );
   if (cwdShadowedBy) {
-    const cwdInMerged = join(merged, relative('/', cwdCanonical));
+    let cwdInMerged: string;
+    try {
+      cwdInMerged = assertNoSymlinkEscapeInMerged(merged, cwdCanonical, { allowMissingTail: false });
+    } catch (err) {
+      console.error(`[scratch-sandbox] shadowed cwd ${cwdCanonical} rejected in merged tree: ${(err as Error)?.message ?? err}`);
+      return fail('cwd-symlink-escape', { reason: 'cwd-write-leaked', detail: (err as Error)?.message ?? String(err) });
+    }
     args.push('--bind', cwdInMerged, cwdCanonical);
   }
 
   // Un-overlayable submounts: read-only real bind (never read-write-through).
   for (const mp of roFallbackPoints) {
-    if (existsSync(mp)) args.push('--ro-bind', mp, mp);
+    if (!mp.includes('\0') && existsSync(mp)) args.push('--ro-bind', mp, mp);
   }
 
   // ── deny masks over the merged view ──────────────────────────────────────
@@ -940,11 +1600,25 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       const empty = join(empties, `mask-${maskIdx++}`);
       writeFileSync(empty, '', { mode: 0o000 });
       // Ensure a file target exists in the MERGED tree (copy-up) for bwrap to
-      // bind onto; the host stays untouched.
-      try { mkdirSync(dirname(join(merged, p)), { recursive: true }); writeFileSync(join(merged, p), ''); } catch { /* */ }
+      // bind onto; the host stays untouched and symlinks are never followed.
+      try {
+        safeWriteFileInMerged(merged, p, '');
+      } catch (err) {
+        if (err instanceof MergedSymlinkEscapeError) {
+          console.error(`[scratch-sandbox] deny file ${p} symlink escape in merged tree: ${err.message}`);
+          return fail('deny-path-symlink-escape', { reason: 'cwd-write-leaked', detail: err.message });
+        }
+      }
       args.push('--ro-bind', empty, p);
     } else {
-      try { mkdirSync(join(merged, p), { recursive: true }); } catch { /* present from lower */ }
+      try {
+        safeEnsureDirInMerged(merged, p);
+      } catch (err) {
+        if (err instanceof MergedSymlinkEscapeError) {
+          console.error(`[scratch-sandbox] deny dir ${p} symlink escape in merged tree: ${err.message}`);
+          return fail('deny-path-symlink-escape', { reason: 'cwd-write-leaked', detail: err.message });
+        }
+      }
       args.push('--ro-bind', emptyDir, p);
     }
   }
@@ -1027,17 +1701,41 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   // preserve their ordinary writes, but those writes belong in the overlay.
   // Bind the MERGED source (never the real host file) read+write. The parent is
   // re-sealed below while the child mount remains writable COW.
-  const rwCarveByDir = new Map<string, string[]>();
+  const rwCarveByDir = new Map<string, { containerPath: string; mergedTarget: string }[]>();
   for (const raw of opts.readWriteCarvePaths ?? []) {
     const p = canonical(raw);
-    if (!isAbsolute(p) || !existsSync(join(merged, p))) continue;
+    if (!isAbsolute(p)) continue;
+    let mergedTarget: string;
+    try {
+      mergedTarget = assertNoSymlinkEscapeInMerged(merged, p, { allowMissingTail: true });
+    } catch (err) {
+      console.error(`[scratch-sandbox] readWriteCarvePath ${p} symlink escape in merged tree: ${(err as Error)?.message ?? err}`);
+      return fail('rw-carve-symlink-escape', { reason: 'cwd-write-leaked', detail: (err as Error)?.message ?? String(err) });
+    }
+    try {
+      const st = lstatSync(mergedTarget);
+      if (st.isSymbolicLink()) {
+        return fail('rw-carve-symlink-escape', {
+          reason: 'cwd-write-leaked',
+          detail: `symlink target rejected for readWriteCarvePath: ${mergedTarget}`,
+        });
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      return fail('rw-carve-symlink-escape', {
+        reason: 'cwd-write-leaked',
+        detail: (err as Error)?.message ?? String(err),
+      });
+    }
     const dir = dirname(p);
     if (!rwCarveByDir.has(dir)) rwCarveByDir.set(dir, []);
-    rwCarveByDir.get(dir)!.push(p);
+    rwCarveByDir.get(dir)!.push({ containerPath: p, mergedTarget });
   }
-  for (const [dir, files] of rwCarveByDir) {
+  for (const [dir, entries] of rwCarveByDir) {
     mountCarveParent(dir);
-    for (const f of files) args.push('--bind', join(merged, f), f);
+    for (const { containerPath, mergedTarget } of entries) {
+      args.push('--bind', mergedTarget, containerPath);
+    }
   }
 
   // fnm/nvm/volta bin farms under /run get masked by the fresh /run tmpfs.
@@ -1100,7 +1798,17 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
       ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot)
       : null;
   } catch (error) {
-    teardownScratchSession(opts.sessionId, opts.dataDir);
+    rollbackFailedPrepare({
+      existing: !!existing,
+      storage,
+      sessionRoot,
+      preparingRecord,
+      rolledBack,
+      slot,
+      slotCreatedByPrepare: slotOwnership.createdByPrepare,
+      slotMountedByPrepare: slotOwnership.mountedByPrepare,
+      freshMarkerOwnership,
+    });
     throw error;
   }
   if (!compactLaunch) args.push('--', ...command);
@@ -1133,8 +1841,15 @@ export function attachScratchSession(opts: { sessionId: string; dataDir: string 
   cleanup: () => void;
 } | null {
   if (process.platform !== 'linux') return null;
-  const sessionRoot = join(canonical(opts.dataDir), 'sandboxes', opts.sessionId);
-  const meta = readMeta(sessionRoot);
+  try {
+    assertSafeSessionId(opts.sessionId);
+  } catch {
+    return null;
+  }
+  const sandboxesRoot = join(canonical(opts.dataDir), 'sandboxes');
+  const sessionRoot = join(sandboxesRoot, opts.sessionId);
+  if (!isWithin(sandboxesRoot, sessionRoot) || sessionRoot === sandboxesRoot) return null;
+  const meta = readMeta(sessionRoot, opts.sessionId);
   if (!meta) return null;
   const outbox = reattachableRelayOutbox(sessionRoot);
   if (!outbox) return null;
@@ -1177,23 +1892,59 @@ function unmountScratchStack(sessionRoot: string, merged: string): void {
   unmountAny(merged);
 }
 
-export function teardownScratchSession(sessionId: string, dataDirInput: string): void {
+export function teardownScratchSession(
+  sessionId: string,
+  dataDirInput: string,
+  opts: { slotRoot?: string } = {},
+): void {
+  try {
+    assertSafeSessionId(sessionId);
+  } catch (err) {
+    console.error(`[scratch-sandbox] refusing teardown for unsafe sessionId: ${(err as Error)?.message ?? err}`);
+    return;
+  }
+  const slotRoot = opts.slotRoot ?? VARTMP_ROOT;
   const dataDir = canonical(dataDirInput);
-  const sessionRoot = join(dataDir, 'sandboxes', sessionId);
+  const sandboxesRoot = join(dataDir, 'sandboxes');
+  const sessionRoot = join(sandboxesRoot, sessionId);
+  if (!isWithin(sandboxesRoot, sessionRoot) || sessionRoot === sandboxesRoot) return;
+  try {
+    if (lstatSync(sessionRoot).isSymbolicLink()) {
+      console.error(`[scratch-sandbox] session ${sessionId}: refusing teardown on symlinked sessionRoot`);
+      return;
+    }
+  } catch { /* absent */ }
   // Never pull a tree out from under the prepare still building it.
   if (preparingByOther(sessionRoot)) {
     console.error(`[scratch-sandbox] session ${sessionId}: not tearing down — another live process is preparing it`);
     return;
   }
-  const meta = readMeta(sessionRoot);
-  const merged = meta?.merged ?? join(sessionRoot, 'root');
+  const meta = readMeta(sessionRoot, sessionId, slotRoot);
+  const expectedMerged = join(sessionRoot, 'root');
+  const merged = meta && meta.merged === expectedMerged && isWithin(sessionRoot, meta.merged)
+    ? meta.merged
+    : expectedMerged;
   unmountScratchStack(sessionRoot, merged);
-  if (meta?.slot) unmountAny(meta.slot);
+  const expectedSlot = join(slotRoot, sessionId);
+  // A valid disk session positively declares that it has no tmpfs slot: never
+  // unmount or delete a same-sid directory it does not own. For a tmpfs session
+  // or damaged marker, the expected slot remains deterministic from sessionId;
+  // skipping it then would strand a mounted upper after removing its tree.
+  const shouldCleanExpectedSlot = meta?.storage !== 'disk';
+  // Full slot safety checks still reject symlinked roots, foreign ownership,
+  // and unsafe permissions; path safety alone never overrides the disk guard.
+  if (shouldCleanExpectedSlot && assertSafeSlotDir(slotRoot, expectedSlot, { create: false }).ok) {
+    unmountAny(expectedSlot);
+  }
   // 4. remove — but never THROUGH a mount that refused to go away (a recursive
   //    rm crosses filesystem boundaries; through the merged root that walks the
   //    whole host). Anything still mounted is left for the next teardown/sweep.
   removeTreeUnlessMounted(sessionRoot);
-  if (meta?.slot) removeTreeUnlessMounted(meta.slot);
+  // Re-check after unmount: the underlying directory can differ from the tmpfs
+  // root that was mounted over it, and unsafe/pre-existing foreign state stays.
+  if (shouldCleanExpectedSlot && assertSafeSlotDir(slotRoot, expectedSlot, { create: false }).ok) {
+    removeTreeUnlessMounted(expectedSlot);
+  }
 }
 
 /**
@@ -1251,7 +2002,11 @@ export function sweepOrphanScratchSandboxes(
     if (sid) mountedSids.add(sid);
   }
   for (const sid of sids) {
+    try { assertSafeSessionId(sid); } catch { continue; }
     const sessionRoot = join(root, sid);
+    try {
+      if (lstatSync(sessionRoot).isSymbolicLink()) continue;
+    } catch { continue; }
     // No marker and nothing mounted → oncall/off session, the generic sweep's.
     // A marker that does not parse is still ours (see above).
     let marked = true;
@@ -1259,20 +2014,23 @@ export function sweepOrphanScratchSandboxes(
     if (!marked && !mountedSids.has(sid)) continue;
     if (live.has(sid) || activeSessionIds.has(sid)) continue;
     let ageOk = false;
-    try { ageOk = now - statSync(sessionRoot).mtimeMs > GRACE_MS; } catch { ageOk = false; }
+    try { ageOk = now - lstatSync(sessionRoot).mtimeMs > GRACE_MS; } catch { ageOk = false; }
     if (!ageOk) continue;
-    teardownScratchSession(sid, dataDir);
+    teardownScratchSession(sid, dataDir, { slotRoot });
   }
 
   // /var/tmp slot orphans (tmpfs mounts whose session tree is already gone).
+  if (!assertSafeSlotRoot(slotRoot, { create: false }).ok) return;
   let slots: string[] = [];
   try { slots = readdirSync(slotRoot); } catch { return; }
   for (const sid of slots) {
+    try { assertSafeSessionId(sid); } catch { continue; }
     if (live.has(sid) || activeSessionIds.has(sid)) continue;
     if (existsSync(join(root, sid))) continue; // tree still around → tree sweep owns it
     const slotDir = join(slotRoot, sid);
+    if (!assertSafeSlotDir(slotRoot, slotDir, { create: false }).ok) continue;
     let ageOk = false;
-    try { ageOk = now - statSync(slotDir).mtimeMs > GRACE_MS; } catch { ageOk = false; }
+    try { ageOk = now - lstatSync(slotDir).mtimeMs > GRACE_MS; } catch { ageOk = false; }
     if (!ageOk) continue;
     unmountAny(slotDir);
     removeTreeUnlessMounted(slotDir); // never through a slot that stayed mounted
@@ -1296,7 +2054,7 @@ export function scratchHostView(mergedHostPath: string, hostAbsPath: string): st
   }
   let canonicalPath: string;
   try { canonicalPath = realpathSync(hostAbsPath); } catch { canonicalPath = resolve(hostAbsPath); }
-  return join(mergedHostPath, canonicalPath);
+  return assertNoSymlinkEscapeInMerged(mergedHostPath, canonicalPath);
 }
 
 /** Back-compat alias used by the probe/early call sites. */
