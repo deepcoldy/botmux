@@ -3,6 +3,7 @@ import {
   BackgroundTurnAuthorityHold,
   LegacyAgentAckPairer,
   applyClaudeTranscriptEventToAuthorityHold,
+  extractNativeWakeNotificationMeta,
   extractTaskNotificationMeta,
 } from '../src/core/background-turn-authority.js';
 import type { TranscriptEvent } from '../src/services/claude-transcript.js';
@@ -995,5 +996,22 @@ describe('BackgroundTurnAuthorityHold — envelope nesting, anchoring and queue 
       turn: { turnId: 'om_concat_results' },
       reason: 'foreign_task_notification',
     });
+  });
+
+  it('exposes structural validity for the pre-execution hook', () => {
+    const malformed = extractNativeWakeNotificationMeta(malformedNested);
+    expect(malformed.hasMixedContent).toBe(true);
+    expect(malformed.allBlocksAnchored).toBe(true);
+    expect(malformed.structureValid).toBe(false);
+
+    const idless = extractNativeWakeNotificationMeta(idlessBlock);
+    expect(idless.hasMixedContent).toBe(false);
+    expect(idless.allBlocksAnchored).toBe(false);
+    expect(idless.structureValid).toBe(false);
+
+    const literal = extractNativeWakeNotificationMeta(literalNotificationInResult);
+    expect(literal.hasMixedContent).toBe(false);
+    expect(literal.allBlocksAnchored).toBe(true);
+    expect(literal.structureValid).toBe(true);
   });
 });

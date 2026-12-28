@@ -1002,6 +1002,38 @@ export function extractTaskNotificationMeta(text: string): ParsedTaskNotificatio
   return summarizeTaskNotificationBlocks(envelope.blocks);
 }
 
+/** Structural validity of a native-wake notification for the pre-execution
+ *  UserPromptSubmit hook. `hasMixedContent` covers malformed/ambiguous nesting
+ *  and non-envelope text; `allBlocksAnchored` requires every envelope block to
+ *  name a task id, so an unanchored block cannot ride an owned block. */
+export interface NativeWakeNotificationMeta extends ParsedTaskNotificationMeta {
+  hasMixedContent: boolean;
+  allBlocksAnchored: boolean;
+  structureValid: boolean;
+}
+
+export function extractNativeWakeNotificationMeta(text: string): NativeWakeNotificationMeta {
+  const envelope = parseTaskNotificationEnvelope(text);
+  if (envelope.blocks.length === 0) {
+    const meta = parseSingleTaskNotificationBlock(text);
+    const anchored = meta.taskIds.length > 0;
+    return {
+      ...meta,
+      hasMixedContent: false,
+      allBlocksAnchored: anchored,
+      structureValid: anchored,
+    };
+  }
+  const summary = summarizeTaskNotificationBlocks(envelope.blocks);
+  const allBlocksAnchored = envelope.blocks.every(block => block.taskIds.length > 0);
+  return {
+    ...summary,
+    hasMixedContent: envelope.hasMixedContent,
+    allBlocksAnchored,
+    structureValid: !envelope.hasMixedContent && allBlocksAnchored,
+  };
+}
+
 function extractTaskNotificationPayload(raw: unknown): ExtractedTaskNotificationPayload | undefined {
   if (typeof raw === 'string') {
     if (!raw.toLowerCase().includes(TASK_NOTIFICATION_OPEN_TAG)) return undefined;
