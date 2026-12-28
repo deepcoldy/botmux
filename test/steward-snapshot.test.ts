@@ -376,6 +376,45 @@ describe('botmux steward snapshot', () => {
     }
   });
 
+  it('counts one multi-item batch once in the SQLite aggregate', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'steward-snapshot-batch-'));
+    const store = DecisionBoardStore.open(dir);
+    try {
+      store.addItem(APP, { title: 'Active A', state: 'active', links: [] }, 'sess_steward', NOW - 2 * HOUR);
+      store.addItem(APP, { title: 'Decide B', state: 'decide', links: [] }, 'sess_steward', NOW - 3 * HOUR);
+      const draftA = store.putDraft(APP, 1, 'owner', { text: '决定 A', fileIds: [], baseRev: 1 }, NOW - 1000)!;
+      const draftB = store.putDraft(APP, 2, 'owner', { text: '决定 B', fileIds: [], baseRev: 1 }, NOW - 900)!;
+      store.submit(APP, {
+        author: 'owner', nonce: 'multi-item-batch',
+        items: [
+          { seq: 1, draftUpdatedAt: draftA.updatedAt },
+          { seq: 2, draftUpdatedAt: draftB.updatedAt },
+        ],
+      }, NOW - 800);
+      const projected = store.snapshotForSteward(APP, { view: 'all', staleHours: 72, now: NOW, limit: 10 });
+      expect(projected.overview.total).toBe(2);
+      expect(projected.overview.pendingDecisions).toBe(1);
+      expect(projected.items.map(row => [row.seq, row.pendingDecisions])).toEqual(expect.arrayContaining([[1, 1], [2, 1]]));
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops whole items when legacy fields exceed the total byte budget', async () => {
+    const hugeStage = 'x'.repeat(1_200_000);
+    const items = [1, 2, 3].map(seq => item(seq, { stage: hugeStage }));
+    const result = await buildStewardSnapshot(
+      { view: 'all', staleHours: 72, allMachines: false, includePr: false, messagePreviewChars: 0 },
+      { items, pendingDecisions: [] },
+      { sessions: async () => ({ sessions: [] }), messages: async () => ({ messages: [] }) },
+      NOW,
+    );
+    expect(result.items.length).toBeLessThan(3);
+    expect(result.truncated.items).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(STEWARD_SNAPSHOT_MAX_BYTES);
+  });
+
   it('uses the real decision-board read model without delivery or implicit PR work', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'steward-snapshot-board-'));
     const deliver = vi.fn(async () => ({ sessionId: 'never' }));
