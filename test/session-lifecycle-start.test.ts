@@ -244,6 +244,7 @@ vi.mock('../src/core/dashboard-events.js', () => ({
 
 vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn(() => ({ tokenUsage: null })),
+  liveTraexHomeForDaemonSession: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/skills/installer.js', () => ({
