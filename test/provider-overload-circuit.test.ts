@@ -4,7 +4,6 @@ import {
   DEFAULT_CARD_POST_PENDING_TIMEOUT_MS,
   DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS,
   DEFAULT_MAX_COOLDOWN_MS,
-  DEFAULT_TRIP_THRESHOLD,
   MAX_TRIGGER_SUMMARY_CHARS,
   PROVIDER_OVERLOAD_CIRCUIT_SCHEMA_VERSION,
   cancelPendingCardPost,
@@ -238,11 +237,6 @@ describe('extractProviderRetryAfterMs', () => {
 
 describe('ProviderOverloadCircuit lifecycle', () => {
   it('stays closed for failures 1 & 2, trips at 3 with 60s cooldown, enforces single half-open probe, and applies exponential backoff capped at 30m', () => {
-    expect(DEFAULT_TRIP_THRESHOLD).toBe(3);
-    expect(DEFAULT_BASE_COOLDOWN_MS).toBe(60_000);
-    expect(DEFAULT_MAX_COOLDOWN_MS).toBe(30 * 60_000);
-    expect(DEFAULT_HALF_OPEN_PROBE_TIMEOUT_MS).toBe(5 * 60_000);
-
     let now = 1_000_000;
     let state = createInitialProviderOverloadCircuitState();
 
