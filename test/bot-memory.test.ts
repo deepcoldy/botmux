@@ -91,6 +91,7 @@ import {
 import { readGlobalCompiledWikiStatus } from '../src/services/compiled-wiki-config-store.js';
 import { parseMemoryTraceTurns, readMemoryProgress, writeMemoryProgress } from '../src/services/bot-memory-progress.js';
 import { readMemoryRejections, writeMemoryRejections } from '../src/services/bot-memory-rejections.js';
+import { readOwnerNoteRecords } from '../src/services/bot-memory-owner-notes.js';
 import { resolveOncallTraceLockTarget, withOncallTraceLocks } from '../src/services/oncall-trace.js';
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
@@ -2614,6 +2615,97 @@ describe('bot-memory-proxy and IPC end-to-end (all 12 routes)', () => {
     }
   });
 
+  it.each(['owner', 'manager', 'spoof', 'owner-edited', 'owner-corrupt'] as const)(
+    'round9-1 verifies note ownership instead of trusting source: %s', async (scenario) => {
+      const bot = getBot(APP_ID);
+      bot.config.ownerUnionId = 'on_owner'; bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution.set('on_owner', 'ou_owner');
+      currentIdentity = { canManageHost: true, authSessionId: 'sess-manager-1', kind: 'platform-dashboard',
+        principalUnionId: scenario === 'manager' ? 'on_other' : 'on_owner' };
+      const headers = { origin: proxyBase, 'content-type': 'application/json', 'x-botmux-csrf': csrfTokens.mint('sess-manager-1') };
+      const enable = await fetch(`${proxyBase}/api/bots/${APP_ID}/memory/enable`, { method: 'POST', headers, body: '{}' });
+      expect(enable.status).toBe(200);
+      const enabled = await enable.json() as { root: string };
+      let path: string;
+      if (scenario === 'spoof') {
+        const result = writeWikiInboxNote(enabled.root, { source: 'dashboard', entity: 'fictional-spoof', kind: 'topic',
+          title: '虚构便签', body: '虚构被拒内容', createdAt: '2026-12-19T08:00:00Z' });
+        path = `inbox/${result.path.split('/').at(-1)}`;
+      } else {
+        const response = await fetch(`${proxyBase}/api/bots/${APP_ID}/memory/notes`, { method: 'POST', headers,
+          body: JSON.stringify({ title: '虚构便签', body: '虚构被拒内容' }) });
+        expect(response.status).toBe(200);
+        path = (await response.json() as { path: string }).path;
+        if (scenario === 'owner-edited') appendFileSync(join(enabled.root, path), '\n虚构后续修改。\n');
+      }
+      const memState = resolveBotMemoryStateDir(dataDir, fakeHome);
+      if (scenario === 'owner-corrupt') {
+        const suffix = createHash('sha256').update(APP_ID).digest('hex').slice(0, 16);
+        writeFileSync(join(memState, `bot-memory-owner-notes-${suffix}.json`), '{incomplete');
+      }
+      writeMemoryRejections(memState, APP_ID, [{ id: 'fictional-denied', category: 'topic', title: '虚构拒绝',
+        summary: '', body: '虚构被拒内容', createdAt: '2026-12-19T08:00:00Z', sourceSessions: [] }]);
+      let checks = 0;
+      const result = await compileBotMemory(APP_ID, { homeDir: fakeHome, dataDir, stateDir: memState, loadedBotsConfigPath: botsPath,
+        analyzerFactory: () => ({ async analyze(system) {
+          if (system.includes('比较候选记忆')) { checks++; return JSON.stringify({ matches: [{ candidateIndex: 0, rejectionId: 'fictional-denied' }] }); }
+          return JSON.stringify({ operations: [{ action: 'create', category: 'topic', title: '虚构候选', body: '虚构被拒内容',
+            sources: [`inbox:${path.replace(/^inbox\/|\.md$/g, '')}`] }], consumedInbox: [path], consumedTraces: [], skippedTraces: [] });
+        } }) });
+      expect(checks).toBe(scenario === 'owner' ? 0 : 1);
+      expect(!!result.overview.pendingProposal).toBe(scenario === 'owner');
+    },
+  );
+
+  it.each(['delete', 'archive'] as const)('round9-1 removes owner proof after %s', async (action) => {
+    const bot = getBot(APP_ID);
+    bot.config.ownerUnionId = 'on_owner'; bot.resolvedAllowedUsers = ['ou_owner'];
+    bot.rawAllowedUserResolution.set('on_owner', 'ou_owner');
+    currentIdentity = { canManageHost: true, authSessionId: 'sess-manager-1', kind: 'platform-dashboard', principalUnionId: 'on_owner' };
+    const headers = { origin: proxyBase, 'content-type': 'application/json', 'x-botmux-csrf': csrfTokens.mint('sess-manager-1') };
+    const enabled = await (await fetch(`${proxyBase}/api/bots/${APP_ID}/memory/enable`, { method: 'POST', headers, body: '{}' })).json() as { root: string };
+    const response = await fetch(`${proxyBase}/api/bots/${APP_ID}/memory/notes`, { method: 'POST', headers,
+      body: JSON.stringify({ title: '虚构便签', body: '虚构内容。' }) });
+    expect(response.status).toBe(200);
+    const { path } = await response.json() as { path: string };
+    const stateDir = resolveBotMemoryStateDir(dataDir, fakeHome);
+    expect(readOwnerNoteRecords(stateDir, APP_ID)).toHaveLength(1);
+    const opts = { homeDir: fakeHome, dataDir, stateDir, loadedBotsConfigPath: botsPath };
+    if (action === 'delete') {
+      await deleteBotMemoryPage(APP_ID, path, undefined, opts);
+    } else {
+      const result = await compileBotMemory(APP_ID, { ...opts, analyzerFactory: () => ({ async analyze() {
+        return JSON.stringify({ operations: [{ action: 'create', category: 'topic', title: '虚构页面', body: '虚构内容。',
+          sources: [`inbox:${path.replace(/^inbox\/|\.md$/g, '')}`] }], consumedInbox: [path], consumedTraces: [], skippedTraces: [] });
+      } }) });
+      expect(result.overview.pendingProposal).toBeTruthy();
+      await approveBotMemoryProposal(APP_ID, result.overview.pendingProposal!.id, opts);
+    }
+    expect(existsSync(join(enabled.root, path))).toBe(false);
+    expect(readOwnerNoteRecords(stateDir, APP_ID)).toHaveLength(0);
+  });
+
+  it('round9-1 aborts if owner proof disappears while the analyzer is running', async () => {
+    const bot = getBot(APP_ID);
+    bot.config.ownerUnionId = 'on_owner'; bot.resolvedAllowedUsers = ['ou_owner'];
+    bot.rawAllowedUserResolution.set('on_owner', 'ou_owner');
+    currentIdentity = { canManageHost: true, authSessionId: 'sess-manager-1', kind: 'platform-dashboard', principalUnionId: 'on_owner' };
+    const headers = { origin: proxyBase, 'content-type': 'application/json', 'x-botmux-csrf': csrfTokens.mint('sess-manager-1') };
+    const enabled = await (await fetch(`${proxyBase}/api/bots/${APP_ID}/memory/enable`, { method: 'POST', headers, body: '{}' })).json() as { root: string };
+    const note = await (await fetch(`${proxyBase}/api/bots/${APP_ID}/memory/notes`, { method: 'POST', headers,
+      body: JSON.stringify({ title: '虚构便签', body: '虚构内容。' }) })).json() as { path: string };
+    const stateDir = resolveBotMemoryStateDir(dataDir, fakeHome);
+    const suffix = createHash('sha256').update(APP_ID).digest('hex').slice(0, 16);
+    const proof = join(stateDir, `bot-memory-owner-notes-${suffix}.json`);
+    await expect(compileBotMemory(APP_ID, { homeDir: fakeHome, dataDir, stateDir, loadedBotsConfigPath: botsPath,
+      analyzerFactory: () => ({ async analyze() {
+        rmSync(proof);
+        return JSON.stringify({ operations: [{ action: 'create', category: 'topic', title: '虚构页面', body: '虚构内容。',
+          sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`] }], consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] });
+      } }) })).rejects.toMatchObject({ code: 'configuration_changed' });
+    expect(existsSync(join(enabled.root, note.path))).toBe(true);
+  });
+
   it('requires the actual owner rather than a platform co-manager for proposal decisions', async () => {
     const bot = getBot(APP_ID);
     bot.config.ownerUnionId = 'on_owner';
@@ -4155,6 +4247,36 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     expect(inputs[2]).not.toContain('后来忽略丙');
   });
 
+  it('round9-4 migrates mixed legacy outcomes and only replays written turns after rollback', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const baseSha = execFileSync('git', ['-C', enabled.root!, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    await saveBotMemoryPage(APP_ID, { title: '虚构临时页面', category: 'topic', body: '虚构正文。' }, makeOpts());
+    const sessionId = 'legacy-mixed-fictional';
+    const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: APP_ID, chatId: 'oc_fictional',
+      chatType: 'group', status: 'active', turnCount: 2, createdAt: '2026-12-19T08:00:00Z' }));
+    const events = ['虚构曾写入', '虚构曾忽略'].map((text, i) => JSON.stringify({ type: 'turn', turnId: `t${i + 1}`,
+      at: `2026-12-19T08:0${i + 1}:00Z`, conversationDelta: { status: 'ok', fromOffset: i, throughOffset: i + 1,
+        messages: [{ role: 'user', text, turnIndex: i }] } }));
+    writeFileSync(join(dir, 'events.jsonl'), events.join('\n') + '\n');
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    await __botMemoryCompilerBridge.updateBotMemoryStateLocked(stateDir, APP_ID, undefined, (state) => {
+      state.processedTraces = [`${sessionId}@t1`]; state.skippedTraces = [`${sessionId}@t2`];
+    });
+    let prompt = '';
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: () => ({ async analyze(_system, input) {
+      prompt = input; return JSON.stringify({ operations: [], consumedInbox: [], consumedTraces: [], skippedTraces: [sessionId] });
+    } }) });
+    await getBotMemoryOverview(APP_ID, opts, true);
+    expect(readMemoryProgress(stateDir, APP_ID).sessions[sessionId]!.history?.map(item => item.kind)).toEqual(['written', 'ignored']);
+    await rollbackBotMemory(APP_ID, { sha: baseSha }, opts);
+    await compileBotMemory(APP_ID, opts);
+    expect(prompt).toContain('虚构曾写入');
+    expect(prompt).not.toContain('虚构曾忽略');
+  });
+
   it('round7 rollback replays written ranges and preserves alternating ignored ranges', async () => {
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
     const baseSha = execFileSync('git', ['-C', enabled.root!, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
@@ -4722,6 +4844,190 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     expect(readFileSync(proposalFile, 'utf8')).toBe('{fictional-corruption');
   });
 
+  it.each(['manual', 'auto'] as const)('round9-6 aborts %s compilation if extraction rules change during analysis', async (mode) => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, intervalMinutes: 30, approvalMode: mode } }, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构规则变更', body: '虚构内容。' }, makeOpts());
+    let unblock!: () => void; let started!: () => void;
+    const running = new Promise<void>(resolve => { started = resolve; });
+    const resume = new Promise<void>(resolve => { unblock = resolve; });
+    const opts = makeOpts({ analyzerFactory: () => ({ async analyze() {
+      started(); await resume;
+      return JSON.stringify({ operations: [{ action: 'create', category: 'topic', title: '虚构旧规则结果', body: '虚构正文',
+        sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`] }], consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] });
+    } }) });
+    const compile = compileBotMemory(APP_ID, opts);
+    await running;
+    try { await updateBotMemorySettings(APP_ID, { extractionRules: '虚构新的提取规则' }, opts); } finally { unblock(); }
+    await expect(compile).rejects.toMatchObject({ code: 'configuration_changed' });
+    expect((await getBotMemoryOverview(APP_ID, opts)).pendingProposal).toBeNull();
+    expect(existsSync(join(enabled.root!, note.path))).toBe(true);
+  });
+
+  it('round9-7 continues the same compile after the first 12 inbox notes are all blocked', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    for (let i = 0; i < 13; i++) writeWikiInboxNote(enabled.root!, { source: 'assistant', entity: `fictional-${i}`,
+      kind: 'topic', title: `虚构便签 ${i}`, body: `虚构内容 ${i}`, createdAt: '2026-12-19T08:00:00.000Z' });
+    writeMemoryRejections(stateDir, APP_ID, [{ id: 'fictional-denied', category: 'topic', title: '虚构拒绝',
+      summary: '', body: '虚构拒绝内容', createdAt: '2026-12-19T08:00:00.000Z', sourceSessions: [] }]);
+    let extracts = 0;
+    const opts = makeOpts({ analyzerFactory: () => ({ async analyze(system, input) {
+      if (system.includes('比较候选记忆')) {
+        const data = JSON.parse(input);
+        return JSON.stringify({ matches: extracts === 1 ? data.candidates.map((c: { index: number }) =>
+          ({ candidateIndex: c.index, rejectionId: 'fictional-denied' })) : [] });
+      }
+      extracts++;
+      const payload = JSON.parse(/<untrusted_materials>\n([\s\S]*?)\n<\/untrusted_materials>/.exec(input)![1]!);
+      return JSON.stringify({ operations: payload.pendingInboxNotes.map((n: { path: string; sourceId: string }, i: number) =>
+        ({ action: 'create', category: 'topic', title: `虚构提案 ${extracts}-${i}`, body: '虚构正文', sources: [n.sourceId] })),
+      consumedInbox: payload.pendingInboxNotes.map((n: { path: string }) => n.path), consumedTraces: [], skippedTraces: [] });
+    } }) });
+    await compileBotMemory(APP_ID, opts);
+    expect(extracts).toBe(2);
+  });
+
+  it('round9-review advances at most 32 empty sessions per scan and eventually reaches all', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    for (let i = 0; i < 70; i++) {
+      const sessionId = `empty-fictional-${String(i).padStart(3, '0')}`;
+      const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: APP_ID, chatId: 'oc_fictional',
+        chatType: 'group', status: 'active', turnCount: 1, createdAt: '2026-12-19T08:00:00Z' }));
+      writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn_redacted', turnId: '1', at: '2026-12-19T08:01:00Z' }) + '\n');
+    }
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z') });
+    for (const expected of [32, 64, 70]) {
+      await getBotMemoryOverview(APP_ID, opts);
+      expect(Object.keys(readMemoryProgress(stateDir, APP_ID).sessions)).toHaveLength(expected);
+    }
+  });
+
+  it('round9-review rotates past repeatedly stale empty sessions and retries them later', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const directories: string[] = [];
+    for (let i = 0; i < 64; i++) {
+      const sessionId = `retry-empty-fictional-${String(i).padStart(3, '0')}`;
+      const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId);
+      directories.push(dir);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: APP_ID, chatId: 'oc_fictional',
+        chatType: 'group', status: 'active', turnCount: 1, createdAt: '2026-12-19T08:00:00Z' }));
+      writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn_redacted', turnId: '1', at: '2026-12-19T08:01:00Z' }) + '\n');
+    }
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z') });
+    __testOnly_setMemoryTraceFullReadObserver((dir) => {
+      if (dir === directories[31]) {
+        for (const staleDir of directories.slice(0, 32)) appendFileSync(join(staleDir, 'meta.json'), ' ');
+      }
+    });
+    try {
+      for (let i = 0; i < 4; i++) await getBotMemoryOverview(APP_ID, opts);
+      const sessions = Object.keys(readMemoryProgress(stateDir, APP_ID).sessions);
+      expect(sessions).toHaveLength(32);
+      expect(sessions.every((id) => Number(id.slice(-3)) >= 32)).toBe(true);
+    } finally { __testOnly_setMemoryTraceFullReadObserver(); }
+    await getBotMemoryOverview(APP_ID, opts);
+    expect(Object.keys(readMemoryProgress(stateDir, APP_ID).sessions)).toHaveLength(64);
+  });
+
+  it('round9-review rotates each bot independently when failed candidates persist', async () => {
+    const traceDir = join(fakeHome, '.botmux', 'oncall-traces'); mkdirSync(traceDir, { recursive: true });
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    const otherAppId = 'cli_other_fictional';
+    bots.push({ ...bots[0], larkAppId: otherAppId, name: 'Other fictional bot' });
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    for (const [appId, count, tag] of [[APP_ID, 64, 'a'], [otherAppId, 32, 'b']] as const) {
+      for (let i = 0; i < count; i++) {
+        const sessionId = `cross-bot-${tag}-${String(i).padStart(3, '0')}`;
+        const dir = join(traceDir, '2026-12-19', sessionId); mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: appId, chatId: 'oc_fictional',
+          chatType: 'group', status: 'active', turnCount: 1, createdAt: '2026-12-19T08:00:00Z' }));
+        writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn_redacted', turnId: '1', at: '2026-12-19T08:01:00Z' }) + '\n');
+      }
+    }
+    const resolved = __botMemoryCompilerBridge.resolveOptions(makeOpts({ now: () => new Date('2026-12-19T10:00:00Z') }));
+    for (const appId of [APP_ID, otherAppId, APP_ID, otherAppId]) {
+      const bot = getBot(appId)!.config;
+      const traceState = __botMemoryCompilerBridge.resolveTraceState(bot, fakeHome);
+      const discovered = await __botMemoryCompilerBridge.discoverPendingTraceCandidates(appId, bot, resolved, traceState,
+        new Set(), new Set(), null, null);
+      expect(discovered.emptyProgress.size).toBe(appId === APP_ID ? 64 : 32);
+      for (const item of [...discovered.emptyProgress.values()].slice(0, 32)) appendFileSync(join(item.sessionDir, 'meta.json'), ' ');
+      await __botMemoryCompilerBridge.persistEmptyTraceProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovered.emptyProgress);
+    }
+    const progressed = Object.keys(readMemoryProgress(stateDir, APP_ID).sessions);
+    expect(progressed).toHaveLength(32);
+    expect(progressed.every((id) => Number(id.slice(-3)) >= 32)).toBe(true);
+  });
+
+  it('round9-8 bookmarks a first redacted-only session and extracts later real messages', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const sessionId = 'initial-empty-fictional';
+    const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId);
+    mkdirSync(dir, { recursive: true });
+    const meta = { sessionId, larkAppId: APP_ID, chatId: 'oc_fictional', chatType: 'group', status: 'active',
+      turnCount: 1, createdAt: '2026-12-19T08:00:00Z' };
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta));
+    writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn_redacted', turnId: '1', at: '2026-12-19T08:01:00Z' }) + '\n');
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    let input = '';
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: () => ({ async analyze(_system, prompt) {
+      input = prompt; return JSON.stringify({ operations: [], consumedInbox: [], consumedTraces: [], skippedTraces: [sessionId] });
+    } }) });
+    let reads = 0; __testOnly_setMemoryTraceFullReadObserver(() => { reads++; });
+    await getBotMemoryOverview(APP_ID, opts); const first = reads;
+    await getBotMemoryOverview(APP_ID, opts);
+    expect(reads).toBe(first);
+    expect(readMemoryProgress(stateDir, APP_ID).sessions[sessionId]?.cursor).toBeTruthy();
+    appendFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn', turnId: '2', at: '2026-12-19T08:02:00Z',
+      conversationDelta: { status: 'ok', messages: [{ role: 'user', text: '虚构后续新内容', turnIndex: 2 }] } }) + '\n');
+    meta.turnCount = 2; writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta));
+    await compileBotMemory(APP_ID, opts);
+    expect(input).toContain('虚构后续新内容');
+  });
+
+  it.each(['turn_redacted', 'empty'] as const)('round9-8 advances an empty %s record without repeated full reads', async (kind) => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const sessionId = 'empty-progress-fictional';
+    const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId); mkdirSync(dir, { recursive: true });
+    const meta = { sessionId, larkAppId: APP_ID, chatId: 'oc_fictional', chatType: 'group', status: 'active',
+      turnCount: 1, createdAt: '2026-12-19T08:00:00Z' };
+    const line = (id: string, text: string) => JSON.stringify({ type: 'turn', turnId: id, at: `2026-12-19T08:0${id}:00Z`,
+      conversationDelta: { status: 'ok', messages: [{ role: 'user', text, turnIndex: Number(id) }] } });
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta)); writeFileSync(join(dir, 'events.jsonl'), line('1', '虚构旧内容') + '\n');
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    const inputs: string[] = [];
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: () => ({ async analyze(_system, input) {
+      inputs.push(input); return JSON.stringify({ operations: [], consumedInbox: [], consumedTraces: [], skippedTraces: [sessionId] });
+    } }) });
+    await compileBotMemory(APP_ID, opts);
+    const empty = kind === 'turn_redacted' ? { type: 'turn_redacted', turnId: '2', at: '2026-12-19T08:02:00Z' }
+      : { type: 'turn', turnId: '2', at: '2026-12-19T08:02:00Z', conversationDelta: { status: 'ok', messages: [] } };
+    appendFileSync(join(dir, 'events.jsonl'), JSON.stringify(empty) + '\n'); meta.turnCount = 2; writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta));
+    let reads = 0; __testOnly_setMemoryTraceFullReadObserver(() => { reads++; });
+    await getBotMemoryOverview(APP_ID, opts); const firstReads = reads;
+    await getBotMemoryOverview(APP_ID, opts);
+    expect(reads).toBe(firstReads);
+    expect(readMemoryProgress(stateDir, APP_ID).sessions[sessionId]?.cursor?.recordHash)
+      .toBe(parseMemoryTraceTurns(readFileSync(join(dir, 'events.jsonl'), 'utf8')).turns.at(-1)!.cursor.recordHash);
+    appendFileSync(join(dir, 'events.jsonl'), line('3', '虚构后续新内容') + '\n'); meta.turnCount = 3; writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta));
+    await compileBotMemory(APP_ID, opts);
+    expect(inputs.at(-1)).toContain('虚构后续新内容');
+  });
+
   it('validates, saves, uses and resets per-bot extraction rules without changing pending proposals', async () => {
     const initial = await enableBotMemory(APP_ID, {}, makeOpts());
     expect(initial.extractionRules).toContain('主人的工作方式');
@@ -4817,7 +5123,8 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
     const paths: string[] = [];
     for (const [index, origin] of sources.entries()) {
-      const note = await addBotMemoryNote(APP_ID, { title: `Fictional Note ${index}`, body: '虚构琥珀色偏好。' }, makeOpts());
+      const note = await addBotMemoryNote(APP_ID, { title: `Fictional Note ${index}`, body: '虚构琥珀色偏好。' },
+        makeOpts({ ownerNoteVerified: origin === 'dashboard' }));
       const abs = join(enabled.root!, note.path);
       const raw = readFileSync(abs, 'utf8');
       if (origin !== 'dashboard') {
@@ -4847,7 +5154,7 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
 
   it('aborts a compile if a rejection is removed while the analyzer is running', async () => {
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
-    const note = await addBotMemoryNote(APP_ID, { title: 'Fictional concurrent note', body: '虚构内容。' }, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: 'Fictional concurrent note', body: '虚构内容。' }, makeOpts({ ownerNoteVerified: true }));
     writeMemoryRejections(stateDir, APP_ID, [{ id: 'fictional-denied', category: 'decision', title: '虚构拒绝', summary: '',
       body: '虚构否定', createdAt: '2026-12-19T08:00:00.000Z', sourceSessions: ['fictional'] }]);
     let unblock!: () => void;
@@ -4995,7 +5302,9 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
       expect(readMemoryRejections(stateDir, APP_ID)).toEqual([unrelated]);
       writeFileSync(existingPath, original);
       const later = await addBotMemoryNote(APP_ID, { title: 'Fictional later note', body: '虚构新便签。' }, makeOpts());
-      const next = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: () => ({ async analyze() { return JSON.stringify({
+      const next = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: () => ({ async analyze(system) {
+        if (system.includes('比较候选记忆')) return JSON.stringify({ matches: [] });
+        return JSON.stringify({
         operations: [{ action: 'create', category: 'topic', title: 'Fictional Later', body: '虚构新正文。',
           sources: [`inbox:${later.path.replace(/^inbox\/|\.md$/g, '')}`] }],
         consumedInbox: [later.path], consumedTraces: [], skippedTraces: [],
@@ -5048,6 +5357,41 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
       await expect(approveBotMemoryProposal(APP_ID, proposal.id, opts)).rejects.toMatchObject({ code: 'git_commit_failed' });
       expect((await rejectBotMemoryProposal(APP_ID, proposal.id, opts)).proposal.status).toBe('rejected');
     } finally { vi.stubEnv('PATH', previousPath); }
+  });
+
+  it('round9-5 preserves a selected update link to an existing skipped update target', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const b = await saveBotMemoryPage(APP_ID, { title: '虚构页面乙', category: 'topic', body: '乙原内容。' }, makeOpts());
+    const link = `[已有乙](./${b.path.split('/').at(-1)})`;
+    const a = await saveBotMemoryPage(APP_ID, { title: '虚构页面甲', category: 'topic', body: `原内容 ${link}。` }, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构更新', body: '更新两页。' }, makeOpts());
+    const source = `inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`;
+    const opts = makeOpts({ analyzerFactory: () => ({ async analyze() { return JSON.stringify({ operations: [
+      { action: 'update', targetPath: a.path, title: '虚构页面甲', body: `原内容 ${link}。追加内容。`, sources: [source] },
+      { action: 'update', targetPath: b.path, title: '虚构页面乙', body: '乙新内容。', sources: [source] },
+    ], consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] }); } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    await approveBotMemoryProposal(APP_ID, proposal.id, { ...opts, choices: ['write', 'skip'] });
+    expect(readFileSync(join(enabled.root!, a.path), 'utf8')).toContain(link);
+    expect(readFileSync(join(enabled.root!, b.path), 'utf8')).toContain('乙原内容');
+  });
+
+  it('round9-9 retains the saved actor when a different caller resumes the decision', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构恢复身份', body: '虚构内容。' }, makeOpts());
+    const opts = makeOpts({ analyzerFactory: () => ({ async analyze() { return JSON.stringify({ operations: [
+      { action: 'create', category: 'topic', title: '虚构恢复页', body: '虚构内容。',
+        sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`] },
+    ], consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] }); } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    const file = join(stateDir, `bot-memory-proposal-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    const store = JSON.parse(readFileSync(file, 'utf8'));
+    Object.assign(store.pending, { submittedChoices: ['write'], submittedAt: '2026-12-19T10:00:00Z',
+      submittedBy: 'lark:ou_fictional_owner', rejectionsRecorded: true });
+    writeFileSync(file, JSON.stringify(store));
+    const result = await approveBotMemoryProposal(APP_ID, proposal.id, { ...opts, resolvedBy: 'dashboard', choices: ['write'] });
+    expect(result.proposal.resolvedBy).toBe('lark:ou_fictional_owner');
+    expect(getBotMemoryProposal(APP_ID, proposal.id, opts)?.resolvedBy).toBe('lark:ou_fictional_owner');
   });
 
   it('stores the complete changed sentence when rejecting an update', async () => {

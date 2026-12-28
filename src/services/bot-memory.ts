@@ -73,12 +73,15 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { BOT_MEMORY_DEFAULT_EXTRACTION_RULES, BOT_MEMORY_MAX_EXTRACTION_RULE_BYTES,
   readMemoryExtractionRules, writeMemoryExtractionRules } from './bot-memory-rules.js';
 import { addedMemoryLines, readMemoryRejections, writeMemoryRejections, type MemoryRejection, type MemorySuppression } from './bot-memory-rejections.js';
+import { readOwnerNoteRecords, writeOwnerNoteRecords } from './bot-memory-owner-notes.js';
 import {
   applyMemoryProgressUpdates,
   excludeIgnoredMemoryTurns,
   finalizeMemoryProgress,
   hasNewMemoryTurn,
   migrateLegacyMemoryBoundary,
+  migrateLegacyMemoryHistory,
+  memoryProgressHasPending,
   parseMemoryProgressUpdates,
   parseMemoryTraceTurns,
   readMemoryProgress,
@@ -87,6 +90,7 @@ import {
   writeMemoryProgress,
   type MemoryProgressEntry,
   type MemoryProgressUpdate,
+  type MemoryTurnCursor,
   type MemoryTraceTurns,
 } from './bot-memory-progress.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -448,6 +452,8 @@ export interface BotMemoryOptions {
   maxTraceScanTimeMs?: number;
   /** Optional per-call callback invoked after a manual-mode pending proposal is persisted. */
   onProposalCreated?: BotMemoryProposalHooks['onCreated'];
+  /** Set only by the authenticated notes endpoint after verifying the bot owner. */
+  ownerNoteVerified?: boolean;
 }
 
 export const BOT_MEMORY_APP_HEADER = 'x-botmux-memory-app';
@@ -2412,7 +2418,8 @@ export async function approveBotMemoryProposal(
         const plannedPageWrites: Array<{ relPath: string; rendered: string }> = [];
         const touchedPageSet = new Set<string>();
         const touchedGitSet = new Set<string>();
-        const unwrittenPaths = new Set(proposal.changes.filter((_change, index) => choices[index] !== 'write').map((change) => change.path));
+        const unwrittenPaths = new Set(proposal.changes.filter((change, index) =>
+          change.action === 'create' && choices[index] !== 'write').map((change) => change.path));
 
         for (const change of selectedChanges) {
           const dir = dirname(change.path);
@@ -2709,7 +2716,7 @@ export async function approveBotMemoryProposal(
           ...proposal,
           status: 'applied',
           resolvedAt,
-          resolvedBy,
+          resolvedBy: proposal.submittedBy ?? resolvedBy,
           commitSha,
         };
 
@@ -2722,7 +2729,7 @@ export async function approveBotMemoryProposal(
               ...(freshStore.pending.ownerOpenId ? { ownerOpenId: freshStore.pending.ownerOpenId } : {}),
               status: 'applied',
               resolvedAt,
-              resolvedBy,
+              resolvedBy: freshStore.pending.submittedBy ?? proposal.submittedBy ?? resolvedBy,
               commitSha,
             };
             freshStore.pending = null;
@@ -2738,6 +2745,7 @@ export async function approveBotMemoryProposal(
         });
 
         cleanupTrustedJournalDir(resolved.stateDir, proposal.id, journalEntries, journal.journalDirIdentity);
+        activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
 
         resolvedProposal = persistedApplied;
       } catch (error) {
@@ -5594,6 +5602,8 @@ interface TraceDiscoveryResult {
   trustedIndex: TrustedSessionIndex;
   migrations: Map<string, MemoryProgressEntry>;
   expiredProgress: Map<string, string>;
+  emptyProgress: Map<string, { sessionDir: string; dirDev: number; dirIno: number;
+    from: MemoryTurnCursor | null; to: MemoryTurnCursor; meta: TraceFileFingerprint; events: TraceFileFingerprint }>;
 }
 
 /**
@@ -5635,6 +5645,7 @@ async function discoverPendingTraceCandidates(
     trustedIndex: emptyTrustedIndex,
     migrations: new Map(),
     expiredProgress: new Map(),
+    emptyProgress: new Map(),
   };
   if (!traceState.traceSupported || !traceState.traceEnabled || !traceState.resolvedTraceDir) {
     return empty;
@@ -5706,6 +5717,10 @@ async function discoverPendingTraceCandidates(
   const skippedCounts = indexLegacyTraceCounts(skippedTraces);
   const migrations = new Map<string, MemoryProgressEntry>();
   const expiredProgress = new Map<string, string>();
+  const emptyProgress: TraceDiscoveryResult['emptyProgress'] = new Map();
+  const seenSessionDirs = new Map<string, string>();
+  const ambiguousSessionIds = new Set<string>();
+  let incompleteSessionIdentityScan = false;
   const existingSkippedKeysOnDisk = new Set<string>();
   const activeWatermark =
     skippedWatermark && sameCanonicalWikiPath(skippedWatermark.traceDir, rootAbs)
@@ -5745,17 +5760,22 @@ async function discoverPendingTraceCandidates(
       realSessionDir = canonicalWikiRealpath(sessionAbs);
       if (!isPathInsideRoot(realSessionDir, rootAbs)) return;
     } catch {
+      incompleteSessionIdentityScan = true;
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const metaRead = safeReadTraceMetaWithFingerprint(realSessionDir);
     if (!metaRead) {
+      incompleteSessionIdentityScan = true;
       // Unreadable / temporarily corrupt meta.json could recover later; watermark must not cross it.
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const { meta } = metaRead;
     if (meta.larkAppId !== appId) return;
+    const previouslySeen = seenSessionDirs.get(meta.sessionId);
+    if (previouslySeen && previouslySeen !== realSessionDir) ambiguousSessionIds.add(meta.sessionId);
+    else seenSessionDirs.set(meta.sessionId, realSessionDir);
     if (meta.expired === true) {
       if (progress.sessions[meta.sessionId] && !expiredProgress.has(meta.sessionId)) {
         expiredProgress.set(meta.sessionId, realSessionDir);
@@ -5862,8 +5882,11 @@ async function discoverPendingTraceCandidates(
       const safeId = sanitizeSourceRef(meta.sessionId);
       const snapshotOnly = coveredByWatermark || processedTraces.has(meta.sessionId) || processedTraces.has(safeId)
         || skippedTraces.has(meta.sessionId) || skippedTraces.has(safeId);
-      const counts = [...(processedCounts.get(meta.sessionId) ?? []), ...(skippedCounts.get(meta.sessionId) ?? []),
-        ...(safeId === meta.sessionId ? [] : [...(processedCounts.get(safeId) ?? []), ...(skippedCounts.get(safeId) ?? [])])];
+      const legacyProcessed = [...(processedCounts.get(meta.sessionId) ?? []),
+        ...(safeId === meta.sessionId ? [] : processedCounts.get(safeId) ?? [])];
+      const legacySkipped = [...(skippedCounts.get(meta.sessionId) ?? []),
+        ...(safeId === meta.sessionId ? [] : skippedCounts.get(safeId) ?? [])];
+      const counts = [...legacyProcessed, ...legacySkipped];
       if (snapshotOnly || counts.length) {
         const migration = migrateLegacyMemoryBoundary({
           trace, turnCount: meta.turnCount, retentionBoundary: meta.retentionBoundary,
@@ -5871,9 +5894,9 @@ async function discoverPendingTraceCandidates(
         });
         const isIgnored = coveredByWatermark || skippedTraces.has(meta.sessionId) || skippedTraces.has(safeId)
           || skippedCounts.has(meta.sessionId) || skippedCounts.has(safeId);
-        entry = { cursor: migration.cursor, ...(migration.cursor ? { history: [{
-          from: null, to: migration.cursor, kind: isIgnored ? 'ignored' as const : 'written' as const,
-        }] } : {}) };
+        const history = migrateLegacyMemoryHistory({ trace, boundary: migration, processedCounts: legacyProcessed,
+          skippedCounts: legacySkipped, snapshotOnly, fallbackIgnored: isIgnored });
+        entry = { cursor: migration.cursor, ...(history.length ? { history } : {}) };
         progress.sessions[meta.sessionId] = entry;
         migrations.set(meta.sessionId, entry);
         if (migration.reason) logger.warn(`[bot-memory] legacy trace migration: session=${safeId} reason=${migration.reason} skippedTurns=${migration.skippedTurns}`);
@@ -5883,7 +5906,14 @@ async function discoverPendingTraceCandidates(
     const eligible = excludeIgnoredMemoryTurns(trace.turns, entry?.history ?? []);
     const allowed = new Set(eligible.flatMap((turn) => turn.records.map((record) => record.cursor.recordHash + ':' + record.cursor.endOffset)));
     if (!split.added.some((turn) => turn.records.some((record) =>
-      record.messages.length > 0 && allowed.has(record.cursor.recordHash + ':' + record.cursor.endOffset)))) return;
+      record.messages.length > 0 && allowed.has(record.cursor.recordHash + ':' + record.cursor.endOffset)))) {
+      if ((existingProgress || !entry) && trace.complete && split.added.length > 0
+        && split.added.every((turn) => turn.records.every((record) => record.messages.length === 0))) {
+        emptyProgress.set(meta.sessionId, { sessionDir: realSessionDir, dirDev: dirSt.dev, dirIno: dirSt.ino,
+          from: existingProgress?.cursor ?? null, to: split.added.at(-1)!.cursor, meta: metaRead.fingerprint, events: eventRead.fingerprint });
+      }
+      return;
+    }
     if (!fingerprintRegularFileOptional(join(realSessionDir, 'summary.json'), MAX_TRACE_META_BYTES)) {
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
@@ -5923,6 +5953,7 @@ async function discoverPendingTraceCandidates(
       trustedIndex,
       migrations,
       expiredProgress,
+      emptyProgress: new Map(),
     };
   }
 
@@ -5958,12 +5989,14 @@ async function discoverPendingTraceCandidates(
       try {
         if (!isPathInsideRoot(canonicalWikiRealpath(dayAbs), rootAbs)) continue;
       } catch {
+        incompleteSessionIdentityScan = true;
         continue;
       }
       let sessionEntries;
       try {
         sessionEntries = readdirSync(dayAbs, { withFileTypes: true }).sort((a, b) => compareAscii(a.name, b.name));
       } catch {
+        incompleteSessionIdentityScan = true;
         continue;
       }
       for (const sessionEntry of sessionEntries) {
@@ -6038,6 +6071,8 @@ async function discoverPendingTraceCandidates(
   }
 
   const completedFullPass = !scanBudgetExhausted && candidates.length < MAX_PENDING_TRACE_CANDIDATES;
+  if (!completedFullPass || incompleteSessionIdentityScan) emptyProgress.clear();
+  for (const sessionId of ambiguousSessionIds) emptyProgress.delete(sessionId);
   const lastVisitedCursor: TraceScanCursor | null = scanProgress.lastVisited
     ? { traceDir: rootAbs, day: scanProgress.lastVisited.day, folder: scanProgress.lastVisited.folder }
     : null;
@@ -6062,6 +6097,7 @@ async function discoverPendingTraceCandidates(
     trustedIndex,
     migrations,
     expiredProgress,
+    emptyProgress,
   };
 }
 
@@ -6376,6 +6412,53 @@ async function persistMemoryTraceMigrations(
     }
     if (changed) writeMemoryProgress(resolved.stateDir, appId, progress);
   });
+}
+
+/** Advance only content-free records, after revalidating the exact trace under its writer lock. */
+async function persistEmptyTraceProgress(
+  resolved: ResolvedOptions, appId: string, bot: BotConfig, traceDir: string | null,
+  candidates: TraceDiscoveryResult['emptyProgress'],
+): Promise<void> {
+  if (!traceDir || !candidates.size) return;
+  const items = [...candidates];
+  const rotation = persistEmptyTraceProgress as typeof persistEmptyTraceProgress & { offsets?: Map<string, number> };
+  const offsets = rotation.offsets ??= new Map();
+  const rotationKey = JSON.stringify([appId, resolved.dataDir]);
+  const start = (offsets.get(rotationKey) ?? 0) % items.length;
+  const selected = Array.from({ length: Math.min(items.length, 32) }, (_, i) => items[(start + i) % items.length]!);
+  offsets.set(rotationKey, (start + selected.length) % items.length);
+  for (const [sessionId, candidate] of selected) {
+    const targets = [resolveOncallTraceLockTarget(appId, sessionId, resolved.dataDir)];
+    if (existsSync(config.session.dataDir) && resolve(config.session.dataDir) !== resolve(resolved.dataDir)) {
+      targets.push(resolveOncallTraceLockTarget(appId, sessionId, config.session.dataDir));
+    }
+    try {
+      await withOncallTraceLocks(targets, async () => {
+        assertBotCurrent(appId, bot, resolved);
+        if (resolveTraceState(bot, resolved.homeDir).resolvedTraceDir !== traceDir) return;
+        const dir = tryLstat(candidate.sessionDir);
+        if (!dir || dir.isSymbolicLink() || !dir.isDirectory() || dir.dev !== candidate.dirDev || dir.ino !== candidate.dirIno) return;
+        const meta = safeReadTraceMetaWithFingerprint(candidate.sessionDir);
+        const events = fingerprintRegularFileOptional(join(candidate.sessionDir, 'events.jsonl'), Number.MAX_SAFE_INTEGER);
+        if (!meta || !events || !sameFileFingerprint(candidate.meta, meta.fingerprint)
+          || !sameFileFingerprint(candidate.events, events)) return;
+        if (new ProtectedResultStore(resolved.dataDir).sessionHasProtection(appId, sessionId)) return;
+        await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+          assertBotCurrent(appId, bot, resolved);
+          if (fresh.pendingSettlement || readBotMemoryProposalStore(resolved.stateDir, appId).pending
+            || memoryProgressHasPending(resolved.stateDir, appId)) return;
+          const progress = readMemoryProgress(resolved.stateDir, appId);
+          const entry = progress.sessions[sessionId];
+          if (JSON.stringify(entry?.cursor ?? null) !== JSON.stringify(candidate.from)) return;
+          progress.sessions[sessionId] = { ...entry, cursor: candidate.to,
+            history: [...(entry?.history ?? []), { from: candidate.from, to: candidate.to, kind: 'ignored' }] };
+          writeMemoryProgress(resolved.stateDir, appId, progress);
+        });
+      }, { maxWaitMs: Math.min(resolved.lockWaitMs ?? 1000, 1000) });
+    } catch (error) {
+      logger.warn(`[bot-memory] could not advance empty trace progress: ${String(error)}`);
+    }
+  }
 }
 
 let expiredProgressPruneOffset = 0;
@@ -7380,6 +7463,7 @@ async function buildOverview(
   );
   if (!state && !proposalStoreCorrupted && !currentState.pendingSettlement) {
     await pruneExpiredMemoryProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovery.expiredProgress);
+    await persistEmptyTraceProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovery.emptyProgress);
   }
   if (persistMigrations) {
     await persistMemoryTraceMigrations(resolved, appId, discovery.migrations);
@@ -8715,8 +8799,28 @@ export async function deleteBotMemoryPage(
       );
     }
     backup.dispose();
+    activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
     return { ok: true, deleted: relPath };
   });
+}
+
+/** Call while holding the wiki lock. Corrupt records never grant an exemption. */
+function activeOwnerNoteKeys(canonicalRoot: string, stateDir: string, appId: string): Set<string> {
+  try {
+    const records = readOwnerNoteRecords(stateDir, appId);
+    const retained = records.filter((item) => {
+      if (item.root !== canonicalRoot) return true;
+      try {
+        const file = resolveAndVerifyRelativePath(canonicalRoot, item.path, { mustExist: true });
+        return sha256Hex(readBoundedRegularFile(file.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf) === item.hash;
+      } catch { return false; }
+    });
+    if (retained.length !== records.length) writeOwnerNoteRecords(stateDir, appId, retained);
+    return new Set(retained.filter((item) => item.root === canonicalRoot).map((item) => `${item.path}\0${item.hash}`));
+  } catch (error) {
+    logger.warn(`[bot-memory] owner note records unavailable; exemption disabled: ${String(error)}`);
+    return new Set();
+  }
 }
 
 export async function addBotMemoryNote(
@@ -8898,6 +9002,19 @@ export async function addBotMemoryNote(
     const entry = buildEntrySummary(relPath, noteRes.path);
     if (!entry) {
       throw new BotMemoryError(500, 'file_unreadable');
+    }
+    if (opts?.ownerNoteVerified) {
+      try {
+        assertBotCurrent(appId, bot, resolved);
+        activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
+        const records = readOwnerNoteRecords(resolved.stateDir, appId);
+        writeOwnerNoteRecords(resolved.stateDir, appId, [
+          ...records.filter((item) => item.root !== canonicalRoot || item.path !== relPath),
+          { root: canonicalRoot, path: relPath, hash: writtenSha256 },
+        ]);
+      } catch (error) {
+        logger.warn(`[bot-memory] could not record owner note; exemption disabled: ${String(error)}`);
+      }
     }
     return { ok: true, path: relPath, entry };
   });
@@ -9956,6 +10073,7 @@ registerProtectedResultBeginObserver((ctx) => {
  * module own model invocation, validation, batching, and single-flight job control.
  */
 export const __botMemoryCompilerBridge = {
+  activeOwnerNoteKeys,
   resolveOptions,
   formatUtcDate,
   getRegisteredBotOrThrow,
@@ -9992,6 +10110,7 @@ export const __botMemoryCompilerBridge = {
   verifyTraceSessionSnapshot,
   persistTraceScanStateIfChanged,
   persistMemoryTraceMigrations,
+  persistEmptyTraceProgress,
   pruneExpiredMemoryProgress,
   applyMemoryProgressUpdates,
   resolveAndVerifyRelativePath,

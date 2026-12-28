@@ -21346,7 +21346,10 @@ async function botMemoryRequest(
       return jsonRes(res, 200, await saveBotMemoryPage(appId, body, opts));
     }
     if (action === 'notes' && method === 'POST') {
-      return jsonRes(res, 200, await addBotMemoryNote(appId, body, opts));
+      const isOwner = await requireMemoryOwner();
+      return jsonRes(res, 200, await addBotMemoryNote(appId, body, {
+        ...opts, ownerNoteVerified: isOwner && !!authorizedOwner,
+      }));
     }
     if (action === 'compile' && method === 'POST') {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {

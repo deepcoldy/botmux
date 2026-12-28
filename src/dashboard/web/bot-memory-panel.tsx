@@ -516,7 +516,12 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
           choices ? { choices } : {},
         );
         apply(result.overview, path);
-        toast(t(decision === 'approve' ? 'proposalApproved' : 'proposalRejected'), { kind: 'success' });
+        const resolvedChoices = result.proposal.submittedChoices ?? choices ?? proposal.submittedChoices;
+        const message = result.proposal.status === 'rejected' ? 'proposalRejected'
+          : result.proposal.status === 'applied'
+            ? resolvedChoices?.some((choice) => choice !== 'write') ? 'proposalPartiallyApplied' : 'proposalApproved'
+            : 'unchanged';
+        toast(t(message), { kind: 'success' });
       } catch (e) {
         // A failed write may have completed rollback and released saved choices.
         // Refresh so a proposal loaded during recovery becomes editable again.
@@ -982,6 +987,11 @@ function ProposalCard({
   const [choices, setChoices] = useState<Array<'write' | 'skip' | 'never'>>(
     () => proposal.submittedChoices ?? proposal.changes.map(() => 'write'),
   );
+  useEffect(() => {
+    if (proposal.submittedChoices) setChoices([...proposal.submittedChoices]);
+  }, [proposal.submittedChoices]);
+  const savedChoices = proposal.submittedChoices;
+  const visibleChoices = savedChoices ?? choices;
   const createdCount = proposal.changes.filter((c) => c.action === 'create').length;
   const updatedCount = proposal.changes.filter((c) => c.action === 'update').length;
   return (
@@ -1006,15 +1016,16 @@ function ProposalCard({
           </div>
         </div>
         <div className="bm-mem-row">
-          <button type="button" className="bm-mem-primary" disabled={blocked} onClick={() => onSubmit(choices)}>{t('submitChoices')}</button>
+          <button type="button" className="bm-mem-primary" disabled={blocked} onClick={() => onSubmit(visibleChoices)}>{t('submitChoices')}</button>
           <button
             type="button"
-            disabled={blocked}
+            disabled={blocked || !!savedChoices?.some((choice) => choice !== 'write')}
             onClick={onApprove}
           >
             {t('allWrite')}
           </button>
-          <button type="button" disabled={blocked} onClick={onReject}>
+          <button type="button" disabled={blocked || !!savedChoices?.some((choice) => choice !== 'skip')}
+            onClick={() => savedChoices ? onSubmit(savedChoices) : onReject()}>
             {t('allSkip')}
           </button>
         </div>
@@ -1057,7 +1068,7 @@ function ProposalCard({
               </div>
               {change.summary && <p className="bm-mem-proposal-summary">{change.summary}</p>}
               <label className="bm-mem-proposal-choice">{t('choiceLabel')}
-                <select value={choices[idx]} disabled={blocked || !!proposal.submittedChoices} onChange={(event) => {
+                <select value={visibleChoices[idx]} disabled={blocked || !!savedChoices} onChange={(event) => {
                   const value = event.target.value as 'write' | 'skip' | 'never';
                   setChoices((current) => current.map((choice, index) => index === idx ? value : choice));
                 }}>

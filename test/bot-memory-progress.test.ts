@@ -10,6 +10,7 @@ import {
   hasNewMemoryTurn,
   excludeIgnoredMemoryTurns,
   migrateLegacyMemoryBoundary,
+  migrateLegacyMemoryHistory,
   parseMemoryTraceTurns,
   readMemoryProgress,
   selectMemoryTraceBatch,
@@ -38,6 +39,14 @@ function migrate(jsonl: string, options: { count: number; legacy: number[]; reta
 }
 
 describe('legacy memory trace boundary', () => {
+  it('round9-4 migrates each whole legacy batch and treats conflicting boundaries as ignored', () => {
+    const jsonl = events(6);
+    const trace = parseMemoryTraceTurns(jsonl);
+    const boundary = migrate(jsonl, { count: 6, legacy: [2, 4, 6] });
+    const history = migrateLegacyMemoryHistory({ trace, boundary, processedCounts: [2, 6],
+      skippedCounts: [4, 6], snapshotOnly: false, fallbackIgnored: true });
+    expect(history.map(item => item.kind)).toEqual(['written', 'written', 'ignored', 'ignored', 'ignored', 'ignored']);
+  });
   it('maps legacy count to a whole receipt, including redacted and multi-record turns', () => {
     const records = events(3).trimEnd().split('\n');
     const duplicate = JSON.parse(records[0]!);
@@ -149,7 +158,7 @@ describe('legacy memory trace boundary', () => {
     const [first, second] = events(2).trimEnd().split('\n');
     const trace = parseMemoryTraceTurns([first, attempt, second, ''].join('\n'));
     expect(trace.turns).toHaveLength(3);
-    expect(splitMemoryTraceTurns(trace.turns.slice(1), { at: '2026-01-01T00:00:00.500Z' }).added.map(t => t.turnId)).toEqual(['turn-2']);
+    expect(splitMemoryTraceTurns(trace.turns.slice(1), { at: '2026-01-01T00:00:00.500Z' }).added.map(t => t.turnId)).toEqual(['turn-1', 'turn-2']);
   });
 });
 
@@ -252,6 +261,27 @@ describe('incremental trace records', () => {
       },
     });
   }
+
+  it('round9-2 keeps same-text new messages at a different position after shrink', () => {
+    const original = ['旧甲', '好', '旧丙', '旧丁', '好'];
+    const trace = parseMemoryTraceTurns([
+      event('old', 0, original.map((text, turnIndex) => ({ text, turnIndex }))),
+      event('rewound', 0, ['旧甲', '好', '新丙'].map((text, turnIndex) => ({ text, turnIndex }))),
+      event('later', 3, [{ text: '好', turnIndex: 3 }]), '',
+    ].join('\n'));
+    expect(trace.turns[1]!.messages.map(message => message.text)).toEqual(['新丙']);
+    expect(trace.turns[2]!.messages.map(message => message.text)).toEqual(['好']);
+  });
+
+  it('round9-3 includes equal-time turns only for a timestamp-only boundary', () => {
+    const at = '2026-01-01T00:00:00.000Z';
+    const raw = JSON.stringify({ type: 'turn', turnId: 'new', at,
+      conversationDelta: { status: 'ok', fromOffset: 0, throughOffset: 1,
+        messages: [{ role: 'user', text: '虚构新内容', turnIndex: 0 }] } });
+    const turns = parseMemoryTraceTurns(raw + '\n').turns;
+    expect(splitMemoryTraceTurns(turns, { at }).added.map(turn => turn.turnId)).toEqual(['new']);
+    expect(splitMemoryTraceTurns(turns, { at, endOffset: 42, recordHash: 'f'.repeat(64) }).added).toEqual([]);
+  });
 
   it('round4-1 removes a replay spanning multiple records until the old offset is reached', () => {
     const trace = parseMemoryTraceTurns([

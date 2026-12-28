@@ -1131,7 +1131,7 @@ it('refreshes a previously locked proposal after a failed write so choices becom
   expect(all('select').filter((item) => item.props.disabled)).toHaveLength(3);
   requests.mockReturnValueOnce(json({ ok: false, error: 'lint_failed' }, 409))
     .mockReturnValueOnce(json({ ...overview, pendingProposal: sampleProposal() }));
-  await press('allWrite');
+  await press('submitChoices');
   expect(all('select').filter((item) => item.props.disabled)).toHaveLength(0);
   expect(toast).toHaveBeenCalledWith(label('error.lint_failed'), { kind: 'error' });
 });
@@ -1189,6 +1189,63 @@ it('submits individual memory choices with a single request', async () => {
     overview: { ...overview, pendingProposal: null } }));
   await press('submitChoices');
   expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['write', 'never', 'skip'] });
+});
+
+it('round9-10 describes the returned rejected status when all individual choices are skipped', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  for (const select of renderer.root.findByProps({ className: 'bm-mem-proposal' }).findAllByType('select')) await change(select, 'skip');
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'rejected' }),
+    overview: { ...overview, pendingProposal: null } }));
+  await press('submitChoices');
+  expect(toast).toHaveBeenCalledWith(label('proposalRejected'), { kind: 'success' });
+});
+
+it('round9-10 describes partial writes separately from writing all', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  const selects = renderer.root.findByProps({ className: 'bm-mem-proposal' }).findAllByType('select');
+  await change(selects[1]!, 'skip');
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'applied' }),
+    overview: { ...overview, pendingProposal: null } }));
+  await press('submitChoices');
+  expectBilingual('botMemory.proposalPartiallyApplied');
+  expect(toast).toHaveBeenCalledWith(label('proposalPartiallyApplied'), { kind: 'success' });
+});
+
+it('round9-11 refreshes saved choices on the same proposal and disables conflicting actions', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  const selects = () => renderer.root.findByProps({ className: 'bm-mem-proposal' }).findAllByType('select');
+  await change(selects()[0]!, 'never');
+  requests.mockReturnValueOnce(json({ ok: false, error: 'proposal_choices_conflict' }, 409))
+    .mockReturnValueOnce(json({ ...overview, pendingProposal: sampleProposal({ submittedChoices: ['never', 'skip', 'write'] }) }));
+  await press('submitChoices');
+  expect(selects().map(item => item.props.value)).toEqual(['never', 'skip', 'write']);
+  expect(selects().every(item => item.props.disabled)).toBe(true);
+  expect(button('allWrite').props.disabled).toBe(true);
+  expect(button('allSkip').props.disabled).toBe(true);
+  expect(button('submitChoices').props.disabled).not.toBe(true);
+});
+
+it('round9-11 preserves unsaved local choices on refresh and allows an unchanged saved retry', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  const selects = () => renderer.root.findByProps({ className: 'bm-mem-proposal' }).findAllByType('select');
+  await change(selects()[1]!, 'never');
+  requests.mockReturnValueOnce(json({ ok: false, error: 'lint_failed' }, 409))
+    .mockReturnValueOnce(json({ ...overview, pendingProposal: sampleProposal() }));
+  await press('allWrite');
+  expect(selects().map(item => item.props.value)).toEqual(['write', 'never', 'write']);
+  requests.mockReturnValueOnce(json({ ok: false, error: 'proposal_choices_conflict' }, 409))
+    .mockReturnValueOnce(json({ ...overview, pendingProposal: sampleProposal({ submittedChoices: ['write', 'write', 'write'] }) }));
+  await press('submitChoices');
+  expect(selects().map(item => item.props.value)).toEqual(['write', 'write', 'write']);
+  expect(button('allWrite').props.disabled).not.toBe(true);
+  expect(button('allSkip').props.disabled).toBe(true);
+});
+
+it.each(['rejection_check_failed', 'invalid_proposal_choices', 'empty_extraction_rules', 'extraction_rules_too_long', 'invalid_rejection_id'])
+('round9-12 maps %s to a distinct bilingual error', (code) => {
+  const key = memoryErrorKey(code);
+  expect(key).toBe(`botMemory.error.${code}`);
+  expectBilingual(key);
 });
 
 it('switches daily, weekly, interval schedules and approval mode with weekday min-1 guard', async () => {

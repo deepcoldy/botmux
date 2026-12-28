@@ -1688,6 +1688,7 @@ async function runSingleCompileBatch(
     const { readable: readableInboxFiles, skippedPaths: skippedInboxPaths } =
       bridge.collectReadablePendingInboxFiles(canonicalRoot, processedInboxSet);
 
+    const ownerNoteKeys = bridge.activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
     const pendingInbox: PendingInboxMaterial[] = [];
     for (const file of readableInboxFiles) {
       const raw = file.raw;
@@ -1706,7 +1707,7 @@ async function runSingleCompileBatch(
         contentHash: sha256Hex(raw),
         title,
         kind,
-        source: fm?.source === 'dashboard' ? 'dashboard' : 'assistant',
+        source: ownerNoteKeys.has(`${file.relPath}\0${sha256Hex(raw)}`) ? 'dashboard' : 'assistant',
         body,
         raw,
         promptText: sanitizedBody || title,
@@ -1727,6 +1728,7 @@ async function runSingleCompileBatch(
       state.traceScanCursor,
     );
     await bridge.pruneExpiredMemoryProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovery.expiredProgress);
+    await bridge.persistEmptyTraceProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovery.emptyProgress);
     await bridge.persistMemoryTraceMigrations(resolved, appId, discovery.migrations);
     state = await bridge.persistTraceScanStateIfChanged(
       resolved,
@@ -1987,7 +1989,9 @@ async function runSingleCompileBatch(
     if (!sameCanonicalWikiPath(canonicalRoot, snapshot.canonicalRoot)) {
       throw new BotMemoryError(409, 'configuration_changed');
     }
-    if (JSON.stringify(readMemoryRejections(resolved.stateDir, appId)) !== JSON.stringify(snapshot.rejections ?? [])) {
+    if (JSON.stringify(readMemoryRejections(resolved.stateDir, appId)) !== JSON.stringify(snapshot.rejections ?? [])
+      || (readMemoryExtractionRules(resolved.stateDir, appId) ?? BOT_MEMORY_DEFAULT_EXTRACTION_RULES)
+        !== (snapshot.extractionRules ?? BOT_MEMORY_DEFAULT_EXTRACTION_RULES)) {
       throw new BotMemoryError(409, 'configuration_changed');
     }
 
@@ -2049,6 +2053,13 @@ async function runSingleCompileBatch(
         }
         if (sha256Hex(currentRaw) !== snapInbox.contentHash) {
           throw new BotMemoryError(409, 'conflict');
+        }
+      }
+      if (snapshot.batchInbox.some((item) => item.source === 'dashboard')) {
+        const ownerNoteKeys = bridge.activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
+        if (snapshot.batchInbox.some((item) => item.source === 'dashboard'
+          && !ownerNoteKeys.has(`${item.relPath}\0${item.contentHash}`))) {
+          throw new BotMemoryError(409, 'configuration_changed');
         }
       }
 
@@ -2140,7 +2151,7 @@ async function runSingleCompileBatch(
       });
 
       const queueProgressed =
-        newlyProcessedInbox.length > 0 || consumedTraceKeys.length > 0 || skippedTraceKeys.length > 0;
+        newlyProcessedInbox.length > 0 || blockedInboxKeys.length > 0 || consumedTraceKeys.length > 0 || skippedTraceKeys.length > 0;
       const isFinalBatch =
         !hasRemainingWork
         || !queueProgressed
@@ -2833,6 +2844,7 @@ async function runSingleCompileBatch(
             commitSha = commitRes.sha;
           }
           backup.dispose();
+          bridge.activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
         }
 
         const batchChanged = finalTouchedPages.length > 0 || newlyProcessedInbox.length > 0;

@@ -96,10 +96,10 @@ function turnKey(turnId: string, attempt: number | undefined): string {
 /** Preserve stream order; only adjacent records of the same receipt form a unit. */
 export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
   const turns: MemoryTraceTurn[] = [];
-  const previousMessages = new Map<string, number>();
+  const previousMessages = new Map<number, string>();
   let previousThrough: number | undefined;
   let replayUntil: number | undefined;
-  let replayRemaining: Map<string, number> | undefined;
+  let replayMessages: Map<number, string> | undefined;
   let previousKey: string | undefined;
   let offset = 0;
   let complete = jsonl.length === 0 || jsonl.endsWith('\n');
@@ -133,38 +133,45 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
     turn.records.push(record);
     if (event.type === 'turn_redacted') continue;
     const delta = isObject(event.conversationDelta) ? event.conversationDelta : undefined;
-    const messages = Array.isArray(delta?.messages) ? delta.messages.filter(isObject) : [];
+    const rawMessages = Array.isArray(delta?.messages) ? delta.messages : [];
+    const messages = rawMessages.filter(isObject);
     const users = messages.filter((message) => message.role === 'user');
     const indexes = new Set(users.map((message) => message.turnIndex));
     const senderKnown = users.length > 0 && indexes.size === 1
       && users.every((message) => Number.isSafeInteger(message.turnIndex)
         && (!isObject(message.source) || (message.source.senderType !== 'bot' && message.source.isBotSender !== true)))
       && typeof event.senderOpenId === 'string';
-    const from = delta?.status === 'ok' && typeof delta.fromOffset === 'number' ? delta.fromOffset : undefined;
+    // The writer advances these offsets once per encoded projection message.
+    // Preserve the raw array indexes, including any unrecognized entries.
+    const from = delta?.status === 'ok' && Number.isSafeInteger(delta.fromOffset)
+      && Number(delta.fromOffset) >= 0 && Number.isSafeInteger(delta.throughOffset)
+      && delta.throughOffset === Number(delta.fromOffset) + rawMessages.length
+      ? Number(delta.fromOffset) : undefined;
     if (from !== undefined && previousThrough !== undefined && from < previousThrough) {
       replayUntil = Math.max(replayUntil ?? 0, previousThrough);
-      replayRemaining = new Map(previousMessages);
+      replayMessages = new Map(previousMessages);
     }
-    for (const [messageIndex, message] of messages.entries()) {
+    for (const [messageIndex, message] of rawMessages.entries()) {
+      if (!isObject(message)) continue;
       if (!['user', 'assistant', 'agent', 'a2a_agent'].includes(String(message.role)) || typeof message.text !== 'string') continue;
       const messageKey = JSON.stringify([message.role, message.text]);
-      const inReplay = from !== undefined && replayUntil !== undefined && from + messageIndex < replayUntil;
-      const oldCount = inReplay ? (replayRemaining?.get(messageKey) ?? 0) : 0;
-      if (oldCount > 0) replayRemaining!.set(messageKey, oldCount - 1);
-      else {
+      const position = from === undefined ? undefined : from + messageIndex;
+      const replayed = position !== undefined && replayUntil !== undefined && position < replayUntil
+        && replayMessages?.get(position) === messageKey;
+      if (!replayed) {
         record.messages.push({
           role: message.role === 'assistant' || message.role === 'agent' ? 'assistant' : 'user',
           ...(senderKnown && message.role === 'user' ? { senderOpenId: event.senderOpenId as string } : {}),
           text: message.text,
           ...(message.truncated === true ? { truncated: true } : {}),
         });
-        previousMessages.set(messageKey, (previousMessages.get(messageKey) ?? 0) + 1);
       }
+      if (position !== undefined) previousMessages.set(position, messageKey);
     }
     turn.messages.push(...record.messages);
-    if (delta?.status === 'ok' && typeof delta.throughOffset === 'number') previousThrough = delta.throughOffset;
+    if (from !== undefined) previousThrough = Number(delta!.throughOffset);
     if (replayUntil !== undefined && previousThrough !== undefined && previousThrough >= replayUntil) {
-      replayUntil = undefined; replayRemaining = undefined;
+      replayUntil = undefined; replayMessages = undefined;
     }
   }
   return { turns, complete };
@@ -208,6 +215,45 @@ export function migrateLegacyMemoryBoundary(input: {
   return { cursor: boundary, skippedTurns: count };
 }
 
+/** Only explicit legacy outcomes can distinguish written from ignored turns. */
+export function migrateLegacyMemoryHistory(input: {
+  trace: MemoryTraceTurns;
+  boundary: LegacyMemoryBoundary;
+  processedCounts: readonly number[];
+  skippedCounts: readonly number[];
+  snapshotOnly: boolean;
+  fallbackIgnored: boolean;
+}): MemoryProgressInterval[] {
+  const cursor = input.boundary.cursor;
+  if (!cursor) return [];
+  const fallback = (): MemoryProgressInterval[] => [{ from: null, to: cursor,
+    kind: input.fallbackIgnored ? 'ignored' : 'written' }];
+  if (input.snapshotOnly || input.boundary.reason || !input.processedCounts.length || !input.skippedCounts.length
+    || cursor.endOffset === undefined || !cursor.recordHash) return fallback();
+  const processed = new Set(input.processedCounts);
+  const skipped = new Set(input.skippedCounts);
+  const boundaries = [...new Set([...processed, ...skipped])].sort((a, b) => a - b);
+  const seen = new Set<string>();
+  const result: MemoryProgressInterval[] = [];
+  let previous: MemoryTurnCursor | null = null;
+  for (const turn of input.trace.turns) {
+    const key = turnKey(turn.turnId, turn.dispatchAttempt);
+    const repeated = seen.has(key);
+    seen.add(key);
+    const count = seen.size;
+    // Legacy keys identify batch endpoints, so every turn since the prior
+    // endpoint belongs to the next endpoint's outcome. Conflicts and later
+    // non-contiguous records cannot be attributed safely.
+    const endpoint = boundaries.find((value) => value >= count);
+    const kind = !repeated && endpoint !== undefined && processed.has(endpoint) && !skipped.has(endpoint)
+      ? 'written' : 'ignored';
+    result.push({ from: previous, to: turn.cursor, kind });
+    previous = turn.cursor;
+    if (turn.cursor.endOffset === cursor.endOffset && turn.cursor.recordHash === cursor.recordHash) return result;
+  }
+  return fallback();
+}
+
 /** Split at the exact record boundary, including a continuation appended to the same turn. */
 export function splitMemoryTraceTurns(turns: readonly MemoryTraceTurn[], cursor: MemoryTurnCursor | null): {
   background: MemoryTraceTurn[]; added: MemoryTraceTurn[];
@@ -234,7 +280,10 @@ export function splitMemoryTraceTurns(turns: readonly MemoryTraceTurn[], cursor:
   }
   if (found) return { background, added };
   const byTime = (newer: boolean): MemoryTraceTurn[] => turns.flatMap((turn) => {
-    const records = turn.records.filter((record) => (Date.parse(record.cursor.at) > Date.parse(cursor.at)) === newer);
+    const includeEqual = cursor.endOffset === undefined && cursor.recordHash === undefined;
+    const records = turn.records.filter((record) => (includeEqual
+      ? Date.parse(record.cursor.at) >= Date.parse(cursor.at)
+      : Date.parse(record.cursor.at) > Date.parse(cursor.at)) === newer);
     return records.length ? [{ ...turn, records, cursor: records[records.length - 1]!.cursor,
       messages: records.flatMap((record) => record.messages) }] : [];
   });
@@ -271,6 +320,20 @@ const MAX_PROGRESS_BYTES = 16 * 1024 * 1024;
 
 function progressPath(stateDir: string, appId: string): string {
   return join(stateDir, `bot-memory-progress-${createHash('sha256').update(appId).digest('hex').slice(0, 16)}.json`);
+}
+
+/** Do not replace an unresolved cross-file progress transaction with housekeeping. */
+export function memoryProgressHasPending(stateDir: string, appId: string): boolean {
+  let fd: number;
+  try { fd = openSync(progressPath(stateDir, appId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  try {
+    const bytes = readBoundedFileSync(fd, MAX_PROGRESS_BYTES);
+    if (!bytes) throw new Error('invalid_memory_progress');
+    const raw: unknown = JSON.parse(bytes.toString('utf8'));
+    if (!isObject(raw) || raw.version !== 1 || !isObject(raw.sessions)) throw new Error('invalid_memory_progress');
+    return raw.pending !== undefined;
+  } finally { closeSync(fd); }
 }
 
 function progressLegacyState(stateDir: string, appId: string): { marker: string | null; hasMarker: boolean; hash: string | null } {
