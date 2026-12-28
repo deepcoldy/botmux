@@ -1598,13 +1598,12 @@ function finishExecutionCapacityTeardown(botId: string, sessionId: string, gener
     record.detachedBackgroundTasks = undefined;
     record.lastDeliveredAt = undefined;
     record.warmContinuation = undefined;
-    suppressPendingQueueNotice(record);
-    if (record.priorQueueNotices) {
-      for (const notice of record.priorQueueNotices) {
-        if (notice.state === 'pending') notice.state = 'suppressed';
+    for (const notice of [record.queueNotice, ...(record.priorQueueNotices ?? [])]) {
+      if (notice && (notice.state === 'pending' || notice.state === 'unknown')) {
+        notice.state = 'suppressed';
       }
-      trimExecutionCapacityPriorNotices(record);
     }
+    trimExecutionCapacityPriorNotices(record);
     record.phase = 'cancelled';
     record.reason = 'execution_teardown_confirmed';
     publish(rows, record);

@@ -694,4 +694,23 @@ describe('execution-capacity unclaimed queueNotice lifecycle closure', () => {
     expect(releaseExecutionCapacityAfterSuspend(APP, sSuspend.sessionId, 5, gSus.token, receipt)).toBe(true);
     expect(recordOf(sSuspend.sessionId)?.queueNotice?.state).toBe('suppressed');
   });
+
+  it('suppresses an unknown notice after authoritative teardown so the closed record can be evicted', () => {
+    const p = policy({ defaultPerInitiator: 1, totalPerBot: 1 });
+    const blocker = makeSession('ou_unknown_blocker');
+    const sUnknown = makeSession('ou_unknown_teardown');
+    expect(admitExecutionCapacity({ botId: APP, sessionId: blocker.sessionId, request: makeRequest('ub'), policy: p, bootId: BOOT }).kind).toBe('dispatch');
+    expect(admitExecutionCapacity({ botId: APP, sessionId: sUnknown.sessionId, request: makeRequest('uw'), policy: p, bootId: BOOT }).kind).toBe('waiting');
+    expect(claimExecutionCapacityQueueNotice(APP, sUnknown.sessionId)).toBeDefined();
+    expect(recordOf(sUnknown.sessionId)?.queueNotice?.state).toBe('unknown');
+
+    store.closeSession(sUnknown.sessionId);
+    releaseExecutionCapacityAfterTeardown(APP, sUnknown.sessionId, undefined, null);
+    flushExecutionCapacityTerminals(APP);
+    expect(recordOf(sUnknown.sessionId)?.queueNotice?.state).toBe('suppressed');
+
+    const future = Date.now() + 30 * 60 * 60_000;
+    reconcileExecutionCapacityStaleSlots({ botId: APP, policy: p, bootId: BOOT, now: future, inspect: () => ({ hasLiveWorker: false }) });
+    expect(recordOf(sUnknown.sessionId)).toBeUndefined();
+  });
 });
