@@ -892,33 +892,41 @@ describe('dsh-question-bridge hardening: bounded JSON reads and abort ordering',
   it('rejects growth/truncation after fstat and enforces the size cap', async () => {
     const { home, mod } = await loadTuiWrapper('bounded-json-race');
     expect(typeof mod.readBoundedJsonFd).toBe('function');
-    const file = join(home, 'servers.json');
-    const valid = JSON.stringify([{ pid: 1, sessionId: 's', startedAt: Date.now() }]);
-    writeFileSync(file, valid);
+    const record = [{ pid: 1, sessionId: 's', startedAt: Date.now() }];
+    const valid = JSON.stringify(record);
 
-    let fd = openSync(file, constants.O_RDONLY);
+    // Unchanged size parses (positive control).
+    const normalFile = join(home, 'normal.json');
+    writeFileSync(normalFile, valid);
+    let fd = openSync(normalFile, constants.O_RDONLY);
     let size = fstatSync(fd).size;
-    expect(mod.readBoundedJsonFd(fd, size)).toEqual([
-      { pid: 1, sessionId: 's', startedAt: expect.any(Number) },
-    ]);
+    expect(mod.readBoundedJsonFd(fd, size)).toEqual(record);
     closeSync(fd);
 
-    // Growth between fstat and read: the extra byte changes bytesRead vs size.
-    fd = openSync(file, constants.O_RDONLY);
+    // Growth between fstat and read: extra bytes change bytesRead vs size.
+    const growthFile = join(home, 'growth.json');
+    writeFileSync(growthFile, valid);
+    fd = openSync(growthFile, constants.O_RDONLY);
     size = fstatSync(fd).size;
-    appendFileSync(file, ' '.repeat(4 * 1024 * 1024));
+    appendFileSync(growthFile, ' '.repeat(4 * 1024 * 1024));
     expect(mod.readBoundedJsonFd(fd, size)).toBeUndefined();
     closeSync(fd);
 
-    // Truncation after fstat: a short read must fail closed.
-    fd = openSync(file, constants.O_RDONLY);
+    // Truncation after fstat on a fresh sub-cap file. Remove only trailing
+    // whitespace so the remaining prefix is still valid JSON: this isolates
+    // the short-read size guard from both the cap guard and JSON parse failure.
+    const truncateFile = join(home, 'truncate.json');
+    writeFileSync(truncateFile, valid + '   ');
+    fd = openSync(truncateFile, constants.O_RDONLY);
     size = fstatSync(fd).size;
-    truncateSync(file, Math.max(1, Math.floor(size / 2)));
+    truncateSync(truncateFile, valid.length);
     expect(mod.readBoundedJsonFd(fd, size)).toBeUndefined();
     closeSync(fd);
 
     // An advertised size above the cap is rejected before allocating.
-    fd = openSync(file, constants.O_RDONLY);
+    const capFile = join(home, 'cap.json');
+    writeFileSync(capFile, valid);
+    fd = openSync(capFile, constants.O_RDONLY);
     expect(mod.readBoundedJsonFd(fd, 256 * 1024 + 1)).toBeUndefined();
     closeSync(fd);
   });
