@@ -124,10 +124,12 @@ import { ensureCrossChatFollowThreadAtBinding } from '../src/services/cross-chat
 import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-thread-binding.js';
 
 import { registerBot, getBot } from '../src/bot-registry.js';
+import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleThreadReply as handleThreadReply,
   __testOnly_handleNewTopic as handleNewTopic,
+  __testOnly_sessionRotation as sessionRotation,
 } from '../src/daemon.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
@@ -1067,5 +1069,146 @@ describe.each(['claude-code', 'codex'] as const)('message listener admission to 
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
     expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(mocks.downloadResources).not.toHaveBeenCalled();
+  });
+});
+
+describe('a topic whose session a person rotated away (real route)', () => {
+  const HANDOFF = 'step 3 of 5 done; next: verify the export job';
+  const SENDER = LEAD_OPEN_ID;
+  const rotation = (extra: Record<string, unknown> = {}) => ({
+    id: 'rot-1', state: 'confirmed', handoff: HANDOFF, requestedAt: 1, confirmedBy: OWNER, confirmedAt: 2, ...extra,
+  });
+  const fromSender = (text: string) => {
+    const next = event(text, 'human');
+    next.data.sender.sender_id.open_id = SENDER;
+    return next;
+  };
+  const prompt = () => String(mocks.forkWorker.mock.calls[0]?.[1]?.content ?? '');
+  const live = () => activeSessions.get(sessionKey(ROOT, APP));
+
+  it('opens a new session with the handoff, as the person who sent the message', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation(), userClosedAt: '2026-11-04T18:20:27.000Z' }));
+    const { data, ctx } = fromSender('continue with the task');
+    await handleThreadReply(data, ctx);
+    expect(mocks.resumeSession).not.toHaveBeenCalled();
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).toContain(HANDOFF);
+    expect(prompt()).toContain('continue with the task');
+    expect(live()?.session).toMatchObject({
+      ownerOpenId: SENDER, lastCallerOpenId: SENDER,
+      continuity: { mode: 'fresh-after-close', previousSessionId: 'sess-old-1', reason: 'rotated' },
+    });
+  });
+
+  it('does not resume when the daemon died between the close and its userClosedAt stamp', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    resumeRegisters();
+    const { data, ctx } = event('continue', 'human');
+    await handleThreadReply(data, ctx);
+    expect(mocks.resumeSession).not.toHaveBeenCalled();
+    expect(prompt()).toContain(HANDOFF);
+  });
+
+  it('an unconfirmed request changes nothing: the closed session is resumed without the handoff', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation({ state: 'pending' }) }));
+    resumeRegisters();
+    const { data, ctx } = event('continue', 'human');
+    await handleThreadReply(data, ctx);
+    expect(mocks.resumeSession).toHaveBeenCalledTimes(1);
+    expect(prompt()).not.toContain(HANDOFF);
+  });
+
+  it('closing a session by hand while its card is unanswered does not load the unconfirmed handoff', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation({ state: 'pending' }), userClosedAt: '2026-11-04T18:20:27.000Z' }));
+    const { data, ctx } = event('something new', 'human');
+    await handleThreadReply(data, ctx);
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(prompt()).not.toContain(HANDOFF);
+  });
+
+  it('continues in the directory the old session was working in', async () => {
+    const picked = `${mocks.dataDir}/picked-repo`;
+    mkdirSync(picked, { recursive: true });
+    mocks.closedRows.push(closedRow({ rotation: rotation(), workingDir: picked, workingDirSource: 'pinned' }));
+    const { data, ctx } = event('continue', 'human');
+    await handleThreadReply(data, ctx);
+    expect(live()?.workingDir).toBe(picked);
+  });
+
+  it('a slash command sent first does not swallow the handoff', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    const command = event('/status', 'human');
+    await handleThreadReply(command.data, command.ctx);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(live()).toBeDefined();
+    const { data, ctx } = event('continue', 'human');
+    await handleThreadReply(data, ctx);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).toContain(HANDOFF);
+  });
+
+  it('once the new session has history, a later session no longer loads the old handoff', async () => {
+    mocks.closedRows.push(
+      closedRow({ rotation: rotation() }),
+      closedRow({ sessionId: 'sess-successor', closedAt: '2026-11-05T09:00:00.000Z', userClosedAt: '2026-11-05T09:00:00.000Z' }),
+    );
+    const { data, ctx } = event('something else', 'human');
+    await handleThreadReply(data, ctx);
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(prompt()).not.toContain(HANDOFF);
+  });
+
+  it('a substitute turn, which answers outsiders, never receives the handoff', async () => {
+    getBot(APP).config.substituteMode = { enabled: true, targets: [{ openId: OWNER }] };
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    const { data, ctx } = event('hello', 'human');
+    ctx.substituteTrigger = { target: { openId: OWNER }, disclosure: 'prefix' };
+    await handleThreadReply(data, ctx);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).not.toContain(HANDOFF);
+  });
+
+  it('zero prompt injection still delivers the confirmed handoff, structured Codex input included', async () => {
+    Object.assign(getBot(APP).config, { promptInjection: 'none', cliId: 'codex', codexRpcInput: true, backendType: 'tmux' });
+    const create = mocks.createSession.getMockImplementation()!;
+    // The store freezes the bot's mode on the row it creates.
+    mocks.createSession.mockImplementationOnce((...args: Parameters<typeof create>) => Object.assign(create(...args), { promptInjection: 'none' }));
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    const { data, ctx } = event('continue', 'human');
+    await handleThreadReply(data, ctx);
+    const input = mocks.forkWorker.mock.calls[0]?.[1];
+    expect(input?.content).toContain(HANDOFF);
+    expect(input?.content).not.toContain('<user_message>');
+    expect(input?.codexAppInput?.text).toContain(HANDOFF);
+  });
+
+
+  it('closes only after the running turn settles, without sending the old session any input', async () => {
+    resumeRegisters();
+    await mocks.resumeSession('sess-live');
+    const ds = live()!;
+    ds.worker = { killed: false, connected: true, send: vi.fn() } as any;
+    Object.assign(ds, { workerReady: true, lastScreenStatus: 'working' });
+    ds.session.rotation = rotation({ confirmedAt: Date.now() }) as any;
+    mocks.closeSession.mockImplementation(async () => {
+      activeSessions.delete(sessionKey(ROOT, APP));
+      return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+    });
+    await sessionRotation.sweep();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
+
+    ds.lastScreenStatus = 'idle';
+    const delivered = beginFinalOutputDelivery(ds, 'turn-1');
+    await sessionRotation.sweep();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
+
+    delivered();
+    await sessionRotation.sweep();
+    expect(mocks.closeSession).toHaveBeenCalledTimes(1);
+    expect(mocks.closeSession).toHaveBeenCalledWith('sess-live', { userClosed: true });
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect((ds.worker as any).send).not.toHaveBeenCalled();
   });
 });

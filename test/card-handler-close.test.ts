@@ -171,6 +171,7 @@ import {
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
+import { createSessionRotation } from '../src/core/session-rotate.js';
 import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
@@ -707,5 +708,82 @@ describe('close card action', () => {
     const result = await handleCardAction(streamingRestartAction(clicker), depsWith(ds), LARK_APP_ID);
     expect(result).toBeUndefined();
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
+  });
+});
+
+// ─── session rotation ──────────────────────────────────────────────────────
+
+describe('session rotation card', () => {
+  function setup(sessionOverrides: Partial<Session> = {}) {
+    const ds = makeDs({ sessionOverrides: {
+      rotation: { id: 'rot-1', state: 'pending', handoff: 'notes', requestedAt: 1, cardMessageId: 'om_clicked' },
+      ...sessionOverrides,
+    } });
+    const save = vi.fn();
+    const send = vi.fn();
+    (ds.worker as any).send = send;
+    const rotation = createSessionRotation({
+      find: () => ds, active: () => [ds], save,
+      postCard: vi.fn(), patchCard: vi.fn(), notifyFailure: vi.fn(), notifyResidual: vi.fn(),
+      settled: () => true, close: (...args) => closeSessionMock(...(args as [])) as any,
+      withMutation: async (_app, action) => ({ acquired: true, value: await action() }),
+      log: vi.fn(),
+    });
+    const click = (action: string, who: string, rotationId = 'rot-1') => {
+      const data = actionData(action, who);
+      data.action.value.rotation_id = rotationId;
+      return handleCardAction(data, { ...depsWith(ds), sessionRotation: rotation }, LARK_APP_ID);
+    };
+    return { ds, save, send, click };
+  }
+
+  it.each([['the session initiator', OWNER], ['an admin', ADMIN]])('%s may confirm; the daemon closes without any input to the CLI', async (_who, openId) => {
+    const { ds, click, send } = setup();
+    const result = await click('session_rotate_confirm', openId);
+    expect(ds.session.rotation).toMatchObject({ state: 'confirmed', confirmedBy: openId });
+    expect(JSON.stringify(result.card.data)).not.toContain('session_rotate_confirm');
+    await result.afterAck();
+    expect(closeSessionMock).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['session_rotate_confirm', 'session_rotate_cancel'])('%s by anyone else is refused and changes nothing', async action => {
+    const { ds, save, click } = setup();
+    const result = await click(action, BYSTANDER);
+    expect(result.toast.type).toBe('warning');
+    expect(result.afterAck).toBeUndefined();
+    expect(save).not.toHaveBeenCalled();
+    expect(ds.session.rotation?.state).toBe('pending');
+    expect(closeSessionMock).not.toHaveBeenCalled();
+  });
+
+  it('a session without a human initiator can only be confirmed by an admin', async () => {
+    const { ds, click } = setup({ ownerOpenId: undefined });
+    await click('session_rotate_confirm', OWNER);
+    expect(ds.session.rotation?.state).toBe('pending');
+  });
+
+  it('a repeated click takes effect once', async () => {
+    const { save, click } = setup();
+    const [first, second] = await Promise.all([click('session_rotate_confirm', OWNER), click('session_rotate_confirm', ADMIN)]);
+    const results = [first, second];
+    expect(results.filter(result => result.afterAck)).toHaveLength(1);
+    expect(results.filter(result => result.toast)).toHaveLength(1);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('a card replaced by a newer request does nothing', async () => {
+    const { ds, click } = setup();
+    const result = await click('session_rotate_confirm', OWNER, 'rot-older');
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.rotation?.state).toBe('pending');
+  });
+
+  it('cancelling keeps the session and voids the card', async () => {
+    const { ds, click } = setup();
+    await click('session_rotate_cancel', OWNER);
+    expect(ds.session.rotation).toBeUndefined();
+    expect((await click('session_rotate_confirm', OWNER)).toast.type).toBe('warning');
+    expect(closeSessionMock).not.toHaveBeenCalled();
   });
 });
