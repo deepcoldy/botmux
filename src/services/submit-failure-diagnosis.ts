@@ -102,6 +102,9 @@ const CLAUDE_SUBMITTED_SLASH_COMMAND_RE = /^(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s
 const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
 const CLAUDE_UNKNOWN_COMMAND_RE = /Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)/i;
 const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
+// Claude Code status/footer rows rendered under the composer. Unknown rows are
+// treated as draft/body so a clipped or hand-typed continuation fails closed.
+const CLAUDE_FOOTER_ROW_RE = /^\s*(?:[⏵⏵⏶⏷]+\s*)?(?:bypass permissions|auto mode|accept edits|plan mode|default|normal mode)\s+on\b|^\s*\?\s*for shortcuts\b|^\s*←\s*for agents\b/;
 // The rejection is painted in the transcript region immediately above the
 // composer. Searching only the viewport tail prevents a command from an older
 // scrolled-up turn from being attributed to the current submission.
@@ -123,14 +126,24 @@ function firstSubmittedClaudeSlashCommand(submittedInput: string): string | unde
 }
 
 /** The latest rejection must still be the last transcript block above the
- *  composer: a later successful command/output means the old error is history.
- *  Only an empty `❯` prompt is the idle composer. A `❯` carrying text is either
- *  a non-empty draft (human intervention) or a transcript echo of a later
- *  submitted command, so it fails closed instead of being mistaken for the
- *  composer tail. */
+ *  final, empty composer. The composer is the last `❯` prompt in the viewport:
+ *  transcript echoes of submitted commands appear earlier and carry text. A
+ *  missing composer, a non-empty prompt/draft continuation, or any later
+ *  transcript output fails closed instead of being mistaken for the tail. */
 function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number): boolean {
+  let promptIndex = -1;
+  for (let i = rows.length - 1; i > matchIndex; i -= 1) {
+    if (/^❯/.test(rows[i].trim())) {
+      promptIndex = i;
+      break;
+    }
+  }
+  // The composer is not visible in the capture; it cannot be confirmed as the
+  // tail, so do not attribute the rejection to this attempt.
+  if (promptIndex < 0) return false;
+
   let blockClosed = false;
-  for (let i = matchIndex + 1; i < rows.length; i += 1) {
+  for (let i = matchIndex + 1; i < promptIndex; i += 1) {
     const row = rows[i].trim();
     if (!row) continue;
     if (CLAUDE_SCREEN_RULE_RE.test(row)) {
@@ -139,12 +152,37 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
     }
     // `∷` lines are the rejection block's own continuations only before its
     // closing rule; after a separator they would be a newer output block.
-    if (!blockClosed && row.startsWith('∷')) continue;
-    if (!blockClosed && row.startsWith('Args from unknown skill:')) continue;
-    if (/^❯\s*$/.test(row)) return true;
+    if (!blockClosed && (row.startsWith('∷') || row.startsWith('Args from unknown skill:'))) continue;
+    // Any other row is later transcript output or a non-empty ❯ echo.
+    return false;
+  }
+
+  // The composer prompt itself must be empty.
+  if (!/^❯\s*$/.test(rows[promptIndex].trim())) return false;
+
+  // Remaining rows belong to the multi-line composer body or its footer.
+  // Only blank, rule and known footer/status rows are acceptable; arbitrary
+  // text is a draft continuation or newer output.
+  for (let i = promptIndex + 1; i < rows.length; i += 1) {
+    const row = rows[i].trim();
+    if (!row) continue;
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) continue;
+    if (CLAUDE_FOOTER_ROW_RE.test(row)) continue;
     return false;
   }
   return true;
+}
+
+/** Exact command names rejected in the pre-write baseline. Matching the
+ *  captured token (not a substring of the line) keeps `/foo` distinct from an
+ *  old `/foobar` rejection. */
+function baselineRejectedCommands(baselineScreen: string): Set<string> {
+  const commands = new Set<string>();
+  for (const row of stripAnsiScreenText(baselineScreen).split(/\r?\n/)) {
+    const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(row);
+    if (match) commands.add(match[1]);
+  }
+  return commands;
 }
 
 /** Claude Code rejects an unknown slash command locally without adding the
@@ -176,9 +214,9 @@ function claudeUnknownCommandMatch(
   // No usable pre-write baseline: a same-name rejection already on screen may
   // belong to an earlier attempt whose identical retry was actually accepted.
   if (baselineScreen === null) return undefined;
-  if (typeof baselineScreen === 'string') {
-    const baseline = stripAnsiScreenText(baselineScreen);
-    if (baseline.includes(rows[latestIndex].trim())) return undefined;
+  if (typeof baselineScreen === 'string'
+    && baselineRejectedCommands(baselineScreen).has(command)) {
+    return undefined;
   }
   return rejectionIsAtComposerTail(rows, latestIndex) ? command : undefined;
 }

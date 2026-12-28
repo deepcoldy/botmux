@@ -424,6 +424,77 @@ describe('Claude Code unknown slash command rejection', () => {
     });
     expect(d.reason).toBe('unknown');
   });
+
+  it('does not match when the composer prompt is absent from the capture', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /tmp/x',
+      '────────────────────────────────────────',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match when a draft continuation line follows an empty prompt', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '  draft body line',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('matches a new /foo rejection even when the baseline contains /foobar', () => {
+    const current = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const baseline = [
+      '∷ Unknown command: /foobar',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: current,
+      baselineScreen: baseline,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/foo');
+  });
+
+  it('allows the composer footer after an empty prompt', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      '  ? for shortcuts',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
 });
 
 describe('diagnoseSubmitFailure still_active 活跃度', () => {

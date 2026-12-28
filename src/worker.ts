@@ -48504,9 +48504,13 @@ async function flushPending(): Promise<void> {
                 // attempt is not attributed to this write's deferred chain.
                 if (lastInitConfig?.cliId === 'claude-code') {
                   try {
-                    writeScreenBaseline = effectiveBackendType === 'zmx'
-                      ? null
+                    const captured = effectiveBackendType === 'zmx'
+                      ? ''
                       : captureBackendScreen(writeBackend, { preserveFormatting: false });
+                    // An empty viewport means capture is unavailable (TMUX read
+                    // failure / HC before first paint), not a proven-empty
+                    // screen; fail closed rather than treating it as a baseline.
+                    writeScreenBaseline = captured && captured.trim() ? captured : null;
                   } catch {
                     writeScreenBaseline = null;
                   }

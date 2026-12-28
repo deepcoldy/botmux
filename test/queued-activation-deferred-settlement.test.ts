@@ -212,6 +212,16 @@ function createActivationSubmitHarness(opts: {
 }
 
 /**
+ * A realistic pre-write screen with no rejection block. An empty string is
+ * NOT a valid baseline: the worker treats it as an unavailable capture.
+ */
+const CLEAN_WRITE_BASELINE = [
+  '● Previous turn finished.',
+  '────────────────────────────────────────',
+  '❯ ',
+].join('\n');
+
+/**
  * Model a screen that is captured once before the write (baseline) and again
  * after the write resolves. The baseline is what the worker uses to tell a new
  * rejection from a same-name rejection already visible before the attempt.
@@ -219,7 +229,7 @@ function createActivationSubmitHarness(opts: {
 function modelWriteScreens(
   h: ReturnType<typeof createActivationSubmitHarness>,
   postWriteScreen: string,
-  preWriteScreen = '',
+  preWriteScreen: string = CLEAN_WRITE_BASELINE,
 ): void {
   let written = false;
   const originalWrite = h.scope.cliAdapter.writeInput;
@@ -826,7 +836,7 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
       cliId: 'claude-code',
       item: { turnId: 'om_unknown_command', content: '/worktree /tmp/example-repo' },
     });
-    modelWriteScreens(h, screen, '');
+    modelWriteScreens(h, screen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     // Even fresh PTY activity must not postpone the decisive local rejection.
     h.scope.submitActivityEvidenceSince = () => 'pty-output';
@@ -1730,7 +1740,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_durable', dispatchAttempt: 3, content: '/worktree x' },
     });
-    modelWriteScreens(h, rejectedScreen, '');
+    modelWriteScreens(h, rejectedScreen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
 
     await h.flush();
@@ -1796,13 +1806,39 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     expect(h.ackMessages()).toHaveLength(0);
   });
 
+  it('treats an empty pre-write capture as an unavailable baseline and fails closed', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_blank_baseline', dispatchAttempt: 5, content: '/worktree x' },
+    });
+    // TMUX read failure / HC before first paint can yield ''. That is not a
+    // proven-empty screen, so it must not seed a baseline that accepts a
+    // rejection appearing afterwards.
+    modelWriteScreens(h, rejectedScreen, '');
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).not.toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command' }),
+    );
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unconfirmed', dispatchAttempt: 5 }),
+    );
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
   it('performs no rejection settlement after the CLI generation changes during the wait', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({
       cliId: 'claude-code',
       item: { turnId: 'om_stale_gen', content: '/worktree x' },
     });
-    modelWriteScreens(h, rejectedScreen, '');
+    modelWriteScreens(h, rejectedScreen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
 
     await h.flush();
@@ -1825,7 +1861,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_strong', content: '/worktree x' },
     });
-    modelWriteScreens(h, rejectedScreen, '');
+    modelWriteScreens(h, rejectedScreen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
       action: { kind: 'suppress-active', evidence: 'structured-transcript' },
@@ -1849,7 +1885,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_confirmed', content: '/worktree x' },
     });
-    modelWriteScreens(h, rejectedScreen, '');
+    modelWriteScreens(h, rejectedScreen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
       action: { kind: 'suppress-confirmed' },
@@ -1873,7 +1909,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_m1', content: '/worktree x' },
     });
-    modelWriteScreens(h, rejectedScreen, '');
+    modelWriteScreens(h, rejectedScreen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     h.scope.pendingMessages.push({ turnId: 'om_m2', content: 'plain follow-up text' });
 
