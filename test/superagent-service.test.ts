@@ -1550,6 +1550,61 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
     }
   });
 
+  it('旧持久载荷含 NUL：显式重投与 recovery 都在 claim 前拒绝且不消耗 attempts', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_dm_user',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool',
+    });
+    try {
+      const store = h.rawStore();
+      const nulPayload = (requestId: string) => JSON.stringify({
+        requestId,
+        externalChatId: 'ext_c',
+        externalThreadId: 'ext_t',
+        externalMessageId: 'om\0legacy',
+        text: '#T-1 原始正文',
+      });
+      try {
+        // 旧 failed 终态 turn，持久载荷含 NUL。
+        store.createExternalTurn({
+          requestId: 'req_nul_retry', routerAppId: 'cli_router',
+          externalChatId: 'ext_c', externalThreadId: 'ext_t',
+          path: 'passthrough_tag', now: 1_000, requestPayload: nulPayload('req_nul_retry'),
+        });
+        store.failExternalTurnIfDispatching('cli_router', 'req_nul_retry', 1_000, 'legacy_fail', 1_001);
+
+        // 旧 pending/dispatching 陈旧 turn，供 startup recovery 接管。
+        store.createExternalTurn({
+          requestId: 'req_nul_recover', routerAppId: 'cli_router',
+          externalChatId: 'ext_c', externalThreadId: 'ext_t',
+          path: 'passthrough_tag', now: 2_000, requestPayload: nulPayload('req_nul_recover'),
+        });
+      } finally {
+        store.close();
+      }
+
+      // 显式重投：本次入站载荷本身干净，但实际 replay 是含 NUL 的持久载荷。
+      await expect(h.service.handleExternalInbound({
+        requestId: 'req_nul_retry', externalChatId: 'ext_c', externalThreadId: 'ext_t', text: '重投',
+      })).rejects.toMatchObject({ status: 400, code: 'invalid_external_id' });
+      expect(h.rawStore().getExternalTurn('cli_router', 'req_nul_retry')).toMatchObject({
+        status: 'failed', deliveryAttempts: 1, error: 'legacy_fail',
+      });
+
+      // recovery：先校验再 claim，坏载荷明确失败终态，不投递、不增 attempts。
+      await h.service.recoverStale({ startup: true });
+      expect(h.localWorkerTurns).toHaveLength(0);
+      expect(h.rawStore().getExternalTurn('cli_router', 'req_nul_recover')).toMatchObject({
+        status: 'failed', deliveryAttempts: 1, error: 'external_recovery_invalid_id',
+      });
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('崩溃恢复：启动接管 admitted 原始载荷并投递一次，随后同 messageId 严格幂等', async () => {
     const h1 = setupHarness();
     const dataDir = h1.dataDir;

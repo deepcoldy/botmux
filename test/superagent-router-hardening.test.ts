@@ -5,8 +5,6 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   SUPERAGENT_LIMITS,
-  normalizeCardMarkdown,
-  truncateMarkdown,
   type SuperAgentConfig,
   type SuperAgentRoutingEvent,
   type SuperAgentTicket,
@@ -866,44 +864,44 @@ describe('fitMarkdownToCardWire 预算校验与有界二分收敛', () => {
     expect(shortCalls).toBe(1);
   });
 
-  it('围栏截断非单调时，较长的达标候选不得被后命中的更短候选覆盖', () => {
-    // cap=7 产出带闭合符的 7 码元正文（141 字节达标）；cap=8 因围栏回退产出更短正文。
-    // 旧实现无条件覆盖 bestFit，会返回更短的 `a\n\n…`。
-    const content = 'a\n```a\n\n"';
-    const renderCard = (body: string) => JSON.stringify({ content: body });
-    const wire = (body: string) => turnReplyCardRequestBytes(renderCard(body), 'oc_test');
-    const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_test', maxBytes: 141 });
-
-    expect(wire(fitted)).toBeLessThanOrEqual(141);
-    // 枚举所有 cap 下的最佳正文，断言二分结果保留了该长度（回归：曾被更短候选覆盖为 4 码元）。
-    let bestLength = 0;
-    for (let cap = 1; cap <= content.length; cap += 1) {
-      const candidate = truncateMarkdown(content, cap);
-      if (wire(candidate) <= 141) bestLength = Math.max(bestLength, candidate.length);
-    }
-    expect(bestLength).toBe(7);
-    expect(fitted.length).toBe(bestLength);
-  });
-
-  it('归一化后完整正文可达标时不得被二分跳过（mid=4 超限后 hi=3 的反例）', () => {
-    // 原始输入含行尾空格（140B 超限），但归一化去掉尾部空白后 cap=6 完整候选为 139B；
-    // 旧二分在 mid=4（省略号候选 141B）超限后把 hi 压到 3，返回 3 码元短候选。
-    const content = '\\```\n- ';
+  it('长正文含围栏结构时单调搜索不得跳过合法区间（513 码元回归）', () => {
+    // 旧实现把非单调的 truncateMarkdown 当二分 predicate：mid 超限后 hi 被压到 262 以下，
+    // 错过 cap263 处的 263 码元/401B 合法候选，只返回 255 码元。
+    const content = [
+      'a'.repeat(252),
+      '\n~~~',
+      'a'.repeat(4),
+      '\n',
+      'a'.repeat(93),
+      '\n```\n',
+      'a'.repeat(154),
+    ].join('');
+    expect(content.length).toBe(513);
     const renderCard = (body: string) => JSON.stringify({ content: body });
     const wire = (body: string) => turnReplyCardRequestBytes(renderCard(body), 'oc_global');
-    const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_global', maxBytes: 139 });
+    const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_global', maxBytes: 501 });
 
-    expect(wire(fitted)).toBeLessThanOrEqual(139);
-    const normalized = normalizeCardMarkdown(content);
-    expect(fitted).toBe(normalized);
-    expect(fitted.length).toBeGreaterThan(3);
+    expect(wire(fitted)).toBeLessThanOrEqual(501);
+    // 至少不短于旧算法错过的那个 263 码元合法候选（单调原语实际可保留更多）。
+    expect(fitted.length).toBeGreaterThanOrEqual(263);
+    expect(fitted).toContain('a'.repeat(252));
+  });
 
-    // 穷举所有 cap 验证本用例返回的就是最长达标候选。
-    let bestLength = 0;
-    for (let cap = 1; cap <= normalized.length; cap += 1) {
-      const candidate = truncateMarkdown(normalized, cap);
-      if (wire(candidate) <= 139) bestLength = Math.max(bestLength, candidate.length);
+  it('极小预算下单调截断只返回达标正文（不依赖围栏闭合行为）', () => {
+    for (const [content, maxBytes] of [
+      ['a\n```a\n\n"', 141],
+      ['\\```\n- ', 139],
+    ] as const) {
+      const renderCard = (body: string) => JSON.stringify({ content: body });
+      const wire = (body: string) => turnReplyCardRequestBytes(renderCard(body), 'oc_test');
+      const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_test', maxBytes });
+      // 卡片骨架本身未超预算时，至少返回固定省略号后缀且请求体达标。
+      if (wire('') <= maxBytes) {
+        expect(fitted.length).toBeGreaterThan(0);
+        expect(wire(fitted)).toBeLessThanOrEqual(maxBytes);
+      } else {
+        expect(fitted).toBe('');
+      }
     }
-    expect(fitted.length).toBe(bestLength);
   });
 });

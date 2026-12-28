@@ -2999,8 +2999,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
       const beforeRetry = db.getExternalTurn(deps.larkAppId, requestId);
       if (beforeRetry) {
-        const claim = db.claimExternalTurnRetry(deps.larkAppId, requestId, { now: now() });
-        if (!claim.claimed) return externalResult(claim.turn);
+        // 先解析实际会重放的持久载荷并校验身份，再做 claim 等任何持久状态写入；
+        // 旧失败 turn 载荷含 NUL 时保持 failed 终态，不能先 claim 成 dispatching。
         let replay: SuperAgentExternalInboundPayload = { ...payload, requestId };
         const raw = db.getExternalTurnRequestPayload(deps.larkAppId, requestId);
         if (raw) {
@@ -3012,6 +3012,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             }
           } catch { /* 损坏恢复载荷时退回本次显式重投正文 */ }
         }
+        assertExternalIdentityArgsSafe(requestId, replay);
+        const claim = db.claimExternalTurnRetry(deps.larkAppId, requestId, { now: now() });
+        if (!claim.claimed) return externalResult(claim.turn);
         return dispatchExternalInbound(replay, requestId, claim.turn);
       }
       return dispatchExternalInbound({ ...payload, requestId }, requestId);
@@ -3073,6 +3076,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         } catch { /* 下方按不可重放处理 */ }
         if (!replay) {
           db.failExternalTurnIfDispatching(deps.larkAppId, requestId, recovery.turn.updatedAt, 'external_recovery_payload_invalid', now());
+          continue;
+        }
+        try {
+          assertExternalIdentityArgsSafe(requestId, replay);
+        } catch (error) {
+          // 旧坏载荷不能反复 claim/消耗 attempts：明确标记失败终态后跳过。
+          db.failExternalTurnIfDispatching(
+            deps.larkAppId,
+            requestId,
+            recovery.turn.updatedAt,
+            'external_recovery_invalid_id',
+            ts,
+          );
+          log('warn', `external recovery ${requestId} skipped: ${error instanceof Error ? error.message : String(error)}`);
           continue;
         }
         const claim = db.claimExternalTurnRetry(deps.larkAppId, requestId, {

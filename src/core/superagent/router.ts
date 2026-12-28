@@ -20,7 +20,6 @@ import {
   isTicketReusableStatus,
   normalizeCardMarkdown,
   parseExplicitTicketTag,
-  truncateMarkdown,
   type SuperAgentConfig,
   type SuperAgentRoutingEvent,
   type SuperAgentRoutingPath,
@@ -874,14 +873,37 @@ export function buildSuperAgentRelayMirrorCard(input: {
  *
  * 字符上限（UTF-16 码元）不能直接换算成请求字节：中文每码元 3 字节、emoji 占 2 码元 4 字节，
  * 引号/反斜杠/换行还会经历卡片 JSON + 外层请求 JSON 两次转义。这里用仓库统一的
- * `turnReplyCardRequestBytes` 尺子（含序列化、转义、uuid/收件人包装）对真实卡片实测，
- * 超预算时在 `[1, content.length]` 上做有界二分搜索，避免前缀高密度字符引发线性步进过冲清空，
- * 且每轮仅测算 1 次。只在确实超限时收缩；返回的非空正文一定能让 renderCard 的请求体 ≤ maxBytes。
- * 注意 `truncateMarkdown` 会按围栏/容器补闭合符，其输出长度与请求字节不随 cap 严格单调
- * （较大 cap 可能因整段围栏回退反而产出更短正文），因此搜索中只保留实测达标且最长的候选，
- * 绝不用更短的后命中结果覆盖已保留的更长合法结果。骨架本身已超预算时返回空串哨兵（调用方预算远大于骨架）。
+ * `turnReplyCardRequestBytes` 尺子（含序列化、转义、uuid/收件人包装）对真实卡片实测。
+ *
+ * 搜索使用单调截断原语 `monotonicCardTruncate`（嵌套前缀 + 固定后缀），其请求字节随 cap
+ * 单调不减，因此二分不会跳过合法区间。不能直接拿 `model.truncateMarkdown` 当 predicate：
+ * 它会按围栏/容器补闭合符甚至整段回退，较大 cap 可能产出更短正文，二分据此会把 hi 压到
+ * 合法候选之下。骨架本身已超预算时返回空串哨兵（唯一生产调用方预算远大于骨架）。
  */
-const EXACT_FIT_SCAN_LIMIT = 512;
+const CARD_FIT_SUFFIX = '\n\n…';
+
+function monotonicCardTruncate(text: string, cap: number): string {
+  if (cap <= 0) return '';
+  if (text.length <= cap) return text;
+  const bodyBudget = Math.max(0, cap - CARD_FIT_SUFFIX.length);
+  let cut = bodyBudget;
+  const minCut = Math.floor(bodyBudget * 0.5);
+  const lineBreak = text.lastIndexOf('\n', cut);
+  if (lineBreak >= minCut) {
+    cut = lineBreak;
+  } else {
+    const spaceBreak = text.lastIndexOf(' ', cut);
+    if (spaceBreak >= minCut) cut = spaceBreak;
+  }
+  // 不切开 UTF-16 代理对。
+  if (cut > 0 && cut < text.length) {
+    const high = text.charCodeAt(cut - 1);
+    const low = text.charCodeAt(cut);
+    if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) cut -= 1;
+  }
+  return text.slice(0, cut) + CARD_FIT_SUFFIX;
+}
+
 export function fitMarkdownToCardWire(input: {
   content: string;
   renderCard: (content: string) => string;
@@ -900,42 +922,15 @@ export function fitMarkdownToCardWire(input: {
   if (wireBytes(input.content) <= maxBytes) return input.content;
   if (wireBytes('') > maxBytes) return '';
 
-  // truncateMarkdown 先做 CRLF/首尾空白归一化；当 cap >= 归一化长度时它直接返回
-  // 完整正文、不追加省略号。原始输入可能仅因行尾空白/CRLF 略超预算，这里先评估该
-  // 「无省略号」候选，避免二分因中段省略号候选的字节尖峰把 hi 压到合法区间之下。
   const normalized = normalizeCardMarkdown(input.content);
-  const normalizedLength = normalized.length;
-  const renderAt = (cap: number): string => truncateMarkdown(normalized, cap);
-  if (normalizedLength > 0 && wireBytes(renderAt(normalizedLength)) <= maxBytes) {
-    return renderAt(normalizedLength);
-  }
-
-  let bestFit = '';
-  let bestLength = 0;
-
-  // 短正文直接穷举所有 cap：非单调性（围栏回退/省略号尖峰）只在小空间内可能跳过
-  // 合法区间，穷举保证最优且渲染次数有上界。长正文改用二分，避免 O(n) 次序列化。
-  if (normalizedLength <= EXACT_FIT_SCAN_LIMIT) {
-    for (let cap = 1; cap <= normalizedLength; cap += 1) {
-      const candidate = renderAt(cap);
-      if (candidate.length > bestLength && wireBytes(candidate) <= maxBytes) {
-        bestFit = candidate;
-        bestLength = candidate.length;
-      }
-    }
-    return bestFit;
-  }
-
   let lo = 1;
-  let hi = normalizedLength - 1;
+  let hi = normalized.length;
+  let bestFit = '';
   while (lo <= hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
-    const candidate = renderAt(mid);
+    const candidate = monotonicCardTruncate(normalized, mid);
     if (wireBytes(candidate) <= maxBytes) {
-      if (candidate.length > bestLength) {
-        bestFit = candidate;
-        bestLength = candidate.length;
-      }
+      bestFit = candidate;
       lo = mid + 1;
     } else {
       hi = mid - 1;
