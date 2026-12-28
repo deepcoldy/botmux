@@ -152,13 +152,20 @@ function hasRequestBody(req: IncomingMessage): boolean {
   return false;
 }
 
-function decodeSafePathParam(value: string | undefined): string | undefined | 'bad' {
+/**
+ * Decode a path segment. `undefined` means the route does not declare the
+ * parameter (left untouched); `null` means the segment is present but invalid.
+ * The invalid sentinel must stay outside the string domain: literal `bad` is
+ * a legal runId/nodeId (RUN_ID_RE / V3_DAG_SEGMENT_RE), so `'bad'` cannot be
+ * reused as the error value.
+ */
+function decodeSafePathParam(value: string | undefined): string | undefined | null {
   if (value === undefined) return undefined;
   let decoded: string;
   try {
     decoded = decodeURIComponent(value);
   } catch {
-    return 'bad';
+    return null;
   }
   if (
     !decoded
@@ -168,7 +175,7 @@ function decodeSafePathParam(value: string | undefined): string | undefined | 'b
     || decoded.includes('\\')
     || CONTROL_CHAR_RE.test(decoded)
   ) {
-    return 'bad';
+    return null;
   }
   return decoded;
 }
@@ -258,11 +265,11 @@ export function registerWorkflowDraftIpcRoutes(
     const service = gate(req, res);
     if (!service) return;
     const decodedRunId = decodeSafePathParam(params.runId);
-    if (decodedRunId === 'bad') return fail(res, 400, 'bad_request', { message: 'runId 不合法' });
+    if (decodedRunId === null) return fail(res, 400, 'bad_request', { message: 'runId 不合法' });
     const decodedNodeId = decodeSafePathParam(params.nodeId);
-    if (decodedNodeId === 'bad') return fail(res, 400, 'bad_request', { message: 'nodeId 不合法' });
+    if (decodedNodeId === null) return fail(res, 400, 'bad_request', { message: 'nodeId 不合法' });
     const decodedWorkflowId = decodeSafePathParam(params.workflowId);
-    if (decodedWorkflowId === 'bad') return fail(res, 400, 'bad_request', { message: 'workflowId 不合法' });
+    if (decodedWorkflowId === null) return fail(res, 400, 'bad_request', { message: 'workflowId 不合法' });
     const runId = decodedRunId ?? '';
     const safeParams: Record<string, string> = {
       ...params,
@@ -326,7 +333,7 @@ export function registerWorkflowDraftIpcRoutes(
     const service = gate(req, res);
     if (!service) return;
     const runId = decodeSafePathParam(params.runId);
-    if (!runId || runId === 'bad') return fail(res, 400, 'bad_request', { message: 'runId 不合法' });
+    if (runId === null || runId === undefined) return fail(res, 400, 'bad_request', { message: 'runId 不合法' });
     try {
       ctx.jsonRes(res, 200, { ok: true, draft: await service.view(runId) });
     } catch (error) {

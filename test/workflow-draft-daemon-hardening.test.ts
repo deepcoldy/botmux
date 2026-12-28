@@ -38,12 +38,14 @@ vi.mock('../src/im/lark/client.js', async (orig) => ({
     };
   }),
   listChatMessagesUntil: vi.fn(async (_app: string, _chat: string, options: { stopAfter?: (m: any, n: number) => boolean }) => {
+    // Mirrors src/im/lark/client.ts: the API walks newest-first, and the
+    // helper reverses the accumulated page before returning chronological order.
     const out: any[] = [];
     for (const message of mocks.messages) {
       out.push(message);
       if (options.stopAfter?.(message, out.length)) break;
     }
-    return out;
+    return out.reverse();
   }),
   getMessageDetail: vi.fn(async (_app: string, id: string, options: { userCardContent?: boolean }) => {
     expect(options.userCardContent).toBe(true);
@@ -393,10 +395,11 @@ describe('production findRootCards: fail-closed invariants & deduplication', () 
     await expect(deps().findRootCards('oc_x', RUN, SINCE)).rejects.toThrow(/inconclusive/);
   });
 
-  it('uses the minimum timestamp across scanned messages regardless of page order when checking the scan cap', async () => {
-    // 500 messages where the first entry is newer than sinceMs and the oldest
-    // entry is last: reaching the cap must not be reported as "over 500" when
-    // the scan already crossed the first-try boundary.
+  it('does not report the scan cap when the last newest-first page already crossed the boundary', async () => {
+    // Constructed newest-first (the helper reverses it to chronological order,
+    // like production): the 500th scanned item is older than sinceMs. The cap
+    // check must use the oldest timestamp (index 0 after reversal), not the
+    // newest item at the end of the chronological array.
     mocks.messages = Array.from({ length: 500 }, (_, i) => ({
       message_id: `om_t${i}`,
       msg_type: 'text',
@@ -481,6 +484,27 @@ describe('IPC route boundary validation', () => {
     expect(serviceMock.view).not.toHaveBeenCalled();
     expect(serviceMock.setNodeBot).not.toHaveBeenCalled();
     expect(serviceMock.createFromTemplate).not.toHaveBeenCalled();
+  });
+
+  it('accepts legal ids equal to the former "bad" error sentinel (literal and percent-decoded)', async () => {
+    const { invoke, serviceMock } = setupRoutes();
+    for (const id of ['bad', '%62%61%64']) {
+      const get = await invoke('GET', `${WORKFLOW_DRAFTS_PATH}/:runId`, { runId: id }, {});
+      expect(get, `GET runId=${id}`).toMatchObject({ status: 200, body: { ok: true } });
+
+      const post = await invoke('POST', `${WORKFLOW_DRAFTS_PATH}/:runId/messages`, { runId: id });
+      expect(post, `POST runId=${id}`).toMatchObject({ status: 200, body: { ok: true } });
+
+      const node = await invoke('POST', `${WORKFLOW_DRAFTS_PATH}/:runId/nodes/:nodeId/bot`, { runId: 'run-ok', nodeId: id });
+      expect(node, `POST nodeId=${id}`).toMatchObject({ status: 200, body: { ok: true } });
+
+      const tpl = await invoke('POST', `${WORKFLOW_LIBRARY_PATH}/:workflowId/run`, { workflowId: id });
+      expect(tpl, `POST workflowId=${id}`).toMatchObject({ status: 200, body: { ok: true } });
+    }
+    expect(serviceMock.view).toHaveBeenCalledWith('bad');
+    expect(serviceMock.sendMessage).toHaveBeenCalledWith('bad', expect.anything(), expect.anything());
+    expect(serviceMock.setNodeBot).toHaveBeenCalledWith('run-ok', expect.anything(), 'bad', expect.anything());
+    expect(serviceMock.createFromTemplate).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ workflowId: 'bad' }));
   });
 
   it('rejects unsafe integers for baseVersion while accepting positive safe integers', async () => {
