@@ -886,19 +886,53 @@ export class SkillFeedbackStore {
 
   readFeedbackEventsAfter(input: FeedbackEventCursor): SequencedFeedbackEvent[] {
     validateFeedbackEventCursor(input);
-    const hasStreamTrigger = () => Boolean(
-      this.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='feedback_event_stream_insert'").get(),
-    );
-    if (!hasStreamTrigger()) {
-      this.withImmediateWrite(() => {
-        if (hasStreamTrigger()) return;
-        this.db.exec(SQLITE_FEEDBACK_STREAM_SCHEMA);
-      });
-    }
+    // This runs on the daemon's 2s extension tick. Do NOT reuse the migration
+    // helper's ten blocking retries here: with busy_timeout=5000 a sustained
+    // cross-process write lock would stall the whole event loop for ~50s.
+    // Try the single install transaction with busy_timeout=0 and skip this
+    // tick on contention; the cursor is not advanced, so the next tick re-reads.
+    if (!this.ensureFeedbackEventStream()) return [];
     const rows = this.db.prepare(`SELECT s.sequence,e.payload_json FROM feedback_event_stream s
       JOIN feedback_events e ON e.event_id=s.event_id WHERE s.sequence>? ORDER BY s.sequence LIMIT ?`)
       .all(input.after, input.limit) as Array<{ sequence: number; payload_json: string }>;
     return rows.map(row => ({ sequence: Number(row.sequence), event: JSON.parse(row.payload_json) as FeedbackEventEnvelope }));
+  }
+
+  /**
+   * Lazily create the feedback_event_stream table/trigger with one
+   * non-blocking transaction and an in-lock re-check. Returns false when the
+   * write lock is unavailable this pass (caller retries on its next tick).
+   * Non-busy errors are thrown after rollback and busy_timeout restoration.
+   */
+  private ensureFeedbackEventStream(): boolean {
+    const hasStreamTrigger = () => Boolean(
+      this.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='feedback_event_stream_insert'").get(),
+    );
+    if (hasStreamTrigger()) return true;
+    let primaryError = false;
+    let busy = false;
+    this.db.exec('PRAGMA busy_timeout=0;');
+    try {
+      try {
+        this.db.exec('BEGIN IMMEDIATE;');
+      } catch (error) {
+        if (isSqliteBusyError(error)) { busy = true; return false; }
+        primaryError = true;
+        throw error;
+      }
+      try {
+        if (!hasStreamTrigger()) this.db.exec(SQLITE_FEEDBACK_STREAM_SCHEMA);
+        this.db.exec('COMMIT;');
+        return true;
+      } catch (error) {
+        safeRollback(this.db);
+        if (isSqliteBusyError(error)) { busy = true; return false; }
+        primaryError = true;
+        throw error;
+      }
+    } finally {
+      this.restoreBusyTimeout(primaryError || busy);
+    }
   }
   findDeliveryById(deliveryId: string): ReturnType<SkillFeedbackStore['mapDelivery']> | undefined {
     const row = this.db.prepare('SELECT * FROM deliveries WHERE delivery_id=?').get(deliveryId) as DeliveryRow | undefined;

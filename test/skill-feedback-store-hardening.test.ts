@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { FeedbackWebhookDestination } from '../src/services/feedback-outbox.js';
 import { SkillFeedbackStore } from '../src/services/skill-feedback-store.js';
 import { openDatabaseSync } from '../src/services/sqlite-compat.js';
+import { tsEvalArgs } from './helpers/ts-runner.js';
 
 const dirs: string[] = [];
 
@@ -74,10 +75,10 @@ async function spawnLockHolder(dbPath: string, sqlBeforeCommit: string, holdMs: 
     db.exec('COMMIT;');
     db.close();
   `;
-  const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
+  const { command, args } = tsEvalArgs(script);
   const child = spawn(
-    process.execPath,
-    isBun ? ['-e', script, dbPath, sqlBeforeCommit, String(holdMs)] : ['--input-type=module', '-e', script, dbPath, sqlBeforeCommit, String(holdMs)],
+    command,
+    [...args, dbPath, sqlBeforeCommit, String(holdMs)],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
@@ -311,6 +312,7 @@ describe('SkillFeedbackStore outbox claim, bounds, and OOM/race hardening', () =
   it('validates resetExpiredFeedbackOutboxClaims and rescheduleFeedbackOutbox inputs and truncates error text safely', async () => {
     const dir = makeTempDir();
     const store = await SkillFeedbackStore.open(dir);
+    const baselineTimeout = store.pragmas().busyTimeout;
     try {
       const completedAt = '2026-09-01T00:00:00.000Z';
       const now = Date.parse(completedAt);
@@ -355,7 +357,7 @@ describe('SkillFeedbackStore outbox claim, bounds, and OOM/race hardening', () =
 
       // Restores busy_timeout after invalid input through tryClaimFeedbackOutbox.
       expect(() => store.tryClaimFeedbackOutbox({ now: Number.NaN, limit: 1, claimToken: 'tok' })).toThrow('feedback_outbox_invalid_input');
-      expect(store.pragmas().busyTimeout).toBe(5000);
+      expect(store.pragmas().busyTimeout).toBe(baselineTimeout);
     } finally {
       store.close();
     }
@@ -472,6 +474,7 @@ describe('SkillFeedbackStore schema concurrency, safe rollback, and busy_timeout
     const dir = makeTempDir();
     const writer = await SkillFeedbackStore.open(dir);
     const reader = await SkillFeedbackStore.open(dir);
+    const baselineTimeout = reader.pragmas().busyTimeout;
     try {
       writer.recordTurnTerminal({
         botAppId: 'app_harden',
@@ -497,18 +500,63 @@ describe('SkillFeedbackStore schema concurrency, safe rollback, and busy_timeout
       const holder = await spawnLockHolder(reader.path, installSql, 200);
       await holder.ready;
       try {
-        const events = reader.readFeedbackEventsAfter({ after: 0, limit: 10 });
-        expect(events).toHaveLength(1);
-        expect(events[0].event.data.turnId).toBe('stream_turn_1');
-        expect(reader.integrityCheck()).toEqual({ integrity: 'ok', foreignKeys: [] });
+        // Fast-fail this tick instead of replaying the migration helper's
+        // blocking retries; the cursor is unchanged so the next tick re-reads.
+        const t0 = Date.now();
+        const skipped = reader.readFeedbackEventsAfter({ after: 0, limit: 10 });
+        expect(Date.now() - t0).toBeLessThan(1000);
+        expect(skipped).toEqual([]);
+        expect(reader.pragmas().busyTimeout).toBe(baselineTimeout);
       } finally {
         await holder.done;
       }
+
+      // After the lock is released the in-lock double-check sees the trigger
+      // and the read succeeds without running the schema DDL again.
+      const events = reader.readFeedbackEventsAfter({ after: 0, limit: 10 });
+      expect(events).toHaveLength(1);
+      expect(events[0].event.data.turnId).toBe('stream_turn_1');
+      expect(reader.integrityCheck()).toEqual({ integrity: 'ok', foreignKeys: [] });
     } finally {
       reader.close();
       writer.close();
     }
   });
+
+  it('does not block the event loop with retries under a sustained write lock when lazily installing the stream', async () => {
+    const dir = makeTempDir();
+    const reader = await SkillFeedbackStore.open(dir);
+    const baselineTimeout = reader.pragmas().busyTimeout;
+    try {
+      // The holder keeps the write lock far longer than a single busy_timeout.
+      // A ten-attempt retry loop would block ~50s; fast-fail must return in ms.
+      const holder = await spawnLockHolder(reader.path, '', 6000);
+      await holder.ready;
+      try {
+        const t0 = Date.now();
+        const skipped = reader.readFeedbackEventsAfter({ after: 0, limit: 10 });
+        const elapsed = Date.now() - t0;
+        expect(elapsed).toBeLessThan(1000);
+        expect(skipped).toEqual([]);
+        expect(reader.pragmas().busyTimeout).toBe(baselineTimeout);
+      } finally {
+        await holder.done;
+      }
+
+      // Next tick installs the stream once the lock is free.
+      const installed = reader.readFeedbackEventsAfter({ after: 0, limit: 10 });
+      expect(installed).toEqual([]);
+      const raw = await openDatabaseSync(reader.path);
+      try {
+        const trigger = raw.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='feedback_event_stream_insert'").get();
+        expect(trigger).toBeTruthy();
+      } finally {
+        raw.close();
+      }
+    } finally {
+      reader.close();
+    }
+  }, 20000);
 
   it('does not mask primary errors in tryRecordTurnTerminal when finally restores busy_timeout on a closed handle', async () => {
     const dir = makeTempDir();
@@ -526,9 +574,10 @@ describe('SkillFeedbackStore schema concurrency, safe rollback, and busy_timeout
     }
   });
 
-  it('restores busy_timeout=5000 after tryRecordTurnTerminal contention and business errors', async () => {
+  it('restores the borrowed busy_timeout after tryRecordTurnTerminal contention and business errors', async () => {
     const dir = makeTempDir();
     const store = await SkillFeedbackStore.open(dir);
+    const baselineTimeout = store.pragmas().busyTimeout;
     try {
       store.recordTurnTerminal({ botAppId: 'app_harden', sessionId: 'session_harden', turnId: 't_conflict', status: 'completed' });
       expect(() => store.tryRecordTurnTerminal({
@@ -537,7 +586,7 @@ describe('SkillFeedbackStore schema concurrency, safe rollback, and busy_timeout
         turnId: 't_conflict',
         status: 'failed',
       })).toThrow('turn_terminal_status_conflict');
-      expect(store.pragmas().busyTimeout).toBe(5000);
+      expect(store.pragmas().busyTimeout).toBe(baselineTimeout);
 
       const holder = await spawnLockHolder(store.path, '', 250);
       await holder.ready;
@@ -549,7 +598,7 @@ describe('SkillFeedbackStore schema concurrency, safe rollback, and busy_timeout
           status: 'completed',
         });
         expect(busyResult).toEqual({ done: false, busy: true });
-        expect(store.pragmas().busyTimeout).toBe(5000);
+        expect(store.pragmas().busyTimeout).toBe(baselineTimeout);
       } finally {
         await holder.done;
       }
