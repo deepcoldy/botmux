@@ -311,8 +311,8 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         scope: 'thread',
         rootMessageId: threadRoot,
       });
-      expect(workerBlock).toContain('botmux superagent relay --ticket T-1');
-      expect(workerBlock).toContain('botmux superagent handback --ticket T-1');
+      expect(workerBlock).toContain("botmux superagent relay --ticket 'T-1'");
+      expect(workerBlock).toContain("botmux superagent handback --ticket 'T-1'");
 
       // 3. 用户在全局 DM 引用回复回执卡 → Fast Path 0 成本直通到子 Thread（不唤醒 Router）
       const ptQuote = await h.service.tryHandleInbound({
@@ -1063,7 +1063,7 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       expect(h.localRouterTurns).toHaveLength(1);
       expect(h.localRouterTurns[0].chatId).toBe('oc_dm_user');
       expect(h.localRouterTurns[0].prompt).toContain('来源会话：oc_ext_biz');
-      expect(h.localRouterTurns[0].prompt).toContain('--origin-chat oc_ext_biz');
+      expect(h.localRouterTurns[0].prompt).toContain("--origin-chat 'oc_ext_biz'");
 
       // 2b. 同一条跨群消息重推 → 严格幂等不重复汇聚
       const dupConverge = await h.service.tryHandleInbound({
@@ -1386,7 +1386,7 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       expect(first.status).toBe('pending');
       expect(h.localRouterTurns).toHaveLength(1);
       expect(h.localRouterTurns[0]!.prompt).toContain('req_ext_1');
-      expect(h.localRouterTurns[0]!.prompt).toContain('--external-chat "ext_chat_99"');
+      expect(h.localRouterTurns[0]!.prompt).toContain("--external-chat 'ext_chat_99'");
 
       // 2. Router 建单并附带 --external-chat / --external-ref / --external-request → 自动登记 external 订阅并绑定 req_ext_1
       const routed = await h.service.handleCli(
@@ -3585,7 +3585,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(eventPrompt).toContain('deliveryMode: worker_explicit');
       expect(eventPrompt).toContain('staleTurn: false');
       expect(eventPrompt).toContain(content);
-      expect(eventPrompt).toContain('botmux send --chat-id oc_dm_user --response-kind final');
+      expect(eventPrompt).toContain("botmux send --chat-id 'oc_dm_user' --response-kind final");
       expect(eventPrompt).toContain('只发送整理后的关键状态、可用结果');
       expect(eventPrompt).not.toContain('不要发送进度、路由确认、状态卡或原始回传内容');
 

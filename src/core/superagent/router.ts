@@ -327,14 +327,29 @@ function sanitizeSingleLine(value: string): string {
     .trim();
 }
 
-function escapeDoubleQuotedShellArg(value: string): string {
-  return value
-    .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, '')
-    .replace(/[\\"$`]/g, '\\$&');
-}
-
-function sanitizeCliToken(value: string): string {
-  return value.replace(/[\s\u0000-\u001f\u007f\u2028\u2029`$;&|"'\\()<>]+/g, '');
+/**
+ * 把动态 ID 作为单个 shell 参数安全引用：POSIX 单引号包裹，除单引号外所有字节
+ * （换行、`$`、反引号、花括号/glob 等）都按字面量保留。不能用字符删除过滤器充当
+ * 引用边界——删除会改变与已持久化身份一致的原值，且保留 `{}`/`*` 仍会触发展开。
+ *
+ * 同时在每个 `<` 处闭合/重开引号，使提示文本里不会出现完整的控制面标签序列；
+ * 相邻引号在 shell 中拼接，最终 argv 与原值逐字节一致。
+ */
+function quoteShellArg(value: string): string {
+  const quoteSegment = (segment: string): string =>
+    `'${segment.replace(/'/g, `'\\''`)}'`;
+  let rendered = '';
+  let buffer = '';
+  for (const char of value) {
+    if (char === '<') {
+      rendered += quoteSegment(buffer + '<');
+      buffer = '';
+    } else {
+      buffer += char;
+    }
+  }
+  rendered += quoteSegment(buffer);
+  return rendered;
 }
 
 function safeInlineSlice(text: string, max: number): string {
@@ -471,15 +486,15 @@ export function renderSuperAgentRouterContextBlock(input: {
  */
 export function renderSuperAgentWorkerContextBlock(ticket: SuperAgentTicket): string {
   const safeTicketId = escapeInline(ticket.ticketId);
-  const safeTicketToken = sanitizeCliToken(ticket.ticketId);
+  const ticketArg = quoteShellArg(ticket.ticketId);
   return [
     '<botmux_superagent_worker>',
     `当前子线程已绑定全局 Super-Agent 工单 **${safeTicketId}**（标题：${escapeInline(ticket.title)}，来源全局入口：${escapeInline(ticket.originChatId)}）。`,
     '- 阶段关键结果、最终交付或需要用户拍板时，请执行：',
-    `  \`botmux superagent relay --ticket ${safeTicketToken} --status completed|blocked|in_progress "<给用户的精炼进展或结论>"\``,
+    `  \`botmux superagent relay --ticket ${ticketArg} --status completed|blocked|in_progress "<给用户的精炼进展或结论>"\``,
     '  （宿主会自动回传到全局入口、登记引用直通锚点，并在本子话题内镜像展示完整回传卡片；无需在子话题再手工重复粘贴一遍长正文。）',
     '- 若收到一条程序直通进来的用户消息，经判断**明显不属于本工单范围**，请不要硬做，执行：',
-    `  \`botmux superagent handback --ticket ${safeTicketToken} --reason "<越界原因>" --message "<原消息>"\``,
+    `  \`botmux superagent handback --ticket ${ticketArg} --reason "<越界原因>" --message "<原消息>"\``,
     '  交由全局 Router 重新分派。',
     '</botmux_superagent_worker>',
   ].join('\n');
@@ -510,12 +525,12 @@ export function formatPassthroughWorkerPrompt(input: {
     ? reasonLabel[input.reason]
     : '未知直通路径';
   const safeTicketId = sanitizeSingleLine(input.ticket.ticketId);
-  const safeTicketToken = sanitizeCliToken(input.ticket.ticketId);
+  const ticketArg = quoteShellArg(input.ticket.ticketId);
   const safeSourceChatId = sanitizeSingleLine(input.sourceChatId);
   const safeSourceMessageId = sanitizeSingleLine(input.sourceMessageId);
-  const safeSourceMessageToken = sanitizeCliToken(input.sourceMessageId);
+  const sourceMessageArg = quoteShellArg(input.sourceMessageId);
   const crossChatHint = input.ticket.workerChatId && input.ticket.workerChatId !== input.sourceChatId
-    ? `注意：该消息来自另一会话（${safeSourceChatId}）的程序直通，未经全局 Router 润色；若原话含省略或跨群指代，先结合本工单上下文理解，仍不明确时再通过 \`botmux superagent relay --ticket ${safeTicketToken} --status blocked\` 简短确认，切勿盲猜。`
+    ? `注意：该消息来自另一会话（${safeSourceChatId}）的程序直通，未经全局 Router 润色；若原话含省略或跨群指代，先结合本工单上下文理解，仍不明确时再通过 \`botmux superagent relay --ticket ${ticketArg} --status blocked\` 简短确认，切勿盲猜。`
     : '注意：该消息为程序直通，请结合本工单已有上下文直接承接。';
   return [
     `[Super-Agent 直通消息 | 工单 ${safeTicketId} | 路径：${resolvedReason}]`,
@@ -525,7 +540,7 @@ export function formatPassthroughWorkerPrompt(input: {
     ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     crossChatHint,
-    `（如该消息超出 ${safeTicketId} 范围，请运行 \`botmux superagent handback --ticket ${safeTicketToken} --source-message-id ${safeSourceMessageToken} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${safeTicketToken} --status completed "<结论>"\` 回传全局入口。）`,
+    `（如该消息超出 ${safeTicketId} 范围，请运行 \`botmux superagent handback --ticket ${ticketArg} --source-message-id ${sourceMessageArg} --reason "<原因>" --message "<原文>"\` 退回全局 Router；完成后运行 \`botmux superagent relay --ticket ${ticketArg} --status completed "<结论>"\` 回传全局入口。）`,
   ].join('\n');
 }
 
@@ -543,7 +558,7 @@ export function formatConvergedRouterPrompt(input: {
   const who = formatSenderLabel(input.senderName, input.senderOpenId, 'Owner');
   const surfaceLabel = input.sourceChatType === 'p2p' ? '私聊' : '群聊';
   const safeSourceChatId = sanitizeSingleLine(input.sourceChatId);
-  const safeSourceChatToken = sanitizeCliToken(input.sourceChatId);
+  const sourceChatArg = quoteShellArg(input.sourceChatId);
   const safeSourceMessageId = sanitizeSingleLine(input.sourceMessageId);
   const safeHomeChatId = sanitizeSingleLine(input.homeChatId);
   return [
@@ -554,9 +569,9 @@ export function formatConvergedRouterPrompt(input: {
     ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     `原路回发指引（当前主会话为 ${safeHomeChatId}，本条消息来自 ${safeSourceChatId}）：`,
-    `- 路由或新建子任务：运行 \`botmux superagent route --new --origin-chat ${safeSourceChatToken} --title "<短标题>" --brief "<结合全局记忆补全后的清晰简报>"\`（或 \`--ticket <T-N> --origin-chat ${safeSourceChatToken} --message ...\`），回执卡与后续子 Worker 结论都会自动发回 ${safeSourceChatId}。`,
+    `- 路由或新建子任务：运行 \`botmux superagent route --new --origin-chat ${sourceChatArg} --title "<短标题>" --brief "<结合全局记忆补全后的清晰简报>"\`（或 \`--ticket <T-N> --origin-chat ${sourceChatArg} --message ...\`），回执卡与后续子 Worker 结论都会自动发回 ${safeSourceChatId}。`,
     ...(input.attachmentsBlock ? ['- 如上述 `<attachments>` 包含本机图片/文件路径，派发给子 Worker 时请在 `--brief` / `--message` 中附带对应绝对路径，方便子 Worker 直接读取。'] : []),
-    `- 若只需直接回复（无需建单）：请运行 \`botmux send --chat-id ${safeSourceChatToken} --response-kind final --no-mention ...\` 把回答发回 ${safeSourceChatId}。`,
+    `- 若只需直接回复（无需建单）：请运行 \`botmux send --chat-id ${sourceChatArg} --response-kind final --no-mention ...\` 把回答发回 ${safeSourceChatId}。`,
   ].join('\n');
 }
 
@@ -576,9 +591,11 @@ export function formatExternalInboundRouterPrompt(input: {
   const safeExternalChatId = sanitizeSingleLine(input.externalChatId);
   const safeExternalThreadId = sanitizeSingleLine(input.externalThreadId);
   const safeExternalMessageId = input.externalMessageId ? sanitizeSingleLine(input.externalMessageId) : '';
-  const argExternalChat = escapeDoubleQuotedShellArg(input.externalChatId);
-  const argExternalThread = escapeDoubleQuotedShellArg(input.externalThreadId);
-  const argRequestId = escapeDoubleQuotedShellArg(input.requestId);
+  // 命令参数必须精确保留原值（含换行/Tab），否则会与持久化的 external turn 身份不一致；
+  // 单引号引用同时阻断 $()/反引号/花括号展开等所有 shell 元字符。
+  const externalChatArg = quoteShellArg(input.externalChatId);
+  const externalThreadArg = quoteShellArg(input.externalThreadId);
+  const requestArg = quoteShellArg(input.requestId);
   return [
     `[Super-Agent 外部渠道入站 | requestId: ${safeRequestId}]`,
     `外部会话：${safeExternalChatId} | 外部话题：${safeExternalThreadId}${safeExternalMessageId ? ` | 消息ID：${safeExternalMessageId}` : ''} | 发送人：${who}`,
@@ -587,8 +604,8 @@ export function formatExternalInboundRouterPrompt(input: {
     ...(input.attachmentsBlock ? ['', input.attachmentsBlock] : []),
     '',
     '处理指引（外部调用方正在等待本次 requestId 的最终答复）：',
-    `- 需要派发子任务（推荐）：运行 \`botmux superagent route --new --title "<短标题>" --brief "<补全上下文后的清晰任务简报>" --external-chat "${argExternalChat}" --external-ref "${argExternalThread}" --external-request "${argRequestId}"\`（或追问已有工单加 \`--ticket <T-N> --message ...\`）。系统会自动登记 \`external\` 订阅（后续同话题追问零成本直通），并在子 Worker 回传（relay 或回合结束自动同步）时把答复自动交付给该外部请求。`,
-    `- 若只需直接回复（无需建单）：运行 \`botmux superagent external-reply --request "${argRequestId}" "<完整回复正文>"\` 立即向外部调用方交付结果。`,
+    `- 需要派发子任务（推荐）：运行 \`botmux superagent route --new --title "<短标题>" --brief "<补全上下文后的清晰任务简报>" --external-chat ${externalChatArg} --external-ref ${externalThreadArg} --external-request ${requestArg}\`（或追问已有工单加 \`--ticket <T-N> --message ...\`）。系统会自动登记 \`external\` 订阅（后续同话题追问零成本直通），并在子 Worker 回传（relay 或回合结束自动同步）时把答复自动交付给该外部请求。`,
+    `- 若只需直接回复（无需建单）：运行 \`botmux superagent external-reply --request ${requestArg} "<完整回复正文>"\` 立即向外部调用方交付结果。`,
   ].join('\n');
 }
 
@@ -611,7 +628,7 @@ export function formatInternalCompletionRouterPrompt(input: {
   const statusLabel = input.status ? sanitizeSingleLine(input.status) : '(未指定)';
   const safeTicketId = sanitizeSingleLine(input.ticket.ticketId);
   const safeOriginChatId = sanitizeSingleLine(input.originChatId);
-  const safeOriginChatToken = sanitizeCliToken(input.originChatId);
+  const originChatArg = quoteShellArg(input.originChatId);
   const safeTicketStatus = sanitizeSingleLine(input.ticket.status);
   const safeWorkerAppId = sanitizeSingleLine(input.workerAppId ?? input.ticket.workerAppId ?? 'self');
   const safeWorkerChatId = sanitizeSingleLine(input.workerChatId ?? input.ticket.workerChatId ?? '-');
@@ -635,7 +652,7 @@ export function formatInternalCompletionRouterPrompt(input: {
     '',
     '处理要求：',
     '- 这是内部完成事件，不是用户消息；禁止把本段正文或回传卡片直接转发/relay 到来源私聊。',
-    `- 交付对象是来源会话 ${safeOriginChatId}：若当前会话不是它，用 \`botmux send --chat-id ${safeOriginChatToken} --response-kind final --no-mention ...\` 交付；否则用正常 final 发送。`,
+    `- 交付对象是来源会话 ${safeOriginChatId}：若当前会话不是它，用 \`botmux send --chat-id ${originChatArg} --response-kind final --no-mention ...\` 交付；否则用正常 final 发送。`,
     '- 何时交付：显式 completed/blocked/failed 必须整理后交付；宿主自动同步（含 in_progress 标记）是 Worker 本轮最终答复，通常应汇总为关键状态或可用结果交付；纯中间进展或重复无变化进度保持静默并最终只输出 `BOTMUX_NOTHING_TO_SEND`。',
     '- staleTurn=true 只作较早回合留痕，不得当作当前最终结论；若已有更新结论或无需补充，保持静默（输出 `BOTMUX_NOTHING_TO_SEND`）。',
     ...(input.correction === true
@@ -663,7 +680,7 @@ export function formatHandbackRouterPrompt(input: {
 }): string {
   const safeTicketId = sanitizeSingleLine(input.ticket.ticketId);
   const safeOriginChatId = sanitizeSingleLine(input.ticket.originChatId);
-  const safeOriginChatToken = sanitizeCliToken(input.ticket.originChatId);
+  const originChatArg = quoteShellArg(input.ticket.originChatId);
   const safeSourceMessageId = sanitizeSingleLine(input.sourceMessageId);
   const safeReason = sanitizeSingleLine(input.reason);
   const lines = [
@@ -674,7 +691,7 @@ export function formatHandbackRouterPrompt(input: {
     '用户原始消息：',
     input.originalMessage,
     '',
-    `请根据当前活跃工单重新决策：调用 \`botmux superagent route --ticket <其他T-N> --origin-chat ${safeOriginChatToken} --message ...\` 改派，或 \`botmux superagent route --new --origin-chat ${safeOriginChatToken} --title ... --brief ...\` 新建子工单，或直接答复用户。`,
+    `请根据当前活跃工单重新决策：调用 \`botmux superagent route --ticket <其他T-N> --origin-chat ${originChatArg} --message ...\` 改派，或 \`botmux superagent route --new --origin-chat ${originChatArg} --title ... --brief ...\` 新建子工单，或直接答复用户。`,
   ];
   if (input.activeTickets.length > 0) {
     lines.push('', '当前活跃工单：');
@@ -859,7 +876,10 @@ export function buildSuperAgentRelayMirrorCard(input: {
  * 引号/反斜杠/换行还会经历卡片 JSON + 外层请求 JSON 两次转义。这里用仓库统一的
  * `turnReplyCardRequestBytes` 尺子（含序列化、转义、uuid/收件人包装）对真实卡片实测，
  * 超预算时在 `[1, content.length]` 上做有界二分搜索，避免前缀高密度字符引发线性步进过冲清空，
- * 且每轮仅测算 1 次。只在确实超限时收缩；返回的正文一定能让 renderCard 的请求体 ≤ maxBytes。
+ * 且每轮仅测算 1 次。只在确实超限时收缩；返回的非空正文一定能让 renderCard 的请求体 ≤ maxBytes。
+ * 注意 `truncateMarkdown` 会按围栏/容器补闭合符，其输出长度与请求字节不随 cap 严格单调
+ * （较大 cap 可能因整段围栏回退反而产出更短正文），因此搜索中只保留实测达标且最长的候选，
+ * 绝不用更短的后命中结果覆盖已保留的更长合法结果。骨架本身已超预算时返回空串哨兵（调用方预算远大于骨架）。
  */
 export function fitMarkdownToCardWire(input: {
   content: string;
@@ -882,12 +902,17 @@ export function fitMarkdownToCardWire(input: {
   let lo = 1;
   let hi = input.content.length;
   let bestFit = '';
+  let bestLength = 0;
   while (lo <= hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
     const candidate = truncateMarkdown(input.content, mid);
     const bytes = wireBytes(candidate);
     if (bytes <= maxBytes) {
-      bestFit = candidate;
+      // 非单调截断下，更大 cap 可能产出更短候选：按实际正文长度保留最长者。
+      if (candidate.length > bestLength) {
+        bestFit = candidate;
+        bestLength = candidate.length;
+      }
       lo = mid + 1;
     } else {
       hi = mid - 1;
