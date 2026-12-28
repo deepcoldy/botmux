@@ -448,7 +448,7 @@ async function stopAll(
   targets: readonly FleetProcessAttestation[],
   graceMs: number,
   deps: LegacyGatewayMigrationDeps,
-): Promise<{ survivors: FleetProcessAttestation[]; signalled: Set<string>; killSignalled: Set<string> }> {
+): Promise<{ survivors: FleetProcessAttestation[]; signalled: Set<string> }> {
   const uniqueTargets: FleetProcessAttestation[] = [];
   const seen = new Set<string>();
   for (const target of targets) {
@@ -458,20 +458,15 @@ async function stopAll(
     uniqueTargets.push(target);
   }
   const signalled = new Set<string>();
-  const killSignalled = new Set<string>();
   for (const target of uniqueTargets) {
     if (deps.signal(target, 'SIGTERM')) signalled.add(birthKey(target));
   }
   const lingering = await waitGone(uniqueTargets, graceMs, deps) as FleetProcessAttestation[];
   for (const target of lingering) {
-    if (deps.signal(target, 'SIGKILL')) {
-      const key = birthKey(target);
-      signalled.add(key);
-      killSignalled.add(key);
-    }
+    if (deps.signal(target, 'SIGKILL')) signalled.add(birthKey(target));
   }
   const survivors = await waitGone(lingering, LEGACY_KILL_WAIT_MS, deps) as FleetProcessAttestation[];
-  return { survivors, signalled, killSignalled };
+  return { survivors, signalled };
 }
 
 /**
@@ -974,7 +969,6 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
   }
   const gatewayStop = await stopAll(live.map(candidate => candidate.gateway!), LEGACY_GATEWAY_STOP_GRACE_MS, deps);
   const gatewaySurvivors = new Set(gatewayStop.survivors.map(target => birthKey(target)));
-  const gatewayKillSignalled = gatewayStop.killSignalled;
   deps.afterStep?.('gateways-stopped', live.map(candidate => candidate.connection.configId));
 
   const settled: Candidate[] = [];
@@ -1032,14 +1026,14 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         + '迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
       continue;
     }
-    // A descriptor path/file failed a hardening check and no exact core was
-    // resolved. If the gateway had to be force-killed, it had no chance to shut
-    // its core down itself: keep the job so the next run can still recover it.
-    if (candidate.coreBlocked && !core && candidate.gateway
-      && gatewayKillSignalled.has(birthKey(candidate.gateway))) {
+    // The descriptor path/file failed a hardening check and no exact core was
+    // resolved: the gateway's own shutdown (even on SIGTERM) is not proof that
+    // its core exited, so without independent core-gone evidence the job must
+    // survive for a later run.
+    if (candidate.coreBlocked && !core) {
       summary.remaining.push(candidate.connection.configId);
-      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧网关未在宽限期内退出、已强制结束，而它的 core 身份证据无法校验，`
-        + '无法确认 core 已退出；迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：core 描述符未通过安全校验，无法确认 core 已退出；`
+        + '迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
       continue;
     }
     try {

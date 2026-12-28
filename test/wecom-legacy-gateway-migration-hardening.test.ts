@@ -1007,7 +1007,34 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(summary.migrated).toEqual([]);
   });
 
-  it('still clears the job when SIGTERM stops the gateway and its core despite a blocked descriptor', async () => {
+  it('keeps the job when SIGTERM exits the gateway but the blocked-descriptor core survives', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'live-graceful-core-survives');
+    // The gateway exits on SIGTERM without its own core cleanup succeeding.
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit' });
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'ignore' });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_live-graceful-core-survives', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    const jobPath = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    expect(f.world.procs.get(100)!.alive).toBe(false);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(summary.remaining).toEqual([conn.configId]);
+    expect(summary.migrated).toEqual([]);
+  });
+
+  it('keeps the job after graceful SIGTERM even when the gateway took its core down but the descriptor is blocked', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'live-graceful-blocked-descriptor');
     f.world.spawn(100, { start: 'g100', onTerm: 'exit-with-core', core: 101 });
@@ -1025,12 +1052,14 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
 
     const summary = await migrateLegacyDashboardGateways(makeDeps(f));
 
-    // The gateway's own graceful shutdown took the core down; no force kill.
+    // The gateway's own graceful shutdown took the core down and no force kill
+    // was needed, but the blocked descriptor leaves no verifiable core-gone
+    // evidence: the record is retained rather than forgotten.
     expect(f.world.procs.get(101)!.alive).toBe(false);
     expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
-    expect(existsSync(jobPath)).toBe(false);
-    expect(summary.migrated).toEqual([conn.configId]);
-    expect(summary.remaining).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(summary.remaining).toEqual([conn.configId]);
+    expect(summary.migrated).toEqual([]);
   });
 
   it('keeps the job after force-killing a live gateway whose journaled core was unusable', async () => {
