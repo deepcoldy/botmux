@@ -76,6 +76,16 @@ export function sessionCliEnv(
     // daemon's inherited profile as the conservative fallback, never a profile
     // configured for a different, bot-managed child.
     if (session.adoptedFrom && session.projectImportSource !== 'resume_import') return process.env;
+    // Callers may pass a projection snapshot that omits adoption metadata even
+    // though the durable session is adopted (minimal/restore row). The store is
+    // the adoption authority; consult it before applying the bot overlay so an
+    // unrelated bot TRAE_HOME cannot redirect reads away from the inherited
+    // home of the adopted CLI.
+    if (preloaded && !preloaded.adoptedFrom) {
+      let durable: SessionCliEnvFacts | undefined;
+      try { durable = getSession(sessionId); } catch { durable = undefined; }
+      if (durable?.adoptedFrom && durable.projectImportSource !== 'resume_import') return process.env;
+    }
     const resolved = resolveSessionEnv({
       bot,
       backendType: session.backendType ?? bot.backendType ?? 'tmux',
