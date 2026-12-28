@@ -387,6 +387,39 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
       expect(canOperate('a1', 'oc_1', 'ou_owner')).toBe(true);
     });
 
+    it('allows revoking a grant when an unrelated entry is definitively unresolvable', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner', 'left@x.com'],
+        chatGrants: { oc_1: ['ou_guest'] },
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+      resolveAllowedUsersWithMapMock.mockImplementationOnce(async (_appId, raw) => {
+        const map = new Map<string, string>([['ou_owner', 'ou_owner']]);
+        const entryStatus = new Map<string, 'resolved' | 'definitive'>([
+          ['ou_owner', 'resolved'],
+          ['left@x.com', 'definitive'],
+        ]);
+        for (const entry of raw) {
+          if (!map.has(entry)) entryStatus.set(entry, 'definitive');
+        }
+        return {
+          resolved: ['ou_owner'],
+          map,
+          errored: false,
+          entryStatus,
+          definitiveMisses: ['left@x.com'],
+        };
+      });
+
+      const res = await grantStore.revokeGrant('a1', 'oc_1', 'ou_guest');
+      expect(res).toEqual({ ok: true, removed: { chat: true, global: false, globalTalk: false } });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner', 'left@x.com']);
+      expect(readGrants().chatGrants).toBeUndefined();
+    });
+
     it('fails closed without partial writes when an alias is unresolved and the sidecar is cold, then revokes after resolution recovers', async () => {
       writeConfig({
         allowedUsers: ['ou_owner', 'guest@x.com'],

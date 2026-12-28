@@ -145,13 +145,21 @@ function rawEntriesForOpenId(
  * Resolve every configured alias before a manual revoke. A raw entry without
  * either fresh or last-known-good mapping evidence is not proof that it belongs
  * to somebody else: reporting success would let it regain access on the next
- * healthy resolve. Callers must fail the whole revoke instead of partially
- * deleting grants while leaving such an alias behind.
+ * healthy resolve. Transient or unclassified failures therefore fail the whole
+ * revoke instead of partially deleting grants while leaving such an alias
+ * behind. A definitive miss proves the entry currently maps to nobody and must
+ * not block revocation of unrelated grants; it is excluded from matching.
  */
 async function resolveRawEntriesForRevoke(
   larkAppId: string,
   bot: ReturnType<typeof getBot>,
-): Promise<{ rawEntries: string[]; map: Map<string, string>; unresolved: string[]; liveGeneration: number }> {
+): Promise<{
+  rawEntries: string[];
+  map: Map<string, string>;
+  unresolved: string[];
+  definitiveUnresolved: string[];
+  liveGeneration: number;
+}> {
   const liveGeneration = bot.allowedUsersResolutionGeneration ?? 0;
   const rawEntries = [...(bot.config.allowedUsers ?? [])];
   const cached = readAllowedUsersResolveCache(config.session.dataDir, larkAppId);
@@ -166,15 +174,16 @@ async function resolveRawEntriesForRevoke(
   }
   if (rawEntries.some(raw => !known.has(raw))) {
     let applied: ReturnType<typeof applyAllowedUsersResolve>;
+    let entryStatus = new Map<string, EntryResolveStatus>();
     try {
       const resolveResult = await resolveAllowedUsersWithMap(larkAppId, rawEntries);
+      entryStatus = resolveResult.entryStatus;
       applied = applyAllowedUsersResolve({ rawEntries, previousResolvedMap, resolveResult });
     } catch {
       // Client construction / an unexpected resolver throw is an outage, not a
       // per-entry verdict. Reuse the canonical transient/cache merge rather
       // than treating the unresolved raw entries as belonging to other users.
       const map = new Map<string, string>();
-      const entryStatus = new Map<string, EntryResolveStatus>();
       for (const raw of rawEntries) {
         if (raw.startsWith('ou_')) {
           map.set(raw, raw);
@@ -189,14 +198,21 @@ async function resolveRawEntriesForRevoke(
         resolveResult: { resolved: [...map.values()], map, errored: true, entryStatus },
       });
     }
-    return {
-      rawEntries,
-      map: applied.map,
-      unresolved: rawEntries.filter(raw => !raw.startsWith('ou_') && !applied.map.has(raw)),
-      liveGeneration,
-    };
+    const missing = rawEntries.filter(raw => !raw.startsWith('ou_') && !applied.map.has(raw));
+    // A definitive miss proves the entry currently resolves to nobody. It must
+    // not permanently block revocation of unrelated grants; only transient or
+    // unclassified failures can hide an alias for the target.
+    const definitiveUnresolved = missing.filter(raw => entryStatus.get(raw) === 'definitive');
+    const unresolved = missing.filter(raw => entryStatus.get(raw) !== 'definitive');
+    return { rawEntries, map: applied.map, unresolved, definitiveUnresolved, liveGeneration };
   }
-  return { rawEntries, map: known, unresolved: [], liveGeneration };
+  return {
+    rawEntries,
+    map: known,
+    unresolved: [],
+    definitiveUnresolved: [],
+    liveGeneration,
+  };
 }
 
 /** 移除目标后运行时 open_id 集合（R2#3：按 resolved 判，不看 raw 长度）。 */
@@ -786,6 +802,12 @@ export async function revokeGrant(
 
   const revokeResolution = await resolveRawEntriesForRevoke(larkAppId, bot);
   if (revokeResolution.unresolved.length > 0) return { ok: false, reason: 'identity_unresolved' };
+  if (revokeResolution.definitiveUnresolved.length > 0) {
+    logger.warn(
+      `[grant:${larkAppId}] revoke proceeds with ${revokeResolution.definitiveUnresolved.length} `
+      + 'definitively unresolved allowedUsers entry(ies) excluded from alias matching',
+    );
+  }
 
   const initialRawEntries = rawEntriesForOpenId(
     bot, openId, revokeResolution.rawEntries, revokeResolution.map,
@@ -809,6 +831,7 @@ export async function revokeGrant(
     // Fresh pre-lock evidence is valid only while the live generation stays
     // unchanged. Concurrent mappings can fill newly-added raw entries.
     const preflightRaws = new Set(revokeResolution.rawEntries);
+    const definitiveUnresolved = new Set(revokeResolution.definitiveUnresolved);
     const resolution = new Map(revokeResolution.map);
     for (const raw of rawList) {
       if (raw.startsWith('ou_')) resolution.set(raw, raw);
@@ -824,7 +847,9 @@ export async function revokeGrant(
     if ((typeof entry.ownerOpenId === 'string' && entry.ownerOpenId === openId) || ownerByUnion === openId) {
       return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
     }
-    if (rawList.some(raw => !raw.startsWith('ou_') && !resolution.has(raw))) {
+    if (rawList.some(raw => !raw.startsWith('ou_')
+      && !resolution.has(raw)
+      && !definitiveUnresolved.has(raw))) {
       return { entryChanged: false, grantsChanged: false, result: { guard: 'identity_unresolved' as const } };
     }
     const candidateRaws = rawEntriesForOpenId(lockedBot, openId, rawList, resolution);
