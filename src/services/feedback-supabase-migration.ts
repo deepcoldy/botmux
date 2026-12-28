@@ -30,7 +30,11 @@ const DANGEROUS_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']
 const SCHEMA_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
 const CANONICAL_INTEGER_PATTERN = /^-?(?:0|[1-9][0-9]*)$/;
 const MAX_STATE_FILE_BYTES = 1024 * 1024;
-const MAX_SNAPSHOT_FILE_BYTES = 64 * 1024 * 1024;
+// source.json is a full export of every feedback table, so the bound must stay
+// above realistic databases (a few hundred MB of serialized rows on a busy
+// deployment). It remains a corruption/abnormal-growth guard, not a migration
+// size limit; streaming snapshot reads are a separate follow-up.
+const MAX_SNAPSHOT_FILE_BYTES = 1024 * 1024 * 1024;
 const SNAPSHOT_PAGE_SIZE = 500;
 const MAX_SNAPSHOT_PAGES = 10_000;
 

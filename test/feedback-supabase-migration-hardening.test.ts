@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -877,5 +877,188 @@ describe('Cancellation and resume state machine hardening', () => {
     for (const seen of observedPhasesDuringRetry) {
       expect(['draining', 'snapshot', 'importing', 'verifying', 'retiring']).not.toContain(seen);
     }
+  });
+});
+
+describe('Snapshot size bound and cancellation recovery branches', () => {
+  it('resumes a real >64 MiB snapshot after a committed-but-lost first import', async () => {
+    const dir = await makeTempDir();
+    await seedSqliteStore(dir);
+
+    // Fill the real interactions table with large valid JSON payloads so the
+    // generated source.json crosses the old 64 MiB read bound (~37 KiB/row).
+    const database = await openDatabaseSync(join(dir, 'botmux-feedback.sqlite'));
+    const contextJson = JSON.stringify({ data: 'x'.repeat(36 * 1024) });
+    database.exec('BEGIN IMMEDIATE');
+    const insert = database.prepare(
+      'INSERT INTO interactions (interaction_id, context_json, created_at) VALUES (?, ?, ?)',
+    );
+    for (let i = 0; i < 2400; i++) {
+      insert.run(`bulk-interaction-${i}`, contextJson, '2026-01-01T00:00:00Z');
+    }
+    database.exec('COMMIT');
+    database.close();
+
+    const { config, job } = await prepareSqliteToSupabase(dir);
+    let loseFirstImport = true;
+    const rpc = createMockSupabaseRpc({
+      instanceId: config.instanceId,
+      onOperation(op, args, ctx) {
+        if (op === 'migration_import' && loseFirstImport) {
+          const [, table, rows] = args as [string, string, Row[]];
+          // The target commits the chunk before the reply is lost to the client.
+          ctx.tables.set(table, [...(ctx.tables.get(table) ?? []), ...rows]);
+          loseFirstImport = false;
+          throw new Error('simulated response loss after commit');
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = rpc.transport;
+
+    const blocked = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(blocked.phase).toBe('blocked');
+    expect(blocked.snapshotPath).toBeDefined();
+    const snapshotBytes = (await stat(blocked.snapshotPath!)).size;
+    expect(snapshotBytes).toBeGreaterThan(64 * 1024 * 1024);
+
+    const completed = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(completed.phase, JSON.stringify(completed.blockers)).toBe('complete');
+  }, 180_000);
+
+  it('rejects a non-monotonic import offset even when offset+count stays within the snapshot', async () => {
+    const dir = await makeTempDir();
+    await seedSqliteStore(dir);
+    const database = await openDatabaseSync(join(dir, 'botmux-feedback.sqlite'));
+    const insert = database.prepare(
+      'INSERT INTO interactions (interaction_id, context_json, created_at) VALUES (?, ?, ?)',
+    );
+    for (let i = 0; i < 3; i++) insert.run(`extra-interaction-${i}`, null, '2026-01-01T00:00:00Z');
+    database.close();
+
+    const { config, job } = await prepareSqliteToSupabase(dir);
+    let dropImport = true;
+    const rpc = createMockSupabaseRpc({
+      instanceId: config.instanceId,
+      onOperation(op) {
+        if (op === 'migration_import' && dropImport) {
+          dropImport = false;
+          throw new Error('simulated drop');
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = rpc.transport;
+
+    const blocked = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(blocked.phase).toBe('blocked');
+
+    const jobFile = join(dir, 'feedback-supabase-migrations', `${job.migrationId}.json`);
+    const saved = JSON.parse(await readFile(jobFile, 'utf8')) as SupabaseFeedbackMigration;
+    // Snapshot has >=4 rows; offset 1 + count 1 is in bounds but does not match
+    // the persisted cursor 0.
+    saved.imported = { interactions: 0 };
+    saved.pending = { operation: 'import', table: 'interactions', offset: 1, count: 1 };
+    await writeFile(jobFile, JSON.stringify(saved), { mode: 0o600 });
+
+    const result = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(result.phase).toBe('blocked');
+    expect(result.blockers).toEqual(['feedback_migration_state_invalid']);
+    expect(result.imported.interactions).toBe(0);
+  });
+
+  it('finishes a cancelling job with pending retire through the resume inner cancellation branch', async () => {
+    const dir = await makeTempDir();
+    await seedSqliteStore(dir);
+    const { config, job } = await prepareSqliteToSupabase(dir);
+
+    let dropImport = true;
+    const rpc = createMockSupabaseRpc({
+      instanceId: config.instanceId,
+      onOperation(op) {
+        if (op === 'migration_import' && dropImport) {
+          dropImport = false;
+          throw new Error('simulated drop');
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = rpc.transport;
+    const blocked = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(blocked.phase).toBe('blocked');
+
+    const jobFile = join(dir, 'feedback-supabase-migrations', `${job.migrationId}.json`);
+    const saved = JSON.parse(await readFile(jobFile, 'utf8')) as SupabaseFeedbackMigration;
+    await writeFile(jobFile, JSON.stringify({
+      ...saved,
+      phase: 'cancelling',
+      pending: { operation: 'retire' },
+      cancellation: {
+        confirmed: true,
+        actor: 'operator',
+        reason: 'retry cancellation during retire pending',
+        evidence: 'test:cancelling-retire-inner',
+        at: new Date().toISOString(),
+      },
+    }), { mode: 0o600 });
+
+    const cancelled = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(cancelled.phase, JSON.stringify(cancelled.blockers)).toBe('cancelled');
+
+    const store = await SkillFeedbackStore.open(dir);
+    try {
+      expect(() => store.recordFeedback({
+        platform: 'lark',
+        platformAppId: 'app',
+        platformMessageId: 'msg-1',
+        operatorSubjectId: 'user-1',
+        result: 'incorrect',
+        callbackKey: 'cb-after-retire-cancel',
+      })).not.toThrow();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('fails closed through resume when cancelling+pending retire but the source database is gone', async () => {
+    const dir = await makeTempDir();
+    await seedSqliteStore(dir);
+    const { config, job } = await prepareSqliteToSupabase(dir);
+
+    let dropImport = true;
+    const rpc = createMockSupabaseRpc({
+      instanceId: config.instanceId,
+      onOperation(op) {
+        if (op === 'migration_import' && dropImport) {
+          dropImport = false;
+          throw new Error('simulated drop');
+        }
+        return undefined;
+      },
+    });
+    globalThis.fetch = rpc.transport;
+    const blocked = await resumeSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(blocked.phase).toBe('blocked');
+
+    const jobFile = join(dir, 'feedback-supabase-migrations', `${job.migrationId}.json`);
+    const saved = JSON.parse(await readFile(jobFile, 'utf8')) as SupabaseFeedbackMigration;
+    await writeFile(jobFile, JSON.stringify({
+      ...saved,
+      phase: 'cancelling',
+      pending: { operation: 'retire' },
+      cancellation: {
+        confirmed: true,
+        actor: 'operator',
+        reason: 'retry cancellation after source loss',
+        evidence: 'test:cancelling-retire-missing-source',
+        at: new Date().toISOString(),
+      },
+    }), { mode: 0o600 });
+    await unlink(join(dir, 'botmux-feedback.sqlite'));
+
+    await expect(resumeSupabaseFeedbackMigration(dir, job.migrationId))
+      .rejects.toThrow('feedback_source_retired');
+    const persisted = await getSupabaseFeedbackMigration(dir, job.migrationId);
+    expect(persisted.phase).toBe('cancelling');
   });
 });
