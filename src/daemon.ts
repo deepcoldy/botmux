@@ -4034,6 +4034,7 @@ function notifyVcMeetingInviteFailure(
   session: VcMeetingDaemonSession | undefined,
   meeting: VcMeetingPushContext['meeting'],
   errorText: string,
+  fallbackOpenId?: string,
 ): void {
   if (session?.inviteFailureNotified) return;
   const target = vcMeetingTargetOpenId(larkAppId, cfg);
@@ -4057,6 +4058,16 @@ function notifyVcMeetingInviteFailure(
       `vc_invite_failure_${meeting.id.slice(-12) || createHash('sha1').update(errorText).digest('hex').slice(0, 12)}`).catch((err) => {
       logger.warn(
         `[vc-agent] invite failure chat notice failed meeting=${meeting.id || '?'}: `
+        + `${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+    return;
+  }
+  if (fallbackOpenId && vcMeetingUnblockedOpenId(larkAppId, fallbackOpenId)) {
+    if (session) session.inviteFailureNotified = true;
+    void sendUserMessage(larkAppId, fallbackOpenId, message, 'text').catch((err) => {
+      logger.warn(
+        `[vc-agent] invite failure inviter notice failed meeting=${meeting.id || '?'}: `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
     });
@@ -18782,9 +18793,14 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
 
   const missingUserIds = allowedUserOpenIds.filter(id => !memberIds.has(id));
   const rejectedIds = new Set<string>();
+  const unknownIds = new Set<string>();
   if (missingUserIds.length > 0) {
     const added = await addUsersToChatByOpenId(larkAppId, chatId, missingUserIds);
     for (const id of added.invalidUserIds) rejectedIds.add(id);
+    for (const id of added.unknownUserIds ?? []) unknownIds.add(id);
+  }
+  if (unknownIds.size > 0) {
+    throw new Error(`listener group invite outcome unknown (${[...unknownIds].join(', ')})`);
   }
 
   // Acceptance from the invite API is not proof of membership. Read back and
@@ -25436,6 +25452,8 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
     && occurredAtMs < session.listenerPresenceChangedAtMs) {
     return;
   }
+  const previousStale = session.listenerPresenceStale;
+  const previousJoined = session.joined;
   session.listenerPresenceGeneration = (session.listenerPresenceGeneration ?? 0) + 1;
   session.listenerPresenceChangedAtMs = occurredAtMs ?? Date.now();
   session.listenerPresenceStale = false;
@@ -25451,7 +25469,10 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
         cfg,
       );
     } catch (err) {
-      session.monitoringStarted = false;
+      session.listenerPresenceStale = previousStale;
+      session.joined = previousJoined;
+      session.monitoringStarted = true;
+      persistVcMeetingRuntimeSession(session, cfg);
       logger.warn(`[vc-agent] observed join provisioning reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
@@ -27220,7 +27241,7 @@ async function handleVcMeetingPush(ctx: VcMeetingPushContext): Promise<void> {
     });
     if (!result.ok) {
       logger.warn(`[vc-agent] manual invite start failed meeting=${meeting.id}: ${result.error}`);
-      notifyVcMeetingInviteFailure(ctx.larkAppId, cfg, session, meeting, result.error);
+      notifyVcMeetingInviteFailure(ctx.larkAppId, cfg, session, meeting, result.error, ctx.inviter?.openId);
     } else {
       await synchronizeVcMeetingInviters(session, cfg);
       if (inviterGrantUnavailable) {

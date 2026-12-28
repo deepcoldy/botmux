@@ -3096,6 +3096,28 @@ describe('VC meeting daemon session lifecycle', () => {
     }
   });
 
+  it('validates every inviter/host alias independently before merging', () => {
+    const host = parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event: { meeting: { id: 'm_alias', host_user: { open_id: 'u_invalid', openId: 'ou_host_valid' } } },
+      },
+    });
+    expect(host.meeting.hostOpenId).toBe('ou_host_valid');
+
+    const inviter = parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event: { meeting: { id: 'm_inviter_hyphen' }, inviter: { id: 'ou_inviter-east', user_type: 1 } },
+      },
+    });
+    expect(inviter.inviter?.openId).toBe('ou_inviter-east');
+  });
+
   it('ignores invalid high-priority host fields and falls through to valid IDs', () => {
     const invalidOnly = parseVcMeetingPushEvent({
       larkAppId: APP_ID,

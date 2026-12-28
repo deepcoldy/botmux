@@ -39,10 +39,11 @@ function isOpenId(value: unknown): value is string {
 function actorOpenId(value: unknown): string | undefined {
   if (typeof value === 'string') return isOpenId(value) ? value.trim() : undefined;
   if (!isRecord(value)) return undefined;
-  const direct = getPath(value, 'open_id') ?? getPath(value, 'openId');
-  if (isOpenId(direct)) return direct.trim();
-  const nested = getPath(value, 'id.open_id') ?? getPath(value, 'id.openId');
-  return isOpenId(nested) ? nested.trim() : undefined;
+  for (const path of ['open_id', 'openId', 'id.open_id', 'id.openId']) {
+    const candidate = getPath(value, path);
+    if (isOpenId(candidate)) return candidate.trim();
+  }
+  return undefined;
 }
 
 function parseTimeMs(...values: unknown[]): number | undefined {
@@ -169,7 +170,7 @@ export function parseVcMeetingPushEvent(input: {
     inviterStatus: !isRecord(getPath(body, 'inviter')) ? 'missing_inviter'
       : getPath(body, 'inviter.user_type') !== 1 ? 'invalid_user_type'
       : inviterOpenId === undefined || inviterOpenId === null || inviterOpenId === '' ? 'missing_open_id'
-      : typeof inviterOpenId !== 'string' || !/^ou_[A-Za-z0-9]+$/.test(inviterOpenId) ? 'invalid_open_id'
+      : typeof inviterOpenId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/.test(inviterOpenId) ? 'invalid_open_id'
       : 'resolved',
     inviterIdShape: inviterId === undefined || inviterId === null ? 'missing'
       : typeof inviterId === 'string' ? 'string' : isRecord(inviterId) ? 'object' : 'other',
