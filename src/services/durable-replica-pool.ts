@@ -195,7 +195,21 @@ function isLegacyReplicaIdKeySegment(value: string): boolean {
   return SAFE_ID_RE.test(value) && !value.includes('::');
 }
 
+/**
+ * Legacy persisted identities may end in a single colon. Keep accepting them
+ * at shared read/recovery boundaries so rolling upgrades do not orphan peer,
+ * trigger-owner, or auxiliary-GC records.
+ */
 export function normalizeReplicaId(value: unknown): string {
+  const normalized = boundedText(value, 'replicaId', 128);
+  if (!isLegacyReplicaIdKeySegment(normalized)) {
+    throw new Error('replicaId must match safe replica identifier format');
+  }
+  return normalized;
+}
+
+/** Strict identity policy for new pool writes and explicit configuration. */
+export function normalizeNewReplicaId(value: unknown): string {
   const normalized = boundedText(value, 'replicaId', 128);
   if (!isSafeReplicaId(normalized)) {
     throw new Error('replicaId must match safe replica identifier format');
@@ -326,7 +340,7 @@ export function durableReplicaPoolEnvConfig(
     24 * 60 * 60 * 1_000,
   );
   const replicaId = env.BOTMUX_REPLICA_ID?.trim()
-    ? normalizeReplicaId(env.BOTMUX_REPLICA_ID)
+    ? normalizeNewReplicaId(env.BOTMUX_REPLICA_ID)
     : resolveReplicaIdFromEnv(env, fallbackPrefix);
   return {
     enabled,
@@ -1022,6 +1036,7 @@ export function createDurableReplicaPoolRegistry(input: {
         type: 'botmux.replica-pool.node',
         component: 'bot',
         ...nodeInput,
+        replicaId: normalizeNewReplicaId(nodeInput.replicaId),
         heartbeatAt: ts,
         expiresAt: nodeInput.expiresAt ?? (nodeInput.status === 'offline' ? ts : ts + ttlMs),
       });
@@ -1048,7 +1063,7 @@ export function createDurableReplicaPoolRegistry(input: {
         version: DURABLE_REPLICA_POOL_VERSION,
         type: 'botmux.replica-pool.node',
         component: 'host',
-        replicaId: nodeInput.replicaId,
+        replicaId: normalizeNewReplicaId(nodeInput.replicaId),
         status: nodeInput.status,
         claimPausedReason: nodeInput.claimPausedReason ?? 'none',
         activeSessions: nodeInput.activeSessions ?? 0,
@@ -1079,7 +1094,7 @@ export function createDurableReplicaPoolRegistry(input: {
       reason?: string;
       requestedBy?: string;
     }): Promise<SetReplicaControlResult> {
-      const replicaId = normalizeReplicaId(controlInput.replicaId);
+      const replicaId = normalizeNewReplicaId(controlInput.replicaId);
       const key = durableReplicaControlKey(replicaId);
       const acquired = await input.store.acquireSessionLease({
         sessionKey: key,

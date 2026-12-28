@@ -12,20 +12,85 @@ import {
   evaluateReplicaClaimGate,
   extractReplicaIdFromNodeKey,
   normalizeReplicaId,
+  normalizeNewReplicaId,
   resolveReplicaIdFromEnv,
   selectTargetReplica,
 } from '../src/services/durable-replica-pool.js';
 
 describe('durable replica pool hardening', () => {
   describe('key namespace and delimiter isolation', () => {
-    it('rejects trailing-colon replicaIds while preserving internal single-colon IDs', () => {
-      expect(() => normalizeReplicaId('pod-a:')).toThrow(/safe replica identifier/);
-      expect(() => normalizeReplicaId('us-east:pod-a:')).toThrow(/safe replica identifier/);
+    it('keeps legacy trailing-colon reads while rejecting new pool IDs and preserving internal colons', () => {
+      expect(normalizeReplicaId('pod-a:')).toBe('pod-a:');
+      expect(normalizeReplicaId('us-east:pod-a:')).toBe('us-east:pod-a:');
+      expect(() => normalizeNewReplicaId('pod-a:')).toThrow(/safe replica identifier/);
+      expect(() => normalizeNewReplicaId('us-east:pod-a:')).toThrow(/safe replica identifier/);
       expect(() => durableReplicaPoolEnvConfig({ BOTMUX_REPLICA_ID: 'pod-a:' })).toThrow(/safe replica identifier/);
 
-      // Internal single colon stays backwards compatible.
+      // Internal single colon stays backwards compatible for both policies.
       expect(normalizeReplicaId('us-east:pod-1')).toBe('us-east:pod-1');
+      expect(normalizeNewReplicaId('us-east:pod-1')).toBe('us-east:pod-1');
       expect(resolveReplicaIdFromEnv({ MY_POD_NAME: 'us-east:pod-1' })).toBe('us-east:pod-1');
+    });
+
+    it('reads legacy node/control records but rejects trailing-colon IDs at every pool write boundary', async () => {
+      const now = 10_000;
+      const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+      const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'legacy-reader', now: () => now, ttlMs: 10_000 });
+      const seed = async (stateKey: string, value: Record<string, unknown>) => {
+        const lease = await store.acquireSessionLease({ sessionKey: stateKey, ownerId: 'legacy-writer', leaseDurationMs: 5_000 });
+        if (lease.kind !== 'acquired') throw new Error('expected legacy write lease');
+        await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: null, value });
+        await store.releaseSessionLease(lease.lease);
+      };
+      await seed(`${DURABLE_REPLICA_POOL_NODE_PREFIX}pod-a:::host`, {
+        version: 1,
+        type: 'botmux.replica-pool.node',
+        replicaId: 'pod-a:',
+        component: 'host',
+        status: 'draining',
+        claimPausedReason: 'operator_drain',
+        activeSessions: 0,
+        activeTurns: 0,
+        startedAt: 1_000,
+        heartbeatAt: now,
+        expiresAt: now + 30_000,
+        appliedControlGeneration: 1,
+      });
+      await seed(durableReplicaControlKey('pod-a:'), {
+        version: 1,
+        type: 'botmux.replica-pool.control',
+        replicaId: 'pod-a:',
+        mode: 'draining',
+        generation: 1,
+        requestedAt: now,
+      });
+
+      expect(await reg.readControl('pod-a:')).toMatchObject({ replicaId: 'pod-a:', mode: 'draining', generation: 1 });
+      expect((await reg.listClusterSnapshot()).replicas.find(r => r.replicaId === 'pod-a:')).toMatchObject({
+        liveness: 'online',
+        desiredMode: 'draining',
+        drainConfirmed: true,
+        drained: true,
+      });
+
+      await expect(reg.publishBotNode({
+        replicaId: 'pod-a:',
+        larkAppId: 'cli_a',
+        status: 'serving',
+        claimPausedReason: 'none',
+        activeSessions: 0,
+        activeTurns: 0,
+        startedAt: now,
+        appliedControlGeneration: 0,
+      })).rejects.toThrow(/safe replica identifier/);
+      await expect(reg.publishHostNode({
+        replicaId: 'pod-a:',
+        status: 'serving',
+        startedAt: now,
+        appliedControlGeneration: 0,
+      })).rejects.toThrow(/safe replica identifier/);
+      await expect(reg.setControlMode({ replicaId: 'pod-a:', mode: 'serving' })).rejects.toThrow(/safe replica identifier/);
+      await store.close();
     });
 
     it('skips unsafe env candidates and sanitizes invalid fallbackPrefix in resolveReplicaIdFromEnv', () => {

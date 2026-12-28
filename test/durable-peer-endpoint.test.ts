@@ -6,6 +6,7 @@ import {
   createDurablePeerEndpointRegistry,
   DURABLE_PEER_ENDPOINT_VERSION,
   durablePeerEndpointKey,
+  durableTriggerSessionOwnerKey,
   liveDurablePeerEndpoint,
   parseDurablePeerEndpoint,
   resolvePeerForwardEnvConfig,
@@ -195,6 +196,51 @@ describe('durable peer endpoint registry and heartbeat', () => {
       expect(await registry.resolve('replica-a')).toBeUndefined();
     } finally {
       store.close();
+    }
+  });
+
+  it('reads legacy trailing-colon peer endpoints and trigger-session owners during rolling upgrades', async () => {
+    const store = createTestStore();
+    try {
+      const now = 100_000;
+      const registry = createDurablePeerEndpointRegistry({ store, ownerId: 'legacy-reader', now: () => now, ttlMs: 30_000 });
+      const seed = async (stateKey: string, value: Record<string, unknown>) => {
+        const lease = await store.acquireSessionLease({ sessionKey: stateKey, ownerId: 'legacy-writer', leaseDurationMs: 10_000 });
+        if (lease.kind !== 'acquired') throw new Error('expected legacy write lease');
+        await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: null, value });
+        await store.releaseSessionLease(lease.lease);
+      };
+      await seed(durablePeerEndpointKey('pod-legacy:'), {
+        version: DURABLE_PEER_ENDPOINT_VERSION,
+        type: 'botmux.replica-pool.peer',
+        replicaId: 'pod-legacy:',
+        host: '127.0.0.1',
+        port: 18091,
+        status: 'online',
+        heartbeatAt: 90_000,
+        expiresAt: 200_000,
+      });
+      await seed(durableTriggerSessionOwnerKey('sess-legacy'), {
+        version: DURABLE_PEER_ENDPOINT_VERSION,
+        type: 'botmux.replica-pool.trigger-session',
+        sessionId: 'sess-legacy',
+        ownerReplicaId: 'pod-legacy:',
+        larkAppId: 'cli_a',
+        updatedAt: 90_000,
+        expiresAt: 200_000,
+      });
+
+      expect(await registry.resolve('pod-legacy:')).toMatchObject({ replicaId: 'pod-legacy:', port: 18091 });
+      const quarantined: string[] = [];
+      const live = await registry.listLive({ onQuarantine: key => quarantined.push(key) });
+      expect(live.map(peer => peer.replicaId)).toEqual(['pod-legacy:']);
+      expect(quarantined).toEqual([]);
+      expect(await registry.resolveTriggerSessionOwner('sess-legacy')).toMatchObject({
+        sessionId: 'sess-legacy',
+        ownerReplicaId: 'pod-legacy:',
+      });
+    } finally {
+      await store.close();
     }
   });
 
