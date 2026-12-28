@@ -349,6 +349,7 @@ export interface CardActionData {
   };
   context?: { open_message_id?: string; open_chat_id?: string; [key: string]: unknown };
   open_message_id?: string;
+  open_chat_id?: string;
   /** Flat `card.action.trigger` envelopes may carry the message id only here
    *  (the dispatcher's `cardActionMessageId` falls back to this third tier). */
   message_id?: string;

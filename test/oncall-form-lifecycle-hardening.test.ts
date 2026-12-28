@@ -404,7 +404,7 @@ describe('draft transactional rollback atomicity', () => {
     expect(afterDisk.botmuxFields).toBeUndefined();
   });
 
-  it('rolls back nested sidebarLink and draft fields when handleOncallFormAction fails after refreshing a duplicate attempt', async () => {
+  it('rolls back selection and preparation mutations when route validation fails before attempt recording', async () => {
     const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
     const existing = openStoredDraft({
       typeId: BASE_CATEGORY.id,
@@ -817,6 +817,42 @@ describe('context binding fail-closed, prototype-key resilience, and publishStar
     expect(onPrivateUnpublished.toast.type).toBe('error');
     expect(onPrivateUnpublished.toast.content).toBe('私聊表单来源不匹配');
     expect(readDraftFromDisk(APP_ID, unpublishedPrivate.id).closed).toBeFalsy();
+  });
+
+  it('accepts flat top-level chat/message fields from card.action.trigger envelopes', async () => {
+    const published = openStoredDraft({ messageId: 'om_form_card' });
+    const result = await handleOncallFormAction({
+      operator: { open_id: 'ou_owner' },
+      open_chat_id: BASE_SOURCE.chatId,
+      open_message_id: published.messageId,
+      action: {
+        value: {
+          action: 'oncall_group_form_cancel',
+          draftId: published.id,
+          version: published.version,
+        },
+      },
+    } as any, APP_ID);
+    expect(result.toast.type).toBe('info');
+    expect(readDraftFromDisk(APP_ID, published.id).closed).toBe(true);
+  });
+
+  it('accepts the third-tier message_id field when context is absent', async () => {
+    const published = openStoredDraft({ messageId: 'om_form_card' });
+    const result = await handleOncallFormAction({
+      operator: { open_id: 'ou_owner' },
+      open_chat_id: BASE_SOURCE.chatId,
+      message_id: published.messageId,
+      action: {
+        value: {
+          action: 'oncall_group_form_cancel',
+          draftId: published.id,
+          version: published.version,
+        },
+      },
+    } as any, APP_ID);
+    expect(result.toast.type).toBe('info');
+    expect(readDraftFromDisk(APP_ID, published.id).closed).toBe(true);
   });
 
   it('handles prototype-chain region keys and corrupted choices.regions without throwing TypeError', async () => {

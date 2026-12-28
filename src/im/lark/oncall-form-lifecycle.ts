@@ -509,8 +509,8 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
       const store = new OncallGroupStore(config.session.dataDir);
       const source = draft.source;
       const hasPublishedMessage = typeof draft.messageId === 'string' && draft.messageId.length > 0;
-      const contextChatId = data.context?.open_chat_id;
-      const contextMessageId = data.context?.open_message_id;
+      const contextChatId = data.context?.open_chat_id || data.open_chat_id;
+      const contextMessageId = data.context?.open_message_id || data.open_message_id || data.message_id;
       if (source.privateIntake && (typeof contextChatId !== 'string' || contextChatId !== source.chatId
         || !hasPublishedMessage || typeof contextMessageId !== 'string' || contextMessageId !== draft.messageId
         || owner !== source.privateIntake.ownerOpenId)) {
