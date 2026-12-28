@@ -947,6 +947,14 @@ function summarizeTaskNotificationBlocks(blocks: readonly ParsedTaskNotification
     status = firstStatus;
   } else if (statuses.every(s => s === 'completed' || s === 'failed')) {
     status = firstStatus;
+  } else {
+    // Mixed batches (e.g. completed + running, killed + completed) must still
+    // look like a terminal native wake to the UserPromptSubmit hook: that hook
+    // only claims/confirms the daemon-owned wake when `status` is completed or
+    // failed. Returning undefined here made it fail open before model execution
+    // (#6605 review P1). The first terminal success/failure block is enough;
+    // the hook carries every block's taskIds for worker ownership checks.
+    status = statuses.find(s => s === 'completed' || s === 'failed');
   }
   return {
     taskIds,

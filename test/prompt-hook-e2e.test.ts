@@ -463,6 +463,29 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
   });
 
+  it.each([
+    ['completed', 'running'],
+    ['killed', 'completed'],
+  ])('blocks a mixed-status native wake (%s + %s) through the real hook', async (firstStatus, secondStatus) => {
+    // Concatenated envelopes must still be recognized as a terminal native
+    // wake when any block is completed/failed; otherwise the hook treats the
+    // prompt as ordinary and fail-opens past daemon/worker confirmation.
+    const sessionId = `e2e-native-mixed-${firstStatus}-${secondStatus}`;
+    const prompt = [
+      `<task-notification>\n<task-id>fixture-task-a</task-id>\n<status>${firstStatus}</status>\n</task-notification>`,
+      `<task-notification>\n<task-id>fixture-task-b</task-id>\n<status>${secondStatus}</status>\n</task-notification>`,
+    ].join('\n');
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    await withFakeDaemon(503, async ipcPort => {
+      const result = await runUserPromptHook({
+        homeDir, dataDir, sessionId, ipcPort, prompt, promptId, nativeWakePromptId: promptId,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('Botmux could not check this background wake');
+    });
+  });
+
   it.each(PROMPT_HOOK_ENTRIES)('retries an unconfirmed native wake with the same request id via $name', async ({ entry }) => {
     const sessionId = 'e2e-native-retry-request-id';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';

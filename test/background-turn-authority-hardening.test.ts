@@ -6,6 +6,7 @@ import {
   extractTaskNotificationMeta,
 } from '../src/core/background-turn-authority.js';
 import type { TranscriptEvent } from '../src/services/claude-transcript.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const T0 = 1_762_344_000_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -787,12 +788,36 @@ describe('BackgroundTurnAuthorityHold — mixed terminal/non-terminal multi-bloc
     expect(completedFailed.hasTerminalStatus).toBe(true);
     expect(completedFailed.status).toBe('completed');
 
+    // A terminal success/failure block must keep the batch recognizable as a
+    // native wake even when another block has a different status (the
+    // UserPromptSubmit hook gates execution on `status === completed|failed`).
     const killedCompleted = extractTaskNotificationMeta(
       `${noticeXml('a', 'killed')}\n${noticeXml('b', 'completed')}`,
     );
     expect(killedCompleted.taskIds).toEqual(['a', 'b']);
     expect(killedCompleted.hasTerminalStatus).toBe(true);
-    expect(killedCompleted.status).toBeUndefined();
+    expect(killedCompleted.status).toBe('completed');
+
+    const completedRunning = extractTaskNotificationMeta(
+      `${noticeXml('a', 'completed')}\n${noticeXml('b', 'running')}`,
+    );
+    expect(completedRunning.taskIds).toEqual(['a', 'b']);
+    expect(completedRunning.hasTerminalStatus).toBe(false);
+    expect(completedRunning.status).toBe('completed');
+
+    const runningCompleted = extractTaskNotificationMeta(
+      `${noticeXml('a', 'running')}\n${noticeXml('b', 'failed')}`,
+    );
+    expect(runningCompleted.taskIds).toEqual(['a', 'b']);
+    expect(runningCompleted.hasTerminalStatus).toBe(false);
+    expect(runningCompleted.status).toBe('failed');
+
+    const noWakeStatus = extractTaskNotificationMeta(
+      `${noticeXml('a', 'running')}\n${noticeXml('b', 'pending')}`,
+    );
+    expect(noWakeStatus.taskIds).toEqual(['a', 'b']);
+    expect(noWakeStatus.hasTerminalStatus).toBe(false);
+    expect(noWakeStatus.status).toBeUndefined();
   });
 
   it('falls back to the default TTL when maxHoldDurationMs is non-finite', () => {
@@ -810,5 +835,89 @@ describe('BackgroundTurnAuthorityHold — mixed terminal/non-terminal multi-bloc
       turn: { turnId: 'om_nan_ttl' },
       reason: 'hold_ttl_exceeded',
     });
+  });
+});
+
+describe('background-turn authority — raw-input supersede production wiring', () => {
+  it('clears FOREGROUND state through the real deliverRawInput write path so a late turn_duration cannot re-enter HELD_WAITING_BG', async () => {
+    const hold = new BackgroundTurnAuthorityHold();
+    const pairer = new LegacyAgentAckPairer();
+    hold.reset(T0);
+    startHumanTurn(hold, 'om_raw_local');
+    applyClaudeTranscriptEventToAuthorityHold(hold, launchBash('b1', T0 + 100), pairer, T0 + 100);
+    expect(hold.phase()).toBe('FOREGROUND');
+
+    // Real production wrapper, bound to the same state machine the write path uses.
+    const transitions: Array<{ action: string }> = [];
+    const supersede = loadWorkerFunction('supersedeBackgroundAuthorityHold', {
+      backgroundAuthorityHold: hold,
+      applyBackgroundAuthorityTransition: (tr: { action: string }) => { transitions.push(tr); },
+    });
+
+    // Minimal production scope for the write callback inside deliverRawInput.
+    const scope: Record<string, unknown> = {
+      effectiveBackendType: 'pty',
+      backend: { id: 'pane' },
+      lastInitConfig: { cliId: 'claude-code', adoptMode: false },
+      isPromptReady: true,
+      cliRestartInProgress: false,
+      commandLineWritesPending: 0,
+      currentBotmuxTurnId: undefined,
+      currentVcMeetingImTurnOrigin: undefined,
+      rawInputWriteGeneration: 0,
+      pendingRawInputs: [],
+      log: () => {},
+      applyMojoLivePatch: () => {},
+      revokeDeferredClaudePtyAuthority: () => {},
+      snapshotClaudePreStartForLocalPassthrough: () => {},
+      markTurnRetired: () => {},
+      armPendingArgvOpeningPromptCatalog: () => {},
+      claudeSwitchKindForCommand: () => undefined,
+      claudeBtwQuestion: () => undefined,
+      refreshHostedHostToolsForActiveTurn: () => {},
+      cliName: () => 'claude-code',
+      workerSessionEventScope: { currentBinding: () => ({}) },
+      sendRawCommandLineWithRecoveryFence: async (
+        _backend: unknown,
+        _content: string,
+        write: () => unknown,
+      ) => { await write(); },
+      supersedeBackgroundAuthorityHold: supersede,
+      activeTurnAuthority: { inheritOrStartControl: () => true },
+      setCaptureIdentity: () => {},
+      markTurnExecutionStart: () => {},
+      stampMojoTurnMark: () => {},
+      writeCliPidMarker: () => {},
+      publishSandboxRelayCapability: () => {},
+      markNewTurn: () => {},
+      usageLimitTracker: { beginTurn: () => 0 },
+      idleDetector: { reset: () => {} },
+      revokePromptReadiness: () => {},
+      armLocalPassthroughTurn: () => {},
+      finalizeRawCommandDelivery: () => true,
+      flushPending: async () => {},
+      send: () => {},
+      emitTurnTerminal: () => {},
+      t: (key: string) => key,
+      isWorkflowWorker: () => false,
+      SubmissionWriteError: class extends Error {},
+      classifyRawDispatchFailure: () => 'notify',
+      disarmSwitchConfirm: () => {},
+      disarmBtwCapture: () => {},
+    };
+
+    const deliver = loadWorkerFunction<(msg: unknown) => Promise<void>>('deliverRawInput', scope);
+    await deliver({ type: 'raw_input', content: 'echo hi', turnId: 'om_local_1' });
+
+    expect(hold.phase()).toBe('IDLE');
+    expect(hold.owner()).toBeUndefined();
+    expect(transitions).toEqual([{ action: 'none' }]);
+
+    // The preempted turn's late duration must not install a fresh hold.
+    const lateDuration = applyClaudeTranscriptEventToAuthorityHold(
+      hold, turnDuration(T0 + 200), pairer, T0 + 200,
+    );
+    expect(lateDuration.action).toBe('none');
+    expect(hold.phase()).toBe('IDLE');
   });
 });

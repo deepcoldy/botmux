@@ -11001,8 +11001,12 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
           // a post-reset first id must never inherit the old opening's catalog.
           armPendingArgvOpeningPromptCatalog(undefined);
         }
-        if ((isClearOrNewRaw || (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld()))
-          && typeof supersedeBackgroundAuthorityHold === 'function') {
+        // Every raw terminal write preempts the active turn's foreground
+        // state (and /clear|/new replaces the conversation). Clear it before
+        // the write so the old turn's late turn_duration cannot re-install a
+        // hold under the preempted owner; the wrapper no-ops in phases where
+        // the reason does not apply.
+        if (typeof supersedeBackgroundAuthorityHold === 'function') {
           supersedeBackgroundAuthorityHold(isClearOrNewRaw ? 'superseded_by_clear' : 'superseded_by_raw_input');
         }
         if (!activeTurnAuthority.inheritOrStartControl(
@@ -17388,7 +17392,8 @@ function supersedeBackgroundAuthorityHold(
 ): void {
   if (backgroundAuthorityHold.isBackgroundHeld()
     || reason === 'superseded_by_clear'
-    || reason === 'superseded_by_interrupt') {
+    || reason === 'superseded_by_interrupt'
+    || reason === 'superseded_by_raw_input') {
     applyBackgroundAuthorityTransition(backgroundAuthorityHold.onSuperseded(reason));
   }
 }
