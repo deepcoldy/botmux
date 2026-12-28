@@ -82,7 +82,7 @@ botmux vc-agent share-summary --content "纪要正文"
 
 | 字段 | 默认值 | 可选值与说明 |
 |---|---|---|
-| `invitees` | `["bot_owner"]` | 非空数组，按需组合去重：`bot_owner`（Bot Owner / `attentionTargetOpenId`）、`inviter`（会议邀请人，已过滤黑名单）、`meeting_host`（会议主持人，已过滤黑名单）。若所选角色均无法解析出 `open_id`，自动按 `inviter -> meeting_host -> bot_owner` 回落。 |
+| `invitees` | `["bot_owner"]` | 非空数组，按需组合去重：`bot_owner`（Bot Owner / `attentionTargetOpenId`）、`inviter`（会议邀请人，已过滤黑名单）、`meeting_host`（会议主持人，已过滤黑名单）。显式选择的会议角色无法解析出 `open_id` 时，按 `inviter -> meeting_host -> bot_owner` 回落；默认仅选 `bot_owner` 且没有可用 Owner/允许用户时保持旧行为：不创建监听群并报错。 |
 | `ownerMode` | `"bot_owner"` | 单选群主转让目标：`bot_owner`、`inviter`、`meeting_host` 或 `none`（不转让，由 Bot 保留群主）。非 `none` 时会确保群主目标在 `invitees` 最终名单内。 |
 
 ## 升级与验证边界

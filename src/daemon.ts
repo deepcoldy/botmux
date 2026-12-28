@@ -1871,8 +1871,14 @@ import {
   fetchRealtimeVoiceEndpoint,
   RealtimeVoiceSession,
 } from './vc-agent/realtime/index.js';
-import { createGroupWithBots } from './services/group-creator.js';
-import { addBotToChat, isInChat, listChatMemberDisplays, addUsersToChatByOpenId } from './services/groups-store.js';
+import { createGroupWithBots, transferGroupOwner } from './services/group-creator.js';
+import {
+  addBotToChat,
+  isInChat,
+  listChatMemberDisplays,
+  addUsersToChatByOpenId,
+  getChatOwner,
+} from './services/groups-store.js';
 import { initSessionGroups, isSessionGroup, getSessionGroup, touchSessionGroup } from './services/session-groups-store.js';
 import { isValidAssistantOpenId, resolveAssistantOwnerOpenId, setAssistantOwnerChangedListener } from './core/assistant-mode.js';
 import { getAssistantOwner, markAssistantOwnerLeft, setAssistantOwner } from './services/assistant-owner-store.js';
@@ -3276,6 +3282,8 @@ type VcMeetingDaemonSession = {
   monitoringStarted: boolean;
   inviterManagers?: VcMeetingInviterGrant[];
   listenerChatCreatedForMeeting?: boolean;
+  /** Dedicated meeting chat needs member/owner reconciliation on retry. */
+  listenerChatProvisioningPending?: boolean;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
    * activity must not infer presence again; only an explicit own join or a
@@ -17556,6 +17564,7 @@ function persistVcMeetingRuntimeSession(session: VcMeetingDaemonSession, cfg: Vc
     attentionTargetOpenId: session.state.attentionTargetOpenId,
     inviterManagers: session.inviterManagers,
     listenerChatCreatedForMeeting: session.listenerChatCreatedForMeeting,
+    listenerChatProvisioningPending: session.listenerChatProvisioningPending === true,
     ...(session.consumerMode ? { consumerMode: session.consumerMode } : {}),
     ...(vcMeetingSessionUsesProfileMembers(session, cfg)
       ? { selectedAgents: session.selectedAgents }
@@ -17712,6 +17721,7 @@ function restoreVcMeetingRuntimeSessionRecord(
   session.listenerRejoinCardMessageId = record.listenerRejoinCardMessageId;
   session.inviterManagers = record.inviterManagers;
   session.listenerChatCreatedForMeeting = record.listenerChatCreatedForMeeting;
+  session.listenerChatProvisioningPending = record.listenerChatProvisioningPending === true;
   session.listenerChatId = record.listenerChatId;
   session.state.notificationChatId = record.listenerChatId;
   if (record.attentionTargetOpenId) session.state.attentionTargetOpenId = record.attentionTargetOpenId;
@@ -18651,6 +18661,39 @@ async function synchronizeVcMeetingInviters(session: VcMeetingDaemonSession, cfg
   try { await work; } finally { session.inviterMembershipPromise = undefined; }
 }
 
+async function reconcileVcMeetingListenerChatProvisioning(
+  larkAppId: string,
+  chatId: string,
+  targets: VcMeetingListenerChatTargets,
+  session: VcMeetingDaemonSession,
+  cfg: VcMeetingAgentConfig,
+): Promise<void> {
+  const members = await listChatMemberDisplays(larkAppId, chatId);
+  const memberIds = new Set(members.map(member => member.openId));
+  const missingUserIds = targets.userOpenIds.filter(id => !memberIds.has(id));
+  if (missingUserIds.length > 0) {
+    const added = await addUsersToChatByOpenId(larkAppId, chatId, missingUserIds);
+    const invalidUserIds = missingUserIds.filter(id => added.invalidUserIds.includes(id));
+    if (invalidUserIds.length > 0) {
+      throw new Error(`listener group members could not be added (${invalidUserIds.join(', ')})`);
+    }
+  }
+
+  const ownerId = targets.transferOwnerTo;
+  if (ownerId) {
+    const currentOwner = await getChatOwner(larkAppId, chatId);
+    if (currentOwner !== ownerId) {
+      const transferred = await transferGroupOwner({ creatorLarkAppId: larkAppId, chatId, ownerId });
+      if (!transferred.ownerTransferredTo) {
+        throw new Error(`listener group owner transfer failed: ${transferred.transferError ?? 'unknown error'}`);
+      }
+    }
+  }
+
+  session.listenerChatProvisioningPending = false;
+  persistVcMeetingRuntimeSession(session, cfg);
+}
+
 async function ensureVcMeetingListenerChat(
   larkAppId: string,
   meeting: VcMeetingPushContext['meeting'],
@@ -18662,6 +18705,12 @@ async function ensureVcMeetingListenerChat(
   if (existing) {
     session.listenerChatId = existing;
     session.state.notificationChatId = existing;
+    // Only reconcile a group this meeting created. Configured/preparation/shared
+    // chats must never gain members or have ownership changed by this path.
+    if (session.listenerChatCreatedForMeeting === true
+      && session.listenerChatProvisioningPending === true) {
+      await reconcileVcMeetingListenerChatProvisioning(larkAppId, existing, targets, session, cfg);
+    }
     return existing;
   }
   const rawName = `会议监听-${meeting.topic?.trim() || meeting.meetingNo || meeting.id.slice(-8)}`;
@@ -18671,6 +18720,7 @@ async function ensureVcMeetingListenerChat(
     larkAppIds: [],
     name,
     userOpenIds: targets.userOpenIds,
+    managerUserIds: targets.transferOwnerTo ? [targets.transferOwnerTo] : [],
     onChatCreated: chatId => {
       session.listenerChatId = chatId;
       session.state.notificationChatId = chatId;
@@ -18681,11 +18731,22 @@ async function ensureVcMeetingListenerChat(
     notifyOwnerOpenId: targets.notifyOwnerOpenId,
   });
   const invitedCount = targets.userOpenIds.filter(id => !result.invalidUserIds.includes(id)).length;
+  const ownerTransferFailed = !!targets.transferOwnerTo
+    && result.ownerTransferredTo !== targets.transferOwnerTo;
   if (targets.userOpenIds.length > 0 && invitedCount === 0) {
+    session.listenerChatProvisioningPending = true;
+    persistVcMeetingRuntimeSession(session, cfg);
     throw new Error(`listener group created but target user was not invited (${targets.userOpenIds.join(', ')})`);
   }
+  if (ownerTransferFailed) {
+    session.listenerChatProvisioningPending = true;
+    persistVcMeetingRuntimeSession(session, cfg);
+    throw new Error(`listener group owner transfer failed: ${result.transferError ?? 'unknown error'}`);
+  }
+  session.listenerChatProvisioningPending = false;
   session.listenerChatId = result.chatId;
   session.state.notificationChatId = result.chatId;
+  persistVcMeetingRuntimeSession(session, cfg);
   logger.info(`[vc-agent] listener chat ready meeting=${meeting.id} chat=${result.chatId} bot=${larkAppId}`);
   return result.chatId;
 }

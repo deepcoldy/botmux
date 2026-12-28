@@ -32,6 +32,12 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function actorOpenId(value: unknown): string | undefined {
+  if (typeof value === 'string') return firstString(value);
+  if (!isRecord(value)) return undefined;
+  return firstString(getPath(value, 'open_id'), getPath(value, 'id.open_id'));
+}
+
 function parseTimeMs(...values: unknown[]): number | undefined {
   for (const v of values) {
     if (typeof v === 'number' && Number.isFinite(v)) {
@@ -84,6 +90,16 @@ function meetingRefFromPush(data: unknown): VcMeetingRef {
     getPath(data, 'event.meeting_id'),
     getPath(data, 'data.event.meeting_id'),
   );
+  const hostOpenId = actorOpenId(
+    getPath(meeting, 'host_user')
+      ?? getPath(meeting, 'hostUser')
+      ?? getPath(meeting, 'host'),
+  ) ?? firstString(getPath(meeting, 'host_open_id'));
+  const hostName = firstString(
+    getPath(meeting, 'host_user.user_name'),
+    getPath(meeting, 'host_user.name'),
+    getPath(meeting, 'host.name'),
+  );
   return {
     id: id ?? '',
     ...(firstString(getPath(meeting, 'meeting_no'), getPath(meeting, 'meetingNo'), getPath(body, 'meeting_no')) ? {
@@ -95,12 +111,8 @@ function meetingRefFromPush(data: unknown): VcMeetingRef {
     ...(parseTimeMs(getPath(meeting, 'start_time'), getPath(meeting, 'startTime'), getPath(meeting, 'start_time_ms')) !== undefined ? {
       startTimeMs: parseTimeMs(getPath(meeting, 'start_time'), getPath(meeting, 'startTime'), getPath(meeting, 'start_time_ms')),
     } : {}),
-    ...(firstString(getPath(meeting, 'host_user.open_id'), getPath(meeting, 'host.open_id')) ? {
-      hostOpenId: firstString(getPath(meeting, 'host_user.open_id'), getPath(meeting, 'host.open_id')),
-    } : {}),
-    ...(firstString(getPath(meeting, 'host_user.user_name'), getPath(meeting, 'host_user.name'), getPath(meeting, 'host.name')) ? {
-      hostName: firstString(getPath(meeting, 'host_user.user_name'), getPath(meeting, 'host_user.name'), getPath(meeting, 'host.name')),
-    } : {}),
+    ...(hostOpenId ? { hostOpenId } : {}),
+    ...(hostName ? { hostName } : {}),
   };
 }
 

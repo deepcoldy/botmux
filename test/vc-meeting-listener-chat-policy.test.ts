@@ -23,6 +23,32 @@ describe('vc-meeting-listener-chat-policy', () => {
     });
   });
 
+  it('does not fall back to meeting actors for the default bot_owner-only policy', () => {
+    expect(
+      resolveVcMeetingListenerChatTargets(DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY, {
+        inviterOpenId: 'ou_inviter',
+        hostOpenId: 'ou_host',
+      }),
+    ).toEqual({ userOpenIds: [] });
+  });
+
+  it('falls back only when an explicit non-default invitee role is selected', () => {
+    const policy = resolveVcMeetingListenerChatPolicy({
+      invitees: ['meeting_host'],
+      ownerMode: 'meeting_host',
+    });
+    expect(
+      resolveVcMeetingListenerChatTargets(policy, {
+        botOwnerOpenId: 'ou_bot_owner',
+        inviterOpenId: 'ou_inviter',
+      }),
+    ).toEqual({
+      userOpenIds: ['ou_inviter'],
+      transferOwnerTo: 'ou_inviter',
+      notifyOwnerOpenId: 'ou_inviter',
+    });
+  });
+
   it('normalizes and deduplicates valid policies and rejects invalid inputs', () => {
     expect(normalizeVcMeetingListenerChatPolicy(undefined)).toBeUndefined();
     expect(normalizeVcMeetingListenerChatPolicy(null)).toBeUndefined();

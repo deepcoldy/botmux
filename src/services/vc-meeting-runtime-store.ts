@@ -88,6 +88,7 @@ export interface VcMeetingRuntimeSessionRecord {
   attentionTargetOpenId?: string;
   inviterManagers?: VcMeetingInviterGrant[];
   listenerChatCreatedForMeeting?: boolean;
+  listenerChatProvisioningPending?: boolean;
   consumerMode?: 'pending' | 'listenOnly' | 'agent';
   selectedAgents: VcMeetingRuntimeSelectedAgent[];
   /** @deprecated Derived only when selectedAgents contains exactly one entry. */
@@ -576,6 +577,7 @@ function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
   if (hasOwnField(r, 'inviterManagers') && (!Array.isArray(r.inviterManagers)
     || !r.inviterManagers.every(isVcMeetingInviterGrant))) return false;
   if (hasOwnField(r, 'listenerChatCreatedForMeeting') && typeof r.listenerChatCreatedForMeeting !== 'boolean') return false;
+  if (hasOwnField(r, 'listenerChatProvisioningPending') && typeof r.listenerChatProvisioningPending !== 'boolean') return false;
   for (const key of ['temporaryInstructionOpenIds', 'temporaryInstructionUnionIds'] as const) {
     if (hasOwnField(r, key) && !isCanonicalStoredIdList(r[key])) return false;
   }
@@ -647,6 +649,9 @@ function normalizeRecord(value: unknown): VcMeetingRuntimeSessionRecord | undefi
     ...(Array.isArray(r.inviterManagers) && r.inviterManagers.every(isVcMeetingInviterGrant)
       ? { inviterManagers: r.inviterManagers.map(g => ({ ...g })) } : {}),
     ...(r.listenerChatCreatedForMeeting === true ? { listenerChatCreatedForMeeting: true } : {}),
+    ...(typeof r.listenerChatProvisioningPending === 'boolean'
+      ? { listenerChatProvisioningPending: r.listenerChatProvisioningPending }
+      : {}),
     ...(typeof r.attentionTargetOpenId === 'string' && r.attentionTargetOpenId.trim()
       ? { attentionTargetOpenId: r.attentionTargetOpenId.trim() }
       : {}),
@@ -879,6 +884,7 @@ export function recordVcMeetingRuntimeSession(
     attentionTargetOpenId?: string;
     inviterManagers?: VcMeetingInviterGrant[];
     listenerChatCreatedForMeeting?: boolean;
+    listenerChatProvisioningPending?: boolean;
     consumerMode?: 'pending' | 'listenOnly' | 'agent';
     selectedAgents?: VcMeetingRuntimeSelectedAgent[];
     /** @deprecated Use selectedAgents. Accepted for the P0 daemon writer. */
@@ -947,6 +953,11 @@ export function recordVcMeetingRuntimeSession(
         ? { listenerPolicy: resolveVcMeetingListenerPolicy(prior ? prior.listenerPolicy : input.listenerPolicy) } : {}),
       ...(input.inviterManagers ? { inviterManagers: input.inviterManagers.map(g => ({ ...g })) } : {}),
       ...(input.listenerChatCreatedForMeeting === true ? { listenerChatCreatedForMeeting: true } : {}),
+      ...(input.listenerChatProvisioningPending !== undefined
+        ? { listenerChatProvisioningPending: input.listenerChatProvisioningPending }
+        : (prior?.listenerChatProvisioningPending !== undefined
+          ? { listenerChatProvisioningPending: prior.listenerChatProvisioningPending }
+          : {})),
       ...(input.attentionTargetOpenId ? { attentionTargetOpenId: input.attentionTargetOpenId } : {}),
       ...(input.consumerMode ? { consumerMode: input.consumerMode } : {}),
       selectedAgents,

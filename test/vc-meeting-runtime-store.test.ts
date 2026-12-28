@@ -77,6 +77,26 @@ describe('vc meeting runtime store', () => {
     expect(records.find(r => r.meeting.id === 'm2')?.inviterManagers).toBeUndefined();
   });
 
+  it('round-trips listener chat provisioning pending state and clears it after repair', () => {
+    const input = {
+      larkAppId: 'cli_listener',
+      meeting: { id: 'm_provisioning' },
+      listenerChatId: 'oc_one',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+    };
+    recordVcMeetingRuntimeSession(dir, input, 2000);
+    expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2001)[0]).toMatchObject({
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+    });
+
+    recordVcMeetingRuntimeSession(dir, { ...input, listenerChatProvisioningPending: false }, 2002);
+    expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2003)[0]).toMatchObject({
+      listenerChatProvisioningPending: false,
+    });
+  });
+
   it('records, updates, lists, and removes runtime listener routes', () => {
     recordVcMeetingRuntimeSession(dir, {
       larkAppId: 'cli_a',

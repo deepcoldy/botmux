@@ -31,6 +31,9 @@ const meetingEventFetchCalls = vi.hoisted(() => [] as Array<{
 }>);
 const meetingEventFetchResults = vi.hoisted(() => [] as any[]);
 const groupCreateCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+const groupCreateTransferFailures = vi.hoisted(() => ({ count: 0, error: 'forbidden' }));
+const transferGroupOwnerCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+const chatOwnerState = vi.hoisted(() => ({ owner: 'ou_bot_owner' }));
 const groupCreateHolds = vi.hoisted(() => ({
   count: 0,
   resolvers: [] as Array<() => void>,
@@ -222,6 +225,8 @@ vi.mock('../src/services/group-creator.js', () => ({
       groupCreateHolds.count -= 1;
       await new Promise<void>(resolve => groupCreateHolds.resolvers.push(resolve));
     }
+    const transferFailed = groupCreateTransferFailures.count > 0;
+    if (transferFailed) groupCreateTransferFailures.count -= 1;
     return {
       ok: true,
       chatId: `oc_listener_${groupCreateCalls.length}`,
@@ -229,8 +234,8 @@ vi.mock('../src/services/group-creator.js', () => ({
       invalidBotIds: [],
       invalidUserIds: [],
       invalidOwnerUnionIds: [],
-      ownerTransferredTo: null,
-      transferError: null,
+      ownerTransferredTo: transferFailed ? null : (opts.transferOwnerTo ?? null),
+      transferError: transferFailed ? groupCreateTransferFailures.error : null,
       notifyMessageId: null,
       notifyError: null,
       shareLink: null,
@@ -241,6 +246,11 @@ vi.mock('../src/services/group-creator.js', () => ({
       managersAdded: [],
       managerError: null,
     };
+  }),
+  transferGroupOwner: vi.fn(async (opts: { creatorLarkAppId: string; chatId: string; ownerId: string }) => {
+    transferGroupOwnerCalls.push(opts);
+    chatOwnerState.owner = opts.ownerId;
+    return { ownerTransferredTo: opts.ownerId, transferError: null };
   }),
 }));
 
@@ -266,6 +276,7 @@ vi.mock('../src/services/groups-store.js', async (importOriginal) => ({
     return targetLarkAppIds.map(id => ({ id, ok: true }));
   }),
   isInChat: vi.fn(async () => false),
+  getChatOwner: vi.fn(async () => chatOwnerState.owner),
 }));
 
 vi.mock('../src/services/chat-reply-mode-store.js', async (importOriginal) => ({
@@ -906,6 +917,9 @@ describe('VC meeting daemon session lifecycle', () => {
     meetingEventFetchCalls.length = 0;
     meetingEventFetchResults.length = 0;
     groupCreateCalls.length = 0;
+    groupCreateTransferFailures.count = 0;
+    transferGroupOwnerCalls.length = 0;
+    chatOwnerState.owner = 'ou_bot_owner';
     groupCreateHolds.count = 0;
     groupCreateHolds.resolvers.length = 0;
     addBotToChatCalls.length = 0;
@@ -956,6 +970,9 @@ describe('VC meeting daemon session lifecycle', () => {
     meetingEventFetchCalls.length = 0;
     meetingEventFetchResults.length = 0;
     groupCreateCalls.length = 0;
+    groupCreateTransferFailures.count = 0;
+    transferGroupOwnerCalls.length = 0;
+    chatOwnerState.owner = 'ou_bot_owner';
     groupCreateHolds.count = 0;
     groupCreateHolds.resolvers.length = 0;
     addBotToChatCalls.length = 0;
@@ -2729,7 +2746,6 @@ describe('VC meeting daemon session lifecycle', () => {
       name: 'Meeting Bot',
       cliId: 'claude-code',
       sandbox: true,
-      backendType: 'pty',
       workingDir: process.cwd(),
       allowedUsers: [TARGET_OPEN_ID],
       vcMeetingAgent: {
@@ -2754,7 +2770,7 @@ describe('VC meeting daemon session lifecycle', () => {
             id: meetingId,
             meeting_no: meetingNo,
             topic: 'Policy review',
-            host_user: { open_id: 'ou_host' },
+            host_user: { id: { open_id: 'ou_host' }, user_name: 'Host' },
           },
           inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
           invite_time: String(Date.now()),
@@ -2777,6 +2793,110 @@ describe('VC meeting daemon session lifecycle', () => {
       transferOwnerTo: 'ou_inviter',
       notifyOwnerOpenId: 'ou_inviter',
     });
+  });
+
+  it('keeps the legacy fail-closed boundary for an ownerless default policy', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Ownerless Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [],
+      vcMeetingAgent: { enabled: true, larkCliProfile: APP_ID },
+    });
+
+    await __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: 'evt_ownerless_default',
+        meeting: { id: 'm_ownerless_default', meeting_no: '939393939', topic: 'Ownerless' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    expect(groupCreateCalls).toHaveLength(0);
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
+  });
+
+  it('retries provisioning on the dedicated chat without recreating it or faking success', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: {
+          invitees: ['inviter', 'bot_owner'],
+          ownerMode: 'inviter',
+        },
+      },
+    });
+
+    const invite = () => __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: `evt_retry_${Date.now()}_${groupCreateCalls.length}`,
+        meeting: { id: 'm_joined_949494949', meeting_no: '949494949', topic: 'Retry provisioning' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    groupCreateTransferFailures.count = 1;
+    await invite();
+    expect(groupCreateCalls).toHaveLength(1);
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
+
+    await invite();
+    expect(groupCreateCalls).toHaveLength(1);
+    expect(transferGroupOwnerCalls).toHaveLength(1);
+    expect(chatOwnerState.owner).toBe('ou_inviter');
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(true);
+  });
+
+  it('does not reconcile a configured fixed listener chat', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatId: 'oc_fixed_listener',
+        listenerChatPolicy: { invitees: ['inviter'], ownerMode: 'inviter' },
+      },
+    });
+
+    await __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: 'evt_fixed_listener',
+        meeting: { id: 'm_fixed_listener', meeting_no: '959595959', topic: 'Fixed listener' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    expect(groupCreateCalls).toHaveLength(0);
+    expect(transferGroupOwnerCalls).toHaveLength(0);
   });
 
   it('skips join and DMs the owner when the lark-cli join profile cannot be provisioned', async () => {

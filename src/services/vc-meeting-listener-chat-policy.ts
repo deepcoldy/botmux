@@ -174,7 +174,13 @@ export function resolveVcMeetingListenerChatTargets(
   }
 
   let userOpenIds = dedupeOpenIds(rawInvitees);
-  if (userOpenIds.length === 0) {
+  // The default role is bot_owner only. When that identity is unavailable, the
+  // legacy path fails closed instead of silently inviting a meeting-derived
+  // actor. Fallback applies only to policies that explicitly opt into other
+  // roles (or an owner mode that names another target).
+  const onlyDefaultBotOwnerRole = policy.invitees.length === 1
+    && policy.invitees[0] === 'bot_owner';
+  if (userOpenIds.length === 0 && !onlyDefaultBotOwnerRole) {
     // Graceful fallback when none of the configured roles resolved to a known open_id.
     userOpenIds = dedupeOpenIds([inviter ?? host ?? botOwner]);
   }
