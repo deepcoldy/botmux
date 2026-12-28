@@ -372,4 +372,59 @@ describe('personal substitute per-chat state store', () => {
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout.trim())).toEqual({ paused: true, echo: true });
   });
+
+  it('cold read drops an entry with malformed mention aliases while keeping paused and valid entries', () => {
+    // Direct file write: no in-process read may populate lastValid before the child.
+    const textKey = (text: string) => JSON.stringify(text);
+    writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({
+      paused: { cli_a: ['oc_1'] },
+      ownerOutbox: {
+        cli_a: {
+          'bad-null-aliases': {
+            chatIds: ['oc_bad_null'], msgType: 'text', contentKey: textKey('null-alias'),
+            createdAt: NOW, owner: { openId: 'ou_owner' }, mentionAliases: null,
+          },
+          'bad-array-aliases': {
+            chatIds: ['oc_bad_arr'], msgType: 'text', contentKey: textKey('array-alias'),
+            createdAt: NOW, owner: { openId: 'ou_owner' }, mentionAliases: [],
+          },
+          'bad-value-aliases': {
+            chatIds: ['oc_bad_val'], msgType: 'text', contentKey: textKey('value-alias'),
+            createdAt: NOW, owner: { openId: 'ou_owner' },
+            mentionAliases: { ou_x: 'not-an-array' },
+          },
+          'good-text': {
+            chatIds: ['oc_1'], msgType: 'text', contentKey: textKey('heal'),
+            createdAt: NOW, owner: { openId: 'ou_owner' },
+          },
+        },
+      },
+    }));
+
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { isPersonalSubstituteChatPaused, isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
+      const sender = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
+      const echo = (chatId, text) => isPersonalSubstituteOwnerOutboundEcho('cli_a', {
+        msg_type: 'text', chat_id: chatId,
+        content: JSON.stringify({ text }), create_time: String(${NOW}),
+      }, sender);
+      const result = {
+        paused: isPersonalSubstituteChatPaused('cli_a', 'oc_1'),
+        nullAliasEcho: echo('oc_bad_null', 'null-alias'),
+        arrayAliasEcho: echo('oc_bad_arr', 'array-alias'),
+        valueAliasEcho: echo('oc_bad_val', 'value-alias'),
+        goodEcho: echo('oc_1', 'heal'),
+      };
+      console.log(JSON.stringify(result));
+    `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dir }, encoding: 'utf8' });
+
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual({
+      paused: true,
+      nullAliasEcho: false,
+      arrayAliasEcho: false,
+      valueAliasEcho: false,
+      goodEcho: true,
+    });
+  });
 });

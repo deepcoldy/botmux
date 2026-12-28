@@ -162,7 +162,16 @@ function normalize(raw: unknown): Store {
             ...(typeof source.unionId === 'string' ? { unionId: source.unionId } : {}),
           };
         }
-        const mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        let mentionAliases: Record<string, string[]> | undefined;
+        try {
+          mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        } catch {
+          // A malformed alias map can never be used for identity matching.
+          // Drop the whole entry rather than stripping aliases and keeping an
+          // entry whose mention identity is unverifiable; the throw must not
+          // abort normalization of the remaining paused/outbox state.
+          continue;
+        }
         (ownerOutbox[appId] ??= {})[clientRequestId] = {
           chatIds, msgType: entry.msgType as 'text' | 'post', contentKey: entry.contentKey as string,
           ...(owner ? { owner } : {}), ...(mentionAliases ? { mentionAliases } : {}),
