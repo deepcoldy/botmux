@@ -27,6 +27,8 @@ import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { getBot, registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { admitExecutionCapacity } from '../src/services/execution-capacity.js';
+import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import * as pool from '../src/core/worker-pool.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import {
@@ -208,6 +210,39 @@ describe('synchronous executable replacement retry', () => {
     expect(spawn).toHaveBeenCalledTimes(2);
     expect(admissions).toEqual(['accepted']);
     expect(sentInit(ds.worker)).toHaveLength(1);
+  });
+
+  it('leaves a directly dequeued capacity head retryable by the periodic drain', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('capacity_drain_direct');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const request = {
+      id: 'cap-drain-direct-r1', kind: 'input' as const, turnId: 'om_capacity_drain_direct',
+      payload: { content: 'queued input' }, admittedAt: Date.now(), state: 'prepared' as const,
+    };
+    const admission = admitExecutionCapacity({
+      botId: APP, sessionId: ds.session.sessionId, request, policy,
+      bootId: pool.getDaemonBootId(), forceQueue: true,
+    });
+    expect(admission.kind).toBe('waiting');
+
+    spawn.mockImplementation(() => { throw spawnError('ETXTBSY'); });
+    pool.resumeExecutionCapacityQueue();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    let record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.pending).toHaveLength(1);
+    // A background drain owns no bounded retry: it must keep the legacy reason
+    // so the same-boot drain can claim the head again on its next tick.
+    expect(record.reason).not.toContain('transient_worker_spawn_retryable');
+    expect(record.reason).toContain('worker_spawn_failed');
+
+    spawn.mockImplementation(() => fakeWorker());
+    pool.drainExecutionCapacityQueue();
+    expect(spawn).toHaveBeenCalledTimes(2);
+    record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.token).toBeDefined();
+    expect(record.inFlight.map(input => input.turnId)).toEqual(['om_capacity_drain_direct']);
   });
 
   it('bounds persistent failures, rolls back the live reservation and leaves the exact input retryable', async () => {

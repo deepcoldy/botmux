@@ -281,7 +281,7 @@ import { bindSessionWorkingDir, canFollowBotDirectory, resolveColdDefault, resol
 import { botConfigUsesAutoWorktree } from './working-dir-range.js';
 import { MissingWorkingDirError } from './working-dir-recovery.js';
 import { spawnWorker, isStandaloneBinary, preloadImportSpecifier, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
-import { markTransientWorkerSpawnError, withTransientWorkerSpawnRetry, type TransientWorkerSpawnRetryOptions } from './worker-spawn-retry.js';
+import { markTransientWorkerSpawnError, withTransientWorkerSpawnRetry, isTransientWorkerSpawnRetryOwned, type TransientWorkerSpawnRetryOptions } from './worker-spawn-retry.js';
 import {
   resolveSessionLaunchModel,
   resolveSessionLaunchModelChoice,
@@ -33066,7 +33066,7 @@ function forkWorkerPrepared(
         token: opts.executionCapacityReceipt.token,
         ownerEpoch: opts.executionCapacityReceipt.ownerEpoch,
         bootId: DAEMON_BOOT_ID,
-        reason: transientSpawnCode
+        reason: transientSpawnCode && isTransientWorkerSpawnRetryOwned()
           ? `${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:${transientSpawnCode}: ${String(error)}`
           : `worker_spawn_failed: ${String(error)}`,
       });
@@ -52265,7 +52265,7 @@ function forkAdoptWorkerUnmetered(
         token: executionCapacityReceipt.token,
         ownerEpoch: executionCapacityReceipt.ownerEpoch,
         bootId: DAEMON_BOOT_ID,
-        reason: transientSpawnCode
+        reason: transientSpawnCode && isTransientWorkerSpawnRetryOwned()
           ? `${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:${transientSpawnCode}: ${String(error)}`
           : `adopt_spawn_failed: ${String(error)}`,
       });

@@ -94,6 +94,23 @@ async function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<bool
 }
 
 /**
+ * Depth of synchronous operations owned by withTransientWorkerSpawnRetry.
+ * The capacity layer only installs its same-boot drain fence for a head whose
+ * spawn failure is owned by an explicit bounded retry. Background drains and
+ * other direct launchers keep the legacy rollback reason, so their periodic
+ * dequeue retries are unchanged. The depth is cleared before every backoff
+ * await: the flag must never leak into an unrelated session's drain tick.
+ *
+ * This helper is synchronous by contract: if operation() returned a promise
+ * whose continuation spawned, ownership would no longer be observable.
+ */
+let retryOwnedDepth = 0;
+
+export function isTransientWorkerSpawnRetryOwned(): boolean {
+  return retryOwnedDepth > 0;
+}
+
+/**
  * Retry a synchronous, pre-admission worker launch without blocking the daemon
  * event loop. The operation itself stays synchronous: if it returns, even with
  * a deferred admission, this helper never second-guesses that ownership. Only
@@ -106,37 +123,44 @@ export async function withTransientWorkerSpawnRetry<T>(
   const delays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   let attempt = 0;
   for (;;) {
+    let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+    retryOwnedDepth++;
     try {
-      return operation(attempt);
+      outcome = { ok: true, value: operation(attempt) };
     } catch (error) {
-      const code = isTransientWorkerSpawnError(error) ? transientWorkerSpawnErrorCode(error) : undefined;
-      if (!code) throw error;
-      if (attempt >= delays.length) {
-        logger.error(
-          `[${options.label}] Worker executable spawn remained unavailable (${code}) `
-          + `after ${attempt + 1} attempts; preserving the original delivery failure path: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-        );
-        options.onExhausted?.({ error, code, attempts: attempt + 1 });
-        throw error;
-      }
-      if (options.signal?.aborted || options.shouldRetry?.() === false) {
-        if (options.signal?.aborted) options.onAborted?.({ error, code });
-        throw error;
-      }
-      const delayMs = Math.max(0, Math.floor(delays[attempt]!));
-      const retry = attempt + 1;
-      options.beforeRetry?.({ error, code, retry, maxRetries: delays.length, delayMs });
-      logger.warn(
-        `[${options.label}] Worker executable is being replaced (${code}); `
-        + `retry ${retry}/${delays.length} in ${delayMs}ms; synchronous spawn returned no child process`,
-      );
-      if (!await waitForRetry(delayMs, options.signal) || options.signal?.aborted) {
-        options.onAborted?.({ error, code });
-        throw error;
-      }
-      if (options.shouldRetry?.() === false) throw error;
-      attempt++;
+      outcome = { ok: false, error };
+    } finally {
+      retryOwnedDepth--;
     }
+    if (outcome.ok) return outcome.value;
+    const error = outcome.error;
+    const code = isTransientWorkerSpawnError(error) ? transientWorkerSpawnErrorCode(error) : undefined;
+    if (!code) throw error;
+    if (attempt >= delays.length) {
+      logger.error(
+        `[${options.label}] Worker executable spawn remained unavailable (${code}) `
+        + `after ${attempt + 1} attempts; preserving the original delivery failure path: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+      options.onExhausted?.({ error, code, attempts: attempt + 1 });
+      throw error;
+    }
+    if (options.signal?.aborted || options.shouldRetry?.() === false) {
+      if (options.signal?.aborted) options.onAborted?.({ error, code });
+      throw error;
+    }
+    const delayMs = Math.max(0, Math.floor(delays[attempt]!));
+    const retry = attempt + 1;
+    options.beforeRetry?.({ error, code, retry, maxRetries: delays.length, delayMs });
+    logger.warn(
+      `[${options.label}] Worker executable is being replaced (${code}); `
+      + `retry ${retry}/${delays.length} in ${delayMs}ms; synchronous spawn returned no child process`,
+    );
+    if (!await waitForRetry(delayMs, options.signal) || options.signal?.aborted) {
+      options.onAborted?.({ error, code });
+      throw error;
+    }
+    if (options.shouldRetry?.() === false) throw error;
+    attempt++;
   }
 }
