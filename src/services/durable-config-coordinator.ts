@@ -15,8 +15,22 @@ const RECORD_TYPE = 'botmux.config.cas';
 const LEGACY_RECORD_VERSION = 1;
 const RECORD_VERSION = 2;
 const MAX_AUDIT_ENTRIES = 64;
+const MAX_WRITER_ID_LENGTH = 256;
+const MAX_ACTOR_SUFFIX_LENGTH = MAX_WRITER_ID_LENGTH - 1;
+const MAX_CHANGED_PATHS = 256;
+const MAX_CHANGED_PATH_LENGTH = 512;
+const EMPTY_CHANGED_PATH_PLACEHOLDER = '<empty-key>';
+const MAX_INSPECT_READ_TIMEOUT_MS = 2_147_483_647;
 const LEASE_DURATION_MS = 300_000;
 const WRITE_LEASE_RETRY_DELAYS_MS = [25, 50, 100, 200, 400, 400, 400] as const;
+const VALID_AUDIT_OUTCOMES = new Set<ConfigAuditEntry['outcome']>([
+  'committed',
+  'reconciled_external',
+  'recovered_changed',
+  'recovered_unchanged',
+  'failed_changed',
+  'failed_unchanged',
+]);
 
 export class DurableConfigBusyError extends Error {
   readonly code = 'durable_config_busy';
@@ -144,7 +158,10 @@ function sha256(content: Buffer): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
-async function configPathIdentity(path: string): Promise<{
+async function configPathIdentity(
+  path: string,
+  resolveRealpath: (target: string) => Promise<string> = realpath,
+): Promise<{
   pathSha256: string;
   lexicalPathSha256: string;
 }> {
@@ -154,7 +171,7 @@ async function configPathIdentity(path: string): Promise<{
   // durable write. This also makes stable directory aliases (for example a
   // pinned /proc/<pid>/fd directory) share one CAS identity without giving up
   // the alias as the actual I/O path.
-  const canonicalPath = join(await realpath(dirname(normalizedPath)), basename(normalizedPath));
+  const canonicalPath = join(await resolveRealpath(dirname(normalizedPath)), basename(normalizedPath));
   return {
     pathSha256: sha256(Buffer.from(canonicalPath, 'utf8')),
     lexicalPathSha256: sha256(Buffer.from(normalizedPath, 'utf8')),
@@ -184,13 +201,17 @@ function parseConfigBytes(scope: DurableConfigScope, bytes: Buffer): unknown {
   return parsed;
 }
 
-async function snapshot(scope: DurableConfigScope, path: string): Promise<{
+async function snapshot(
+  scope: DurableConfigScope,
+  path: string,
+  readBytes: (target: string) => Promise<Buffer> = readFile,
+): Promise<{
   sha256: string;
   parsed: unknown;
 }> {
   let bytes: Buffer;
   try {
-    bytes = await readFile(path);
+    bytes = await readBytes(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     bytes = Buffer.from(scope === 'bots'
@@ -240,16 +261,25 @@ function configMap(scope: DurableConfigScope, value: unknown): Map<string, unkno
   return out;
 }
 
+function sanitizeAuditPath(path: string): string {
+  if (!path) return EMPTY_CHANGED_PATH_PLACEHOLDER;
+  if (path.length <= MAX_CHANGED_PATH_LENGTH) return path;
+  const suffix = `#${sha256(Buffer.from(path, 'utf8')).slice(0, 16)}`;
+  return `${path.slice(0, MAX_CHANGED_PATH_LENGTH - suffix.length)}${suffix}`;
+}
+
 function changedPaths(scope: DurableConfigScope, before: unknown, after: unknown): string[] {
   const left = configMap(scope, before);
   const right = configMap(scope, after);
-  return [...new Set([...left.keys(), ...right.keys()])]
+  const normalized = [...new Set([...left.keys(), ...right.keys()])]
     .filter(key => !left.has(key) || !right.has(key) || hash(left.get(key)) !== hash(right.get(key)))
+    .map(sanitizeAuditPath);
+  return [...new Set(normalized)]
     .sort()
-    .slice(0, 256);
+    .slice(0, MAX_CHANGED_PATHS);
 }
 
-function boundedString(value: unknown, label: string, max = 256): string {
+function boundedString(value: unknown, label: string, max = MAX_WRITER_ID_LENGTH): string {
   if (typeof value !== 'string' || !value || value.length > max) {
     throw new Error(`durable config ${label} is invalid`);
   }
@@ -271,19 +301,18 @@ function parseAudit(value: unknown): ConfigAuditEntry[] {
       throw new Error(`durable config audit[${index}] is invalid`);
     }
     const raw = entry as Record<string, unknown>;
-    if (!['committed', 'reconciled_external', 'recovered_changed', 'recovered_unchanged', 'failed_changed', 'failed_unchanged']
-      .includes(String(raw.outcome))) {
+    if (typeof raw.outcome !== 'string' || !VALID_AUDIT_OUTCOMES.has(raw.outcome as ConfigAuditEntry['outcome'])) {
       throw new Error(`durable config audit[${index}] outcome is invalid`);
     }
     if (!Array.isArray(raw.changedPaths)
-        || raw.changedPaths.length > 256
-        || raw.changedPaths.some(path => typeof path !== 'string' || !path || path.length > 512)) {
+        || raw.changedPaths.length > MAX_CHANGED_PATHS
+        || raw.changedPaths.some(path => typeof path !== 'string' || !path || path.length > MAX_CHANGED_PATH_LENGTH)) {
       throw new Error(`durable config audit[${index}] changedPaths is invalid`);
     }
-    const committedAt = Number(raw.committedAt);
-    if (!Number.isSafeInteger(committedAt) || committedAt < 0) {
+    if (typeof raw.committedAt !== 'number' || !Number.isSafeInteger(raw.committedAt) || raw.committedAt < 0) {
       throw new Error(`durable config audit[${index}] committedAt is invalid`);
     }
+    const committedAt = raw.committedAt;
     const basePathSha256 = raw.basePathSha256 === undefined
       ? undefined
       : digest(raw.basePathSha256, `audit[${index}].basePathSha256`);
@@ -320,10 +349,10 @@ function parseRecord(
       || (value.phase !== 'prepared' && value.phase !== 'committed')) {
     throw new Error('durable config CAS record is invalid');
   }
-  const updatedAt = Number(value.updatedAt);
-  if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) {
+  if (typeof value.updatedAt !== 'number' || !Number.isSafeInteger(value.updatedAt) || value.updatedAt < 0) {
     throw new Error('durable config CAS updatedAt is invalid');
   }
+  const updatedAt = value.updatedAt;
   const base: DurableConfigCasValueBase = {
     type: RECORD_TYPE,
     scope,
@@ -354,7 +383,10 @@ const ACTOR_TOKEN = /^[A-Za-z0-9_.@:+-]{1,128}$/;
 
 /** 操作人两段都能原样写进 writerId（{@link attributedWriterId}）才算有效。 */
 export function isValidConfigActor(actor: ConfigActor | undefined): actor is ConfigActor {
-  return !!actor && ACTOR_TOKEN.test(actor.via) && ACTOR_TOKEN.test(actor.id);
+  if (!actor || typeof actor.via !== 'string' || typeof actor.id !== 'string') return false;
+  if (!ACTOR_TOKEN.test(actor.via) || !ACTOR_TOKEN.test(actor.id)) return false;
+  const suffixLength = ACTOR_SEPARATOR.length + actor.via.length + ACTOR_ID_SEPARATOR.length + actor.id.length;
+  return suffixLength <= MAX_ACTOR_SUFFIX_LENGTH;
 }
 
 /**
@@ -365,9 +397,10 @@ export function isValidConfigActor(actor: ConfigActor | undefined): actor is Con
  * while a new structured field would be silently dropped by them.
  */
 export function attributedWriterId(ownerId: string, actor: ConfigActor | undefined): string {
-  if (!actor || !ACTOR_TOKEN.test(actor.via) || !ACTOR_TOKEN.test(actor.id)) return ownerId;
+  if (!isValidConfigActor(actor)) return ownerId.slice(0, MAX_WRITER_ID_LENGTH);
   const suffix = `${ACTOR_SEPARATOR}${actor.via}${ACTOR_ID_SEPARATOR}${actor.id}`;
-  return `${ownerId.slice(0, 256 - suffix.length)}${suffix}`;
+  const maxOwnerLen = Math.max(0, MAX_WRITER_ID_LENGTH - suffix.length);
+  return `${ownerId.slice(0, maxOwnerLen)}${suffix}`;
 }
 
 export function parseAttributedWriterId(writerId: string): { ownerId: string; actor?: ConfigActor } {
@@ -376,8 +409,9 @@ export function parseAttributedWriterId(writerId: string): { ownerId: string; ac
   if (viaAt < 0 || idAt < viaAt) return { ownerId: writerId };
   const via = writerId.slice(viaAt + ACTOR_SEPARATOR.length, idAt);
   const id = writerId.slice(idAt + ACTOR_ID_SEPARATOR.length);
-  if (!ACTOR_TOKEN.test(via) || !ACTOR_TOKEN.test(id)) return { ownerId: writerId };
-  return { ownerId: writerId.slice(0, viaAt), actor: { via, id } };
+  const actor: ConfigActor = { via, id };
+  if (!isValidConfigActor(actor)) return { ownerId: writerId };
+  return { ownerId: writerId.slice(0, viaAt), actor };
 }
 
 function appendAudit(value: ParsedDurableConfigCasValue, entry: ConfigAuditEntry): ConfigAuditEntry[] {
@@ -421,6 +455,16 @@ function inspection(
 const MAX_STUCK_INSPECT_READS_PER_PATH = 2;
 const MAX_STUCK_INSPECT_READS = 3;
 
+function incrementCounter(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function decrementCounter(map: Map<string, number>, key: string): void {
+  const remaining = (map.get(key) ?? 1) - 1;
+  if (remaining > 0) map.set(key, remaining);
+  else map.delete(key);
+}
+
 export function createDurableConfigCoordinator(input: {
   store: DurableConfigStore;
   ownerId: string;
@@ -428,47 +472,125 @@ export function createDurableConfigCoordinator(input: {
   /** Bound on each shared-volume read made by `inspect()` (the hot-reload
    *  watcher polls it periodically). Defaults to 30 s. */
   inspectReadTimeoutMs?: number;
+  /** Optional filesystem hooks for deterministic testing of I/O races and hangs. */
+  fs?: {
+    readFile?: (path: string) => Promise<Buffer>;
+    realpath?: (path: string) => Promise<string>;
+  };
 }): DurableConfigCoordinator {
   const ownerId = boundedString(input.ownerId, 'ownerId');
   const now = input.now ?? Date.now;
   const inspectReadTimeoutMs = input.inspectReadTimeoutMs ?? 30_000;
+  if (typeof inspectReadTimeoutMs !== 'number'
+      || !Number.isSafeInteger(inspectReadTimeoutMs)
+      || inspectReadTimeoutMs < 1
+      || inspectReadTimeoutMs > MAX_INSPECT_READ_TIMEOUT_MS) {
+    throw new Error('durable config inspectReadTimeoutMs is invalid');
+  }
+  const readBytes = input.fs?.readFile ?? readFile;
+  const resolveRealpath = input.fs?.realpath ?? realpath;
   const localTails = new Map<DurableConfigScope, Promise<void>>();
-  // Reads that timed out and have not settled yet. The underlying fs call
-  // cannot be cancelled and keeps holding a worker-pool thread, so the number
-  // of such reads is capped. Below the cap a timed-out path can be retried;
-  // at the cap, inspections fail fast until a stuck read drains.
+  // In-flight inspect reads (both still within their timeout and timed-out but
+  // not yet settled). The underlying fs call cannot be cancelled and holds a
+  // worker-pool thread until it settles, so admission is capped on all active
+  // reads while `stuckInspectReads` tracks only timed-out reads for stall
+  // health reporting.
+  const activeInspectReads = new Map<string, number>();
+  let activeInspectReadTotal = 0;
   const stuckInspectReads = new Map<string, number>();
   let stuckInspectReadTotal = 0;
   // Tracks how long the stuck-read cap has remained saturated so external
   // health checks can observe a permanently stalled shared-volume mount.
   let readStalledSince: number | undefined;
+
+  function readTimestamp(minTimestamp = 0): number {
+    const timestamp = now();
+    if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp < 0) {
+      throw new Error('durable config timestamp is invalid');
+    }
+    return Math.max(timestamp, minTimestamp);
+  }
+
   const noteStall = (): void => {
     const full = stuckInspectReadTotal >= MAX_STUCK_INSPECT_READS
       || [...stuckInspectReads.values()].some(count => count >= MAX_STUCK_INSPECT_READS_PER_PATH);
-    if (!full) readStalledSince = undefined;
-    else readStalledSince ??= now();
+    if (!full) {
+      readStalledSince = undefined;
+    } else if (readStalledSince === undefined) {
+      try {
+        readStalledSince = readTimestamp();
+      } catch {
+        readStalledSince = Date.now();
+      }
+    }
   };
 
+  async function snapshotWithStablePath(
+    scope: DurableConfigScope,
+    path: string,
+    mismatchError = 'durable_config_path_mismatch',
+  ): Promise<{
+    identity: { pathSha256: string; lexicalPathSha256: string };
+    file: { sha256: string; parsed: unknown };
+  }> {
+    const beforeIdentity = await configPathIdentity(path, resolveRealpath);
+    const file = await snapshot(scope, path, readBytes);
+    const afterIdentity = await configPathIdentity(path, resolveRealpath);
+    if (beforeIdentity.pathSha256 !== afterIdentity.pathSha256) {
+      throw new Error(mismatchError);
+    }
+    return { identity: afterIdentity, file };
+  }
+
   async function boundedInspectRead<T>(path: string, read: () => Promise<T>): Promise<T> {
-    if ((stuckInspectReads.get(path) ?? 0) >= MAX_STUCK_INSPECT_READS_PER_PATH
-        || stuckInspectReadTotal >= MAX_STUCK_INSPECT_READS) {
+    const readKey = resolve(path);
+    if ((activeInspectReads.get(readKey) ?? 0) >= MAX_STUCK_INSPECT_READS_PER_PATH
+        || activeInspectReadTotal >= MAX_STUCK_INSPECT_READS) {
       throw new Error('durable_config_read_still_pending');
     }
-    const pending = read();
+    incrementCounter(activeInspectReads, readKey);
+    activeInspectReadTotal += 1;
+
+    let releasedActive = false;
+    const releaseActive = (): void => {
+      if (releasedActive) return;
+      releasedActive = true;
+      decrementCounter(activeInspectReads, readKey);
+      activeInspectReadTotal -= 1;
+    };
+
+    let pending: Promise<T>;
+    try {
+      pending = read();
+    } catch (error) {
+      releaseActive();
+      throw error;
+    }
+
+    let timedOut = false;
+    let releasedStuck = false;
+    const releaseStuck = (): void => {
+      if (!timedOut || releasedStuck) return;
+      releasedStuck = true;
+      decrementCounter(stuckInspectReads, readKey);
+      stuckInspectReadTotal -= 1;
+      noteStall();
+    };
+
+    const onSettled = (): void => {
+      releaseActive();
+      releaseStuck();
+    };
+    pending.then(onSettled, onSettled);
+
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        stuckInspectReads.set(path, (stuckInspectReads.get(path) ?? 0) + 1);
+        if (releasedActive) return;
+        timedOut = true;
+        incrementCounter(stuckInspectReads, readKey);
         stuckInspectReadTotal += 1;
         noteStall();
-        const release = (): void => {
-          const remaining = (stuckInspectReads.get(path) ?? 1) - 1;
-          if (remaining > 0) stuckInspectReads.set(path, remaining);
-          else stuckInspectReads.delete(path);
-          stuckInspectReadTotal -= 1;
-          noteStall();
-        };
-        pending.then(release, release);
         reject(new Error(`durable_config_read_timeout: no answer after ${inspectReadTimeoutMs}ms`));
       }, inspectReadTimeoutMs);
       timer.unref?.();
@@ -506,8 +628,8 @@ export function createDurableConfigCoordinator(input: {
   return {
     readStalledSince: () => readStalledSince,
     async inspect({ scope, path }): Promise<DurableConfigInspection> {
-      const { pathSha256 } = await boundedInspectRead(path, () => configPathIdentity(path));
-      const file = await boundedInspectRead(path, () => snapshot(scope, path));
+      const { pathSha256 } = await boundedInspectRead(path, () => configPathIdentity(path, resolveRealpath));
+      const file = await boundedInspectRead(path, () => snapshot(scope, path, readBytes));
       const record = await input.store.readAuxiliaryState(stateKey(scope));
       const current = record ? parseRecord(record, scope) : undefined;
       return inspection(scope, file.sha256, record, current, pathSha256);
@@ -533,7 +655,6 @@ export function createDurableConfigCoordinator(input: {
     }): Promise<DurableConfigInspection> {
       digest(expectedCommittedSha256, 'expectedCommittedSha256');
       digest(expectedFileSha256, 'expectedFileSha256');
-      const { pathSha256 } = await configPathIdentity(path);
       const previous = localTails.get(scope) ?? Promise.resolve();
       let releaseLocal!: () => void;
       const localGate = new Promise<void>(resolve => { releaseLocal = resolve; });
@@ -547,10 +668,10 @@ export function createDurableConfigCoordinator(input: {
           ownerId,
           leaseDurationMs: LEASE_DURATION_MS,
         });
-        if (acquired.kind !== 'acquired') throw new Error('durable_config_busy');
+        if (acquired.kind !== 'acquired') throw new DurableConfigBusyError();
         const lease = acquired.lease;
         try {
-          const file = await snapshot(scope, path);
+          const { identity: { pathSha256 }, file } = await snapshotWithStablePath(scope, path);
           const record = await input.store.readAuxiliaryState(key);
           if (!record) throw new Error('durable_config_reconcile_uninitialized');
           const current = parseRecord(record, scope);
@@ -569,8 +690,12 @@ export function createDurableConfigCoordinator(input: {
           if (current.contentSha256 === file.sha256) {
             throw new Error('durable_config_reconcile_not_drifted');
           }
+          const beforeCommitPath = await configPathIdentity(path, resolveRealpath);
+          if (beforeCommitPath.pathSha256 !== pathSha256) {
+            throw new Error('durable_config_path_mismatch');
+          }
           const operationId = randomUUID();
-          const committedAt = now();
+          const committedAt = readTimestamp(current.updatedAt);
           const reconciled: DurableConfigCasValue = {
             ...current,
             operationId,
@@ -635,20 +760,18 @@ export function createDurableConfigCoordinator(input: {
           ownerId,
           leaseDurationMs: LEASE_DURATION_MS,
         });
-        if (acquired.kind !== 'acquired') throw new Error('durable_config_busy');
+        if (acquired.kind !== 'acquired') throw new DurableConfigBusyError();
         const lease = acquired.lease;
         try {
           // Resolve the current path only after the distributed lease is held:
           // a queued rebind proof must not survive an alias change while it
           // waits for another writer. Re-resolve around the file snapshot and
           // again before commit so a moving symlink/procfs alias fails closed.
-          const beforeSnapshotPath = await configPathIdentity(path);
-          const file = await snapshot(scope, path);
-          const afterSnapshotPath = await configPathIdentity(path);
-          if (beforeSnapshotPath.pathSha256 !== afterSnapshotPath.pathSha256) {
-            throw new Error('durable_config_rebind_current_path_sha_mismatch');
-          }
-          const pathSha256 = afterSnapshotPath.pathSha256;
+          const { identity: { pathSha256 }, file } = await snapshotWithStablePath(
+            scope,
+            path,
+            'durable_config_rebind_current_path_sha_mismatch',
+          );
           const record = await input.store.readAuxiliaryState(key);
           if (!record) throw new Error('durable_config_rebind_uninitialized');
           if (record.revision !== expectedRecordRevision) {
@@ -680,12 +803,12 @@ export function createDurableConfigCoordinator(input: {
           if (reconcileContent && !contentDrifted) {
             throw new Error('durable_config_rebind_reconcile_not_drifted');
           }
-          const beforeCommitPath = await configPathIdentity(path);
+          const beforeCommitPath = await configPathIdentity(path, resolveRealpath);
           if (beforeCommitPath.pathSha256 !== pathSha256) {
             throw new Error('durable_config_rebind_current_path_sha_mismatch');
           }
           const operationId = randomUUID();
-          const committedAt = now();
+          const committedAt = readTimestamp(current.updatedAt);
           const rebound: DurableConfigCasValue = {
             ...current,
             operationId,
@@ -719,9 +842,9 @@ export function createDurableConfigCoordinator(input: {
           let postCommitFailure: string | undefined;
           let postCommitError: unknown;
           try {
-            const postCommitPathBefore = await configPathIdentity(path);
-            const postCommitFile = await snapshot(scope, path);
-            const postCommitPathAfter = await configPathIdentity(path);
+            const postCommitPathBefore = await configPathIdentity(path, resolveRealpath);
+            const postCommitFile = await snapshot(scope, path, readBytes);
+            const postCommitPathAfter = await configPathIdentity(path, resolveRealpath);
             postCommitFileSha256 = postCommitFile.sha256;
             if (postCommitPathBefore.pathSha256 !== pathSha256
                 || postCommitPathAfter.pathSha256 !== pathSha256) {
@@ -735,29 +858,39 @@ export function createDurableConfigCoordinator(input: {
           }
           if (postCommitFailure) {
             const rollbackOperationId = randomUUID();
-            const rollbackAt = now();
             const contentChanged = postCommitFailure === 'durable_config_rebind_content_drift';
-            const rolledBack: DurableConfigCasValue = {
-              ...current,
-              operationId: rollbackOperationId,
-              updatedAt: rollbackAt,
-              audit: appendAudit(current, {
+            try {
+              const rollbackAt = readTimestamp(rebound.updatedAt);
+              const rolledBack: DurableConfigCasValue = {
+                ...current,
                 operationId: rollbackOperationId,
-                writerId: ownerId,
-                outcome: contentChanged ? 'failed_changed' : 'failed_unchanged',
-                baseSha256: current.contentSha256,
-                contentSha256: contentChanged ? postCommitFileSha256 : current.contentSha256,
-                basePathSha256: current.pathSha256,
-                pathSha256,
-                changedPaths: ['<path-identity-rebind-rolled-back>'],
-                committedAt: rollbackAt,
-              }),
-            };
-            await commit({
-              lease,
-              expectedRevision: written.revision,
-              value: rolledBack,
-            });
+                updatedAt: rollbackAt,
+                audit: appendAudit(rebound, {
+                  operationId: rollbackOperationId,
+                  writerId: ownerId,
+                  outcome: contentChanged ? 'failed_changed' : 'failed_unchanged',
+                  baseSha256: current.contentSha256,
+                  contentSha256: contentChanged ? postCommitFileSha256 : current.contentSha256,
+                  basePathSha256: current.pathSha256,
+                  pathSha256,
+                  changedPaths: ['<path-identity-rebind-rolled-back>'],
+                  committedAt: rollbackAt,
+                }),
+              };
+              await commit({
+                lease,
+                expectedRevision: written.revision,
+                value: rolledBack,
+              });
+            } catch (rollbackError) {
+              throw new Error('durable_config_rebind_rollback_failed', {
+                cause: {
+                  postCommitFailure,
+                  ...(postCommitError !== undefined ? { postCommitError } : {}),
+                  rollbackError,
+                },
+              });
+            }
             if (postCommitError !== undefined) {
               throw new Error(postCommitFailure, { cause: postCommitError });
             }
@@ -779,7 +912,6 @@ export function createDurableConfigCoordinator(input: {
       mutation: () => Promise<T>;
       actor?: ConfigActor;
     }): Promise<T> {
-      const { pathSha256, lexicalPathSha256 } = await configPathIdentity(path);
       const previous = localTails.get(scope) ?? Promise.resolve();
       let releaseLocal!: () => void;
       const localGate = new Promise<void>(resolve => { releaseLocal = resolve; });
@@ -804,25 +936,32 @@ export function createDurableConfigCoordinator(input: {
         if (acquired.kind !== 'acquired') throw new DurableConfigBusyError();
         const lease = acquired.lease;
         try {
-          const before = await snapshot(scope, path);
+          const {
+            identity: { pathSha256, lexicalPathSha256 },
+            file: before,
+          } = await snapshotWithStablePath(scope, path);
           let record = await input.store.readAuxiliaryState(key);
           let current = record ? parseRecord(record, scope) : undefined;
 
           if (current?.version === RECORD_VERSION && current.pathSha256 !== pathSha256) {
             // v2 originally hashed the lexical absolute path. Rebind only
             // when the record proves it belongs to this exact access path;
-            // unrelated files remain a hard mismatch. A committed record
-            // must still match the current bytes before its identity changes.
+            // unrelated files remain a hard mismatch. An interrupted prepared
+            // record is ambiguous and must never be implicitly rebound or
+            // recovered across a path change.
             if (current.pathSha256 !== lexicalPathSha256) {
               throw new Error('durable_config_path_mismatch');
             }
-            if (current.phase === 'committed' && current.contentSha256 !== before.sha256) {
+            if (current.phase === 'prepared') {
+              throw new Error('durable_config_path_identity_unbound');
+            }
+            if (current.contentSha256 !== before.sha256) {
               throw new Error('durable_config_content_drift');
             }
             const rebound: DurableConfigCasValue = {
               ...current,
               pathSha256,
-              updatedAt: now(),
+              updatedAt: readTimestamp(current.updatedAt),
             };
             record = await commit({ lease, expectedRevision: record!.revision, value: rebound });
             current = rebound;
@@ -843,7 +982,7 @@ export function createDurableConfigCoordinator(input: {
               ...current,
               version: RECORD_VERSION,
               pathSha256,
-              updatedAt: now(),
+              updatedAt: readTimestamp(current.updatedAt),
             };
             record = await commit({ lease, expectedRevision: record!.revision, value: upgraded });
             current = upgraded;
@@ -851,11 +990,12 @@ export function createDurableConfigCoordinator(input: {
 
           if (current?.phase === 'prepared') {
             const recoveredChanged = before.sha256 !== current.baseSha256;
+            const recoveredAt = readTimestamp(current.updatedAt);
             const recovered: DurableConfigCasValue = {
               ...current,
               phase: 'committed',
               contentSha256: before.sha256,
-              updatedAt: now(),
+              updatedAt: recoveredAt,
               audit: appendAudit(current, {
                 operationId: current.operationId,
                 writerId: ownerId,
@@ -863,7 +1003,7 @@ export function createDurableConfigCoordinator(input: {
                 baseSha256: current.baseSha256,
                 contentSha256: before.sha256,
                 changedPaths: recoveredChanged ? ['<recovered>'] : [],
-                committedAt: now(),
+                committedAt: recoveredAt,
               }),
             };
             record = await commit({ lease, expectedRevision: record!.revision, value: recovered });
@@ -884,7 +1024,7 @@ export function createDurableConfigCoordinator(input: {
             operationId,
             baseSha256: before.sha256,
             contentSha256: before.sha256,
-            updatedAt: now(),
+            updatedAt: readTimestamp(current?.updatedAt ?? 0),
             audit: current?.audit ?? [],
           };
           record = await commit({ lease, expectedRevision: record?.revision ?? null, value: prepared });
@@ -898,9 +1038,13 @@ export function createDurableConfigCoordinator(input: {
             result = undefined as T;
           }
 
-          const after = await snapshot(scope, path);
+          const afterSnapshot = await snapshotWithStablePath(scope, path);
+          if (afterSnapshot.identity.pathSha256 !== pathSha256) {
+            throw new Error('durable_config_path_mismatch');
+          }
+          const after = afterSnapshot.file;
           const didChange = before.sha256 !== after.sha256;
-          const committedAt = now();
+          const committedAt = readTimestamp(prepared.updatedAt);
           const committed: DurableConfigCasValue = {
             ...prepared,
             phase: 'committed',
