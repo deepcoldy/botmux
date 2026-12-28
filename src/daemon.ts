@@ -17952,9 +17952,13 @@ function restoreVcMeetingRuntimeSessionRecord(
     session.consumerSelectionExpiresAt = undefined;
     session.consumerRestoreSelectionCardRequired = true;
   }
-  if (session.listenerChatProvisioningPending === true) {
+  if (session.listenerChatProvisioningPending === true || session.listenerClosePending === true) {
     void (async () => {
       try {
+        if (session.listenerClosePending === true) {
+          await closeVcMeetingDaemonSession(key, cfg);
+          return;
+        }
         if (!session.listenerChatProvisioningPlan) {
           throw new Error('listener provisioning plan is missing');
         }
@@ -17965,17 +17969,14 @@ function restoreVcMeetingRuntimeSessionRecord(
           session,
           cfg,
         );
-        if (hasRecentVcMeetingEndedTombstone(key) || session.listenerClosePending) {
-          await closeVcMeetingDaemonSession(key, cfg);
-        } else {
-          // Provisioning is complete; restore the normal monitoring fast path
-          // so a redelivered invite does not start the meeting a second time.
-          session.monitoringStarted = true;
-          persistVcMeetingRuntimeSession(session, cfg);
-          await flushVcMeetingListenerSession(key, cfg).catch(() => undefined);
-          await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
-        }
+        await completeActiveVcMeetingProvisioning(key, session, cfg);
       } catch (err) {
+        if (session.listenerClosePending === true) {
+          // closeVcMeetingDaemonSession owns close-specific backoff; ensure the
+          // restore outer catch does not replace it with active retry.
+          logger.warn(`[vc-agent] restored close retry failed meeting=${record.meeting.id}: ${errorMessage(err)}`);
+          return;
+        }
         session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
         scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
         logger.warn(
@@ -26378,6 +26379,17 @@ function beginVcMeetingDaemonCloseIntent(
 const VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
 const VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS.length;
 
+async function completeActiveVcMeetingProvisioning(
+  key: string,
+  session: VcMeetingDaemonSession,
+  cfg: VcMeetingAgentConfig,
+): Promise<void> {
+  session.monitoringStarted = true;
+  persistVcMeetingRuntimeSession(session, cfg);
+  await flushVcMeetingListenerSession(key, cfg).catch(() => undefined);
+  await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
+}
+
 function scheduleVcMeetingProvisioningRetry(key: string, cfg: VcMeetingAgentConfig, attempt: number): void {
   const session = vcMeetingSessions.get(key);
   if (!session || session.listenerChatProvisioningPending !== true || session.listenerClosePending === true) return;
@@ -26392,9 +26404,12 @@ function scheduleVcMeetingProvisioningRetry(key: string, cfg: VcMeetingAgentConf
       session.listenerChatProvisioningPlan ?? { userOpenIds: [] },
       cfg,
       session,
-    ).catch((err) => {
-      logger.warn(`[vc-agent] provisioning retry failed ${key}: ${errorMessage(err)}`);
-    });
+    ).then(() => completeActiveVcMeetingProvisioning(key, session, cfg))
+      .catch((err) => {
+        session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
+        scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
+        logger.warn(`[vc-agent] provisioning retry failed ${key}: ${errorMessage(err)}`);
+      });
   }, delayMs);
   if (typeof session.provisioningRetryTimer.unref === 'function') session.provisioningRetryTimer.unref();
 }
