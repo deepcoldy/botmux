@@ -8,6 +8,13 @@ import { sessionPluginManifestPath } from '../session-manifest.js';
 import type { PluginMcpServer } from '../types.js';
 import { isPluginMcpServer, readPluginMcpDescriptor } from './private-store.js';
 import { normalizeProtectedHttpEgressPolicy } from '../../protected-http-egress.js';
+import {
+  effectiveReadOnlyToolOptions,
+  normalizeReadOnlyExtensions,
+  normalizeReadOnlyToolOptions,
+  type ReadOnlyExtensionConfig,
+  type ReadOnlyToolOptions,
+} from '../../read-only-tool-options.js';
 import { approvedProtectedMcpServer, approvedReadOnlyTools, assertHostReadOnlyMcpRuntimeTree, parseHostReadOnlyMcpTools, type HostReadOnlyMcpTools } from './read-only-policy.js';
 import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 import {
@@ -30,6 +37,8 @@ export interface SessionMcpRuntimeManifest {
   pluginIds: string[];
   generatedAt: string;
   entries: SessionMcpRuntimeEntry[];
+  readOnlyTools?: ReadOnlyToolOptions;
+  readOnlyExtensions?: ReadOnlyExtensionConfig[];
 }
 
 export function sessionMcpRuntimeManifestPath(
@@ -72,7 +81,13 @@ export function readSessionMcpRuntimeManifest(
             && value.toolTimeoutMs > 0
             && value.toolTimeoutMs <= ABSOLUTE_MAX_MCP_GATEWAY_TOOL_TIMEOUT_MS));
     })) return null;
-    return parsed as SessionMcpRuntimeManifest;
+    const readOnlyTools = normalizeReadOnlyToolOptions(parsed.readOnlyTools);
+    const readOnlyExtensions = normalizeReadOnlyExtensions(parsed.readOnlyExtensions);
+    return {
+      ...parsed,
+      ...(readOnlyTools ? { readOnlyTools } : {}),
+      ...(readOnlyExtensions ? { readOnlyExtensions } : {}),
+    } as SessionMcpRuntimeManifest;
   } catch {
     return null;
   }
@@ -84,6 +99,8 @@ export function refreshSessionMcpRuntimeManifest(opts: {
   pluginRuntime?: Record<string, PluginMcpRuntimeOptions>;
   hostMcpEnabled?: boolean;
   hostReadOnlyMcpTools?: HostReadOnlyMcpTools;
+  readOnlyTools?: ReadOnlyToolOptions;
+  readOnlyExtensions?: ReadOnlyExtensionConfig[];
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   maxToolTimeoutMs?: number;
   dataDir?: string;
@@ -94,9 +111,15 @@ export function refreshSessionMcpRuntimeManifest(opts: {
   const entries: SessionMcpRuntimeEntry[] = [];
   const maxToolTimeoutMs = effectiveMcpGatewayMaxToolTimeoutMs(opts.maxToolTimeoutMs);
   const readOnly = opts.hostMcpEnabled === false;
+  const readOnlyOptions = readOnly
+    ? effectiveReadOnlyToolOptions(normalizeReadOnlyToolOptions(opts.readOnlyTools))
+    : undefined;
+  // normalizeReadOnlyExtensions clones every command prefix. Persist a detached
+  // snapshot so later caller/config mutation cannot rewrite an active launch.
+  const readOnlyExtensions = readOnly ? normalizeReadOnlyExtensions(opts.readOnlyExtensions) ?? [] : undefined;
   const grants = readOnly ? parseHostReadOnlyMcpTools(opts.hostReadOnlyMcpTools) : undefined;
   for (const pluginId of pluginIds) {
-    const readOnlyTools = approvedReadOnlyTools(grants, pluginId);
+    const readOnlyTools = readOnlyOptions?.extensionsRead ? approvedReadOnlyTools(grants, pluginId) : [];
     if (readOnly && !readOnlyTools.length && !opts.protectedMcpPolicy?.capabilities.some(capability => capability.allowedPluginIds.includes(pluginId))) continue;
     const contribution = registry.plugins[pluginId]?.contributions?.mcp;
     if (!contribution) continue;
@@ -137,6 +160,8 @@ export function refreshSessionMcpRuntimeManifest(opts: {
     pluginIds,
     generatedAt: opts.now ? opts.now() : new Date().toISOString(),
     entries,
+    ...(readOnlyOptions ? { readOnlyTools: readOnlyOptions } : {}),
+    ...(readOnlyExtensions ? { readOnlyExtensions } : {}),
   };
   const path = sessionMcpRuntimeManifestPath(opts.sessionId, opts.dataDir);
   mkdirSync(dirname(path), { recursive: true });

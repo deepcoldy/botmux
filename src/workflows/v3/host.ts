@@ -306,10 +306,14 @@ function hostBusyError(runDir: string): HostGuardError {
   );
 }
 
-export function withHostMutationLockSync<T>(runDir: string, fn: () => T): T {
+export function withHostMutationLockSync<T>(
+  runDir: string,
+  fn: () => T,
+  opts: { maxWaitMs?: number } = {},
+): T {
   try {
     return withFileLockSync(hostMutationLockTarget(runDir), fn, {
-      maxWaitMs: HOST_MUTATION_LOCK_WAIT_MS,
+      maxWaitMs: opts.maxWaitMs ?? HOST_MUTATION_LOCK_WAIT_MS,
     });
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('file-lock timeout waiting for ')) {
