@@ -5,6 +5,7 @@ import {
   collectClusterOverview,
   formatClusterMetricsPrometheus,
   listClusterScheduleClaims,
+  redactObservabilityDiagnostic,
   validateObservabilitySegment,
   type ClusterCoordinationMode,
   type ClusterLocalFallbackInput,
@@ -260,7 +261,9 @@ export async function handleClusterObservabilityApi(
       } catch (error) {
         if (disconnect.signal.aborted || res.destroyed || res.writableEnded) return true;
         const message = error instanceof Error ? error.message : String(error);
-        deps.onWarn?.(`listClusterScheduleClaims failed: ${message}`);
+        deps.onWarn?.(
+          `listClusterScheduleClaims failed: ${redactObservabilityDiagnostic(message)}`,
+        );
         deps.jsonRes(res, 503, {
           ok: false,
           error: message === 'observability_timeout'

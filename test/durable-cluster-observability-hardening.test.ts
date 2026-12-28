@@ -22,6 +22,7 @@ import {
 import { durableReplicaBotNodeKey, durableReplicaControlKey } from '../src/services/durable-replica-pool.js';
 import { durableScheduleFireKey, type DurableScheduleFireRecord } from '../src/services/durable-schedule-coordinator.js';
 import { durablePrimarySessionProjection } from '../src/services/durable-session-primary.js';
+import { DURABLE_SESSION_GC_STATE_KEY } from '../src/services/durable-session-retention.js';
 import { durableSessionShadowProjection } from '../src/services/durable-session-shadow.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import type { Session } from '../src/types.js';
@@ -761,7 +762,7 @@ describe('durable-cluster-observability hardening', () => {
       await base.close();
     });
 
-    it('isolates residualShadow to unfiltered cluster scans and preserves this-binding on listSessions/deleteSession', async () => {
+    it('isolates residualShadow to unfiltered cluster scans and preserves this-binding for retention reads', async () => {
       const primaryA = durablePrimarySessionProjection(
         makeSession({ sessionId: 'p-a', larkAppId: 'cli_app_a', status: 'active' }),
         {
@@ -789,9 +790,30 @@ describe('durable-cluster-observability hardening', () => {
           // Deliberately ignores larkAppId hint to test client-side tenant isolation.
           return { records: rawRecords };
         }
-        async readAuxiliaryState() {
+        async readAuxiliaryState(stateKey: string) {
           if (this.#tag !== 'bound-ok') throw new Error('unbound_this');
-          return undefined;
+          if (stateKey !== DURABLE_SESSION_GC_STATE_KEY) return undefined;
+          return {
+            stateKey,
+            revision: 1,
+            updatedAt: 20_000,
+            value: {
+              version: 1,
+              type: 'botmux.session-retention-gc-state',
+              lastSweep: {
+                observedAt: 19_000,
+                completedAt: 20_000,
+                scannedRows: 3,
+                eligibleRows: 1,
+                deleted: 2,
+                skippedOccupied: 0,
+                skippedRefreshed: 0,
+                skippedConflict: 0,
+                errors: 0,
+                capacityLimit: 10_240,
+              },
+            },
+          };
         }
         async deleteSession() {
           if (this.#tag !== 'bound-ok') throw new Error('unbound_this');
@@ -810,7 +832,12 @@ describe('durable-cluster-observability hardening', () => {
       expect(clusterSummary.total).toBe(1);
       expect(clusterSummary.residualShadow).toBe(1);
       expect(clusterSummary.totalRows).toBe(2);
-      expect(clusterSummary.retentionGc?.supported).toBe(true);
+      expect(clusterSummary.retentionGc).toMatchObject({
+        supported: true,
+        lastSweepAt: 20_000,
+        lastDeleted: 2,
+        lastErrors: 0,
+      });
 
       // App-filtered scan: MUST NOT leak cross-tenant residualShadow from cli_app_b!
       const appSummary = await summarizeDurableSessions(strictStore, { larkAppId: 'cli_app_a' });

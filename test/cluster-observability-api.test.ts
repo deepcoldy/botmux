@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { DurableCoordinationStore } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
 import { createDurableScheduleCoordinator } from '../src/services/durable-schedule-coordinator.js';
@@ -205,6 +206,46 @@ describe('cluster observability and readiness HTTP API', () => {
       await handleClusterObservabilityApi(b.req, rBad.res, b.url, { ...authDeps, jsonRes: rBad.jsonRes });
       expect(rBad.read().status).toBe(400);
     }
+  });
+
+  it('redacts schedule-claims store errors before warning logs and returns a generic error', async () => {
+    const warnings: string[] = [];
+    const store = {
+      listAuxiliaryStates: async () => {
+        throw new Error(
+          'dial postgres://admin:secretpw@db.internal:5432/db\r\n'
+          + 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456',
+        );
+      },
+    } as unknown as DurableCoordinationStore;
+    const r = makeRes();
+    const req = makeReq('GET', '/api/cluster/schedule-claims');
+
+    const handled = await handleClusterObservabilityApi(req.req, r.res, req.url, {
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-1',
+      store,
+      localFallback: {
+        localReplicaId: 'pod-1',
+        startedAt: 1_000,
+        listLocalBots: () => [],
+      },
+      isAuthorized: () => true,
+      jsonRes: r.jsonRes,
+      onWarn: message => warnings.push(message),
+    });
+
+    expect(handled).toBe(true);
+    expect(r.read().status).toBe(503);
+    expect(r.read().json).toEqual({
+      ok: false,
+      error: 'cluster_schedule_claims_unavailable',
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).not.toContain('secretpw');
+    expect(warnings[0]).not.toContain('abcdefghijklmnopqrstuvwxyz123456');
+    expect(warnings[0]).not.toMatch(/[\r\n]/);
+    expect(warnings[0]).toContain('[REDACTED]');
   });
 
   it('never resolves the lazy versionTag thunk for paths outside /api/cluster/*', async () => {
