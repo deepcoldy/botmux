@@ -1053,7 +1053,9 @@ export async function handleSchedulesCardAction(
         ? 'card.dashboard.schedules.pause_failed'
         : 'card.dashboard.schedules.resume_failed';
 
-    const writeKey = `${larkAppId}\0${navScope ?? 'bot'}\0${scheduleId}`;
+    // Scope only changes Route B routing, not the schedule identity; keying by
+    // scope would let a crafted callback race the same row through two suffixes.
+    const writeKey = `${larkAppId}\0${scheduleId}`;
     return withScheduleWriteLock(writeKey, locale, async () => {
       const client = deps.createClient(larkAppId);
       // Pre-POST snapshot — needed both to confirm the schedule still exists
@@ -1170,7 +1172,9 @@ export async function handleSchedulesCardAction(
     }
     const failedKey = 'card.dashboard.schedules.delivery_failed';
 
-    const writeKey = `${larkAppId}\0${navScope ?? 'bot'}\0${scheduleId}`;
+    // Scope only changes Route B routing, not the schedule identity; keying by
+    // scope would let a crafted callback race the same row through two suffixes.
+    const writeKey = `${larkAppId}\0${scheduleId}`;
     return withScheduleWriteLock(writeKey, locale, async () => {
       const client = deps.createClient(larkAppId);
       const pre = await safeGetSchedulesList(client, locale, listPathSuffix);
@@ -1337,8 +1341,8 @@ async function safeGetSchedulesList(
     return { errorResult: errorToast('card.dashboard.schedules.list_failed', { reason }, locale) };
   }
   const rawSchedules = Object.hasOwn(r.body, 'schedules') ? r.body.schedules : undefined;
-  if (rawSchedules !== undefined && !Array.isArray(rawSchedules)) {
+  if (!Array.isArray(rawSchedules)) {
     return { errorResult: errorToast('card.dashboard.schedules.list_failed', { reason: 'invalid_schedules' }, locale) };
   }
-  return { tasks: rawSchedules ? sanitizeTaskList(rawSchedules) : [] };
+  return { tasks: sanitizeTaskList(rawSchedules) };
 }

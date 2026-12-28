@@ -138,6 +138,7 @@ describe('schedules-card hardening: fail-closed Route B responses & error handli
   it.each([
     ['ok:false with empty error', { status: 200, body: { ok: false, error: '' } }, 'ok_false'],
     ['non-array schedules field', { status: 200, body: { schedules: { bad: true } } }, 'invalid_schedules'],
+    ['missing schedules field', { status: 200, body: { ok: true } }, 'invalid_schedules'],
     ['non-object body on 200', { status: 200, body: 'not json' }, 'invalid_response'],
     ['null response', null, 'invalid_response'],
   ])('list fetch fails closed on %s instead of rendering fake empty list or throwing', async (_label, resp, expectedReason) => {
@@ -478,6 +479,46 @@ describe('schedules-card hardening: concurrent write lock & delivery fallback ro
     );
     expect(r3.toast).toBeUndefined();
     expect(r3.card?.type).toBe('raw');
+  });
+
+  it.each([
+    ['global then unscoped', 'global', undefined],
+    ['unscoped then global', undefined, 'global'],
+  ])('serializes %s writes despite the dashboard_scope suffix', async (_label, firstScope, secondScope) => {
+    let releaseFirstGet!: () => void;
+    const firstGetGate = new Promise<void>(resolve => {
+      releaseFirstGet = resolve;
+    });
+    const requestSpy = vi.fn(async (req: { method: string }) => {
+      if (req.method === 'GET') {
+        await firstGetGate;
+        return { status: 200, body: { schedules: [makeTask({ id: 'sch_scope_race', enabled: true })] }, raw: '' };
+      }
+      return { status: 200, body: { ok: true }, raw: '' };
+    });
+    const deps = {
+      createClient: () => ({ request: requestSpy }) as never,
+      getOwnerOpenId: () => INVOKER,
+      locale: 'zh' as const,
+      nowMs: () => NOW,
+    };
+    const valueFor = (scope: string | undefined) => ({
+      action: SCHEDULES_ACTION_PAUSE,
+      invoker_open_id: INVOKER,
+      schedule_id: 'sch_scope_race',
+      ...(scope ? { dashboard_scope: scope } : {}),
+    });
+
+    const p1 = handleSchedulesCardAction(makeAction(valueFor(firstScope)), LARK_APP_ID, deps);
+    const p2 = handleSchedulesCardAction(makeAction(valueFor(secondScope)), LARK_APP_ID, deps);
+    releaseFirstGet();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    expect(requestSpy.mock.calls.filter(c => c[0].method === 'GET')).toHaveLength(1);
+    expect(requestSpy.mock.calls.filter(c => c[0].method === 'POST')).toHaveLength(1);
+    expect(r1.card?.type).toBe('raw');
+    expect(r2.card).toBeUndefined();
+    expect(r2.toast?.type).toBe('info');
   });
 
   it('clears inherited rootMessageId when new-topic -> task delivery falls back after empty refetch', async () => {
