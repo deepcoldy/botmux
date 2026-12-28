@@ -23,7 +23,7 @@ import {
   type ArchitectDeps,
   type WorkflowHostCommandDeps,
 } from '../src/workflows/v3/host.js';
-import { buildArchitectGoal, runArchitect, type RunArchitectInput } from '../src/workflows/v3/architect.js';
+import { buildArchitectGoal, renderArchitectGoal, runArchitect, type RunArchitectInput } from '../src/workflows/v3/architect.js';
 import { readGrillState, type RunChatBinding } from '../src/workflows/v3/grill-state.js';
 import { GOAL_ENV, SPEC_SCHEMA_VERSION, type Manifest } from '../src/workflows/v3/contract.js';
 import { SpecValidationError, validateSpec } from '../src/workflows/v3/spec.js';
@@ -186,9 +186,17 @@ async function architect(base: string, opts: {
 }
 
 function rosterOf(goalText: string): Array<Record<string, unknown>> {
+  // The rendered goal also contains multi-line contract JSON examples; only
+  // the roster entries are complete single-line JSON objects.
   return goalText.split('\n')
-    .filter((line) => line.startsWith('  {'))
-    .map((line) => JSON.parse(line.trim()) as Record<string, unknown>);
+    .filter((line) => line.trimStart().startsWith('{') && line.trimEnd().endsWith('}'))
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line.trim()) as Record<string, unknown>];
+      } catch {
+        return [];
+      }
+    });
 }
 
 describe('spec: the user-named assignee', () => {
@@ -216,7 +224,11 @@ describe('architect: a run that will not be bot-executed', () => {
     const state = readGrillState(runDir)!;
     expect(state.status).toBe('dag_ready');
     expect(result.worker.inputs[0]!.botAssignment).toBeUndefined();
-    expect(result.worker.goals).toEqual([buildArchitectGoal(state.specPath, state.specJsonPath)]);
+    // The worker-facing goal is the shared rendered contract (same manifest
+    // template as ordinary goal nodes), with the Architect task embedded.
+    expect(result.worker.goals).toEqual([
+      renderArchitectGoal(buildArchitectGoal(state.specPath, state.specJsonPath)),
+    ]);
     expect(result.probeFactory).not.toHaveBeenCalled();
     expect(result.roleFactory).not.toHaveBeenCalled();
     expect(result.asked).toEqual([]);
