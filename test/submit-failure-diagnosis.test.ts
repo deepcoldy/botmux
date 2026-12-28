@@ -404,6 +404,7 @@ describe('Claude Code unknown slash command rejection', () => {
       '∷ Unknown command: /worktree',
       '────────────────────────────────────────',
       '❯ ',
+      '────────────────────────────────────────',
     ].join('\n');
     const d = diagnoseSubmitFailure({
       screenText: postWriteScreen,
@@ -462,6 +463,7 @@ describe('Claude Code unknown slash command rejection', () => {
       '∷ Unknown command: /foo',
       '────────────────────────────────────────',
       '❯ ',
+      '────────────────────────────────────────',
     ].join('\n');
     const baseline = [
       '∷ Unknown command: /foobar',
@@ -477,6 +479,110 @@ describe('Claude Code unknown slash command rejection', () => {
     });
     expect(d.reason).toBe('unknown_command');
     expect(d.command).toBe('/foo');
+  });
+
+  it('rejects an indented assistant-style rejection row', () => {
+    const screenText = [
+      '  Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('requires the composer closing rule after the empty prompt', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('allows a column-0 rejection row without the ∷ marker', () => {
+    const screenText = [
+      'Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('accepts the real ⎿ marker with inline arguments', () => {
+    const screenText = [
+      '⎿  Unknown command: /btw extra-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/btw extra-arg',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/btw');
+  });
+
+  it('rejects a draft rule line followed by the real composer rule and footer', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  pasted separator inside draft',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects two consecutive rules after the prompt (draft rule masquerading as boundary)', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
   });
 
   it('allows the composer footer after an empty prompt', () => {

@@ -831,6 +831,7 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
       '∷ Args from unknown skill: /tmp/example-repo',
       '────────────────────────────────────────',
       '❯ ',
+      '────────────────────────────────────────',
     ].join('\n');
     const h = createActivationSubmitHarness({
       cliId: 'claude-code',
@@ -1732,6 +1733,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     '∷ Args from unknown skill: /tmp/example-repo',
     '────────────────────────────────────────',
     '❯ ',
+    '────────────────────────────────────────',
   ].join('\n');
 
   it('settles a durable dispatchAttempt as failed terminal and sends no IM notice', async () => {
@@ -1858,6 +1860,11 @@ describe('Claude unknown-command rejection settlement overlap', () => {
 
     expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
       .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    // The queued-hold downgrade must not emit the ordinary terminal at 20s;
+    // the bounded CLI-queue chain stays armed.
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type))
+      .not.toContain('turn_terminal');
+    expect(h.submitFailureChains.size()).toBe(1);
     expect(h.ackMessages()).toHaveLength(0);
   });
 

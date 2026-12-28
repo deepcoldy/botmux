@@ -44605,7 +44605,7 @@ function scheduleSubmitFailureNotify(
           : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
       } catch { submitDiagnosisScreen = ''; }
     }
-    const submitDiagnosis = diagnoseBackendSubmitFailure({
+    let submitDiagnosis = diagnoseBackendSubmitFailure({
       backendType: effectiveBackendType,
       capturedScreenText: submitDiagnosisScreen,
       cliId: lastInitConfig?.cliId,
@@ -44614,15 +44614,18 @@ function scheduleSubmitFailureNotify(
       lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
         ? 0 : lastPtyActivityAtMs,
     });
+    // The adapter reports this input as queued in the running turn's queue, so
+    // a same-name rejection left on screen is not decisive evidence. Downgrade
+    // to the non-decisive `unknown` reason so the CLI-queue hold below (and its
+    // bounded rechecks) owns the wait instead of emitting a terminal at 20s.
+    if (submitDiagnosis.reason === 'unknown_command' && settlement.maybeQueued === true) {
+      submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:maybe_queued' };
+    }
     const strongSuccessEvidence = action.kind === 'suppress-active'
       && (action.evidence === 'structured-transcript' || action.evidence === 'botmux-send');
     if (submitDiagnosis.reason === 'unknown_command'
       && action.kind !== 'suppress-confirmed'
-      && !strongSuccessEvidence
-      // The adapter reports the input as queued in the running turn's queue, so
-      // a same-name rejection left on screen is not proof this attempt was
-      // rejected; keep the receipt/queue path alive.
-      && settlement.maybeQueued !== true) {
+      && !strongSuccessEvidence) {
       // The CLI rejected the slash command locally and will not append a normal
       // user record. Do not retain the receipt mark or wait through the generic
       // confirmation window: settle the exact activation/bridge ownership and

@@ -100,7 +100,11 @@ const DRAFT_PARKED_RULES: readonly ScreenRule[] = [
 
 const CLAUDE_SUBMITTED_SLASH_COMMAND_RE = /^(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$)/;
 const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
-const CLAUDE_UNKNOWN_COMMAND_RE = /^\s*(?:∷\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)\s*$/i;
+// Real rejection rows are either the column-0 `Unknown command:` line or a TUI
+// marker block (`∷`/`⎿`), optionally followed by inline arguments. Leading
+// whitespace before a bare message means assistant/prose indentation, which
+// must not be treated as a rejection.
+const CLAUDE_UNKNOWN_COMMAND_RE = /^(?:(?:∷|⎿)\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$).*$/i;
 const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
 // Claude Code status/footer rows rendered below the composer's closing rule.
 // Anchored to the full row so a draft shaped like "bypass permissions on my
@@ -155,9 +159,10 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
       blockClosed = true;
       continue;
     }
-    // `∷` lines are the rejection block's own continuations only before its
-    // closing rule; after a separator they would be a newer output block.
-    if (!blockClosed && (row.startsWith('∷') || row.startsWith('Args from unknown skill:'))) continue;
+    // `∷`/`⎿` lines are the rejection block's own continuations only before
+    // its closing rule; after a separator they would be a newer output block.
+    if (!blockClosed && (row.startsWith('∷') || row.startsWith('⎿')
+      || row.startsWith('Args from unknown skill:'))) continue;
     // Any other row is later transcript output or a non-empty ❯ echo.
     return false;
   }
@@ -165,23 +170,27 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
   // The composer prompt itself must be empty.
   if (!/^❯\s*$/.test(rows[promptIndex].trim())) return false;
 
-  // Lines after the prompt are the multi-line composer body until its closing
-  // rule, then the footer. Any non-empty body line is draft continuation;
-  // footer rows are accepted only after the closing rule and must match a
-  // known status shape.
-  let closingRuleSeen = false;
+  // Lines after the prompt are the multi-line composer body until its single
+  // closing rule, then the footer. Any non-empty body line is draft
+  // continuation; footer rows are accepted only after that rule and must match
+  // a known status shape. More than one rule after the prompt means a rule-shaped
+  // draft line is indistinguishable from the box boundary — fail closed.
+  let closingRules = 0;
   for (let i = promptIndex + 1; i < rows.length; i += 1) {
     const row = rows[i].trim();
     if (!row) continue;
     if (CLAUDE_SCREEN_RULE_RE.test(row)) {
-      closingRuleSeen = true;
+      closingRules += 1;
       continue;
     }
-    if (!closingRuleSeen) return false;
+    if (closingRules === 0) return false;
     if (CLAUDE_FOOTER_ROW_RE.test(row)) continue;
     return false;
   }
-  return true;
+  // The composer box must be closed by exactly one rule after the prompt;
+  // without it the capture cannot prove the following lines are footer rather
+  // than draft body.
+  return closingRules === 1;
 }
 
 /** Exact command names rejected in the pre-write baseline. Matching the
