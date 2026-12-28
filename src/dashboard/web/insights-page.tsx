@@ -16,6 +16,7 @@ import { DashboardRequestError } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { botDisplayName, loadNameMaps, relTime, t } from './ui.js';
 import { DropdownMenu, LoadingState, RefreshIconButton } from './dashboard-components.js';
+import { SessionTrajectoryView, TrajectoryExplorerPanel } from './insights-trajectory-panel.js';
 import {
   BAD_RESULTS,
   CONVO_ROLES,
@@ -1407,20 +1408,30 @@ function ContextCurve({ report, onTip, onTipHide }: { report: SafeInsightReport;
   );
 }
 
-function DetailBody({ report, view, onViewChange, onOpenPrompt, onJumpTurn, onOpenSpan, scrollTarget, onScrolled, onTip, onTipHide, onLoadConvo }: {
+function DetailBody({ sessionId, cliSessionId, report, view, onViewChange, onOpenPrompt, onJumpTurn, onOpenSpan, onOpenSession, scrollTarget, onScrolled, onTip, onTipHide, onLoadConvo }: {
+  sessionId: string;
+  cliSessionId?: string;
   report: SafeInsightReport;
   view: DetailView;
   onViewChange: (patch: Partial<DetailView>) => void;
   onOpenPrompt: (idx: number) => void;
   onJumpTurn: (turn: TurnTimelineTurn) => void;
   onOpenSpan: (idx: number) => void;
+  onOpenSession: (id: string) => void;
   scrollTarget: ScrollTarget;
   onScrolled: () => void;
   onTip: (event: React.MouseEvent, text: string) => void;
   onTipHide: () => void;
   onLoadConvo: (reset: boolean, overrides?: Partial<Pick<ConvoState, 'q' | 'role' | 'tag'>>) => void;
 }) {
-  if (report.status !== 'ok') return <p className="mut">{safeStatus(report)}</p>;
+  if (report.status !== 'ok') {
+    return (
+      <>
+        <p className="mut">{safeStatus(report)}</p>
+        <SessionTrajectoryView key={sessionId} sessionId={sessionId} cliSessionId={cliSessionId} onOpenSession={onOpenSession} />
+      </>
+    );
+  }
   const a = report.agg;
   const focus = focusSets(report, view.activeId);
   const recByTurn = new Map<number, string[]>();
@@ -1463,6 +1474,7 @@ function DetailBody({ report, view, onViewChange, onOpenPrompt, onJumpTurn, onOp
           <button type="button" role="tab" className={view.tab === 'spans' ? 'on' : ''} onClick={() => setTab('spans')}>{t('insights.trace')} <b>{spanCount}</b></button>
           <button type="button" role="tab" className={view.tab === 'ledger' ? 'on' : ''} onClick={() => setTab('ledger')}>{t('insights.ledger')} <b>{turnTotal}</b></button>
           <button type="button" role="tab" className={view.tab === 'convo' ? 'on' : ''} onClick={() => setTab('convo')}>{t('insights.replay')}</button>
+          <button type="button" role="tab" className={view.tab === 'trajectory' ? 'on' : ''} onClick={() => setTab('trajectory')}>{t('insights.detailTrajectory')}</button>
         </div>
         <div className="detailtabbody">
           <div className="insight-tab-panel" data-panel="spans" hidden={view.tab !== 'spans'}>
@@ -1496,6 +1508,11 @@ function DetailBody({ report, view, onViewChange, onOpenPrompt, onJumpTurn, onOp
               onToggleOp={id => onViewChange({ convo: { ...view.convo, openOps: toggleSet(view.convo.openOps, id) } })}
               onOpenPrompt={onOpenPrompt}
             />
+          </div>
+          <div className="insight-tab-panel" data-panel="trajectory" hidden={view.tab !== 'trajectory'}>
+            {view.tab === 'trajectory' ? (
+              <SessionTrajectoryView key={sessionId} sessionId={sessionId} cliSessionId={cliSessionId} onOpenSession={onOpenSession} />
+            ) : null}
           </div>
         </div>
       </div>
@@ -1576,14 +1593,19 @@ function CommandPalette({ palette, items, onClose, onInput, onChoose }: {
   return createPortal(node, document.body);
 }
 
+const DETAIL_TAB_KEYS: DetailTab[] = ['spans', 'ledger', 'convo', 'trajectory'];
+
 function readInitialState() {
   const hp = parseInsightsHash();
+  const detailTab = DETAIL_TAB_KEYS.includes(hp.detail as DetailTab) ? hp.detail as DetailTab : 'spans';
+  const sess = hp.sess ?? hp.session ?? null;
   return {
-    tab: initialInsightTab(),
+    tab: sess && !hp.tab ? 'sessions' as InsightTab : initialInsightTab(),
+    detailTab,
     filter: INSIGHT_FILTERS.includes(hp.filter as InsightFilter) ? hp.filter as InsightFilter : 'all',
     cli: new Set<string>((hp.cli ?? '').split(',').filter(Boolean)),
     q: hp.q ?? '',
-    sess: hp.sess ?? null,
+    sess,
     project: hp.project ?? '',
     time: hp.time ?? 'all',
     showNoise: hp.noise === '1',
@@ -1597,6 +1619,7 @@ function InsightsPage() {
   const initial = useRef(readInitialState()).current;
   const selectedIdRef = useRef<string | null>(null);
   const initialSessRef = useRef<string | null>(initial.sess);
+  const initialDetailTabRef = useRef<DetailTab>(initial.detailTab);
   const detailReqRef = useRef(0);
   const convoReqRef = useRef(0);
   const modalReqRef = useRef(0);
@@ -1719,14 +1742,14 @@ function InsightsPage() {
     setModal({ turnIndex: null, raw: false, prompt: null, loading: false });
   }, []);
 
-  const resetDetailState = useCallback(() => {
+  const resetDetailState = useCallback((initialDetailTab: DetailTab = 'spans') => {
     convoReqRef.current += 1;
     setDetailReport(null);
     setDetailError('');
     setDetailLoading(false);
     setDetailView({
       activeId: null,
-      tab: 'spans',
+      tab: initialDetailTab,
       spanFilter: 'all',
       openSpans: new Set<number>(),
       openTurns: new Set<number>(),
@@ -1740,10 +1763,11 @@ function InsightsPage() {
     closeModal();
   }, [closeModal]);
 
-  const selectSession = useCallback((sessionId: string) => {
+  const selectSession = useCallback((sessionId: string, preferredTab?: DetailTab, skipSpanFetch = false) => {
     selectedIdRef.current = sessionId;
     setSelectedId(sessionId);
-    resetDetailState();
+    resetDetailState(preferredTab ?? 'spans');
+    if (skipSpanFetch) return;
     setDetailLoading(true);
     const req = ++detailReqRef.current;
     void (async () => {
@@ -1923,19 +1947,25 @@ function InsightsPage() {
   }, [project, projectOpts]);
 
   useEffect(() => {
-    if (selectedId && records.length && !records.some(r => r.session.sessionId === selectedId)) {
+    // Allow direct deep-linked sessions (e.g. from Feishu reply footer `?detail=trajectory`)
+    // to remain open even when not present in the top-200 overview summary.
+    if (selectedId && records.length && detailView.tab !== 'trajectory' && !records.some(r => r.session.sessionId === selectedId)) {
       selectedIdRef.current = null;
       setSelectedId(null);
       resetDetailState();
     }
-  }, [records, resetDetailState, selectedId]);
+  }, [detailView.tab, records, resetDetailState, selectedId]);
 
   useEffect(() => {
     const want = initialSessRef.current;
-    if (!want || selectedId || !records.some(r => r.session.sessionId === want)) return;
+    if (!want || selectedId) return;
+    const inRecords = records.some(r => r.session.sessionId === want);
+    if (!inRecords && initialDetailTabRef.current !== 'trajectory') return;
+    // Wait until overview has loaded (or failed) before deciding whether to skip span fetch
+    if (!inRecords && !overviewData && !summaryReadFailed) return;
     initialSessRef.current = null;
-    selectSession(want);
-  }, [records, selectSession, selectedId]);
+    selectSession(want, initialDetailTabRef.current, !inRecords);
+  }, [overviewData, records, selectSession, selectedId, summaryReadFailed]);
 
   useEffect(() => {
     if (detailView.tab === 'convo' && detailView.convo.status === 'idle') loadConvo(true);
@@ -1952,9 +1982,12 @@ function InsightsPage() {
     if (sessSort !== 'recent') p.sort = sessSort;
     if (sessLayout !== 'card') p.layout = sessLayout;
     if (showNoise) p.noise = '1';
-    if (selectedId) p.sess = selectedId;
+    if (selectedId) {
+      p.sess = selectedId;
+      if (detailView.tab !== 'spans') p.detail = detailView.tab;
+    }
     try { history.replaceState(null, '', buildInsightsHash(p)); } catch { /* ignore */ }
-  }, [cliFilter, filter, project, q, selectedId, sessLayout, sessSort, showNoise, tab, timeWin]);
+  }, [cliFilter, detailView.tab, filter, project, q, selectedId, sessLayout, sessSort, showNoise, tab, timeWin]);
 
   useEffect(() => {
     const active = palette.open || modal.turnIndex !== null;
@@ -2031,7 +2064,7 @@ function InsightsPage() {
           </button>
         </div>
       </div>
-      <form id="insight-filters" className="filters dashboard-toolbar insights-filters" onSubmit={event => event.preventDefault()}>
+      <form id="insight-filters" className="filters dashboard-toolbar insights-filters" hidden={tab === 'trajectory'} onSubmit={event => event.preventDefault()}>
         <input type="search" name="q" placeholder={tr('insights.search')} value={q} onChange={event => setQ(event.currentTarget.value)} />
         <DropdownMenu
           id="insight-project"
@@ -2106,14 +2139,34 @@ function InsightsPage() {
                     <div className="smeta">{botDisplayName(selectedRecord.session)} · {String(selectedRecord.session.cliId ?? '-')} · <code>{String(selectedRecord.session.sessionId ?? '')}</code></div>
                   </div>
                   <div id="insight-detail-body">
-                    {detailLoading ? <LoadingState label={tr('insights.detailLoading')} compact /> : detailError ? <p className="mut">{detailError}</p> : detailReport ? (
+                    {detailView.tab === 'trajectory' && (detailLoading || detailError || !detailReport) ? (
+                      <SessionTrajectoryView
+                        key={selectedId}
+                        sessionId={selectedId}
+                        cliSessionId={selectedRecord.session.cliSessionId}
+                        onOpenSession={id => selectSession(id, 'trajectory')}
+                      />
+                    ) : detailLoading ? <LoadingState label={tr('insights.detailLoading')} compact /> : detailError ? (
+                      <>
+                        <p className="mut">{detailError}</p>
+                        <SessionTrajectoryView
+                          key={selectedId}
+                          sessionId={selectedId}
+                          cliSessionId={selectedRecord.session.cliSessionId}
+                          onOpenSession={id => selectSession(id, 'trajectory')}
+                        />
+                      </>
+                    ) : detailReport ? (
                       <DetailBody
+                        sessionId={selectedId}
+                        cliSessionId={selectedRecord.session.cliSessionId}
                         report={detailReport}
                         view={detailView}
                         onViewChange={patchDetailView}
                         onOpenPrompt={openPromptModal}
                         onJumpTurn={jumpTurnFromRail}
                         onOpenSpan={openSpanFromVisual}
+                        onOpenSession={id => selectSession(id, 'trajectory')}
                         scrollTarget={scrollTarget}
                         onScrolled={() => setScrollTarget(null)}
                         onTip={showTip}
@@ -2123,7 +2176,11 @@ function InsightsPage() {
                     ) : <p className="mut">{tr('insights.selectSession')}</p>}
                   </div>
                 </>
-              ) : <p className="mut">{tr('insights.selectSession')}</p>}
+              ) : (
+                <div id="insight-detail-body">
+                  <SessionTrajectoryView key={selectedId} sessionId={selectedId} onOpenSession={id => selectSession(id, 'trajectory')} />
+                </div>
+              )}
             </section>
           </div>
         )}
@@ -2144,6 +2201,9 @@ function InsightsPage() {
             onSession={jumpToSession}
           />
         ) : null}</div>
+      </div>
+      <div className="insight-panel" role="tabpanel" data-tabpanel="trajectory" hidden={tab !== 'trajectory'}>
+        {tab === 'trajectory' ? <TrajectoryExplorerPanel initialSessionId={selectedId} /> : null}
       </div>
       <PromptModal modal={modal} onClose={closeModal} onToggleRaw={() => setModal(m => ({ ...m, raw: !m.raw }))} />
       <CommandPalette

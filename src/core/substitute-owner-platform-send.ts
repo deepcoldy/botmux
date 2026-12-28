@@ -1,3 +1,4 @@
+import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import {
@@ -24,7 +25,7 @@ export interface SubstituteOwnerPlatformSendInput {
   /** Revalidate turn/config authority before asking for a credential. */
   beforeGrant(): void;
   /** The journal's exact external-effect boundary, called after the grant. */
-  beforeSend(): void;
+  beforeSend(identity: OutputProviderRequestIdentity): void;
 }
 
 export type SubstituteOwnerPlatformSendDeps = OwnerPlatformSendDeps;

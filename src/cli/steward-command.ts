@@ -51,11 +51,12 @@ export interface StewardCommandDeps {
 const VALUE_FLAGS = new Set([
   '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
   '--machine', '--bot', '--status', '--query', '--session-id', '--limit',
+  '--expect-binding-app', '--expect-binding-dir',
 ]);
 const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json']);
 const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
   'send-as-owner': {
-    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id']),
+    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id', '--expect-binding-app', '--expect-binding-dir']),
     bool: new Set(['--thread', '--json']),
   },
   sessions: {
@@ -157,6 +158,11 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
     if (replyToMessageId && parsedMentions.some(mention => mention.botName !== undefined)) {
       throw new StewardArgumentError(BOT_MENTION_REPLY_UNSUPPORTED);
     }
+    const expectedBindingApp = one(parsed, '--expect-binding-app');
+    const expectedBindingDir = one(parsed, '--expect-binding-dir');
+    if (!!expectedBindingApp !== !!expectedBindingDir) {
+      throw new Error('--expect-binding-app 与 --expect-binding-dir 必须同时提供');
+    }
     return {
       action: parsed.action,
       text,
@@ -164,6 +170,9 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       replyInThread: parsed.flags.has('--thread'),
       mentions: parsedMentions,
+      ...(expectedBindingApp && expectedBindingDir ? {
+        expectedBinding: { larkAppId: expectedBindingApp, workingDir: expectedBindingDir },
+      } : {}),
       clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
     };
   }
@@ -220,6 +229,10 @@ function printHuman(body: Record<string, unknown>, write: (text: string) => void
   }
 }
 
+export function hasLegacySessionOwnerRecoveryHint(body: Record<string, unknown>): boolean {
+  return body.error === 'owner_identity_unavailable' && body.reason === 'session_owner_unavailable';
+}
+
 export async function runStewardCommand(argv: string[], deps: StewardCommandDeps): Promise<number> {
   const write = deps.write ?? (text => process.stdout.write(text));
   const writeError = deps.writeError ?? (text => process.stderr.write(text));
@@ -235,7 +248,9 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
   const emit = (body: Record<string, unknown>, error = false): void => {
     if (parsed.value.json) write(`${JSON.stringify(body, null, 2)}\n`);
     else if (error) {
-      const mentionHint = body.error === 'mention_identity_unavailable'
+      const actionableHint = hasLegacySessionOwnerRecoveryHint(body)
+        ? '\n当前管家会话未记录主人身份（常见于旧版创建的存量会话）；由主人本人在管家群直接发一条消息，或开启新会话，即可自动补齐。这不代表平台授权过期。'
+        : body.error === 'mention_identity_unavailable'
         ? '\n提及的 ou_ 无法换算为 union_id；请改用同租户 user_id 或同开发商 on_ union_id。'
         : body.error === 'invalid_mentions' ? `\n${MENTION_SYNTAX}。`
           : body.error === 'mention_bot_not_found' ? '\n目标群没有完全同名的机器人；请核对 bot:<机器人显示名>。'
@@ -243,7 +258,7 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
               : body.error === 'mention_bot_lookup_failed' ? '\n群机器人列表查询失败；不会降级为纯文本 @，请检查目标群与授权后重试。'
                 : body.error === 'bot_mention_reply_unsupported' ? '\nBot 提及不能与 --reply-to 同用；请改用 --chat-id 顶层发消息。'
                   : body.error === 'chat_id_required' ? '\n请提供 --chat-id <oc_...> 或 --reply-to <om_...>；Bot 提及仅支持 --chat-id。' : '';
-      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${mentionHint}\n`);
+      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${actionableHint}\n`);
     } else printHuman(body, write);
   };
   let body: Record<string, unknown>;
@@ -267,6 +282,7 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
         ok: false,
         error: typeof result.error === 'string' ? result.error : `http_${response.status}`,
         status: response.status,
+        ...(typeof result.reason === 'string' ? { reason: result.reason } : {}),
         ...(typeof result.authorizeUrl === 'string' ? { authorizeUrl: result.authorizeUrl } : {}),
         // A malformed/empty HTTP body is not a daemon verdict. For an owner
         // send the provider may already have accepted the POST, so fail

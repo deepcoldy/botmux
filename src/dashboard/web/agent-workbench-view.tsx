@@ -8,12 +8,12 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
   WORKBENCH_RAIL_COLLAPSED,
-  WORKBENCH_RAIL_MAX,
   WORKBENCH_RAIL_MIN,
   buildWorkbenchHash,
   clampRailWidth,
@@ -29,6 +29,23 @@ import {
   type WorkbenchSessionRow,
   type WorkbenchTerminalLocation,
 } from './agent-workbench-model.js';
+import {
+  TERMINAL_FOLLOW_DEBOUNCE_MS,
+  clampRailWidthForViewport,
+  classifySearchInputKey,
+  computeResizedRailWidth,
+  createDebouncedTerminalFollow,
+  isFocusableElement,
+  isSearchShortcutKey,
+  isSessionListNavigationKey,
+  maxRailWidthForViewport,
+  resolveFirstMatchingSessionId,
+  resolveSearchEscapeFocusTarget,
+  shouldRestoreStolenTerminalFocus,
+  type DebouncedTerminalFollow,
+  type ElementLike,
+  type FocusableLike,
+} from './agent-workbench-keyboard-helpers.js';
 import {
   loadWorkbenchGroupDimension,
   loadWorkbenchLayout,
@@ -208,6 +225,12 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   // and only an explicit surface button moves to the workspace.
   const [mobilePage, setMobilePage] = useState<MobilePage>('sessions');
   const rootRef = useRef<HTMLElement | null>(null);
+  const paneStackRef = useRef<HTMLDivElement | null>(null);
+  const keyboardSelectionRef = useRef(false);
+  const pendingSearchFocusRef = useRef(false);
+  const previousFocusBeforeSearchRef = useRef<FocusableLike | null>(null);
+  const pointerDownInTerminalRef = useRef(false);
+  const pointerDownResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previousInitialSessionId = useRef(props.initialSessionId);
   // effect 里要用「这一帧的 now」，但把 now 放进依赖会让 effect 每次渲染都跑
   // （props.now 缺省时它每次都是新的 Date.now()）。用 ref 顺手带过去。
@@ -263,6 +286,26 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     setTerminal(current => receiveTerminalIntentMode(current, mode));
   }, []);
 
+  const onFollowTerminal = useCallback((sessionId: string) => {
+    setTerminal(current => followTerminalIntent(current, sessionId));
+  }, []);
+
+  const terminalFollowRef = useRef<DebouncedTerminalFollow | null>(null);
+  if (!terminalFollowRef.current) {
+    terminalFollowRef.current = createDebouncedTerminalFollow({
+      delayMs: TERMINAL_FOLLOW_DEBOUNCE_MS,
+      onFollow: onFollowTerminal,
+    });
+  }
+
+  useEffect(() => () => {
+    terminalFollowRef.current?.cancel();
+    if (pointerDownResetTimerRef.current !== null) {
+      clearTimeout(pointerDownResetTimerRef.current);
+      pointerDownResetTimerRef.current = null;
+    }
+  }, []);
+
   // Drop the pane if its session vanished during snapshot reconciliation.
   const terminalSession = useMemo(
     () => rows.find(row => row.sessionId === terminalSessionId) ?? null,
@@ -288,14 +331,22 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   const [appearanceSheetOpen, setAppearanceSheetOpen] = useState(false);
   const responsive = deriveResponsiveWorkbenchLayout(viewportWidth, layout);
   const forcedRailCollapsed = responsive.railCollapsed;
-  const railWidth = forcedRailCollapsed ? WORKBENCH_RAIL_COLLAPSED : layout.railWidth;
+  const maxRailWidth = maxRailWidthForViewport(viewportWidth);
+  const effectiveRailWidth = clampRailWidthForViewport(layout.railWidth, viewportWidth);
+  const railWidth = forcedRailCollapsed ? WORKBENCH_RAIL_COLLAPSED : effectiveRailWidth;
 
   useEffect(() => {
     const changed = previousInitialSessionId.current !== props.initialSessionId;
     previousInitialSessionId.current = props.initialSessionId;
     if (!changed || props.initialSessionId === undefined) return;
+    // 自身选择已经同步更新选中态，并通过 history.replaceState 写了 hash；外层
+    // store 重渲染再把同一个 initialSessionId 传回来时，不能把正在等待的终端跟随
+    // 当外部跳转取消。只有选中态还停在别处（真正的深链/外部路由变化）才取消。
+    if (props.initialSessionId !== selectedSessionId) {
+      terminalFollowRef.current?.cancel();
+    }
     setSelectedSessionId(props.initialSessionId);
-  }, [props.initialSessionId]);
+  }, [props.initialSessionId, selectedSessionId]);
 
   useEffect(() => {
     if (layoutEnvelope.sessionId === selectedSessionId) return;
@@ -431,8 +482,9 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     else if (typeof window !== 'undefined') window.history.replaceState(window.history.state, '', hash);
   };
 
-  /** 普通选中（行点击 / j-k 键盘选择 / 路由选中）。 */
-  const selectSession = (sessionId: string) => {
+  /** 普通选中（行点击 / j-k 键盘选择 / 路由选中）。
+   *  键盘快速切换对终端 iframe 重挂引入 150ms 防抖；鼠标行点击即时跟随。 */
+  const selectSession = (sessionId: string, options?: { debounceTerminal?: boolean }) => {
     commitSelection(sessionId);
     // The session list is the primary surface — picking a row must not navigate
     // away from it on narrow layouts. Only an explicit surface button moves to
@@ -441,14 +493,34 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     // to the previous session —— 但只跟到**只读**。接管意图属于「你在那一行按下
     // 接管」的那个会话，普通选中不是要写权限的表示；让它跟着漂到新会话，就等于替
     // 用户对一个他只是点开看看的会话发起接管。
-    setTerminal(current => followTerminalIntent(current, sessionId));
+    if (options?.debounceTerminal) {
+      terminalFollowRef.current?.schedule(sessionId);
+    } else {
+      terminalFollowRef.current?.followNow(sessionId);
+    }
   };
 
-  /** 行内「终端」：选中 + 只读打开终端面板，一次原子更新。 */
+  /** 行内「终端」：选中 + 只读打开终端面板，一次原子更新（零延迟并取消键盘防抖）。 */
   const openSessionTerminal = (sessionId: string) => {
+    terminalFollowRef.current?.cancel();
     commitSelection(sessionId);
     toggleTerminal(sessionId);
     setMobilePage('workspace');
+  };
+
+  /** 搜索框回车：选中首条匹配会话并立即打开其终端（已打开同一会话时保持开启不误关）。 */
+  const openSessionTerminalFromSearch = (sessionId: string) => {
+    terminalFollowRef.current?.cancel();
+    commitSelection(sessionId);
+    setTerminal(current => (current && current.sessionId === sessionId
+      ? current
+      : openTerminalIntent(sessionId)));
+    setMobilePage('workspace');
+  };
+
+  const closeTerminal = () => {
+    terminalFollowRef.current?.cancel();
+    setTerminal(null);
   };
 
   const resizeRail = (event: ReactPointerEvent<HTMLButtonElement>) => {
@@ -461,7 +533,8 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     const root = rootRef.current;
     root?.classList.add('is-rail-dragging');
     const startX = event.clientX;
-    const startWidth = layout.railWidth;
+    const startWidth = effectiveRailWidth;
+    const savedPreference = layout.railWidth;
     // Coalesce to one state update per frame: a setState per pointermove re-rendered
     // the whole page and, with the old effect, wrote localStorage on every pixel.
     let pendingX = startX;
@@ -470,7 +543,13 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     const apply = () => {
       frame = 0;
       appliedX = pendingX;
-      updateLayout({ railWidth: startWidth + appliedX - startX });
+      const nextWidth = computeResizedRailWidth({
+        startWidth,
+        deltaX: appliedX - startX,
+        viewportWidth,
+        currentPreference: savedPreference,
+      });
+      if (nextWidth !== null) updateLayout({ railWidth: nextWidth });
     };
     const move = (next: PointerEvent) => {
       pendingX = next.clientX;
@@ -500,19 +579,14 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
   const railKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
-    updateLayout({ railWidth: layout.railWidth + (event.key === 'ArrowLeft' ? -8 : 8) });
+    const nextWidth = computeResizedRailWidth({
+      startWidth: effectiveRailWidth,
+      deltaX: event.key === 'ArrowLeft' ? -8 : 8,
+      viewportWidth,
+      currentPreference: layout.railWidth,
+    });
+    if (nextWidth !== null) updateLayout({ railWidth: nextWidth });
   };
-
-  const rootKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.key === '/' && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement)) {
-      event.preventDefault();
-      rootRef.current?.querySelector<HTMLInputElement>('.wb-session-search input')?.focus();
-    }
-  };
-
-  const rootStyle = {
-    '--wb-rail-width': `${railWidth}px`,
-  } as CSSProperties;
 
   // P1-18：收起态和它的恢复入口必须同生共死。
   // 折叠开关以前只在 full step（≥1280）渲染，可 620–1279 这两档照样沿用持久化的
@@ -524,6 +598,142 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
     ? () => updateLayout({ railCollapsed: !layout.railCollapsed })
     : undefined;
   const railCollapsed = Boolean(railToggle) && forcedRailCollapsed;
+
+  useEffect(() => {
+    if (railCollapsed || !pendingSearchFocusRef.current) return undefined;
+    pendingSearchFocusRef.current = false;
+    let cancelled = false;
+    const focusSearch = () => {
+      if (cancelled) return;
+      rootRef.current?.querySelector<HTMLInputElement>('.wb-session-search input')?.focus();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      const frame = window.requestAnimationFrame(focusSearch);
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(frame);
+      };
+    }
+    const timer = setTimeout(focusSearch, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [railCollapsed]);
+
+  const handleRootKeyDownCapture = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (!isSessionListNavigationKey(event)) return;
+    keyboardSelectionRef.current = true;
+    queueMicrotask(() => {
+      keyboardSelectionRef.current = false;
+    });
+  };
+
+  const rootKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    keyboardSelectionRef.current = false;
+    const searchAction = classifySearchInputKey(event);
+    if (searchAction === 'escape') {
+      event.preventDefault();
+      const target = event.target as ElementLike | null;
+      const searchLabel = target?.closest?.('.wb-session-search')
+        ?? (rootRef.current?.querySelector?.('.wb-session-search') as ElementLike | null);
+      const clearButton = searchLabel?.querySelector?.('button') ?? null;
+      clearButton?.click?.();
+      const restoreTarget = resolveSearchEscapeFocusTarget({
+        previousFocus: previousFocusBeforeSearchRef.current,
+        searchInput: target,
+        root: rootRef.current,
+      });
+      previousFocusBeforeSearchRef.current = null;
+      if (restoreTarget) {
+        restoreTarget.focus();
+      } else {
+        target?.blur?.();
+      }
+      return;
+    }
+    if (searchAction === 'enter') {
+      event.preventDefault();
+      const target = event.target as ElementLike | null;
+      const query = typeof target?.value === 'string' ? target.value : '';
+      const firstSessionId = resolveFirstMatchingSessionId({
+        root: rootRef.current,
+        sessions: rows,
+        query,
+        dimension,
+        unreadIds,
+        now: nowRef.current,
+      });
+      if (firstSessionId) {
+        previousFocusBeforeSearchRef.current = null;
+        openSessionTerminalFromSearch(firstSessionId);
+      }
+      return;
+    }
+    if (isSearchShortcutKey(event)) {
+      event.preventDefault();
+      const active: unknown = typeof document !== 'undefined' ? document.activeElement : null;
+      const candidate = isFocusableElement(active)
+        ? active
+        : (isFocusableElement(event.target) ? event.target : null);
+      previousFocusBeforeSearchRef.current = candidate;
+      if (railCollapsed && railToggle) {
+        pendingSearchFocusRef.current = true;
+        updateLayout({ railCollapsed: false });
+        return;
+      }
+      rootRef.current?.querySelector<HTMLInputElement>('.wb-session-search input')?.focus();
+    }
+  };
+
+  const rootKeyDownRef = useRef(rootKeyDown);
+  rootKeyDownRef.current = rootKeyDown;
+
+  // 侧栏折叠/首次进入时焦点可能在 body 上，事件目标不在 <main> 内，React 的根级
+  // onKeyDown 收不到。只补这种「页面级焦点」事件；焦点已在工作台内时仍由上面的
+  // React 处理器负责，避免同一次按键处理两遍。
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      const target = event.target;
+      const root = rootRef.current;
+      if (root && typeof root.contains === 'function' && root.contains(target as Node | null)) return;
+      if (target !== document.body && target !== document.documentElement && target !== document) return;
+      rootKeyDownRef.current(event as unknown as ReactKeyboardEvent<HTMLElement>);
+    };
+    document.addEventListener('keydown', onDocumentKeyDown);
+    return () => document.removeEventListener('keydown', onDocumentKeyDown);
+  }, []);
+
+  const markTerminalPointerDown = () => {
+    pointerDownInTerminalRef.current = true;
+    if (pointerDownResetTimerRef.current !== null) {
+      clearTimeout(pointerDownResetTimerRef.current);
+    }
+    pointerDownResetTimerRef.current = setTimeout(() => {
+      pointerDownResetTimerRef.current = null;
+      pointerDownInTerminalRef.current = false;
+    }, 0);
+  };
+
+  const handlePaneStackFocus = (event: ReactFocusEvent<HTMLDivElement>) => {
+    const restore = shouldRestoreStolenTerminalFocus({
+      target: event.target,
+      relatedTarget: event.relatedTarget,
+      pointerDownInTerminal: pointerDownInTerminalRef.current,
+      terminalContainer: paneStackRef.current,
+    });
+    if (!restore) return;
+    try {
+      restore.focus({ preventScroll: true });
+    } catch {
+      try { restore.focus(); } catch { /* ignore non-DOM host */ }
+    }
+  };
+
+  const rootStyle = {
+    '--wb-rail-width': `${railWidth}px`,
+  } as CSSProperties;
   const linkStatus = props.linkedSession && props.linkedSession.id === selectedSessionId && props.linkedSession.phase !== 'found'
     ? props.linkedSession : null;
 
@@ -554,10 +764,13 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
       // 手机上列表页就是首屏，外观入口在它的顶栏（桌面走工作区头部的 ⋯ 菜单）。
       onOpenAppearance={responsive.mode === 'mobile' ? () => setAppearanceSheetOpen(true) : undefined}
       onSelect={sessionId => {
-        selectSession(sessionId);
+        const fromKeyboard = keyboardSelectionRef.current;
+        keyboardSelectionRef.current = false;
         // Touch layouts drill in on tap; pointer layouts keep selection and
         // workspace independent so the list stays usable while reading a pane.
         if (responsive.mode === 'mobile') {
+          terminalFollowRef.current?.cancel();
+          commitSelection(sessionId);
           // 钻进工作区是「打开看看」，不是要写权限：手机端一律只读打开。
           // 已经开在这个会话上就原样留着——重新开一次只会白白重挂 iframe、断掉
           // 终端连接。
@@ -571,6 +784,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
           // action from the row's own button.
           return;
         }
+        selectSession(sessionId, { debounceTerminal: fromKeyboard });
         // Chat-follow rides the row's own anchor (a trusted click the client
         // honours with the standard panel); nothing to script from here.
       }}
@@ -595,7 +809,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
               className="wb-layout-level wb-terminal-toggle"
               aria-pressed="true"
               title={tr('workbench.workspace.closeTerminalTitle')}
-              onClick={() => setTerminal(null)}
+              onClick={closeTerminal}
             >{tr('workbench.workspace.closeTerminal')}</button>
           ) : null}
           {/* 手机上不重复给入口：列表页顶栏的 ◐ 已经直达同一块面板（底部 sheet）。 */}
@@ -604,7 +818,12 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
             : null}
         </div>
       </header>
-      <div className="wb-pane-stack">
+      <div
+        ref={paneStackRef}
+        className="wb-pane-stack"
+        onPointerDownCapture={markTerminalPointerDown}
+        onFocus={handlePaneStackFocus}
+      >
         {terminalSession ? (
           <TerminalPane
             // generation 进 key：行内「终端」把一块已接管的面板降回只读时必须真的
@@ -650,6 +869,7 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
       data-responsive-step={responsive.step}
       data-demo={props.demo ? 'true' : undefined}
       style={rootStyle}
+      onKeyDownCapture={handleRootKeyDownCapture}
       onKeyDown={rootKeyDown}
     >
       {linkStatus ? <div className="wb-linked-session-status"><WorkbenchLinkedSessionNotice link={linkStatus} /></div> : null}
@@ -709,8 +929,8 @@ export function AgentWorkbenchView(props: AgentWorkbenchViewProps): React.JSX.El
               aria-label={tr('workbench.rail.resizeAria')}
               aria-orientation="vertical"
               aria-valuemin={WORKBENCH_RAIL_MIN}
-              aria-valuemax={WORKBENCH_RAIL_MAX}
-              aria-valuenow={layout.railWidth}
+              aria-valuemax={maxRailWidth}
+              aria-valuenow={effectiveRailWidth}
               onPointerDown={resizeRail}
               onKeyDown={railKeyDown}
             ><span aria-hidden="true">⋮</span></button>

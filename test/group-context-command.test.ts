@@ -6,7 +6,7 @@ import {
   parseGroupContextSlashCommand,
   runGroupContextSlashCommand,
 } from '../src/core/group-context-command.js';
-import { getGroupContextSettings, groupContextReadPolicy, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextReadPolicy, groupContextSharingStatus, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 
 const roots: string[] = [];
 
@@ -99,6 +99,8 @@ describe('/context-sharing command', () => {
       { dataDir: f.dataDir, getChatMode: f.getChatMode },
     )).toMatchObject({ kind: 'updated', enabled: false, changed: true });
     expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', f.dataDir).enabled).toBe(false);
+    // off 仍是合法的一等状态（存储/IPC 结构不变），只是卡片渲染层将其隐藏。
+    expect(groupContextSharingStatus('cli_owner_bot', 'oc_team_a', f.dataDir)).toBe('off');
   });
 
   it('only changes the bot that received the command, in that group', async () => {

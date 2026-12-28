@@ -42,8 +42,9 @@ describe('sharedBotSandboxAdvice', () => {
       .toEqual(['oncall', 'allowedChatGroups', 'allowedUsers', 'triggerUserAuth']);
   });
 
-  it('is silenced only by the allowlist sandbox, not by scratch', () => {
+  it('is silenced by read-only tools or the allowlist sandbox, not by scratch', () => {
     const shared = { ...solo, oncallChatCount: 1 };
+    expect(sharedBotSandboxAdvice({ ...shared, sandboxMode: 'readonly' })).toBeNull();
     expect(sharedBotSandboxAdvice({ ...shared, sandboxMode: 'oncall' })).toBeNull();
     expect(sharedBotSandboxAdvice({ ...shared, sandboxMode: 'scratch' })).not.toBeNull();
     expect(sharedBotSandboxAdvice({ ...shared, sandboxMode: undefined })).not.toBeNull();

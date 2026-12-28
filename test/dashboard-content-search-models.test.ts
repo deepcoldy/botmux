@@ -80,6 +80,28 @@ describe('content hits in palette and Workbench models', () => {
 
 
 describe('single-line excerpt focus', () => {
+  it('normalizes repeated spaces in quoted phrases before focusing and highlighting', () => {
+    const excerpt = '前'.repeat(40) + 'claude code' + '后'.repeat(40);
+    const query = '"claude  code"';
+    const focused = focusExcerpt(excerpt, query);
+    const ranges = excerptMatchRanges(focused, query);
+    expect(ranges).toHaveLength(1);
+    expect(focused.slice(ranges[0].start, ranges[0].end)).toBe('claude code');
+    expect(Array.from(focused.slice(0, ranges[0].start)).length).toBeLessThanOrEqual(21);
+  });
+
+  it('focuses a dense cluster instead of an earlier isolated word', () => {
+    const excerpt = '前'.repeat(30) + 'alpha' + '中'.repeat(60) + 'alpha beta' + '后'.repeat(20);
+    const focused = focusExcerpt(excerpt, 'alpha beta');
+    expect(focused).toContain('alpha beta');
+    expect(focused).not.toContain('alpha' + '中'.repeat(60));
+  });
+
+  it('keeps a quoted phrase before a later unquoted match', () => {
+    const excerpt = '前'.repeat(40) + 'claude code ' + '后'.repeat(60) + 'needle';
+    expect(focusExcerpt(excerpt, 'needle "claude code"')).toContain('claude code');
+  });
+
   it('moves a hit around the eightieth code point into the visible prefix and recomputes its highlights', () => {
     const excerpt = '…' + '前'.repeat(79) + 'NEEDLE' + '余'.repeat(60);
     const focused = focusExcerpt(excerpt, 'absent needle');

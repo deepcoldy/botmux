@@ -80,6 +80,9 @@ export interface CreateGroupOpts {
    *  every invited bot. The path is validated by callers; this service only
    *  persists the binding after chat.create succeeds. */
   bindWorkingDir?: string;
+  /** Restrict a one-off task worktree binding to its target bot(s). Omitting
+   *  this preserves the legacy --working-dir behavior: every joined local bot. */
+  bindWorkingDirLarkAppIds?: readonly string[];
   /** Optional reusable role suite to bootstrap. The creator bot applies its
    *  local entry directly; peer bots are prompted by a multi-mention
    *  `/role profile apply` command in the newly created chat. */
@@ -90,6 +93,10 @@ export interface CreateGroupOpts {
    *  having to @ it. The kickoff bot must be present in `larkAppIds`. */
   kickoffBotLarkAppId?: string;
   kickoffPrompt?: string;
+  /** Last provider-write fence for a required task binding. Returning an error
+   * suppresses the kickoff; callers re-read fresh persistent state, not this
+   * function's earlier oncallBindings snapshot. */
+  beforeKickoffSend?: () => string | null;
   /** Best-effort collaboration setup for the bots that actually joined. CLI
    * cold-group creation uses it to write the talk-only grant matrix between
    * them. Runs after owner transfer, notify and oncall binding, and before any
@@ -124,6 +131,9 @@ export interface CreateGroupResult {
   shareLink: string | null;
   shareLinkError: string | null;
   oncallBindings: { larkAppId: string; ok: boolean; created?: boolean; error?: string }[];
+  /** Required one-off task binding failed. Present only when
+   * bindWorkingDirLarkAppIds was supplied; legacy bind-all behavior is unchanged. */
+  worktreeBindingError?: string | null;
   roleProfileBootstrapMessageId: string | null;
   roleProfileBootstrapError: string | null;
   kickoffMessageId: string | null;
@@ -422,11 +432,15 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   }
 
   const oncallBindings: CreateGroupResult['oncallBindings'] = [];
+  const requestedBindingIds = opts.bindWorkingDirLarkAppIds
+    ? new Set(opts.bindWorkingDirLarkAppIds.map(id => id.trim()).filter(Boolean))
+    : undefined;
   const bindWorkingDir = opts.bindWorkingDir?.trim();
   if (bindWorkingDir) {
-    // Bind the new chat for every bot that actually joined it. The creator is
-    // an implicit member; Lark reports rejected invitees in invalidBotIds.
+    // Bind the new chat for every bot that actually joined it by default. A
+    // task-owned worktree can instead name only its kickoff target.
     for (const larkAppId of joinedLocalBotIds) {
+      if (requestedBindingIds && !requestedBindingIds.has(larkAppId)) continue;
       try {
         const br = await bindOncall(larkAppId, r.chatId, bindWorkingDir);
         if (br.ok) {
@@ -439,6 +453,14 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
       }
     }
   }
+  const worktreeBindingError = requestedBindingIds
+    ? [...requestedBindingIds].flatMap(larkAppId => {
+        const binding = oncallBindings.find(row => row.larkAppId === larkAppId && row.ok);
+        if (binding) return [];
+        const failure = oncallBindings.find(row => row.larkAppId === larkAppId);
+        return [`${larkAppId}: ${failure?.error ?? 'binding_missing'}`];
+      }).join('; ') || null
+    : undefined;
 
   // Bot collaboration setup goes after everything the owner is waiting for
   // (ownership, the @ notice) and before the first bot-to-bot message, so its
@@ -517,6 +539,11 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
     } else if (r.invalidBotIds.includes(kickoffBot)) {
       kickoffError = 'invitee_rejected';
     }
+    if (!kickoffError && requestedBindingIds?.has(kickoffBot) && worktreeBindingError) {
+      // Never wake a worker into its previous/default checkout when the
+      // explicitly requested isolated worktree was not bound.
+      kickoffError = `worktree_binding_failed: ${worktreeBindingError}`;
+    }
 
     try {
       if (!kickoffError) {
@@ -527,12 +554,25 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
         } else if (!target.mentionable) {
           kickoffError = 'kickoff_bot_not_mentionable';
         } else {
-          kickoffMessageId = await sendMessage(
-            creatorLarkAppId,
-            r.chatId,
-            `<at user_id="${target.openId}"></at> ${kickoffPrompt}`,
-            'text',
-          );
+          const beforeKickoffSend = opts.beforeKickoffSend;
+          const content = `<at user_id="${target.openId}"></at> ${kickoffPrompt}`;
+          kickoffMessageId = beforeKickoffSend
+            ? await sendMessage(
+                creatorLarkAppId,
+                r.chatId,
+                content,
+                'text',
+                undefined,
+                undefined,
+                {
+                  beforeWrite: () => {
+                    const error = beforeKickoffSend();
+                    if (error) throw new Error(`worktree_binding_failed: ${error}`);
+                  },
+                },
+              )
+            // Preserve the legacy four-argument call shape for other callers.
+            : await sendMessage(creatorLarkAppId, r.chatId, content, 'text');
         }
       }
     } catch (e: any) {
@@ -556,6 +596,7 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
     shareLink,
     shareLinkError,
     oncallBindings,
+    ...(requestedBindingIds ? { worktreeBindingError } : {}),
     roleProfileBootstrapMessageId,
     roleProfileBootstrapError,
     kickoffMessageId,

@@ -12,7 +12,7 @@ beforeEach(() => { dataDir = mkdtempSync(join(homedir(),'topic-query-worker-'));
 afterEach(() => { vi.unstubAllEnvs(); rmSync(dataDir,{ recursive: true,force: true }); });
 
 describe('Dashboard topic query worker', () => {
-  it('runs the real query in a child and preserves anchor/candidate options across the protocol', async () => {
+  it('runs the real query in a child and preserves anchor/visibility options across the protocol', async () => {
     mkdirSync(join(dataDir,'queues'),{ recursive: true });
     for (const [anchor,id,text] of [['om_other','om_other','needle other'],['om_visible','om_visible','needle visible']] as const) {
       writeFileSync(join(dataDir,'queues',`${anchor}.jsonl`),JSON.stringify({ messageId: id,content: text,createTime: 1000 })+'\n');
@@ -25,7 +25,7 @@ describe('Dashboard topic query worker', () => {
     const { command,prefixArgs } = tsRunnerPrefix();
     const entry = { command,args: [...prefixArgs,join(process.cwd(),'src/index-topic-search-query.ts')] };
     const result = await queryTopicSearchOffMainThread(dataDir,{ query: 'needle',limit: 20,hits: 1 },{
-      visibleSessionIds: new Set([visible.sessionId]),candidateLimit: 5,busyTimeoutMs: 250,
+      visibleSessionIds: new Set([visible.sessionId]),busyTimeoutMs: 250,
     },entry);
     expect(result.results).toHaveLength(1);
     expect(result.results[0]).toMatchObject({ anchor: 'om_visible',hits: { items: [{ snippet: 'needle visible' }] } });

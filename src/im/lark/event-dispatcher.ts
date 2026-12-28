@@ -32,7 +32,7 @@ import {
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
@@ -138,6 +138,10 @@ import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from '../../core/personal-substitute-session-lane.js';
+import {
+  botReadOnlySessionRoutingAnchor,
+  botReadOnlyTurnDecision,
+} from '../../core/bot-read-only-admission.js';
 import {
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
@@ -3128,6 +3132,22 @@ export async function shouldSilenceSubstituteHistoryMessage(larkAppId: string, c
   return shouldSilenceSubstituteMention(larkAppId, data);
 }
 
+export function resolveRoutingBotReadOnly(
+  larkAppId: string,
+  senderOpenId: string | undefined,
+  senderType: string | undefined,
+  substituteReadOnly: boolean,
+) {
+  const decision = botReadOnlyTurnDecision({
+    sandbox: getBot(larkAppId).config.sandbox,
+    strictOwnerOpenId: getStrictOwnerOpenId(larkAppId),
+    senderOpenId,
+    senderType,
+  });
+  if (decision && substituteReadOnly) return { active: true as const, readOnly: true, lane: 'read-only' as const };
+  return decision;
+}
+
 export function resolveSubstituteTrigger(
   larkAppId: string,
   message: any,
@@ -4598,6 +4618,10 @@ export interface RoutingContext {
   /** Authenticated personal-substitute privilege lane, including bare slash
    * commands that deliberately have no substituteTrigger. Internal only. */
   personalSubstituteSessionLane?: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
+  /** Current-sender Bot read-only decision, recomputed by daemon admission. */
+  botReadOnly?: import('../../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
+  /** Authenticated event evidence used only for daemon-side recomputation. */
+  botReadOnlySender?: { openId?: string; senderType?: string };
   /** The inbound message was sent at the top level of a regular group. This
    * remains true in `new-topic` mode even though its conversational route was
    * rewritten to a fresh thread, allowing sessionless group UI to stay flat. */
@@ -10462,6 +10486,11 @@ export function createLarkEventDispatcherRuntime(
         const lane = substituteTrigger?.personalSubstitute === true
           ? substituteTrigger.sessionLane
           : undefined;
+        const botDecision = resolveRoutingBotReadOnly(
+          larkAppId, senderOpenId, sender?.sender_type,
+          lane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+        );
+        if (botDecision) return botReadOnlySessionRoutingAnchor(routing.anchor, botDecision.lane);
         return lane ? personalSubstituteSessionRoutingAnchor(routing.anchor, lane) : routing.anchor;
       };
       // Slash-command exemption predates the keyword gate: the "@目标" inside
@@ -11532,7 +11561,10 @@ export function createLarkEventDispatcherRuntime(
       // slot only now, from their final values; never carry an earlier personal
       // lane into a legacy trigger or a converted chat.
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
+      // Direct @Bot commands and Bot DMs must address the same session as ordinary input.
+      // Only unaddressed group commands need a sender-specific substitute lane.
       if (!substituteTrigger && isControlCommand && !messageListener
+          && chatType === 'group' && !explicitlyMentionedThisBot
           && substituteCfg?.personalSubstitute && sender?.sender_type === 'user') {
         // Slash commands are not substitute turns and deliberately have no
         // substituteTrigger. Select their process-isolation lane from the same
@@ -11571,6 +11603,13 @@ export function createLarkEventDispatcherRuntime(
       const finalPersonalSubstituteRuntimeRoutingAnchor = finalPersonalSubstituteSessionLane
         ? personalSubstituteSessionRoutingAnchor(routing.anchor, finalPersonalSubstituteSessionLane)
         : undefined;
+      const botReadOnly = resolveRoutingBotReadOnly(
+        larkAppId, senderOpenId, sender?.sender_type,
+        finalPersonalSubstituteSessionLane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+      );
+      const botReadOnlyRuntimeRoutingAnchor = botReadOnly
+        ? botReadOnlySessionRoutingAnchor(routing.anchor, botReadOnly.lane)
+        : undefined;
       const ctx: RoutingContext = {
         ...hostedRoutingTurnSource(),
         chatId: crossChatFollowUp?.sourceChatId ?? chatId,
@@ -11587,9 +11626,12 @@ export function createLarkEventDispatcherRuntime(
         ...(crossChatFollowUp?.runtimeRoutingAnchor
           ? { runtimeRoutingAnchor: crossChatFollowUp.runtimeRoutingAnchor }
           : {}),
-        ...(finalPersonalSubstituteRuntimeRoutingAnchor
-          ? { runtimeRoutingAnchor: finalPersonalSubstituteRuntimeRoutingAnchor }
-          : {}),
+        ...(botReadOnlyRuntimeRoutingAnchor
+          ? { runtimeRoutingAnchor: botReadOnlyRuntimeRoutingAnchor }
+          : finalPersonalSubstituteRuntimeRoutingAnchor
+            ? { runtimeRoutingAnchor: finalPersonalSubstituteRuntimeRoutingAnchor }
+            : {}),
+        ...(botReadOnly ? { botReadOnly, botReadOnlySender: { openId: senderOpenId, senderType: sender?.sender_type } } : {}),
         ...(finalPersonalSubstituteSessionLane
           ? { personalSubstituteSessionLane: finalPersonalSubstituteSessionLane }
           : {}),

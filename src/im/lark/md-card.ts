@@ -21,7 +21,7 @@
 
 import { normalizeReplyFooterExtra, renderReplyFooterTemplate, resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import type { GroupContextSharingStatus } from '../../services/group-context-settings-store.js';
-import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, normalizeReplyTraceUrl, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -469,7 +469,7 @@ export interface CardUsageSnapshot {
    *  this snapshot for the same reason as `modelFallback`: every live-card call
    *  site already forwards it. Absent ⇒ unsupported here, toggle not rendered. */
   idleAutoCompact?: { enabled: boolean; minutes: number };
-  /** 本机器人在本群的上下文共享状态，实时状态卡用；私聊不带。 */
+  /** 本机器人在本群的漏读提示/历史查阅状态，实时状态卡用；私聊不带，off 不渲染。 */
   contextSharing?: GroupContextSharingStatus;
   codexAppFollowUpMode?: { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean };
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
@@ -1267,9 +1267,11 @@ function brandSegmentHasConsoleEntry(brandSeg: string, consoleUrl: string): bool
   return false;
 }
 
-/** 本机器人在本群的上下文共享状态；没有状态（私聊、旧快照）时不显示。 */
+/** 本机器人在本群的漏读提示/历史查阅状态；off（群功能关闭）与无状态（私聊、旧快照）一样不渲染，
+ *  避免默认状态在每张卡上制造噪音。on/strict 才展示。 */
 export function contextSharingSegment(status: GroupContextSharingStatus | undefined, locale?: Locale): string | null {
-  return status ? t(`card.context_sharing.${status}`, undefined, locale) : null;
+  if (!status || status === 'off') return null;
+  return t(`card.context_sharing.${status}`, undefined, locale);
 }
 
 /** Build the one canonical footer shared by all Bot Session reply cards.
@@ -1293,6 +1295,10 @@ export function buildReplyCardFooter(opts: {
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
   const consoleText = rawBrandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(rawBrandSeg, consoleUrl)
     ? `[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`
+    : null;
+  const traceUrl = normalizeReplyTraceUrl(opts.presentation?.traceUrl);
+  const traceText = rawBrandSeg && policy.console && traceUrl
+    ? `[${t('card.reply_trace', undefined, opts.locale)}](${traceUrl})`
     : null;
   const usageParts = opts.usage && policy.usage
     ? cardUsageFooterParts(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
@@ -1341,6 +1347,7 @@ export function buildReplyCardFooter(opts: {
     const rendered = renderReplyFooterTemplate(policy.template, {
       brand: brandText,
       console: consoleText,
+      trace: traceText,
       model: runtimeSeg,
       usage: usageSeg,
       context: usageParts?.context,
@@ -1364,13 +1371,16 @@ export function buildReplyCardFooter(opts: {
     parts = [rendered, recipientSeg].filter((s): s is string => Boolean(s));
     const hasNonBrandContent = Boolean(
       usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || sharingSeg || extraSeg
-      || (rendered && rendered !== brandText && rendered !== [brandText, consoleText].filter(Boolean).join(' · ')),
+      || (rendered && rendered !== brandText
+        && rendered !== [brandText, consoleText].filter(Boolean).join(' · ')
+        && rendered !== [brandText, consoleText, traceText].filter(Boolean).join(' · ')),
     );
     signMarker = hasNonBrandContent;
   } else {
     parts = [];
     if (brandText) parts.push(brandText);
     if (consoleText) parts.push(consoleText);
+    if (traceText) parts.push(traceText);
     if (usageSeg) parts.push(usageSeg);
     if (runtimeSeg) parts.push(runtimeSeg);
     if (waitingText) parts.push(waitingText);
@@ -1572,6 +1582,109 @@ function buildTableFromTokens(tokens: Token[]): any | null {
 
 function sliceLines(lines: string[], map: [number, number]): string {
   return lines.slice(map[0], map[1]).join('\n');
+}
+
+/** Visual column of a line's leading whitespace, expanding tabs to the next
+ *  four-column tab stop (CommonMark indentation rules). */
+function leadingIndentColumns(line: string): number {
+  let column = 0;
+  for (const ch of line) {
+    if (ch === ' ') column++;
+    else if (ch === '\t') column = (Math.floor(column / 4) + 1) * 4;
+    else break;
+  }
+  return column;
+}
+
+/** Remove up to `columns` leading indentation columns from one line. Lines
+ *  whose own indent is shallower lose exactly their leading whitespace, so
+ *  outer list markers never swallow content characters. */
+function stripLeadingColumns(line: string, columns: number): string {
+  let column = 0;
+  let index = 0;
+  while (index < line.length && column < columns) {
+    const ch = line[index];
+    if (ch === ' ') {
+      column++;
+      index++;
+    } else if (ch === '\t') {
+      const next = (Math.floor(column / 4) + 1) * 4;
+      if (next > columns) {
+        // The target column lies inside this tab. Keep the residual columns
+        // as spaces instead of leaving the whole tab, which would undo the
+        // dedent for the rest of the line.
+        return ' '.repeat(next - columns) + line.slice(index + 1);
+      }
+      column = next;
+      index++;
+    } else {
+      break;
+    }
+  }
+  return line.slice(index);
+}
+
+/**
+ * Normalize a source fragment lifted out of a list container so its first
+ * non-blank line starts at column 0. Feishu's Markdown parser treats a fragment
+ * beginning at 4+ spaces as an indented code block; later sibling markers keep
+ * their relative indentation because every line is dedented by the same column
+ * count. Shallower lines (outer list markers) only lose their own indent.
+ */
+function dedentMarkdownFragment(text: string): string {
+  const lines = text.split('\n');
+  let columns = 0;
+  for (const line of lines) {
+    if (line.trim() !== '') {
+      columns = leadingIndentColumns(line);
+      break;
+    }
+  }
+  if (columns <= 0) return text;
+  return lines
+    .map(line => (line.trim() === '' ? line : stripLeadingColumns(line, columns)))
+    .join('\n');
+}
+
+const LIST_MARKER_PREFIX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+
+/** Return a list marker that shares a line with a block (for example a table).
+ *  The block token map only covers its own lines, so the marker must be
+ *  emitted separately to keep ordered-list numbering in the card. */
+function leadingListMarker(line: string): string | null {
+  const match = LIST_MARKER_PREFIX.exec(line);
+  if (!match) return null;
+  const marker = dedentMarkdownFragment(match[0]).trim();
+  return marker || null;
+}
+
+/** Remove a list marker prefix from the first line of a lifted quote. Quotes
+ *  that start on the same line as their list marker otherwise re-enter the
+ *  same list/quote node after dedenting and recurse without shrinking. */
+function stripListMarkerBeforeQuote(source: string): string {
+  const firstLineEnd = source.indexOf('\n');
+  const firstLine = firstLineEnd === -1 ? source : source.slice(0, firstLineEnd);
+  if (!LIST_MARKER_PREFIX.test(firstLine)) return source;
+  const quoteStart = firstLine.indexOf('>');
+  if (quoteStart < 0) return source;
+  const rest = firstLineEnd === -1 ? '' : source.slice(firstLineEnd + 1);
+  return firstLine.slice(quoteStart) + (rest ? `\n${rest}` : '');
+}
+
+/**
+ * Drop quote-marker-only separator lines at the edges of a fragment that was
+ * split out of a lifted blockquote. Without this, a blank `>` line sitting
+ * between a table/fence and the next prose becomes its own empty quote element.
+ * Internal separator lines are preserved to keep paragraphs apart.
+ */
+function trimQuoteBoundaryLines(text: string): string {
+  const lines = text.split('\n');
+  const isSeparator = (line: string): boolean => /^[ \t>]*\r?$/.test(line);
+  let start = 0;
+  let end = lines.length;
+  while (start < end && isSeparator(lines[start]!)) start++;
+  while (end > start && isSeparator(lines[end - 1]!)) end--;
+  return lines.slice(start, end).join('\n');
 }
 
 /** Find index of the matching close token at the same nesting depth. */
@@ -1871,9 +1984,20 @@ function limitCardTables(elements: any[]): void {
   }
 }
 
+interface BuildMarkdownElementsOptions {
+  /**
+   * This input is a blockquote lifted out of a list. Its own nested blocks
+   * (tables, further quotes) are unsupported by Feishu while nested inside the
+   * quote and must be split out as well. Top-level quotes are built without
+   * this flag so their established rendering stays byte-identical.
+   */
+  liftedQuote?: boolean;
+}
+
 function buildMarkdownElements(
   input: string,
   layoutBudget: CardLayoutBudget,
+  options: BuildMarkdownElementsOptions = {},
 ): any[] {
   if (!input) return [];
   input = unescapeFenceLines(input);
@@ -1980,26 +2104,101 @@ function buildMarkdownElements(
       continue;
     }
 
-    // Lark can omit fences nested inside lists/quotes. Lift those code blocks
-    // into standalone elements; keep the surrounding source (and numbering)
-    // in order instead of handing the unsupported container to its renderer.
+    // Lark can omit fences, tables and blockquotes nested inside lists (and
+    // fences nested inside quotes). Lift those unsupported blocks into
+    // standalone elements; keep the surrounding source (and numbering) in
+    // order instead of handing the unsupported container to its renderer.
     if (t.type.endsWith('_open') && t.map) {
+      const isListContainer = t.type === 'bullet_list_open' || t.type === 'ordered_list_open';
+      // A quote lifted out of a list is re-parsed below; tables/fences nested
+      // inside it share the unsupported-container fate. Nested quotes are only
+      // lifted from actual lists: re-entering a quote would keep its outer `>`
+      // marker and recurse on the same nested quote forever. Top-level quotes
+      // keep their original handling unless they were themselves lifted.
+      const liftNestedBlocks = isListContainer || options.liftedQuote === true;
+      const liftNestedQuotes = isListContainer;
       const end = findMatchingClose(tokens, i);
-      let startLine = t.map[0];
+      const containerStart = t.map[0];
+      let startLine = containerStart;
+      // Only fragments truncated by an extraction need indent normalization:
+      // the untouched list prefix starts at column 0 (or <=3 spaces) and must
+      // keep its exact source layout.
+      const pushSourceSlice = (from: number, to: number) => {
+        let piece = sliceLines(lines, [from, to]);
+        if (!piece) return;
+        const normalized = liftNestedBlocks && from > containerStart
+          ? dedentMarkdownFragment(piece)
+          : piece;
+        const cleaned = options.liftedQuote === true
+          ? trimQuoteBoundaryLines(normalized)
+          : normalized;
+        if (cleaned.trim()) buf.push(cleaned);
+      };
       for (let nested = i + 1; nested < end; nested++) {
         const code = tokens[nested];
         // A continuation paragraph has lost its opening list item/quote in
         // the previous element. Use the parsed text so its old indentation
-        // cannot turn prose into an accidental indented code block.
+        // cannot turn prose into an accidental indented code block. Inside a
+        // quote lifted out of a list the source already starts at column 0
+        // with `>` markers, so keep the source to preserve quote styling.
         if (startLine > t.map[0] && code.type === 'paragraph_open' && code.map
           && tokens[nested - 1].nesting !== 1) {
-          buf.push(sliceLines(lines, [startLine, code.map[0]]));
-          buf.push(tokens[nested + 1].content);
+          if (options.liftedQuote === true && !isListContainer) {
+            pushSourceSlice(startLine, code.map[1]);
+          } else {
+            pushSourceSlice(startLine, code.map[0]);
+            buf.push(tokens[nested + 1].content);
+          }
           startLine = code.map[1];
           continue;
         }
+        if (liftNestedQuotes && code.type === 'blockquote_open' && code.map) {
+          const quoteEnd = findMatchingClose(tokens, nested);
+          pushSourceSlice(startLine, code.map[0]);
+          const quoteFirstLine = lines[code.map[0]] ?? '';
+          const listMarker = leadingListMarker(quoteFirstLine);
+          if (listMarker) buf.push(listMarker);
+          flushBuf();
+          // Strip the list-item indent so the quote starts at column 0; the
+          // recursive build also lifts fences/tables nested in the quote.
+          const quoteSource = stripListMarkerBeforeQuote(
+            dedentMarkdownFragment(
+              sliceLines(lines, [code.map[0], code.map[1]]),
+            ),
+          );
+          if (quoteSource.trim()) {
+            elements.push(...buildMarkdownElements(quoteSource, layoutBudget, { liftedQuote: true }));
+          }
+          startLine = code.map[1];
+          nested = quoteEnd;
+          continue;
+        }
+        if (liftNestedBlocks && code.type === 'table_open' && code.map) {
+          const tableEnd = findMatchingClose(tokens, nested);
+          const tableElement = buildTableFromTokens(tokens.slice(nested, tableEnd + 1));
+          pushSourceSlice(startLine, code.map[0]);
+          if (tableElement) {
+            const tableFirstLine = lines[code.map[0]] ?? '';
+            const listMarker = leadingListMarker(tableFirstLine);
+            if (listMarker) buf.push(listMarker);
+            flushBuf();
+            elements.push(tableElement);
+          } else {
+            // Never drop table content when the token stream cannot yield a
+            // native widget: flush surrounding prose first, then emit the
+            // dedented source (including its list marker) as prose.
+            flushBuf();
+            const fallback = dedentMarkdownFragment(
+              sliceLines(lines, [code.map[0], code.map[1]]),
+            );
+            if (fallback.trim()) elements.push({ tag: 'markdown', content: fallback.trim() });
+          }
+          startLine = code.map[1];
+          nested = tableEnd;
+          continue;
+        }
         if ((code.type !== 'fence' && code.type !== 'code_block') || !code.map) continue;
-        buf.push(sliceLines(lines, [startLine, code.map[0]]));
+        pushSourceSlice(startLine, code.map[0]);
         flushBuf();
         const info = (code.info || '').trim();
         if (code.type === 'fence' && VEGA_LITE_FENCE_LANGS.has(info.split(/\s+/)[0]!.toLowerCase())) {
@@ -2013,7 +2212,7 @@ function buildMarkdownElements(
         }
         startLine = code.map[1];
       }
-      buf.push(sliceLines(lines, [startLine, t.map[1]]));
+      pushSourceSlice(startLine, t.map[1]);
       i = end + 1;
       continue;
     }

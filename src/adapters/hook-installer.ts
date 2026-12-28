@@ -4,7 +4,21 @@
  * 把 botmux 的 askUserQuestion hook 写入各 CLI 的配置文件。
  * 幂等：写前比对内容，相同则跳过；展开 ~ 路径；出错只 warn 不抛。
  */
-import { readFileSync, mkdirSync, existsSync, chmodSync, statSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { stewardBoardSyncHookOn, type StewardConfig } from '../core/decision-board/model.js';
@@ -57,25 +71,150 @@ function expandHome(p: string): string {
   return p.startsWith('~') ? join(homedir(), p.slice(1)) : p;
 }
 
-/** 读 JSON 文件，失败返回 null。 */
+/** 读 JSON 文件（剥离 UTF-8 BOM），失败返回 null。 */
 function readJsonFile<T>(filePath: string): T | null {
   try {
-    const raw = readFileSync(filePath, 'utf-8');
+    const raw = readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, '');
     return JSON.parse(raw) as T;
   } catch {
     return null;
   }
 }
 
-/** 幂等写文件：若内容与现有相同则跳过；自动创建目录。 */
-function writeIfChanged(filePath: string, content: string, mode?: number): boolean {
+type NoFollowReadResult =
+  | { kind: 'missing' }
+  | { kind: 'symlink' }
+  | { kind: 'file'; content: string };
+
+/**
+ * 不跟随目标符号链接读取文本文件：
+ * - 先 `lstatSync`（ENOENT -> missing，symlink -> symlink）；
+ * - POSIX 下用 `O_RDONLY | O_NOFOLLOW` 打开避免 lstat→open 竞态。
+ */
+function readFileNoFollowSync(filePath: string): NoFollowReadResult {
+  let st: ReturnType<typeof lstatSync>;
   try {
-    if (existsSync(filePath)) {
+    st = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' };
+    throw err;
+  }
+  if (st.isSymbolicLink()) return { kind: 'symlink' };
+  if (process.platform === 'win32') {
+    if (!st.isFile()) throw new Error(`目标不是普通文件：${filePath}`);
+    return { kind: 'file', content: readFileSync(filePath, 'utf-8') };
+  }
+  let fd: number;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { kind: 'missing' };
+    if (code === 'ELOOP' || code === 'EMLINK') return { kind: 'symlink' };
+    throw err;
+  }
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) throw new Error(`目标不是普通文件：${filePath}`);
+    return { kind: 'file', content: readFileSync(fd, 'utf-8') };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseJsonObjectOrWarn(raw: string, configPath: string): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    logger.warn(`[hook] ${configPath} 不是合法 JSON，拒绝写入以免覆盖用户配置`);
+    return null;
+  }
+  if (!isRecord(parsed)) {
+    logger.warn(`[hook] ${configPath} 根节点不是 JSON 对象，拒绝写入以免覆盖用户配置`);
+    return null;
+  }
+  return parsed;
+}
+
+interface WriteIfChangedOptions {
+  mode?: number;
+  followTargetSymlink?: boolean;
+}
+
+/** 幂等写文件：若内容与现有相同则跳过；自动创建目录。 */
+function writeIfChanged(
+  filePath: string,
+  content: string,
+  modeOrOptions?: number | WriteIfChangedOptions,
+): boolean {
+  const options: WriteIfChangedOptions = typeof modeOrOptions === 'number'
+    ? { mode: modeOrOptions }
+    : (modeOrOptions ?? {});
+  const { mode, followTargetSymlink = true } = options;
+  try {
+    if (followTargetSymlink === false) {
+      let existingSt: ReturnType<typeof lstatSync> | undefined;
+      try {
+        existingSt = lstatSync(filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      if (existingSt && !existingSt.isSymbolicLink()) {
+        if (process.platform === 'win32') {
+          if (existingSt.isFile()) {
+            const existing = readFileSync(filePath, 'utf-8');
+            if (existing === content) {
+              if (mode !== undefined) chmodSync(filePath, mode);
+              return false;
+            }
+          }
+        } else {
+          let fd: number | undefined;
+          try {
+            fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT' && code !== 'ELOOP' && code !== 'EMLINK') throw err;
+          }
+          if (fd !== undefined) {
+            try {
+              const fst = fstatSync(fd);
+              if (fst.isFile()) {
+                const existing = readFileSync(fd, 'utf-8');
+                if (existing === content) {
+                  // fchmod changes the shared inode; replace a hard-linked leaf
+                  // instead so another directory entry keeps its permissions.
+                  if (mode !== undefined && fst.nlink > 1) {
+                    // Fall through to the atomic replacement below.
+                  } else {
+                    if (mode !== undefined) fchmodSync(fd, mode);
+                    return false;
+                  }
+                }
+              }
+            } finally {
+              closeSync(fd);
+            }
+          }
+        }
+      }
+      mkdirSync(dirname(filePath), { recursive: true });
+      atomicWriteFileSync(filePath, content, {
+        ...(mode !== undefined ? { mode } : {}),
+        followTargetSymlink: false,
+      });
+      return true;
+    }
+
+    try {
       const existing = readFileSync(filePath, 'utf-8');
       if (existing === content) {
         if (mode !== undefined) chmodSync(filePath, mode);
         return false; // 内容相同，无需写入
       }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
     mkdirSync(dirname(filePath), { recursive: true });
     // 原子写：目标是 ~/.claude/settings.json 这类被 CLI 并发读写的热配置，
@@ -150,11 +289,15 @@ function botmuxHookSuffix(hookCommand: string): string {
  * 生产安装入口通常叫 `botmux`；本地 `bun run use:here --binary` 会指向
  * `dist-bin/botmux-<plat>-<arch>[-musl]`，因此也需精确覆盖这些构建产物名。
  */
-function isBotmuxExecutableBasename(basename: string): boolean {
+function isBotmuxScriptBasename(basename: string): boolean {
   return basename === 'cli.js'
     || basename === 'cli.ts'
     || basename === 'standalone-entry.js'
-    || basename === 'standalone-entry.ts'
+    || basename === 'standalone-entry.ts';
+}
+
+function isBotmuxExecutableBasename(basename: string): boolean {
+  return isBotmuxScriptBasename(basename)
     || basename === 'botmux'
     || basename === 'botmux.exe'
     || /^botmux-linux-(?:x64|arm64)(?:-musl)?$/.test(basename)
@@ -162,15 +305,306 @@ function isBotmuxExecutableBasename(basename: string): boolean {
     || /^botmux-windows-(?:x64|arm64)(?:\.exe)?$/.test(basename);
 }
 
-function isBotmuxHookCommand(command: string, suffix: string): boolean {
+function basenameOfCommandPath(target: string): string {
+  const slash = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
+  return target.slice(slash + 1);
+}
+
+/**
+ * 轻量确定性 POSIX shell 简单命令分词与控制符校验：
+ * - 支持单引号/双引号剥离与相邻引号拼接（如 `shellQuote` 产出的 `'it'\''s'`）；
+ * - 拒绝任何位置上的 `\0`，拒绝未加引号的 shell 控制符 `;`/`&`/`|`/`\``/`$(`/`<`/`>`/`\n`/`\r`，
+ *   以及双引号内未转义的命令替换（`\`` / `$(`）或换行；
+ * - 保留 Windows 路径中的普通反斜杠（如 `C:\repo\botmux-windows-x64.exe`）。
+ */
+function tokenizeSimpleShellCommand(input: string): string[] | null {
+  if (input.includes('\0')) return null;
+  const tokens: string[] = [];
+  let cur = '';
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\') {
+        if (i + 1 >= input.length) return null;
+        const next = input[i + 1]!;
+        if (next === '$' || next === '`' || next === '"' || next === '\\') {
+          cur += next;
+          i++;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '`' || (ch === '$' && input[i + 1] === '(') || ch === '\n' || ch === '\r') {
+        return null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (
+      ch === ';'
+      || ch === '&'
+      || ch === '|'
+      || ch === '`'
+      || ch === '<'
+      || ch === '>'
+      || ch === '\n'
+      || ch === '\r'
+      || (ch === '$' && input[i + 1] === '(')
+    ) {
+      return null;
+    }
+    if (ch === "'") {
+      quote = "'";
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      quote = '"';
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\') {
+      if (i + 1 >= input.length) return null;
+      const next = input[i + 1]!;
+      if (next === '\n' || next === '\r' || next === '\0') return null;
+      if (next === "'" || next === '"' || next === ' ' || next === '\t') {
+        cur += next;
+        hasToken = true;
+        i++;
+      } else {
+        cur += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null) return null;
+  if (hasToken) tokens.push(cur);
+  return tokens;
+}
+
+const SHELL_ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function isBotmuxExecPrefixTokens(tokens: readonly string[]): boolean {
+  let idx = 0;
+  while (idx < tokens.length && tokens[idx]!.startsWith(`${CODEX_HOOKS_FILE_ENV}=`)) {
+    idx++;
+  }
+  const execTokens = tokens.slice(idx);
+  if (execTokens.length === 0) return false;
+  if (SHELL_ENV_ASSIGNMENT_RE.test(execTokens[0]!)) return false;
+  const target = execTokens[execTokens.length - 1]!;
+  if (!target) return false;
+  const basename = basenameOfCommandPath(target);
+  if (!isBotmuxExecutableBasename(basename)) return false;
+  if (!isBotmuxScriptBasename(basename)) return execTokens.length === 1;
+  return true;
+}
+
+export function isBotmuxHookCommand(command: string, suffix: string): boolean {
+  if (!suffix || command.includes('\0')) return false;
   const trimmed = command.trimEnd();
   if (!trimmed.endsWith(suffix)) return false;
-  // 子命令之前紧邻的是调用目标（脚本/可执行名），去掉可能包裹它的尾部引号。
-  const target = trimmed.slice(0, trimmed.length - suffix.length).trimEnd().replace(/["']+$/, '');
-  if (!target) return false;
-  const slash = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
-  const basename = target.slice(slash + 1);
-  return isBotmuxExecutableBasename(basename);
+  const prefixEnd = trimmed.length - suffix.length;
+  if (prefixEnd <= 0) return false;
+  const sep = trimmed[prefixEnd - 1];
+  if (sep !== ' ' && sep !== '\t') return false;
+  const prefix = trimmed.slice(0, prefixEnd);
+  const tokens = tokenizeSimpleShellCommand(prefix);
+  if (!tokens || tokens.length === 0) return false;
+  return isBotmuxExecPrefixTokens(tokens);
+}
+
+const KNOWN_BOARD_SYNC_GUARD_TAIL_RE =
+  /^;[ \t]*fi(?:[ \t]*;[ \t]*cat[ \t]+>\/dev\/null[ \t]+2>&1[ \t]+\|\|[ \t]+:(?:[ \t]*;[ \t]*printf[ \t]+'\{\}\\n')?)?[ \t]*$/;
+
+interface GuardedBoardSyncParts {
+  condition: string;
+  execBody: string;
+}
+
+function validateGuardedCondition(condition: string): boolean {
+  if (!condition || condition.includes('\0')) return false;
+  const segments: string[] = [];
+  let segStart = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < condition.length; i++) {
+    const ch = condition[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\') {
+        if (i + 1 >= condition.length) return false;
+        if ('$`"\\'.includes(condition[i + 1]!)) i++;
+      } else if (ch === '"') {
+        quote = null;
+      } else if (ch === '`' || (ch === '$' && condition[i + 1] === '(') || ch === '\n' || ch === '\r') {
+        return false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      quote = "'";
+    } else if (ch === '"') {
+      quote = '"';
+    } else if (ch === '\\') {
+      if (i + 1 >= condition.length) return false;
+      const next = condition[i + 1]!;
+      if (next === '\n' || next === '\r' || next === '\0') return false;
+      if (next === "'" || next === '"' || next === ' ' || next === '\t') i++;
+    } else if (ch === '&') {
+      if (condition[i + 1] !== '&') return false;
+      segments.push(condition.slice(segStart, i));
+      i++;
+      segStart = i + 1;
+    } else if (
+      ch === ';'
+      || ch === '|'
+      || ch === '`'
+      || ch === '<'
+      || ch === '>'
+      || ch === '\n'
+      || ch === '\r'
+      || (ch === '$' && condition[i + 1] === '(')
+    ) {
+      return false;
+    }
+  }
+  if (quote !== null) return false;
+  segments.push(condition.slice(segStart));
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) return false;
+    const tokens = tokenizeSimpleShellCommand(seg);
+    if (!tokens || tokens.length < 3 || tokens[0] !== '[' || tokens[tokens.length - 1] !== ']') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseGuardedBoardSyncCommand(command: string): GuardedBoardSyncParts | null | undefined {
+  if (command.includes('\0') || /[\r\n]/.test(command)) return null;
+  const trimmed = command.trim();
+  const ifPrefix = /^if[ \t]+/.exec(trimmed);
+  if (!ifPrefix) return undefined;
+
+  const unquotedSemis: number[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\') {
+        if (i + 1 >= trimmed.length) return null;
+        if ('$`"\\'.includes(trimmed[i + 1]!)) i++;
+      } else if (ch === '"') {
+        quote = null;
+      } else if (ch === '`' || (ch === '$' && trimmed[i + 1] === '(')) {
+        return null;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      quote = "'";
+    } else if (ch === '"') {
+      quote = '"';
+    } else if (ch === '\\') {
+      if (i + 1 >= trimmed.length) return null;
+      const next = trimmed[i + 1]!;
+      if (next === "'" || next === '"' || next === ' ' || next === '\t') i++;
+    } else if (ch === ';') {
+      unquotedSemis.push(i);
+    }
+  }
+  if (quote !== null || unquotedSemis.length < 2) return null;
+
+  let condEnd = -1;
+  let execStart = -1;
+  for (const semiIdx of unquotedSemis) {
+    const match = /^;[ \t]*then[ \t]+exec(?:[ \t]+--)?[ \t]+/.exec(trimmed.slice(semiIdx));
+    if (match) {
+      condEnd = semiIdx;
+      execStart = semiIdx + match[0].length;
+      break;
+    }
+  }
+  if (condEnd === -1 || execStart === -1) return null;
+
+  // 先锚定已知尾守卫，回退取最后一个引号外 `; fi`。
+  let fiSemiIdx = -1;
+  for (const semiIdx of unquotedSemis) {
+    if (semiIdx <= execStart) continue;
+    if (KNOWN_BOARD_SYNC_GUARD_TAIL_RE.test(trimmed.slice(semiIdx))) {
+      fiSemiIdx = semiIdx;
+      break;
+    }
+  }
+  if (fiSemiIdx === -1) {
+    for (let i = unquotedSemis.length - 1; i >= 0; i--) {
+      const semiIdx = unquotedSemis[i]!;
+      if (semiIdx <= execStart) break;
+      if (/^;[ \t]*fi(?=$|[ \t;])/.test(trimmed.slice(semiIdx))) {
+        fiSemiIdx = semiIdx;
+        break;
+      }
+    }
+  }
+  if (fiSemiIdx === -1) return null;
+  if (!KNOWN_BOARD_SYNC_GUARD_TAIL_RE.test(trimmed.slice(fiSemiIdx))) return null;
+
+  const condition = trimmed.slice(ifPrefix[0].length, condEnd).trim();
+  const execBody = trimmed.slice(execStart, fiSemiIdx).trim();
+  if (!condition || !execBody) return null;
+  return { condition, execBody };
+}
+
+function isBotmuxBoardSyncSimpleCommand(candidate: string): boolean {
+  const tokens = tokenizeSimpleShellCommand(candidate);
+  if (!tokens || tokens.length < 3) return false;
+  if (tokens[tokens.length - 1] !== 'board-sync') return false;
+  let prefixEnd = -1;
+  if (tokens[tokens.length - 2] === 'hook') {
+    prefixEnd = tokens.length - 2;
+  } else if (
+    tokens.length >= 4
+    && tokens[tokens.length - 3] === 'hook'
+    && /^[a-z0-9-]+$/.test(tokens[tokens.length - 2]!)
+  ) {
+    prefixEnd = tokens.length - 3;
+  }
+  if (prefixEnd <= 0) return false;
+  return isBotmuxExecPrefixTokens(tokens.slice(0, prefixEnd));
 }
 
 /**
@@ -178,32 +612,31 @@ function isBotmuxHookCommand(command: string, suffix: string): boolean {
  * invocation forms (`if [ -n "${BOTMUX_LARK_APP_ID:-}" ] ...; then exec <botmux> hook <cliId> board-sync; fi; ...`).
  */
 export function isBotmuxBoardSyncHookCommand(command: string): boolean {
-  const guarded = /;\s*then\s+exec\s+([\s\S]+?);\s*fi\b/.exec(command);
-  const candidate = (guarded ? guarded[1]! : command).trimEnd();
-  const suffixMatch = /\s+hook(?:\s+[a-z0-9-]+)?\s+board-sync$/.exec(candidate);
-  if (!suffixMatch) return false;
-  const target = candidate.slice(0, suffixMatch.index).trimEnd().replace(/["']+$/, '');
-  if (!target) return false;
-  const slash = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
-  const basename = target.slice(slash + 1);
-  return isBotmuxExecutableBasename(basename);
+  const guarded = parseGuardedBoardSyncCommand(command);
+  if (guarded === null) return false;
+  if (guarded !== undefined) {
+    return validateGuardedCondition(guarded.condition) && isBotmuxBoardSyncSimpleCommand(guarded.execBody);
+  }
+  return isBotmuxBoardSyncSimpleCommand(command);
 }
 
-function stripBotmuxBoardSyncFromGroups(
+function removeBotmuxHookEntries(
   hooks: Record<string, ClaudeHookGroup[]>,
   eventName: string,
+  predicate: (entry: ClaudeHookEntry) => boolean,
+  groupMatches?: (group: ClaudeHookGroup) => boolean,
 ): boolean {
   const existing = hooks[eventName];
   if (!Array.isArray(existing)) return false;
   let removed = false;
   const retained: ClaudeHookGroup[] = [];
   for (const group of existing) {
-    if (!group || !Array.isArray(group.hooks)) {
+    if (!group || !Array.isArray(group.hooks) || (groupMatches && !groupMatches(group))) {
       retained.push(group);
       continue;
     }
     const kept = group.hooks.filter(entry =>
-      !(entry && entry.type === 'command' && typeof entry.command === 'string' && isBotmuxBoardSyncHookCommand(entry.command)));
+      !(entry && entry.type === 'command' && typeof entry.command === 'string' && predicate(entry)));
     if (kept.length !== group.hooks.length) {
       removed = true;
       if (kept.length > 0) retained.push({ ...group, hooks: kept });
@@ -215,6 +648,13 @@ function stripBotmuxBoardSyncFromGroups(
   if (retained.length === 0) delete hooks[eventName];
   else hooks[eventName] = retained;
   return true;
+}
+
+function stripBotmuxBoardSyncFromGroups(
+  hooks: Record<string, ClaudeHookGroup[]>,
+  eventName: string,
+): boolean {
+  return removeBotmuxHookEntries(hooks, eventName, entry => isBotmuxBoardSyncHookCommand(entry.command));
 }
 
 function hasBotmuxBoardSyncInGroups(hooks: Record<string, unknown> | undefined): boolean {
@@ -244,13 +684,16 @@ function hasBotmuxBoardSyncInGroups(hooks: Record<string, unknown> | undefined):
  * 且尾部是相同的 `hook <cliId>` 签名，即视为 botmux hook，无论它指向哪个安装路径、
  * 由 node 还是打包二进制执行。
  */
-function isBotmuxAskHookGroup(group: ClaudeHookGroup, hookCommand: string): boolean {
+function isBotmuxAskHookEntry(entry: unknown, hookCommand: string): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const candidate = entry as ClaudeHookEntry;
+  if (candidate.type !== 'command' || typeof candidate.command !== 'string') return false;
   const suffix = botmuxHookSuffix(hookCommand); // e.g. "hook claude-code"
-  return group.hooks.some(
-    (e) =>
-      e.type === 'command' &&
-      (e.command === hookCommand || isBotmuxHookCommand(e.command, suffix)),
-  );
+  return candidate.command === hookCommand || isBotmuxHookCommand(candidate.command, suffix);
+}
+
+function isBotmuxAskHookGroup(group: ClaudeHookGroup, hookCommand: string): boolean {
+  return Array.isArray(group?.hooks) && group.hooks.some((e) => isBotmuxAskHookEntry(e, hookCommand));
 }
 
 function removeBotmuxAskHookGroups(
@@ -258,13 +701,12 @@ function removeBotmuxAskHookGroups(
   eventName: string,
   hookCommand: string,
 ): void {
-  const existing = hooks[eventName] ?? [];
-  const filtered = existing.filter((g) => !isBotmuxAskHookGroup(g, hookCommand));
-  if (filtered.length === 0) {
-    delete hooks[eventName];
-  } else {
-    hooks[eventName] = filtered;
-  }
+  removeBotmuxHookEntries(
+    hooks,
+    eventName,
+    (entry) => isBotmuxAskHookEntry(entry, hookCommand),
+    (group) => isBotmuxAskHookGroup(group, hookCommand),
+  );
 }
 
 function isBotmuxTraexAskHookEntry(entry: unknown): boolean {
@@ -283,38 +725,60 @@ function isBotmuxTraexAskHookEntry(entry: unknown): boolean {
  */
 export function cleanupTraexAskHooks(configPaths: readonly string[]): void {
   for (const candidatePath of configPaths) {
-    const configPath = expandHome(candidatePath);
-    const settings = readJsonFile<ClaudeSettings>(configPath);
-    if (!settings || !isRecord(settings.hooks)) continue;
-    const hooks = settings.hooks as Record<string, ClaudeHookGroup[]>;
+    try {
+      const configPath = expandHome(candidatePath);
+      if (!existsSync(configPath)) continue;
+      withFileLockSync(configPath, () => {
+        let raw: string;
+        try {
+          raw = readFileSync(configPath, 'utf-8');
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+          throw err;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+        } catch {
+          return;
+        }
+        if (!isRecord(parsed) || !isRecord(parsed.hooks)) return;
+        const settings = parsed as ClaudeSettings;
+        const hooks = settings.hooks as Record<string, ClaudeHookGroup[]>;
 
-    let changed = false;
-    for (const eventName of ['PreToolUse', 'PermissionRequest']) {
-      const existing = hooks[eventName] ?? [];
-      if (!Array.isArray(existing)) continue;
-      const filtered: ClaudeHookGroup[] = [];
-      for (const group of existing) {
-        if (!group || !Array.isArray(group.hooks)) {
-          filtered.push(group);
-          continue;
+        let anyChanged = false;
+        for (const eventName of ['PreToolUse', 'PermissionRequest']) {
+          const existing = hooks[eventName];
+          if (!Array.isArray(existing)) continue;
+          let eventChanged = false;
+          const filtered: ClaudeHookGroup[] = [];
+          for (const group of existing) {
+            if (!group || !Array.isArray(group.hooks)) {
+              filtered.push(group);
+              continue;
+            }
+            const retainedEntries = group.hooks.filter((entry) => !isBotmuxTraexAskHookEntry(entry));
+            if (retainedEntries.length === group.hooks.length) {
+              filtered.push(group);
+            } else {
+              eventChanged = true;
+              if (retainedEntries.length > 0) filtered.push({ ...group, hooks: retainedEntries });
+            }
+          }
+          if (!eventChanged) continue;
+          anyChanged = true;
+          if (filtered.length === 0) delete hooks[eventName];
+          else hooks[eventName] = filtered;
         }
-        const retainedEntries = group.hooks.filter((entry) => !isBotmuxTraexAskHookEntry(entry));
-        if (retainedEntries.length === group.hooks.length) {
-          filtered.push(group);
-        } else {
-          changed = true;
-          if (retainedEntries.length > 0) filtered.push({ ...group, hooks: retainedEntries });
-        }
-      }
-      if (!changed) continue;
-      if (filtered.length === 0) delete hooks[eventName];
-      else hooks[eventName] = filtered;
+        if (!anyChanged) return;
+
+        const content = JSON.stringify(settings, null, 2) + '\n';
+        writeIfChanged(configPath, content);
+        logger.info(`[hook] Removed legacy TRAE ask hook → ${configPath}`);
+      });
+    } catch (err) {
+      logger.warn(`[hook] Failed to clean up legacy TRAE ask hook (${candidatePath}): ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (!changed) continue;
-
-    const content = JSON.stringify(settings, null, 2) + '\n';
-    writeIfChanged(configPath, content);
-    logger.info(`[hook] Removed legacy TRAE ask hook → ${configPath}`);
   }
 }
 
@@ -334,10 +798,7 @@ function isBotmuxReadyHookGroup(group: ClaudeHookGroup): boolean {
 }
 
 function removeBotmuxReadyHookGroups(hooks: Record<string, ClaudeHookGroup[]>, eventName: string): void {
-  const existing = hooks[eventName] ?? [];
-  const filtered = existing.filter((g) => !isBotmuxReadyHookGroup(g));
-  if (filtered.length === 0) delete hooks[eventName];
-  else hooks[eventName] = filtered;
+  removeBotmuxHookEntries(hooks, eventName, (entry) => isBotmuxHookCommand(entry.command, 'session-ready'));
 }
 
 /**
@@ -356,23 +817,10 @@ function isBotmuxPromptHookGroup(group: ClaudeHookGroup): boolean {
 }
 
 function removeBotmuxPromptHookGroups(hooks: Record<string, ClaudeHookGroup[]>, eventName: string): void {
-  const existing = hooks[eventName] ?? [];
-  const retainedGroups: ClaudeHookGroup[] = [];
-  for (const group of existing) {
-    if (!Array.isArray(group?.hooks)) {
-      retainedGroups.push(group);
-      continue;
-    }
-    // Filter at ENTRY level: a user may keep their own command (including the
-    // Codex notifier) in the same matcher group as Botmux. Only an emptied
-    // group is removed; matcher and unrelated group fields survive verbatim.
-    const retainedEntries = group.hooks.filter(entry =>
-      !(entry?.type === 'command' && typeof entry.command === 'string'
-        && isBotmuxHookCommand(entry.command, 'user-prompt-hook')));
-    if (retainedEntries.length > 0) retainedGroups.push({ ...group, hooks: retainedEntries });
-  }
-  if (retainedGroups.length === 0) delete hooks[eventName];
-  else hooks[eventName] = retainedGroups;
+  // Filter at ENTRY level: a user may keep their own command (including the
+  // Codex notifier) in the same matcher group as Botmux. Only an emptied
+  // group is removed; matcher and unrelated group fields survive verbatim.
+  removeBotmuxHookEntries(hooks, eventName, (entry) => isBotmuxHookCommand(entry.command, 'user-prompt-hook'));
 }
 
 /** 判断某 hook group 是否是 botmux StopFailure hook（用于幂等替换），同上结构化识别。 */
@@ -387,10 +835,12 @@ function isBotmuxStopFailureHookGroup(group: ClaudeHookGroup): boolean {
 }
 
 function removeBotmuxStopFailureHookGroups(hooks: Record<string, ClaudeHookGroup[]>, eventName: string): void {
-  const existing = hooks[eventName] ?? [];
-  const filtered = existing.filter((g) => !isBotmuxStopFailureHookGroup(g));
-  if (filtered.length === 0) delete hooks[eventName];
-  else hooks[eventName] = filtered;
+  removeBotmuxHookEntries(
+    hooks,
+    eventName,
+    (entry) => isBotmuxHookCommand(entry.command, '__claude-stop-failure-v1'),
+    isBotmuxStopFailureHookGroup,
+  );
 }
 
 /**
@@ -566,85 +1016,159 @@ function installClaudeSettings(
   boardSyncCommand?: string,
   reconcileBoardSync = false,
 ): void {
-  const settings: ClaudeSettings = readJsonFile<ClaudeSettings>(configPath) ?? {};
-  let inheritedEnvState: { path: string; content: string } | undefined;
-  if (inheritClaudeEnvFrom) {
-    const source = readJsonFile<ClaudeSettings>(expandHome(inheritClaudeEnvFrom));
-    // A malformed/unreadable shared file is treated as a transient failure: do
-    // not erase the last known-good inherited env. A valid file with no `env`,
-    // however, is an authoritative deletion and must remove previously copied
-    // keys from the per-bot settings.
-    if (source) {
-      const inheritedStatePath = `${configPath}.botmux-inherited-env.json`;
-      const previousState = readJsonFile<InheritedClaudeEnvState>(inheritedStatePath);
-      const previousInheritedKeys = previousState?.version === 1 && Array.isArray(previousState.keys)
-        ? previousState.keys.filter((key): key is string => typeof key === 'string')
-        : [];
-      const localEnv = isRecord(settings.env) ? { ...settings.env } : {};
-      for (const key of previousInheritedKeys) delete localEnv[key];
-
-      const sharedEnv = isRecord(source.env) ? { ...source.env } : {};
-      for (const key of inheritClaudeEnvExclude) delete sharedEnv[key];
-      const mergedEnv = { ...localEnv, ...sharedEnv };
-      for (const key of inheritClaudeEnvExclude) delete mergedEnv[key];
-      if (Object.keys(mergedEnv).length > 0) settings.env = mergedEnv;
-      else delete settings.env;
-
-      // Track exactly which keys came from the shared file so a later cold
-      // spawn can propagate deletions without discarding per-bot-only entries.
-      inheritedEnvState = {
-        path: inheritedStatePath,
-        content: `${JSON.stringify({ version: 1, keys: Object.keys(sharedEnv).sort() }, null, 2)}\n`,
-      };
+  const isolated = Boolean(inheritClaudeEnvFrom);
+  const settingsDir = dirname(configPath);
+  mkdirSync(settingsDir, { recursive: true, ...(isolated ? { mode: 0o700 } : {}) });
+  // mkdir mode is ignored for an existing directory; the worker pre-creates it.
+  const settingsDirStat = lstatSync(settingsDir);
+  if (isolated && settingsDirStat.isDirectory() && !settingsDirStat.isSymbolicLink()) {
+    chmodSync(settingsDir, 0o700);
+  }
+  withFileLockSync(configPath, () => {
+    let settings: ClaudeSettings = {};
+    if (isolated) {
+      const readRes = readFileNoFollowSync(configPath);
+      if (readRes.kind === 'symlink') {
+        logger.warn(`[hook] 隔离配置 ${configPath} 为符号链接，拒绝读取目标并将原子替换`);
+      } else if (readRes.kind === 'file') {
+        const parsed = parseJsonObjectOrWarn(readRes.content, configPath);
+        if (!parsed) return;
+        settings = parsed as ClaudeSettings;
+      }
+    } else {
+      let raw: string | undefined;
+      try {
+        raw = readFileSync(configPath, 'utf-8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      if (raw !== undefined) {
+        const parsed = parseJsonObjectOrWarn(raw, configPath);
+        if (!parsed) return;
+        settings = parsed as ClaudeSettings;
+      }
     }
-  }
-  const existingHooks = settings.hooks ?? {};
 
-  // Remove only Botmux's own entries; third-party groups in the same event stay
-  // intact for ordinary sessions. Process-only substitute settings start from
-  // buildAuditedClaudeHooks instead, so no third-party command is carried over.
-  removeBotmuxAskHookGroups(existingHooks, 'PermissionRequest', hookCommand);
-  removeBotmuxAskHookGroups(existingHooks, 'PreToolUse', hookCommand);
-  if (sessionStartCommand) removeBotmuxReadyHookGroups(existingHooks, 'SessionStart');
-  if (preCompactCommand) {
-    removeBotmuxReadyHookGroups(existingHooks, 'PreCompact');
-    existingHooks['PreCompact'] = (existingHooks['PreCompact'] ?? []).filter(group =>
-      !group.hooks?.some(entry => entry.type === 'command'
-        && typeof entry.command === 'string'
-        && isBotmuxHookCommand(entry.command, '__claude-compaction-v1')));
-  }
-  if (userPromptSubmitCommand) removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
-  if (stopFailureCommand) removeBotmuxStopFailureHookGroups(existingHooks, 'StopFailure');
+    if (settings.hooks !== undefined && !isRecord(settings.hooks)) {
+      logger.warn(`[hook] ${configPath} 的 hooks 字段不是对象，拒绝写入以免覆盖用户配置`);
+      return;
+    }
 
-  const audited = buildAuditedClaudeHooks(
-    hookCommand, sessionStartCommand, userPromptSubmitCommand, stopFailureCommand, preCompactCommand,
-  );
-  for (const [event, groups] of Object.entries(audited)) {
-    existingHooks[event] = [...(existingHooks[event] ?? []), ...groups];
-  }
+    const existingHooks: Record<string, ClaudeHookGroup[]> = isRecord(settings.hooks)
+      ? { ...(settings.hooks as Record<string, ClaudeHookGroup[]>) }
+      : {};
 
-  // Steward board-sync hooks (PostToolUse/Bash + Stop): reconciled only when requested
-  // (startup with bot config or explicit sync), preserving unrelated user hooks.
-  if (reconcileBoardSync || boardSyncCommand) {
-    reconcileBoardSyncGroups(existingHooks, boardSyncCommand);
-  }
+    const managedEvents: string[] = ['PermissionRequest', 'PreToolUse'];
+    if (sessionStartCommand) managedEvents.push('SessionStart');
+    if (preCompactCommand) managedEvents.push('PreCompact');
+    if (userPromptSubmitCommand) managedEvents.push('UserPromptSubmit');
+    if (stopFailureCommand) managedEvents.push('StopFailure');
+    if (boardSyncCommand) managedEvents.push('PostToolUse', 'Stop');
+    for (const eventName of managedEvents) {
+      if (existingHooks[eventName] !== undefined && !Array.isArray(existingHooks[eventName])) {
+        logger.warn(`[hook] ${configPath} 的 hooks.${eventName} 不是数组，拒绝写入以免覆盖用户配置`);
+        return;
+      }
+    }
 
-  settings.hooks = existingHooks;
-  const content = JSON.stringify(settings, null, 2) + '\n';
-  // An inherited env can contain provider credentials. Keep the per-bot copy
-  // owner-only even if the pre-existing hook-only file was created as 0644.
-  const changed = writeIfChanged(configPath, content, inheritClaudeEnvFrom ? 0o600 : undefined);
-  if (inheritedEnvState) {
-    // Publish the ownership record only after the corresponding settings write
-    // succeeds, so a failed settings update cannot claim per-bot keys as shared.
-    writeIfChanged(inheritedEnvState.path, inheritedEnvState.content, 0o600);
-  }
-  invalidatePromptHookPreflightCache(configPath);
-  if (changed) {
-    logger.info(`[hook] 已写入 Claude hook → ${configPath}`);
-  } else {
-    logger.info(`[hook] Claude hook 已是最新，跳过写入 → ${configPath}`);
-  }
+    let inheritedEnvState: { path: string; content: string } | undefined;
+    if (inheritClaudeEnvFrom) {
+      const source = readJsonFile<unknown>(expandHome(inheritClaudeEnvFrom));
+      // A malformed/unreadable shared file is treated as a transient failure: do
+      // not erase the last known-good inherited env. A valid file with no `env`,
+      // however, is an authoritative deletion and must remove previously copied
+      // keys from the per-bot settings.
+      if (isRecord(source)) {
+        const inheritedStatePath = `${configPath}.botmux-inherited-env.json`;
+        let previousState: InheritedClaudeEnvState | null = null;
+        const stateRead = readFileNoFollowSync(inheritedStatePath);
+        if (stateRead.kind === 'symlink') {
+          // The ownership record is needed to propagate deleted shared keys.
+          // Abort before mutating settings or replacing this link: writing a new
+          // record here would lose the previous key set and leave stale env.
+          logger.warn(`[hook] ${inheritedStatePath} 为符号链接，中止本次 Claude env/hook 写入`);
+          return;
+        } else if (stateRead.kind === 'file') {
+          try {
+            const parsedState = JSON.parse(stateRead.content.replace(/^\uFEFF/, '')) as unknown;
+            if (isRecord(parsedState)) previousState = parsedState as unknown as InheritedClaudeEnvState;
+          } catch {
+            previousState = null;
+          }
+        }
+        const previousInheritedKeys = previousState?.version === 1 && Array.isArray(previousState.keys)
+          ? previousState.keys.filter((key): key is string => typeof key === 'string')
+          : [];
+        const localEnv = isRecord(settings.env) ? { ...settings.env } : {};
+        for (const key of previousInheritedKeys) delete localEnv[key];
+
+        const sharedEnv = isRecord(source.env) ? { ...source.env } : {};
+        for (const key of inheritClaudeEnvExclude) delete sharedEnv[key];
+        const mergedEnv = { ...localEnv, ...sharedEnv };
+        for (const key of inheritClaudeEnvExclude) delete mergedEnv[key];
+        if (Object.keys(mergedEnv).length > 0) settings.env = mergedEnv;
+        else delete settings.env;
+
+        // Track exactly which keys came from the shared file so a later cold
+        // spawn can propagate deletions without discarding per-bot-only entries.
+        inheritedEnvState = {
+          path: inheritedStatePath,
+          content: `${JSON.stringify({ version: 1, keys: Object.keys(sharedEnv).sort() }, null, 2)}\n`,
+        };
+      }
+    }
+
+    // Remove only Botmux's own entries; third-party groups in the same event stay
+    // intact for ordinary sessions. Process-only substitute settings start from
+    // buildAuditedClaudeHooks instead, so no third-party command is carried over.
+    removeBotmuxAskHookGroups(existingHooks, 'PermissionRequest', hookCommand);
+    removeBotmuxAskHookGroups(existingHooks, 'PreToolUse', hookCommand);
+    if (sessionStartCommand) removeBotmuxReadyHookGroups(existingHooks, 'SessionStart');
+    if (preCompactCommand) {
+      removeBotmuxReadyHookGroups(existingHooks, 'PreCompact');
+      removeBotmuxHookEntries(existingHooks, 'PreCompact', (entry) =>
+        entry.command === preCompactCommand || isBotmuxHookCommand(entry.command, '__claude-compaction-v1'));
+    }
+    if (userPromptSubmitCommand) removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
+    if (stopFailureCommand) removeBotmuxStopFailureHookGroups(existingHooks, 'StopFailure');
+
+    const audited = buildAuditedClaudeHooks(
+      hookCommand, sessionStartCommand, userPromptSubmitCommand, stopFailureCommand, preCompactCommand,
+    );
+    for (const [event, groups] of Object.entries(audited)) {
+      existingHooks[event] = [...(existingHooks[event] ?? []), ...groups];
+    }
+
+    // Steward board-sync hooks (PostToolUse/Bash + Stop): reconciled only when requested
+    // (startup with bot config or explicit sync), preserving unrelated user hooks.
+    if (reconcileBoardSync || boardSyncCommand) {
+      reconcileBoardSyncGroups(existingHooks, boardSyncCommand);
+    }
+
+    settings.hooks = existingHooks;
+    const content = JSON.stringify(settings, null, 2) + '\n';
+    // An inherited env can contain provider credentials. Keep the per-bot copy
+    // owner-only even if the pre-existing hook-only file was created as 0644.
+    const changed = writeIfChanged(
+      configPath,
+      content,
+      isolated ? { mode: 0o600, followTargetSymlink: false } : undefined,
+    );
+    if (inheritedEnvState) {
+      // Publish the ownership record only after the corresponding settings write
+      // succeeds, so a failed settings update cannot claim per-bot keys as shared.
+      writeIfChanged(inheritedEnvState.path, inheritedEnvState.content, {
+        mode: 0o600,
+        followTargetSymlink: false,
+      });
+    }
+    invalidatePromptHookPreflightCache(configPath);
+    if (changed) {
+      logger.info(`[hook] 已写入 Claude hook → ${configPath}`);
+    } else {
+      logger.info(`[hook] Claude hook 已是最新，跳过写入 → ${configPath}`);
+    }
+  });
 }
 
 // ─── Codex hooks.json 格式 ─────────────────────────────────────────────────────
@@ -654,7 +1178,10 @@ function installClaudeSettings(
  *  from. A Windows shell has no such prefix. */
 export const CODEX_HOOKS_FILE_ENV = 'BOTMUX_CODEX_HOOKS_FILE';
 
-function codexHookCommand(configPath: string, command: string): string {
+export function codexHookCommand(configPath: string, command: string): string {
+  if (configPath.includes('\0') || command.includes('\0')) {
+    throw new Error('Hook command contains NUL byte');
+  }
   return process.platform === 'win32' ? command : `${CODEX_HOOKS_FILE_ENV}=${shellQuote(configPath)} ${command}`;
 }
 
@@ -665,34 +1192,43 @@ function codexHookCommand(configPath: string, command: string): string {
  * back (0.177.4+: it fires inside the compacting turn, before the next request). */
 function installCodexHooks(configPath: string, userPromptSubmitCommand?: string): void {
   if (!userPromptSubmitCommand) return;
-  let settings: ClaudeSettings = {};
-  if (existsSync(configPath)) {
-    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
-    if (!isRecord(parsed)) throw new Error('hooks_config_invalid_root');
-    settings = parsed as ClaudeSettings;
-  }
-  if (settings.hooks !== undefined && !isRecord(settings.hooks)) {
-    throw new Error('hooks_config_invalid_hooks');
-  }
-  const existingHooks = (settings.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
-  const events = [['UserPromptSubmit', '*'], ['SessionStart', 'compact']] as const;
-  for (const [eventName] of events) {
-    if (existingHooks[eventName] !== undefined && !Array.isArray(existingHooks[eventName])) {
-      throw new Error(`hooks_config_invalid_${eventName.toLowerCase()}`);
-    }
-  }
   const command = codexHookCommand(configPath, userPromptSubmitCommand);
-  for (const [eventName, matcher] of events) {
-    removeBotmuxPromptHookGroups(existingHooks, eventName);
-    existingHooks[eventName] = [
-      ...(existingHooks[eventName] ?? []),
-      { matcher, hooks: [{ type: 'command', command, timeout: 10 }] },
-    ];
-  }
-  settings.hooks = existingHooks;
-  const changed = writeIfChanged(configPath, JSON.stringify(settings, null, 2) + '\n', 0o600);
-  invalidatePromptHookPreflightCache(configPath);
-  logger.info(`[hook] ${changed ? '已写入' : '已是最新，跳过写入'} Codex UserPromptSubmit / SessionStart hook → ${configPath}`);
+  mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 });
+  withFileLockSync(configPath, () => {
+    let settings: ClaudeSettings = {};
+    let raw: string | undefined;
+    try {
+      raw = readFileSync(configPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    if (raw !== undefined) {
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown;
+      if (!isRecord(parsed)) throw new Error('hooks_config_invalid_root');
+      settings = parsed as ClaudeSettings;
+    }
+    if (settings.hooks !== undefined && !isRecord(settings.hooks)) {
+      throw new Error('hooks_config_invalid_hooks');
+    }
+    const existingHooks = (settings.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
+    const events = [['UserPromptSubmit', '*'], ['SessionStart', 'compact']] as const;
+    for (const [eventName] of events) {
+      if (existingHooks[eventName] !== undefined && !Array.isArray(existingHooks[eventName])) {
+        throw new Error(`hooks_config_invalid_${eventName.toLowerCase()}`);
+      }
+    }
+    for (const [eventName, matcher] of events) {
+      removeBotmuxPromptHookGroups(existingHooks, eventName);
+      existingHooks[eventName] = [
+        ...(existingHooks[eventName] ?? []),
+        { matcher, hooks: [{ type: 'command', command, timeout: 10 }] },
+      ];
+    }
+    settings.hooks = existingHooks;
+    const changed = writeIfChanged(configPath, JSON.stringify(settings, null, 2) + '\n', 0o600);
+    invalidatePromptHookPreflightCache(configPath);
+    logger.info(`[hook] ${changed ? '已写入' : '已是最新，跳过写入'} Codex UserPromptSubmit / SessionStart hook → ${configPath}`);
+  });
 }
 
 // ─── OpenCode plugin 格式 ─────────────────────────────────────────────────────
@@ -933,7 +1469,7 @@ export const BotmuxAsk = async ({ client, serverUrl }) => {
  */
 function installOpenCodePlugin(configPath: string, parts: { cmd: string; args: string[] }): void {
   const content = buildOpenCodePlugin(parts);
-  const changed = writeIfChanged(configPath, content);
+  const changed = writeIfChanged(configPath, content, { followTargetSymlink: false });
   if (changed) {
     logger.info(`[hook] 已写入 OpenCode 插件 → ${configPath}`);
   } else {
@@ -1097,7 +1633,7 @@ export default {
  */
 function installOpenCode2Plugin(configPath: string, parts: { cmd: string; args: string[] }): void {
   const content = buildOpenCode2Plugin(parts);
-  const changed = writeIfChanged(configPath, content);
+  const changed = writeIfChanged(configPath, content, { followTargetSymlink: false });
   if (changed) {
     logger.info(`[hook] 已写入 OpenCode 2.0 插件 → ${configPath}`);
   } else {
@@ -1136,7 +1672,7 @@ function installGrokHooks(configPath: string, sessionStartCommand: string | unde
     },
   };
   const content = JSON.stringify(doc, null, 2) + '\n';
-  const changed = writeIfChanged(configPath, content);
+  const changed = writeIfChanged(configPath, content, { followTargetSymlink: false });
   if (changed) {
     logger.info(`[hook] 已写入 Grok SessionStart ready hook → ${configPath}`);
   } else {
@@ -1192,64 +1728,78 @@ function isOurZcodeEntry(entry: ZcodeHookEntry): boolean {
 }
 
 function installZcodeHooks(configPath: string, parts: { cmd: string; args: string[] }): void {
-  // A corrupt config must never be rewritten from scratch: `readJsonFile`
-  // returns null for both "missing" and "unparseable", and spreading that null
-  // would silently drop the user's mcp/providers and every other top-level key.
-  let existing: Record<string, any> = {};
-  if (existsSync(configPath)) {
-    const parsed = readJsonFile<Record<string, any>>(configPath);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      logger.warn(`[hook] ${configPath} 不是合法 JSON 对象，拒绝写入以免覆盖用户配置；请先修复该文件`);
-      return;
+  mkdirSync(dirname(configPath), { recursive: true });
+  withFileLockSync(configPath, () => {
+    // A corrupt config must never be rewritten from scratch: `readJsonFile`
+    // returns null for both "missing" and "unparseable", and spreading that null
+    // would silently drop the user's mcp/providers and every other top-level key.
+    let existing: Record<string, any> = {};
+    let raw: string | undefined;
+    try {
+      raw = readFileSync(configPath, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    existing = parsed;
-  }
-  const hooks = (existing.hooks && typeof existing.hooks === 'object' && !Array.isArray(existing.hooks))
-    ? { ...existing.hooks }
-    : {};
-  const events = (hooks.events && typeof hooks.events === 'object' && !Array.isArray(hooks.events))
-    ? { ...hooks.events }
-    : {};
-
-  const entry: ZcodeHookEntry = {
-    type: 'process',
-    command: parts.cmd,
-    args: [...parts.args],
-    timeoutMs: ZCODE_HOOK_TIMEOUT_MS,
-  };
-
-  for (const event of ZCODE_HOOK_EVENTS) {
-    const groups: ZcodeHookGroup[] = Array.isArray(events[event]) ? [...events[event]] : [];
-    // Drop our own previous registrations for this event, keep every foreign one.
-    const cleaned: ZcodeHookGroup[] = [];
-    for (const group of groups) {
-      if (!group || typeof group !== 'object') continue;
-      const inner = Array.isArray(group.hooks) ? group.hooks : [];
-      const foreign = inner.filter(h => !isOurZcodeEntry(h));
-      if (foreign.length === 0 && inner.some(h => isOurZcodeEntry(h))) continue;
-      cleaned.push({ ...group, hooks: foreign });
+    if (raw !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      } catch {
+        parsed = undefined;
+      }
+      if (!isRecord(parsed)) {
+        logger.warn(`[hook] ${configPath} 不是合法 JSON 对象，拒绝写入以免覆盖用户配置；请先修复该文件`);
+        return;
+      }
+      existing = parsed;
     }
-    cleaned.push({ hooks: [entry] });
-    events[event] = cleaned;
-  }
+    const hooks = (existing.hooks && typeof existing.hooks === 'object' && !Array.isArray(existing.hooks))
+      ? { ...existing.hooks }
+      : {};
+    const events = (hooks.events && typeof hooks.events === 'object' && !Array.isArray(hooks.events))
+      ? { ...hooks.events }
+      : {};
 
-  hooks.events = events;
-  // Never turn hooks ON behind the user's back: an explicit `enabled: false` is
-  // their decision and also covers their own unrelated hooks. Ours are
-  // registered anyway, so enabling later starts working with no second install.
-  if (hooks.enabled === false) {
-    logger.warn(`[hook] ${configPath} 的 hooks.enabled 显式为 false，保留该设置；ZCode 生命周期 hook 已注册但不会触发`);
-  } else {
-    hooks.enabled = true;
-  }
+    const entry: ZcodeHookEntry = {
+      type: 'process',
+      command: parts.cmd,
+      args: [...parts.args],
+      timeoutMs: ZCODE_HOOK_TIMEOUT_MS,
+    };
 
-  const content = JSON.stringify({ ...existing, hooks }, null, 2) + '\n';
-  const changed = writeIfChanged(configPath, content);
-  if (changed) {
-    logger.info(`[hook] 已写入 ZCode 生命周期 hook（${ZCODE_HOOK_EVENTS.join('/')}）→ ${configPath}`);
-  } else {
-    logger.info(`[hook] ZCode 生命周期 hook 已是最新，跳过写入 → ${configPath}`);
-  }
+    for (const event of ZCODE_HOOK_EVENTS) {
+      const groups: ZcodeHookGroup[] = Array.isArray(events[event]) ? [...events[event]] : [];
+      // Drop our own previous registrations for this event, keep every foreign one.
+      const cleaned: ZcodeHookGroup[] = [];
+      for (const group of groups) {
+        if (!group || typeof group !== 'object') continue;
+        const inner = Array.isArray(group.hooks) ? group.hooks : [];
+        const foreign = inner.filter(h => !isOurZcodeEntry(h));
+        if (foreign.length === 0 && inner.some(h => isOurZcodeEntry(h))) continue;
+        cleaned.push({ ...group, hooks: foreign });
+      }
+      cleaned.push({ hooks: [entry] });
+      events[event] = cleaned;
+    }
+
+    hooks.events = events;
+    // Never turn hooks ON behind the user's back: an explicit `enabled: false` is
+    // their decision and also covers their own unrelated hooks. Ours are
+    // registered anyway, so enabling later starts working with no second install.
+    if (hooks.enabled === false) {
+      logger.warn(`[hook] ${configPath} 的 hooks.enabled 显式为 false，保留该设置；ZCode 生命周期 hook 已注册但不会触发`);
+    } else {
+      hooks.enabled = true;
+    }
+
+    const content = JSON.stringify({ ...existing, hooks }, null, 2) + '\n';
+    const changed = writeIfChanged(configPath, content);
+    if (changed) {
+      logger.info(`[hook] 已写入 ZCode 生命周期 hook（${ZCODE_HOOK_EVENTS.join('/')}）→ ${configPath}`);
+    } else {
+      logger.info(`[hook] ZCode 生命周期 hook 已是最新，跳过写入 → ${configPath}`);
+    }
+  });
 }
 
 // ─── Antigravity hooks.json 格式 ──────────────────────────────────────────────
@@ -1299,9 +1849,14 @@ const ANTIGRAVITY_HOOK_TIMEOUT_S = 90_000;
  *  an uninstall) the command drains stdin and prints nothing — no decision,
  *  agy opens its own picker — instead of failing every ask_question. */
 export function antigravityHookCommand(parts: { cmd: string; args: string[] }, boardSync = false): string {
+  if (parts.cmd.includes('\0') || parts.args.some(arg => arg.includes('\0'))) {
+    throw new Error('Hook command contains NUL byte');
+  }
   const checks = [...(boardSync ? ['[ -n "${BOTMUX_LARK_APP_ID:-}" ]'] : []), `[ -x ${shellQuote(parts.cmd)} ]`,
     ...parts.args.filter(arg => arg.startsWith('/')).map(arg => `[ -f ${shellQuote(arg)} ]`)];
   const run = [parts.cmd, ...parts.args].map(arg => /^[A-Za-z0-9_-]+$/.test(arg) ? arg : shellQuote(arg)).join(' ');
+  // Do not emit `exec --`: dash's exec builtin treats `--` as a literal command
+  // name. Production callers always pass an absolute resolved executable path.
   const fallback = boardSync ? `; printf '{}\\n'` : '';
   return `if ${checks.join(' && ')}; then exec ${run}; fi; cat >/dev/null 2>&1 || :${fallback}`;
 }
@@ -1334,9 +1889,15 @@ function writeAntigravityHooks(configPath: string, parts: { cmd: string; args: s
   // Never rebuild a file agy (or the user) owns from scratch: an unparseable
   // one would lose every other named hook.
   let existing: Record<string, unknown> = {};
-  if (existsSync(configPath)) {
+  let raw: string | undefined;
+  try {
+    raw = readFileSync(configPath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (raw !== undefined) {
     let parsed: unknown;
-    try { parsed = JSON.parse(readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '')); } catch { parsed = undefined; }
+    try { parsed = JSON.parse(raw.replace(/^\uFEFF/, '')); } catch { parsed = undefined; }
     if (!isRecord(parsed)) {
       logger.warn(`[hook] ${configPath} 不是合法 JSON 对象，拒绝写入以免覆盖用户配置；Antigravity 提问不会转飞书卡片`);
       return;
@@ -1412,11 +1973,57 @@ function reconcileBoardSyncGroups(hooks: Record<string, ClaudeHookGroup[]>, comm
 /** Claude, Codex and Grok use the same grouped PostToolUse/Stop event format. */
 function syncGroupedBoardSyncHooks(configPath: string, cliId: string, enabled: boolean): void {
   const expanded = expandHome(configPath);
-  if (!enabled && !existsSync(expanded)) return;
   const codex = cliId === 'codex' || cliId === 'codex-app';
+  const grok = cliId === 'grok';
+  if (!enabled) {
+    if (grok) {
+      try {
+        lstatSync(expanded);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+        throw err;
+      }
+    } else if (!existsSync(expanded)) {
+      return;
+    }
+  }
   mkdirSync(dirname(expanded), { recursive: true, ...(codex ? { mode: 0o700 } : {}) });
   withFileLockSync(expanded, () => {
-    const root = existsSync(expanded) ? readJsonFile<unknown>(expanded) : {};
+    let root: unknown = {};
+    if (grok) {
+      const readRes = readFileNoFollowSync(expanded);
+      if (readRes.kind === 'symlink') {
+        if (!enabled) {
+          // Remove only the botmux-owned link. unlink on a symlink never
+          // touches the target, so a user dotfiles/redirect target stays intact
+          // while Grok can no longer follow a stale managed hook through it.
+          unlinkSync(expanded);
+          logger.info(`[hook] Removed Grok board-sync hook symlink → ${expanded}`);
+          return;
+        }
+        logger.warn(`[hook] ${expanded} 为符号链接，拒绝读取目标并将原子替换`);
+      } else if (readRes.kind === 'file') {
+        try {
+          root = JSON.parse(readRes.content.replace(/^\uFEFF/, ''));
+        } catch {
+          root = null;
+        }
+      }
+    } else {
+      let raw: string | undefined;
+      try {
+        raw = readFileSync(expanded, 'utf-8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      if (raw !== undefined) {
+        try {
+          root = JSON.parse(raw.replace(/^\uFEFF/, ''));
+        } catch {
+          root = null;
+        }
+      }
+    }
     if (!isRecord(root) || (root.hooks !== undefined && !isRecord(root.hooks))) {
       logger.warn(`[hook] ${expanded} 格式异常，跳过 ${cliId} board-sync hook 同步`);
       return;
@@ -1426,12 +2033,16 @@ function syncGroupedBoardSyncHooks(configPath: string, cliId: string, enabled: b
     if (codex || Object.keys(hooks).length) root.hooks = hooks;
     else delete root.hooks;
     // Grok 的专用文件也可能有用户自定义项。只有确实移除了托管命令且文件已空，才可删除。
-    if (cliId === 'grok' && !enabled && !Object.keys(root).length) {
+    if (grok && !enabled && !Object.keys(root).length) {
       rmSync(expanded, { force: true });
       return;
     }
     const content = JSON.stringify(root, null, 2) + '\n';
-    if (writeIfChanged(expanded, content, codex ? 0o600 : undefined)) {
+    const writeOpts: WriteIfChangedOptions = {
+      ...(codex ? { mode: 0o600 } : {}),
+      ...(grok ? { followTargetSymlink: false } : {}),
+    };
+    if (writeIfChanged(expanded, content, writeOpts)) {
       logger.info(`[hook] 已同步 ${cliId} board-sync hooks → ${expanded}`);
     }
   });
@@ -1461,8 +2072,19 @@ export function syncCursorBoardSyncHooksAtPath(configPath: string, enabled: bool
   mkdirSync(dirname(expanded), { recursive: true });
   withFileLockSync(expanded, () => {
     let config: Record<string, unknown> = { version: 1 };
-    if (existsSync(expanded)) {
-      const parsed = readJsonFile<unknown>(expanded);
+    let raw: string | undefined;
+    try {
+      raw = readFileSync(expanded, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    if (raw !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      } catch {
+        parsed = null;
+      }
       if (!isRecord(parsed) || (parsed.version !== undefined && parsed.version !== 1)) {
         logger.warn(`[hook] ${expanded} 不是合法的 Cursor hooks.json (version=1)，跳过 board-sync hook 同步`);
         return;

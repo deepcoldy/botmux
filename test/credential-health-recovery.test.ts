@@ -251,6 +251,17 @@ describe('tool login notices', () => {
     expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login')).toBeTruthy();
     expect(f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'expiring')).toBeUndefined();
   });
+  it('knows an earlier login from a working one or from notices recorded by older versions', () => {
+    const f = fixture(); const had = (user: string) => f.store.hadToolLogin('app', user, 'lark-cli');
+    f.store.claimToolNotice('app', 'ou_told', 'lark-cli', 'needs-login');
+    f.store.claimToolNotice('app', 'ou_expiring', 'lark-cli', 'expiring');
+    f.store.resolveToolLogin('app', 'ou_login', 'lark-cli');
+    expect(['ou_new', 'ou_told', 'ou_expiring', 'ou_login'].map(had)).toEqual([false, false, true, true]);
+    expect(f.store.hadToolLogin('app', 'ou_login', 'bytedcli')).toBe(false);
+    f.store.forgetToolLogins('app', 'ou_login');
+    f.store.forgetToolLogins('app', 'ou_expiring');
+    expect(['ou_expiring', 'ou_login'].map(had)).toEqual([false, false]);
+  });
   it('does not stay silent after the clock moves back', () => {
     const f = fixture();
     f.store.claimToolNotice('app', 'ou_a', 'lark-cli', 'needs-login');

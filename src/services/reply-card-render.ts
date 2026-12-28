@@ -14,6 +14,8 @@ export interface ReplyCardPresentation {
   contextSharing?: GroupContextSharingStatus;
   /** Host-selected, credential-free console entry, frozen for delivery retries. */
   consoleUrl?: string;
+  /** Host-selected, credential-free Data Insights trajectory deep link for this session. */
+  traceUrl?: string;
   /** Sanitized per-reply custom footer text (`botmux send --footer-extra`). */
   footerExtra?: string;
   timing?: ReplyCardTiming;
@@ -255,8 +257,9 @@ const AFTER_CONTEXT_USAGE = [
   new RegExp(`^\\*\\*(?:[^*\\\\ ]|\\\\.)+\\*\\*(?:\\\\[\\p{P}]|[\\p{P}]){0,8}?(?:\\u00a0(?:(?:Standard|Max) · )?${EFFORT}| \\(${EFFORT}\\))`, 'iu'),
 ];
 
-// 写法见 i18n 的 card.context_sharing.*。
-const CONTEXT_SHARING_RE = /^(?:上下文共享：(?:开（严格）|开|关)|Context sharing: (?:on \(strict\)|on|off))/;
+// 写法见 i18n 的 card.context_sharing.*。新文案是「漏读提示：…」/「Missed-msg hint: …」；
+// 历史已发卡片仍是「上下文共享：…」/「Context sharing: …」，两种都必须识别，旧页脚解析不能退化。
+const CONTEXT_SHARING_RE = /^(?:漏读提示：(?:开（禁查历史）|开|关)|上下文共享：(?:开（严格）|开|关)|Missed-msg hint: (?:on \(no history\)|on|off)|Context sharing: (?:on \(strict\)|on|off))/;
 
 /** 签名标记丢失时的兜底识别：整行必须能按生成顺序逐段认出来——会话段（精简在最前，标准在计时之后）、
  *  短 ID 后面的用量和模型、等待、执行、收件人，且至少有会话段或计时。各段用生成端同一套写法校验；
@@ -295,6 +298,27 @@ export function normalizeReplyConsoleUrl(value: unknown): string | undefined {
   } catch { return undefined; }
 }
 
+const CREDENTIAL_HASH_PARAMS = new Set(['t', 'token', 'auth', 'secret', 'key', 'password', 'access_token', 'api_key']);
+
+/** A trajectory deep link points to the credential-free SSO `#/insights` view. */
+export function normalizeReplyTraceUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || /[\s()[\]<>"'`\\]/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search) return undefined;
+    if (url.pathname !== '/') return undefined;
+    if (url.hash !== '#/insights' && !url.hash.startsWith('#/insights?')) return undefined;
+    const qIdx = url.hash.indexOf('?');
+    if (qIdx >= 0) {
+      const hashParams = new URLSearchParams(url.hash.slice(qIdx + 1));
+      for (const k of hashParams.keys()) {
+        if (CREDENTIAL_HASH_PARAMS.has(k.toLowerCase())) return undefined;
+      }
+    }
+    return url.href;
+  } catch { return undefined; }
+}
+
 export function normalizeReplyCardPresentation(value: unknown): ReplyCardPresentation {
   const raw = value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
@@ -307,10 +331,12 @@ export function normalizeReplyCardPresentation(value: unknown): ReplyCardPresent
   }
   if (out.executionDurationMs !== undefined && timing.executionInProgress === true) out.executionInProgress = true;
   const consoleUrl = normalizeReplyConsoleUrl(raw.consoleUrl);
+  const traceUrl = normalizeReplyTraceUrl(raw.traceUrl);
   const footerExtra = normalizeReplyFooterExtra(raw.footerExtra);
   const contextSharing = (['on', 'strict', 'off'] as const).find(status => status === raw.contextSharing);
   return { ...replyFooterPresentation(normalizeReplyFooter(raw.footerPreferences), raw.shortSessionId, raw.sessionName),
     ...(consoleUrl ? { consoleUrl } : {}),
+    ...(traceUrl ? { traceUrl } : {}),
     ...(footerExtra ? { footerExtra } : {}),
     ...(contextSharing ? { contextSharing } : {}),
     ...(Object.keys(out).length ? { timing: out } : {}) };

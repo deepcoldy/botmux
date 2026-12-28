@@ -157,10 +157,13 @@ function callback(input: Pick<InteractiveTaskBoardInput, 'appId' | 'ui'>, kind: 
 }
 
 function button(input: Pick<InteractiveTaskBoardInput, 'appId' | 'ui'>, label: string, kind: string, extra: Record<string, unknown> = {}, options: {
-  primary?: boolean; danger?: boolean; confirm?: { title: string; text: string }; form?: boolean; small?: boolean;
+  primary?: boolean; danger?: boolean; confirm?: { title: string; text: string }; form?: boolean; small?: boolean; name?: string;
 } = {}): El {
   return {
     tag: 'button',
+    // Feishu error 200530: every interactive component inside a `form`
+    // container needs a non-empty, card-unique `name`; form controls pass one.
+    ...(options.name ? { name: options.name } : {}),
     type: options.danger ? 'danger' : options.primary ? 'primary' : 'default',
     ...(options.small !== false ? { size: 'small' } : {}),
     ...(options.form ? { form_action_type: 'submit' } : {}),
@@ -293,7 +296,7 @@ function searchElements(input: InteractiveTaskBoardInput): El[] {
         tag: 'input', name: TASK_BOARD_QUERY_FIELD, input_type: 'text', width: 'fill', required: false,
         max_length: TASK_BOARD_QUERY_MAX_CHARS, default_value: input.ui.query,
         placeholder: plain(en ? 'Title, summary, stage or #ID' : '搜索标题、摘要、阶段或 #编号'),
-      }, button(input, en ? 'Apply filter' : '应用筛选', 'search', {}, { primary: true, form: true })],
+      }, button(input, en ? 'Apply filter' : '应用筛选', 'search', {}, { primary: true, form: true, name: 'board_task_search_submit' })],
     });
   }
   if (input.ui.query) {
@@ -468,7 +471,7 @@ function detailForm(input: InteractiveTaskBoardInput, detail: InteractiveTaskBoa
       : (en ? 'Instructions for the steward' : '写给管家的补充指示')),
   });
   fields.push(actionRow([
-    button(input, en ? 'Submit now' : '立即提交', 'submit_item', common, { primary: true, form: true, confirm: {
+    button(input, en ? 'Submit now' : '立即提交', 'submit_item', common, { primary: true, form: true, name: `board_task_item_submit_${item.seq}`, confirm: {
       title: en ? 'Submit this decision?' : '确认立即提交',
       text: en ? `Create a single-item batch for #${item.seq} and deliver it after this acknowledgement.`
         : `将为 #${item.seq} 建一个单事项批次，并在卡片应答后交给管家。`,
@@ -494,14 +497,14 @@ function closeForm(input: InteractiveTaskBoardInput, detail: InteractiveTaskBoar
       rows: 2, max_length: TASK_BOARD_CLOSE_REASON_MAX_CHARS,
       placeholder: plain(en ? 'Reason (optional)' : '关闭原因（可选）'),
     }, actionRow([
-      button(input, en ? 'Close only this item' : '仅关闭此项', 'close', { ...common, closeChildren: false }, { danger: true, form: true, confirm: {
+      button(input, en ? 'Close only this item' : '仅关闭此项', 'close', { ...common, closeChildren: false }, { danger: true, form: true, name: `board_task_close_only_${item.seq}`, confirm: {
         title: en ? 'Close this item?' : '确认关闭此项', text: en ? `#${item.seq} will no longer move forward.` : `关闭后 #${item.seq} 不再推进。`,
       } }),
-      ...(openChildren ? [button(input, en ? `Close with ${openChildren} subtasks` : `连带关闭 ${openChildren} 个子任务`, 'close', { ...common, closeChildren: true, ...(detail.closeTree ? { closeTree: detail.closeTree } : {}) }, { danger: true, form: true, confirm: {
+      ...(openChildren ? [button(input, en ? `Close with ${openChildren} subtasks` : `连带关闭 ${openChildren} 个子任务`, 'close', { ...common, closeChildren: true, ...(detail.closeTree ? { closeTree: detail.closeTree } : {}) }, { danger: true, form: true, name: `board_task_close_cascade_${item.seq}`, confirm: {
         title: en ? 'Close item and subtasks?' : '确认连带关闭子任务',
         text: en ? `Close #${item.seq} and its unfinished subtasks.` : `将关闭 #${item.seq} 及其未完成子任务。`,
       } })] : []),
-      button(input, en ? 'Cancel' : '取消', 'close_toggle', { seq: item.seq }),
+      button(input, en ? 'Cancel' : '取消', 'close_toggle', { seq: item.seq }, { form: true, name: `board_task_close_cancel_${item.seq}` }),
     ])],
   }];
 }
