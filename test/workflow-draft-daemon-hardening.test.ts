@@ -162,6 +162,54 @@ describe('daemon lifecycle: installWorkflowDraftService & single-flight sweep', 
     expect(service.sweepIdleClarify).toHaveBeenCalledTimes(2);
   });
 
+  it('cancels a wedged sweep and fences its late finally from the next round token', async () => {
+    vi.useFakeTimers();
+    const firstSweep = deferred<string[]>();
+    const secondSweep = deferred<string[]>();
+    const signals: AbortSignal[] = [];
+    let calls = 0;
+    const service = {
+      recoverInterrupted: vi.fn(),
+      // Deliberately ignore AbortSignal: the scheduler must still fence a late
+      // finally even when a dependency fails to honour cooperative cancellation.
+      sweepIdleClarify: vi.fn((signal?: AbortSignal) => {
+        signals.push(signal!);
+        calls += 1;
+        if (calls === 1) return firstSweep.promise;
+        if (calls === 2) return secondSweep.promise;
+        return Promise.resolve([]);
+      }),
+    } as unknown as WorkflowDraftService;
+
+    installWorkflowDraftService(service);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(calls).toBe(1);
+
+    // Three sweep intervals elapse: intermediate ticks still do not re-enter,
+    // then the bounded round is aborted instead of wedging every future tick.
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(mocks.loggerWarn).toHaveBeenCalledWith(expect.stringContaining('idle sweep timed out'));
+
+    // The next regular tick starts a distinct round while round 1 is still pending.
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(calls).toBe(2);
+    expect(signals[1]!.aborted).toBe(false);
+
+    // Round 1 finally arrives now. It must not release round 2's token.
+    firstSweep.resolve([]);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(calls).toBe(2);
+
+    resetWorkflowDraftServiceForTests();
+    expect(signals[1]!.aborted).toBe(true);
+    secondSweep.resolve([]);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
   it('keeps workflowDraftService undefined (fail-closed) when recoverInterrupted throws', () => {
     const previous = {
       recoverInterrupted: vi.fn(),
@@ -184,9 +232,13 @@ describe('daemon lifecycle: installWorkflowDraftService & single-flight sweep', 
   it('logs idle sweep failures and isolates sweep generations across reinstalls', async () => {
     vi.useFakeTimers();
     const oldSweep = deferred<string[]>();
+    let oldSignal: AbortSignal | undefined;
     const oldService = {
       recoverInterrupted: vi.fn(),
-      sweepIdleClarify: vi.fn(() => oldSweep.promise),
+      sweepIdleClarify: vi.fn((signal?: AbortSignal) => {
+        oldSignal = signal;
+        return oldSweep.promise;
+      }),
     } as unknown as WorkflowDraftService;
 
     installWorkflowDraftService(oldService);
@@ -200,6 +252,7 @@ describe('daemon lifecycle: installWorkflowDraftService & single-flight sweep', 
       sweepIdleClarify: vi.fn(() => newSweep.promise),
     } as unknown as WorkflowDraftService;
     installWorkflowDraftService(newService);
+    expect(oldSignal!.aborted).toBe(true);
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(newService.sweepIdleClarify).toHaveBeenCalledTimes(1);

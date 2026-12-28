@@ -353,6 +353,40 @@ export class WorkflowDraftError extends Error {
 const err = (code: WorkflowDraftErrorCode, message: string, details?: Record<string, unknown>) =>
   new WorkflowDraftError(code, message, details);
 
+class DraftSweepCancelledError extends Error {
+  constructor() {
+    super('workflow draft idle sweep aborted');
+    this.name = 'DraftSweepCancelledError';
+  }
+}
+
+function throwIfDraftSweepCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new DraftSweepCancelledError();
+}
+
+/**
+ * Stop a sweep's control flow at an external wait when its round is cancelled.
+ * The underlying close/suspend may still finish (those operations are
+ * idempotent), but this round then has no continuation that can publish its
+ * late result. Every catch on the sweep path rethrows the cancellation.
+ */
+async function awaitDraftSweepStep<T>(signal: AbortSignal | undefined, start: () => T | Promise<T>): Promise<T> {
+  throwIfDraftSweepCancelled(signal);
+  if (!signal) return await start();
+  let onAbort!: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new DraftSweepCancelledError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([Promise.resolve(start()), cancelled]);
+    throwIfDraftSweepCancelled(signal);
+    return result;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 // ─── Collaborators ────────────────────────────────────────────────────────
 
 export type DraftClarifyResult =
@@ -890,7 +924,8 @@ export class WorkflowDraftService {
    *  (a slow send must not be overtaken by a second tab). */
   private readonly inflight = new Set<string>();
   /** Clarify sessions being suspended right now (outside the lock). */
-  private readonly suspending = new Set<string>();
+  /** sessionId -> owning sweep round; stale cleanup may not release a successor. */
+  private readonly suspending = new Map<string, symbol>();
   /** Clarify sessions whose close failed; the sweep retries them. */
   private readonly orphans = new Map<string, { sessionId: string; headlessId?: string }>();
   /** Sessions this process closed successfully (most recent, bounded). */
@@ -1509,15 +1544,21 @@ export class WorkflowDraftService {
 
   /** Close a clarify session; on failure remember it (in memory, and on the
    *  draft when it still exists) so the sweep retries. */
-  private async closeOrRemember(runId: string | undefined, session: { sessionId?: string; headlessId?: string }): Promise<boolean> {
+  private async closeOrRemember(
+    runId: string | undefined,
+    session: { sessionId?: string; headlessId?: string },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (!session.sessionId) return true;
     const entry = { sessionId: session.sessionId, ...(session.headlessId ? { headlessId: session.headlessId } : {}) };
     try {
-      await this.deps.clarifier.close(entry);
+      await awaitDraftSweepStep(signal, () => this.deps.clarifier.close(entry));
+      throwIfDraftSweepCancelled(signal);
       this.orphans.delete(entry.sessionId);
       this.rememberClosed(entry.sessionId);
       return true;
     } catch (error) {
+      throwIfDraftSweepCancelled(signal);
       // Closed already by a concurrent close of the same session (two tabs
       // preparing one handoff): not an orphan — recording it would make the
       // draft look unclosed after the other close marked it ready.
@@ -3245,15 +3286,21 @@ export class WorkflowDraftService {
    * written to the marked draft's orphanSessions and the dir stays — the
    * marked dir is what lets the sweep / the next boot find and retry it.
    */
-  private async finishDelete(runId: string, runDir: string, sessions: Array<{ sessionId: string; headlessId?: string }>): Promise<boolean> {
+  private async finishDelete(
+    runId: string,
+    runDir: string,
+    sessions: Array<{ sessionId: string; headlessId?: string }>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     let allClosed = true;
     for (const session of sessions) {
-      if (!(await this.closeOrRemember(runId, session))) allClosed = false;
+      if (!(await this.closeOrRemember(runId, session, signal))) allClosed = false;
     }
     if (!allClosed) {
       this.log(`[workflow-draft] delete of ${runId} waits for its clarify sessions to close`);
       return false;
     }
+    throwIfDraftSweepCancelled(signal);
     if (!existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) rmSync(runDir, { recursive: true, force: true, maxRetries: 3 });
     for (const session of sessions) this.orphans.delete(session.sessionId);
     this.log(`[workflow-draft] deleted ${runId}`);
@@ -5031,8 +5078,31 @@ export class WorkflowDraftService {
    * its next message. Also retries failed session closes and finishes
    * interrupted deletes. Returns the drafts suspended.
    */
-  async sweepIdleClarify(): Promise<string[]> {
+  async sweepIdleClarify(signal?: AbortSignal): Promise<string[]> {
+    throwIfDraftSweepCancelled(signal);
+    const roundToken = Symbol('workflow-draft-sweep-reservations');
     const due: Array<{ runId: string; sessionId: string }> = [];
+    try {
+      // `await` is load-bearing: the finally owns reservations until the whole
+      // round, including orphan closes and interrupted deletes, has finished.
+      return await this.runIdleSweepRound(signal, roundToken, due);
+    } finally {
+      // Reservations are taken during the scan, before the first await. Any
+      // cancellation or later failure must release every unvisited entry too.
+      // Token ownership prevents this late cleanup from releasing a successor's.
+      for (const entry of due) this.releaseIdleSweepReservation(entry.sessionId, roundToken);
+    }
+  }
+
+  private releaseIdleSweepReservation(sessionId: string, roundToken: symbol): void {
+    if (this.suspending.get(sessionId) === roundToken) this.suspending.delete(sessionId);
+  }
+
+  private async runIdleSweepRound(
+    signal: AbortSignal | undefined,
+    roundToken: symbol,
+    due: Array<{ runId: string; sessionId: string }>,
+  ): Promise<string[]> {
     for (const { runId, runDir } of listWorkflowDraftDirs(this.deps.baseDir)) {
       try {
         withWorkflowDraftLock(runDir, runId, () => {
@@ -5053,17 +5123,23 @@ export class WorkflowDraftService {
           if (this.suspending.has(clarify.sessionId)) return;
           if (clarify.suspendRefusedAt && clarify.suspendRefusedAt >= clarify.lastMessageAt) return;
           if (this.now().getTime() - Date.parse(clarify.lastMessageAt) < DRAFT_CLARIFY_IDLE_MS) return;
-          this.suspending.add(clarify.sessionId);
+          this.suspending.set(clarify.sessionId, roundToken);
           due.push({ runId, sessionId: clarify.sessionId });
         });
       } catch { /* next sweep */ }
     }
-    await this.retryOrphanCloses();
+    await this.retryOrphanCloses(signal);
+    throwIfDraftSweepCancelled(signal);
     const suspended: string[] = [];
     for (const entry of due) {
       let ok = false;
       try {
-        try { ok = await this.deps.clarifier.suspend(entry.sessionId); } catch { ok = false; }
+        try {
+          ok = await awaitDraftSweepStep(signal, () => this.deps.clarifier.suspend(entry.sessionId));
+        } catch {
+          ok = false;
+        }
+        throwIfDraftSweepCancelled(signal);
         this.mutate(entry.runId, undefined, { allowAbandoned: true }, ({ draft }) => {
           if (draft.clarify.sessionId !== entry.sessionId || draft.clarify.state !== 'active' || draft.clarify.pending || draft.launch) {
             return { changed: false, result: undefined };
@@ -5079,24 +5155,36 @@ export class WorkflowDraftService {
         });
         if (ok) suspended.push(entry.runId);
         else this.log(`[workflow-draft] clarify session ${entry.sessionId} of ${entry.runId} could not release its process; not retried until its next message`);
-      } catch { /* recorded next sweep */ } finally {
-        this.suspending.delete(entry.sessionId);
+      } catch {
+        throwIfDraftSweepCancelled(signal);
+        /* recorded next sweep */
+      } finally {
+        this.releaseIdleSweepReservation(entry.sessionId, roundToken);
       }
     }
     for (const entry of this.interruptedDeletes()) {
-      try { await this.finishDelete(entry.runId, entry.runDir, entry.sessions); } catch { /* next sweep */ }
+      try {
+        await this.finishDelete(entry.runId, entry.runDir, entry.sessions, signal);
+      } catch {
+        throwIfDraftSweepCancelled(signal);
+        /* next sweep */
+      }
     }
+    throwIfDraftSweepCancelled(signal);
     return suspended;
   }
 
   /** Retry clarify-session closes that failed (abandon / delete / replace). */
-  private async retryOrphanCloses(): Promise<void> {
+  private async retryOrphanCloses(signal?: AbortSignal): Promise<void> {
     for (const entry of [...this.orphans.values()]) {
+      throwIfDraftSweepCancelled(signal);
       try {
-        await this.deps.clarifier.close(entry);
+        await awaitDraftSweepStep(signal, () => this.deps.clarifier.close(entry));
       } catch {
+        throwIfDraftSweepCancelled(signal);
         continue;
       }
+      throwIfDraftSweepCancelled(signal);
       this.orphans.delete(entry.sessionId);
       for (const { runId, runDir } of listWorkflowDraftDirs(this.deps.baseDir)) {
         const draft = readWorkflowDraft(runDir);

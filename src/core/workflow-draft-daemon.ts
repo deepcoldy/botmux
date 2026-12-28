@@ -109,6 +109,10 @@ const MAX_CLARIFY_REQUEST_ID_LEN = 256;
 
 /** How often the daemon closes idle clarify processes (§4.2). */
 const IDLE_SWEEP_MS = 5 * 60_000;
+/** Preserve single-flight for slow sweeps, but never let one wedged cleanup
+ * disable all future housekeeping. The service aborts its outstanding wait and
+ * must not publish a late result after this budget. */
+const IDLE_SWEEP_TIMEOUT_MS = 3 * IDLE_SWEEP_MS;
 
 type Handler = (req: IncomingMessage, res: ServerResponse, params: Record<string, string>) => Promise<void> | void;
 
@@ -792,7 +796,33 @@ export function createProductionDraftClarifier(deps: ProductionDraftClarifierDep
 let installed: WorkflowDraftService | undefined;
 let sweepTimer: ReturnType<typeof setInterval> | undefined;
 let installGeneration = 0;
-let sweepInFlight = false;
+
+interface IdleSweepRound {
+  /** Identity of this exact round; a late finally must not release its successor. */
+  token: symbol;
+  controller: AbortController;
+  timeout?: ReturnType<typeof setTimeout>;
+}
+let activeSweep: IdleSweepRound | undefined;
+
+function finishIdleSweep(round: IdleSweepRound): void {
+  if (round.timeout !== undefined) {
+    clearTimeout(round.timeout);
+    round.timeout = undefined;
+  }
+  if (activeSweep?.token === round.token) activeSweep = undefined;
+}
+
+function cancelIdleSweep(): void {
+  const round = activeSweep;
+  if (!round) return;
+  activeSweep = undefined;
+  if (round.timeout !== undefined) {
+    clearTimeout(round.timeout);
+    round.timeout = undefined;
+  }
+  round.controller.abort();
+}
 
 /** The daemon's draft service (one per daemon process). */
 export function workflowDraftService(): WorkflowDraftService | undefined {
@@ -807,29 +837,45 @@ export function workflowDraftService(): WorkflowDraftService | undefined {
 export function installWorkflowDraftService(service: WorkflowDraftService, opts: { sweep?: boolean } = {}): void {
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = undefined;
+  cancelIdleSweep();
   installed = undefined;
   const gen = ++installGeneration;
-  sweepInFlight = false;
   service.recoverInterrupted();
   installed = service;
   if (opts.sweep !== false) {
     sweepTimer = setInterval(() => {
-      if (gen !== installGeneration || sweepInFlight) return;
-      sweepInFlight = true;
+      if (gen !== installGeneration || activeSweep) return;
+      const round: IdleSweepRound = { token: Symbol('workflow-draft-idle-sweep'), controller: new AbortController() };
+      activeSweep = round;
       let sweepPromise: Promise<unknown>;
       try {
-        sweepPromise = Promise.resolve(service.sweepIdleClarify());
+        sweepPromise = Promise.resolve(service.sweepIdleClarify(round.controller.signal));
       } catch (err) {
-        if (gen === installGeneration) sweepInFlight = false;
+        finishIdleSweep(round);
         logger.warn(`[workflow-draft] idle sweep failed: ${err instanceof Error ? err.message : String(err)}`);
         return;
       }
+      round.timeout = setTimeout(() => {
+        if (gen !== installGeneration || activeSweep?.token !== round.token) return;
+        // Retire this round before the next tick. Production sweeps observe the
+        // signal at every external wait and discard late results. The token is
+        // still required for a non-cooperative promise whose finally arrives late.
+        activeSweep = undefined;
+        round.timeout = undefined;
+        round.controller.abort();
+        logger.warn(`[workflow-draft] idle sweep timed out after ${IDLE_SWEEP_TIMEOUT_MS}ms; cancelled`);
+      }, IDLE_SWEEP_TIMEOUT_MS);
+      round.timeout.unref?.();
       void sweepPromise
         .catch((err) => {
-          logger.warn(`[workflow-draft] idle sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+          const cancellation = round.controller.signal.aborted && err instanceof Error
+            && (err.name === 'DraftSweepCancelledError' || err.name === 'AbortError');
+          if (!cancellation) {
+            logger.warn(`[workflow-draft] idle sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
         })
         .finally(() => {
-          if (gen === installGeneration) sweepInFlight = false;
+          finishIdleSweep(round);
         });
     }, IDLE_SWEEP_MS);
     sweepTimer.unref?.();
@@ -839,8 +885,8 @@ export function installWorkflowDraftService(service: WorkflowDraftService, opts:
 export function resetWorkflowDraftServiceForTests(): void {
   if (sweepTimer) clearInterval(sweepTimer);
   sweepTimer = undefined;
+  cancelIdleSweep();
   installGeneration += 1;
-  sweepInFlight = false;
   installed = undefined;
 }
 

@@ -31,8 +31,9 @@ async function code(promise: Promise<unknown>): Promise<string> {
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => { resolve = r; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((r, j) => { resolve = r; reject = j; });
+  return { promise, resolve, reject };
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -345,6 +346,42 @@ describe('closing sessions and deleting drafts', () => {
     expect(readWorkflowDraft(join(base, runId))!.orphanSessions).toBeUndefined();
   });
 
+  it('an aborted orphan-close sweep keeps its retry evidence when the close rejects late', async () => {
+    const h = makeService(base);
+    const inner = h.clarify.clarifier;
+    const late = deferred<void>();
+    let calls = 0;
+    const close = vi.fn(async (input: { sessionId: string; headlessId?: string }) => {
+      calls += 1;
+      if (calls === 1) throw new Error('close refused');
+      if (calls === 2) await late.promise;
+      await inner.close(input);
+    });
+    const service = new WorkflowDraftService({ ...h.deps, clarifier: { ...inner, close } });
+    const { runId } = await service.create(OWNER, { goal: 'g' });
+    await service.abandon(runId, OWNER);
+    const runDir = join(base, runId);
+    expect(readWorkflowDraft(runDir)!.orphanSessions).toHaveLength(1);
+
+    const controller = new AbortController();
+    const cancelled = service.sweepIdleClarify(controller.signal);
+    await tick();
+    expect(close).toHaveBeenCalledTimes(2);
+    controller.abort();
+    await expect(cancelled).rejects.toThrow(/idle sweep aborted/);
+
+    // A late rejection is already observed by the abort race; it must not become
+    // an unhandled rejection or erase the durable/in-memory retry evidence.
+    late.reject(new Error('late close failed'));
+    await tick();
+    expect(sessionStates(h)).toEqual([false]);
+    expect(readWorkflowDraft(runDir)!.orphanSessions).toHaveLength(1);
+
+    await service.sweepIdleClarify();
+    expect(close).toHaveBeenCalledTimes(3);
+    expect(readWorkflowDraft(runDir)!.orphanSessions).toBeUndefined();
+  });
+
   it('the run dir stays until its sessions are closed (a process dying in between leaves a marked dir, never a leaked session)', async () => {
     const h = makeService(base);
     const hang = deferred();
@@ -364,6 +401,37 @@ describe('closing sessions and deleting drafts', () => {
     expect(sessionStates(h)).toEqual([true]);
     expect(existsSync(join(base, runId))).toBe(false);
     hang.resolve();
+  });
+
+  it('an aborted interrupted delete never removes the run dir when its close finishes late', async () => {
+    const h = makeService(base);
+    const { runId } = await h.service.create(OWNER, { goal: 'g' });
+    const runDir = join(base, runId);
+    const draft = readWorkflowDraft(runDir)!;
+    writeWorkflowDraft(runDir, { ...draft, deletedAt: draft.updatedAt, clarify: { ...draft.clarify, pending: undefined } });
+
+    const late = deferred<void>();
+    const inner = h.clarify.clarifier;
+    const close = vi.fn(async (input: { sessionId: string; headlessId?: string }) => {
+      await late.promise;
+      await inner.close(input);
+    });
+    const service = new WorkflowDraftService({ ...h.deps, clarifier: { ...inner, close } });
+    const controller = new AbortController();
+    const cancelled = service.sweepIdleClarify(controller.signal);
+    await tick();
+    expect(close).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(cancelled).rejects.toThrow(/idle sweep aborted/);
+    expect(readWorkflowDraft(runDir)!.orphanSessions).toBeUndefined();
+
+    late.resolve();
+    await tick();
+    expect(sessionStates(h)).toEqual([true]);
+    expect(existsSync(runDir)).toBe(true);
+
+    await service.sweepIdleClarify();
+    expect(existsSync(runDir)).toBe(false);
   });
 
   it('a delete whose session close is refused keeps the marked dir and the failed id on disk until a later sweep closes it', async () => {
@@ -451,6 +519,125 @@ describe('idle sweep', () => {
     gate.resolve(true);
     expect(await sweeping).toEqual([runId]);
     expect(await code(service.sendMessage(runId, OWNER, { text: 'x' }))).toBe('ok');
+  });
+
+  it('an aborted sweep ignores a late suspend result and leaves the draft retryable', async () => {
+    const h = makeService(base);
+    const first = deferred<boolean>();
+    const second = deferred<boolean>();
+    const suspend = vi.fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const service = new WorkflowDraftService({ ...h.deps, clarifier: { ...h.clarify.clarifier, suspend } });
+    const { runId } = await service.create(OWNER, { goal: 'g' });
+    h.clarify.reply('q?');
+    await service.view(runId);
+    h.advance(31 * 60_000);
+
+    const controller = new AbortController();
+    const cancelled = service.sweepIdleClarify(controller.signal);
+    await tick();
+    expect(suspend).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(cancelled).rejects.toThrow(/idle sweep aborted/);
+    expect(readWorkflowDraft(join(base, runId))!.clarify).toMatchObject({ state: 'active' });
+    expect(readWorkflowDraft(join(base, runId))!.clarify.suspendRefusedAt).toBeUndefined();
+    expect(await code(service.sendMessage(runId, OWNER, { text: 'immediately after abort' }))).toBe('ok');
+    h.clarify.reply('answer');
+    await service.view(runId);
+    h.advance(31 * 60_000);
+
+    const retry = service.sweepIdleClarify();
+    await tick();
+    expect(suspend).toHaveBeenCalledTimes(2);
+    first.resolve(true);
+    await tick();
+    // The old true result is not allowed to mark the draft suspended while the
+    // replacement round is still waiting on its own suspend operation.
+    expect(readWorkflowDraft(join(base, runId))!.clarify.state).toBe('active');
+
+    second.resolve(true);
+    expect(await retry).toEqual([runId]);
+    expect(readWorkflowDraft(join(base, runId))!.clarify.state).toBe('suspended');
+  });
+
+  it('abort during orphan close releases every reservation taken by the scan', async () => {
+    const h = makeService(base);
+    const inner = h.clarify.clarifier;
+    const lateClose = deferred<void>();
+    let closeCalls = 0;
+    const close = vi.fn(async (input: { sessionId: string; headlessId?: string }) => {
+      closeCalls += 1;
+      if (closeCalls === 1) throw new Error('close refused');
+      if (closeCalls === 2) await lateClose.promise;
+      await inner.close(input);
+    });
+    const suspend = vi.fn((sessionId: string) => inner.suspend(sessionId));
+    const service = new WorkflowDraftService({ ...h.deps, clarifier: { ...inner, close, suspend } });
+
+    const abandoned = await service.create(OWNER, { goal: 'orphan' });
+    await service.abandon(abandoned.runId, OWNER); // first close fails, leaving an orphan
+    const active = await service.create(OWNER, { goal: 'due' });
+    h.clarify.reply('q?');
+    await service.view(active.runId);
+    h.advance(31 * 60_000);
+
+    const controller = new AbortController();
+    const cancelled = service.sweepIdleClarify(controller.signal);
+    await tick();
+    expect(close).toHaveBeenCalledTimes(2); // wedged before the due loop
+    controller.abort();
+    await expect(cancelled).rejects.toThrow(/idle sweep aborted/);
+
+    // The due draft was reserved by the scan but never reached its per-entry
+    // finally. It must not stay busy after the orphan close is aborted.
+    expect(await code(service.sendMessage(active.runId, OWNER, { text: 'after abort' }))).toBe('ok');
+    h.clarify.reply('answer');
+    await service.view(active.runId);
+    h.advance(31 * 60_000);
+    lateClose.resolve();
+    await tick();
+
+    expect(await service.sweepIdleClarify()).toContain(active.runId);
+    const sessionId = readWorkflowDraft(join(base, active.runId))!.clarify.sessionId;
+    expect(suspend).toHaveBeenCalledWith(sessionId);
+  });
+
+  it('abort during the first of multiple due suspends releases the unvisited reservations too', async () => {
+    const h = makeService(base);
+    const inner = h.clarify.clarifier;
+    const gate = deferred<boolean>();
+    let calls = 0;
+    const suspend = vi.fn((sessionId: string) => {
+      calls += 1;
+      return calls === 1 ? gate.promise : inner.suspend(sessionId);
+    });
+    const service = new WorkflowDraftService({ ...h.deps, clarifier: { ...inner, suspend } });
+    const first = await service.create(OWNER, { goal: 'g1' });
+    h.clarify.reply('q1');
+    await service.view(first.runId);
+    const second = await service.create(OWNER, { goal: 'g2' });
+    h.clarify.reply('q2');
+    await service.view(second.runId);
+    h.advance(31 * 60_000);
+
+    const controller = new AbortController();
+    const cancelled = service.sweepIdleClarify(controller.signal);
+    await tick();
+    expect(suspend).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(cancelled).rejects.toThrow(/idle sweep aborted/);
+
+    // Both are retryable, including the entry that never entered the due loop.
+    expect(await service.sweepIdleClarify()).toEqual(expect.arrayContaining([first.runId, second.runId]));
+    expect(suspend).toHaveBeenCalledTimes(3);
+    expect(readWorkflowDraft(join(base, first.runId))!.clarify.state).toBe('suspended');
+    expect(readWorkflowDraft(join(base, second.runId))!.clarify.state).toBe('suspended');
+
+    gate.resolve(true);
+    await tick();
+    expect(readWorkflowDraft(join(base, first.runId))!.clarify.state).toBe('suspended');
+    expect(readWorkflowDraft(join(base, second.runId))!.clarify.state).toBe('suspended');
   });
 });
 
