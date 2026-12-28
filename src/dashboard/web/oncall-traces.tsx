@@ -11,7 +11,7 @@ import type { BotDefaultsRow } from './bot-defaults.js';
 import { useOncallWrite } from './oncall-request.js';
 import { DropdownField } from './field-controls.js';
 import { OncallSheet } from './oncall-workbench.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { formatBytes } from './update-action.js';
 
 type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
@@ -187,7 +187,9 @@ export function normalizeTraceRow(raw: unknown): TraceRow | null {
     ...(typeof raw.signal === 'string' ? { signal: raw.signal } : {}),
     ...(typeof raw.problem === 'string' ? { problem: raw.problem } : {}),
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
-    restricted: raw.restricted === true,
+    // Keep the old truthy protection semantics: malformed flags such as 1/"true"
+    // must stay restricted instead of failing open to an unprotected row.
+    restricted: Boolean(raw.restricted),
     turnCount,
     ...(bytes !== undefined ? { bytes } : {}),
   };
@@ -198,19 +200,25 @@ export function normalizeTraceList(raw: unknown, maxRows = MAX_TRACE_ROWS): Trac
   const cap = Number.isFinite(maxRows) && maxRows > 0 ? Math.floor(maxRows) : MAX_TRACE_ROWS;
   const rows: TraceRow[] = [];
   let truncated = false;
+  let dropped = 0;
   for (const item of raw.rows) {
     const normalized = normalizeTraceRow(item);
-    if (!normalized) continue;
+    if (!normalized) {
+      dropped += 1;
+      continue;
+    }
     if (rows.length >= cap) {
       truncated = true;
       break;
     }
     rows.push(normalized);
   }
+  // A payload with no usable row is a failed read, not a normal empty archive.
+  if (rows.length === 0 && dropped > 0) return null;
   const bytes = typeof raw.bytes === 'number' && Number.isFinite(raw.bytes) && raw.bytes >= 0 ? raw.bytes : 0;
   return {
     rows,
-    partial: raw.partial === true || truncated,
+    partial: raw.partial === true || truncated || dropped > 0,
     bytes,
     sizePartial: raw.sizePartial === true,
   };
@@ -992,6 +1000,13 @@ function sanitizeHref(rawValue: string): string | null {
   return /^(https?:|mailto:)/i.test(normalized) ? normalized : null;
 }
 
+// MarkdownIt emits link titles; keep them as plain text inside a bounded attribute.
+function sanitizeTitle(rawValue: string): string | null {
+  const decoded = decodeHtmlEntities(rawValue).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (!decoded) return null;
+  return decoded.length > 300 ? decoded.slice(0, 300) : decoded;
+}
+
 function parseTagAttributes(raw: string): Map<string, string> {
   const attrs = new Map<string, string>();
   let i = 0;
@@ -1103,15 +1118,24 @@ export function sanitizeTraceHtml(html: string): string {
       const safeHref = rawHref ? sanitizeHref(rawHref) : null;
       if (safeHref) {
         safeAttrs = ` href="${escapeHtmlAttr(safeHref)}" target="_blank" rel="noopener noreferrer nofollow"`;
+        const safeTitle = sanitizeTitle(attrs.get('title') ?? '');
+        if (safeTitle) safeAttrs += ` title="${escapeHtmlAttr(safeTitle)}"`;
       }
     } else if ((tagName === 'span' || tagName === 'code' || tagName === 'pre') && attrs) {
       const cls = attrs.get('class')?.trim();
       if (cls && /^[a-zA-Z0-9_\- ]{1,120}$/.test(cls)) {
         safeAttrs = ` class="${escapeHtmlAttr(cls)}"`;
       }
+    } else if ((tagName === 'th' || tagName === 'td') && attrs) {
+      // Markdown table alignment only ever emits this narrow style value.
+      const align = attrs.get('style')?.trim();
+      const alignMatch = align ? /^text-align:\s*(left|center|right)$/.exec(align) : null;
+      if (alignMatch) {
+        safeAttrs = ` style="text-align:${alignMatch[1]}"`;
+      }
     } else if (tagName === 'ol' && attrs) {
       const start = attrs.get('start')?.trim();
-      if (start && /^\d{1,6}$/.test(start)) {
+      if (start && /^\d{1,10}$/.test(start)) {
         safeAttrs = ` start="${start}"`;
       }
     }
@@ -1346,6 +1370,9 @@ export function TraceViewer(props: Props & {
   children(usage?: TraceList): ReactNode;
 }) {
   const tr = useT();
+  // `t` is a stable closure that resolves the active dictionary at call time,
+  // so memoized labels must invalidate on the locale value itself.
+  const locale = useDashboardLocale();
   const { bot } = props;
   const enabled = recordingConfigured(bot.defaultOncall);
   const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled, '', normalizeTraceList);
@@ -1427,7 +1454,7 @@ export function TraceViewer(props: Props & {
         : (!r.restricted && resolved.get(r.chatId)) || tr('ocTrace.unnamedGroup', { id: r.chatId.slice(-4) }));
     }
     return map;
-  }, [rows, resolved, tr]);
+  }, [rows, resolved, tr, locale]);
   const skills = useMemo(
     () => Array.from(new Set(rows.flatMap(r => r.restricted ? [] : r.skills ?? []))).sort((a, b) => a.localeCompare(b)),
     [rows],
@@ -1438,26 +1465,26 @@ export function TraceViewer(props: Props & {
     if (skillFilter && !skills.includes(skillFilter)) setSkillFilter('');
   }, [data, group, names, skillFilter, skills]);
   const groupName = useCallback((r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces'), [names, tr]);
-  const filtered = useMemo(() => {
-    const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
-    const query = search.trim().toLowerCase();
-    return rows.filter(r => {
-      if (group && r.chatId !== group) return false;
-      const createdMs = Date.parse(r.createdAt);
-      if (cutoff && (!Number.isFinite(createdMs) || createdMs < cutoff)) return false;
-      if (modeFilter !== 'all' && (r.traceMode ?? 'unknown') !== modeFilter) return false;
-      if (statusFilter && (r.status ?? 'unknown') !== statusFilter) return false;
-      if (skillFilter && (r.restricted || !(r.skills ?? []).includes(skillFilter))) return false;
-      if (query) {
-        const haystack = [
-          groupName(r), r.sessionId, r.chatId,
-          ...(r.restricted ? [] : [r.topic, r.signal, r.problem, ...(r.skills ?? [])]),
-        ].filter(Boolean).join('\n').toLowerCase();
-        if (!haystack.includes(query)) return false;
-      }
-      return true;
-    });
-  }, [rows, group, range, modeFilter, statusFilter, skillFilter, search, groupName]);
+  // Recomputed on every render: the relative-time cutoff reads Date.now(), and
+  // page changes must not reuse a cutoff frozen at the last filter interaction.
+  const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
+  const query = search.trim().toLowerCase();
+  const filtered = rows.filter(r => {
+    if (group && r.chatId !== group) return false;
+    const createdMs = Date.parse(r.createdAt);
+    if (cutoff && (!Number.isFinite(createdMs) || createdMs < cutoff)) return false;
+    if (modeFilter !== 'all' && (r.traceMode ?? 'unknown') !== modeFilter) return false;
+    if (statusFilter && (r.status ?? 'unknown') !== statusFilter) return false;
+    if (skillFilter && (r.restricted || !(r.skills ?? []).includes(skillFilter))) return false;
+    if (query) {
+      const haystack = [
+        groupName(r), r.sessionId, r.chatId,
+        ...(r.restricted ? [] : [r.topic, r.signal, r.problem, ...(r.skills ?? [])]),
+      ].filter(Boolean).join('\n').toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
   const { pageSize: safePageSize, totalPages, safePage, startIndex, endIndex } = clampPagination(
     filtered.length,
     page,

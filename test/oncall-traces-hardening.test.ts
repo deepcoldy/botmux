@@ -10,6 +10,7 @@ import {
   normalizePromptSnapshot,
   normalizeTraceDetail,
   normalizeTraceList,
+  normalizeTraceRow,
   renderSafeTraceHtml,
   resolveAdjacentTrace,
   sanitizeTraceHtml,
@@ -23,7 +24,8 @@ import {
 import { ConfirmModalRoot } from '../src/dashboard/web/confirm-modal.js';
 import { DropdownField } from '../src/dashboard/web/field-controls.js';
 import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
-import { t } from '../src/dashboard/web/ui.js';
+import { ui, t } from '../src/dashboard/web/ui.js';
+import { ensureDashboardLocale } from '../src/dashboard/web/i18n.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import type { TraceRow } from '../src/services/oncall-trace-view.js';
 
@@ -217,6 +219,38 @@ describe('sanitizeTraceHtml and renderSafeTraceHtml', () => {
     expect(truncated).toContain('…');
     expect(truncated.length).toBeLessThan(huge.length);
   });
+
+  it('preserves safe Markdown display attributes: link title, table alignment, ol start', () => {
+    const titled = sanitizeTraceHtml('<a href="https://example.com" title="tooltip">x</a>');
+    expect(titled).toContain('href="https://example.com"');
+    expect(titled).toContain('title="tooltip"');
+
+    const table = sanitizeTraceHtml(
+      '<table><tbody><tr><th style="text-align:left">a</th><td style="text-align:right">b</td></tr></tbody></table>',
+    );
+    expect(table).toContain('style="text-align:left"');
+    expect(table).toContain('style="text-align:right"');
+
+    const ordered = sanitizeTraceHtml('<ol start="1000000"><li>x</li></ol>');
+    expect(ordered).toContain('start="1000000"');
+
+    // Attributes stay escaped and narrow: title cannot smuggle handlers, and
+    // arbitrary style values on other tags are still dropped.
+    const maliciousTitle = sanitizeTraceHtml(
+      '<a href="https://example.com" title="&quot; onmouseover=alert(1)">x</a>',
+    );
+    // The encoded quote stays an entity inside the title value; no handler
+    // attribute can be injected (exact output pins attribute names/order).
+    expect(maliciousTitle).toBe(
+      '<a href="https://example.com" target="_blank" rel="noopener noreferrer nofollow" '
+      + 'title="&quot; onmouseover=alert(1)">x</a>',
+    );
+    expect(sanitizeTraceHtml('<p style="color:red">x</p>')).not.toContain('style=');
+
+    // End-to-end through the Markdown renderer.
+    expect(renderSafeTraceHtml('[label](https://example.com "tooltip")')).toContain('title="tooltip"');
+    expect(renderSafeTraceHtml('1000000. item')).toContain('start="1000000"');
+  });
 });
 
 describe('response normalization and prompt merge', () => {
@@ -260,6 +294,34 @@ describe('response normalization and prompt merge', () => {
     expect(normalized!.userSkills).toEqual([]);
     expect(normalized!.path).toBe('');
     expect(normalized!.origin).toHaveLength(1);
+  });
+
+  it('keeps truthy malformed restricted flags protected (fail-closed)', () => {
+    for (const flag of [true, 1, 'true', 'yes']) {
+      const row = normalizeTraceRow({ sessionId: 's', chatId: 'c', restricted: flag, topic: 'SECRET' });
+      expect(row?.restricted).toBe(true);
+    }
+    for (const flag of [false, 0, '', null, undefined]) {
+      const row = normalizeTraceRow({ sessionId: 's', chatId: 'c', restricted: flag });
+      expect(row?.restricted).toBe(false);
+    }
+  });
+
+  it('flags dropped invalid rows and rejects an all-invalid list as a failed read', () => {
+    expect(normalizeTraceList({ rows: [{ sessionId: '', chatId: 'oc_bad' }] })).toBeNull();
+    const mixed = normalizeTraceList({
+      rows: [
+        { sessionId: 'ok', chatId: 'c1' },
+        { sessionId: '', chatId: 'oc_bad' },
+      ],
+    });
+    expect(mixed?.rows).toHaveLength(1);
+    expect(mixed?.rows[0]!.sessionId).toBe('ok');
+    expect(mixed?.partial).toBe(true);
+    // An empty but valid archive is still a valid empty list, not an error.
+    expect(normalizeTraceList({ rows: [] })).toEqual({
+      rows: [], partial: false, bytes: 0, sizePartial: false,
+    });
   });
 
   it('validates prompt snapshots and safely merges partial prompt save responses', () => {
@@ -570,6 +632,81 @@ describe('TraceViewer hardening behaviors', () => {
     expect(cancelSpy).toHaveBeenCalledTimes(2);
     expect(scheduled.size).toBe(0);
     expect(focusSpy).not.toHaveBeenCalled();
+  });
+
+  it('recomputes the relative-time cutoff after the clock advances during pagination', async () => {
+    const now = Date.parse('2026-12-28T12:00:00.000Z');
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const rows = Array.from({ length: 20 }, (_, i) => makeRow(i + 1, {
+      chatId: `oc_g${i + 1}`,
+      chatName: `Group ${i + 1}`,
+      createdAt: new Date(now - (i + 1) * 3_600_000).toISOString(),
+    }));
+    // Oldest row sits exactly on the 24h boundary and lands on page 2.
+    rows.push(makeRow(99, {
+      topic: 'BOUNDARY_EXPIRED',
+      createdAt: new Date(now - 86_400_000).toISOString(),
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => (
+      String(url).includes('/api/groups')
+        ? Response.json({ chats: [] })
+        : Response.json({ rows, bytes: 1 })
+    )));
+
+    await act(async () => {
+      mounted = TestRenderer.create(createElement(TraceViewer, {
+        bot: makeBot(), active: true, expand: false, children: () => null,
+      }));
+    });
+    const root = mounted!.root;
+    await act(async () => {
+      root.findAllByType(DropdownField).find(f => f.props.dataInput === 'traceTime')!.props.onChange('1');
+    });
+    const nextButton = () => root.findByProps({ 'data-action': 'trace-page-next' });
+    expect(nextButton().props.disabled).toBe(false);
+
+    // One hour passes while the page stays mounted; navigating must re-filter.
+    nowSpy.mockImplementation(() => now + 3_600_000);
+    await act(async () => { nextButton().props.onClick(); });
+
+    const strongTexts = () => root.findAllByProps({ className: 'oc-session' })
+      .map(button => button.findByType('strong').children.join(''));
+    expect(strongTexts().some(text => text.includes('BOUNDARY_EXPIRED'))).toBe(false);
+    expect(nextButton().props.disabled).toBe(true);
+    nowSpy.mockRestore();
+  });
+
+  it('updates derived private-chat labels when the locale switches', async () => {
+    vi.stubGlobal('window', { localStorage: { setItem() {}, getItem() { return null; } } });
+    vi.stubGlobal('document', { documentElement: { lang: '' } });
+    await ensureDashboardLocale('zh');
+    await ensureDashboardLocale('en');
+    ui.setLocale('zh');
+    const privateRow = makeRow(1, {
+      chatId: 'oc_private_1234', chatType: 'p2p', chatName: undefined, topic: undefined,
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => (
+      String(url).includes('/api/groups')
+        ? Response.json({ chats: [] })
+        : Response.json({ rows: [privateRow], bytes: 1 })
+    )));
+
+    await act(async () => {
+      mounted = TestRenderer.create(createElement(TraceViewer, {
+        bot: makeBot(), active: true, expand: false, children: () => null,
+      }));
+    });
+    const textOf = (node: any): string => {
+      if (node == null) return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      return (node.children ?? []).map(textOf).join('');
+    };
+    const sessionText = () => textOf(mounted!.root.findAllByProps({ className: 'oc-session' })[0]);
+    expect(sessionText()).toContain('私聊');
+
+    await act(async () => { ui.setLocale('en'); });
+    expect(sessionText()).toContain('Direct message');
+    ui.setLocale('zh');
   });
 });
 
