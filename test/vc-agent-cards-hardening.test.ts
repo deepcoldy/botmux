@@ -409,6 +409,17 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
     }
   });
 
+  it('redacts every GitHub token prefix including refresh tokens (ghr_)', () => {
+    for (const prefix of ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_']) {
+      const secret = `${prefix}1234567890abcdefghijklmnopqrstuvwxyz`;
+      const md = unescapeMarkdown(allMarkdownText(JSON.parse(
+        buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error: secret }),
+      )));
+      expect(md, prefix).toContain('[REDACTED]');
+      expect(md, `leaked ${prefix}`).not.toContain(secret);
+    }
+  });
+
   it('does not re-process the redaction placeholder into a dangling bracket', () => {
     const error = 'Authorization: Bearer eyJabcdefghijklmnopqrstuvwxyz1234567890';
     const raw = buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error });
