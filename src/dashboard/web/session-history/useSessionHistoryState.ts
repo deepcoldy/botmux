@@ -255,6 +255,11 @@ function fenceClearIsVersionAuthoritative(current: HistoryMessageItem, remote: H
   const currentVersion = finiteNumber(current.updateTime);
   const remoteVersion = finiteNumber(remote.updateTime);
   if (remote.updateTime !== undefined && remoteVersion === undefined) return false;
+  // A malformed local version cannot prove that the remote page is newer. A
+  // versionless remote still follows the server's missing-version rule.
+  if (current.updateTime !== undefined && currentVersion === undefined && remoteVersion !== undefined) {
+    return false;
+  }
   if (currentVersion === undefined || remoteVersion === undefined) return true;
   return remoteVersion >= currentVersion;
 }

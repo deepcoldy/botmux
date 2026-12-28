@@ -566,6 +566,18 @@ describe('session history state security hardening', () => {
       await act(async () => { stalePagination.reject(new Error('network_fail')); });
       await flush();
       expect(api.historyState?.loadMoreFailed).toBe(false);
+
+      // Refresh released the synchronous single-flight lock; a later scroll starts a new request.
+      await act(async () => { api.loadMoreSessionHistory(); });
+      expect(router.history).toHaveLength(4);
+      await act(async () => {
+        router.history[3]!.resolve(pageResponse(
+          [{ messageId: 'om_1', msgType: 'text', content: 'm1', createTime: 100 }],
+          { hasMore: false },
+        ));
+      });
+      await flush();
+      expect(api.historyState?.messages.map(m => m.messageId)).toEqual(['om_1', 'om_2']);
     });
 
     it('deduplicates intra-page duplicate ids and terminates A->B->A cursor cycles fail-closed', async () => {
@@ -663,6 +675,15 @@ describe('session history state security hardening', () => {
       );
       expect(keepFence.content).toBe('[fenced]');
       expect(JSON.stringify(keepFence)).not.toContain('FENCE_LEAK');
+
+      // A non-finite local version must not let a versioned remote clear the fence.
+      const [keepFenceLocalVersion] = preserveConcurrentHistoryUpdates(
+        [{ messageId: 'om_f2', msgType: 'text', content: 'REMOTE_LEAK', createTime: 1, updateTime: 2000 }],
+        [{ messageId: 'om_f2', msgType: 'text', content: '[fenced-local]', createTime: 1, updateTime: Number.NaN, protectionFence: true }],
+      );
+      expect(keepFenceLocalVersion.content).toBe('[fenced-local]');
+      expect(keepFenceLocalVersion.protectionFence).toBe(true);
+      expect(JSON.stringify(keepFenceLocalVersion)).not.toContain('REMOTE_LEAK');
 
       // Malformed NaN local updateTime must NOT block a valid versioned remote edit.
       const [remoteWins] = preserveConcurrentHistoryUpdates(
@@ -797,6 +818,35 @@ describe('session history state security hardening', () => {
       });
       await flush();
       expect(api.historyState?.deferredCardCount).toBe(0);
+    });
+
+    it('sanitizes deferred card ids and count when restoring an LRU cache entry', async () => {
+      vi.useFakeTimers();
+      const router = createRoutedFetch();
+      vi.stubGlobal('fetch', router.fetchImpl);
+
+      sessionHistoryLruCache.put('s-deferred-cache', {
+        sessionId: 's-deferred-cache',
+        loading: false,
+        hasMore: false,
+        messages: [
+          { messageId: 'om_keep', msgType: 'interactive', content: 'keep', createTime: 1 },
+          { messageId: 'om_prot', msgType: 'interactive', content: '[masked]', createTime: 2, protectedRedacted: true },
+          { messageId: 'om_del', msgType: 'interactive', content: 'deleted', createTime: 3, deleted: true },
+        ],
+        deferredCardIds: ['om_keep', 'om_prot', 'om_del', 'bad!id'],
+        deferredCardCount: 99,
+      }, false);
+
+      await act(async () => api.openHistoryById('s-deferred-cache'));
+      expect(api.historyState?.deferredCardIds).toEqual(['om_keep']);
+      expect(api.historyState?.deferredCardCount).toBe(1);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(router.cards).toHaveLength(1);
+      const requestedIds = new URL(router.cards[0]!.url, 'http://x')
+        .searchParams.get('messageIds')?.split(',') ?? [];
+      expect(requestedIds).toEqual(['om_keep']);
     });
   });
 });
