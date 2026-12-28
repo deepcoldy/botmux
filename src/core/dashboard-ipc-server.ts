@@ -274,6 +274,7 @@ import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -1068,6 +1069,7 @@ import { normalizeNativeSubagentRuntimePolicy } from '../services/native-subagen
 import {
   normalizeTraexAutoModelConfig,
   strongestTraexPreflightReasoningEffort,
+  traexContextVariantSupported,
   TRAEX_AUTO_MODEL_ID,
 } from '../services/traex-auto-model.js';
 import { detectModelCapabilitiesViaExec } from '../adapters/cli/model-catalog-json.js';
@@ -1940,7 +1942,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -17550,6 +17552,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     askOptionLayout,
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
+    readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
     sandboxEnvForce: dashboardSandboxEnvForce(),
@@ -19029,7 +19032,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         for (const [modelId, settings] of settingsEntries) {
           const capability = catalog?.find(item => item.slug.toLowerCase() === modelId.toLowerCase());
           const variant = capability?.contextVariants?.find(item => item.id === settings.modelBackendVariant);
-          if (settings.modelBackendVariant && capability && !variant) {
+          if (settings.modelBackendVariant && capability
+            && !traexContextVariantSupported(capability, settings.modelBackendVariant)) {
             return { write: false, result: { error: 'invalid_traex_auto_model',
               message: `${modelId} 不支持所选上下文档位 ${settings.modelBackendVariant}` } };
           }
@@ -20856,7 +20860,7 @@ botConfigPutRoute<{ enabled?: unknown; docCommentNotifyOwner?: unknown }>('/api/
 function dashboardSandboxEnvForce(): 'oncall' | 'scratch' | null {
   try {
     const mode = envSandboxMode(process.env.BOTMUX_SANDBOX);
-    return mode === 'off' ? null : mode;
+    return mode === 'oncall' || mode === 'scratch' ? mode : null;
   } catch {
     return null;
   }
@@ -21428,23 +21432,28 @@ botConfigPutRoute('/api/bot-skills', 'skills', {
 
 // Per-bot file-sandbox selection. Body either:
 //   { enabled: boolean }                 — legacy toggle (true = oncall)
-//   { mode: 'off'|'oncall'|'scratch',    — tri-state + scratch sub-options
-//     scratchStorage?, scratchTmpfsSizeMb?, scratchDenyPaths? }
-// oncall = per-session bwrap/Seatbelt whitelist for bots shared with
-// semi-trusted users; scratch = full-root COW throwaway sandbox (Linux) or an
-// APFS clone of $HOME/project (macOS) for the owner's own disposable experiments.
+//   { mode: 'off'|'readonly'|'oncall'|'scratch',
+//     readOnlyTools?, scratchStorage?, scratchTmpfsSizeMb?, scratchDenyPaths? }
+// readonly = host-mediated read-only tools for non-owner sessions; oncall =
+// per-session bwrap/Seatbelt whitelist; scratch = full-root COW throwaway sandbox.
 ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
-  let mode: 'off' | 'oncall' | 'scratch';
+  let mode: SandboxMode;
   if (typeof body.mode === 'string') {
-    if (body.mode !== 'off' && body.mode !== 'oncall' && body.mode !== 'scratch') {
+    if (body.mode !== 'off' && body.mode !== 'readonly' && body.mode !== 'oncall' && body.mode !== 'scratch') {
       return jsonRes(res, 400, { ok: false, error: 'bad_sandbox_mode' });
     }
     mode = body.mode;
   } else {
     mode = body.enabled === true ? 'oncall' : 'off';
+  }
+  let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
+  try {
+    readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
+  } catch (error) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_read_only_tools', message: (error as Error).message });
   }
   if (mode === 'scratch' && process.platform !== 'linux' && process.platform !== 'darwin') {
     return jsonRes(res, 400, {
@@ -21492,13 +21501,18 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
   // File-sandbox policy is frozen onto each Session at creation and reused on
   // restore; this selection is intentionally next-session-only and cannot
   // mutate a live pane's profile.
-  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch);
+  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch, readOnlyTools);
   if (!r.ok) {
     const status = r.reason === 'codex_browser_config_conflict'
       || r.reason === 'existing_app_server_sandbox_conflict' ? 409 : 400;
     return jsonRes(res, status, { ok: false, error: r.reason });
   }
-  jsonRes(res, 200, { ok: true, sandbox: r.sandbox !== 'off', mode: r.sandbox });
+  jsonRes(res, 200, {
+    ok: true,
+    sandbox: r.sandbox !== 'off',
+    mode: r.sandbox,
+    readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
+  });
 }));
 
 // Per-bot sandboxPaths (three-tier whitelist: readWrite / readOnly / deny).

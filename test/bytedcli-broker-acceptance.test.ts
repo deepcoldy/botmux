@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { afterEach, expect, it } from 'vitest';
 import { createServer, request as httpRequest, type Server } from 'node:http';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, realpathSync, existsSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, realpathSync, existsSync, renameSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BytedcliBroker } from '../src/core/bytedcli-broker.js';
@@ -32,9 +32,9 @@ async function setup(options:{failResultAudit?:boolean;denyActorWrites?:readonly
   const account=JSON.parse(Buffer.from(token.split('.')[1],'base64url')).account;
   const operation=args.includes('close')?'write':'read';
   const denied=operation==='write' && ${JSON.stringify(options.denyActorWrites??[])}.includes(account);
-  // Isolated Slardar reads expose only read-only executable inputs. Their
+  // Isolated Slardar reads and unregistered RPC probes expose only executable inputs. Their
   // stdout and durable host audit prove dispatch without host-side fake files.
-  if(!args.includes('slardar'))fs.appendFileSync(${JSON.stringify(attemptsFile)},JSON.stringify({account,operation,denied})+'\\n');
+  if(!args.includes('slardar')&&!args.includes('rpc-call'))fs.appendFileSync(${JSON.stringify(attemptsFile)},JSON.stringify({account,operation,denied})+'\\n');
   if(denied){process.stderr.write('Fake upstream denied this authenticated actor by ACL\\n');process.exit(13);}
   if(operation==='write')fs.appendFileSync(${JSON.stringify(writesFile)},JSON.stringify({account})+'\\n');
   process.stdout.write(JSON.stringify({account,argv:args.filter((v,i)=>i!==args.indexOf('--bytecloud-user-jwt-file')+1),
@@ -150,6 +150,56 @@ it('help/version report the audited catalog without identity lookup or a credent
  const data=JSON.parse(help.stdout);expect([...new Set(data.catalog.map((e:any)=>e.id))].sort()).toEqual([...new Set(BYTEDCLI_OPERATION_CATALOG.map(e=>e.id))].sort());
  expect(data.auditedCliVersion).toBe('0.199.0');expect(JSON.parse((await f.client(['--version'])).stdout).auditedCliVersion).toBe('0.199.0');
  expect(f.lookup()).toBe(0);expect(f.calls).toEqual([]);expect(f.dispatches).toEqual([]);
+});
+it.each(['actor','deny'] as const)('help exposes unmatched %s defaults that agree with RPC execution',async identity=>{
+ const f=await setup();f.grant(false);
+ const root=join(f.root,'private'),store=new BytedcliRegistryStore(root,()=>createLegacyBytedcliRegistry(root));
+ const initial=store.read(),registry=structuredClone(initial.registry);registry.unmatched.identity=identity;
+ store.apply(registry,initial.revision);
+ for(const argv of [['--help'],['api-test','rpc-call','--help']]){
+  const help=await f.client(argv);expect(help.exitCode).toBe(0);const data=JSON.parse(help.stdout);
+  expect(data.catalogScope).toBe('registered-operations-not-exhaustive-allowlist');
+  expect(data.unmatched).toMatchObject({effect:'unknown',enabled:identity==='actor',executionIdentity:identity==='actor'?'actor':'none',execution:'isolated-native'});
+ }
+ expect(f.lookup()).toBe(0);expect(f.calls).toEqual([]);expect(f.dispatches).toEqual([]);
+ const rpc=['api-test','rpc-call','ecom.marketing.price_engine','BatchCalcProductScenePromotion',
+  '--idl-source','bam','--idl-version','test-version','--idc','lf','--env','prod','--cluster','default','--zone','CN','--body','{}'];
+ const missing=await f.client(rpc);expect(missing.exitCode).toBe(77);
+ expect(missing.stderr).toContain(identity==='actor'?'actor_auth_required':'operation_disabled');expect(f.dispatches).toEqual([]);
+ if(identity==='deny'){expect(f.lookup()).toBe(0);expect(f.calls).toEqual([]);return;}
+ f.grant(true);const result=await f.client(rpc);expect(result.exitCode,result.stderr).toBe(0);
+ expect(JSON.parse(result.stdout).account).toBe('a@example.test');expect(f.dispatches).toHaveLength(1);
+ expect(f.mintedAccounts).toEqual(['a@example.test']);
+});
+it.each([
+ ['deny','actor','operation_disabled'],
+ ['actor','deny','actor_auth_required'],
+] as const)('scoped help lists ancestor %s custom rule when unmatched default is %s',async(ancestorRule,defaultIdentity,executionError)=>{
+ const f=await setup();f.grant(false);
+ const root=join(f.root,'private'),store=new BytedcliRegistryStore(root,()=>createLegacyBytedcliRegistry(root));
+ const initial=store.read(),registry=structuredClone(initial.registry);
+ registry.unmatched.identity=defaultIdentity;
+ const business=registry.business.find(e=>e.path.join('.')==='tcc.config.get')! as any;
+ registry.business.push({...structuredClone(business),id:'new-service.group.inspect',path:['new-service','group','inspect'],aliases:[]});
+ store.apply(registry,initial.revision);
+ mkdirSync(join(root,'policy'),{recursive:true,mode:0o700});
+ try{chmodSync(join(root,'policy'),0o700);}catch{}
+ writeFileSync(join(root,'policy','operation-policy.json'),JSON.stringify({schema:'botmux.bytedcli-operation-policy.v2',
+  cliVersion:registry.cliVersion,catalogVersion:registry.catalogVersion,rules:{},
+  customCommands:[{path:['new-service'],rule:ancestorRule}]}),{mode:0o600});
+ const help=await f.client(['new-service','group','--help']);
+ expect(help.exitCode,help.stderr).toBe(0);
+ const data=JSON.parse(help.stdout);
+ expect(data.unmatched).toMatchObject({enabled:defaultIdentity==='actor',executionIdentity:defaultIdentity==='actor'?'actor':'none'});
+ expect(data.customCommands).toEqual([expect.objectContaining({path:['new-service'],enabled:ancestorRule!=='deny',executionIdentity:'actor'})]);
+ const requested=['new-service','group','unknown','--body','{}'];
+ const denied=await f.client(requested);
+ expect(denied.exitCode).toBe(77);
+ expect(denied.stderr).toContain(executionError);
+ expect(f.dispatches).toEqual([]);
+ // Explicit deny returns before identity resolution; an explicit actor rule
+ // resolves the caller identity before the personal grant check.
+ expect(f.lookup()).toBe(ancestorRule==='deny'?0:1);
 });
 it('personal status/userinfo are actor-only safe projections and login/logout never claim control happened',async()=>{
  const f=await setup();const status=await f.client(['auth','status']);expect(status.exitCode).toBe(0);expect(JSON.parse(status.stdout)).toMatchObject({state:'authorized',identity:'actor',source:'local'});

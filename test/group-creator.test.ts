@@ -866,6 +866,39 @@ describe('createGroupWithBots', () => {
     expect(invited).toEqual(expect.arrayContaining([OTHER_BOT, REMOTE_BOT]));
   });
 
+  it('restricts a task worktree binding to the requested local target only', async () => {
+    mockCreateChat.mockResolvedValue({ chatId: 'oc_task_binding', invalidBotIds: [], invalidUserIds: [] });
+    mockBindOncall.mockResolvedValue({ ok: true, created: true });
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [CREATOR, OTHER_BOT],
+      bindWorkingDir: '/repo-wt-task',
+      bindWorkingDirLarkAppIds: [OTHER_BOT],
+    });
+    expect(mockBindOncall).toHaveBeenCalledOnce();
+    expect(mockBindOncall).toHaveBeenCalledWith(OTHER_BOT, 'oc_task_binding', '/repo-wt-task');
+    expect(result.oncallBindings).toEqual([{ larkAppId: OTHER_BOT, ok: true, created: true }]);
+    expect(result.worktreeBindingError).toBeNull();
+  });
+
+  it('blocks a task kickoff when its required worktree binding failed', async () => {
+    mockCreateChat.mockResolvedValue({ chatId: 'oc_task_binding_failed', invalidBotIds: [], invalidUserIds: [] });
+    mockBindOncall.mockResolvedValue({ ok: false, reason: 'config_write_failed' });
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [CREATOR, OTHER_BOT],
+      bindWorkingDir: '/repo-wt-task',
+      bindWorkingDirLarkAppIds: [OTHER_BOT],
+      kickoffBotLarkAppId: OTHER_BOT,
+      kickoffPrompt: 'must not run in the default checkout',
+    });
+    expect(result.worktreeBindingError).toContain('config_write_failed');
+    expect(result.kickoffError).toContain('worktree_binding_failed');
+    expect(result.kickoffMessageId).toBeNull();
+    expect(mockListChatBotMembers).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+  });
+
   it('does not send kickoff when Lark rejected the target bot invite', async () => {
     mockCreateChat.mockResolvedValue({ chatId: 'oc_kickoff', invalidBotIds: [], invalidUserIds: [] });
     mockAddBotToChat.mockResolvedValue([{ id: OTHER_BOT, ok: false, error: 'invalid_id' }]);

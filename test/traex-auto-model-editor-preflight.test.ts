@@ -49,4 +49,61 @@ describe('TraeX Auto preflight editor', () => {
     expect(view.root.findByProps({ dataInput: 'autoModelAllOverloadedPolicy' }).props.value).toBe('lowest_load');
     act(() => view.unmount());
   });
+
+  it('offers an explicit Standard tier for a model without contextVariants but never Max', () => {
+    const onSettings = vi.fn();
+    const common = {
+      enabled: true, trigger: 'quota' as const, reselectPerTurn: false,
+      models: ['custom-ark-model'], modelSettings: { 'custom-ark-model': { reasoningEffort: 'max' as const } },
+      timeoutSeconds: '30', cooldownSeconds: '60', candidates: ['custom-ark-model'], busy: false,
+      capabilities: [{
+        slug: 'custom-ark-model', serviceTiers: [], contextWindow: 1_048_576,
+        reasoningEfforts: ['low', 'high', 'max'],
+      }],
+      overloadThresholdPercent: '100', preflightTimeoutSeconds: '8',
+      unknownLoadPolicy: 'skip' as const, allOverloadedPolicy: 'lowest_load' as const,
+      onEnabled: vi.fn(), onReselectPerTurn: vi.fn(), onModels: vi.fn(), onSettings,
+      onTimeout: vi.fn(), onCooldown: vi.fn(), onPreflightLoadCheck: vi.fn(),
+      onOverloadThresholdPercent: vi.fn(), onPreflightTimeoutSeconds: vi.fn(),
+      onUnknownLoadPolicy: vi.fn(), onAllOverloadedPolicy: vi.fn(),
+    };
+    let view!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      view = TestRenderer.create(createElement(TraexAutoModelEditor, {
+        ...common, preflightLoadCheck: false,
+      }));
+    });
+    const context = view.root.findByProps({ dataInput: 'autoModelContext0' });
+    const options = context.props.options as Array<{ value: string; label: string }>;
+    expect(options.map(option => option.value)).toEqual(['', 'standard']);
+    expect(options[0]!.label).toContain('1.05M');
+    expect(options[1]!.label).toBe('Standard');
+    // Selecting Standard keeps the independent reasoning effort and persists
+    // the explicit backend variant.
+    act(() => context.props.onChange('standard'));
+    expect(onSettings).toHaveBeenCalledWith('custom-ark-model', {
+      reasoningEffort: 'max', modelBackendVariant: 'standard',
+    });
+    act(() => view.unmount());
+
+    // Catalogs that do declare variants keep the full declared list unchanged.
+    act(() => {
+      view = TestRenderer.create(createElement(TraexAutoModelEditor, {
+        ...common, preflightLoadCheck: false,
+        capabilities: [{
+          slug: 'custom-ark-model', serviceTiers: [], contextWindow: 200_000,
+          contextVariants: [
+            { id: 'standard' as const, contextWindow: 200_000 },
+            { id: 'max' as const, contextWindow: 1_000_000 },
+          ],
+        }],
+      }));
+    });
+    const declared = view.root.findByProps({ dataInput: 'autoModelContext0' })
+      .props.options as Array<{ value: string; label: string }>;
+    expect(declared.map(option => option.value)).toEqual(['', 'standard', 'max']);
+    expect(declared[1]!.label).toContain('200K');
+    expect(declared[2]!.label).toContain('1M');
+    act(() => view.unmount());
+  });
 });

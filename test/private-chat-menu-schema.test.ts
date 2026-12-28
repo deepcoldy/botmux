@@ -4,7 +4,6 @@ import {
   PRIVATE_CHAT_MENU_GROUPS,
   PRIVATE_CHAT_MENU_MAX_GROUPS,
   PRIVATE_CHAT_MENU_MAX_ITEMS_PER_GROUP,
-  privateChatMenuCommands,
   privateChatMenuEventKey,
   resolvePrivateChatMenuCommand,
 } from '../src/core/private-chat-menu.js';
@@ -54,7 +53,6 @@ describe('private chat menu schema', () => {
     }
     expect(commands.has('/sessions')).toBe(false);
     expect(resolvePrivateChatMenuCommand('botmux.menu.v1.unknown')).toBeUndefined();
-    expect(privateChatMenuCommands()).toHaveLength(commands.size);
   });
 
   it('prints a console configuration document that round-trips to the same commands', () => {

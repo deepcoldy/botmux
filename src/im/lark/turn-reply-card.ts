@@ -17,10 +17,11 @@ import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
-import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 
 export interface TurnReplyCardPresentation {
   executionLine?: string;
@@ -345,20 +346,27 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         content = stageText ?? (en ? 'Working on your request…' : '正在处理你的请求…');
       }
     }
-    // Structured task summary (#5586) replaces the legacy plain-text codex
-    // summary carrier. When summary rows (or a plan block) own the body, the
-    // raw progress is folded into the process panel; otherwise render content.
+    // Structured progress owns the plan block and current tool category; public
+    // updates are shown verbatim as the latest progress, with earlier updates
+    // kept in the process panel instead of inferring status labels from prose.
     const tool = presentation.showTools !== false && record.phase === 'working' ? presentation.toolActivity : undefined;
     const live = presentation.codexSummary && !terminal && presentation.showProcess;
-    const summarize = live && !presentation.taskProgress?.todos && (record.progress.length > 1 || tool);
-    const summary = summarize ? buildCodexSummaryElements(record.progress, en, TASK_PROGRESS_TURN_ELEMENT_ID, tool) : [];
-    if (summary.length || (live && presentation.taskProgress?.todos)) {
+    const hasPlan = !!(live && presentation.taskProgress?.todos);
+    const activity = live && !hasPlan
+      ? buildCurrentActivityElements(tool, en, TASK_PROGRESS_TURN_ELEMENT_ID) : [];
+    if (activity.length) {
       hasSummary = true;
-      card.body.elements.push(...summary);
-    } else if (content) {
-      // When only the latest update is shown, fold just the earlier ones.
-      if (summarize) inlineProgress = latest;
-      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
+      card.body.elements.push(...activity);
+    }
+    if (hasPlan) {
+      hasSummary = true;
+    } else if (content && (latest || !activity.length)) {
+      if (live && latest) inlineProgress = latest;
+      // Progress prose is model text rendered as card Markdown: neutralize
+      // native <at> mentions before the body renderer (same boundary as
+      // narrationText and plan rows). Static stage/receipt text has no tags.
+      const bodyContent = latest ? neutralizeLarkAtTags(content) : content;
+      card.body.elements.push(...buildCardBodyElements(bodyContent, presentation.workingDir, 'disabled')
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
     if (!terminal && stageText && latest) {

@@ -161,7 +161,7 @@ describe('cursor plan B worker wiring (on #2009)', () => {
     expect(gateEnd).toBeGreaterThan(predAt);
     const gate = spawnBody.slice(gateStart, gateEnd);
     expect(gate).toContain("cfg.replyDelivery = 'send';");
-    expect(gate).toContain('sandbox: sandboxMode');
+    expect(gate).toContain('sandbox: fileSandboxMode');
     expect(gate).toContain('openCodeTranscriptEnvironment(process.env, cfg)');
     expect(gate).toContain('warnedTranscriptDeliveryDegraded');
     // 降级必须带 transcript 前提，不能误伤 send。

@@ -30,6 +30,7 @@ import { requestV3Retry, reconcileV3PendingGates, blockedInfoFor } from '../src/
 import { birthRun, readGrillState, writeGrillState } from '../src/workflows/v3/grill-state.js';
 import { projectRun } from '../src/workflows/v3/ops-projection.js';
 import {
+  GOAL_ASK_FILE,
   GOAL_ENV,
   type BotSnapshot,
   type Manifest,
@@ -636,6 +637,24 @@ describe('renderGoalFile golden', () => {
     expect(txt).toContain('"report":{"path":"report.md","kind":"markdown"}');
     expect(txt).toContain('Manifest `name` is presentation-only');
     expect(txt).toContain('ordinary retry is disabled');
+  });
+
+  it('human-ask 段落默认保留；宿主不支持答案注入时可关闭（Architect）', () => {
+    const on = renderGoalFile('做点事');
+    expect(on).toContain('## Asking a human');
+    expect(on).toContain(GOAL_ASK_FILE);
+    expect(on).toContain('human-ask escape hatch');
+
+    const off = renderGoalFile('做点事', undefined, undefined, undefined, false, undefined, {
+      humanAsk: false,
+    });
+    expect(off).not.toContain('## Asking a human');
+    expect(off).not.toContain(GOAL_ASK_FILE);
+    expect(off).not.toContain('human-ask escape hatch');
+    // 关闭后不能留下指向不存在段落的指引，且要给出替代的决策去向。
+    expect(off).toContain('record assumptions and open questions');
+    // manifest 协议仍完整保留。
+    expect(off).toContain('"mime"');
   });
 });
 

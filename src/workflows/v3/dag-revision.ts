@@ -92,21 +92,39 @@ export class V3RevisionIntegrityError extends Error {
   }
 }
 
-function readPinnedFile(path: string, expected: string, label: string): Buffer {
-  let stat;
-  try {
-    stat = lstatSync(path);
-  } catch {
-    throw new V3RevisionIntegrityError(`${label} is missing (${path})`);
+export type V3RevisionFileReader = (path: string) => Buffer;
+
+function readPinnedFile(
+  path: string,
+  expected: string,
+  label: string,
+  readFile?: V3RevisionFileReader,
+): Buffer {
+  let bytes: Buffer;
+  if (readFile) {
+    try {
+      bytes = readFile(path);
+    } catch (err) {
+      throw new V3RevisionIntegrityError(
+        `${label} failed its bounded read (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  } else {
+    let stat;
+    try {
+      stat = lstatSync(path);
+    } catch {
+      throw new V3RevisionIntegrityError(`${label} is missing (${path})`);
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new V3RevisionIntegrityError(`${label} must be a regular file (${path})`);
+    }
+    const dirStat = lstatSync(dirname(path));
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      throw new V3RevisionIntegrityError(`${label} directory must be a real directory`);
+    }
+    bytes = readFileSync(path);
   }
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new V3RevisionIntegrityError(`${label} must be a regular file (${path})`);
-  }
-  const dirStat = lstatSync(dirname(path));
-  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
-    throw new V3RevisionIntegrityError(`${label} directory must be a real directory`);
-  }
-  const bytes = readFileSync(path);
   const actual = v3RevisionDigest(bytes);
   if (actual !== expected) {
     throw new V3RevisionIntegrityError(`${label} digest mismatch (journal ${expected}, file ${actual})`);
@@ -524,16 +542,17 @@ export function readVerifiedV3Revision(
   runDir: string,
   record: Pick<V3RevisionRecord, 'revision' | 'sha256' | 'patchSha256' | 'botsSha256'>,
   base: V3Dag,
+  readFile?: V3RevisionFileReader,
 ): { dag: V3Dag; bots: Map<string, BotSnapshot> } {
   const paths = v3RevisionFilePaths(runDir, record.revision);
   const label = `dag-revisions/${v3RevisionStem(record.revision)}`;
-  const dag = parseRevisionDag(readPinnedFile(paths.dag, record.sha256, `${label}.json`), base, `${label}.json`);
+  const dag = parseRevisionDag(readPinnedFile(paths.dag, record.sha256, `${label}.json`, readFile), base, `${label}.json`);
   // The patch is the audit record of what changed and who asked: it is
   // pinned like the DAG, so a rewritten `.patch.json` fails closed too.
-  readPinnedFile(paths.patch, record.patchSha256, `${label}.patch.json`);
+  readPinnedFile(paths.patch, record.patchSha256, `${label}.patch.json`, readFile);
   let bots = new Map<string, BotSnapshot>();
   if (record.botsSha256) {
-    const bytes = readPinnedFile(paths.bots, record.botsSha256, `${label}.bots.json`);
+    const bytes = readPinnedFile(paths.bots, record.botsSha256, `${label}.bots.json`, readFile);
     let raw: unknown;
     try {
       raw = JSON.parse(bytes.toString('utf-8')) as unknown;
@@ -555,13 +574,14 @@ export function loadEffectiveV3Dag(
   runDir: string,
   base: V3Dag,
   events: readonly StoredEvent[],
+  readFile?: V3RevisionFileReader,
 ): V3EffectiveDag {
   const history = foldV3Revisions(events);
   const botAdditions = new Map<string, BotSnapshot>();
   if (history.applied.length === 0) return { dag: base, revision: 1, history, botAdditions };
   let dag = base;
   for (const record of history.applied) {
-    const verified = readVerifiedV3Revision(runDir, record, base);
+    const verified = readVerifiedV3Revision(runDir, record, base, readFile);
     dag = verified.dag;
     for (const [selector, snapshot] of verified.bots) botAdditions.set(selector, snapshot);
   }
@@ -573,9 +593,10 @@ export function tryLoadEffectiveV3Dag(
   runDir: string,
   base: V3Dag,
   events: readonly StoredEvent[],
+  readFile?: V3RevisionFileReader,
 ): V3EffectiveDag | undefined {
   try {
-    return loadEffectiveV3Dag(runDir, base, events);
+    return loadEffectiveV3Dag(runDir, base, events, readFile);
   } catch {
     return undefined;
   }

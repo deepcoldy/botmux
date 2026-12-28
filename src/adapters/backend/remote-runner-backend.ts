@@ -1202,11 +1202,6 @@ export class RemoteRunnerBackend implements SessionBackend {
     );
     if (this.killed) return;
     if (ready.type !== 'ready') throw new Error('remote runner did not become ready');
-    if (opts.remoteResumeMode === 'rebuild'
-        && this.state
-        && ready.state.generation <= this.state.generation) {
-      throw new Error('remote runner rebuild did not advance the backend generation');
-    }
     const orphanVerdict = opts.remoteResumeMode === 'orphan-reconcile'
         && this.providerCapabilities.has('orphan_reconciliation_verdict')
       ? ready.orphanReconciliation
@@ -1229,7 +1224,11 @@ export class RemoteRunnerBackend implements SessionBackend {
           || !!ready.state.remoteSessionId)) {
       throw new Error('remote runner orphan reconciliation did not prove a missing remote generation');
     }
-    if (!this.applyState(ready.state, true)) throw new Error('remote runner ready state is invalid');
+    // Rebuild resume state was validated and applied in handleEvent before its
+    // same-chunk terminal events could be observed. Other start/resume modes
+    // retain the existing initialize-time state transition.
+    if ((command.type !== 'resume' || command.resumeMode !== 'rebuild')
+        && !this.applyState(ready.state, true)) throw new Error('remote runner ready state is invalid');
     if (this.killed) return;
     this.ready = true;
     if (ready.pendingFinals) {
@@ -1577,6 +1576,24 @@ export class RemoteRunnerBackend implements SessionBackend {
       this.activeTurnAcceptedCb?.();
       if (this.killed) return;
       this.wakeActiveTurnEdgeWaiters();
+    }
+    if (event.type === 'ready' && pending.command.type === 'resume'
+        && pending.command.resumeMode === 'rebuild') {
+      if (this.state && event.state.generation <= this.state.generation) {
+        this.failProtocol('remote runner rebuild did not advance the backend generation');
+        return;
+      }
+      // A provider may write the first screen for the rebuilt generation in
+      // the same stdout chunk as ready. Promise continuations cannot apply the
+      // state in initialize() until that whole chunk has been consumed, so make
+      // the new generation durable before resolving the resume request. Keep
+      // the request queued until every failure branch has settled it.
+      try {
+        if (!this.applyState(event.state, true)) return;
+      } catch (error) {
+        this.failProtocol(error instanceof Error ? error.message : String(error));
+        return;
+      }
     }
     clearTimeout(pending.timer);
     this.pendingRequests.delete(id);

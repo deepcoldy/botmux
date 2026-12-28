@@ -143,6 +143,11 @@ function assertBundleInputsAllowed(metafile) {
     'src/workflows/v3/external-executor.ts',          // transport-neutral seam (constants + types)
     'src/workflows/v3/gate-policy.ts',
     'src/workflows/v3/gate-wait-store.ts',
+    // PR #6704: goal.txt contract renderer extracted from shared-node-runtime
+    // so the Architect host stage can import it without the scheduler graph;
+    // value imports are only contract.ts constants, dag/artifact modules are
+    // type-only (erased by esbuild), so it pulls no daemon/Lark/session/worker code.
+    'src/workflows/v3/goal-file.ts',
     'src/workflows/v3/host-bindings.ts',
     'src/workflows/v3/host-effect-ledger.ts',
     'src/workflows/v3/host-execution.ts',
