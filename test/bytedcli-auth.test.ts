@@ -679,12 +679,27 @@ describe('mintBytedcliJwts — partition-scoped regional tokens', () => {
 
   it('reuses a fresh regional token, re-mints one past the reuse window, and forgets on logout', async () => {
     const mod = await fresh();
-    authorize(mod, ALICE);
+    const authorizeWithIdentity = () => {
+      const dir = mod.bytedcliHomeFor(ALICE);
+      mkdirSync(dir, { recursive: true });
+      statuses.set(dir, {
+        code: 0,
+        stdout: envelope({
+          authenticated: true,
+          bytecloud_auth: {
+            authType: 'user',
+            expiresAt: '2030-01-01T02:00:00Z',
+            identity: { username: ALICE },
+          },
+        }),
+      });
+    };
+    authorizeWithIdentity();
     const fresh1 = jwtFor('i18n', 45 * 60, 'a');
     const stale = jwtFor('tx', 20 * 60, 'b');
     replies = [
       { code: 0, stdout: 'c1\n' }, { code: 0, stdout: 'k1\n' },
-      { code: 0, stdout: `${fresh1}\n` }, { code: 1 }, { code: 0, stdout: `${stale}\n` },
+      { code: 0, stdout: `${fresh1}\n` }, { code: 1 }, { code: 0, stdout: `${stale}\n` }, { code: 1 },
     ];
     await mod.mintBytedcliJwts(ALICE);
     const tx2 = jwtFor('tx', 7200, 'c');
@@ -698,7 +713,7 @@ describe('mintBytedcliJwts — partition-scoped regional tokens', () => {
     mod.clearBytedcliAuth(ALICE);
     replies = [{ code: 0, stdout: envelope({ verification_uri_complete: 'https://auth.example.test/relogin', complete_token: 'relogin' }) }];
     await mod.beginBytedcliLogin(ALICE);
-    authorize(mod, ALICE);
+    authorizeWithIdentity();
     replies = [{ code: 0, stdout: envelope({ login_status: 'success' }) }];
     expect((await mod.completeBytedcliLogin(ALICE, 'relogin')).state).toBe('authorized');
     calls.length = 0;

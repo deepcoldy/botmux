@@ -16,6 +16,8 @@ import { existsSync } from 'node:fs';
 import type { Brand } from '../im/lark/lark-hosts.js';
 import { dropPublishedIdentitiesForOpenId } from '../core/cli-identity.js';
 import { clearAuthorizationNoticesForUser } from '../core/capability-authorization.js';
+import { ModelCredentialHealthStore, modelCredentialHealthRoot } from './credential-health.js';
+import { logger } from '../utils/logger.js';
 import { clearUserToken, isUsableOpenId } from '../utils/user-token.js';
 import { bumpCliAuthEpoch } from './cli-auth-epoch.js';
 import { bytedcliHomeFor, clearBytedcliAuth, logoutBytedcli } from './bytedcli-auth.js';
@@ -64,6 +66,18 @@ export async function revokeTriggerUserAuth(args: {
   bumpCliAuthEpoch(args.openId);
   stopMeegoPollersForUser(args.openId);
   clearAuthorizationNoticesForUser(args.openId);
+  const forgetLoginNotices = (): void => {
+    try {
+      new ModelCredentialHealthStore(modelCredentialHealthRoot(args.sessionDataDir)).forgetToolLogins(args.appId, args.openId);
+    } catch (error) {
+      // At worst one more login notice is sent.
+      logger.warn(`Login notice state was not cleared by a revocation: ${String(error)}`);
+    }
+  };
+  // Now, because the CLI logins stop working here while remote logout can take a
+  // minute; and again at the end, because until the user token is deleted below
+  // a turn in between still sees a working login and records it.
+  forgetLoginNotices();
 
   const larkHome = larkCliHomeFor(args.openId);
   const bytedHome = bytedcliHomeFor(args.openId);
@@ -92,6 +106,7 @@ export async function revokeTriggerUserAuth(args: {
   // Close the whole asynchronous revocation window: offers that started while
   // remote logout was in flight must not survive the deletion of their login.
   clearAuthorizationNoticesForUser(args.openId);
+  forgetLoginNotices();
 
   return {
     ok: true,

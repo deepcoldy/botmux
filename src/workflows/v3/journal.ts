@@ -54,7 +54,7 @@ function fsyncFile(journalPath: string): void {
 }
 
 /** Parse NDJSON while optionally tolerating only the physical unterminated tail. */
-function parseJournalText(
+export function parseJournalText(
   raw: string,
   journalPath: string,
   tolerateTornFinal: boolean,

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { preflightRequesterAuth } from '../src/core/requester-auth-preflight.js';
 import * as botRegistry from '../src/bot-registry.js';
+import * as credentialRecovery from '../src/core/credential-recovery.js';
 import { ModelCredentialHealthStore } from '../src/services/credential-health.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { TrustedCaller } from '../src/types.js';
@@ -13,6 +14,7 @@ const NOW = Date.parse('2026-12-01T01:00:00Z');
 
 beforeEach(() => {
   vi.spyOn(botRegistry, 'getBotBrand').mockReturnValue('feishu');
+  vi.spyOn(ModelCredentialHealthStore.prototype, 'hadToolLogin').mockReturnValue(true);
 });
 
 function caller(over: Partial<TrustedCaller> = {}): TrustedCaller {
@@ -259,6 +261,34 @@ describe('preflightRequesterAuth staleness fence', () => {
     await preflightRequesterAuth(ds, { config: localConfig(), query, claim, notify, now: () => NOW });
     expect(claim).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+describe('preflightRequesterAuth and people who never logged in', () => {
+  type Step = 'authorized' | 'needs-login' | 'logout';
+  it.each<[string, Step[], number]>([
+    ['never logged in: no notice', ['needs-login', 'needs-login'], 0],
+    ['a working login: no notice', ['needs-login', 'authorized', 'authorized'], 0],
+    ['a login that stopped working: one notice', ['authorized', 'needs-login', 'needs-login'], 1],
+    ['a login withdrawn with /logout: no notice', ['authorized', 'logout', 'needs-login'], 0],
+    ['a new login after a withdrawal stops working: one notice', ['authorized', 'logout', 'authorized', 'needs-login'], 1],
+  ])('%s', async (name, steps, notices) => {
+    const root = mkdtempSync(join(tmpdir(), 'login-notice-'));
+    try {
+      let now = NOW;
+      const store = new ModelCredentialHealthStore(root, () => now);
+      vi.mocked(ModelCredentialHealthStore.prototype.hadToolLogin).mockRestore();
+      vi.spyOn(credentialRecovery, 'modelCredentialHealthStore').mockReturnValue(store);
+      const notify = vi.fn(async () => 'msg');
+      for (const step of steps) {
+        now += 2 * 60_000;
+        if (step === 'logout') store.forgetToolLogins('app-1', `ou_${name}`);
+        else await preflightRequesterAuth(session(`ou_${name}`).ds, {
+          config: localConfig('local', ['bytecloud']), query: async () => toolStatus({ state: step }), notify, now: () => now,
+        });
+      }
+      expect(notify).toHaveBeenCalledTimes(notices);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 

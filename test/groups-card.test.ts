@@ -35,6 +35,10 @@ import {
 const INVOKER = 'ou_owner';
 const LARK_APP_ID = 'cli_test';
 
+// Card field names use an injective hex suffix (see oncallFormNameSuffix).
+const oncallSuffix = (appId: string) =>
+  `id_${Array.from(new TextEncoder().encode(appId), b => b.toString(16).padStart(2, '0')).join('')}`;
+
 const SELF_BOT: GroupsBotInput = { larkAppId: LARK_APP_ID, botName: 'self-bot' };
 
 function member(over: Partial<GroupsMemberBotInput> = {}): GroupsMemberBotInput {
@@ -713,12 +717,15 @@ describe('handleGroupsCardAction', () => {
     expect(cardJson).toContain('detail-room');
     expect(cardJson).toContain(GROUPS_ACTION_ROLE_OPEN);
     const card = r.card?.data as any;
-    const form = card.elements.find((e: any) => e?.tag === 'form' && e?.name === 'groups_oncall_form');
+    const suffix = oncallSuffix(LARK_APP_ID);
+    const formName = `groups_oncall_form_${suffix}`;
+    const form = card.elements.find((e: any) => e?.tag === 'form' && e?.name === formName);
     expect(form).toBeTruthy();
     expect(form.elements).toEqual(expect.arrayContaining([
-      expect.objectContaining({ tag: 'input', name: 'working_dir' }),
+      expect.objectContaining({ tag: 'input', name: `working_dir_${suffix}` }),
       expect.objectContaining({
         tag: 'button',
+        name: `groups_oncall_bind_${suffix}`,
         action_type: 'form_submit',
         value: expect.objectContaining({ action: GROUPS_ACTION_ONCALL_BIND }),
       }),
@@ -828,7 +835,7 @@ describe('handleGroupsCardAction', () => {
             app_id: LARK_APP_ID,
             dashboard_scope: 'global',
           },
-          form_value: { working_dir: '/repo' },
+          form_value: { [`working_dir_${oncallSuffix(LARK_APP_ID)}`]: '/repo' },
         },
       } as any,
       LARK_APP_ID,
@@ -842,6 +849,97 @@ describe('handleGroupsCardAction', () => {
       body: { workingDir: '/repo' },
     });
     expect(JSON.stringify(r.card?.data)).toContain('"dashboard_scope":"global"');
+  });
+
+  it('oncall_bind action → accepts the legacy shared working_dir key from pre-rename cards', async () => {
+    const requestSpy = vi.fn(async (req: any) => {
+      if (req.method === 'GET') return {
+        status: 200,
+        body: { chats: [chat({ chatId: 'oc_oncall', memberBots: [member({ inChat: true, oncallChat: null })] })], bots: [SELF_BOT] },
+        raw: '',
+      };
+      return { status: 200, body: { ok: true }, raw: '{"ok":true}' };
+    });
+    const deps = makeDeps({ createClient: vi.fn(() => ({ request: requestSpy } as any)) });
+    const r = await handleGroupsCardAction(
+      {
+        ...makeAction({
+          action: GROUPS_ACTION_ONCALL_BIND,
+          invoker_open_id: INVOKER,
+          chat_id: 'oc_oncall',
+          app_id: LARK_APP_ID,
+        }),
+        action: {
+          value: {
+            action: GROUPS_ACTION_ONCALL_BIND,
+            invoker_open_id: INVOKER,
+            chat_id: 'oc_oncall',
+            app_id: LARK_APP_ID,
+          },
+          form_value: { working_dir: '/legacy-dir' },
+        },
+      } as any,
+      LARK_APP_ID,
+      deps,
+    );
+    expect(r.toast?.content).toBeUndefined();
+    expect(requestSpy.mock.calls[1][0]).toEqual({
+      method: 'POST',
+      path: '/__daemon/groups/oc_oncall/oncall/cli_test/bind',
+      body: { workingDir: '/legacy-dir' },
+    });
+  });
+
+  it('oncall_bind action → reads the injective encoded field for an appId with a hyphen', async () => {
+    const appId = 'cli_a-b';
+    const group = chat({
+      chatId: 'oc_hyphen',
+      memberBots: [member({ larkAppId: appId, oncallChat: null })],
+    });
+    const bots: GroupsBotInput[] = [{ larkAppId: appId, botName: 'hyphen-bot' }];
+    const card = JSON.parse(buildGroupsDetailCard(
+      matrix([group], bots), group, { invokerOpenId: INVOKER, locale: 'zh' },
+    ));
+    const bindForm = card.elements.find((e: any) => e?.tag === 'form');
+    const inputName = bindForm?.elements?.find((e: any) => e?.tag === 'input')?.name as string;
+    expect(inputName).toMatch(/^working_dir_id_[0-9a-f]+$/);
+
+    const requestSpy = vi.fn(async (req: any) => {
+      if (req.method === 'GET') return {
+        status: 200,
+        body: { chats: [group], bots },
+        raw: '',
+      };
+      return { status: 200, body: { ok: true }, raw: '{"ok":true}' };
+    });
+    const deps = makeDeps({ createClient: vi.fn(() => ({ request: requestSpy } as any)) });
+    const r = await handleGroupsCardAction(
+      {
+        ...makeAction({
+          action: GROUPS_ACTION_ONCALL_BIND,
+          invoker_open_id: INVOKER,
+          chat_id: 'oc_hyphen',
+          app_id: appId,
+        }),
+        action: {
+          value: {
+            action: GROUPS_ACTION_ONCALL_BIND,
+            invoker_open_id: INVOKER,
+            chat_id: 'oc_hyphen',
+            app_id: appId,
+          },
+          form_value: { [inputName]: '/hyphen-dir' },
+        },
+      } as any,
+      LARK_APP_ID,
+      deps,
+    );
+    expect(r.toast?.content).toBeUndefined();
+    expect(requestSpy.mock.calls[1][0]).toEqual({
+      method: 'POST',
+      path: `/__daemon/groups/oc_hyphen/oncall/${encodeURIComponent(appId)}/bind`,
+      body: { workingDir: '/hyphen-dir' },
+    });
   });
 
   it('role_open action → GET role and returns role edit card with content', async () => {

@@ -1139,8 +1139,8 @@ class QoderAcpConnection {
       clearTimeout(this.exitDrainTimer);
       this.exitDrainTimer = undefined;
       this.exitDrainDeadline = undefined;
-      this.destroyStreams();
       if (!this.wireClosed) this.fail(this.formatExitError('qoder_acp_process_exited'));
+      this.destroyStreams();
     };
 
     const scheduleExitDrain = () => {
@@ -1180,9 +1180,16 @@ class QoderAcpConnection {
         scheduleExitDrain();
       }
     });
-    this.child.stdout.once('end', () => {
-      if (this.childExited) finalizeExitFailure();
-    });
+    const handleStdoutClosed = () => {
+      if (this.wireClosed || this.failure) return;
+      if (this.childExited) {
+        finalizeExitFailure();
+      } else {
+        scheduleExitDrain();
+      }
+    };
+    this.child.stdout.once('end', handleStdoutClosed);
+    this.child.stdout.once('close', handleStdoutClosed);
 
     this.child.stderr.on('data', (chunk: Buffer) => {
       this.recordStderr(chunk);
@@ -1192,7 +1199,10 @@ class QoderAcpConnection {
     });
 
     this.child.stdin.on('error', () => this.fail(this.formatExitError('qoder_acp_transport_closed')));
-    this.child.stdout.on('error', () => { /* ignore errors after bounded pipe destroy */ });
+    this.child.stdout.on('error', () => {
+      if (this.wireClosed || this.closingRequested) return;
+      this.fail(this.formatExitError('qoder_acp_transport_closed'));
+    });
     this.child.stderr.on('error', () => { /* ignore errors after bounded pipe destroy */ });
     this.child.on('error', () => {
       markExited();
@@ -1236,11 +1246,21 @@ class QoderAcpConnection {
     if (gatewayReport?.warning) {
       try { opts.onWarning?.(gatewayReport.warning); } catch { /* diagnostic observer must not block the turn */ }
     }
+    signal?.throwIfAborted();
     const conn = new QoderAcpConnection(opts);
     const onOpenAbort = () => conn.fail(new Error('qoder_acp_aborted'));
     signal?.addEventListener('abort', onOpenAbort, { once: true });
+    const assertOpenHealthy = () => {
+      if (signal?.aborted) {
+        throw new Error('qoder_acp_aborted');
+      }
+      if (!conn.isAlive()) {
+        throw conn.getDisconnectError();
+      }
+    };
     try {
       if (signal?.aborted) onOpenAbort();
+      assertOpenHealthy();
 
       // CRITICAL: Advertise `elicitation.form` so Qoder ACP enables AskUserQuestion,
       // while deliberately omitting `fs` and `terminal` so Qoder executes file/shell tools natively.
@@ -1357,7 +1377,9 @@ class QoderAcpConnection {
         }
       }
 
+      assertOpenHealthy();
       conn.settleState();
+      assertOpenHealthy();
       return conn;
     } catch (error) {
       await conn.close(false);
@@ -1411,16 +1433,20 @@ class QoderAcpConnection {
     return Buffer.concat(this.stderrChunks, this.stderrBytes).toString('utf8');
   }
 
+  getDisconnectError(): Error {
+    if (this.failure) return this.failure;
+    if (this.childExited || this.child.exitCode !== null || this.child.signalCode !== null) {
+      return this.formatExitError('qoder_acp_process_exited');
+    }
+    if (this.child.stdout.destroyed || this.child.stdout.readableEnded
+      || this.child.stdin.destroyed || this.child.stdin.writableEnded) {
+      return this.formatExitError('qoder_acp_transport_closed');
+    }
+    return new Error('qoder_acp_closed');
+  }
+
   isReusable(): boolean {
-    return !this.failure
-      && !this.closingRequested
-      && !this.wireClosed
-      && !this.childExited
-      && this.inFlightTurns.length === 0
-      && this.child.exitCode === null
-      && this.child.signalCode === null
-      && !this.child.stdin.destroyed
-      && !this.child.stdin.writableEnded;
+    return this.isAlive() && this.inFlightTurns.length === 0;
   }
 
   canPipelinePrompt(): boolean {
@@ -1437,7 +1463,9 @@ class QoderAcpConnection {
       && this.child.exitCode === null
       && this.child.signalCode === null
       && !this.child.stdin.destroyed
-      && !this.child.stdin.writableEnded;
+      && !this.child.stdin.writableEnded
+      && !this.child.stdout.destroyed
+      && !this.child.stdout.readableEnded;
   }
 
   async setMode(modeId: string): Promise<QoderAcpObservedState> {
@@ -2147,7 +2175,8 @@ class QoderAcpConnection {
     if (this.failure || this.wireClosed || this.lifetime.signal.aborted) {
       throw this.failure ?? new Error('qoder_acp_closed');
     }
-    if (this.child.stdin.destroyed || this.child.stdin.writableEnded) {
+    if (this.child.stdin.destroyed || this.child.stdin.writableEnded
+      || this.child.stdout.destroyed || this.child.stdout.readableEnded) {
       throw this.formatExitError('qoder_acp_transport_closed');
     }
     this.writeStdin(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
@@ -3260,6 +3289,7 @@ export class QoderAcpSession {
     }
 
     let opened: QoderAcpConnection | undefined;
+    let disconnectedDuringOpen = false;
     let finishOpen!: () => void;
     const opening = new Promise<void>(resolve => { finishOpen = resolve; });
     this.openingPromise = opening;
@@ -3327,6 +3357,7 @@ export class QoderAcpSession {
           try { this.opts.onWarning?.(warning); } catch { /* cosmetic observer */ }
         },
         onDisconnected: () => {
+          disconnectedDuringOpen = true;
           if (opened && this.connection === opened) {
             void this.detachAndClose(opened, false);
           }
@@ -3335,6 +3366,15 @@ export class QoderAcpSession {
       if (this.disposed) {
         await this.detachAndClose(opened, false);
         throw new Error('qoder_acp_closed');
+      }
+      if (signal.aborted) {
+        await this.detachAndClose(opened, false);
+        throw new Error('qoder_acp_aborted');
+      }
+      if (disconnectedDuringOpen || !opened.isAlive()) {
+        const error = opened.getDisconnectError();
+        await this.detachAndClose(opened, false);
+        throw error;
       }
       this.initialLoadPending = false;
       this.forkPending = false;

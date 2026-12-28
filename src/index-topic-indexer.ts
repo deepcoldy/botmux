@@ -18,11 +18,13 @@ async function main(): Promise<void> {
   const { join } = await import('node:path');
   const { resolveBotmuxDataDir } = await import('./core/data-dir.js');
   const { createIndexerScheduler } = await import('./services/topic-search/indexer-scheduler.js');
+  const { createTopicIndexSyncLogHandlers } = await import('./services/topic-search/sync-error-throttle.js');
   const { syncTopicIndex,assertTopicIndexEngine } = await import('./services/topic-search/index-store.js');
   const { logger } = await import('./utils/logger.js');
   // An unsupported engine cannot recover on a later filesystem event.
   assertTopicIndexEngine();
   const dataDir = resolveBotmuxDataDir();
+  const syncLogHandlers = createTopicIndexSyncLogHandlers(logger);
   const scheduler = createIndexerScheduler({
     clock: {
       setTimeout: (callback,delay) => setTimeout(callback,delay),
@@ -42,7 +44,8 @@ async function main(): Promise<void> {
       } catch { return []; }
     },
     sync: options => syncTopicIndex(dataDir,options),
-    onError: error => logger.error('[topic-index] sync failed; retry on next change or full check',error instanceof Error ? error.message : String(error)),
+    onError: syncLogHandlers.onError,
+    onSuccess: syncLogHandlers.onSuccess,
     parentPid,readParentPid: () => process.ppid,onParentLost: () => process.exit(0),
   });
   let stopping = false;

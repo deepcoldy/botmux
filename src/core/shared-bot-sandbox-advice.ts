@@ -76,7 +76,7 @@ export const SHARED_BOT_REASONS: readonly SharedBotReason[] = [
 
 export interface SharedBotSandboxAdviceInput {
   /**
-   * Effective sandbox mode of the bot ('off' | 'oncall' | 'scratch'), resolved
+   * Effective sandbox/tool-policy mode ('off' | 'readonly' | 'oncall' | 'scratch'), resolved
    * the same way the worker resolves the spawn (BOTMUX_SANDBOX env and the
    * legacy readIsolation flag folded in via resolveSandboxMode) — not the raw
    * config value.
@@ -143,22 +143,23 @@ export interface SharedBotSandboxAdvice {
 }
 
 /**
- * Advice shown on a bot that other people use while its file sandbox is off:
- * those people talk to an agent that runs as this OS user and can read the
+ * Advice shown on a shared bot while neither read-only tools nor the allowlist
+ * sandbox is active: those people talk to an agent that may be able to read the
  * host's credentials. Display only — no default and no behavior changes.
  *
  * "Shared" is a DELIBERATELY NON-EXHAUSTIVE list (plan A): oncall/default-oncall,
  * non-session allowedChatGroups, more than one resolved allowedUsers entry, or
  * trigger-user auth. Other talk-open legs (p2pOpen, per-chat/global grants, and
  * the no-allowlist "open" fall-through) are intentionally not covered yet.
- * Scratch does not count as protected: it keeps the whole disk readable.
+ * Read-only tool mode and oncall both address the shared-user recommendation;
+ * scratch does not because it keeps the whole disk readable.
  * null = nothing to say.
  */
 export function sharedBotSandboxAdvice(input: SharedBotSandboxAdviceInput): SharedBotSandboxAdvice | null {
   // The CLI runs off this host (riff / remote-runner / provably-remote mojo):
   // the local file sandbox never wraps it, so the toggle does nothing for it.
   if (input.localSandboxApplies === false) return null;
-  if (input.sandboxMode === 'oncall') return null;
+  if (input.sandboxMode === 'oncall' || input.sandboxMode === 'readonly') return null;
   const reasons: SharedBotReason[] = [];
   if ((input.oncallChatCount ?? 0) > 0 || input.defaultOncallEnabled === true) reasons.push('oncall');
   if ((input.allowedChatGroupsCount ?? 0) > 0) reasons.push('allowedChatGroups');

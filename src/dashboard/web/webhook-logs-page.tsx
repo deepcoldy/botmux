@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { DropdownMenu, LoadingState, dropdownLabel } from './dashboard-components.js';
 import { jget } from './dashboard-api.js';
 import { useT } from './react-hooks.js';
+import { useVisibilityAwareInterval } from './visibility-poll.js';
 import { copyText } from './clipboard.js';
 
 type LogStatus = '' | 'ok' | 'error';
@@ -281,12 +282,12 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): React.JS
     };
   }, [filters, load]);
 
-  useEffect(() => {
-    // Keep the selected older request in view until the reader refreshes.
-    if (browsingHistory) return;
-    const timer = setInterval(() => void load('poll'), 15_000);
-    return () => clearInterval(timer);
-  }, [load, browsingHistory]);
+  // Keep the selected older request in view until the reader refreshes.
+  useVisibilityAwareInterval(
+    () => load('poll'),
+    browsingHistory ? null : 15_000,
+    { refreshOnVisible: true },
+  );
 
   async function copySelected(): Promise<void> {
     if (!selected) return;

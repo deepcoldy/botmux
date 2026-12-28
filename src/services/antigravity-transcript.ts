@@ -653,6 +653,149 @@ export interface AntigravityTranscriptState {
 export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
 export const ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE = 'antigravity_shared_turn_overlap';
 
+/**
+ * Silent-turn protocol tokens matching `BRIDGE_NOTHING_TO_SEND_SENTINEL` and
+ * `BRIDGE_NO_REPLY_SENTINEL_LEGACY` in `bridge-fallback-gate.ts` (declared
+ * locally to avoid a circular import with `bridge-fallback-gate.ts`).
+ */
+const ANTIGRAVITY_SILENT_SENTINEL_TOKENS = [
+  'BOTMUX_NOTHING_TO_SEND',
+  'BOTMUX_NO_REPLY',
+] as const;
+
+const ANTIGRAVITY_SILENT_SENTINEL_ALT = ANTIGRAVITY_SILENT_SENTINEL_TOKENS.join('|');
+const WRAPPED_SILENT_SENTINEL_RE_BODY =
+  `(?:\\*\\*\\s*(?:(\`{1,3})\\s*(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT})\\s*\\1|(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT}))\\s*\\*\\*|__\\s*(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT})\\s*__|(\`{1,3})\\s*(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT})\\s*\\2|(?:${ANTIGRAVITY_SILENT_SENTINEL_ALT}))`;
+const STANDALONE_SILENT_SENTINEL_LINE_RE = new RegExp(`^${WRAPPED_SILENT_SENTINEL_RE_BODY}$`);
+const TRAILING_SILENT_SENTINEL_MARKER_RE = new RegExp(
+  `(?:^|[\\s.,!?;:。，！？；：…—–\\-)\\]）】》"'“”])${WRAPPED_SILENT_SENTINEL_RE_BODY}$`,
+);
+const TRAILING_SILENT_SENTINEL_BODY_RE = new RegExp(`${WRAPPED_SILENT_SENTINEL_RE_BODY}$`);
+const CLOSING_CODE_FENCE_RE = /^(`{3,}|~{3,})$/;
+const FORMAT_CHAR_RE = /\p{Cf}/u;
+
+function normalizeSilentSentinelCheckText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\p{Cf}/gu, '');
+}
+
+/** Remove the matched line and any blank lines separating it from real prose. */
+function silentSentinelLineCut(text: string, lineStart: number): number {
+  let cut = lineStart;
+  if (cut > 0 && text[cut - 1] === '\n') cut -= 1;
+  while (cut > 0) {
+    const previousStart = text.lastIndexOf('\n', cut - 1) + 1;
+    if (text.slice(previousStart, cut).trim().length > 0) break;
+    cut = previousStart > 0 ? previousStart - 1 : 0;
+  }
+  return cut;
+}
+
+/** Return the normalized-text cut for exactly one trailing sentinel layer. */
+function trailingSilentSentinelCut(normalized: string): number | undefined {
+  const lines = normalized.split('\n');
+  const lineStarts: number[] = [];
+  let nextStart = 0;
+  for (const line of lines) {
+    lineStarts.push(nextStart);
+    nextStart += line.length + 1;
+  }
+
+  let end = lines.length - 1;
+  while (end >= 0 && lines[end]!.trim().length === 0) end -= 1;
+  if (end < 0) return undefined;
+
+  const lastLine = lines[end]!.trim();
+  const closeFence = CLOSING_CODE_FENCE_RE.exec(lastLine);
+  if (closeFence) {
+    const fenceChar = closeFence[1]![0]!;
+    const fenceLen = closeFence[1]!.length;
+    const openFenceRe = new RegExp(`^(${fenceChar}{3,})\\s*[A-Za-z0-9_-]*$`);
+    let openIdx = -1;
+    let sawSentinel = false;
+    let allSentinels = true;
+    for (let i = end - 1; i >= 0; i--) {
+      const candidate = lines[i]!.trim();
+      const openFence = openFenceRe.exec(candidate);
+      // Markdown permits a longer closing fence, but not a shorter one.
+      if (openFence && openFence[1]!.length <= fenceLen) {
+        openIdx = i;
+        break;
+      }
+      if (candidate.length === 0) continue;
+      if (STANDALONE_SILENT_SENTINEL_LINE_RE.test(candidate)) {
+        sawSentinel = true;
+      } else {
+        allSentinels = false;
+        break;
+      }
+    }
+    if (openIdx >= 0 && sawSentinel && allSentinels) {
+      return silentSentinelLineCut(normalized, lineStarts[openIdx]!);
+    }
+  }
+
+  if (STANDALONE_SILENT_SENTINEL_LINE_RE.test(lastLine)) {
+    return silentSentinelLineCut(normalized, lineStarts[end]!);
+  }
+  if (!TRAILING_SILENT_SENTINEL_MARKER_RE.test(lastLine)) return undefined;
+
+  // For an inline marker, retain punctuation and remove only the marker plus
+  // immediately preceding horizontal whitespace (e.g. "done. TOKEN" -> "done.").
+  const body = TRAILING_SILENT_SENTINEL_BODY_RE.exec(lastLine);
+  if (!body) return undefined;
+  const rawLastLine = lines[end]!;
+  const leadingWhitespace = rawLastLine.length - rawLastLine.trimStart().length;
+  let markerStart = body.index;
+  while (markerStart > 0 && /[\t ]/.test(lastLine[markerStart - 1]!)) markerStart -= 1;
+  return lineStarts[end]! + leadingWhitespace + markerStart;
+}
+
+/** Map a normalized line/regex cut back to the original string without
+ *  normalizing or deleting formatting characters from the preserved prefix. */
+function originalOffsetForNormalizedOffset(text: string, target: number): number {
+  let original = 0;
+  let normalized = 0;
+  while (original < text.length) {
+    if (normalized === target) return original;
+    if (text[original] === '\r') {
+      original += text[original + 1] === '\n' ? 2 : 1;
+      normalized += 1;
+      continue;
+    }
+    const codePoint = text.codePointAt(original)!;
+    const width = codePoint > 0xFFFF ? 2 : 1;
+    if (!FORMAT_CHAR_RE.test(String.fromCodePoint(codePoint))) normalized += width;
+    original += width;
+  }
+  return text.length;
+}
+
+/**
+ * Whether `text` explicitly terminates with a silent-turn sentinel
+ * (`BOTMUX_NOTHING_TO_SEND` or legacy `BOTMUX_NO_REPLY`), including:
+ * - bare or repeated sentinel lines (with arbitrary surrounding whitespace);
+ * - inline-backtick, bold, or fenced-code-block wrapped sentinels;
+ * - prefix narration / multi-line waiting text ending with a standalone
+ *   sentinel line or a delimited trailing sentinel marker.
+ *
+ * Mid-body mentions followed by prose/punctuation and identifier substrings
+ * (e.g. `MY_BOTMUX_NO_REPLY_FLAG`) are not matched.
+ */
+export function hasAntigravityTrailingSilentSentinel(text: string | undefined): boolean {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  if (!ANTIGRAVITY_SILENT_SENTINEL_TOKENS.some(token => text.includes(token))) return false;
+  return trailingSilentSentinelCut(normalizeSilentSentinelCheckText(text)) !== undefined;
+}
+
+/** Peel one recognized trailing sentinel layer while preserving the original
+ *  non-sentinel prefix byte-for-byte. Repeated mixed forms are peeled by the
+ *  background renderer until stable before the shared `bridgePostText` pass. */
+export function stripAntigravityTrailingSilentSentinel(text: string): string {
+  if (text.length === 0 || !ANTIGRAVITY_SILENT_SENTINEL_TOKENS.some(token => text.includes(token))) return text;
+  const cut = trailingSilentSentinelCut(normalizeSilentSentinelCheckText(text));
+  return cut === undefined ? text : text.slice(0, originalOffsetForNormalizedOffset(text, cut));
+}
+
 /** Real background-task launches emit GENERIC with status RUNNING (and optional
  *  leading `Created At:` metadata before the launch header line). Completed or
  *  failed foreground tool outputs (status DONE / ERROR) such as read_file or
@@ -3264,7 +3407,7 @@ function abandonBackgroundWaits(
  *  invoke_subagent is deliberately NOT in this set. It is substantive new
  *  work, so the ordinary foreground branch clears the legacy command wait
  *  and old candidate while retaining every outstanding subagent id. */
-const TASK_POLL_TOOL_NAMES = new Set(['manage_task', 'schedule', 'manage_subagents']);
+const TASK_POLL_TOOL_NAMES = new Set(['manage_task', 'schedule', 'manage_subagents', 'swarm_wait']);
 
 function isTaskPollToolCall(toolCall: any): boolean {
   const name = toolCall?.name ?? toolCall?.function?.name;
