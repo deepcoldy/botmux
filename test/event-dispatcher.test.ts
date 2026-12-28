@@ -10950,6 +10950,39 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
   });
 
   it.each([
+    { route: 'group', command: '/queue follow up', senderOpenId: 'ou_sub' },
+    { route: 'topic', command: '/status', senderOpenId: USER_OPEN_ID },
+    { route: 'p2p', command: '/stop', senderOpenId: USER_OPEN_ID },
+  ] as const)('personalSubstitute WS: direct Bot commands keep the ordinary session ($route $command)', async ({ route, command, senderOpenId }) => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat',
+    });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    mockGetChatMode.mockResolvedValue(route === 'topic' ? 'topic' : 'group');
+    handlers.isSessionOwner.mockReturnValue(true);
+    const chatId = 'oc_direct_command';
+    const event = makeUserMessageEvent({
+      senderOpenId, chatId, chatType: route === 'p2p' ? 'p2p' : 'group',
+      ...(route === 'topic' ? { rootId: 'om_direct_root', threadId: 'omt_direct' } : {}),
+      content: JSON.stringify({ text: route === 'p2p' ? command : '@_bot ' + command }),
+      mentions: route === 'p2p' ? [] : [{ key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+    expect(calls).toHaveLength(1);
+    const ctx = calls[0][1];
+    expect(ctx.anchor).toBe(route === 'topic' ? 'om_direct_root' : chatId);
+    expect(ctx.substituteTrigger).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+    expect(ctx.runtimeRoutingAnchor).toBeUndefined();
+  });
+
+  it.each([
     { senderOpenId: 'ou_sub', external: false, lane: 'unrestricted' },
     { senderOpenId: USER_OPEN_ID, external: false, lane: 'read-only' },
     { senderOpenId: 'ou_sub', external: true, lane: 'read-only' },
