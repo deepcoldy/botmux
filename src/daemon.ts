@@ -18781,21 +18781,25 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
   }
 
   const missingUserIds = allowedUserOpenIds.filter(id => !memberIds.has(id));
+  const rejectedIds = new Set<string>();
   if (missingUserIds.length > 0) {
     const added = await addUsersToChatByOpenId(larkAppId, chatId, missingUserIds);
-    const invalidUserIds = missingUserIds.filter(id => added.invalidUserIds.includes(id));
-    if (invalidUserIds.length > 0) {
-      throw new Error(`listener group members could not be added (${invalidUserIds.join(', ')})`);
-    }
+    for (const id of added.invalidUserIds) rejectedIds.add(id);
   }
 
   // Acceptance from the invite API is not proof of membership. Read back and
-  // verify before treating provisioning as complete.
+  // verify accepted recipients; explicitly rejected recipients are known
+  // absences and must not block the successful partial set.
   const verifiedMembers = await listChatMemberDisplays(larkAppId, chatId);
   const verifiedMemberIds = new Set(verifiedMembers.map(member => member.openId));
-  const missingAfterReadback = allowedUserOpenIds.filter(id => !verifiedMemberIds.has(id));
+  const expectedVerifiedIds = allowedUserOpenIds.filter(id => !rejectedIds.has(id));
+  const missingAfterReadback = expectedVerifiedIds.filter(id => !verifiedMemberIds.has(id));
   if (missingAfterReadback.length > 0) {
     throw new Error(`listener group members were not verified (${missingAfterReadback.join(', ')})`);
+  }
+  const verifiedAllowedCount = allowedUserOpenIds.filter(id => verifiedMemberIds.has(id)).length;
+  if (verifiedAllowedCount === 0 && !ownerId) {
+    throw new Error('listener group targets were not invited or verified');
   }
   if (!dedicatedChatStillCurrent()) return;
   const blockedAfterReadback = targets.userOpenIds.some(
@@ -18900,7 +18904,8 @@ async function ensureVcMeetingListenerChat(
     persistVcMeetingRuntimeSession(session, cfg);
     throw new Error('listener group target became blocked during creation');
   }
-  const invitedCount = targets.userOpenIds.filter(id => !result.invalidUserIds.includes(id)).length;
+  const invalidIds = new Set(result.invalidUserIds);
+  const invitedCount = targets.userOpenIds.filter(id => !invalidIds.has(id)).length;
   const ownerTransferFailed = !!targets.transferOwnerTo
     && result.ownerTransferredTo !== targets.transferOwnerTo;
   if (targets.userOpenIds.length > 0 && invitedCount === 0) {
@@ -18912,7 +18917,10 @@ async function ensureVcMeetingListenerChat(
     logger.warn(`[vc-agent] listener chat member readback failed: ${err instanceof Error ? err.message : String(err)}`);
     return [];
   });
-  const missingAfterCreation = listenerChatMissingMembers(createdMembers, targets.userOpenIds);
+  // Lark can explicitly reject a non-owner recipient. That is a known absence,
+  // not an accepted-but-missing invite; only accepted recipients require readback.
+  const acceptedTargetIds = targets.userOpenIds.filter(id => !invalidIds.has(id));
+  const missingAfterCreation = listenerChatMissingMembers(createdMembers, acceptedTargetIds);
   if (missingAfterCreation.length > 0) {
     session.listenerChatProvisioningPending = true;
     persistVcMeetingRuntimeSession(session, cfg);

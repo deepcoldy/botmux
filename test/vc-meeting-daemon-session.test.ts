@@ -32,6 +32,7 @@ const meetingEventFetchCalls = vi.hoisted(() => [] as Array<{
 const meetingEventFetchResults = vi.hoisted(() => [] as any[]);
 const groupCreateCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const groupCreateTransferFailures = vi.hoisted(() => ({ count: 0, error: 'forbidden' }));
+const groupCreateInvalidUserIds = vi.hoisted(() => new Set<string>());
 const transferGroupOwnerCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const chatOwnerState = vi.hoisted(() => ({ owner: 'ou_bot_owner' }));
 const groupCreateHolds = vi.hoisted(() => ({
@@ -221,7 +222,9 @@ vi.mock('../src/vc-agent/polling-source.js', () => ({
 vi.mock('../src/services/group-creator.js', () => ({
   createGroupWithBots: vi.fn(async (opts: Record<string, unknown>) => {
     groupCreateCalls.push(opts);
-    for (const openId of (opts.userOpenIds as string[] | undefined) ?? []) groupMembers.add(openId);
+    for (const openId of (opts.userOpenIds as string[] | undefined) ?? []) {
+      if (!groupCreateInvalidUserIds.has(openId)) groupMembers.add(openId);
+    }
     (opts.onChatCreated as ((chatId: string) => void) | undefined)?.(`oc_listener_${groupCreateCalls.length}`);
     if (groupCreateHolds.count > 0) {
       groupCreateHolds.count -= 1;
@@ -234,7 +237,7 @@ vi.mock('../src/services/group-creator.js', () => ({
       chatId: `oc_listener_${groupCreateCalls.length}`,
       creator: opts.creatorLarkAppId,
       invalidBotIds: [],
-      invalidUserIds: [],
+      invalidUserIds: [...groupCreateInvalidUserIds],
       invalidOwnerUnionIds: [],
       ownerTransferredTo: transferFailed ? null : (opts.transferOwnerTo ?? null),
       transferError: transferFailed ? groupCreateTransferFailures.error : null,
@@ -923,6 +926,7 @@ describe('VC meeting daemon session lifecycle', () => {
     meetingEventFetchResults.length = 0;
     groupCreateCalls.length = 0;
     groupCreateTransferFailures.count = 0;
+    groupCreateInvalidUserIds.clear();
     transferGroupOwnerCalls.length = 0;
     chatOwnerState.owner = 'ou_bot_owner';
     groupCreateHolds.count = 0;
@@ -976,6 +980,7 @@ describe('VC meeting daemon session lifecycle', () => {
     meetingEventFetchResults.length = 0;
     groupCreateCalls.length = 0;
     groupCreateTransferFailures.count = 0;
+    groupCreateInvalidUserIds.clear();
     transferGroupOwnerCalls.length = 0;
     chatOwnerState.owner = 'ou_bot_owner';
     groupCreateHolds.count = 0;
@@ -3377,6 +3382,39 @@ describe('VC meeting daemon session lifecycle', () => {
       .find(item => item.meeting.id === 'm_joined_606060606');
     expect(record?.listenerChatProvisioningPending).toBe(true);
     getBot(APP_ID).resolvedBlockedUsers = [];
+  });
+
+  it('accepts partial success when a non-owner recipient is explicitly rejected', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: { invitees: ['bot_owner', 'meeting_host'], ownerMode: 'bot_owner' },
+      },
+    });
+    groupCreateInvalidUserIds.add('ou_host');
+
+    await __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: 'evt_partial_reject',
+        meeting: { id: 'm_joined_606060607', meeting_no: '606060607', topic: 'Partial reject' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    expect(groupMembers.has('ou_host')).toBe(false);
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(true);
   });
 
   it('does not clear provisioning pending when accepted invites do not appear in readback', async () => {
