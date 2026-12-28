@@ -73,4 +73,44 @@ describe('late topic reload confirmation', () => {
     expect(agent.aiWaitFor).not.toHaveBeenCalled();
     expect(agent.aiAct).not.toHaveBeenCalled();
   });
+
+  it('keeps the timeout when the list proof is missing and the shared deadline is gone', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const tag = 'e2e-codex-marker-1798416613487';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const locator: any = {
+      first: () => locator,
+      waitFor: vi.fn(async () => {}),
+      scrollIntoViewIfNeeded: vi.fn(async () => {}),
+      click: vi.fn(async () => {}),
+    };
+    const page = {
+      evaluate: vi.fn(async (fn: unknown) => (typeof fn === 'function' ? true : [])),
+      waitForFunction: vi.fn(async () => {}),
+      goto: vi.fn(async () => {}),
+      url: () => 'about:blank',
+      isClosed: () => false,
+      waitForTimeout: vi.fn(async (ms: number) => { now += ms; }),
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      mouse: {
+        move: vi.fn(async () => {}),
+        wheel: vi.fn(async () => {}),
+        click: vi.fn(async () => {}),
+      },
+      getByText: () => locator,
+    } as any;
+    const agent = {
+      // The Topics-filter vision wait consumes the remaining 28.5s after the
+      // list spent its 30s floor; the clamped click settle then reaches 60s.
+      aiWaitFor: vi.fn(async () => { now += 28_500; }),
+      aiAct: vi.fn(async () => {}),
+    } as any;
+
+    await expect(openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 60_000 }))
+      .rejects.toThrow(/did not finish opening/);
+    // Only the filter-tab wait ran; the zero-budget topic confirmation must not start.
+    expect(agent.aiWaitFor).toHaveBeenCalledTimes(1);
+  });
 });
