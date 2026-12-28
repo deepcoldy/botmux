@@ -54,6 +54,8 @@ import {
   DocSubscriptionPermissionError,
   getDocComment,
   listDocComments,
+  MAX_COMMENT_PAGES,
+  MAX_REPLY_PAGES,
   removeCommentReaction,
   subscribeDocFile,
 } from '../src/im/lark/doc-comment.js';
@@ -71,6 +73,23 @@ function jsonResponse(status: number, body: unknown): Response {
     status,
     ok: status >= 200 && status < 300,
     json: vi.fn(async () => body),
+  } as unknown as Response;
+}
+
+function bodyHangingResponse(init?: RequestInit): Response {
+  const signal = init?.signal;
+  return {
+    status: 200,
+    ok: true,
+    json: () => new Promise((_resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error('aborted'));
+        return;
+      }
+      signal?.addEventListener('abort', () => {
+        reject(signal.reason ?? new Error('aborted'));
+      }, { once: true });
+    }),
   } as unknown as Response;
 }
 
@@ -703,7 +722,7 @@ describe('getDocComment & listDocComments reply pagination and ordering', () => 
     expect(docCommentRepliesAfterCursor(degraded, cursor)).toHaveLength(0);
   });
 
-  it('分页游标不推进时不会死循环，超过页数上限抛错', async () => {
+  it('分页游标不推进时立即 fail-fast 抛错，不空打到页上限', async () => {
     const first5 = [1, 2, 3, 4, 5].map(i => reply(`reply-${i}`, `msg ${i}`, 1788500000 + i));
     let calls = 0;
     mocks.tenantRequest.mockImplementation(async (opts: any) => {
@@ -712,8 +731,134 @@ describe('getDocComment & listDocComments reply pagination and ordering', () => 
       return { code: 0, data: { items: [reply('reply-x', 'x', 1788500099)], has_more: true, page_token: 'stuck' } };
     });
 
-    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/页上限|游标未推进/);
-    expect(calls).toBeLessThan(200);
+    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/重复游标|游标未推进/);
+    expect(calls).toBe(2);
+  });
+
+  it('回复分页返回环状 page_token (A -> B -> A) 时在第 3 页立即 fail-fast', async () => {
+    const first5 = [1, 2, 3, 4, 5].map(i => reply(`reply-${i}`, `msg ${i}`, 1788500000 + i));
+    let calls = 0;
+    const tokens = ['cursor-a', 'cursor-b', 'cursor-a'];
+    mocks.tenantRequest.mockImplementation(async (opts: any) => {
+      if (opts.url.endsWith('/comments')) return listResponse([{ comment_id: COMMENT_ID, has_more: true, reply_list: { replies: first5 } }]);
+      const nextToken = tokens[calls] ?? 'cursor-a';
+      calls++;
+      return { code: 0, data: { items: [reply(`reply-${calls}`, `m${calls}`, 1788500000 + calls)], has_more: true, page_token: nextToken } };
+    });
+
+    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/重复游标|游标未推进/);
+    expect(calls).toBe(3);
+  });
+
+  it('回复分页持续返回不同游标超过 MAX_REPLY_PAGES 时报错终止', async () => {
+    const first5 = [1, 2, 3, 4, 5].map(i => reply(`reply-${i}`, `msg ${i}`, 1788500000 + i));
+    let calls = 0;
+    mocks.tenantRequest.mockImplementation(async (opts: any) => {
+      if (opts.url.endsWith('/comments')) return listResponse([{ comment_id: COMMENT_ID, has_more: true, reply_list: { replies: first5 } }]);
+      calls++;
+      return {
+        code: 0,
+        data: {
+          items: [reply(`reply-${calls}`, `m${calls}`, 1788500000 + calls)],
+          has_more: true,
+          page_token: `unique-reply-cursor-${calls}`,
+        },
+      };
+    });
+
+    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/页上限/);
+    expect(calls).toBe(MAX_REPLY_PAGES);
+  });
+
+  it('事件链路 getDocComment 遇到回复重复游标时同样 fail-fast 并降级保留截断结果', async () => {
+    const first5 = [1, 2, 3, 4, 5].map(i => reply(`reply-${i}`, `msg ${i}`, 1788500000 + i));
+    let calls = 0;
+    mocks.tenantRequest.mockImplementation(async (opts: any) => {
+      if (opts.url.endsWith('/comments/batch_query')) return truncatedBatchQuery(first5);
+      calls++;
+      return { code: 0, data: { items: [reply('reply-x', 'x', 1788500099)], has_more: true, page_token: 'stuck' } };
+    });
+
+    const comment = await getDocComment('app-test', FILE, COMMENT_ID);
+    expect(calls).toBe(2);
+    expect(comment!.replies).toHaveLength(5);
+    expect(comment!.hasMoreReplies).toBe(true);
+  });
+
+  it('listDocComments 外层分页遇到恒定 page_token 时立即 fail-fast', async () => {
+    let calls = 0;
+    mocks.tenantRequest.mockImplementation(async () => {
+      calls++;
+      return {
+        code: 0,
+        data: {
+          items: [{ comment_id: `c-${calls}`, has_more: false, reply_list: { replies: [] } }],
+          has_more: true,
+          page_token: 'stuck-list-cursor',
+        },
+      };
+    });
+
+    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/重复游标|游标未推进/);
+    expect(calls).toBe(2);
+  });
+
+  it('listDocComments 外层分页遇到环状 page_token (A -> B -> A) 时立即 fail-fast', async () => {
+    let calls = 0;
+    const tokens = ['list-a', 'list-b', 'list-a'];
+    mocks.tenantRequest.mockImplementation(async () => {
+      const nextToken = tokens[calls] ?? 'list-a';
+      calls++;
+      return {
+        code: 0,
+        data: {
+          items: [{ comment_id: `c-${calls}`, has_more: false, reply_list: { replies: [] } }],
+          has_more: true,
+          page_token: nextToken,
+        },
+      };
+    });
+
+    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/重复游标|游标未推进/);
+    expect(calls).toBe(3);
+  });
+
+  it('listDocComments 外层分页超过 MAX_COMMENT_PAGES 页上限时抛错停止', async () => {
+    let calls = 0;
+    mocks.tenantRequest.mockImplementation(async () => {
+      calls++;
+      return {
+        code: 0,
+        data: {
+          items: [{ comment_id: `c-${calls}`, has_more: false, reply_list: { replies: [] } }],
+          has_more: true,
+          page_token: `list-cursor-${calls}`,
+        },
+      };
+    });
+
+    await expect(listDocComments('app-test', FILE)).rejects.toThrow(/页上限/);
+    expect(calls).toBe(MAX_COMMENT_PAGES);
+  });
+
+  it('listDocComments 恰好拉满 MAX_COMMENT_PAGES 页且末页 has_more=false 时正常返回', async () => {
+    let calls = 0;
+    mocks.tenantRequest.mockImplementation(async () => {
+      calls++;
+      const last = calls === MAX_COMMENT_PAGES;
+      return {
+        code: 0,
+        data: {
+          items: [{ comment_id: `c-${calls}`, has_more: false, reply_list: { replies: [] } }],
+          has_more: !last,
+          page_token: last ? undefined : `list-cursor-${calls}`,
+        },
+      };
+    });
+
+    const comments = await listDocComments('app-test', FILE);
+    expect(calls).toBe(MAX_COMMENT_PAGES);
+    expect(comments).toHaveLength(MAX_COMMENT_PAGES);
   });
 
   it('回归：/replies 返回空数组时轮询链路同样抛错，不走边路降级', async () => {
@@ -790,4 +935,171 @@ describe('getDocComment & listDocComments reply pagination and ordering', () => 
     expect(comment!.replies).toHaveLength(3);
     expect(comment!.hasMoreReplies).toBe(false);
   });
+});
+
+describe('fetchWithUserToken redirect & timeout guards', () => {
+  beforeEach(() => {
+    mocks.fetch.mockReset();
+    mocks.tenantRequest.mockReset();
+    mocks.getTenantAccessToken.mockReset().mockResolvedValue('tenant-token-live');
+    mocks.resolveUserToken.mockReset().mockResolvedValue('user-token-secret');
+    vi.stubGlobal('fetch', mocks.fetch);
+  });
+
+  it('显式传 redirect: "error" 与 AbortSignal，禁止 3xx 跨站重定向泄露 Bearer Token', async () => {
+    mocks.fetch.mockResolvedValue(jsonResponse(200, { code: 0, data: { ok: true } }));
+
+    const res = await __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+    });
+
+    expect(res).toEqual({ code: 0, data: { ok: true } });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    const [, init] = mocks.fetch.mock.calls[0] as [string, RequestInit];
+    expect(init.redirect).toBe('error');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal?.aborted).toBe(false);
+  });
+
+  it('网络挂起超过 timeoutMs 时通过 signal 中止请求，不锁死调用方', async () => {
+    mocks.fetch.mockImplementation((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      const sig = init?.signal;
+      if (!sig) return;
+      if (sig.aborted) {
+        reject(sig.reason ?? new Error('aborted'));
+        return;
+      }
+      sig.addEventListener('abort', () => {
+        reject(sig.reason ?? new Error('aborted'));
+      }, { once: true });
+    }));
+
+    const err = await __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+      timeoutMs: 25,
+    }).catch(e => e);
+
+    expect(err).toBeDefined();
+    expect((err as { name?: string }).name).toBe('TimeoutError');
+  });
+
+  it('合并外部 AbortSignal：外部提前取消时立即中止请求', async () => {
+    const controller = new AbortController();
+    mocks.fetch.mockImplementation((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      const sig = init?.signal;
+      if (!sig) return;
+      if (sig.aborted) {
+        reject(sig.reason ?? new Error('aborted'));
+        return;
+      }
+      sig.addEventListener('abort', () => {
+        reject(sig.reason ?? new Error('aborted'));
+      }, { once: true });
+    }));
+
+    const pending = __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
+    controller.abort(new Error('caller-cancelled'));
+
+    await expect(pending).rejects.toThrow('caller-cancelled');
+  });
+
+  it('headers 已到达后 body 读取超时必须重抛，不能吞成空响应', async () => {
+    mocks.fetch.mockImplementation(async (_url: string, init?: RequestInit) => bodyHangingResponse(init));
+
+    const err = await __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+      timeoutMs: 25,
+    }).catch(e => e);
+
+    expect(err).toBeDefined();
+    expect((err as { name?: string }).name).toBe('TimeoutError');
+  });
+
+  it('headers 已到达后外部取消 body 读取也必须传播取消原因', async () => {
+    const controller = new AbortController();
+    mocks.fetch.mockImplementation(async (_url: string, init?: RequestInit) => bodyHangingResponse(init));
+
+    const pending = __testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
+    controller.abort(new Error('body-read-cancelled'));
+
+    await expect(pending).rejects.toThrow('body-read-cancelled');
+  });
+
+  it('reaction 接口在 body 读取中止后不能把空响应当成成功', async () => {
+    const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) =>
+      originalTimeout(ms === 30_000 ? 25 : ms));
+    try {
+      mocks.fetch.mockImplementation(async (_url: string, init?: RequestInit) => bodyHangingResponse(init));
+
+      const result = await addCommentReactionChecked(
+        'app-test',
+        FILE,
+        'comment-1',
+        'reply-1',
+        'Typing',
+      );
+
+      expect(result.ok).toBe(false);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it('普通非 JSON 响应仍保留旧的空对象兼容行为', async () => {
+    mocks.fetch.mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      },
+    } as unknown as Response);
+
+    await expect(__testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+      userOnly: true,
+    })).resolves.toEqual({});
+  });
+
+  it('遇到 3xx 重定向错误时不静默回退 tenant，直接抛错', async () => {
+    mocks.fetch.mockRejectedValue(new TypeError('redirect mode is set to error'));
+
+    await expect(__testOnly_driveApiCall('app-test', {
+      method: 'GET',
+      path: '/open-apis/drive/v1/files/doc-1/comments',
+    })).rejects.toThrow('redirect mode is set to error');
+    expect(mocks.tenantRequest).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -10, Number.NaN, Number.POSITIVE_INFINITY])(
+    '非法 timeoutMs=%s 显式抛 RangeError',
+    async (badTimeout) => {
+      await expect(__testOnly_driveApiCall('app-test', {
+        method: 'GET',
+        path: '/open-apis/drive/v1/files/doc-1/comments',
+        userOnly: true,
+        timeoutMs: badTimeout,
+      })).rejects.toThrow(RangeError);
+      expect(mocks.fetch).not.toHaveBeenCalled();
+    },
+  );
 });

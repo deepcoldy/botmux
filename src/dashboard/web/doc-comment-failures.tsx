@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useT } from './react-hooks.js';
+import { startVisibilityAwarePolling } from './visibility-poll.js';
 import { ui } from './ui.js';
 import { docWatchUrl, failedDocWatches, loadDocWatchResults, outcomeMeta, relTime, type DocWatchBotResult } from './doc-watches.js';
 
@@ -25,11 +26,11 @@ export function DocCommentFailures() {
       } finally { loading = false; }
     };
     void reload();
-    const timer = window.setInterval(() => { void reload(); }, 60_000);
+    const stopPolling = startVisibilityAwarePolling(reload, 60_000, { refreshOnVisible: true });
     window.addEventListener('focus', reload);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      stopPolling();
       window.removeEventListener('focus', reload);
     };
   }, [authed]);

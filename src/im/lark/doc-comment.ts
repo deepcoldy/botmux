@@ -36,16 +36,21 @@ import { config } from '../../config.js';
  */
 export const BOT_REPLY_SENTINEL = '​⁣​';
 
-/** 记录 / 查询 bot 自己创建的评论回复 id（防自触发死循环）。环形上限防泄漏。 */
-const botAuthoredReplyIds: string[] = [];
-const BOT_AUTHORED_MAX = 2000;
+/** 记录 / 查询 bot 自己创建的评论回复 id（防自触发死循环）。去重保序，超上限按 FIFO 淘汰最旧元素。 */
+const botAuthoredReplyIds = new Set<string>();
+export const BOT_AUTHORED_MAX = 2000;
 export function markBotAuthoredReply(id: string): void {
   if (!id) return;
-  botAuthoredReplyIds.push(id);
-  if (botAuthoredReplyIds.length > BOT_AUTHORED_MAX) botAuthoredReplyIds.splice(0, botAuthoredReplyIds.length - BOT_AUTHORED_MAX);
+  if (botAuthoredReplyIds.has(id)) return;
+  botAuthoredReplyIds.add(id);
+  while (botAuthoredReplyIds.size > BOT_AUTHORED_MAX) {
+    const oldest = botAuthoredReplyIds.values().next().value;
+    if (oldest === undefined) break;
+    botAuthoredReplyIds.delete(oldest);
+  }
 }
 export function isBotAuthoredReply(id: string | undefined): boolean {
-  return !!id && botAuthoredReplyIds.includes(id);
+  return !!id && botAuthoredReplyIds.has(id);
 }
 export function hasBotSentinel(text: string | undefined): boolean {
   return !!text && text.includes(BOT_REPLY_SENTINEL);
@@ -323,6 +328,10 @@ interface DriveCallOpts {
    * lookup, which is what pre-existing subscriptions rely on.
    */
   userOpenId?: string;
+  /** 单次 user-token HTTP 请求超时毫秒数，默认 {@link DOC_FETCH_TIMEOUT_MS}。 */
+  timeoutMs?: number;
+  /** 可选外部取消信号，会与请求超时信号合并传给 fetch。 */
+  signal?: AbortSignal;
 }
 
 export interface DocProviderEffectOptions {
@@ -681,8 +690,17 @@ class DocProviderRejectedError extends Error {
 /** 仅供测试：直接驱动身份选择逻辑，验证互斥约束等不经由具体端点的行为。 */
 export const __testOnly_driveApiCall = driveApiCall;
 
+/** user-token Drive HTTP 请求默认超时，防止网络挂起锁死文档评论轮询器。 */
+export const DOC_FETCH_TIMEOUT_MS = 30_000;
+
 async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCallOpts, openApiBaseUrl?: string): Promise<any> {
   const url = `${larkHosts(brand, openApiBaseUrl).openApi}${opts.path}${buildQuery(opts.params)}`;
+  const timeoutMs = opts.timeoutMs ?? DOC_FETCH_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(`fetchWithUserToken: timeoutMs 必须是正有限数，收到 ${timeoutMs}`);
+  }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
   const res = await fetch(url, {
     method: opts.method,
     headers: {
@@ -690,8 +708,19 @@ async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCa
       ...(opts.data !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(opts.data !== undefined ? { body: JSON.stringify(opts.data) } : {}),
+    // 禁用 3xx 自动重定向，避免跨站重定向泄露 Bearer User Token。
+    redirect: 'error',
+    signal,
   });
-  const body = await res.json().catch(() => ({})) as any;
+  let body: any;
+  try {
+    body = await res.json();
+  } catch (err) {
+    // 超时或外部取消可能发生在 headers 已到达、body 尚未读完时；不能把中止
+    // 当成空 JSON 响应，否则 reaction 等把缺省 code 视为成功的调用方会误报成功。
+    if (signal.aborted) throw err;
+    body = {};
+  }
   if (res.status === 401) {
     throw new UserTokenMissingError('User Token 已失效（HTTP 401）。请在话题中 /login 重新授权。');
   }
@@ -847,7 +876,10 @@ export async function getDocComment(
  *   try/catch 跳过这一轮、游标不动、下轮重试，才是正确语义。
  */
 /** 单条评论回复串的翻页上限。纯粹是死循环保险，正常 thread 远够用。 */
-const MAX_REPLY_PAGES = 50;
+export const MAX_REPLY_PAGES = 50;
+
+/** 文档评论列表外层翻页上限（每页 50 条，100 页即 5000 条评论）。防异常游标导致死循环/OOM。 */
+export const MAX_COMMENT_PAGES = 100;
 
 async function hydrateTruncatedReplies(
   larkAppId: string,
@@ -858,6 +890,7 @@ async function hydrateTruncatedReplies(
   if (!comment.hasMoreReplies || !comment.commentId) return comment;
   try {
     const replies: DocComment['replies'] = [];
+    const seenPageTokens = new Set<string>();
     let pageToken: string | undefined;
     let pages = 0;
     do {
@@ -875,15 +908,23 @@ async function hydrateTruncatedReplies(
       });
       const data = ensureOk(res, '拉取评论回复');
       if (Array.isArray(data?.items)) replies.push(...data.items.map(normalizeReply));
-      pageToken = data?.has_more === true && typeof data?.page_token === 'string' && data.page_token
+      const nextPageToken = data?.has_more === true && typeof data?.page_token === 'string' && data.page_token
         ? data.page_token
         : undefined;
-      // 服务端若返回恒定 page_token 会把这里变成死循环，而且是嵌在
-      // 「每条评论 × 每个订阅」的两层循环里，足以把整个 poller 卡死。
-      // ⚠️ 只在「确认还有下一页」时计数，否则正常拉完的第 51 页也会被判成异常。
-      if (pageToken && ++pages >= MAX_REPLY_PAGES) {
-        throw new Error(`回复分页超过 ${MAX_REPLY_PAGES} 页上限（comment=${comment.commentId.slice(0, 12)}），疑似游标未推进`);
+      // 服务端若返回恒定或环状 page_token 会把这里变成死循环，而且是嵌在
+      // 「每条评论 × 每个订阅」的两层循环里，足以把整个 poller 卡死或空打 50 次膨胀 replies。
+      // 先查已见游标立即 fail-fast，再用页上限兜底无限不重复游标；
+      // ⚠️ 只在「确认还有下一页」时计数，否则正常拉完第 MAX_REPLY_PAGES 页也会被判成异常。
+      if (nextPageToken) {
+        if (seenPageTokens.has(nextPageToken)) {
+          throw new Error(`回复分页出现重复游标（comment=${comment.commentId.slice(0, 12)}），游标未推进`);
+        }
+        seenPageTokens.add(nextPageToken);
+        if (++pages >= MAX_REPLY_PAGES) {
+          throw new Error(`回复分页超过 ${MAX_REPLY_PAGES} 页上限（comment=${comment.commentId.slice(0, 12)}），疑似游标未推进`);
+        }
       }
+      pageToken = nextPageToken;
     } while (pageToken);
     // 空数组是**合法应答**（整串回复都被删了），不能和「没拉到」混为一谈；
     // 但也不敢直接拿它覆盖已有的 N 条，只能保留截断结果。
@@ -956,7 +997,9 @@ export async function listDocComments(
   file: ResolvedDocFile,
 ): Promise<DocComment[]> {
   const comments: DocComment[] = [];
+  const seenPageTokens = new Set<string>();
   let pageToken: string | undefined;
+  let pages = 0;
   do {
     const res = await driveApiCall(larkAppId, {
       method: 'GET',
@@ -972,9 +1015,19 @@ export async function listDocComments(
     });
     const data = ensureOk(res, '列出评论');
     if (Array.isArray(data?.items)) comments.push(...data.items.map(normalizeComment));
-    pageToken = data?.has_more === true && typeof data?.page_token === 'string' && data.page_token
+    const nextPageToken = data?.has_more === true && typeof data?.page_token === 'string' && data.page_token
       ? data.page_token
       : undefined;
+    if (nextPageToken) {
+      if (seenPageTokens.has(nextPageToken)) {
+        throw new Error(`评论列表分页出现重复游标（file=${file.fileToken.slice(0, 12)}），游标未推进`);
+      }
+      seenPageTokens.add(nextPageToken);
+      if (++pages >= MAX_COMMENT_PAGES) {
+        throw new Error(`评论列表分页超过 ${MAX_COMMENT_PAGES} 页上限（file=${file.fileToken.slice(0, 12)}），疑似游标未推进`);
+      }
+    }
+    pageToken = nextPageToken;
   } while (pageToken);
   // 串行补全，且只在 has_more 的评论上真正发请求。GET /comments 实测不截断，
   // 所以这里通常一个补全请求都不会发；Promise.all 只会在真出现批量截断时把
@@ -1104,14 +1157,32 @@ export async function createDocComment(
 /** 飞书文档评论内容长度上限的保守值，超长 bot 回复按此分块发多条评论。 */
 export const DOC_COMMENT_MAX_CHARS = 3000;
 
-/** 把长文本按 {@link DOC_COMMENT_MAX_CHARS} 切块（尽量按段落/换行边界）。 */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** 把长文本按 {@link DOC_COMMENT_MAX_CHARS} 切块（尽量按段落/换行边界，硬切保护 UTF-16 代理对）。 */
 export function chunkCommentText(text: string, max = DOC_COMMENT_MAX_CHARS): string[] {
+  if (!Number.isInteger(max) || max <= 0) {
+    throw new RangeError(`chunkCommentText: max 必须是正整数，收到 ${max}`);
+  }
   if (text.length <= max) return [text];
   const chunks: string[] = [];
   let rest = text;
   while (rest.length > max) {
     let cut = rest.lastIndexOf('\n', max);
-    if (cut < max * 0.5) cut = max; // 没有靠后的换行就硬切
+    if (cut < max * 0.5) {
+      cut = max; // 没有靠后的换行就硬切
+      if (isHighSurrogate(rest.charCodeAt(cut - 1)) && isLowSurrogate(rest.charCodeAt(cut))) {
+        // 硬切边界落在 UTF-16 高低代理对中间：前移 1 code unit 避免劈裂 emoji/扩展汉字；
+        // max===1 时无法前移（否则 0 长度死循环），只能让该单字符占 2 code units。
+        cut = cut > 1 ? cut - 1 : cut + 1;
+      }
+    }
     chunks.push(rest.slice(0, cut));
     rest = rest.slice(cut).replace(/^\n+/, '');
   }

@@ -7,6 +7,11 @@ import type { GatewayTrustedTurnIdentity } from './gateway.js';
 import type { WorkerSessionEventScope } from '../../../services/session-event-scope.js';
 import { PROTECTED_MCP_CONTAINMENT_PROFILE, PROTECTED_MCP_EGRESS_GUARD_CONTAINMENT_PROFILE, PROTECTED_MCP_HOST_TASK_CONTAINMENT_PROFILE, type ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 import { normalizeProtectedHttpEgressPolicy } from '../../protected-http-egress.js';
+import {
+  effectiveReadOnlyToolOptions,
+  normalizeReadOnlyExtensions,
+  normalizeReadOnlyToolOptions,
+} from '../../read-only-tool-options.js';
 import type { PluginMcpServer } from '../types.js';
 
 /** An administrator's exact, audited tool grants. MCP annotations are not authority. */
@@ -68,7 +73,10 @@ export function assertHostReadOnlyMcpRuntimeTree(pluginId: string, pluginDir = p
 /** Require the actual private snapshot, never a caller-supplied count/boolean. */
 export function assertHostReadOnlyMcpRuntime(manifest: SessionMcpRuntimeManifest | null | undefined, policy: HostReadOnlyMcpTools | undefined): void {
   const grants = parseHostReadOnlyMcpTools(policy);
+  const options = effectiveReadOnlyToolOptions(manifest ? normalizeReadOnlyToolOptions(manifest.readOnlyTools) : undefined);
+  if (manifest) normalizeReadOnlyExtensions(manifest.readOnlyExtensions);
   if (!manifest || !grants || !Array.isArray(manifest.entries)
+    || (options.extensionsRead === false && manifest.entries.some(entry => entry.readOnlyTools))
     || new Set(manifest.entries.map(entry => entry.pluginId)).size !== manifest.entries.length
     || manifest.entries.some(entry => !manifest.pluginIds.includes(entry.pluginId)
       || entry.server.transport !== 'stdio' || entry.server.protectedCapability || entry.server.protectedEgressPolicy

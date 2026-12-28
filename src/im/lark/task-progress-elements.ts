@@ -17,6 +17,7 @@ import { redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-addr
 import type { OpenTodos, TodoItem } from '../../services/todo-state.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { stripCardMarkdownImages } from './md-card.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 import { toolActivityLabel, type ToolActivity } from '../../services/task-progress-activity.js';
 
 import {
@@ -1016,35 +1017,95 @@ function reportsResult(text: string): boolean {
   return /\b(?:identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|granted|restored|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|complete|merged|deployed|saved|updated|pushed|created|deleted|finished|ended|succeeded|cleared|done|ready)\b/i.test(text);
 }
 
-function closeUnclosedInlineCode(text: string): string {
-  let openLength = 0;
+const CHILD_LINK_URL_ENCODE_RE = /[()<>\\\s]/g;
+const CHILD_LINK_URL_ENCODE_MAP: Record<string, string> = {
+  '(': '%28',
+  ')': '%29',
+  '<': '%3C',
+  '>': '%3E',
+  '\\': '%5C',
+};
+
+/** Allow only http(s) URLs in task-progress child links and percent-encode
+ * Markdown link-destination / tag delimiters so a crafted URL cannot break out
+ * of `[label](url)` to inject forged links, `<font>`, or `<at id=all>`. */
+export function sanitizeChildLinkUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return undefined;
+  }
+  return parsed.href.replace(
+    CHILD_LINK_URL_ENCODE_RE,
+    ch => CHILD_LINK_URL_ENCODE_MAP[ch] ?? encodeURIComponent(ch),
+  );
+}
+
+function findMatchingBacktickRun(text: string, from: number, length: number): number {
+  for (let j = from; j < text.length;) {
+    if (text[j] !== '`') {
+      j++;
+      continue;
+    }
+    let run = 0;
+    while (text[j + run] === '`') run++;
+    if (run === length) return j;
+    j += run;
+  }
+  return -1;
+}
+
+/** Ensure no backtick run on this line can stay open and swallow subsequent
+ * task-progress rows. Complete CommonMark code spans on the line stay intact;
+ * a clipped trailing code span (when `closeTrailingRun` is true and no further
+ * backticks remain) is closed, while any other unmatched backtick run is
+ * backslash-escaped so it renders literally. */
+function stabilizeInlineCodeSpans(text: string, closeTrailingRun: boolean): string {
+  let out = '';
   for (let i = 0; i < text.length;) {
     const char = text[i]!;
-    if (char === '\\' && openLength === 0 && i + 1 < text.length) {
+    if (char === '\\' && i + 1 < text.length) {
+      out += text.slice(i, i + 2);
       i += 2;
       continue;
     }
     if (char !== '`') {
+      out += char;
       i++;
       continue;
     }
     let length = 0;
     while (text[i + length] === '`') length++;
-    if (openLength === 0) openLength = length;
-    else if (length === openLength) openLength = 0;
+    const closeStart = findMatchingBacktickRun(text, i + length, length);
+    if (closeStart !== -1) {
+      out += text.slice(i, closeStart + length);
+      i = closeStart + length;
+      continue;
+    }
+    if (closeTrailingRun && !text.includes('`', i + length)) {
+      out += `${text.slice(i)}${'`'.repeat(length)}`;
+      break;
+    }
+    out += '\\`'.repeat(length);
     i += length;
   }
-  return openLength > 0 ? `${text}${'`'.repeat(openLength)}` : text;
+  return out;
 }
 
 function escapeCardInline(raw: string, maxChars?: number): string {
-  const cleaned = stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
-    .replace(/\r?\n+/g, ' ')
-    .trim();
+  const cleaned = neutralizeLarkAtTags(
+    stripCardMarkdownImages(raw)
+      .replace(/\r?\n+/g, ' ')
+      .trim(),
+  ).replace(/<at(?=\/)/giu, '＜at');
   const clipped = maxChars !== undefined ? clipInlineChars(cleaned, maxChars) : cleaned;
-  // Only truncation can leave a delimiter unclosed; leave valid mixed backtick
-  // runs untouched so markdown-it's own pairing remains authoritative.
-  const bounded = clipped === cleaned ? clipped : closeUnclosedInlineCode(clipped);
+  const bounded = stabilizeInlineCodeSpans(clipped, clipped !== cleaned);
   return bounded
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -1054,12 +1115,65 @@ function escapeCardInline(raw: string, maxChars?: number): string {
 }
 
 function escapeLinkLabel(raw: string, maxChars?: number): string {
-  return escapeCardInline(raw, maxChars).replace(/\\\[/g, '（').replace(/\\\]/g, '）');
+  return escapeCardInline(raw, maxChars)
+    .replace(/\\\[/g, '（')
+    .replace(/\\\]/g, '）')
+    .replace(/\\+$/, run => '\\'.repeat(run.length * 2));
 }
 
 function clipInlineChars(raw: string, maxChars: number): string {
   const chars = Array.from(raw);
   return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join('')}…` : raw;
+}
+
+/** Escape `*` (with any preceding backslashes) and trailing `\` outside valid
+ * inline code spans so wrapping the text in `**...**` cannot break the bold
+ * closing boundary or leak emphasis across lines. */
+function escapeBoldInline(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length;) {
+    const char = text[i]!;
+    if (char === '\\') {
+      let bsLen = 0;
+      while (text[i + bsLen] === '\\') bsLen++;
+      const next = i + bsLen;
+      if (next === text.length) {
+        out += '\\'.repeat(bsLen * 2);
+        i = next;
+      } else if (text[next] === '*') {
+        out += `${'\\'.repeat(bsLen * 2)}\\*`;
+        i = next + 1;
+      } else if (bsLen % 2 === 1 && text[next] === '`') {
+        out += text.slice(i, next + 1);
+        i = next + 1;
+      } else {
+        out += text.slice(i, next);
+        i = next;
+      }
+      continue;
+    }
+    if (char === '`') {
+      let length = 0;
+      while (text[i + length] === '`') length++;
+      const closeStart = findMatchingBacktickRun(text, i + length, length);
+      if (closeStart !== -1) {
+        out += text.slice(i, closeStart + length);
+        i = closeStart + length;
+        continue;
+      }
+      out += text.slice(i, i + length);
+      i += length;
+      continue;
+    }
+    if (char === '*') {
+      out += '\\*';
+      i++;
+      continue;
+    }
+    out += char;
+    i++;
+  }
+  return out;
 }
 
 function renderTodoRow(item: TodoItem, maxChars?: number): string {
@@ -1071,7 +1185,7 @@ function renderTodoRow(item: TodoItem, maxChars?: number): string {
     return `<font color='green'>✓</font> <font color='grey'>${text}</font>`;
   }
   if (item.status === 'in_progress') {
-    const bolded = repairCardStrongPunctuation(`**${text.replace(/\*\*/g, '')}**`);
+    const bolded = repairCardStrongPunctuation(`**${escapeBoldInline(text)}**`);
     return `<font color='blue'>●</font> ${bolded}`;
   }
   return `<font color='grey'>○ ${text}</font>`;
@@ -1269,8 +1383,9 @@ function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boole
   const branch = isLast ? '└─' : '├─';
   const symbol = childSymbol(child.state);
   const rawTitle = child.title.trim() || (en ? 'Subtask' : '子任务');
-  const titlePart = child.kind === 'subtopic' && child.url
-    ? `[${escapeLinkLabel(rawTitle, maxChars)}](${child.url})`
+  const safeUrl = child.kind === 'subtopic' && child.url ? sanitizeChildLinkUrl(child.url) : undefined;
+  const titlePart = safeUrl
+    ? `[${escapeLinkLabel(rawTitle, maxChars)}](${safeUrl})`
     // Failed rows stay fully legible (red ✕ / 失败 hint already mark them);
     // only the successful/neutral terminal rows recede to grey.
     : isTaskProgressChildSettled(child) && child.state !== 'failed'

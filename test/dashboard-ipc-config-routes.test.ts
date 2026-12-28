@@ -57,12 +57,18 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-hc-herdr-tabs', LEGACY],
   ['/api/bot-skills', LEGACY],
   ['/api/bot-sandbox-network-policy', LEGACY],
+  ['/api/bot-sandbox', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
   ['/api/bot-doc-comment-edit-policy', LEGACY],
   ['/api/bot-doc-comment-notify-owner', LEGACY],
   ['/api/bot-task-routing', LEGACY],
 ];
+
+const ALL_READ_ONLY_TOOLS_OFF = {
+  workspaceCode: false, chatHistory: false, larkRead: false,
+  ghRead: false, extensionsRead: false, webRead: false,
+} as const;
 
 /** [path, 请求体, 期望 status, 期望 body（toMatchObject）, 期望落盘的 config 字段（undefined = 不应出现）] */
 type Case = readonly [string, string, number, unknown, Record<string, unknown>?];
@@ -152,6 +158,15 @@ const CASES: readonly Case[] = [
   ['/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":false}', 200, { ok: true, bareRenamePassthrough: false }, { bareRenamePassthrough: undefined }],
   ['/api/bot-bare-rename-passthrough', '{"bareRenamePassthrough":"on"}', 400, { ok: false, error: 'invalid_bare_rename_passthrough' }],
   ['/api/bot-bare-rename-passthrough', '{}', 400, { ok: false, error: 'invalid_bare_rename_passthrough' }],
+  ['/api/bot-sandbox', JSON.stringify({ mode: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }), 200, {
+    ok: true, sandbox: true, mode: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF,
+  }, { sandbox: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }],
+  ['/api/bot-sandbox', JSON.stringify({ mode: 'readonly', readOnlyTools: { bash: true } }), 400, {
+    ok: false, error: 'bad_read_only_tools',
+  }],
+  ['/api/bot-sandbox', JSON.stringify({ mode: 'readonly', readOnlyTools: { webRead: 'yes' } }), 400, {
+    ok: false, error: 'bad_read_only_tools',
+  }],
   ['/api/bot-sandbox-network-policy', '{"policy":null}', 200, { ok: true, sandboxNetworkPolicy: null, warnings: [] }],
   ['/api/bot-sandbox-network-policy', '{"policy":1,"x":2}', 400, { ok: false, error: 'policy_required' }],
   // 校验通过后由 applyConfigField 拒绝：reason 原样作为 400 的 error。

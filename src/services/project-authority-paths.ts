@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { modelCredentialHealthRoot } from './credential-health.js';
 import { crossChatFollowThreadDir } from './cross-chat-follow-thread-store.js';
 
 export const dispatchTaskDecisionDirectory = (dataDir: string) => join(dataDir, '.dashboard-secret.dispatch-task-decisions');
@@ -12,7 +13,7 @@ export const oncallTraceLockDirectory = (dataDir: string) => join(dataDir, 'onca
 export function hostAuthorityPaths(dataDir: string): string[] {
   return [
     join(dataDir, '.dashboard-secret.project-attachments'),
-    join(dataDir, '.dashboard-secret.model-credential-health'),
+    modelCredentialHealthRoot(dataDir),
     join(dataDir, '.dashboard-secret.recovery-outcomes'),
     join(dataDir, '.dashboard-secret.recovery-outcomes-events'),
     join(dataDir, '.dashboard-secret.project-source-grants'),
