@@ -327,6 +327,37 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(JSON.stringify(result)).not.toContain('user-token-must-not-leak');
   });
 
+  it.each([
+    { status: 400, code: 230049 },
+    { status: 400, code: 230020 },
+    { status: 400, code: 99991400 },
+    { status: 200, code: 230049 },
+    { status: 200, code: 230020 },
+    { status: 200, code: 99991400 },
+  ])('classifies transient Lark code %s before HTTP status or generic rejection', async response => {
+    const result = await sendSubstituteOwnerPlatform(input(), {
+      requestGrant: vi.fn(async () => grantResult()),
+      post: vi.fn(async () => ({ status: response.status, json: { code: response.code, msg: 'private-message' } })),
+    });
+    expect(result).toEqual({
+      ok: false,
+      code: `lark_send_transient_${response.code}`,
+      providerAttempted: true,
+    });
+    expect(JSON.stringify(result)).not.toContain('private-message');
+  });
+
+  it.each([
+    { status: 400, code: 230002, expected: 'lark_send_http_400' },
+    { status: 200, code: 230002, expected: 'lark_send_rejected' },
+  ])('keeps non-transient business code %s terminal under its carrier status', async response => {
+    const result = await sendSubstituteOwnerPlatform(input(), {
+      requestGrant: vi.fn(async () => grantResult()),
+      post: vi.fn(async () => ({ status: response.status, json: { code: response.code } })),
+    });
+    expect(result).toEqual({ ok: false, code: response.expected, providerAttempted: true });
+  });
+
   it('rejects a missing reply root before the provider effect starts', async () => {
     const beforeSend = vi.fn();
     const post = successPost();

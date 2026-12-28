@@ -192,13 +192,28 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(requestGrant).not.toHaveBeenCalled();
   });
 
-  it.each(['network', 'http-503'] as const)('replays an ambiguous %s attempt with the identical native uuid and body', async failure => {
+  it.each([
+    { name: 'network', expected: 'lark_send_network' },
+    { name: 'http-503', expected: 'lark_send_http_503' },
+    { name: 'http-408', expected: 'lark_send_http_408' },
+    { name: 'http-400-230049', expected: 'lark_send_transient_230049' },
+    { name: 'body-230049', expected: 'lark_send_transient_230049' },
+  ] as const)('replays an ambiguous %s attempt with the identical native uuid and body', async ({ name, expected }) => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-platform-owner-journal-'));
     const journal = new OutputDeliveryJournal(directory, 'cli_target');
     const gateway = forbiddenGateway();
     const post = vi.fn();
-    if (failure === 'network') post.mockRejectedValueOnce(Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }));
-    else post.mockResolvedValueOnce({ status: 503, json: { code: 503 } });
+    if (name === 'network') {
+      post.mockRejectedValueOnce(Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }));
+    } else if (name === 'http-503') {
+      post.mockResolvedValueOnce({ status: 503, json: { code: 503 } });
+    } else if (name === 'http-408') {
+      post.mockResolvedValueOnce({ status: 408, json: { code: 408 } });
+    } else if (name === 'http-400-230049') {
+      post.mockResolvedValueOnce({ status: 400, json: { code: 230049 } });
+    } else {
+      post.mockResolvedValueOnce({ status: 200, json: { code: 230049 } });
+    }
     post.mockResolvedValue({ status: 200, json: { code: 0, data: { message_id: 'om_platform' } } });
     const deps = platformDeps(post);
     try {
@@ -215,7 +230,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       });
       const options = { idempotentProvider: 'lark-send-as-user' as const };
       await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
-        .rejects.toMatchObject({ code: failure === 'network' ? 'lark_send_network' : 'lark_send_http_503' });
+        .rejects.toMatchObject({ code: expected });
       await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
         .resolves.toEqual({ messageId: 'om_platform' });
 

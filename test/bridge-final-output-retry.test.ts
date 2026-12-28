@@ -988,6 +988,38 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(complete).toHaveBeenCalledWith(false);
   });
 
+  it.each(['lark_send_http_408', 'lark_send_transient_230049'])(
+    'retries the outer loop after transient %s and succeeds with the same request identity', async code => {
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'chat';
+      ds.session.scope = 'chat';
+      ds.session.larkAppId = 'app_test';
+      ds.session.replyTargets = {
+        'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString() },
+      };
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', substituteMode: { replyAsOwner: true } },
+        resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+      } as any);
+      substituteOwnerMocks.send
+        .mockRejectedValueOnce(new substituteOwnerMocks.SubstituteOwnerSendError(code))
+        .mockResolvedValue({ messageId: 'om_owner', pluginId: 'generic_bridge' });
+      const sessionReply = vi.fn(async () => 'om_owner_failure_notice');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const complete = vi.fn();
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, finalOutputMsg(), 'tag', 0, complete);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5000);
+      await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
+      expect(substituteOwnerMocks.send).toHaveBeenCalledTimes(2);
+      expect(substituteOwnerMocks.send.mock.calls[1][0].clientRequestId)
+        .toBe(substituteOwnerMocks.send.mock.calls[0][0].clientRequestId);
+      expect(sessionReply).not.toHaveBeenCalled();
+    },
+  );
+
   it('fails closed when an owner session has lost the exact turn policy', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;

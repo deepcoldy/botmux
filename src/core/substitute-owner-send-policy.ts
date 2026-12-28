@@ -42,9 +42,15 @@ const AUTHORIZATION_NOTICE_CODES = new Set([
   'chat_paused',
 ]);
 
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429]);
+
 function larkHttpStatus(code: string): number | undefined {
   const match = /^lark_send_http_(\d{3})$/.exec(code);
   return match ? Number(match[1]) : undefined;
+}
+
+function isTransientLarkBusinessCode(code: string): boolean {
+  return /^lark_send_transient_\d+$/.test(code);
 }
 
 /** A second outer attempt is useful only while the failure may recover. In
@@ -52,8 +58,11 @@ function larkHttpStatus(code: string): number | undefined {
  * rejections must go straight to the single durable failure notice. */
 export function terminalSubstituteOwnerSendFailure(code: string): boolean {
   if (TERMINAL_OWNER_SEND_CODES.has(code)) return true;
+  if (isTransientLarkBusinessCode(code)) return false;
   const status = larkHttpStatus(code);
-  return status !== undefined && status !== 429 && (status < 500 || status > 599);
+  return status !== undefined
+    && !RETRYABLE_HTTP_STATUSES.has(status)
+    && (status < 500 || status > 599);
 }
 
 export function substituteOwnerFailureNoticeKey(code: string): SubstituteOwnerFailureNoticeKey {
@@ -62,7 +71,8 @@ export function substituteOwnerFailureNoticeKey(code: string): SubstituteOwnerFa
   if (code === 'delivery_uncertain' || code === 'lark_send_network'
     || code === 'steward_send_timeout' || code === 'credential_grant_unavailable'
     || code === 'plugin_im_user_bridge_timeout'
-    || status === 429 || (status !== undefined && status >= 500 && status <= 599)) {
+    || isTransientLarkBusinessCode(code)
+    || status === 408 || status === 429 || (status !== undefined && status >= 500 && status <= 599)) {
     return 'worker.substitute_owner_send_failed_network';
   }
   return 'worker.substitute_owner_send_failed';

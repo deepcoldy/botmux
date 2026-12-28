@@ -5,6 +5,8 @@ import { logger } from '../utils/logger.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+import { TRANSIENT_LARK_CODES } from '../im/lark/api-gate.js';
+import { structuredLarkCode } from '../im/lark/lark-errors.js';
 import {
   requestCredentialGrant,
   withHardTimeout,
@@ -712,12 +714,18 @@ async function sendOwnerTextViaPlatformInner(
     logLarkTransportFailure(error, postStartedAt);
     return providerFailure('lark_send_network');
   }
-  // A provider response body can contain unrelated sensitive data; only status
-  // and the structured message id cross this boundary.
-  if (response.status < 200 || response.status >= 300) return providerFailure(`lark_send_http_${response.status}`);
+  // A provider response body can contain unrelated sensitive data; only status,
+  // a whitelisted transient business code and the structured message id cross
+  // this boundary. Check the business code before HTTP status so legacy
+  // frequency-control responses carried as HTTP 400 remain retryable.
   const rec = response.json && typeof response.json === 'object' && !Array.isArray(response.json)
     ? response.json as Record<string, unknown>
     : {};
+  const businessCode = structuredLarkCode(rec);
+  if (businessCode !== undefined && TRANSIENT_LARK_CODES.has(businessCode)) {
+    return providerFailure(`lark_send_transient_${businessCode}`);
+  }
+  if (response.status < 200 || response.status >= 300) return providerFailure(`lark_send_http_${response.status}`);
   if (rec.code !== 0) return providerFailure('lark_send_rejected');
   const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
     ? rec.data as Record<string, unknown>
