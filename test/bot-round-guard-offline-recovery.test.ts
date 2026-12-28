@@ -1385,4 +1385,77 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     expect(stEarly.processedDeliveries.filter((d: any) => d.messageId === 'om_early_m2')).toHaveLength(1);
     expect(stEarly.bucket?.completedRounds).toBe(1);
   }, 60_000);
+
+  it('Review 6521950345 Item 1 (two-process live gap & restart): human reset during already-leased approved replay drops old message on BOTH sides without consuming new-cycle budget, across live callback delay AND restart', async () => {
+    writeBots(baseConfigs(
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+      { groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } } },
+    ));
+    const procA = await spawnA();
+    const procB1 = await spawnB();
+
+    const chat = 'oc_gap_2p';
+    const topic = 'om_t_gap_2p';
+    await runRounds(procA, procB1, chat, topic, 'om_g2p', 1);
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topic, messageId: 'om_g2p_toA_2', settleMs: 60,
+    });
+    await procB1.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chat, rootId: topic, messageId: 'om_g2p_toB_2', settleMs: 60,
+    });
+    const card = feishuReplies[feishuReplies.length - 1];
+
+    // Delay BOTH A and B right AFTER leaseApprovedHeldMessages and BEFORE resumeBotRoundMessage runs!
+    await procA.rpc('set_faults', { slowReplayMs: 350 });
+    await procB1.rpc('set_faults', { slowReplayMs: 350 });
+
+    // Start Continue click (leases BOTH A's and B's approved rows immediately, then pauses 350ms before final admission)
+    const clickPromise = procA.rpc('card_click', {
+      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+      chatId: chat, cardMessageId: card.messageId,
+      actionValue: findCardActionValue(card.content, BOT_ROUND_CONTINUE_ACTION),
+    });
+
+    // While BOTH leased rows are mid-gap (after lease, before final admission), authorized human speaks on A!
+    await new Promise(r => setTimeout(r, 120));
+    await procA.rpc('deliver_event', {
+      senderType: 'user', senderOpenId: 'ou_admin_a', senderUnionId: 'on_admin',
+      chatId: chat, rootId: topic, messageId: 'om_g2p_human_interject',
+      text: 'human takes over mid-replay', mentionBot: false, settleMs: 80,
+    });
+    await clickPromise;
+    await new Promise(r => setTimeout(r, 250));
+
+    // NEITHER A nor B may have dispatched the stale pre-reset approved message!
+    const stA = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_b' });
+    const stB = await procB1.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_a' });
+    expect(stA.processedDeliveries.filter((d: any) => d.messageId === 'om_g2p_toA_2')).toHaveLength(0);
+    expect(stB.processedDeliveries.filter((d: any) => d.messageId === 'om_g2p_toB_2')).toHaveLength(0);
+    expect(stA.bucket?.completedRounds).toBe(0);
+    expect(stB.bucket?.completedRounds).toBe(0);
+
+    // Restart B (new OS process) -> stale message STILL never replays, and fresh post-reset message runs cleanly as Round 1!
+    await procB1.gracefulShutdown();
+    const procB2 = await spawnB();
+    await new Promise(r => setTimeout(r, 200));
+    const stB2Pre = await procB2.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_a' });
+    expect(stB2Pre.processedDeliveries.filter((d: any) => d.messageId === 'om_g2p_toB_2')).toHaveLength(0);
+
+    await procA.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
+      chatId: chat, rootId: topic, messageId: 'om_g2p_new_toA_1', settleMs: 80,
+    });
+    await procB2.rpc('deliver_event', {
+      senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
+      chatId: chat, rootId: topic, messageId: 'om_g2p_new_toB_1', settleMs: 80,
+    });
+    const stAFinal = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_b' });
+    const stBFinal = await procB2.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_a' });
+    expect(stAFinal.processedDeliveries.filter((d: any) => d.messageId === 'om_g2p_new_toA_1')).toHaveLength(1);
+    expect(stBFinal.processedDeliveries.filter((d: any) => d.messageId === 'om_g2p_new_toB_1')).toHaveLength(1);
+    expect(stAFinal.bucket?.completedRounds).toBe(1);
+    expect(stBFinal.bucket?.completedRounds).toBe(1);
+  }, 60_000);
 });

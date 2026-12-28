@@ -210,6 +210,8 @@ export type EvaluateInboundBotTriggerResult =
   | {
       decision: 'defer_in_flight';
       topicKey: string;
+      peerKey: string;
+      inFlightCycleKey: string;
       completedRounds: number;
       inFlightRounds: number;
       budgetRounds: number;
@@ -261,6 +263,19 @@ export type EvaluateInboundBotTriggerResult =
       reason: 'unidentified_sender';
       topicKey: string;
       completedRounds: number;
+    }
+  | {
+      decision: 'drop_stale_replay';
+      reason: 'human_reset';
+      topicKey: string;
+      completedRounds: number;
+    }
+  | {
+      decision: 'ingress_gap_suppressed';
+      reason: 'in_flight_budget_reserved' | 'confirm_limit_reached' | 'pause_limit_reached';
+      topicKey: string;
+      completedRounds: number;
+      budgetRounds: number;
     }
   | {
       decision: 'pause';
@@ -736,6 +751,36 @@ export class BotRoundGuardStore {
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_bot_round_held_topic
           ON bot_round_held_messages (app_id, chat_id, topic_key);
+
+        CREATE TABLE IF NOT EXISTS bot_round_replay_watermarks (
+          app_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          topic_key TEXT NOT NULL,
+          peer_key TEXT NOT NULL,
+          held_at INTEGER NOT NULL,
+          held_seq INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (app_id, message_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_bot_round_replay_watermarks_updated
+          ON bot_round_replay_watermarks (updated_at);
+
+        CREATE TABLE IF NOT EXISTS bot_round_reject_notices (
+          app_id TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          topic_key TEXT NOT NULL,
+          peer_key TEXT NOT NULL,
+          notice_key TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'sending',
+          owner_id TEXT,
+          token TEXT,
+          claimed_at INTEGER NOT NULL,
+          sent_at INTEGER,
+          PRIMARY KEY (app_id, chat_id, topic_key, peer_key, notice_key)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_bot_round_reject_notices_claimed
+          ON bot_round_reject_notices (claimed_at);
       `);
       // Idempotent additive migrations for pre-existing local SQLite stores.
       const migrations = [
@@ -810,6 +855,12 @@ export class BotRoundGuardStore {
         UPDATE bot_round_admitted_turns
         SET heartbeat_at = admitted_at
         WHERE heartbeat_at = 0;
+
+        INSERT OR IGNORE INTO bot_round_replay_watermarks (
+          app_id, message_id, chat_id, topic_key, peer_key, held_at, held_seq, updated_at
+        )
+        SELECT app_id, message_id, chat_id, topic_key, peer_key, held_at, held_seq, held_at
+        FROM bot_round_held_messages;
 
         CREATE INDEX IF NOT EXISTS idx_bot_round_buckets_pair_pending
           ON bot_round_buckets (app_id, chat_id, topic_key, peer_app_id, pending_created_at);
@@ -956,6 +1007,8 @@ export class BotRoundGuardStore {
     this.stmt('DELETE FROM bot_round_pair_human_resets WHERE reset_at < ?').run(cutoff);
     const expiredHeldCutoff = now - BOT_ROUND_PENDING_TTL_MS;
     this.stmt('DELETE FROM bot_round_held_messages WHERE held_at < ?').run(expiredHeldCutoff);
+    this.stmt('DELETE FROM bot_round_replay_watermarks WHERE updated_at < ?').run(cutoff);
+    this.stmt('DELETE FROM bot_round_reject_notices WHERE claimed_at < ?').run(expiredHeldCutoff);
   }
 
   private readBucket(appId: string, chatId: string, topicKey: string, peerKey: string): BotRoundBucketSnapshot | undefined {
@@ -1434,6 +1487,20 @@ export class BotRoundGuardStore {
       SET peer_key = ?
       WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
     `).run(canonicalPeerKey, appId, chatId, topicKey, cleanLegacy);
+    this.stmt(`
+      UPDATE bot_round_replay_watermarks
+      SET peer_key = ?
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(canonicalPeerKey, appId, chatId, topicKey, cleanLegacy);
+    this.stmt(`
+      UPDATE OR IGNORE bot_round_reject_notices
+      SET peer_key = ?
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(canonicalPeerKey, appId, chatId, topicKey, cleanLegacy);
+    this.stmt(`
+      DELETE FROM bot_round_reject_notices
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(appId, chatId, topicKey, cleanLegacy);
 
     const merged: BotRoundBucketSnapshot = canonical
       ? {
@@ -1519,7 +1586,107 @@ export class BotRoundGuardStore {
       opts?.replyInThread === false ? 0 : 1,
       opts?.peerName?.trim() || null,
     );
+    this.recordReplayWatermark(appId, messageId, chatId, topicKey, peerKey, now, heldSeq, now);
     return { heldCount: count + 1, duplicate: false, overflow: false };
+  }
+
+  private recordReplayWatermark(
+    appId: string,
+    messageId: string,
+    chatId: string,
+    topicKey: string,
+    peerKey: string,
+    heldAt: number,
+    heldSeq: number,
+    now: number,
+  ): void {
+    this.stmt(`
+      INSERT INTO bot_round_replay_watermarks (
+        app_id, message_id, chat_id, topic_key, peer_key, held_at, held_seq, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (app_id, message_id) DO UPDATE SET
+        chat_id = excluded.chat_id,
+        topic_key = excluded.topic_key,
+        peer_key = excluded.peer_key,
+        held_at = CASE
+          WHEN bot_round_replay_watermarks.held_seq > 0
+            AND excluded.held_seq > 0
+            AND bot_round_replay_watermarks.held_seq < excluded.held_seq
+          THEN bot_round_replay_watermarks.held_at
+          ELSE excluded.held_at
+        END,
+        held_seq = CASE
+          WHEN bot_round_replay_watermarks.held_seq > 0
+            AND excluded.held_seq > 0
+            AND bot_round_replay_watermarks.held_seq < excluded.held_seq
+          THEN bot_round_replay_watermarks.held_seq
+          ELSE excluded.held_seq
+        END,
+        updated_at = excluded.updated_at
+    `).run(appId, messageId, chatId, topicKey, peerKey, heldAt, heldSeq, now);
+  }
+
+  private readReplayWatermark(
+    appId: string,
+    messageId: string,
+  ): { chatId: string; topicKey: string; peerKey: string; heldAt: number; heldSeq: number } | undefined {
+    const row = this.stmt(`
+      SELECT chat_id, topic_key, peer_key, held_at, held_seq
+      FROM bot_round_replay_watermarks
+      WHERE app_id = ? AND message_id = ?
+    `).get(appId, messageId) as {
+      chat_id?: unknown;
+      topic_key?: unknown;
+      peer_key?: unknown;
+      held_at?: unknown;
+      held_seq?: unknown;
+    } | undefined;
+    if (!row) return undefined;
+    return {
+      chatId: String(row.chat_id ?? ''),
+      topicKey: String(row.topic_key ?? ''),
+      peerKey: String(row.peer_key ?? ''),
+      heldAt: Number(row.held_at) || 0,
+      heldSeq: Number(row.held_seq) || 0,
+    };
+  }
+
+  private countActiveInFlightReadOnly(
+    appId: string,
+    chatId: string,
+    topicKey: string,
+    peerKey: string,
+    bucket: BotRoundBucketSnapshot,
+    opts?: OwnerLivenessOptions & { isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness },
+  ): number {
+    const rows = this.stmt(`
+      SELECT trigger_message_id, admitted_at, admitted_seq, owner_id
+      FROM bot_round_admitted_turns
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND state = 'in_flight'
+    `).all(appId, chatId, topicKey, peerKey) as Array<{
+      trigger_message_id?: unknown;
+      admitted_at?: unknown;
+      admitted_seq?: unknown;
+      owner_id?: unknown;
+    }>;
+
+    let active = 0;
+    for (const row of rows) {
+      const triggerId = String(row.trigger_message_id ?? '');
+      const admittedAt = Number(row.admitted_at) || 0;
+      const admittedSeq = Number(row.admitted_seq) || 0;
+      const rowOwnerId = typeof row.owner_id === 'string' && row.owner_id ? row.owner_id : null;
+      const staleReset = isBeforeHumanReset(admittedSeq, admittedAt, bucket);
+      const turnState = normalizeTurnLiveness(opts?.isTurnActive ? opts.isTurnActive(triggerId) : undefined);
+      const ownerDead = this.isOwnerProvablyDead(rowOwnerId, opts);
+      const confirmedTerminated = turnState === 'terminated';
+      const deadOwnerWithoutLiveTurn = ownerDead && turnState !== 'active';
+      if (staleReset || confirmedTerminated || deadOwnerWithoutLiveTurn) {
+        continue;
+      }
+      active += 1;
+    }
+    return active;
   }
 
   private moveRowsToConfirmOverflow(
@@ -1724,11 +1891,17 @@ export class BotRoundGuardStore {
     now: number,
   ): void {
     // Delete ONLY pre-reset held rows on THIS exact (appId, chatId, topicKey, peerKey) bucket!
+    // NOTE: `bot_round_replay_watermarks` is intentionally retained so any already-leased
+    // or durable-inbox-queued replay sees `held_seq < human_reset_seq` at final admission.
     this.stmt(`
       DELETE FROM bot_round_held_messages
       WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
         AND ((held_seq > 0 AND held_seq < ?) OR (held_seq = 0 AND held_at < ?))
     `).run(appId, bucket.chatId, bucket.topicKey, bucket.peerKey, resetSeq, resetAt);
+    this.stmt(`
+      DELETE FROM bot_round_reject_notices
+      WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ?
+    `).run(appId, bucket.chatId, bucket.topicKey, bucket.peerKey);
 
     // Release ONLY pre-reset in-flight turns on THIS exact bucket!
     this.stmt(`
@@ -1802,6 +1975,10 @@ export class BotRoundGuardStore {
     policy: ResolvedBotRoundPolicy;
     payload?: unknown;
     replyInThread?: boolean;
+    /** True for historical non-live `ingress-gap` backfill: never mutates live held/deferred/paused state when budget is unavailable. */
+    historicalBackfill?: boolean;
+    /** Live receiver-side authorization check for scoped co-hosted pair human resets when validating replayed held messages. */
+    isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
     ownerId?: string;
     isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
     isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
@@ -1813,6 +1990,7 @@ export class BotRoundGuardStore {
     const messageId = safeToken(input.messageId);
     const ownerId = input.ownerId ?? DEFAULT_PROCESS_OWNER_ID;
     const replyInThread = input.replyInThread !== false;
+    const historicalBackfill = input.historicalBackfill === true;
     const now = input.now ?? Date.now();
 
     if (!isVerifiedBotRoundPeerKey(input.peerKey)) {
@@ -1824,19 +2002,87 @@ export class BotRoundGuardStore {
       };
     }
     const canonicalPeerKey = safeToken(input.peerKey);
+    const cleanLegacy = input.legacyPeerKey ? safeToken(input.legacyPeerKey, '') : '';
+    const explicitPeerAppId = input.peerAppId ? safeToken(input.peerAppId, '') : '';
+    const inferredPeerAppId = !explicitPeerAppId && canonicalPeerKey.startsWith('cli_') ? canonicalPeerKey : '';
+
+    const checkReplayStale = (
+      buckets: BotRoundBucketSnapshot[],
+      inTx: boolean,
+    ): { decision: 'drop_stale_replay'; reason: 'human_reset'; topicKey: string; completedRounds: number } | null => {
+      const wm = this.readReplayWatermark(appId, messageId);
+      if (!wm || wm.chatId !== chatId || wm.topicKey !== topicKey) return null;
+      const primaryBucket = buckets[0];
+      for (const b of buckets) {
+        if (isBeforeHumanReset(wm.heldSeq, wm.heldAt, b)) {
+          return {
+            decision: 'drop_stale_replay',
+            reason: 'human_reset',
+            topicKey,
+            completedRounds: b.completedRounds,
+          };
+        }
+      }
+      const peerAppCandidates = new Set<string>();
+      if (explicitPeerAppId && explicitPeerAppId !== appId) peerAppCandidates.add(explicitPeerAppId);
+      if (inferredPeerAppId && inferredPeerAppId !== appId) peerAppCandidates.add(inferredPeerAppId);
+      for (const b of buckets) {
+        if (b.peerAppId && b.peerAppId !== appId) peerAppCandidates.add(b.peerAppId);
+      }
+      for (const candidatePeerApp of peerAppCandidates) {
+        const pairReset = this.findAuthorizedPairResetAfter(
+          candidatePeerApp,
+          appId,
+          chatId,
+          topicKey,
+          wm.heldSeq,
+          wm.heldAt,
+          input.isPairResetAuthorized,
+        );
+        if (pairReset) {
+          const applyReset = (): void => {
+            for (const b of buckets) {
+              if (!b.peerAppId || b.peerAppId === candidatePeerApp) {
+                this.applyPairResetToBucket(appId, b, pairReset.resetSeq, pairReset.resetAt, now);
+              }
+            }
+          };
+          if (inTx) applyReset();
+          else if (buckets.length > 0) this.withWriteTransaction(applyReset);
+          return {
+            decision: 'drop_stale_replay',
+            reason: 'human_reset',
+            topicKey,
+            completedRounds: primaryBucket?.completedRounds ?? 0,
+          };
+        }
+      }
+      return null;
+    };
 
     if (input.policy.mode === 'unlimited') {
-      // Explicit human Stop MUST still be honored even after switching to `unlimited`
-      // until a qualified human speaks in this topic and resets the bucket!
-      const existing = this.readBucket(appId, chatId, topicKey, canonicalPeerKey)
-        ?? (input.legacyPeerKey
-          ? this.readBucket(appId, chatId, topicKey, safeToken(input.legacyPeerKey))
-          : undefined);
-      if (existing?.stoppedUntilHuman) {
+      // Explicit human Stop AND post-interjection stale replay invalidation MUST
+      // still be enforced even after switching to `unlimited`!
+      const candidateBuckets: BotRoundBucketSnapshot[] = [];
+      const canonicalExisting = this.readBucket(appId, chatId, topicKey, canonicalPeerKey);
+      if (canonicalExisting) candidateBuckets.push(canonicalExisting);
+      if (cleanLegacy && cleanLegacy !== canonicalPeerKey) {
+        const legacyExisting = this.readBucket(appId, chatId, topicKey, cleanLegacy);
+        if (legacyExisting) candidateBuckets.push(legacyExisting);
+      }
+      const wm = this.readReplayWatermark(appId, messageId);
+      if (wm && wm.peerKey && wm.peerKey !== canonicalPeerKey && wm.peerKey !== cleanLegacy) {
+        const wmBucket = this.readBucket(appId, chatId, topicKey, wm.peerKey);
+        if (wmBucket) candidateBuckets.push(wmBucket);
+      }
+      const stale = checkReplayStale(candidateBuckets, false);
+      if (stale) return stale;
+      const stopped = candidateBuckets.find(b => b.stoppedUntilHuman);
+      if (stopped) {
         return {
           decision: 'drop_stopped',
           topicKey,
-          completedRounds: existing.completedRounds,
+          completedRounds: stopped.completedRounds,
         };
       }
       return {
@@ -1849,12 +2095,131 @@ export class BotRoundGuardStore {
     }
 
     return this.withWriteTransaction(() => {
+      const provisionalPeerAppId = (explicitPeerAppId || inferredPeerAppId || null);
+      const readCandidateBuckets = (): BotRoundBucketSnapshot[] => {
+        const out: BotRoundBucketSnapshot[] = [];
+        const cBucket = this.readBucket(appId, chatId, topicKey, canonicalPeerKey);
+        if (cBucket) out.push(cBucket);
+        if (cleanLegacy && cleanLegacy !== canonicalPeerKey) {
+          const lBucket = this.readBucket(appId, chatId, topicKey, cleanLegacy);
+          if (lBucket && (!lBucket.peerAppId || !provisionalPeerAppId || lBucket.peerAppId === provisionalPeerAppId)) {
+            out.push(lBucket);
+          }
+        }
+        const wm = this.readReplayWatermark(appId, messageId);
+        if (wm && wm.peerKey && wm.peerKey !== canonicalPeerKey && wm.peerKey !== cleanLegacy) {
+          const wBucket = this.readBucket(appId, chatId, topicKey, wm.peerKey);
+          if (wBucket) out.push(wBucket);
+        }
+        return out;
+      };
+
+      // 1) Stale approved/deferred replay check MUST run atomically at final
+      // admission BEFORE `already_admitted`, budget reservation, or bucket mutation
+      // so an authorized human reset (local or paired, even in the same ms)
+      // invalidates already-claimed/in-inbox replays with zero new-cycle budget usage!
+      const staleReplay = checkReplayStale(readCandidateBuckets(), true);
+      if (staleReplay) return staleReplay;
+
+      // 2) Historical non-live `ingress-gap` backfill: read-only suppression check
+      // BEFORE any write/migration/absorption so historical backfill NEVER deletes
+      // live deferred/pending rows, NEVER rolls back live confirm cards, and NEVER
+      // puts a live topic into paused/stopped state. Within-budget/exempt history
+      // still proceeds normally below.
+      if (historicalBackfill) {
+        const existingAdmittedHist = this.stmt(
+          "SELECT state FROM bot_round_admitted_turns WHERE app_id = ? AND trigger_message_id = ? AND state IN ('in_flight', 'completed')",
+        ).get(appId, messageId) as { state?: unknown } | undefined;
+        const alreadyCompletedHist = this.stmt(
+          'SELECT 1 FROM bot_round_completed_turns WHERE app_id = ? AND trigger_message_id = ?',
+        ).get(appId, messageId);
+        const cBucket = this.readBucket(appId, chatId, topicKey, canonicalPeerKey);
+        const rawLegacyBucket = cleanLegacy && cleanLegacy !== canonicalPeerKey
+          ? this.readBucket(appId, chatId, topicKey, cleanLegacy)
+          : undefined;
+        const lBucket = rawLegacyBucket && (!rawLegacyBucket.peerAppId || !provisionalPeerAppId || rawLegacyBucket.peerAppId === provisionalPeerAppId)
+          ? rawLegacyBucket
+          : undefined;
+        const useLegacyOnly = Boolean(lBucket && lBucket.pendingNonce !== null);
+        const viewBucket: BotRoundBucketSnapshot = useLegacyOnly
+          ? lBucket!
+          : (cBucket && lBucket
+              ? {
+                  ...cBucket,
+                  completedRounds: cBucket.completedRounds + lBucket.completedRounds,
+                  budgetRounds: cBucket.budgetRounds !== null && lBucket.budgetRounds !== null
+                    ? Math.min(cBucket.budgetRounds, lBucket.budgetRounds)
+                    : (cBucket.budgetRounds ?? lBucket.budgetRounds),
+                  budgetPolicyMaxRounds: cBucket.budgetPolicyMaxRounds !== null && lBucket.budgetPolicyMaxRounds !== null
+                    ? Math.min(cBucket.budgetPolicyMaxRounds, lBucket.budgetPolicyMaxRounds)
+                    : (cBucket.budgetPolicyMaxRounds ?? lBucket.budgetPolicyMaxRounds),
+                  exemptUntilHuman: cBucket.exemptUntilHuman || lBucket.exemptUntilHuman,
+                  stoppedUntilHuman: cBucket.stoppedUntilHuman || lBucket.stoppedUntilHuman,
+                }
+              : (cBucket ?? lBucket ?? this.emptyBucket(appId, chatId, topicKey, canonicalPeerKey, now)));
+        const effectiveBudgetHist = resolveEffectiveBotRoundBudget(viewBucket, input.policy);
+        if (existingAdmittedHist || alreadyCompletedHist) {
+          return {
+            decision: 'allow',
+            reason: 'already_admitted',
+            topicKey,
+            completedRounds: viewBucket.completedRounds,
+            budgetRounds: effectiveBudgetHist,
+          };
+        }
+        if (viewBucket.stoppedUntilHuman) {
+          return {
+            decision: 'drop_stopped',
+            topicKey,
+            completedRounds: viewBucket.completedRounds,
+          };
+        }
+        if (!viewBucket.exemptUntilHuman) {
+          let activeInFlightHist = 0;
+          let hasLiveWaiting = viewBucket.pendingNonce !== null;
+          if (useLegacyOnly && lBucket) {
+            activeInFlightHist = this.countActiveInFlightReadOnly(appId, chatId, topicKey, lBucket.peerKey, lBucket, input);
+            hasLiveWaiting = hasLiveWaiting
+              || this.hasDeferredInFlightRows(appId, topicKey, lBucket.peerKey)
+              || this.hasConfirmOverflowRows(appId, topicKey, lBucket.peerKey);
+          } else {
+            if (cBucket) {
+              activeInFlightHist += this.countActiveInFlightReadOnly(appId, chatId, topicKey, cBucket.peerKey, cBucket, input);
+              hasLiveWaiting = hasLiveWaiting
+                || this.hasDeferredInFlightRows(appId, topicKey, cBucket.peerKey)
+                || this.hasConfirmOverflowRows(appId, topicKey, cBucket.peerKey);
+            }
+            if (lBucket) {
+              activeInFlightHist += this.countActiveInFlightReadOnly(appId, chatId, topicKey, lBucket.peerKey, lBucket, input);
+              hasLiveWaiting = hasLiveWaiting
+                || this.hasDeferredInFlightRows(appId, topicKey, lBucket.peerKey)
+                || this.hasConfirmOverflowRows(appId, topicKey, lBucket.peerKey);
+            }
+          }
+          if (hasLiveWaiting || viewBucket.completedRounds + activeInFlightHist >= effectiveBudgetHist) {
+            if (viewBucket.completedRounds < effectiveBudgetHist) {
+              return {
+                decision: 'ingress_gap_suppressed',
+                reason: 'in_flight_budget_reserved',
+                topicKey,
+                completedRounds: viewBucket.completedRounds,
+                budgetRounds: effectiveBudgetHist,
+              };
+            }
+            return {
+              decision: 'ingress_gap_suppressed',
+              reason: input.policy.mode === 'pause' ? 'pause_limit_reached' : 'confirm_limit_reached',
+              topicKey,
+              completedRounds: viewBucket.completedRounds,
+              budgetRounds: effectiveBudgetHist,
+            };
+          }
+        }
+      }
+
       this.maybePruneHistory(now);
       this.registerOwner(ownerId, now);
 
-      const explicitPeerAppId = input.peerAppId ? safeToken(input.peerAppId, '') : '';
-      const inferredPeerAppId = !explicitPeerAppId && canonicalPeerKey.startsWith('cli_') ? canonicalPeerKey : '';
-      const provisionalPeerAppId = (explicitPeerAppId || inferredPeerAppId || null);
       const { effectivePeerKey: peerKey, bucket } = this.resolveOrMigrateLegacyBucket(
         appId,
         chatId,
@@ -2003,11 +2368,19 @@ export class BotRoundGuardStore {
           now,
           { waitKind: 'in_flight', replyInThread, peerName: input.peerName },
         );
+        const seqRow = this.stmt(`
+          SELECT COALESCE(MAX(admitted_seq), 0) AS max_seq
+          FROM bot_round_admitted_turns
+          WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND state = 'in_flight'
+        `).get(appId, chatId, topicKey, peerKey) as { max_seq?: unknown } | undefined;
+        const maxInFlightSeq = Number(seqRow?.max_seq ?? 0);
         bucket.updatedAt = now;
         this.upsertBucket(bucket);
         return {
           decision: 'defer_in_flight',
           topicKey,
+          peerKey,
+          inFlightCycleKey: `${bucket.completedRounds}:${bucket.humanResetSeq}:${maxInFlightSeq}`,
           completedRounds: bucket.completedRounds,
           inFlightRounds: inFlight,
           budgetRounds: effectiveBudget,
@@ -3059,6 +3432,11 @@ export class BotRoundGuardStore {
           continue;
         }
 
+        // Ensure pre-migration or externally seeded approved rows also carry an
+        // immutable watermark before leasing so any intervening human reset
+        // between lease and final admission is always detected.
+        this.recordReplayWatermark(a, messageId, chatId, topicKey, peerKey, heldAt, heldSeq, now);
+
         // Acquire durable lease without deleting!
         this.stmt(`
           UPDATE bot_round_held_messages
@@ -3603,6 +3981,11 @@ export class BotRoundGuardStore {
       `).run(appId, chatId, topicKey);
 
       this.stmt(`
+        DELETE FROM bot_round_reject_notices
+        WHERE app_id = ? AND chat_id = ? AND topic_key = ?
+      `).run(appId, chatId, topicKey);
+
+      this.stmt(`
         UPDATE bot_round_admitted_turns
         SET state = 'released', settled_at = ?
         WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND state = 'in_flight'
@@ -3706,6 +4089,263 @@ export class BotRoundGuardStore {
         }
       }
       return reconciled;
+    });
+  }
+
+  /**
+   * Check whether a previously held message `(appId, messageId)` has been
+   * invalidated by an authorized human reset (local OR scoped co-hosted pair
+   * reset). Used both to short-circuit pre-admission side effects and to verify
+   * replays across standalone and durable-primary paths.
+   */
+  isHeldMessageInvalidatedByHumanReset(input: {
+    appId: string;
+    messageId: string;
+    chatId?: string;
+    rootId?: string;
+    peerAppId?: string;
+    isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+    now?: number;
+  }): boolean {
+    const a = safeToken(input.appId);
+    const m = safeToken(input.messageId, '');
+    if (!m || m === '-') return false;
+    const wm = this.readReplayWatermark(a, m);
+    if (!wm) return false;
+    const expectedChat = input.chatId ? safeToken(input.chatId, '') : '';
+    if (expectedChat && wm.chatId !== expectedChat) return false;
+    if (input.chatId && input.rootId !== undefined) {
+      const expectedTopic = botRoundTopicKey(expectedChat, input.rootId);
+      if (wm.topicKey !== expectedTopic) return false;
+    }
+    const now = input.now ?? Date.now();
+    const bucket = this.readBucket(a, wm.chatId, wm.topicKey, wm.peerKey);
+    if (bucket && isBeforeHumanReset(wm.heldSeq, wm.heldAt, bucket)) {
+      return true;
+    }
+    const peerAppCandidates = new Set<string>();
+    const explicitPeerApp = input.peerAppId ? safeToken(input.peerAppId, '') : '';
+    if (explicitPeerApp && explicitPeerApp !== a) peerAppCandidates.add(explicitPeerApp);
+    if (wm.peerKey.startsWith('cli_') && wm.peerKey !== a) peerAppCandidates.add(wm.peerKey);
+    if (bucket?.peerAppId && bucket.peerAppId !== a) peerAppCandidates.add(bucket.peerAppId);
+    for (const candidatePeerApp of peerAppCandidates) {
+      const pairReset = this.findAuthorizedPairResetAfter(
+        candidatePeerApp,
+        a,
+        wm.chatId,
+        wm.topicKey,
+        wm.heldSeq,
+        wm.heldAt,
+        input.isPairResetAuthorized,
+      );
+      if (pairReset) {
+        if (bucket) {
+          this.withWriteTransaction(() => {
+            const freshBucket = this.readBucket(a, wm.chatId, wm.topicKey, wm.peerKey);
+            if (freshBucket) {
+              this.applyPairResetToBucket(a, freshBucket, pairReset.resetSeq, pairReset.resetAt, now);
+            }
+          });
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Final pre-dispatch race fence: confirms an admitted turn (or replayed held
+   * message) has NOT been released or invalidated by an intervening local or
+   * paired authorized human reset between `evaluateInboundBotTrigger` and
+   * entering the actual dispatch lane. Returns `true` when safe to dispatch,
+   * `false` (after releasing any in-flight slot) when invalidated.
+   */
+  recheckAdmittedTurnBeforeDispatch(input: {
+    appId: string;
+    triggerMessageId: string;
+    isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+    now?: number;
+  }): boolean {
+    const a = safeToken(input.appId);
+    const m = safeToken(input.triggerMessageId, '');
+    if (!m || m === '-') return true;
+    const now = input.now ?? Date.now();
+    const wm = this.readReplayWatermark(a, m);
+    // Only fence previously held/deferred replays (messages with a durable
+    // replay watermark) so ordinary live non-held bot turns keep existing
+    // in-flight semantics unchanged.
+    if (!wm) return true;
+    const admitted = this.stmt(`
+      SELECT chat_id, topic_key, peer_key, admitted_at, admitted_seq, state
+      FROM bot_round_admitted_turns
+      WHERE app_id = ? AND trigger_message_id = ?
+    `).get(a, m) as {
+      chat_id?: unknown;
+      topic_key?: unknown;
+      peer_key?: unknown;
+      admitted_at?: unknown;
+      admitted_seq?: unknown;
+      state?: unknown;
+    } | undefined;
+    if (admitted && admitted.state === 'released') return false;
+
+    const chatId = admitted ? String(admitted.chat_id ?? '') : wm.chatId;
+    const topicKey = admitted ? String(admitted.topic_key ?? '') : wm.topicKey;
+    const peerKey = admitted ? String(admitted.peer_key ?? '') : wm.peerKey;
+    const bucket = this.readBucket(a, chatId, topicKey, peerKey);
+
+    const localStale = Boolean(
+      bucket && (
+        isBeforeHumanReset(wm.heldSeq, wm.heldAt, bucket)
+        || (admitted && isBeforeHumanReset(Number(admitted.admitted_seq) || 0, Number(admitted.admitted_at) || 0, bucket))
+      ),
+    );
+    if (localStale) {
+      if (admitted && admitted.state === 'in_flight') {
+        this.withWriteTransaction(() => {
+          this.stmt(`
+            UPDATE bot_round_admitted_turns
+            SET state = 'released', settled_at = ?
+            WHERE app_id = ? AND trigger_message_id = ? AND state = 'in_flight'
+          `).run(now, a, m);
+        });
+      }
+      return false;
+    }
+
+    const peerApp = bucket?.peerAppId ?? (peerKey.startsWith('cli_') && peerKey !== a ? peerKey : null);
+    const pairReset = this.findAuthorizedPairResetAfter(
+      peerApp,
+      a,
+      chatId,
+      topicKey,
+      wm.heldSeq,
+      wm.heldAt,
+      input.isPairResetAuthorized,
+    );
+    if (pairReset) {
+      this.withWriteTransaction(() => {
+        const freshBucket = this.readBucket(a, chatId, topicKey, peerKey);
+        if (freshBucket) {
+          this.applyPairResetToBucket(a, freshBucket, pairReset.resetSeq, pairReset.resetAt, now);
+        }
+        this.stmt(`
+          UPDATE bot_round_admitted_turns
+          SET state = 'released', settled_at = ?
+          WHERE app_id = ? AND trigger_message_id = ? AND state = 'in_flight'
+        `).run(now, a, m);
+      });
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Durably claim the right to send a single standalone visible rejection notice
+   * for `(appId, chatId, topicKey, peerKey, noticeKey)` so duplicate webhooks,
+   * repeated burst overflows on the same full queue, or process restarts never
+   * spam duplicate notices into the topic.
+   */
+  claimStandaloneRejectNotice(input: {
+    appId: string;
+    chatId: string;
+    topicKey: string;
+    peerKey: string;
+    noticeKey: string;
+    ownerId?: string;
+    now?: number;
+    isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
+  }): { claimed: true; token: string } | { claimed: false } {
+    const a = safeToken(input.appId);
+    const c = safeToken(input.chatId);
+    const p = safeToken(input.peerKey);
+    const key = input.noticeKey.trim().slice(0, 240);
+    if (!key) return { claimed: false };
+    const ownerId = input.ownerId ?? DEFAULT_PROCESS_OWNER_ID;
+    const now = input.now ?? Date.now();
+    return this.withWriteTransaction(() => {
+      this.registerOwner(ownerId, now);
+      const existing = this.stmt(`
+        SELECT state, owner_id, claimed_at
+        FROM bot_round_reject_notices
+        WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND notice_key = ?
+      `).get(a, c, input.topicKey, p, key) as { state?: unknown; owner_id?: unknown; claimed_at?: unknown } | undefined;
+      if (existing) {
+        if (existing.state === 'sent') {
+          return { claimed: false };
+        }
+        const existingOwner = typeof existing.owner_id === 'string' && existing.owner_id ? existing.owner_id : null;
+        const claimedAt = Number(existing.claimed_at) || 0;
+        const ownedLive = existing.state === 'sending' && (
+          (existingOwner === ownerId && now - claimedAt < BOT_ROUND_NOTIFY_LEASE_MS)
+          || (existingOwner !== ownerId && !this.isOwnerProvablyDead(existingOwner, input))
+        );
+        if (ownedLive) {
+          return { claimed: false };
+        }
+      }
+      const token = randomUUID();
+      this.stmt(`
+        INSERT INTO bot_round_reject_notices (
+          app_id, chat_id, topic_key, peer_key, notice_key, state, owner_id, token, claimed_at, sent_at
+        ) VALUES (?, ?, ?, ?, ?, 'sending', ?, ?, ?, NULL)
+        ON CONFLICT (app_id, chat_id, topic_key, peer_key, notice_key) DO UPDATE SET
+          state = 'sending',
+          owner_id = excluded.owner_id,
+          token = excluded.token,
+          claimed_at = excluded.claimed_at,
+          sent_at = NULL
+      `).run(a, c, input.topicKey, p, key, ownerId, token, now);
+      return { claimed: true, token };
+    });
+  }
+
+  /** Confirm that a standalone visible rejection notice was delivered with a Feishu receipt. */
+  markStandaloneRejectNoticeSent(input: {
+    appId: string;
+    chatId: string;
+    topicKey: string;
+    peerKey: string;
+    noticeKey: string;
+    token: string;
+    now?: number;
+  }): boolean {
+    const a = safeToken(input.appId);
+    const c = safeToken(input.chatId);
+    const p = safeToken(input.peerKey);
+    const key = input.noticeKey.trim().slice(0, 240);
+    const now = input.now ?? Date.now();
+    return this.withWriteTransaction(() => {
+      const res = this.stmt(`
+        UPDATE bot_round_reject_notices
+        SET state = 'sent', sent_at = ?
+        WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND notice_key = ?
+          AND state = 'sending' AND token = ?
+      `).run(now, a, c, input.topicKey, p, key, input.token);
+      return Number((res as { changes?: unknown })?.changes ?? 0) > 0;
+    });
+  }
+
+  /** Release a standalone rejection notice claim after a transient send error so retries can deliver it. */
+  releaseStandaloneRejectNoticeClaim(input: {
+    appId: string;
+    chatId: string;
+    topicKey: string;
+    peerKey: string;
+    noticeKey: string;
+    token: string;
+  }): boolean {
+    const a = safeToken(input.appId);
+    const c = safeToken(input.chatId);
+    const p = safeToken(input.peerKey);
+    const key = input.noticeKey.trim().slice(0, 240);
+    return this.withWriteTransaction(() => {
+      const res = this.stmt(`
+        DELETE FROM bot_round_reject_notices
+        WHERE app_id = ? AND chat_id = ? AND topic_key = ? AND peer_key = ? AND notice_key = ?
+          AND state = 'sending' AND token = ?
+      `).run(a, c, input.topicKey, p, key, input.token);
+      return Number((res as { changes?: unknown })?.changes ?? 0) > 0;
     });
   }
 
@@ -3850,6 +4490,48 @@ export function resetBotRoundTopicOnHumanMessageIfTracked(
     return 0;
   }
   return getBotRoundGuardStore(dataDir).resetTopicOnHumanMessage(input);
+}
+
+/**
+ * Fast-path check whether a message was previously held in `bot-round-guard.sqlite`
+ * and subsequently invalidated by an authorized human reset (returns `false`
+ * without creating SQLite when the database does not exist).
+ */
+export function isBotRoundHeldMessageStaleIfTracked(
+  dataDir: string,
+  input: {
+    appId: string;
+    messageId: string;
+    chatId?: string;
+    rootId?: string;
+    peerAppId?: string;
+    isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+    now?: number;
+  },
+): boolean {
+  if (!existsSync(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
+    return false;
+  }
+  return getBotRoundGuardStore(dataDir).isHeldMessageInvalidatedByHumanReset(input);
+}
+
+/**
+ * Fast-path pre-dispatch race check (returns `true` without creating SQLite when
+ * the database does not exist).
+ */
+export function recheckBotRoundAdmittedTurnBeforeDispatchIfTracked(
+  dataDir: string,
+  input: {
+    appId: string;
+    triggerMessageId: string;
+    isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+    now?: number;
+  },
+): boolean {
+  if (!existsSync(join(dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
+    return true;
+  }
+  return getBotRoundGuardStore(dataDir).recheckAdmittedTurnBeforeDispatch(input);
 }
 
 export interface BotRoundSessionProbeTarget {

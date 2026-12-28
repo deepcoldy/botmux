@@ -88,7 +88,11 @@ import {
   resolveHumanBotRoundResetTarget,
 } from '../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
-import { recoverPendingBotRoundStateOnStartup } from '../src/im/lark/bot-round-recovery.js';
+import {
+  drainDeferredBotRoundInFlight,
+  recoverApprovedBotRoundHeldMessages,
+  recoverPendingBotRoundStateOnStartup,
+} from '../src/im/lark/bot-round-recovery.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
   BOT_ROUND_EXEMPT_ACTION,
@@ -96,10 +100,12 @@ import {
 } from '../src/im/lark/bot-round-confirm-card.js';
 import {
   BOT_ROUND_GUARD_DB_FILENAME,
+  BOT_ROUND_MAX_HELD_MESSAGES,
   BOT_ROUND_MAX_HELD_PAYLOAD_BYTES,
   __resetBotRoundGuardStoresForTest,
   getBotRoundGuardStore,
 } from '../src/services/bot-round-guard.js';
+import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
 
 function setupBot(appId: string, overrides: Partial<BotConfig> = {}): void {
@@ -1251,6 +1257,716 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
       expect(store.inspectBucket('cli_e2e_h6_b', 'oc_h6', 'om_root_h6', 'cli_e2e_h6_a')?.completedRounds).toBe(0);
     } finally {
       runtimeA.close();
+    }
+  });
+
+  it('Review 6521950345 Item 1 E2E: drops already-leased approved replay when authorized human intervenes before final admission across standalone, durable-primary inbox, concurrency, restart, and paired A<->B bots while preserving positive & unauthorized controls', async () => {
+    const setupPair = (appA: string, appB: string) => {
+      setupBot(appA, {
+        allowedUsers: ['ou_admin_a'],
+        groupChatPolicy: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      setupBot(appB, {
+        allowedUsers: ['ou_admin_b'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      getBot(appA).botOpenId = `ou_self_${appA}`;
+      getBot(appB).botOpenId = `ou_self_${appB}`;
+      writeBotAdminUnions(tempDir, appA, {
+        fingerprint: adminListFingerprint(['ou_admin_a']),
+        admins: ['on_admin'],
+        exact: true,
+      });
+      writeBotAdminUnions(tempDir, appB, {
+        fingerprint: adminListFingerprint(['ou_admin_b']),
+        admins: ['on_admin'],
+        exact: true,
+      });
+    };
+    setupPair('cli_e2e_i1a', 'cli_e2e_i1b');
+
+    const makeBotPayload = (targetApp: string, senderOpenId: string, senderAppId: string, chatId: string, rootId: string, messageId: string, ts: number) => ({
+      sender: { sender_type: 'app', sender_id: { open_id: senderOpenId, app_id: senderAppId } },
+      message: {
+        message_id: messageId,
+        chat_id: chatId,
+        chat_type: 'group',
+        root_id: rootId,
+        thread_id: `omt_${rootId}`,
+        message_type: 'text',
+        content: JSON.stringify({ text: `@_user_1 trigger ${messageId}` }),
+        mentions: [{ key: '@_user_1', id: { open_id: `ou_self_${targetApp}` }, name: targetApp }],
+        create_time: String(ts),
+      },
+    });
+
+    const dispatched: Array<{ appId: string; messageId: string }> = [];
+    const primaryQueue: Array<{ appId: string; eventId: string; partitionKey: string; data: any }> = [];
+
+    const makeRuntime = (appId: string, primaryMode: boolean) => {
+      const handlers: any = {
+        handleNewTopic: async () => {},
+        handleThreadReply: async (data: any, ctx: any) => {
+          if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: true };
+          dispatched.push({ appId, messageId: String(data?.message?.message_id ?? '') });
+        },
+        handleReaction: async () => {},
+        handleCardAction: async () => ({}),
+        handleBotAddedToChat: async () => {},
+        handleChatDisbanded: async () => {},
+        handleMessageRecalled: async () => {},
+        handleMessageUpdated: async () => {},
+        isSessionOwner: () => false,
+        getSessionChatId: () => undefined,
+        resolveDurableSession: (ctx: any) => ({
+          sessionId: `sess_${appId}`, larkAppId: appId, chatId: ctx?.chatId ?? 'oc_i1', anchor: ctx?.anchor ?? 'om_root', scope: 'thread', status: 'active',
+        }),
+      };
+      const runtime = createLarkEventDispatcherRuntime(
+        appId,
+        'sec',
+        handlers,
+        'feishu',
+        undefined,
+        primaryMode ? {
+          enqueuePrimary: async item => {
+            primaryQueue.push({ appId, eventId: item.eventId, partitionKey: item.partitionKey, data: item.data });
+            return true;
+          },
+        } : {},
+      );
+      return { runtime, handlers };
+    };
+
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const chatId = 'oc_e2e_i1';
+    const seedApprovedHeld = (appId: string, peerAppId: string, senderOpenId: string, rootId: string, prefix: string, baseTs: number) => {
+      const store = getBotRoundGuardStore(tempDir);
+      store.evaluateInboundBotTrigger({ appId, chatId, rootId, peerKey: peerAppId, peerAppId, messageId: `${prefix}_r1`, policy: p1, now: baseTs });
+      store.recordEffectiveReply({ appId, triggerMessageId: `${prefix}_r1`, replyMessageId: `${prefix}_rep1`, now: baseTs + 1 });
+      const payload = makeBotPayload(appId, senderOpenId, peerAppId, chatId, rootId, `${prefix}_r2`, baseTs + 2);
+      const ev = store.evaluateInboundBotTrigger({ appId, chatId, rootId, peerKey: peerAppId, peerAppId, messageId: `${prefix}_r2`, policy: p1, payload, now: baseTs + 2 });
+      if (ev.decision !== 'confirm_new') throw new Error(`expected confirm_new, got ${ev.decision}`);
+      store.attachPendingCardMessageId(appId, chatId, ev.topicKey, ev.peerKey, ev.nonce, `${prefix}_card`);
+      store.resolveConfirmAction({
+        appId, chatId, topicKey: ev.topicKey, peerKey: ev.peerKey, nonce: ev.nonce,
+        action: 'continue', cardMessageId: `${prefix}_card`, currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+        operatorUnionId: 'on_admin', now: baseTs + 3,
+      });
+      return { nonce: ev.nonce, payload, messageId: `${prefix}_r2` };
+    };
+
+    // 1) Standalone recovery callback gap (same millisecond reset) -> dispatched = 0, replayed = 0, new-cycle msg succeeds!
+    const rtStd = makeRuntime('cli_e2e_i1a', false);
+    const rtPri = makeRuntime('cli_e2e_i1a', true);
+    const rtB = makeRuntime('cli_e2e_i1b', false);
+    try {
+      const s1 = seedApprovedHeld('cli_e2e_i1a', 'cli_e2e_i1b', 'ou_b_in_a', 'om_t_std', 'om_std', 10_000);
+      const recStd = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_i1a',
+        dataDir: tempDir,
+        nonce: s1.nonce,
+        isReady: () => true,
+        now: 10_003,
+        replayMessageEvent: async (payload, meta) => {
+          // Human intervenes at exact same millisecond AFTER row was leased, BEFORE standalone final admission!
+          getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+            appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_std', humanUnionId: 'on_admin', now: 10_003,
+          });
+          await rtStd.handlers.resumeBotRoundMessage(payload, meta);
+        },
+      });
+      expect(recStd).toEqual({ ready: true, claimed: 1, replayed: 0, failed: 0 });
+      expect(dispatched.filter(d => d.messageId === s1.messageId)).toHaveLength(0);
+      expect(getBotRoundGuardStore(tempDir).countInFlightTurns('cli_e2e_i1a', chatId, 'om_t_std', 'cli_e2e_i1b')).toBe(0);
+      // Fresh new-cycle message runs normally as Round 1!
+      const freshStd = makeBotPayload('cli_e2e_i1a', 'ou_b_in_a', 'cli_e2e_i1b', chatId, 'om_t_std', 'om_std_new1', 10_004);
+      await rtStd.handlers.resumeBotRoundMessage(freshStd, { larkAppId: 'cli_e2e_i1a', messageId: 'om_std_new1' });
+      expect(dispatched.filter(d => d.messageId === 'om_std_new1')).toHaveLength(1);
+
+      // 2) Durable-primary inbox path + SQLite restart between enqueuePrimary and processDurableMessage!
+      const s2 = seedApprovedHeld('cli_e2e_i1a', 'cli_e2e_i1b', 'ou_b_in_a', 'om_t_pri', 'om_pri', 20_000);
+      const recPri = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_i1a',
+        dataDir: tempDir,
+        nonce: s2.nonce,
+        isReady: () => true,
+        now: 20_003,
+        replayMessageEvent: async (payload, meta) => {
+          await rtPri.handlers.resumeBotRoundMessage(payload, meta);
+        },
+      });
+      expect(recPri.replayed).toBe(1);
+      expect(primaryQueue).toHaveLength(1);
+      // Human speaks while the event sits queued in Durable Inbox, then simulate process restart (invalidate store)!
+      getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+        appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_pri', humanUnionId: 'on_admin', now: 20_003,
+      });
+      __resetBotRoundGuardStoresForTest();
+      const queued = primaryQueue.shift()!;
+      const priRes = await rtPri.runtime.processDurableMessage(
+        { larkAppId: queued.appId, eventId: queued.eventId, eventType: 'lark.im.message.receive_v1', partitionKey: queued.partitionKey, data: queued.data },
+        { claim: { event: { eventId: queued.eventId, partitionKey: queued.partitionKey, createdAt: 20_003 }, attempts: 1 } as any, signal: new AbortController().signal } as any,
+      );
+      expect(priRes).toEqual({ kind: 'ignored', reason: 'bot_round_stale_after_human_reset' });
+      expect(dispatched.filter(d => d.messageId === s2.messageId)).toHaveLength(0);
+      expect(getBotRoundGuardStore(tempDir).countInFlightTurns('cli_e2e_i1a', chatId, 'om_t_pri', 'cli_e2e_i1b')).toBe(0);
+
+      // 3) Co-hosted pair BOTH sides + unauthorized human control:
+      //    - B holds A's msg -> unauthorized guest speaks on A -> B STILL dispatches once!
+      const sUnauth = seedApprovedHeld('cli_e2e_i1b', 'cli_e2e_i1a', 'ou_a_in_b', 'om_t_unauth', 'om_unauth', 30_000);
+      await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_i1b',
+        dataDir: tempDir,
+        nonce: sUnauth.nonce,
+        isReady: () => true,
+        now: 30_003,
+        replayMessageEvent: async (payload, meta) => {
+          getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+            appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_unauth', humanUnionId: 'on_guest_not_on_b', now: 30_003,
+          });
+          await rtB.handlers.resumeBotRoundMessage(payload, meta);
+        },
+      });
+      expect(dispatched.filter(d => d.messageId === sUnauth.messageId)).toHaveLength(1);
+
+      //    - B holds A's msg -> authorized admin speaks on A during callback gap -> B drops with 0 dispatches!
+      const sPairB = seedApprovedHeld('cli_e2e_i1b', 'cli_e2e_i1a', 'ou_a_in_b', 'om_t_pair_b', 'om_pair_b', 40_000);
+      const recPairB = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_i1b',
+        dataDir: tempDir,
+        nonce: sPairB.nonce,
+        isReady: () => true,
+        now: 40_003,
+        replayMessageEvent: async (payload, meta) => {
+          getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+            appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_pair_b', humanUnionId: 'on_admin', now: 40_003,
+          });
+          await rtB.handlers.resumeBotRoundMessage(payload, meta);
+        },
+      });
+      expect(recPairB.replayed).toBe(0);
+      expect(dispatched.filter(d => d.messageId === sPairB.messageId)).toHaveLength(0);
+
+      //    - A holds B's msg -> authorized admin speaks on B during callback gap -> A drops with 0 dispatches!
+      const sPairA = seedApprovedHeld('cli_e2e_i1a', 'cli_e2e_i1b', 'ou_b_in_a', 'om_t_pair_a', 'om_pair_a', 50_000);
+      const recPairA = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_i1a',
+        dataDir: tempDir,
+        nonce: sPairA.nonce,
+        isReady: () => true,
+        now: 50_003,
+        replayMessageEvent: async (payload, meta) => {
+          getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+            appId: 'cli_e2e_i1b', chatId, rootId: 'om_t_pair_a', humanUnionId: 'on_admin', now: 50_003,
+          });
+          await rtStd.handlers.resumeBotRoundMessage(payload, meta);
+        },
+      });
+      expect(recPairA.replayed).toBe(0);
+      expect(dispatched.filter(d => d.messageId === sPairA.messageId)).toHaveLength(0);
+
+      // 4) Positive control (no human intervention) + idempotency & permission preservation:
+      const sPos = seedApprovedHeld('cli_e2e_i1a', 'cli_e2e_i1b', 'ou_b_in_a', 'om_t_pos', 'om_pos', 60_000);
+      const recPos = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_i1a',
+        dataDir: tempDir,
+        nonce: sPos.nonce,
+        isReady: () => true,
+        now: 60_003,
+        replayMessageEvent: (payload, meta) => rtStd.handlers.resumeBotRoundMessage(payload, meta),
+      });
+      expect(recPos.replayed).toBe(1);
+      expect(dispatched.filter(d => d.messageId === sPos.messageId)).toHaveLength(1);
+      // Concurrent race between reset & recovery never crashes or leaves inconsistent in-flight slots
+      const sConc = seedApprovedHeld('cli_e2e_i1a', 'cli_e2e_i1b', 'ou_b_in_a', 'om_t_conc', 'om_conc', 70_000);
+      await Promise.all([
+        recoverApprovedBotRoundHeldMessages({
+          appId: 'cli_e2e_i1a', dataDir: tempDir, nonce: sConc.nonce, isReady: () => true, now: 70_003,
+          replayMessageEvent: async (payload, meta) => {
+            await Promise.resolve();
+            await rtStd.handlers.resumeBotRoundMessage(payload, meta);
+          },
+        }),
+        Promise.resolve().then(() => getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+          appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_conc', humanUnionId: 'on_admin', now: 70_003,
+        })),
+      ]);
+      expect(getBotRoundGuardStore(tempDir).countInFlightTurns('cli_e2e_i1a', chatId, 'om_t_conc', 'cli_e2e_i1b')).toBe(0);
+    } finally {
+      rtStd.runtime.close();
+      rtPri.runtime.close();
+      rtB.runtime.close();
+    }
+  });
+
+  it('Review 6521950345 Item 2 E2E: historical ingress-gap backfill preserves live deferred queue, confirm entry, and pause semantics across confirm & pause modes, concurrency, restart, and isolation while keeping within-budget history working', async () => {
+    setupBot('cli_e2e_ig_c', {
+      allowedUsers: ['ou_admin'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    setupBot('cli_e2e_ig_p', {
+      allowedUsers: ['ou_admin'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'pause', maxRounds: 1 } },
+    });
+    setupBot('cli_e2e_ig_w', {
+      allowedUsers: ['ou_admin'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 2 } },
+    });
+    for (const id of ['cli_e2e_ig_c', 'cli_e2e_ig_p', 'cli_e2e_ig_w']) {
+      getBot(id).botOpenId = `ou_self_${id}`;
+    }
+
+    const chatId = 'oc_e2e_ig';
+    const rootC = 'om_root_ig_c';
+    const rootOther = 'om_root_ig_other';
+    const rootP = 'om_root_ig_p';
+    const rootW = 'om_root_ig_w';
+    const peer = 'cli_peer_ig';
+    const makeEv = (messageId: string, rootId: string, ingressGap = false) => ({
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_ig', app_id: peer } },
+      message: {
+        message_id: messageId,
+        chat_id: chatId,
+        chat_type: 'group',
+        root_id: rootId,
+        thread_id: `omt_${rootId}`,
+        message_type: 'text',
+        content: JSON.stringify({ text: `@_user_1 ${messageId}` }),
+      },
+      ...(ingressGap ? { __durableRecovery: { source: 'lark-history', ingressGap: true } } : {}),
+    });
+
+    // ── Confirm mode: M1 in-flight -> M2, M2b deferred -> M1 completes -> historical M3 arrives (concurrently too!) ──
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_igc_m1', data: makeEv('om_igc_m1', rootC), primary: false, replyInThread: true,
+    })).toBe(true);
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_igc_m2', data: makeEv('om_igc_m2', rootC), primary: false, replyInThread: true,
+    })).toBe(false);
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_igc_m2b', data: makeEv('om_igc_m2b', rootC), primary: false, replyInThread: true,
+    })).toBe(false);
+
+    // Sibling topic isolation setup
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootOther, peerKey: peer,
+      messageId: 'om_other_m1', data: makeEv('om_other_m1', rootOther), primary: false, replyInThread: true,
+    })).toBe(true);
+
+    // M1 completes -> live M2 & M2b remain deferred!
+    getBotRoundGuardStore(tempDir).recordEffectiveReply({
+      appId: 'cli_e2e_ig_c', triggerMessageId: 'om_igc_m1', replyMessageId: 'om_igc_rep1',
+    });
+
+    // Historical M3 arrives concurrently with another historical M3b -> ZERO cards, ZERO deletions!
+    const histOutcomes: unknown[] = [];
+    await Promise.all([
+      admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+        messageId: 'om_igc_m3_hist', data: makeEv('om_igc_m3_hist', rootC, true), primary: false, replyInThread: true,
+        onOutcome: o => histOutcomes.push(o),
+      }),
+      admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+        messageId: 'om_igc_m3b_hist', data: makeEv('om_igc_m3b_hist', rootC, true), primary: false, replyInThread: true,
+        onOutcome: o => histOutcomes.push(o),
+      }),
+    ]);
+    expect(histOutcomes).toEqual([
+      { kind: 'held', reason: 'bot_round_ingress_gap_suppressed' },
+      { kind: 'held', reason: 'bot_round_ingress_gap_suppressed' },
+    ]);
+    expect(sentReplies).toHaveLength(0);
+    expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_ig_c', `deferred:${rootC}:${peer}`)).toBe(2);
+    expect(getBotRoundGuardStore(tempDir).inspectBucket('cli_e2e_ig_c', chatId, rootC, peer)?.pendingNonce).toBeNull();
+
+    // Restart SQLite & drain deferred queue -> confirm card targets LIVE om_igc_m2 (NOT historical M3)!
+    __resetBotRoundGuardStoresForTest();
+    const drainedC = await drainDeferredBotRoundInFlight({
+      appId: 'cli_e2e_ig_c', dataDir: tempDir, chatId, topicKey: rootC, peerKey: peer,
+      isReady: () => true, replayMessageEvent: async () => {},
+    });
+    expect(drainedC.notificationsSent).toBe(1);
+    expect(sentReplies).toHaveLength(1);
+    expect(sentReplies[0]!.msgType).toBe('interactive');
+    expect(sentReplies[0]!.messageId).toBe('om_igc_m2');
+
+    // Subsequent live M4 appends after M2b -> clicking Exempt replays exact FIFO [M2, M2b, M4]!
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_igc_m4_live', data: makeEv('om_igc_m4_live', rootC), primary: false, replyInThread: true,
+    })).toBe(false);
+    // Historical M5 arriving while live card is open MUST NOT disturb live card or queue!
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_c', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_igc_m5_hist', data: makeEv('om_igc_m5_hist', rootC, true), primary: false, replyInThread: true,
+    })).toBe(false);
+
+    const card = JSON.parse(sentReplies[0]!.content);
+    const exemptBtn = card.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_EXEMPT_ACTION);
+    const replayedIds: string[] = [];
+    const cardDeps = {
+      activeSessions: new Map(),
+      sessionReply: async () => 'om_unused',
+      lastRepoScan: new Map(),
+      canReplayLocally: () => true,
+      resumeBotRoundMessage: async (payload: any) => { replayedIds.push(payload.message.message_id); },
+    } as unknown as CardHandlerDeps;
+    await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: chatId, open_message_id: 'om_sent_card_1' },
+      open_message_id: 'om_sent_card_1',
+      action: { value: exemptBtn.value },
+    }, cardDeps, 'cli_e2e_ig_c');
+    expect(replayedIds).toEqual(['om_igc_m2', 'om_igc_m2b', 'om_igc_m4_live']);
+    // Sibling topic untouched!
+    expect(getBotRoundGuardStore(tempDir).countInFlightTurns('cli_e2e_ig_c', chatId, rootOther, peer)).toBe(1);
+
+    // ── Pause mode: M1 in-flight -> M2 live deferred -> M1 completes -> historical M3 arrives -> NOT paused, M2 intact! ──
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_p', chatId, chatType: 'group', rootId: rootP, peerKey: peer,
+      messageId: 'om_igp_m1', data: makeEv('om_igp_m1', rootP), primary: false, replyInThread: true,
+    })).toBe(true);
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_p', chatId, chatType: 'group', rootId: rootP, peerKey: peer,
+      messageId: 'om_igp_m2', data: makeEv('om_igp_m2', rootP), primary: false, replyInThread: true,
+    })).toBe(false);
+    getBotRoundGuardStore(tempDir).recordEffectiveReply({
+      appId: 'cli_e2e_ig_p', triggerMessageId: 'om_igp_m1', replyMessageId: 'om_igp_rep1',
+    });
+    let pauseHistOut: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_p', chatId, chatType: 'group', rootId: rootP, peerKey: peer,
+      messageId: 'om_igp_m3_hist', data: makeEv('om_igp_m3_hist', rootP, true), primary: false, replyInThread: true,
+      onOutcome: o => { pauseHistOut = o; },
+    })).toBe(false);
+    expect(pauseHistOut).toEqual({ kind: 'held', reason: 'bot_round_ingress_gap_suppressed' });
+    expect(getBotRoundGuardStore(tempDir).inspectBucket('cli_e2e_ig_p', chatId, rootP, peer)?.stoppedUntilHuman).toBe(false);
+    expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_ig_p', `deferred:${rootP}:${peer}`)).toBe(1);
+    expect(sentReplies).toHaveLength(1); // Still only confirm card from confirm test above!
+
+    // Draining live deferred M2 cleanly pauses and sends pause notice targeting LIVE om_igp_m2 (NOT historical M3)!
+    const drainedP = await drainDeferredBotRoundInFlight({
+      appId: 'cli_e2e_ig_p', dataDir: tempDir, chatId, topicKey: rootP, peerKey: peer,
+      isReady: () => true, replayMessageEvent: async () => {},
+    });
+    expect(drainedP.notificationsSent).toBe(1);
+    expect(sentReplies).toHaveLength(2);
+    expect(sentReplies[1]!.msgType).toBe('text');
+    expect(sentReplies[1]!.messageId).toBe('om_igp_m2');
+    expect(getBotRoundGuardStore(tempDir).inspectBucket('cli_e2e_ig_p', chatId, rootP, peer)?.stoppedUntilHuman).toBe(true);
+
+    // ── Within-budget historical backfill still allowed normally ──
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_ig_w', chatId, chatType: 'group', rootId: rootW, peerKey: peer,
+      messageId: 'om_igw_hist_1', data: makeEv('om_igw_hist_1', rootW, true), primary: false, replyInThread: true,
+    })).toBe(true);
+  });
+
+  it('Review 6521922156 Item 3 E2E: standalone emits deduplicated, leak-free, mention-free visible topic notices for 6th confirm, 6th in-flight, and >64 KiB (exact 65536/65537 boundary) without affecting primary retry or FIFO replay', async () => {
+    setupBot('cli_e2e_std3', {
+      allowedUsers: ['ou_admin'],
+      lang: 'zh',
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    setupBot('cli_e2e_std3_en', {
+      allowedUsers: ['ou_admin'],
+      lang: 'en',
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    getBot('cli_e2e_std3').botOpenId = 'ou_self_std3';
+    getBot('cli_e2e_std3_en').botOpenId = 'ou_self_std3_en';
+
+    const chatId = 'oc_e2e_std3';
+    const peer = 'cli_peer_std3';
+    const secretCanary = 'SECRET_CANARY_TOKEN_987654_DO_NOT_ECHO';
+
+    const makeSizedPayload = (messageId: string, rootId: string | undefined, targetBytes: number) => {
+      const base: any = {
+        sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_std3', app_id: peer } },
+        message: {
+          message_id: messageId,
+          chat_id: chatId,
+          chat_type: 'group',
+          ...(rootId ? { root_id: rootId, thread_id: `omt_${rootId}` } : {}),
+          message_type: 'text',
+          content: JSON.stringify({ text: `${secretCanary} ` }),
+        },
+      };
+      const baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8');
+      const pad = Math.max(0, targetBytes - baseBytes);
+      base.message.content = JSON.stringify({ text: `${secretCanary} ${'a'.repeat(pad)}` });
+      const actual = Buffer.byteLength(JSON.stringify(base), 'utf8');
+      if (actual !== targetBytes) throw new Error(`expected exact ${targetBytes} bytes, got ${actual}`);
+      return base;
+    };
+
+    const store = getBotRoundGuardStore(tempDir);
+
+    // 1) Confirm queue 5 vs 6 + duplicate event + 7th burst + restart dedup + FIFO replay preserved
+    const rootC = 'om_root_std3_c';
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_s3c_r1', data: { id: 'r1' }, primary: false, replyInThread: true,
+    })).toBe(true);
+    store.recordEffectiveReply({ appId: 'cli_e2e_std3', triggerMessageId: 'om_s3c_r1', replyMessageId: 'om_s3c_rep1' });
+
+    // Messages 1..5 -> 1 confirm card, 0 reject notices!
+    for (let i = 1; i <= BOT_ROUND_MAX_HELD_MESSAGES; i++) {
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+        messageId: `om_s3c_h${i}`,
+        data: {
+          sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_std3', app_id: peer } },
+          message: {
+            message_id: `om_s3c_h${i}`,
+            chat_id: chatId,
+            chat_type: 'group',
+            root_id: rootC,
+            thread_id: `omt_${rootC}`,
+            message_type: 'text',
+            content: JSON.stringify({ text: `${secretCanary} item ${i}` }),
+          },
+        },
+        primary: false, replyInThread: true,
+      })).toBe(false);
+    }
+    expect(sentReplies).toHaveLength(1);
+    expect(sentReplies[0]!.msgType).toBe('interactive');
+
+    // Primary mode control on 6th message -> returns retry with ZERO extra notices!
+    let priOut6: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_s3c_h6_pri', data: { text: secretCanary }, primary: true, replyInThread: true,
+      onOutcome: o => { priOut6 = o; },
+    })).toBe(false);
+    expect(priOut6).toEqual({ kind: 'retry', reason: 'bot_round_confirm_queue_full' });
+    expect(sentReplies).toHaveLength(1);
+
+    // Standalone 6th message -> 1 visible notice replying to om_s3c_h6 in same topic!
+    let stdOut6: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_s3c_h6', data: { text: secretCanary }, primary: false, replyInThread: true,
+      onOutcome: o => { stdOut6 = o; },
+    })).toBe(false);
+    expect(stdOut6).toEqual({ kind: 'rejected', reason: 'bot_round_confirm_queue_full' });
+    expect(sentReplies).toHaveLength(2);
+    const confirmRejectNotice = sentReplies[1]!;
+    expect(confirmRejectNotice).toMatchObject({
+      appId: 'cli_e2e_std3',
+      messageId: 'om_s3c_h6',
+      msgType: 'text',
+      replyInThread: true,
+    });
+    expect(confirmRejectNotice.content).toContain('5');
+    expect(confirmRejectNotice.content).toContain('未被保存');
+    expect(confirmRejectNotice.content).toContain('重新发送');
+    expect(confirmRejectNotice.content).not.toContain(secretCanary);
+    expect(confirmRejectNotice.content).not.toContain('<at');
+    expect(confirmRejectNotice.content).not.toContain('@');
+
+    // Duplicate webhook of 6th, 7th burst message, AND restart duplicate -> ZERO duplicate notices!
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_s3c_h6', data: { text: secretCanary }, primary: false, replyInThread: true,
+    });
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_s3c_h7', data: { text: secretCanary }, primary: false, replyInThread: true,
+    });
+    __resetBotRoundGuardStoresForTest();
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootC, peerKey: peer,
+      messageId: 'om_s3c_h8', data: { text: secretCanary }, primary: false, replyInThread: true,
+    });
+    expect(sentReplies).toHaveLength(2);
+
+    // Original first 5 messages still replay in exact FIFO order on Exempt!
+    const card = JSON.parse(sentReplies[0]!.content);
+    const exemptBtn = card.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_EXEMPT_ACTION);
+    const replayed: string[] = [];
+    await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: chatId, open_message_id: 'om_sent_card_1' },
+      open_message_id: 'om_sent_card_1',
+      action: { value: exemptBtn.value },
+    }, {
+      activeSessions: new Map(),
+      sessionReply: async () => 'om_unused',
+      lastRepoScan: new Map(),
+      canReplayLocally: () => true,
+      resumeBotRoundMessage: async (payload: any) => { replayed.push(payload.message.message_id); },
+    } as unknown as CardHandlerDeps, 'cli_e2e_std3');
+    expect(replayed).toEqual(['om_s3c_h1', 'om_s3c_h2', 'om_s3c_h3', 'om_s3c_h4', 'om_s3c_h5']);
+
+    // 2) In-flight waiting queue 5 vs 6 (with transient Feishu failure releasing claim so retry delivers once!)
+    const rootF = 'om_root_std3_f';
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootF, peerKey: peer,
+      messageId: 'om_s3f_m1', data: { id: 'f_m1' }, primary: false, replyInThread: true,
+    })).toBe(true);
+    for (let i = 1; i <= BOT_ROUND_MAX_HELD_MESSAGES; i++) {
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootF, peerKey: peer,
+        messageId: `om_s3f_d${i}`, data: { message: { message_id: `om_s3f_d${i}` } },
+        primary: false, replyInThread: true,
+      })).toBe(false);
+    }
+    expect(sentReplies).toHaveLength(2);
+    // Transient Feishu error releases claim; next attempt delivers exactly once!
+    replyControl.failNext = true;
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootF, peerKey: peer,
+      messageId: 'om_s3f_d6', data: { text: secretCanary }, primary: false, replyInThread: true,
+    });
+    expect(sentReplies).toHaveLength(2);
+    let stdInFlightOut6: unknown;
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootF, peerKey: peer,
+      messageId: 'om_s3f_d6', data: { text: secretCanary }, primary: false, replyInThread: true,
+      onOutcome: o => { stdInFlightOut6 = o; },
+    });
+    expect(stdInFlightOut6).toEqual({ kind: 'rejected', reason: 'bot_round_in_flight_queue_full' });
+    expect(sentReplies).toHaveLength(3);
+    expect(sentReplies[2]!).toMatchObject({
+      appId: 'cli_e2e_std3',
+      messageId: 'om_s3f_d6',
+      msgType: 'text',
+      replyInThread: true,
+    });
+    expect(sentReplies[2]!.content).toContain('5');
+    expect(sentReplies[2]!.content).toContain('未被保存');
+    expect(sentReplies[2]!.content).not.toContain(secretCanary);
+    expect(sentReplies[2]!.content).not.toContain('@');
+
+    // Also test confirm_new + overflow (5 absorbed in-flight rows + 6th live trigger after M1 completes!)
+    getBotRoundGuardStore(tempDir).recordEffectiveReply({
+      appId: 'cli_e2e_std3', triggerMessageId: 'om_s3f_m1', replyMessageId: 'om_s3f_rep1',
+    });
+    let confirmNewOverflowOut: unknown;
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3', chatId, chatType: 'group', rootId: rootF, peerKey: peer,
+      messageId: 'om_s3f_6th_after_complete', data: { text: secretCanary }, primary: false, replyInThread: true,
+      onOutcome: o => { confirmNewOverflowOut = o; },
+    });
+    expect(confirmNewOverflowOut).toEqual({ kind: 'rejected', reason: 'bot_round_confirm_queue_full' });
+    // Emitted BOTH the confirm card (targeting om_s3f_d1) AND the standalone rejection notice (targeting om_s3f_6th_after_complete)!
+    expect(sentReplies).toHaveLength(5);
+    expect(sentReplies[3]!).toMatchObject({ msgType: 'interactive', messageId: 'om_s3f_d1', replyInThread: true });
+    expect(sentReplies[4]!).toMatchObject({ msgType: 'text', messageId: 'om_s3f_6th_after_complete', replyInThread: true });
+
+    // 3) Exact byte boundary 65536 (persisted, 0 reject notices) vs 65537 (rejected with 1 visible notice, NO 0-held card!)
+    //    Tested on regular group main timeline (`replyInThread: false`) in English locale (`cli_e2e_std3_en`)!
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3_en', chatId, chatType: 'group', rootId: undefined, peerKey: peer,
+      messageId: 'om_s3b_r1', data: { id: 'b_r1' }, primary: false, replyInThread: false,
+    })).toBe(true);
+    getBotRoundGuardStore(tempDir).recordEffectiveReply({
+      appId: 'cli_e2e_std3_en', triggerMessageId: 'om_s3b_r1', replyMessageId: 'om_s3b_rep1',
+    });
+    const over64kPayload = makeSizedPayload('om_s3b_65537', undefined, BOT_ROUND_MAX_HELD_PAYLOAD_BYTES + 1);
+    const exact64kPayload = makeSizedPayload('om_s3b_65536', undefined, BOT_ROUND_MAX_HELD_PAYLOAD_BYTES);
+
+    // 65537 bytes as sole trigger -> reject_unpersisted, 0 cards, 1 visible EN notice on main timeline (`replyInThread: false`)!
+    let overOut: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3_en', chatId, chatType: 'group', rootId: undefined, peerKey: peer,
+      messageId: 'om_s3b_65537', data: over64kPayload, primary: false, replyInThread: false,
+      onOutcome: o => { overOut = o; },
+    })).toBe(false);
+    expect(overOut).toEqual({ kind: 'rejected', reason: 'bot_round_payload_too_large' });
+    expect(sentReplies).toHaveLength(6);
+    expect(sentReplies[5]!).toMatchObject({
+      appId: 'cli_e2e_std3_en',
+      messageId: 'om_s3b_65537',
+      msgType: 'text',
+      replyInThread: false,
+    });
+    expect(sentReplies[5]!.content).toContain('64 KiB');
+    expect(sentReplies[5]!.content).toContain('not saved');
+    expect(sentReplies[5]!.content).toContain('resend');
+    expect(sentReplies[5]!.content).not.toContain(secretCanary);
+    expect(sentReplies[5]!.content).not.toContain('<at');
+    expect(sentReplies[5]!.content).not.toContain('@');
+    expect(getBotRoundGuardStore(tempDir).inspectBucket('cli_e2e_std3_en', chatId, undefined, peer)?.pendingNonce).toBeNull();
+    // Duplicate webhook of 65537 -> 0 duplicate notices!
+    await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3_en', chatId, chatType: 'group', rootId: undefined, peerKey: peer,
+      messageId: 'om_s3b_65537', data: over64kPayload, primary: false, replyInThread: false,
+    });
+    expect(sentReplies).toHaveLength(6);
+
+    // 65536 bytes exact -> persisted cleanly on confirm card with ZERO reject notices!
+    let exactOut: unknown;
+    expect(await admitBotRoundGuardIfNeeded({
+      larkAppId: 'cli_e2e_std3_en', chatId, chatType: 'group', rootId: undefined, peerKey: peer,
+      messageId: 'om_s3b_65536', data: exact64kPayload, primary: false, replyInThread: false,
+      onOutcome: o => { exactOut = o; },
+    })).toBe(false);
+    expect(exactOut).toEqual({ kind: 'held', reason: 'bot_round_held_pending_confirmation' });
+    expect(sentReplies).toHaveLength(7);
+    expect(sentReplies[6]!).toMatchObject({
+      appId: 'cli_e2e_std3_en',
+      messageId: 'om_s3b_65536',
+      msgType: 'interactive',
+      replyInThread: false,
+    });
+
+    // 4) Non-recursion proof: feeding emitted standalone reject notice back into processMessageEvent
+    //    as BOTH self-echo AND peer-bot message causes ZERO dispatches and ZERO further replies!
+    const recursiveDispatches: string[] = [];
+    const rtCheck = createLarkEventDispatcherRuntime('cli_e2e_std3', 'sec', {
+      handleNewTopic: async (d: any) => { recursiveDispatches.push(String(d?.message?.message_id)); },
+      handleThreadReply: async (d: any) => { recursiveDispatches.push(String(d?.message?.message_id)); },
+      handleReaction: async () => {},
+      handleCardAction: async () => ({}),
+      handleBotAddedToChat: async () => {},
+      handleChatDisbanded: async () => {},
+      handleMessageRecalled: async () => {},
+      handleMessageUpdated: async () => {},
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+      resolveDurableSession: () => ({ sessionId: 's_rec', larkAppId: 'cli_e2e_std3', chatId, anchor: rootC, scope: 'thread', status: 'active' }),
+    } as any);
+    try {
+      const repliesBeforeEcho = sentReplies.length;
+      for (const [msgId, senderOpenId, senderAppId] of [
+        ['om_echo_self', 'ou_self_std3', 'cli_e2e_std3'],
+        ['om_echo_peer', 'ou_peer_std3', peer],
+      ] as const) {
+        await rtCheck.processDurableMessage(
+          {
+            larkAppId: 'cli_e2e_std3',
+            eventId: `ev:${msgId}`,
+            eventType: 'lark.im.message.receive_v1',
+            partitionKey: `thread:${chatId}:${rootC}`,
+            data: {
+              sender: { sender_type: 'app', sender_id: { open_id: senderOpenId, app_id: senderAppId } },
+              message: {
+                message_id: msgId,
+                chat_id: chatId,
+                chat_type: 'group',
+                root_id: rootC,
+                thread_id: `omt_${rootC}`,
+                message_type: 'text',
+                content: JSON.stringify({ text: confirmRejectNotice.content }),
+                create_time: String(Date.now()),
+              },
+            },
+          },
+          { claim: { event: { eventId: `ev:${msgId}`, partitionKey: `thread:${chatId}:${rootC}`, createdAt: Date.now() }, attempts: 1 } as any, signal: new AbortController().signal } as any,
+        );
+      }
+      expect(recursiveDispatches).toEqual([]);
+      expect(sentReplies).toHaveLength(repliesBeforeEcho);
+    } finally {
+      rtCheck.close();
     }
   });
 });

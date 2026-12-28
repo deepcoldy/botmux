@@ -20,6 +20,7 @@ import {
 import {
   collectBotRoundActiveTurnIds,
   deliverBotRoundOutboundNotification,
+  drainDeferredBotRoundInFlight,
   probeBotRoundTurnLiveness,
   recoverApprovedBotRoundHeldMessages,
   type BotRoundSessionProbeTarget,
@@ -34,6 +35,7 @@ import {
   BOT_ROUND_STOP_ACTION,
   buildBotRoundConfirmCard,
   buildBotRoundPauseNoticeText,
+  buildBotRoundRejectedNoticeText,
   handleBotRoundConfirmCardAction,
   handleBotRoundConfirmCardActionAsync,
 } from '../src/im/lark/bot-round-confirm-card.js';
@@ -2398,5 +2400,262 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     store.recordEffectiveReply({ appId: 'cli_r5', triggerMessageId: 'om_ea1', replyMessageId: 'om_ear1', now: t0 + 5 });
     // Distinct verified sender in same topic still starts at 0 rounds!
     expect(store.evaluateInboundBotTrigger({ appId: 'cli_r5', chatId: 'oc_r5', rootId: 'om_t5', peerKey: idExt2.peerKey!, messageId: 'om_eb1', policy: p1, now: t0 + 10 })).toMatchObject({ decision: 'allow', completedRounds: 0 });
+  });
+
+  it('Review 6521950345 Item 1 (store): invalidates already-leased replays at final admission across same-ms local & paired resets, unlimited switches, and restarts without consuming new-cycle budget', () => {
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const t0 = 40_000_000;
+
+    // 1) Local same-millisecond reset AFTER leaseApprovedHeldMessages and BEFORE final admission
+    store.evaluateInboundBotTrigger({ appId: 'cli_i1_a', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'cli_i1_b', peerAppId: 'cli_i1_b', messageId: 'om_r1', policy: p1, now: t0 });
+    store.recordEffectiveReply({ appId: 'cli_i1_a', triggerMessageId: 'om_r1', replyMessageId: 'om_rep1', now: t0 + 1 });
+    const h2 = store.evaluateInboundBotTrigger({
+      appId: 'cli_i1_a', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'cli_i1_b', peerAppId: 'cli_i1_b',
+      messageId: 'om_r2_held', policy: p1, payload: { message: { message_id: 'om_r2_held' } }, now: t0 + 2,
+    });
+    expect(h2.decision).toBe('confirm_new');
+    if (h2.decision !== 'confirm_new') return;
+    store.attachPendingCardMessageId('cli_i1_a', 'oc_i1', h2.topicKey, h2.peerKey, h2.nonce, 'om_card_i1');
+    expect(store.resolveConfirmAction({
+      appId: 'cli_i1_a', chatId: 'oc_i1', topicKey: h2.topicKey, peerKey: h2.peerKey, nonce: h2.nonce,
+      action: 'continue', cardMessageId: 'om_card_i1', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+      operatorUnionId: 'on_admin', now: t0 + 2,
+    }).ok).toBe(true);
+
+    // Lease approved row (same ms t0 + 2)
+    const leased = store.leaseApprovedHeldMessages('cli_i1_a', h2.nonce, { now: t0 + 2, limit: 1 });
+    expect(leased).toHaveLength(1);
+    expect(leased[0]!.messageId).toBe('om_r2_held');
+
+    // Authorized human intervenes in the EXACT SAME millisecond (t0 + 2) AFTER lease!
+    store.resetTopicOnHumanMessage({ appId: 'cli_i1_a', chatId: 'oc_i1', rootId: 'om_t1', humanUnionId: 'on_admin', now: t0 + 2 });
+
+    // Simulate process restart (close & reopen SQLite) before final admission runs!
+    store.close();
+    store = BotRoundGuardStore.open(tmpDir);
+
+    // Final admission MUST reject stale replay in BOTH confirm AND unlimited modes with ZERO budget consumption!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_i1_a', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'cli_i1_b', peerAppId: 'cli_i1_b',
+      messageId: 'om_r2_held', policy: p1, now: t0 + 2,
+    })).toMatchObject({ decision: 'drop_stale_replay', reason: 'human_reset' });
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_i1_a', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'cli_i1_b', peerAppId: 'cli_i1_b',
+      messageId: 'om_r2_held', policy: unlimited, now: t0 + 2,
+    })).toMatchObject({ decision: 'drop_stale_replay', reason: 'human_reset' });
+    expect(store.countInFlightTurns('cli_i1_a', 'oc_i1', 'om_t1', 'cli_i1_b')).toBe(0);
+
+    // New-cycle fresh message after reset runs cleanly as Round 1!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_i1_a', chatId: 'oc_i1', rootId: 'om_t1', peerKey: 'cli_i1_b', peerAppId: 'cli_i1_b',
+      messageId: 'om_new_cycle_1', policy: p1, now: t0 + 2,
+    })).toMatchObject({ decision: 'allow', reason: 'within_budget', completedRounds: 0, budgetRounds: 1 });
+
+    // 2) Co-hosted pair BOTH sides: human resets on B while A's approved replay is between lease & admission,
+    //    AND unauthorized human on B is rejected by A's isPairResetAuthorized so A's replay STILL succeeds!
+    store.evaluateInboundBotTrigger({ appId: 'cli_pair_a', chatId: 'oc_pair', rootId: 'om_tp', peerKey: 'cli_pair_b', peerAppId: 'cli_pair_b', messageId: 'om_pa1', policy: p1, now: t0 + 10 });
+    store.recordEffectiveReply({ appId: 'cli_pair_a', triggerMessageId: 'om_pa1', replyMessageId: 'om_par1', now: t0 + 11 });
+    const hPairA = store.evaluateInboundBotTrigger({
+      appId: 'cli_pair_a', chatId: 'oc_pair', rootId: 'om_tp', peerKey: 'cli_pair_b', peerAppId: 'cli_pair_b',
+      messageId: 'om_pa2_held', policy: p1, payload: { id: 'pa2' }, now: t0 + 12,
+    });
+    if (hPairA.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId('cli_pair_a', 'oc_pair', hPairA.topicKey, hPairA.peerKey, hPairA.nonce, 'om_card_pa');
+    store.resolveConfirmAction({
+      appId: 'cli_pair_a', chatId: 'oc_pair', topicKey: hPairA.topicKey, peerKey: hPairA.peerKey, nonce: hPairA.nonce,
+      action: 'continue', cardMessageId: 'om_card_pa', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+      operatorUnionId: 'on_admin', now: t0 + 12,
+    });
+    const leasedPair = store.leaseApprovedHeldMessages('cli_pair_a', hPairA.nonce, { now: t0 + 12, limit: 1 });
+    expect(leasedPair).toHaveLength(1);
+
+    // Unauthorized guest speaks on B -> A rejects pair reset -> A's replay STILL allowed!
+    store.resetTopicOnHumanMessage({ appId: 'cli_pair_b', chatId: 'oc_pair', rootId: 'om_tp', humanUnionId: 'on_guest_unauth', now: t0 + 12 });
+    expect(store.isHeldMessageInvalidatedByHumanReset({
+      appId: 'cli_pair_a', messageId: 'om_pa2_held', chatId: 'oc_pair', peerAppId: 'cli_pair_b',
+      isPairResetAuthorized: r => r.humanUnionId === 'on_admin', now: t0 + 12,
+    })).toBe(false);
+
+    // Authorized admin speaks on B (same ms t0 + 12) -> A drops stale replay & applies pair reset!
+    store.resetTopicOnHumanMessage({ appId: 'cli_pair_b', chatId: 'oc_pair', rootId: 'om_tp', humanUnionId: 'on_admin', now: t0 + 12 });
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_pair_a', chatId: 'oc_pair', rootId: 'om_tp', peerKey: 'cli_pair_b', peerAppId: 'cli_pair_b',
+      messageId: 'om_pa2_held', policy: p1, isPairResetAuthorized: r => r.humanUnionId === 'on_admin', now: t0 + 12,
+    })).toMatchObject({ decision: 'drop_stale_replay', reason: 'human_reset' });
+    expect(store.inspectBucket('cli_pair_a', 'oc_pair', 'om_tp', 'cli_pair_b')?.completedRounds).toBe(0);
+    expect(store.countInFlightTurns('cli_pair_a', 'oc_pair', 'om_tp', 'cli_pair_b')).toBe(0);
+
+    // 3) Pre-dispatch race fence: replay admitted, then human resets right before dispatch -> recheck releases slot and returns false!
+    store.evaluateInboundBotTrigger({ appId: 'cli_race', chatId: 'oc_race', rootId: 'om_tr', peerKey: 'cli_p', messageId: 'om_rc1', policy: p1, now: t0 + 20 });
+    store.recordEffectiveReply({ appId: 'cli_race', triggerMessageId: 'om_rc1', replyMessageId: 'om_rcr1', now: t0 + 21 });
+    const hRace = store.evaluateInboundBotTrigger({
+      appId: 'cli_race', chatId: 'oc_race', rootId: 'om_tr', peerKey: 'cli_p',
+      messageId: 'om_rc2_held', policy: p1, payload: { id: 'rc2' }, now: t0 + 22,
+    });
+    if (hRace.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId('cli_race', 'oc_race', hRace.topicKey, hRace.peerKey, hRace.nonce, 'om_card_rc');
+    store.resolveConfirmAction({
+      appId: 'cli_race', chatId: 'oc_race', topicKey: hRace.topicKey, peerKey: hRace.peerKey, nonce: hRace.nonce,
+      action: 'continue', cardMessageId: 'om_card_rc', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+      operatorUnionId: 'on_admin', now: t0 + 22,
+    });
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_race', chatId: 'oc_race', rootId: 'om_tr', peerKey: 'cli_p',
+      messageId: 'om_rc2_held', policy: p1, now: t0 + 23,
+    }).decision).toBe('allow');
+    expect(store.recheckAdmittedTurnBeforeDispatch({ appId: 'cli_race', triggerMessageId: 'om_rc2_held', now: t0 + 23 })).toBe(true);
+    // Human intervenes right before handler dispatch -> recheck returns false and releases in_flight slot!
+    store.resetTopicOnHumanMessage({ appId: 'cli_race', chatId: 'oc_race', rootId: 'om_tr', humanUnionId: 'on_admin', now: t0 + 23 });
+    expect(store.recheckAdmittedTurnBeforeDispatch({ appId: 'cli_race', triggerMessageId: 'om_rc2_held', now: t0 + 23 })).toBe(false);
+    expect(store.countInFlightTurns('cli_race', 'oc_race', 'om_tr', 'cli_p')).toBe(0);
+  });
+
+  it('Review 6521950345 Item 2 (store): historical ingress-gap backfill never deletes live deferred/pending rows or mis-pauses live topic while preserving within-budget & exempt history', () => {
+    const confirm1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const pause1 = { mode: 'pause' as const, maxRounds: 1 };
+    const confirm2 = { mode: 'confirm' as const, maxRounds: 2 };
+    const t0 = 41_000_000;
+
+    // 1) Confirm path: M1 in-flight -> M2, M2b live deferred -> M1 completes -> historical M3 arrives!
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p', messageId: 'om_c_m1', policy: confirm1, now: t0 }).decision).toBe('allow');
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p', messageId: 'om_c_m2', policy: confirm1, payload: { id: 'm2' }, now: t0 + 1 }).decision).toBe('defer_in_flight');
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p', messageId: 'om_c_m2b', policy: confirm1, payload: { id: 'm2b' }, now: t0 + 2 }).decision).toBe('defer_in_flight');
+    // Also historical arrival while M1 is STILL in-flight must NOT pollute deferred queue
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p',
+      messageId: 'om_c_m3_early', policy: confirm1, payload: { id: 'm3_early' }, historicalBackfill: true, now: t0 + 3,
+    })).toMatchObject({ decision: 'ingress_gap_suppressed', reason: 'in_flight_budget_reserved' });
+    expect(store.countHeldMessages('cli_h2c', 'deferred:om_tc:cli_p')).toBe(2);
+
+    // M1 completes -> completedRounds=1, live M2/M2b still deferred!
+    store.recordEffectiveReply({ appId: 'cli_h2c', triggerMessageId: 'om_c_m1', replyMessageId: 'om_c_rep1', now: t0 + 4 });
+    // Historical M3 arrives BEFORE drain -> MUST suppress read-only without deleting M2/M2b or setting pendingNonce!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p',
+      messageId: 'om_c_m3_hist', policy: confirm1, payload: { id: 'm3_hist' }, historicalBackfill: true, now: t0 + 5,
+    })).toMatchObject({ decision: 'ingress_gap_suppressed', reason: 'confirm_limit_reached' });
+    expect(store.countHeldMessages('cli_h2c', 'deferred:om_tc:cli_p')).toBe(2);
+    expect(store.inspectBucket('cli_h2c', 'oc_h2', 'om_tc', 'cli_p')?.pendingNonce).toBeNull();
+
+    // Restart SQLite & verify live deferred queue survives intact -> live M4 creates confirm card targeting M2 with exact FIFO [M2, M2b, M4]!
+    store.close();
+    store = BotRoundGuardStore.open(tmpDir);
+    const liveM4 = store.evaluateInboundBotTrigger({
+      appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p',
+      messageId: 'om_c_m4_live', policy: confirm1, payload: { id: 'm4_live' }, now: t0 + 6,
+    });
+    expect(liveM4).toMatchObject({ decision: 'confirm_new', targetMessageId: 'om_c_m2', heldCount: 3 });
+    if (liveM4.decision !== 'confirm_new') return;
+    // Another historical M5 arriving while live card is open MUST NOT touch live card or held queue!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p',
+      messageId: 'om_c_m5_hist', policy: confirm1, payload: { id: 'm5_hist' }, historicalBackfill: true, now: t0 + 7,
+    })).toMatchObject({ decision: 'ingress_gap_suppressed', reason: 'confirm_limit_reached' });
+    expect(store.countHeldMessages('cli_h2c', liveM4.nonce)).toBe(3);
+
+    // Clicking Exempt approves exact FIFO [M2, M2b, M4] (zero loss, zero M3/M5!)
+    store.attachPendingCardMessageId('cli_h2c', 'oc_h2', 'om_tc', 'cli_p', liveM4.nonce, 'om_card_h2c');
+    store.resolveConfirmAction({
+      appId: 'cli_h2c', chatId: 'oc_h2', topicKey: 'om_tc', peerKey: 'cli_p', nonce: liveM4.nonce,
+      action: 'exempt', cardMessageId: 'om_card_h2c', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1, now: t0 + 8,
+    });
+    const leasedAll = store.leaseApprovedHeldMessages('cli_h2c', liveM4.nonce, { now: t0 + 9, limit: 10 });
+    expect(leasedAll.map(r => r.messageId)).toEqual(['om_c_m2', 'om_c_m2b', 'om_c_m4_live']);
+
+    // Exempt topic STILL admits historical ingress-gap recovery!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_h2c', chatId: 'oc_h2', rootId: 'om_tc', peerKey: 'cli_p',
+      messageId: 'om_c_hist_exempt', policy: confirm1, historicalBackfill: true, now: t0 + 10,
+    })).toMatchObject({ decision: 'allow', reason: 'exempt' });
+
+    // 2) Pause path: M1 in-flight -> M2 live deferred -> M1 completes -> historical M3 arrives!
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_h2p', chatId: 'oc_h2', rootId: 'om_tp', peerKey: 'cli_p', messageId: 'om_p_m1', policy: pause1, now: t0 }).decision).toBe('allow');
+    expect(store.evaluateInboundBotTrigger({ appId: 'cli_h2p', chatId: 'oc_h2', rootId: 'om_tp', peerKey: 'cli_p', messageId: 'om_p_m2', policy: pause1, payload: { id: 'pm2' }, now: t0 + 1 }).decision).toBe('defer_in_flight');
+    store.recordEffectiveReply({ appId: 'cli_h2p', triggerMessageId: 'om_p_m1', replyMessageId: 'om_p_rep1', now: t0 + 2 });
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_h2p', chatId: 'oc_h2', rootId: 'om_tp', peerKey: 'cli_p',
+      messageId: 'om_p_m3_hist', policy: pause1, payload: { id: 'pm3' }, historicalBackfill: true, now: t0 + 3,
+    })).toMatchObject({ decision: 'ingress_gap_suppressed', reason: 'pause_limit_reached' });
+    // Live topic MUST NOT be paused and M2 MUST remain intact!
+    expect(store.inspectBucket('cli_h2p', 'oc_h2', 'om_tp', 'cli_p')?.stoppedUntilHuman).toBe(false);
+    expect(store.countHeldMessages('cli_h2p', 'deferred:om_tp:cli_p')).toBe(1);
+    // Promoting deferred live M2 cleanly pauses and targets live M2 (NOT historical M3)!
+    const promotedPause = store.promoteDeferredInFlight({
+      appId: 'cli_h2p', chatId: 'oc_h2', topicKey: 'om_tp', peerKey: 'cli_p', policy: pause1, now: t0 + 4,
+    });
+    expect(promotedPause).toMatchObject({ kind: 'pause_notice', targetMessageId: 'om_p_m2' });
+
+    // 3) Within-budget historical recovery still allowed when no live waiting rows exist!
+    expect(store.evaluateInboundBotTrigger({
+      appId: 'cli_h2w', chatId: 'oc_h2', rootId: 'om_tw', peerKey: 'cli_p',
+      messageId: 'om_w_hist_1', policy: confirm2, historicalBackfill: true, now: t0 + 20,
+    })).toMatchObject({ decision: 'allow', reason: 'within_budget', completedRounds: 0, budgetRounds: 2 });
+  });
+
+  it('Review 6521922156 Item 3 (store & copy): deduplicates standalone rejection notices across retries/restarts, releases on transient failure, resets on human speech, and emits mention-free content-free notices in zh & en', () => {
+    const t0 = 42_000_000;
+
+    // 1) Copy security & clarity checks across ALL 3 reasons and BOTH locales
+    for (const locale of ['zh', 'en'] as const) {
+      for (const reason of [
+        'bot_round_confirm_queue_full',
+        'bot_round_in_flight_queue_full',
+        'bot_round_payload_too_large',
+      ] as const) {
+        const text = buildBotRoundRejectedNoticeText({ reason, maxHeld: 5, maxPayloadKiB: 64, locale });
+        expect(text.length).toBeGreaterThan(20);
+        // Zero mentions / @ triggers (prevents recursive bot wake)
+        expect(text).not.toContain('<at');
+        expect(text).not.toContain('@');
+        if (reason === 'bot_round_payload_too_large') {
+          expect(text).toContain('64');
+        } else {
+          expect(text).toContain('5');
+        }
+      }
+    }
+
+    // 2) Durable claim -> release on error -> reclaim -> markSent -> dedup across restart -> cleared on human reset
+    const c1 = store.claimStandaloneRejectNotice({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', now: t0,
+    });
+    expect(c1.claimed).toBe(true);
+    if (!c1.claimed) return;
+    // Duplicate concurrent claim while sending -> blocked
+    expect(store.claimStandaloneRejectNotice({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', now: t0 + 1,
+    })).toEqual({ claimed: false });
+    // Transient Feishu failure -> release claim -> retry succeeds!
+    expect(store.releaseStandaloneRejectNoticeClaim({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', token: c1.token,
+    })).toBe(true);
+    const c2 = store.claimStandaloneRejectNotice({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', now: t0 + 2,
+    });
+    expect(c2.claimed).toBe(true);
+    if (!c2.claimed) return;
+    expect(store.markStandaloneRejectNoticeSent({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', token: c2.token, now: t0 + 3,
+    })).toBe(true);
+
+    // Close & reopen SQLite -> duplicate claim STILL blocked!
+    store.close();
+    store = BotRoundGuardStore.open(tmpDir);
+    expect(store.claimStandaloneRejectNotice({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', now: t0 + 10,
+    })).toEqual({ claimed: false });
+
+    // Human speaks in topic -> resets notice dedup so a fresh cycle can notify again!
+    store.resetTopicOnHumanMessage({ appId: 'cli_n3', chatId: 'oc_n3', rootId: 'om_tn3', humanUnionId: 'on_admin', now: t0 + 20 });
+    expect(store.claimStandaloneRejectNotice({
+      appId: 'cli_n3', chatId: 'oc_n3', topicKey: 'om_tn3', peerKey: 'cli_p',
+      noticeKey: 'confirm_queue_full:nonce_1', now: t0 + 21,
+    }).claimed).toBe(true);
   });
 });

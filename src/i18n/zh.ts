@@ -513,6 +513,9 @@ export const messages: Record<string, string> = {
   'bot_loop.dropped_notice': '⚠️ 同一机器人在这个话题 {minutes} 分钟内点名我已超过 {limit} 条，为防止机器人互相循环，暂时忽略它后续的消息。真人在话题里发一条消息即可恢复。',
   // Bot↔Bot 无人自动往返软确认卡 & 到限暂停提示（独立于硬熔断，且不撤销任何对话授权）
   'bot_round.paused_notice': '⏸️ 本话题与「{peer}」已完成 {limit} 轮无人自动往返，已按策略暂停继续自动回复（未撤销对话授权）。真人在本话题发一条正常消息即可重置计数并恢复。',
+  'bot_round.rejected_confirm_queue_full': '⚠️ 本话题待确认队列已满（最多暂存 {max} 条，当前已达上限），这条消息未被保存、不会自动重放。请先在上方确认卡点击「继续」/「本话题不再提醒」，或由真人在本话题发一条正常消息重置后，再重新发送。',
+  'bot_round.rejected_in_flight_queue_full': '⚠️ 本话题在途等待队列已满（最多暂存 {max} 条，当前已达上限），这条消息未被保存、不会自动重放。请等待当前轮次处理完成，或由真人在本话题发一条正常消息重置后，再重新发送。',
+  'bot_round.rejected_payload_too_large': '⚠️ 这条消息体积超过单条暂存上限（最大 {maxKiB} KiB），未被保存、不会自动重放。请精简内容或拆分为多条较短消息后重新发送。',
   'card.bot_round.title': '智能体自动往返确认',
   'card.bot_round.body': '本话题已与 **{peer}** 完成 **{completed} 轮**无人自动往返（当前上限 {budget} 轮），已暂存触发第 {completed} 轮之后的新消息（当前暂存 {held} 条），等待确认是否继续。',
   'card.bot_round.note': '仅控制当前话题的无人自动往返，不会撤销任何对话授权；真人在话题里发一条正常消息会自动清零计数。防失控硬熔断（BotLoopBreaker）仍独立生效。',

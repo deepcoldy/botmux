@@ -22,6 +22,8 @@ import type { BotRoundMode } from '../../core/group-chat-policy.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
 import {
   BOT_ROUND_CLAIM_LEASE_MS,
+  BOT_ROUND_MAX_HELD_MESSAGES,
+  BOT_ROUND_MAX_HELD_PAYLOAD_BYTES,
   getBotRoundGuardStore,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
@@ -183,6 +185,37 @@ export function buildBotRoundPauseNoticeText(input: {
 }): string {
   const peer = (input.peerName ?? '').trim() || input.peerKey.slice(0, 14);
   return t('bot_round.paused_notice', { peer, limit: input.limit }, input.locale);
+}
+
+export type BotRoundStandaloneRejectReason =
+  | 'bot_round_confirm_queue_full'
+  | 'bot_round_in_flight_queue_full'
+  | 'bot_round_payload_too_large';
+
+/**
+ * Build a plain, mention-free, content-free in-topic rejection notice for
+ * standalone mode when a trigger could not be persisted (`queue_full` on
+ * confirm/in-flight queues or `payload_too_large` > 64 KiB).
+ *
+ * Security & non-recursion guarantees:
+ *  - Never embeds any message content, snippet, or raw user/bot text.
+ *  - Never contains `<at>` tags or `@` mentions so it cannot trigger any bot.
+ */
+export function buildBotRoundRejectedNoticeText(input: {
+  reason: BotRoundStandaloneRejectReason;
+  maxHeld?: number;
+  maxPayloadKiB?: number;
+  locale?: Locale;
+}): string {
+  const max = input.maxHeld ?? BOT_ROUND_MAX_HELD_MESSAGES;
+  const maxKiB = input.maxPayloadKiB ?? Math.floor(BOT_ROUND_MAX_HELD_PAYLOAD_BYTES / 1024);
+  if (input.reason === 'bot_round_payload_too_large') {
+    return t('bot_round.rejected_payload_too_large', { maxKiB }, input.locale);
+  }
+  if (input.reason === 'bot_round_in_flight_queue_full') {
+    return t('bot_round.rejected_in_flight_queue_full', { max }, input.locale);
+  }
+  return t('bot_round.rejected_confirm_queue_full', { max }, input.locale);
 }
 
 export type PeerReplayNotifyOutcome = 'replayed' | 'deferred_offline';
@@ -358,6 +391,16 @@ export function handleBotRoundConfirmCardAction(
         evaluateRow: deps.validateLocalReplayRow,
       });
       for (const item of leased) {
+        if (store.isHeldMessageInvalidatedByHumanReset({
+          appId: larkAppId,
+          messageId: item.messageId,
+          chatId: item.meta.chatId,
+          isPairResetAuthorized: deps.isPairResetAuthorized,
+          now: deps.now?.(),
+        })) {
+          store.ackApprovedHeldMessage(larkAppId, item.nonce, item.messageId, item.claimToken);
+          continue;
+        }
         store.beginApprovedDelivery(larkAppId, item.nonce, item.messageId, item.claimToken);
         try {
           const maybePromise = deps.replayHeldMessage(item.payload, larkAppId, { messageId: item.messageId });
@@ -474,6 +517,16 @@ export async function handleBotRoundConfirmCardActionAsync(
       }, renewIntervalMs);
       renewTimer.unref?.();
       try {
+        if (store.isHeldMessageInvalidatedByHumanReset({
+          appId: targetAppId,
+          messageId: item.messageId,
+          chatId: item.meta.chatId,
+          isPairResetAuthorized: deps.isPairResetAuthorized,
+          now: nowFn(),
+        })) {
+          store.ackApprovedHeldMessage(targetAppId, item.nonce, item.messageId, item.claimToken);
+          continue;
+        }
         await deps.replayHeldMessage!(item.payload, targetAppId, { messageId: item.messageId });
         store.ackApprovedHeldMessage(targetAppId, item.nonce, item.messageId, item.claimToken);
       } catch {

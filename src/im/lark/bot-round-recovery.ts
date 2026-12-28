@@ -11,7 +11,6 @@ import { getBot } from '../../bot-registry.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import { localeForBot } from '../../i18n/index.js';
-import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import {
   BOT_ROUND_CLAIM_LEASE_MS,
   collectBotRoundActiveTurnIds,
@@ -28,9 +27,9 @@ import { getSessionGroup } from '../../services/session-groups-store.js';
 import { logger } from '../../utils/logger.js';
 import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
 import { replyMessage } from './client.js';
-import { evaluateBotTalk } from './event-dispatcher.js';
+import { evaluateBotTalk, isBotRoundHumanAuthorizedOnReceiver } from './event-dispatcher.js';
 
-export { collectBotRoundActiveTurnIds, type BotRoundSessionProbeTarget };
+export { collectBotRoundActiveTurnIds, isBotRoundHumanAuthorizedOnReceiver, type BotRoundSessionProbeTarget };
 
 /**
  * Tri-state runtime liveness probe for an admitted bot-round turn.
@@ -99,41 +98,6 @@ export function probeBotRoundTurnLiveness(
 
 export interface EvaluateApprovedBotRoundRowDeps {
   dataDir: string;
-}
-
-/**
- * Live receiver-side cross-app human authorization check (reused for BOTH
- * co-hosted card approvals AND co-hosted pair human resets recorded while this
- * receiver was offline). Fail-closed whenever `blockedUsers` exist or
- * `humans !== 'open'` and `humanUnionId` is not a live verified bot admin.
- */
-export function isBotRoundHumanAuthorizedOnReceiver(input: {
-  appId: string;
-  chatId: string;
-  humanUnionId: string | null;
-  dataDir: string;
-}): boolean {
-  let bot: ReturnType<typeof getBot>;
-  try {
-    bot = getBot(input.appId);
-  } catch {
-    return false;
-  }
-  if (!bot || bot.config.apiOnly === true || isBotEntryDisabled(bot.config)) {
-    return false;
-  }
-  if (getSessionGroup(input.chatId)) {
-    return false;
-  }
-  if (input.humanUnionId) {
-    const adminUnions = readBotAdminUnions(input.dataDir, input.appId, bot.config.allowedUsers);
-    if (adminUnions?.admins.has(input.humanUnionId)) {
-      return true;
-    }
-  }
-  const policy = resolveGroupChatPolicy(bot.config, input.chatId);
-  const hasBlockedUsers = Boolean(bot.config.blockedUsers?.length || bot.resolvedBlockedUsers?.length);
-  return policy.humans.effective === 'open' && !hasBlockedUsers;
 }
 
 /**
@@ -306,17 +270,37 @@ export async function recoverApprovedBotRoundHeldMessages(
     renewTimer.unref?.();
 
     try {
+      const staleBeforeCallback = store.isHeldMessageInvalidatedByHumanReset({
+        appId: input.appId,
+        messageId: item.messageId,
+        chatId: item.meta.chatId,
+        isPairResetAuthorized: checkPairReset,
+        now: nowFn(),
+      });
+      if (staleBeforeCallback) {
+        store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
+        continue;
+      }
       await input.replayMessageEvent(item.payload, {
         larkAppId: input.appId,
         messageId: item.messageId,
       });
-      store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
-      replayed += 1;
-      replayedBuckets.set(`${item.meta.chatId}\0${item.meta.topicKey}\0${item.meta.peerKey}`, {
+      const staleAfterCallback = store.isHeldMessageInvalidatedByHumanReset({
+        appId: input.appId,
+        messageId: item.messageId,
         chatId: item.meta.chatId,
-        topicKey: item.meta.topicKey,
-        peerKey: item.meta.peerKey,
+        isPairResetAuthorized: checkPairReset,
+        now: nowFn(),
       });
+      const acked = store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
+      if (acked && !staleAfterCallback) {
+        replayed += 1;
+        replayedBuckets.set(`${item.meta.chatId}\0${item.meta.topicKey}\0${item.meta.peerKey}`, {
+          chatId: item.meta.chatId,
+          topicKey: item.meta.topicKey,
+          peerKey: item.meta.peerKey,
+        });
+      }
     } catch (err) {
       store.releaseApprovedHeldMessageClaim(input.appId, item.nonce, item.messageId, item.claimToken);
       failed += 1;
