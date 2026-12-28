@@ -1616,17 +1616,16 @@ async function resumeAtomicWorktreeClaim(
   if (existsSync(target)) throw new WorktreePathError(`both original and claimed paths exist: ${target} / ${claim}`, [target, claim]);
   if (!existsSync(claim)) {
     if (state.phase === 'deleting') {
-      // rmdir may have committed just before the entries-removed write failed.
-      // A still-exact admin gitdir naming this missing claim is durable proof
-      // of that stale registration. A real `git worktree move` to a human-saved
-      // path rewrites the admin gitdir, so that case stays uncertain above all.
-      const staleAdmin = await worktreeAdminDir(repo, claim);
-      if (!staleAdmin) {
-        throw new WorktreePathError(`rollback outcome uncertain: claim is absent in deleting: ${claim}`, [target, claim]);
-      }
-      removeWorktreeAdmin(staleAdmin);
-      saveRollbackPhase(journal, state, 'admin-removed');
-    } else if (state.phase === 'entries-removed') {
+      // A missing root after rmdir and a plain filesystem `mv` have identical
+      // durable evidence. Keep both admin and ownership journal for a human;
+      // never guess that deletion committed and break a moved checkout's .git.
+      const admin = await worktreeAdminDir(repo, claim);
+      throw new WorktreePathError(
+        `rollback outcome uncertain: claim is absent in deleting: ${claim}；未清理账本或 registration；请人工确认是 root 已删除还是目录被移动（repo: ${repo}${admin ? `；stale admin: ${admin}` : ''}）`,
+        [target, claim],
+      );
+    }
+    if (state.phase === 'entries-removed') {
       const admin = await worktreeAdminDir(repo, claim);
       if (admin) removeWorktreeAdmin(admin);
       saveRollbackPhase(journal, state, 'admin-removed');

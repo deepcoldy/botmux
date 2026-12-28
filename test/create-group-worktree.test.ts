@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -406,7 +406,7 @@ exec /bin/git "$@"
     expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
   });
 
-  it('settles deleting with a missing root only from exact stale admin evidence', async () => {
+  it('keeps deleting with a missing root uncertain instead of guessing from stale admin', async () => {
     const repo = join(tempRoot, 'repo');
     execFileSync('git', ['init', '-b', 'master', repo]);
     execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
@@ -424,10 +424,14 @@ exec /bin/git "$@"
     rmSync(claim, { recursive: true, force: false });
     expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).toContain('prunable');
 
-    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
-    expect(findBotmuxWorktreeFor(dataDir, prepared.creation.path)).toBeUndefined();
-    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
-    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+    const first = await rollbackCreateGroupWorktree(prepared);
+    expect(first.removed).toBe(false);
+    expect(first.error).toContain('outcome uncertain');
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('deleting');
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).toContain('prunable');
+    const second = await rollbackCreateGroupWorktree(prepared);
+    expect(second.removed).toBe(false);
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('deleting');
   });
 
   it('does not settle a deleting journal when the whole claim moved elsewhere', async () => {
@@ -456,6 +460,38 @@ exec /bin/git "$@"
     expect(await readWorktreeCurrentBranch(saved)).toBe('wt/original');
     expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('deleting');
     expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
+  });
+
+  it('does not mistake a plain filesystem mv for committed root removal', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    writeFileSync(join(repo, 'tracked.txt'), 'original bytes\n');
+    execFileSync('git', ['-C', repo, 'add', 'tracked.txt']);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    const claim = join(tempRoot, '.repo-wt-plain-mv.botmux-rollback-test');
+    const saved = join(tempRoot, 'plain-mv-saved');
+    execFileSync('git', ['-C', repo, 'worktree', 'move', prepared.creation.path, claim]);
+    setBotmuxWorktreeRollback(dataDir, prepared.creation.path, {
+      claim, repo, branch: prepared.creation.branch, identity: prepared.identity, phase: 'deleting', updatedAt: Date.now(),
+    });
+    renameSync(claim, saved);
+
+    const outcome = await rollbackCreateGroupWorktree(prepared);
+    expect(outcome.removed).toBe(false);
+    expect(outcome.error).toContain('outcome uncertain');
+    expect(readFileSync(join(saved, 'tracked.txt'), 'utf8')).toBe('original bytes\n');
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('deleting');
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).toContain('prunable');
+    // A human can explicitly repair a moved checkout; rollback must not have
+    // destroyed its admin metadata before this recovery decision.
+    execFileSync('git', ['-C', repo, 'worktree', 'repair', saved]);
+    expect(await readWorktreeCurrentBranch(saved)).toBe('wt/original');
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('deleting');
   });
 
   it('clears a matching stale Git registration after direct deletion and allows same-branch retry', async () => {
