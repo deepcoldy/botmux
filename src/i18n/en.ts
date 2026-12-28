@@ -2904,6 +2904,7 @@ export const messages: Record<string, string> = {
   'card.dashboard.sessions.btn.terminal': '🌐 Terminal',
   'card.dashboard.sessions.btn.resume': '▶ Resume',
   'card.dashboard.sessions.locate.success': '📬 Locate ping sent into the original topic.',
+  'card.dashboard.sessions.locate.disabled.invalid_link': 'Invalid chat link; cannot open the conversation',
   'card.dashboard.sessions.locate_failed': '⚠️ Locate failed: {reason}',
   'card.dashboard.sessions.resume_failed': '⚠️ Resume failed: {reason}',
   'card.dashboard.sessions.confirm.resume.title': 'Resume this session?',
