@@ -89,6 +89,7 @@ const VALID_DISPATCH_RESULT_DELIVERIES = new Set<DispatchResultDelivery>([
 ]);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const INVALID_MENTION_OPEN_ID_RE = /[\s\x00-\x1f\x7f"'<>&]/;
+const INVALID_REPO_PATH_RE = /[\x00-\x1f\x7f\u0085\u2028\u2029<>]/;
 const MAX_MENTION_OPEN_ID_LENGTH = 128;
 const PROTOTYPE_RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
@@ -122,6 +123,22 @@ function readOwnNonEmptyString(record: unknown, key: string): string | undefined
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed ? trimmed : undefined;
+}
+
+function readOwnValidMentionOpenId(record: unknown, key: string): string | undefined {
+  const value = readOwnNonEmptyString(record, key);
+  if (!value) return undefined;
+  try {
+    return assertValidMentionOpenId(value, `cross-ref ${key}`);
+  } catch {
+    return undefined;
+  }
+}
+
+function neutralizeAtTags(value: string): string {
+  return value
+    .replace(/<at(?=\s|>)/gi, '＜at')
+    .replace(/<\/at\s*>/gi, match => `＜${match.slice(1, -1)}＞`);
 }
 
 function sanitizeSingleLineFailureText(value: unknown, maxChars: number): string {
@@ -331,7 +348,7 @@ export function buildDispatchMessages(input: {
   brief: string;
   bots: DispatchBot[];
 }): DispatchMessages {
-  const title = input.title.trim();
+  const title = neutralizeAtTags(input.title.trim());
   if (!title) throw new Error('dispatch requires a title');
   if (input.bots.length === 0) throw new Error('dispatch requires at least one bot');
 
@@ -396,8 +413,8 @@ export function buildRepoPrimeText(input: {
   path: string;
   bots: DispatchBot[];
 }): { text: string; mentionedOpenIds: string[] } {
-  if (typeof input.path !== 'string' || CONTROL_CHAR_RE.test(input.path)) {
-    throw new Error('repo prime path must not contain control characters');
+  if (typeof input.path !== 'string' || INVALID_REPO_PATH_RE.test(input.path)) {
+    throw new Error('repo prime path must not contain control or tag characters');
   }
   const path = input.path.trim();
   if (!path) throw new Error('repo prime requires a path');
@@ -586,7 +603,7 @@ export function activeConversationBotOpenIds(input: {
     const sameNameEntries = entries.filter(candidate =>
       candidate.botName?.toLowerCase() === entry.botName!.toLowerCase());
     if (sameNameEntries.length !== 1) continue;
-    const openId = readOwnNonEmptyString(crossRef, entry.botName);
+    const openId = readOwnValidMentionOpenId(crossRef, entry.botName);
     if (openId) openIds.add(openId);
   }
   return openIds;
@@ -968,7 +985,7 @@ export function acceptedDispatchBotAppIds(input: {
   const threadRootId = typeof input.threadRootId === 'string' ? input.threadRootId.trim() : '';
   const turnId = typeof input.turnId === 'string' ? input.turnId.trim() : '';
   if (!chatId || !threadRootId || !turnId || isPrototypeReservedKey(turnId)) return [];
-  if (!Number.isFinite(input.notBeforeMs)) return [];
+  if (!Number.isFinite(input.notBeforeMs) || input.notBeforeMs < 0) return [];
   const clockSkewMs = input.clockSkewMs ?? 2_000;
   if (!Number.isFinite(clockSkewMs) || clockSkewMs < 0) return [];
   const threshold = input.notBeforeMs - clockSkewMs;
@@ -1147,7 +1164,7 @@ export function resolveProseBotMentions(input: {
       const isAmbiguousName = (appIdsByLowerName.get(entry.botName.toLowerCase())?.size ?? 0) > 1;
       const senderScopedId = isAmbiguousName
         ? undefined
-        : readOwnNonEmptyString(input.crossRef, entry.botName);
+        : readOwnValidMentionOpenId(input.crossRef, entry.botName);
       if (!senderScopedId) {
         if (!unresolvedSet.has(entry.botName)) {
           unresolvedSet.add(entry.botName);

@@ -93,8 +93,17 @@ describe('mention open_id and repo prime injection guards', () => {
     expect(() => parseDispatchBotSpec(`${badOpenId}:Bot:coder`)).toThrow();
   });
 
-  it('rejects control characters in repo prime paths while allowing valid spaces', () => {
-    for (const badPath of ['/safe/repo\n/stop', '/safe/repo\r/stop', '/safe/repo\0', '/safe/repo\n', '/safe/\x1b[31mrepo']) {
+  it('rejects control, Unicode line-separator and tag characters in repo prime paths', () => {
+    for (const badPath of [
+      '/safe/repo\n/stop',
+      '/safe/repo\r/stop',
+      '/safe/repo\0',
+      '/safe/repo\n',
+      '/safe/\x1b[31mrepo',
+      '/safe/repo\u2028/stop',
+      '/safe/repo\u2029/stop',
+      '/safe/<at user_id="ou_evil"></at>',
+    ]) {
       expect(() => buildRepoPrimeText({ path: badPath, bots: [{ openId: 'ou_worker' }] })).toThrow();
     }
 
@@ -106,6 +115,18 @@ describe('mention open_id and repo prime injection guards', () => {
       text: '<at user_id="ou_worker"></at> /repo /Users/demo/my project',
       mentionedOpenIds: ['ou_worker'],
     });
+  });
+
+  it('neutralizes at-tag syntax in the seed title without changing structured brief nodes', () => {
+    const msg = buildDispatchMessages({
+      title: 'Fix <at user_id="ou_evil"></at>',
+      brief: 'body <at user_id="ou_brief"></at>',
+      bots: [{ openId: 'ou_coder' }],
+    });
+    expect(msg.seedText).not.toContain('<at');
+    expect(msg.seedText).toContain('＜at user_id="ou_evil">');
+    const briefNode = msg.threadContent.flat().find(node => node.tag === 'text' && node.text.includes('ou_brief'));
+    expect(briefNode).toEqual({ tag: 'text', text: 'body <at user_id="ou_brief"></at>' });
   });
 
   it('normalizes trimmed valid open_ids in dispatch messages and report content', () => {
@@ -163,6 +184,14 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
       convoBotAppIds: new Set(),
     })).toEqual({ mentions: [], unresolved: ['Peer'] });
 
+    expect(resolveProseBotMentions({
+      text: '@Peer check',
+      botEntries,
+      crossRef: { Peer: 'ou_x"></at><at user_id="ou_y' } as any,
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    })).toEqual({ mentions: [], unresolved: ['Peer'] });
+
     expect(activeConversationBotOpenIds({
       sessions: [
         { status: 'active', scope: 'thread', chatId: 'oc_1', rootMessageId: 'om_root', larkAppId: 'cli_peer' },
@@ -175,6 +204,16 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
         { larkAppId: 'cli_proto', botName: 'toString' },
       ],
       crossRef: { Peer: '   ' },
+    })).toEqual(new Set());
+
+    expect(activeConversationBotOpenIds({
+      sessions: [
+        { status: 'active', scope: 'thread', chatId: 'oc_1', rootMessageId: 'om_root', larkAppId: 'cli_peer' },
+      ],
+      targetChatId: 'oc_1',
+      outboundRootMessageId: 'om_root',
+      botEntries: [{ larkAppId: 'cli_peer', botName: 'Peer' }],
+      crossRef: { Peer: 'ou_x"></at><at user_id="ou_y' },
     })).toEqual(new Set());
   });
 
@@ -240,6 +279,7 @@ describe('acceptedDispatchBotAppIds fail-closed hardening', () => {
     expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: Number.NaN })).toEqual([]);
     expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: Number.POSITIVE_INFINITY })).toEqual([]);
     expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: Number.NEGATIVE_INFINITY })).toEqual([]);
+    expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: -1 })).toEqual([]);
     expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: sentAt, clockSkewMs: Number.NaN })).toEqual([]);
     expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: sentAt, clockSkewMs: Number.POSITIVE_INFINITY })).toEqual([]);
     expect(acceptedDispatchBotAppIds({ ...base, notBeforeMs: sentAt, clockSkewMs: -1 })).toEqual([]);
