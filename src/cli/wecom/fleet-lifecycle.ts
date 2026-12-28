@@ -85,6 +85,8 @@ configId 是配置文件绝对路径的 sha256（64 位十六进制，Dashboard 
 成员名是 botmux status 里的 wecom-<12 位>；也可以用 --config 指定登记过的配置文件。--json 输出一行 JSON。`;
 
 const CONFIG_ID = /^[0-9a-f]{64}$/;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const CREDENTIAL_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export type WecomLifecycleParse =
   | { ok: true; request: WecomLifecycleRequest }
@@ -93,21 +95,61 @@ export type WecomLifecycleParse =
 /** Parse `<op> <configId>|<member name>|--config <file> [--json]` (argv after `wecom`). */
 export function parseWecomLifecycleArgs(args: readonly string[], cwd: string = process.cwd()): WecomLifecycleParse {
   const [op, ...rest] = args;
-  const json = rest.includes('--json');
   if (!isWecomLifecycleOp(op)) {
-    return { ok: false, help: false, json, message: WECOM_LIFECYCLE_USAGE };
+    return { ok: false, help: false, json: rest.includes('--json'), message: WECOM_LIFECYCLE_USAGE };
   }
-  if (rest.some(arg => arg === '--help' || arg === '-h')) {
+
+  let json = false;
+  let help = false;
+  let invalid = false;
+  let configFile: string | undefined;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i]!;
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+      continue;
+    }
+    if (arg === '--json') {
+      json = true;
+      continue;
+    }
+    if (arg === '--config') {
+      const next = rest[++i];
+      if (
+        configFile !== undefined
+        || next === undefined
+        || next.length === 0
+        || next.startsWith('-')
+        || next.trim().length === 0
+        || CONTROL_CHARS.test(next)
+      ) {
+        invalid = true;
+        continue;
+      }
+      configFile = next;
+      continue;
+    }
+    positionals.push(arg);
+  }
+
+  if (help) {
     return { ok: false, help: true, json, message: WECOM_LIFECYCLE_USAGE };
   }
-  const operands = rest.filter(arg => arg !== '--json');
+  if (invalid) {
+    return { ok: false, help: false, json, message: WECOM_LIFECYCLE_USAGE };
+  }
+
   let target: WecomLifecycleTarget | undefined;
-  if (operands.length === 1 && CONFIG_ID.test(operands[0])) {
-    target = { kind: 'id', configId: operands[0] };
-  } else if (operands.length === 1 && isWecomFleetMemberName(operands[0])) {
-    target = { kind: 'member', name: operands[0] };
-  } else if (operands.length === 2 && operands[0] === '--config' && operands[1] && !operands[1].startsWith('-')) {
-    target = { kind: 'file', file: resolve(cwd, operands[1]) };
+  if (configFile !== undefined) {
+    if (positionals.length === 0) {
+      target = { kind: 'file', file: resolve(cwd, configFile) };
+    }
+  } else if (positionals.length === 1 && CONFIG_ID.test(positionals[0]!)) {
+    target = { kind: 'id', configId: positionals[0]! };
+  } else if (positionals.length === 1 && isWecomFleetMemberName(positionals[0]!)) {
+    target = { kind: 'member', name: positionals[0]! };
   }
   if (!target) {
     return { ok: false, help: false, json, message: WECOM_LIFECYCLE_USAGE };
@@ -250,6 +292,79 @@ export interface WecomLifecycleDeps {
 const SETTLE_POLL_MS = 250;
 const GENERATION_POLL_MS = 250;
 
+function clampBudgetMs(ms: number): number {
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+interface MonotonicClock {
+  now(): number;
+  sleepWithProgress(ms: number, rawSleep: (ms: number) => Promise<void>): Promise<void>;
+}
+
+/**
+ * Derive a strictly non-decreasing elapsed clock from an arbitrary `now()`
+ * source (typically wall-clock `Date.now`), so backwards NTP jumps, frozen
+ * clocks, or `NaN` readings cannot stall bounded polling loops.
+ */
+function createMonotonicClock(rawNow: () => number): MonotonicClock {
+  const readRaw = (): number | undefined => {
+    const sample = rawNow();
+    return Number.isFinite(sample) ? sample : undefined;
+  };
+  let lastRaw = readRaw();
+  let monotonic = 0;
+
+  const sample = (): number => {
+    const current = readRaw();
+    if (current === undefined) {
+      lastRaw = undefined;
+      return monotonic;
+    }
+    if (lastRaw !== undefined && current > lastRaw) {
+      monotonic += current - lastRaw;
+    }
+    lastRaw = current;
+    return monotonic;
+  };
+
+  return {
+    now: sample,
+    async sleepWithProgress(ms: number, rawSleep: (ms: number) => Promise<void>): Promise<void> {
+      const step = clampBudgetMs(ms);
+      const before = sample();
+      await rawSleep(step);
+      const after = sample();
+      if (after - before < step) {
+        monotonic = before + step;
+      }
+    },
+  };
+}
+
+function isValidMemberPid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1;
+}
+
+function isLiveMemberRow(row: FleetStatusRow | undefined): row is FleetStatusRow {
+  return Boolean(
+    row
+    && row.status === 'online'
+    && row.alive
+    && row.attestedAlive !== false
+    && isValidMemberPid(row.pid),
+  );
+}
+
+function isSameMemberGeneration(initial: FleetStatusRow, current: FleetStatusRow | undefined): boolean {
+  if (!isLiveMemberRow(current)) return false;
+  if (current.pid !== initial.pid) return false;
+  if (current.restarts !== initial.restarts) return false;
+  if (initial.processStart !== undefined && current.processStart !== initial.processStart) return false;
+  if (initial.pidNamespace !== undefined && current.pidNamespace !== initial.pidNamespace) return false;
+  if (initial.startedAt !== null && current.startedAt !== initial.startedAt) return false;
+  return true;
+}
+
 function memberLogHint(deps: WecomLifecycleDeps, member: string): string {
   return `${join(deps.logDir, `${member}-out.log`)} / ${member}-err.log`;
 }
@@ -325,9 +440,10 @@ export async function runWecomLifecycle(
   request: Pick<WecomLifecycleRequest, 'op' | 'target'>,
   deps: WecomLifecycleDeps,
 ): Promise<WecomLifecycleResult> {
-  const deadline = deps.now() + deps.commandBudgetMs;
-  const remaining = () => Math.max(0, deadline - deps.now());
-  const opened = await deps.withFleetLock(() => openLifecycle(request, deps, remaining), remaining());
+  const clock = createMonotonicClock(deps.now);
+  const deadline = clock.now() + clampBudgetMs(deps.commandBudgetMs);
+  const remaining = () => Math.max(0, deadline - clock.now());
+  const opened = await deps.withFleetLock(() => openLifecycle(request, deps, clock, remaining), remaining());
   if (!opened.ok) {
     return {
       ok: false,
@@ -348,14 +464,15 @@ export async function runWecomLifecycle(
 function openLifecycle(
   request: Pick<WecomLifecycleRequest, 'op' | 'target'>,
   deps: WecomLifecycleDeps,
+  clock: MonotonicClock,
   remaining: () => number,
 ): Opening {
   const unresolved = (reason: WecomLifecycleFailure, message: string): Opening =>
     ({ kind: 'done', result: { ok: false, reason, configId: null, member: null, message } });
 
-  const snapshot = deps.readDesired();
-  if (snapshot.status !== 'ok') {
-    return unresolved('desired_state_unavailable', desiredStateUnavailableMessage(deps.desiredStatePath, snapshot.reason));
+  const initialSnapshot = deps.readDesired();
+  if (initialSnapshot.status !== 'ok') {
+    return unresolved('desired_state_unavailable', desiredStateUnavailableMessage(deps.desiredStatePath, initialSnapshot.reason));
   }
   let connections: WecomFleetConnection[];
   try {
@@ -369,13 +486,17 @@ function openLifecycle(
     return unresolved('registry_unavailable',
       `企业微信连接登记表无法读取：${deps.registryPath}（${err.message}）。没有做任何改动。`);
   }
+  const snapshot = deps.readDesired();
+  if (snapshot.status !== 'ok') {
+    return unresolved('desired_state_unavailable', desiredStateUnavailableMessage(deps.desiredStatePath, snapshot.reason));
+  }
   const found = findWecomConnection(connections, request.target);
   if (!found.ok) {
     return unresolved('unknown_connection', found.message);
   }
   const { connection } = found;
   const record = snapshot.connections.get(connection.configId);
-  const lifecycle = new ConnectionLifecycle(connection, connections, record?.reason, deps, remaining);
+  const lifecycle = new ConnectionLifecycle(connection, connections, record?.reason, deps, clock, remaining);
   if (request.op === 'stop') return lifecycle.openStop();
   if (request.op === 'restart' && record?.desired === 'running') return lifecycle.openRestart();
   return lifecycle.openStart();
@@ -388,11 +509,12 @@ class ConnectionLifecycle {
   private clearedStopReason: WecomDesiredStopReason | undefined;
 
   constructor(
-    private readonly connection: WecomFleetConnection,
-    private readonly connections: readonly WecomFleetConnection[],
+    private connection: WecomFleetConnection,
+    private connections: readonly WecomFleetConnection[],
     /** The reason on the record before this command, if the gateway stopped itself. */
     private readonly recordedStopReason: WecomDesiredStopReason | undefined,
     private readonly deps: WecomLifecycleDeps,
+    private readonly clock: MonotonicClock,
     private readonly remaining: () => number,
   ) {
     this.configId = connection.configId;
@@ -400,6 +522,20 @@ class ConnectionLifecycle {
   }
 
   // ── results ───────────────────────────────────────────────────────────────
+
+  /** Fail-closed desired-state read for control-flow decisions under the fleet lock. */
+  private readDesiredSnapshot():
+    | { ok: true; snapshot: Extract<WecomDesiredStateSnapshot, { status: 'ok' }> }
+    | { ok: false; result: WecomLifecycleResult } {
+    const snapshot = this.deps.readDesired();
+    if (snapshot.status !== 'ok') {
+      return {
+        ok: false,
+        result: this.failure('desired_state_unavailable', desiredStateUnavailableMessage(this.deps.desiredStatePath, snapshot.reason)),
+      };
+    }
+    return { ok: true, snapshot };
+  }
 
   /** The connection's record as it is on disk now (undefined: none, or unreadable). */
   private currentRecord(): WecomDesiredRecord | undefined {
@@ -444,8 +580,13 @@ class ConnectionLifecycle {
   private stopReasonContext(): { credentialEnv?: string } {
     if (this.connection.config.presence !== 'present') return {};
     try {
-      const secretEnv = JSON.parse(this.connection.config.text)?.secretEnv;
-      return typeof secretEnv === 'string' && secretEnv ? { credentialEnv: secretEnv } : {};
+      const parsed: unknown = JSON.parse(this.connection.config.text);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      if (!Object.prototype.hasOwnProperty.call(parsed, 'secretEnv')) return {};
+      const secretEnv = (parsed as Record<string, unknown>).secretEnv;
+      return typeof secretEnv === 'string' && CREDENTIAL_ENV_NAME.test(secretEnv)
+        ? { credentialEnv: secretEnv }
+        : {};
     } catch {
       return {};
     }
@@ -479,10 +620,22 @@ class ConnectionLifecycle {
 
   /** Refuse to start a connection whose bot an instance outside the fleet already runs. */
   private externalInstance(): WecomLifecycleResult | undefined {
-    const found = this.deps.findExternalInstance(this.connection, this.connections);
-    if (found.kind === 'none') return undefined;
-    const pid = found.pid !== undefined ? `（pid ${found.pid}）` : '';
     const unchanged = '没有做任何改动。';
+    let found: WecomExternalInstance;
+    try {
+      found = this.deps.findExternalInstance(this.connection, this.connections);
+    } catch {
+      return this.failure('external_instance',
+        `企业微信连接 ${this.member}：无法核验该机器人是否已有不归 fleet 管理的实例运行；`
+        + `为避免两个实例互相顶替，${unchanged}确认它已不在运行（\`botmux status\`、Dashboard）后再试。`);
+    }
+    if (!found || typeof found !== 'object') {
+      return this.failure('external_instance',
+        `企业微信连接 ${this.member}：外部实例核验结果异常；为避免两个实例互相顶替，${unchanged}`);
+    }
+    if (found.kind === 'none') return undefined;
+    const validPid = typeof found.pid === 'number' && Number.isSafeInteger(found.pid) ? found.pid : undefined;
+    const pid = validPid !== undefined ? `（pid ${validPid}）` : '';
     if (found.kind === 'unverifiable') {
       return this.failure('external_instance',
         `企业微信连接 ${this.member} 的机器人可能已有一个不归 fleet 管理的实例${pid}，但无法核验它的进程身份；`
@@ -492,12 +645,43 @@ class ConnectionLifecycle {
       legacy_gateway: `旧版 Dashboard 拉起的网关仍在运行这个连接；执行 \`botmux restart\` 完成迁移，之后由 fleet 管理。${unchanged}`,
       same_bot: `同一个机器人已由另一份配置${found.configId ? ` ${found.configId}` : ''}运行${pid}；`
         + `请先停掉那一份（\`botmux wecom stop <configId>\`）。${unchanged}`,
-      terminal_gateway: `这个连接的网关正在 fleet 之外运行（终端或其他实例${found.pid !== undefined ? `，pid ${found.pid}` : ''}）；`
+      terminal_gateway: `这个连接的网关正在 fleet 之外运行（终端或其他实例${validPid !== undefined ? `，pid ${validPid}` : ''}）；`
         + `请在原终端停止它，之后再执行本命令。${unchanged}`,
       instance_lock: `该机器人的实例锁被 fleet 之外的进程持有${pid}；fleet 拉起的网关只会一直等锁，最后以「实例锁被占用」停下。`
         + `请先停掉那个进程。${unchanged}`,
     };
-    return this.failure('external_instance', `企业微信连接 ${this.member}：${messages[found.source]}`);
+    const detail = Object.prototype.hasOwnProperty.call(messages, found.source)
+      ? messages[found.source]
+      : `该机器人可能已由 fleet 之外的实例运行${pid}；请先停止该实例后再试。${unchanged}`;
+    return this.failure('external_instance', `企业微信连接 ${this.member}：${detail}`);
+  }
+
+  /**
+   * Re-verify registry membership, configuration presence, and external-instance
+   * isolation under the fleet lock before submitting a follow-up `start-member`
+   * after an unlocked wait (restart stop half or `member_stopping` drain).
+   */
+  private revalidateBeforeStart(): WecomLifecycleResult | undefined {
+    let connections: WecomFleetConnection[];
+    try {
+      connections = this.deps.listConnections();
+    } catch (err) {
+      if (!(err instanceof WecomFleetUnavailableError)) throw err;
+      const raced = this.deps.readDesired();
+      if (raced.status !== 'ok') {
+        return this.failure('desired_state_unavailable', desiredStateUnavailableMessage(this.deps.desiredStatePath, raced.reason));
+      }
+      return this.failure('registry_unavailable',
+        `企业微信连接登记表无法读取：${this.deps.registryPath}（${err.message}）。没有做任何改动。`);
+    }
+    const refreshed = connections.find(candidate => candidate.configId === this.configId);
+    if (!refreshed) {
+      return this.failure('unknown_connection',
+        `连接 ${this.configId} 不是已登记的企业微信连接。\n${connectionListing(connections)}`);
+    }
+    this.connection = refreshed;
+    this.connections = connections;
+    return this.missingConfiguration() ?? this.externalInstance();
   }
 
   openStart(): Opening {
@@ -613,11 +797,15 @@ class ConnectionLifecycle {
     }
     const prefix = `已停下 ${this.member}，但未能重新拉起：`;
     const reopened = await this.locked((): WecomLifecycleResult | WecomMemberSubmission => {
-      const record = this.currentRecord();
+      const desiredRead = this.readDesiredSnapshot();
+      if (!desiredRead.ok) return desiredRead.result;
+      const record = desiredRead.snapshot.connections.get(this.configId);
       if (record?.desired === 'stopped' && !record.reason) {
         return this.failure('superseded',
           `已停下 ${this.member}；重启期间另一条命令把它记为「停止」，因此没有重新拉起。`);
       }
+      const revalidated = this.revalidateBeforeStart();
+      if (revalidated) return revalidated;
       if (record?.desired !== 'running') {
         const unrecorded = this.record('running');
         if (unrecorded) return unrecorded;
@@ -628,7 +816,11 @@ class ConnectionLifecycle {
       + '那个操作结束后由 fleet 拉起，或执行 `botmux wecom start`。');
     if (!reopened.ok) return reopened.result;
     if ('configId' in reopened.value) return reopened.value;
-    return this.afterStartOutcome(await this.outcomeOf(reopened.value), { prefix, started: 'restarted' });
+    return this.afterStartOutcome(await this.outcomeOf(reopened.value), {
+      prefix,
+      started: 'restarted',
+      freshGeneration: stopped.ok && stopped.state === 'stopped',
+    });
   }
 
   /**
@@ -640,19 +832,27 @@ class ConnectionLifecycle {
    */
   private async afterStartOutcome(
     outcome: WecomMemberRequestOutcome,
-    options: { prefix: string; started: Extract<WecomLifecycleState, 'started' | 'restarted'> },
+    options: {
+      prefix: string;
+      started: Extract<WecomLifecycleState, 'started' | 'restarted'>;
+      freshGeneration?: boolean;
+    },
   ): Promise<WecomLifecycleResult> {
     let answer = outcome;
-    let freshGeneration = false;
+    let freshGeneration = options.freshGeneration ?? false;
     if (!answer.ok && answer.reason === 'member_stopping') {
-      const gone = await this.waitGenerationGone(this.deps.readMemberRow(this.member)?.pid);
+      const gone = await this.waitGenerationGone(this.deps.readMemberRow(this.member));
       if (!gone) return this.requestFailed('start-member', answer, options.prefix);
       const again = await this.locked((): WecomLifecycleResult | WecomMemberSubmission => {
-        const record = this.currentRecord();
+        const desiredRead = this.readDesiredSnapshot();
+        if (!desiredRead.ok) return desiredRead.result;
+        const record = desiredRead.snapshot.connections.get(this.configId);
         if (record?.desired !== 'running') {
           return this.failure('superseded',
             `${this.member} 原来的网关已退出；期间期望状态被改为「${this.recordedInWords()}」，因此没有拉起新的网关。`);
         }
+        const revalidated = this.revalidateBeforeStart();
+        if (revalidated) return revalidated;
         return this.deps.submit('start-member', this.member);
       }, `${this.member} 原来的网关已退出，但没能把拉起请求交给 supervisor；期望状态仍为「运行」，`
         + '那个操作结束后由 fleet 拉起，或执行 `botmux wecom start`。');
@@ -672,33 +872,39 @@ class ConnectionLifecycle {
       : this.success('started', `已启动企业微信连接 ${this.member}。`);
   }
 
-  /** Wait (within the gateway's stop budget) until the generation with `pid` is no longer the member's live process. */
-  private async waitGenerationGone(pid: number | undefined): Promise<boolean> {
-    if (pid === undefined) return true;
-    const deadline = this.deps.now() + Math.min(this.deps.memberStopWaitMs, this.remaining());
+  /** Wait (within the gateway's stop budget) until the initial live generation is no longer running. */
+  private async waitGenerationGone(initial: FleetStatusRow | undefined): Promise<boolean> {
+    if (!isLiveMemberRow(initial)) return true;
+    const budgetMs = Math.min(clampBudgetMs(this.deps.memberStopWaitMs), this.remaining());
+    const deadline = this.clock.now() + budgetMs;
     for (;;) {
       const row = this.deps.readMemberRow(this.member);
-      if (!row || row.pid !== pid || row.status !== 'online' || !row.alive) return true;
-      if (this.deps.now() >= deadline) return false;
-      await this.deps.sleep(GENERATION_POLL_MS);
+      if (!isSameMemberGeneration(initial, row)) return true;
+      const remainingMs = deadline - this.clock.now();
+      if (remainingMs <= 0) return false;
+      const step = Math.max(1, Math.min(GENERATION_POLL_MS, remainingMs));
+      await this.clock.sleepWithProgress(step, this.deps.sleep);
     }
   }
 
   /**
    * Watch a gateway the supervisor just started for WECOM_START_SETTLE_MS. A
    * gateway that exits in that time (its row leaves `online`, its pid dies or
-   * is replaced by a restart) is reported with its exit code and, when it
-   * recorded one, the reason it stopped itself.
+   * fails attestation, or its generation is replaced by a restart) is reported
+   * with its exit code and, when it recorded one, the reason it stopped itself.
    */
   private async settle(): Promise<WecomLifecycleResult | undefined> {
     const first = this.deps.readMemberRow(this.member);
-    const pid = first?.pid;
-    const deadline = this.deps.now() + WECOM_START_SETTLE_MS;
     let row = first;
-    while (row && row.status === 'online' && row.alive && row.pid === pid) {
-      if (this.deps.now() >= deadline) return undefined;
-      await this.deps.sleep(SETTLE_POLL_MS);
-      row = this.deps.readMemberRow(this.member);
+    if (isLiveMemberRow(first)) {
+      const deadline = this.clock.now() + clampBudgetMs(WECOM_START_SETTLE_MS);
+      while (isSameMemberGeneration(first, row)) {
+        const remainingMs = deadline - this.clock.now();
+        if (remainingMs <= 0) return undefined;
+        const step = Math.max(1, Math.min(SETTLE_POLL_MS, remainingMs));
+        await this.clock.sleepWithProgress(step, this.deps.sleep);
+        row = this.deps.readMemberRow(this.member);
+      }
     }
     const record = this.currentRecord();
     const stopReason = record?.desired === 'stopped' ? record.reason : undefined;
