@@ -121,6 +121,29 @@ describe('create-group worktree lifecycle', () => {
     expect(deps.deleteRecord).not.toHaveBeenCalled();
   });
 
+  it('refuses rollback when the checked-out branch changed even if directory identity is unchanged', async () => {
+    const deps = fakeDeps();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps);
+    deps.currentBranch = vi.fn(async () => 'wt/switched-branch');
+    await expect(rollbackCreateGroupWorktree(prepared, deps)).resolves.toMatchObject({
+      removed: false, error: expect.stringContaining('分支已变化'),
+    });
+    expect(deps.remove).not.toHaveBeenCalled();
+    expect(deps.deleteRecord).not.toHaveBeenCalled();
+  });
+
+  it('rolls back when the store record identity differs from the directory just created', async () => {
+    const deps = fakeDeps();
+    deps.record = vi.fn(async () => ({
+      dir: '/tmp/repo-wt-task', main: '/tmp/repo', branch: 'wt/task',
+      dev: 99, ino: 100, createdAt: 1,
+    }));
+    await expect(prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps))
+      .rejects.toThrow('worktree_identity_changed_during_registration');
+    expect(deps.remove).toHaveBeenCalledWith(tempRoot, '/tmp/repo-wt-task');
+    expect(deps.deleteRecord).toHaveBeenCalledWith('/tmp/repo-wt-task');
+  });
+
   it('refuses to remove a replacement worktree created at the same path after human intervention', async () => {
     const repo = join(tempRoot, 'repo');
     execFileSync('git', ['init', '-b', 'master', repo]);

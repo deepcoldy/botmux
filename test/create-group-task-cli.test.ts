@@ -238,6 +238,25 @@ describe('create-group native task CLI', () => {
     expect(worktreeStore()[expectedPath]).toBeUndefined();
   }, 40_000);
 
+  it('requires a resolvable target display name for owner kickoff before any side effect', () => {
+    const infoPath = join(dataDir, 'bots-info.json');
+    const info = JSON.parse(readFileSync(infoPath, 'utf8'));
+    for (const entry of info) {
+      if (entry.larkAppId === WORKER) entry.botName = '';
+    }
+    writeFileSync(infoPath, JSON.stringify(info));
+    const expectedPath = join(tempRoot, 'repo-wt-owner-nameless');
+    const result = run([
+      '--bot', CREATOR, '--bot', WORKER, '--name', 'Owner Nameless', '--worktree', repo,
+      '--kickoff-bot', WORKER, '--kickoff-prompt', 'body', '--kickoff-as-owner',
+    ]);
+    expect(result.status).toBe(1);
+    expect(String(result.stdout)).toBe('');
+    expect(String(result.stderr)).toContain('准确显示名');
+    expect(existsSync(expectedPath)).toBe(false);
+    expect(Object.keys(worktreeStore())).toHaveLength(0);
+  }, 40_000);
+
   it('rejects mutually exclusive directories before any side effect', () => {
     const result = run(['--bot', CREATOR, '--worktree', repo, '--working-dir', tempRoot]);
     expect(result.status).toBe(1);
